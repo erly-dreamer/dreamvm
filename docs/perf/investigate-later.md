@@ -140,19 +140,21 @@ collision-free identity. **Measured: pingpong 400K +S1 4686ms -> 2593ms (1.81x;
 vs OTP 167ms, 28x -> 15.5x)**; `sip::Hasher` 19% -> 3%. Differential vs OTP
 (register/whereis/monitor/DOWN/is_process_alive) byte-identical at +S1 and +S4.
 
-**Still open (same node-hash cost, other per-scheduler-local maps):** the run
-queue's `in_queue` set + `pool.tasks` (`pool.rs`) and the cross-sched routing maps
-(`cross_sched.rs`) still key by full `ErlPid`. Same `LocalPidMap`-style treatment
-applies -- but with a correctness caveat scouted 2026-07-02: `Pool.in_queue` is a
-pure membership set (never iterated, so a `u64` key needs no pid reconstruction)
-and `Task` carries `pid` (line 52, so `tasks` can reconstruct), BUT `Pool` has NO
-local-node field, so the foreign-pid gate that makes the ProcessTable key sound
-can't be added without threading the local node in from the `Scheduler` (which
-has `pid_gen`). The pool is scheduler-internal (not BIF-facing), so a correct
-caller only ever passes LOCAL pids -- for which `(id,serial)` is already unique
-and gate-free -- but shipping it needs a caller audit confirming no path queries
-the pool with a foreign pid (the risk that bit the ProcessTable BIF path). A
-proper fresh unit of work, not a mechanical repeat.
+**Pool done -- LANDED 2026-07-02 (same `perf/local-pid-key` arc).** The run
+queue's `in_queue` set + `pool.tasks` (`pool.rs`) now key by the packed
+`(id,serial)` `u64` with an identity hasher (`PoolPidHasher`), mirroring
+`LocalPidMap`. **No node gate needed** -- unlike the BIF-facing ProcessTable, the
+pool is scheduler-internal: foreign-node pids are routed to dist before reaching
+it, and sibling-owned pids are still local-node with a node-unique `(id,serial)`
+(shared pid generator), so a correct caller only ever passes local pids, for which
+`(id,serial)` is already collision-free. `in_queue` is a pure membership set (never
+iterated) so the `u64` key needs no reconstruction; `task_pids` (debug-only)
+rebuilds pids from `Task.pid`. Validated by the full dist/cluster/steal/fairness
+suite (632/0 modulo one env-flaky job-control test that passes 3/3 isolated).
+Measured bonus: pingpong 2290->2075ms AND parscale +S8 687->567ms (the pool is
+hot under spawn-heavy compute too). **Still open:** the cross-sched routing maps
+(`cross_sched.rs`) -- those CAN carry remote pids (they route across nodes), so
+they need the node kept in the key or a gate, unlike the pool.
 
 **After the ProcessTable fix, the post-fix pingpong profile (+S1, 2290ms, 13.7x
 off OTP) is now dominated by:** a hot `try_fold`/`from_iter` ~23% (a `Vec<Term>`

@@ -25,6 +25,42 @@ use erly_symbols::Pid as ErlPid;
 use crate::queue::{Priority, PriorityQueue, StealHandles};
 use crate::task::Task;
 
+/// Identity `Hasher` over a single `u64` -- the packed local-pid key. See the
+/// `ProcessTable::LocalPidMap` twin in `dreamvm-process`: keying the pool's
+/// per-process maps by the full `ErlPid` SipHashed the pid's node `Atom`
+/// (`Arc<str>`) on every enqueue / wake / task lookup. The pool is
+/// scheduler-internal -- it only ever holds and is queried about LOCAL processes
+/// (foreign pids are routed to dist before they reach here, and sibling-owned
+/// pids are still local-node with a node-unique `(id, serial)`), so a packed
+/// `(id, serial)` key is a collision-free identity with no node gate needed.
+#[derive(Default)]
+struct PoolPidHasher(u64);
+
+impl std::hash::Hasher for PoolPidHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("pool pid keys are u64; only write_u64 is called");
+    }
+}
+
+type PidHashSet = HashSet<u64, std::hash::BuildHasherDefault<PoolPidHasher>>;
+type PidHashMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<PoolPidHasher>>;
+
+/// Pack a local pid into its map key. `id` in the LOW bits (hashbrown buckets on
+/// the low bits, and the identity hasher passes the key through verbatim); `serial`
+/// is 0 for live pids, so id-high would collapse every pid into one bucket.
+#[inline]
+fn pool_key(pid: &ErlPid) -> u64 {
+    (pid.id() as u64) | ((pid.serial() as u64) << 32)
+}
+
 /// A run queue and task storage for processes on policy `P`.
 ///
 /// Generic over `P: SchedulingPolicy`. At v0.2 only
@@ -47,11 +83,11 @@ pub struct Pool<P: SchedulingPolicy> {
     /// second drain would see a Runnable process and dequeue something
     /// that is already in slot, breaking the run-queue/task-map
     /// invariant. With this set, the second wake is a no-op.
-    in_queue: HashSet<ErlPid>,
-    /// All tasks this pool owns, keyed by canonical PID. Includes both
-    /// runnable and waiting tasks. The `run_queue` holds a subset of these
-    /// keys (the runnable ones).
-    tasks: HashMap<ErlPid, Task<P>>,
+    in_queue: PidHashSet,
+    /// All tasks this pool owns, keyed by the packed local-pid `u64` (see
+    /// [`pool_key`]). Includes both runnable and waiting tasks. The `run_queue`
+    /// holds a subset of these keys (the runnable ones).
+    tasks: PidHashMap<Task<P>>,
 }
 
 impl<P: SchedulingPolicy> Pool<P> {
@@ -59,8 +95,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     pub fn new() -> Self {
         Self {
             run_queue: PriorityQueue::new(),
-            in_queue: HashSet::new(),
-            tasks: HashMap::new(),
+            in_queue: PidHashSet::default(),
+            tasks: PidHashMap::default(),
         }
     }
 
@@ -73,8 +109,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// map still gets the new task), preserving the run-queue-membership
     /// invariant.
     pub fn enqueue(&mut self, pid: ErlPid, task: Task<P>, priority: Priority) {
-        self.tasks.insert(pid.clone(), task);
-        if self.in_queue.insert(pid.clone()) {
+        self.tasks.insert(pool_key(&pid), task);
+        if self.in_queue.insert(pool_key(&pid)) {
             self.run_queue.enqueue(pid, priority);
         }
     }
@@ -91,8 +127,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// See `PriorityQueue::enqueue_front` for the BEAM-compat rationale.
     pub fn enqueue_front(&mut self, pid: ErlPid, task: Task<P>, priority: Priority) {
-        self.tasks.insert(pid.clone(), task);
-        if self.in_queue.insert(pid.clone()) {
+        self.tasks.insert(pool_key(&pid), task);
+        if self.in_queue.insert(pool_key(&pid)) {
             self.run_queue.enqueue_front(pid, priority);
         }
     }
@@ -104,7 +140,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// re-enqueues it (yield) or removes it (exit).
     pub fn dequeue(&mut self) -> Option<ErlPid> {
         let pid = self.run_queue.dequeue()?;
-        self.in_queue.remove(&pid);
+        self.in_queue.remove(&pool_key(&pid));
         Some(pid)
     }
 
@@ -117,9 +153,9 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// wake landed between dequeue and yield-cycle) the re-enqueue
     /// silently no-ops on the queue side.
     pub fn reenqueue(&mut self, pid: ErlPid) {
-        if let Some(task) = self.tasks.get(&pid) {
+        if let Some(task) = self.tasks.get(&pool_key(&pid)) {
             let prio = task.priority;
-            if self.in_queue.insert(pid.clone()) {
+            if self.in_queue.insert(pool_key(&pid)) {
                 self.run_queue.enqueue(pid, prio);
             }
         }
@@ -129,13 +165,13 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// Used by the scheduler to access `task.interp` for `Dispatcher::run()`.
     pub fn get_task_mut(&mut self, pid: &ErlPid) -> Option<&mut Task<P>> {
-        self.tasks.get_mut(pid)
+        self.tasks.get_mut(&pool_key(pid))
     }
 
     /// Borrow a task immutably. Used by read-only snapshot paths
     /// (`Scheduler::render_process_snapshot` -- iter 36 wedge diagnostic).
     pub fn get_task(&self, pid: &ErlPid) -> Option<&Task<P>> {
-        self.tasks.get(pid)
+        self.tasks.get(&pool_key(pid))
     }
 
     /// Remove a task from the pool (process has exited or raised).
@@ -151,8 +187,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// `pool.dequeue`), but under normal operation the queue is clean after
     /// this call.
     pub fn remove_task(&mut self, pid: &ErlPid) {
-        self.tasks.remove(pid);
-        self.in_queue.remove(pid);
+        self.tasks.remove(&pool_key(pid));
+        self.in_queue.remove(&pool_key(pid));
         self.run_queue.remove_by_pid(pid);
     }
 
@@ -183,9 +219,9 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// would touch a task already in slot, breaking the
     /// run-queue/task-map invariant.
     pub fn wake(&mut self, pid: ErlPid) {
-        if let Some(task) = self.tasks.get(&pid) {
+        if let Some(task) = self.tasks.get(&pool_key(&pid)) {
             let prio = task.priority;
-            if self.in_queue.insert(pid.clone()) {
+            if self.in_queue.insert(pool_key(&pid)) {
                 self.run_queue.enqueue(pid, prio);
             }
         }
@@ -210,12 +246,12 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// confirmed to remain local -- never on a granted migration (there the records
     /// leave entirely via `pack_task`, which clears `in_queue` correctly).
     pub fn reenqueue_stolen(&mut self, pid: &ErlPid) {
-        if let Some(task) = self.tasks.get(pid) {
+        if let Some(task) = self.tasks.get(&pool_key(pid)) {
             let prio = task.priority;
             // Clear the stale membership claim left by the raw Stealer pop, then
             // re-enqueue unconditionally so the deque regains the token.
-            self.in_queue.remove(pid);
-            self.in_queue.insert(pid.clone());
+            self.in_queue.remove(&pool_key(pid));
+            self.in_queue.insert(pool_key(pid));
             self.run_queue.enqueue(pid.clone(), prio);
         }
     }
@@ -234,8 +270,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     ///
     /// [`remove_task`]: Self::remove_task
     pub fn pack_task(&mut self, pid: &ErlPid) -> Option<Task<P>> {
-        let task = self.tasks.remove(pid)?;
-        self.in_queue.remove(pid);
+        let task = self.tasks.remove(&pool_key(pid))?;
+        self.in_queue.remove(&pool_key(pid));
         self.run_queue.remove_by_pid(pid);
         Some(task)
     }
@@ -261,8 +297,8 @@ impl<P: SchedulingPolicy> Pool<P> {
     ) {
         let prio = task.priority;
         task.migrated_at_slot = Some(now_slot);
-        self.tasks.insert(pid.clone(), task);
-        if runnable && self.in_queue.insert(pid.clone()) {
+        self.tasks.insert(pool_key(&pid), task);
+        if runnable && self.in_queue.insert(pool_key(&pid)) {
             self.run_queue.enqueue(pid, prio);
         }
     }
@@ -287,7 +323,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// registered in `ProcessTable` with a `spawn_intent` but no Task here
     /// is a pending spawn that needs a new Task created.
     pub fn has_task(&self, pid: &ErlPid) -> bool {
-        self.tasks.contains_key(pid)
+        self.tasks.contains_key(&pool_key(pid))
     }
 
     /// Get any module currently loaded into the pool's tasks.
@@ -314,7 +350,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// "Runnable but not in queue" invariant violation class.
     #[cfg(debug_assertions)]
     pub fn is_in_queue(&self, pid: &ErlPid) -> bool {
-        self.in_queue.contains(pid)
+        self.in_queue.contains(&pool_key(pid))
     }
 
     /// Iterate over all PIDs that have tasks in this pool (runnable and parked).
@@ -323,7 +359,7 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// requiring access to the `ProcessTable`.
     #[cfg(debug_assertions)]
     pub fn task_pids(&self) -> impl Iterator<Item = &ErlPid> {
-        self.tasks.keys()
+        self.tasks.values().map(|t| t.pid.inner())
     }
 }
 
