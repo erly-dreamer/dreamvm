@@ -282,8 +282,15 @@ impl<P: SchedulingPolicy> Pool<P> {
     /// [`remove_task`]: Self::remove_task
     pub fn pack_task(&mut self, pid: &ErlPid) -> Option<Task<P>> {
         let task = self.tasks.remove(&pool_key(pid))?;
-        self.in_queue.remove(&pool_key(pid));
-        self.run_queue.remove_by_pid(pid);
+        // Only scrub the O(n) run-queue deque if the pid was actually queued.
+        // `in_queue` over-claims but never under-claims (see `remove_task`), so
+        // an absent membership entry implies the deque token is absent too --
+        // skipping the drain+rebuild then is sound. A migration of a process
+        // currently executing in slot (not on the run queue, the common case)
+        // no longer rebuilds all three lanes for nothing.
+        if self.in_queue.remove(&pool_key(pid)) {
+            self.run_queue.remove_by_pid(pid);
+        }
         Some(task)
     }
 
