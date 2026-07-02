@@ -290,9 +290,13 @@ documented microbench floor, report-only, never a gate.
     `term_to_binary`/distribution round-trip), and `JitFrame` carries ONLY
     registers (`x_regs`/`y_regs`/`fcalls`/`status`), NO process pid -- setting
     `creator` correctly needs a frame-layout change (architectural).
-  - **`Bif0`**: `JitCompiler::new(_bif_table)` deliberately does not store the
-    table -> compile-time MFA->`BifRef` resolution needs threading it in
-    (architectural); the runtime path needs pdict-BIF deopt.
+  - **`Bif0`**: its IR carries an unresolved `ExtFunc` MFA (not a pre-resolved
+    `BifRef`), so compile-time classification needs `bif_table.lookup(m,f,0)`;
+    the runtime shim path additionally needs pdict-BIF handling. (The compiler
+    DOES hold `bif_table` now -- stored for the Tier-2 `int_fast_op`
+    classification -- so the "table not stored" framing below is stale; the
+    remaining `Bif0` work is the `ExtFunc`->`BifRef` resolution + the zero-arg
+    pdict cases, not table plumbing.)
   - The stateful bit-syntax match machines (`BsStartMatch4`/`BsMatch`/
     `BsGetTail`) are a different kind (in-flight match context, deopt for now).
     (The native-record guards looked like "a different kind" but are NOT --
@@ -310,9 +314,9 @@ documented microbench floor, report-only, never a gate.
   leaf op (verified, not a pattern-mirror). Its IR carries an unresolved
   `ExtFunc` MFA, not a pre-resolved `BifRef` like `bif1`/`bif2`. Two paths, both
   real work: (a) compile-time resolution via `bif_table.lookup(m,f,0)` (public) +
-  `is_pdict_bif` deopt -- but `JitCompiler::new(_bif_table)` DELIBERATELY does not
-  store the table (underscore-prefixed, "API consistency"), so this needs
-  threading `bif_table` into the compiler (architectural); (b) runtime resolution
+  `is_pdict_bif` deopt (the compiler now holds `bif_table`, so this is no longer
+  a plumbing problem -- see the pdict-BIF correctness fix below); (b) runtime
+  resolution
   in the shim (pass the two `AtomIndex`es, `ctx.bif_table.lookup`) -- but the
   pdict zero-arg BIFs (`get/0` etc.) read the process dictionary the `JitFrame`
   cannot reach, so the shim must deopt them, on top of Trap/ApplyFunCall/exception
@@ -330,6 +334,22 @@ documented microbench floor, report-only, never a gate.
   `IsBitstring` plus the S0b arity ops -- is DONE 2026-06-30; see the S0/S0b
   entries above. Only `Bif0` remains of this cluster, and it is the
   lowest-value leaf op.)
+- **pdict-BIF admission fix (2026-07-02, correctness)** -- the `Bif0` analysis
+  above was RIGHT that a pdict BIF cannot be served by the shim (only a
+  `BifTable` handle, no live process), but it MISSED that the already-compiled
+  `Bif1`/`Bif2` forms carry pdict `BifRef`s too: `erlang:get/1`, `erase/1`,
+  `get_keys/1` (`Bif1`) and `put/2` (`Bif2`). Those admitted, compiled to a
+  `shim_bif1`/`shim_bif2` dispatch, hit the pdict BIF's misroute stub, and
+  raised `error:dream_pdict_misroute` -- a JIT-only correctness divergence from
+  the interpreter (which serves them via the pdict intercept). Surfaced
+  empirically: an escript boot under `--features unsafe-jit` emitted 11
+  misroutes for `get/1` (interpreter: 0). FIX: `unsupported_name` now rejects
+  any `Bif1`/`Bif2` whose `BifRef` `is_pdict_bif`, threading the compiler's
+  stored `bif_table` through the region admission scan
+  (`region_inlinable`/`native_callable`/`plan_native_targets`). The region
+  stays interpreter-only. Misroute count 11 -> 0; regression test
+  `region_gate_rejects_a_pdict_bif`. This is the same "shim has no process
+  handle" constraint the `Bif0` follow-on must respect.
 - **Native-record guards DONE 2026-06-30** -- the five OTP-29 record ops
   (`is_any_native_record`, `is_native_record`, `get_record_elements`,
   `is_record_accessible`, `get_record_field`) ALL always-branch-to-fail in the

@@ -99,6 +99,12 @@ Still +11% vs interp on gen_server -- fix part 2 (below) is the remaining piece.
 
 ## Fix part 2 REJECTED by profiling 2026-07-02: the local hook is only ~1.15%
 
+> **CORRECTED 2026-07-02 (see "Part 2 skip bitmap LANDED" below):** this
+> rejection measured the wrong thing. The ~1.15% was the hook BODY (only reached
+> on a non-skipped call); the per-call skip-CHECK (every call) was the real
+> distributed cost. The bitmap landed and recovered ~2-3% on message-passing.
+
+
 Frame-pointer `perf` of the ext-skip JIT binary on gen_server: `try_jit_local_leaf`
 -> `try_call` is only **~1.15%** of CPU. So making the LOCAL skip check a single
 array load (the per-module bitmap below) would save ~1% for a 43-`DreamModule`-site
@@ -134,7 +140,31 @@ are noise, only the interp-vs-jit delta on the same box is meaningful, and a cod
 perturbation is easy to miss under that noise). That is the concrete next task for
 net-neutrality, deliberately NOT rushed on a saturated box.
 
-## (superseded) The earlier part-2 idea: a per-module skip bitmap
+## Part 2 skip bitmap LANDED 2026-07-02 (Option A) -- ~2-3% recovered
+
+Option A shipped (`perf(jit)` commit). Per-module `OnceLock<Arc<[AtomicBool]>>`
+on `DreamModule`, `jit_skip_get(ip)` = one relaxed atomic load, `jit_skip_mark(ip)`
+lazily allocates one bit per instruction and sets it on `InterpreterOnly`.
+Replaces the thread-local `RefCell<HashSet<(module_ptr, ip), FxHash>>` probed on
+every `op_call`/`op_call_only`/`op_call_ext`. The field is plain data on the IR
+(no JIT-crate dep); the monotone skip decision makes `Relaxed` sufficient.
+
+**Measured (quiet box, `ping_pong_bench`, 13-round interleaved min+median,
+JIT-old-thread-local vs JIT-new-bitmap):** old min 1557ms / median 1600ms; new
+min 1528ms / median 1549ms -- **~2% min, ~3% median**, narrowing the gap to the
+interp floor (min 1486ms). This CONTRADICTS the earlier "part 2 REJECTED ~1.15%"
+read: that `perf` sample measured the hook BODY (`try_jit_local_leaf`->`try_call`,
+only reached on a NON-skipped call), NOT the per-call skip-CHECK that runs on
+EVERY call. The check (thread-local + `RefCell::borrow` + `FxHash`) was the
+distributed cost; a single atomic load recovers it. The layering worry (JIT
+knowledge on `DreamModule`) resolved by making `jit_skip` a neutral
+per-instruction bit array with no JIT-crate types.
+
+Complementary, still open: the "keep the hook block COLD" `jit_maybe_useful` lever
+above removes the hook ENTIRELY for JIT-useless processes -- it stacks on top of
+the cheaper check (bitmap cheapens the check; the bool skips even reaching it).
+
+### (superseded design notes) the two options considered
 
 The skip determination is permanent per `(module, callee-entry-ip)`. Replace the
 per-call thread-local+RefCell+hash with an O(1), no-hash, no-thread-local read:
