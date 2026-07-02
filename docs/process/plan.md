@@ -74,11 +74,22 @@ message-passing STRUCTURAL lever is **arc-A atomic `Arc<Boxed>` refcount** (gen_
 profile: `Term::clone`/`drop` the largest non-dispatch cluster), scoped in
 `experiments/arc-a-refcount.md` (entangled with arc-B binary sharing).
 
-**NEXT (all env- or effort-gated, none rushed): (a) a QUIET-HOST JIT A/B** to settle
-the ~2% message-passing delta + the true net-win (this box is saturated); (b) the
-JIT recursion correctness cliff (`jit-recursion-deopt.md`) before default-on; (c)
-arc-A refcount (multi-week, correctness-critical); (d) NIFs (exit criterion,
-`nif-abi.md`, ABI decision NIF-0 gating). NO unmerged perf branches; main clean.
+*arc-B refc binaries SHIPPED (B-1):* `Boxed::Binary(Vec<u8>) -> Arc<[u8]>` + the
+`bs_start_match` zero-copy share + the bridge (`deep_copy_word` no longer aliases the
+outer `Arc<Boxed>`, so cross-thread binary sharing is on the inner atomic `Arc<[u8]>`).
+Workspace 632/0; binary-match + 1MB-cross-process differentials byte-identical to OTP.
+`experiments/arc-b-refc-binaries.md`. *arc-A refcount ATTEMPTED + empirically BLOCKED:*
+the 5-site `Arc->Rc` swap compiled + passed single-thread but HEAP-CORRUPTED under a
+multi-scheduler stress (`rigs/mscheduler_stress.escript`, -S8) -- root cause is that the
+OFF-HEAP form (`copy_into(off_heap)`) shares boxes cross-thread but `boxed_alloc` is
+flip-determined, so a blanket swap makes those Rc too. Reverted; arc-A now needs a
+PER-BOX Rc/Arc tag (word-layout-touching, UB-critical) -- `experiments/arc-a-refcount.md`
+"EMPIRICAL BLOCKER".
+
+**NEXT (all env-/effort-gated): (a) arc-A per-box refcount-kind tag** (the scoped hard
+remainder -- validate with `mscheduler_stress.escript`); (b) a QUIET-HOST JIT A/B (this
+box is saturated) + the JIT recursion cliff before default-on; (c) NIFs (exit criterion,
+ABI decision NIF-0). NO unmerged perf branches; main clean.
 
 ---
 
