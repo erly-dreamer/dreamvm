@@ -516,3 +516,75 @@ should continue in; `return_module: None` stays correct (same module).
 
 New fixtures: `rec_mutual.erl` (odd/even + a heap-holding variant +
 a deep-raise variant), compiled against the pinned OTP, force-added.
+
+## LANDED (2026-07-02): increment 2 -- mutual recursion (the SCC extension)
+
+Implemented behind `unsafe-jit` on `perf/jit-mutual-recursion`. A head that
+participates in a closed local recursion SCC now batch-compiles the WHOLE set;
+`|S|=1` self-recursion falls out of the same code path (no self-only branch left
+behind). NO change to the increment-1 deopt machinery (spill shim, `UnwoundFrame`,
+the interp reconstruction arms, burst clamp, yield-vs-continue, the backstop) --
+this was compiler-crate admission + batch-compile + cache/demotion work exactly as
+the spec scoped it.
+
+**What landed, per component (all `dreamvm-jit-cranelift`):**
+
+- Detection + admission UNIFIED (`recursion_scc`): BFS the local call graph over
+  NON-tail `Call` edges from the head; accept iff the reachable set `S` is closed,
+  same-module, `|S| <= 8`, the head is ON a cycle, and every member passes the
+  generalized `recursion_admit` (per-member verified Y-depth; a `Call` to a
+  non-member / a `CallOnly` / a `Trim` / any non-Tier op rejects the WHOLE set).
+  `head_has_self_call` is gone; the depth-1 self-`Call` is the `|S|=1` case.
+  Requiring the head on a cycle keeps a plain acyclic helper call out of
+  recursion mode (the inline/native path serves it better).
+- `RecursionCtx` generalized from a single `self_func_id` to a shared
+  `Arc<HashMap<label -> (FuncId, arity)>>` member map + per-member `base_ip`; the
+  emit-time `Call` handler lowers a member-call to a native call to that member's
+  `FuncId` (self-recursion is the singleton map). The reduction charge reads the
+  member's own `iter_cost` (via `self_loop.iter_cost`).
+- Batch compile (`compile_scc`, built on a new `emit_body` split out of
+  `compile_one` + a `declare_main` helper): declare EVERY member's `FuncId`
+  first, define each body against the shared member map, finalize ONCE, fetch
+  every code ptr. Each member owns its own pinned literals and gets its OWN cache
+  entry (`insert_compiled_with_siblings` drains the siblings the entry carries in
+  `_native_callees`), so every member's literals stay alive while any member's
+  code can run, a direct sibling call finds compiled code (no recompile / no
+  `jit_*` name collision), and `CompiledFunction.scc_group` (the whole set,
+  entry-first) lets the hook demote the set ATOMICALLY.
+- Set-wide demotion + BAIL (`demote_recursion_set`): the deopt backstop counter
+  keys on the SCC entry (`scc_group[0]`) so every member shares one counter, and
+  a demotion (or the defensive `JITFRAME_BAIL`) removes + marks EVERY member
+  interpreter_only together -- a compiled member can never native-call a demoted
+  member's freed code. `scc_group` empty => the increment-1 single-key path.
+- New fixture `rec_mutual.erl` (`ev/od` pure-cross, `ta/tb/tc` 3-cycle, `mf/mg`
+  fib-like mixed self+cross with Y-saves, `hev/hod` heap-in-Y, `rev/rod` deep
+  raise), compiled against the pinned OTP 29.0.1 and force-added.
+
+**Validation (all four gate parts GREEN, both collector flips):**
+
+1. Differential: every `rec_mutual` shape matches the pure interpreter across
+   shallow + deep N, standalone (`tests/compile_and_run.rs`) AND under the LIVE
+   hook (`tests/recursion_live.rs`, extended) -- including a direct call to a
+   NON-head member (`od`), the deep mutual raise's exception class/reason AND
+   interleaved `rev`/`rod` stacktrace, run under default AND
+   `dreamvm-term/unsafe-arena` (the moving collector).
+2. Fairness: `tests/recursion_fairness.rs` (extended) drives deep `ev(300)` on a
+   tiny preemptible budget -- 18 yields, resumes to the exact result.
+3. GC-survival: `hev/hod` holds a heap tuple in BOTH members' Y frames across
+   every spill + reconstruction and every yield/resume slot boundary, intact
+   under the moving collector.
+4. Perf (indicative, `tests/recursion_perf.rs`, release quiet-ish box): mutual
+   `ev(4000)` interp 458us -> JIT 294us = **1.56x**; `fib(30)` (the `|S|=1` path
+   through the generalized code) interp 270ms -> JIT 86ms = **3.15x**, no
+   regression vs increment 1. Final quiet-box A/B is the orchestrator's.
+
+**Deviations from the spec (each sound, scoping tighter):**
+
+- An acyclic member reachable from the head but not itself on a cycle is still
+  pulled into the SCC and compiled in recursion mode (it just has no self/back
+  edge); `|S| <= 8` bounds it. A head that merely CALLS a recursive pair without
+  being on the cycle stays interpreter-only (recursion mode needs the head on a
+  cycle) -- sound, just not accelerated.
+- `CallOnly` / `Trim` remain rejected inside recursion mode (inherited from
+  increment 1), so a member mixing tail and non-tail recursion falls the whole
+  SCC back to the interpreter.

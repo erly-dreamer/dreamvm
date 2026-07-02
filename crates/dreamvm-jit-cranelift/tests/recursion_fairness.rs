@@ -87,6 +87,10 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
     let fib = atoms.intern("fib").expect("fib");
     let hold_mod = load("rec_hold", &atoms, &bif);
     let hold = atoms.intern("hold").expect("hold");
+    // Increment 2: mutual recursion (deep linear ev/od + heap-holding hev/hod).
+    let mut_mod = load("rec_mutual", &atoms, &bif);
+    let ev = atoms.intern("ev").expect("ev");
+    let hev = atoms.intern("hev").expect("hev");
 
     // Heap term to hold across every self-call + every yield/resume boundary.
     let heap = Term::tuple(vec![
@@ -94,6 +98,12 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
         Term::cons(Term::int(7), Term::cons(Term::int(8), Term::nil())),
     ]);
     let hold_args = [Term::int(150), heap.clone()];
+    // Heap term to hold across every mutual cross-call + yield/resume boundary.
+    let mut_heap = Term::tuple(vec![
+        Term::atom_indexed(atoms.intern("mcarried").expect("mcarried")),
+        Term::cons(Term::int(4), Term::cons(Term::int(5), Term::nil())),
+    ]);
+    let hev_args = [Term::int(150), mut_heap.clone()];
 
     // Pure-interpreter references BEFORE registering the hook (single test, no
     // internal parallelism, so these are contamination free).
@@ -101,6 +111,10 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
         .expect("interp fib(26)");
     let hold_ref = dreamvm_interp::call_function(&hold_mod, hold.clone(), &hold_args, &bif)
         .expect("interp hold");
+    let ev_ref = dreamvm_interp::call_function(&mut_mod, ev.clone(), &[Term::int(300)], &bif)
+        .expect("interp ev(300)");
+    let hev_ref =
+        dreamvm_interp::call_function(&mut_mod, hev.clone(), &hev_args, &bif).expect("interp hev");
 
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
 
@@ -132,5 +146,37 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
     assert!(
         hold_yields > 5,
         "deep hold on a tiny budget must yield across slots (got {hold_yields})"
+    );
+
+    // --- Increment 2: deep MUTUAL recursion under the same preemptible loop ---
+    // ev(300) is 300 non-tail cross-calls deep; a tiny budget forces the
+    // alternating ev/od native chain to unwind, reconstruct, YIELD, and resume
+    // across many slots to the exact result -- the mutual-recursion fairness
+    // property (a deep mutual recursion never monopolises a slot).
+    let (ev_got, ev_yields) = drive_preemptible(&mut_mod, &ev, &[Term::int(300)], &bif, 200);
+    assert_eq!(
+        ev_got, ev_ref,
+        "preemptible ev(300) must match the interpreter"
+    );
+    assert!(
+        ev_yields > 10,
+        "deep mutual recursion on a tiny budget must yield across many slots \
+         (got {ev_yields})"
+    );
+
+    // Heap-holding MUTUAL recursion: the term held in both members' Y frames must
+    // survive spill + reconstruction across every yield/resume slot boundary.
+    let (hev_got, hev_yields) = drive_preemptible(&mut_mod, &hev, &hev_args, &bif, 64);
+    assert_eq!(
+        hev_got, mut_heap,
+        "the mutual-held heap term must survive across many yield/resume slots"
+    );
+    assert_eq!(
+        hev_got, hev_ref,
+        "preemptible hev must match the interpreter"
+    );
+    assert!(
+        hev_yields > 5,
+        "deep mutual hev on a tiny budget must yield across slots (got {hev_yields})"
     );
 }

@@ -307,6 +307,216 @@ fn recursion_mode_heap_in_y_survives() {
     assert_eq!(jit, interp, "JIT hold must equal the interpreter");
 }
 
+// ---------------------------------------------------------------------------
+// Increment 2: MUTUAL recursion (SCC) -- standalone (`run_or_interpret`).
+//
+// A head that participates in a closed local recursion SCC batch-compiles the
+// whole set: every member is a recursion-mode native region, and a cross-member
+// call lowers to a native call that unwinds on budget/burst/spec-miss exactly
+// like increment 1's self-call. These tests check the CODEGEN + the cache/SCC
+// bookkeeping standalone; the live-hook reconstruction is in
+// `tests/recursion_live.rs` and fairness in `tests/recursion_fairness.rs`.
+// ---------------------------------------------------------------------------
+
+/// Load `rec_mutual` once for the SCC tests.
+fn load_rec_mutual(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+    load_module(
+        dreamvm_test_fixtures::fixture_bytes("rec_mutual"),
+        atoms,
+        bif,
+    )
+}
+
+/// Every mutual-recursion shape in `rec_mutual` matches the pure interpreter
+/// across shallow AND deep N (shallow completes natively; deep unwinds + falls
+/// back standalone -- both correct), and the SCC bookkeeping is right: every
+/// member lands in the compiled cache marked `recursive` with the whole SCC's
+/// `scc_group`, and a direct call to a NON-head member (od) finds compiled code
+/// without recompiling.
+#[test]
+fn mutual_recursion_matches_interpreter_and_registers_the_scc() {
+    let atoms = AtomTable::default();
+    let bif = Arc::new(BifTable::new());
+    let module = load_rec_mutual(&atoms, bif.as_ref());
+
+    let ev = atoms.intern("ev").expect("ev");
+    let od = atoms.intern("od").expect("od");
+    let ta = atoms.intern("ta").expect("ta");
+    let mf = atoms.intern("mf").expect("mf");
+
+    // One cache/compiler across the whole test so the sibling-registration path
+    // (a compile of `ev` also caches `od`) is exercised.
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("JitCompiler");
+
+    // ev/od pure-cross SCC, a range that spans native-complete and unwind-and-
+    // fall-back depths.
+    for n in 0..=40i64 {
+        let interp = dreamvm_interp::call_function(&module, ev.clone(), &[Term::int(n)], &bif)
+            .unwrap_or_else(|e| panic!("interp ev({n}): {e:?}"));
+        let jit = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            ev.clone(),
+            1,
+            &[Term::int(n)],
+            bif.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("JIT ev({n}): {e:?}"));
+        assert_eq!(jit, interp, "JIT ev({n}) must equal the interpreter");
+    }
+
+    // The SCC {ev, od} is registered: both members compiled + recursive, and the
+    // scc_group lists both (entry first).
+    let ev_c = cache
+        .get_compiled(&module.name, &ev, 1)
+        .expect("ev compiled");
+    assert!(ev_c.recursive, "ev is a recursion-mode compile");
+    assert_eq!(ev_c.scc_group.len(), 2, "ev's SCC has two members");
+    assert_eq!(ev_c.scc_group[0], (ev.clone(), 1), "entry (ev) is first");
+    assert!(
+        ev_c.scc_group.contains(&(od.clone(), 1)),
+        "od is a member of ev's SCC"
+    );
+    assert!(
+        cache.get_compiled(&module.name, &od, 1).is_some(),
+        "od (a non-head member) was registered by the ev compile -- no recompile needed"
+    );
+    // A direct call to the sibling `od` resolves against the cached SCC.
+    for n in [0i64, 1, 7, 30] {
+        let interp = dreamvm_interp::call_function(&module, od.clone(), &[Term::int(n)], &bif)
+            .expect("interp od");
+        let jit = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            od.clone(),
+            1,
+            &[Term::int(n)],
+            bif.as_ref(),
+        )
+        .expect("JIT od");
+        assert_eq!(jit, interp, "JIT od({n}) (sibling entry) must match interp");
+    }
+
+    // 3-function cycle ta -> tb -> tc -> ta: a fresh cache, entry ta.
+    let mut cache3 = JitCache::new();
+    for n in [0i64, 1, 5, 20, 33] {
+        let interp = dreamvm_interp::call_function(&module, ta.clone(), &[Term::int(n)], &bif)
+            .expect("interp ta");
+        let jit = run_or_interpret(
+            &mut cache3,
+            &mut compiler,
+            &module,
+            ta.clone(),
+            1,
+            &[Term::int(n)],
+            bif.as_ref(),
+        )
+        .expect("JIT ta");
+        assert_eq!(jit, interp, "JIT ta({n}) (3-cycle) must match interp");
+    }
+    let ta_c = cache3
+        .get_compiled(&module.name, &ta, 1)
+        .expect("ta compiled");
+    assert_eq!(ta_c.scc_group.len(), 3, "ta's SCC has three members");
+
+    // Mixed self + cross SCC (fib-like): mf self-calls AND cross-calls mg.
+    let mut cachem = JitCache::new();
+    for n in 0..=18i64 {
+        let interp = dreamvm_interp::call_function(&module, mf.clone(), &[Term::int(n)], &bif)
+            .expect("interp mf");
+        let jit = run_or_interpret(
+            &mut cachem,
+            &mut compiler,
+            &module,
+            mf.clone(),
+            1,
+            &[Term::int(n)],
+            bif.as_ref(),
+        )
+        .expect("JIT mf");
+        assert_eq!(
+            jit, interp,
+            "JIT mf({n}) (mixed self+cross) must match interp"
+        );
+    }
+    let mf_c = cachem
+        .get_compiled(&module.name, &mf, 1)
+        .expect("mf compiled");
+    assert_eq!(
+        mf_c.scc_group.len(),
+        2,
+        "mf's SCC {{mf, mg}} has two members"
+    );
+}
+
+/// Deep MUTUAL raise: `rec_mutual:rev/2` descends alternating rev/rod cross-calls
+/// and raises `badarith` at the base. The JIT recursion must unwind the raise and
+/// re-raise the identical exception class + reason as the interpreter.
+#[test]
+fn mutual_recursion_deep_raise_matches_interpreter() {
+    let atoms = AtomTable::default();
+    let bif = Arc::new(BifTable::new());
+    let module = load_rec_mutual(&atoms, bif.as_ref());
+    let rev = atoms.intern("rev").expect("rev");
+    let bad = atoms.intern("not_a_number").expect("atom");
+    let args = [Term::int(21), Term::atom_indexed(bad)];
+
+    let interp = dreamvm_interp::call_function(&module, rev.clone(), &args, bif.as_ref());
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        rev,
+        2,
+        &args,
+        bif.as_ref(),
+    );
+    match (&interp, &jit) {
+        (Err(ie), Err(je)) => assert_eq!(
+            format!("{ie:?}"),
+            format!("{je:?}"),
+            "the JIT mutual-recursion raise must match the interpreter exception"
+        ),
+        other => panic!("both must raise badarith; got {other:?}"),
+    }
+}
+
+/// Heap-in-Y MUTUAL recursion: `rec_mutual:hev/2` holds a heap term in a Y slot
+/// across every cross-call in BOTH members, returning it unchanged. The spilled +
+/// reconstructed Y root must survive across the unwind.
+#[test]
+fn mutual_recursion_heap_in_y_survives() {
+    let atoms = AtomTable::default();
+    let bif = Arc::new(BifTable::new());
+    let module = load_rec_mutual(&atoms, bif.as_ref());
+    let hev = atoms.intern("hev").expect("hev");
+    let tag = atoms.intern("carried").expect("carried");
+    let heap = Term::tuple(vec![Term::atom_indexed(tag), Term::int(3), Term::int(9)]);
+    let args = [Term::int(40), heap.clone()];
+
+    let interp = dreamvm_interp::call_function(&module, hev.clone(), &args, bif.as_ref())
+        .expect("interp hev");
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        hev,
+        2,
+        &args,
+        bif.as_ref(),
+    )
+    .expect("JIT hev");
+    assert_eq!(jit, heap, "hev must return the held heap term unchanged");
+    assert_eq!(jit, interp, "JIT hev must equal the interpreter");
+}
+
 /// After calling `run_or_interpret` for two functions -- one compilable
 /// (`arith:add/2`), one not (`factorial:fact/1`) -- the `JitCache`
 /// correctly categorises both.

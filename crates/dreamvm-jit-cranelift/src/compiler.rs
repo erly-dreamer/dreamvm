@@ -147,6 +147,14 @@ pub struct CompiledFunction {
     /// machine-stack depth) and treats an `Unwound` outcome as a resume, not a
     /// re-run. A leaf function is `false` and keeps the shipped deopt-re-run model.
     pub recursive: bool,
+    /// For a MUTUAL-recursion member (increment 2): the `(name, arity)` of every
+    /// member of the batch-compiled recursion SCC, entry-first (all share the
+    /// same module). Empty for a leaf or a `|S|=1` self-recursion (which use the
+    /// single-key demotion path). The hook keys the SCC's deopt backstop on the
+    /// entry (`scc_group[0]`) and demotes the WHOLE set together -- a compiled
+    /// member must never native-call a demoted member's stale code. See
+    /// `docs/perf/experiments/jit-recursion-deopt.md` (increment 2).
+    pub scc_group: Vec<(AtomIndex, u32)>,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -350,6 +358,29 @@ impl JitCompiler {
         let (start_ip, end_ip) = function_instruction_range(module, &func_ir);
         let instrs = &module.instructions[start_ip..end_ip];
 
+        // RECURSION MODE (Shape-1 non-tail recursion, self OR mutual). If the head
+        // participates in a closed local recursion SCC, batch-compile the whole
+        // set with unwind-to-interpreter semantics and NO S3a inlining / S3d
+        // native targets (member-calls lower to native calls that unwind on
+        // budget/burst/spec-miss). `|S|=1` (a depth-1 self-`Call`) is the natural
+        // special case -- ONE code path. Return the REQUESTED member (entry) with
+        // its siblings owned in `_native_callees` so their pinned literals outlive
+        // the code even for a standalone caller; the hook drains them into their
+        // own cache entries so a direct sibling call finds compiled code.
+        if let Some(members) = recursion_scc(module, &func_ir, self.bif_table.as_ref()) {
+            let mut compiled = compile_scc(
+                &mut self.jit_module,
+                module,
+                &members,
+                self.bif_table.as_ref(),
+            )?;
+            // `compile_scc` returns entry-first (matching `members`, which starts
+            // at the requested head). The entry owns the siblings.
+            let mut entry = compiled.remove(0);
+            entry._native_callees = compiled;
+            return Ok(entry);
+        }
+
         // S3d compile-graph. Plan which local callees are reached by a native
         // JIT->JIT call (v1: called >=2x in this slice + native-callable = pure
         // and acyclic transitively). Compile each native callee FIRST -- into the
@@ -361,14 +392,6 @@ impl JitCompiler {
         // (impure/recursive native target) rejects the whole region.
         let label_map: HashMap<u32, &FunctionIr> =
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
-
-        // RECURSION MODE (Shape-1 non-tail self-recursion): a head with a depth-1
-        // self-`Call` compiles with unwind-to-interpreter semantics and NO S3a
-        // inlining / S3d native targets (the region is exactly the head; its own
-        // self-calls are native, everything else rejects). Skip the native-target
-        // planning entirely so a self-cycle is never (wrongly) treated as an
-        // acyclic native callee.
-        let recursion = head_has_self_call(&func_ir, instrs);
 
         let mut native_map: HashMap<u32, FuncId> = HashMap::new();
         let mut owned_callees: Vec<CompiledFunction> = Vec::new();
@@ -383,7 +406,7 @@ impl JitCompiler {
         // fall back to the v1 plan (>=2-call callees become native, shrinking
         // the inline pressure), exactly today's behaviour for over-budget
         // regions.
-        let fully_inlinable = !recursion && {
+        let fully_inlinable = {
             let mut stack = vec![(func_ir.name.clone(), func_ir.arity)];
             let mut budget = s3_inline_budget();
             let empty = HashSet::new();
@@ -398,7 +421,7 @@ impl JitCompiler {
             )
             .is_ok()
         };
-        if !recursion && !fully_inlinable {
+        if !fully_inlinable {
             let native_targets = plan_native_targets(
                 module,
                 &label_map,
@@ -424,7 +447,6 @@ impl JitCompiler {
             &func_ir,
             instrs,
             &native_map,
-            recursion,
             self.bif_table.as_ref(),
         )?;
         compiled._native_callees = owned_callees;
@@ -649,28 +671,27 @@ struct SelfLoop {
     yield_block: Block,
 }
 
-/// Recursion-mode parameters (Shape-1 non-tail self-recursion) threaded through
-/// `emit_instrs`. Present (`Some`) only when the head contains a depth-1 self
-/// `Call`; then the region is compiled with UNWIND-to-interpreter semantics
+/// Recursion-mode parameters (Shape-1 non-tail recursion) threaded through
+/// `emit_instrs`. Present (`Some`) only when the head participates in a local
+/// recursion SCC (increment 1's depth-1 self-`Call` is the `|S|=1` special
+/// case); then the region is compiled with UNWIND-to-interpreter semantics
 /// instead of the leaf deopt-re-run: every potential deopt spills the live
-/// activation frame and returns [`JITFRAME_UNWIND`], and each native self-call
-/// charges reductions + propagates a callee unwind. See
+/// activation frame and returns [`JITFRAME_UNWIND`], and each native
+/// member-call charges reductions + propagates a callee unwind. See
 /// `docs/perf/experiments/jit-recursion-deopt.md`.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct RecursionCtx {
-    /// The head's own `FuncId`, so a self-`Call` lowers to a native self-call.
-    self_func_id: FuncId,
-    /// The head entry label; a `Call` to it (matching arity) is the self-call.
-    self_label: u32,
-    /// The head arity the self-call must match.
-    self_arity: u32,
-    /// Module-level ip of the FIRST instruction in this function's slice, so a
+    /// Every SCC member's entry label -> (its `FuncId`, its arity). A `Call`
+    /// whose target is a member lowers to a native call to that member's
+    /// `FuncId` (self-recursion is the singleton-map case). Batch-compiled: all
+    /// members' `FuncId`s are declared before any body is defined, so a
+    /// cross-member call resolves. `Arc` so each member's context shares the one
+    /// map (cheap clone; the map is built once per SCC).
+    members: Arc<HashMap<u32, (FuncId, u32)>>,
+    /// Module-level ip of the FIRST instruction in THIS member's slice, so a
     /// slice-relative index `i` maps to the module-level resume ip `base_ip + i`.
+    /// Per-member (each member's slice starts at a different module ip).
     base_ip: usize,
-    /// Reductions charged against `frame.fcalls` at each native self-call
-    /// (mirrors the interpreter's per-call cost so the native recursion's
-    /// reduction density matches; over-charges a multi-op body, the safe way).
-    iter_cost: i32,
 }
 
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
@@ -691,51 +712,31 @@ const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, x_regs) 
 const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_regs) as i32;
 const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_len) as i32;
 
+/// Emit and DEFINE one function body into the shared `JITModule` under a
+/// PRE-DECLARED `func_id`, returning its `State` (the pinned literals that must
+/// outlive the code). Does NOT declare the function, finalize the module, or
+/// fetch the code pointer -- the caller owns that lifecycle, so a batch (a
+/// recursion SCC) can declare every member's `FuncId` first, define each body
+/// (cross-member calls resolve because the callees are already declared), and
+/// finalize ONCE. `rec` is `Some` for a recursion-mode member (its members map
+/// drives member-call lowering); `None` for a leaf / S3a / S3d region.
 #[allow(clippy::too_many_lines)]
-fn compile_one(
+fn emit_body(
     jit_module: &mut JITModule,
     module: &DreamModule,
     func_ir: &FunctionIr,
     instrs: &[Instruction],
     native_map: &HashMap<u32, FuncId>,
-    recursion: bool,
+    rec: Option<RecursionCtx>,
+    y_depth: &[usize],
+    func_id: FuncId,
     bif_table: &BifTable,
-) -> Result<CompiledFunction, JitError> {
+) -> Result<State, JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
     // callee's instruction slice can be spliced into the head's native region.
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
-
-    // The S3d native-call set for THIS function: labels the caller
-    // (`compile_function`) already validated as native-callable and compiled as
-    // separate functions (their `FuncId`s are in `native_map`). The pre-scan and
-    // the emitter both treat these as native calls, not inline targets.
-    let native: HashSet<u32> = native_map.keys().copied().collect();
-
-    // Region pre-scan BEFORE allocating Cranelift resources. Recursion mode runs
-    // the dedicated `recursion_admit` (which also yields the per-instruction
-    // Y-depth used as spill lengths); the leaf / S3a path runs `region_inlinable`.
-    // Either rejection keeps the head interpreter-only (no partial regions).
-    let y_depth: Vec<usize> = if recursion {
-        recursion_admit(func_ir, instrs, bif_table)
-            .map_err(|name| JitError::UnsupportedOpcode { name })?
-    } else {
-        let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
-        let mut budget = s3_inline_budget();
-        if let Err(name) = region_inlinable(
-            module,
-            &label_map,
-            instrs,
-            &mut inline_stack,
-            &mut budget,
-            &native,
-            bif_table,
-        ) {
-            return Err(JitError::UnsupportedOpcode { name });
-        }
-        Vec::new()
-    };
 
     // Declare shims.
     let sig = shim_sig(jit_module);
@@ -787,14 +788,12 @@ fn compile_one(
         spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
     };
 
-    // Declare the function.
-    let func_name_str = format!("jit_{}_{}", func_ir.name.atom().as_str(), func_ir.arity);
+    // Rebuild the (deterministic) main signature for this Context. The function
+    // is already declared by the caller under `func_id` with this same signature.
     let mut main_sig = jit_module.make_signature();
     main_sig.params.push(AbiParam::new(I64)); // frame_ptr
     main_sig.params.push(AbiParam::new(I64)); // ctx_ptr
     main_sig.returns.push(AbiParam::new(I64)); // status
-
-    let func_id = jit_module.declare_function(&func_name_str, Linkage::Local, &main_sig)?;
 
     let mut ctx = Context::new();
     ctx.func = Function::with_name_signature(UserFuncName::user(0, func_id.as_u32()), main_sig);
@@ -853,17 +852,6 @@ fn compile_one(
         yield_block,
     };
 
-    // Recursion mode context: a native self-call charges `iter_cost` (reuse the
-    // S3b body-sum -- over-charges a multi-call body, the safe direction) and
-    // resume ips are module-level (`base_ip` + slice index).
-    let rec: Option<RecursionCtx> = recursion.then(|| RecursionCtx {
-        self_func_id: func_id,
-        self_label: func_ir.entry.0,
-        self_arity: func_ir.arity,
-        base_ip: function_instruction_range(module, func_ir).0,
-        iter_cost,
-    });
-
     // Emit the head region (inline instance 0, no continuation: a `Return` here
     // returns from the whole native region). `emit_instrs` recursively splices
     // inlinable local callees. `next_inst_id` hands each splice a fresh instance
@@ -889,7 +877,7 @@ fn compile_one(
         &mut bif_scratch_count,
         self_loop,
         rec,
-        &y_depth,
+        y_depth,
         bif_table,
     )?;
 
@@ -913,11 +901,74 @@ fn compile_one(
     builder.seal_all_blocks();
     builder.finalize();
 
-    // Compile.
+    // Define the body into the module (finalize + code-ptr fetch are the
+    // caller's job so a batch finalizes once for the whole SCC).
     jit_module.define_function(func_id, &mut ctx)?;
     jit_module.clear_context(&mut ctx);
-    jit_module.finalize_definitions()?;
 
+    Ok(state)
+}
+
+/// Declare a JIT function's (deterministic) `fn(*mut JitFrame, *const ShimCtx)
+/// -> i64` entry and return its `FuncId`. Split from `emit_body` so a batch can
+/// declare every member BEFORE any body is defined (cross-member calls resolve).
+fn declare_main(jit_module: &mut JITModule, func_ir: &FunctionIr) -> Result<FuncId, JitError> {
+    let func_name_str = format!("jit_{}_{}", func_ir.name.atom().as_str(), func_ir.arity);
+    let mut main_sig = jit_module.make_signature();
+    main_sig.params.push(AbiParam::new(I64)); // frame_ptr
+    main_sig.params.push(AbiParam::new(I64)); // ctx_ptr
+    main_sig.returns.push(AbiParam::new(I64)); // status
+    Ok(jit_module.declare_function(&func_name_str, Linkage::Local, &main_sig)?)
+}
+
+/// Compile ONE non-recursion function (a leaf, or an S3a-inline / S3d-native
+/// region). Recursion (self OR mutual) goes through [`compile_scc`] instead.
+fn compile_one(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    native_map: &HashMap<u32, FuncId>,
+    bif_table: &BifTable,
+) -> Result<CompiledFunction, JitError> {
+    let label_map: HashMap<u32, &FunctionIr> =
+        module.functions.iter().map(|f| (f.entry.0, f)).collect();
+    // The S3d native-call set for THIS function (labels the caller already
+    // validated + compiled as separate functions; their `FuncId`s are in
+    // `native_map`). The pre-scan and the emitter treat these as native calls.
+    let native: HashSet<u32> = native_map.keys().copied().collect();
+
+    // Region pre-scan BEFORE allocating Cranelift resources: `region_inlinable`
+    // rejects any op the leaf / S3a path cannot lower (keeping the head
+    // interpreter-only -- no partial regions). The leaf path carries no
+    // per-instruction Y-depth (unwind spilling is recursion-only).
+    let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
+    let mut budget = s3_inline_budget();
+    if let Err(name) = region_inlinable(
+        module,
+        &label_map,
+        instrs,
+        &mut inline_stack,
+        &mut budget,
+        &native,
+        bif_table,
+    ) {
+        return Err(JitError::UnsupportedOpcode { name });
+    }
+
+    let func_id = declare_main(jit_module, func_ir)?;
+    let state = emit_body(
+        jit_module,
+        module,
+        func_ir,
+        instrs,
+        native_map,
+        None,
+        &[],
+        func_id,
+        bif_table,
+    )?;
+    jit_module.finalize_definitions()?;
     let code_ptr = jit_module.get_finalized_function(func_id);
 
     Ok(CompiledFunction {
@@ -929,8 +980,89 @@ fn compile_one(
         _pinned_cases: state.pinned_cases,
         _pinned_encodings: state.pinned_encodings,
         _native_callees: Vec::new(),
-        recursive: recursion,
+        recursive: false,
+        scc_group: Vec::new(),
     })
+}
+
+/// Batch-compile a recursion SCC (increment 2; `|S|=1` self-recursion is the
+/// natural special case). DECLARE every member's `FuncId` first, then DEFINE each
+/// body -- a member-call lowers to a native call to the (already-declared)
+/// member `FuncId`, unwinding on budget/burst/spec-miss exactly like increment
+/// 1's self-call. Finalize ONCE for the whole batch. Returns one
+/// `CompiledFunction` per member, ENTRY FIRST (matching `members`' order), each
+/// marked `recursive: true` and carrying the whole SCC's `scc_group` so the hook
+/// demotes the set together. Each member owns its OWN pinned literals; the caller
+/// gives each member its own cache entry (so all literals stay alive while any
+/// member's code can run, and the set is removed atomically on demotion).
+fn compile_scc(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    members: &[SccMember],
+    bif_table: &BifTable,
+) -> Result<Vec<CompiledFunction>, JitError> {
+    // 1. Declare every member's `FuncId` first (so a cross-member call has a
+    //    target to reference) and build the shared member map used by every
+    //    member's recursion codegen: entry label -> (FuncId, arity).
+    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    let mut func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
+    for m in members {
+        let fid = declare_main(jit_module, &m.func_ir)?;
+        func_ids.push(fid);
+        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
+    }
+    let member_map = Arc::new(member_map);
+    let empty_native: HashMap<u32, FuncId> = HashMap::new();
+
+    // The whole SCC's identity, for set-wide demotion (entry first).
+    let scc_group: Vec<(AtomIndex, u32)> = members
+        .iter()
+        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
+        .collect();
+
+    // 2. Define each member body against the shared member map.
+    let mut states: Vec<State> = Vec::with_capacity(members.len());
+    for (m, &fid) in members.iter().zip(func_ids.iter()) {
+        let (s, e) = function_instruction_range(module, &m.func_ir);
+        let instrs = &module.instructions[s..e];
+        let rec = RecursionCtx {
+            members: Arc::clone(&member_map),
+            base_ip: s,
+        };
+        let state = emit_body(
+            jit_module,
+            module,
+            &m.func_ir,
+            instrs,
+            &empty_native,
+            Some(rec),
+            &m.y_depth,
+            fid,
+            bif_table,
+        )?;
+        states.push(state);
+    }
+
+    // 3. Finalize ONCE, then fetch every member's code pointer.
+    jit_module.finalize_definitions()?;
+
+    let mut compiled = Vec::with_capacity(members.len());
+    for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {
+        let code_ptr = jit_module.get_finalized_function(fid);
+        compiled.push(CompiledFunction {
+            code_ptr,
+            func_id: fid,
+            name: m.func_ir.name.clone(),
+            arity: m.func_ir.arity,
+            _pinned_literals: state.pinned_literals,
+            _pinned_cases: state.pinned_cases,
+            _pinned_encodings: state.pinned_encodings,
+            _native_callees: Vec::new(),
+            recursive: true,
+            scc_group: scc_group.clone(),
+        });
+    }
+    Ok(compiled)
 }
 
 /// Emit one region instance's instructions into the current Cranelift block.
@@ -2099,25 +2231,34 @@ fn emit_instrs(
                 // below (compiled out in release); bind it off so the leaf path
                 // does not warn.
                 let _ = arity;
-                // RECURSION MODE self-call (Shape-1). Admission guarantees the
-                // only `Call` here is to the head itself. Charge `iter_cost`; if
-                // the budget is spent, UNWIND at this call (`resume_ip = call_ip`,
-                // so the interp re-executes the call, re-entering the JIT with a
-                // fresh burst or yielding). Otherwise native-call self (shared
-                // frame -- args are already staged in X); a non-OK callee status
-                // is a propagated unwind, so spill THIS activation's frame at
+                // RECURSION MODE member-call (Shape-1 / SCC). Admission
+                // guarantees every `Call` here targets an SCC member (the head
+                // itself for `|S|=1` self-recursion, or a partner for mutual
+                // recursion). Charge the per-call cost; if the budget is spent,
+                // UNWIND at this call (`resume_ip = call_ip`, so the interp
+                // re-executes the call, re-entering the JIT with a fresh burst or
+                // yielding). Otherwise native-call the member (shared frame --
+                // args are already staged in X); a non-OK callee status is a
+                // propagated unwind, so spill THIS activation's frame at
                 // `resume_ip = call_ip + 1` (continue past the call once the
                 // callee's result returns) and return `JITFRAME_UNWIND`.
                 if let Some(rec) = rec.as_ref() {
+                    let (member_fid, member_arity) = *rec
+                        .members
+                        .get(&label.0)
+                        .expect("recursion admission admits only SCC-member calls");
                     debug_assert!(
-                        label.0 == rec.self_label && *arity == rec.self_arity,
-                        "recursion admission admits only the self-call"
+                        *arity == member_arity,
+                        "a member call's arity must match the member's arity"
                     );
-                    // Charge reductions against frame.fcalls.
+                    // Charge reductions against frame.fcalls. `self_loop.iter_cost`
+                    // is this member's body reduction-cost sum (over-charges a
+                    // multi-call body -- the safe direction), the same value
+                    // increment 1 charged at a self-call.
                     let fc = builder
                         .ins()
                         .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
-                    let fc2 = builder.ins().iadd_imm(fc, i64::from(-rec.iter_cost));
+                    let fc2 = builder.ins().iadd_imm(fc, i64::from(-self_loop.iter_cost));
                     builder
                         .ins()
                         .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
@@ -2131,8 +2272,8 @@ fn emit_instrs(
                     builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
                     builder.seal_block(do_call);
                     builder.switch_to_block(do_call);
-                    // Native self-call over the shared frame.
-                    let fref = jit_module.declare_func_in_func(rec.self_func_id, builder.func);
+                    // Native call to the member over the shared frame.
+                    let fref = jit_module.declare_func_in_func(member_fid, builder.func);
                     let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                     let status = builder.inst_results(call)[0];
                     // Callee unwound (status != OK): spill OUR frame, continuing
@@ -2472,16 +2613,92 @@ fn native_callable(
 // Recursion mode (Shape-1 non-tail self-recursion) admission
 // ---------------------------------------------------------------------------
 
-/// True if the head's own slice contains a depth-1 self-`Call` (a NON-tail
-/// recursion, `fib(N-1) + fib(N-2)` class). Detection is purely structural: a
-/// `Call` whose target label is the head's entry label and whose arity matches.
-/// This is the gate that engages recursion mode (unwind-to-interpreter codegen)
-/// instead of the leaf / S3a-inline path.
-fn head_has_self_call(func_ir: &FunctionIr, instrs: &[Instruction]) -> bool {
-    instrs.iter().any(|i| {
-        matches!(i, Instruction::Call { label, arity }
-            if label.0 == func_ir.entry.0 && *arity == func_ir.arity)
-    })
+/// A validated member of a recursion SCC: its IR plus the per-instruction
+/// Y-depth (spill lengths) that recursion admission produced for it.
+struct SccMember {
+    func_ir: FunctionIr,
+    y_depth: Vec<usize>,
+}
+
+/// Maximum SCC size admitted to recursion mode. Real mutual recursion is 2-3
+/// functions; a giant SCC (unlikely, and expensive to batch-compile) stays
+/// interpreted.
+const RECURSION_SCC_MAX: usize = 8;
+
+/// Recursion-mode admission, unified across increment 1 (self-recursion) and
+/// increment 2 (mutual recursion). If the head participates in a closed local
+/// recursion SCC -- a set `S` of same-module functions reachable from the head
+/// over NON-tail `Call` edges, closed under those edges, `|S| <= RECURSION_SCC_MAX`,
+/// with the head ON a cycle -- return the ordered members (head first), each
+/// admitted (`recursion_admit`) and Y-depth-analysed. Otherwise `None` (the
+/// caller runs the non-recursion inline/native/leaf path). A depth-1 self-`Call`
+/// is the `|S|=1` case -- ONE code path, no self-only special-casing.
+///
+/// Requiring the head to be on a cycle is what keeps a plain acyclic helper call
+/// (`h -> g`, `g` a leaf) OUT of recursion mode: that is better served by the
+/// inline/native path, which need not pay the burst/unwind machinery.
+fn recursion_scc(
+    module: &DreamModule,
+    head: &FunctionIr,
+    bif_table: &BifTable,
+) -> Option<Vec<SccMember>> {
+    let label_map: HashMap<u32, &FunctionIr> =
+        module.functions.iter().map(|f| (f.entry.0, f)).collect();
+
+    // BFS the local call graph over NON-tail `Call` edges from the head. `order`
+    // is discovery order (head first); `in_set` dedups by entry label. A `Call`
+    // target that does not resolve to a local function, or whose arity disagrees
+    // with the resolved function, is malformed for a clean SCC -> bail (the
+    // non-recursion path handles it). `head_on_cycle` becomes true when any
+    // member calls the head (a self-`Call` is the length-1 cycle).
+    let mut in_set: HashSet<u32> = HashSet::new();
+    in_set.insert(head.entry.0);
+    let mut order: Vec<&FunctionIr> = vec![head];
+    let mut queue: std::collections::VecDeque<&FunctionIr> = std::collections::VecDeque::new();
+    queue.push_back(head);
+    let mut head_on_cycle = false;
+
+    while let Some(f) = queue.pop_front() {
+        let (s, e) = function_instruction_range(module, f);
+        for instr in &module.instructions[s..e] {
+            if let Instruction::Call { label, arity } = instr {
+                let callee = label_map.get(&label.0)?;
+                if callee.arity != *arity {
+                    return None;
+                }
+                if label.0 == head.entry.0 {
+                    head_on_cycle = true;
+                }
+                if in_set.insert(label.0) {
+                    if in_set.len() > RECURSION_SCC_MAX {
+                        return None;
+                    }
+                    order.push(callee);
+                    queue.push_back(callee);
+                }
+            }
+        }
+    }
+
+    if !head_on_cycle {
+        return None;
+    }
+
+    // The member `(entry-label, arity)` set, for per-member call-target checks.
+    let members: HashSet<(u32, u32)> = order.iter().map(|f| (f.entry.0, f.arity)).collect();
+
+    // Admit every member (Tier set + verified Y-depth). Any rejection fails the
+    // WHOLE SCC (sound: the interpreter is always a correct executor).
+    let mut result = Vec::with_capacity(order.len());
+    for f in order {
+        let (s, e) = function_instruction_range(module, f);
+        let y_depth = recursion_admit(&module.instructions[s..e], &members, bif_table).ok()?;
+        result.push(SccMember {
+            func_ir: (*f).clone(),
+            y_depth,
+        });
+    }
+    Some(result)
 }
 
 /// The in-slice label targets an instruction may branch to (fail labels + select
@@ -2558,22 +2775,21 @@ fn recursion_terminates_block(instr: &Instruction) -> bool {
     )
 }
 
-/// Admit a recursion-mode region and produce the per-instruction PRE-execution
+/// Admit ONE recursion-SCC member and produce its per-instruction PRE-execution
 /// Y-depth (the number of live Y slots), used as the compile-time spill length
-/// at every unwind site. Rejects (falling the whole function back to the
-/// interpreter, which is always sound) if: a `Call` targets anything but the
-/// head itself; a `CallOnly` appears (increment 1 is pure non-tail self-recursion
-/// -- a function mixing tail and non-tail self-calls stays interpreted); a `Trim`
-/// appears (its Y-depth effect is not modelled by the JIT's no-op lowering); any
-/// op outside the Tier-1/Tier-2 support set appears; or the Y-depth cannot be
+/// at every unwind site. `members` is the `(entry-label, arity)` set of the whole
+/// SCC (a self-recursion is the singleton case). Rejects (falling the whole SCC
+/// back to the interpreter, which is always sound) if: a `Call` targets a
+/// non-member; a `CallOnly` appears (recursion mode is pure NON-tail recursion --
+/// a member mixing tail and non-tail calls stays interpreted); a `Trim` appears
+/// (its Y-depth effect is not modelled by the JIT's no-op lowering); any op
+/// outside the Tier-1/Tier-2 support set appears; or the Y-depth cannot be
 /// statically verified consistent at a control-flow join.
 fn recursion_admit(
-    func_ir: &FunctionIr,
     instrs: &[Instruction],
+    members: &HashSet<(u32, u32)>,
     bif_table: &BifTable,
 ) -> Result<Vec<usize>, &'static str> {
-    let self_label = func_ir.entry.0;
-    let self_arity = func_ir.arity;
     let n = instrs.len();
     let mut depth = vec![0usize; n];
     let mut label_depth: HashMap<u32, usize> = HashMap::new();
@@ -2581,7 +2797,6 @@ fn recursion_admit(
     // Whether the current point is reachable by fall-through (false right after a
     // block terminator, until the next label re-establishes reachability).
     let mut reachable = true;
-    let mut saw_self_call = false;
 
     for (idx, instr) in instrs.iter().enumerate() {
         if let Instruction::Label { n: ln } = instr {
@@ -2606,10 +2821,9 @@ fn recursion_admit(
 
         match instr {
             Instruction::Call { label, arity } => {
-                if label.0 != self_label || *arity != self_arity {
-                    return Err("recursion-nonself-call");
+                if !members.contains(&(label.0, *arity)) {
+                    return Err("recursion-nonmember-call");
                 }
-                saw_self_call = true;
             }
             Instruction::CallOnly { .. } => return Err("recursion-call-only"),
             Instruction::Trim { .. } => return Err("recursion-trim"),
@@ -2644,9 +2858,6 @@ fn recursion_admit(
         reachable = !recursion_terminates_block(instr);
     }
 
-    if !saw_self_call {
-        return Err("recursion-no-self-call");
-    }
     Ok(depth)
 }
 
@@ -3580,6 +3791,34 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
 // Public execution entry point
 // ---------------------------------------------------------------------------
 
+/// Insert a freshly-compiled function under its key. If it is a MUTUAL-recursion
+/// entry (`recursive` with batch-compiled siblings in `_native_callees`), drain
+/// each sibling into its OWN cache entry FIRST: each member owns its own pinned
+/// literals, so an independent entry per member keeps every member's literals
+/// alive while any member's code can run, makes a direct call to a sibling find
+/// compiled code (no recompile / no `jit_*` name collision), and -- via the
+/// shared `scc_group` on every entry -- lets the hook remove the whole set
+/// atomically on demotion. A non-recursion S3d entry keeps owning its native
+/// callees (they are inline helpers, not independently-dispatched functions), so
+/// the drain is gated on `recursive`.
+fn insert_compiled_with_siblings(
+    cache: &mut JitCache,
+    module: &AtomIndex,
+    function: &AtomIndex,
+    arity: u32,
+    mut compiled: CompiledFunction,
+) {
+    if compiled.recursive {
+        for sib in std::mem::take(&mut compiled._native_callees) {
+            let k = cache_key(module, &sib.name, sib.arity);
+            cache.compiled.insert(k, sib);
+        }
+    }
+    cache
+        .compiled
+        .insert(cache_key(module, function, arity), compiled);
+}
+
 /// Run a function through the JIT cache, falling back to the interpreter
 /// if the function is not compiled or not compilable.
 ///
@@ -3602,9 +3841,7 @@ pub fn run_or_interpret(
     if !cache.is_known(&module.name, &function, arity) {
         match compiler.compile_function(module, function.clone(), arity) {
             Ok(compiled) => {
-                cache
-                    .compiled
-                    .insert(cache_key(&module.name, &function, arity), compiled);
+                insert_compiled_with_siblings(cache, &module.name, &function, arity, compiled);
             }
             Err(_) => {
                 cache.mark_interpreter_only(&module.name, &function, arity);
@@ -3767,6 +4004,32 @@ impl CraneliftLeafJit {
     }
 }
 
+/// Demote a recursion unit to `interpreter_only`. For a MUTUAL-recursion member
+/// this is the WHOLE SCC (`scc_group`): a still-compiled member must never
+/// native-call a demoted member's freed code, so every member is removed from
+/// `compiled` and marked interpreter_only together. For a leaf / `|S|=1`
+/// self-recursion (`scc_group` empty) it is just the one MFA -- exactly the
+/// increment-1 behaviour. Sound throughout: the interpreter is always a correct
+/// executor.
+#[cfg(feature = "unsafe-jit")]
+fn demote_recursion_set(
+    cache: &mut JitCache,
+    module: &AtomIndex,
+    func: &AtomIndex,
+    arity: u32,
+    scc_group: &[(AtomIndex, u32)],
+) {
+    if scc_group.is_empty() {
+        cache.compiled.remove(&cache_key(module, func, arity));
+        cache.mark_interpreter_only(module, func, arity);
+    } else {
+        for (n, a) in scc_group {
+            cache.compiled.remove(&cache_key(module, n, *a));
+            cache.mark_interpreter_only(module, n, *a);
+        }
+    }
+}
+
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_interp::LeafJitOutcome;
 
@@ -3790,7 +4053,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // there; only a leaf that actually compiled runs here. The cache / compiler
         // borrows are released before `execute_jit` so a deopt's re-entrant
         // `call_function` cannot double-borrow.
-        let (code_ptr, recursive) = {
+        let (code_ptr, recursive, scc_group) = {
             let mut cache = self.cache.borrow_mut();
             if cache.is_interpreter_only(&module.name, func, arity) {
                 return LeafJitOutcome::InterpreterOnly;
@@ -3813,7 +4076,16 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 let mut compiler = self.compiler.borrow_mut();
                 match compiler.compile_function(module, func.clone(), arity) {
                     Ok(compiled) => {
-                        cache.compiled.insert(key, compiled);
+                        // A mutual-recursion compile also registers the SCC
+                        // siblings under their own keys (each owns its literals),
+                        // so a direct sibling call finds compiled code.
+                        insert_compiled_with_siblings(
+                            &mut cache,
+                            &module.name,
+                            func,
+                            arity,
+                            compiled,
+                        );
                     }
                     Err(_) => {
                         // Not a JIT-able leaf (recursion / unsupported/looping op)
@@ -3825,7 +4097,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 }
             }
             match cache.get_compiled(&module.name, func, arity) {
-                Some(c) => (c.code_ptr, c.recursive),
+                // A recursive member also carries its SCC's `scc_group` (empty for
+                // a leaf or `|S|=1` self-recursion) so the burst branch can key the
+                // deopt backstop on the entry and demote the whole set together.
+                Some(c) => (c.code_ptr, c.recursive, c.scc_group.clone()),
                 // Should not happen (just inserted), but be safe: retry next call.
                 None => return LeafJitOutcome::NotCompiled,
             }
@@ -3877,15 +4152,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             let consumed = burst - burst_fcalls; // >= 0
             *fcalls = real - consumed;
 
-            // Defensive BAIL: a never-taken static-analysis miss. Mark
-            // interpreter_only FIRST (so the re-run's `op_call` cannot loop back
-            // into the JIT), then re-run from the saved args (sound: pure region).
+            // Defensive BAIL: a never-taken static-analysis miss. Mark the whole
+            // recursion unit interpreter_only FIRST (so the re-run's `op_call`
+            // cannot loop back into the JIT -- and a mutual member cannot
+            // native-call a sibling's now-stale code), then re-run from the saved
+            // args (sound: pure region).
             if LAST_RUN_BAILED.with(|b| b.get()) {
-                let key = cache_key(&module.name, func, arity);
                 {
                     let mut cache = self.cache.borrow_mut();
-                    cache.compiled.remove(&key);
-                    cache.mark_interpreter_only(&module.name, func, arity);
+                    demote_recursion_set(&mut cache, &module.name, func, arity, &scc_group);
                 }
                 return LeafJitOutcome::Ran(call_function(
                     module,
@@ -3899,19 +4174,23 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // burst budget still had room) counts toward the deopt backstop -- a
             // recursion that guard-misses every burst (e.g. float-heavy) is demoted
             // to interpreter_only exactly like a thrashing leaf. A budget unwind
-            // (burst spent) is normal operation and is NOT counted.
+            // (burst spent) is normal operation and is NOT counted. For a mutual
+            // SCC the counter keys on the ENTRY (`scc_group[0]`) so every member
+            // shares one counter and the whole set demotes together.
             if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
-                let key = cache_key(&module.name, func, arity);
+                let counter_key = match scc_group.first() {
+                    Some((n, a)) => cache_key(&module.name, n, *a),
+                    None => cache_key(&module.name, func, arity),
+                };
                 let demote = {
                     let mut counts = self.deopt_counts.borrow_mut();
-                    let c = counts.entry(key.clone()).or_insert(0);
+                    let c = counts.entry(counter_key).or_insert(0);
                     *c += 1;
                     *c >= JIT_DEOPT_DEMOTE_THRESHOLD
                 };
                 if demote {
                     let mut cache = self.cache.borrow_mut();
-                    cache.compiled.remove(&key);
-                    cache.mark_interpreter_only(&module.name, func, arity);
+                    demote_recursion_set(&mut cache, &module.name, func, arity, &scc_group);
                 }
             }
             return outcome;

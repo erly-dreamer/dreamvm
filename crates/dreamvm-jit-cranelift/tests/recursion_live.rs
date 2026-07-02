@@ -58,6 +58,19 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     let hold_mod = load("rec_hold", &atoms, &bif);
     let hold = atoms.intern("hold").expect("hold");
 
+    // Increment 2: mutual-recursion SCCs (all in one module).
+    let mut_mod = load("rec_mutual", &atoms, &bif);
+    let ev = atoms.intern("ev").expect("ev");
+    let od = atoms.intern("od").expect("od");
+    let ta = atoms.intern("ta").expect("ta");
+    let mf = atoms.intern("mf").expect("mf");
+    let hev = atoms.intern("hev").expect("hev");
+    let mrev = atoms.intern("rev").expect("rev");
+    // Depths spanning native-complete and deep-unwind-and-reconstruct.
+    let ev_depths: [i64; 6] = [0, 1, 2, 7, 60, 150];
+    let ta_depths: [i64; 5] = [0, 1, 5, 40, 111];
+    let mf_depths: [i64; 4] = [0, 1, 10, 26];
+
     let not_num = Term::atom_indexed(atoms.intern("not_a_number").expect("atom"));
     let raise_args = [Term::int(40), not_num.clone()];
     // A heap term that must survive spill + reconstruction across every unwind.
@@ -66,6 +79,13 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
         Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil())),
     ]);
     let hold_args = [Term::int(200), heap.clone()];
+    // Heap term held across every mutual cross-call in BOTH members.
+    let mut_heap = Term::tuple(vec![
+        Term::atom_indexed(atoms.intern("mheld").expect("mheld")),
+        Term::cons(Term::int(3), Term::cons(Term::int(9), Term::nil())),
+    ]);
+    let hev_args = [Term::int(180), mut_heap.clone()];
+    let mrev_args = [Term::int(40), not_num.clone()];
 
     // --- PURE interpreter references (BEFORE registering the hook) ---
     let fib_refs: Vec<Term> = (0..=32i64)
@@ -83,6 +103,35 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     );
     let hold_ref = dreamvm_interp::call_function(&hold_mod, hold.clone(), &hold_args, &bif)
         .expect("interp hold");
+
+    // Mutual-recursion references (still pre-hook).
+    let ev_refs: Vec<Term> = ev_depths
+        .iter()
+        .map(|&n| {
+            dreamvm_interp::call_function(&mut_mod, ev.clone(), &[Term::int(n)], &bif)
+                .unwrap_or_else(|e| panic!("interp ev({n}): {e:?}"))
+        })
+        .collect();
+    let od_ref = dreamvm_interp::call_function(&mut_mod, od.clone(), &[Term::int(61)], &bif)
+        .expect("interp od(61)");
+    let ta_refs: Vec<Term> = ta_depths
+        .iter()
+        .map(|&n| {
+            dreamvm_interp::call_function(&mut_mod, ta.clone(), &[Term::int(n)], &bif)
+                .unwrap_or_else(|e| panic!("interp ta({n}): {e:?}"))
+        })
+        .collect();
+    let mf_refs: Vec<Term> = mf_depths
+        .iter()
+        .map(|&n| {
+            dreamvm_interp::call_function(&mut_mod, mf.clone(), &[Term::int(n)], &bif)
+                .unwrap_or_else(|e| panic!("interp mf({n}): {e:?}"))
+        })
+        .collect();
+    let hev_ref =
+        dreamvm_interp::call_function(&mut_mod, hev.clone(), &hev_args, &bif).expect("interp hev");
+    let mrev_ref = dreamvm_interp::call_function(&mut_mod, mrev.clone(), &mrev_args, &bif);
+    assert!(mrev_ref.is_err(), "the mutual raise reference must raise");
 
     // --- Register the live JIT hook (process-global; hook-backed hereafter) ---
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
@@ -177,4 +226,64 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
         cross, fib_refs[30],
         "cross-module (call_ext) recursion must reconstruct + match the interpreter"
     );
+
+    // --- Increment 2: MUTUAL recursion under the live hook ---
+    // Each cross-member native call unwinds + reconstructs an interleaved
+    // multi-member interpreter stack. A wrong reconstruction (wrong resume ip,
+    // wrong member, lost Y frame) shows up as a wrong result / exception / crash.
+
+    // ev/od pure-cross SCC: deep N alternates ev and od activations in the
+    // reconstructed chain. Every depth must match the interpreter.
+    for (i, &n) in ev_depths.iter().enumerate() {
+        let got = dreamvm_interp::call_function(&mut_mod, ev.clone(), &[Term::int(n)], &bif)
+            .unwrap_or_else(|e| panic!("JIT ev({n}) under live hook: {e:?}"));
+        assert_eq!(
+            &got, &ev_refs[i],
+            "live-hook ev({n}) must match interpreter"
+        );
+    }
+    // A direct call to the NON-head member `od` (registered by the ev compile)
+    // runs native + reconstructs correctly too.
+    let od_got = dreamvm_interp::call_function(&mut_mod, od.clone(), &[Term::int(61)], &bif)
+        .expect("JIT od(61) under live hook");
+    assert_eq!(
+        od_got, od_ref,
+        "live-hook od(61) (sibling entry) must match"
+    );
+
+    // 3-function cycle ta -> tb -> tc -> ta.
+    for (i, &n) in ta_depths.iter().enumerate() {
+        let got = dreamvm_interp::call_function(&mut_mod, ta.clone(), &[Term::int(n)], &bif)
+            .unwrap_or_else(|e| panic!("JIT ta({n}) under live hook: {e:?}"));
+        assert_eq!(&got, &ta_refs[i], "live-hook ta({n}) (3-cycle) must match");
+    }
+
+    // Mixed self + cross SCC (fib-like): both members self- AND cross-call.
+    for (i, &n) in mf_depths.iter().enumerate() {
+        let got = dreamvm_interp::call_function(&mut_mod, mf.clone(), &[Term::int(n)], &bif)
+            .unwrap_or_else(|e| panic!("JIT mf({n}) under live hook: {e:?}"));
+        assert_eq!(&got, &mf_refs[i], "live-hook mf({n}) (mixed) must match");
+    }
+
+    // Deep MUTUAL raise: the reconstructed stack must interleave rev/rod frames
+    // exactly as the interpreter, re-raising the identical exception + stacktrace.
+    let mrev_got = dreamvm_interp::call_function(&mut_mod, mrev.clone(), &mrev_args, &bif);
+    match (&mrev_ref, &mrev_got) {
+        (Err(re), Err(ge)) => assert_eq!(
+            format!("{re:?}"),
+            format!("{ge:?}"),
+            "the live-hook mutual raise must match the interpreter exception + stacktrace"
+        ),
+        other => panic!("both mutual-raise runs must be exceptions; got {other:?}"),
+    }
+
+    // Heap-in-Y MUTUAL recursion: a term held in BOTH members' Y frames across
+    // 180 cross-calls must survive every spill + reconstruction.
+    let hev_got = dreamvm_interp::call_function(&mut_mod, hev.clone(), &hev_args, &bif)
+        .expect("JIT hev under live hook");
+    assert_eq!(
+        hev_got, mut_heap,
+        "the mutual-held heap term must survive intact"
+    );
+    assert_eq!(hev_got, hev_ref, "live-hook hev must match interpreter");
 }
