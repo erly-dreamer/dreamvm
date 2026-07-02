@@ -51,8 +51,14 @@ branch is noise):
   the over-budget safety valve) was CLOSED 2026-07-02: `compile_function` now
   pre-scans with an empty native set and plans natives only when the pure
   inline attempt exceeds the budget (gs_pingpong ~1.4% better, others neutral).
-  The raised-default-`S3_INLINE_BUDGET` half remains unmeasured (needs a
-  genuinely multi-hot-function rig).
+  The raised-default-`S3_INLINE_BUDGET` half is now
+  MEASURED CLOSED (2026-07-02): `docs/perf/rigs/multihot.escript` (8 distinct
+  hot heads x 3 distinct leaves each, round-robined) swept `DREAM_JIT_BUDGET`
+  64/256/1024/4096 -- FLAT (~1175ms median across the whole 64x range).
+  Realistic-size regions (a head + its leaves ~= 40 IR instructions) fit even
+  the smallest budget, so the knob only engages on unrealistically large
+  regions. Verdict: keep 256; revisit only if a real workload demonstrably
+  rejects regions on `Call-inline-budget`.
   Plus the check-layers fix
   (leaf-JIT factory wired at the `dreamvm-cli` composition root, not the `dreamvm`
   L7 crate). S3d (native JIT->JIT call) built + correct but a measured NULL --
