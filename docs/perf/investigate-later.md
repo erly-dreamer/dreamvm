@@ -119,14 +119,35 @@ DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168
 `erly_symbols::Pid` hashes content-based and its first field is the node `Atom`
 (`Arc<str>`, content-hashed) -- so EVERY `processes.get`, `in_queue.insert`,
 `pool.wake`, run-queue op SipHashes the full node name (13+ bytes) on top of the
-12 cheap id/serial/creation bytes (`table.rs:1010`, `pool.rs:50,54`,
-`queue.rs:144-152`, `cross_sched.rs:691`). The per-slot prologue alone does ~5
-such lookups (`run_loop/mod.rs:591,637,642,685,691`). Local processes have an
-INVARIANT node -- key the per-scheduler-local tables by the local `(id,serial)`
-packed into a `u64` (matching OTP internal-pid identity); cross-node/dist maps
-stay full-pid. **L / medium -- the most-executed hash key in the VM.** A
-`HashMap<u64,_>` vs `HashMap<ErlPid,_>` microbench with a real node name would
-quantify it first.
+12 cheap id/serial/creation bytes. The per-slot prologue alone does ~5 such
+lookups. Local processes have an INVARIANT node -- key the per-scheduler-local
+tables by the local `(id,serial)` packed into a `u64`; cross-node/dist maps stay
+full-pid.
+
+**ProcessTable done -- LANDED 2026-07-02 (`perf/local-pid-key`).** `perf` of the
+pingpong gating class (message-passing, +S1, the v0.7 exit-criterion baseline)
+showed ~45% of CPU in `ProcessTable` hashing: `sip::Hasher::write` ~19% (the node
+`Atom`) + `get`/`get_mut` ~18% + `hash_one` ~8.5%. Fix: `LocalPidMap`, a
+`HashMap<u64, Process>` keyed by `(id) | (serial << 32)` with an identity hasher
+(`table.rs`). **id MUST be in the LOW bits** -- hashbrown selects the bucket from
+the hash's low bits, and with the identity hasher the hash IS the key, so putting
+`serial` (usually 0) low collapses every live pid into one bucket (an early
+version did exactly that and only got half the win). Call sites are unchanged
+(`LocalPidMap` takes `&ErlPid` and converts internally); the full pid is
+reconstructed from `Process.pid` for iteration. Sound because the local table
+holds only local-node/current-creation processes, so `(id, serial)` is a
+collision-free identity. **Measured: pingpong 400K +S1 4686ms -> 2593ms (1.81x;
+vs OTP 167ms, 28x -> 15.5x)**; `sip::Hasher` 19% -> 3%. Differential vs OTP
+(register/whereis/monitor/DOWN/is_process_alive) byte-identical at +S1 and +S4.
+
+**Still open (same node-hash cost, other per-scheduler-local maps):** the run
+queue's `in_queue` set + `pool.tasks`/`pool.wake` (`pool.rs`, `queue.rs`) and the
+cross-sched routing maps (`cross_sched.rs`) still key by full `ErlPid`. Same
+`LocalPidMap`-style treatment applies. After this ProcessTable fix the residual
+`get`/`get_mut` (~19% combined) is bucket-probe + the surviving pid-keyed maps --
+profile again before the next slice. The post-fix pingpong profile also flags a
+hot `try_fold`/`from_iter` (~21%, a Vec build on the send/mailbox path) as the
+next distinct lever.
 
 ### D. ETS keyed-select cliff + match-spec recompilation
 The Phoenix.Registry / PubSub / mnesia keyed-select path.

@@ -1028,13 +1028,125 @@ pub struct DistSpawnReplyState {
     pub monitor_tag: Option<Term>,
 }
 
+/// A `Hasher` that stores a single `u64` verbatim -- an identity hash for the
+/// packed local-pid key. `write_u64` is the only method the key's `Hash` ever
+/// calls (the key is a `u64`), so the string/byte path is unreachable.
+///
+/// This exists because keying the local process table by the full
+/// `erly_symbols::Pid` SipHashed the pid's node `Atom` (an `Arc<str>`) on EVERY
+/// lookup -- ~5 lookups per scheduler slot, and ~45% of CPU on a message-passing
+/// workload (pingpong, the v0.7 exit-criterion class; `perf`-confirmed
+/// 2026-07-02). A packed `(id, serial)` key needs no node hash and no `Arc`
+/// touch, and its bits are already well-distributed (ids issue monotonically),
+/// so an identity hash gives good hashbrown probing.
+#[derive(Default)]
+struct LocalPidHasher(u64);
+
+impl std::hash::Hasher for LocalPidHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("LocalPidMap keys are u64; only write_u64 is called");
+    }
+}
+
+/// The live-process map, keyed by a packed local-pid `u64` instead of the full
+/// `erly_symbols::Pid`.
+///
+/// **Why a `u64` key, not the pid.** The map holds only LOCAL processes (a
+/// `Process` is a live process on THIS node), so `(id, serial)` -- packed
+/// `(id << 32) | serial` -- is a collision-free identity for every entry: `id`
+/// and `serial` together are the node-local uniqueness OTP's internal pid uses,
+/// and one running VM instance has a single `creation`, so no two live local
+/// pids share an `(id, serial)`. The node `Atom` and `creation` are therefore
+/// redundant in the key -- and hashing the node `Atom` (an `Arc<str>`) was the
+/// dominant per-lookup cost. Reconstructing the full `ErlPid` (e.g. for
+/// `iter_pids`) reads it back from `Process.pid`, which carries it.
+///
+/// Call sites are unchanged: every method takes `&ErlPid` / `ErlPid` exactly as
+/// the underlying `HashMap` did, and converts internally.
+#[derive(Default)]
+struct LocalPidMap {
+    inner: HashMap<u64, Process, std::hash::BuildHasherDefault<LocalPidHasher>>,
+}
+
+impl LocalPidMap {
+    #[inline]
+    fn key(pid: &ErlPid) -> u64 {
+        // `id` in the LOW bits, `serial` in the high bits -- deliberately.
+        // hashbrown selects the bucket from the hash's low bits, and with the
+        // identity hasher the hash IS this key. `id` issues monotonically (dense,
+        // high-entropy in its low bits) while `serial` is 0 until `id` wraps at
+        // 2^28, so putting `id` low gives a well-spread bucket index; putting it
+        // high (where hashbrown mostly ignores it) would collapse every live pid
+        // into one bucket and turn every lookup into an O(n) probe.
+        (pid.id() as u64) | ((pid.serial() as u64) << 32)
+    }
+
+    fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    fn get(&self, pid: &ErlPid) -> Option<&Process> {
+        self.inner.get(&Self::key(pid))
+    }
+
+    #[inline]
+    fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
+        self.inner.get_mut(&Self::key(pid))
+    }
+
+    fn insert(&mut self, pid: ErlPid, proc: Process) -> Option<Process> {
+        self.inner.insert(Self::key(&pid), proc)
+    }
+
+    fn remove(&mut self, pid: &ErlPid) -> Option<Process> {
+        self.inner.remove(&Self::key(pid))
+    }
+
+    #[inline]
+    fn contains_key(&self, pid: &ErlPid) -> bool {
+        self.inner.contains_key(&Self::key(pid))
+    }
+
+    fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    fn values_mut(&mut self) -> impl Iterator<Item = &mut Process> {
+        self.inner.values_mut()
+    }
+
+    /// Reconstruct the full `ErlPid` of every entry from the stored `Process`.
+    fn pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
+        self.inner.values().map(|p| p.pid.inner().clone())
+    }
+
+    /// Iterate `(ErlPid, &Process)`, reconstructing each full pid from the
+    /// stored `Process` (the `u64` key does not carry the node/creation).
+    fn iter(&self) -> impl Iterator<Item = (ErlPid, &Process)> + '_ {
+        self.inner.values().map(|p| (p.pid.inner().clone(), p))
+    }
+}
+
 /// The process registry for a single DREAM node.
 ///
 /// Keyed by the canonical `erly_symbols::Pid` (the globally-unique identifier).
 /// The `PidGenerator` issues new PIDs monotonically.
 pub struct ProcessTable {
-    /// All live processes, keyed by canonical PID.
-    processes: HashMap<ErlPid, Process>,
+    /// All live processes, keyed by a packed local-pid `u64` (see [`LocalPidMap`]).
+    processes: LocalPidMap,
     /// PID generator for this node.
     ///
     /// Held as `Arc<PidGenerator>` so an in-process erly host (the
@@ -1454,7 +1566,7 @@ impl ProcessTable {
     /// [`Self::with_pid_gen`] with `PidGenerator::local()`).
     pub fn new(atom_table: Arc<AtomTable>) -> Self {
         Self {
-            processes: HashMap::new(),
+            processes: LocalPidMap::new(),
             pid_gen: Arc::new(PidGenerator::local()),
             atom_table,
             pending_wakeups: Vec::new(),
@@ -1504,7 +1616,7 @@ impl ProcessTable {
     pub fn with_arc_pid_gen(pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
         let timers = TimerWheel::with_node(pid_gen.node().clone());
         Self {
-            processes: HashMap::new(),
+            processes: LocalPidMap::new(),
             pid_gen,
             atom_table,
             pending_wakeups: Vec::new(),
@@ -3173,22 +3285,33 @@ impl ProcessTable {
     /// every other BIF-facing pid lookup creation-agnostic for local pids; see
     /// `localize_pid_for_lookup`.
     pub fn get(&self, pid: &ErlPid) -> Option<&Process> {
-        self.processes
-            .get(self.localize_pid_for_lookup(pid).as_ref())
+        // Foreign-node pid: never one of our local processes. This gate is what
+        // makes the (id, serial) local key SOUND -- without it a remote pid whose
+        // (id, serial) happens to match a local process would spuriously hit it
+        // (the node is not in the key). The (id, serial) key is already
+        // creation-agnostic, so it subsumes what `localize_pid_for_lookup` did
+        // (a dist-round-tripped local pid carries a divergent creation but the
+        // same node + (id, serial), so it still hits) -- no creation rewrite,
+        // no allocation.
+        if pid.node() != self.local_node() {
+            return None;
+        }
+        self.processes.get(pid)
     }
 
-    /// Mutable lookup. Normalizes a local-node pid to the table key shape
-    /// first; see [`Self::get`].
+    /// Mutable lookup. Foreign-node pids miss; local pids are creation-agnostic.
+    /// See [`Self::get`].
     pub fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
-        let key = self.localize_pid_for_lookup(pid).into_owned();
-        self.processes.get_mut(&key)
+        if pid.node() != self.local_node() {
+            return None;
+        }
+        self.processes.get_mut(pid)
     }
 
-    /// Whether a PID is registered in the table. Normalizes a local-node pid
-    /// to the table key shape first; see [`Self::get`].
+    /// Whether a PID is registered in the table. Foreign-node pids are not.
+    /// See [`Self::get`].
     pub fn contains(&self, pid: &ErlPid) -> bool {
-        self.processes
-            .contains_key(self.localize_pid_for_lookup(pid).as_ref())
+        pid.node() == self.local_node() && self.processes.contains_key(pid)
     }
 
     // -----------------------------------------------------------------------
@@ -3418,7 +3541,7 @@ impl ProcessTable {
     /// scheduler walks the table for PIDs that carry a `spawn_intent` and
     /// don't yet have a Task in the pool, and creates a Task for each.
     pub fn iter_pids(&self) -> impl Iterator<Item = ErlPid> + '_ {
-        self.processes.keys().cloned()
+        self.processes.pids()
     }
 
     /// Returns `true` if the table is empty.
@@ -4896,7 +5019,7 @@ impl ProcessTable {
     pub fn process_snapshot(&self) -> Vec<ProcessSnapshot> {
         let mut out = Vec::with_capacity(self.processes.len());
         let names = self.name_registry.read().expect("name registry poisoned");
-        for (pid, proc) in &self.processes {
+        for (pid, proc) in self.processes.iter() {
             let registered_name = names
                 .name_of(&RegName::Pid(pid.clone()))
                 .map(|idx| idx.atom().as_str().to_owned());
