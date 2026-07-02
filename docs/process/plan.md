@@ -101,6 +101,28 @@ leaves compile); the 1.64x compute win is leaf-heavy `parscale` only.** So the
 recursion cliff is the COMPUTE UNLOCK (most real Erlang is recursive), not just a
 correctness nicety. `experiments/jit-net-win.md` has the current numbers.
 
+**CONTINUED 2026-07-02 (parallel perf batch DISPATCHED, 4 lanes in flight):**
+the two big levers below plus two queue items are being built concurrently on
+agent-pool worktrees, to be consolidated with ONE quiet-box perf session after
+all lanes land (no in-lane perf verdicts -- the box is saturated by builds):
+`perf/jit-recursion-unwind` (slot-1: the Shape-1 unwind-to-interp spec now
+concretized in `jit-recursion-deopt.md` -- the interp call_stack/y_stack IS the
+side-table; instruction-boundary-faithful shims make every non-completing
+instruction a valid resume point; burst-clamped native self-calls),
+`perf/jit-const-split` (slot-2: `run<const JIT: bool>` monomorphization + a
+native-exec-density slot-boundary flip -- the discovery heuristic the DISPROVED
+binary gate lacked), `perf/binary-u64-fastpath` (slot-3: <=64-bit integer
+bit-field extract/construct on a u64 accumulator, replacing the per-bit BigInt
+walk), `perf/hot-papercuts` (slot-4: the investigate-later papercut bundle --
+remove_by_pid gate, io_reply compare, localize_pid clone, get_map_elements
+multi-key alloc, binary alloc-size, GC scratch reuse, inbox signal_count).
+Integration order on land: recursion first, const-split rebases over it (both
+touch the interp hook arms). A "Re-investigation queue" was added to
+`investigate-later.md` (second-look candidates incl. two ARMED triggers:
+atom-table read path + cross-sched MPSC are now measurable since steal-on
+landed, and the S3d inline-policy debt marker that was documented but never
+executed).
+
 **NEXT (all large, forward, now-characterized): (a) the recursion deopt cliff
 (`jit-recursion-deopt.md`)** -- now the highest-value JIT lever: it both extends the
 compute win to recursive code AND is the correctness gate for default-on. Large,

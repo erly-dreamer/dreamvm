@@ -435,6 +435,51 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
 - Stale comment cleanup: `dreamvm-persistent-term/tests/oracle.rs:613` still says
   `size_of::<Term>() >= 32` -- it is a hard 8 now (`term.rs:455`). Harmless.
 
+## Re-investigation queue (2026-07-02) -- second looks at "closed" items
+
+Candidates surfaced by a fresh code-read of the shipped JIT/scheduler work:
+places where a closed item left value on the table, a documented follow-up was
+never executed, or a "measure later" trigger has since been ARMED.
+
+- **S3d inline-vs-native policy debt -- documented fast-follow, NEVER EXECUTED.**
+  `branches.md` (the merged `perf/jit-tier2` row) records the measured verdict:
+  inline beats the shipped ">=2 calls -> native-call" rule by ~10% at every
+  realistic size (i-cache holds even a 320KB inlined body), so the corrected
+  policy is INLINE-when-it-fits + native only as the over-budget safety valve,
+  plus a raised default `S3_INLINE_BUDGET` re-measured on a multi-hot-function
+  workload (not the microbench). The policy flip is a ~5-line change in
+  `plan_native_targets`; nobody ever shipped it. Do it after
+  `perf/jit-recursion-unwind` merges (same file).
+- **Tier-2 Y-operand inline loads.** `classify_fixnum_operand` returns `None`
+  for a Y register, so a Y-sourced `+`/`-`/`*`/compare falls back to
+  `shim_bif2`/`shim_is_*` -- and a NON-TAIL recursion's accumulation op (fib's
+  `+` of a Y-saved intermediate) is exactly this shape. Inline Y load = load
+  `y_len` from the frame, index `y_regs[y_len-1-i]`, fixnum-guard -- 3-4 native
+  ops replacing a shim call on what becomes (post-recursion-lane) the hottest
+  op in every body-recursive function. Compounds directly with the recursion
+  lever; do it right after it merges.
+- **ARMED trigger: lock-free atom-table read path (arc E above).** Its note says
+  "measure AFTER steal/spawn-placement come back on, or it reads as flat" --
+  steal-on-idle has been DEFAULT ON since 2026-07-01, so the precondition is
+  met and nobody has re-profiled. Profile parscale/pingpong/gs_pingpong at
+  +S8/+S16 looking for `RwLock::read` in the atom shards.
+- **ARMED trigger: cross-scheduler inbox `Arc<Mutex<Vec>>` funnel (medium list
+  above).** Same "measure after steal is back on" gate, same landing -- now
+  measurable. The all-producers-one-lock funnel only shows once processes
+  actually migrate, which they now do.
+- **+S32 pingpong p99 regression (127 -> 185ms).** Left open when #31 closed
+  (it was NOT the trace-gate RMW -- the fix moved +S8/+S16 but the +S32 serving
+  tail regressed). A serving-path scaling item; needs the serving-load rig task
+  #32 also wants.
+- **Shim/BIF clone-on-read ABI.** JIT shims `x_read` CLONE each operand
+  (matching the interpreter's clone-on-read), and the `#[bif]` macro
+  double-clones (interp -> slice -> inner params; the "Double-clone of BIF
+  args" medium item above). Post-arc-A a process-local clone is a non-atomic
+  RMW, but it is still a refcount touch per operand per call. A borrowed
+  `&Term` inner ABI for the ~20 hottest BIFs (or guard-BIFs specifically)
+  would remove it. Same shape as the medium item; re-ranked here because the
+  gen_server profile shows `Term::clone`/`drop` still ~6% AFTER arc-A.
+
 ## Where to bench first
 
 The two clusters worth a measured campaign before the headline v0.7 levers
