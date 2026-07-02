@@ -55,7 +55,36 @@ differential (23) + interp-unsafe-jit (45) green.
 
 Still +11% vs interp on gen_server -- fix part 2 (below) is the remaining piece.
 
-## The fix part 2: make the LOCAL skip check a single cheap memory read
+## Fix part 2 REJECTED by profiling 2026-07-02: the local hook is only ~1.15%
+
+Frame-pointer `perf` of the ext-skip JIT binary on gen_server: `try_jit_local_leaf`
+-> `try_call` is only **~1.15%** of CPU. So making the LOCAL skip check a single
+array load (the per-module bitmap below) would save ~1% for a 43-`DreamModule`-site
+IR change -- NOT worth it. Measure-first killed this the same way it killed the
+arc-A-tuple and which() misattributions. The remaining message-passing regression
+(~8-11% vs interp) is DISTRIBUTED dispatch-loop bloat: the `cfg(unsafe-jit)` hook
+code lives IN the hot `op_call`/`op_call_only`/`op_call_ext*` loop, so the whole
+loop is compiled larger (more branches, worse I-cache) even when every callsite is
+interpreter-only. There is no single hot symbol to shrink.
+
+## The REAL fix: keep the hook block COLD for JIT-useless processes
+
+The lever is not cheapening the per-call check -- it is not running the hook block
+at all for a process that never compiles anything. A per-process (or per-Dispatcher)
+`jit_maybe_useful: bool`, checked FIRST in the call opcodes
+(`if self.jit_maybe_useful && !skip { hook }`): a pure message-passing process
+(gen_server -- nothing ever compiles) flips it false after a warmup budget of
+calls-with-zero-compiles, and LLVM can then keep the entire hook block off the hot
+path (one predictable-false bool). A compute process (something compiled) keeps it
+true. The design questions: the flip threshold (calls-with-0-compiles), and whether
+to periodically re-arm (a long-lived gen_server that later runs compute would else
+miss the JIT -- likely re-arm every N calls). This is a dispatch-loop + per-process
+change: codegen-sensitive (the C12-C16 lesson) and needs a QUIET host for a reliable
+A/B (this box is saturated -- absolute numbers are noise, only the interp-vs-jit
+delta on the same box is meaningful). That is the concrete next task for net-
+neutrality.
+
+## (superseded) The earlier part-2 idea: a per-module skip bitmap
 
 The skip determination is permanent per `(module, callee-entry-ip)`. Replace the
 per-call thread-local+RefCell+hash with an O(1), no-hash, no-thread-local read:
