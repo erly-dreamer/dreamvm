@@ -503,6 +503,8 @@ static BS_FLOAT_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/bs_float_match.b
 
 static BS_MATCH_FAIL_RESTORE_BEAM: &[u8] = include_bytes!("../fixtures/bs_match_fail_restore.beam");
 
+static BS_U64_FASTPATH_BEAM: &[u8] = include_bytes!("../fixtures/bs_u64_fastpath.beam");
+
 // ---------------------------------------------------------------------------
 // v0.6 bit-binary chunk 4: type-test and size BIFs on sub-byte BitBinary.
 // Exercises bit_size/1, byte_size/1, and is_binary/1 on Repr::BitBinary
@@ -1841,6 +1843,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "bs_float_match" => BS_FLOAT_MATCH_BEAM,
         // P0 HTTP/2: failed sub-byte bs_match must restore the source binary.
         "bs_match_fail_restore" => BS_MATCH_FAIL_RESTORE_BEAM,
+        // v0.7 perf: u64 fast path for <=64-bit integer field extract/construct.
+        "bs_u64_fastpath" => BS_U64_FASTPATH_BEAM,
         // v0.6 bit-binary chunk 4: type-test + size BIFs on BitBinary.
         "bitstring_predicates" => BITSTRING_PREDICATES_BEAM,
         // v0.6 bit-binary chunk 5: Repr::Binary-consumer audit + decode_hex path.
@@ -2265,6 +2269,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bs_match_fail_restore",
         "bs_skip_utf_test",
         "bs_test_tail2_fixture",
+        "bs_u64_fastpath",
         "c12_sup_gen_server_driver",
         "cfg_reload_cb",
         "cfg_reload_cb_v2",
