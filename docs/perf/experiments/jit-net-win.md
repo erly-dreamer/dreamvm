@@ -160,9 +160,32 @@ distributed cost; a single atomic load recovers it. The layering worry (JIT
 knowledge on `DreamModule`) resolved by making `jit_skip` a neutral
 per-instruction bit array with no JIT-crate types.
 
-Complementary, still open: the "keep the hook block COLD" `jit_maybe_useful` lever
-above removes the hook ENTIRELY for JIT-useless processes -- it stacks on top of
-the cheaper check (bitmap cheapens the check; the bool skips even reaching it).
+### `#[cold]` outlining of the hook helpers: TRIED, net-neutral, NOT kept (2026-07-02)
+
+Follow-on hypothesis: with the skip-bitmap guard now short-circuiting the call
+after warmup, marking `try_jit_local_leaf` / `try_jit_ext_leaf`
+`#[cold] #[inline(never)]` would pull their bodies out of the hot dispatch loop
+(smaller loop -> better I-cache) and cut the residual distributed-bloat regression.
+Built + measured (`ping_pong_bench`, three interleaved batches of 13/15/21 rounds
+vs the no-cold merged binary, interp floor as noise reference). Result: **a wash**
+-- min deltas +33 / -3 / +1 ms, median deltas +19 / -17 / +9 ms across the three
+batches (batches disagree in direction; magnitudes ride the ~1550ms noise floor).
+No reliable win, so REVERTED (measure-first: don't carry an unproven codegen hint;
+LLVM likely already outlines a once-called helper of this size). The residual
+message-passing gap after the skip-bitmap is now ~1-1.5% vs interp -- close to
+net-neutral, and small enough that the remaining lever is the coarse-grained
+const-generic `run<const JIT: bool>` split (a whole hook-free monomorphization),
+not per-call codegen nudges.
+
+The runtime `jit_maybe_useful` bool that would remove the hook ENTIRELY for
+JIT-useless processes was DISPROVED (see the "Runtime cold-hook gate" section --
+the binary "nothing compiled" trigger never fires on mixed workloads that compile
+even one leaf). With that path and the `#[cold]` nudge both exhausted, the only
+remaining net-neutrality lever is the coarse const-generic `run<const JIT: bool>`
+split: two whole dispatch monomorphizations, the `JIT=false` one byte-identical to
+the interp build's hot loop, chosen at a scheduler/process boundary. Bigger, and
+it still faces the discovery problem (which processes run `JIT=false`), but it is
+the only structural way to reach ZERO residual on message-passing.
 
 ### (superseded design notes) the two options considered
 
