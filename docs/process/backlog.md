@@ -237,11 +237,9 @@ fanout 3.89); the mixed-basket cliff numbers are the synthetic saturation
 diagnostic (70x) + single-`+S1` co-load starvation inflating fanout to 96x (not
 a pg-mesh bug -- isolated fanout is 3.89x). The methodology is now DECIDED (ADR
 0023 + `docs/perf/experiments/meter-fix.md`): the gating basket is the real-app
-classes only; synthetic proxies are isolated diagnostics. Both meter-math chunks
-have LANDED (verdict-tooling exclusion + basket recomposition: `saturation` is
-weighted 0 in `MixWeights::default()`, so the mixed driver runs only the 4
-real-app classes and the gate drops weight-0 classes; the fanout 3.9x->96x
-co-load starvation is gone by construction). Remaining work lives in
+classes only; synthetic proxies are isolated diagnostics. With the meter-math
+shipped (`saturation` weighted 0 in `MixWeights::default()`, so the mixed driver
+runs only the 4 real-app classes), the remaining work lives in
 `docs/perf/experiments/meter-fix.md`:
 
 - [ ] Switch attribution sampling from the standalone-aligned-node form to
@@ -250,12 +248,10 @@ co-load starvation is gone by construction). Remaining work lives in
 - [ ] Follow-on (CI hygiene, not the gate): an acceptance-tier N>1 WS-serving
       test so "0 errors at `+S32`" is CI-asserted, not just documented.
 
-The parallel-scaling (R6) program: the [[scheduler-decoupled-delivery]] half
-LANDED (2026-07-01) -- steal-on-idle migration is now DEFAULT ON, compute-parallel
-work scales (flat +S -> 2.3x at +S4). What REMAINS is the SERVING half,
-[[scheduler-socket-pin]] (connection handlers are socket-pinned so serving does not
-yet core-scale) + steal cadence tuning (+S8 regresses). See `docs/perf/status.md`
-+ `branches.md`.
+The parallel-scaling (R6) program: with the compute half shipped (steal-on-idle
+migration, DEFAULT ON), what REMAINS is the SERVING half -- [[scheduler-socket-pin]]
+(connection handlers are socket-pinned, so serving does not yet core-scale). See
+`docs/perf/status.md`.
 
 ## Substrate / scheduler readiness
 
@@ -1533,20 +1529,19 @@ Lands only if `docs/stewardship/performance-bar.md` measurement
 says it does. "We might need this someday" is not a trigger.
 
 - **JIT Tier 2** (type-specialized dispatch) + `dreamvm-types`
-  lattice consumer. **DECIDED: DEFER, substrate-first (ADR 0017).**
-  The bar is MEASURED (4/5 workloads FAIL) and the root cause is the
-  56-byte boxed `Term` (ADR 0013), which the substrate program
-  (narrow-`Term`, multi-scheduler ADR 0014, dispatch-loop) attacks
-  directly -- a layer below the JIT. Decisive evidence (ADR 0017): C
-  BEAM's own JIT (BeamAsm) is a template/copy-patch JIT that buys ~2x
-  over the OTP interpreter; DREAM's gap is 17x-1500x, so it is a
-  representation cost, not a missing JIT, and a template JIT cannot
-  close it. Tier 2 is NOT pursued until the substrate wins land and the
-  bar is RE-MEASURED under the multi-scheduler daemon; it triggers only
-  if a workload still misses 1.5x *and* the residual is
-  dispatch-attributable (not GC/alloc/message-passing/scheduling, which
-  Tier 2 does not fix). Full reasoning + trigger + Tier 2 definition in
-  ADR 0017; `docs/crates/dreamvm-jit-cranelift.md` + `dreamvm-types.md`.
+  lattice consumer. **ACTIVE** -- the ADR-0017 defer condition
+  (substrate-first) is now MET: narrow-`Term` shipped, and Tier-2
+  increments 1-3 have landed (fixnum `+`/`-`/`*` + `<`/`>=` comparison
+  guards specialize to inline native ops over the tagged word). The old
+  "17x-1500x gap = representation cost, a template JIT can't close it"
+  reasoning is superseded: DREAM's is a SPECIALIZING JIT and it
+  demonstrably helps (compute 1.63x on parscale). The live program is
+  tracked in `docs/perf/experiments/` (jit-tier2, jit-net-win,
+  jit-recursion-deopt), NOT here. Forward remainder for the default-on
+  decision (`unsafe-jit` as the eventual default): a QUIET-HOST net-win
+  A/B (message-passing is ~2%, needs confirming off a saturated box;
+  `jit-net-win.md`) + the recursion correctness cliff
+  (`jit-recursion-deopt.md`). See `docs/crates/dreamvm-jit-cranelift.md`.
 - **JIT y_stack model port** -- only if JIT grows cross-catch
   unwinding.
 - **JIT readiness sequencing (current state -> Gate-2).** The Tier 1
@@ -1601,63 +1596,27 @@ says it does. "We might need this someday" is not a trigger.
   NO-GO (`docs/design/threaded-dispatch-feasibility.md`), so the ADR-0018
   interpreter dispatch levers are now exhausted -- the residual is a Gate-2
   design decision, not a fresh lever.
-- **Superinstruction dispatch-encoding lever (ADR 0018, encoding axis) --
-  ATTEMPTED, REVERTED, CODEGEN-BOUND NO-WIN (2026-06-14).** ADR 0018's
-  highest-priority interpreter dispatch lever. Pair-frequency analysis (a
-  throwaway thread-local adjacent-opcode-pair profiler over the real
-  fib(28) and list_walk(2000) `.beam` fixtures driven through
-  `call_function_with_policy`) found the dominant fusable pair on the
-  compute-bound path is **`move; move`** (~9.1% of fib's adjacent pairs;
-  `move` singles ~18.2% of all fib dispatches -- the OTP compiler emits
-  back-to-back arg-shuffle moves before every recursive `call`, e.g. fib's
-  `move X0,Y0; move X1,X0`). Markers (`Label` ~18.2% + `Line` ~4.5%) are
-  even more frequent but are metadata no-ops whose fusion would touch
-  reduction accounting, out of a pure-encoding lane. Implemented the fusion
-  as an **in-dispatch lookahead** inside `op_move` (no new IR enum variant,
-  so no out-of-scope `dreamvm-ir` edit): after a `move`, peek the next
-  instruction and, if it is also a `move`, execute it in the same dispatch
-  turn (charging its reduction so `fcalls` stays bit-identical). It worked
-  *by construction* -- the profiler confirmed fib's total dispatches fell
-  11.31M -> 10.28M (~9.1%) and every `move->move` pair collapsed -- and all
-  behaviour suites stayed green (interp 300 + oracle 2; sched; dreamvm 64;
-  both flip states; real `.beam` C-BEAM oracles = the ADR-0008
-  behaviour-preservation proof). **But wall-clock REGRESSED the headline
-  fib bench under `--features unsafe-arena`: fib28 +8% to +19.5%
-  (p<0.05, reproduced)**, while list_walk improved ~7%. An `if let`
-  pair-only variant regressed fib even harder. This is the same
-  irreducible inlined-hot-loop codegen sensitivity documented for C12/C13
-  and the boxed-`Result` attempt: `op_move` is inlined into `run`'s ~70 KB
-  hot loop, and the added lookahead branch perturbs LLVM's layout of the
-  call-bound path by more than the saved dispatches buy back. A 9.1%
-  dispatch-count REDUCTION produced a wall-clock LOSS. Per the lane's
-  measure-driven discipline (no-win => revert), the working tree was
-  restored byte-identical to baseline. **Lesson:** dispatch-count is not a
-  proxy for wall-clock in this codegen-fragile loop; the encoding axis is
-  closed for the interpreter. switch->threaded dispatch (`become`/`musttail`)
-  -- the one remaining ADR-0018 lever that could restructure the loop itself --
-  was then probed and ruled NO-GO (nightly-only + compiler-crash-flagged AND
-  measured ~1.4-1.8x slower on DREAM's `&mut Dispatcher` shape;
-  `docs/design/threaded-dispatch-feasibility.md`). With the encoding axis
-  closed and threaded dispatch NO-GO, the v0.6-scoped interpreter dispatch
-  levers are EXHAUSTED -- the residual is the Gate-2 design decision (reframe
-  vs re-architect; the Gate-2 escalation, ADR 0019/0020). Full write-up:
-  `docs/crates/dreamvm-interp.md` ("Superinstruction encoding lever").
+- **Interpreter dispatch encoding axis -- CLOSED, do NOT re-attempt.** The two
+  ADR-0018 encoding levers are both ruled out: superinstruction fusion (`move;move`
+  in-dispatch lookahead) cut fib dispatch-count 9.1% but REGRESSED wall-clock (+8%
+  to +19.5%, reproduced) -- the same codegen-fragility as C12/C13 (`op_move` inlined
+  into `run`'s ~70 KB hot loop; a dispatch-count drop is not a wall-clock proxy
+  here); and switch->threaded dispatch (`become`/`musttail`) is NO-GO (nightly-only,
+  compiler-crash-flagged, ~1.4-1.8x slower on the `&mut Dispatcher` shape). So the
+  interpreter dispatch lever is exhausted; the closer is the JIT. Full write-ups:
+  `docs/crates/dreamvm-interp.md` + `docs/design/threaded-dispatch-feasibility.md`.
 - **JIT reduction accounting (Tier 1)** -- correctness item
   (currently 0 reductions = JIT can spin infinitely). **IN, not
   CONTINGENT** despite living in JIT scope.
 - **JIT `BifReturn::Trap` shim correctness** -- correctness; same.
   **IN.**
-- **X-register file scale / per-process memory floor -- LEVER DE-TRIGGERED
-  (no longer footprint-justified).** The per-proc RSS gap was paid down from
-  ~174 kB to ~4.0 kB (~70x -> ~1.7x C BEAM) by sharing the global `BifTable`
-  via `Arc` (was a ~126 kB per-process deep clone) plus lazy X-bank allocation
-  (initial 16 slots, grow on demand, capped at 1024). The remaining (heavier)
-  OTP-faithful lever -- a scheduler-shared X-register array save/restored at
-  the park/resume context switch (OTP's `ErtsSchedulerData.x_reg_array` /
-  `arg_reg`) -- and narrow-`Term` NaN-boxing stay available, but the trigger
-  is now the spawn-TIME axis (ring), NOT memory: at ~4.0 kB/proc (~40 MB at
-  10k procs, well below the 32 kB floor estimate) the footprint case is gone.
-  Authoritative measurement: `docs/perf/status.md`.
+- **X-register file scale / per-process memory floor -- DE-TRIGGERED on memory.**
+  Per-proc RSS is ~4.0 kB (~1.7x C BEAM), below the 32 kB floor estimate, so the
+  footprint case is closed (measurement: `docs/perf/status.md`). The heavier
+  OTP-faithful lever (a scheduler-shared X-register array save/restored at the
+  park/resume context switch, OTP's `ErtsSchedulerData.x_reg_array`) + narrow-`Term`
+  NaN-boxing stay AVAILABLE, but the trigger is now the spawn-TIME axis (ring), not
+  memory.
 - **CATree ETS backend.** Trigger: concurrent ETS contention
   appears under multi-scheduler.
 - **Lock-free atom-table read path** (hazard-pointer). Trigger:
@@ -1722,24 +1681,15 @@ perf-rig work that still gates CONTINGENT triggers:
   correctness is already proven by the regression test + erly's OTP
   differential; this is the live-peer-rig leg).
 
-- **Dist small-msg throughput -- straddle reframed, lever measured +
-  rejected (2026-06-14).** The small leg is NOT a stable ~1.6x miss: a
-  re-measurement put C/D at 1.18x-1.77x, median ~1.45-1.47x,
-  host-noise-dominated (sibling load) -- on the bar boundary, not below
-  it. The intuitive "per-message encode/copy" lever was implemented on
-  the erly branch `perf-dist-small-msg-zerocopy`
-  (`Connection::send_into` eliminating the fresh-Vec-then-copy into
-  `write_buf`, plus a reused inbound read buffer replacing the per-poll
-  4 KiB `BytesMut`; wire bytes byte-identical, erly tests green) and an
-  **interleaved A/B (6 passes each) showed NO movement (C/D 1.47x both)**.
-  The 8-byte RTT is dominated by the async round-trip machinery (oneshot
-  channel-hop + `select!` driver loop + read/write syscall count, p50
-  ~16 us), not encode allocations. `dreamvm-distribution` has no leverage
-  (its `DistTransport` is a pass-through into the erly dist-client stack).
-  The actionable lever is therefore ERLY-OWNED (async RTT path) -- routed
-  below; the zero-copy cleanup is preserved on its branch but not merged
-  (it does not move this bar). See
-  `docs/perf/status.md` Section 4.
+- **Dist small-msg throughput -- the actionable lever is ERLY-OWNED (async RTT
+  path).** The small leg is on the bar boundary (median ~1.45-1.47x,
+  host-noise-dominated), not below it. The DREAM-side "per-message encode/copy"
+  lever was measured + REJECTED (an interleaved A/B showed NO movement): the 8-byte
+  RTT is dominated by the async round-trip machinery (oneshot channel-hop + `select!`
+  driver loop + syscall count, p50 ~16 us), not encode allocations, and
+  `dreamvm-distribution` is a pass-through into the erly dist-client stack. So do
+  NOT re-attempt DREAM-side; the lever lives on the erly async RTT path (routed
+  below). See `docs/perf/status.md` Section 4.
 
 - **Phoenix-under-load load rig** (Class-1) -- blocks the HAMT large-map
   trigger + the X-register-scale trigger + the Class-1 bar. Specified in
@@ -1748,8 +1698,8 @@ perf-rig work that still gates CONTINGENT triggers:
   resource-guard discipline -- `systemd-run MemoryMax` + bounded counts +
   timeouts, because the dispatch cliff makes heavy runs a box-killing
   runaway risk). A standalone release-readiness-walk script, not
-  `just preflight`. **BUILT + DEEPENED 2026-06-14** -- the rig exists
-  (`scripts/perf-phoenix-liveview-load.sh`, 4 modes) and the numbers are in.
+  `just preflight`. The rig exists (`scripts/perf-phoenix-liveview-load.sh`,
+  4 modes); use it for the owed quiet-host re-runs.
 
 - **Class-1 SATURATION lever -- the dominant new Gate-2 application FAIL
   (2026-06-14).** The deepened Class-1 rig's `saturation` mode (a pipeline
@@ -1785,9 +1735,7 @@ perf-rig work that still gates CONTINGENT triggers:
   measures the share-eligible fan-out shape (crate-source, not docs).
 - **Class-1 measurement gaps (rig follow-ups).** browser render has no
   headless browser; cross-node fan-out/presence is measured single-node only.
-  Each is a rig-extension, not a Gate-2 lever. (The Tracker `down_replicas/1`
-  heartbeat crash that previously blocked presence churn was the cross-module
-  HO-BIF tail-call dispatch bug, fixed 2026-06-14, guarded by the `cross_module_ho_fun` regression test.)
+  Each is a rig-extension, not a Gate-2 lever.
 
 ---
 
