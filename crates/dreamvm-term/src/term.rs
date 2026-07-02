@@ -1123,7 +1123,9 @@ impl Term {
     /// materialise extracted sub-binaries.
     #[inline]
     pub fn binary(bytes: Vec<u8>) -> Term {
-        Term::from_boxed(Boxed::Binary(bytes))
+        // arc B: `Vec<u8>` -> `Arc<[u8]>` (one copy at construction, where the
+        // bytes already arrive owned); every subsequent op shares the `Arc`.
+        Term::from_boxed(Boxed::Binary(bytes.into()))
     }
 
     /// Construct a bitstring `Term` from a bit-granular view, demoting to the
@@ -1157,7 +1159,15 @@ impl Term {
         if bit_offset.is_multiple_of(8) && bit_len.is_multiple_of(8) {
             let start = (bit_offset / 8) as usize;
             let end = start + (bit_len / 8) as usize;
-            Term::from_boxed(Boxed::Binary(data[start..end].to_vec()))
+            // arc B (B-1): still one copy of the sub-slice for parity; when the
+            // slice is the WHOLE binary we can share `data` directly (zero copy).
+            // The general offset-sharing byte-aligned sub-binary is B-2.
+            let bytes: Arc<[u8]> = if start == 0 && end == data.len() {
+                data
+            } else {
+                Arc::from(&data[start..end])
+            };
+            Term::from_boxed(Boxed::Binary(bytes))
         } else {
             Term::from_boxed(Boxed::BitBinary(BitBinary::new(data, bit_offset, bit_len)))
         }
@@ -2284,7 +2294,7 @@ mod display_tests {
         Term::from_boxed(Boxed::Tuple(elems.into()))
     }
     fn binary(bytes: Vec<u8>) -> Term {
-        Term::from_boxed(Boxed::Binary(bytes))
+        Term::from_boxed(Boxed::Binary(bytes.into()))
     }
 
     fn display(t: &Term) -> String {

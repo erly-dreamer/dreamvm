@@ -77,6 +77,8 @@
 //! cons/box dealloc paths, the `mem::forget` ownership dance in the iterative
 //! Drop).
 
+use std::sync::Arc;
+
 use num_bigint::BigInt as NumBigInt;
 
 use crate::bit_binary::BitBinary;
@@ -188,8 +190,14 @@ pub(crate) enum Boxed {
     Map(SortedMap),
     /// A large (HAMT) map (> 32 entries).
     HamtMap(imbl::HashMap<Term, Term>),
-    /// A whole-byte binary.
-    Binary(Vec<u8>),
+    /// A whole-byte binary. `Arc<[u8]>` backing (arc B): the bytes are
+    /// atomically refcounted, so sub-binaries, the match context, and a
+    /// cross-process/cross-scheduler `deep_copy` all SHARE them (an Arc bump)
+    /// instead of copying -- the `BitBinary` sibling already models this. The
+    /// atomic refcount is also what lets the `Boxed` WRAPPER eventually become
+    /// non-atomic (arc A): the shared-cross-thread cost lives on this inner
+    /// `Arc<[u8]>`, not the wrapper. See `docs/perf/experiments/arc-b-refc-binaries.md`.
+    Binary(Arc<[u8]>),
     /// A sub-byte bitstring.
     BitBinary(BitBinary),
     /// An internal binary match context (transient interpreter value).
@@ -980,6 +988,7 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
                 Boxed::Map(sm) => ReprView::Map(sm),
                 Boxed::HamtMap(hamt) => ReprView::HamtMap(hamt),
                 Boxed::Binary(bytes) => ReprView::Binary(bytes),
+                // ^ `&Arc<[u8]>` coerces to `&[u8]` (Deref) -- read sites unchanged.
                 Boxed::BitBinary(bb) => ReprView::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprView::MatchContext(c),
             }
@@ -1253,7 +1262,11 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
                 Boxed::Tuple(elems) => ReprOwned::Tuple(elems.into_vec()),
                 Boxed::Map(sm) => ReprOwned::Map(sm),
                 Boxed::HamtMap(hamt) => ReprOwned::HamtMap(hamt),
-                Boxed::Binary(bytes) => ReprOwned::Binary(bytes),
+                // arc B: `ReprOwned` is the OWNED-`Vec` edge (phash2/checksum/
+                // binary_builder consume owned bytes), so materialise a `Vec` from
+                // the shared `Arc<[u8]>` here -- a copy, but only on the owned path;
+                // the zero-copy wins are on the `ReprView(&[u8])` + match-context paths.
+                Boxed::Binary(bytes) => ReprOwned::Binary(bytes.to_vec()),
                 Boxed::BitBinary(bb) => ReprOwned::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprOwned::MatchContext(c),
             }
@@ -1445,7 +1458,11 @@ mod tests {
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[test]
     fn deep_copy_shares_large_binary_copies_small() {
-        // Small (<= ONHEAP_BINARY_LIMIT): copied inline into a fresh box.
+        // Small (<= ONHEAP_BINARY_LIMIT): a FRESH OUTER box, but arc B shares the
+        // inner `Arc<[u8]>` bytes (a refcount bump) rather than byte-copying them.
+        // Byte-equal, and the OUTER box is independent (distinct word, source outer
+        // strong-count unchanged) -- so it still lands in the dest arena as its own
+        // collectable box; only the immutable bytes alias.
         let small = Term::binary(vec![0xABu8; ONHEAP_BINARY_LIMIT]);
         let small_src_w = small.raw_word();
         let small_copy = Term::from_raw_word(deep_copy_word(small_src_w));
@@ -1453,12 +1470,12 @@ mod tests {
         assert_ne!(
             small_copy.raw_word(),
             small_src_w,
-            "small binary is a fresh, independent box (not shared)"
+            "small binary is a fresh, independent OUTER box (distinct word)"
         );
         assert_eq!(
             boxed_strong_count(small_src_w),
             1,
-            "small binary source is not shared by the copy"
+            "small binary source's OUTER box is not shared by the copy"
         );
 
         // Large (> ONHEAP_BINARY_LIMIT): shared via an Arc refcount bump.

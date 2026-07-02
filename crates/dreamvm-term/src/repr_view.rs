@@ -46,6 +46,8 @@
 //! arm by-reference today is the honest shim over N0 and the exact shape
 //! step 3 renames onto.
 
+use std::sync::Arc;
+
 use num_bigint::BigInt as NumBigInt;
 
 use crate::bit_binary::BitBinary;
@@ -148,8 +150,12 @@ pub enum ReprViewMut<'a> {
     Nil,
     /// A cons cell (`Repr::Cons`): head (CAR) and tail (CDR) mutably borrowed.
     Cons(&'a mut Term, &'a mut Term),
-    /// A whole-byte binary (`Repr::Binary`), mutably borrowed.
-    Binary(&'a mut Vec<u8>),
+    /// A whole-byte binary (`Repr::Binary`), mutably borrowed. arc B: the
+    /// backing is a SHARED `Arc<[u8]>`, so this yields `&mut Arc<[u8]>` (rebind
+    /// the whole handle, not the immutable bytes). No consumer mutates a binary
+    /// through this arm -- binaries are immutable; it exists only for view_mut
+    /// exhaustiveness.
+    Binary(&'a mut Arc<[u8]>),
     /// A sub-byte bitstring (`Repr::BitBinary`), mutably borrowed.
     BitBinary(&'a mut BitBinary),
     /// The internal non-value sentinel (`Repr::NonValue`).
@@ -263,7 +269,7 @@ impl Term {
             ReprOwned::HamtMap(hamt) => Term::from_boxed(Boxed::HamtMap(hamt)),
             ReprOwned::Nil => Term::nil(),
             ReprOwned::Cons(head, tail) => Term::cons(head, tail),
-            ReprOwned::Binary(bytes) => Term::from_boxed(Boxed::Binary(bytes)),
+            ReprOwned::Binary(bytes) => Term::from_boxed(Boxed::Binary(bytes.into())),
             ReprOwned::BitBinary(bb) => Term::from_boxed(Boxed::BitBinary(bb)),
             ReprOwned::NonValue => Term::NON_VALUE,
             ReprOwned::MatchContext(c) => Term::from_boxed(Boxed::MatchContext(c)),
