@@ -86,3 +86,34 @@ alloc costs; this removes the per-TERM-OPERATION refcount RMW, the last big
 data-model cluster on the safe path. It is independent of the JIT (the other big
 dispatch lever, an unsafe-path feature gate). Large, multi-week,
 correctness-critical -- a dedicated effort, driven by the term benches.
+
+## BLOCKER found 2026-07-02 (refines the design): entangled with arc B (binary sharing)
+
+A blanket `Arc<Boxed>` -> non-atomic `Rc<Boxed>` in `tagged.rs` (the 5 boxed
+refcount sites: `boxed_alloc` 335 / `boxed_take` 495 / `boxed_drop` 538 /
+`boxed_clone_word` 574 / `boxed_strong_count` 619) is NOT sound as-is, because
+**`deep_copy_word` SHARES a large binary's `Arc<Boxed>` across the copy**
+(`tagged.rs:1439`, the >64B zero-copy optimization) -- and if that copy crosses to
+another scheduler thread, a non-atomic `Rc` refcount would be RMW'd by two threads
+= a data race. So the refcount atomicity is load-bearing for exactly the
+large-binary cross-thread share.
+
+Three ways forward (the design decision the dedicated effort must make FIRST):
+1. **arc-B first (clean):** give `Boxed::Binary` a separate `Arc<[u8]>` backing
+   (the refc-binary lever), so the BYTES carry their own atomic refcount shareable
+   cross-thread, and the `Boxed` WRAPPER becomes non-atomic `Rc`. deep_copy_word
+   then shares the `Arc<[u8]>` (atomic, safe) inside a fresh `Rc<Boxed>`. This
+   decouples the two and is the right end state, but it means doing arc B first.
+2. **Copy large binaries in deep_copy_word (simple, has a regression):** drop the
+   large-binary zero-copy share; always copy. Makes `Boxed` fully `Rc`-able, but
+   regresses large-binary cross-PROCESS message passing (measure against the http
+   exit-criterion class before accepting).
+3. **Confirm deep_copy_word is intra-thread-only** and cross-SCHEDULER sends detach
+   to off-heap Box-RAII (no shared refcount): then the share is same-thread and
+   `Rc` is sound with no change. NEEDS VERIFYING (the cross_sched send copy path):
+   if the mailbox-to-sibling path uses `OffHeapTerm::detach` rather than
+   `deep_copy_word`, option 3 holds and the conversion is safe. Start here.
+
+Takeaway: arc A and arc B are coupled through the large-binary share; the effort
+must resolve that coupling (option 3 verification, else option 1) before the
+5-site Arc->Rc conversion. This is the concrete first task of the dedicated effort.
