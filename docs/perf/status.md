@@ -57,16 +57,19 @@ Boxed-term clone/drop no longer pays an atomic `Arc` RMW for PROCESS-LOCAL boxes
 
 ## The JIT default-on question (`experiments/jit-net-win.md`) -- 2026-07-02
 
-`unsafe-jit` is the INTENDED default once proven a net win. Measured (built
-`--features unsafe-jit`, A/B vs the interpreter, min-of-3 on this saturated box):
-**compute 1.63x FASTER (robust; parscale 4619->2829), message-passing ~2% slower
-(gen_server 3652->3722 -- the scary -17% from a single run was contention NOISE).**
-So the JIT may already be net-positive on any workload with meaningful compute. The
-`call_ext` JIT skip-cache landed (part 1; the ext path had no skip cache). A
-per-process cold-hook gate was DISPROVED (never fires -- real workloads compile at
-least one leaf) and a per-module skip bitmap rejected (the local hook is only 1.15%).
-The real gate to the default flip: a QUIET-HOST A/B (this box's ~3% jitter can't
-resolve the ~2% delta) + the recursion correctness cliff (`jit-recursion-deopt.md`).
+`unsafe-jit` is the INTENDED default once proven a net win. DEFINITIVE quiet-box A/B
+(7-round min+median, both binaries incl. arc-A): **compute 1.64x FASTER (robust;
+parscale 4526->2753), but message-passing ~5-7% SLOWER (pingpong 1683->1803, gen_server
+3549->3722) -- REAL and consistent, NOT noise** (an earlier min-of-3 on a saturated box
+caught a lucky JIT run and read "~2%"). So the JIT is NOT a uniform net win: it CANNOT
+default on without eliminating the per-call hook overhead on message-passing. That
+overhead is DISTRIBUTED dispatch-loop bloat (the `cfg(unsafe-jit)` hook code in the hot
+`op_call*` loop -- profiled, no single hot symbol), which a RUNTIME gate can't remove
+(a per-process cold-hook gate was implemented + DISPROVED -- mixed workloads compile
+>=1 leaf). The default-on blocker is therefore a STRUCTURAL dispatch change (a
+JIT-vs-plain loop monomorphization selected per-process, with the leaf-discovery
+problem to solve) + the recursion correctness cliff (`jit-recursion-deopt.md`). The
+`call_ext` skip-cache landed (part 1). Full map: `experiments/jit-net-win.md`.
 
 ## Compute microbenches (`perf-throughput.sh`) -- DIAGNOSTICS, not v0.6 gates
 
