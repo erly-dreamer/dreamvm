@@ -3776,7 +3776,8 @@ impl ProcessTable {
             // must pop it there); DREAM's trap-slot design means the message
             // must reach exactly one destination: either the slot (matched
             // waiter) or the mailbox (unmatched / legacy path).
-            if let ReprView::Tuple(fields) = msg.view()
+            if !proc.io_reply_waiters.is_empty()
+                && let ReprView::Tuple(fields) = msg.view()
                 && fields.len() == 3
                 && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply")
                 && let ReprView::Ref(reply_as_ref) = fields[1].view()
