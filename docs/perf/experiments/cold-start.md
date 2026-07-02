@@ -36,11 +36,43 @@ don't touch:
    fixed + bundled (embedded-otp); cache the lowered IR so each cold start skips
    loader+lowering. Cheaper than (2), narrower.
 
+## perf attribution -- LANDED 2026-07-02 (refines the "all dispatch" hypothesis)
+
+`perf` now works in-sandbox (`task-clock:u` user-space sampling; see
+`../investigate-later.md`), so the attribution chunk (S) has real data -- and it
+partly CORRECTS the "essentially ALL the cost is boot bytecode on the switch
+interpreter" claim above. A flat profile of a noop escript boot (`main(_) -> ok`,
+~0.5s wall, single-threaded) shows the module LOAD pipeline is a large share, not
+just init-bytecode dispatch:
+
+- **zlib `inflate` ~12%** -- decompressing the embedded-OTP `.beam` bytes from the
+  bundle zip, per module. (The zip *central-directory* re-parse was already fixed;
+  this is the per-entry inflate, still paid.)
+- **BEAM disassembly ~10%** -- `erly_beam_disasm::decode::disassemble` (4.6%) +
+  `Cursor::decode_operand` (3.9%) + `resolve_instruction` (1.2%).
+- **malloc/free/memcpy churn ~15%** (libc) -- per-module allocation during load.
+- **atom interning ~4%** (`intern_in_tenant` + SipHash), **IR lowering ~3%**
+  (`lower_instruction_into` + `check_label_refs`), **MD5 ~2%** (module version
+  hash), **ETF literal decode ~1%**.
+- Only a modest slice is `Dispatcher::run` (~2.7%) -- the actual boot init bytecode.
+
+So for a SHORT invocation the dominant cost is loading+lowering the ~150
+boot-script modules (inflate -> disasm -> lower -> intern -> md5), single-threaded,
+NOT interpreter dispatch. This re-ranks the levers: **lever 3 (pre-lowered IR
+cache) now looks like the best cost/complexity** -- it skips disasm (~10%) +
+lowering (~3%) + much of the intern/md5, and pairs naturally with the embedded-OTP
+bundle (the boot `.beam` set is fixed + shipped, so its lowered IR can be prebaked
+into the binary). The inflate ~12% is a separate, cheaper knob: shipping the
+embedded boot `.beam` set STORED (uncompressed) instead of DEFLATE trades binary
+size for the whole inflate cost. (Motivated by a user observing "100% of one core"
+-- confirmed to be this single-threaded boot dominating short runs, NOT a
+parallel-scaling bug: heavy parallel work uses ~28 of 32 cores by default.)
+
 ## Sub-chunks
 
-- **(S)** attribution: instrument `BootExecutor` to time per-directive
-  (`primLoad` vs `kernelProcess` vs `apply`) -- know the load/lower share vs the
-  init-bytecode share before choosing a lever.
+- **(S)** attribution: DONE via `perf` (above). A per-directive `BootExecutor`
+  timer would still separate the escript-runtime load from the kernel boot, but
+  the load-vs-dispatch split is now known: load pipeline dominates.
 - **(M)** pre-lowered boot-module IR cache (lever 3); criterion `kernel_boot_to_ready`.
 - **(M)** lazy `primLoad` for non-critical-path modules (lever 1); differential
   vs OTP boot order + the `phase3_otp_ac_kernelprocess_boot` test.
