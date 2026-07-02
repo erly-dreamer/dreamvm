@@ -57,9 +57,14 @@ Related:
 
 ### 1.1 What DREAM has today
 
-DREAM's binary value is `Repr::Binary(Vec<u8>)` -- a single owned,
-byte-granular buffer (`crates/dreamvm-term/src/term.rs`, the `Binary`
-variant). There is **no** sub-binary, no bit offset, no bit length, no
+DREAM's binary value is `Repr::Binary(Arc<[u8]>)` (arc B, 2026-07-02; was
+`Vec<u8>` at the time this doc was written) -- a byte-granular buffer refc-shared
+across process copies (`crates/dreamvm-term/src/term.rs`, the `Binary` variant).
+Sub-byte bitstrings are `Repr::BitBinary` (also `Arc<[u8]>` + bit offset/len, chunks
+1-5 landed -- see the Status note above). The 1.x baseline below is the PRE-BitBinary,
+PRE-arc-B snapshot; for current state see `docs/crates/dreamvm-term.md` +
+`docs/perf/experiments/arc-b-refc-binaries.md`. There was **no** sub-binary, no bit
+offset, no bit length, no
 sharing of backing storage between binaries, and no refcount: every
 binary owns its bytes outright.
 

@@ -579,12 +579,19 @@ precisely.
 
 ### 3.4 Binaries and large terms
 
-Boxed binaries (`Boxed::Binary(Vec<u8>)`) and `BitBinary` (Arc-backed) are
-**not** cons cells; they keep RAII-`Box` ownership (section 4.4) and are not
-relocated. OTP's ProcBin (large ref-counted binaries) are similarly off-heap
-and non-moving; DREAM's Arc-backed `BitBinary` / `Resource` are the analogue
-and need no copying-collector change -- the collector traces *through* a binary-
-holding tuple to find cons cells but leaves the binary box where it is.
+Boxed binaries (`Boxed::Binary(Arc<[u8]>)` since arc B, 2026-07-02; was `Vec<u8>`)
+and `BitBinary` (also `Arc<[u8]>`) are **not** cons cells; they are not relocated.
+OTP's ProcBin (large ref-counted binaries) are similarly off-heap and non-moving;
+DREAM's `Arc<[u8]>`-backed binaries / `BitBinary` / `Resource` are the analogue and
+need no copying-collector change -- the collector traces *through* a binary-holding
+tuple to find cons cells but leaves the binary box where it is.
+
+> **arc A (2026-07-02) is transparent to the collector.** The per-box refcount kind
+> (non-atomic `Rc` for process-local boxes, atomic `Arc` for shared -- module
+> literals / off-heap) is recovered from a word bit inside `clone_word`/`drop_word`/
+> `boxed_take`/`boxed_strong_count`, which the collector already routes through, so
+> the copying/refcount logic here is unchanged. See
+> `docs/perf/experiments/arc-a-refcount.md`.
 
 ---
 
