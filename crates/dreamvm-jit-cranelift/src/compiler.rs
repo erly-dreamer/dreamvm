@@ -987,8 +987,10 @@ fn emit_instrs(
             deopt_block
         };
         match instr {
-            // No-ops.
-            Instruction::Line { .. } | Instruction::TestHeap { .. } | Instruction::Trim { .. } => {}
+            // No-ops. (`Trim` is NOT here: it renumbers Y registers in the
+            // interpreter, which no shim models -- `unsupported_name` rejects
+            // any trimming region, so it can never reach the emitter.)
+            Instruction::Line { .. } | Instruction::TestHeap { .. } => {}
 
             Instruction::Label { n } => {
                 let new_block = state.label_blocks[&(inst_id, *n)];
@@ -3178,11 +3180,23 @@ fn reg_is_y(reg: Register) -> bool {
 ///   deopt guard -- see Fix 1 in the C1 fix-pass.
 fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'static str> {
     match instr {
+        // --- Trim: REJECTED (latent Y-renumbering divergence) ---
+        // The interpreter's `op_trim` LOWERS `y_top` by N, renumbering old
+        // Y(N..) as the new Y(0..). The JIT lowered `Trim` as a no-op (it never
+        // touches `y_len`), so in any region that Trims and then accesses a
+        // Y register (a `Move` to/from Y, a Y-sourced BIF operand) every
+        // subsequent native Y index is off by N -- silently wrong values, a
+        // BEAM-compat divergence. No shipped shim models the renumbering, so
+        // the sound admission is rejection: a trimming function stays
+        // interpreter-only. (`recursion_admit` already rejects Trim for the
+        // same reason; this closes the LEAF/inline path.) Found during the
+        // recursion-unwind Y-depth work, 2026-07-02.
+        Instruction::Trim { .. } => Some("Trim-y-renumber"),
+
         // Supported at Tier 1 with no Y-register restrictions:
         Instruction::Label { .. }
         | Instruction::Line { .. }
         | Instruction::TestHeap { .. }
-        | Instruction::Trim { .. }
         | Instruction::FuncInfo { .. }
         | Instruction::Return
         | Instruction::Move { .. }     // emit_move handles all Y-reg combos
@@ -4617,6 +4631,94 @@ mod tests {
             ),
             Err("Bif1-pdict"),
             "a leaf calling erlang:get/1 must stay interpreter-only (pdict intercept)"
+        );
+    }
+
+    /// `Trim` renumbers Y registers in the interpreter (`op_trim` lowers
+    /// `y_top` by N so old Y(N..) becomes new Y(0..)), but the JIT used to
+    /// lower it as a NO-OP -- so a region that trims and then touches a Y
+    /// register read the WRONG slot natively (silent value divergence, a
+    /// BEAM-compat violation). The admission gate must reject any trimming
+    /// region so it stays interpreter-only. Regression for the latent leaf
+    /// mismatch found during the recursion-unwind Y-depth work (2026-07-02).
+    #[test]
+    fn region_gate_rejects_a_trimming_region() {
+        use dreamvm_ir::{LabelOffsets, Operand, Register};
+
+        let atom = |s: &str| AtomIndex::pack(s.parse::<erly_symbols::Atom>().expect("atom"), 1, 0);
+        let m = atom("trimleaf");
+        let f = atom("shifty");
+
+        // shifty/1: allocate 2; Y1=X0; Y0=X0; trim 1; X0=Y0; deallocate 1;
+        // return. Interp: after `trim 1`, Y0 IS the old Y1 -- the no-op JIT
+        // lowering would read the old Y0 instead.
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: m.clone(),
+                function: f.clone(),
+                arity: 1,
+            },
+            Instruction::Label { n: 2 }, // entry
+            Instruction::Allocate {
+                stack_need: 2,
+                live: 1,
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(0)),
+                dst: Register::Y(1),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(0)),
+                dst: Register::Y(0),
+            },
+            Instruction::Trim {
+                words: 1,
+                remaining: 1,
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+        ];
+        let mut offsets = LabelOffsets::new();
+        for (i, ins) in instrs.iter().enumerate() {
+            if let Instruction::Label { n } = ins {
+                offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            m,
+            vec![FunctionIr {
+                name: f.clone(),
+                arity: 1,
+                entry: Label(2),
+            }],
+            instrs,
+            offsets,
+        );
+
+        let label_map: HashMap<u32, &FunctionIr> =
+            module.functions.iter().map(|f| (f.entry.0, f)).collect();
+        let head = &module.functions[0];
+        let (s, e) = function_instruction_range(&module, head);
+        let mut stack = vec![(head.name.clone(), head.arity)];
+        let mut budget = usize::MAX;
+        let no_native = HashSet::new();
+        assert_eq!(
+            region_inlinable(
+                &module,
+                &label_map,
+                &module.instructions[s..e],
+                &mut stack,
+                &mut budget,
+                &no_native,
+                &BifTable::new(),
+            ),
+            Err("Trim-y-renumber"),
+            "a trimming region must stay interpreter-only (Y renumbering unmodelled)"
         );
     }
 }
