@@ -154,6 +154,22 @@ directly.
     module (see `docs/crates/dreamvm-interp.md`, "Performance budget").
     First-wins on duplicate `(name, arity)`, matching the prior
     `Iterator::find` semantics.
+  - **`pub fn jit_skip_get(&self, ip: usize) -> bool` / `pub fn
+    jit_skip_mark(&self, ip: usize)`** -- the per-module JIT skip bitmap
+    (a private `jit_skip: OnceLock<Arc<[AtomicBool]>>` field, one bit per
+    instruction). `dreamvm-interp`'s hot call opcodes (`op_call` /
+    `op_call_only` / `op_call_ext`, under `cfg(unsafe-jit)`) mark a call
+    site whose callee the leaf JIT declared `InterpreterOnly`, then skip the
+    compile-attempt prelude on every later call to it via `jit_skip_get`
+    (one relaxed atomic load). The bitmap is lazily allocated on the first
+    `jit_skip_mark` (empty/untouched in non-JIT builds -- the marks only
+    fire under `cfg(unsafe-jit)`) and shared across schedulers; the skip
+    decision is monotone so `Relaxed` ordering suffices. A plain data field
+    (no dependency on the JIT crate -- `dreamvm-ir` is a foundation crate);
+    a stale flag after code reload just denies the JIT to a function, which
+    the interpreter runs correctly. Replaces the interpreter's former
+    thread-local `RefCell<HashSet<(module_ptr, ip)>>+FxHash` skip cache
+    (2026-07-02; see `docs/perf/experiments/jit-net-win.md`).
 
 - **`pub struct ModuleMetadata`** -- module reflection metadata populated
   by `lower()` from the Attr/CInf/ExpT chunks. Public fields: `exports:

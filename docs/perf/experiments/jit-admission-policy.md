@@ -43,17 +43,23 @@ the S7 A/B's ~2.4x net loss") was WRONG for the CURRENT code. A code map + the
    Distinguishing "cold, ask again" from "never compiles, stop asking" is the
    whole point.
 
-2. **Interp-side skip cache.** A thread-local set of `(module_ptr, target_ip)`
-   sites the JIT has declared `InterpreterOnly`. `op_call`/`op_call_only` consult
-   it BEFORE the prelude, so a confirmed never-JIT callee pays one set lookup per
-   call instead of the whole round trip. Behaviourally safe by construction --
-   skipping the JIT just runs the interpreter, so even a stale/colliding entry
-   only denies an optimisation, never changes a result.
+2. **Interp-side skip cache.** Call sites the JIT has declared `InterpreterOnly`
+   are recorded so `op_call`/`op_call_only`/`op_call_ext` consult it BEFORE the
+   prelude, so a confirmed never-JIT callee pays one lookup per call instead of
+   the whole round trip. Behaviourally safe by construction -- skipping the JIT
+   just runs the interpreter, so even a stale/colliding entry only denies an
+   optimisation, never changes a result. **(SUPERSEDED 2026-07-02: this was
+   originally a thread-local `RefCell<HashSet<(module_ptr, ip)>>`; now a per-module
+   `DreamModule::jit_skip` `OnceLock<Arc<[AtomicBool]>>` bitmap -- the per-call
+   check is a single relaxed atomic load, no thread-local, no hash. See
+   `experiments/jit-net-win.md`.)**
 
-3. **Fast hasher.** The skip-set lookup is the sole remaining per-call cost on the
-   recursion spine, so the default `SipHash` was itself a measurable residual
-   (fib landed ~80x, not ~70x, with `SipHash`). An inlined FxHash-style hasher
-   (`rustc_hash` construction, no dep) closed it.
+3. **Fast hasher.** *(No longer applicable -- the skip-bitmap has no hash.)* When
+   the skip cache was a hashed set, the `(module_ptr, ip)` probe's default
+   `SipHash` was itself a measurable per-call residual on the recursion spine (fib
+   landed ~80x, not ~70x, with `SipHash`), closed by an inlined FxHash-style hasher.
+   The 2026-07-02 bitmap replaced the whole hashed set with an IP-indexed atomic
+   array, so both the hasher and the hash are gone.
 
 No body-size floor was needed: the disassembly confirmed nothing in fib/sieve is
 compiled at all (all recursive), so "a tiny leaf JIT'd + seam-called" (the other

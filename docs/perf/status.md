@@ -57,19 +57,23 @@ Boxed-term clone/drop no longer pays an atomic `Arc` RMW for PROCESS-LOCAL boxes
 
 ## The JIT default-on question (`experiments/jit-net-win.md`) -- 2026-07-02
 
-`unsafe-jit` is the INTENDED default once proven a net win. DEFINITIVE quiet-box A/B
-(7-round min+median, both binaries incl. arc-A): **compute 1.64x FASTER (robust;
-parscale 4526->2753), but message-passing ~5-7% SLOWER (pingpong 1683->1803, gen_server
-3549->3722) -- REAL and consistent, NOT noise** (an earlier min-of-3 on a saturated box
-caught a lucky JIT run and read "~2%"). So the JIT is NOT a uniform net win: it CANNOT
-default on without eliminating the per-call hook overhead on message-passing. That
-overhead is DISTRIBUTED dispatch-loop bloat (the `cfg(unsafe-jit)` hook code in the hot
-`op_call*` loop -- profiled, no single hot symbol), which a RUNTIME gate can't remove
-(a per-process cold-hook gate was implemented + DISPROVED -- mixed workloads compile
->=1 leaf). The default-on blocker is therefore a STRUCTURAL dispatch change (a
-JIT-vs-plain loop monomorphization selected per-process, with the leaf-discovery
-problem to solve) + the recursion correctness cliff (`jit-recursion-deopt.md`). The
-`call_ext` skip-cache landed (part 1). Full map: `experiments/jit-net-win.md`.
+`unsafe-jit` is the INTENDED default once proven a net win. Quiet-box A/B (both
+binaries incl. arc-A): **compute 1.64x FASTER (robust; parscale 4526->2753); the
+message-passing regression was ~5-7% but is now ~2% after the JIT skip-bitmap
+landed** (per-module `OnceLock<Arc<[AtomicBool]>>` on `DreamModule` -> the per-call
+skip check is one relaxed atomic load, replacing the thread-local
+`RefCell<HashSet>+FxHash`; ~2-3% recovered, 13-round interleaved A/B). **NOTE the
+compute win is LEAF-heavy only:** a fresh snapshot shows `fib` NEUTRAL under the JIT
+(self-recursive -> runs in the interpreter, only leaves compile). The residual ~2%
+message-passing gap is DISTRIBUTED dispatch-loop bloat (`cfg(unsafe-jit)` hook code
+in the hot loop, no single hot symbol); the `#[cold]` outlining nudge was tried +
+measured net-neutral, and a per-process runtime cold-hook gate was DISPROVED (mixed
+workloads compile >=1 leaf). Two levers remain, both large: (1) the **recursion
+deopt cliff** (`jit-recursion-deopt.md`) -- now the #1 JIT lever because it both
+extends the compute win to RECURSIVE code (most real Erlang) AND is the default-on
+correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero the
+~2% (a whole hook-free monomorphization; discovery problem unsolved). Full map:
+`experiments/jit-net-win.md`.
 
 ## Compute microbenches (`perf-throughput.sh`) -- DIAGNOSTICS, not v0.6 gates
 
@@ -98,9 +102,10 @@ never seam-executed) -- fib's `fib/1` and sieve's `sieve/1` + list-comp helper a
 all recursive. The real loss was the per-call ADMISSION round trip (`function_at_ip`
 + `AtomIndex` clone + `Arc::clone` + dynamic dispatch + a `SipHash` cache probe) paid
 on every call to those hot `interpreter_only` functions. Fixed with a three-way hook
-outcome (`Ran` / `NotCompiled` / `InterpreterOnly`) + a thread-local skip cache
-(confirmed-`InterpreterOnly` call sites bypass the prelude) + a fast hasher for the
-skip probe. These ratios are now the interpreter floor and the JIT no longer moves
+outcome (`Ran` / `NotCompiled` / `InterpreterOnly`) + a per-module skip bitmap
+(confirmed-`InterpreterOnly` call sites bypass the prelude via one relaxed atomic
+load; originally a thread-local `RefCell<HashSet>+FxHash`, replaced by the
+`DreamModule::jit_skip` bitmap 2026-07-02). These ratios are now the interpreter floor and the JIT no longer moves
 them the wrong way. Beyond the loop-free non-recursive regions (1.6-3.7x,
 `experiments/jit-s3-inter-function-inlining.md`), **S3b increment 1 has now landed
 (`experiments/jit-s3b.md`): a SELF-TAIL-recursive loop -- the universal BEAM

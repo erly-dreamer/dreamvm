@@ -77,6 +77,18 @@ branch is noise):
   in-range `Mul`, the cross-op unboxed lattice across the S3b backedge) branch
   fresh. Detail: `experiments/jit-tier2.md` "Increment 1".
 
+- **`perf/jit-skip-bitmap` (JIT dispatch net-win).** MERGED to `main` 2026-07-02
+  (branch deleted). Replaced the interpreter's thread-local
+  `RefCell<HashSet<(module_ptr, ip)>>+FxHash` JIT skip cache with a per-module
+  `DreamModule::jit_skip` `OnceLock<Arc<[AtomicBool]>>` bitmap -- the per-call skip
+  check is now one relaxed atomic load. **~2-3% recovered** on message-passing
+  (13-round interleaved quiet-box A/B), cutting the JIT regression from ~5-7% to
+  ~2%. Same branch also carried the **pdict-BIF admission fix** (reject `Bif1`/`Bif2`
+  targeting a pdict `BifRef` so the JIT shim never misroutes `erlang:get/1` etc. --
+  11 misroutes -> 0, found empirically) and an arc-A dead-code gate cleanup.
+  `#[cold]` hook-outlining was tried on top and measured net-neutral -> reverted.
+  Detail: `experiments/jit-net-win.md`.
+
 Five earlier efficiency levers (`ets-keyed-select`, `term-alloc-meter`,
 `binary-match-onecopy`, `ets-info-size`, `instruction-shrink`) also landed in
 `main` 2026-07-01 with their branches deleted. The norm: **delete a perf branch

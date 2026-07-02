@@ -157,14 +157,21 @@ parallel-scaling close (R6 scheduler / process migration) are v0.7. Per ADR
 0020 perf is a REPORT, not a gate, so this does not hold the milestone. The
 standing differential-testing tail is likewise v0.7.
 
-**v0.7 progress (2026-07-01):** the parallel-scaling close LANDED for compute-
+**v0.7 progress (2026-07-02):** the parallel-scaling close LANDED for compute-
 bound work -- steal-on-idle migration is now default ON (flat +S curve -> 2.3x at
-+S4); the serving half (socket-resource migration) remains. The dispatch-ratio
-close advanced -- the JIT S3 program shipped (S3a inlining + scratch-reuse = 1.6-
-3.7x over interp at realistic head sizes, behind `unsafe-jit`, now in CI) but S3
-proved the remaining wall is Tier-1 SHIM execution, so the real close is Tier-2
-(unbox `Term` / kill the shims), the next lever. See `docs/perf/status.md` +
-`branches.md`.
++S4); the serving half (socket-resource migration) landed too (R6 #32). The
+dispatch-ratio close advanced substantially: the JIT S3 program shipped (S3a
+inlining + scratch-reuse, 1.6-3.7x over interp at realistic head sizes, behind
+`unsafe-jit`, in CI), **Tier-2 arithmetic is COMPLETE** (fixnum add/sub/mul + the
+comparison guards specialize to native ops, killing the `shim_bif2` wall S3 flagged),
+and the JIT dispatch **net-win** advanced -- the skip-bitmap cut the message-passing
+regression from ~5-7% to ~2%, near-neutral. Message-passing itself is 2.75x faster
+this cycle (trace-gate + pid-keying + arc-A/B term model). **The remaining JIT lever
+is the recursion deopt cliff** (`docs/perf/experiments/jit-recursion-deopt.md`): the
+JIT compiles only leaves, so recursive code (most real Erlang -- e.g. `fib`) runs
+interpreted and gets no win; closing the cliff both extends the compute win to
+recursive code AND is the correctness gate for `unsafe-jit` default-on. See
+`docs/perf/status.md` + `branches.md` + `experiments/jit-net-win.md`.
 
 The usable, OTP-faithful milestone (ADR 0020): *you can use it, we
 think it should work, maybe not in production yet, but give it a try

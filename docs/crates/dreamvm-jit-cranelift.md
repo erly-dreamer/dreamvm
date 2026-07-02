@@ -106,7 +106,15 @@ namespaces label blocks by inline-instance id, and turns an inlined callee's
 `Return` into a `jump` to the caller's continuation block. Region formation is
 gated by `region_inlinable` (cycle guard against self/mutual recursion, an
 `S3_INLINE_BUDGET` instruction cap, whole-region rejection on any non-inlinable
-op -- no partial regions). Register-transparent: no shim changes (Y-registers
+op -- no partial regions). The rejection set (`unsupported_name`, threaded the
+compiler's `bif_table`) also rejects any `Bif1`/`Bif2` whose `BifRef`
+`is_pdict_bif` (`erlang:get/1`, `erase/1`, `get_keys/1`, `put/2`): those are
+served by `dreamvm-interp`'s process-dictionary intercept, which reads the live
+process pdict, and the `shim_bif1`/`shim_bif2` dispatch has only a `BifTable`
+handle -- compiling one would reach the pdict BIF's misroute stub
+(`error:dream_pdict_misroute`), a JIT-only correctness divergence. Rejecting keeps
+the region interpreter-only, which serves the pdict correctly. (`Bif0` for the
+zero-arg pdict forms and `Bif3` are already rejected; no pdict BIF is a `gcbif`.) Register-transparent: no shim changes (Y-registers
 are top-relative, so a callee's `Allocate`/`Deallocate` nest above the caller's
 frame). Deopt stays whole-region re-run-from-args (S3a keeps the region pure).
 `CallOnly` (tail) and `CallExt` (cross-module) remain deferred. S3a ALONE was a
