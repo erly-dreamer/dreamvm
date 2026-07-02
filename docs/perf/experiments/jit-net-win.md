@@ -363,3 +363,37 @@ Remaining before default-on: the residual attribution above, mutual/general
 recursion (increment 2), and the Tier-2 Y-operand inline load that widens the
 recursion win. This doc is (1)'s scope; the A/B rig is the three escripts in
 `docs/perf/rigs/` plus the `dream run` fixture A/B above.
+
+## Residual attribution round 1 (2026-07-02, frame-pointer perf on pingpong.escript)
+
+Profiled `dreamvm-fp-interp` vs `dreamvm-fp-jit` (both rebuilt with
+`RUSTFLAGS=-Cforce-frame-pointers=yes`, gap reproduces at ~6.8%:
+2228 vs 2380ms median). Findings:
+
+1. **The dispatch loop is EXONERATED -- the const-split did its job.** The
+   dispatcher symbol is equal-or-cheaper in the JIT build (`run_slot` 4.83%
+   interp vs `run` 3.42% jit). The per-call hook theory is dead.
+2. **The whole delta sits on `dreamvm_sched::run_one`: 12.12% -> 15.79%
+   self-time** -- scheduler code with ZERO `cfg(unsafe-jit)` in the crate.
+3. **ProcessImpl-layout hypothesis REFUTED by a probe build** (the four
+   per-process jit fields made unconditional in an otherwise-plain build):
+   wall 2227ms == interp 2231ms, `run_one` 12.56% == 12.12%. The fields are
+   free; do NOT spend time repacking them.
+4. Remaining hypothesis: **inlining/symbol-accounting differences** --
+   `run_one` inlines monomorphized interp code, and the cluster sum
+   (run_one + dispatcher entry) moves 16.95% -> 19.21%, so the extra time is
+   inside what the compiler chose to inline differently under the feature
+   (plausibly the `run_slot::<false>` instantiation being inlined into the
+   caller, plus second-order code-layout effects in a binary that also
+   carries cranelift). NEXT: `perf report --inline` / `perf annotate` diff of
+   `run_one` between the two FP binaries -- instruction-level, not
+   symbol-level. The FP-build recipe + rig is now canonical: rebuild with
+   frame pointers, `perf record -e task-clock:u -g --call-graph fp` on
+   `pingpong.escript 400000`.
+
+Also visible in both profiles (feeding existing queue items, not this lever):
+the `try_fold`/`from_iter` pair ~9% each (residual per-slot drains), vdso
+`clock_gettime` ~3.2-3.6% + `get_system_monitor_snapshot` ~0.9% (the per-slot
+timestamp/observability reads the zeek `observability-active-hooks` doc
+flagged), and `ProcessTable::get`/`get_mut` ~8% combined (the RunningSlot
+slot-join lever).
