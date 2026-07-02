@@ -9,7 +9,26 @@
   gate was implemented + A/B'd + DISPROVED. The real next step is a QUIET-HOST A/B,
   not more code -- the JIT may already be net-positive across a mixed workload.
 
-## The A/B -- single-run (NOISY) vs min-of-3 (this box is saturated)
+## QUIET-BOX A/B 2026-07-02 (definitive -- box had headroom; corrects the "~2% noise" read)
+
+A rigorous 7-round min+median A/B on a QUIET box (both binaries include arc-A) settles it:
+the message-passing regression is REAL and consistent, NOT noise.
+
+| workload | interp (min/med) | unsafe-jit (min/med) | verdict |
+|---|---|---|---|
+| parscale +S1 (compute) | 4526 / 4680 | **2753 / 2793** | **1.64x FASTER (robust)** |
+| pingpong 400K | 1683 / 1696 | 1803 / 1839 | **~7% SLOWER (consistent)** |
+| gen_server:call 300K | 3549 / 3743 | 3722 / 3851 | **~5% SLOWER (consistent)** |
+
+**The earlier "~2% noise, may already be net-positive" read was WRONG** -- it came from a
+min-of-3 on a saturated box that caught a lucky JIT run. On a quiet box with 7 rounds the
+JIT is a CLEAR ~5-7% LOSS on message-passing (the app-latency exit-criterion class) and a
+CLEAR 1.64x WIN on compute. So `unsafe-jit` is NOT a uniform net win: it CANNOT default on
+without eliminating the per-call hook overhead on message-passing (the distributed
+dispatch-loop cost below) -- or a per-workload policy that only engages the JIT for
+compute-heavy processes. This is the settled default-on blocker.
+
+## (superseded) The A/B -- single-run (NOISY) vs min-of-3 (this box is saturated)
 
 | workload | interp | unsafe-jit | single-run verdict | **min-of-3 verdict** |
 |---|---|---|---|---|
