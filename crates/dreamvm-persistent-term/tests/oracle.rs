@@ -609,9 +609,11 @@ fn info0_memory_is_content_proportional_not_flat() {
     let map = expect_term(r);
     let memory = map_memory(&map);
 
-    // Old flat formula for 5 entries: 5 * size_of::<Term>() * 2.
-    // size_of::<Term>() on 64-bit is >= 32 bytes (Repr has many variants),
-    // so old_flat <= 5 * 64 * 2 = 640 bytes.  Use a conservative ceiling.
+    // The discarded flat formula was `count * size_of::<Term>() * 2`. Term is a
+    // packed 8-byte tagged word now (it was mis-assumed >= 32 bytes when this
+    // ceiling was first chosen), so that formula for 5 entries would yield only
+    // 5 * 8 * 2 = 80 bytes. 640 is kept as a deliberately conservative ceiling
+    // that the real content-walking figure must still clear.
     let old_flat_ceiling: i64 = 640;
 
     assert!(
