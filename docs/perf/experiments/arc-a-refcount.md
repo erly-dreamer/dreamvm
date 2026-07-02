@@ -108,12 +108,25 @@ Three ways forward (the design decision the dedicated effort must make FIRST):
    large-binary zero-copy share; always copy. Makes `Boxed` fully `Rc`-able, but
    regresses large-binary cross-PROCESS message passing (measure against the http
    exit-criterion class before accepting).
-3. **Confirm deep_copy_word is intra-thread-only** and cross-SCHEDULER sends detach
-   to off-heap Box-RAII (no shared refcount): then the share is same-thread and
-   `Rc` is sound with no change. NEEDS VERIFYING (the cross_sched send copy path):
-   if the mailbox-to-sibling path uses `OffHeapTerm::detach` rather than
-   `deep_copy_word`, option 3 holds and the conversion is safe. Start here.
+3. **Confirm deep_copy_word is intra-thread-only** -- **VERIFIED FALSE 2026-07-02,
+   this option is CLOSED.** `deep_copy_word` IS the cross-process / ETS /
+   cross-scheduler copy path (`gc/src/collector.rs:1998`; `Term::copy_into(off_heap)`
+   runs the `deep_copy_word` body for message-send), and it SHARES a large binary's
+   `Arc<Boxed>` across that copy -- `tagged.rs:1439-1474`: "large binary copy shares
+   the SAME Arc word (refc bump, no byte copy)", OTP's `copy.c:836` refc-binary bump,
+   so a 1 MB cross-node/cross-scheduler message is O(1). So a cross-SCHEDULER send of
+   a large binary genuinely refcounts ONE `Arc<Boxed>` from two threads (sender drops
+   its ref on its thread, recipient on its). A non-atomic `Rc` there is a data race.
+   The cross-thread share is real; option 3 does not hold.
 
-Takeaway: arc A and arc B are coupled through the large-binary share; the effort
-must resolve that coupling (option 3 verification, else option 1) before the
-5-site Arc->Rc conversion. This is the concrete first task of the dedicated effort.
+**RESOLUTION (2026-07-02): the path is option 1 (arc-B first).** Options 2 and 3 are
+out -- 3 is disproven above; 2 (always-copy large binaries) regresses the O(1)
+large-message property OTP guarantees, a BEAM-behaviour-visible slowdown on the http/
+large-payload classes. So arc A is GATED ON arc B: `Boxed::Binary` must carry a
+separate `Arc<[u8]>` (or equivalent) whose atomic refcount is shareable cross-thread,
+leaving the `Boxed` WRAPPER free to become non-atomic `Rc` (the arena arc). Then
+`deep_copy_word` shares the `Arc<[u8]>` (atomic, safe) inside a FRESH `Rc<Boxed>`.
+arc B is itself real work (thread the backing through construction / sub-binary /
+match-context / ETF / NIF / ETS-key / send). Sequence: **arc B, then the 5-site
+`Arc`->`Rc` conversion, then TSan/loom the migration + cross-scheduler mailbox
+suites.** This is the confirmed shape of the dedicated effort -- no shortcut.
