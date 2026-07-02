@@ -470,3 +470,24 @@ pub fn fallback_registries() -> &'static Arc<VmRegistries> {
 pub fn current_or_fallback() -> Arc<VmRegistries> {
     current_vm().unwrap_or_else(|| Arc::clone(fallback_registries()))
 }
+
+/// Run `f` against the current VM's registries (or the fallback) **without
+/// cloning the `Arc`**.
+///
+/// [`current_or_fallback`] clones the slot-scoped `Arc<VmRegistries>`, which is
+/// an atomic refcount RMW. That is fine for a once-per-BIF read, but it is
+/// ruinous on a genuinely hot path: the per-local-call trace gate
+/// (`any_call_count_active` + siblings) hit it three times PER CALL, and every
+/// scheduler thread shares the daemon's single `Arc`, so the refcount cache line
+/// ping-ponged across cores -- 85% of CPU at +S8 on a compute-parallel workload
+/// (R6 #31). Reading the counter through a borrow keeps the line in shared state
+/// (a load never invalidates other cores' copies), so the gate scales flat.
+///
+/// The borrow is confined to `f`; it never escapes the `with` closure, so no
+/// `Arc` clone is needed and no lifetime crosses the thread-local boundary.
+pub fn with_current_or_fallback<R>(f: impl FnOnce(&VmRegistries) -> R) -> R {
+    CURRENT_VM.with(|c| match c.borrow().as_ref() {
+        Some(vm) => f(vm),
+        None => f(fallback_registries()),
+    })
+}

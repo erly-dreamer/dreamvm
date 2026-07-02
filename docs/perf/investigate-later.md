@@ -12,38 +12,44 @@ allocation, ETS keyed-select).
 Promote a candidate to `experiments/<lever>.md` + a `perf/<lever>` branch when we
 decide to scope it. Nothing here is off the table, including the large arcs.
 
-## Scheduler: compute-parallel scaling regresses past +S4 (the R6 +S8 caveat)
+## Scheduler: compute-parallel scaling regressed past +S4 -- RESOLVED 2026-07-02 (#31)
 
-**Measured (2026-07-01):** a compute-bound parallel workload (16 independent
-CPU-bound worker process trees, no sockets; `scratchpad/parscale.escript`) scales
-steal-on to +S1 12328ms -> +S2 6845 -> +S4 **5396 (best)** -> +S8 **7615 (REGRESSES
-~41% vs +S4)** on a 32-core box. More schedulers make it SLOWER past +S4. Ideal
-+S8 would be ~1540ms (16x/8), so even +S4 is already sub-linear (2.3x, not 4x).
+**Root cause (profiled, not guessed): a shared-`Arc` refcount RMW on the
+per-local-call trace gate.** `perf record` of the regressing +S8 point (now that
+`perf` is available -- user-space `task-clock:u` sampling under seccomp:unconfined +
+`CAP_PERFMON`) showed **85% of CPU in
+`dreamvm_bif_erlang::vm_registries::current_or_fallback`**. The per-local-call
+trace gate (`any_call_count_active` / `any_call_time_active` /
+`any_call_memory_active`, hit three times per call by `local_call_trace`) went
+through `trace_vm()` -> `current_or_fallback()`, which CLONES the slot-scoped
+`Arc<VmRegistries>` just to read one `AtomicU64` counter. Every scheduler thread
+shares the daemon's single `Arc`, so that refcount cache line ping-ponged across
+all cores (an atomic RMW needs exclusive ownership) -- the classic "shared atomic
+on the hot path," and it got monotonically worse with core count.
 
-**Ruled OUT (code-read, not the cause):**
-- Steal-attempt frequency / churn. The `STEAL_MIN_VICTIM_LEN=2` guard
-  (`migration.rs`) means stealing STOPS once schedulers are balanced (<=2 in a
-  lane), so a per-scheduler steal-attempt backoff (the intuitive fix) is likely a
-  null -- or harmful (less stealing = worse initial spread). The existing
-  anti-thrash guards (16-slot per-process cooldown, min-victim, batch cap) already
-  bound churn.
-- Migration cost. `MigratableProcess` (`migration.rs`) moves `Box<LifecycleProcess>`
-  + `Box<Task>` by pointer with an `Arc<DreamModule>` clone -- zero heap rewriting,
-  cheap. Not a per-migration heap copy.
+**Fix (`vm_registries::with_current_or_fallback`):** read the counter through a
+BORROW (`CURRENT_VM.with(|c| f(c.borrow()...))`) instead of cloning the `Arc`. A
+shared read keeps the line in Shared state (no invalidation traffic), so the gate
+scales flat. The three `any_*_active` gate functions now use it; the write paths
+(only reached when tracing is actually on) keep the `Arc` clone.
 
-**Likely cause (needs profiling to confirm -- the dev box has no `perf`):** a
-distribution-QUALITY / cache-locality issue. 16 workers all spawn on the escript
-main's scheduler and must be stolen out to the others; at +S8 the initial spread is
-uneven (chaotic concurrent steals from one clumped queue) and, once workers land,
-they run a large working set on a core where their heap is cache-cold. Candidate
-levers, each needs a bench + a profiling env: (1) **spawn-time placement** for the
-compute path -- `spawn_placement_enabled` exists but is default-OFF (held off for
-SERVING because of the socket-pin, but a socketless escript could round-robin
-workers at spawn and skip the clumped-then-steal churn entirely; connects to #32);
-(2) tune `REBALANCE_INTERVAL_SLOTS` (512) down so push-rebalance corrects an uneven
-spread sooner; (3) a locality-aware steal that prefers not to move a long-running
-compute process off a warm core. Do NOT ship the steal-attempt backoff without a
-bench showing it helps -- the analysis says it won't.
+**Measured (2026-07-02, this 32-core box, `docs/perf/rigs/parscale.escript` N=16 D=3
+W=400K):** +S1 9106 -> +S4 3982 (best) -> +S8 **5522 (regressed ~39%)** -> +S16 6259
+BEFORE; +S1 7117 -> +S4 1389 -> +S8 **687** -> +S16 **478** AFTER. The regression is
+gone and scaling is monotonic (+S8 is 8x faster; 14.9x at +S16 vs +S1). Re-profiled
++S8 confirms `current_or_fallback` is gone from the hot path (now `Dispatcher::run`
+at 28% -- real compute). Regression rig committed as `dreamvm/examples/parscale.rs`
+(in-process; a self-tail `CallOnly` worker so it is call-dense -- a bare-`Jump`
+worker makes zero local calls and HID the bug).
+
+**The doc's earlier code-read hypothesis was WRONG** (kept here as a lesson): it
+blamed distribution quality / cache-cold landing and "ruled out" the trace gate by
+never looking at it -- because the dev box had no `perf`. The `STEAL_MIN_VICTIM_LEN`
+churn analysis and the spawn-placement / `REBALANCE_INTERVAL_SLOTS` / locality-steal
+candidates were all red herrings. Lesson: a scaling regression is a profiling
+question; a code-read guess with no profiler is worth less than nothing when it
+"rules out" the actual cause. (`spawn_placement_enabled` for the compute path may
+still help initial spread -- but it is a separate, smaller lever, not this bug.)
 
 ## The biggest arcs (highest ceiling, multiple lanes converged)
 

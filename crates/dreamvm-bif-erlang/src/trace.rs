@@ -2717,7 +2717,12 @@ fn covering_call_count_keys(concrete: &MfaKey) -> [MfaKey; 4] {
 /// per-process trace-flag check stays the caller's responsibility.
 #[inline]
 pub fn any_call_count_active() -> bool {
-    trace_vm().sessions_with_call_count.load(Ordering::Relaxed) != 0
+    // Hot path: called per local call by the interp trace gate. Read the counter
+    // through a borrow (no `Arc` clone) so the shared `VmRegistries` refcount is
+    // not RMW'd on every call -- that ping-pong was 85% of CPU at +S8 (R6 #31).
+    crate::vm_registries::with_current_or_fallback(|vm| {
+        vm.sessions_with_call_count.load(Ordering::Relaxed) != 0
+    })
 }
 
 /// Unconditionally increment the per-MFA call_count counter for every session
@@ -2784,7 +2789,10 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
 /// `call_memory` session is profiling.
 #[inline]
 pub fn any_call_memory_active() -> bool {
-    trace_vm().sessions_with_call_memory.load(Ordering::Relaxed) != 0
+    // Hot per-call trace gate: borrow, don't clone the shared `Arc` (R6 #31).
+    crate::vm_registries::with_current_or_fallback(|vm| {
+        vm.sessions_with_call_memory.load(Ordering::Relaxed) != 0
+    })
 }
 
 /// Flush the per-pid memory cursor for `reg` at cumulative word count
@@ -2961,7 +2969,10 @@ pub fn call_memory_return(pid: &ErlPid, now_words: u64, caller: Option<(&str, &s
 /// when no eprof-style session is profiling.
 #[inline]
 pub fn any_call_time_active() -> bool {
-    trace_vm().sessions_with_call_time.load(Ordering::Relaxed) != 0
+    // Hot per-call trace gate: borrow, don't clone the shared `Arc` (R6 #31).
+    crate::vm_registries::with_current_or_fallback(|vm| {
+        vm.sessions_with_call_time.load(Ordering::Relaxed) != 0
+    })
 }
 
 /// Flush the per-pid timing cursor for `reg` at time `now`: charge the elapsed

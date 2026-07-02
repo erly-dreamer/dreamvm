@@ -157,8 +157,13 @@ Two levers, named by in-VM attribution + the scaling axis:
   SATURATION-serving numbers (489 -> 583 -> 600/s at +S1/4/32) are still ~flat for
   the SERVING path -- connection handlers are socket-pinned and do not migrate, so
   serving core-scaling needs socket-resource migration (`dreamvm-sched.md` R6
-  increments 2-3, still open). Also open: steal cadence tuning (+S8 regresses vs +S4
-  on the compute bench). At +S32 pingpong p99 also regressed (127 -> 185ms).
+  increments 2-3, still open). **The +S8-compute regression is FIXED (#31,
+  2026-07-02):** `perf` pinned it to a shared-`Arc<VmRegistries>` refcount RMW on
+  the per-local-call trace gate (85% CPU at +S8); reading the counter through a
+  borrow (`with_current_or_fallback`) restored monotonic scaling (+S8 5522 -> 687ms,
+  14.9x at +S16) -- NOT the distribution-quality cause the code-read guessed. See
+  `investigate-later.md` and `experiments/scheduler-decoupled-delivery.md`. At +S32
+  pingpong p99 still regressed (127 -> 185ms) -- a separate serving-path item.
 
 METHODOLOGY (LANDED; see `experiments/meter-fix.md` + ADR 0023): the gating
 basket is the real-app classes only (pingpong/fanout/presence/http); the

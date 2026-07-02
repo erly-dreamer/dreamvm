@@ -28,10 +28,13 @@ build, 32-core host):
 Steal OFF is FLAT (+S2 == +S1: all 16 workers stay on the spawner's scheduler, N-1
 idle -- the exact defect the lever targets). Steal ON scales to ~2.3x at +S4. This
 is the R6 headline: the flat-+S curve for compute-bound parallel work is closed.
-(Caveat: +S8 regresses vs +S4 -- steal/migration churn overhead at high scheduler
-counts on this workload; sweet spot here is +S4. Tuning steal cadence/cooldown for
-high +S is a follow-up, not a correctness issue. The serving daemon is unaffected:
-connection handlers are socket-pinned and do not migrate.)
+(The +S8-regresses-vs-+S4 caveat noted here -- and originally blamed on "steal/
+migration churn" -- was NOT churn. **FIXED 2026-07-02 (#31):** `perf` pinned it to
+a shared-`Arc<VmRegistries>` refcount RMW on the per-local-call trace gate, fixed by
+reading the counter through a borrow; scaling is now monotonic through +S16. See
+`../investigate-later.md` "Scheduler: compute-parallel scaling regressed" and
+`dreamvm/examples/parscale.rs`. The serving daemon is unaffected: connection
+handlers are socket-pinned and do not migrate.)
 
 ## ROOT CAUSE CORRECTION (2026-07-01) -- the dominant wedge was a LOST TIMER, not a reorder
 
