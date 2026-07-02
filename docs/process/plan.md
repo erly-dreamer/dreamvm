@@ -44,27 +44,41 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**SESSION 2026-07-02: perf tooling unblocked + the message-passing hot path
-profiled and cut ~2.5x.** `perf`/`hyperfine` now work in-sandbox (user-space
-`task-clock:u`; the "dev box has no perf" blocker is retired -- and
+**SESSION 2026-07-02: perf tooling unblocked; message-passing cut 2.75x; the JIT
+default-on question measured + corrected.** `perf`/`hyperfine` now work in-sandbox
+(user-space `task-clock:u`; the "dev box has no perf" blocker is retired --
 `RUSTFLAGS=-Cforce-frame-pointers=yes` + `perf --call-graph fp` is the way to
-attribute hot `Vec::from_iter`, release dwarf is too shallow). Profiling drove
-**6 merged wins**: (1) **#31 FIXED** -- the +S8 compute regression was a shared-
-`Arc<VmRegistries>` refcount RMW on the per-local-call trace gate (85% CPU), NOT
-steal cadence as the old note guessed; borrow-not-clone -> +S8 8x, monotonic
-scaling. (2) **arc-C ProcessTable pid-keying** -- node-`Atom` SipHash was ~45% of
-message-passing CPU; a packed `(id,serial)` u64 + identity hasher. (3) pool
-pid-keying (same, for the run queue). (4) run-queue scrub O(n)->O(1) on exit.
-(5) system_profile per-schedule gate (RwLock+clones -> 1 atomic). (6)
-`drain_spawn_intents` scans process values instead of cloning every pid per slot.
-**Net: pingpong (+S1 message-passing, the exit-criterion class) 4686->1848ms =
-2.53x, 28x->11x off OTP.** arc-A tuple inlining was ATTEMPTED + REVERTED (compiled
-clean, zero win -- the from_iter was mis-attributed; measure-first working).
-Found + root-caused a real correctness leak: `pending_dist_link_exits` accumulates
-on the escript/Gleam/mix `boot_executor` path (only the daemon serve loop drains
-it). All in `investigate-later.md` + the memory. NEXT: fix the dist leak, then
-**JIT S4 type-specialization** (40% of the spawn-heavy profile is `Dispatcher::run`
--- the dispatch closer). NO unmerged perf branches; main clean.
+attribute hot `Vec::from_iter`, release dwarf too shallow). **24 commits.**
+
+*Message-passing (pingpong +S1, the exit-criterion class): 4686 -> ~1700ms = 2.75x,
+28x -> 10.4x off OTP.* The wins, all `perf`-attributed: #31 trace-gate `Arc<VmRegistries>`
+RMW (85% CPU at +S8; borrow-not-clone -> monotonic scaling, +S8 8x -- NOT steal
+cadence as the old note guessed), arc-C ProcessTable + pool pid-keying (node-`Atom`
+SipHash was ~45%; packed `(id,serial)` u64 + identity hasher), run-queue scrub
+O(n)->O(1), system_profile per-schedule gate, `drain_spawn_intents` (scan values not
+clone-per-pid), inline small-tuples (`Boxed::Tuple(SmallVec<[Term;4]>)`), and the
+`which()` loader fix (check module existence without inflating; boot 427->409). The
+`pending_dist_link_exits` **leak is FIXED** (accumulated on the escript/boot_executor
+path; gated on the node being distributed) -- closes both a correctness leak and the
+`get_mut_with_pending_dist_roots` per-slot cost.
+
+*The JIT default-on question (unsafe-jit is the INTENDED default once proven a net
+win):* built `--features unsafe-jit` + A/B'd. **Compute: 1.63x win (robust).
+Message-passing: ~2% (min-of-3), NOT the -17% a single noisy run showed.** So the
+JIT may already be net-positive on any workload with meaningful compute. Landed the
+`call_ext` JIT skip-cache (part 1; the ext path had none). DISPROVED a per-process
+cold-hook gate (never fires -- gen_server's OTP graph compiles a leaf, defeating a
+binary trigger; real workloads are mixed) and a per-module skip bitmap (the local
+hook is only 1.15%). Full map: `experiments/jit-net-win.md`. Confirmed the top
+message-passing STRUCTURAL lever is **arc-A atomic `Arc<Boxed>` refcount** (gen_server
+profile: `Term::clone`/`drop` the largest non-dispatch cluster), scoped in
+`experiments/arc-a-refcount.md` (entangled with arc-B binary sharing).
+
+**NEXT (all env- or effort-gated, none rushed): (a) a QUIET-HOST JIT A/B** to settle
+the ~2% message-passing delta + the true net-win (this box is saturated); (b) the
+JIT recursion correctness cliff (`jit-recursion-deopt.md`) before default-on; (c)
+arc-A refcount (multi-week, correctness-critical); (d) NIFs (exit criterion,
+`nif-abi.md`, ABI decision NIF-0 gating). NO unmerged perf branches; main clean.
 
 ---
 

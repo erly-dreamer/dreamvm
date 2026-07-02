@@ -38,14 +38,31 @@ homes:
 
 The `pingpong` exit-criterion class (two processes exchanging 400K messages,
 single scheduler -- pure dispatch + send + mailbox + process-table cost) profiled
-and cut **~2.5x** this session: **4686ms -> 1848ms (28x -> 11x off OTP's 167ms)**.
-Six merged wins, all `perf`-attributed: the trace-gate Arc RMW (#31), ProcessTable
-+ pool pid-keying (node-`Atom` SipHash was ~45% of CPU), the run-queue scrub gate,
-the system_profile per-schedule gate, and `drain_spawn_intents` (scan values, not
-clone-every-pid-per-slot). Remaining hot: `Dispatcher::run` (~40% on the
-spawn-heavy profile -- the JIT-S4 dispatch closer), and `get_mut_with_pending_dist_roots`
-(a per-slot GC-rootset fold, entangled with the `pending_dist_link_exits`
-single-node leak). See `investigate-later.md`.
+and cut **2.75x** this session: **4686ms -> ~1700ms (28x -> 10.4x off OTP's 167ms)**.
+The `perf`-attributed wins: the trace-gate Arc RMW (#31), ProcessTable + pool
+pid-keying (node-`Atom` SipHash was ~45% of CPU), the run-queue scrub gate, the
+system_profile per-schedule gate, `drain_spawn_intents` (scan values, not
+clone-every-pid-per-slot), inline small-tuples (`Boxed::Tuple(SmallVec<[Term;4]>)`),
+and the `which()` loader fix. The `pending_dist_link_exits` single-node leak is
+**FIXED** (accumulated on the escript/boot_executor path; gated on the node being
+distributed) -- this also closed the `get_mut_with_pending_dist_roots` per-slot
+GC-rootset fold it fed. Remaining structural: `Dispatcher::run` dispatch cost (the
+JIT -- see `experiments/jit-net-win.md`) and the arc-A atomic `Arc<Boxed>` refcount
+(`experiments/arc-a-refcount.md`, the top non-dispatch cluster on the gen_server
+app profile). See `investigate-later.md`.
+
+## The JIT default-on question (`experiments/jit-net-win.md`) -- 2026-07-02
+
+`unsafe-jit` is the INTENDED default once proven a net win. Measured (built
+`--features unsafe-jit`, A/B vs the interpreter, min-of-3 on this saturated box):
+**compute 1.63x FASTER (robust; parscale 4619->2829), message-passing ~2% slower
+(gen_server 3652->3722 -- the scary -17% from a single run was contention NOISE).**
+So the JIT may already be net-positive on any workload with meaningful compute. The
+`call_ext` JIT skip-cache landed (part 1; the ext path had no skip cache). A
+per-process cold-hook gate was DISPROVED (never fires -- real workloads compile at
+least one leaf) and a per-module skip bitmap rejected (the local hook is only 1.15%).
+The real gate to the default flip: a QUIET-HOST A/B (this box's ~3% jitter can't
+resolve the ~2% delta) + the recursion correctness cliff (`jit-recursion-deopt.md`).
 
 ## Compute microbenches (`perf-throughput.sh`) -- DIAGNOSTICS, not v0.6 gates
 
