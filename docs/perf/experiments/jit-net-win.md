@@ -1,0 +1,79 @@
+# JIT net-win -- the blocker to defaulting `unsafe-jit` ON
+
+- **Goal**: `unsafe-jit` is intended to become the DEFAULT once proven a real net
+  win across workloads (the feature flag then exists only so safety-conscious
+  users can opt OUT). This doc is the measured net-win status + the ONE blocker.
+- **Status**: MEASURED 2026-07-02. The JIT is a net win on COMPUTE but a net LOSS
+  on MESSAGE-PASSING -- so it cannot default on yet. Blocker identified + fix
+  designed.
+
+## The A/B (this box, +S1, interpreter build vs `--features unsafe-jit`)
+
+| workload | interp | unsafe-jit | JIT verdict |
+|---|---|---|---|
+| parscale +S1 tree (compute: self-tail loops + fixnum arith) | 4548 ms | **2906 ms** | **1.56x FASTER** |
+| pingpong 400K (bare send/receive) | 1698 ms | 1837 ms | **8% SLOWER** |
+| gen_server:call 300K (the real app class) | 3509 ms | 4105 ms | **17% SLOWER** |
+
+The JIT delivers on compute (self-tail loops + the landed fixnum-arith
+specialization compile). It REGRESSES message-passing -- which is the
+app-latency exit-criterion class -- so defaulting it on today would REGRESS the
+gate. The earlier "net-loss fix" (`jit-admission-policy.md`) only covered fib/
+sieve (compute); message-passing was never A/B'd.
+
+## Root cause (profiled): the per-local-call hook overhead in the dispatch loop
+
+`perf` of the JIT binary on gen_server is nearly IDENTICAL to the interpreter's
+(same top symbols: `Dispatcher::run`, `run_one`, `Term` clone/drop, `from_iter`).
+There is NO distinct hot JIT function -- so the regression is DISTRIBUTED through
+the dispatch loop: every `op_call`/`op_call_only` runs, under `cfg(unsafe-jit)`:
+
+    if !leaf_jit_skip_local(&self.cur_module, target_ip) { ... hook ... }
+
+and `leaf_jit_skip_local` is a **thread-local access + `RefCell::borrow` + a
+`HashSet<(usize,usize)>` FxHash lookup, PER LOCAL CALL** (`interp/src/lib.rs:9072`).
+Even for a callsite already marked `InterpreterOnly` (the whole message-passing
+call graph after ~8 warmup calls), that check runs every call -- and the extra
+`cfg(unsafe-jit)` branches bloat the hot dispatch path (worse I-cache). The
+interpreter build compiles all of it out, so it pays nothing. On call-heavy code
+(gen_server drives many local calls per `gen_server:call`) that per-call check IS
+the 8-17%.
+
+## The fix: make the skip check a single cheap memory read
+
+The skip determination is permanent per `(module, callee-entry-ip)`. Replace the
+per-call thread-local+RefCell+hash with an O(1), no-hash, no-thread-local read:
+
+- **Option A (fastest, layering cost): a per-module IP-indexed skip bitmap.**
+  `Box<[AtomicBool]>` sized to the instruction count, `jit_skip[ip].load(Relaxed)`
+  to check, `.store(true)` on `InterpreterOnly`. But putting it ON `DreamModule`
+  (dreamvm-ir, a foundation crate) leaks JIT knowledge into the IR (layering) and
+  costs memory in non-JIT builds -- so use a `OnceLock<Box<[AtomicBool]>>` lazily
+  allocated on first skip (empty/untouched in non-JIT builds, since the alloc site
+  is `cfg(unsafe-jit)`), OR keep it out of the IR via option B.
+- **Option B (layering-clean): cache the current module's skip bitmap pointer on
+  the Dispatcher.** Keep a thread-local `HashMap<module_ptr, Box<[AtomicBool]>>`
+  but have the Dispatcher cache `cur_module_skip: Option<*const [AtomicBool]>`,
+  refreshed only when `cur_module` changes (rare -- cross-module calls). Then the
+  per-call check is a cached-pointer + array index -- no thread-local, no hash.
+  This keeps the JIT state out of dreamvm-ir.
+
+Either turns the per-call check from (thread-local + RefCell + FxHash) into a
+single array load. Expected: the JIT goes win-or-neutral on message-passing while
+keeping the compute win -> it can default on.
+
+## Validation (codegen-sensitive -- the C12-C16 lesson)
+
+The dispatch loop is codegen-fragile: measure on a QUIET host with long runs (the
+`instruction-shrink` A/B lesson), both the compute win (parscale) AND the
+message-passing regression (pingpong, gs_pingpong) must be checked, plus the
+interpreter build must be UNCHANGED (the `cfg(unsafe-jit)` code compiles out).
+Then the full `unsafe-jit` differential + workspace.
+
+## Bigger picture
+
+Two things must both hold before `unsafe-jit` defaults on: (1) this net-win fix
+(win-or-neutral everywhere -- the concrete next task), and (2) the JIT's
+correctness cliff closed for the safe subset it compiles (the recursion deopt
+side-table, `jit-recursion-deopt.md`, so a compiled leaf never mis-behaves). This
+doc is (1)'s scope; the A/B rig is the three escripts in `docs/perf/rigs/`.
