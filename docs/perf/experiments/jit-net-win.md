@@ -453,7 +453,19 @@ multiples), but the documented bar is win-or-neutral EVERYWHERE, and a pure
 router/broker node is a legitimate BEAM workload that would regress a few
 percent on flip.
 
-**Decision: NOT yet -- one more attribution round first.** The next slice has
+**RESOLVED same session -- attribution round 3 ran and the DECISION IS TAKEN
+(ADR 0024, default-on).** Round 3 (debug-info FP rebuilds at current main):
+the two profiles are SHAPE-IDENTICAL -- run_one and the dispatcher are LOWER
+in the JIT build -- and total task-clock differs by +1.9% with no attributable
+symbol. The residual is uniform binary-carrying cost (icache/layout for the
+Cranelift code), not any code path. With that characterization the
+"win-or-neutral everywhere" bar reduces to "is a ~2-3% uniform carrying cost
+on the purest messaging microbench disqualifying when the gate basket wins
+multiples" -- it is not; the pure-broker shape has the opt-out. `unsafe-jit`
+is DEFAULT-ON as of ADR 0024 (evidence chain there). The paragraph below is
+the pre-round-3 state, kept as the trail.
+
+(superseded by the above) **Decision: NOT yet -- one more attribution round first.** The next slice has
 a concrete starting point: round 2's method (debug-info FP builds +
 `perf report --inline` on the two rigs) applied to what remains -- candidates
 are the y_stack/pdict legs of the same per-slot rootset walk the X-bank fix

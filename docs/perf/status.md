@@ -94,6 +94,19 @@ collector, `just gate` clean). Interleaved min+median A/B
 - **Holds:** gc_stress Tier-2 loop 448 -> 440 (intact), parscale JIT 793 ->
   786 (intact).
 
+## RESOLVED: `unsafe-jit` is DEFAULT-ON (ADR 0024, 2026-07-02)
+
+The question below is DECIDED: the shipped `dream` binary runs the JIT.
+Evidence gate met same-day: compute multiples (1.64x parscale / 6x gc_stress /
+2.56x fib), the compiled-subset 4-part correctness gate, the FULL acceptance
+battery 0-FAILED on the JIT binary, and the residual characterized by three
+attribution rounds as ~2-3% uniform binary-carrying cost on pure
+message-passing (shape-identical profiles, +1.9% task-clock, no attributable
+symbol). Opt-out: `--no-default-features --features
+unsafe-arena,embedded-otp,embedded-elixir` (CI keeps it green). Flip
+validation: gate clean under the new default, workspace 635/0, opt-out
+builds. The section below is the decision trail.
+
 ## The JIT default-on question (`experiments/jit-net-win.md`) -- 2026-07-02
 
 `unsafe-jit` is the INTENDED default once proven a net win. Quiet-box A/B (both

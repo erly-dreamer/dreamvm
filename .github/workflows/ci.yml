@@ -165,16 +165,15 @@ jobs:
           cargo +nightly miri test -p dreamvm-term cons_pool
         working-directory: ${{ github.workspace }}
 
-  # ADR 0009 section 5: the feature-gated `unsafe-jit` execution path (the
-  # Cranelift leaf JIT + S3a inter-function inlining + the per-thread scratch
-  # reuse) now clears the >=20% K-swept region A/B, so `unsafe-jit` enters CI.
-  # `preflight` above builds/tests the DEFAULT (unsafe-jit OFF) surface; this job
-  # exercises the UNSAFE path: clippy -D warnings + the interp-vs-JIT differential
-  # equivalence suite that pins every JIT'd op (and the S3a inlining + whole-region
-  # deopt re-run-from-args paths) to interpreter-identical results. Only execution
-  # is gated; compilation stays safe (ADR 0009).
+  # ADR 0009 section 5 + ADR 0024: `unsafe-jit` is DEFAULT-ON as of the v0.7
+  # perf program, so `preflight` above now builds/tests the JIT surface as the
+  # default. This job keeps the OPT-OUT (pure-interpreter) build covered --
+  # safety-conscious users build without the feature, and that surface must
+  # stay green too -- plus the interp-vs-JIT differential equivalence suite
+  # that pins every JIT'd op to interpreter-identical results. Only execution
+  # is gated behind the feature; compilation stays safe (ADR 0009).
   unsafe-jit:
-    name: unsafe-jit (Cranelift JIT execution path)
+    name: jit-equivalence + interpreter-only opt-out
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
 
@@ -205,13 +204,15 @@ jobs:
 
       # clippy -D warnings on the unsafe-jit surface + the interp-vs-JIT
       # differential equivalence suite (the correctness spine: every JIT'd op must
-      # produce interpreter-identical results). Also exercises the DEFAULT-feature
-      # tests to confirm the safe path is unaffected.
-      - name: clippy + equivalence (unsafe-jit)
+      # produce interpreter-identical results). Plus the OPT-OUT builds: the
+      # feature-less jit crate and the interpreter-only dreamvm-cli (the safe
+      # variant users opt into now that the shipped default carries the JIT).
+      - name: clippy + equivalence (unsafe-jit) + interpreter-only opt-out
         run: |
           cargo clippy -p dreamvm-jit-cranelift --all-targets --features unsafe-jit -- -D warnings
           cargo test -p dreamvm-jit-cranelift --features unsafe-jit
           cargo test -p dreamvm-jit-cranelift
+          cargo build -p dreamvm-cli --no-default-features --features unsafe-arena,embedded-otp,embedded-elixir
         working-directory: ${{ github.workspace }}
 
   # v0.5 G1 acceptance: spawn a 3-node DREAM cluster (real OS processes) over

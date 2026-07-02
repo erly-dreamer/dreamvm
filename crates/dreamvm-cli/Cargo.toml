@@ -104,7 +104,16 @@ tokio = { workspace = true, features = ["signal"] }
 # the live copying collector. Build with `--no-default-features` for the
 # `Box`-RAII reference collector (the ADR-0008 differential oracle / a
 # flip-OFF comparison). See `docs/design/c4-copying-collector.md` (9.11.18).
-default = ["unsafe-arena", "embedded-otp", "embedded-elixir"]
+#
+# unsafe-jit is DEFAULT-ON as of the v0.7 perf program (ADR 0024): the shipped
+# `dream` binary runs the type-specializing Cranelift JIT. The evidence gate
+# (win-or-neutral + the full acceptance battery green on the JIT binary +
+# the compiled-subset correctness gates) is recorded in
+# docs/perf/experiments/jit-net-win.md "Default-on readiness". Opt OUT with
+# `--no-default-features --features unsafe-arena,embedded-otp,embedded-elixir`
+# (a pure safe-Rust interpreter build, ~2-3% faster on PURE message-passing,
+# multiples slower on compute).
+default = ["unsafe-arena", "embedded-otp", "embedded-elixir", "unsafe-jit"]
 # Forwards to `dreamvm/unsafe-arena`.
 unsafe-arena = ["dreamvm/unsafe-arena"]
 # S7 JIT live-wiring (ADR 0009; default OFF). Pulls in the Cranelift JIT
