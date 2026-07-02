@@ -3,23 +3,46 @@
 - **Goal**: `unsafe-jit` is intended to become the DEFAULT once proven a real net
   win across workloads (the feature flag then exists only so safety-conscious
   users can opt OUT). This doc is the measured net-win status + the ONE blocker.
-- **Status**: MEASURED 2026-07-02. The JIT is a net win on COMPUTE but a net LOSS
-  on MESSAGE-PASSING -- so it cannot default on yet. Blocker identified + fix
-  designed.
+- **Status**: MEASURED 2026-07-02, then CORRECTED. The JIT is a large COMPUTE win;
+  the message-passing "regression" is SMALL (~2% on careful min-of-N measurement --
+  the scary -17% was saturated-box noise from a single run). A runtime cold-hook
+  gate was implemented + A/B'd + DISPROVED. The real next step is a QUIET-HOST A/B,
+  not more code -- the JIT may already be net-positive across a mixed workload.
 
-## The A/B (this box, +S1, interpreter build vs `--features unsafe-jit`)
+## The A/B -- single-run (NOISY) vs min-of-3 (this box is saturated)
 
-| workload | interp | unsafe-jit | JIT verdict |
-|---|---|---|---|
-| parscale +S1 tree (compute: self-tail loops + fixnum arith) | 4548 ms | **2906 ms** | **1.56x FASTER** |
-| pingpong 400K (bare send/receive) | 1698 ms | 1837 ms | **8% SLOWER** |
-| gen_server:call 300K (the real app class) | 3509 ms | 4105 ms | **17% SLOWER** |
+| workload | interp | unsafe-jit | single-run verdict | **min-of-3 verdict** |
+|---|---|---|---|---|
+| parscale +S1 (compute) | 4619 ms | **2829 ms** | 1.56x faster | **1.63x FASTER (robust)** |
+| pingpong 400K (bare send/recv) | 1721 ms | 1833 ms | -8% | **-6% (small)** |
+| gen_server:call 300K (app class) | 3652 ms | 3722 ms | **-17%** | **-2% (NOISE, not -17%)** |
 
-The JIT delivers on compute (self-tail loops + the landed fixnum-arith
-specialization compile). It REGRESSES message-passing -- which is the
-app-latency exit-criterion class -- so defaulting it on today would REGRESS the
-gate. The earlier "net-loss fix" (`jit-admission-policy.md`) only covered fib/
-sieve (compute); message-passing was never A/B'd.
+**The single-run gen_server -17% was saturated-box noise.** Min-of-3 (take the best
+of 3 runs -- the run that caught the box at its quietest, least contaminated by
+contention) puts interp 3652 vs unsafe-jit 3722 = ~2%. So the message-passing cost
+is SMALL, the compute win is LARGE and robust, and the JIT may already be a net
+positive on any workload with meaningful compute. **This must be settled on a QUIET
+host** -- on a saturated box even min-of-3 has ~3% jitter, so the true message-
+passing delta (is it +2%? 0%? -4%?) is unresolvable here. That A/B, not more
+optimization, is the gate to the default-on decision.
+
+## Runtime cold-hook gate: IMPLEMENTED, A/B'd, DISPROVED 2026-07-02
+
+Hypothesis: a per-process `jit_hook_enabled` bool, flipped false for a process that
+never compiles a leaf, would keep the hook block cold for message-passing. Built it
+(ProcessImpl fields + `jit_gate_tick` piggybacking the undecided budget, no per-call
+counter; the 3 call opcodes gated). Correct (jit-cranelift 23/0, interp-unsafe-jit
+45/0, gen_server + parscale results correct). But instrumenting the disable branch
+showed **it NEVER FIRES for gen_server**: the process's `jit_ever_compiled` is true
+-- gen_server's OTP call graph DOES compile at least one leaf, so a binary
+"disable-iff-nothing-compiled" trigger is defeated by ANY single compiled leaf. Real
+workloads are MIXED (message-passing + a few hot compute leaves), so this design is
+inert on them. A ratio-based trigger (compiles-per-call low) would need per-call
+counting -- the exact cost being removed. Branch discarded. Combined with the min-
+of-3 finding (the regression is ~2%, not 17%), the gate was also solving a much
+smaller problem than the noisy first run implied. **Lesson: measure-first killed a
+4th wrong hypothesis this session (after arc-A-tuple, which(), the local skip
+bitmap); the fix was chasing a noise artifact.**
 
 ## Root cause (profiled): the per-local-call hook overhead in the dispatch loop
 
