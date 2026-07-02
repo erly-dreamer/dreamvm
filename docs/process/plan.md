@@ -147,6 +147,21 @@ correction notes). Remaining JIT arc: mutual/general recursion (increment 2),
 Tier-2 Y-operand inline loads (widens the fib win), the escript-rig residual
 attribution.
 
+**MILESTONE 2026-07-02 late: `unsafe-jit` is DEFAULT-ON (ADR 0024).** The
+same-day arc completed the evidence gate: recursion cliff closed (fib 2.56x
+cumulative), Y-operand inline loads, burst retune, lazy X-bank growth (the
+msg-passing residual root-caused: it was the hook prelude widening every
+touched process's bank into the per-slot rootset walk -- NOT dispatch code),
+S3d inline-first policy, three attribution rounds ending in "uniform
+binary-carrying cost, no attributable symbol", the armed lock triggers retired
+measured-flat, and the FULL acceptance battery green on the JIT binary. The
+shipped `dream` binary now runs the JIT; the interpreter-only build is the
+documented opt-out (CI-covered). Remaining JIT arc (non-blocking): mutual
+recursion increment 2, the fresh attributed levers in investigate-later
+(take_next_queued_signal 14.1% of mscheduler_stress; DispatchStep/InterpError
+drop glue ~11.6% of parscale -- codegen-fragile, C12-C16 care), PGO/BOLT as
+the carrying-cost eraser.
+
 **NEXT (all large, forward, now-characterized): (a) the recursion deopt cliff
 (`jit-recursion-deopt.md`)** -- now the highest-value JIT lever: it both extends the
 compute win to recursive code AND is the correctness gate for default-on. Large,
