@@ -110,6 +110,13 @@ use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 /// `dreamvm-distribution`'s `local_identity::LOCAL_NODE_SENTINEL`.
 const LOCAL_REF_NODE_SENTINEL: &str = "nonode@nohost";
 
+/// The node name of an un-distributed VM (OTP's `nonode@nohost`). `local_node()`
+/// equals this iff distribution has never been started -- so there are no
+/// connections, no `dist_links`, and no remote linkers/monitors. Used to skip
+/// parking provably-undeliverable outbound dist signals (the
+/// `pending_dist_link_exits` leak on the non-daemon drive paths).
+const NON_DISTRIBUTED_NODE: &str = "nonode@nohost";
+
 // ---------------------------------------------------------------------------
 // SpawnError -- error from try_spawn / try_spawn_link
 // ---------------------------------------------------------------------------
@@ -4528,20 +4535,33 @@ impl ProcessTable {
         }
         // Park the reverse link-death intent for the daemon. We cannot tell here
         // whether this pid had a remote linker (that lives in the connection
-        // `dist_links`), so we always queue: the daemon's flush is a no-op when
-        // `dist_links` holds no entry for this pid, and the queue is drained
-        // every loop iteration. A normal exit still propagates DOP_EXIT with
-        // reason `normal` (inert against a non-trapping remote linker), matching
-        // C BEAM walking the link set on every exit.
-        self.pending_dist_link_exits.push(PendingDistLinkExit {
-            pid: pid.clone(),
-            // Detach off-heap: this runs at process exit, which drops the dying
-            // process's heap; the daemon drains + encodes this reason AFTER, so a
-            // reason term still pointing into the (now-freed) heap would be a
-            // use-after-free under the flip (the dist-churn UAF class). See
-            // `detach_remote_msg`.
-            reason: detach_remote_msg(reason.term_clone(&self.atom_table)),
-        });
+        // `dist_links`), so on a DISTRIBUTED node we always queue: the daemon's
+        // flush is a no-op when `dist_links` holds no entry for this pid, and the
+        // queue is drained every loop iteration. A normal exit still propagates
+        // DOP_EXIT with reason `normal` (inert against a non-trapping remote
+        // linker), matching C BEAM walking the link set on every exit.
+        //
+        // BUT gate on distribution being UP. A non-distributed node
+        // (`nonode@nohost`) has NO connections, so `dist_links` is provably empty
+        // everywhere and this parked entry can NEVER route -- it is dead weight.
+        // Worse, on the non-daemon drive paths (escript / `-eval` / Gleam / mix
+        // via `boot_executor`) NOTHING drains `pending_dist_*`, so the entries
+        // accumulate forever (a slow leak) and get folded into the GC rootset
+        // every slot. Skipping the park when un-distributed is SOUND (no peer =>
+        // no remote linker; unlike `proc.links`, node-aliveness is authoritative)
+        // and closes both the leak and the per-slot rootset cost. A named node
+        // still queues, so the daemon/dist path is byte-identical.
+        if self.local_node().as_str() != NON_DISTRIBUTED_NODE {
+            self.pending_dist_link_exits.push(PendingDistLinkExit {
+                pid: pid.clone(),
+                // Detach off-heap: this runs at process exit, which drops the
+                // dying process's heap; the daemon drains + encodes this reason
+                // AFTER, so a reason term still pointing into the (now-freed) heap
+                // would be a use-after-free under the flip (the dist-churn UAF
+                // class). See `detach_remote_msg`.
+                reason: detach_remote_msg(reason.term_clone(&self.atom_table)),
+            });
+        }
 
         // Deliver DOWN notifications to monitors-in observers via the signal
         // queue, NOT directly to the mailbox.
@@ -7154,7 +7174,15 @@ mod tests {
     /// Reason}`, NOT `DOP_EXIT2`).
     #[test]
     fn exit_process_queues_reverse_dop_exit_with_pid_and_reason() {
-        let mut t = table();
+        // A DISTRIBUTED node: only a distributed node parks a reverse-DOP_EXIT
+        // intent -- a `nonode@nohost` node has no connection/peer, so there can be
+        // no remote linker and nothing to back-propagate (see `NON_DISTRIBUTED_NODE`
+        // + `exit_process_skips_dist_link_exit_on_undistributed_node`).
+        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
+        let mut t = ProcessTable::with_pid_gen(
+            PidGenerator::new(dist_node),
+            Arc::new(AtomTable::default()),
+        );
         let dying = t.spawn(SpawnOpts::default());
 
         let reason = Term::from(99i64); // stands in for `boom`
@@ -7183,7 +7211,13 @@ mod tests {
     /// abnormal reason, not coerced to `normal`.
     #[test]
     fn exit_process_reverse_dop_exit_carries_abnormal_reason() {
-        let mut t = table();
+        // Distributed node: a remote linker only exists when distribution is up,
+        // and only then is the reverse-DOP_EXIT parked (see `NON_DISTRIBUTED_NODE`).
+        let dist_node = "n@host".parse::<Atom>().expect("valid atom");
+        let mut t = ProcessTable::with_pid_gen(
+            PidGenerator::new(dist_node),
+            Arc::new(AtomTable::default()),
+        );
         let dying = t.spawn(SpawnOpts::default());
         // A remote linker as the inbound DOP_LINK would record it on the target.
         let peer_node = "peer@host".parse::<Atom>().expect("valid atom");
@@ -7201,6 +7235,24 @@ mod tests {
         assert_eq!(
             pending[0].reason, boom,
             "abnormal reason must reach the wire DOP_EXIT verbatim"
+        );
+    }
+
+    /// An UN-distributed node (`nonode@nohost`) parks NO reverse-DOP_EXIT: it has
+    /// no connection, so `dist_links` is empty everywhere and the entry could
+    /// never route. Parking it anyway leaked on the non-daemon drive paths
+    /// (escript / Gleam / mix via `boot_executor`, which never drains
+    /// `pending_dist_*`) and cost a per-slot GC-rootset fold. The default test
+    /// `table()` is `nonode@nohost`, so this is the common runtime shape.
+    #[test]
+    fn exit_process_skips_dist_link_exit_on_undistributed_node() {
+        let mut t = table();
+        assert_eq!(t.local_node().as_str(), NON_DISTRIBUTED_NODE);
+        let dying = t.spawn(SpawnOpts::default());
+        t.exit_process(&dying, ExitReason::Abnormal(Term::from(7i64)));
+        assert!(
+            t.take_pending_dist_link_exits().is_empty(),
+            "an un-distributed node must NOT queue a reverse-DOP_EXIT (no peer)"
         );
     }
 
