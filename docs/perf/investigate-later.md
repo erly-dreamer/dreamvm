@@ -420,38 +420,27 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
 
 ## Cheap papercuts (bundle as one low-risk pass, gen_server-throughput A/B)
 
-- `PriorityQueue::remove_by_pid` drains+rebuilds all three lanes on EVERY exit
-  (`queue.rs:292-299`) even when the pid isn't queued (the common case) -- gate on
-  the existing O(1) `in_queue.contains` (`pool.rs:156`). **S.**
-- `send_with_token` does an atom string-compare (`as_str()=="io_reply"`) on every
-  3-tuple message (`table.rs:3295`) -- pre-intern the index, or gate on non-empty
-  `io_reply_waiters`. **S.**
-- `localize_pid_for_lookup(...).into_owned()` clones the pid on every local send
-  (`table.rs:3258`) though the lookup returns `Cow::Borrowed`. **S.**
-- Redundant ~5x `table.get(&erl_pid)` in slot setup (`run_loop/mod.rs:591-691`) ->
-  one `get_mut`. **S.**
-- `get_map_elements` allocs a `resolved` Vec per call (`dispatch/maps.rs:23`).
-  **Single-key fast path LANDED 2026-07-01 (`perf/ets-keyed-select`):** the
-  dominant `#{K := V} = Map` shape (one binding) has nothing to defer for the
-  all-or-nothing rule, so it now skips the Vec entirely (both `Map` and
-  `HamtMap` arms) -- one small malloc saved per single-field map match (~13-20 ns
-  on the term_alloc meter). Behaviour-identical; a `single_miss_fails_and_multi_
-  is_atomic` test guards the split (single-key miss branches to fail; multi-key
-  partial miss stays atomic -- no register written). REMAINING **S**: the
-  multi-key path still allocs (and the scrutinee clone) -- a stack/`SmallVec`
-  buffer or the `peek_operand` no-clone lever would close it.
-- Binary construction grows the `Vec` per-segment, ignoring the opcode's exact
-  `alloc` size (`dispatch/binary.rs:504`; `with_capacity` exists, unused). **S.**
+- Binary construction grows the `Vec` per-segment (`dispatch/binary.rs`
+  `create_bin`, `BinaryBuilder::new()`). The opcode's `alloc` operand is NOT a
+  usable capacity hint: verified against OTP `bs_instrs.tab` (`i_bs_create_bin`)
+  and the DREAM IR, `alloc` is a GC heap-WORD figure for `$test_heap` -- the
+  binary's own payload is `alloc += heap_bits_size(num_bits)` added at RUNTIME,
+  where `num_bits` is computed by summing the segments. So the real capacity hint
+  needs a segment size pre-scan (what OTP does to get `num_bits`), which is not a
+  behaviour-identical one-liner (dynamic sizes eval operands + can raise
+  system_limit) and overlaps the segment-eval codec path. **S->M** if scoped
+  as a real pre-scan, not the `alloc` misread.
 - Double-clone of BIF args (interp -> slice, then `#[bif]` shim -> inner params,
   `bif-macro/src/lib.rs:763`). **M** -- inner fns take `&Term`.
 - ETS `info(size)` is O(n) per call (`table.rs:1597`); cursor `next`/`prev` is
   O(n) -> O(n^2) walk (`table.rs:1077`). **S-M** -- a size counter + ordered cursor.
 - Reusable per-scheduler GC scratch: `reclaim_dead` scans every dead young cell +
-  materializes 2 Terms/cell (`collector.rs:477`); a fresh `HashSet` is allocated
-  per collection (`collector.rs:188,396`); the rootset Vec is rebuilt per GC
-  (`run_loop/mod.rs:1891`). **S** -- thread-local clear-don't-free scratch.
-- Stale comment cleanup: `dreamvm-persistent-term/tests/oracle.rs:613` still says
-  `size_of::<Term>() >= 32` -- it is a hard 8 now (`term.rs:455`). Harmless.
+  materializes 2 Terms/cell (`collector.rs`); the rootset Vec is rebuilt per GC
+  (`run_loop/mod.rs`). **S** -- thread-local clear-don't-free scratch. (The
+  `Scan` `HashSet` + work-stack Vecs part LANDED via `GcScratch`; the rootset Vec
+  is the UAF-critical `get_mut_with_pending_dist_roots` seam, so it needs the
+  deferred defer-to-GC-branch restructure -- see the per-slot-drains section's
+  `get_mut_with_pending_dist_roots` bullet -- not a papercut.)
 
 ## Re-investigation queue (2026-07-02) -- second looks at "closed" items
 
