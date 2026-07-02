@@ -1752,6 +1752,7 @@ dependencies = [
  "imbl",
  "num-bigint",
  "serde",
+ "smallvec",
  "tempfile",
  "thiserror",
  "tokio",
