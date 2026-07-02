@@ -445,5 +445,14 @@ Y-saved intermediate). Measured (quiet box, 9-round interleaved): **fib(32)
 JIT 418 -> 274ms median = 1.53x on top of the batch; cumulative 657 -> 274 =
 2.4x from the morning's recursion-cliff-neutral state.** Guard-miss edge pinned
 by `tier2_y_operand_add_matches_interpreter_and_deopts_on_float` (float in Y ->
-deopt -> interp float add) plus the i61 promotion edge. Remaining headroom:
-the burst cadence sweep and increment 2 (mutual recursion).
+deopt -> interp float add) plus the i61 promotion edge. Remaining headroom: increment 2 (mutual recursion).
+
+**Burst cadence SWEPT + default retuned (same evening):** fib(32) at
+DREAM_JIT_RECURSION_BURST 512/2048/8192/32768 = 336/280/268/264ms median. The
+8192-vs-32768 convergence exposes the mechanics: the effective burst is
+`min(fcalls, BURST)` and a slot's fcalls <= 4000, so any cap >= the slot
+budget yields exactly ONE unwind cycle per slot, while the shipped 2048 forced
+TWO. Default moved 2048 -> 4096 (the tightest cap with one-cycle-per-slot;
+fairness unchanged -- the clamp never exceeds remaining fcalls). Verified
+266 -> 257ms median on the rebuilt default. fib cumulative for the day:
+657 -> 257 = 2.56x.

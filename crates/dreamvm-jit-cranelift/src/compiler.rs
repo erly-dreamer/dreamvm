@@ -3680,8 +3680,18 @@ const JIT_DEOPT_DEMOTE_THRESHOLD: u32 = 16;
 /// entry, with zero per-call cost. Env-overridable via `DREAM_JIT_RECURSION_BURST`
 /// for the perf lab; unset falls back to this. `fib(35)` (depth <= 35) unwinds a
 /// <=35-frame chain roughly every burst -- amortised noise.
+///
+/// 4096 (>= the scheduler SLOT_BUDGET of 4000) by a measured sweep
+/// (fib(32), quiet box, 7-round interleaved): 512 -> 336ms, 2048 -> 280,
+/// 8192 -> 268, 32768 -> 264. The effective burst is `min(fcalls, THIS)`, and
+/// `fcalls <= 4000` per slot -- so 8192 and 32768 converge (both clamp to the
+/// slot budget = ONE unwind cycle per slot) while 2048 forces TWO cycles per
+/// fresh slot. 4096 buys the one-cycle-per-slot behaviour with the tightest
+/// stack bound that achieves it (worst-case iter_cost=1 recursion: <= 4096
+/// native frames, ~400KB of the 2MB worker stack; typical bodies charge
+/// several reductions per call, so real depth is a fraction of that).
 #[cfg(feature = "unsafe-jit")]
-const JIT_RECURSION_BURST: i32 = 2048;
+const JIT_RECURSION_BURST: i32 = 4096;
 
 /// The effective recursion burst (see [`JIT_RECURSION_BURST`]). Read once.
 #[cfg(feature = "unsafe-jit")]
