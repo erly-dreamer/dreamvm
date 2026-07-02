@@ -180,6 +180,11 @@ bullets below (atomic refcount, boxed-payload arena, flat-tuple double-alloc).
     `collect`). Build with `RUSTFLAGS=-Cforce-frame-pointers=yes` (or a debug=1
     profile) and `perf --call-graph fp` to name it before touching the term repr.
 ### B. Refcounted / sub-binary binaries -- every slice copies
+
+> **SCOPED: `experiments/arc-b-refc-binaries.md`** (2026-07-02) -- now also the
+> confirmed PREREQUISITE for arc A (the large-binary cross-thread Arc share means
+> the bytes must be `Arc<[u8]>` before the `Boxed` wrapper can be `Rc`). Increments
+> B-0 (bs_start_match one-copy) .. B-3 there.
 DREAM has one whole-byte binary repr, a uniquely-owned `Vec<u8>` (`tagged.rs:168`,
 `term.rs:1115`) -- no OTP-style refc ProcBin. Flagged by two lanes.
 - Every byte-aligned sub-binary (`binary:part`, `split_binary`,

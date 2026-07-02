@@ -1,0 +1,72 @@
+# arc B -- refcounted binaries (`Boxed::Binary` -> `Arc<[u8]>`)
+
+- **Lever**: give the plain binary an `Arc<[u8]>` backing so >64B binaries and their
+  sub-binaries move by refcount, not byte-copy (OTP's refc-binary model). Two payoffs:
+  (1) its OWN perf win -- every sub-binary and every match-start currently COPIES; and
+  (2) it is the **confirmed prerequisite for arc A** (the non-atomic intra-process
+  refcount) -- `arc-a-refcount.md` proved a blanket `Arc<Boxed>`->`Rc` is unsound
+  because `deep_copy_word` shares a large binary's `Arc<Boxed>` cross-thread; giving
+  the BYTES their own atomic `Arc<[u8]>` decouples them so the `Boxed` WRAPPER can be
+  `Rc`.
+- **Status**: SCOPED (this doc), not started.
+- **Branch**: `perf/arc-b-refc-binaries` (when scoped in).
+
+## Current state + the cost
+
+`Boxed::Binary(Vec<u8>)` is a UNIQUELY-OWNED `Vec<u8>` (`tagged.rs:192`). The
+bit-binary sibling `Boxed::BitBinary` ALREADY carries `Arc<[u8]>` (`bit_binary.rs:54`,
+with a `data() -> &Arc<[u8]>` accessor) -- **the plain binary is the odd one out, and
+BitBinary is the working precedent to follow.** Two measured-by-code costs:
+
+- **Every byte-aligned sub-binary copies.** `binary:part/2`, `split_binary/2`, a
+  match-context tail -- OTP returns a zero-copy sub-binary (offset+len into the shared
+  refc bytes); DREAM `to_vec()`s the slice into a fresh `Boxed::Binary`
+  (`term.rs` `Term::from_boxed(Binary(data[start..end].to_vec()))`).
+- **`bs_start_match` copies the WHOLE subject twice** on every match start (the binary
+  pattern-match entry -- hot in any protocol/parser/HTTP path).
+
+`ONHEAP_BINARY_LIMIT` (=64, OTP's `ERL_ONHEAP_BINARY_LIMIT`, `erl_bits.h:167`) is
+already named at `tagged.rs:854/870` and already gates the large-binary Arc share in
+`deep_copy_word` -- so the >64B "should be refc" boundary is already in the code.
+
+## Why it is more tractable than "L" first looks
+
+`Boxed::Binary` has only ~10 direct rep-match sites (non-test), almost all IN
+`dreamvm-term` (term.rs construct, tagged.rs clone/repr-view, repr_view.rs,
+arena_kernel.rs). READ sites go through `ReprView::Binary(&[u8])` -- a slice, so
+`Arc<[u8]>` derefs transparently (the same property that made the arc-A inline-tuple
+change bounded: ~1847 tuple read sites were transparent through the slice view). So the
+core representation change is bounded; the perf WINS are in the CONSUMER paths that
+today copy (sub-binary, `bs_start_match`) and would instead share/offset.
+
+## Increments (ordered)
+
+- **B-0 (S) `bs_start_match` one-copy.** Collapse the double-copy of the subject to a
+  single `Arc::from(&bytes)` at match-start; the match context holds the `Arc<[u8]>`
+  + a bit cursor (BitBinary already models offset/len over `Arc<[u8]>`). Standalone
+  win on any binary-parsing workload; does not yet change `Boxed::Binary`.
+- **B-1 (L) `Boxed::Binary(Arc<[u8]>)`.** Change the backing (follow BitBinary). Update
+  the ~10 rep sites; construction takes `Arc<[u8]>` (or `impl Into`); `ReprView::Binary`
+  stays `&[u8]`. `deep_copy_word`'s large-binary arm shares the `Arc<[u8]>` (already
+  atomic, Send+Sync) inside a fresh outer box -- the exact decoupling arc A needs.
+- **B-2 (M) zero-copy sub-binaries.** `binary:part`/`split_binary`/match-tail return a
+  sub-binary VIEW (shared `Arc<[u8]>` + offset + len) instead of a copied `Vec`. This
+  is where the sub-binary win lands. Must stay BEAM-faithful: `binary_to_list`,
+  `size`, equality, and ETF/`term_to_binary` observe the same bytes; a sub-binary that
+  outlives a huge parent pins it (OTP's known refc-binary trade -- match OTP, do not
+  "fix").
+- **B-3 (M) thread the backing through the boundary surface** the investigate-later
+  note names: sub-binary / match-context / ETF / NIF / ETS-key / send. Each is a
+  differential-tested (ADR 0008) surface.
+
+## Relationship to arc A + validation
+
+B-1 is the unblock for arc A: once the bytes are `Arc<[u8]>`, the `deep_copy_word`
+large-binary cross-thread share is atomic-safe independently of the `Boxed` wrapper's
+refcount, so the wrapper is free to become non-atomic `Rc` (arc A's 5-site change).
+So the combined dedicated effort is **arc B (B-0..B-3) THEN arc A's `Arc`->`Rc` THEN
+the TSan/loom data-race gate** (`arc-a-refcount.md`). Validate arc B on its own with
+a binary-parse bench (sub-binary-heavy + a `bs_match` protocol decode) A/B'd both
+collector flips, plus the full differential vs OTP 29.0.1 (binary semantics are
+BEAM-visible: sub-binary pinning, `iolist`/`refc` observability via
+`erlang:binary_referenced_byte_size`-style probes).

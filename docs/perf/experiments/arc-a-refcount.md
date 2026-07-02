@@ -126,7 +126,7 @@ large-payload classes. So arc A is GATED ON arc B: `Boxed::Binary` must carry a
 separate `Arc<[u8]>` (or equivalent) whose atomic refcount is shareable cross-thread,
 leaving the `Boxed` WRAPPER free to become non-atomic `Rc` (the arena arc). Then
 `deep_copy_word` shares the `Arc<[u8]>` (atomic, safe) inside a FRESH `Rc<Boxed>`.
-arc B is itself real work (thread the backing through construction / sub-binary /
-match-context / ETF / NIF / ETS-key / send). Sequence: **arc B, then the 5-site
+arc B is itself real work, SCOPED in `arc-b-refc-binaries.md` (thread the backing
+through construction / sub-binary / match-context / ETF / NIF / ETS-key / send). Sequence: **arc B, then the 5-site
 `Arc`->`Rc` conversion, then TSan/loom the migration + cross-scheduler mailbox
 suites.** This is the confirmed shape of the dedicated effort -- no shortcut.
