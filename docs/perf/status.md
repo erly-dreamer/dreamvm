@@ -51,6 +51,10 @@ JIT -- see `experiments/jit-net-win.md`) and the arc-A atomic `Arc<Boxed>` refco
 (`experiments/arc-a-refcount.md`, the top non-dispatch cluster on the gen_server
 app profile). See `investigate-later.md`.
 
+## arc-A per-box refcount (shipped 2026-07-02)
+
+Boxed-term clone/drop no longer pays an atomic `Arc` RMW for PROCESS-LOCAL boxes (non-atomic `Rc`); only SHARED-cross-thread boxes (module literals + off-heap ETS/persistent_term) stay atomic `Arc`, via a per-box bit-48 tag. Validated UB-critical (four multi-scheduler ASan stress rigs clean at -S8; workspace 632/0; differentials byte-identical). Message-passing ~2-4% (pingpong 1700->1670, gen_server 3652->3496); modest because atoms/literals stay atomic -- scales with process-local non-atom box density. `experiments/arc-a-refcount.md`.
+
 ## The JIT default-on question (`experiments/jit-net-win.md`) -- 2026-07-02
 
 `unsafe-jit` is the INTENDED default once proven a net win. Measured (built

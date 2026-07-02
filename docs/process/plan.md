@@ -78,13 +78,7 @@ profile: `Term::clone`/`drop` the largest non-dispatch cluster), scoped in
 `bs_start_match` zero-copy share + the bridge (`deep_copy_word` no longer aliases the
 outer `Arc<Boxed>`, so cross-thread binary sharing is on the inner atomic `Arc<[u8]>`).
 Workspace 632/0; binary-match + 1MB-cross-process differentials byte-identical to OTP.
-`experiments/arc-b-refc-binaries.md`. *arc-A refcount ATTEMPTED + empirically BLOCKED:*
-the 5-site `Arc->Rc` swap compiled + passed single-thread but HEAP-CORRUPTED under a
-multi-scheduler stress (`rigs/mscheduler_stress.escript`, -S8) -- root cause is that the
-OFF-HEAP form (`copy_into(off_heap)`) shares boxes cross-thread but `boxed_alloc` is
-flip-determined, so a blanket swap makes those Rc too. Reverted; arc-A now needs a
-PER-BOX Rc/Arc tag (word-layout-touching, UB-critical) -- `experiments/arc-a-refcount.md`
-"EMPIRICAL BLOCKER".
+`experiments/arc-b-refc-binaries.md`. *arc-A refcount SHIPPED:* per-box refcount kind (bit-48 tag) -- process-local boxes are non-atomic `Rc` (the win), shared-cross-thread boxes (module literals + off-heap) atomic `Arc`. A blanket `Arc->Rc` heap-corrupted (ASan: UAF on a module literal); the per-box split is the fix. VALIDATED: workspace 632/0, four multi-scheduler ASan stress rigs clean at -S8, differentials byte-identical to OTP. Perf ~2-4% on message-passing (atoms/literals stay atomic). `experiments/arc-a-refcount.md`.
 
 **NEXT (all env-/effort-gated): (a) arc-A per-box refcount-kind tag** (the scoped hard
 remainder -- validate with `mscheduler_stress.escript`); (b) a QUIET-HOST JIT A/B (this
