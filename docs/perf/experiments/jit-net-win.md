@@ -6,14 +6,91 @@
 - **Status (CURRENT, read this first)**: the JIT is a large COMPUTE win on
   LEAF-heavy code (parscale 1.64x, robust) but NEUTRAL on recursive compute (fib --
   the JIT compiles only leaves); message-passing was a ~5-7% regression, now **~2%**
-  after the **skip-bitmap landed** (see "Part 2 skip bitmap LANDED" below). Two
-  levers remain before `unsafe-jit` can default on: (1) the recursion deopt cliff
-  (extends the compute win to recursive code + is the correctness gate), and (2) the
-  const-generic `run<const JIT: bool>` split to zero the ~2% residual (the `#[cold]`
-  nudge and the runtime cold-hook gate are both exhausted). **The narrative below is
+  after the **skip-bitmap landed** (see "Part 2 skip bitmap LANDED" below). The
+  const-generic `run<const JIT: bool>` split has now **LANDED** on top of that (see
+  the next section): it removes the hook code from the hot loop ENTIRELY for a
+  process the scheduler deems JIT-useless (gen_server-style processes settle on the
+  hook-free monomorphization within a few slots), which should zero the ~2%
+  message-passing residual -- the definitive quiet-box A/B is the orchestrator's.
+  One lever then remains before `unsafe-jit` can default on: the recursion deopt
+  cliff (extends the compute win to recursive code + is the correctness gate). **The narrative below is
   the day's measure-first trail (a -17% single-run scare -> ~2% min-of-3 -> ~5-7%
   quiet-box -> ~2% after the skip-bitmap); the sections are dated, read top-to-bottom
   for how the number moved and why.**
+
+## Const-generic `run<const JIT: bool>` split LANDED 2026-07-02 (the last net-neutrality lever)
+
+The coarse split is implemented (`perf/jit-const-split`). It removes the leaf-JIT
+call hooks from the dispatch hot loop ENTIRELY for a process the scheduler has
+decided is JIT-useless -- not by cheapening the per-call check (that was the
+skip-bitmap) but by running a whole SECOND monomorphization of the loop with the
+hook blocks folded to dead code. The `JIT = false` monomorphization's hot loop is
+byte-identical to the plain interpreter's (no skip lookup, no hook prelude, no
+selection branch).
+
+**Shape.** `Dispatcher::run` is now a thin per-slot PICKER: it calls
+`ProcessImpl::jit_pick_slot()` (one branch per slot) and dispatches to
+`run_slot::<true>()` or `run_slot::<false>()`. `run_slot<const JIT>` threads `JIT`
+down to `dispatch_instr<const JIT>` and the three hook-carrying call ops
+(`op_call`, `op_call_only`, `op_call_ext` -> `op_call_ext_user_module_fallback`),
+each of which wraps its hook block in `if JIT && ...` (const-false => the whole
+`#[cfg(unsafe-jit)]` block is eliminated). The cold-dispatch fallthrough and the
+rare unicode redirect call the ops as `::<false>` so the non-`unsafe-jit` build
+compiles a SINGLE instantiation of each op (identical codegen to before the
+split); `unsafe-jit` off is completely unchanged.
+
+**Discovery heuristic (zero per-call cost).** All processes start `jit_active =
+true`. A per-process counter `jit_native_runs` is bumped ONLY in the
+`LeafJitOutcome::Ran`/`Yielded` arms (i.e. only when native code actually ran --
+off the never-JIT hot path). `jit_pick_slot` runs once per slot at the slot
+boundary (where the scheduler has just reset `fcalls`): a JIT-enabled slot that
+produced zero native runs increments an idle counter; after
+`JIT_IDLE_SLOTS_TO_DISABLE = 3` such slots the process flips to `jit_active =
+false` (hook-free monomorphization). A slot with >= 1 native run resets the idle
+counter, so a steadily-JIT-running process never demotes. A demoted process
+re-arms one trial slot every `JIT_REARM_SLOTS = 64` slots, so a process that later
+turns compute-heavy recovers the JIT. The whole heuristic is a single branch per
+slot -- never anything per instruction or per call.
+
+**Verified the mechanism engages (fixture `dream run` / rig escripts, JIT build,
+flip decisions instrumented in a debug build):**
+- `gs_pingpong.escript` (gen_server:call loop): the gen_server AND the caller-loop
+  process both settle on `jit_active = false` within a few slots and stay there
+  (re-arming ~1 slot per 67), so the message-passing spine pays the hook cost on
+  ~1.5% of slots instead of every call. This is the ~2% residual's source, gone.
+- `parscale` (spawn + `!`/receive workers): the pure message-passing / spawn
+  workers all reach `false`. (Their `busy/1` is self-recursion, which the current
+  leaf JIT does not compile -- so they get zero native runs, exactly the
+  demote condition.)
+- `fib:fib/1` (self-recursion, JIT-useless -- the leaf JIT compiles only leaves):
+  demotes to `false`, correctly shedding the hook overhead it used to pay for
+  nothing; result still `832040`.
+- **No compute-win regression:** `gc_stress:run/2` (a self-tail arithmetic loop
+  the Tier-2 JIT runs natively via the `Yielded` path) at 10M iterations produced
+  ZERO demotions -- it stays JIT-enabled the whole run, because every slot has a
+  native run. Result `377250` (the oracle anchor). So the split disables the JIT
+  only where it was already useless.
+
+**Binary size: 0-byte delta.** Release `dreamvm` (`--features unsafe-jit`) is
+byte-identical with and without the split (88,949,576 bytes; both builds recompiled
+`dreamvm-interp`). The `JIT = false` loop is the interp-equivalent codegen and the
+`JIT = true` loop equals the pre-split loop, and LLVM/linker fold the rest; the
+feared "two monomorphizations of a huge loop" cost did not materialize. Well under
+the 20% reconsider-granularity threshold, so the whole-loop split (not the
+call-cluster fallback) is kept.
+
+**Validation:** `dreamvm-interp` 428/0 (`unsafe-jit`) + plain green;
+`dreamvm-jit-cranelift` differential 80/0 (`unsafe-jit`); `dreamvm-sched` 566/0;
+`just gate` (fmt + clippy `-D warnings` both feature states + check-layers) clean.
+The definitive quiet-box A/B that confirms the residual is actually zeroed is the
+orchestrator's job (shared box); this section records the mechanism + engagement
+evidence, not a perf verdict.
+
+**Possible refinement (not done, fixed `M` per the design):** a permanently
+message-passing process re-arms ~1/67 slots forever; exponential backoff on
+`JIT_REARM_SLOTS` after a failed trial would drive that toward zero while keeping
+fast first-recovery. Left as a papercut -- fixed `M = 64` is the specified design
+and the residual trial exposure is already ~1.5% of slots.
 
 ## QUIET-BOX A/B 2026-07-02 (definitive -- box had headroom; corrects the "~2% noise" read)
 
