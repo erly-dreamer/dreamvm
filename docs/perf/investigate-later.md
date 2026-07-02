@@ -77,13 +77,19 @@ too shallow; do this FIRST next time).
   combined `get_mut_with_pending_dist_roots` exists precisely to co-fetch `proc`
   (borrows `self.processes`) + the roots (borrow `self.pending_dist_*`) as disjoint
   `&mut` in one call, and the GC rootset is UAF-critical -- validate under both
-  collector flips. (2) **root-cause the 11 persistent entries** -- a single-node
-  run has NO peer, so these outbound dist signals can NEVER be sent; they are
-  almost certainly boot-created (kernel/OTP supervision-tree monitors/links, or
-  unconsumed spawn-req-replies) mis-queued as *dist* when local, or never drained
-  at +S1. If they should not be there, fixing that empties the queues -> the gate
-  fires -> the per-slot cost vanishes AND a latent single-node leak is closed.
-  Start with (2): dump what the 11 entries ARE.
+  collector flips. (2) **root-cause the persistent entries -- DONE, it is a real
+  leak.** Per-queue diagnostic: all ~10-11 entries are in
+  **`pending_dist_link_exits`** (outbound `EXIT_LINKED` dist signals). That queue
+  is drained ONLY by the DAEMON serve loop (`take_pending_dist_link_exits` ->
+  route, `daemon_cmd.rs`), but the **escript / `-eval` / `-run` / Gleam / mix
+  paths drive via `boot_executor`, which NEVER drains the `pending_dist_*`
+  queues** -- so on every non-daemon path these signals accumulate and are never
+  sent or dropped (a slow leak AND the per-slot rootset fold). Fix: drain the
+  `pending_dist_*` queues on the boot_executor path too (parity with the daemon;
+  at +S1 with no connection this just drops the undeliverable ones), OR don't
+  queue a dist-link-exit when the linked partner is local / there is no dist
+  connection. Higher-value than the defer-to-GC restructure (1): it closes a
+  correctness leak AND removes the ~4% per-slot cost.
 - **Still ~12% `from_iter` unattributed** after the drain fix -- re-attribute with
   frame pointers (the release dwarf can't name it). Likely another per-slot drain
   (wakeups / signals / timers / dist-inbox) in the `run_one` prologue.
