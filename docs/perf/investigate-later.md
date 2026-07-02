@@ -66,15 +66,24 @@ too shallow; do this FIRST next time).
   Now `ProcessTable::pids_with_spawn_intents` scans process VALUES directly (a
   bare `spawn_intent.is_some()` field read, no clone, no re-lookup) and clones
   only the (usually zero) intent-bearing pids. `drain_spawn_intents` 11% -> 1.3%.
-- **`get_mut_with_pending_dist_roots` -- OPEN (~5.5% inclusive).** Builds a
-  `Vec<&mut Term>` chaining 9 `pending_dist_*` queues' `term_roots_mut` for the
-  GC rootset, per slot. An emptiness-gate was tried and REVERTED because it was
-  INERT: the frame-pointer profile shows it STILL calling `from_iter` at
-  single-node, i.e. **the `pending_dist_*` queues are NON-EMPTY at +S1** -- which
-  they should not be with no distribution. Investigate whether entries accumulate
-  and never drain single-node (a slow leak + a per-slot fold cost); if that's a
-  real bug, fixing the accumulation removes both. Don't ship the gate until the
-  queues are actually empty single-node.
+- **`get_mut_with_pending_dist_roots` -- OPEN (~4.3% inclusive), TWO levers.**
+  Builds a `Vec<&mut Term>` chaining 9 `pending_dist_*` queues' `term_roots_mut`
+  for the GC rootset, at `run_loop/mod.rs:1814` -- fetched EVERY slot but only
+  *needed* when GC actually runs (rare). **CONFIRMED by an in-code counter
+  (2026-07-02): exactly 11 `pending_dist_*` entries PERSIST at +S1** (non-empty on
+  799995/800000 calls, `last_n=11` constant). So an emptiness-gate is genuinely
+  inert. Two independent fixes: (1) **defer the dist-roots build to the GC branch**
+  -- don't fold the 11-entry Vec every slot when no GC runs; delicate because the
+  combined `get_mut_with_pending_dist_roots` exists precisely to co-fetch `proc`
+  (borrows `self.processes`) + the roots (borrow `self.pending_dist_*`) as disjoint
+  `&mut` in one call, and the GC rootset is UAF-critical -- validate under both
+  collector flips. (2) **root-cause the 11 persistent entries** -- a single-node
+  run has NO peer, so these outbound dist signals can NEVER be sent; they are
+  almost certainly boot-created (kernel/OTP supervision-tree monitors/links, or
+  unconsumed spawn-req-replies) mis-queued as *dist* when local, or never drained
+  at +S1. If they should not be there, fixing that empties the queues -> the gate
+  fires -> the per-slot cost vanishes AND a latent single-node leak is closed.
+  Start with (2): dump what the 11 entries ARE.
 - **Still ~12% `from_iter` unattributed** after the drain fix -- re-attribute with
   frame pointers (the release dwarf can't name it). Likely another per-slot drain
   (wakeups / signals / timers / dist-inbox) in the `run_one` prologue.
