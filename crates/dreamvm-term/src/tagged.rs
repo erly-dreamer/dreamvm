@@ -110,6 +110,54 @@ pub(crate) const TAG_MASK: u64 = 0b111;
 /// Mask selecting the pointer/payload bits (the complement of the tag).
 const PTR_MASK: u64 = !TAG_MASK;
 
+/// arc-A per-box refcount-kind flag (bit 48), set on a `TAG_BOXED` word whose
+/// payload is refcounted by an ATOMIC `Arc` rather than a non-atomic `Rc`. Set for
+/// SHARED-cross-thread boxes (module literals baked into the shared `Arc<DreamModule>`,
+/// and off-heap copies -- ETS / persistent_term / cross-scheduler transient); cleared
+/// for process-local boxes (the common case, single scheduler thread -> non-atomic Rc,
+/// the arc-A win). Bit 48 is 0 for every canonical userspace pointer on 4-level paging
+/// (userspace < 2^47), so it never collides with the boxed payload pointer; only
+/// `TAG_BOXED` words ever carry it (small ints use bits [63:3] but never reach the
+/// boxed refcount path). See `docs/perf/experiments/arc-a-refcount.md`.
+const BOXED_ATOMIC_FLAG: u64 = 1 << 48;
+/// Pointer bits of a boxed word, excluding both the tag and the atomic flag.
+const BOXED_PTR_MASK: u64 = PTR_MASK & !BOXED_ATOMIC_FLAG;
+
+thread_local! {
+    /// When true, `boxed_alloc` produces ATOMIC (`Arc`, `BOXED_ATOMIC_FLAG`) boxes.
+    /// Set by [`with_shared_boxes`] around every construction of a shared-cross-thread
+    /// term (module-literal lowering, off-heap copy). Default false = process-local Rc.
+    static ALLOC_ATOMIC: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+/// Run `f` with boxed allocations tagged ATOMIC (shared-cross-thread: `Arc`). Nestable
+/// and panic-safe (restores the previous mode on scope exit). Wrap the construction of
+/// any term that will be SHARED across scheduler threads -- module literals and the
+/// off-heap form. A no-op under the `Box`-RAII flip (no refcount). arc A.
+pub fn with_shared_boxes<R>(f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ALLOC_ATOMIC.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ALLOC_ATOMIC.with(|c| c.replace(true)));
+    f()
+}
+
+/// True if `w` is a boxed word whose payload is atomically (`Arc`) refcounted.
+#[inline]
+pub(crate) fn boxed_is_atomic(w: u64) -> bool {
+    w & BOXED_ATOMIC_FLAG != 0
+}
+
+/// Set the atomic-box allocation mode, returning the previous value (for RAII
+/// restore -- e.g. `OffHeapScope`). arc A.
+#[inline]
+pub(crate) fn set_alloc_atomic(v: bool) -> bool {
+    ALLOC_ATOMIC.with(|c| c.replace(v))
+}
+
 /// `0b000` -- a pointer to a heap [`Boxed`] payload.
 pub(crate) const TAG_BOXED: u64 = 0b000;
 /// `0b001` -- a pointer to a heap [`ConsCell`].
@@ -302,7 +350,8 @@ pub(crate) fn small_decode(w: u64) -> i64 {
 /// duration of the returned pointer's use.
 #[inline]
 unsafe fn boxed_ptr(w: u64) -> *mut Boxed {
-    core::ptr::with_exposed_provenance_mut((w & PTR_MASK) as usize)
+    // arc A: strip both the tag and the atomic flag (bit 48) to recover the pointer.
+    core::ptr::with_exposed_provenance_mut((w & BOXED_PTR_MASK) as usize)
 }
 
 /// Recover the cons pointer from a `0b001` word.
@@ -340,8 +389,27 @@ unsafe fn cons_ptr(w: u64) -> *mut ConsCell {
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
 pub(crate) fn boxed_alloc(b: Boxed) -> u64 {
-    let addr = std::sync::Arc::into_raw(std::sync::Arc::new(b)).expose_provenance();
-    (addr as u64) | TAG_BOXED
+    // arc A: a SHARED-cross-thread box (module literal / off-heap, marked by
+    // `with_shared_boxes`) is refcounted by an ATOMIC `Arc` and carries
+    // `BOXED_ATOMIC_FLAG`; a process-local box uses a NON-ATOMIC `Rc` (the win --
+    // no atomic RMW on the single-scheduler-thread clone/drop hot path).
+    if ALLOC_ATOMIC.with(|c| c.get()) {
+        let addr = std::sync::Arc::into_raw(std::sync::Arc::new(b)).expose_provenance() as u64;
+        debug_assert_eq!(
+            addr & (TAG_MASK | BOXED_ATOMIC_FLAG),
+            0,
+            "boxed pointer must be 8-aligned and not use bit 48 (arc-A atomic flag)"
+        );
+        addr | TAG_BOXED | BOXED_ATOMIC_FLAG
+    } else {
+        let addr = std::rc::Rc::into_raw(std::rc::Rc::new(b)).expose_provenance() as u64;
+        debug_assert_eq!(
+            addr & (TAG_MASK | BOXED_ATOMIC_FLAG),
+            0,
+            "boxed pointer must be 8-aligned and not use bit 48 (arc-A atomic flag)"
+        );
+        addr | TAG_BOXED
+    }
 }
 
 /// `Box`-RAII variant of [`boxed_alloc`] (flip OFF -- the default + `safe-cons-box`).
@@ -514,20 +582,27 @@ pub(crate) unsafe fn cons_mut<'a>(w: u64) -> &'a mut ConsCell {
 #[inline]
 pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
     // SAFETY: by the fn contract `w` is a live boxed word and THIS reference is
-    // consumed once; `Arc::from_raw` reclaims exactly the reference `boxed_alloc`
-    // / `clone_word` (an `Arc` increment) handed out, restoring the `Arc`'s
-    // ownership of this strong count.
-    let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
-    match std::sync::Arc::into_inner(arc) {
-        // Sole owner: move the payload out, the `Arc` allocation frees.
-        Some(payload) => payload,
-        // Shared: deep-clone the still-live payload; the `into_inner`-consumed
-        // `Arc` already decremented this reference, so the siblings keep theirs.
-        None => {
-            // SAFETY: `w` is still a live boxed word (other `Arc` refs hold it
-            // alive); the borrow ends before this fn returns.
-            let payload = unsafe { boxed_ref(w) };
-            clone_boxed(payload)
+    // consumed once; `from_raw` reclaims exactly the reference `boxed_alloc` /
+    // `clone_word` handed out. arc A: dispatch on the atomic flag -- an off-heap /
+    // literal box is `Arc`, a process-local box is `Rc`; both share the
+    // sole-owner-move / shared-deep-clone shape.
+    if boxed_is_atomic(w) {
+        let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
+        match std::sync::Arc::into_inner(arc) {
+            Some(payload) => payload,
+            None => {
+                let payload = unsafe { boxed_ref(w) };
+                clone_boxed(payload)
+            }
+        }
+    } else {
+        let rc = unsafe { std::rc::Rc::from_raw(boxed_ptr(w) as *const Boxed) };
+        match std::rc::Rc::into_inner(rc) {
+            Some(payload) => payload,
+            None => {
+                let payload = unsafe { boxed_ref(w) };
+                clone_boxed(payload)
+            }
         }
     }
 }
@@ -556,12 +631,17 @@ pub(crate) unsafe fn boxed_take(w: u64) -> Boxed {
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 #[inline]
 unsafe fn boxed_drop(w: u64) {
-    // SAFETY: by the fn contract `w` is a live boxed word; `Arc::from_raw`
-    // reclaims exactly the strong reference this word represents. Dropping the
-    // recovered `Arc` decrements it and -- at zero -- frees the `Boxed` (running
-    // its own `Drop`, which decrements any inner `Arc`, SE-12).
-    let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
-    drop(arc);
+    // SAFETY: by the fn contract `w` is a live boxed word; `from_raw` reclaims
+    // exactly the strong reference this word represents; dropping it decrements and,
+    // at zero, frees the `Boxed` (running its own `Drop`, SE-12). arc A: an atomic
+    // (`Arc`, off-heap/literal) box vs a non-atomic (`Rc`, process-local) box.
+    if boxed_is_atomic(w) {
+        let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
+        drop(arc);
+    } else {
+        let rc = unsafe { std::rc::Rc::from_raw(boxed_ptr(w) as *const Boxed) };
+        drop(rc);
+    }
 }
 
 /// `Box`-RAII variant of [`boxed_drop`] (flip OFF). The word is the sole owner.
@@ -592,11 +672,18 @@ unsafe fn boxed_drop(w: u64) {
 #[inline]
 unsafe fn boxed_clone_word(w: u64) -> u64 {
     // SAFETY: by the fn contract `w` is a live boxed word. `increment_strong_count`
-    // bumps the `Arc`'s count for the same allocation without materialising an
-    // owned `Arc` (so no transient `Arc` to drop); the returned word names the
-    // SAME payload and is byte-identical to `w` -- intra-process sharing.
+    // bumps the count for the same allocation without materialising an owned handle;
+    // the returned word is byte-identical to `w` (same payload, same atomic flag).
+    // arc A: an atomic (`Arc`) box bumps atomically -- required because it is SHARED
+    // cross-thread (literal / off-heap); a process-local (`Rc`) box bumps
+    // non-atomically -- sound because it is only ever cloned on its owning scheduler
+    // thread.
     unsafe {
-        std::sync::Arc::increment_strong_count(boxed_ptr(w) as *const Boxed);
+        if boxed_is_atomic(w) {
+            std::sync::Arc::increment_strong_count(boxed_ptr(w) as *const Boxed);
+        } else {
+            std::rc::Rc::increment_strong_count(boxed_ptr(w) as *const Boxed);
+        }
     }
     w
 }
@@ -637,14 +724,21 @@ pub(crate) fn boxed_strong_count(w: u64) -> usize {
     if w & TAG_MASK != TAG_BOXED {
         return 1;
     }
-    // SAFETY: `w` is a live boxed word the caller owns. Reconstruct the `Arc` to
-    // read its strong count WITHOUT consuming this reference: `Arc::strong_count`
-    // borrows, then `forget` releases the reconstructed handle so the strong
-    // count is unchanged on return.
-    let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
-    let count = std::sync::Arc::strong_count(&arc);
-    std::mem::forget(arc);
-    count
+    // SAFETY: `w` is a live boxed word the caller owns. Reconstruct the handle to
+    // read its strong count WITHOUT consuming this reference (`forget` releases the
+    // reconstructed handle so the count is unchanged on return). arc A: atomic
+    // (`Arc`) vs non-atomic (`Rc`) box.
+    if boxed_is_atomic(w) {
+        let arc = unsafe { std::sync::Arc::from_raw(boxed_ptr(w) as *const Boxed) };
+        let count = std::sync::Arc::strong_count(&arc);
+        std::mem::forget(arc);
+        count
+    } else {
+        let rc = unsafe { std::rc::Rc::from_raw(boxed_ptr(w) as *const Boxed) };
+        let count = std::rc::Rc::strong_count(&rc);
+        std::mem::forget(rc);
+        count
+    }
 }
 
 /// `Box`-RAII variant of [`boxed_strong_count`] (flip OFF): always `1` (a

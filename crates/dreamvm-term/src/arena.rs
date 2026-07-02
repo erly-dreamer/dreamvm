@@ -120,6 +120,15 @@ impl Arena {
             dest: copy_into_sentinel(),
         }
     }
+
+    /// arc A: true when this arena is the heap-independent, table-owned off-heap
+    /// form ([`Arena::off_heap`]). Terms copied here are SHARED cross-thread
+    /// (ETS / persistent_term / cross-scheduler transient / detach), so their boxes
+    /// must be atomically (`Arc`) refcounted.
+    #[inline]
+    pub(crate) fn is_off_heap(&self) -> bool {
+        self.dest == copy_into_sentinel()
+    }
 }
 
 thread_local! {
@@ -491,15 +500,21 @@ pub fn leak_poison_enabled() -> bool {
 /// a pure thread-local write/restore with no behavioural effect.
 pub struct OffHeapScope {
     prev: *mut (),
+    /// arc A: previous atomic-box mode, restored on drop.
+    prev_atomic: bool,
 }
 
 impl OffHeapScope {
     /// Enter an off-heap literal-build scope. Every `Term::cons` until the guard
-    /// drops allocates the immortal `Box`-RAII form.
+    /// drops allocates the immortal `Box`-RAII form; arc A: every boxed PAYLOAD
+    /// allocates the ATOMIC (`Arc`) form too -- off-heap terms (module literals,
+    /// table storage) are SHARED cross-thread, so their non-atomic-`Rc` counterparts
+    /// would race (an ASan-confirmed UAF on module literals).
     #[inline]
     pub fn enter() -> OffHeapScope {
         let prev = CURRENT_ARENA.with(|c| c.replace(copy_into_sentinel()));
-        OffHeapScope { prev }
+        let prev_atomic = crate::tagged::set_alloc_atomic(true);
+        OffHeapScope { prev, prev_atomic }
     }
 }
 
@@ -507,6 +522,7 @@ impl Drop for OffHeapScope {
     #[inline]
     fn drop(&mut self) {
         CURRENT_ARENA.with(|c| c.set(self.prev));
+        crate::tagged::set_alloc_atomic(self.prev_atomic);
     }
 }
 
@@ -621,7 +637,15 @@ impl Term {
         // (S3b), so `cons_alloc` inside `deep_copy_word` bumps `dest`.
         #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
         {
-            Term::from_raw_word(crate::tagged::deep_copy_word(self.raw_word()))
+            // arc A: a copy INTO the off-heap form is shared cross-thread, so its
+            // boxes must be atomic (`Arc`); a copy into a process arena stays `Rc`.
+            let src = self.raw_word();
+            let copy = || Term::from_raw_word(crate::tagged::deep_copy_word(src));
+            if dest.is_off_heap() {
+                crate::tagged::with_shared_boxes(copy)
+            } else {
+                copy()
+            }
         }
     }
 }
