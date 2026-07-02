@@ -5,8 +5,30 @@
   pays an ATOMIC refcount RMW. A BEAM process is single-threaded over its own heap
   (C BEAM terms are bare pointers, zero per-access refcount), so the atomic is
   pure overhead within a process.
-- **Status**: SCOPED (this doc), not implemented. Correctness-critical (a wrong
-  split is a data race = the #1 non-negotiable), so design-first.
+- **Status**: **IMPLEMENTED + VALIDATED + MERGED 2026-07-02.** Per-box refcount kind
+  (bit-48 `BOXED_ATOMIC_FLAG`): process-local boxes are non-atomic `Rc` (the win),
+  SHARED-cross-thread boxes are atomic `Arc`. See "## SHIPPED" below; the rest of this
+  doc is the design/debug trail that led here.
+
+## SHIPPED (2026-07-02)
+
+`boxed_alloc` reads a thread-local (`with_shared_boxes` / `OffHeapScope` set it) to
+choose `Rc` (process-local) vs `Arc`+`BOXED_ATOMIC_FLAG` (shared); `clone_word`/
+`boxed_drop`/`boxed_take`/`boxed_strong_count` recover the kind from the word bit and
+dispatch atomic-vs-not (so the collector needs no change); `boxed_ptr` masks bit 48
+(0 for canonical userspace pointers on 4-level paging; `debug_assert` guards it). The
+two shared sources (ASan-pinpointed): **module literals** (baked into the shared
+`Arc<DreamModule>`, atomic via `OffHeapScope` which already wraps lowering) and the
+**off-heap form** (ETS / persistent_term / cross-sched transient / detach, atomic via
+`copy_into(Arena::off_heap())` -> `is_off_heap()`).
+
+**Validation (UB-critical -- validated accordingly):** workspace 632/0; BOTH flips
+build; FOUR multi-scheduler ASan (`-Zsanitizer=address`) stress rigs CLEAN at -S8 --
+`mscheduler_stress` (literals), `ets_stress` (off-heap), large-binary cross-process,
+`spawn_stress` -- all double-freeing under a blanket swap, all byte-identical to OTP.
+**Perf:** message-passing ~2-4% (pingpong 1700->1670, gen_server 3652->3496); modest
+because atoms/literals stay atomic. VALIDATE any change with `mscheduler_stress` +
+`ets_stress` under ASan.
 - **Confirmed the top structural lever (2026-07-02):** `perf` of
   `docs/perf/rigs/gs_pingpong.escript` (gen_server:call, the real pingpong
   exit-criterion class, 13.8x off OTP) showed the app-path cost SPREAD, with
