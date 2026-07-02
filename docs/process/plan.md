@@ -44,6 +44,30 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
+**SESSION 2026-07-02: perf tooling unblocked + the message-passing hot path
+profiled and cut ~2.5x.** `perf`/`hyperfine` now work in-sandbox (user-space
+`task-clock:u`; the "dev box has no perf" blocker is retired -- and
+`RUSTFLAGS=-Cforce-frame-pointers=yes` + `perf --call-graph fp` is the way to
+attribute hot `Vec::from_iter`, release dwarf is too shallow). Profiling drove
+**6 merged wins**: (1) **#31 FIXED** -- the +S8 compute regression was a shared-
+`Arc<VmRegistries>` refcount RMW on the per-local-call trace gate (85% CPU), NOT
+steal cadence as the old note guessed; borrow-not-clone -> +S8 8x, monotonic
+scaling. (2) **arc-C ProcessTable pid-keying** -- node-`Atom` SipHash was ~45% of
+message-passing CPU; a packed `(id,serial)` u64 + identity hasher. (3) pool
+pid-keying (same, for the run queue). (4) run-queue scrub O(n)->O(1) on exit.
+(5) system_profile per-schedule gate (RwLock+clones -> 1 atomic). (6)
+`drain_spawn_intents` scans process values instead of cloning every pid per slot.
+**Net: pingpong (+S1 message-passing, the exit-criterion class) 4686->1848ms =
+2.53x, 28x->11x off OTP.** arc-A tuple inlining was ATTEMPTED + REVERTED (compiled
+clean, zero win -- the from_iter was mis-attributed; measure-first working).
+Found + root-caused a real correctness leak: `pending_dist_link_exits` accumulates
+on the escript/Gleam/mix `boot_executor` path (only the daemon serve loop drains
+it). All in `investigate-later.md` + the memory. NEXT: fix the dist leak, then
+**JIT S4 type-specialization** (40% of the spawn-heavy profile is `Dispatcher::run`
+-- the dispatch closer). NO unmerged perf branches; main clean.
+
+---
+
 **BOTH v0.7 HEADLINE PERF LEVERS MERGED TO MAIN (2026-07-01).** The detailed
 "BUILD UNDERWAY" narrative further down this section is PRE-MERGE history --
 current state is:
@@ -52,9 +76,11 @@ current state is:
   mnesia wedge was two migration-completeness bugs (a stranded receive-after timer
   + a migrated-away delivery loss), not the ADR-0022 reorder. Validated green:
   mnesia 48/48 at S=2&S=4, workspace 632/0, real serving/LiveView acceptance,
-  compute-parallel scaling flat->2.3x at +S4. REMAINING (task #32/#31): the SERVING
-  half (socket-resource migration, `experiments/scheduler-socket-pin.md`) + steal
-  cadence tuning (+S8 regresses; investigated + deferred, `investigate-later.md`).
+  compute-parallel scaling flat->2.3x at +S4. **#31 (+S8 regresses) is now FIXED
+  (2026-07-02, see the session bullet above -- it was the trace-gate Arc RMW, not
+  steal cadence).** REMAINING (task #32): the SERVING half (socket-resource
+  migration `experiments/scheduler-socket-pin.md` -- the relax landed; the
+  +S{8,16,32} serving-scaling CURVE measurement needs a serving-load rig).
 - **JIT: S3 + net-loss fix + S3b self-tail loops ALL LANDED; `unsafe-jit` in CI.**
   S3a inlining + scratch-reuse (1.6-3.7x over interp at realistic head sizes). The
   net-loss on fib/sieve is FIXED (`experiments/jit-admission-policy.md`): it was
@@ -94,9 +120,9 @@ current state is:
   conformance + migration battery + workspace 632/0. The +S{8,16,32} serving-
   scaling CURVE measurement + steps 3-4 (spawn-placement, accept-side distribution)
   need a serving-load rig this box lacks -- follow-on (`scheduler-socket-pin.md`).
-- **REMAINING v0.7 perf work.** #31 R6 steal cadence (+S8 compute regression --
-  root-cause needs a profiling env the box lacks; the wall-clock A/Bs need a CLEAN
-  env, so DEFERRED to a fresh/CI session, `investigate-later.md`); #33 S3b
+- **REMAINING v0.7 perf work.** #31 R6 steal cadence -- **FIXED 2026-07-02** (it was
+  the trace-gate `Arc<VmRegistries>` refcount RMW, not steal cadence; see the
+  session bullet at the top of Now); #33 S3b
   increments 2+ -- iter_cost parity DONE + loop-carried Y RESOLVED as a proven
   non-case (BEAM tail calls always clean their frame, so `y_open==0` at every
   self-tail backedge), leaving ONLY **mutual/general recursion** -- the deopt-

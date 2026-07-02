@@ -26,6 +26,26 @@ homes:
 > The dev box has no `perf` (attribution is portable in-VM counters). The
 > application-latency aggregate run owed by earlier revisions of this doc has now been
 > taken on the (steward-cleared) dev box -- see `## Application-latency aggregate gate`.
+>
+> **`perf` NOW WORKS in-sandbox (2026-07-02):** user-space `task-clock:u` sampling
+> (seccomp:unconfined + `CAP_PERFMON`; kernel/hardware still gated -- see
+> `investigate-later.md`). Frame-pointer attribution
+> (`RUSTFLAGS=-Cforce-frame-pointers=yes` + `perf --call-graph fp`) is now the
+> primary way to locate hot allocations/`from_iter`; the "portable in-VM counters"
+> note above is superseded for CPU attribution.
+
+## Message-passing hot path (`docs/perf/rigs/pingpong.escript`, +S1) -- 2026-07-02
+
+The `pingpong` exit-criterion class (two processes exchanging 400K messages,
+single scheduler -- pure dispatch + send + mailbox + process-table cost) profiled
+and cut **~2.5x** this session: **4686ms -> 1848ms (28x -> 11x off OTP's 167ms)**.
+Six merged wins, all `perf`-attributed: the trace-gate Arc RMW (#31), ProcessTable
++ pool pid-keying (node-`Atom` SipHash was ~45% of CPU), the run-queue scrub gate,
+the system_profile per-schedule gate, and `drain_spawn_intents` (scan values, not
+clone-every-pid-per-slot). Remaining hot: `Dispatcher::run` (~40% on the
+spawn-heavy profile -- the JIT-S4 dispatch closer), and `get_mut_with_pending_dist_roots`
+(a per-slot GC-rootset fold, entangled with the `pending_dist_link_exits`
+single-node leak). See `investigate-later.md`.
 
 ## Compute microbenches (`perf-throughput.sh`) -- DIAGNOSTICS, not v0.6 gates
 
