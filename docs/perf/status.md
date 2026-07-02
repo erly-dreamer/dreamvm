@@ -105,7 +105,12 @@ message-passing (shape-identical profiles, +1.9% task-clock, no attributable
 symbol). Opt-out: `--no-default-features --features
 unsafe-arena,embedded-otp,embedded-elixir` (CI keeps it green). Flip
 validation: gate clean under the new default, workspace 635/0, opt-out
-builds. The section below is the decision trail.
+builds. **And the carrying cost is now ERASED for release artifacts: the
+`just release-pgo` recipe (`experiments/pgo-release-build.md`) trains on the
+committed rigs and lands ~11-22% over the plain release (pingpong 2295->2043,
+fib 285->222, gs_pingpong 4408->3781) -- the PGO'd JIT binary beats even the
+plain INTERPRETER build on pure message-passing.** The section below is the
+decision trail.
 
 ## The JIT default-on question (`experiments/jit-net-win.md`) -- 2026-07-02
 

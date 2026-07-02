@@ -185,3 +185,37 @@ acceptance:
     # custom_alias_reason}. Now GREEN.
     cargo test -p dreamvm-acceptance --test cross_node_exit_named_alias_diff -- cross_node_exit_named_alias_matches_cbeam --ignored --test-threads=1
     cargo test -p dreamvm-acceptance --test global_converge -- global_cluster_survives_dist_churn_and_converges_when_gap_closes --ignored --test-threads=1
+
+# Profile-guided-optimization release build (docs/perf/experiments/
+# pgo-release-build.md). Two-phase: an instrumented build trains on the
+# committed perf rigs + fixtures (the gate-basket shapes), then the final
+# binary is rebuilt with the merged profile. Measured: ~11-22% over the plain
+# release across pingpong/gs_pingpong/fib -- it more than erases the JIT
+# carrying cost (the PGO'd JIT binary beats the plain INTERPRETER build on
+# pure message-passing). Needs `rustup component add llvm-tools` (the
+# version-matched llvm-profdata; the system one may be a different LLVM).
+# ~10 min (two full release builds + training runs). The final binary is
+# `target/release/dreamvm`.
+release-pgo:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    PROFDIR=$(mktemp -d /tmp/dream-pgo-XXXXXX)
+    trap 'rm -rf "$PROFDIR"' EXIT
+    SYSROOT=$(rustc --print sysroot)
+    PROFDATA=$SYSROOT/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-profdata
+    [ -x "$PROFDATA" ] || { echo "error: llvm-profdata missing -- run: rustup component add llvm-tools" >&2; exit 1; }
+    FIX=crates/dreamvm-test-fixtures/fixtures
+    echo "== PGO 1/3: instrumented build =="
+    RUSTFLAGS="-Cprofile-generate=$PROFDIR" cargo build --release -p dreamvm-cli
+    echo "== PGO 2/3: training (the gate-basket shapes) =="
+    B=target/release/dreamvm
+    $B escript docs/perf/rigs/pingpong.escript 200000 > /dev/null
+    $B escript docs/perf/rigs/gs_pingpong.escript 100000 > /dev/null
+    $B escript docs/perf/rigs/parscale.escript 8 3 200000 > /dev/null
+    $B escript docs/perf/rigs/mscheduler_stress.escript > /dev/null
+    $B run $FIX/fib.beam fib:fib/1 28 > /dev/null
+    $B run $FIX/gc_stress.beam gc_stress:run/2 5000000 0 > /dev/null 2>&1
+    "$PROFDATA" merge -o "$PROFDIR/merged.profdata" "$PROFDIR"/*.profraw
+    echo "== PGO 3/3: optimized build =="
+    RUSTFLAGS="-Cprofile-use=$PROFDIR/merged.profdata" cargo build --release -p dreamvm-cli
+    echo "PGO release built: target/release/dreamvm"
