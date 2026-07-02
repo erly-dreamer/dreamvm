@@ -183,11 +183,29 @@ pub async fn run_load(cfg: LoadConfig) -> LoadResult {
 
     let mut samples_us: Vec<u64> = Vec::new();
     let mut errors: u64 = 0;
+    // Per-phase error localisation (the serving-multisched-stall
+    // investigation: a stalled client's timeout must say WHERE it stalled).
+    // Client errors carry a phase prefix (see `one_client`); histogram them to
+    // stderr so the load rig's log names the stall phase without changing the
+    // JSON surface the perf scripts parse.
+    let mut phase_counts: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
     for h in handles {
         match h.await {
             Ok(Ok(mut s)) => samples_us.append(&mut s),
-            Ok(Err(_)) | Err(_) => errors += 1,
+            Ok(Err(e)) => {
+                errors += 1;
+                let phase = e.split(':').next().unwrap_or("unknown").to_string();
+                *phase_counts.entry(phase).or_insert(0) += 1;
+            }
+            Err(_) => {
+                errors += 1;
+                *phase_counts.entry("task-panic".to_string()).or_insert(0) += 1;
+            }
         }
+    }
+    if !phase_counts.is_empty() {
+        eprintln!("ws-load-client: error phases: {phase_counts:?}");
     }
     let wall = started.elapsed();
 
@@ -362,11 +380,29 @@ pub async fn run_saturation(cfg: LoadConfig, pipeline: usize) -> SaturationResul
 
     let mut samples_us: Vec<u64> = Vec::new();
     let mut errors: u64 = 0;
+    // Per-phase error localisation (the serving-multisched-stall
+    // investigation: a stalled client's timeout must say WHERE it stalled).
+    // Client errors carry a phase prefix (see `one_client`); histogram them to
+    // stderr so the load rig's log names the stall phase without changing the
+    // JSON surface the perf scripts parse.
+    let mut phase_counts: std::collections::BTreeMap<String, u64> =
+        std::collections::BTreeMap::new();
     for h in handles {
         match h.await {
             Ok(Ok(mut s)) => samples_us.append(&mut s),
-            Ok(Err(_)) | Err(_) => errors += 1,
+            Ok(Err(e)) => {
+                errors += 1;
+                let phase = e.split(':').next().unwrap_or("unknown").to_string();
+                *phase_counts.entry(phase).or_insert(0) += 1;
+            }
+            Err(_) => {
+                errors += 1;
+                *phase_counts.entry("task-panic".to_string()).or_insert(0) += 1;
+            }
         }
+    }
+    if !phase_counts.is_empty() {
+        eprintln!("ws-load-client: error phases: {phase_counts:?}");
     }
     let wall = started.elapsed();
     samples_us.sort_unstable();
@@ -404,25 +440,32 @@ async fn one_client_pipelined(
     tls: Arc<ClientConfig>,
     pipeline: usize,
 ) -> Result<Vec<u64>, String> {
-    let mut ws = ws_connect(cfg.port, "/socket/websocket", "vsn=2.0.0", tls).await?;
+    let mut ws = ws_connect(cfg.port, "/socket/websocket", "vsn=2.0.0", tls)
+        .await
+        .map_err(|e| format!("connect: {e}"))?;
     let join_ref = format!("j{id}");
     let topic = format!("ping:sat{id}");
     let join_msg = format!(r#"["{join_ref}","0","{topic}","phx_join",{{}}]"#);
-    ws.send_text(&join_msg).await?;
+    ws.send_text(&join_msg)
+        .await
+        .map_err(|e| format!("join-send: {e}"))?;
     let mut joined = false;
     for _ in 0..16 {
-        let f = ws.read_frame(cfg.read_timeout).await?;
+        let f = ws
+            .read_frame(cfg.read_timeout)
+            .await
+            .map_err(|e| format!("join-reply: {e}"))?;
         let t = f.text();
         if t.contains("\"phx_reply\"") && t.contains("\"0\"") {
             if !t.contains("\"status\":\"ok\"") {
-                return Err(format!("join not ok: {t}"));
+                return Err(format!("join-nok: {t}"));
             }
             joined = true;
             break;
         }
     }
     if !joined {
-        return Err("no join reply".to_string());
+        return Err("join-reply: 16 frames without a phx_reply".to_string());
     }
 
     use std::collections::HashMap;
@@ -442,7 +485,10 @@ async fn one_client_pipelined(
 
     // Drain pongs; refill the window until the deadline, then quiesce.
     while !inflight.is_empty() {
-        let f = ws.read_frame(cfg.read_timeout).await?;
+        let f = ws
+            .read_frame(cfg.read_timeout)
+            .await
+            .map_err(|e| format!("pong-read: {e}"))?;
         let txt = f.text();
         if !(txt.contains("\"phx_reply\"") && txt.contains("\"pong\":true")) {
             continue;

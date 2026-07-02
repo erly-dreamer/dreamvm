@@ -54,19 +54,35 @@ readiness probe passes). The load client then either never receives the
 `read_frame` timeout errors, currently indistinguishable in the error
 counter). The stall is permanent (17.5s wall vs 6s window), not slow.
 
+## Localisation round 1 (DONE 2026-07-03): the stall is POST-JOIN delivery
+
+The error counter is now phase-split (ws_load.rs prefixes `connect:` /
+`join-send:` / `join-reply:` / `pong-read:`; the aggregate prints a phase
+histogram). On failing main at S4/C32: **error phases: {"pong-read": 32}** --
+every client CONNECTS, its channel JOIN ROUND-TRIPS SUCCESSFULLY (spawn,
+registration, first reply all work), and then the 8 pipelined pings receive
+ZERO replies. The race is therefore in steady-state inbound-or-outbound
+message delivery under burst at multi-scheduler -- NOT in connection setup,
+join spawn, or registration. The join reply traverses the same WS in/out
+machinery once and works; the pipelined burst right after gets nothing.
+
 ## Next steps (the fix session's warm start)
 
-1. **Split the error counter** in ws_load.rs: connect / upgrade / join-timeout
-   / ping-timeout as separate counts -- one small patch turns the oracle into a
-   localiser.
+1. ~~Split the error counter~~ DONE (above).
 2. **Reproduce by hand and inspect the hung daemon**: current main trips
    per-client at ~100%, so ONE client suffices. Boot the daemon at +S4 as the
-   rig does, connect one client, and while it hangs inspect daemon-side state
-   (process statuses / where the channel-join or reply path is parked;
-   `DREAM_LOG` on the serving path; the introspection BIFs). The candidate
-   windows: WS-upgrade handoff between acceptor and connection process,
-   channel-join spawn/registration, or the first-reply delivery -- all
-   cross-scheduler seams at +S>1.
+   rig does, connect one client, and while it hangs inspect daemon-side state.
+   Narrowed by round 1 to the post-join burst-delivery window; the questions,
+   in order: do the pings reach the channel process's mailbox (inbound WS
+   frame -> connection process -> Phoenix.Channel message)? does the channel
+   run handle_in (its process state / reductions moving)? do the replies reach
+   the connection process? does the WS write happen? Each is one cross-
+   scheduler delivery seam; `message_queue_len` + status of the connection +
+   channel processes while hung will name the broken hop. NOTE the join reply
+   works -- the FIRST message through each hop is fine; the burst right after
+   stalls, which smells like a wakeup/readiness edge (a process parked with a
+   non-empty inbox, or an active-socket readiness event lost when it fires
+   during a slot boundary).
 3. The oracle for any candidate fix: the failure-rate table above --
    `SCHEDULERS=4 MODE=saturation CLIENTS=32` at N>=4 on the fix binary AND
    one deliberately-perturbed rebuild (add a dummy function) to shake the
