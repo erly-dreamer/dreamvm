@@ -77,6 +77,15 @@ Correctness: the interp-vs-JIT equivalence suite (which now pins the
 `NotCompiled` -> `InterpreterOnly` transition) is green; `perf-throughput`'s own
 DREAM-vs-C-BEAM result diff matched on every workload (no divergence).
 
+> **SCOPE CORRECTION (2026-07-02, `experiments/jit-net-win.md`):** "every
+> microbench" here means the COMPUTE proxies (factorial/fib/sieve/ring/gen_server
+> compute). It did NOT cover the MESSAGE-PASSING app path -- that was A/B'd
+> separately and the JIT is ~2% SLOWER there on `gen_server:call`/`pingpong`
+> (min-of-3; a single noisy run showed a misleading -17%). The compute WIN is
+> large and robust (parscale 1.63x). So `unsafe-jit` is not yet strictly
+> win-or-neutral EVERYWHERE -- settling the small message-passing delta needs a
+> quiet-host A/B. See `jit-net-win.md` for the full default-on picture.
+
 ## Part B -- inline-vs-native policy fast-follow (SEPARATE, not yet done)
 
 The `branches.md` debt marker: the shipped `>=2x -> native-call` callee rule
