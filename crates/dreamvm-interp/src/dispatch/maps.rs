@@ -11,6 +11,7 @@
 
 use dreamvm_ir::{DreamModule, Label, Operand, Register};
 use dreamvm_term::{ReprView, Term};
+use smallvec::SmallVec;
 
 use crate::{
     InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
@@ -105,13 +106,12 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
 
 /// Shared resolve-and-commit path for `get_map_elements`' multi-key case, over
 /// either map representation. `lookup` resolves one already-evaluated key to
-/// its value (`None` if absent). Every value is resolved into a scratch buffer
-/// -- stack-inline for the common narrow match (`<= INLINE` keys), heap spill
-/// only for a rare wide one -- WITHOUT writing any register, so the
-/// all-or-nothing rule holds and all keys are evaluated against the pre-store
-/// register file (a later miss leaves earlier dsts untouched). Only when every
-/// key is present are the stores committed; a miss branches to `fail`, or
-/// raises `badmatch` under [`Label::NO_FAIL`].
+/// its value (`None` if absent). Every value is resolved into an inline-backed
+/// `SmallVec` scratch (heap spill only for a rare wide match) WITHOUT writing
+/// any register, so the all-or-nothing rule holds and all keys are evaluated
+/// against the pre-store register file (a later miss leaves earlier dsts
+/// untouched). Only when every key is present are the stores committed; a miss
+/// branches to `fail`, or raises `badmatch` under [`Label::NO_FAIL`].
 fn get_map_elements_commit<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -120,25 +120,14 @@ fn get_map_elements_commit<P: SchedulingPolicy>(
     map_val: &Term,
     mut lookup: impl FnMut(&Term) -> Option<Term>,
 ) -> Result<(), InterpError> {
-    const INLINE: usize = 8;
-    let n = pairs.len();
-    let mut inline: [Option<Term>; INLINE] = std::array::from_fn(|_| None);
-    let mut spill: Vec<Term> = if n > INLINE {
-        Vec::with_capacity(n)
-    } else {
-        Vec::new()
-    };
+    // Inline storage for the common narrow match; SmallVec spills to the heap
+    // only for a rare wide (>8-key) match.
+    let mut resolved: SmallVec<[Term; 8]> = SmallVec::with_capacity(pairs.len());
     let mut all_found = true;
-    for (i, (key_op, _dst)) in pairs.iter().enumerate() {
+    for (key_op, _dst) in pairs {
         let key = eval_operand(key_op, process)?;
         match lookup(&key) {
-            Some(val) => {
-                if n > INLINE {
-                    spill.push(val);
-                } else {
-                    inline[i] = Some(val);
-                }
-            }
+            Some(val) => resolved.push(val),
             None => {
                 all_found = false;
                 break;
@@ -146,15 +135,8 @@ fn get_map_elements_commit<P: SchedulingPolicy>(
         }
     }
     if all_found {
-        if n > INLINE {
-            for ((_, dst), val) in pairs.iter().zip(spill) {
-                store_register(*dst, val, process)?;
-            }
-        } else {
-            for (slot, (_, dst)) in inline.iter_mut().zip(pairs) {
-                let val = slot.take().expect("value resolved above");
-                store_register(*dst, val, process)?;
-            }
+        for ((_, dst), val) in pairs.iter().zip(resolved) {
+            store_register(*dst, val, process)?;
         }
         process.ip += 1;
     } else if fail == Label::NO_FAIL {

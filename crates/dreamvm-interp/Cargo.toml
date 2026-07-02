@@ -95,6 +95,9 @@ erly-symbols = { workspace = true }
 erly-erl-term = { workspace = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 imbl = { workspace = true }
+# Inline-backed scratch buffer for the get_map_elements multi-key resolve
+# (dispatch/maps.rs). Same dep dreamvm-term already uses for inline tuples.
+smallvec = { version = "1", features = ["union"] }
 thiserror = { workspace = true }
 # tokio::runtime::Handle::current() is called in the port-BIF intercept
 # (try_intercept_port) to get the tokio handle for spawn_executable port opens
