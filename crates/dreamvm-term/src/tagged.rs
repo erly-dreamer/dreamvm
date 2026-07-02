@@ -85,6 +85,17 @@ use crate::repr_view::{ReprOwned, ReprView, ReprViewMut};
 use crate::resource::ResourceRef;
 use crate::term::{FunClosure, SortedMap, Term};
 use crate::{AtomIndex, Pid, Port, Ref};
+use smallvec::SmallVec;
+
+/// Inline backing store for a `Boxed::Tuple`'s elements (arc A: eliminate the
+/// inner-`Vec` heap allocation on the per-message tuple deep-copy -- the top
+/// `Vec::from_iter` on the message-passing hot path once the scheduler per-slot
+/// drains were fixed). Tuples of arity <= 4 store elements inline in the `Boxed`;
+/// larger tuples spill to the heap. `SmallVec<[Term; 4]>` is 40 bytes -- under the
+/// 56-byte `Boxed` `Ref` bound, so NO enum-size regression. The hot
+/// `deep_copy_boxed` path `.collect()`s into this inline storage; the owned
+/// (`ReprOwned::Tuple`) boundary stays `Vec<Term>` and converts at the edge.
+pub type TupleElems = SmallVec<[Term; 4]>;
 
 // ---------------------------------------------------------------------------
 // Tag constants (define once).
@@ -170,8 +181,9 @@ pub(crate) enum Boxed {
     Resource(ResourceRef),
     /// A process identifier -- boxed (canonical identity needs the node table).
     Pid(Pid),
-    /// A tuple of arbitrary arity.
-    Tuple(Vec<Term>),
+    /// A tuple of arbitrary arity. Elements inline (<= 4) or heap-spilled via
+    /// [`TupleElems`].
+    Tuple(TupleElems),
     /// A small (sorted-Vec) map (<= 32 entries).
     Map(SortedMap),
     /// A large (HAMT) map (> 32 entries).
@@ -1238,7 +1250,7 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
                 Boxed::Port(p) => ReprOwned::Port(p),
                 Boxed::Resource(r) => ReprOwned::Resource(r),
                 Boxed::Pid(p) => ReprOwned::Pid(p),
-                Boxed::Tuple(elems) => ReprOwned::Tuple(elems),
+                Boxed::Tuple(elems) => ReprOwned::Tuple(elems.into_vec()),
                 Boxed::Map(sm) => ReprOwned::Map(sm),
                 Boxed::HamtMap(hamt) => ReprOwned::HamtMap(hamt),
                 Boxed::Binary(bytes) => ReprOwned::Binary(bytes),

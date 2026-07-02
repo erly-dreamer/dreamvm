@@ -1267,7 +1267,7 @@ impl Term {
     /// `Term(Repr::Tuple(Box::new(elems)))`.
     #[inline]
     pub fn tuple(elems: Vec<Term>) -> Term {
-        Term::from_boxed(Boxed::Tuple(elems))
+        Term::from_boxed(Boxed::Tuple(elems.into()))
     }
 
     /// Construct a pid `Term` from an in-VM [`Pid`].
@@ -2281,7 +2281,7 @@ mod display_tests {
         Term::cons(h, t)
     }
     fn tuple(elems: Vec<Term>) -> Term {
-        Term::from_boxed(Boxed::Tuple(elems))
+        Term::from_boxed(Boxed::Tuple(elems.into()))
     }
     fn binary(bytes: Vec<u8>) -> Term {
         Term::from_boxed(Boxed::Binary(bytes))
@@ -4557,7 +4557,7 @@ mod tests {
     }
 
     fn tuple(elems: Vec<Term>) -> Term {
-        Term::from_boxed(Boxed::Tuple(elems))
+        Term::from_boxed(Boxed::Tuple(elems.into()))
     }
 
     fn cons(head: Term, tail: Term) -> Term {

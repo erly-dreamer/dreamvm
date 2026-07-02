@@ -139,7 +139,7 @@ pub enum ReprViewMut<'a> {
     /// A pid (`Repr::Pid`), mutably borrowed.
     Pid(&'a mut Pid),
     /// A tuple (`Repr::Tuple`), elements mutably borrowed as a slice.
-    Tuple(&'a mut Vec<Term>),
+    Tuple(&'a mut smallvec::SmallVec<[Term; 4]>),
     /// A small (sorted-Vec) map (`Repr::Map`), mutably borrowed.
     Map(&'a mut SortedMap),
     /// A large (HAMT) map (`Repr::HamtMap`), mutably borrowed.
@@ -258,7 +258,7 @@ impl Term {
             ReprOwned::Port(p) => Term::from_boxed(Boxed::Port(p)),
             ReprOwned::Resource(r) => Term::from_boxed(Boxed::Resource(r)),
             ReprOwned::Pid(p) => Term::from_boxed(Boxed::Pid(p)),
-            ReprOwned::Tuple(elems) => Term::from_boxed(Boxed::Tuple(elems)),
+            ReprOwned::Tuple(elems) => Term::from_boxed(Boxed::Tuple(elems.into())),
             ReprOwned::Map(sm) => Term::from_boxed(Boxed::Map(sm)),
             ReprOwned::HamtMap(hamt) => Term::from_boxed(Boxed::HamtMap(hamt)),
             ReprOwned::Nil => Term::nil(),
