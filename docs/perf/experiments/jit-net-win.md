@@ -428,3 +428,37 @@ walk deltas and the not-yet-attributed tail; re-profile after this lands if
 the default-on bar demands it. ALSO NOTE for the queue: native-running
 processes keep 1024-wide banks forever -- a shrink-on-demote could reclaim
 that for processes the density flip turns off, if their rootset cost shows.
+
+## Default-on readiness assessment (2026-07-02, end of session)
+
+The decision inputs are now all measured; recording the assessment so the flip
+is a decision, not a re-investigation.
+
+**GREEN (all conditions met):**
+- Correctness for the compiled subset: the recursion 4-part gate, the Trim
+  admission fix, pdict admission, the deopt backstop -- unit + differential +
+  moving-collector suites all green.
+- **The REAL serving path runs green under `unsafe-jit`** (this session, the
+  full gated acceptance battery on the JIT binary: cluster 11/11,
+  liveview_deep_wire 9/9, channels/liveview_wire/phoenix_features 2/2, http2,
+  live_dashboard, multi_peer_remote_monitor -- 0 FAILED).
+- Compute: 1.64x leaf-parallel (parscale), 2.56x recursion (fib), 6x Tier-2
+  loops (gc_stress) -- large and robust.
+
+**THE ONE REMAINING BLOCKER: pure message-passing still pays 3-5%**
+(pingpong.escript ~3.2%, gs_pingpong ~4-5% vs the interp build) after the
+skip-bitmap, the const-split, and the lazy X-grow fix each removed their
+slice. Real applications mix compute into the basket (where the JIT wins
+multiples), but the documented bar is win-or-neutral EVERYWHERE, and a pure
+router/broker node is a legitimate BEAM workload that would regress a few
+percent on flip.
+
+**Decision: NOT yet -- one more attribution round first.** The next slice has
+a concrete starting point: round 2's method (debug-info FP builds +
+`perf report --inline` on the two rigs) applied to what remains -- candidates
+are the y_stack/pdict legs of the same per-slot rootset walk the X-bank fix
+just shrank, and the `try_jit_*` prelude that still runs on NON-skip-marked
+cold call sites during warmup. If round 3 closes the gap to ~1%, flip; if it
+attributes to something structural, decide with that evidence. Mutual
+recursion (increment 2) is NOT a blocker -- an uncompiled function is an
+interpreted function, which is always correct.
