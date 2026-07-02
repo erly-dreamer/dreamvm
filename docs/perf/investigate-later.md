@@ -484,17 +484,15 @@ never executed, or a "measure later" trigger has since been ARMED.
 Surfaced while retiring the armed triggers; each has a verbatim profile in the
 session record and none is acted on yet:
 
-- **Per-instruction Result-machinery drops = ~11.6% of compute-parallel
-  dispatch** (`parscale`): `drop_in_place<DispatchStep>` 7.25% +
-  `drop_in_place<InterpError>` 4.39%. The dispatch loop returns
-  `Result<DispatchStep, InterpError>` per instruction and neither type's drop
-  is being proven trivial (non-trivial payload variants poison the whole enum's
-  drop glue). Candidate: make the hot `Continue`-class steps a payload-free
-  enum (or split the rare payload-carrying variants behind a Box) so the
-  per-instruction drop compiles out. This is NOT ADR-0018 dispatch-encoding
-  territory -- it is Rust drop-glue on the loop's plumbing types.
-  `local_call_trace` at 4.0% on the same profile is a related known shape (the
-  per-call trace gate).
+- **LANDED 2026-07-02 (with a measurement lesson): the Result-drop-glue item.**
+  The fix was a 17-site `ok_or -> ok_or_else` sweep (eager InterpError
+  construction dropped on every success), NOT an enum restructure -- both
+  drop_in_place symbols eliminated from the profile. BUT the wall win was ~1%
+  (parscale median) against an ~11.6% symbol attribution: **sample skid on
+  tiny outlined leaf functions inflates their %; treat symbol % on small
+  leaves as a LOCATOR, not a magnitude -- the wall-clock A/B is the verdict.**
+  Remaining named drop-glue residual: `drop_in_place<RunResult>` ~1%
+  (once-per-slot scheduler plumbing; small ceiling, S if ever).
 - **`FunClosure` clone 4.7% + drop 4.3% + `clone_boxed` 6.2% on the boxed
   cross-scheduler stress**: fun-carrying messages deep-copy the closure per
   hop. Related to the arc-A residual (boxed interiors); a fun-heavy PubSub-ish
