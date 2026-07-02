@@ -2654,3 +2654,88 @@ fn s3d_deopt_inside_native_callee_reruns_whole_region() {
         "HamtMap deopt inside a native callee re-runs the whole outermost region"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Tier-2 Y-register operand inline load
+// ---------------------------------------------------------------------------
+
+/// The Tier-2 fixnum fast path loads a Y-REGISTER operand inline
+/// (`y_regs[y_len-1-i]`, bounds-checked) instead of falling back to
+/// `shim_bif2` -- the hot shape of every body-recursive accumulation (fib's
+/// `+` reads one operand from its Y frame). `yadd/1` saves X0 into Y0 and
+/// computes `Y0 + 1`:
+/// - a fixnum argument takes the inline path (result must match the interp
+///   across the i61 promotion edge too);
+/// - a FLOAT argument fails the Y-operand fixnum guard -> the region deopts
+///   and the interpreter computes the float add (the guard-miss edge of the
+///   inline Y load).
+#[test]
+fn tier2_y_operand_add_matches_interpreter_and_deopts_on_float() {
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let plus2 = bif
+        .lookup("erlang", "+", 2)
+        .expect("erlang:+/2 is a registered BIF");
+
+    let module_atom = table.intern("yop_mod").expect("intern module");
+    let func_atom = table.intern("yadd").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::Y(0),
+        },
+        Instruction::GcBif2 {
+            fail: Label(0),
+            live: 1,
+            bif: plus2,
+            a: Operand::Register(Register::Y(0)),
+            b: Operand::Literal(Term::int(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Deallocate { n: 1 },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    // Fixnum: the inline Y load + native iadd.
+    let r = assert_jit_matches_interp(&module, func_atom.clone(), 1, &[Term::int(41)], &bif);
+    assert_eq!(r, Term::int(42), "41 + 1 via the inline Y-operand load");
+
+    // i61 promotion edge: max fixnum + 1 boxes a bignum, same as the interp.
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        &[Term::int(dreamvm_term::fixnum::FIXNUM_MAX)],
+        &bif,
+    );
+    assert_eq!(r.as_int(), None, "FIXNUM_MAX + 1 must promote to a bignum");
+
+    // Float: the Y-operand fixnum guard MISSES -> deopt -> the interpreter
+    // computes the float addition.
+    let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::float(0.5)], &bif);
+    assert_eq!(r, Term::float(1.5), "0.5 + 1 deopts and floats correctly");
+}

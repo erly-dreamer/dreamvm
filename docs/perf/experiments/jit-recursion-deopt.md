@@ -432,3 +432,18 @@ non-tail self-recursion.
   (burst = 2048, env-tunable -- not yet swept). Increment 2 remains
   mutual/general recursion (multi-function unwind; the machinery generalizes --
   spill records are module-level ips).
+
+**Increment 1b (2026-07-02, same evening): Tier-2 Y-operand inline loads.**
+The queued follow-on landed: `classify_fixnum_operand` now classifies a
+Y-register (`FixnumOperand::YReg`), and `fixnum_operand_value` loads its tagged
+word inline -- `y_len` from the frame, a bounds fence (`i < y_len`, deopt on
+violation: loader-accepted BEAM never reads outside the live frame, but an
+underflowing top-relative index would be an out-of-slab load, so the branch is
+the sound fence), then `y_regs[y_len-1-i]` and the same fixnum guard as X. This
+removes `shim_bif2` from the body-recursion accumulation op (fib's `+` of the
+Y-saved intermediate). Measured (quiet box, 9-round interleaved): **fib(32)
+JIT 418 -> 274ms median = 1.53x on top of the batch; cumulative 657 -> 274 =
+2.4x from the morning's recursion-cliff-neutral state.** Guard-miss edge pinned
+by `tier2_y_operand_add_matches_interpreter_and_deopts_on_float` (float in Y ->
+deopt -> interp float add) plus the i61 promotion edge. Remaining headroom:
+the burst cadence sweep and increment 2 (mutual recursion).

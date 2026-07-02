@@ -659,6 +659,12 @@ const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) 
 /// `load.i64` at an 8-byte stride a sound read of the tagged word.
 const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, x_regs) as i32;
 
+/// Byte offsets of `JitFrame.y_regs` / `JitFrame.y_len`, for the Tier-2 fixnum
+/// fast path's inline Y-operand load (`Y(i)` = `y_regs[y_len-1-i]`, the same
+/// top-relative convention the shims and the interpreter share).
+const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_regs) as i32;
+const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_len) as i32;
+
 #[allow(clippy::too_many_lines)]
 fn compile_one(
     jit_module: &mut JITModule,
@@ -2805,6 +2811,12 @@ fn emit_move(
 enum FixnumOperand {
     /// An X-register: its tagged word is loaded and fixnum-guarded at runtime.
     XReg(usize),
+    /// A Y-register: its tagged word is loaded inline from the Y stack
+    /// (`y_regs[y_len-1-i]`, bounds-checked) and fixnum-guarded at runtime.
+    /// This is the hot shape of every BODY-recursive accumulation (`fib`'s
+    /// `+` reads one operand from the frame it saved across the first
+    /// recursive call), so it must not fall off to `shim_bif2`.
+    YReg(usize),
     /// A compile-time fixnum literal: its extracted i61 value (no runtime guard).
     LitValue(i64),
 }
@@ -2812,9 +2824,7 @@ enum FixnumOperand {
 /// Classify a `GcBif2`/`Bif2` operand for the fixnum fast path, or `None` to
 /// fall back to the generic shim.
 ///
-/// A Y-register returns `None` (Y-reg BIF args are rejected by the pre-scan, so
-/// this arm is dead in a correct compilation, but the total match keeps it
-/// honest). A non-integer literal (a float, atom, ...) also returns `None`:
+/// A non-integer literal (a float, atom, ...) returns `None`:
 /// `+`/`-` on it is not integer arithmetic, so the generic BIF must run. A
 /// fixnum literal is resolved to its value at compile time via [`Term::as_int`],
 /// which is `Some` exactly for the i61 fixnum representation (a bignum in i64
@@ -2822,8 +2832,8 @@ enum FixnumOperand {
 fn classify_fixnum_operand(op: &Operand) -> Option<FixnumOperand> {
     match op {
         Operand::Register(Register::X(i)) => Some(FixnumOperand::XReg(*i as usize)),
+        Operand::Register(Register::Y(i)) => Some(FixnumOperand::YReg(*i as usize)),
         Operand::Literal(t) => t.as_int().map(FixnumOperand::LitValue),
-        Operand::Register(Register::Y(_)) => None,
     }
 }
 
@@ -2834,9 +2844,20 @@ fn classify_fixnum_operand(op: &Operand) -> Option<FixnumOperand> {
 /// (`word & TAG_MASK == SMALL_TAG`) for the caller to branch on, and the
 /// arithmetic value (`word >> TAG_SHIFT`, signed). For a literal the value is a
 /// compile-time constant and there is no guard.
+///
+/// For a Y-register the slot is top-relative (`y_regs[y_len - 1 - i]`, the
+/// shared shim/interp convention), so the emitted code loads `y_len`,
+/// BOUNDS-CHECKS `i < y_len` (branching to `deopt_block` on violation -- an
+/// out-of-live-frame Y read never occurs in loader-accepted BEAM, but an
+/// unchecked underflowing index would be an out-of-slab load, so the branch is
+/// the cheap sound fence), computes the slot address, and loads the tagged
+/// word -- then the same fixnum guard as X. This terminates the current block
+/// (the bounds brif); the builder is left positioned on the in-bounds
+/// continuation.
 fn fixnum_operand_value(
     builder: &mut FunctionBuilder<'_>,
     frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
     fo: &FixnumOperand,
 ) -> (
     cranelift_codegen::ir::Value,
@@ -2851,6 +2872,33 @@ fn fixnum_operand_value(
             let word = builder
                 .ins()
                 .load(I64, MemFlags::trusted(), x_base, (*i * 8) as i32);
+            let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+            let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+            let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
+            (val, Some(is_fix))
+        }
+        FixnumOperand::YReg(i) => {
+            let y_len = builder
+                .ins()
+                .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+            // Bounds fence: i < y_len, else deopt (the load below would
+            // otherwise underflow the top-relative index and read outside the
+            // live slab).
+            let in_bounds = builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThan, y_len, *i as i64);
+            let ok = builder.create_block();
+            builder.ins().brif(in_bounds, ok, &[], deopt_block, &[]);
+            builder.seal_block(ok);
+            builder.switch_to_block(ok);
+            let y_base = builder
+                .ins()
+                .load(I64, MemFlags::trusted(), frame_ptr, Y_REGS_OFFSET);
+            // slot = y_len - 1 - i; addr = y_base + slot * 8.
+            let slot = builder.ins().iadd_imm(y_len, -1 - (*i as i64));
+            let off = builder.ins().ishl_imm(slot, 3);
+            let addr = builder.ins().iadd(y_base, off);
+            let word = builder.ins().load(I64, MemFlags::trusted(), addr, 0);
             let tag = builder.ins().band_imm(word, TAG_MASK as i64);
             let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
             let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
@@ -2884,8 +2932,8 @@ fn emit_fixnum_arith(
     b: &FixnumOperand,
     dst_x: usize,
 ) {
-    let (va, ga) = fixnum_operand_value(builder, frame_ptr, a);
-    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, b);
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b);
     let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
 
     if !guards.is_empty() {
@@ -2970,8 +3018,8 @@ fn emit_fixnum_cmp(
     a: &FixnumOperand,
     b: &FixnumOperand,
 ) {
-    let (va, ga) = fixnum_operand_value(builder, frame_ptr, a);
-    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, b);
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b);
     let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
 
     if !guards.is_empty() {
