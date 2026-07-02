@@ -76,13 +76,21 @@ at all for a process that never compiles anything. A per-process (or per-Dispatc
 (gen_server -- nothing ever compiles) flips it false after a warmup budget of
 calls-with-zero-compiles, and LLVM can then keep the entire hook block off the hot
 path (one predictable-false bool). A compute process (something compiled) keeps it
-true. The design questions: the flip threshold (calls-with-0-compiles), and whether
-to periodically re-arm (a long-lived gen_server that later runs compute would else
-miss the JIT -- likely re-arm every N calls). This is a dispatch-loop + per-process
-change: codegen-sensitive (the C12-C16 lesson) and needs a QUIET host for a reliable
-A/B (this box is saturated -- absolute numbers are noise, only the interp-vs-jit
-delta on the same box is meaningful). That is the concrete next task for net-
-neutrality.
+true. **Key implementation constraint: do NOT add a per-call counter to decide the
+flip -- that reintroduces the exact per-call cost we are removing.** Piggyback the
+re-evaluation on the EXISTING reduction accounting (`self.process.fcalls`, already
+decremented per call for free): at a reduction-yield boundary (already a control
+point, ~every 4000 reductions), check a cheap per-process `jit_ever_compiled: bool`;
+if the process has burned a reduction budget with `jit_ever_compiled == false`, set
+`jit_hook_enabled = false`. A compute process sets `jit_ever_compiled` on its first
+`Ran`, so it never flips. Optional re-arm (a gen_server that later runs compute):
+re-enable every M reductions -- also free (reduction-boundary, no per-call cost).
+Fields: `jit_hook_enabled` + `jit_ever_compiled` on the Process (dreamvm-process).
+This is a dispatch-loop + per-process change: codegen-sensitive (the C12-C16 lesson)
+and needs a QUIET host for a reliable A/B (this box is saturated -- absolute numbers
+are noise, only the interp-vs-jit delta on the same box is meaningful, and a codegen
+perturbation is easy to miss under that noise). That is the concrete next task for
+net-neutrality, deliberately NOT rushed on a saturated box.
 
 ## (superseded) The earlier part-2 idea: a per-module skip bitmap
 
