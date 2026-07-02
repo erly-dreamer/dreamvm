@@ -353,9 +353,14 @@ impl JitCompiler {
         // (impure/recursive native target) rejects the whole region.
         let label_map: HashMap<u32, &FunctionIr> =
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
-        let native_targets =
-            plan_native_targets(module, &label_map, instrs, (&func_ir.name, func_ir.arity))
-                .map_err(|name| JitError::UnsupportedOpcode { name })?;
+        let native_targets = plan_native_targets(
+            module,
+            &label_map,
+            instrs,
+            (&func_ir.name, func_ir.arity),
+            self.bif_table.as_ref(),
+        )
+        .map_err(|name| JitError::UnsupportedOpcode { name })?;
 
         let mut native_map: HashMap<u32, FuncId> = HashMap::new();
         let mut owned_callees: Vec<CompiledFunction> = Vec::new();
@@ -648,6 +653,7 @@ fn compile_one(
             &mut inline_stack,
             &mut budget,
             &native,
+            bif_table,
         ) {
             return Err(JitError::UnsupportedOpcode { name });
         }
@@ -2081,6 +2087,7 @@ fn region_inlinable(
     inline_stack: &mut Vec<(AtomIndex, u32)>,
     budget: &mut usize,
     native: &HashSet<u32>,
+    bif_table: &BifTable,
 ) -> Result<(), &'static str> {
     // Running Y-stack depth (Allocate/Deallocate balance) in THIS instance's
     // linear scan. Used only to prove the Y-stack is empty at a self-tail backedge
@@ -2119,6 +2126,7 @@ fn region_inlinable(
                 inline_stack,
                 budget,
                 native,
+                bif_table,
             );
             inline_stack.pop();
             res?;
@@ -2156,7 +2164,7 @@ fn region_inlinable(
             y_open += *stack_need as usize;
         } else if let Instruction::Deallocate { n } = instr {
             y_open = y_open.saturating_sub(*n as usize);
-        } else if let Some(name) = unsupported_name(instr) {
+        } else if let Some(name) = unsupported_name(instr, bif_table) {
             return Err(name);
         }
     }
@@ -2177,6 +2185,7 @@ fn plan_native_targets(
     label_map: &HashMap<u32, &FunctionIr>,
     slice: &[Instruction],
     self_mfa: (&AtomIndex, u32),
+    bif_table: &BifTable,
 ) -> Result<HashSet<u32>, &'static str> {
     // Budget-bump A/B baseline: force every callee onto the S3a inline path so
     // the lab can measure inline-N-copies vs the native call on the same module.
@@ -2201,7 +2210,7 @@ fn plan_native_targets(
         // A native target must be pure + acyclic transitively (the ratified
         // soundness invariant for re-run-from-outermost). The self mfa seeds the
         // cycle guard so a callee that reaches back to THIS function is rejected.
-        native_callable(module, label_map, callee, self_mfa)?;
+        native_callable(module, label_map, callee, self_mfa, bif_table)?;
         native.insert(label_n);
     }
     Ok(native)
@@ -2219,6 +2228,7 @@ fn native_callable(
     label_map: &HashMap<u32, &FunctionIr>,
     callee: &FunctionIr,
     ancestor: (&AtomIndex, u32),
+    bif_table: &BifTable,
 ) -> Result<(), &'static str> {
     let (s, e) = function_instruction_range(module, callee);
     let callee_slice = &module.instructions[s..e];
@@ -2235,6 +2245,7 @@ fn native_callable(
         &mut stack,
         &mut budget,
         &empty,
+        bif_table,
     )
 }
 
@@ -2752,7 +2763,7 @@ fn reg_is_y(reg: Register) -> bool {
 ///   where Tier 1 codegen cannot handle it correctly (comparison source, BIF
 ///   argument, or Swap operand). These produce silent wrong results without the
 ///   deopt guard -- see Fix 1 in the C1 fix-pass.
-fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
+fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'static str> {
     match instr {
         // Supported at Tier 1 with no Y-register restrictions:
         Instruction::Label { .. }
@@ -2770,19 +2781,35 @@ fn unsupported_name(instr: &Instruction) -> Option<&'static str> {
         // The shim receives X-register indices for `a` and `b`. Y-registers
         // are not materialized into X before the call (materialize_two returns
         // a stale scratch index). Deopt the whole function.
-        Instruction::GcBif2 { a, b, .. } | Instruction::Bif2 { a, b, .. } => {
+        Instruction::GcBif2 { a, b, bif, .. } | Instruction::Bif2 { a, b, bif, .. } => {
             if is_y_reg(a) {
                 Some("GcBif2/Bif2-YRegA")
             } else if is_y_reg(b) {
                 Some("GcBif2/Bif2-YRegB")
+            } else if bif_table.is_pdict_bif(*bif) {
+                // A process-dictionary BIF (`erlang:put/2`) is served by the
+                // interpreter's pdict intercept, which reads the live process
+                // pdict; the JIT's `shim_bif2` has only a `BifTable` handle, so
+                // it would reach the misroute stub. Keep the whole region
+                // interpreter-only. (No pdict BIF is a `gcbif`, so a `GcBif2`
+                // never matches -- the check is on the shared arm for clarity.)
+                Some("Bif2-pdict")
             } else {
                 None
             }
         }
 
         // --- GcBif1 / Bif1: deopt if the argument operand is a Y-register ---
-        Instruction::GcBif1 { a, .. } | Instruction::Bif1 { a, .. } => {
-            if is_y_reg(a) { Some("GcBif1/Bif1-YRegA") } else { None }
+        Instruction::GcBif1 { a, bif, .. } | Instruction::Bif1 { a, bif, .. } => {
+            if is_y_reg(a) {
+                Some("GcBif1/Bif1-YRegA")
+            } else if bif_table.is_pdict_bif(*bif) {
+                // See Bif2 above -- `erlang:{get,erase,get_keys}/1` need the
+                // interpreter pdict intercept; the shim would misroute.
+                Some("Bif1-pdict")
+            } else {
+                None
+            }
         }
 
         // --- IsEqExact: deopt if either operand is a Y-register ---
@@ -3911,6 +3938,7 @@ mod tests {
             &mut stack,
             &mut budget,
             &no_native,
+            &BifTable::new(),
         );
         assert_eq!(
             res,
@@ -3945,9 +3973,88 @@ mod tests {
                 &mut stack2,
                 &mut budget2,
                 &no_native,
+                &BifTable::new(),
             ),
             Ok(()),
             "the impurity-free tree must form (the gate rejects impurity, not structure)"
+        );
+    }
+
+    /// A process-dictionary BIF (`erlang:get/1`) is served by the interpreter's
+    /// pdict intercept, which reads the live process pdict. The JIT's
+    /// `shim_bif1` has only a `BifTable` handle (no process), so it would reach
+    /// the misroute stub and raise `error:dream_pdict_misroute`. The admission
+    /// gate must therefore reject any region containing a pdict BIF so it stays
+    /// interpreter-only. Regression: before the gate, an escript boot under
+    /// `unsafe-jit` emitted `dream_pdict_misroute` for `erlang:get/1` compiled
+    /// into an otherwise JIT-shaped leaf.
+    #[test]
+    fn region_gate_rejects_a_pdict_bif() {
+        use dreamvm_ir::{LabelOffsets, Operand, Register};
+
+        let bif_table = BifTable::new();
+        let get1 = bif_table
+            .lookup("erlang", "get", 1)
+            .expect("erlang:get/1 is a registered BIF");
+
+        let atom = |s: &str| AtomIndex::pack(s.parse::<erly_symbols::Atom>().expect("atom"), 1, 0);
+        let m = atom("pdictleaf");
+        let f = atom("lookup");
+
+        // lookup/1: X0 = erlang:get(X0); return. A leaf (no Call), Tier-1 shaped
+        // except the Bif1 targets a pdict BIF -- the gate must reject it.
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: m.clone(),
+                function: f.clone(),
+                arity: 1,
+            },
+            Instruction::Label { n: 2 }, // entry
+            Instruction::Bif1 {
+                fail: Label(0),
+                bif: get1,
+                a: Operand::Register(Register::X(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let mut offsets = LabelOffsets::new();
+        for (i, ins) in instrs.iter().enumerate() {
+            if let Instruction::Label { n } = ins {
+                offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            m,
+            vec![FunctionIr {
+                name: f.clone(),
+                arity: 1,
+                entry: Label(2),
+            }],
+            instrs,
+            offsets,
+        );
+
+        let label_map: HashMap<u32, &FunctionIr> =
+            module.functions.iter().map(|f| (f.entry.0, f)).collect();
+        let head = &module.functions[0];
+        let (s, e) = function_instruction_range(&module, head);
+        let mut stack = vec![(head.name.clone(), head.arity)];
+        let mut budget = usize::MAX;
+        let no_native = HashSet::new();
+        assert_eq!(
+            region_inlinable(
+                &module,
+                &label_map,
+                &module.instructions[s..e],
+                &mut stack,
+                &mut budget,
+                &no_native,
+                &bif_table,
+            ),
+            Err("Bif1-pdict"),
+            "a leaf calling erlang:get/1 must stay interpreter-only (pdict intercept)"
         );
     }
 }
