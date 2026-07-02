@@ -87,6 +87,39 @@ data-model cluster on the safe path. It is independent of the JIT (the other big
 dispatch lever, an unsafe-path feature gate). Large, multi-week,
 correctness-critical -- a dedicated effort, driven by the term benches.
 
+## EMPIRICAL BLOCKER 2026-07-02: blanket Arc->Rc HEAP-CORRUPTS -- the off-heap alloc path
+
+The 5-site `std::sync::Arc` -> `std::rc::Rc` swap was IMPLEMENTED on top of arc B +
+the bridge, compiled, and passed dreamvm-term single-thread (363/0). Then a
+multi-scheduler cross-process stress (`docs/perf/rigs/mscheduler_stress.escript` --
+64 procs on `-S8` exchanging boxed tuples/pids/refs/binaries/lists) **DUMPED CORE on
+every run**: `malloc(): unaligned tcache chunk detected` -- a DOUBLE-FREE from the
+non-atomic `Rc` count being RMW'd by two threads and hitting zero early. Reverting to
+`Arc` made the exact same stress pass (56238336, stable). So the blanket swap is
+UNSOUND, and the bridge (deep_copy makes fresh boxes) was necessary but NOT
+sufficient. **Validate arc A with this rig -- it caught the UB in one `-S8` run.**
+
+**Root cause: `boxed_alloc` is FLIP-determined, not ARENA-determined.** The off-heap
+form (`Term::copy_into(&mut Arena::off_heap())` -- used for ETS, persistent_term, AND
+cross-scheduler transient delivery / detach) allocates its boxes through the SAME
+`boxed_alloc`, which under `unsafe-arena` is now `Rc`. But off-heap boxes are
+GENUINELY SHARED CROSS-THREAD (that is their entire purpose) -- so they REQUIRE the
+atomic `Arc`. A blanket swap makes the off-heap boxes `Rc` too, and the cross-thread
+refcount RMW races. The atomic was load-bearing for the OFF-HEAP boxes, not (only)
+the binary bytes.
+
+**So the real arc-A design is a PER-BOX refcount-kind distinction, not a swap:**
+- process-arena boxes (single scheduler thread) = non-atomic `Rc` -- the win.
+- off-heap boxes (ETS / persistent_term / cross-sched transient / detach) = atomic
+  `Arc` -- OR make the off-heap arena `Box`-RAII single-owner with copy-on-read (if
+  every off-heap READ already copies into the reader's arena; VERIFY that -- if any
+  read shares the off-heap term, Box-RAII single-owner also breaks).
+The choice is made at ALLOC (the arena is known there) but must be recoverable at
+CLONE/DROP (`clone_word`/`boxed_drop` see only the word) -- so the refcount-kind has
+to be ENCODED (a spare word bit / a distinct primary tag) so drop picks atomic vs
+non-atomic. This is the "tagged shared bit" design, materially more than arc B + the
+bridge + the 5-site swap. It is the concrete remaining arc-A effort.
+
 ## BLOCKER found 2026-07-02 (refines the design): entangled with arc B (binary sharing)
 
 A blanket `Arc<Boxed>` -> non-atomic `Rc<Boxed>` in `tagged.rs` (the 5 boxed
