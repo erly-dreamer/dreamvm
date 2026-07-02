@@ -2825,6 +2825,15 @@ pub struct DreamModule {
     /// [`DreamModule::resolve_exported_function`].
     exported_function_index:
         std::sync::OnceLock<std::collections::HashMap<(AtomIndex, u32), usize>>,
+    /// Per-instruction "the leaf JIT declared this callee-entry / call_ext callsite
+    /// `InterpreterOnly`" flags, indexed by offset into `instructions`. Lazily
+    /// allocated on the first skip mark (empty/untouched in non-`unsafe-jit` builds).
+    /// The interpreter's per-call skip check reads this as an O(1) atomic load
+    /// instead of a thread-local + `RefCell` + hashed-`(module_ptr, ip)` set lookup
+    /// -- the message-passing dispatch-loop cost the JIT hook adds. A plain data
+    /// field (no dependency on the JIT crate); a stale flag after code reload just
+    /// denies the JIT to a function (behaviourally safe -- the interpreter runs it).
+    jit_skip: std::sync::OnceLock<std::sync::Arc<[std::sync::atomic::AtomicBool]>>,
 }
 
 impl DreamModule {
@@ -2858,6 +2867,42 @@ impl DreamModule {
             function_index: std::sync::OnceLock::new(),
             lambda_index: std::sync::OnceLock::new(),
             exported_function_index: std::sync::OnceLock::new(),
+            jit_skip: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Has the leaf-JIT permanently marked the call site at instruction
+    /// offset `ip` as skip (target is `InterpreterOnly`, never worth a
+    /// compile attempt)? O(1): a single relaxed atomic load into the
+    /// per-module skip bitmap, or `false` before the bitmap is first
+    /// allocated.
+    ///
+    /// Replaces the thread-local `RefCell<FxHashMap>` skip cache the hot
+    /// call opcodes used to consult per call: the bitmap is one bit per
+    /// instruction, allocated lazily on the first `jit_skip_mark`, and
+    /// shared across every scheduler that runs this module. The skip
+    /// decision is monotone (a target only becomes `InterpreterOnly`, never
+    /// un-becomes it within a module's lifetime), so `Relaxed` ordering is
+    /// sufficient -- a racing reader that misses a just-set bit merely pays
+    /// one more no-op compile probe, which sets it again.
+    pub fn jit_skip_get(&self, ip: usize) -> bool {
+        self.jit_skip.get().is_some_and(|b| {
+            b.get(ip)
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+        })
+    }
+
+    /// Mark the call site at instruction offset `ip` as skip (see
+    /// [`jit_skip_get`](Self::jit_skip_get)). Lazily allocates the bitmap
+    /// (one `AtomicBool` per instruction) on first use.
+    pub fn jit_skip_mark(&self, ip: usize) {
+        let bitmap = self.jit_skip.get_or_init(|| {
+            (0..self.instructions.len())
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect()
+        });
+        if let Some(flag) = bitmap.get(ip) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 

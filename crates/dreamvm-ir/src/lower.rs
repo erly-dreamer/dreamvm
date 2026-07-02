@@ -280,6 +280,7 @@ pub fn lower(
         function_index: std::sync::OnceLock::new(),
         lambda_index: std::sync::OnceLock::new(),
         exported_function_index: std::sync::OnceLock::new(),
+        jit_skip: std::sync::OnceLock::new(),
     })
 }
 

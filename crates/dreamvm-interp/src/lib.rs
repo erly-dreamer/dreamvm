@@ -9001,89 +9001,6 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Minimal FxHash-style hasher for the integer-keyed JIT skip set. The default
-/// `SipHash` is too slow for a per-call hot-path lookup -- it was the measured
-/// residual overhead on the fib/sieve recursion spine (every recursive `call`
-/// probes the skip set). The keys are already well-distributed (a module pointer
-/// plus an instruction index), so a single multiply-rotate mix suffices; this is
-/// the standard `rustc_hash` construction, inlined here to avoid a dependency.
-#[cfg(feature = "unsafe-jit")]
-#[derive(Default)]
-struct FxHasher {
-    hash: u64,
-}
-
-#[cfg(feature = "unsafe-jit")]
-impl FxHasher {
-    #[inline]
-    fn add(&mut self, i: u64) {
-        const SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
-        self.hash = (self.hash.rotate_left(5) ^ i).wrapping_mul(SEED);
-    }
-}
-
-#[cfg(feature = "unsafe-jit")]
-impl std::hash::Hasher for FxHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        // Correct fallback; the `(usize, usize)` key hashes via `write_usize`.
-        for &b in bytes {
-            self.add(b as u64);
-        }
-    }
-    #[inline]
-    fn write_usize(&mut self, i: usize) {
-        self.add(i as u64);
-    }
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        self.add(i);
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.hash
-    }
-}
-
-#[cfg(feature = "unsafe-jit")]
-type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
-
-#[cfg(feature = "unsafe-jit")]
-thread_local! {
-    /// Local call sites the leaf JIT has declared `InterpreterOnly`, keyed by
-    /// `(Arc::as_ptr(module), target_ip)`. `op_call`/`op_call_only` consult this
-    /// BEFORE the (relatively expensive) `try_jit_local_leaf` prelude -- resolve +
-    /// `AtomIndex` clone + `grow_x_regs` + `Arc::clone` + dynamic dispatch -- so a
-    /// hot function that will never JIT (recursion / loops / too small) pays one
-    /// fast-hashed set lookup per call instead of the whole round trip. `target_ip`
-    /// alone would collide across modules; a stale entry after code reload just
-    /// denies the JIT to a function (behaviourally safe -- the interpreter runs it)
-    /// until the pair no longer resolves. Thread-local to match the
-    /// per-scheduler-thread JIT cache.
-    static LEAF_JIT_SKIP_LOCAL:
-        std::cell::RefCell<std::collections::HashSet<(usize, usize), FxBuildHasher>> =
-        std::cell::RefCell::new(std::collections::HashSet::default());
-}
-
-/// True if the local call to `(module, target_ip)` is a known `InterpreterOnly`
-/// site (skip the hook entirely). Cheap: one thread-local set lookup.
-#[cfg(feature = "unsafe-jit")]
-#[inline]
-fn leaf_jit_skip_local(module: &Arc<DreamModule>, target_ip: usize) -> bool {
-    let key = (Arc::as_ptr(module) as usize, target_ip);
-    LEAF_JIT_SKIP_LOCAL.with(|s| s.borrow().contains(&key))
-}
-
-/// Record `(module, target_ip)` as a permanent `InterpreterOnly` local call site.
-#[cfg(feature = "unsafe-jit")]
-#[inline]
-fn leaf_jit_mark_skip_local(module: &Arc<DreamModule>, target_ip: usize) {
-    let key = (Arc::as_ptr(module) as usize, target_ip);
-    LEAF_JIT_SKIP_LOCAL.with(|s| {
-        s.borrow_mut().insert(key);
-    });
-}
-
 /// Run `f` against this thread's leaf-JIT hook, lazily creating it from the
 /// registered factory. `None` when no factory is registered. Re-entrant under a
 /// shared borrow is safe (deopt falls back to `call_function`, and a leaf has no
@@ -11909,7 +11826,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // guard makes a hot never-JIT callee (recursion / loops -- the measured
         // net-loss) pay one set lookup instead of the whole hook prelude per call.
         #[cfg(feature = "unsafe-jit")]
-        if !leaf_jit_skip_local(&self.cur_module, target_ip) {
+        if !self.cur_module.jit_skip_get(target_ip) {
             match self.try_jit_local_leaf(target_ip, *arity) {
                 LeafJitOutcome::Ran(result) => {
                     self.process.x_regs[0] = result?;
@@ -11928,7 +11845,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 }
                 LeafJitOutcome::InterpreterOnly => {
-                    leaf_jit_mark_skip_local(&self.cur_module, target_ip);
+                    self.cur_module.jit_skip_mark(target_ip);
                 }
                 LeafJitOutcome::NotCompiled => {}
             }
@@ -12019,7 +11936,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Skip-cache guard as in `op_call` (the tail-recursion spine is the same
         // net-loss shape).
         #[cfg(feature = "unsafe-jit")]
-        if !leaf_jit_skip_local(&self.cur_module, target_ip) {
+        if !self.cur_module.jit_skip_get(target_ip) {
             match self.try_jit_local_leaf(target_ip, *arity) {
                 LeafJitOutcome::Ran(result) => {
                     self.process.x_regs[0] = result?;
@@ -12036,7 +11953,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                 }
                 LeafJitOutcome::InterpreterOnly => {
-                    leaf_jit_mark_skip_local(&self.cur_module, target_ip);
+                    self.cur_module.jit_skip_mark(target_ip);
                 }
                 LeafJitOutcome::NotCompiled => {}
             }
@@ -16510,7 +16427,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         #[cfg(feature = "unsafe-jit")]
         let ext_callsite_ip = self.process.ip;
         #[cfg(feature = "unsafe-jit")]
-        if !leaf_jit_skip_local(&self.cur_module, ext_callsite_ip)
+        if !self.cur_module.jit_skip_get(ext_callsite_ip)
             && let Some(target_mod) = self
                 .proc_ctx
                 .as_ref()
@@ -16538,7 +16455,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     // Never JIT-able here -- stop paying the prelude every call.
-                    leaf_jit_mark_skip_local(&self.cur_module, ext_callsite_ip);
+                    self.cur_module.jit_skip_mark(ext_callsite_ip);
                 }
                 LeafJitOutcome::NotCompiled => {}
             }
