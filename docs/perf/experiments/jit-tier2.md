@@ -41,7 +41,10 @@ failure, so it re-runs the whole region in the interp, never the fail label). Th
 i61+i61 sum can't overflow i64, so the native op is exact; a small drop-safe
 `shim_store_int` boxes it back via `Term::int` (fixnum or bignum), byte-identical to
 `IntFastOp::eval`'s `Add`/`Sub`. `Mul`/`Div`/`Rem` and comparisons stay shim-based
-(`Mul` overflows i64; `Div`/`Rem` raise on a 0 divisor).
+*in this increment* (`Mul` overflows i64; `Div`/`Rem` raise on a 0 divisor) --
+comparisons landed in Increment 2 and `Mul` (overflow-guarded) in Increment 3
+below, so the current Tier-2 arithmetic surface is add/sub/mul + comparisons native;
+only div/rem remain shim (0-divisor raise).
 
 **Correctness (differential vs the interpreter, `unsafe-jit`, 47/47 suite):**
 `tier2_fixnum_add_sub_matches_interpreter_edge_vectors` (13 i61 edge pairs incl.
