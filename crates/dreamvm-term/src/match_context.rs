@@ -329,7 +329,6 @@ impl BinaryMatchContext {
             return Err(BitExtractError::NotEnoughBits);
         }
         if num_bits == 0 {
-            self.bit_pos = self.bit_pos.saturating_add(0);
             return Ok(Term::from(0.0));
         }
         if num_bits != 16 && num_bits != 32 && num_bits != 64 {
@@ -338,16 +337,15 @@ impl BinaryMatchContext {
 
         let little = flags.resolved_little();
 
-        // Read the raw bits as a big-endian unsigned integer first, then
-        // re-byte-swap for little-endian storage. `read_*_endian` give
-        // arbitrary-precision results; converting to a u64 is safe because
-        // the bit count is bounded at 64.
-        let raw = if little {
-            self.read_little_endian(num_bits)
+        // A float field is 16/32/64 bits by construction, so the u64-register
+        // readers apply directly -- no per-bit BigInt accumulation (the same
+        // fast path bs_get_integer2 takes; the sizes here are all byte
+        // multiples >= 8, so the little-endian reader's precondition holds).
+        let bits: u64 = if little {
+            self.read_little_endian_u64(num_bits)
         } else {
-            self.read_big_endian(num_bits)
+            self.read_big_endian_u64(num_bits)
         };
-        let bits: u64 = (&raw).try_into().expect("float field <= 64 bits");
 
         self.bit_pos += num_bits;
 
@@ -825,12 +823,10 @@ impl BinaryMatchContext {
                 };
                 expected = (expected << take) | masked;
                 bits_left -= take;
-                if take == 8 {
-                    byte_idx += 1;
-                } else {
-                    // partial byte means we're done at this chunk boundary
-                    byte_idx += 1;
-                }
+                // Full or partial, this source byte is consumed (a partial
+                // take only happens at the chunk's final byte, so the loop
+                // exits right after via `bits_left`).
+                byte_idx += 1;
             }
             // Compare. `got` is BigInt; convert expected to BigInt too.
             let exp_big: NumBigInt = expected.into();
