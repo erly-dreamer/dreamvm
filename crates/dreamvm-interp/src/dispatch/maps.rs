@@ -51,30 +51,17 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
                 }
                 return Ok(());
             }
-            let mut resolved = Vec::with_capacity(pairs.len());
-            let mut all_found = true;
-            for (key_op, _dst) in pairs {
-                let key = eval_operand(key_op, process)?;
-                match entries.binary_search_by(|(k, _)| k.cmp(&key)) {
-                    Ok(idx) => resolved.push(entries[idx].1.clone()),
-                    Err(_) => {
-                        all_found = false;
-                        break;
-                    }
-                }
-            }
-            if all_found {
-                for ((_, dst), val) in pairs.iter().zip(resolved) {
-                    store_register(*dst, val, process)?;
-                }
-                process.ip += 1;
-            } else if fail == Label::NO_FAIL {
-                return Err(InterpError::Exception(
-                    dreamvm_error::Exception::badmatch_no_interner(map_val),
-                ));
-            } else {
-                process.ip = resolve_label(module, fail)?;
-            }
+            // Multi-key: resolve every value into a scratch buffer before any
+            // store (all-or-nothing -- a later miss must leave earlier dsts
+            // untouched, and all keys are evaluated against the pre-store
+            // register file). The buffer is stack-inline for the common narrow
+            // match, so no per-call `Vec` malloc.
+            return get_map_elements_commit(process, module, fail, pairs, &map_val, |key| {
+                entries
+                    .binary_search_by(|(k, _)| k.cmp(key))
+                    .ok()
+                    .map(|idx| entries[idx].1.clone())
+            });
         }
         ReprView::HamtMap(hamt) => {
             // Large map (>32 entries): HAMT -- use O(log n) direct key lookup
@@ -97,30 +84,10 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
                 }
                 return Ok(());
             }
-            let mut resolved = Vec::with_capacity(pairs.len());
-            let mut all_found = true;
-            for (key_op, _dst) in pairs {
-                let key = eval_operand(key_op, process)?;
-                match hamt.get(&key) {
-                    Some(val) => resolved.push(val.clone()),
-                    None => {
-                        all_found = false;
-                        break;
-                    }
-                }
-            }
-            if all_found {
-                for ((_, dst), val) in pairs.iter().zip(resolved) {
-                    store_register(*dst, val, process)?;
-                }
-                process.ip += 1;
-            } else if fail == Label::NO_FAIL {
-                return Err(InterpError::Exception(
-                    dreamvm_error::Exception::badmatch_no_interner(map_val),
-                ));
-            } else {
-                process.ip = resolve_label(module, fail)?;
-            }
+            // Multi-key: resolve before any store (see the `Map` arm).
+            return get_map_elements_commit(process, module, fail, pairs, &map_val, |key| {
+                hamt.get(key).cloned()
+            });
         }
         _ => {
             // src is not a map -- branch to fail or raise badmatch.
@@ -132,6 +99,70 @@ pub(crate) fn get_map_elements<P: SchedulingPolicy>(
                 process.ip = resolve_label(module, fail)?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Shared resolve-and-commit path for `get_map_elements`' multi-key case, over
+/// either map representation. `lookup` resolves one already-evaluated key to
+/// its value (`None` if absent). Every value is resolved into a scratch buffer
+/// -- stack-inline for the common narrow match (`<= INLINE` keys), heap spill
+/// only for a rare wide one -- WITHOUT writing any register, so the
+/// all-or-nothing rule holds and all keys are evaluated against the pre-store
+/// register file (a later miss leaves earlier dsts untouched). Only when every
+/// key is present are the stores committed; a miss branches to `fail`, or
+/// raises `badmatch` under [`Label::NO_FAIL`].
+fn get_map_elements_commit<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    module: &DreamModule,
+    fail: Label,
+    pairs: &[(Operand, Register)],
+    map_val: &Term,
+    mut lookup: impl FnMut(&Term) -> Option<Term>,
+) -> Result<(), InterpError> {
+    const INLINE: usize = 8;
+    let n = pairs.len();
+    let mut inline: [Option<Term>; INLINE] = std::array::from_fn(|_| None);
+    let mut spill: Vec<Term> = if n > INLINE {
+        Vec::with_capacity(n)
+    } else {
+        Vec::new()
+    };
+    let mut all_found = true;
+    for (i, (key_op, _dst)) in pairs.iter().enumerate() {
+        let key = eval_operand(key_op, process)?;
+        match lookup(&key) {
+            Some(val) => {
+                if n > INLINE {
+                    spill.push(val);
+                } else {
+                    inline[i] = Some(val);
+                }
+            }
+            None => {
+                all_found = false;
+                break;
+            }
+        }
+    }
+    if all_found {
+        if n > INLINE {
+            for ((_, dst), val) in pairs.iter().zip(spill) {
+                store_register(*dst, val, process)?;
+            }
+        } else {
+            for (slot, (_, dst)) in inline.iter_mut().zip(pairs) {
+                let val = slot.take().expect("value resolved above");
+                store_register(*dst, val, process)?;
+            }
+        }
+        process.ip += 1;
+    } else if fail == Label::NO_FAIL {
+        return Err(InterpError::Exception(
+            dreamvm_error::Exception::badmatch_no_interner(map_val.clone()),
+        ));
+    } else {
+        process.ip = resolve_label(module, fail)?;
     }
     Ok(())
 }
@@ -486,6 +517,24 @@ mod tests {
         assert_eq!(proc.x_regs[0], Term::int(30));
         assert_eq!(proc.x_regs[1], Term::int(400));
         assert_eq!(proc.x_regs[2], Term::int(10));
+    }
+
+    /// Wide match (> the 8-key inline buffer) exercises the Vec spill branch:
+    /// all 10 keys resolve and every destination is written correctly.
+    #[test]
+    fn get_multi_key_spill_path_writes_all_dsts() {
+        let src = large_hamt(50);
+        let pairs: Vec<(Operand, Register)> = (0..10)
+            .map(|k| (Operand::Literal(Term::int(k)), Register::X(k as u16)))
+            .collect();
+        let src_op = Operand::Literal(src);
+        let mut proc = make_proc();
+        let module = empty_module();
+        get_map_elements(&mut proc, &module, Label::NO_FAIL, &src_op, &pairs)
+            .expect("wide get_map_elements should succeed");
+        for k in 0..10 {
+            assert_eq!(proc.x_regs[k], Term::int((k as i64) * 10));
+        }
     }
 
     /// Missing key with NO_FAIL raises badmatch.
