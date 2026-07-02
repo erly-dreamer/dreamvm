@@ -84,10 +84,13 @@ collector, `just gate` clean). Interleaved min+median A/B
   enabled; recursion unwinds count as native activity), 0-byte binary delta,
   and the JIT-vs-interp msg-passing gap NARROWED but did NOT zero: pingpong
   escript 9.3% -> 7.9%, gs_pingpong 5.6% -> 4.1% (this session's binaries).
-  The residual is therefore NOT (only) per-call hook code -- whole-binary
-  layout (89MB unsafe-jit vs 83MB) is the open suspect; needs fresh `perf`
-  attribution on the escript rig. Honest state: win-or-neutral everywhere,
-  zero-residual goal not yet met.
+  **Same-evening resolution (attribution rounds 1+2, `jit-net-win.md`):
+  the residual was NEVER dispatch-loop code -- it was the hook prelude's
+  speculative X-bank growth taxing the per-slot C4 rootset walk of every
+  hook-touched process. Fixed (lazy growth inside the hook, only when native
+  code runs): pingpong gap to interp now ~3.2%** (9.3% this morning). The
+  ProcessImpl-layout hypothesis was probe-refuted along the way. Remaining
+  ~3%: re-attribute only if the default-on bar demands it.
 - **Holds:** gc_stress Tier-2 loop 448 -> 440 (intact), parscale JIT 793 ->
   786 (intact).
 
