@@ -86,9 +86,30 @@ Workspace 632/0; binary-match + 1MB-cross-process differentials byte-identical t
 STRUCTURAL dispatch change (the per-call hook overhead is distributed dispatch-loop
 bloat a runtime gate can't remove) + the recursion cliff. `experiments/jit-net-win.md`.
 
-**NEXT (all large, forward, now-characterized): (a) the JIT default-on dispatch
-refactor** -- a JIT-vs-plain loop monomorphization selected per-process to erase the
-~5% message-passing cost, plus the recursion correctness cliff (`jit-recursion-deopt.md`);
+**CONTINUED 2026-07-02 (JIT dispatch net-win, 5 more commits merged, main green):**
+(1) **JIT skip-bitmap** -- per-module `OnceLock<Arc<[AtomicBool]>>` on `DreamModule`
+replaces the thread-local `RefCell<HashSet>+FxHash` per-call skip check with one
+relaxed atomic load; **~2-3% recovered** on message-passing (quiet-box interleaved
+A/B), cutting the regression from ~5-7% to **~2%**. (2) **JIT pdict-BIF admission
+fix** -- found empirically: an escript boot under `unsafe-jit` misrouted
+`erlang:get/1` (compiled `Bif1`/`Bif2` carrying pdict `BifRef`s hit the shim's
+misroute stub, not the interp intercept -- a JIT-only correctness divergence, 11
+raises vs interp's 0). Reject pdict `Bif1`/`Bif2` at admission; misroute 11->0 +
+regression test. (3) `#[cold]` hook-outlining TRIED + measured net-neutral (3
+batches disagreed on the noise floor) -> reverted (measure-first). (4) Snapshot:
+**fib is NEUTRAL under the JIT (self-recursive -> runs in the interpreter, only
+leaves compile); the 1.64x compute win is leaf-heavy `parscale` only.** So the
+recursion cliff is the COMPUTE UNLOCK (most real Erlang is recursive), not just a
+correctness nicety. `experiments/jit-net-win.md` has the current numbers.
+
+**NEXT (all large, forward, now-characterized): (a) the recursion deopt cliff
+(`jit-recursion-deopt.md`)** -- now the highest-value JIT lever: it both extends the
+compute win to recursive code AND is the correctness gate for default-on. Large,
+correctness-critical (wrong deopt = BEAM-compat violation behind `unsafe-jit`), NOT
+rushed. **(a2) the JIT default-on dispatch refactor** -- a JIT-vs-plain loop
+monomorphization (`run<const JIT: bool>`) selected per-process to erase the residual
+~2% message-passing cost (the `#[cold]` nudge and the runtime cold-hook gate are
+both exhausted; the const-generic split is the only lever left to zero it);
 (b) **NIFs** (exit criterion, ABI decision NIF-0, `nif-abi.md`); (c) secondary
 data-model: immediate atoms/pids (`narrow-term-immediate-identity.md`) would enlarge
 arc-A's win (atoms currently stay atomic). The two data-model arcs (A+B) are DONE. NO
