@@ -680,16 +680,16 @@ impl Scheduler {
         //
         // OTP keeps trace flags directly on the PCB so the no-trace fast path
         // is a field load; this mirrors that design.
-        task.interp.trace_flags = self
-            .table
-            .get(&erl_pid)
-            .map(|p| p.flags.trace_flags)
-            .unwrap_or(0);
-        // Sync the save_calls_depth cache alongside trace_flags.
-        task.interp.save_calls_depth = self
-            .table
-            .get(&erl_pid)
-            .and_then(|p| p.flags.save_calls_depth);
+        // Both caches read the SAME process's flags, so fold them into a single
+        // table lookup (save_calls_depth was previously a second redundant
+        // `get` of the same pid).
+        if let Some(p) = self.table.get(&erl_pid) {
+            task.interp.trace_flags = p.flags.trace_flags;
+            task.interp.save_calls_depth = p.flags.save_calls_depth;
+        } else {
+            task.interp.trace_flags = 0;
+            task.interp.save_calls_depth = None;
+        }
 
         // Reset reduction budget for this slot.
         task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
