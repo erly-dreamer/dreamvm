@@ -118,13 +118,20 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
     // byte context. A genuine sub-byte BitBinary (re-matching a bitstring tail)
     // seeds the context from its bit view -- the chunk-2 path that makes
     // `<<_:3, T/bitstring>>` then matching `T` work.
-    if let Some(bytes) = value.as_binary() {
-        // One copy, not two: `Arc::<[u8]>::from(&[u8])` allocates the Arc buffer
-        // and copies the subject in once. `Arc::from(bytes.to_vec())` copied
-        // twice -- `to_vec()` into a `Vec`, then `Arc::from(Vec)` again into the
-        // Arc buffer -- a full second subject copy on EVERY match start (a 1 MB
-        // binary parsed field-by-field paid a wasted 1 MB copy each time). arc B
-        // in `docs/perf/investigate-later.md`.
+    if let Some(arc) = value.as_binary_arc() {
+        // arc B (B-1): the subject is a plain `Repr::Binary` whose bytes are an
+        // `Arc<[u8]>`, and the match context ALSO holds an `Arc<[u8]>` -- so SHARE
+        // it (a refcount bump), ZERO byte copy on match start. A 1 MB binary
+        // parsed field-by-field now pays no per-match-start subject copy at all
+        // (was one full copy each start via `Arc::from(&[u8])`).
+        let ctx = BinaryMatchContext::from_bytes(arc);
+        store_register(dst, Term::match_context(ctx), process)?;
+        process.ip += 1;
+        Ok(())
+    } else if let Some(bytes) = value.as_binary() {
+        // Fallback: a byte-aligned sub-slice of a `BitBinary` (no whole-`Arc` to
+        // share) -- one copy into a fresh Arc buffer (not two; `to_vec()` then
+        // `Arc::from(Vec)` would copy twice).
         let ctx = BinaryMatchContext::from_bytes(std::sync::Arc::<[u8]>::from(bytes));
         store_register(dst, Term::match_context(ctx), process)?;
         process.ip += 1;

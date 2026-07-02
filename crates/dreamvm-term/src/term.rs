@@ -1227,6 +1227,16 @@ impl Term {
         }
     }
 
+    /// arc B: SHARE this term's `Arc<[u8]>` byte backing (a refcount bump, no
+    /// byte copy) when it is a plain `Repr::Binary`. `None` for a sub-byte
+    /// bitstring or non-binary -- callers fall back to [`Term::as_binary`] + a
+    /// copy. Lets `bs_start_match` alias the subject instead of copying it on
+    /// every match start.
+    #[inline]
+    pub fn as_binary_arc(&self) -> Option<Arc<[u8]>> {
+        tagged::binary_arc(self.raw_word())
+    }
+
     /// Borrow the inner [`BitBinary`], if this term is a sub-byte bitstring.
     ///
     /// Returns `None` for a `Repr::Binary` (byte-aligned) or any non-bitstring

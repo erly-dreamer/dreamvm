@@ -436,6 +436,23 @@ pub(crate) unsafe fn boxed_ref<'a>(w: u64) -> &'a Boxed {
     unsafe { &*boxed_ptr(w) }
 }
 
+/// arc B: if `w` is a live `Boxed::Binary`, clone its shared `Arc<[u8]>` backing
+/// (a refcount bump -- NO byte copy) so a consumer can ALIAS the bytes rather
+/// than re-copy them (e.g. `bs_start_match` seeding a match context). `None` for
+/// any other term (sub-byte bitstrings / non-binaries copy via `as_binary`).
+#[inline]
+pub(crate) fn binary_arc(w: u64) -> Option<Arc<[u8]>> {
+    if classify(w) != Tag::Boxed {
+        return None;
+    }
+    // SAFETY: `w` classified as a live boxed word; the borrow is used only for
+    // this match and does not escape.
+    match unsafe { boxed_ref(w) } {
+        Boxed::Binary(bytes) => Some(Arc::clone(bytes)),
+        _ => None,
+    }
+}
+
 /// Mutably borrow a boxed payload from a live word.
 ///
 /// # Safety
