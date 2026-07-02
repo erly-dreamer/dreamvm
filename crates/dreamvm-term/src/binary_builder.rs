@@ -257,11 +257,61 @@ impl BinaryBuilder {
         num_bits: usize,
         flags: BuildFlags,
     ) -> Result<(), BuildError> {
-        let raw = integer_value(value).ok_or(BuildError::Badarg(ValueFail::Type))?;
+        // Classify the value up-front so a non-integer fails with the same
+        // `Badarg(Type)` the reference path raises, before any capacity check.
+        let small = match value.view() {
+            ReprView::Int(n) => Some(n),
+            ReprView::BigInt(_) => None,
+            _ => return Err(BuildError::Badarg(ValueFail::Type)),
+        };
         self.check_capacity(num_bits as u64)?;
         if num_bits == 0 {
             return Ok(());
         }
+        // Fast path: an `i64` value into a field of at most 64 bits -- the
+        // overwhelmingly common construction (protocol framing, ETF,
+        // distribution). The low `num_bits` of the value's two's complement are
+        // exactly `(value as u64) & mask`, so the whole modular reduction and
+        // per-bit BigInt push collapse to a `u64` mask plus byte pushes. A
+        // bignum value (rare in a <=64-bit field) or a wider field falls
+        // through to the arbitrary-precision reference below.
+        if num_bits <= 64
+            && let Some(n) = small
+        {
+            let magnitude = if num_bits == 64 {
+                n as u64
+            } else {
+                (n as u64) & ((1u64 << num_bits) - 1)
+            };
+            if flags.resolved_little() && num_bits >= 8 {
+                self.push_u64_little(magnitude, num_bits);
+            } else {
+                self.push_u64_big(magnitude, num_bits);
+            }
+            return Ok(());
+        }
+        self.push_integer_bigint(value, num_bits, flags)
+    }
+
+    /// The arbitrary-precision integer-segment path: the original modular
+    /// reduction and per-bit `BigInt` push. Handles bignum values and fields
+    /// wider than 64 bits, and doubles as the differential reference for the
+    /// `u64` fast path in [`Self::push_integer`]
+    /// (the `bit_field_construct_matches_reference` property test) and the
+    /// "before" arm of the `binary_bitfield` criterion bench. `num_bits > 0` is
+    /// assumed (the caller handles the zero-width no-op).
+    ///
+    /// Exposed (hidden) only for that in-workspace differential/benchmark use
+    /// -- not part of the stable surface; production always enters via
+    /// `push_integer`.
+    #[doc(hidden)]
+    pub fn push_integer_bigint(
+        &mut self,
+        value: &Term,
+        num_bits: usize,
+        flags: BuildFlags,
+    ) -> Result<(), BuildError> {
+        let raw = integer_value(value).ok_or(BuildError::Badarg(ValueFail::Type))?;
         // Reduce to the unsigned magnitude modulo 2^num_bits (two's complement
         // for negatives): ((v % 2^n) + 2^n) % 2^n.
         let modulus = NumBigInt::from(1u8) << num_bits;
@@ -275,6 +325,49 @@ impl BinaryBuilder {
             self.push_big_endian(&magnitude, num_bits);
         }
         Ok(())
+    }
+
+    /// Push the low `num_bits` (`1..=64`) of `magnitude` MSB-first (big-endian
+    /// field) -- the `u64` analogue of [`Self::push_big_endian`]. When both the
+    /// destination and the field are byte-aligned it emits whole bytes
+    /// most-significant first; otherwise it falls to the per-bit push, which is
+    /// byte-identical to the reference.
+    fn push_u64_big(&mut self, magnitude: u64, num_bits: usize) {
+        if self.bit_len.is_multiple_of(8) && num_bits.is_multiple_of(8) {
+            for k in (0..num_bits / 8).rev() {
+                self.bytes.push((magnitude >> (8 * k)) as u8);
+            }
+            self.bit_len += num_bits;
+        } else {
+            for i in (0..num_bits).rev() {
+                self.push_bit(((magnitude >> i) & 1) as u8);
+            }
+        }
+    }
+
+    /// Push `num_bits` (`8..=64`) of `magnitude` with the field's *bytes* in
+    /// little-endian order -- the `u64` analogue of [`Self::push_little_endian`].
+    /// Whole bytes go least-significant first; the trailing partial byte (when
+    /// `num_bits` is not a byte multiple) is the most significant, emitted
+    /// MSB-first over its `rem_bits` significant bits. A byte-aligned
+    /// destination pushes whole bytes directly; otherwise every byte goes
+    /// through the bit-level path.
+    fn push_u64_little(&mut self, magnitude: u64, num_bits: usize) {
+        let full_bytes = num_bits / 8;
+        let rem_bits = num_bits % 8;
+        if self.bit_len.is_multiple_of(8) {
+            for k in 0..full_bytes {
+                self.bytes.push((magnitude >> (8 * k)) as u8);
+            }
+            self.bit_len += full_bytes * 8;
+        } else {
+            for k in 0..full_bytes {
+                self.push_byte_msb_first((magnitude >> (8 * k)) as u8, 8);
+            }
+        }
+        if rem_bits > 0 {
+            self.push_byte_msb_first((magnitude >> (8 * full_bytes)) as u8, rem_bits);
+        }
     }
 
     /// Append a (bit)string segment's bits. The source may be a byte-aligned
@@ -703,6 +796,88 @@ mod tests {
             b.push_integer(&Term::nil(), 8, BuildFlags::default()),
             Err(BuildError::Badarg(ValueFail::Type))
         );
+    }
+
+    /// The u64 construction fast path must emit the byte-identical bitstring the
+    /// arbitrary-precision reference emits, for every combination of value
+    /// (sign edges, all-ones, alternating, the i64 extremes), field width
+    /// (1..=64), endianness, and destination alignment (a 0..8-bit prefix that
+    /// shifts the field off a byte boundary). The prefix is laid down through
+    /// the reference path in both builders so the only variable is the
+    /// field-under-test method.
+    #[test]
+    fn bit_field_construct_matches_reference() {
+        let values: [i64; 14] = [
+            0,
+            1,
+            -1,
+            2,
+            -2,
+            127,
+            -128,
+            255,
+            256,
+            i64::MIN,
+            i64::MAX,
+            0x5555_5555_5555_5555,
+            -0x5555_5555_5555_5555,
+            0x0123_4567_89AB_CDEF,
+        ];
+        for &v in &values {
+            for width in 1..=64usize {
+                for &little in &[false, true] {
+                    for pre in 0..8usize {
+                        let flags = BuildFlags {
+                            little,
+                            native: false,
+                        };
+                        let mut bf = BinaryBuilder::new();
+                        let mut br = BinaryBuilder::new();
+                        if pre > 0 {
+                            bf.push_integer_bigint(&Term::int(0), pre, BuildFlags::default())
+                                .unwrap();
+                            br.push_integer_bigint(&Term::int(0), pre, BuildFlags::default())
+                                .unwrap();
+                        }
+                        bf.push_integer(&Term::int(v), width, flags).unwrap();
+                        br.push_integer_bigint(&Term::int(v), width, flags).unwrap();
+                        assert_eq!(
+                            bf.finish(),
+                            br.finish(),
+                            "value {v} width {width} little {little} pre {pre}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A bignum value in a `<=64`-bit field is rare but must stay correct: the
+    /// fast path delegates it to the reference (which masks modulo 2^num_bits),
+    /// so `push_integer` and the reference agree. `<<(1 bsl 100):8>>` masks to
+    /// the low 8 bits (zero); `<<((1 bsl 100) + 173):16/little>>` keeps 173.
+    #[test]
+    fn bignum_value_in_small_field_delegates_to_reference() {
+        for value in [
+            NumBigInt::from(1u8) << 100u32,
+            (NumBigInt::from(1u8) << 100u32) + NumBigInt::from(173u32),
+            -(NumBigInt::from(1u8) << 100u32),
+        ] {
+            for width in [8usize, 13, 16, 32, 64] {
+                for little in [false, true] {
+                    let flags = BuildFlags {
+                        little,
+                        native: false,
+                    };
+                    let term = Term::bigint_or_int(value.clone());
+                    let mut bf = BinaryBuilder::new();
+                    bf.push_integer(&term, width, flags).unwrap();
+                    let mut br = BinaryBuilder::new();
+                    br.push_integer_bigint(&term, width, flags).unwrap();
+                    assert_eq!(bf.finish(), br.finish(), "width {width} little {little}");
+                }
+            }
+        }
     }
 
     #[test]

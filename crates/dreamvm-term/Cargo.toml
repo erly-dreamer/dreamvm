@@ -74,6 +74,12 @@ harness = false
 name = "term_alloc"
 harness = false
 
+# Meter for the <=64-bit binary integer-field u64 fast path (u64 register vs
+# the arbitrary-precision BigInt reference), per docs/perf/investigate-later.md.
+[[bench]]
+name = "binary_bitfield"
+harness = false
+
 # Narrow-Term N3 (ADR 0013 section 4): the workspace default is
 # `unsafe_code = "forbid"`. This crate cannot inherit `[lints] workspace =
 # true` and also override `unsafe_code`, so it inlines the workspace rust

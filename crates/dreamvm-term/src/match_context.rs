@@ -208,6 +208,13 @@ impl BinaryMatchContext {
     /// small-vs-bignum normalisation.
     ///
     /// `num_bits == 0` yields integer `0` (OTP `SMALL_ZERO`).
+    ///
+    /// Fields of at most 64 bits -- the overwhelmingly common case (protocol
+    /// parsing, ETF, distribution) -- take a `u64`-register fast path
+    /// ([`Self::get_integer_u64`]) that avoids the per-bit `BigInt`
+    /// accumulation entirely. Wider fields fall back to the arbitrary-precision
+    /// path ([`Self::get_integer_bigint`]), which is also retained as the
+    /// differential reference the fast path is validated against.
     pub fn get_integer(
         &mut self,
         num_bits: usize,
@@ -219,22 +226,72 @@ impl BinaryMatchContext {
         if num_bits == 0 {
             return Ok(Term::int(0));
         }
+        let term = if num_bits <= 64 {
+            self.get_integer_u64(num_bits, flags)
+        } else {
+            self.get_integer_bigint(num_bits, flags)
+        };
+        self.bit_pos += num_bits;
+        Ok(term)
+    }
 
+    /// The `u64`-register fast path for a `1..=64`-bit integer field. Reads the
+    /// magnitude into a `u64` (no heap allocation), then applies sign extension
+    /// and the small-vs-bignum normalisation in integer arithmetic. Produces a
+    /// term byte-identical to [`Self::get_integer_bigint`] for every field this
+    /// path handles (the `bit_field_extract_matches_reference` property test
+    /// pins that across the whole offset/width/sign/endianness matrix).
+    ///
+    /// Does not advance `bit_pos`; the caller commits the position.
+    fn get_integer_u64(&self, num_bits: usize, flags: FieldFlags) -> Term {
+        debug_assert!((1..=64).contains(&num_bits));
         let little = flags.resolved_little();
+        // Sub-byte fields (num_bits < 8) have no byte ordering, so the little
+        // flag is a no-op and they take the big-endian reader -- exactly as the
+        // BigInt path and OTP (the `num_bits <= 8` path in erl_bits.c ignores
+        // BSF_LITTLE).
+        let magnitude = if little && num_bits >= 8 {
+            self.read_little_endian_u64(num_bits)
+        } else {
+            self.read_big_endian_u64(num_bits)
+        };
+        if flags.signed {
+            // Sign-extend the `num_bits`-wide value to a full i64: hoist the
+            // sign bit to bit 63, then arithmetic-shift back. Correct for the
+            // whole 1..=64 range (shift is 0 at 64) and avoids the `1 <<
+            // num_bits` overflow a subtract-2^n form would hit at num_bits 63.
+            // OTP MAYBE_SIGN_EXTEND (`erl_bits.c:160`).
+            let shift = 64 - num_bits;
+            let value = ((magnitude << shift) as i64) >> shift;
+            Term::int(value)
+        } else if magnitude <= i64::MAX as u64 {
+            // Fits i64 (always so for num_bits <= 63); Term::int boxes to a
+            // bignum above the i61 immediate range, matching the BigInt path.
+            Term::int(magnitude as i64)
+        } else {
+            // Only reachable at num_bits == 64 with the top bit set: the
+            // unsigned value exceeds i64, so it must box as a bignum.
+            Term::bigint_or_int(NumBigInt::from(magnitude))
+        }
+    }
 
-        // Read the raw value into a non-negative magnitude. For little-endian
-        // fields the field's bytes are stored least-significant first, so we
-        // re-order whole bytes; sub-byte fields (num_bits < 8) have no byte
-        // ordering and the little flag is a no-op, matching OTP (the
-        // `num_bits <= 8` path in erl_bits.c ignores BSF_LITTLE).
+    /// The arbitrary-precision integer-field path: the original per-bit
+    /// `BigInt` accumulation. Handles fields wider than 64 bits and doubles as
+    /// the differential reference for [`Self::get_integer_u64`] (the
+    /// `bit_field_extract_matches_reference` property test) and as the "before"
+    /// arm of the `binary_bitfield` criterion bench.
+    ///
+    /// Does not advance `bit_pos`; the caller commits the position. Exposed
+    /// (hidden) only for that in-workspace differential/benchmark use -- not
+    /// part of the stable surface; production always enters via `get_integer`.
+    #[doc(hidden)]
+    pub fn get_integer_bigint(&self, num_bits: usize, flags: FieldFlags) -> Term {
+        let little = flags.resolved_little();
         let magnitude = if little && num_bits >= 8 {
             self.read_little_endian(num_bits)
         } else {
             self.read_big_endian(num_bits)
         };
-
-        self.bit_pos += num_bits;
-
         // Apply sign extension if requested: if the top (sign) bit is set the
         // value is negative; subtract 2^num_bits.
         // OTP MAYBE_SIGN_EXTEND (`erl_bits.c:160`).
@@ -248,8 +305,7 @@ impl BinaryMatchContext {
         } else {
             magnitude
         };
-
-        Ok(Term::bigint_or_int(value))
+        Term::bigint_or_int(value)
     }
 
     /// Extract `num_bits` as an IEEE-754 float term and advance the position.
@@ -361,6 +417,92 @@ impl BinaryMatchContext {
             acc += NumBigInt::from(b) << (8 * full_bytes);
         }
         acc
+    }
+
+    /// Read `num_bits` (`1..=64`) MSB-first as an unsigned big-endian magnitude
+    /// into a `u64` register -- the fast-path analogue of [`read_big_endian`]
+    /// without the per-bit `BigInt`. Gathers the byte range the field touches
+    /// (at most nine bytes, when a 64-bit field straddles a byte boundary) into
+    /// a `u128`, then shifts the field down and masks it. The intermediate
+    /// `u128` holds up to 72 bits comfortably; the masked result is `<= 64`
+    /// bits and fits the returned `u64`.
+    ///
+    /// [`read_big_endian`]: Self::read_big_endian
+    fn read_big_endian_u64(&self, num_bits: usize) -> u64 {
+        debug_assert!((1..=64).contains(&num_bits));
+        let start = self.bit_pos;
+        let end = start + num_bits;
+        let first = start / 8;
+        let last = (end - 1) / 8;
+        let mut acc: u128 = 0;
+        for b in first..=last {
+            acc = (acc << 8) | self.base[b] as u128;
+        }
+        let total_bits = (last - first + 1) * 8;
+        let lead = start - first * 8;
+        let trailing = total_bits - lead - num_bits;
+        let mask: u128 = if num_bits == 64 {
+            u64::MAX as u128
+        } else {
+            (1u128 << num_bits) - 1
+        };
+        ((acc >> trailing) & mask) as u64
+    }
+
+    /// Read `num_bits` (`8..=64`) interpreting the field's *bytes* in
+    /// little-endian order into a `u64` register -- the fast-path analogue of
+    /// [`read_little_endian`] without the per-byte `BigInt`. Only called for
+    /// `num_bits >= 8`; sub-byte fields have no byte ordering and take the
+    /// big-endian reader, exactly as the slow path and OTP.
+    ///
+    /// [`read_little_endian`]: Self::read_little_endian
+    fn read_little_endian_u64(&self, num_bits: usize) -> u64 {
+        debug_assert!((8..=64).contains(&num_bits));
+        let full_bytes = num_bits / 8;
+        let rem_bits = num_bits % 8;
+        let mut off = self.bit_pos;
+        let mut acc: u64 = 0;
+        // Whole bytes, least-significant first (stream order).
+        for k in 0..full_bytes {
+            acc |= (self.read_byte_msb(off) as u64) << (8 * k);
+            off += 8;
+        }
+        // Trailing partial byte is the most-significant byte of the LE value.
+        // Reached only when num_bits is not a byte multiple, so full_bytes <= 7
+        // and the shift is at most 56 -- never the UB `<< 64`.
+        if rem_bits > 0 {
+            acc |= (self.read_partial_msb(off, rem_bits) as u64) << (8 * full_bytes);
+        }
+        acc
+    }
+
+    /// Read 8 bits MSB-first at absolute bit offset `bit_off`. Byte-aligned
+    /// offsets read the backing byte directly; unaligned offsets assemble the
+    /// byte bit-by-bit via [`bit_at`], mirroring the slow LE reader.
+    ///
+    /// [`bit_at`]: Self::bit_at
+    #[inline]
+    fn read_byte_msb(&self, bit_off: usize) -> u8 {
+        if bit_off.is_multiple_of(8) {
+            self.base[bit_off / 8]
+        } else {
+            let mut b = 0u8;
+            for i in 0..8 {
+                b = (b << 1) | (self.bit_at(bit_off + i) as u8);
+            }
+            b
+        }
+    }
+
+    /// Read `count` (`< 8`) bits MSB-first at absolute bit offset `bit_off`
+    /// into the low bits of the returned byte.
+    #[inline]
+    fn read_partial_msb(&self, bit_off: usize, count: usize) -> u8 {
+        let mut b = 0u8;
+        for i in 0..count {
+            b = (b << 1) | (self.bit_at(bit_off + i) as u8);
+        }
+        b
     }
 
     /// Extract a fixed-size sub-binary of `num_bits` bits and advance.
@@ -888,6 +1030,93 @@ mod tests {
             c.get_integer(16, FieldFlags::default()),
             Err(BitExtractError::NotEnoughBits)
         );
+    }
+
+    /// The u64 fast path must produce the byte-identical term the
+    /// arbitrary-precision reference produces, for EVERY combination of bit
+    /// offset (0..16, covering every byte-straddle class), field width
+    /// (1..=64, covering the sub-byte / byte-multiple / 63 / 64 boundaries),
+    /// signedness, and endianness, over payloads that stress the sign bit
+    /// (all-ones, MSB-set), alternating bit patterns, zero, and a mixed run.
+    /// This is the differential guard for the whole `<=64`-bit dispatch.
+    #[test]
+    fn bit_field_extract_matches_reference() {
+        let payloads: Vec<Vec<u8>> = vec![
+            vec![0xFF; 16],
+            vec![0x00; 16],
+            vec![0xAA; 16],
+            vec![0x55; 16],
+            vec![
+                0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB,
+                0xCD, 0xEF,
+            ],
+            vec![
+                0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 0x0F, 0xED, 0xCB, 0xA9, 0x87, 0x65,
+                0x43, 0x21,
+            ],
+        ];
+        for payload in &payloads {
+            let base: Arc<[u8]> = Arc::from(payload.clone());
+            let bit_len = payload.len() * 8;
+            for offset in 0..16usize {
+                for width in 1..=64usize {
+                    if offset + width > bit_len {
+                        continue;
+                    }
+                    for &signed in &[false, true] {
+                        for &little in &[false, true] {
+                            let flags = FieldFlags {
+                                little,
+                                signed,
+                                native: false,
+                            };
+                            let mut c = BinaryMatchContext::from_bytes(Arc::clone(&base));
+                            c.set_bit_pos(offset);
+                            let fast = c.get_integer_u64(width, flags);
+                            let slow = c.get_integer_bigint(width, flags);
+                            assert_eq!(
+                                fast, slow,
+                                "offset {offset} width {width} signed {signed} little {little}"
+                            );
+                            // The dispatcher returns the same value and commits
+                            // the position by exactly `width` bits.
+                            let via = c.get_integer(width, flags).unwrap();
+                            assert_eq!(via, slow);
+                            assert_eq!(c.bit_pos(), offset + width);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The two boundary terms the fast path must box as bignums, spelled out:
+    /// an unsigned 64-bit field with the top bit set exceeds i64, and a value
+    /// above the i61 immediate range boxes even when it fits i64. Both must
+    /// equal the arbitrary-precision reference exactly.
+    #[test]
+    fn bit_field_extract_64bit_boundary_terms() {
+        // Unsigned 64: 0xFFFF... = 2^64 - 1, a bignum.
+        let mut c = ctx(&[0xFF; 8]);
+        let got = c.get_integer(64, FieldFlags::default()).unwrap();
+        let want = (NumBigInt::from(1u8) << 64u32) - NumBigInt::from(1u8);
+        assert_eq!(got, Term::bigint_or_int(want));
+        assert!(got.is_bigint(), "2^64-1 must be a bignum");
+
+        // Signed 64: 0xFFFF... = -1.
+        let mut c = ctx(&[0xFF; 8]);
+        let f = FieldFlags {
+            signed: true,
+            ..Default::default()
+        };
+        assert_eq!(c.get_integer(64, f).unwrap(), Term::int(-1));
+
+        // Unsigned 62: 0x3FFF... just above the i61 immediate max (2^60-1) but
+        // below i64::MAX -- Term::int must still box it as a bignum.
+        let mut c = ctx(&[0xFF; 8]);
+        let got = c.get_integer(62, FieldFlags::default()).unwrap();
+        let want = (NumBigInt::from(1u8) << 62u32) - NumBigInt::from(1u8);
+        assert_eq!(got, Term::bigint_or_int(want));
     }
 
     #[test]
