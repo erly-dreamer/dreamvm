@@ -595,6 +595,7 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "dreamvm-test-epmd",
         "dreamvm-test",
         "dreamvm-bif-macro",
+        "dreamvm-nif-derive",
         "dreamvm-acceptance",
     ]
     .iter()

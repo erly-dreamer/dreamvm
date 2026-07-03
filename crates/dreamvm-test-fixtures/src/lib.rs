@@ -398,6 +398,11 @@ static ETS_FOLDL_TAIL_CALL_RESUME_TEST_BEAM: &[u8] =
 
 static NESTED_HO_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/nested_ho_bif_test.beam");
 
+// NIF-2 typed-conversion dogfood: echo/1 round-trips any term; make_point/2
+// builds a map the Erlang way; sum_point/1 consumes a map. Lets dreamvm-nif's
+// FromTerm/IntoTerm dogfood a real VM round-trip (ADR 0025).
+static NIF_CONVERT_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_convert_fixture.beam");
+
 // ---------------------------------------------------------------------------
 // on_load execution fixtures (v0.6 G1 on_load actual execution).
 //
@@ -1835,6 +1840,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "ets_foldl_tail_call_resume_test" => ETS_FOLDL_TAIL_CALL_RESUME_TEST_BEAM,
         // #135: nested HO BIF stack (outer ets:foldl + inner ets:foldl per closure).
         "nested_ho_bif_test" => NESTED_HO_BIF_TEST_BEAM,
+        "nif_convert_fixture" => NIF_CONVERT_FIXTURE_BEAM,
         // v0.6 G1: on_load actual execution fixtures.
         "on_load_ok" => ON_LOAD_OK_BEAM,
         "on_load_fail" => ON_LOAD_FAIL_BEAM,
@@ -2402,6 +2408,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_monitor_down",
         "max_heap_size_offheap_mailbox",
         "nested_ho_bif_test",
+        "nif_convert_fixture",
         "on_load_fail",
         "on_load_ok",
         "os_mon_callback_probe",

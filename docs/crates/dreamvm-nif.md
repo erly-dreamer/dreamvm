@@ -1,8 +1,8 @@
 # dreamvm-nif
 
-Status: design (NIF-2 Phase A -- scope + skeleton; trait surface + reference impls committed, derives + full scalar matrix deferred to Phase B)
+Status: ready (NIF-2 -- full scalar matrix + zero-copy borrowing set + `#[derive]` container macros + real-VM dogfood). Sibling proc-macro crate: `dreamvm-nif-derive`.
 Milestone: v0.7 NIF-2 (the typed conversion layer)
-Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
+Layer: 5 (see `crates/xtask/src/main.rs::layer_map`); `dreamvm-nif-derive` is a proc-macro crate, layer-exempt.
 
 ## What this crate is
 
@@ -183,9 +183,14 @@ byte-view costs **zero allocations**.
   codepoints). A list-of-int "string" decode is a separate owned impl
   (follow-on), because it must allocate to flatten the list.
 
-Gate B2/B3 asserts these decode paths at **0 allocations** (an
-allocation-counting global allocator wrapper in the test) alongside a
-value-parity check against a hand-written `view()` decode.
+Gate B2/B3 (`crates/dreamvm-nif/tests/alloc_borrow.rs`) asserts the
+zero-copy property **directly via pointer identity**: the decoded slice
+must alias the source term's own byte backing (same `as_ptr()`, same
+len), and the owned `Vec<u8>` counterpart must NOT. The workspace forbids
+`unsafe` (`unsafe_code = "forbid"`, ADR 0009), which rules out a
+hand-rolled counting global allocator; pointer identity is the stronger
+safe proof anyway (zero allocations is necessary-but-not-sufficient for
+zero-copy, whereas aliasing the source is exactly the guarantee).
 
 ## The derive layer (Phase B spec)
 
@@ -252,14 +257,49 @@ fields) is documented follow-on, not v0.7.
   later depend up onto `dreamvm-nif` to auto-convert BIF arguments.
   Keeping the conversion traits BELOW `bif-traits` preserves that
   option without a cycle.
-- The **derive** proc-macro lives in a sibling crate
+- The **derive** proc-macro lives in the sibling crate
   `dreamvm-nif-derive` (proc-macro crates cannot export non-macro
   items; added to `layer_excluded_crates` exactly like
   `dreamvm-bif-macro`), re-exported through `dreamvm-nif` behind a
-  `derive` feature (the serde pattern) so authors write
-  `use dreamvm_nif::FromTerm; #[derive(FromTerm)]`. See the open
-  question below -- reuse `dreamvm-bif-macro` vs a new crate is a
-  design call for the orchestrator.
+  `derive` feature (on by default; the serde pattern) so authors write
+  `use dreamvm_nif::FromTerm; #[derive(FromTerm)]`.
+
+## `dreamvm-nif-derive` (the macro arm)
+
+Per ADR 0005, the proc-macro sibling's scope is recorded here (it is
+the macro arm of this one public surface, the way `dreamvm-bif-macro`
+relates to the BIF crates -- one surface, two crates).
+
+- **What it is**: `#[derive(FromTerm, IntoTerm)]` -- nothing else. It
+  emits impls that call the `dreamvm_nif::__private` runtime helpers, so
+  a consumer crate needs only `dreamvm-nif` as a dependency (the derive
+  output names no `dreamvm-term` path directly).
+- **Why its own crate, not `dreamvm-bif-macro`**: `#[bif]` is an
+  *attribute* macro for the internal BIF surface; `#[derive(FromTerm)]`
+  is a *derive* for the public NIF-author surface -- different audiences,
+  kept separate (simplicity: do not fold unrelated macro surfaces). It
+  also avoids merge contention: parallel NIF lanes edit
+  `dreamvm-bif-macro/lib.rs`, and a new derive crate never touches it.
+- **Expansion shape**:
+  - struct (named, default) -> `map(vec![(atom("field"), field.into_term()), ..])`
+    for encode; `map_field(term, "field")?` per field for decode
+    (`map_field_or_default` under `#[term(default)]`).
+  - struct `#[term(tuple)]` -> positional `tuple(..)`; `#[term(record="n")]`
+    -> `{n, f0, ..}` with a decode-side tag check.
+  - tuple struct -> positional tuple by default.
+  - enum (default) -> unit variant = bare `atom(tag)`; tuple variant =
+    `{tag, f0, ..}`; struct variant = `{tag, #{..}}` (map payload), or
+    `{tag, f0, ..}` under variant `#[term(tuple)]`. Decode dispatches on
+    the tag atom by **content compare** (`tag_name` / `tuple_tag`);
+    unknown tag -> `UnknownVariant`.
+  - variant tags default to `snake_case(Ident)` (`Ping`->`ping`,
+    `DataFrame`->`data_frame`); struct field keys are the field ident
+    verbatim (already snake). `#[term(rename="..")]` overrides either.
+- **v0.7 limits (documented follow-on)**: borrowing derive fields (a
+  struct with a `&'a str` field) and generic containers needing
+  synthesized `T: FromTerm` bounds are out of the v0.7 minimal set; the
+  generated `FromTerm` impl threads a fresh `'__t` decode lifetime and
+  the type's own generics but does not synthesize per-field bounds.
 
 ## Why its own crate (not folded into `dreamvm-bif-traits`)
 
@@ -277,30 +317,29 @@ fields) is documented follow-on, not v0.7.
   scalar/borrow impls); the only split is the unavoidable proc-macro
   sibling.
 
-## Dogfood / test plan (Phase B)
+## Dogfood / test plan
 
-- Unit-level: reference-impl value parity + the B2/B3 allocation
-  asserts (borrows = 0 allocs) via a counting allocator wrapper.
-- Real round-trip via the merged `dreamvm-test` facade
-  (`Vm::headless`): a committed `.beam` fixture whose function takes a
-  term, and a Rust test that decodes the call result through
-  `FromTerm`, re-encodes through `IntoTerm`, and asserts the term
-  round-trips byte-for-byte (ADR 0008 real-fixture discipline; do NOT
-  re-implement the facade -- it is merged on main).
+- **Unit** (`crates/dreamvm-nif/tests/conversions.rs`): the full integer
+  matrix including the bignum band (`i64::MAX`/`MIN`, `u64::MAX` decode),
+  scalar/atom/borrow round-trips, and every derive shape (map/tuple/record
+  struct, tagged-tuple enum, `default`/`rename`, unknown-variant errors).
+- **Zero-copy** (`crates/dreamvm-nif/tests/alloc_borrow.rs`): pointer
+  identity, per B2/B3 above.
+- **Real round-trip** (`crates/dreamvm-test/tests/nif_convert.rs`) via
+  the merged `Vm::headless` facade + the committed
+  `nif_convert_fixture.beam`: encode -> `echo/1` -> decode; decode a
+  VM-built map (`make_point/2`) with the derive; and hand a
+  derive-encoded map to Erlang (`sum_point/1`) so the map SHAPE is
+  Erlang-verified (ADR 0008 real-fixture discipline; the facade is
+  reused, never re-implemented).
 
-## Open questions for review (Phase A checkpoint)
+## Resolved at the Phase A review
 
-1. **Derive crate home**: new `dreamvm-nif-derive` sibling (clean
-   separation of the public author derive from the internal `#[bif]`
-   attribute macro) vs. adding the derives to the existing
-   `dreamvm-bif-macro` proc-macro crate (one fewer crate). Recommend
-   the new sibling; flagging because it is a crate-count decision the
-   orchestrator may want to weigh.
+1. **Derive crate home**: new `dreamvm-nif-derive` sibling (see the
+   section above). Also avoids merge contention with lanes editing
+   `dreamvm-bif-macro`.
 2. **Error type**: dedicated `TermError` + `From<TermError> for
-   Exception` (recommended, above) vs. `FromTerm` returning
-   `Result<Self, Exception>` directly (fewer types, but decode tests
-   must build/inspect VM exceptions). Recommend `TermError`.
-3. **Struct-variant enum payload default**: map-shaped
-   (`{tag, #{..}}`) vs. positional (`{tag, f0, f1}`). Recommend
-   map-shaped to mirror the struct default; `#[term(tuple)]` opts into
+   Exception -> badarg_no_interner()`.
+3. **Struct-variant enum payload default**: map-shaped (`{tag, #{..}}`)
+   mirroring the struct default; variant `#[term(tuple)]` opts into
    positional.

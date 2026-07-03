@@ -4,12 +4,23 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The typed conversion layer of DREAM's native (NIF) boundary: FromTerm / IntoTerm plus the scalar and zero-copy borrowing reference impls. The seed of the public NIF-author surface (ADR 0025, NIF-2)."
+description = "The typed conversion layer of DREAM's native (NIF) boundary: FromTerm / IntoTerm plus the scalar, zero-copy borrowing, and derive surface. The seed of the public NIF-author surface (ADR 0025, NIF-2)."
+
+[features]
+# On by default: the #[derive(FromTerm, IntoTerm)] container macros. Opt out
+# with `default-features = false` for a scalar-only build (drops the proc-macro
+# dep). Mirrors serde's `derive` feature; the derive machinery is compile-time
+# only and `syn`/`quote` are already in the workspace build graph.
+default = ["derive"]
+derive = ["dep:dreamvm-nif-derive"]
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-nif-derive = { path = "../dreamvm-nif-derive", optional = true }
 erly-symbols = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
 
 [lints]
 workspace = true

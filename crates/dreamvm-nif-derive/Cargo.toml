@@ -1,0 +1,18 @@
+[package]
+name = "dreamvm-nif-derive"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The #[derive(FromTerm, IntoTerm)] container macros for dreamvm-nif: structs default map-shaped, enums default tagged-tuple, with #[term(...)] overrides. The macro arm of the NIF-2 conversion surface (ADR 0025)."
+
+[lib]
+proc-macro = true
+
+[dependencies]
+syn = { workspace = true }
+quote = { workspace = true }
+proc-macro2 = { workspace = true }
+
+[lints]
+workspace = true

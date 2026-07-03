@@ -1848,8 +1848,20 @@ name = "dreamvm-nif"
 version = "0.6.0"
 dependencies = [
  "dreamvm-error",
+ "dreamvm-nif-derive",
  "dreamvm-term",
  "erly-symbols",
+ "num-bigint",
+ "num-traits",
+]
+
+[[package]]
+name = "dreamvm-nif-derive"
+version = "0.6.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]
@@ -2036,6 +2048,7 @@ version = "0.6.0"
 dependencies = [
  "dreamvm",
  "dreamvm-code-server",
+ "dreamvm-nif",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "thiserror",

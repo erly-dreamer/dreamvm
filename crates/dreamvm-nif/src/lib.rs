@@ -6,6 +6,9 @@
 //! - [`FromTerm`] -- decode a Rust value out of a borrowed `Term`.
 //! - [`IntoTerm`] -- encode a Rust value into a `Term`.
 //!
+//! plus `#[derive(FromTerm, IntoTerm)]` (the `derive` feature, on by default)
+//! for structs and enums.
+//!
 //! ## Both directions are `Env`-free
 //!
 //! Decode reads a `Term` that already exists in the VM and (for the borrowing
@@ -29,12 +32,18 @@
 //! names (`Atom::known`), which are untabled and bounded by the type, not by
 //! input.
 //!
-//! Phase-A scope: the trait surface, [`TermError`], and the reference impls
-//! (`i64`, `u32`, `bool`, `f64`, `&[u8]`, `&str`). The full scalar matrix and
-//! the `#[derive(FromTerm, IntoTerm)]` container macros land in Phase B; see
-//! `docs/crates/dreamvm-nif.md`.
+//! ## The arena precondition for `IntoTerm`
+//!
+//! `into_term` allocates through the per-thread term arena / cons pool, so it
+//! must run on a thread that has one: every scheduler slot, and -- for tests --
+//! any thread (the pool lazy-initialises per thread). A `.beam`-level dogfood
+//! runs it under a real slot via the merged `dreamvm-test` `Vm::headless`
+//! facade.
 
-use dreamvm_term::Term;
+use dreamvm_term::{ReprView, Term};
+
+#[cfg(feature = "derive")]
+pub use dreamvm_nif_derive::{FromTerm, IntoTerm};
 
 /// Decode a Rust value out of a borrowed [`Term`].
 ///
@@ -50,9 +59,7 @@ pub trait FromTerm<'a>: Sized {
 /// Encode a Rust value into a [`Term`] through the ambient per-slot arena.
 ///
 /// No heap / `Env` argument: the `Term` constructors use the thread-local arena
-/// of the executing scheduler slot. The one runtime precondition is that the
-/// caller runs on such a slot (true for every BIF/NIF body and for the
-/// `dreamvm-test` `Vm::headless` facade).
+/// of the executing scheduler slot. See the crate-level "arena precondition".
 pub trait IntoTerm {
     /// Encode `self` into a term.
     fn into_term(self) -> Term;
@@ -112,40 +119,64 @@ impl From<TermError> for dreamvm_error::Exception {
     }
 }
 
-// --- reference impls: scalars ----------------------------------------------
+// --- integer scalars -------------------------------------------------------
+//
+// Decode routes through both integer reprs: `as_int` covers the i61 smallint
+// fast path; `BigInt` covers i64-range values above the i61 boundary AND true
+// bignums (`Term::int(i64::MAX)` boxes as a bignum, so a smallint-only decode
+// would wrongly reject legitimate large integers). Out-of-range for the target
+// width is `IntRange`, matching a C NIF's `enif_get_*` returning false.
 
-impl<'a> FromTerm<'a> for i64 {
-    #[inline]
-    fn from_term(term: &'a Term) -> Result<Self, TermError> {
-        term.as_int().ok_or(TermError::WrongType {
-            expected: "integer",
-        })
-    }
+#[inline]
+fn narrow_int<T: TryFrom<i64>>(i: i64, target: &'static str) -> Result<T, TermError> {
+    T::try_from(i).map_err(|_| TermError::IntRange { target })
 }
 
-impl IntoTerm for i64 {
-    #[inline]
-    fn into_term(self) -> Term {
-        Term::int(self)
-    }
+macro_rules! impl_int {
+    ($t:ty, $expected:literal, $to_big:ident, |$s:ident| $enc:expr) => {
+        impl<'a> FromTerm<'a> for $t {
+            #[inline]
+            fn from_term(term: &'a Term) -> Result<Self, TermError> {
+                match term.view() {
+                    ReprView::Int(i) => narrow_int::<$t>(i, $expected),
+                    ReprView::BigInt(b) => num_traits::ToPrimitive::$to_big(b)
+                        .ok_or(TermError::IntRange { target: $expected }),
+                    _ => Err(TermError::WrongType {
+                        expected: "integer",
+                    }),
+                }
+            }
+        }
+
+        impl IntoTerm for $t {
+            #[inline]
+            fn into_term(self) -> Term {
+                let $s = self;
+                $enc
+            }
+        }
+    };
 }
 
-impl<'a> FromTerm<'a> for u32 {
-    #[inline]
-    fn from_term(term: &'a Term) -> Result<Self, TermError> {
-        let i = term.as_int().ok_or(TermError::WrongType {
-            expected: "integer",
-        })?;
-        u32::try_from(i).map_err(|_| TermError::IntRange { target: "u32" })
-    }
-}
+// Widths that always fit i64 encode via `Term::int`; the two that can exceed it
+// (u64, usize) encode via `Term::bigint`, which demotes back to a smallint when
+// the value fits (so small values still land as immediates).
+impl_int!(i8, "i8", to_i8, |s| Term::int(i64::from(s)));
+impl_int!(i16, "i16", to_i16, |s| Term::int(i64::from(s)));
+impl_int!(i32, "i32", to_i32, |s| Term::int(i64::from(s)));
+impl_int!(i64, "i64", to_i64, |s| Term::int(s));
+impl_int!(isize, "isize", to_isize, |s| Term::int(s as i64));
+impl_int!(u8, "u8", to_u8, |s| Term::int(i64::from(s)));
+impl_int!(u16, "u16", to_u16, |s| Term::int(i64::from(s)));
+impl_int!(u32, "u32", to_u32, |s| Term::int(i64::from(s)));
+impl_int!(u64, "u64", to_u64, |s| Term::bigint(
+    num_bigint::BigInt::from(s)
+));
+impl_int!(usize, "usize", to_usize, |s| Term::bigint(
+    num_bigint::BigInt::from(s)
+));
 
-impl IntoTerm for u32 {
-    #[inline]
-    fn into_term(self) -> Term {
-        Term::int(i64::from(self))
-    }
-}
+// --- other scalars ---------------------------------------------------------
 
 impl<'a> FromTerm<'a> for bool {
     /// Decodes the atoms `true`/`false` by **string content** -- the
@@ -193,7 +224,44 @@ impl IntoTerm for f64 {
     }
 }
 
-// --- reference impls: the zero-copy borrowing set --------------------------
+impl<'a> FromTerm<'a> for f32 {
+    /// Decodes a BEAM float (always f64) and narrows. Documented lossy: values
+    /// outside f32's range become +/-inf, matching a plain `as f32` cast.
+    #[inline]
+    fn from_term(term: &'a Term) -> Result<Self, TermError> {
+        term.as_float()
+            .map(|v| v as f32)
+            .ok_or(TermError::WrongType { expected: "float" })
+    }
+}
+
+impl IntoTerm for f32 {
+    #[inline]
+    fn into_term(self) -> Term {
+        Term::float(f64::from(self))
+    }
+}
+
+/// An atom decodes to / encodes from the canonical `erly_symbols::Atom`
+/// (`Arc<str>`). Decode **clones** the existing content-addressed atom -- it
+/// does not intern, so it cannot grow the atom table.
+impl<'a> FromTerm<'a> for erly_symbols::Atom {
+    #[inline]
+    fn from_term(term: &'a Term) -> Result<Self, TermError> {
+        term.as_atom()
+            .map(|a| a.atom().clone())
+            .ok_or(TermError::WrongType { expected: "atom" })
+    }
+}
+
+impl IntoTerm for erly_symbols::Atom {
+    #[inline]
+    fn into_term(self) -> Term {
+        Term::atom(self)
+    }
+}
+
+// --- the zero-copy borrowing set -------------------------------------------
 
 impl<'a> FromTerm<'a> for &'a [u8] {
     /// **Zero-copy**: aliases the term's byte backing. A sub-byte (non
@@ -233,73 +301,153 @@ impl IntoTerm for &str {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// --- owned counterparts (allocate; not part of the zero-alloc set) ---------
 
-    #[test]
-    fn scalar_round_trips() {
-        assert_eq!(i64::from_term(&42i64.into_term()), Ok(42));
-        assert_eq!(u32::from_term(&7u32.into_term()), Ok(7));
-        assert_eq!(bool::from_term(&true.into_term()), Ok(true));
-        assert_eq!(bool::from_term(&false.into_term()), Ok(false));
-        assert_eq!(f64::from_term(&2.5f64.into_term()), Ok(2.5));
+impl<'a> FromTerm<'a> for Vec<u8> {
+    #[inline]
+    fn from_term(term: &'a Term) -> Result<Self, TermError> {
+        term.as_binary()
+            .map(<[u8]>::to_vec)
+            .ok_or(TermError::WrongType { expected: "binary" })
+    }
+}
+
+impl IntoTerm for Vec<u8> {
+    #[inline]
+    fn into_term(self) -> Term {
+        Term::binary(self)
+    }
+}
+
+impl<'a> FromTerm<'a> for String {
+    #[inline]
+    fn from_term(term: &'a Term) -> Result<Self, TermError> {
+        <&str>::from_term(term).map(str::to_owned)
+    }
+}
+
+impl IntoTerm for String {
+    #[inline]
+    fn into_term(self) -> Term {
+        Term::binary(self.into_bytes())
+    }
+}
+
+/// Runtime helpers the `#[derive(FromTerm, IntoTerm)]` expansion calls. Not a
+/// stable API -- the derive is the only intended caller, so a user crate needs
+/// only `dreamvm-nif` as a dependency (not `dreamvm-term`). Hidden from docs.
+#[doc(hidden)]
+pub mod __private {
+    use super::{FromTerm, IntoTerm, TermError};
+    use dreamvm_term::ReprView;
+
+    /// Re-exported so derive-generated code needs only `dreamvm-nif` as a dep.
+    pub use dreamvm_term::Term;
+
+    // --- encode helpers ---
+
+    /// An untabled atom term from a first-party (compile-time) name.
+    #[inline]
+    pub fn atom(name: &str) -> Term {
+        Term::atom(erly_symbols::Atom::known(name))
     }
 
-    #[test]
-    fn wrong_type_is_reported_not_interned() {
-        // A float term decoded as i64 fails cleanly -- and, being a non-atom,
-        // exercises nothing that could grow the atom table.
-        assert_eq!(
-            i64::from_term(&2.5f64.into_term()),
-            Err(TermError::WrongType {
-                expected: "integer"
-            })
-        );
-        // An unknown atom is NOT a boolean; the string compare simply misses.
-        let other = Term::atom(erly_symbols::Atom::known("maybe"));
-        assert_eq!(
-            bool::from_term(&other),
-            Err(TermError::WrongType {
-                expected: "boolean"
-            })
-        );
+    #[inline]
+    pub fn tuple(elems: Vec<Term>) -> Term {
+        Term::tuple(elems)
     }
 
-    #[test]
-    fn u32_out_of_range_is_int_range() {
-        let big = (u32::MAX as i64 + 1).into_term();
-        assert_eq!(
-            u32::from_term(&big),
-            Err(TermError::IntRange { target: "u32" })
-        );
-        let negative = (-1i64).into_term();
-        assert_eq!(
-            u32::from_term(&negative),
-            Err(TermError::IntRange { target: "u32" })
-        );
+    #[inline]
+    pub fn map(pairs: Vec<(Term, Term)>) -> Term {
+        Term::map_from_pairs(pairs)
     }
 
-    #[test]
-    fn binary_borrows_are_zero_copy_views() {
-        let bin = b"hello".as_slice().into_term();
-        // Decode aliases the term's backing -- same bytes, borrowed not copied.
-        let view: &[u8] = <&[u8]>::from_term(&bin).unwrap();
-        assert_eq!(view, b"hello");
-        let s: &str = <&str>::from_term(&bin).unwrap();
-        assert_eq!(s, "hello");
+    #[inline]
+    pub fn encode<T: IntoTerm>(v: T) -> Term {
+        v.into_term()
     }
 
-    #[test]
-    fn str_decode_rejects_invalid_utf8() {
-        let bin = [0xff, 0xfe].as_slice().into_term();
-        assert_eq!(<&str>::from_term(&bin), Err(TermError::Utf8));
+    // --- decode helpers ---
+
+    /// Content-compare a term's atom name (borrowing, no table interaction).
+    #[inline]
+    fn atom_name_is(t: &Term, name: &str) -> bool {
+        t.as_atom()
+            .map(|a| a.atom().as_str() == name)
+            .unwrap_or(false)
     }
 
-    #[test]
-    fn term_error_folds_to_badarg() {
-        // The BIF-boundary glue: any decode failure -> error:badarg.
-        let exc: dreamvm_error::Exception = TermError::UnknownVariant.into();
-        let _ = exc; // constructed without an interner; shape asserted in interp tests.
+    /// The atom name of a term, if it is an atom (borrowed `&str`). Used for
+    /// enum unit-variant tags.
+    #[inline]
+    pub fn tag_name(t: &Term) -> Option<&str> {
+        t.as_atom().map(|a| a.atom().as_str())
+    }
+
+    /// The tag atom of a `{tag, ..}` tuple, if `t` is a tuple whose first
+    /// element is an atom. Used for enum tuple/struct-variant dispatch.
+    #[inline]
+    pub fn tuple_tag(t: &Term) -> Option<&str> {
+        t.as_tuple()
+            .and_then(|e| e.first())
+            .and_then(|f| f.as_atom())
+            .map(|a| a.atom().as_str())
+    }
+
+    /// Look up a map value by field name, comparing keys by atom **content**
+    /// (alloc-free, atom-table-free). Covers both the small sorted-map and the
+    /// large HAMT reprs.
+    #[inline]
+    pub fn map_get<'a>(map: &'a Term, name: &str) -> Option<&'a Term> {
+        match map.view() {
+            ReprView::Map(sm) => sm
+                .as_slice()
+                .iter()
+                .find(|(k, _)| atom_name_is(k, name))
+                .map(|(_, v)| v),
+            ReprView::HamtMap(h) => h
+                .iter()
+                .find(|(k, _)| atom_name_is(k, name))
+                .map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// Decode a required map field.
+    #[inline]
+    pub fn map_field<'a, T: FromTerm<'a>>(
+        map: &'a Term,
+        name: &'static str,
+    ) -> Result<T, TermError> {
+        let v = map_get(map, name).ok_or(TermError::MissingKey { key: name })?;
+        T::from_term(v)
+    }
+
+    /// Decode a map field, falling back to `Default` when the key is absent
+    /// (`#[term(default)]`).
+    #[inline]
+    pub fn map_field_or_default<'a, T: FromTerm<'a> + Default>(
+        map: &'a Term,
+        name: &'static str,
+    ) -> Result<T, TermError> {
+        match map_get(map, name) {
+            Some(v) => T::from_term(v),
+            None => Ok(T::default()),
+        }
+    }
+
+    /// Borrow a term's tuple elements, requiring an exact arity.
+    #[inline]
+    pub fn tuple_of_arity(t: &Term, arity: usize) -> Result<&[Term], TermError> {
+        match t.as_tuple() {
+            Some(elems) if elems.len() == arity => Ok(elems),
+            _ => Err(TermError::WrongType { expected: "tuple" }),
+        }
+    }
+
+    /// Decode the `i`th element of a borrowed tuple slice.
+    #[inline]
+    pub fn elem<'a, T: FromTerm<'a>>(elems: &'a [Term], i: usize) -> Result<T, TermError> {
+        T::from_term(&elems[i])
     }
 }
