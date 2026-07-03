@@ -66,7 +66,7 @@ use dreamvm_etf::dream_to_etf;
 use dreamvm_mailbox::RecvResult;
 use dreamvm_node_substrate::DreamSubstrateTx;
 use dreamvm_process::signal_queue::{Signal, down_message};
-use dreamvm_process::{ExitReason, RegName, SignalDispatch, SpawnOpts};
+use dreamvm_process::{ExitReason, ProcessStatus, RegName, SignalDispatch, SpawnOpts};
 use dreamvm_sched::Scheduler;
 use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
 use erly_etf::Term as EtfTerm;
@@ -1029,5 +1029,200 @@ fn dist_ac_failover_takeover_rides_existing_seam_ops() {
         ]))],
         "the failover trigger `{{nodedown, Node}}` must arrive in the dist_ac \
          mailbox over the EXISTING nodedown-forwarding seam (no new seam op)"
+    );
+}
+
+// ===========================================================================
+// NIF-1 wake consolidation: every arrival kind wakes a `Waiting` process
+// through the single `Process::wake_eligible()` predicate.
+//
+// The wake-predicate consolidation replaced ~20 hand-rolled
+// `status == ProcessStatus::Waiting` gates across `dreamvm-process` and
+// `dreamvm-sched` with one `Process::wake_eligible()` call. Its failure mode is
+// a SILENT HANG (a missed gate drops an arrival kind), so these tests fire each
+// table-reachable arrival kind against a freshly-parked `Waiting` process and
+// assert it wakes (`Waiting -> Runnable`, queued on `pending_wakeups`). The
+// scheduler-loop arrival kinds (host-reply A4, system_monitor) share the SAME
+// predicate and are covered end-to-end by the battery above + the dreamvm-sched
+// suite; the predicate test below pins the semantics all of them now rely on.
+//
+// `trap_wants_mailbox` is the reserved `NativeOutcome::AwaitMailbox` bit. It is
+// never set in production yet, so `wake_eligible()` is identical to the old
+// `== Waiting`; the predicate test sets it by hand to prove the future
+// mailbox-await trap wakes on arrivals while a plain I/O trap does not.
+
+fn wake_test_scheduler() -> Scheduler {
+    Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE))
+}
+
+fn make_ref() -> ErlRef {
+    ErlRef::new(
+        NODE.parse::<Atom>().expect("valid node atom"),
+        0,
+        &[1, 0, 0],
+    )
+    .expect("valid monitor ref")
+}
+
+#[test]
+fn wake_eligible_predicate_covers_waiting_and_reserved_mailbox_trap() {
+    let mut sched = wake_test_scheduler();
+    let table = sched.process_table_mut();
+    let pid = table.spawn(SpawnOpts::default());
+
+    let set = |table: &mut dreamvm_process::ProcessTable, s: ProcessStatus, bit: bool| {
+        let p = table.get_mut(&pid).unwrap();
+        p.status = s;
+        p.trap_wants_mailbox = bit;
+    };
+
+    // Only `Waiting` (any bit) and `TrapWaiting` WITH the reserved bit are
+    // wake-eligible. Everything else -- crucially a plain I/O `TrapWaiting`
+    // (bit clear) -- is not: it wakes only via `resume_completed_traps`.
+    set(table, ProcessStatus::Waiting, false);
+    assert!(
+        table.get(&pid).unwrap().wake_eligible(),
+        "Waiting is eligible"
+    );
+
+    set(table, ProcessStatus::TrapWaiting, false);
+    assert!(
+        !table.get(&pid).unwrap().wake_eligible(),
+        "a plain I/O trap must NOT be wake-eligible (K1 contract)"
+    );
+
+    set(table, ProcessStatus::TrapWaiting, true);
+    assert!(
+        table.get(&pid).unwrap().wake_eligible(),
+        "a mailbox-await trap (reserved AwaitMailbox bit) must be wake-eligible"
+    );
+
+    for s in [
+        ProcessStatus::Created,
+        ProcessStatus::Runnable,
+        ProcessStatus::Running,
+        ProcessStatus::Hibernated,
+        ProcessStatus::Suspended,
+    ] {
+        set(table, s.clone(), false);
+        assert!(
+            !table.get(&pid).unwrap().wake_eligible(),
+            "{s:?} must not be wake-eligible"
+        );
+    }
+}
+
+#[test]
+fn send_wakes_a_waiting_process() {
+    let mut sched = wake_test_scheduler();
+    let table = sched.process_table_mut();
+    let pid = table.spawn(SpawnOpts::default());
+    table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
+
+    // `deliver_external` is the canonical outside-the-slot delivery path (the
+    // inbound-dist / timer-fire shape) and carries the wake gate.
+    assert!(table.deliver_external(&pid, DreamTerm::from(1_i64)));
+
+    assert_eq!(
+        table.get(&pid).unwrap().status,
+        ProcessStatus::Runnable,
+        "a message must wake a Waiting receiver"
+    );
+    assert!(
+        table.take_pending_wakeups().contains(&pid),
+        "the woken receiver must be queued for enqueue"
+    );
+}
+
+#[test]
+fn plain_trap_ignores_a_message_but_mailbox_trap_wakes() {
+    let mut sched = wake_test_scheduler();
+    let table = sched.process_table_mut();
+    let pid = table.spawn(SpawnOpts::default());
+
+    // Plain I/O trap: the message is delivered to the mailbox but the process
+    // must NOT wake (only its trap future resumes it).
+    table.get_mut(&pid).unwrap().status = ProcessStatus::TrapWaiting;
+    assert!(table.deliver_external(&pid, DreamTerm::from(1_i64)));
+    assert_eq!(
+        table.get(&pid).unwrap().status,
+        ProcessStatus::TrapWaiting,
+        "a plain I/O trap must not wake on a message"
+    );
+    assert!(
+        table.take_pending_wakeups().is_empty(),
+        "no wakeup must be queued for a plain I/O trap"
+    );
+
+    // Same process flagged as a mailbox-await trap (reserved AwaitMailbox):
+    // the next message DOES wake it -- proving the future path has no missed
+    // gate.
+    table.get_mut(&pid).unwrap().trap_wants_mailbox = true;
+    assert!(table.deliver_external(&pid, DreamTerm::from(2_i64)));
+    assert_eq!(
+        table.get(&pid).unwrap().status,
+        ProcessStatus::Runnable,
+        "a mailbox-await trap must wake on a message"
+    );
+    assert!(table.take_pending_wakeups().contains(&pid));
+}
+
+#[test]
+fn receive_timeout_wakes_a_waiting_process() {
+    let mut sched = wake_test_scheduler();
+    let table = sched.process_table_mut();
+    let pid = table.spawn(SpawnOpts::default());
+    table.get_mut(&pid).unwrap().status = ProcessStatus::Waiting;
+
+    table.arm_receive_timer(&pid, 100, 42);
+    assert_eq!(table.expire_timers(100), 1, "the after-timer must fire");
+
+    assert_eq!(
+        table.get(&pid).unwrap().status,
+        ProcessStatus::Runnable,
+        "a receive-after timeout must wake the Waiting process"
+    );
+    assert!(table.take_pending_wakeups().contains(&pid));
+}
+
+#[test]
+fn link_exit_wakes_a_waiting_trapping_process() {
+    let mut sched = wake_test_scheduler();
+    let table = sched.process_table_mut();
+    let observer = table.spawn(SpawnOpts::default());
+    let target = table.spawn(SpawnOpts::default());
+    assert!(table.link(&observer, &target));
+    {
+        let p = table.get_mut(&observer).unwrap();
+        p.flags.trap_exit = true;
+        p.status = ProcessStatus::Waiting;
+    }
+
+    table.exit_process(&target, ExitReason::Abnormal(DreamTerm::from(7_i64)));
+
+    assert_eq!(
+        table.get(&observer).unwrap().status,
+        ProcessStatus::Runnable,
+        "a link-EXIT must wake a Waiting trapping linker"
+    );
+}
+
+#[test]
+fn monitor_down_wakes_a_waiting_observer() {
+    let mut sched = wake_test_scheduler();
+    let table = sched.process_table_mut();
+    let observer = table.spawn(SpawnOpts::default());
+    let target = table.spawn(SpawnOpts::default());
+    table
+        .monitor(&observer, &target, make_ref())
+        .expect("monitor establishes");
+    table.get_mut(&observer).unwrap().status = ProcessStatus::Waiting;
+
+    table.exit_process(&target, ExitReason::Abnormal(DreamTerm::from(9_i64)));
+
+    assert_eq!(
+        table.get(&observer).unwrap().status,
+        ProcessStatus::Runnable,
+        "a monitor-DOWN must wake a Waiting observer"
     );
 }
