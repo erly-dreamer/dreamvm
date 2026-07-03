@@ -1005,9 +1005,12 @@ Items the design deliberately does NOT own (kept here):
   via the `file`/`inet` BIFs (they bypass both chokepoints). Remaining
   context = the DEFER-to-multi-scheduler keys
   (`run_queue_lengths`/`active_tasks_all`/`microstate_accounting`),
-  classified in the observability design section 4. Architectural
-  non-fixes documented there too: `time_warp_mode`/`time_offset` (no
-  multi_time_warp).
+  classified in the observability design section 4. (The old
+  "`time_warp_mode`/`time_offset` architectural non-fix" note is
+  SUPERSEDED: the 2026-07-03 time-warp survey verified the observable
+  time surface matches OTP 29.0.1 byte-for-byte -- see the time-warp
+  entry in `## Substrate / scheduler readiness`; only `+C` mode
+  selection diverges.)
 - **NIF-surface sweep residuals.** From the prim_*/erts_internal
   fabricated-shape sweep:
   - **`prim_tty:wcswidth/1` arg-shape** -- OTP C NIF takes a binary of
