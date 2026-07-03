@@ -57,22 +57,30 @@ params); iodata (iolist) input (`Vec<u8>` decodes from a binary only); the
 streaming/context/dict API (the `Resource<T>` surface); `term_to_binary(T,
 [{compressed, zstd}])` (a separate erts surface reusing this backend).
 
-## Open issue (blocks the VM-level differential): dirty-trap driving
+## Dirty-scheduling rule: offload only under the multi-thread daemon
 
-Dispatch is NOT the problem -- native-BIF-wins routes `zstd:compress` to the
-native BIF correctly (proven: a NON-dirty build of these BIFs round-trips
-through the full VM via `Vm::call`). The gap is the dirty-cpu path: a
-`#[bif(schedule="dirty_cpu")]` BIF returns a `spawn_blocking` trap, and through
-the `Vm::run_scheduled` embedding facade -- a `new_current_thread()` runtime
-`.enter()`d and driven synchronously by a manual `run_entry` loop -- the
-blocking closure never runs / the trap never resumes, so `Vm::call("zstd", ...)`
-hangs. `zstd_diff.rs`'s VM tests are `#[ignore]`d pending this.
+A dirty BIF offloads to the blocking pool ONLY under the multi-thread daemon
+runtime; under a synchronous/current-thread drive it runs INLINE. This is a
+deliberate, documented behavior, not a workaround -- the purpose of dirty
+offload is to free a scheduler thread so other BEAM processes run concurrently,
+and a synchronous single-thread drive (the embedded `Vm::run_scheduled` facade,
+escript, the `dream_erl` shell) has no other thread to free and cannot pump the
+blocking pool, so a `spawn_blocking` trap would never resolve there. The shared
+`should_offload()` predicate (in `dreamvm-bif-file`'s `trap` module and the
+`#[bif(schedule="dirty_*")]` macro shim) gates on
+`Handle::try_current().runtime_flavor() == MultiThread` plus a scheduler-slot
+attribution check:
 
-This is broader than the test: any embedded/synchronous VM use of a dirty BIF
-(and, by the same attribution+runtime gating, the file BIFs when they trap)
-would hang in `run_scheduled` if it cannot drive spawn_blocking traps. The
-resolution -- whether `run_scheduled` should drive dirty traps, or dirty BIFs
-resolve only under the daemon `run()` loop (a real multi-thread runtime pumping
-the blocking pool) and the differential should use the daemon harness (the
-`file_diff_oracle` BootExecutor + `sched.run()` shape) -- is a scheduler-tier
-decision flagged to the lead.
+- no runtime (escript / epp): inline;
+- current-thread runtime (`Vm::run_scheduled`): inline;
+- multi-thread daemon: offload + trap + cancel.
+
+This unifies the earlier "gate on `try_current`, not attribution" fix (which
+handled the no-runtime epp panic) into one predicate, and fixes the same latent
+hang for the file BIFs when called through the sync facade.
+
+Validated two ways: the facade differential (`dreamvm-test/tests/zstd_diff.rs`,
+inline path -- codec + OTP interop) AND the daemon-offload path
+(`dreamvm/tests/zstd_daemon_offload.rs`, a real `new_multi_thread` runtime where
+the BIFs trap onto the blocking pool and resume -- the NIF-4 offload mechanism
+in situ).

@@ -1138,48 +1138,56 @@ fn build_dirty_shim_fn(
 
             #(#arg_decodes)*
 
-            // Gate the trap on BOTH a live tokio runtime AND a scheduler slot.
-            // The interp runs in two modes: daemon-under-tokio (real runtime ->
-            // trap) and a SYNCHRONOUS no-runtime mode (escript / dream_erl /
-            // epp), where attribution is ALSO `Some` but `Handle::current()`
-            // would panic. Gate on `try_current()` first; run synchronously in
-            // the no-runtime mode (and in unit tests, which have no attribution).
-            match ::tokio::runtime::Handle::try_current() {
-                ::std::result::Result::Ok(__handle)
-                    if ::dreamvm_resources::async_bif::owning_pid_attribution().is_some() =>
-                {
-                    let __token = ::dreamvm_resources::cancel::CancelToken::new();
-                    let __closure_token = __token.clone();
-                    let __join_handle = __handle.spawn_blocking(move || #spawn_call);
-                    // Guard OUTSIDE the async block: captured at future creation,
-                    // so a kill that drops the trap before it is ever polled
-                    // still cancels the token.
-                    let __guard = ::dreamvm_resources::cancel::CancelOnDrop::new(__token);
-                    let __trap: ::std::pin::Pin<
-                        ::std::boxed::Box<
-                            dyn ::std::future::Future<
-                                    Output = ::std::result::Result<
-                                        ::dreamvm_term::Term,
-                                        ::dreamvm_error::Exception,
-                                    >,
-                                > + ::core::marker::Send
-                                + 'static,
-                        >,
-                    > = ::std::boxed::Box::pin(async move {
-                        let _guard = __guard;
-                        match __join_handle.await {
-                            ::std::result::Result::Ok(__r) => __r,
-                            ::std::result::Result::Err(_) => {
-                                ::std::result::Result::Err(#rust_panic_exc)
-                            }
+            // Offload to the blocking pool ONLY under the multi-thread daemon
+            // runtime AND a scheduler slot. Three drive modes:
+            //   - no runtime (escript / dream_erl / epp): run inline (no reactor;
+            //     `Handle::current()` would panic).
+            //   - current-thread runtime driven by a manual poll loop (the
+            //     `Vm::run_scheduled` embedded facade): run inline -- a
+            //     current-thread drive does not pump the blocking pool, so a
+            //     `spawn_blocking` trap never resolves there, and with one thread
+            //     there is nothing to free.
+            //   - multi-thread daemon runtime: offload + trap + cancel.
+            // Same `should_offload` rule as `dreamvm-bif-file`'s
+            // `trap_io_cancellable`; the attribution check keeps an off-slot
+            // caller (no scheduler to resume the trap) synchronous.
+            let __offload = ::tokio::runtime::Handle::try_current()
+                .map(|__h| {
+                    __h.runtime_flavor() == ::tokio::runtime::RuntimeFlavor::MultiThread
+                })
+                .unwrap_or(false);
+            if __offload && ::dreamvm_resources::async_bif::owning_pid_attribution().is_some() {
+                let __handle = ::tokio::runtime::Handle::current();
+                let __token = ::dreamvm_resources::cancel::CancelToken::new();
+                let __closure_token = __token.clone();
+                let __join_handle = __handle.spawn_blocking(move || #spawn_call);
+                // Guard OUTSIDE the async block: captured at future creation,
+                // so a kill that drops the trap before it is ever polled
+                // still cancels the token.
+                let __guard = ::dreamvm_resources::cancel::CancelOnDrop::new(__token);
+                let __trap: ::std::pin::Pin<
+                    ::std::boxed::Box<
+                        dyn ::std::future::Future<
+                                Output = ::std::result::Result<
+                                    ::dreamvm_term::Term,
+                                    ::dreamvm_error::Exception,
+                                >,
+                            > + ::core::marker::Send
+                            + 'static,
+                    >,
+                > = ::std::boxed::Box::pin(async move {
+                    let _guard = __guard;
+                    match __join_handle.await {
+                        ::std::result::Result::Ok(__r) => __r,
+                        ::std::result::Result::Err(_) => {
+                            ::std::result::Result::Err(#rust_panic_exc)
                         }
-                    });
-                    ::dreamvm_error::NativeOutcome::Trap(__trap)
-                }
-                _ => {
-                    let #token_name = ::dreamvm_resources::cancel::CancelToken::never();
-                    #sync_outcome
-                }
+                    }
+                });
+                ::dreamvm_error::NativeOutcome::Trap(__trap)
+            } else {
+                let #token_name = ::dreamvm_resources::cancel::CancelToken::never();
+                #sync_outcome
             }
         }
     }

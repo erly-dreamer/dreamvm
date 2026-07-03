@@ -43,58 +43,79 @@ use erly_symbols::Atom;
 /// poll at checkpoints to bail early on cancellation. prim_file's closures are
 /// single syscalls and ignore it.
 ///
-/// - **Under a scheduler slot** (`owning_pid_attribution()` is `Some`): the op
-///   runs on `spawn_blocking` and the process parks on
-///   [`NativeOutcome::Trap`]. The trap future owns a [`CancelOnDrop`] guard, so
-///   dropping it (process kill / exit-signal interrupt) cancels the token. A
+/// - **Under the multi-thread daemon runtime + a scheduler slot** (see
+///   [`should_offload`]): the op runs on `spawn_blocking` and the process parks
+///   on [`NativeOutcome::Trap`]. The trap future owns a [`CancelOnDrop`] guard,
+///   so dropping it (process kill / exit-signal interrupt) cancels the token. A
 ///   `JoinError` (the blocking closure panicked) resolves to `{error, closed}`.
-/// - **Off the scheduler** (unit tests, off-slot calls): the op runs
-///   synchronously on the current thread with a never-cancelled token and its
-///   result returns directly via [`NativeOutcome::Return`]. No tokio runtime is
-///   required.
+/// - **Otherwise** (no runtime -- escript/epp; a current-thread `run_scheduled`
+///   drive; or an off-slot unit test): the op runs synchronously on the current
+///   thread with a never-cancelled token and returns directly via
+///   [`NativeOutcome::Return`]. No tokio runtime is required.
 pub(crate) fn trap_io_cancellable<F>(op: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce(CancelToken) -> Term + Send + 'static,
 {
-    // Gate the trap on BOTH a live tokio runtime AND a scheduler slot. The
-    // interp runs in two modes: daemon-under-tokio (a real runtime -> trap) and
-    // a SYNCHRONOUS no-runtime mode (escript / dream_erl / epp), where
-    // `owning_pid_attribution()` is ALSO `Some` but there is no runtime to
-    // offload onto -- `Handle::current()` would PANIC there. So gate on
-    // `try_current()` first; in the no-runtime mode (and in unit tests, which
-    // have no attribution) run the op synchronously and return its value.
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if async_bif::owning_pid_attribution().is_some() => {
-            let token = CancelToken::new();
-            let closure_token = token.clone();
-            let join_handle = handle.spawn_blocking(move || op(closure_token));
+    // Offload to the blocking pool ONLY under the multi-thread daemon runtime
+    // AND a scheduler slot. The interp runs in three drive modes:
+    //   - no runtime (escript / dream_erl / epp): sync -- there's no reactor.
+    //   - current-thread runtime driven by a manual poll loop (the embedded
+    //     `Vm::run_scheduled` facade): sync -- a current-thread drive does not
+    //     pump the blocking pool, so a `spawn_blocking` trap never resolves
+    //     there, and with only one thread there is nothing to free anyway.
+    //   - multi-thread daemon runtime: OFFLOAD -- free the scheduler thread so
+    //     other BEAM processes run concurrently while the op blocks.
+    // `should_offload()` collapses the first two into "run inline" and only the
+    // third into "trap"; the attribution check keeps an off-slot caller (a unit
+    // test with a multi-thread runtime but no scheduler to resume the trap)
+    // synchronous. See `docs/crates/dreamvm-bif-zstd.md` for the rule.
+    if should_offload() && async_bif::owning_pid_attribution().is_some() {
+        let handle = tokio::runtime::Handle::current();
+        let token = CancelToken::new();
+        let closure_token = token.clone();
+        let join_handle = handle.spawn_blocking(move || op(closure_token));
 
-            // Construct the guard OUTSIDE the async block so it is captured into
-            // the future's state at creation, not on first poll. This matters:
-            // the scheduler can drop `pending_trap` before it ever polls the
-            // trap future (a kill that races ahead of the first resume poll). A
-            // guard built inside the block would not exist yet in that window,
-            // so cancellation would never fire and the closure would squat its
-            // pool thread -- the exact bug NIF-4 fixes. Captured-by-move, the
-            // guard drops (cancelling `token`) whenever the future drops,
-            // including in its never-polled initial state.
-            let guard = CancelOnDrop::new(token);
-            let trap: std::pin::Pin<
-                Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-            > = Box::pin(async move {
-                // Hold the guard for the future's whole life. On normal
-                // resolution it drops here, flipping a flag nothing reads
-                // anymore -- inert.
-                let _guard = guard;
-                match join_handle.await {
-                    Ok(result) => Ok(result),
-                    Err(_join_err) => Ok(closed_error_term()),
-                }
-            });
-            Ok(NativeOutcome::Trap(trap))
-        }
-        _ => Ok(NativeOutcome::Return(op(CancelToken::never()))),
+        // Construct the guard OUTSIDE the async block so it is captured into
+        // the future's state at creation, not on first poll. This matters:
+        // the scheduler can drop `pending_trap` before it ever polls the
+        // trap future (a kill that races ahead of the first resume poll). A
+        // guard built inside the block would not exist yet in that window,
+        // so cancellation would never fire and the closure would squat its
+        // pool thread -- the exact bug NIF-4 fixes. Captured-by-move, the
+        // guard drops (cancelling `token`) whenever the future drops,
+        // including in its never-polled initial state.
+        let guard = CancelOnDrop::new(token);
+        let trap: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+        > = Box::pin(async move {
+            // Hold the guard for the future's whole life. On normal
+            // resolution it drops here, flipping a flag nothing reads
+            // anymore -- inert.
+            let _guard = guard;
+            match join_handle.await {
+                Ok(result) => Ok(result),
+                Err(_join_err) => Ok(closed_error_term()),
+            }
+        });
+        Ok(NativeOutcome::Trap(trap))
+    } else {
+        Ok(NativeOutcome::Return(op(CancelToken::never())))
     }
+}
+
+/// Whether a dirty/blocking op should offload to the tokio blocking pool.
+///
+/// True ONLY under a multi-thread runtime (the daemon), where offloading frees
+/// a scheduler thread for other BEAM processes and the pool is actually pumped.
+/// A no-runtime drive (escript / epp) and a current-thread runtime driven by a
+/// manual poll loop (`Vm::run_scheduled`) both run the op inline: a
+/// current-thread drive does not pump the blocking pool, so a `spawn_blocking`
+/// trap would never resolve, and with one thread there is nothing to free.
+/// Shared rule with the `#[bif(schedule="dirty_*")]` macro shim.
+fn should_offload() -> bool {
+    tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false)
 }
 
 /// The `{error, closed}` term -- the shape a closed fd / abandoned op yields.
