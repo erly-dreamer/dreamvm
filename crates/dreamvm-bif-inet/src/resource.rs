@@ -2050,6 +2050,34 @@ pub struct KernelOptSnapshot {
     pub reuseaddr: bool,
     pub linger: (bool, u32),
     pub tos: u32,
+    // Recognised-by-OTP kernel options DREAM does not otherwise model, read live
+    // so `getopts` returns the OTP value rather than `{error, einval}`. Each is
+    // `None` when the kernel read is not applicable to this socket's family
+    // (e.g. the IPv6-only options on an IPv4 socket): OTP OMITS such names from
+    // the `getopts` result, so DREAM omits them too. See `getopts_pair`.
+    pub reuseport: Option<bool>,
+    pub broadcast: Option<bool>,
+    pub dontroute: Option<bool>,
+    pub ttl: Option<u32>,
+    pub recvtos: Option<bool>,
+    pub recvttl: Option<bool>,
+    pub keepidle: Option<u32>,
+    pub keepintvl: Option<u32>,
+    pub keepcnt: Option<u32>,
+    pub only_v6: Option<bool>,
+    pub recvtclass: Option<bool>,
+    pub tclass: Option<u32>,
+}
+
+/// Read a c_int-valued `getsockopt(2)` option, mapping a kernel error (e.g.
+/// `ENOPROTOOPT` on the wrong socket family) to `None` so the caller omits the
+/// name -- matching OTP's `getopts`, which drops a name the driver cannot read.
+fn read_int_opt(fd: &impl AsFd, level: i32, optname: i32) -> Option<i32> {
+    let bytes = crate::raw_sockopt::raw_getsockopt(fd, level, optname, 4).ok()?;
+    if bytes.len() < 4 {
+        return None;
+    }
+    Some(i32::from_ne_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 /// Read the full live kernel-option set off one borrowed fd.
@@ -2066,6 +2094,18 @@ pub fn read_kernel_opts(fd: impl AsFd) -> KernelOptSnapshot {
             _ => (false, 0),
         },
         tos: sock.tos().unwrap_or(0),
+        reuseport: sock.reuse_port().ok(),
+        broadcast: sock.broadcast().ok(),
+        dontroute: read_int_opt(&fd, libc::SOL_SOCKET, libc::SO_DONTROUTE).map(|v| v != 0),
+        ttl: sock.ttl().ok(),
+        recvtos: sock.recv_tos().ok(),
+        recvttl: read_int_opt(&fd, libc::IPPROTO_IP, libc::IP_RECVTTL).map(|v| v != 0),
+        keepidle: sock.keepalive_time().ok().map(|d| d.as_secs() as u32),
+        keepintvl: sock.keepalive_interval().ok().map(|d| d.as_secs() as u32),
+        keepcnt: sock.keepalive_retries().ok(),
+        only_v6: sock.only_v6().ok(),
+        recvtclass: sock.recv_tclass_v6().ok(),
+        tclass: read_int_opt(&fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS).map(|v| v as u32),
     }
 }
 

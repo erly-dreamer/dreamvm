@@ -47,7 +47,8 @@ mod dispatch;
 mod dispatch_trace;
 
 use dispatch_trace::{
-    DispatchOutcome, TracePidGuard, trace as trace_dispatch, trace_send, trace_send_bif,
+    DispatchOutcome, TracePidGuard, trace as trace_dispatch, trace_call_ext_intercept, trace_send,
+    trace_send_bif,
 };
 
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
@@ -12561,13 +12562,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if let Some((is_hard, return_shape)) = purge_intercept
             && let Some(res) = self.try_purge_orchestrate(is_hard, return_shape, is_tail)
         {
-            trace_dispatch(
-                if is_tail { "CallExtOnly" } else { "CallExt" },
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(res);
         }
         // Past the cross-module purge intercept, only `code:*` BIFs are served
@@ -12579,13 +12574,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let code_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_code_bif(self.process, ctx, func_name, arity, self.bif_table)
         })?;
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match code_result {
             Ok(v) => self.finish_intercept_value(v, is_tail),
             Err(exc) => Err(InterpError::Exception(exc)),
@@ -12959,13 +12948,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_mut()
             .and_then(|ctx| dispatch_init(self.process, ctx, func_name, arity))?;
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match init_result {
             Ok(v) => self.finish_intercept_value(v, is_tail),
             Err(exc) => Err(InterpError::Exception(with_synthetic_mfa_top_frame(
@@ -13019,13 +13002,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .and_then(|ctx| ctx.init_args.as_deref());
         let result = dispatch_net_kernel(func_name, arity, init_args)?;
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(self.finish_intercept_value(result, is_tail))
     }
 
@@ -13076,13 +13053,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Term::pid(dreamvm_term::Pid::new(pid)),
                 ]),
             ]);
-            trace_dispatch(
-                if is_tail { "CallExtOnly" } else { "CallExt" },
-                "net_kernel",
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
+            trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
             return Some(self.finish_intercept_value(value, is_tail));
         }
 
@@ -13130,13 +13101,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             })
             .await
         });
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            "net_kernel",
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, "net_kernel", func_name, dest_arity);
         Some(self.bif_trap_step(trap_future, is_tail))
     }
 
@@ -13213,13 +13178,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Term::atom(erly_symbols::Atom::from_utf8(b"enoent").expect("atom")),
                 ]),
             };
-            trace_dispatch(
-                if is_tail { "CallExtOnly" } else { "CallExt" },
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(self.finish_intercept_value(value, is_tail));
         }
 
@@ -13254,13 +13213,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let epl_result = self.proc_ctx.as_mut().and_then(|ctx| {
             dispatch_erl_prim_loader(&args, ctx, self.bif_table, func_name, arity)
         })?;
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(self.finish_intercept_value(epl_result, is_tail))
     }
 
@@ -13322,13 +13275,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let args: Vec<Term> = (0..arity as usize)
                 .map(|i| self.process.x_regs[i].clone())
                 .collect();
-            trace_dispatch(
-                if is_tail { "CallExtOnly" } else { "CallExt" },
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match bif_table.dispatch(bif_ref, &args) {
                 NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
                 NativeOutcome::Trap(_) => {
@@ -13344,13 +13291,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Recognised module, unrecognised function: fail loud with an
         // actionable message naming the supported set -- option (b) as the
         // residual path, not a silent `undef`.
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(Err(InterpError::Exception(password_nif_unsupported_error(
             module_name,
             func_name,
@@ -13391,13 +13332,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let args: Vec<Term> = (0..arity as usize)
             .map(|i| self.process.x_regs[i].clone())
             .collect();
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match bif_table.dispatch(bif_ref, &args) {
             NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
             NativeOutcome::Trap(_) => {
@@ -13459,13 +13394,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // The fd arg (args[0]) is already a `{file_descriptor, prim_file, Resource}`
             // from `file:open/2`; prim_file BIFs accept this shape directly.
             let bif_ref = bif_table.lookup("prim_file", prim_fn, arity)?;
-            trace_dispatch(
-                if is_tail { "CallExtOnly" } else { "CallExt" },
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match bif_table.dispatch(bif_ref, &args) {
                 NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
                 NativeOutcome::Trap(future) => {
@@ -13521,13 +13450,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the same outcome as before this intercept was added.
             let ctx = self.proc_ctx.as_ref()?;
             let file_result = dispatch_file_consult(&args[0], bif_table, ctx.atom_table);
-            trace_dispatch(
-                if is_tail { "CallExtOnly" } else { "CallExt" },
-                module_name,
-                func_name,
-                dest_arity,
-                DispatchOutcome::Intercept,
-            );
+            trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
             return Some(match file_result {
                 Ok(v) => self.finish_intercept_value(v, is_tail),
                 Err(exc) => Err(InterpError::Exception(exc)),
@@ -13535,13 +13458,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
 
         let file_result = dispatch_file_bif(&args, bif_table, func_name, arity)?;
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match file_result {
             Ok(v) => self.finish_intercept_value(v, is_tail),
             Err(exc) => Err(InterpError::Exception(exc)),
@@ -13640,13 +13557,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ("get_env", 3) => self.process.x_regs[2].clone(),
             _ => return None,
         };
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(self.finish_intercept_value(result, is_tail))
     }
 
@@ -13662,13 +13573,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
         let ignore = Term::atom(erly_symbols::Atom::from_utf8(b"ignore").expect("atom"));
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(self.finish_intercept_value(ignore, is_tail))
     }
 
@@ -13703,13 +13608,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &caller_pid,
             )
         })?;
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
         Some(match rt_result {
             // GAP-12: `erlang:halt` sets `halt_caller` to stop the caller here.
             Ok(v) => self.finish_intercept_value_or_halt(v, is_tail),
@@ -14266,13 +14165,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
 
         Some(match result {
             Ok(dreamvm_error::NativeOutcome::Return(v)) => self.finish_intercept_value(v, is_tail),
@@ -14356,13 +14249,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &table,
         )?;
 
-        trace_dispatch(
-            if is_tail { "CallExtOnly" } else { "CallExt" },
-            module_name,
-            func_name,
-            dest_arity,
-            DispatchOutcome::Intercept,
-        );
+        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
 
         Some(match result {
             dreamvm_error::NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),

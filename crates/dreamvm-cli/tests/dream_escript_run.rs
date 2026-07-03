@@ -232,6 +232,41 @@ fn dream_escript_halt_stops_before_later_output_like_otp() {
     assert_escript_matches(&otp_root, "halt-at-site", &script, &[]);
 }
 
+/// `erlang:halt/N` reached as a captured external fun (`fun erlang:halt/1`)
+/// handed to a native higher-order BIF (`lists:foreach`) must behave exactly
+/// like a direct `halt/N` call: the buffered io before it flushes, code after
+/// the HO-BIF call does not emit, and the exit code propagates.
+///
+/// This exercises the `apply_fun_inner` external-fun arm, which routes the
+/// dispatched `erlang:halt` through the same runtime-BIF intercept + scheduler
+/// halt-drain the direct `op_call_ext` path uses (`maybe_arm_halt_drain` arms
+/// the drain and sets `halt_caller`; the HO BIF then observes
+/// `apply_fun_requested_halt` and bails). Nothing else in the tree covers a
+/// captured `fun erlang:halt/N` driven by a native HO BIF, and the wiring
+/// (halt_caller propagation back up through the HO-BIF driver) is subtle
+/// enough to warrant a pin. Verified live against OTP 29.0.1: flush + suppress
+/// + exit-code all match.
+#[test]
+fn dream_halt_via_higher_order_fun_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: dream_halt_via_higher_order_fun_matches_otp requires mise OTP 29.0.1");
+        return;
+    };
+    let dir = tempdir();
+    let script = dir.join("halt_via_ho_fun.escript");
+    std::fs::write(
+        &script,
+        "#!/usr/bin/env escript\n\
+         %%! -noshell\n\
+         main(_) ->\n\
+         \x20\x20\x20\x20io:format(\"before-~w~n\", [42]),\n\
+         \x20\x20\x20\x20lists:foreach(fun erlang:halt/1, [7]),\n\
+         \x20\x20\x20\x20io:format(\"after~n\").\n",
+    )
+    .expect("write halt-via-ho-fun escript");
+    assert_escript_matches(&otp_root, "halt-via-ho-fun", &script, &[]);
+}
+
 /// (b) A precompiled-`.beam` escript (`escript:create/2` `{beam, Bin}`),
 /// loaded via `code:load_binary/3`.
 #[test]

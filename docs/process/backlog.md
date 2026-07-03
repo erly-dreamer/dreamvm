@@ -441,8 +441,6 @@ remaining work items.
   a live-arena destination (mailbox send, trap-resume, ETS read copy-out) stays
   raw and is covered by the debug-build `Term::debug_assert_off_heap` checker.
 - **Per-pool GC variation** (multi-scheduler concern).
-- **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE`
-  (466 slots); BEAM starts at 0. Subtle but observable.
 
 ## Term representation
 
@@ -1009,15 +1007,19 @@ Items the design deliberately does NOT own (kept here):
   mode (Ctrl-C handler shape fixed at v0.5; wiring requires SIGINT
   handler install at daemon startup, and `+Bi`/`+Bd`/`+Bc` are only
   observable via a live pty -- do not destabilise the v0.5 handler).
-- **`.erlang` startup file** (#101) -- the `.boot`-script path works
-  (script ends with `{apply,{c,erlangrc,[]}}`); the lazy-load path
-  (no `--boot`) is blocked on Chain C eager-stdlib: stdlib not preloaded,
-  so `c:erlangrc/0` would `{error,nofile}` from `code:ensure_loaded(c)`.
-  OTP source: `lib/stdlib/src/c.erl::erlangrc/0,1`. (`read_erlang_startup_file`
-  stub at `daemon_cmd.rs:2620`.)
-- **`rex` gen_server auto-start** on distributed node boot (prerequisite
-  for `rpc:call` via the legacy `rex` path; `erl_call -a`/CB-6 does not
-  strictly need it).
+- **`.erlang` in the interactive REPL (residual).** The scripted (`-noshell`)
+  default `dream erl` boot now evaluates `$HOME/.erlang` via `c:erlangrc/0`
+  before the `-s`/`-eval`/`-run` shim, matching OTP's `start.boot` (pinned by
+  `dream_dot_erlang_startup_diff`; the auto-injected `no_dot_erlang` stands in
+  for `start.boot`, so `daemon_cmd::read_erlang_startup_file` adds the erlangrc
+  apply back on the `eval_erlangrc` path). The INTERACTIVE REPL is the residual:
+  `user_drv` starts consuming input concurrently with boot, so erlangrc's in-VM
+  effects are not reliably in place before the first evaluated line (verified:
+  `code:add_pathz`/`persistent_term:put` in `.erlang` are visible to
+  `dream erl -noshell` but NOT to the piped interactive REPL, where OTP shows
+  both). Fixing it means gating the interactive shell's first input-eval on
+  erlangrc completion in the interactive-shell boot flow. OTP source:
+  `lib/stdlib/src/c.erl::erlangrc/0`.
 
 ## Observability / introspection (BEAM-shaped only)
 
@@ -1537,19 +1539,17 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   multi-scope `ToPid` convergence needs `CapturedSend` to carry the scope (a
   separate erly seam). (The `demonitor/2` flush half is the self-mailbox sweep
   above, a separate item.)
-- **inet `+fn` warning-mode honoring (sub-chunk, deferred with reason).** The inet
-  option surface is now STRICT: truly-unknown `setopts` options return
-  `{error,einval}` (OTP `prim_inet:enc_opt_val` -> throw, matched exactly for the
-  bare-atom and non-atom-keyed-tuple paths; `binary`/`list` bare atoms stay `ok`),
-  acceptance-validated (Phoenix/Bandit/ranch unaffected). The `+fnl`/`+fnu`/`+fna`
-  flag's `w|i|e` warning-mode suffix is now parsed and carried as
-  `VmFlags::filename_warning_mode` (and `+fnlw`/`+fnlx` now report latin1 like OTP,
-  fixing a prior divergence). REMAINING: honoring the warning mode end-to-end -- the
-  wrongly-coded-name channel in `list_dir` rendering -- which DREAM does not surface
-  at all (renders undecodable names via per-byte latin-1 fallback). Spans
-  `dreamvm-cli` + `dreamvm-bif-file` + erly `fs_ops` (the documented decodable-vs-
-  undecodable gap) and is unobservable on the supported UTF-8 target; the carried
-  config field is the handoff. Deferred with engineering reason, not abandoned.
+- **`+fnl`/`+fnu`/`+fna` warning-mode honoring end-to-end (deferred with reason,
+  NOT an inet item).** The `w|i|e` warning-mode suffix parse landed (carried as
+  `VmFlags::filename_warning_mode`; `+fnlw`/`+fnlx` report latin1 like OTP).
+  REMAINING: honoring the warning mode end-to-end -- the wrongly-coded-name
+  channel in `list_dir` rendering -- which DREAM does not surface at all (renders
+  undecodable names via per-byte latin-1 fallback). Spans `dreamvm-cli` +
+  `dreamvm-bif-file` + erly `fs_ops` (the documented decodable-vs-undecodable
+  gap) and is unobservable on the supported UTF-8 target; the carried config
+  field is the handoff. Deferred with engineering reason, not abandoned. (The
+  inet strict-unknown-option work this bullet was formerly bundled with is CLOSED
+  -- see `dreamvm-bif-inet.md` getopts/setopts strictness.)
 ### Test-infra + oracle discipline (ADR 0008)
 
 - **jiffy compat residuals (separate v0.6 jiffy-compat items).** DREAM

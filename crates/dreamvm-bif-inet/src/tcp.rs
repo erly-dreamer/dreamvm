@@ -2537,9 +2537,12 @@ pub(crate) fn is_data_tuple(t: &Term) -> bool {
 /// Recognised atoms: `active`, `binary`, `list`, `nodelay`, `keepalive`,
 /// `packet`, `recbuf`, `sndbuf`, `reuseaddr`, `inet`, `inet6`.
 ///
-/// Unrecognised option tuples return `ok` (not `{error, einval}`); this is a
-/// deliberate relaxation to avoid breaking Phoenix option lists that include
-/// options DREAM does not fully model yet.
+/// An option name OTP's `prim_inet:type_opt(set, _)` does not recognise (a typo,
+/// or a bare atom other than `binary`/`list`) rejects the whole call with
+/// `{error, einval}`, matching OTP `enc_opt_val` -> `throw(einval)`. Names OTP
+/// recognises but DREAM does not act on (`tos`, `ttl`, `ipv6_v6only`, ...) are
+/// still accepted (see `otp_known_set_opt`), so this does not break Phoenix
+/// option lists.
 ///
 /// ## Active mode
 ///
@@ -3628,10 +3631,11 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                     continue;
                 }
 
-                // OTP: `prim_inet:getopts/2` returns `{error, einval}` for any
-                // key not recognised by `prim_inet:dec_opt/1`.  A `None` from
-                // `getopts_pair` means the key is unknown (or a set-only alias
-                // like `binary`); propagate as `{error, einval}`, matching OTP.
+                // OTP: `prim_inet:getopts/2` returns `{error, einval}` only for a
+                // key `prim_inet:dec_opt/1` does not recognise. A recognised name
+                // whose kernel read is not applicable to this socket family is
+                // silently OMITTED (matching OTP's `{ok, []}` for e.g. `tclass` on
+                // an IPv4 socket), NOT an error.
                 match getopts_pair(
                     cell_h,
                     active,
@@ -3641,8 +3645,9 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
                     exit_on_close_val,
                     &soft_opts,
                 ) {
-                    Some(pair) => pairs.push(pair),
-                    None => {
+                    GetoptOutcome::Value(pair) => pairs.push(pair),
+                    GetoptOutcome::Omit => {}
+                    GetoptOutcome::Unknown => {
                         return Ok(error_tuple(Term::atom(crate::atoms::atom_einval())));
                     }
                 }
@@ -3793,6 +3798,17 @@ fn bool_term(b: bool) -> Term {
 }
 
 /// Produce a `{Name, Value}` pair for a recognised socket option name.
+/// The outcome of resolving one `getopts` name, mirroring OTP's three cases:
+/// a readable option yields a `Value`; a name OTP recognises but whose kernel
+/// read is not applicable to this socket (e.g. the IPv6 options on an IPv4
+/// socket) is `Omit`ted from the result; a name OTP does not recognise at all
+/// is `Unknown` and fails the whole call with `{error, einval}`.
+enum GetoptOutcome {
+    Value(Term),
+    Omit,
+    Unknown,
+}
+
 fn getopts_pair(
     name: &Term,
     active: ActiveMode,
@@ -3801,10 +3817,10 @@ fn getopts_pair(
     send_timeout_close: bool,
     exit_on_close: bool,
     soft_opts: &crate::resource::SoftOpts,
-) -> Option<Term> {
+) -> GetoptOutcome {
     let name_str = match name.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
-        _ => return None,
+        _ => return GetoptOutcome::Unknown,
     };
 
     let value: Term = match name_str.as_str() {
@@ -3830,7 +3846,7 @@ fn getopts_pair(
             PacketMode::Named(s) => {
                 let a: erly_symbols::Atom = match s.parse() {
                     Ok(a) => a,
-                    Err(_) => return None,
+                    Err(_) => return GetoptOutcome::Unknown,
                 };
                 Term::atom(a)
             }
@@ -3888,10 +3904,55 @@ fn getopts_pair(
                 Term::atom(crate::atoms::atom_false())
             }
         }
-        _ => return None,
+        // Options OTP's `prim_inet:dec_opt` recognises but DREAM does not model
+        // beyond a live kernel read. OTP returns the value read off the fd; where
+        // the read is not applicable to this socket's family (an IPv6 option on an
+        // IPv4 socket) OTP OMITS the name. Both VMs share the kernel, so the live
+        // read matches OTP's value exactly. `None` in the snapshot means the read
+        // was not applicable -> `Omit`. Verified against OTP 29.0.1 (a connected
+        // loopback TCP socket): `ttl` -> `{ok,[{ttl,64}]}`, `keepidle` -> 7200,
+        // `tclass`/`ipv6_v6only` on IPv4 -> `{ok,[]}` (omitted).
+        //
+        // OTP source: `erts/preloaded/src/prim_inet.erl` `dec_opt/1` /
+        // `type_value(get, _)`; the driver `INET_REQ_GETOPTS` read.
+        "reuseport" => return opt_bool(name, kernel.and_then(|k| k.reuseport)),
+        "broadcast" => return opt_bool(name, kernel.and_then(|k| k.broadcast)),
+        "dontroute" => return opt_bool(name, kernel.and_then(|k| k.dontroute)),
+        "recvtos" => return opt_bool(name, kernel.and_then(|k| k.recvtos)),
+        "recvttl" => return opt_bool(name, kernel.and_then(|k| k.recvttl)),
+        "recvtclass" => return opt_bool(name, kernel.and_then(|k| k.recvtclass)),
+        "ipv6_v6only" => return opt_bool(name, kernel.and_then(|k| k.only_v6)),
+        "ttl" => return opt_int(name, kernel.and_then(|k| k.ttl)),
+        "keepidle" => return opt_int(name, kernel.and_then(|k| k.keepidle)),
+        "keepintvl" => return opt_int(name, kernel.and_then(|k| k.keepintvl)),
+        "keepcnt" => return opt_int(name, kernel.and_then(|k| k.keepcnt)),
+        "tclass" => return opt_int(name, kernel.and_then(|k| k.tclass)),
+        // OTP reports `pktoptions` as the (usually empty) list of received
+        // ancillary control messages; DREAM does not collect cmsgs, so it is the
+        // empty list -- matching OTP 29.0.1 on a socket with no queued pktoptions.
+        "pktoptions" => Term::nil(),
+        _ => return GetoptOutcome::Unknown,
     };
 
-    Some(Term::tuple(vec![name.clone(), value]))
+    GetoptOutcome::Value(Term::tuple(vec![name.clone(), value]))
+}
+
+/// Build a `getopts` outcome for a boolean kernel option: `Value({Name, Bool})`
+/// when the snapshot read it, `Omit` when the read was not applicable to this
+/// socket family (OTP drops such a name from the result).
+fn opt_bool(name: &Term, val: Option<bool>) -> GetoptOutcome {
+    match val {
+        Some(b) => GetoptOutcome::Value(Term::tuple(vec![name.clone(), bool_term(b)])),
+        None => GetoptOutcome::Omit,
+    }
+}
+
+/// Build a `getopts` outcome for an integer kernel option (see [`opt_bool`]).
+fn opt_int(name: &Term, val: Option<u32>) -> GetoptOutcome {
+    match val {
+        Some(n) => GetoptOutcome::Value(Term::tuple(vec![name.clone(), Term::from(n as i64)])),
+        None => GetoptOutcome::Omit,
+    }
 }
 
 /// Render an [`ActiveMode`] as the term OTP's `getopts` reports for `active`:
@@ -10760,6 +10821,113 @@ mod tests {
         )
         .expect("getopts must not raise");
         assert_is_einval(&r, "getopts([unknown_key]) must return {error, einval}");
+
+        let _ = bif_close_1_inner(sock);
+        let _ = bif_close_1_inner(listener);
+    }
+
+    /// OTP-recognised getopt names DREAM does not explicitly model must still
+    /// return an OTP-faithful VALUE, never `{error, einval}`. The strict
+    /// unknown-key flip (`getopts_unknown_key_returns_einval`) was correct for
+    /// *truly* unknown names but wrongly collapsed the recognised-but-unmodelled
+    /// names onto the same einval path -- a HARD divergence (einval breaks the
+    /// whole call) where OTP returns a value.
+    ///
+    /// OTP 29.0.1 probe on a connected loopback TCP socket:
+    /// ```text
+    ///   inet:getopts(C,[ttl])        -> {ok,[{ttl,64}]}
+    ///   inet:getopts(C,[reuseport])  -> {ok,[{reuseport,false}]}
+    ///   inet:getopts(C,[dontroute])  -> {ok,[{dontroute,false}]}
+    ///   inet:getopts(C,[broadcast])  -> {ok,[{broadcast,false}]}
+    ///   inet:getopts(C,[recvtos])    -> {ok,[{recvtos,false}]}
+    ///   inet:getopts(C,[recvttl])    -> {ok,[{recvttl,false}]}
+    ///   inet:getopts(C,[keepidle])   -> {ok,[{keepidle,7200}]}
+    ///   inet:getopts(C,[keepintvl])  -> {ok,[{keepintvl,75}]}
+    ///   inet:getopts(C,[keepcnt])    -> {ok,[{keepcnt,9}]}
+    ///   inet:getopts(C,[pktoptions]) -> {ok,[{pktoptions,[]}]}
+    ///   inet:getopts(C,[tclass])     -> {ok,[]}           % omitted on an IPv4 socket
+    ///   inet:getopts(C,[ipv6_v6only])-> {ok,[]}           % omitted on an IPv4 socket
+    ///   inet:getopts(C,[totally_unknown_xyz]) -> {error,einval}
+    /// ```
+    /// The exact integer values are kernel defaults (may vary by host); this test
+    /// pins the SHAPE (a value of the right TYPE, or an omission), which is the
+    /// BEAM-observable contract. Both VMs read the same kernel, so a live run also
+    /// byte-matches the integers.
+    #[test]
+    fn getopts_recognised_unmodelled_names_return_values_not_einval() {
+        let rt = rt();
+        let _g = rt.enter();
+        let (sock, listener) = connected_server_socket();
+
+        // Names OTP returns a boolean for.
+        for name in ["reuseport", "dontroute", "broadcast", "recvtos", "recvttl"] {
+            let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term(name)]))
+                .expect("getopts must not raise");
+            let v = getopt_value(&r, name);
+            assert!(
+                matches!(v.view(), ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false")),
+                "getopts([{name}]) must return a boolean value, got {r:?}"
+            );
+        }
+
+        // Names OTP returns an integer for.
+        for name in ["ttl", "keepidle", "keepintvl", "keepcnt"] {
+            let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term(name)]))
+                .expect("getopts must not raise");
+            let v = getopt_value(&r, name);
+            assert!(
+                matches!(v.view(), ReprView::Int(_)),
+                "getopts([{name}]) must return an integer value, got {r:?}"
+            );
+        }
+
+        // `pktoptions` is the empty list on a socket with no queued pktoptions.
+        let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("pktoptions")]))
+            .expect("getopts must not raise");
+        assert!(
+            matches!(getopt_value(&r, "pktoptions").view(), ReprView::Nil),
+            "getopts([pktoptions]) must return an empty list, got {r:?}"
+        );
+
+        // Family-inapplicable names on an IPv4 socket are OMITTED (OTP: `{ok, []}`),
+        // NOT einval and NOT present in the result.
+        for name in ["tclass", "ipv6_v6only", "recvtclass"] {
+            let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term(name)]))
+                .expect("getopts must not raise");
+            match r.view() {
+                ReprView::Tuple(t) if t.len() == 2 => {
+                    assert!(
+                        matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+                        "getopts([{name}]) on IPv4 must be {{ok, []}}, got {r:?}"
+                    );
+                    assert!(
+                        matches!(t[1].view(), ReprView::Nil),
+                        "getopts([{name}]) on IPv4 must OMIT the name ({{ok, []}}), got {r:?}"
+                    );
+                }
+                _ => panic!("getopts([{name}]) must return {{ok, []}}, got {r:?}"),
+            }
+        }
+
+        // A genuinely-unknown name still hard-rejects the whole call.
+        let r = bif_getopts_2_inner(sock.clone(), list(vec![atom_term("totally_unknown_xyz")]))
+            .expect("getopts must not raise");
+        assert_is_einval(&r, "getopts([unknown]) must still be einval");
+
+        // A mixed list of a modelled + a recognised-unmodelled name returns both.
+        let r = bif_getopts_2_inner(
+            sock.clone(),
+            list(vec![atom_term("nodelay"), atom_term("ttl")]),
+        )
+        .expect("getopts must not raise");
+        assert!(
+            matches!(getopt_value(&r, "nodelay").view(), ReprView::Atom(_)),
+            "mixed getopts must include nodelay, got {r:?}"
+        );
+        assert!(
+            matches!(getopt_value(&r, "ttl").view(), ReprView::Int(_)),
+            "mixed getopts must include ttl, got {r:?}"
+        );
 
         let _ = bif_close_1_inner(sock);
         let _ = bif_close_1_inner(listener);

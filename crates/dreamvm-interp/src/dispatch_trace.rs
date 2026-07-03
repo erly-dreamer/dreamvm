@@ -220,6 +220,27 @@ pub fn trace(site: &str, module: &str, function: &str, arity: u32, outcome: Disp
     }
 }
 
+/// Emit an `Intercept`-outcome trace for a `CallExt` / `CallExtOnly` opcode arm.
+///
+/// By far the most common dispatch-site shape: every hard-coded interpreter
+/// intercept that resolves at the `op_call_ext` path (the runtime-state,
+/// code-server, pdict, `net_kernel`, ... arms) emits the same event with the
+/// tail/non-tail `site` split and [`DispatchOutcome::Intercept`]. Folding the
+/// repeated six-line [`trace`] call into one keeps those arms readable and
+/// keeps the `if is_tail { "CallExtOnly" } else { "CallExt" }` label in a
+/// single place. The disabled-path cost is unchanged -- it forwards to
+/// [`trace`], whose callsite-filter gate runs before anything else.
+#[inline(always)]
+pub fn trace_call_ext_intercept(is_tail: bool, module: &str, function: &str, arity: u32) {
+    trace(
+        if is_tail { "CallExtOnly" } else { "CallExt" },
+        module,
+        function,
+        arity,
+        DispatchOutcome::Intercept,
+    );
+}
+
 /// Emit an autoload-failure diagnostic trace event.
 ///
 /// Distinct from [`trace`]'s per-dispatch-site stream: this fires from the

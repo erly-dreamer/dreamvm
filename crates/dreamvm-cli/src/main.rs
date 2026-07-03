@@ -1516,6 +1516,26 @@ fn main() -> ExitCode {
             // is already in play via `--boot FILE` (clap) or a `-boot` token in
             // the trailing flags. After injecting, surface the boot value into
             // `args.boot` so `run_boot_script` drives it (clap `--boot` wins).
+            //
+            // .erlang: OTP's default `erl` boots `start.boot`, which runs
+            // `c:erlangrc/0` (`$HOME/.erlang`). The auto-injected `no_dot_erlang`
+            // omits that apply, so when we inject it (i.e. the user gave no
+            // explicit boot) `dream erl` stands in for `start.boot` and must
+            // evaluate `.erlang` itself. An explicit user `-boot`/`--boot` owns
+            // its own erlangrc decision, so leave the flag off there.
+            //
+            // Scoped to the scripted (`-noshell`) path (`!args.shell`): erlangrc
+            // then runs to completion before the `-s`/`-eval`/`-run` shim, so its
+            // effects are deterministically visible (pinned by
+            // `dream_dot_erlang_startup_diff`). The INTERACTIVE REPL is deferred:
+            // there the `user_drv` shell begins consuming input concurrently with
+            // boot, so erlangrc's in-VM effects (code path, persistent_term) are
+            // not reliably in place before the first evaluated line -- a
+            // boot-vs-shell-input ordering concern in the interactive-shell path,
+            // tracked separately.
+            let user_supplied_boot =
+                args.boot.is_some() || daemon_cmd::extract_boot_flag(&args.erl_flags).is_some();
+            args.eval_erlangrc = !user_supplied_boot && !args.shell;
             args.erl_flags = daemon_cmd::inject_scripted_boot(args.erl_flags, args.boot.is_some());
             if args.boot.is_none() {
                 args.boot = daemon_cmd::extract_boot_flag(&args.erl_flags).map(PathBuf::from);

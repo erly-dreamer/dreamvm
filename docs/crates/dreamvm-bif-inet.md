@@ -523,21 +523,32 @@ maps its rejected shapes to the OTP-correct outcome) with the
   reader (`drain_active_frames`) mirrors the passive `recv` framing exactly. See
   the resolved-gaps entries below.
 
-- **`inet:getopts/2` unknown-option strictness (bounded, not closed)**: OTP
-  29.0.1 returns `{error, einval}` from `getopts` when **any** queried name is
-  not a recognised option (a single `bogus_opt` in the list fails the whole
-  call); `setopts` likewise returns `{error, einval}` for an unrecognised
-  `{Key, Val}` or bare-atom entry. DREAM is lenient here: `getopts` silently
-  omits an unrecognised name and `setopts` accept-and-ignores it (returning
-  `ok`). Tightening to einval correctly requires DREAM to first recognise OTP's
-  full known-option set (`tos`, `priority`, `ttl`, `reuseport`, `dontroute`,
-  `broadcast`, `show_econnreset`, `nopush`, `bind_to_device`, `pktoptions`,
-  `recvtos`, `recvttl`, ...): a strict gate that errors on a name OTP *does*
-  recognise but DREAM does not model would be a worse divergence (einval where
-  OTP returns a value) than the current lenient stance. Deferred until the
-  known-option table is modeled; the lenient stance is the safer interim
-  behaviour. Probed against OTP 29.0.1 (`bogus_opt` -> `{error,einval}` in both
-  `getopts` and `setopts`).
+- **`inet:getopts/2` + `inet:setopts/2` unknown-option strictness -- CLOSED**:
+  OTP 29.0.1 returns `{error, einval}` from `getopts`/`setopts` when a queried
+  name is not one `prim_inet` recognises (a single unknown name fails the whole
+  call), but returns a VALUE for a recognised name it does not otherwise model
+  and silently OMITS a recognised name whose kernel read is not applicable to
+  the socket's family. DREAM now matches all three cases:
+  - `setopts` rejects a truly-unknown `{Key, Val}` or non-`binary`/`list` bare
+    atom with `{error, einval}` (`SetoptsEntry::Reject` via `otp_known_set_opt`);
+    names OTP recognises but DREAM does not act on (`tos`, `ttl`, `ipv6_v6only`,
+    ...) stay accepted.
+  - `getopts` returns `{error, einval}` ONLY for a truly-unknown name
+    (`GetoptOutcome::Unknown`). A recognised-but-unmodelled name is read live off
+    the fd and returned as its OTP value (`ttl`, `reuseport`, `dontroute`,
+    `broadcast`, `recvtos`, `recvttl`, `keepidle`, `keepintvl`, `keepcnt`;
+    `pktoptions` -> `[]`), extending `KernelOptSnapshot`. A name whose read is
+    not applicable to this socket family (`tclass` / `ipv6_v6only` / `recvtclass`
+    on an IPv4 socket) is OMITTED (`GetoptOutcome::Omit` -> OTP's `{ok, []}`).
+  Both VMs read the same kernel, so the live values byte-match OTP (the same
+  shared-kernel argument as `recbuf`/`sndbuf`/`tos`). This closes the earlier
+  deferral, which was correct that a strict getopts gate WITHOUT the known-option
+  reads would einval where OTP returns a value -- the fix adds the reads rather
+  than reverting the gate. Guards: `setopts_unknown_option_returns_einval`,
+  `getopts_unknown_key_returns_einval`,
+  `getopts_recognised_unmodelled_names_return_values_not_einval`. Probed against
+  OTP 29.0.1 (`getopts(C,[ttl])` -> `{ok,[{ttl,64}]}`, `[tclass]` -> `{ok,[]}`,
+  `[totally_unknown]` -> `{error,einval}`).
 
 ### Resolved gaps (v0.6 agent session)
 
@@ -647,8 +658,12 @@ maps its rejected shapes to the OTP-correct outcome) with the
   (a consumer reads the body by setting `{packet, raw}` itself). A positive
   `recv` length is rejected with `{error, einval}` like the other framed modes.
   Differential against OTP 29.0.1 loopback (request line, all five URI forms,
-  status line, known/unknown headers, http_eoh, http_error). Still raw on the
-  active-mode delivery path.
+  status line, known/unknown headers, http_eoh, http_error). The active-mode
+  delivery path is framed identically: `{packet, http | http_bin}` under
+  `{active, _}` delivers the parsed `{http, Socket, HttpPacket}` tuple (the
+  `http` message tag, not `tcp`), sharing the same `http_parser.rs` parse as the
+  passive `recv` (`SocketMessage::Framed { http: true, .. }`). Guard:
+  `active_http_delivers_parsed_tuples`.
 
 - **`multicast_if` (`IP_MULTICAST_IF`)** -- CLOSED. Implemented via
   `socket2::SockRef::set_multicast_if_v4` in `apply_udp_setopts_opt`. IPv4

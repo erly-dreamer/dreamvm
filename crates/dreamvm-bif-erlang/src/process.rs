@@ -4304,12 +4304,19 @@ fn bif_erts_internal_flush_monitor_messages(
 /// value; `badarg` is raised only for an invalid flag name or value (OTP
 /// contract). Supported flags:
 /// - `trap_exit` -- boolean; routes exit signals to mailbox.
-/// - `priority` -- `normal | high | low | max`; stored (returns old). The
-///   scheduling EFFECT (priority-ordered run queues) is not yet honored.
+/// - `priority` -- `normal | high | low | max`; stored (returns old) AND
+///   honored -- it drives the four-level priority run queue
+///   (`dreamvm-sched::queue::PriorityQueue`) via `Task.priority`, synced from
+///   `flags.priority` at each re-enqueue, so a `high` process is picked before
+///   a `normal` one under contention.
 /// - `min_heap_size` / `min_bin_vheap_size` / `max_heap_size` /
 ///   `fullsweep_after` -- GC heap policy; stored and wired to the heap.
-/// - `message_queue_data` -- `on_heap | off_heap`; stored (returns old). The
-///   off-heap mailbox EFFECT is not yet honored.
+/// - `message_queue_data` -- `on_heap | off_heap`; stored (returns old) and
+///   honored for its two OTP-observable effects (`process_info(message_queue_
+///   data)` reports the mode; an off_heap mailbox is uncounted by
+///   `max_heap_size`). The remaining fragment-storage leg (skip GC scan of a
+///   big mailbox) rides the copying-collector live-wiring (v0.7 perf); see the
+///   module-level audit note.
 /// - `async_dist` / `sensitive` -- boolean; stored for honest read-back (no
 ///   functional effect yet).
 /// - `error_handler`, `save_calls`, `monitor_nodes` (+ `{monitor_nodes, _}`

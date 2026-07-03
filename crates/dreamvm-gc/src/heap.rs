@@ -324,15 +324,18 @@ impl ProcessHeap {
     /// Young-generation limit: `INITIAL_HEAP_SIZE` (233 slots). The young
     /// backing `Vec` itself starts empty and grows on demand (see
     /// [`with_capacity`][ProcessHeap::with_capacity]). Old-generation limit:
-    /// `INITIAL_HEAP_SIZE * 2` (466 slots); the old backing `Vec` likewise
-    /// starts empty.
+    /// `0` -- the old heap is unallocated at spawn (matching OTP's
+    /// `OLD_HEAP(p) == NULL`), sized on the first tenuring minor GC.
     pub fn new() -> Self {
         Self::with_capacity(INITIAL_HEAP_SIZE)
     }
 
     /// Create a new `ProcessHeap` with a given initial young-generation
-    /// *limit* (in term slots). Old-generation limit is set to
-    /// `initial_young * 2`.
+    /// *limit* (in term slots). The old-generation limit starts at `0`: OTP
+    /// allocates no old heap until the first minor GC finds mature data to
+    /// promote (`erl_gc.c:1429`), so a freshly spawned process reports
+    /// `process_info(total_heap_size) == heap_size` and
+    /// `old_heap_block_size == 0`.
     ///
     /// ## Grow-on-demand backing store
     ///
@@ -360,7 +363,10 @@ impl ProcessHeap {
             young: Vec::new(),
             old: Vec::new(),
             young_limit: initial_young,
-            old_limit: initial_young * 2,
+            // Old heap unallocated until the first tenuring minor GC (OTP
+            // `OLD_HEAP == NULL`). Sized then to `next_heap_size(size_before, 1)`
+            // in `size_limits_after_minor`.
+            old_limit: 0,
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
             // S3a': a fresh, empty young cons Region, heap-boxed for a
@@ -499,7 +505,16 @@ impl ProcessHeap {
     ///
     /// When true, the next collection should be a major GC regardless of
     /// the minor-GC counter.
+    ///
+    /// `old_limit == 0` means the old heap is unallocated (OTP's `OLD_HEAP ==
+    /// NULL` at spawn, before any tenuring); an unallocated old gen is never
+    /// "full" -- the first minor GC allocates and sizes it. Without this guard
+    /// a fresh heap (`old_limit == 0`, `old` empty) would read `0 >= 0` as full
+    /// and wrongly escalate the very first collection to a major.
     pub fn old_full(&self) -> bool {
+        if self.old_limit == 0 {
+            return false;
+        }
         #[cfg(feature = "unsafe-arena")]
         {
             self.old_region.len() >= self.old_limit
@@ -706,8 +721,10 @@ impl ProcessHeap {
 
         // Shared OTP-faithful sizing (see `size_limits_after_minor`): young to
         // the survivors, old fixed between fullsweeps. `survivors` is the arena
-        // analogue of the snapshot path's `kept`.
+        // analogue of the snapshot path's `kept`; `young_before` is the young
+        // occupancy pre-GC (OTP's `size_before`), the first-tenure old sizing.
         size_limits_after_minor(
+            young_before,
             &mut self.young_limit,
             &mut self.old_limit,
             survivors,
@@ -763,6 +780,7 @@ impl ProcessHeap {
         }
 
         size_limits_after_minor(
+            young_before,
             &mut self.young_limit,
             &mut self.old_limit,
             kept,
@@ -1126,7 +1144,8 @@ fn grow_to_fit(current: usize, need: usize) -> usize {
 /// `adjust_after_fullsweep` (`erl_gc.c:2030`).
 ///
 /// So a minor grows `old_limit` ONLY when old was empty before this collection --
-/// the OTP "allocate the old heap" case -- sizing it to fit the promotion. After
+/// the OTP "allocate the old heap" case -- sizing it to
+/// `next_heap_size(size_before, 1)` (the young occupancy being promoted). After
 /// that the limit stays fixed: subsequent minors tenure into the headroom, and
 /// when cumulative old reaches the limit, `old_full()` trips on the next
 /// `gc_minor` call, escalating to a fullsweep that reclaims any dead promoted
@@ -1140,6 +1159,7 @@ fn grow_to_fit(current: usize, need: usize) -> usize {
 /// monotonically though the live set was bounded. Keeping the limit fixed between
 /// fullsweeps is what bounds it.
 fn size_limits_after_minor(
+    size_before: usize,
     young_limit: &mut usize,
     old_limit: &mut usize,
     kept: usize,
@@ -1149,11 +1169,16 @@ fn size_limits_after_minor(
     if kept >= *young_limit {
         *young_limit = grow_to_fit(*young_limit, kept);
     }
-    // First tenure into a previously-empty old generation: size old to fit the
-    // promotion (OTP's old-heap allocation sizing). Otherwise leave old_limit
-    // fixed so cumulative tenuring fills it and the next minor escalates.
-    if old_before == 0 && old_after >= *old_limit {
-        *old_limit = grow_to_fit(*old_limit, old_after);
+    // First tenure into a previously-empty old generation is where OTP ALLOCATES
+    // the old heap (`OLD_HEAP == NULL && mature_size != 0`, erl_gc.c:1429), sizing
+    // it to `erts_next_heap_size(size_before, 1)` -- the young occupancy being
+    // promoted, one table entry beyond, for fullsweep-reducing headroom
+    // (erl_gc.c:1440). `old_after > 0` is DREAM's `mature_size != 0`: nothing
+    // promoted means no old heap (old_limit stays 0). After the first tenure the
+    // limit stays fixed so cumulative tenuring fills it and the next minor
+    // escalates to a fullsweep (the runaway-bug fix).
+    if old_before == 0 && old_after > 0 {
+        *old_limit = next_heap_size(size_before, 1);
     }
 }
 
@@ -1835,8 +1860,9 @@ mod tests {
         // missing shrink leaves that counter inflated vs C BEAM.
         let mut heap = ProcessHeap::new();
 
-        // Promote a large live set so `old_limit` grows well above its initial
-        // 466 floor. 600 survivors push it to the next table entry past 600.
+        // The first tenure allocates the old heap (old_limit starts at 0) and
+        // sizes it to `next_heap_size(size_before, 1)`. 600 promoted terms make
+        // size_before >= 600, so old_limit lands well above 2 * INITIAL_HEAP_SIZE.
         let roots: Vec<Term> = (0..600).map(int).collect();
         for r in &roots {
             heap.alloc(r.clone());
@@ -1845,7 +1871,7 @@ mod tests {
         let grown_limit = heap.old_limit();
         assert!(
             grown_limit > INITIAL_HEAP_SIZE * 2,
-            "promotion should have grown old_limit above its 466 floor, got {grown_limit}"
+            "first tenure of 600 terms should size old_limit above 466, got {grown_limit}"
         );
         assert_eq!(heap.old_len(), 600);
 
@@ -2024,6 +2050,43 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(feature = "unsafe-arena"))] // young_len/old_len read the snapshot Vec here
+    fn fresh_heap_old_gen_starts_unallocated_matching_otp() {
+        // OTP: a freshly spawned process has no old heap yet -- `OLD_HEAP(p) ==
+        // NULL` (erl_process.c:12594) until the first minor GC finds mature data
+        // to promote (erl_gc.c:1429). So `process_info` reports:
+        //   {heap_size, 233}          -- young capacity (H_DEFAULT_SIZE)
+        //   {total_heap_size, 233}    -- young + (OLD_HEND - OLD_HEAP) + mbuf = 233 + 0
+        //   old_heap_block_size = 0   -- garbage_collection_info
+        // Verified against OTP 29.0.1: `spawn` + `process_info(P, total_heap_size)`
+        // => 233 (and old_heap_block_size => 0). DREAM previously pre-allocated
+        // `old_limit = 2 * INITIAL_HEAP_SIZE` (466) at spawn, so it reported
+        // total_heap_size = 699 and old_heap_block_size = 466 -- a subtle but
+        // observable divergence (v0.6-IN backlog item, Open question #3).
+        let heap = ProcessHeap::new();
+        assert_eq!(
+            heap.young_limit(),
+            INITIAL_HEAP_SIZE,
+            "heap_size is the young capacity, H_DEFAULT_SIZE (233)"
+        );
+        assert_eq!(
+            heap.old_limit(),
+            0,
+            "old-gen is unallocated at spawn (OTP OLD_HEAP == NULL)"
+        );
+        assert_eq!(
+            heap.young_limit() + heap.old_limit(),
+            INITIAL_HEAP_SIZE,
+            "total_heap_size at spawn matches OTP (233), not 233 + 466"
+        );
+        assert!(
+            !heap.old_full(),
+            "an unallocated old gen must not read as full (else the first GC \
+             would wrongly escalate to a major)"
+        );
+    }
+
+    #[test]
     fn size_limits_after_minor_sizes_young_to_survivors_and_fixes_old() {
         // The runaway-bug fix at unit level: `old_limit` grows ONLY on a first
         // tenure into an empty old generation; once old is non-empty it stays
@@ -2033,7 +2096,12 @@ mod tests {
         let mut young = INITIAL_HEAP_SIZE;
         let mut old = INITIAL_HEAP_SIZE * 2;
         size_limits_after_minor(
-            &mut young, &mut old, /*kept*/ 2, /*old_before*/ 50, /*old_after*/ 52,
+            /*size_before*/ INITIAL_HEAP_SIZE,
+            &mut young,
+            &mut old,
+            /*kept*/ 2,
+            /*old_before*/ 50,
+            /*old_after*/ 52,
         );
         assert_eq!(
             young, INITIAL_HEAP_SIZE,
@@ -2045,12 +2113,13 @@ mod tests {
             "old stays fixed while old was non-empty"
         );
 
-        // First tenure of a large live set into an empty old: old sizes to fit.
+        // First tenure of a large live set into an empty old: old sizes to fit
+        // the young occupancy being promoted (`next_heap_size(size_before, 1)`).
         let mut young = INITIAL_HEAP_SIZE;
-        let mut old = INITIAL_HEAP_SIZE * 2; // 466
+        let mut old = 0; // OTP old heap NULL until the first tenure
         size_limits_after_minor(
-            &mut young, &mut old, /*kept*/ 1000, /*old_before*/ 0,
-            /*old_after*/ 1000,
+            /*size_before*/ 1000, &mut young, &mut old, /*kept*/ 1000,
+            /*old_before*/ 0, /*old_after*/ 1000,
         );
         assert!(
             young > 1000,
@@ -2058,7 +2127,12 @@ mod tests {
         );
         assert!(
             old > 1000,
-            "first tenure sizes old to fit the 1000-cell promotion, got {old}"
+            "first tenure sizes old above the 1000-word young occupancy, got {old}"
+        );
+        assert_eq!(
+            old,
+            next_heap_size(1000, 1),
+            "first tenure sizes old to next_heap_size(size_before, 1)"
         );
 
         // A large promotion into an ALREADY-non-empty old does NOT grow old --
@@ -2066,7 +2140,11 @@ mod tests {
         let mut young = INITIAL_HEAP_SIZE;
         let mut old = 466;
         size_limits_after_minor(
-            &mut young, &mut old, /*kept*/ 800, /*old_before*/ 100,
+            /*size_before*/ INITIAL_HEAP_SIZE,
+            &mut young,
+            &mut old,
+            /*kept*/ 800,
+            /*old_before*/ 100,
             /*old_after*/ 900,
         );
         assert_eq!(

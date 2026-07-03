@@ -61,11 +61,12 @@ concurrent phases.
   `arena_minor_gc_escalates_to_major_after_fullsweep_after_minors` and
   the `*_zero_makes_every_gc_a_fullsweep` pair). A full sweep is also
   triggered when the old generation is full *at the start of a minor-GC
-  call*. A minor sizes `old_limit` to the SURVIVORS it promotes in that
-  one collection, never to the cumulative old occupancy: a genuinely large
-  single-slot live set grows the limit to fit it (the oversized-live-set
-  `need` case), but a long-running garbage allocator that re-promotes a
-  trickle of soon-dead garbage leaves the limit at its floor, so the
+  call*. `old_limit` starts at 0 -- OTP's unallocated old heap (`OLD_HEAP ==
+  NULL`) -- and is sized ONCE, on the first tenure into an empty old gen, to
+  `next_heap_size(size_before, 1)` (OTP's old-heap allocation, `erl_gc.c:1440`);
+  after that it stays FIXED between fullsweeps, never chasing the cumulative
+  old occupancy. A long-running garbage allocator that re-promotes a
+  trickle of soon-dead garbage leaves the limit at that fixed size, so the
   accumulating cumulative old eventually crosses it and `old_full()` trips
   on the next minor-GC call, forcing the reclaiming fullsweep. Sizing
   `old_limit` to the cumulative occupancy instead was a latent runaway:
@@ -644,13 +645,23 @@ are not the scheduler may be sans-io.
    or a redesigned arena). This is deferred until `dreamvm-process` (B1)
    establishes the actual root-set construction pattern.
 
-3. **Old-gen initial capacity.** Currently `2 * INITIAL_HEAP_SIZE` (466
-   slots). BEAM's old heap starts at zero and grows on demand; DREAM
-   pre-allocates for performance. The C4 benchmark will tell whether this
-   matters. Candidate: defer old-gen allocation entirely until the first
-   minor GC triggers promotion. This is a v0.6-IN BEAM-compat item:
-   `process_info(P, heap_size)` observable diverges from C BEAM when the
-   initial old-gen pre-allocation differs from OTP's zero-start.
+3. **Old-gen initial capacity -- RESOLVED (2026-07-03).** DREAM used to
+   pre-allocate `old_limit = 2 * INITIAL_HEAP_SIZE` (466 slots) at spawn, but
+   OTP's old heap starts at zero (`OLD_HEAP(p) == NULL`, `erl_process.c:12594`)
+   and is allocated only when the first minor GC finds mature data to promote,
+   sized to `erts_next_heap_size(size_before, 1)` (`erl_gc.c:1429`/`1440`). The
+   pre-allocation was observable: a freshly spawned process reported
+   `process_info(total_heap_size)` = 699 and `garbage_collection_info`
+   `old_heap_block_size` = 466, where OTP 29.0.1 reports 233 and 0 for the same
+   probe. **Fix:** `old_limit` starts at 0 (`with_capacity`); `old_full()`
+   treats `old_limit == 0` as "old heap unallocated, not full" (so the first GC
+   stays a minor, never a spurious major); `size_limits_after_minor` sizes old
+   to `next_heap_size(size_before, 1)` on the first tenure (`old_before == 0 &&
+   old_after > 0`), aligning the code with the OTP-faithful policy already
+   documented on that function. Verified end to end: `hp:t/0`
+   (`process_info(total_heap_size)` of a fresh spawn) returns 233 through the
+   real VM, matching OTP. Guarded by
+   `fresh_heap_old_gen_starts_unallocated_matching_otp` (both feature legs).
 
 4. **`need`-driven escalation parity with BEAM.** RESOLVED (K3). OTP's
    `need` (the contiguous heap words a caller requires, asserted to fit

@@ -310,6 +310,22 @@ pub struct DaemonArgs {
     #[arg(long = "shell")]
     pub shell: bool,
 
+    /// Evaluate `$HOME/.erlang` (OTP `c:erlangrc/0`) during boot, matching OTP's
+    /// default `erl` -- whose `start.boot` ends with `{apply, {c, erlangrc, []}}`.
+    ///
+    /// Not a CLI flag. Set by the `dream erl` arm in `main.rs` ONLY for the
+    /// scripted (`-noshell`) default-boot path -- when the user supplied no
+    /// explicit boot: `dream erl` auto-injects `-boot no_dot_erlang` to start the
+    /// `application_controller` (KA-5), and `no_dot_erlang.boot` deliberately
+    /// omits the erlangrc apply -- so it stands in for `start.boot` and this flag
+    /// adds erlangrc back, running it before the `-s`/`-eval`/`-run` shim. Left
+    /// `false` for the OTP-tool launchers (`iex`/`elixir`/`erlc`/`escript`, which
+    /// ARE `-boot no_dot_erlang` by design), for an explicit user `-boot`/`--boot`
+    /// (that boot script owns its own erlangrc decision), and for the interactive
+    /// REPL (`args.shell`, deferred -- see the `main.rs` call site).
+    #[arg(skip)]
+    pub eval_erlangrc: bool,
+
     /// Crashdump format: `text` (OTP-compatible `erl_crash.dump`), `cbor`
     /// (DREAM-native CBOR), or `both` (the default). `text` enables
     /// `crashdump_viewer:start/1` and `:recon` dump tools; `cbor` is compact
@@ -481,6 +497,9 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
         healthz_addr: None,
         check: false,
         shell: erl_shim_wants_shell(&erl_flags),
+        // OTP-tool launchers (iex/elixir/erlc/escript/...) are `-boot no_dot_erlang`
+        // by design; they do not evaluate `$HOME/.erlang`.
+        eval_erlangrc: false,
         crashdump_format: None,
         erl_flags,
     };
@@ -2504,6 +2523,19 @@ async fn run_node(
         );
     }
 
+    // .erlang startup file: OTP's default boot script evaluates
+    // `{apply, {c, erlangrc, []}}` during `do_boot`, BEFORE `init:start_em/1`
+    // runs the `-s`/`-eval`/`-run` MFAs. Mirror that ordering here -- dispatch
+    // `c:erlangrc/0` NOW, before the erl-shim below, so a `-eval` MFA observes
+    // any state `.erlang` set. Gated on `eval_erlangrc` (set only by the
+    // `dream erl` default-boot path -- see the field doc): the OTP-tool
+    // launchers and explicit-`-boot` runs own their own erlangrc decision. The
+    // distributed path runs this before the deferred concurrent shim too;
+    // `.erlang` does not depend on distribution.
+    if args.eval_erlangrc {
+        read_erlang_startup_file(&mut scheduler);
+    }
+
     // B1: distribution brought up on-demand by a `net_kernel:start/1,2` issued
     // from a synchronous boot-eval expression (`-eval`/`-s`/`-run`/escript). The
     // shim's drain hook populates this; it is then handed to the post-shim
@@ -2567,80 +2599,6 @@ async fn run_node(
     {
         start_custom_user_process(&mut scheduler, &user_mod)?;
     }
-
-    // .erlang startup file (#101): OTP reads $HOME/.erlang (then
-    // filename:basedir(user_config,"erlang")/.erlang) after boot completes and
-    // evaluates each term sequentially using c:erlangrc/0 -> file:path_eval/2
-    // -> erl_eval:exprs/2.
-    //
-    // OTP reference: lib/stdlib/src/c.erl::erlangrc/0 + erlangrc/1 + f_p_e/2;
-    // lib/sasl/src/systools_make.erl::script_end/1 emits
-    //   {apply, {c, erlangrc, []}}
-    // as the last boot-script instruction when `skip_loading_dot_erlang` is
-    // false (the default).
-    //
-    // ## How it works in OTP
-    //
-    // c:erlangrc/0 is dispatched through the init.erl boot-instruction
-    // evaluator as an ordinary `{apply, ...}` -- it runs *inside the running
-    // Erlang scheduler* with stdlib fully loaded. It calls file:path_eval/2
-    // which opens the file, tokenises each expression via erl_scan/erl_parse,
-    // and evaluates it with erl_eval:exprs/2. Errors (parse or eval) are
-    // logged via error_logger but do not abort boot (f_p_e/2 calls
-    // error/2, which is a fire-and-forget log). If the file is absent the
-    // return is {error, enoent} and f_p_e returns silently.
-    //
-    // ## DREAM status: blocked on eval substrate
-    //
-    // `erl_eval:exprs/2` requires erl_eval.beam, erl_parse.beam,
-    // erl_scan.beam, epp.beam, and file.beam to all be loaded and callable
-    // from inside a running Erlang scheduler. This is not the daemon `-eval`
-    // path: `run_erl_shim_inner` dispatches `-eval` through
-    // `erl_eval:eval_str/1` when stdlib is on the auto-load path. The
-    // remaining blocker here is the lazy-load `.erlang` hook's need to load
-    // and run the stdlib c/file/eval chain after normal boot.
-    //
-    // Two paths exist:
-    //
-    // 1. `.boot` script path: when a standard OTP `.boot` file is supplied via
-    //    `--boot`, the script already ends with `{apply, {c, erlangrc, []}}`.
-    //    DREAM's `BootExecutor::run` dispatches it through `dreamvm_boot_driver`
-    //    as a regular apply -- so if stdlib is loaded (it is, for a real OTP
-    //    boot), c:erlangrc/0 runs correctly via the Erlang scheduler without
-    //    any additional Rust code. No DREAM change needed for this path.
-    //
-    // 2. Lazy-load path (no `--boot`): there is no natural injection point for
-    //    c:erlangrc/0. A Rust-side injection here (dispatching
-    //    `{apply, {c, erlangrc, []}}` through a BootExecutor) would work, but
-    //    only if stdlib is loaded -- which it is NOT in the lazy-load path
-    //    (modules load on first call). Dispatching c:erlangrc before stdlib is
-    //    loaded would produce an immediate `{error, nofile}` from
-    //    code:ensure_loaded(c), which the boot driver would surface as
-    //    boot_failed.
-    //
-    // ## What to do when unblocked
-    //
-    // Once a `load_stdlib_eagerly/0` or equivalent is available (or once the
-    // lazy-load path guarantees stdlib is preloaded), inject:
-    //
-    //   BootExecutor::new(&mut scheduler)
-    //       .run(&BootScript {
-    //           name: "erlang_rc".into(),
-    //           version: "1.0".into(),
-    //           instructions: vec![BootInstruction::Apply(ApplyEntry {
-    //               module: Atom::from_utf8(b"c").unwrap(),
-    //               function: Atom::from_utf8(b"erlangrc").unwrap(),
-    //               args: vec![],
-    //           })],
-    //       })
-    //
-    // Errors from c:erlangrc are non-fatal per OTP semantics (file absent ->
-    // silent; parse/eval error -> logged). The BootExecutor treats any
-    // {error, _} return as boot_failed; the injection site must swallow that
-    // for this apply to match OTP's non-fatal behaviour.
-    //
-    // Tracked in backlog as task #101 (blocked on eval substrate / Chain C).
-    read_erlang_startup_file(&mut scheduler);
 
     // Chain A: ensure a live `file_server_2` exists. When OTP's `kernel` booted
     // (a `.boot` script or `ensure_all_started(kernel)`), `kernel_sup`'s
@@ -4790,65 +4748,54 @@ fn run_flag_to_mfa(
     (module, function, args)
 }
 
-/// Attempt to evaluate `$HOME/.erlang` (the OTP per-user startup file).
+/// Evaluate the OTP per-user startup file `$HOME/.erlang` on the lazy-load boot
+/// path, matching OTP's default `erl`.
 ///
-/// ## Current status: stub (blocked on eval substrate)
+/// OTP's default boot script ends with `{apply, {c, erlangrc, []}}`, evaluated
+/// by `init` during `do_boot` -- BEFORE `init:start_em/1` runs the
+/// `-s`/`-eval`/`-run` command-line MFAs. `c:erlangrc/0` searches `$HOME` (then
+/// the user-config basedir) and, for each `.erlang` it finds, opens it and
+/// evaluates every term via `file:path_eval/2` -> `erl_eval:exprs/2`. An absent
+/// file returns `{error, enoent}` silently; a parse/eval error is logged via
+/// `error_logger` but does not abort boot (`lib/stdlib/src/c.erl::erlangrc/0` +
+/// `f_p_e/2`).
 ///
-/// The full implementation requires dispatching `c:erlangrc/0` through the
-/// running Erlang scheduler with the stdlib c/file/eval chain loaded on the
-/// lazy-load path. The normal `-eval` shim already runs through
-/// `erl_eval:eval_str/1`; this hook remains separate because `c:erlangrc/0`
-/// also depends on the startup-file path and file server pieces. This function
-/// is a no-op stub that logs when the hook is observable. See the call-site
-/// comment in `run_node` for the full analysis and the code shape to use once
-/// the lazy-load startup hook is ready (task #101, Chain C).
+/// DREAM's bare `daemon`/`erl` lazy-load path (no `--boot`) is the
+/// OTP-default-`erl` equivalent, so it dispatches the same `c:erlangrc/0` here.
+/// The stdlib `c`/`file`/`erl_eval` chain lazy-loads from the (embedded) code
+/// path on first call through the interpreter's `error_handler` auto-load hook
+/// -- the same mechanism the `-eval` shim relies on for `erl_eval` (see
+/// [`run_erl_shim_inner`]).
 ///
-/// ## `.boot` script path: already works
+/// The caller gates this on `!boot_script_ran`: a real OTP `.boot` already ends
+/// with the erlangrc apply (run via `BootExecutor::run` inside `run_boot_script`),
+/// and `-boot no_dot_erlang` (the Elixir family / erlc / escript) deliberately
+/// omits it -- both cases set `--boot`, so this hook must not double-fire.
 ///
-/// When a standard OTP `.boot` file is supplied via `--boot`, the script ends
-/// with `{apply, {c, erlangrc, []}}`. `BootExecutor::run` dispatches that as a
-/// regular BEAM apply through `dreamvm_boot_driver`, so if stdlib is loaded
-/// (which it is in a real OTP boot) `c:erlangrc/0` runs inside the scheduler
-/// without any help from this function. This stub only covers the lazy-load
-/// path (no `--boot`).
-///
-/// ## Lazy-load path: blocked
-///
-/// In the lazy-load path stdlib is NOT preloaded; dispatching
-/// `{apply, {c, erlangrc, []}}` here would produce `{error, nofile}` from
-/// `code:ensure_loaded(c)` immediately.
-fn read_erlang_startup_file(_scheduler: &mut Scheduler) {
-    // Check whether $HOME/.erlang exists so we can log informatively.
-    let home_erlang = std::env::var("HOME")
-        .ok()
-        .map(|h| std::path::PathBuf::from(h).join(".erlang"));
+/// Faithful to OTP, the boot driver's `handle_apply/3` discards the applied
+/// return value (mirroring `init.erl::eval_script`), so the common absent-file
+/// `{error, enoent}` is a no-op. Only a raised exception surfaces as a
+/// `BootExecError`, which we log and swallow -- `.erlang` evaluation is never
+/// allowed to abort boot.
+fn read_erlang_startup_file(scheduler: &mut Scheduler) {
+    use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript};
+    use dreamvm_sched::BootExecutor;
+    use erly_symbols::Atom;
 
-    match home_erlang {
-        Some(ref path) if path.exists() => {
-            // The file exists but we cannot evaluate it yet: the eval substrate
-            // (erl_eval:exprs/2) is not available in the lazy-load path.
-            // Log at WARN so the operator sees the hook was hit and skipped,
-            // matching OTP's behaviour of reading the file at this point in
-            // boot. The .boot script path does not reach here (it dispatches
-            // c:erlangrc/0 directly through BootExecutor::run).
-            tracing::warn!(
-                path = %path.display(),
-                "$HOME/.erlang found but cannot be evaluated: \
-                 eval substrate (erl_eval:exprs/2) is not available in the \
-                 lazy-load boot path (task #101, blocked on Chain C). \
-                 Use a --boot script to trigger c:erlangrc/0 via the OTP boot path."
-            );
-        }
-        Some(_) => {
-            // $HOME/.erlang absent: OTP silently returns {error, enoent}.
-            // No log needed; this is the normal case for most deployments.
-            tracing::debug!("$HOME/.erlang not found; skipping startup file (OTP: silent enoent)");
-        }
-        None => {
-            tracing::debug!(
-                "$HOME not set; cannot locate .erlang startup file (OTP: searches $HOME first)"
-            );
-        }
+    let script = BootScript {
+        name: "erlang_rc".into(),
+        version: "1.0".into(),
+        instructions: vec![BootInstruction::Apply(ApplyEntry {
+            module: Atom::from_utf8(b"c").expect("c atom is ascii"),
+            function: Atom::from_utf8(b"erlangrc").expect("erlangrc atom is ascii"),
+            args: vec![],
+        })],
+    };
+
+    if let Err(e) = BootExecutor::new(scheduler).run(&script) {
+        tracing::warn!(
+            "$HOME/.erlang evaluation via c:erlangrc/0 failed (non-fatal, boot continues): {e}"
+        );
     }
 }
 
@@ -11355,6 +11302,7 @@ mod tests {
             healthz_addr: None,
             check: false,
             shell: false,
+            eval_erlangrc: false,
             crashdump_format: None,
             erl_flags: Vec::new(),
         }
