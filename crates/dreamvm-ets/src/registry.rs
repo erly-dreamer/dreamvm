@@ -303,9 +303,23 @@ impl EtsRegistry {
         // Mint the externally-visible reference tid and index it both ways.
         // OTP `ets:new/2` returns a reference for an anonymous table (the
         // named-table return is the atom name, handled at the BIF shim).
+        //
+        // SHARED-CROSS-THREAD (arc A): the tid_term lives here in the
+        // process-independent `EtsRegistry` (`tid_refs`, shared across every
+        // scheduler thread) and is CLONED by any scheduler running
+        // `ets:whereis`/`all`/`info` (`tid_term_for`). Under the `unsafe-arena`
+        // flip a plain `Term::reference` boxes it non-atomic `Rc`, so two
+        // schedulers concurrently clone/drop it and race the refcount -> a
+        // premature free + heap-use-after-free (ASan-confirmed 2026-07-03,
+        // `docs/perf/experiments/serving-multisched-stall.md`; the freed box
+        // reused with a garbage length manifested as a ~3PB alloc abort). Mint
+        // it through `with_shared_boxes` so the box is ATOMIC (`Arc`) -- the
+        // same rule module literals and off-heap terms follow; every subsequent
+        // clone inherits the atomic flag from the box word. A no-op under the
+        // RAII flip (no refcount).
         let er = mint_local_ref();
         self.ref_to_id.insert(er.clone(), id);
-        let tid_term = Term::reference(DreamRef::new(er));
+        let tid_term = dreamvm_term::with_shared_boxes(|| Term::reference(DreamRef::new(er)));
         self.tid_refs.insert(id, tid_term.clone());
 
         // Store the tid reference inside the table so `ets:info(T, id)` can
