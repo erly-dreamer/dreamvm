@@ -29,7 +29,7 @@ exotic-curve/PQC crypto, `socket`/`prim_socket` (esock -- degrades exactly like
 an esock-disabled OTP build; see backlog `## Network / TLS`). The seams to
 extend (NOT reinvent): `RustProcess` (`dreamvm-rust-process` -- native-process
 boundary), `Resource<T>` (`dreamvm-resources` -- the `enif_make_resource`
-analog + GC drop hook), the trap/resume model (`BifReturn::Trap(future)` +
+analog + GC drop hook), the trap/resume model (`NativeOutcome::Trap(future)` (was `BifReturn::Trap`) +
 `pending_trap` + per-slot noop-waker polling -- the dirty-scheduler home,
 already in production use via `dreamvm-bif-file`'s
 `trap_io(spawn_blocking(..))`).
@@ -98,11 +98,45 @@ The track:
   Env facade (layer-5 `Env<'e,'a,Proc>`, privileged verbs as defaulted
   `BifProcess` methods implemented in interp; DORMANT until the
   NativeOutcome entry consumes it; `spawn` deliberately deferred to the
-  NativeProcess tier). REMAINING (a fresh focused lane): B NativeOutcome +
-  the two-entry macro reshape (B1 gate; ALL ~6 duplicated `BifReturn`
-  match sites in interp move together -- a missed site is a mis-routed
-  trap; `Trap` stays non-Clone by construction), C registration
-  unification, D precedence-at-table-build. Original chunk spec follows.
+  NativeProcess tier).
+- **NIF-1 -- CHECKPOINT 2 (deliverable B) DONE 2026-07-03**: the
+  `NativeOutcome` outcome protocol. `BifReturn` -> `NativeOutcome`; the outer
+  `Result` folded into the enum (`Except` variant); `Trap` non-Clone by
+  construction (the panicking Clone landmine deleted); `AwaitMailbox`
+  reserved as an uninhabited empty-enum payload (named+documented,
+  unconstructible); `ApplyFunCall` kept as a `#[doc(hidden)]` internal HO-BIF
+  resume variant the macro is structurally unable to emit. The brief's "~6
+  match sites" estimate was ~15x low: **~28 functions / ~100 arms** in
+  `dreamvm-interp` moved (op_bif0..3, op_gc_bif1..3, dispatch_resolved_mfa,
+  op_nif_start_bif_intercept, finish_ho_bif_step, apply_fun_inner,
+  handle_sentinel_with_pending_apply_fun, the 7 `try_intercept_*`, delegate,
+  dispatch_erl_prim_loader/file_consult/runtime_bif, splice_autoloaded_module,
+  prepare_apply2_dispatch, drain_pending_pdict_writes,
+  deliver_ets_give_away_transfer, setup_closure_entry, `Apply2Setup::BifResult`)
+  plus the JIT `shim_bif1/2` and the sched spawn-target exit-reason path. The
+  unified bif-erlang `BifTable`/`ProcessBifTable::dispatch` return bare
+  `NativeOutcome` (production interp/JIT); the test-only per-crate
+  `BifTable::dispatch` methods wrap it back to `Result<NativeOutcome, Exception>`.
+  The fast pool wrapper (`bif_X_bif`) keeps today's codegen byte-identical for
+  pure BIFs (B1 met by construction) and is not emitted for trapping/HO BIFs
+  (killing the panic arms). Gates: build+clippy clean, unsafe-jit equivalence
+  48/48, full `cargo test --workspace` green.
+- **NIF-1 REMAINING (follow-on lanes off deliverable B)**:
+  - **C registration unification**: fold the hand-wired `PROCESS_BIF_REGISTRY`
+    into the inventory path with boot-time collision errors; make the dispatch
+    tables runtime-insertable (RwLock / CoW-Arc, chosen by measuring the
+    dispatch bench neutral). Surface: `PROCESS_BIF_REGISTRY` in
+    `dreamvm-bif-erlang` (dispatch/lib/process/term_to_binary/time_calendar/
+    erts_internal), `dreamvm-bif-ssl` (lib/tls), `dreamvm-sched/environment`,
+    `dreamvm-interp`, `dreamvm/lib`. The macro currently SUPPRESSES
+    `inventory::submit!` for `wants_process` BIFs.
+  - **D precedence-at-table-build**: resolve native-BIF-wins + interception
+    routing ONCE when tables are built; no dispatch site consults precedence
+    per call; collisions become boot/load-time errors (ADR 0025 decision 5;
+    makes the v0.5 BIF-shadowing bug class unrepresentable). Surface:
+    `op_nif_start_bif_intercept` + the 7 `try_intercept_*` in `dreamvm-interp`.
+    Gate = the dispatch micro-bench neutral-or-better after removing per-call
+    checks.
 - **NIF-1 (M/L)** the boundary: `Env<'a>` facade (verbs-not-handles over the
   existing `BifProcess::Ctx` GAT; ambient term construction -- no `heap()`
   method; two-tier facade over the `ProcessImpl` / `ProcessBifCtx` disjoint
