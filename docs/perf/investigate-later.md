@@ -608,6 +608,40 @@ diagnostics) is recorded with reasons in the triage file; the
 profile-contract cluster is v0.9 "beyond BEAM" material by stewardship, not
 v0.7 perf work.
 
+## Distribution: zero-copy dist send (erly, promoted from a branch 2026-07-03)
+
+Rescued from the erly branch `perf-dist-small-msg-zerocopy` (`7454ca22`, kept --
+NOT deleted) during the 2026-07-03 unpicked-branch review. Eliminates per-message
+heap churn on the distribution send path with byte-for-byte identical wire output:
+
+- **`Connection::send_into(msg, &mut out)`** (`erly-erldist/src/connection.rs`) --
+  encode a dist frame directly into the caller's buffer instead of allocating a
+  fresh frame `Vec`, wrapping it in `vec![frame]`, and concatenating into a new
+  `out` Vec that the tokio adapter then copies AGAIN into its `write_buf` (one
+  alloc + two copies per message). `send` becomes a thin allocate-and-return
+  wrapper over `send_into` (compat preserved); the tokio `poll_send` appends
+  straight to `write_buf` with a rollback-on-`WriteBufferFull`.
+- The companion **persistent inbound `read_buf`** (reused across `poll` calls
+  instead of a fresh `BytesMut::with_capacity(4096)` per reply read) ALREADY
+  landed on erly main via the Jun-14 "close tokio adapter audit gaps" commit
+  (`transport.rs` `AsyncDistState::read_buf`), so `send_into` is the only
+  genuinely-unlanded half.
+
+**Author's own measurement (do not re-discover):** on the 2-node small-message
+throughput rig this does NOT move the ~1.5x bar -- interleaved A/B, 6 passes each,
+base vs modified statistically identical (1.47x both). The 8-byte RTT is dominated
+by the async round-trip machinery (oneshot hop + `select!` driver + read/write
+syscalls, p50 ~16us), not the few-hundred-ns of encode allocations. So this is
+**measured-null on latency**; its unproven upside is bandwidth / high-fanout
+throughput (never benched) plus a standalone allocation-reduction cleanup.
+
+**Rebase:** clean. The three touched files were last modified on erly main Jun 14
+(the same audit-gaps era the branch forked from) and untouched since; the `send`
+body `send_into` splits has not changed, and the `read_buf` hunks resolve to
+main's already-present version. Promote to `experiments/dist-zerocopy-send.md` +
+a `perf/dist-zerocopy` branch only alongside a **bandwidth / high-fanout** bench
+(NOT the small-message RTT rig, which the author already showed is null).
+
 ## Where to bench first
 
 The two clusters worth a measured campaign before the headline v0.7 levers

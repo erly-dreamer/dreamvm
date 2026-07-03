@@ -1535,24 +1535,36 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 - **Unpicked-branch review (2026-07-03 audit residue).** The branch audit
   deleted 93 verifiably-merged local branches (both repos); these survivors
-  hold commits NOT patch-present on main and need a per-branch decision.
-  HOLD (work for OPEN backlog items): `preserved/livedashboard-os-data-smoke`
-  (worklist #18), `worktree-agent-af354a85...` (rpc/erpc GL io-redirection
-  differential -- worklist #5), `worktree-agent-abc9e8f6...` (logger
-  rotation/OLP -- worklist #49), `probe/ssh-handshake-blockers` (the open ssh
-  reader-starvation residual). VERIFY-THEN-DROP (likely landed reworked):
-  `wip-batch-decode-monitor-udp-code` (decode_packet was rewritten),
-  `worktree-agent-a7a054d3...` (erpc+io daemon hosts -- shipped),
-  `worktree-agent-af5485e3...` (KA-0/KA-1 -- K-A shipped),
-  `worktree-agent-aa469d10...` (D9+D1 sweep fixes),
-  `worktree-agent-a5d3ddcd...` (io_reply error propagation),
-  `fix/erpc-multicall-noconn`, `experimental/phase6.3-thread-split`
-  (superseded by ADR 0014?). erly: `perf-dist-small-msg-zerocopy` (a real
-  unmeasured perf lever -- consider promoting to investigate-later instead
-  of dropping), `worktree-agent-a65ba6bd...` (scope-doc sync, trivial).
-  Remote calls for Daniel: erly `origin/lila/wishlist-changes` (merged) +
-  `origin/lila/unknown` (fully picked) are remote-deletion candidates;
-  zeek's remotes have unpicked commits -- keep.
+  held commits NOT patch-present on main and needed a per-branch decision.
+  The VERIFY-THEN-DROP set was adjudicated by CONTENT (patch-ids differ after
+  rework) and DROPPED -- all seven dreamvm branches + the trivial erly one were
+  confirmed landed-reworked or superseded on main and deleted: decode_packet /
+  monitor-`{tag,T}` / gen_udp / code-server ops (rewrite in `decode_packet.rs` +
+  `process.rs::monitor_setup` + interp `dispatch_code_bif`), erpc+io daemon
+  hosts (`daemon_cmd.rs::install_native_erpc_host` / `install_native_io_host`),
+  KA-0/KA-1 (reworked to a LAZY timer: `keystone_kb_boot_readiness.rs` +
+  `keystone_kb_logger_olp_lazy_timer.rs` -- the branch's eager-timer approach
+  was deliberately rejected), D1 (`erl_flags_to_vm_args` direct token build) +
+  D9 (`system_info(schedulers)` reports the real plumbed `SchedulerInfo`
+  count via Chain S, superseding the branch's faked `reported_scheduler_count`),
+  io_reply `{error,_}` -> `conv_reason_exception` + float_to_list 256-byte cap /
+  negative-scientific (`stdlib.rs`), erpc-multicall noconnection reply_tag
+  synthesis (`daemon_cmd.rs` + `rpc_erpc_surface_diff.rs`, carve-out now empty),
+  and the phase6.3 thread-split WIP (dead-end, superseded by ADR 0014's N-thread
+  runtime). erly `worktree-agent-a65ba6bd...` (5 doc/comment fixes) all present
+  on erly main. Remaining HOLD (work for OPEN backlog items, NOT adjudicated
+  here): `preserved/livedashboard-os-data-smoke` (worklist #18),
+  `worktree-agent-af354a85...` (rpc/erpc GL io-redirection differential --
+  worklist #5), `worktree-agent-abc9e8f6...` (logger rotation/OLP -- worklist
+  #49), `probe/ssh-handshake-blockers` (the open ssh reader-starvation
+  residual). erly `perf-dist-small-msg-zerocopy` KEPT and promoted to a measured
+  lever in `docs/perf/investigate-later.md` (dist zero-copy send; the
+  read-buffer-reuse half already landed on main, the `Connection::send_into`
+  zero-copy-encode half is the live candidate -- author measured it NULL on the
+  small-message 1.5x bar, unproven on bandwidth/high-fanout). Remote calls for
+  Daniel: erly `origin/lila/wishlist-changes` (merged) + `origin/lila/unknown`
+  (fully picked) are remote-deletion candidates; zeek's remotes have unpicked
+  commits -- keep.
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto
