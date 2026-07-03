@@ -180,11 +180,6 @@ its fallback path. Without this, any code that calls
 disabling coverage.
 Backlog: "OTP 27+ native coverage BIFs" in Stdlib BIFs.
 
-**MISSING: `prim_buffer` NIF surface.**
-Blocks `file:read_line/1` and buffered file I/O. Also blocks
-line-by-line escript and config-file reading.
-Backlog: "`prim_buffer` NIF surface" in Stdlib BIFs.
-
 **MISSING: `stdlib:zstd` (OTP 28+ NIF-backed compression).**
 Will undef on any call. Applications using `term_to_binary(T,
 [{compressed, zstd}])` on OTP 28+ will fail.

@@ -350,6 +350,17 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
 
 ## Medium, self-contained
 
+- **ETS concurrency backends: every table is one `Arc<RwLock<Table>>`;
+  `read_concurrency`/`write_concurrency` are accepted-but-inert flags**
+  (`dreamvm-ets/src/registry.rs:173`, `table.rs:45` says so itself; verified
+  2026-07-03). The old deferral reason -- no concurrent schedulers -- is gone
+  (ADR 0014 landed, steal-on default for compute). Any multi-scheduler
+  ETS-heavy workload (Phoenix.PubSub/Registry, mnesia) serializes reads on
+  the table lock today. **M-L** -- honor `read_concurrency` first (sharded or
+  lock-free read path on set/ordered_set), measure on the mscheduler_stress
+  + Phoenix rigs before any write-side work. NOTE the tid_term UAF lesson:
+  anything stored in the process-independent registry and cloned by
+  schedulers must be an ATOMIC box (arc-A discipline).
 - **`call_ext` BIF resolution allocates two `String`s per call** to key a
   `HashMap<(String,String,u32),_>` (`bif-erlang/src/dispatch.rs:493-496`,
   `process.rs:10743`). The `gc_bif`/`bif` path is already clean (pre-resolved u32

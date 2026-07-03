@@ -2,110 +2,223 @@
 
 > **A CAPABILITY lever, not a latency-rig lever.** Unlike every other entry
 > here, this moves no ratio toward parity -- it converts honest-`notsup`
-> surfaces into real functionality. Measure by "real esock/crypto/zstd works +
+> surfaces into real functionality. Measure by "real zstd/crypto works +
 > byte-matches OTP," not by a DREAM/C-BEAM ratio.
 
 - **Lever**: a native-call ABI so DREAM runs code whose only OTP implementation
-  is a NIF (esock/`prim_socket`, zstd, exotic-curve/PQC crypto, user NIFs), and
-  the shared foundation for v0.8 Erlang<->Rust interop.
+  is a NIF (zstd, exotic-curve/PQC crypto, user NIFs; esock is consumer-gated,
+  see below), and the shared foundation for v0.8 Erlang<->Rust interop.
 - **Branch**: `perf/nif-abi`
-- **Status**: not-started. **The one v0.7 track that is a genuine fork in effort.**
+- **Status**: ACTIVE (2026-07-03). The design fork is resolved -- the NIF-0 ADR
+  (see below) adopts the Rust-native boundary as the spine. The design program
+  behind this track was worked out in full archive-side (Daniel, 2026-07-02)
+  and is being lifted inline into the workspace as each chunk starts; this doc
+  and the ADR carry everything the track needs (the workspace stays
+  self-contained).
 
 ## Current state
 
 DREAM has **no NIF runtime**. `erlang:load_nif/2` is intercepted and returns a
 BEAM-faithful `{error,{load,not_supported}}`
-(`dreamvm-interp/src/dispatch/runtime_code_loading.rs:446-506`); two special
-cases (`prim_tty`; `crypto`/`bcrypt_nif`/`argon2_nif`) return a fake `ok` so the
-wrapping module's `-on_load` commits and DREAM's **native Rust BIF kernels**
-answer at MFA dispatch instead of loading the C NIF. Honest-`notsup` surface
-(`coverage-status.md:24-29`): `socket`/`prim_socket` (esock), `zstd`,
-exotic-curve/PQC crypto. The seams to extend (NOT reinvent): `RustProcess`
-(`dreamvm-rust-process.md` -- native-process boundary), `Resource<T>`
-(`dreamvm-resources.md:18-21` -- the explicit `enif_make_resource` analog +
-GC drop hook), the trap/resume model (ADR 0014:78-92 -- dirty-scheduler home).
+(`dreamvm-interp/src/dispatch/runtime_code_loading.rs`); three basenames
+(`crypto`, `bcrypt_nif`, `argon2_nif`) fake-`ok` (and `prim_tty` gets a
+distinct `{error,{reload,prim_tty}}` arm) so the wrapping modules' `-on_load`
+hooks commit and DREAM's **native Rust BIF kernels** answer at MFA dispatch
+instead of loading the C NIF. Honest-`notsup` surface: zstd,
+exotic-curve/PQC crypto, `socket`/`prim_socket` (esock -- degrades exactly like
+an esock-disabled OTP build; see backlog `## Network / TLS`). The seams to
+extend (NOT reinvent): `RustProcess` (`dreamvm-rust-process` -- native-process
+boundary), `Resource<T>` (`dreamvm-resources` -- the `enif_make_resource`
+analog + GC drop hook), the trap/resume model (`BifReturn::Trap(future)` +
+`pending_trap` + per-slot noop-waker polling -- the dirty-scheduler home,
+already in production use via `dreamvm-bif-file`'s
+`trap_io(spawn_blocking(..))`).
 
-## THE KEY DESIGN FORK (decide in NIF-0 ADR)
+## THE DESIGN FORK -- RESOLVED (NIF-0 ADR)
 
-`ERL_NIF_TERM` **IS** a C BEAM `Eterm` machine word (`erl_nif.h:108`); the whole
-API allocates on the C BEAM process heap and some functions
-(`enif_is_identical`/`enif_compare`) bit-inspect the word with no env. **DREAM's
-narrow tagged-`u64` `Term` shares none of that layout** (different tags, `i61`
-vs OTP `i60`, Rust-heap pointers not process-heap offsets, atom/pid/port boxed
-not immediate). So:
+`ERL_NIF_TERM` **IS** a C BEAM `Eterm` machine word; parts of the `enif_*` API
+bit-inspect it with no env. DREAM's narrow tagged-u64 `Term` (ADR 0013) shares
+none of that layout (different tags, i61 vs i60 smallints, Rust-heap pointers,
+atom/pid/port/ref boxed not immediate), so binary `erl_nif` compat would need a
+per-call Eterm-emulation arena + marshaling shims at every `enif_*` boundary --
+large, unsafe, coupled to ADR 0013 internals exactly while the perf program
+wants freedom to move them.
 
-- **(A) Full binary-compatible `erl_nif`** (existing `.so` loads unmodified) =
-  NOT "wire up dlopen" -- a **per-call `Eterm`-emulation arena + a shim at every
-  `enif_make_*`/`enif_get_*`/`enif_inspect_*`/`enif_is_identical`/`enif_compare`
-  boundary**, marshaling DREAM's narrow term to/from C-BEAM's. Large, unsafe,
-  high fidelity burden; the single biggest cost driver; hostage to ADR-0013
-  internals.
-- **(B) DREAM-native Rust NIF interface** (rustler-shaped, speaks DREAM `Term`
-  natively, no `.so` ABI compat). Cheapest, aligns with `RustProcess`/`Resource`,
-  and IS what v0.8 interop wants ergonomically -- but loads zero existing NIFs;
-  esock/zstd/curves must be re-authored in Rust (crypto/password largely already
-  are).
-- **(C) both/curated**: (B) as the spine + a narrow curated `erl_nif` shim for a
-  *vetted* NIF set.
+**Decision (the NIF-0 ADR, being adopted as the track's first chunk):**
 
-**Recommendation to characterize (not pre-decide)**: the roadmap's "build the
-boundary ONCE with v0.8 as the known consumer" points hard at **(B) as the
-spine**. The open fork is whether (A)'s binary-compat shim is in v0.7 scope at
-all, or whether v0.7 ships (B) + re-authored native esock/zstd/crypto-curves
-(closing the named `notsup` surfaces without `.so` loading) and defers/curates
-full `erl_nif` binary-compat as its own ADR'd sub-program. The pure-Rust north
-star (ADR 0011) also favors native kernels over a C-ABI dependency.
+- **(B) the DREAM-native Rust boundary is the spine.** One call context
+  (`Env`), one outcome protocol (return / exception / trap / await-reserved),
+  typed conversion (`FromTerm`/`IntoTerm` + derives), `Resource<T>` for opaque
+  state, native processes for stateful services. Every shipped mechanism
+  (`#[bif]`, `Resource<T>`, `RustProcess`, the async-BIF bridges, MFA
+  interception) is already (B)-shaped.
+- **(A) general C `erl_nif` binary compatibility is permanently out of
+  scope** -- not deferred. "NIF support" means the Erlang-visible contract of a
+  NIF-backed package (module/function/arity/semantics) is satisfied by
+  compiled-in Rust, differentially verified per ADR 0008. The `.so` never
+  loads.
+- **(C) a narrow curated shim is parked behind a trigger** (a concrete
+  consumer whose NIF demonstrably cannot be re-authored at acceptable cost),
+  as its own future ADR under the ADR 0021 necessary-FFI carve-out.
+- **NIF-package interception is promoted to registry data**
+  (`NifPackageRegistration`: package, `.so` basenames, MFA->kernel table,
+  verified-against version range; collision = boot error) replacing the
+  hand-wired `try_intercept_*` special cases.
+- **Dispatch precedence is baked at table-construction time, never checked
+  per call** -- native-BIF-wins and Tier-0 routing resolve when dispatch
+  tables are built; collisions are boot/load-time errors. (The v0.5
+  BIF-shadowing bug was a per-call precedence failure; this makes the class
+  unrepresentable.)
+- **rustler compatibility = migration guide, not an API shim** (rustler's API
+  assumes C-BEAM env semantics this boundary deliberately does not
+  reproduce).
 
-## Sub-chunks (sized)
+## Sub-chunks (resequenced 2026-07-03)
 
-- **NIF-0 (S)** the A/B/C decision ADR, with the narrow-`Term` impedance as
-  central evidence. Gating.
-- **NIF-1 (M)** the `NifEnv` / native-call boundary trait (DREAM `Term` in/out +
-  call context, returns `Term` or a trap) -- aligns with
-  `RustProcess::handle_message`; the "built once" boundary v0.8 consumes.
-- **NIF-2 (L if path A; S if path B)** term translation at the boundary. **The
-  A/B cost delta lives here.**
-- **NIF-3 (M)** resource objects -> existing `Resource<T>` + `ResourceRef` + GC
-  drop hook; dtor/down callback wiring is the new part.
-- **NIF-4 (M)** dirty-scheduler mapping (`CPU_BOUND`/`IO_BOUND`,
-  `enif_schedule_nif`) onto the trap/resume model -- a CPU-bound NIF must NOT run
-  on the scheduler thread (the "blocking the executor" anti-pattern).
-- **NIF-5 (M)** first real consumer (esock OR a crypto curve) end-to-end,
-  differential-tested vs OTP 29.0.1.
-- **NIF-6 (L, path A/C only)** curated `.so` loader (`dlopen` + `nif_init` +
-  `ErlNifEntry` version check) for a vetted set, riding NIF-2's arena.
+Pre-track correctness (not NIF chunks, land first):
+
+- **P1+P2 native panic fixes (S)**: a `RustProcess::handle_message` panic
+  unwinds into the scheduler and kills the VM (catch at the drive -> exit
+  `{rust_panic, Msg}`); panicking tokio host tasks die silently (own the
+  JoinHandles, handle `is_panic`). Present-day production hazards; NIF-1
+  builds on the same seams. (The rest of the P-family: P3 poisoned-resource =
+  dead-resource and P7 drop-catch land with NIF-3; P4 truncated-message
+  reasons with the process tier; P6 stop crash-dumping *caught* BIF panics --
+  see backlog `## Other resilience`.)
+
+The track:
+
+- **NIF-0 (S)** adopt the ADR above (next free decisions/ number). Verify its
+  factual claims against workspace source on lift (interception sites, Eterm
+  impedance). Gating.
+- **NIF-1 (M/L)** the boundary: `Env<'a>` facade (verbs-not-handles over the
+  existing `BifProcess::Ctx` GAT; ambient term construction -- no `heap()`
+  method; two-tier facade over the `ProcessImpl` / `ProcessBifCtx` disjoint
+  borrows) + `NativeOutcome` (one semantic protocol, TWO entries: the fast
+  bare-`Term` entry preserves today's pool-wrapper codegen exactly; the full
+  entry carries Return/Except/Trap) + inventory registrations all the way down
+  (runtime-insertable tables -- RwLock/CoW-Arc, not frozen statics).
+  **Also owed by NIF-1**: name (not implement) the `AwaitMailbox` variant so
+  `NativeOutcome` never takes a breaking change; consolidate the ~8 scattered
+  `== Waiting` wake checks into one `Process::wake_eligible()` +
+  a `trap_wants_mailbox` bit (an AwaitMailbox that only patches the send path
+  silently hangs on DOWN/timeout arrivals).
+  **Acceptance gates**: the Env borrow-checker prototype against the nastiest
+  `wants_process` BIFs (zero-added-cost is a REQUIREMENT, paper-validated
+  only), and bench B1 (fast-entry regression: A/B interleaved old-vs-new
+  codegen, any measurable regression blocks the merge) + B4 (full-entry cost,
+  diagnostic) landing in the same commit family.
+- **NIF-2 (S)** typed conversion: `FromTerm<'a>`/`IntoTerm` for the scalar +
+  borrowing set (`&[u8]`/`&str` zero-copy from binaries), `#[derive]` on
+  structs/enums (structs default map-shaped, enums default tagged-tuple;
+  `#[term(...)]` overrides). The conversion layer NEVER creates atoms from
+  decoded input (lookup-only; unknown atom = badarg -- untrusted input cannot
+  grow the atom table). Gates: B2/B3 decode/encode parity vs hand-written
+  `view()` matches + allocation-count asserts (borrows = 0 allocs).
+  Ship the `dreamvm-test` embedded-VM facade (`Vm::headless()` + call +
+  oracle replay) alongside so first-party surfaces dogfood it.
+- **NIF-3 (M)** resources round two: `#[resource]` + typed `Resource<T>`
+  downcast via `FromTerm`, per-type `on_owner_down(&self, owner: Pid)` hook
+  (fires during the owner's exit sweep BEFORE any GC force_close; both
+  idempotent; `T::drop` may run on any thread -- no Env access from Drop),
+  `dream:resource_info/0,1` live counts. P3+P7 land here. Gate: B6 resource
+  contention (diagnostic -> guidance).
+- **NIF-4 (S/M)** dirty-scheduler mapping = DISCIPLINE, not substrate. The
+  mechanism ships today (`trap_io(spawn_blocking(..))`); NIF-4 adds macro
+  codegen for `schedule = "dirty_cpu"|"dirty_io"` + `async fn` sugar, and the
+  one real gap: a cancel-on-drop token (dropping `pending_trap` DETACHES the
+  spawned task; a killed process's CPU closure otherwise squats a
+  blocking-pool thread to natural completion; a kill storm turns that into
+  submission latency for every dirty/file op). Macro-enforced type discipline:
+  borrowed params are a compile ERROR on dirty classes -- closures cross
+  threads with owned data + the token only, no `Env`. One deliberate
+  documented BEAM deviation (exit-during-dirty: DREAM interrupts the trap and
+  delivers `{error,closed}` where OTP delivers the op's result to a trap_exit
+  survivor -- kept for signal promptness, excluded from differential suites).
+  Gates: B5 (round trip + offload crossover + checkpoint overhead -> the
+  documented guidance numbers) + a kill-storm test (blocking pool drains
+  promptly with checkpointing closures).
+- **NIF-5 (M per surface)** first consumers, resequenced: **zstd FIRST**
+  (pure compute + binaries + exercises the dirty_cpu cancel token; crate
+  intel: crate `zstd` = C-libzstd bindings, `ruzstd` = pure-Rust
+  (decompression complete, compression slower) -- posture: pure-Rust default,
+  C-backed escape hatch under ADR 0021 if the bench demands), then a **crypto
+  streaming surface** (exercises `Resource<T>` + typed downcast +
+  owner-down). **esock is OUT of the first wave** -- source-verified:
+  `inet_backend` defaults to the classic driver, Bandit/thousand_island never
+  call `socket:*`, DREAM's inet BIF shadow covers even the
+  `{inet_backend, socket}` request, and faithful esock needs a two-phase
+  select-token/retry protocol structurally unlike run-to-completion traps.
+  It waits for a real `socket:*` consumer; budget L (minimal) to XL (parity)
+  when it comes. Gate per surface: ADR 0008 differential + the B7 budgets
+  (crypto-class within 1.5x of the C NIF on real BEAM, jiffy-class 2x).
+- **NIF-6 (L, Tier-2 only)** curated `.so` loader: NOT scoped until the (C)
+  trigger fires.
+
+## Substrate changes the design requests (land with their chunks)
+
+Shipped shapes changed where they'd cause friction, each gated by "no
+significant perf regression":
+
+1. Pool wrapper panics on `Trap`/`ApplyFunCall` -> the full entry carries all
+   outcomes (NIF-1; gate B1/B4).
+2. Hand-wired `PROCESS_BIF_REGISTRY` -> unified inventory registration with
+   boot-time collision errors (NIF-1).
+3. `RustProcess` trait -> `NativeProcess` (`init`/`handle_message(&mut Env)`/
+   `terminate`; replies via `env.send`, the `Vec<Term>` return dies; system
+   events arrive as PLAIN TERMS through handle_message, not a callback split;
+   mailbox stays untyped Term with decode-at-receive ergonomics). Two shipped
+   call sites migrate (process-tier chunk; P1 lands with it).
+4. Hand-wired `try_intercept_*` -> declarative `NifPackageRegistration`
+   (Tier-0 formalization; gate = existing package differentials).
+5. Per-call-site native-first dispatch checks -> precedence at
+   table-construction (NIF-0 decision; gate = dispatch micro-bench, removing
+   per-call checks should only help).
+6. `ProcessBifCtx` field sprawl (~24 Option fields) -> near-term Env wraps
+   it; longer-term split into table + services struct (friction-only, no
+   gate).
+7. NativeProcess run-queue fairness (the per-slot side-Vec drive is not
+   reduction-fair): DEFERRED -- the v0.8 default home for service-shaped Rust
+   is the tokio-side erly-hosted path which never touches this drive; urgency
+   follows the in-scheduler specialist model's consumer count.
 
 ## Attribution / value
 
-Not a ratio lever -- success = **capability**: `socket:open/recv/send` works +
-byte-matches OTP; zstd round-trips; the chosen curve is correct. Differential-test
-each surface (ADR 0008). Secondary: the honest-`notsup` count drops for the
-surfaces v0.7 chooses to close. v0.8 interop building cleanly on NIF-1 is the
-forward proof the "one boundary" bet paid off.
+Not a ratio lever -- success = **capability**: zstd round-trips
+byte-identically; the chosen curve is correct; `notsup` count drops for the
+surfaces v0.7 closes. Differential-test each surface (ADR 0008). Secondary:
+v0.8 interop building cleanly on NIF-1 with NO new VM seams is the forward
+proof the "one boundary" bet paid off (v0.8 = erly's gen_server/supervisor
+cores wired onto the existing `DreamSubstrateTx` -- NOT gen_server sugar over
+NativeProcess -- plus the Rust-calls-BEAM direction; designed, out of v0.7
+scope).
 
 ## Risks
 
-- C-ABI-vs-Rust-substrate impedance (the dominant risk -- drives the whole A/B/C
-  decision); coupled to ADR-0013 internals (atom/pid/port boxed-vs-immediate).
-- A *user* NIF is arbitrary C that can corrupt the VM -- ADR 0021's
-  payload-validation soundness argument does NOT hold for arbitrary native code;
-  any `.so` path (A/C) is curated/vetted, consistent with the single-tenant trust
-  model.
-- A CPU-bound NIF ignoring the dirty contract freezes a scheduler thread (NIF-4
-  is correctness, not polish).
-- Every enabled surface owes an ADR-0008 differential pass.
+- The Env zero-cost claim is paper-validated only; the NIF-1 compile
+  prototype is the acceptance test (fallback: macro-threaded capability
+  params).
+- A CPU-bound NIF ignoring the dirty contract freezes a scheduler thread
+  (NIF-4 is correctness, not polish).
+- Third-party native crates compile in with full VM access: "you compile it,
+  you trust it" pre-1.0; no ambient authority outside `Env` keeps capability
+  narrowing buildable later. Native crates are top-level-only deps (trust
+  visible in review), never transitive.
+- Every enabled surface owes an ADR 0008 differential pass.
+- `panic = "unwind"` is a build prerequisite (the boundary's catch_unwind ->
+  `error:rust_panic` isolation is load-bearing; abort profiles break a
+  documented guarantee).
 
 ## Dependencies / sequencing
 
-Built once with v0.8 interop as the known consumer. Aligns with `RustProcess` +
-`Resource<T>` + trap/resume. Best sequenced AFTER narrow-`Term` settles (path A's
-shim targets ADR-0013 internals; the atom/pid/port-immediate follow-on
-[[narrow-term-immediate-identity]] would move the shim's target). Largely
-independent of the JIT and R6 levers -- its own track.
+Built once with v0.8 interop as the known consumer. Narrow-`Term` (ADR 0013)
+is settled; path (B) is insulated from the queued immediate-atoms/pids
+follow-on by the trait boundary. Largely independent of the JIT and R6
+levers -- its own track (R6 serving scale-out is parked as the next headline
+behind it).
 
 ## Safe/unsafe
 
-Inherently unsafe FFI -> **ADR 0021 necessary-FFI carve-out**, NOT ADR 0009
-perf-unsafe (no safe wrapper for "call a C NIF entry point"; the >=20%-benchmark
-gate is meaningless). Module-isolated (`unsafe_code = "deny"` + one audited
-`#[allow(unsafe_code)]` module, the `dreamvm-bif-inet/raw_sockopt.rs` template).
+Path (B) is safe Rust at the boundary; the only FFI enters via curated
+backing crates (ADR 0021 necessary-FFI carve-out, NOT ADR 0009 perf-unsafe),
+module-isolated per the `dreamvm-bif-inet/raw_sockopt.rs` template.

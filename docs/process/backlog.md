@@ -263,6 +263,13 @@ migration, DEFAULT ON), what REMAINS is the SERVING half -- [[scheduler-socket-p
 > cross-scheduler send. The entries below are the residuals the runtime
 > buildout did not close.
 
+- **Time-warp modes: verify what the timer epoch models (2026-07-03).**
+  OTP's `+C multi_time_warp` / monotonic-offset events
+  (`erlang:monitor(time_offset, ...)`, `time_offset/0` changes) have no
+  known DREAM coverage; the single time epoch may or may not model offset
+  changes. Survey the surface (what does `time_offset/0` return, does the
+  monitor fire), then either document the supported mode honestly or
+  design the gap. Interacts with any future virtual-clock/simulation work.
 - **(low-priority cleanliness) Boot-driver "retry on Drained" special-case
   accretion.** The synchronous boot driver (`-s`/`-run`/`-eval`/escript,
   `boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external
@@ -463,6 +470,13 @@ remaining work items.
 
 ## Process model + signals
 
+- **EEP-76 priority messages (OTP 28): verify coverage, then design if
+  uncovered (2026-07-03).** The unified Inbox's high-priority lane carries
+  kill signals only; user-level priority messages
+  (`process_flag(priority_messages, true)` + priority markers on send) are
+  a receive-semantics surface the inbox reshape predates. Check what OTP 28
+  actually ships and whether any differential coverage exists; if DREAM is
+  silent here it is a parity gap on a shipped OTP feature.
 - **Module-loaded `error_handler` dispatch fallback** needs more empirical coverage
   of Elixir's `Kernel.ErrorHandler` path (`process_flag(error_handler)` itself is
   wired).
@@ -715,6 +729,16 @@ Remaining residuals from the data-structure / encoding differential sweep:
     closures are unrepresentable until the BIF surface can mint fun values.
 
 ## Network / TLS
+
+- **OTP 29 default-on PQ-hybrid TLS group: verify rustls coverage
+  (2026-07-03).** OTP 29 turns the post-quantum hybrids on by default --
+  the SSH side (`mlkem768x25519-sha256` kex) is already proven against a
+  foreign OTP daemon (see the ssh entry below); the TLS side
+  (`x25519mlkem768` as a default-offered group) is unverified. Confirm the
+  pinned rustls provider negotiates the hybrid group for dist-over-TLS /
+  `ssl:*` against a default-configured OTP 29 peer, or document the
+  classical-group fallback loudly. Differential: TLS dist handshake vs a
+  default-config OTP 29 node.
 
 - **`socket`/`prim_socket` NIF module genuinely absent (scoped gap, 2026-06-20).**
   OTP's modern `socket:*` API (and `gen_tcp` with `{inet_backend, socket}`'s
@@ -1129,6 +1153,25 @@ Items the design deliberately does NOT own (kept here):
   `dreamvm_timer` wheel has no documented thread-safety contract;
   latent bug for multi-scheduler chunk. CONTINGENT on multi-
   scheduler landing.
+- **Native panic contract residuals P3-P7 (P1/P2 are in plan.md's Now,
+  2026-07-03).** After P1 (catch at the `RustProcess` drive -> exit
+  `{rust_panic, Msg}`) and P2 (own the tokio host-task JoinHandles, handle
+  `is_panic` -- today a panicking host task dies silently) land: P3
+  poisoned `Resource<T>` = DEAD resource (poison => force-close, serve
+  "already closed", never torn state) and P7 catch_unwind around resource
+  `T::drop` (leak > abort) land with NIF-3 (resources); P4
+  `{rust_panic, TruncatedMsg}` (bounded, ~256 bytes) replacing the bare
+  `rust_panic` atom lands with the native-process tier; P5 backtrace
+  capture crash-path-only; P6 the daemon panic hook currently writes a
+  full crashdump (overwriting the previous) + a stderr line for every
+  CAUGHT, recovered BIF panic -- noisy, and it masks real crashes; gate
+  the hook so isolated-dispatch catches don't dump.
+- **The four event inboxes are unbounded with no backpressure**
+  (per-socket delivery mpsc, inet-async inbox, dist inbox, connect
+  queue -- all drained per slot). Under a flood each grows without limit
+  until the next drain; pure memory-growth risk. Boundedness, or at least
+  a depth metric, deserves a look independent of the NIF track
+  (2026-07-03 survey).
 
 # Hot upgrade lifecycle
 
@@ -1393,6 +1436,20 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 ### Cleanups / low
 
+- **`docs/known-limitations.md` freshness sweep (2026-07-03).** The
+  flat prim_buffer contradiction is fixed (the doc said MISSING; the
+  compat matrix + `dreamvm-bif-erlang` scope doc + source document a
+  faithful implementation), but several sibling entries look stale the
+  same way (the `file:read_line/1` "will fail" claim, `code:load_binary/3`
+  MISSING vs the landed R-series, the coverage-BIF entry vs the T4
+  worklist item). Re-verify each MISSING/PARTIAL entry against source +
+  a live probe and prune.
+- **pg host mechanism described inconsistently** between
+  `docs/beam-compat-matrix.md` and `docs/crates/dreamvm-host-runtime.md`
+  (2026-07-03; and memory says pg runs as real OTP `pg.beam` bytecode with
+  `PgHostBifDispatch` NOT wired). Reconcile the two docs against the
+  wiring truth so the next pg lane doesn't design against the wrong
+  mechanism.
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto
@@ -1409,6 +1466,15 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   wanted. `crates/dreamvm-cli` (the run-path term printer).
 # Cross-cutting design observations
 
+- **Protect the accidental determinism property (2026-07-03).** The shipped
+  substrate is close to simulation-ready by construction: clock-free timer
+  wheel, one time epoch, per-scheduler exclusive ownership, explicit
+  cross-scheduler channels. The property erodes one ad-hoc
+  `Instant::now()` at a time -- exactly during active perf work. Cheap
+  standing invariant for new substrate code: take `now` as a parameter or
+  route through `dreamvm_timer`'s clock; effects through named channels;
+  no ambient randomness in scheduler-owned state. A sim harness itself is
+  a far-future decision; the invariant is what keeps it purchasable.
 - **Opcode coverage at 91.7% (132 active; 11 unsupported).** The
   coverage audit (`docs/process/coverage-status.md`)
   surfaced 11 gaps: `set_tuple_element/3` (pre-OTP-29 `.beam` only;
