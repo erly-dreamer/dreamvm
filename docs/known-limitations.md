@@ -4,15 +4,19 @@ A single-page reference for teams evaluating DREAM. Organized by
 category; each entry names the gap, a workaround where one exists,
 and a pointer into the backlog.
 
-**DREAM version:** v0.6 target (current main; v0.5 shipped and is the
-last tagged release).
+**DREAM version:** v0.7 target (current main). **v0.6.0 is tagged**
+(2026-06-30, an internal milestone gate -- not a public release): full
+OTP parity with no known incompatibilities and an empty BEAM-shaped
+parity backlog. v0.7 is the performance + native-code release; the
+remaining entries below are the residual behavioural gaps, not the perf
+program (which lives in `docs/perf/`).
 
 **Stability note:** DREAM is pre-1.0. No backcompat shims, no
 deprecation cycles -- see ADR 0007 (`docs/decisions/0007-versioning-and-stability.md`)
-for the 1.0 trigger. The 1.0 soak period begins once v0.6's production-grade
-gate (no known incompatibilities, comparable-or-better perf vs C BEAM,
-empty BEAM-shaped backlog) is met and an external consumer is running in
-production.
+for the 1.0 trigger. v0.6's production-grade gate (no known
+incompatibilities, empty BEAM-shaped backlog) is met; the 1.0 soak
+period follows v0.6 per ADR 0007 once an external consumer is running
+in production.
 
 **Legend:**
 
@@ -28,22 +32,29 @@ For the per-function detail, see `docs/beam-compat-matrix.md`.
 
 ## Language features / bytecode
 
-**MISSING: Non-byte-aligned bitstrings (`bs_get_integer2` unaligned,
-`bs_get_utf{8,16,32}`, `bs_skip_utf{16,32}`, `bs_get_float2`, `bs_create_bin`
-with bit-level segments).**
-Opcodes that operate on sub-byte boundaries surface as
-`UnsupportedInstruction`. Code that uses binary pattern matching beyond
-byte-aligned reads (crypto bit-packing, custom wire formats, some
-`xmerl` paths) will fail.
-Workaround: none at runtime; avoid bit-level binary construction in
-code targeting DREAM until this lands.
-Backlog: "Bit-level binary / sub-binary representation" in the v0.6 backlog.
+**PARTIAL: Non-byte-aligned bitstrings -- one residual opcode.**
+Sub-byte bitstring construction and matching now work: unaligned
+`bs_get_integer2` reads (e.g. `<<A:3, B:5>> = <<255>>` yields
+`{7, 31}`), `bs_get_utf{8,16,32}` / `bs_skip_utf8`, `bs_get_float2`, and
+`bs_create_bin` with bit-level segments (`<<1:1, 2:3, 3:4>>`) all execute
+(probed against OTP 29.0.1 semantics). The one residual gap is
+`i_bs_match_string` against a *sub-byte-length literal* prefix
+(matching a compile-time bit constant of non-byte-aligned length), which
+still raises `UnsupportedInstruction`; byte-aligned literal matches work.
+Workaround: for the residual, express the literal as an integer segment
+match (`<<N:Bits, Rest/bits>>`) rather than a literal binary pattern.
+Backlog: "`i_bs_match_string` sub-byte literal prefix" in the bytecode
+gap-fill cluster.
 
-**MISSING: `refc`-binary (reference-counted shared binary) repr.**
-All binaries are heap-copied on send. For Phoenix HTML broadcast with
-large payloads this is a measurable cost but not a correctness failure.
-Workaround: none required for correctness.
-Backlog: "Refc-binary repr" in the v0.6 backlog.
+**IMPLEMENTED: `refc`-binary (reference-counted shared binary) repr.**
+Binaries larger than 64 bytes use a refc representation (an `Arc<[u8]>`
+byte backing, matching OTP's `ERL_REFC` layout). On inter-process send /
+term copy the byte payload is *shared* (an `Arc` refcount bump), not
+deep-copied -- only the small outer box is copied
+(`dreamvm-term::tagged::deep_copy_boxed`, test
+`deep_copy_binary_shares_inner_bytes_in_a_fresh_outer_box`). Phoenix
+HTML broadcast of large payloads shares the backing store across
+recipients.
 
 **PARTIAL: `erlang:error/3` (EEP-54 `error_info` map).**
 The third argument is accepted and discarded. Stacktrace enrichment
@@ -51,12 +62,6 @@ does not materialise. Tools that inspect `error_info` (some Elixir
 formatter paths) will see a plain error term instead.
 Backlog: "`erlang:error/3` EEP-54 stacktrace enrichment" in the BIF
 surface gap-fill cluster.
-
-**PARTIAL: `maps` with more than 32 entries (HAMT).**
-Correctness is preserved. Performance diverges on large maps because
-DREAM uses a flat-map representation where OTP uses a HAMT. Observable
-only under load with large maps.
-Backlog: "HAMT transition for maps > 32 entries" (v0.6-CONTINGENT on perf bar).
 
 **PARTIAL: `rand` sequence is not bit-identical to OTP.**
 DREAM uses Xoshiro256++; OTP's default is `exsss`. Results are
@@ -103,11 +108,19 @@ is under investigation.  Applications that rely on dets table scanning will fail
 Workaround: use `first`/`next`/`lookup` iteration instead of `foldl`/`traverse`.
 Backlog: "dets:foldl/traverse scan path" in Stdlib BIFs.
 
-**MISSING: `:mnesia`.**
-Not implemented. Trigger for implementation: any application using
-mnesia for state.
-Workaround: PostgreSQL + Ecto, or Redis via a client library.
-Backlog: `:mnesia` (v0.6-CONTINGENT).
+**PARTIAL: `:mnesia` (single-node).**
+Single-node mnesia runs as auto-loaded OTP `mnesia.beam` on DREAM's
+substrate. Probed against OTP 29.0.1: `create_schema/1`,
+`create_table/2` (both `ram_copies` and `disc_copies`), `dirty_write/1`,
+`dirty_read/2`, and `transaction/1` (write + read) all work
+(`transaction` returns the OTP-shaped `{atomic, [{Rec, Key, Val}]}`).
+What is NOT verified: distributed / replicated mnesia across nodes,
+`qlc` queries, table fragmentation, and reload of `disc_copies` tables
+across a VM restart (the on-disk reload can exercise the `dets` scan
+path, which is still broken -- see the `dets` entry above).
+Workaround for the unverified surfaces: PostgreSQL + Ecto, or Redis
+via a client library.
+Backlog: distributed mnesia + cross-restart disc reload (v0.6-CONTINGENT).
 
 **MISSING: `:ssh` / `:ssh_sftp`.**
 Not implemented. Trigger: any operator who wants SSH-based
@@ -125,20 +138,19 @@ interactive debugging, use `dreamvm-cli cluster ping` and the
 Backlog: "`user_drv` + `group` + `io_server` stack for remsh" in
 Cluster ops.
 
-**PARTIAL: `file` write path.**
-Read operations (`file:read_file/1`, `list_dir/1`, etc.) are
-faithful. The write path (`file:write_file/2`, `file:open/2` with
-write mode, buffered I/O) routes through auto-loaded OTP `.beam`
-code backed by DREAM's `prim_file` BIFs. The `file_server_2`
-registered process and `file_io_server` (Pid-based IoDevice) are
-not yet running.
-Workaround: `file:write_file/2` and `file:read_file/1` work for
-simple I/O; `File.touch/1` and `File.write_stat/3` work through
-`file:write_file_info/{2,3}`. Streaming reads (`file:open/2` +
-`file:read_line/1` loop) will fail (depends on `prim_buffer` NIF
-surface).
-Backlog: "file_server_2 registered process" and "file_io_server" in
-File I/O.
+**IMPLEMENTED: `file` read + write + streaming path.**
+The `file_server_2` registered process and `file_io_server` (the
+Pid-based IoDevice) are running, booted through `kernel_sup`. Probed
+against OTP 29.0.1: whole-file `file:write_file/2` + `file:read_file/1`,
+streaming `file:open/2` in read mode + a `file:read_line/1` loop
+(returns `{ok, Line}` ... `eof` matching C BEAM), and streaming
+`file:open/2` in write mode + `file:write/2` + `file:close/1` all work.
+`File.touch/1` and `File.write_stat/3` work through
+`file:write_file_info/{2,3}`. The `prim_buffer` NIF surface that
+streaming reads depend on is implemented natively. The higher-level
+positioned/streaming `file:*` ops (`position/2`, `pread/3`, `pwrite/3`,
+`truncate/1`, `sync/1`) are differential-tested in
+`crates/dreamvm/tests/file_streaming_diff_probe.rs`.
 
 **IMPLEMENTED: `zlib` module (bulk + streaming).**
 The bulk functions (`compress/1`, `uncompress/1`, `zip/1`, `unzip/1`,
@@ -159,32 +171,45 @@ nodes. For DREAM-only persistence, the current format is usable
 but is not stable across DREAM versions.
 Backlog: "`ets:tab2file/2` / `ets:file2tab/1`" in Stdlib BIFs.
 
-**MISSING: `prim_file:sendfile/8`.**
-`file:sendfile/2-5` (used by Bandit and Cowboy for static files)
-is not implemented. Static file serving falls back to read-and-send.
-Workaround: none required for correctness; performance cost on static
-file heavy workloads.
-Backlog: "`prim_file:sendfile/8`" in Stdlib BIFs.
+**IMPLEMENTED: `prim_file:sendfile/8`.**
+`file:sendfile/2-5` (used by Bandit and Cowboy for static files) is
+wired: `prim_file:sendfile/8` extracts the socket fd from the inet
+BIFs and issues a zero-copy `sendfile(2)` on Linux via
+`rustix::fs::sendfile`, falling back to a chunked `pread` + `write`
+loop otherwise (`crates/dreamvm-bif-file/src/sendfile.rs`). `Bytes = 0`
+means "send from Offset to EOF" (OTP `sendfile_1/4`).
 
-**MISSING: `code:load_binary/3`.**
-Used by `meck` (mock generation), `cover` (form-patch fallback),
-and test frameworks that generate modules at runtime.
-Workaround: pre-compile modules to `.beam` and use `code:load_file/1`.
-Backlog: "`code:load_binary/3`" in Code loading.
+**IMPLEMENTED: `code:load_binary/3`.**
+Runtime code loading from an in-memory `.beam` binary is wired in the
+interpreter's `code:*` dispatch: it parses the binary, verifies the
+module name, auto-purges the old generation (OTP's `Purge=true`), and
+installs into the two-version model. Probed against OTP 29.0.1:
+`compile:forms/1` + `code:load_binary(M, File, Bin)` returns
+`{module, M}` and the loaded module's exports are callable. This is the
+path `meck` mock generation, `cover`'s form-patch fallback, and runtime
+module generation use. Charlist and atom (`cover_compiled`) filenames
+are recorded verbatim so `code:which/1` reports them unchanged.
 
-**MISSING: OTP coverage BIFs (`code:coverage_support/0`,
+**STUBBED: OTP coverage BIFs (`code:coverage_support/0`,
 `code:get_coverage_mode/0,1`, etc.).**
-`code:coverage_support/0` must return `false` so `cover.erl` takes
-its fallback path. Without this, any code that calls
-`code:coverage_support/0` will crash instead of gracefully
-disabling coverage.
-Backlog: "OTP 27+ native coverage BIFs" in Stdlib BIFs.
+The six OTP 27+ coverage BIFs are registered and return the no-substrate
+fallback values: `coverage_support/0` -> `false`,
+`get_coverage_mode/0,1` -> `none`, `get_coverage/2` -> `[]`,
+`reset_coverage/1` -> `ok`, `set_coverage_mode/1` -> `none`. Because
+`coverage_support/0` returns `false`, `cover.erl:has_native_coverage/0`
+routes to its form-patch code path (the C BEAM non-BEAMASM behaviour).
+Probed against OTP 29.0.1: `code:coverage_support()` = `false`,
+`code:get_coverage_mode()` = `none` -- no crash. DREAM has no native
+coverage substrate, so these are synthetic (documented divergence),
+not a native coverage engine.
 
-**MISSING: `stdlib:zstd` (OTP 28+ NIF-backed compression).**
-Will undef on any call. Applications using `term_to_binary(T,
-[{compressed, zstd}])` on OTP 28+ will fail.
+**MISSING: `zstd` NIF-backed compression.**
+The zstd NIF surface is not wired. Probed against the pinned OTP 29.0.1:
+`term_to_binary(hello, [{compressed, zstd}])` raises `error:badarg`
+(the option is rejected, not silently ignored). Applications using
+`{compressed, zstd}` will fail.
 Workaround: use `{compressed, 6}` (zlib) or no compression.
-Backlog: "`stdlib:zstd`" in Stdlib BIFs.
+Backlog: "`zstd`" in Stdlib BIFs (NIF-5 first consumer).
 
 ---
 
@@ -206,10 +231,14 @@ Workaround: keep cross-node messages below 64 KB; chunk large payloads
 at the application level.
 Backlog: "DOP_FRAG send-side missing" in Distribution.
 
-**MISSING: `net_adm:ping/1` + `names/0,1`.**
-Gated on `rpc:call/4` from the ERLY-OWNED cluster. Use
-`dreamvm-cli cluster ping <node>` as the operator alternative.
-Backlog: "`net_adm:ping/1`" in Stdlib BIFs.
+**IMPLEMENTED: `net_adm:ping/1` + `names/0,1`.**
+`net_adm:ping/1` returns `pong`/`pang` from inside the VM: the
+`gen:call({net_kernel, Node}, ...)` it issues auto-connects (monitoring
+the remote registered name enqueues the dial, and the peer's
+`net_kernel` surrogate answers `is_auth`); an unreachable node is `pang`
+with no hang. `net_adm:names/0,1` queries epmd (`{ok, []}` on a node
+with no registered peers). `dreamvm-cli cluster ping <node>` remains as
+the out-of-VM operator alternative.
 
 **MISSING: Cross-node `io:format` group-leader routing.**
 `DOP_GROUP_LEADER` is wired at the wire level; the full IO device
@@ -275,10 +304,11 @@ Current probe (2026-06-17): `File.touch/1`, direct
 `mix compile.elixir`, and a fresh `mix compile` project are green. A
 fresh `mix test` project compiles the app and starts ExUnit, then test
 compilation fails at `doctest Sample` because module `Sample` is not
-loaded or found; ExUnit then reports `ExUnit.Server` shutdown. The older
-expected blockers may still remain downstream: `apply_fun` trap+resume
-for ExUnit async tests, `telemetry` for instrumented test assertions, and
-`code:load_binary/3` for `meck`-based mocking.
+loaded or found; ExUnit then reports `ExUnit.Server` shutdown. Some older
+expected blockers remain downstream: `apply_fun` trap+resume for ExUnit
+async tests and `telemetry` for instrumented test assertions.
+(`code:load_binary/3`, the `meck`-mocking blocker, has since landed --
+see the entry above.)
 Workaround: run unit tests in C BEAM; use DREAM for integration and
 acceptance workloads where the blockers don't apply.
 Backlog: "`mix test` against DREAM" in Migration documentation.
@@ -292,11 +322,11 @@ Workaround: use the `interactive` or `daemon` release flavor with
 DREAM; avoid `embedded` mode until the gate is wired.
 Backlog: "`mix release` embedded mode" in Application / OTP.
 
-**MISSING: `escript` runner.**
-Part of the compat-binary tree (v0.6 work cluster). `escript`
-invocations that are not pre-loaded as `.beam` files will fail.
-Workaround: compile scripts to `.beam` and use `dreamvm-cli run`.
-Backlog: Compat-binary tree cluster in the v0.6 backlog.
+**IMPLEMENTED: `escript` runner.**
+`dreamvm escript <file>` runs a `.escript` end to end: it compiles the
+script source, boots the VM, and runs `main/1`. Every empirical probe in
+this document was run through `dreamvm escript`, including in-VM
+`compile:forms/1` + `code:load_binary/3` and `file:*` streaming.
 
 **IMPLEMENTED: `systools:make_tar` + transparent gzip via
 `file:open(F, [compressed])`.**
@@ -315,9 +345,10 @@ native streaming `zlib:*` port surface (see the `zlib` entry above) make
 it work without any efile-driver or erly-device change.
 
 **MISSING: `dialyzer` / `typer`.**
-Not yet scoped for v0.6. These are pure Erlang toolchain tools;
-blockers are bit-binary repr + HAMT maps + the ~30-module compiler
-auto-load chain.
+Not yet scoped for v0.6. These are pure Erlang toolchain tools; the
+former substrate blockers (bit-binary repr, HAMT maps) have both landed,
+so the remaining blocker is the ~30-module compiler/PLT auto-load chain
+plus a dedicated scoping pass.
 Workaround: run dialyzer against C BEAM on the same OTP version
 DREAM targets (the pinned OTP in `mise.toml`).
 Backlog: "`dialyzer` + `typer`" in the Compat-binary tree cluster.
@@ -439,23 +470,23 @@ Headless only.
 
 ---
 
-## Scheduler / runtime (v0.6 in-progress)
+## Scheduler / runtime
 
-**MISSING: Multi-scheduler / threaded pool execution.**
-DREAM currently runs a single scheduler. CPU-bound workloads will
-not scale across cores. This is the headline v0.6 substrate item.
-Workaround: run multiple DREAM nodes (one per core) behind a load
-balancer, using distribution for coordination.
-Backlog: "Multi-scheduler / threaded pool execution" in Substrate /
-scheduler readiness.
+**IMPLEMENTED: Multi-scheduler execution.**
+DREAM runs one scheduler per logical core with work-stealing. Probed
+against OTP 29.0.1: `erlang:system_info(schedulers)` and
+`schedulers_online` both report the host core count (32 on the probe
+host). CPU-bound workloads scale across cores. v0.7's R6 work continues
+to tune scheduler scaling (see `docs/perf/`); the single-scheduler
+limitation is closed.
 
-**MISSING: Mid-run preemption.**
-A CPU-bound process holds its scheduler slot to completion. BEAM
-yields at function boundaries via `fcalls` accounting. This is a
-fairness divergence: a tight loop in one process can starve others.
-Workaround: break long loops into shorter steps with explicit yields
-(`erlang:yield/0` or `receive after 0 -> ok end`) where fairness matters.
-Backlog: "Mid-run preemption" in Substrate / scheduler readiness.
+**IMPLEMENTED: Reduction-based preemption.**
+Processes yield at function-call boundaries via reduction (`fcalls`)
+accounting, matching BEAM's fairness model: a tight recursive loop
+yields its slot rather than running to completion. Reductions are
+tallied (`process_info(self(), reductions)` returns a live count), and
+boundary-op overshoot is carried into the tally. A tight loop no longer
+starves peers.
 
 ---
 

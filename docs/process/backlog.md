@@ -1553,20 +1553,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   Remote calls for Daniel: erly `origin/lila/wishlist-changes` (merged) +
   `origin/lila/unknown` (fully picked) are remote-deletion candidates;
   zeek's remotes have unpicked commits -- keep.
-- **`docs/known-limitations.md` freshness sweep (2026-07-03).** The
-  flat prim_buffer contradiction is fixed (the doc said MISSING; the
-  compat matrix + `dreamvm-bif-erlang` scope doc + source document a
-  faithful implementation), but several sibling entries look stale the
-  same way (the `file:read_line/1` "will fail" claim, `code:load_binary/3`
-  MISSING vs the landed R-series, the coverage-BIF entry vs the T4
-  worklist item). Re-verify each MISSING/PARTIAL entry against source +
-  a live probe and prune.
-- **pg host mechanism described inconsistently** between
-  `docs/beam-compat-matrix.md` and `docs/crates/dreamvm-host-runtime.md`
-  (2026-07-03; and memory says pg runs as real OTP `pg.beam` bytecode with
-  `PgHostBifDispatch` NOT wired). Reconcile the two docs against the
-  wiring truth so the next pg lane doesn't design against the wrong
-  mechanism.
 - **Remaining RSA-PSS gaps** (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md, X}`
   where X != signing digest -> `notsup` (the `rsa` crate ties MGF1 to the signing
   digest); a true RFC-8017 MAX-salt (`-2`) verifier. Documented in the crypto

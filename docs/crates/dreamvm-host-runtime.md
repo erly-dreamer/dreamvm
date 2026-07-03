@@ -20,6 +20,22 @@ pg host, and the host-side scope server plus its cross-node peer-broadcast wirin
 behind this adapter. The host runtime is the seam between the async erly host
 task and DREAM's synchronous process/scheduler world.
 
+### Current wiring status (pg:* BIF dispatch)
+
+This adapter's `PgHostBifDispatch` is built and integration-tested
+(`crates/dreamvm-bif-pg/tests/host_bif_dispatch.rs`,
+`crates/dreamvm-node/tests/pg_*`), but it is NOT installed in the
+interpreter's BIF-dispatch path: `dreamvm::build_bif_table` records pg:*
+as a follow-up ("wiring it into the scheduler is a follow-up"), and the
+interpreter has no pg:* intercept. In the running VM, pg:* calls
+(`join/3`, `leave/3`, `get_members/2`, `monitor/2`, `demonitor/2`, ...)
+run as **auto-loaded OTP `pg.beam` bytecode** executing as an ordinary
+DREAM BEAM process -- the mechanism documented in
+`docs/beam-compat-matrix.md` (pg = `auto-loaded`). Cross-node pg sync is
+carried at the distribution/node-coordinator layer (v0.5 Phase 6.3).
+This adapter therefore remains a tested-but-not-BIF-dispatched
+alternative host path; do not describe it as the live pg:* surface.
+
 ### Layer decision (8) and reasoning
 
 The layer is constrained from both directions:
