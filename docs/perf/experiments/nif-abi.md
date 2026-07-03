@@ -150,6 +150,120 @@ The track:
     `op_nif_start_bif_intercept` + the 7 `try_intercept_*` in `dreamvm-interp`.
     Gate = the dispatch micro-bench neutral-or-better after removing per-call
     checks.
+
+### NIF-1 C+D checkpoint (2026-07-03) -- decisions + the D finding
+
+Investigation of the C+D surfaces resolved both design questions and found
+D is already satisfied. The surface maps above understated both surfaces the
+same way the deliverable-B "~6 match sites" estimate did (real: ~28); the
+corrected numbers and decisions:
+
+**D (precedence-at-table-build) -- ALREADY SATISFIED; no code change.**
+The invariant ADR 0025 decision 5 demands (no dispatch site decides
+native-vs-bytecode PRECEDENCE per call) already holds:
+
+- `op_nif_start_bif_intercept` does not consult precedence per call. The
+  `NifStartBifIntercept { bif, arity }` opcode carries a `BifRef` that
+  `dreamvm-ir/src/lower.rs` (~L185) resolves ONCE at module load via
+  `bif_resolver.resolve_bif(...)`. The dispatch site just runs the pre-baked
+  ref. This is the exemplar of the pattern decision 5 wants.
+- The `try_intercept_*` chain is NOT 7 functions; it is 26 intercepts + 2
+  BIF-arm guards (`is_maps_iterator_fun_order`, `unicode_bif_defers_to_bytecode`),
+  classified A=pure-MFA 9 / B=MFA+runtime-state 11 / C=MFA+arg-value 8. NONE
+  makes a per-call native-vs-bytecode precedence decision of the decision-5
+  kind. The native-wins-for-registered-MFA precedence is already baked as
+  data: fixed module sets (`PASSWORD_NIF_MODULES`, `OS_MON_MODULES`), the
+  static `bif_table.lookup`, and the fixed chain ORDER -- none consults a
+  loaded-module rule per call.
+- The five arms that DO branch native-vs-bytecode
+  (`unicode_bif_defers_to_bytecode` defers `/3` to `unicode.beam`;
+  `try_intercept_unicode_encoding_trap` redirects `/2` to `*_int/2`;
+  `is_maps_iterator_fun_order` suppresses the native `maps:iterator/2`;
+  `try_intercept_file` pread/pwrite fd-shape split;
+  `try_intercept_application_controller` falls through to `.beam` until
+  `ac_tab` exists) are each gated on a runtime ARG VALUE (encoding term,
+  Order fun, fd shape) or ambient STATE (`ac_tab` created), never on the MFA
+  triple. These are the "genuinely dynamic -- STOP and report" arms: the SAME
+  MFA legitimately goes native or bytecode by value/state, so forcing them
+  into an MFA-keyed table would reintroduce shadowing, not remove it. They
+  must stay per-call routing. The v0.5 BIF-shadowing precedence-failure class
+  is already unrepresentable in this chain.
+
+Constructive follow-on (optional, small): make the ordering/data-baked
+precedence EXPLICIT so a later reader does not "optimize" the C-class arms
+into an MFA table and reintroduce the bug -- a doc/comment note at the chain
+head, not a dispatch change. No micro-bench gate applies (nothing per-call
+was removed).
+
+**C (registration unification) -- decisions made; conversion is its own
+validated chunk.** Two design questions resolved:
+
+- *RwLock vs CoW-Arc for runtime-insertable tables: CoW-Arc at SNAPSHOT
+  granularity (arc-swap-style), never per-lookup locking.* Measured
+  (dependency-free read-path microbench, 130-entry `(String,String,u32)`
+  keyed map, 50M lookups x3 passes, quiet box): baseline bare-`HashMap::get`
+  ~27.6 ns/lookup; per-lookup `RwLock<HashMap>` read-guard ~32.8 ns (+19%);
+  per-lookup `RwLock<Arc<HashMap>>.read().clone()` ~39.8 ns (+44%). The
+  tables today are ALREADY an immutable, lock-free `Arc<BifDispatch>` shared
+  across schedulers with no lock (`dreamvm-sched/environment.rs` L173/L188),
+  so the read path pays ZERO synchronization now. Per-lookup RwLock or
+  Arc-clone both REGRESS it; the only read-neutral way to admit runtime
+  insertions is to keep the per-lookup read a bare snapshot `get` and move
+  synchronization to a coarse WHOLE-SNAPSHOT swap at module-load (readers
+  finish on the old snapshot; the next slot picks up the new Arc). That is
+  CoW-Arc at table granularity -- the read path is unchanged, so the "dispatch
+  bench neutral" gate is met by construction (the hot read is untouched). Do
+  NOT add a per-lookup lock.
+- *Collision = loud boot error naming both origins.* The unified inventory
+  path enables real origin naming: each `ProcessBifRegistration` carries an
+  origin (`module_path!()` / `Location`), and table construction fails boot
+  loudly when two registrations claim one MFA, printing both origins (the
+  current `ProcessBifTable::insert` panics `duplicate ... {m}:{f}/{a}` but
+  names no origin -- last-writer-adjacent only because the static array order
+  is fixed). Constructed-input test: a deliberately-colliding registration
+  fails construction with both origins in the message.
+
+Corrected C surface (the brief's "bif-erlang x5 + bif-ssl x2" was a doc
+reference count, not the entry count): `PROCESS_BIF_REGISTRY` in
+`dreamvm-bif-erlang/process.rs` holds **57 entries**, of which **54 are
+macro-generated `bif_*_shim`** (auto-submittable once the macro emits for
+`wants_process`) and **3 are hand-written** (`shim_exit_2`,
+`shim_exit_signal_2`, `shim_exit_signal_3` -- need explicit submits carrying
+their array cost). `dreamvm-bif-ssl/tls.rs` holds **1 hand-written**
+(`shim_controlling_process_2`; its inner `_proc_inner` is NOT `#[bif]`).
+`dreamvm-sched/environment.rs` does `ProcessBifTable::new()` + one
+`extend_from` (ssl). An acceptance test reads the array directly
+(`dreamvm-acceptance/tests/multi_peer_remote_monitor.rs` L85/795) and must
+migrate to a table lookup. `dreamvm-interp` and `dreamvm/lib` are consumers,
+not registries.
+
+Home for the shared inventory type: `dreamvm-process` -- it owns
+`ProcessTable`, both `dreamvm-bif-erlang` and `dreamvm-bif-ssl` depend on it
+(bif-ssl cannot depend on bif-erlang, which is why bif-ssl clones the
+`ProcessBifEntry`/`ProcessBifFn` types today), and it already depends on
+`dreamvm-error` (`NativeOutcome`) + `dreamvm-term` (`Pid`/`Term`). It does
+NOT yet depend on `inventory` (add it). `dreamvm-error` cannot host it
+(`ProcessBifFn` names `ProcessTable`, above the error tier).
+
+Self-validating conversion recipe (de-risks the mechanical step): (1) add
+`ProcessBifRegistration` + `inventory::collect!` in `dreamvm-process`,
+`ProcessBifFn` canonical there; (2) macro emits
+`inventory::submit!{ ::dreamvm_process::ProcessBifRegistration { .. cost:
+<static-cost-token> .. } }` for `wants_process` (drop the suppression); (3)
+add a TRANSITIONAL test asserting the inventory-collected set == the current
+`PROCESS_BIF_REGISTRY` set by (MFA, cost) -- this AUTO-AUDITS all 54 entries
+for cost/MFA-key divergence (the one silent hazard: an array entry registered
+under a different MFA/cost than its `#[bif]` attribute); (4) only after that
+test is green, delete the array + the 3 hand-shims get explicit submits +
+migrate the acceptance test; (5) ssl submits its 1 shim, delete its parallel
+`ProcessBifEntry`/registry; (6) `ProcessBifTable::new` collects from
+`inventory::iter` with the loud two-origin collision; drop `extend_from` +
+the `environment.rs` call. Gate: `just gate` + full `cargo test --workspace`
++ unsafe-jit equivalence + `just acceptance` on a clean env (this touches the
+spawn/monitor/link/send dispatch spine -- per-crate green is necessary, not
+sufficient; the N=CPU-flip regression is the precedent). Because it changes
+the dispatch spine and needs the acceptance suite to converge, it lands as
+its own validated chunk, not bundled with an unrelated change.
 - **NIF-1 (M/L)** the boundary: `Env<'a>` facade (verbs-not-handles over the
   existing `BifProcess::Ctx` GAT; ambient term construction -- no `heap()`
   method; two-tier facade over the `ProcessImpl` / `ProcessBifCtx` disjoint
