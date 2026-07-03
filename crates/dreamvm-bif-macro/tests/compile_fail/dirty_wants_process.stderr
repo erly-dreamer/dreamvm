@@ -1,0 +1,25 @@
+error: #[bif(schedule = "dirty_*")] is incompatible with wants_process: a dirty closure crosses a thread boundary and cannot borrow the process/table -- it carries owned args + the cancel token only
+  --> tests/compile_fail/dirty_wants_process.rs:19:1
+   |
+19 | fn bif_compress(data: Vec<u8>, _token: CancelToken) -> Result<Term, Exception> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `dreamvm_error::Exception`
+ --> tests/compile_fail/dirty_wants_process.rs:7:5
+  |
+7 | use dreamvm_error::Exception;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `dreamvm_resources::cancel::CancelToken`
+ --> tests/compile_fail/dirty_wants_process.rs:8:5
+  |
+8 | use dreamvm_resources::cancel::CancelToken;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `dreamvm_term::Term`
+ --> tests/compile_fail/dirty_wants_process.rs:9:5
+  |
+9 | use dreamvm_term::Term;
+  |     ^^^^^^^^^^^^^^^^^^

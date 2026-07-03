@@ -39,6 +39,9 @@ fn compile_fail_tests() {
     t.compile_fail("tests/compile_fail/unknown_key.rs");
     t.compile_fail("tests/compile_fail/cost_arg0.rs");
     t.compile_fail("tests/compile_fail/cost_arg_out_of_range.rs");
+    // NIF-4 dirty-scheduler type discipline.
+    t.compile_fail("tests/compile_fail/dirty_borrowed_param.rs");
+    t.compile_fail("tests/compile_fail/dirty_wants_process.rs");
 }
 
 #[test]
@@ -51,4 +54,10 @@ fn wants_process_compile_pass() {
 fn non_process_compile_pass() {
     let t = trybuild::TestCases::new();
     t.pass("tests/compile_pass/non_process.rs");
+}
+
+#[test]
+fn dirty_compile_pass() {
+    let t = trybuild::TestCases::new();
+    t.pass("tests/compile_pass/dirty_bif.rs");
 }

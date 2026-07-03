@@ -1,0 +1,25 @@
+error: a dirty BIF (schedule = "dirty_*") argument must be an OWNED type (e.g. `Vec<u8>`, `String`, `i64`): the value is decoded via `dreamvm_nif::FromTerm` and moved onto the blocking pool, so a borrowed parameter cannot cross the thread boundary. Take the owned type instead.
+  --> tests/compile_fail/dirty_borrowed_param.rs:13:23
+   |
+13 | fn bif_compress(data: &[u8], _token: CancelToken) -> Result<Term, Exception> {
+   |                       ^^^^^
+
+warning: unused import: `dreamvm_error::Exception`
+ --> tests/compile_fail/dirty_borrowed_param.rs:8:5
+  |
+8 | use dreamvm_error::Exception;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `dreamvm_resources::cancel::CancelToken`
+ --> tests/compile_fail/dirty_borrowed_param.rs:9:5
+  |
+9 | use dreamvm_resources::cancel::CancelToken;
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+warning: unused import: `dreamvm_term::Term`
+  --> tests/compile_fail/dirty_borrowed_param.rs:10:5
+   |
+10 | use dreamvm_term::Term;
+   |     ^^^^^^^^^^^^^^^^^^

@@ -304,6 +304,31 @@ struct BifArgs {
     /// through to the inner function. See the crate-level doc for the full
     /// generated shape.
     wants_process: bool,
+    /// Dirty-scheduler class (NIF-4). `Normal` is the default in-scheduler BIF;
+    /// `DirtyCpu` / `DirtyIo` offload the body to the tokio blocking pool behind
+    /// a cancellable trap (see the crate-level "dirty BIF" doc). Currently the
+    /// codegen is identical for cpu vs io -- both `spawn_blocking` -- but the
+    /// class is carried so a future split (dedicated CPU vs IO pools) needs no
+    /// authoring change.
+    schedule: Schedule,
+}
+
+/// The scheduling class of a `#[bif]`, selected by the optional
+/// `schedule = "dirty_cpu" | "dirty_io"` attribute (NIF-4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Schedule {
+    /// Default: runs on the scheduler thread in the dispatch loop.
+    Normal,
+    /// Dirty-CPU: a long compute body offloaded to the blocking pool.
+    DirtyCpu,
+    /// Dirty-IO: a blocking-IO body offloaded to the blocking pool.
+    DirtyIo,
+}
+
+impl Schedule {
+    fn is_dirty(self) -> bool {
+        matches!(self, Schedule::DirtyCpu | Schedule::DirtyIo)
+    }
 }
 
 fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
@@ -315,6 +340,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
     let mut arity: Option<u32> = None;
     let mut cost: Option<CostExpr> = None;
     let mut wants_process: bool = false;
+    let mut schedule: Schedule = Schedule::Normal;
 
     for meta in &metas {
         match meta {
@@ -382,6 +408,27 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
                             ));
                         }
                     }
+                    "schedule" => {
+                        if let Lit::Str(s) = lit {
+                            schedule = match s.value().as_str() {
+                                "dirty_cpu" => Schedule::DirtyCpu,
+                                "dirty_io" => Schedule::DirtyIo,
+                                other => {
+                                    return Err(syn::Error::new_spanned(
+                                        lit,
+                                        format!(
+                                            "schedule must be \"dirty_cpu\" or \"dirty_io\", got {other:?}"
+                                        ),
+                                    ));
+                                }
+                            };
+                        } else {
+                            return Err(syn::Error::new_spanned(
+                                lit,
+                                "schedule must be a string literal (\"dirty_cpu\" or \"dirty_io\")",
+                            ));
+                        }
+                    }
                     other => {
                         return Err(syn::Error::new_spanned(
                             path,
@@ -430,6 +477,7 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
         arity,
         cost,
         wants_process,
+        schedule,
     })
 }
 
@@ -440,16 +488,37 @@ fn parse_bif_args(attr: TokenStream2) -> syn::Result<BifArgs> {
 fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> {
     let args = parse_bif_args(attr)?;
 
+    // A dirty BIF's body crosses a thread boundary (it runs on the tokio
+    // blocking pool). It cannot also be `wants_process`: the calling process and
+    // table are borrows that do not cross threads, and the whole point of the
+    // dirty class is that the closure carries owned data + the cancel token
+    // only, never `Env`. Reject the combination loudly rather than emit code
+    // that cannot compile with a confusing downstream error.
+    if args.schedule.is_dirty() && args.wants_process {
+        return Err(syn::Error::new_spanned(
+            &user_fn.sig,
+            "#[bif(schedule = \"dirty_*\")] is incompatible with wants_process: a dirty \
+             closure crosses a thread boundary and cannot borrow the process/table -- \
+             it carries owned args + the cancel token only",
+        ));
+    }
+
     // Validate arity against the Rust function's parameter count.
     //
     // `wants_process = true`: the Rust function has `arity + 2` parameters --
     // `caller: &Pid` prepended and `table: &mut ProcTable` appended. The
     // middle `arity` parameters are the Erlang-level arguments.
     //
+    // dirty (`schedule = "dirty_*"`): the Rust function has `arity + 1`
+    // parameters -- the `arity` Erlang arguments followed by a trailing
+    // `token: CancelToken` the body polls at checkpoints to bail on cancel.
+    //
     // Normal BIF: `arity` parameters exactly (the Erlang arguments).
     let param_count = user_fn.sig.inputs.len() as u32;
     let expected_param_count = if args.wants_process {
         args.arity + 2
+    } else if args.schedule.is_dirty() {
+        args.arity + 1
     } else {
         args.arity
     };
@@ -460,6 +529,12 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
                  (expected {} = arity + 2: caller + {} Erlang arg(s) + table)",
                 args.arity, param_count, expected_param_count, args.arity
             )
+        } else if args.schedule.is_dirty() {
+            format!(
+                "#[bif(arity = {}, schedule = \"dirty_*\")] but function has {} parameter(s) \
+                 (expected {} = arity + 1: {} Erlang arg(s) + a trailing token: CancelToken)",
+                args.arity, param_count, expected_param_count, args.arity
+            )
         } else {
             format!(
                 "#[bif(arity = {})] but function has {} parameter(s)",
@@ -467,6 +542,31 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             )
         };
         return Err(syn::Error::new_spanned(&user_fn.sig, msg));
+    }
+
+    // Dirty type discipline: the Erlang argument parameters must be OWNED. The
+    // closure captures them and moves them to the blocking pool, so a borrowed
+    // parameter (`&[u8]`, `&str`, `&T`) -- which aliases the input `Term`'s heap
+    // backing -- cannot cross the thread boundary (not `Send + 'static`, and a
+    // UAF risk once the killed process's heap reclaims). Reject references here
+    // with a clear, spanned error rather than let it surface as an opaque
+    // "closure is not Send" failure deep in the generated code. The trailing
+    // `token: CancelToken` parameter is exempt (it is owned).
+    if args.schedule.is_dirty() {
+        let erlang_arg_count = args.arity as usize;
+        for input in user_fn.sig.inputs.iter().take(erlang_arg_count) {
+            if let FnArg::Typed(pat_type) = input
+                && matches!(pat_type.ty.as_ref(), Type::Reference(_))
+            {
+                return Err(syn::Error::new_spanned(
+                    &pat_type.ty,
+                    "a dirty BIF (schedule = \"dirty_*\") argument must be an OWNED type \
+                     (e.g. `Vec<u8>`, `String`, `i64`): the value is decoded via \
+                     `dreamvm_nif::FromTerm` and moved onto the blocking pool, so a borrowed \
+                     parameter cannot cross the thread boundary. Take the owned type instead.",
+                ));
+            }
+        }
     }
 
     // Collect all parameter names (or synthesise argN for complex patterns).
@@ -486,25 +586,32 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         }
     }
 
-    // For `wants_process = true`, split param lists:
-    //   caller_name = all_param_names[0]
-    //   erlang_param_names = all_param_names[1..=arity]
-    //   table_name = all_param_names[arity + 1]
-    // For normal BIFs, all params are the Erlang params.
-    let (caller_name, erlang_param_names, table_name): (Option<Ident>, Vec<Ident>, Option<Ident>) =
-        if args.wants_process {
-            let caller = all_param_names[0].clone();
-            // Middle slice: indices 1..1+arity. Safe for arity=0 (empty slice).
-            let arity = args.arity as usize;
-            let erlang: Vec<Ident> = all_param_names[1..1 + arity].to_vec();
-            let table = all_param_names[1 + arity].clone();
-            (Some(caller), erlang, Some(table))
-        } else {
-            (None, all_param_names.clone(), None)
-        };
+    // Split param lists by BIF kind:
+    //   `wants_process`: caller = [0], erlang = [1..=arity], table = [arity+1].
+    //   dirty:           erlang = [0..arity], token = [arity].
+    //   normal:          all params are the Erlang params.
+    let arity_usize = args.arity as usize;
+    let (caller_name, erlang_param_names, table_name, token_name): (
+        Option<Ident>,
+        Vec<Ident>,
+        Option<Ident>,
+        Option<Ident>,
+    ) = if args.wants_process {
+        let caller = all_param_names[0].clone();
+        let erlang: Vec<Ident> = all_param_names[1..1 + arity_usize].to_vec();
+        let table = all_param_names[1 + arity_usize].clone();
+        (Some(caller), erlang, Some(table), None)
+    } else if args.schedule.is_dirty() {
+        let erlang: Vec<Ident> = all_param_names[..arity_usize].to_vec();
+        let token = all_param_names[arity_usize].clone();
+        (None, erlang, None, Some(token))
+    } else {
+        (None, all_param_names.clone(), None, None)
+    };
 
     // Collect parameter types for the cost function signature.
-    // For `wants_process`, cost only sees the middle `arity` params.
+    // For `wants_process`, cost only sees the middle `arity` params; for dirty,
+    // the leading `arity` params (the token trails).
     let all_param_types: Vec<&Type> = user_fn
         .sig
         .inputs
@@ -516,8 +623,9 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         .collect();
 
     let erlang_param_types: Vec<&Type> = if args.wants_process {
-        let arity = args.arity as usize;
-        all_param_types[1..1 + arity].to_vec()
+        all_param_types[1..1 + arity_usize].to_vec()
+    } else if args.schedule.is_dirty() {
+        all_param_types[..arity_usize].to_vec()
     } else {
         all_param_types.clone()
     };
@@ -548,7 +656,10 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     // (`is_bif_return`) cannot carry `Trap`/`ApplyFunCall` through a `-> Term`
     // signature, so it gets NO fast entry (it dispatches through the full shim);
     // this is what removes the old pool-wrapper panic-on-Trap/ApplyFunCall arms.
-    let wrapper_fn = if is_native_outcome {
+    let wrapper_fn = if is_native_outcome || args.schedule.is_dirty() {
+        // A dirty BIF returns `Trap` from its shim (like a trapping BIF), so it
+        // cannot carry the outcome through a bare-`Term` fast wrapper. No fast
+        // entry -- it always dispatches through the full shim.
         quote! {}
     } else if args.wants_process {
         let caller = caller_name
@@ -607,25 +718,38 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         pub const #arity_const: u32 = #arity_val;
     };
 
-    // Per-registry shim: a thin `&[Term] -> Result<Term, Exception>` (normal)
-    // or `(&Pid, &[Term], &mut TABLE) -> Result<Term, Exception>` (wants_process)
-    // wrapper that asserts arity, clones args out of the slice and calls the
-    // inner function. Used by `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY` so each
-    // entry no longer needs a hand-written sibling -- the `#[bif]` macro is
-    // now the single authoring surface for the whole MFA wiring.
-    let shim_fn = build_shim_fn(
-        &shim_name,
-        &inner_name,
-        args.wants_process,
-        caller_name.as_ref(),
-        &erlang_param_names,
-        table_name.as_ref(),
-        all_param_types.last().map(|v| &**v),
-        all_param_types.first().map(|v| &**v),
-        args.arity,
-        is_result,
-        is_native_outcome,
-    );
+    // Per-registry shim: a thin `&[Term] -> NativeOutcome` (normal / dirty) or
+    // `(&Pid, &[Term], &mut TABLE) -> NativeOutcome` (wants_process) wrapper.
+    // Used by `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY` so each entry no longer
+    // needs a hand-written sibling -- the `#[bif]` macro is the single authoring
+    // surface for the whole MFA wiring. A dirty BIF gets a distinct shim that
+    // decodes owned args, offloads to the blocking pool, and returns a
+    // cancellable `Trap`.
+    let shim_fn = if args.schedule.is_dirty() {
+        build_dirty_shim_fn(
+            &shim_name,
+            &inner_name,
+            &erlang_param_names,
+            &erlang_param_types,
+            token_name.as_ref().expect("dirty guarantees a token param"),
+            args.arity,
+            is_result,
+        )
+    } else {
+        build_shim_fn(
+            &shim_name,
+            &inner_name,
+            args.wants_process,
+            caller_name.as_ref(),
+            &erlang_param_names,
+            table_name.as_ref(),
+            all_param_types.last().map(|v| &**v),
+            all_param_types.first().map(|v| &**v),
+            args.arity,
+            is_result,
+            is_native_outcome,
+        )
+    };
 
     // Inventory registration. Both arms emit an `inventory::submit!` so the
     // dispatch tables build from collected registrations, not hand-curated
@@ -883,6 +1007,179 @@ fn build_shim_fn(
                     stringify!(#shim_name),
                 );
                 #inner_call
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dirty-scheduler shim (`schedule = "dirty_cpu" | "dirty_io"`, NIF-4)
+// ---------------------------------------------------------------------------
+
+/// Build the registry shim for a dirty BIF.
+///
+/// A dirty BIF offloads its body to the tokio blocking pool behind a
+/// cancellable trap. The generated shim:
+///
+/// 1. Decodes each Erlang argument to its declared OWNED type via
+///    [`dreamvm_nif::FromTerm`] **on the scheduler thread**, before any thread
+///    handoff. A decode failure short-circuits to `error:badarg`. Owned values
+///    (`Vec<u8>`, `String`, `i64`, ...) are `Send + 'static`, so they can cross
+///    the thread boundary safely; borrowed parameters are rejected at
+///    macro-expansion (they alias the input `Term`'s heap backing and cannot
+///    cross threads).
+/// 2. Under a scheduler slot (`owning_pid_attribution()` is `Some`): runs the
+///    inner function on `spawn_blocking`, moving the owned args + a
+///    [`CancelToken`] clone into the closure, and returns `NativeOutcome::Trap`.
+///    The trap future owns a [`CancelOnDrop`] guard constructed OUTSIDE the
+///    async block (captured at creation) so a kill that drops `pending_trap`
+///    before the future is ever polled still cancels the token -- the same
+///    correctness invariant as `dreamvm-bif-file::trap::trap_io_cancellable`. A
+///    `JoinError` (the closure panicked) surfaces as `error:rust_panic`.
+/// 3. Off the scheduler (unit tests): runs the inner function synchronously with
+///    a never-cancelled token and returns its result directly.
+///
+/// The inner function is `fn(<owned args...>, token: CancelToken) -> R` where
+/// `R` is `Term` or `Result<Term, Exception>`. The consumer crate must depend on
+/// `dreamvm-nif`, `dreamvm-resources`, `dreamvm-error`, and `tokio` (the shim
+/// references them by absolute path, macro-generated, so a source grep will not
+/// surface the need).
+fn build_dirty_shim_fn(
+    shim_name: &Ident,
+    inner_name: &Ident,
+    erlang_param_names: &[Ident],
+    erlang_param_types: &[&Type],
+    token_name: &Ident,
+    arity: u32,
+    is_result: bool,
+) -> TokenStream2 {
+    // Owned-arg decode, on the scheduler thread. The `#ty` annotation drives
+    // `FromTerm` impl selection; `TermError` folds to `error:badarg` via
+    // `From<TermError> for Exception`.
+    let arg_decodes: Vec<TokenStream2> = erlang_param_names
+        .iter()
+        .zip(erlang_param_types.iter())
+        .enumerate()
+        .map(|(i, (name, ty))| {
+            quote! {
+                let #name: #ty = match ::dreamvm_nif::FromTerm::from_term(&args[#i]) {
+                    ::std::result::Result::Ok(__v) => __v,
+                    ::std::result::Result::Err(__e) => {
+                        return ::dreamvm_error::NativeOutcome::Except(
+                            ::core::convert::Into::into(__e),
+                        );
+                    }
+                };
+            }
+        })
+        .collect();
+
+    // The inner call in the spawn_blocking closure, normalised to
+    // `Result<Term, Exception>` so the trap future has one output type.
+    let spawn_call = if is_result {
+        quote! { #inner_name( #( #erlang_param_names, )* __closure_token ) }
+    } else {
+        quote! {
+            ::std::result::Result::<::dreamvm_term::Term, ::dreamvm_error::Exception>::Ok(
+                #inner_name( #( #erlang_param_names, )* __closure_token )
+            )
+        }
+    };
+
+    // The synchronous (off-scheduler) inner call, folded to `NativeOutcome`.
+    let sync_outcome = if is_result {
+        quote! {
+            match #inner_name( #( #erlang_param_names, )* #token_name ) {
+                ::std::result::Result::Ok(__t) => ::dreamvm_error::NativeOutcome::Return(__t),
+                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+            }
+        }
+    } else {
+        quote! {
+            ::dreamvm_error::NativeOutcome::Return(
+                #inner_name( #( #erlang_param_names, )* #token_name )
+            )
+        }
+    };
+
+    // `error:rust_panic` for a panicking dirty closure (surfaced via JoinError),
+    // mirroring the pool wrapper's panic isolation. Inline: proc-macro crates
+    // cannot export runtime helpers.
+    let rust_panic_exc = quote! {
+        {
+            use ::std::sync::OnceLock;
+            static RUST_PANIC_ATOM: OnceLock<::erly_symbols::Atom> = OnceLock::new();
+            let __atom = RUST_PANIC_ATOM
+                .get_or_init(|| {
+                    ::erly_symbols::Atom::from_utf8(b"rust_panic")
+                        .expect("rust_panic is a valid ASCII atom")
+                })
+                .clone();
+            ::dreamvm_error::Exception::error(::dreamvm_term::Term::atom(__atom))
+        }
+    };
+
+    quote! {
+        /// Per-registry shim (generated by `#[bif(schedule = "dirty_*")]`).
+        ///
+        /// Decodes owned arguments, then either offloads to the blocking pool
+        /// behind a cancellable [`NativeOutcome::Trap`] (under a scheduler slot)
+        /// or runs synchronously (off-slot). See `build_dirty_shim_fn`.
+        #[doc(hidden)]
+        pub fn #shim_name(
+            args: &[::dreamvm_term::Term],
+        ) -> ::dreamvm_error::NativeOutcome {
+            debug_assert_eq!(
+                args.len(),
+                #arity as usize,
+                "dirty BIF {} called with wrong argument count",
+                stringify!(#shim_name),
+            );
+
+            #(#arg_decodes)*
+
+            // Gate the trap on BOTH a live tokio runtime AND a scheduler slot.
+            // The interp runs in two modes: daemon-under-tokio (real runtime ->
+            // trap) and a SYNCHRONOUS no-runtime mode (escript / dream_erl /
+            // epp), where attribution is ALSO `Some` but `Handle::current()`
+            // would panic. Gate on `try_current()` first; run synchronously in
+            // the no-runtime mode (and in unit tests, which have no attribution).
+            match ::tokio::runtime::Handle::try_current() {
+                ::std::result::Result::Ok(__handle)
+                    if ::dreamvm_resources::async_bif::owning_pid_attribution().is_some() =>
+                {
+                    let __token = ::dreamvm_resources::cancel::CancelToken::new();
+                    let __closure_token = __token.clone();
+                    let __join_handle = __handle.spawn_blocking(move || #spawn_call);
+                    // Guard OUTSIDE the async block: captured at future creation,
+                    // so a kill that drops the trap before it is ever polled
+                    // still cancels the token.
+                    let __guard = ::dreamvm_resources::cancel::CancelOnDrop::new(__token);
+                    let __trap: ::std::pin::Pin<
+                        ::std::boxed::Box<
+                            dyn ::std::future::Future<
+                                    Output = ::std::result::Result<
+                                        ::dreamvm_term::Term,
+                                        ::dreamvm_error::Exception,
+                                    >,
+                                > + ::core::marker::Send
+                                + 'static,
+                        >,
+                    > = ::std::boxed::Box::pin(async move {
+                        let _guard = __guard;
+                        match __join_handle.await {
+                            ::std::result::Result::Ok(__r) => __r,
+                            ::std::result::Result::Err(_) => {
+                                ::std::result::Result::Err(#rust_panic_exc)
+                            }
+                        }
+                    });
+                    ::dreamvm_error::NativeOutcome::Trap(__trap)
+                }
+                _ => {
+                    let #token_name = ::dreamvm_resources::cancel::CancelToken::never();
+                    #sync_outcome
+                }
             }
         }
     }

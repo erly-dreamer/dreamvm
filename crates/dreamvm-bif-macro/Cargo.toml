@@ -33,6 +33,14 @@ inventory = { workspace = true }
 # proc-macro crate).
 dreamvm-process = { path = "../dreamvm-process" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+# The dirty-scheduler (`schedule = "dirty_*"`) expansion references
+# `dreamvm_nif::FromTerm` (owned-arg decode), `dreamvm_resources::cancel`
+# (CancelToken/CancelOnDrop + owning_pid_attribution), and `tokio`
+# (spawn_blocking / Handle) by absolute path, so the dirty compile_pass fixture
+# needs them the same way a real dirty-BIF consumer crate does.
+dreamvm-nif = { path = "../dreamvm-nif" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+tokio = { workspace = true }
 
 [lints]
 workspace = true
