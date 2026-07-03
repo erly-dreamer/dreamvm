@@ -10,17 +10,22 @@
 //! (cited to OTP source) rather than merely asserting two substrates *agree*, a
 //! shared regression fails the battery too, not only a divergence.
 //!
-//! The battery is split into two tiers:
+//! The battery is split into three tiers:
 //!
 //! - [`run_identity`] -- identity / liveness / registry ops, observed through
 //!   return values. Every substrate runs it, including the no-delivery
 //!   [`StubSubstrate`](crate::StubSubstrate).
 //! - the signal tier (exit / link / monitor / terminate), observed through
 //!   mailbox delivery -- real substrates only.
+//! - [`run_timers`] -- the timer contract, observed through return values (like
+//!   the identity tier). Every substrate runs it: the real nodes report
+//!   [`TimerError::Unsupported`], the timer-capable stub proves the supported
+//!   path. Delivery / cancel-timing semantics live in `tests/timer_delivery.rs`.
 
 use erly_etf::Term;
 use erly_node_substrate::{
-    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    GenCallEnvelope, GenCallTag, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions,
+    SpawnResponse, TimerError,
 };
 use erly_symbols::{Atom, MonitorTarget, NodeName, Pid, Ref};
 
@@ -259,11 +264,74 @@ pub fn run_signals<C: ConformanceSubject>(subject: &mut C) {
     reply_spawn_request_returns_ok(subject);
 }
 
-/// The full battery: identity tier then signal tier. The entry point a real
-/// substrate's `tests/conformance.rs` calls.
+/// Timer-contract conformance, observed through **return values** so every
+/// substrate runs it regardless of its delivery model -- like [`run_identity`],
+/// and for the same reason: the one erly substrate that hosts a timer engine is
+/// the [`StubSubstrate`](crate::StubSubstrate) (op-log delivery), while the real
+/// nodes host no wheel and report [`TimerError::Unsupported`]. Full delivery /
+/// cancel / cancel-after-fire semantics -- which need to advance a clock and
+/// read a mailbox -- are exercised against the stub reference directly in
+/// `tests/timer_delivery.rs`.
+pub fn run_timers<C: ConformanceSubject>(subject: &mut C) {
+    timer_ops_report_support_consistently(subject);
+}
+
+/// A substrate is timer-capable on **both** ops or **neither** -- never half.
+///
+/// Tolerant of unsupported substrates (the required conformance property): a
+/// node with no wheel reports [`TimerError::Unsupported`] on `start_timer` and
+/// on `cancel_timer` alike, and the scenario asserts exactly that. A substrate
+/// that *does* arm a timer must then cancel it (still-armed -> `Some(remaining)`)
+/// and answer `None` -- never `Unsupported` -- for an unknown ref (OTP
+/// `cancel_timer` `false`), proving support is not partial.
+pub fn timer_ops_report_support_consistently<C: ConformanceSubject>(subject: &mut C) {
+    let s = subject.substrate();
+    let (owner, _ob) = s.spawn_local(SpawnOptions::default()).expect("spawn owner");
+    let (dest, _db) = s.spawn_local(SpawnOptions::default()).expect("spawn dest");
+
+    match s.start_timer(owner.clone(), dest, 1_000, reason("wake"), true) {
+        Err(TimerError::Unsupported) => {
+            // No wheel: cancel must report Unsupported too, never a stray Ok.
+            let some_ref = s.local_ref();
+            match s.cancel_timer(owner, &some_ref) {
+                Err(TimerError::Unsupported) => {}
+                other => panic!(
+                    "start_timer was Unsupported but cancel_timer answered {other:?}; \
+                     a substrate must not half-support timers"
+                ),
+            }
+        }
+        Ok(tref) => {
+            // Proven support: the just-armed timer cancels with remaining ms,
+            // and an unknown ref reads None (OTP false), not Unsupported.
+            let remaining = s
+                .cancel_timer(owner.clone(), &tref)
+                .expect("a timer-capable substrate must not report Unsupported once it armed one");
+            assert!(
+                remaining.is_some(),
+                "cancelling a still-armed timer returns Some(remaining_ms)"
+            );
+            let unknown = s.local_ref();
+            let missing = s
+                .cancel_timer(owner, &unknown)
+                .expect("cancel on a timer-capable substrate must not report Unsupported");
+            assert_eq!(
+                missing, None,
+                "cancelling an unknown ref returns None (OTP cancel_timer false)"
+            );
+        }
+        Err(TimerError::Substrate(e)) => {
+            panic!("start_timer failed with a substrate error during conformance: {e}")
+        }
+    }
+}
+
+/// The full battery: identity tier, signal tier, then the timer contract. The
+/// entry point a real substrate's `tests/conformance.rs` calls.
 pub fn run_all<C: ConformanceSubject>(subject: &mut C) {
     run_identity(subject);
     run_signals(subject);
+    run_timers(subject);
 }
 
 /// `terminate_local` fires `DOWN(normal)` to a monitoring process: a process

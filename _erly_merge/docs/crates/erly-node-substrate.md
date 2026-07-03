@@ -188,6 +188,20 @@ API in `docs/crates/erly-node-blocking.md`):
     returns a typed error, and is never driven with a `get_until` request. The
     re-delivery wire shape `{'$file_io_apply_result', Token, Result}` is built by
     `erly-file-host-core`'s `apply_result_message` so every substrate agrees.
+  - `start_timer(&mut self, owner: Pid, dest: Pid, after_ms: u64, msg: Term,
+    wrapped: bool) -> Result<Ref, TimerError<Self::Error>>` and
+    `cancel_timer(&mut self, owner: Pid, r: &Ref) -> Result<Option<u64>,
+    TimerError<Self::Error>>` -- the timer contract. A fired timer delivers as
+    an **ordinary `SubstrateEvent::Message`** (`{timeout, Ref, Msg}` when
+    `wrapped`, the bare `Msg` otherwise), NOT a new event variant -- one
+    delivery channel, no special case, so the trait stays sans-io and the wheel
+    + monotonic clock live entirely substrate-side. `cancel_timer` returns the
+    milliseconds left, or `None` when the timer had already fired / been
+    cancelled / never existed -- OTP `erlang:cancel_timer/1`'s `false`
+    (`erts/emulator/beam/erl_hl_timer.c` `return_info`: `am_false` iff
+    `time_left < 0`). Both are **default-implemented** to
+    `TimerError::Unsupported`, so a substrate with no wheel inherits them
+    unchanged; see the [timer design note](#timers-two-ops-no-event-variant-default-unsupported).
 
 - **The `SubstrateEvent` delivery model (as a contract, not a `recv`).**
   The host consumes events the *driver feeds in*: `Message(Term)`,
@@ -429,6 +443,61 @@ owning thread (the `Send` `GenCallEnvelope` for a gen_call, or a spawn-request
 ref) which replies via the `&mut self` op. No `Send + Sync` node reply handle is
 needed -- the ADR-0023 `NodeReplyHandle` mechanism was superseded by the event
 model (ADR 0035).
+
+### Timers: two ops, no event variant, default-unsupported
+
+The timer surface adds exactly **two** ops and **zero** new
+`SubstrateEvent` variants. The design turns on three decisions:
+
+- **A fired timer is an ordinary message.** It reaches the destination
+  through the same `SubstrateEvent::Message` seam that already carries
+  `!` and gen_call traffic -- `{timeout, Ref, Msg}` for a
+  `start_timer`-shaped (`wrapped`) timer, the bare `Msg` for a
+  `send_after`-shaped one. No `SubstrateEvent::TimerFired`: one delivery
+  channel, no special case, and the trait stays sans-io because the wheel
+  and the monotonic clock live entirely substrate-side. The trait only
+  **names** the contract; it owns no engine (DREAM already ships a
+  complete per-scheduler `TimerWheel`, and the two ops travel its
+  existing `HostOp` push/drain path to the owner's home-scheduler wheel).
+
+- **Both ops are default-implemented to `TimerError::Unsupported`.**
+  Unlike the other fallible ops, the timer ops return
+  `TimerError<Self::Error>`, not `Self::Error` directly. The reason is
+  mechanical: a **default** trait method cannot mint a `Self::Error`
+  value (the associated type is opaque to the trait), so the "no engine"
+  arm lives in a small wrapper -- `TimerError::Unsupported` -- that every
+  substrate's error composes into for free, while a substrate that *does*
+  host a wheel surfaces its own failures through `TimerError::Substrate`.
+  This is a deliberate departure from `request_apply` (a *required* op
+  where each non-VM impl hand-returns its own `ApplyUnsupported` variant):
+  timers land as an **additive amendment**, so a default keeps every
+  existing impl -- `erly-node-blocking`, `erly-node-tokio`, the
+  conformance stub, and DREAM's `DreamSubstrateTx` -- compiling
+  unmodified. Errors-as-values at the boundary: a consumer that needs
+  timers probes `is_unsupported()` and falls back rather than crashing.
+
+- **`cancel_timer`'s read-back follows OTP.** `Some(remaining_ms)` for a
+  still-armed timer, `None` when it had already fired / been cancelled /
+  never existed -- OTP `erlang:cancel_timer/1`'s single `false`
+  (`erts/emulator/beam/erl_hl_timer.c` `return_info` returns `am_false`
+  iff `time_left < 0`). `None` is therefore both the
+  "cancelled-after-fire" and the "unknown-ref" answer.
+
+The conformance battery's `run_timers` scenario
+(`timer_ops_report_support_consistently`) asserts the cross-substrate
+contract through return values -- a substrate is timer-capable on both
+ops or neither -- and tolerates unsupported substrates (the real nodes
+report `Unsupported`; the timer-capable stub reference proves the
+supported path). The delivery / cancel-timing / cancel-after-fire
+semantics are exercised against the stub's deterministic wheel in
+`erly-node-substrate-conformance`'s `tests/timer_delivery.rs`.
+
+**Follow-on (NOT this lane):** the `erly-genserver-core` consumer half --
+wiring `{noreply, State, Timeout}` and `gen_server:call` timeouts onto
+these two ops (arm a wrapped timer to self on return, cancel on the next
+delivered event, filter a stale timeout message by ref). Observable
+semantics match OTP's receive-after formulation; the fidelity note (OTP's
+form consumes no ref) belongs to that wiring ticket, not this seam.
 
 ### Relationship to `erly-node-blocking`'s public surface
 

@@ -37,13 +37,13 @@ pub use battery::{
     register_dead_pid_fails, register_non_local_pid_fails, register_pid_with_existing_name_fails,
     register_undefined_name_fails, register_whereis_unregister_round_trip,
     remote_pid_classifies_not_local_but_alive, reply_gen_call_returns_ok,
-    reply_spawn_request_returns_ok, run_all, run_identity, run_signals,
+    reply_spawn_request_returns_ok, run_all, run_identity, run_signals, run_timers,
     send_to_alias_ref_records_attempt, send_to_local_pid_delivers_message,
     send_to_registered_name_delivers_to_pid, send_to_remote_name_records_attempt,
     send_to_remote_pid_records_attempt, send_to_unregistered_name_fails,
     spawn_local_named_atomically_registers, spawn_local_named_name_collision_returns_error,
     stale_incarnation_classifies_not_local, terminate_local_marks_pid_dead,
-    trap_exit_delivers_signal, unlink_stops_propagation,
+    timer_ops_report_support_consistently, trap_exit_delivers_signal, unlink_stops_propagation,
 };
 pub use host::{EchoHost, EchoObservation};
 pub use observe::{DownTarget, Observed};

@@ -5,6 +5,7 @@ use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 use crate::options::SpawnOptions;
 use crate::spawn::SpawnResponse;
+use crate::timer::TimerError;
 use crate::value_types::{GenCallEnvelope, LinkTarget, SendTarget};
 
 /// The seam the OTP-service host crates target instead of a concrete
@@ -231,4 +232,68 @@ pub trait NodeSubstrate {
         function: Atom,
         args: Vec<Term>,
     ) -> Result<(), Self::Error>;
+
+    /// Arm a timer owned by `owner` that fires after `after_ms` milliseconds,
+    /// delivering `msg` to `dest` as an **ordinary message**, and return the
+    /// timer ref.
+    ///
+    /// # No new event variant
+    ///
+    /// A fired timer is **not** a distinct [`SubstrateEvent`](crate::SubstrateEvent):
+    /// it reaches the destination as a normal
+    /// [`SubstrateEvent::Message`](crate::SubstrateEvent::Message), the same seam
+    /// that already carries `!` and gen_call traffic. When `wrapped` is `true`
+    /// the delivered term is `{timeout, Ref, Msg}` (the `erlang:start_timer/3`
+    /// shape); when `false` it is the bare `Msg` (the `erlang:send_after/3`
+    /// shape). One delivery channel, no special case -- which keeps the trait
+    /// sans-io: the wheel and the monotonic clock live entirely substrate-side.
+    ///
+    /// # Engine is substrate-side
+    ///
+    /// The trait only **names** the contract; it owns no wheel. A substrate that
+    /// hosts a timer engine (DREAM's per-scheduler wheel) overrides this; every
+    /// other substrate inherits the default, which reports
+    /// [`TimerError::Unsupported`] -- so an existing impl compiles unchanged and
+    /// a consumer that needs timers detects the unsupported case and falls back.
+    /// See [`TimerError`].
+    ///
+    /// Arm-time rules carried over from the engine (restated as contract):
+    /// `dest` is a **local** pid; the message term is detached off-heap at arm
+    /// so it outlives the caller's GC. The registered-name / remote-pid and
+    /// async/info option matrix is BIF-visible surface that stays above this
+    /// seam; native callers use the direct return.
+    fn start_timer(
+        &mut self,
+        owner: Pid,
+        dest: Pid,
+        after_ms: u64,
+        msg: Term,
+        wrapped: bool,
+    ) -> Result<Ref, TimerError<Self::Error>> {
+        let _ = (owner, dest, after_ms, msg, wrapped);
+        Err(TimerError::Unsupported)
+    }
+
+    /// Cancel the timer `r` owned by `owner`, returning the number of
+    /// milliseconds that were left until it would have fired, or `None` if it
+    /// could not be cancelled.
+    ///
+    /// The read-back value follows `erlang:cancel_timer/1`
+    /// (`erts/emulator/beam/erl_hl_timer.c`, `return_info`): the remaining time
+    /// in milliseconds for a still-active timer, or `false` -- here `None` --
+    /// when `time_left < 0`, i.e. the timer had already fired, was already
+    /// cancelled, or never existed. `None` is therefore both the
+    /// "cancelled-after-fire" and the "unknown-ref" answer, matching OTP's
+    /// single `false`.
+    ///
+    /// Default-implemented to [`TimerError::Unsupported`] on a substrate with no
+    /// timer engine, symmetric with [`start_timer`](Self::start_timer).
+    fn cancel_timer(
+        &mut self,
+        owner: Pid,
+        r: &Ref,
+    ) -> Result<Option<u64>, TimerError<Self::Error>> {
+        let _ = (owner, r);
+        Err(TimerError::Unsupported)
+    }
 }

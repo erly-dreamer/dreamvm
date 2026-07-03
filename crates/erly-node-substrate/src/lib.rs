@@ -5,9 +5,16 @@
 //! target instead of a concrete `&mut Node`. It is *sans-io applied to the
 //! process substrate*: the trait exposes only the **non-blocking** operations
 //! the host logic performs (spawn, send, monitor, link, exit, register,
-//! reply); **all waiting is driver-supplied**. The consumer polls its own
-//! substrate and feeds the resulting [`SubstrateEvent`]s into the host. The
-//! trait carries no `recv`, no `poll(timeout)`, no `await`.
+//! reply, arm/cancel a timer); **all waiting is driver-supplied**. The consumer
+//! polls its own substrate and feeds the resulting [`SubstrateEvent`]s into the
+//! host. The trait carries no `recv`, no `poll(timeout)`, no `await`.
+//!
+//! Timers add **no** event variant: a fired timer arrives as an ordinary
+//! [`SubstrateEvent::Message`] through the existing delivery seam, and the two
+//! ops ([`NodeSubstrate::start_timer`] / [`NodeSubstrate::cancel_timer`]) are
+//! default-implemented to [`TimerError::Unsupported`] so a substrate with no
+//! wheel inherits them unchanged (the engine is substrate-side; the trait only
+//! names the contract).
 //!
 //! Three runtime shapes implement it from one synchronous definition:
 //!
@@ -34,6 +41,7 @@ mod options;
 mod spawn;
 mod substrate;
 mod system;
+mod timer;
 mod value_types;
 
 pub use event::{MonitorDownTarget, SubstrateEvent, try_from_down_object};
@@ -45,6 +53,7 @@ pub use system::{
     DebugCmd, LogCmd, LogToFileCmd, StatsCmd, SystemMessage, SystemMessageEnvelope,
     classify_system_message, try_decode_system_message,
 };
+pub use timer::TimerError;
 pub use value_types::{
     GenCallEnvelope, GenCallTag, LinkTarget, SendTarget, monitor_target_to_down_target,
     monitor_target_to_term, try_strip_gen_cast,

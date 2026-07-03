@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use erly_etf::Term;
 use erly_node_substrate::{
-    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse,
+    GenCallEnvelope, LinkTarget, NodeSubstrate, SendTarget, SpawnOptions, SpawnResponse, TimerError,
 };
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
@@ -160,6 +160,27 @@ pub struct StubSubstrate {
     /// `monitor`). Keyed by target pid; the most recent `monitor` call wins.
     monitors: HashMap<Pid, Ref>,
     log: StubOpLog,
+    /// The deterministic timer engine: a monotonic millisecond clock and the
+    /// set of armed timers. A no-wall-clock stand-in for DREAM's per-scheduler
+    /// wheel, driven by [`advance_clock`](StubSubstrate::advance_clock) so timer
+    /// conformance is a fast, deterministic unit test (no sleeps -- slow tests =
+    /// slow code). The stub is the erly-side *reference* substrate for the timer
+    /// contract: the real nodes host no wheel and inherit the trait's
+    /// unsupported default.
+    clock_ms: u64,
+    timers: Vec<ArmedTimer>,
+}
+
+/// One armed timer in the stub's toy wheel.
+struct ArmedTimer {
+    ref_: Ref,
+    dest: Pid,
+    /// Absolute deadline on the stub's monotonic `clock_ms` epoch.
+    deadline_ms: u64,
+    msg: Term,
+    /// `true` -> deliver `{timeout, Ref, Msg}` (start_timer shape); `false` ->
+    /// deliver the bare `Msg` (send_after shape).
+    wrapped: bool,
 }
 
 impl StubSubstrate {
@@ -173,6 +194,48 @@ impl StubSubstrate {
             live: HashSet::new(),
             monitors: HashMap::new(),
             log: StubOpLog::default(),
+            clock_ms: 0,
+            timers: Vec::new(),
+        }
+    }
+
+    /// Advance the stub's monotonic clock by `ms` and fire every timer whose
+    /// deadline has now passed, delivering each as an **ordinary message** (a
+    /// recorded `send`) -- proving the "no new event variant" contract: a fired
+    /// timer travels the same delivery seam as `!`. Fires in deadline order
+    /// (arm order breaks ties), matching a real wheel. The DREAM-shaped analogue
+    /// of a scheduler tick draining the wheel; here it is explicit so timer
+    /// conformance stays deterministic without wall-clock sleeps.
+    pub fn advance_clock(&mut self, ms: u64) {
+        self.clock_ms = self.clock_ms.saturating_add(ms);
+        let now = self.clock_ms;
+
+        // Stable partition: due timers out (in insertion order), the rest stay
+        // armed. `sort_by_key` on a stable sort keeps arm order within a deadline.
+        let mut due: Vec<ArmedTimer> = Vec::new();
+        let mut still_armed: Vec<ArmedTimer> = Vec::new();
+        for t in self.timers.drain(..) {
+            if t.deadline_ms <= now {
+                due.push(t);
+            } else {
+                still_armed.push(t);
+            }
+        }
+        self.timers = still_armed;
+        due.sort_by_key(|t| t.deadline_ms);
+
+        for t in due {
+            let delivered = if t.wrapped {
+                Term::Tuple(vec![
+                    Term::Atom(Atom::known("timeout")),
+                    Term::Reference(t.ref_.clone()),
+                    t.msg,
+                ])
+            } else {
+                t.msg
+            };
+            // Deliver through the same recorded `send` path `!` uses.
+            let _ = self.send(SendTarget::LocalPid(t.dest), delivered);
         }
     }
 
@@ -406,6 +469,48 @@ impl NodeSubstrate for StubSubstrate {
             args,
         });
         Ok(())
+    }
+
+    fn start_timer(
+        &mut self,
+        _owner: Pid,
+        dest: Pid,
+        after_ms: u64,
+        msg: Term,
+        wrapped: bool,
+    ) -> Result<Ref, TimerError<Self::Error>> {
+        // The stub hosts a toy wheel, so it overrides the trait's unsupported
+        // default: arm the timer on the deterministic clock and hand back a
+        // fresh ref. `owner` carries no bookkeeping in the toy engine -- `dest`
+        // is the delivery target.
+        let ref_ = self.alloc_ref();
+        self.timers.push(ArmedTimer {
+            ref_: ref_.clone(),
+            dest,
+            deadline_ms: self.clock_ms.saturating_add(after_ms),
+            msg,
+            wrapped,
+        });
+        Ok(ref_)
+    }
+
+    fn cancel_timer(
+        &mut self,
+        _owner: Pid,
+        r: &Ref,
+    ) -> Result<Option<u64>, TimerError<Self::Error>> {
+        // OTP `erlang:cancel_timer/1` (`erl_hl_timer.c` `return_info`): the
+        // milliseconds left for a still-armed timer, or `false` (here `None`)
+        // when it had already fired, been cancelled, or never existed. A fired
+        // timer is no longer in `timers` (advance_clock drained it), so a
+        // cancel-after-fire falls through to `None` -- the same answer as an
+        // unknown ref, matching OTP's single `false`.
+        if let Some(idx) = self.timers.iter().position(|t| &t.ref_ == r) {
+            let t = self.timers.remove(idx);
+            Ok(Some(t.deadline_ms.saturating_sub(self.clock_ms)))
+        } else {
+            Ok(None)
+        }
     }
 }
 

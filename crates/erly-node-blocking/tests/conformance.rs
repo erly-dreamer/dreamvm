@@ -287,3 +287,15 @@ fn reply_gen_call_returns_ok() {
 fn reply_spawn_request_returns_ok() {
     with_node(erly_node_substrate_conformance::reply_spawn_request_returns_ok);
 }
+
+// ---------------------------------------------------------------------------
+// Timer tier
+// ---------------------------------------------------------------------------
+
+/// The blocking node hosts no timer wheel, so it inherits the trait's
+/// unsupported default: this scenario asserts both timer ops report
+/// `TimerError::Unsupported` (the tolerant path of the cross-substrate contract).
+#[test]
+fn timer_ops_report_support_consistently() {
+    with_node(erly_node_substrate_conformance::timer_ops_report_support_consistently);
+}

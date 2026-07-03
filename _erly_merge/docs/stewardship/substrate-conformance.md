@@ -55,11 +55,12 @@ the mailbox got*.
 4. The test passes on the project's preflight matrix.
 
 The `StubSubstrate` test double in
-`erly-node-substrate-conformance` runs `run_identity` as a
-sanity check for the battery itself; real substrates run
-`run_all`. Adding a new battery scenario is part of the
-substrate's contract, not a substrate-specific concern: it
-lands in the battery crate, and every conforming substrate
+`erly-node-substrate-conformance` runs `run_identity` (and the
+return-value `run_timers` tier, being the timer-capable
+reference) as a sanity check for the battery itself; real
+substrates run `run_all`. Adding a new battery scenario is part
+of the substrate's contract, not a substrate-specific concern:
+it lands in the battery crate, and every conforming substrate
 inherits the new pin.
 
 ## What is in scope of the battery
@@ -78,7 +79,18 @@ pinned (`normal` ignored, `kill -> killed`, `kill` bypasses
 `trap_exit`), plus link / unlink / monitor / demonitor /
 multi-watcher / link-on-exit / monitor-by-name behaviour.
 
-Coverage as of the current chunk: 27 pinned scenarios; 24
+`run_timers` (all substrates, return-value observed) -- the
+timer contract: a substrate is timer-capable on both
+`start_timer` + `cancel_timer` or neither
+(`TimerError::Unsupported`, the default the real nodes inherit),
+and a supported substrate cancels a just-armed timer with
+`Some(remaining_ms)` / reads `None` for an unknown ref (OTP
+`cancel_timer` `false`). A fired timer is an ordinary message
+(no new `SubstrateEvent` variant); the delivery / cancel-timing
+semantics are pinned against the stub reference wheel in
+`tests/timer_delivery.rs`.
+
+Coverage as of the current chunk: 28 pinned scenarios; 25
 OTP-cited rules. The detail set is the scope-doc Coverage
 summary in `docs/crates/erly-node-substrate-conformance.md`;
 this stewardship doc names *that this is how we hold the

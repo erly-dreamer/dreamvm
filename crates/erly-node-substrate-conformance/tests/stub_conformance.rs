@@ -15,10 +15,22 @@
 //! exit / link / monitor ops are recorded no-ops that deliver nothing, so signal
 //! observation is the real nodes' job.
 
-use erly_node_substrate_conformance::{StubSubstrate, run_identity};
+use erly_node_substrate_conformance::{
+    StubSubstrate, run_identity, timer_ops_report_support_consistently,
+};
 
 #[test]
 fn stub_substrate_conforms_to_the_identity_contract() {
     let mut stub = StubSubstrate::new("conformance@stub");
     run_identity(&mut stub);
+}
+
+/// The stub is the erly-side *timer-capable* reference substrate, so it runs the
+/// generic timer-contract scenario on its supported path (arm -> cancel returns
+/// remaining ms; unknown ref -> None). The rich delivery / cancel-timing
+/// semantics live in `tests/timer_delivery.rs`.
+#[test]
+fn stub_substrate_conforms_to_the_timer_contract() {
+    let mut stub = StubSubstrate::new("conformance@stub");
+    timer_ops_report_support_consistently(&mut stub);
 }

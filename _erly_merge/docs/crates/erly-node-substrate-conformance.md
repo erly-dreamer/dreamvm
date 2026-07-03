@@ -87,7 +87,7 @@ crate from implementing the trait for a foreign node type, each
 node crate wraps its node in a local newtype and implements the
 trait there (see each node crate's `tests/conformance.rs`).
 
-The battery is split into two tiers:
+The battery is split into three tiers:
 
 - `run_identity` -- identity / liveness / registry ops
   (`is_local_pid`, `is_process_alive`, `register` / `whereis` /
@@ -98,8 +98,18 @@ The battery is split into two tiers:
 - `run_signals` -- exit / link / monitor / terminate, observed
   through *mailbox delivery*. Real substrates only; the stub's
   signal ops are recorded no-ops that deliver nothing.
+- `run_timers` -- the timer contract, observed through *return
+  values* (like `run_identity`, and for the same reason: the one
+  erly substrate that hosts a wheel is the timer-capable
+  `StubSubstrate`, op-log delivery; the real nodes host no wheel
+  and report `TimerError::Unsupported`). It asserts a substrate is
+  timer-capable on both ops or neither, and tolerates unsupported
+  substrates. The delivery / cancel-timing / cancel-after-fire
+  semantics -- which need to advance a clock and read a mailbox --
+  are exercised against the stub reference directly in
+  `tests/timer_delivery.rs`.
 
-`run_all` runs both. It is the entry point a real substrate's
+`run_all` runs all three. It is the entry point a real substrate's
 `tests/conformance.rs` calls.
 
 Each scenario *pins* the OTP-correct value (cited to OTP source)
@@ -166,6 +176,20 @@ battery does not yet cover and the reason.
 | `reply_gen_call_returns_ok` | `reply_gen_call` is infallible: the Mref and Alias paths both return `Ok` even when the caller node is not connected (fire-and-forget per `gen.erl:240-282`) | `gen.erl:240-282` gen_server reply shape |
 | `reply_spawn_request_returns_ok` | `reply_spawn_request` is infallible: the Accepted and Refused paths both return `Ok` even for an unknown ref (no stash entry is a no-op, not an error) | substrate contract; `erl_process.c:13099-13103` SPAWN_REQUEST opts |
 
+#### Timer tier (`run_timers`) -- observed through return values
+
+| Scenario | Rule | Source |
+| -------- | ---- | ------ |
+| `timer_ops_report_support_consistently` | a substrate is timer-capable on both `start_timer` + `cancel_timer` or neither (`TimerError::Unsupported` on both); a supported substrate cancels a just-armed timer with `Some(remaining_ms)` and reads `None` for an unknown ref | `erl_hl_timer.c` `return_info` (`am_false` iff `time_left < 0`) |
+
+Delivery semantics (`tests/timer_delivery.rs`, stub reference only,
+via the deterministic `advance_clock`): a wrapped timer fires as an
+ordinary `{timeout, Ref, Msg}` send after the deadline (not before);
+an unwrapped timer fires the bare message; cancel before the deadline
+returns the remaining ms and prevents delivery; cancel after fire
+reads `None` and does not re-deliver; a substrate that overrides
+neither timer op inherits `TimerError::Unsupported`.
+
 #### Deferred
 
 None. The reply-tier deferral (`reply_gen_call` /
@@ -202,9 +226,14 @@ shapes (`Message`, `Cast`, `Exit`, `MonitorDown`, `NodeUp`,
   no real I/O; its exit / link / monitor / `exit` ops are
   recorded no-ops. Faithful delivery is the real nodes' job,
   exercised by their own realotp suites. Consequently the stub
-  runs only the identity tier of the battery, never the signal
-  tier -- this is a deliberate property of a test double, not a
-  gap.
+  runs the identity and timer tiers of the battery, never the
+  signal tier -- this is a deliberate property of a test double,
+  not a gap. (The stub *does* carry a deterministic toy timer
+  wheel -- `advance_clock` firing armed timers as recorded sends --
+  because it is the erly-side timer-capable reference the real
+  nodes lack; a fired timer is an ordinary send, which the stub
+  already records faithfully, so this is not "faithful signal
+  delivery" but the same op-log observation the stub is built on.)
 - **A shared "process-rules core."** The conformance battery is
   the alternative to extracting the OTP exit / link / monitor
   rules into one sans-io core. That extraction was researched

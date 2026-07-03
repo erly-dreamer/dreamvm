@@ -167,3 +167,10 @@ scenario!(send_to_alias_ref_records_attempt);
 scenario!(spawn_local_named_name_collision_returns_error);
 scenario!(reply_gen_call_returns_ok);
 scenario!(reply_spawn_request_returns_ok);
+
+// ---------------------------------------------------------------------------
+// Timer tier -- the tokio node hosts no wheel, so both ops report
+// `TimerError::Unsupported` (the tolerant path of the cross-substrate contract).
+// ---------------------------------------------------------------------------
+
+scenario!(timer_ops_report_support_consistently);
