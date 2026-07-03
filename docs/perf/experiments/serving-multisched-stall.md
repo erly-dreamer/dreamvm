@@ -1,15 +1,20 @@
-# Multi-scheduler serving stall -- work-stealing leaked onto the serving path (ROOT-CAUSED + FIXED)
+# Multi-scheduler serving stall -- work-stealing leaked onto the serving path (ROOT-CAUSED + MITIGATED)
 
 - **What**: under WebSocket serving load at `+S > 1`, individual clients stall
   forever after TCP/TLS connect (no channel-join reply or no first ping reply
   -- both are `read_frame` timeouts in the load client). On the pre-fix binary
   the per-client trip probability is ~100% (every client of 32 stalls, 0 rt/s);
   on other binaries it is ~2% (1 of 64). `+S 1` never trips. C BEAM never trips.
-- **Status**: ROOT-CAUSED + FIXED (2026-07-03). See "Root cause (2026-07-03)"
-  below. The "per-client race / layout-modulated" framing in the original
-  characterisation was the *timing signature of an intermittent migration*, not
-  a distinct join-path race -- the real bug is that work-stealing (deliberately
-  held OFF for the v0.6 serving path) was silently re-enabled on that path.
+- **Status**: ROOT-CAUSED + MITIGATED (2026-07-03). See "Root cause" below. The
+  "per-client race / layout-modulated" framing in the original characterisation
+  was the *timing signature of an intermittent migration*, not a distinct
+  join-path race -- the real bug is that steal-on-idle (the compute DEFAULT since
+  the R6 decoupled-delivery merge) was also active on the SERVING path, where the
+  migration-delivery seam is broken. The fix carves serving out of steal: it
+  REMOVES THE TRIGGER (serving no longer migrates), it does NOT repair the seam.
+  Seam repair (ADR 0022 follow-through) is the tracked follow-up that re-enables
+  serving scale-out. A SEPARATE, still-OPEN arena UAF under migration churn (not
+  masked for compute) is recorded below.
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -19,14 +24,15 @@ scaler `run_erl_shim_flags_scaled` (`daemon_cmd.rs`), which hardcoded
 dist-less path (`config.node.is_none()`) those siblings are NOT torn down after
 the shim -- they are handed to `run_until_signal` as `shim_siblings` and REUSED
 as-is by the serve loop's reuse branch. So the SERVING workload ran with
-steal-on-idle ON, even though the serve loop's own fresh-build path explicitly
-forces `steal_on = false` (and `dreamvm-sched`'s `steal_enabled` defaults OFF)
-for exactly this reason: migrating a connection handler is unsafe. The handler
-carries scheduler-pinned socket I/O (its active-mode reader registration + any
-in-flight `ssl:send` trap are bound to the origin scheduler), and the
-per-scheduler-inbox transport breaks per-sender-pair message FIFO across the
-move (ADR 0022). Under 32-client load an idle sibling steals a handler mid-flight
-and the socket / channel-reply plumbing is severed.
+steal-on-idle ON. Steal-on is the correct *compute* default (the R6
+decoupled-delivery merge made it so), but the serve loop's own fresh-build path
+already carved SERVING out of it (`steal_on = false`) because migrating a
+connection handler is unsafe: the handler carries scheduler-pinned socket I/O (its
+active-mode reader registration + any in-flight `ssl:send` trap are bound to the
+origin scheduler), and the per-scheduler-inbox transport breaks per-sender-pair
+message FIFO across the move (ADR 0022). The reuse path missed that carve-out, so
+under 32-client load an idle sibling steals a handler mid-flight and the socket /
+channel-reply plumbing is severed.
 
 **Evidence (live-daemon, +S4, 32 saturation clients):**
 - Reproduced ~100%: 32 clients all stall `{"pong-read": 32}`, 0 rt/s; 1 client
@@ -82,12 +88,31 @@ keeps steal ON throughout -- compute scaling preserved. A serving daemon does NO
 halt; it hands the siblings to the serve loop, which flips steal OFF -- serving
 correctness restored.
 
-**Serving trade-off unchanged**: +S serving still does not scale across scheduler
-threads (steal is the only distribution lever and is unsafe for socket-pinned
-handlers until ADR 0022's decoupled per-process delivery makes migration
-FIFO-safe). +S4 saturation sits at the S1 dispatch floor (~1750-1900 rt/s). This
-is the already-documented v0.6 posture; the intermittent ~7600 rt/s rode the very
-migration that corrupts delivery.
+**Posture (2026-07-03): this REMOVES THE TRIGGER, it does not REPAIR THE SEAM.**
+Steal-on-idle is the *compute default* and STAYS (the R6 decoupled-delivery merge
+made it default-on for compute -- flat-`+S` curve closed, ~2.3x at +S4, mnesia
+48/48; `status.md`, `scheduler-decoupled-delivery.md`). This fix does NOT walk that
+back. What it does is carve the SERVING path out of steal, because the evidence
+above proves the migration-delivery seam is BROKEN for serving specifically: a
+migrated connection handler's replies are misrouted (the `{[alias|Ref], _}`
+gen_call replies landing on the wrong process). The seam has several candidate
+break points, none yet isolated to a line:
+- the alias / cross-scheduler reply-routing path (`ProcessTable::resolve_alias`
+  + `deliver_to_local_pid_routed` + the `CrossSchedSignal::Send` drain);
+- the active-socket-readiness residency filter
+  (`deliver_async_io_messages` / `SocketDeliveryRegistry::drain_where`);
+- the `pack_for_migration` strand class (the lost-`TimerWheel`-entry mechanism
+  that root-caused the mnesia steal wedge -- `scheduler-decoupled-delivery.md`).
+
+So this is a **correctness MITIGATION for serving, not a repair**: it stops
+serving from migrating so the broken seam is never exercised there. +S serving
+consequently does not scale across scheduler threads yet -- +S4 saturation sits at
+the S1 dispatch floor (~1750-1900 rt/s); the intermittent ~7600 rt/s rode the very
+migration that corrupts delivery. **Repairing the seam (the ADR 0022
+decoupled-per-process-delivery follow-through) is what re-enables serving
+scale-out, and is the tracked follow-up** -- when a handler can migrate with
+FIFO-safe, correctly-routed delivery, the serving-path `disable_steal()` is
+removed and serving joins the compute scaling curve.
 
 **Validation**:
 - Serving oracle (`+S4 MODE=saturation CLIENTS=32 DURATION_MS=5000`),
@@ -102,6 +127,38 @@ migration that corrupts delivery.
 - (Pre-existing, NOT this change: `dreamvm-sched` `signal_drain::system_task_signal_drain_delivers_reply_to_requester`
   fails on the branch's pristine sched == main -- a deterministic single-scheduler
   `run_one` test independent of the steal flag; confirmed by stashing the fix.)
+
+## OPEN (separate bug): arena use-after-free under migration churn (flip-ON)
+
+Surfaced while reproducing the serving stall; a DISTINCT bug from the delivery
+misroute above, and **NOT masked by this fix** -- the steal-off is scoped to
+serving, so any COMPUTE workload (escript / `-eval` / `-run` / Gleam / mix), where
+steal stays ON, still churns migrations and can hit this.
+
+**What I saw:** on the default-feature (moving collector, `unsafe-arena`) binary
+under +S4 / 32-saturation-client load, one run aborted the whole process with
+`memory allocation of 3374679844451328 bytes failed` (~3 PB) -- a corrupted length
+/ capacity word, the classic moving-collector UAF signature (a `Term` retained by
+`clone` across a step whose source arena moved/freed, vs the required
+`OffHeapTerm::detach`). It reproduced intermittently (some runs hung on the
+delivery misroute instead; one aborted here). The `--no-default-features`
+(Box-RAII reference collector) binary did NOT abort with the ~3 PB alloc -- so this
+specific abort IS moving-collector-dependent (unlike the delivery-misroute stall +
+the `application_controller` `badarg`, which are collector-INdependent).
+
+**Relation to the C15 close:** `dreamvm/Cargo.toml` records a prior arena UAF
+(`dialyzer_debug_info_probe`, the SE-3 post-GC arena re-install dangling
+`current_arena` across process exit) root-caused + ASan-clean-closed in C15. This
+looks like a DIFFERENT instance of the same class, triggered by cross-scheduler
+migration term-sharing rather than process-exit arena re-install.
+
+**Needs:** an ASan (or Miri where feasible) session under a migration-STRESS
+harness -- steal ON, N>=4, many short-lived processes migrating while cross-sending
+heap terms -- to catch the retained-across-migration term. Prime suspects are the
+cross-scheduler delivery seams that ship a `Term` between arenas
+(`CrossSchedSignal::Send`'s `detach_remote_msg`, the `InboxDirectory` staged
+producer, the socket-delivery `message_term`), auditing every one for a `clone`
+where an off-heap detach is required.
 
 ## Discovery (2026-07-03, the first-ever +S serving curve)
 
