@@ -86,24 +86,38 @@ Execution sequence (updated 2026-07-03 after the first lane batch):
    transitional audit reconstructs the retired 118 entries EXACTLY (0
    divergences), clean workspace 639/0, `just gate`, conformance 11/11,
    full `just acceptance` 23/23. Net -972 lines.
-5. **NIF-2 in integration; NIF-3/4 next.** NIF-2 (typed conversion:
-   `FromTerm`/`IntoTerm` + derives in the new `dreamvm-nif` +
-   `dreamvm-nif-derive` crates, dogfooded via the merged `dreamvm-test`
-   facade over a real `.beam` fixture) is committed on `nif2-conversion`,
-   rebased onto the NIF-1 main, in final full-workspace validation. Then
-   **NIF-3** (resources round two -- typed downcast via `FromTerm`,
-   on_owner_down, `dream:resource_info`; P3+P7 land here) and **NIF-4**
-   (dirty_cpu macro codegen + cancel-on-drop token; the macro crate is now
-   free post-C-wiring) fan out, then **NIF-5 = zstd**, then a crypto
-   streaming surface. esock stays consumer-gated (out of the first wave).
-   NIF-4 seed surface mapped: `trap_io` is duplicated across the file BIFs
-   (unify into one `trap_io_cancellable`); the cancel token is a cooperative
-   checkpoint (the `pending_trap` drop detaches the tokio task but the
-   `spawn_blocking` closure runs to completion); the macro has no `schedule`
-   attr yet (greenfield). Parallel fillers done 2026-07-03: known-limitations
-   sweep (12 stale entries fixed), EEP-76 = real gap (backlog), time-warp =
-   non-gap (backlog). Erly-side v0.8 head start DONE (timer contract +
-   gen_server timeout leg, both on erly main).
+5. DONE -- **NIF-2** (typed conversion: `FromTerm`/`IntoTerm` + derives in
+   the new `dreamvm-nif` + `dreamvm-nif-derive` crates, Env-free both
+   directions, atom-table-free decode, real-`.beam` dogfood; merged
+   852055aa) and **NIF-3** (resources round two -- typed `Resource<T>`
+   downcast via `FromTerm`, `on_owner_down` hook fired in the exit sweep
+   before GC force_close via a Weak registry, `dream:resource_info/0,1`,
+   P3 poison + P7 drop-catch; merged 242999e4, workspace 671/0 + acceptance
+   23/23).
+6. **NIF-4 + NIF-5 in flight (bundled on `nif4-dirty`).** NIF-4a landed on
+   the branch (cancel-on-drop token + unifying the 4 duplicated file `trap_io`
+   helpers into one `trap_io_cancellable`; a regression -- gating the trap on
+   pid-attribution instead of `Handle::try_current()`, which panicked the
+   no-tokio-runtime epp/escript path -- was CAUGHT by my pre-push
+   full-workspace validation and fixed, [[project_interp_two_execution_modes_trap_runtime]]).
+   NIF-4b landed (`#[bif(schedule="dirty_cpu"|"dirty_io")]` macro codegen:
+   per-arg owned `FromTerm` marshaling on the scheduler thread before the
+   spawn_blocking handoff, borrowed-param + schedule/wants_process
+   compile_fail, panic->`error:rust_panic`). NIF-5 = **zstd** building now:
+   Route A (a `dreamvm-bif-zstd` crate + native-BIF-wins over loaded
+   `zstd.beam`, the crypto precedent -- NO interp surgery), **C `zstd` crate
+   (libzstd 1.5.7) for BOTH compress + decompress** (Daniel-ratified: no
+   sound pure-Rust encoder exists -- ruzstd is decode-only -- so it's ADR
+   0021 necessary-FFI like crypto's `ring`, and libzstd is OTP's own impl so
+   byte-match is by construction). Differential = cross-impl round-trip
+   (decompress byte-exact vs OTP frames; compress round-trips, NOT
+   byte-identical output -- documented principled divergence). Surface:
+   compress/1,2 (`#{compressionLevel=>N}`), decompress/1,2; dict + advanced
+   params + streaming DEFER to the Resource<T> surface (notsup-loud). Then a
+   crypto streaming surface; esock stays consumer-gated (out of first wave).
+   Parallel fillers done 2026-07-03: known-limitations sweep (12 fixed),
+   EEP-76 = real gap (backlog), time-warp = non-gap (backlog). Erly-side
+   v0.8 head start DONE (timer contract + gen_server timeout leg, erly main).
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast
@@ -219,26 +233,21 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**NIF-1 complete: the process-BIF registry unification (C slice, 2026-07-03).**
-The 118-entry hand-wired `PROCESS_BIF_REGISTRY` static arrays (112
-macro-generated `bif_*_shim` + 6 hand shims in bif-erlang, 1 in bif-ssl)
-folded onto the same `inventory::submit!`/collect path the stateless
-`BifTable` already uses. The shared `ProcessBifRegistration` +
-`ProcessBifFn` now live once in `dreamvm-process` (both bif-erlang and
-bif-ssl submit against it, retiring the two structurally-identical
-`ProcessBifEntry` clones); the `#[bif(wants_process)]` macro emits the
-submit directly (suppression deleted); `ProcessBifTable::new` builds from
-`inventory::iter` with a LOUD duplicate-MFA collision naming BOTH origins
-(`module_path!()` at each submission site) -- the old array could only name
-the last writer. `environment.rs`'s manual `extend_from` aggregation is gone.
-The enumerate-first discipline caught the recipe's estimate low AGAIN (real
-118 entries + 7 consumers vs. estimated 57 + 3). A transitional audit test
-proved the inventory set reconstructs the retired array EXACTLY by (module,
-function, arity, cost) with ZERO divergences before the array was deleted.
-Gates: clean workspace 639/0, `just gate`, node-substrate conformance 11/11,
-full `just acceptance` 23/23, the `from_registrations` constructed-input
-collision `#[should_panic]`. Net -972 lines. Merged 39f4f357. Full trail:
-`docs/perf/experiments/nif-abi.md` + git log.
+**NIF-3: resources round two (2026-07-03, merged 242999e4).** Typed
+`Resource<T>` downcast via `FromTerm` (the `ErasedResource: Any+Send+Sync`
+free-supertrait needed ZERO impl churn), the `#[resource]` counting macro +
+opt-in `OnOwnerDown` hook (serde-style two-trait split), an owner-down sweep
+fired on the scheduler during process exit BEFORE GC force_close (a Weak
+registry that never pins against the collector; drain-per-pid = idempotent;
+`T::drop` stays Env-free), `dream:resource_info/0,1`, and the P3 (poison ->
+defined `ResourceError::Poisoned`, not silent recovery -- failing-first test
+updated) + P7 (catch_unwind around `T::drop`) panic contract. Enumerate-first
+caught the exit-sweep was 6 branches, not the "one call site" I briefed. B6:
+single-Mutex owner registry adequate (registration is create-path, sharding
+is a documented escape hatch; no pre-sharding). Gates: full workspace 671/0,
+`just acceptance` 23/23, `just gate`, 10 lifecycle + 4 real-`.beam` dogfood
+tests. Prior *Last completed* (NIF-1 C-slice registry unification, 39f4f357;
+NIF-2 conversion layer, 852055aa) are in git + `nif-abi.md`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
