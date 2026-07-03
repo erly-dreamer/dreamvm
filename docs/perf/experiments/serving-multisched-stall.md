@@ -356,3 +356,19 @@ ETS-churn + dist + pg), not just the compute stress rigs, as the periodic
 arc-A completeness check. The recipe (DREAM_BIN override so the rig can't
 rebuild over the ASan binary; KEEP_TMP=1; read the daemon's dream.log; the
 steal-on diagnostic to force migration churn) is now proven.
+
+## Completeness check EXECUTED (2026-07-03): ASan matrix 9/9 clean post-fix
+
+Ran the documented broader-matrix check on the escript-reachable surface (the
+ASan binary + steal-on migration churn via the escript shim): `ets_stress`,
+`mscheduler_stress`, `spawn_stress` x 3 rounds each = **9/9 clean, rc=0, 0 ASan
+aborts**. `ets_stress` (a shared named ETS table under concurrent boxed-payload
+insert/lookup) exercises the exact path the tid_term fix lives on, so this is
+also the fix's regression guard: it HOLDS under sustained ETS churn. No
+additional arc-A shared-source hole on this surface.
+
+Remaining completeness slice (deferred -- needs cluster infra, not escript-
+drivable): dist + pg under ASan (the 3-node acceptance cluster with the ASan
+binary). That is the one part of the matrix a single escript cannot reach;
+queued with the same proven recipe. The serving + ETS + compute + spawn slices
+are now ASan-clean post-fix.
