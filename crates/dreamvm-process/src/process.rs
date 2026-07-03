@@ -354,8 +354,10 @@ pub enum ProcessStatus {
     /// and `X[0]` holds a placeholder, so it must NOT be woken by a message,
     /// signal, or monitor-DOWN -- only `Scheduler::resume_completed_traps` (when
     /// the driver task finishes) writes the real result into `X[0]` and
-    /// transitions it Runnable. The wake paths all gate on `== Waiting`, so they
-    /// skip this state structurally; an arriving message/DOWN is still DELIVERED
+    /// transitions it Runnable. The wake paths all gate on
+    /// [`Process::wake_eligible`] (false for a plain trap, since
+    /// `trap_wants_mailbox` is unset), so they skip this state structurally;
+    /// an arriving message/DOWN is still DELIVERED
     /// to the mailbox (the process sees it at its next `receive` after resume),
     /// only the premature wake is suppressed. An abnormal exit/kill still
     /// terminates a trap-parked process (the kill path sets `Exiting`

@@ -91,6 +91,18 @@ The track:
 - **NIF-0 (S)** DONE 2026-07-03: ADR 0025 adopted; factual claims verified
   against source (the `("load_nif", 2)` interception arms in
   `runtime_code_loading.rs`, the ADR 0013 Eterm impedance).
+- **NIF-1 -- CHECKPOINT 1 MERGED (2026-07-03)**: the wake consolidation
+  (every wake path through `Process::wake_eligible()` + the reserved
+  `trap_wants_mailbox` bit; per-arrival-kind conformance test;
+  ApplyFunWaiting confirmed not-needed -- never assigned today) and the
+  Env facade (layer-5 `Env<'e,'a,Proc>`, privileged verbs as defaulted
+  `BifProcess` methods implemented in interp; DORMANT until the
+  NativeOutcome entry consumes it; `spawn` deliberately deferred to the
+  NativeProcess tier). REMAINING (a fresh focused lane): B NativeOutcome +
+  the two-entry macro reshape (B1 gate; ALL ~6 duplicated `BifReturn`
+  match sites in interp move together -- a missed site is a mis-routed
+  trap; `Trap` stays non-Clone by construction), C registration
+  unification, D precedence-at-table-build. Original chunk spec follows.
 - **NIF-1 (M/L)** the boundary: `Env<'a>` facade (verbs-not-handles over the
   existing `BifProcess::Ctx` GAT; ambient term construction -- no `heap()`
   method; two-tier facade over the `ProcessImpl` / `ProcessBifCtx` disjoint
