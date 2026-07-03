@@ -50,12 +50,18 @@ other's frames). Same non-silent-divergence discipline as the file-BIF
 
 ## First-surface scope (flagged notsup, never silent)
 
-Shipped: `compress/1` (libzstd default level 3), `decompress/1`, over BINARY
-input. Deferred (each a documented `notsup` / `badarg` until its surface lands):
-`compress/2` + `decompress/2` option maps (compressionLevel + the advanced
-params); iodata (iolist) input (`Vec<u8>` decodes from a binary only); the
-streaming/context/dict API (the `Resource<T>` surface); `term_to_binary(T,
-[{compressed, zstd}])` (a separate erts surface reusing this backend).
+Shipped: `compress/1,2` + `decompress/1,2`, over BINARY input. `compress/2`
+honors `#{compressionLevel => N}` (libzstd -22..22; default 3 for `#{}`);
+`decompress/2` accepts `#{}` (== `decompress/1`). Any option key beyond
+`compressionLevel` (compress) / any key at all (decompress) raises loud
+`error:notsup` -- the owned option decode (`CompressOpts`/`DecompressOpts`,
+hand-written `FromTerm`) captures unknown keys and the BIF body raises. Deferred
+(each a documented `notsup` / `badarg` until its surface lands): dictionary +
+advanced compress/decompress params; iodata (iolist) input (`Vec<u8>` decodes
+from a binary only); the streaming/context/dict API (the `Resource<T>` surface;
+a `{compress, Ref}` context tuple in the `Options` position is not a map ->
+`badarg`); `term_to_binary(T, [{compressed, zstd}])` (a separate erts surface
+reusing this backend).
 
 ## Dirty-scheduling rule: offload only under the multi-thread daemon
 

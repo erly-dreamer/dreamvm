@@ -9,7 +9,9 @@
 
 use dreamvm_error::BifFn;
 
-use crate::{bif_compress_1_shim, bif_decompress_1_shim};
+use crate::{
+    bif_compress_1_shim, bif_compress_2_shim, bif_decompress_1_shim, bif_decompress_2_shim,
+};
 
 /// One `zstd:*` BIF's MFA + cost + entry pointer. Matches the shape
 /// `dreamvm-bif-crypto::BifEntry` uses so `build_bif_table` extends it
@@ -44,9 +46,23 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "zstd",
+        function: "compress",
+        arity: 2,
+        cost: ZSTD_CODEC_COST,
+        func: bif_compress_2_shim,
+    },
+    BifEntry {
+        module: "zstd",
         function: "decompress",
         arity: 1,
         cost: ZSTD_CODEC_COST,
         func: bif_decompress_1_shim,
+    },
+    BifEntry {
+        module: "zstd",
+        function: "decompress",
+        arity: 2,
+        cost: ZSTD_CODEC_COST,
+        func: bif_decompress_2_shim,
     },
 ];

@@ -65,6 +65,53 @@ fn dream_round_trip_through_bytecode() {
     }
 }
 
+/// `compress/2` (`#{compressionLevel => N}`) + `decompress/2` (`#{}`) round-trip
+/// across libzstd's level range: `roundtrip2(Data, Level)` must reproduce Data
+/// at every level (the compressed size varies; the decompressed bytes do not).
+#[test]
+fn dream_round_trip_across_levels() {
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP dream_round_trip_across_levels: no OTP (zstd.beam) available");
+        return;
+    };
+    let data = b"the quick brown fox jumps over the lazy dog".repeat(48);
+    for level in [1i64, 3, 9, 19, -5] {
+        let back = vm
+            .call(
+                "zstd_probe",
+                "roundtrip2",
+                &[Term::binary(data.clone()), Term::int(level)],
+            )
+            .unwrap_or_else(|e| panic!("roundtrip2 level {level} failed: {e:?}"))
+            .as_binary()
+            .expect("binary")
+            .to_vec();
+        assert_eq!(back, data, "compress/2 round-trip at level {level}");
+    }
+}
+
+/// An unsupported compress option raises `error:notsup` (loud, not silent).
+#[test]
+fn dream_unsupported_compress_option_is_notsup() {
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP dream_unsupported_compress_option_is_notsup: no OTP");
+        return;
+    };
+    // `comp_windowlog` calls `zstd:compress(Bin, #{windowLog => 20})` -- a real
+    // OTP option this first surface does not support -> `error:notsup`.
+    let err = vm
+        .call(
+            "zstd_probe",
+            "comp_windowlog",
+            &[Term::binary(b"data".to_vec())],
+        )
+        .expect_err("unsupported option must raise");
+    assert!(
+        format!("{err:?}").contains("notsup"),
+        "expected error:notsup, got {err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Cross-impl halves (pinned OTP erl as the oracle; SKIP if absent)
 // ---------------------------------------------------------------------------

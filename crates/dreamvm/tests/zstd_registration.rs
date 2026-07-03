@@ -10,12 +10,15 @@
 #[test]
 fn zstd_codec_bifs_are_in_the_merged_table() {
     let table = dreamvm::build_bif_table();
-    assert!(
-        table.lookup("zstd", "compress", 1).is_some(),
-        "zstd:compress/1 must be registered"
-    );
-    assert!(
-        table.lookup("zstd", "decompress", 1).is_some(),
-        "zstd:decompress/1 must be registered"
-    );
+    for (f, a) in [
+        ("compress", 1),
+        ("compress", 2),
+        ("decompress", 1),
+        ("decompress", 2),
+    ] {
+        assert!(
+            table.lookup("zstd", f, a).is_some(),
+            "zstd:{f}/{a} must be registered"
+        );
+    }
 }
