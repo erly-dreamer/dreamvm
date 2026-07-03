@@ -411,6 +411,18 @@ observable-vs-latitude split) is decided in
 `docs/design/reduction-cost-model.md`. The entries below are the
 remaining work items.
 
+- **Old-heap-discard-on-major generational-model divergence** (surfaced by the
+  2026-07-03 old-gen-initial-capacity fix; NOT bundled there -- larger, higher
+  risk). OTP DISCARDS the old heap on every major (fullsweep) collection
+  (`erl_gc.c:1820,2024` set it back to NULL), so `garbage_collection_info`'s
+  `old_heap_block_size` returns to 0 after a fullsweep. DREAM's major instead
+  "compacts survivors into a fresh old generation" (keeps survivors in old) and
+  floors `old_limit` at `INITIAL_HEAP_SIZE`, so `old_heap_block_size` stays
+  non-zero. Distinct from the spawn-time initial-capacity item (that one is
+  fixed: old starts NULL, sized on first tenure). A real `process_info` /
+  `garbage_collection_info` differential gap after any process has done a
+  fullsweep; the fix is a generational-model change (major must release old),
+  so verify failing-first + scope carefully. Owner: `dreamvm-gc`.
 - **(not v0.6 -- OTP-faithful as-is) per-BIF allocation budget.** The mid-slot
   allocation-pressure trigger landed (`reduction-cost-model.md` "Chunk 1
   Residual 2", gates green). It bounds bytecode cons allocation but does NOT

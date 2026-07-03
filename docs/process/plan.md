@@ -115,11 +115,20 @@ probe/test files they cite. Pruned from this doc per the update protocol
 
 The forward queue behind *Now* is `backlog.md` (the v0.7-and-beyond queue)
 plus `docs/perf/investigate-later.md` (unmeasured perf levers). The
-v0.6-residual worklist below is the parallel-fan-out INDEX into backlog
-anchors for differential-tail work; it fills sessions the NIF track cannot
-parallelize into.
+v0.7 differential-tail worklist below is the parallel-fan-out INDEX into
+backlog anchors; it fills sessions the NIF track cannot parallelize into.
 
-## v0.6-IN worklist (ranked)
+## v0.7 differential-tail worklist (ranked)
+
+> **RELABELED 2026-07-03 (was "v0.6-IN").** v0.6 shipped as an internal gate;
+> these are v0.7-era parity POLISH, not v0.6 blockers. A 4-lane verify-first
+> sweep (inet / gc-term / interp-signals / cli-boot clusters) resolved ~21 of
+> the items below: 3 real BEAM-compat fixes landed (inet `getopts` einval, gc
+> old-gen-at-spawn, cli `.erlang` startup) and ~18 were STALE -- already-done,
+> not-a-real-OTP-behaviour, or principled non-gaps -- deleted below. The
+> pattern (mostly-stale) means the REMAINING un-swept items likely also need
+> verify-first before being treated as open gaps; do not assume they are real
+> without reproducing a failing-first test.
 
 The parallel-fan-out driver. Ranked biggest/hardest first. This is an INDEX --
 full detail lives in `backlog.md` at the named section anchor (no duplicated
@@ -132,65 +141,45 @@ double-fix). `[*]` = a code lane is already in flight.
 ### T1 -- keystones (gate the headline)
 1. Chain A `file_server_2` sole front door (erly `get_until` + retire intercept) -- [ERLY+ACC | L] -- `## Application / OTP`
 2. Phoenix.Tracker.Shard 3-daemon noproc race -- [ACC | L] -- `## pg`
-3. Minor/major-GC young/old-limit runaway (latent) -- [CT | L] -- `## GC + reduction model`
 4. user_drv interactive edit-chord differential + job-control verify `[*]` -- [ACC | S] -- `## Observability / introspection` -- stack SHIPPED (OTP user_drv/group/edlin on the prim_tty NIF surface); residual coverage only, no longer headline-gating
 5. rpc:call/4 end-to-end + dist group-leader I/O routing -- [ERLY+ACC | L] -- `## Distribution`
 
 ### T2 -- substantial, mostly CT
 6. pg per-scope host-isolation BIF-dispatch wiring -- [CT/ACC | M] -- `### BEAM-compat divergences`
 8. native-record repr (`Repr::NativeRecord`) + put_record/6 -- [CT | XL, trigger-gated] -- `# Concrete v0.6-IN`
-9. inet recv packet named modes / `{mode,list}` / active delivery `[*]` -- [CT | M] -- `### BEAM-compat divergences`
-11. code-server boot-preloaded protocol registry `[*]` -- [CT | M] -- `## Code loading`
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
 17. pg dist-acceptor-wire oracle + `Signal::Down` cleanup -- [ACC/CT | M] -- `## pg`
 
 ### T4 -- medium code/wire (CT)
 19. pg demonitor/2 self-mailbox flush -- [CT | M] -- `### BEAM-compat divergences`
-20. export dual-source-of-truth (`function_exported/3`) -- [CT | M] -- `### BEAM-compat divergences`
-21. process-flags stored-but-ignored audit -- [CT | M] -- `## Process model + signals`
 22. fprof `return_to`/`{cp}` + IP-tracer port wiring -- [CT/ACC | M] -- `## BIF surface gap-fill` / `## Observability / introspection`
 23. system_profile event hook points -- [CT | M] -- `## Production monitor hooks`
 24. zlib:deflateParams/3 stream continuity -- [CT | M] -- `### Stdlib coverage gaps`
 25. native coverage BIFs (`code:coverage_*`) -- [CT | M] -- `## Stdlib BIFs`
-26. `.erlang` startup file (Chain C) -- [ACC | M] -- `## Compat-binary tree`
-27. code_change/3 in hot reload -- [CT | M] -- `## Application / OTP`
-28. rex gen_server auto-start on dist boot -- [ACC | S/M] -- `## Compat-binary tree`
-29. ERTS break-menu info keys -- [CT | S/M] -- `## Observability / introspection`
 30. mix test meck/`code:load_binary` + telemetry -- [ACC | M] -- `# Migration documentation`
-31. erts_debug:flat_size big-map HAMT residual -- [CT | M] -- `## Term representation`
-32. allocation-pressure per-BIF GC budget -- [CT | M] -- `## GC + reduction model`
 
 ### T5 -- small / cleanup (CT), parallel filler
-33. fun `erlang:halt/0` via native HO BIF flush-drain -- [CT | S] -- `### BEAM-compat divergences`
-34. `*_existing_atom` `.beam` end-to-end differential -- [CT | S/M] -- `### BEAM-compat divergences`
-35. dynamic-apply Steps 3-4 residual -- [CT | S] -- `### BEAM-compat divergences`
-36. inet strict-unknown-option flip -- [ACC | S] -- `### BEAM-compat divergences`
-37. inet `+fnl`/`+fnu`/`+fna` warning-mode suffix -- [CT | S] -- `### BEAM-compat divergences`
 38. re `{offset,N}` option -- [CT | S] -- `### Stdlib coverage gaps`
 39. process_flag(error_handler) Elixir coverage -- [CT | S/M] -- `## Process model + signals`
-40. old-gen initial capacity (BEAM starts at 0) -- [CT | S] -- `## Arena`
-41. dispatch-trace consolidating helper -- [CT | S] -- `## Observability / introspection`
 42. crash-report stacktrace depth/shape (investigate) -- [CT | S] -- `## Observability / introspection`
-43. -eval/escript boot-tail stacktrace fidelity -- [CT | M] -- `## Observability / introspection`
 44. retire put_chars/setopts/getopts intercepts -- [CT | S] -- `## Stdlib BIFs`
-45. daemon banner `NodeTerminated` eprintln gating -- [CT | S] -- `### BEAM-compat divergences`
-46. workspace Cargo version 0.4.0 bump -- [CT | S] -- `### BEAM-compat divergences`
 47. bindings-aware oracle assertion + centralize test-fixtures dep -- [CT | S] -- `### Test-infra + oracle discipline`
 48. sequential_trace_token live 5-tuple -- [CT | L] -- `## Process model + signals`
 49. SASL reports + logger_olp full smoke (Chain A) -- [ACC | M] -- `## Observability / introspection`
 50. reconnect backoff for `reconnect_dropped` -- [CT | S] -- `## Distribution`
 
 ### Fan-out grouping (non-conflicting lanes)
-- **dreamvm-gc/term**: 3, 7, 31, 32, 40 (term-rep #7 SERIALIZES -- one at a time)
-- **dreamvm-bif-inet/network**: 9, 16, 36, 37
+The 2026-07-03 sweep CLOSED the inet, gc-term (except the serialized #7),
+interp/signals, and cli/boot clusters. Remaining lanes (all un-swept -- verify
+failing-first before assuming real):
+- **dreamvm-gc/term**: 7 (native-record -- SERIALIZES around the C4 flag-day)
 - **dreamvm-bif-pg/host-runtime**: 6, 17, 19 (+ #2 tracker = own hard lane)
-- **dreamvm-interp/sched (signals)**: 20, 21, 33, 34, 35, 41, 42, 48
-- **dreamvm-cli/boot (App/OTP)**: 11, 26, 27, 28, 29, 43, 45, 46
-- **observability/trace**: 12, 22, 23, 25
-- **distribution/cluster (ACC)**: 13 -> 14/15, 5
+- **dreamvm-interp/sched (signals)**: 42, 48
+- **observability/trace**: 22, 23, 25
+- **distribution/cluster (ACC)**: 5, 50
 - **erly worktrees**: 1 (`get_until`), 5 (rpc), 6 (cross-node scope tag)
-- **test-infra**: 10 (loom), 47
+- **test-infra**: 47
 
 Excluded (principled scope, NOT this worklist): the two scheduler run-queue
 ordering FIDELITY items, B1/`net_kernel` + mnesia oracle residuals, the liveview
