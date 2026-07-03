@@ -1622,8 +1622,10 @@ pub enum Instruction {
     /// The string operand comes from the BEAM `StrT` chunk via the disasm
     /// `Operand::String` upgrade. It is a flat byte buffer; OTP packs the
     /// `bits` value into whole bytes from MSB. Only byte-aligned `bits` are
-    /// implemented at v0.5 -- a sub-byte length raises
-    /// `UnsupportedInstruction` (the same boundary as `bs_get_integer2`).
+    /// implemented -- a sub-byte length raises `UnsupportedInstruction`.
+    /// (Now the LAST sub-byte residual in the bit-syntax surface: unaligned
+    /// `bs_get_integer2` and friends execute; see `docs/known-limitations.md`
+    /// "Non-byte-aligned bitstrings".)
     ///
     /// Phase 6.3 surface: `Elixir.Phoenix.Controller`'s Accept-header
     /// parser uses bit-string matching over the request `Accept` value;
