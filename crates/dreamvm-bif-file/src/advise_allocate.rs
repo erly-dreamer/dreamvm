@@ -49,7 +49,6 @@
 use std::fs::File;
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::async_bif;
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
@@ -130,11 +129,7 @@ pub(crate) fn advise(
 
     let offset = offset as u64;
     let length = length as u64;
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_fadvise(&file, offset, length, advice))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_fadvise(&file, offset, length, advice))
 }
 
 /// Blocking `posix_fadvise(2)` via `rustix::fs::fadvise`.
@@ -185,11 +180,7 @@ pub(crate) fn allocate(
 
     let offset = offset as u64;
     let length = length as u64;
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_fallocate(&file, offset, length))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_fallocate(&file, offset, length))
 }
 
 /// Blocking `fallocate(fd, 0, Offset, Length)` via `rustix::fs::fallocate`.
@@ -231,43 +222,12 @@ fn extract_file(fd_term: &Term) -> Result<Option<File>, Exception> {
     }
 }
 
-/// Spawn an async task and return `NativeOutcome::Trap`, or drive synchronously
-/// when running outside the scheduler (unit tests). Mirrors `trap_io` in
-/// `sync_datasync.rs`.
-fn trap_io(
-    fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<NativeOutcome, Exception> {
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => return Err(Exception::badarg_no_interner()),
-    };
-
-    if async_bif::owning_pid_attribution().is_some() {
-        let join_handle = handle.spawn(fut);
-        let trap: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            match join_handle.await {
-                Ok(result) => Ok(result),
-                Err(_) => Ok(error_term(atom_closed())),
-            }
-        });
-        Ok(NativeOutcome::Trap(trap))
-    } else {
-        Ok(NativeOutcome::Return(handle.block_on(fut)))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Term constructors
 // ---------------------------------------------------------------------------
 
 fn atom_ok() -> Term {
     Term::atom(Atom::from_utf8(b"ok").expect("static atom"))
-}
-
-fn atom_closed() -> Atom {
-    Atom::from_utf8(b"closed").expect("static atom")
 }
 
 /// The closed-descriptor / invalid-arg error reason (`{error, einval}`).

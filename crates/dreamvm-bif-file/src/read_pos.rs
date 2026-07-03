@@ -139,11 +139,7 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<NativeOut
         }
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_seek(&file, seek_from))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_seek(&file, seek_from))
 }
 
 /// Parse an OTP `Location` into a `rustix::fs::SeekFrom`.
@@ -242,11 +238,7 @@ pub(crate) fn truncate(fd_term: &Term) -> Result<NativeOutcome, Exception> {
         }
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_truncate(&file))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_truncate(&file))
 }
 
 /// Blocking truncate: seek to get current position, then `ftruncate(2)`.
@@ -273,42 +265,6 @@ fn blocking_truncate(file: &File) -> Term {
 // ---------------------------------------------------------------------------
 // Async dispatch helper
 // ---------------------------------------------------------------------------
-
-/// Drive an async I/O future synchronously and return the result as a Term.
-///
-/// Uses `tokio::task::block_in_place` (multi-thread mode) or creates a fresh
-/// current-thread runtime (when outside any runtime) to drive the future to
-/// completion without blocking the tokio event loop.
-///
-/// OTP: prim_file NIFs run on a dirty-scheduler pool (blocking I/O without
-/// halting the emulator). DREAM approximates this with synchronous blocking;
-/// the full async trap equivalent is a later v0.6 optimisation.
-fn trap_io(
-    fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<NativeOutcome, Exception> {
-    // Try block_in_place first: works when inside a multi-thread tokio runtime.
-    // block_in_place temporarily moves the current task off the thread so
-    // blocking code can run without starving the event loop. It panics in
-    // current-thread runtimes; we catch that by checking `try_current` first.
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            // We are inside a tokio runtime. Use block_in_place so we can
-            // synchronously drive `fut` (which calls spawn_blocking internally)
-            // without panicking on "already inside a runtime". block_in_place
-            // requires a multi-thread runtime; if this panics in a single-thread
-            // context, the test should use a multi-thread runtime.
-            let result = tokio::task::block_in_place(|| handle.block_on(fut));
-            Ok(NativeOutcome::Return(result))
-        }
-        Err(_) => {
-            // Outside any runtime (unit tests): create a fresh runtime.
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .build()
-                .expect("trap_io off-runtime fallback");
-            Ok(NativeOutcome::Return(rt.block_on(fut)))
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Term constructors
@@ -342,10 +298,6 @@ pub(crate) fn badarg_value() -> Term {
 /// `erts/preloaded/src/prim_file.erl:162-171,265-272,306-330`.
 fn atom_einval() -> Atom {
     Atom::from_utf8(b"einval").expect("static atom")
-}
-
-fn atom_closed() -> Atom {
-    Atom::from_utf8(b"closed").expect("static atom")
 }
 
 fn error_term(reason: Atom) -> Term {

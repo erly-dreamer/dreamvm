@@ -44,6 +44,7 @@
 //! `docs/crates/dreamvm-resources.md`.
 
 pub mod async_bif;
+pub mod cancel;
 pub mod connect_queue;
 pub mod cross_sched;
 pub mod decoupled_inbox;
@@ -59,6 +60,7 @@ mod resource_ref;
 pub mod resource_registry;
 pub mod socket_delivery;
 
+pub use cancel::{CancelOnDrop, CancelToken};
 pub use cross_sched::{
     Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, Receiver, Sender,
 };

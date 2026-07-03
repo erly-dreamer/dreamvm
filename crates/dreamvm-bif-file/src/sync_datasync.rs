@@ -21,7 +21,6 @@
 use std::fs::File;
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::async_bif;
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
@@ -36,11 +35,7 @@ pub(crate) fn sync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
         return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_fsync(&file))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_fsync(&file))
 }
 
 /// Blocking `fsync(2)` via `rustix::fs::fsync`.
@@ -65,11 +60,7 @@ pub(crate) fn datasync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
         return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_fdatasync(&file))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_fdatasync(&file))
 }
 
 /// Blocking `fdatasync(2)` via `rustix::fs::fdatasync`.
@@ -110,43 +101,12 @@ fn extract_file(fd_term: &Term) -> Result<Option<File>, Exception> {
     }
 }
 
-/// Spawn an async task and return `NativeOutcome::Trap`, or drive synchronously
-/// when running outside the scheduler (unit tests). Mirrors `trap_io` in
-/// `read_pos.rs`.
-fn trap_io(
-    fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<NativeOutcome, Exception> {
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => return Err(Exception::badarg_no_interner()),
-    };
-
-    if async_bif::owning_pid_attribution().is_some() {
-        let join_handle = handle.spawn(fut);
-        let trap: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            match join_handle.await {
-                Ok(result) => Ok(result),
-                Err(_) => Ok(error_term(atom_closed())),
-            }
-        });
-        Ok(NativeOutcome::Trap(trap))
-    } else {
-        Ok(NativeOutcome::Return(handle.block_on(fut)))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Term constructors
 // ---------------------------------------------------------------------------
 
 fn atom_ok() -> Term {
     Term::atom(Atom::from_utf8(b"ok").expect("static atom"))
-}
-
-fn atom_closed() -> Atom {
-    Atom::from_utf8(b"closed").expect("static atom")
 }
 
 /// The closed-descriptor error reason (`{error, einval}`); see `extract_file`.

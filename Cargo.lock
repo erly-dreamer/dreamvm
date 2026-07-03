@@ -1287,6 +1287,7 @@ name = "dreamvm-bif-file"
 version = "0.6.0"
 dependencies = [
  "chrono",
+ "criterion",
  "dreamvm-atom-table",
  "dreamvm-bif-inet",
  "dreamvm-bif-macro",

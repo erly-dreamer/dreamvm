@@ -95,6 +95,7 @@ mod read_pos;
 mod reply;
 mod sendfile;
 mod sync_datasync;
+mod trap;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 pub use encoding::{NativeNameEncoding, set_native_name_encoding};

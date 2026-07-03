@@ -198,6 +198,25 @@ intent-named `owning_pid_attribution`. Sans-IO: only `Arc`, `RwLock`, and a
 thread-local. This module depends on `erly-symbols` for `Pid`; it does not
 depend on `dreamvm-error`.
 
+## `cancel` -- cooperative cancellation for dirty closures (NIF-4)
+
+`CancelToken` (an `Arc<AtomicBool>`) + `CancelOnDrop` (an RAII guard whose
+`Drop` flips the token). A blocking/dirty closure offloaded to the tokio
+blocking pool polls `CancelToken::is_cancelled()` at checkpoints; the trap
+future that parks the calling process owns a `CancelOnDrop`, so the scheduler's
+existing `pending_trap = None` teardown on kill drops the guard and flips the
+token, and a checkpointing closure bails instead of squatting a pool thread to
+natural completion. Cancellation is necessarily cooperative -- a closure that
+never polls cannot be interrupted; the token narrows the squat window to one
+checkpoint interval.
+
+Sans-IO by construction: an `Arc<AtomicBool>` and a `Drop` impl, no tokio, no
+async. The tokio glue that spawns the closure and builds the guarded trap
+future lives at the BIF tier (`dreamvm-bif-file::trap::trap_io_cancellable`),
+where tokio is permitted; ADR 0002 keeps this L5 crate free of runtime
+dependencies. Public surface: `CancelToken` (`new`, `never`, `is_cancelled`)
+and `CancelOnDrop` (`new`).
+
 ## `dist_inbox` -- distribution-event inbox and router
 
 The cross-node event path. The distribution layer pushes `DistEvent`s

@@ -318,20 +318,51 @@ its own validated chunk, not bundled with an unrelated change.
   `dream:resource_info/0,1` live counts. P3+P7 land here. Gate: B6 resource
   contention (diagnostic -> guidance).
 - **NIF-4 (S/M)** dirty-scheduler mapping = DISCIPLINE, not substrate. The
-  mechanism ships today (`trap_io(spawn_blocking(..))`); NIF-4 adds macro
-  codegen for `schedule = "dirty_cpu"|"dirty_io"` + `async fn` sugar, and the
-  one real gap: a cancel-on-drop token (dropping `pending_trap` DETACHES the
-  spawned task; a killed process's CPU closure otherwise squats a
-  blocking-pool thread to natural completion; a kill storm turns that into
-  submission latency for every dirty/file op). Macro-enforced type discipline:
-  borrowed params are a compile ERROR on dirty classes -- closures cross
-  threads with owned data + the token only, no `Env`. One deliberate
-  documented BEAM deviation (exit-during-dirty: DREAM interrupts the trap and
-  delivers `{error,closed}` where OTP delivers the op's result to a trap_exit
-  survivor -- kept for signal promptness, excluded from differential suites).
-  Gates: B5 (round trip + offload crossover + checkpoint overhead -> the
-  documented guidance numbers) + a kill-storm test (blocking pool drains
-  promptly with checkpointing closures).
+  mechanism ships today (`trap_io(spawn_blocking(..))`).
+
+  **NIF-4a -- cancel-on-drop token + trap-helper unification LANDED
+  (2026-07-03, branch `nif4-dirty`).** The one real gap is closed: a
+  `CancelToken` (`Arc<AtomicBool>`) + `CancelOnDrop` RAII guard in
+  `dreamvm-resources::cancel` (std-only -- ADR 0002 keeps L5 sans-IO). The
+  guard rides the trap future, so the scheduler's existing `pending_trap =
+  None` teardown (kill / `interrupt_trap_with_exit_signal`) flips the token and
+  a *checkpointing* closure bails instead of squatting a blocking-pool thread
+  to natural completion. The four duplicated file `trap_io` helpers
+  (`sync_datasync`, `advise_allocate`, `pread_pwrite`, plus the drifted
+  synchronous-`block_in_place` `read_pos` variant that never actually trapped)
+  collapse into one `dreamvm-bif-file::trap::trap_io_cancellable`. **Correctness
+  subtlety fixed:** the guard is constructed OUTSIDE the async block (captured
+  into the future at creation), because a kill can drop `pending_trap` before
+  the trap future is ever polled -- a guard built inside the block would not
+  exist yet and cancellation would silently never fire. Gates met: the
+  kill-storm test (32 checkpointing closures, all killed, all bail promptly, 0
+  run to completion, pool drains) + the B5 diagnostic bench
+  (`benches/dirty_offload.rs`): cancellation poll ~0.4 ns; with a power-of-two
+  mask, checkpointing every iteration is ~free (naive `i % n` is ~20x worse --
+  gate cadence with a mask); offload round-trip floor ~3 us; crossover well
+  above 1K elements (freeing the scheduler thread, not raw throughput, is the
+  real driver). The BEAM deviation (exit-during-dirty -> `{error,closed}` where
+  OTP delivers the op's result to a `trap_exit` survivor -- kept for signal
+  promptness) is pre-existing in `interrupt_trap_with_exit_signal`; NIF-4a
+  makes the abandoned closure's pool-thread reclaim prompt. Differential-
+  excluded.
+
+  **NIF-4b -- macro `schedule` codegen: DEFERRED to land with NIF-5/zstd
+  (trap-spine fork).** Correct dirty codegen must make each input arg
+  heap-independent AND `Send` before the `spawn_blocking` handoff. Moving an
+  input `Term` across the boundary is UNSOUND on the default build: `Term`'s
+  cons boxes are `Rc`-refcounted (non-atomic) unless the `unsafe-arena` flip is
+  on, so a killed process's heap reclaim races the closure's read -- a
+  cross-thread refcount UAF. The brief's "owned data + token only" is therefore
+  literal: dirty args must arrive as genuinely-owned Rust types (`Vec<u8>`,
+  `i64`, `String`) via NIF-2 conversion, but NIF-2's `FromTerm<'a>` is
+  borrow-shaped -- an OWNED dirty-arg conversion ABI is real design work that
+  wants a real consumer (zstd) to validate the authoring shape. The
+  borrowed-param compile-error + `schedule` attr parsing are fork-independent
+  but a parse-only attr that silently no-ops a dirty BIF onto the scheduler
+  thread is worse than nothing, so the whole macro half sequences with the
+  first dirty consumer. `async fn` sugar is scoped OUT (no consumer;
+  incompatible with `spawn_blocking`'s synchronous `FnOnce`).
 - **NIF-5 (M per surface)** first consumers, resequenced: **zstd FIRST**
   (pure compute + binaries + exercises the dirty_cpu cancel token; crate
   intel: crate `zstd` = C-libzstd bindings, `ruzstd` = pure-Rust

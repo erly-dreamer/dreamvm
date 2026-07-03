@@ -35,7 +35,6 @@
 use std::fs::File;
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::async_bif;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -76,11 +75,7 @@ pub(crate) fn pread3(
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_pread_once(&file, offset, size))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_pread_once(&file, offset, size))
 }
 
 /// Single positioned read: `pread(2)` at `offset`, up to `size` bytes.
@@ -132,11 +127,7 @@ pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<NativeOutco
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_pread_list(&file, &pairs))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_pread_list(&file, &pairs))
 }
 
 /// Parse `[{Offset :: non_neg_integer(), Size :: non_neg_integer()}]`.
@@ -242,11 +233,7 @@ pub(crate) fn pwrite3(
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_pwrite_loop(&file, offset, &data))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_pwrite_loop(&file, offset, &data))
 }
 
 /// Blocking pwrite loop: retries short writes until all bytes are written.
@@ -298,11 +285,7 @@ pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<NativeOut
         return Ok(NativeOutcome::Return(closed_pwrite2_einval_term()));
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || blocking_pwrite_list(&file, &pairs))
-            .await
-            .unwrap_or_else(|_| error_term(atom_closed()))
-    })
+    crate::trap::trap_io_cancellable(move |_token| blocking_pwrite_list(&file, &pairs))
 }
 
 /// Parse `[{Offset, IOData}]`, flattening IOData eagerly.
@@ -416,12 +399,8 @@ pub(crate) fn ipread_s32bu_p32bu3(
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    trap_io(async move {
-        tokio::task::spawn_blocking(move || {
-            blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size)
-        })
-        .await
-        .unwrap_or_else(|_| error_term(atom_closed()))
+    crate::trap::trap_io_cancellable(move |_token| {
+        blocking_ipread_s32bu_p32bu(&file, pointer_offset, max_payload_size)
     })
 }
 
@@ -547,33 +526,6 @@ fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<Option<File>, E
     }
 }
 
-/// Spawn an async task and return `NativeOutcome::Trap`, or drive synchronously
-/// when running outside the scheduler (unit tests). Mirrors `trap_io` in
-/// `read_pos.rs`.
-fn trap_io(
-    fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<NativeOutcome, Exception> {
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => return Err(Exception::badarg_no_interner()),
-    };
-
-    if async_bif::owning_pid_attribution().is_some() {
-        let join_handle = handle.spawn(fut);
-        let trap: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            match join_handle.await {
-                Ok(result) => Ok(result),
-                Err(_) => Ok(error_term(atom_closed())),
-            }
-        });
-        Ok(NativeOutcome::Trap(trap))
-    } else {
-        Ok(NativeOutcome::Return(handle.block_on(fut)))
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Term constructors
 // ---------------------------------------------------------------------------
@@ -584,10 +536,6 @@ fn atom_ok() -> Term {
 
 fn atom_eof() -> Term {
     Term::atom(Atom::from_utf8(b"eof").expect("static atom"))
-}
-
-fn atom_closed() -> Atom {
-    Atom::from_utf8(b"closed").expect("static atom")
 }
 
 /// `{error, einval}` -- the closed-descriptor shape for the single-result
