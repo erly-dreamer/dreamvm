@@ -70,16 +70,28 @@ Execution sequence (updated 2026-07-03 after the first lane batch):
    de-risking prototype (zero-cost Env CONFIRMED; layer-5 generic
    refinement; 18-site wake inventory; B1 bench skeleton -- all on
    `perf/nif1-env-prototype`) and the `dreamvm-test` facade (merged).
-4. **NIF-1 (IN FLIGHT)** -- `Env` + `NativeOutcome` + inventory
-   registrations + the `wake_eligible()` consolidation + `AwaitMailbox`
-   named-not-built. Lifts the prototype branch; the B1 fast-entry bench on
-   a quiet box is the merge gate. Details + the substrate-change list:
-   `nif-abi.md`.
-5. **NIF-2/3/4** (conversion traits; resources round two; dirty_cpu cancel
+4. **NIF-1 -- ONE SLICE REMAINING (paused 2026-07-03 end of session).**
+   Checkpoints 1+2 MERGED+PUSHED: the wake consolidation
+   (`Process::wake_eligible()` + reserved `trap_wants_mailbox`), the dormant
+   layer-5 Env facade, and the NativeOutcome fold (`BifReturn` is GONE; B1
+   measured: fib -3.3%, sieve -1.3%, pingpong ~1% median = layout jitter
+   with the self/0 path disassembly-verified simpler). Checkpoint 3
+   adjudicated: **D (precedence-at-table-build) is ALREADY SATISFIED** --
+   no code owed (BifRef bakes at module load; 5 genuinely-dynamic intercept
+   arms must STAY per-call routing); **C (registry unification) is
+   design-resolved** (CoW-Arc snapshot-swap, collision = loud boot error)
+   with ONLY THE WIRING remaining as its own chunk -- recipe + exact
+   surface in `nif-abi.md` "NIF-1 C+D checkpoint"; its validation bar is
+   full workspace + unsafe-jit equivalence + `just acceptance` on a clean
+   env (it converts the spawn/monitor/link/send dispatch spine).
+5. **NIF-2/3/4** (conversion traits -- the merged `dreamvm-test` facade is
+   waiting to dogfood NIF-2; resources round two; dirty_cpu cancel
    discipline), then **NIF-5 = zstd**, then a crypto streaming surface.
-   esock stays consumer-gated (out of the first wave). Parallel fillers
-   while NIF-1 builds: the known-limitations freshness sweep + the
-   EEP-76/time-warp parity surveys (both queued in backlog, 2026-07-03).
+   esock stays consumer-gated (out of the first wave). The parallel fillers
+   ran 2026-07-03: known-limitations sweep DONE (12 stale entries fixed),
+   EEP-76 = real gap (verified, backlog), time-warp = non-gap (only `+C`
+   mode selection diverges, backlog). Erly-side v0.8 head start DONE (timer
+   contract + gen_server timeout leg, both on erly main).
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast
@@ -195,20 +207,22 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**`unsafe-jit` DEFAULT-ON (ADR 0024) + two shipped correctness bugs found &
-fixed (2026-07-03).** The shipped binary runs the type-specializing JIT with
-self AND mutual recursion native (Shape-1 unwind increments 1+2) and a PGO
-release recipe; fib 70x -> 19.3x vs OTP. The first-ever +S serving curve
-surfaced two shipped bugs, both fixed and validated on the acceptance
-battery (cluster 11/11, liveview_deep 9/9, 0 FAILED): the multi-scheduler
-serving STALL (erl-shim steal leaked onto the dist-less serve loop ->
-severed sockets + misrouted `[alias|Ref]` gen_call replies; fixed with a
-phase-scoped steal gate, compute throughput kept) and the ETS tid_term
-USE-AFTER-FREE (the registry-shared tid was minted as a non-atomic box under
-the arc-A flip -> cross-scheduler refcount race -> premature free; one-line
-atomic fix, ASan-validated 5/5 steal-on + 9/9 workload matrix + analytic
-proof it was the unique store-and-clone shared-box violator). Trail:
-`docs/perf/experiments/{jit-recursion-deopt,jit-net-win,pgo-release-build,serving-multisched-stall}.md`.
+**NIF-1 deliverable B: the `NativeOutcome` fold (2026-07-03).** `BifReturn`
+is gone: one outcome protocol (`Return`/`Except`/`Trap`/reserved
+`AwaitMailbox` as an uninhabited payload/internal doc-hidden `ApplyFunCall`),
+the outer `Result` folded into the enum, the panicking `Trap` Clone deleted,
+the pool wrapper's panic-on-Trap arms killed (fast entry byte-identical for
+pure BIFs, not emitted for trapping/HO). 156 files atomic (the sanctioned
+foundation-type exception); ~28 interp functions / ~100 arms + the JIT shims
++ sched migrated, compiler-verified complete. B1 MEASURED: fib(32) -3.3%,
+sieve -1.3% (the changed arms collapsed a match level); pingpong ~1% median
+ruled layout jitter -- the one changed path it exercises (`self/0`,
+`erlc -S`-pinned) was disassembly-verified strictly simpler. Gates:
+unsafe-jit equivalence 48/48, workspace 639/0/8852, merged-main revalidated.
+Same session: checkpoint 1 (wake_eligible + dormant Env), the C/D
+adjudication (D already satisfied; C wiring = the remaining slice), and the
+supporting-cast day -- see the Now sequence + `nif-abi.md`. Full trail:
+`docs/perf/experiments/nif-abi.md` + git log.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
