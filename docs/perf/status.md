@@ -305,9 +305,12 @@ was caught in review), serving is correct at the S1 dispatch floor (~1800
 rt/s at any +S, 0 errors, oracle 5/5 + layout-shaken 3/3). IMPORTANT
 correction: the earlier "serving scales 1911 -> 10800 rt/s" reading RODE THE
 UNSAFE MIGRATION and is void -- real serving scale-out returns with ADR
-0022's FIFO-safe migration (the true remaining R6 #32). A latent
-migration-churn arena UAF (~3PB alloc abort, flip-ON) surfaced during the
-debug and is tracked separately. Full trail:
+0022's FIFO-safe migration (the true remaining R6 #32). The arena UAF that surfaced during the debug is now ALSO fixed: ASan
+root-caused it to the ETS tid_term (a shared-cross-thread box minted
+non-atomic under the flip -- a missed arc-A shared source), fixed by an atomic
+`with_shared_boxes` mint, validated 0-ASan across 5 steal-on rounds (was a
+run-1 hit). It was shipped UB on any multi-scheduler ETS-heavy workload,
+independent of the serving stall. Full trail:
 `experiments/serving-multisched-stall.md`.
 
 ## Distribution throughput, Class-3 (`perf-dist-throughput.sh`)

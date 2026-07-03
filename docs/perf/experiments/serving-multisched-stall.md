@@ -303,3 +303,25 @@ touching the shared tid_term -- so this is NOT steal-gated: it is shipped UB on
 ANY multi-scheduler ETS-heavy workload (all of Phoenix). The serving steal-off
 fix does NOT cover it. (Scope confirmed by the steal-OFF real-main ASan run --
 see below.) This is a memory-safety bug, priority above the stall itself.
+
+## Arena-UAF FIXED + ASan-validated (2026-07-03)
+
+Fix landed: `EtsRegistry::new_table` mints the tid_term through
+`with_shared_boxes` (registry.rs:308), so the shared box is atomic `Arc` and
+concurrent clone/drop across schedulers uses the atomic refcount. One site,
+no-op under the RAII flip.
+
+**ASan validation** (the reproducing config -- steal-on serving, which hit the
+UAF on run 1 pre-fix): **0 ASan aborts across 5 rounds** (`diag_active=1`
+confirming the steal-on diagnostic fired each time). Plus `just gate` green,
+full workspace 636/0, dreamvm-ets 181/0. The registry's other shared Term
+stores were audited: `compiled_ms` is only BORROWED (`.get()`), never
+cloned-out, so it is not the same concurrent-refcount pattern;
+`named`/`ref_to_id` hold no boxed Terms.
+
+This closes the arena-UAF item. NOTE the two bugs were independent: the serving
+STALL (misrouted replies, collector-independent, fixed by phase-scoped
+steal-off) and this UAF (moving-collector-only, fixed by the atomic tid_term).
+The stall investigation surfaced the UAF, but the steal-off stall fix did NOT
+cover it -- the UAF is shipped UB on any multi-scheduler ETS-heavy workload
+regardless of the serving path, now fixed on the box side.
