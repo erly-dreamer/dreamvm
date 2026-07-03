@@ -57,13 +57,22 @@ params); iodata (iolist) input (`Vec<u8>` decodes from a binary only); the
 streaming/context/dict API (the `Resource<T>` surface); `term_to_binary(T,
 [{compressed, zstd}])` (a separate erts surface reusing this backend).
 
-## Open dispatch issue (blocks the VM-level differential)
+## Open issue (blocks the VM-level differential): dirty-trap driving
 
-Registration is verified (`dreamvm/tests/zstd_registration.rs`: the BIFs are in
-the merged table), but native-BIF-wins does NOT route a `zstd:compress` CallExt
-to the native BIF when `zstd.beam` is loaded -- the loaded bytecode runs its
-streaming NIF codec loop instead (which hangs on the unimplemented
-`compress_stream_nif`). `zstd_diff.rs`'s VM tests are `#[ignore]`d pending the
-dispatch decision. The `crypto` precedent evidently intercepts via a
-module-specific path, not the bare BIF table; resolving how a native-only
-NIF-codec module's MFA wins over its loaded `.beam` is the remaining gate.
+Dispatch is NOT the problem -- native-BIF-wins routes `zstd:compress` to the
+native BIF correctly (proven: a NON-dirty build of these BIFs round-trips
+through the full VM via `Vm::call`). The gap is the dirty-cpu path: a
+`#[bif(schedule="dirty_cpu")]` BIF returns a `spawn_blocking` trap, and through
+the `Vm::run_scheduled` embedding facade -- a `new_current_thread()` runtime
+`.enter()`d and driven synchronously by a manual `run_entry` loop -- the
+blocking closure never runs / the trap never resumes, so `Vm::call("zstd", ...)`
+hangs. `zstd_diff.rs`'s VM tests are `#[ignore]`d pending this.
+
+This is broader than the test: any embedded/synchronous VM use of a dirty BIF
+(and, by the same attribution+runtime gating, the file BIFs when they trap)
+would hang in `run_scheduled` if it cannot drive spawn_blocking traps. The
+resolution -- whether `run_scheduled` should drive dirty traps, or dirty BIFs
+resolve only under the daemon `run()` loop (a real multi-thread runtime pumping
+the blocking pool) and the differential should use the daemon harness (the
+`file_diff_oracle` BootExecutor + `sched.run()` shape) -- is a scheduler-tier
+decision flagged to the lead.

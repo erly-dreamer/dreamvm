@@ -54,7 +54,7 @@ fn call_binary(vm: &Vm, function: &str, arg: &[u8]) -> Vec<u8> {
 /// DREAM round-trip: `decompress(compress(X)) == X` through real bytecode
 /// calling the native BIFs.
 #[test]
-#[ignore = "blocked: native-BIF-wins does not route zstd:compress/decompress to the native BIF when zstd.beam is loaded; runs bytecode (streaming NIF loop hangs). Dispatch decision pending -- see report."]
+#[ignore = "blocked: dirty-cpu spawn_blocking traps do not resolve through the Vm::run_scheduled current-thread facade (dispatch/native-wins itself works). Needs the daemon harness or a run_scheduled trap-driving fix -- see the scope doc."]
 fn dream_round_trip_through_bytecode() {
     let Some(vm) = vm_with_probe() else {
         eprintln!("SKIP dream_round_trip_through_bytecode: no OTP (zstd.beam) available");
@@ -100,7 +100,7 @@ fn erl_binary_literal(bytes: &[u8]) -> String {
 }
 
 #[test]
-#[ignore = "blocked: native-BIF-wins does not route zstd:compress/decompress to the native BIF when zstd.beam is loaded; runs bytecode (streaming NIF loop hangs). Dispatch decision pending -- see report."]
+#[ignore = "blocked: dirty-cpu spawn_blocking traps do not resolve through the Vm::run_scheduled current-thread facade (dispatch/native-wins itself works). Needs the daemon harness or a run_scheduled trap-driving fix -- see the scope doc."]
 fn dream_decompresses_otp_frames() {
     let Some(erl) = pinned_erl() else {
         eprintln!("SKIP dream_decompresses_otp_frames: no pinned OTP erl");
@@ -128,7 +128,7 @@ fn dream_decompresses_otp_frames() {
 }
 
 #[test]
-#[ignore = "blocked: native-BIF-wins does not route zstd:compress/decompress to the native BIF when zstd.beam is loaded; runs bytecode (streaming NIF loop hangs). Dispatch decision pending -- see report."]
+#[ignore = "blocked: dirty-cpu spawn_blocking traps do not resolve through the Vm::run_scheduled current-thread facade (dispatch/native-wins itself works). Needs the daemon harness or a run_scheduled trap-driving fix -- see the scope doc."]
 fn otp_decompresses_dream_frames() {
     let Some(erl) = pinned_erl() else {
         eprintln!("SKIP otp_decompresses_dream_frames: no pinned OTP erl");
