@@ -1493,6 +1493,58 @@ mod tests {
     // Major GC: collects old + young
     // ------------------------------------------------------------------
 
+    // Failing-first differential (task #20): OTP DISCARDS the old heap on every
+    // fullsweep. `major_collection` (erl_gc.c:1819 "Major collection. DISCARD
+    // the old heap") sweeps ALL live data (young + old) into a fresh single
+    // young heap and frees the old heap outright -- `OLD_HEAP = OLD_HTOP =
+    // OLD_HEND = NULL` (erl_gc.c:2020-2025). So immediately after a major GC,
+    // `process_info(P, garbage_collection_info)` reports
+    // `old_heap_block_size == 0` and `old_heap_size == 0` (verified against the
+    // mise-pinned OTP 29.0.1 host: build survivors, `garbage_collect(P,
+    // [{type,major}])`, then both read 0).
+    //
+    // DREAM's model is INVERTED: `gc_major_refs`/`gc_major_arena` compact the
+    // survivors INTO the old generation and empty young, and
+    // `adjust_old_after_fullsweep` floors `old_limit` at INITIAL_HEAP_SIZE. So
+    // DREAM reports `old_heap_size == survivors` and `old_heap_block_size >=
+    // INITIAL_HEAP_SIZE` where OTP reports 0/0 -- an observable
+    // `garbage_collection_info` divergence, distinct from the already-fixed
+    // spawn-time initial-capacity item (`fresh_heap_old_gen_starts_unallocated_
+    // matching_otp`). Aligning DREAM's fullsweep to OTP (survivors land in
+    // young, old freed) is a generational-model change; tracked in backlog
+    // `## GC + reduction model`. This test is `#[ignore]`d until that lands so
+    // the gate stays green while the divergence stays documented + reproducible.
+    #[test]
+    #[ignore = "task #20: post-fullsweep old-heap-discard model change not yet landed (checkpointed to lead)"]
+    #[cfg(not(feature = "unsafe-arena"))]
+    fn gc_major_discards_old_heap_like_otp() {
+        let mut heap = ProcessHeap::new();
+        // Tenure two survivors into the old gen via a minor GC.
+        heap.alloc(int(1));
+        heap.alloc(int(2));
+        heap.gc_minor(&[int(1), int(2)], None);
+        assert_eq!(heap.old_len(), 2, "precondition: survivors tenured to old");
+
+        // Add young garbage, then a major keeping only term 1.
+        heap.alloc(int(3));
+        heap.alloc(int(4));
+        heap.gc_major(&[int(1)], None);
+
+        // OTP after a fullsweep: the old heap is freed entirely.
+        assert_eq!(
+            heap.old_len(),
+            0,
+            "OTP discards the old heap on fullsweep (old_heap_size == 0); \
+             DREAM leaves survivors in old"
+        );
+        assert_eq!(
+            heap.old_limit(),
+            0,
+            "OTP frees the old heap block on fullsweep (old_heap_block_size == 0); \
+             DREAM floors old_limit at INITIAL_HEAP_SIZE"
+        );
+    }
+
     #[test]
     #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
     fn gc_major_collects_old_and_young() {

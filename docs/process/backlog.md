@@ -423,6 +423,37 @@ remaining work items.
   `garbage_collection_info` differential gap after any process has done a
   fullsweep; the fix is a generational-model change (major must release old),
   so verify failing-first + scope carefully. Owner: `dreamvm-gc`.
+  - **VERIFIED failing-first (2026-07-03).** Host OTP 29.0.1 after a `major`
+    GC: `old_heap_block_size == 0`, `old_heap_size == 0`. OTP source confirmed:
+    `major_collection` "DISCARD the old heap" -> sweeps all live into a fresh
+    single YOUNG heap and frees old (`OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`,
+    `erl_gc.c:2020-2025`). DREAM's `gc_major_refs`/`gc_major_arena` do the
+    INVERSE: survivors land in `old`, young is emptied, `old_limit` floored at
+    `INITIAL_HEAP_SIZE`. Reproduction committed (RED): `gc_major_discards_old_
+    heap_like_otp` (dreamvm-gc, `#[ignore]`d until the model change lands so the
+    gate stays green). Reporting wiring is direct: `old_heap_block_size <-
+    ProcessHeap::old_limit`, `old_heap_size <- ProcessHeap::old_len`
+    (dreamvm-process/src/process.rs:2355/2358, dreamvm-bif-erlang/src/process.rs
+    :5511/5513), so no separate reporting change is needed once the model frees
+    old.
+  - **Scoping (CHECKPOINTED -- not landed in the observability sweep; needs a
+    dedicated GC pass).** Aligning the fullsweep to OTP touches 4 code paths:
+    `gc_major_refs` (safe) + `gc_major_arena` (the `unsafe` region path -- must
+    install survivors into `young_region` not `old_region`, a UAF-sensitive
+    arena-pointer change) + `hibernate`/`hibernate_roots` (which explicitly
+    shrink `old_limit` today). The post-fullsweep sizing must move from
+    `adjust_old_after_fullsweep(old_limit,...)` to sizing `young_limit` (OTP's
+    `adjust_after_fullsweep` sizes HEAP_SIZE) with `old_limit = 0`; getting that
+    exactly right is required to avoid trading the `old_heap` divergence for a
+    new `heap_size`/`total_heap_size` one. `old_full()` already treats
+    `old_limit == 0` as not-full, so the next-GC cadence is already handled (the
+    first post-major minor re-tenures young->old, matching OTP's high-water
+    promotion). ~10 existing tests pin the current placement and must flip in
+    BOTH feature configs (`gc_major_collects_old_and_young`, the two hibernate
+    tests, `gc_major_shrinks_old_limit_*`, the `max_old_seen` trigger tests).
+    Recommend landing as a dedicated `gc/old-heap-discard` pass validated under
+    both the default and `unsafe-arena` builds + the `DREAMVM_GC_VERIFY` arena
+    tripwires, not bundled.
 - **(not v0.6 -- OTP-faithful as-is) per-BIF allocation budget.** The mid-slot
   allocation-pressure trigger landed (`reduction-cost-model.md` "Chunk 1
   Residual 2", gates green). It bounds bytecode cons allocation but does NOT
@@ -600,9 +631,6 @@ remaining work items.
   docs flag priority messages as "very seldom needed," so this is a niche
   but genuine parity gap on the pinned reference; not blocking, but not
   covered.
-- **Module-loaded `error_handler` dispatch fallback** needs more empirical coverage
-  of Elixir's `Kernel.ErrorHandler` path (`process_flag(error_handler)` itself is
-  wired).
 - **(v0.7) `message_queue_data => off_heap` fragment storage.** The v0.6 observables
   (`process_info(P, message_queue_data)` mode + the `max_heap_size` fold bypass) are in
   place; what remains is the perf optimization -- storing each message in a per-message
@@ -769,9 +797,24 @@ remaining work items.
   let `ct_default_gl`'s parent group leader silently drop `ct_error_notify` class
   output when no port ancestor is available. Test results and exit code are
   correct; this is cosmetic noise. (`dreamvm-sched.md` / `dreamvm_user_io.erl`)
-- **Retire the `put_chars`/`setopts`/`getopts` intercepts** that
-  shadow OTP `io.beam`. The io_server protocol substrate (phases
-  A-D) is in place; confirm it has proven solid before retiring.
+- **`put_chars`/`setopts`/`getopts` native BIFs (investigated 2026-07-03,
+  item 44): LEAVE as native, not a stale shim.** Re-read against the current
+  `io_format.rs` (not the v0.5-era state this entry described): the "intercept"
+  already delegates to the real io_server protocol (`{io_request, From,
+  ReplyAs, {setopts, Opts} | getopts | {put_chars, Enc, Chars}}` +
+  trap-for-reply) whenever the target is a live distinct process --
+  `standard_io` (when the group leader differs from the caller),
+  any registered-name / Pid device. The remaining native-only paths
+  (`standard_error`, `user`, direct stdout/stderr writes with no distinct GL)
+  are a DELIBERATE carve-out, not an oversight: `user_drv.erl:225` (the
+  pinned OTP 29.0.1 kernel source) calls `io:setopts(standard_error, [{encoding,
+  Encoding}, ...])` during interactive boot, before `user`/`standard_error`
+  can safely round-trip a self-referential `io_request` -- forwarding it
+  would deadlock the interactive driver at startup. Full retirement needs a
+  real fix to that boot-order constraint (a `user`/`standard_error` process
+  that can answer its own setopts before it is fully up), not a small
+  cleanup; verified failing-first is not applicable here since there is no
+  gap, just a documented reason to keep the native front door.
 - **`peer` module substrate -- residuals.** `standard_io` and default-dist
   `peer:start_link/1` both work (the child connects back over Erlang distribution and
   appears in the origin's `nodes()`). Remaining:
@@ -799,9 +842,26 @@ remaining work items.
   `erts_internal:breakpoint/4` BIFs above.
 - OTP 27+ native coverage BIFs: `code:coverage_support/0`,
   `code:get_coverage_mode/{0,1}`, `code:get_coverage/2`,
-  `code:reset_coverage/1`, `code:set_coverage_mode/1` -- real implementation
-  (honest stubs are in place; `coverage_support/0` returns `false` so `cover.erl`
-  falls back to the form-patch path without crashing).
+  `code:reset_coverage/1`, `code:set_coverage_mode/1`. **BIF-surface parity
+  landed**: the family now byte-matches the mise-pinned OTP 29.0.1 host oracle
+  for every input DREAM can reach. `coverage_support/0 -> false` (the one forced
+  divergence -- no native substrate -- which routes `cover.erl:has_native_
+  coverage/0` to the working form-patch fallback). The other five NO LONGER
+  return synthetic happy values (`[]`/`ok`/`none`, which matched no real OTP
+  build): `get_coverage/2` and `reset_coverage/1` raise `badarg` (OTP data/reset
+  only for an instrumented module; DREAM instruments none, so every input
+  badargs); `get_coverage_mode/1` returns `none` for a loaded module and
+  `badarg` for a non-atom/unloaded module; `set_coverage_mode/1` returns the
+  previous mode (`none`) for a valid mode atom and `badarg` otherwise;
+  `get_coverage_mode/0 -> none`. Both dispatch paths updated
+  (`dreamvm-interp::dispatch_code_bif` has code-server context for the loaded
+  gate; the `dreamvm-bif-erlang` bif0 stub matches the context-free cases).
+  Verified: `dispatch_code_bif_coverage_bifs_match_non_native_otp`
+  (dreamvm-interp) + the six stub tests (dreamvm-bif-erlang). Residual (needs a
+  substrate feature, not a BIF-surface change): actual native coverage
+  COLLECTION -- `coverage_support/0 -> true` + load-time instrumentation + per-
+  line/function counters. No consumer (cover works via the fallback); deferred
+  until one exists.
 - `OTP_VERSION` file at install root for release tooling (`mix`,
   `kerl`, `mise`, `asdf` read it) -- folded into the CB-4b install layout
   (`docs/design/compat-binary-install-and-arity.md` section 2.2).
@@ -812,9 +872,6 @@ Remaining open gaps:
 
 - **`zlib:set_controlling_process/2`** -- needs scheduler pid context
   (BIFs do not receive pid); low priority, deferred until a consumer.
-- **`re` `{offset, N}` option** (latent) -- `run_inner` does not advance
-  the scan to N (re-scans from 0); only matters if the `re.beam` `grun2`
-  dispatch path is ever activated (DREAM handles `global` natively).
 - **`net_kernel:dflag_unicode_io/1`** -- ERLY-OWNED (route to
   `erly-net-kernel-tokio` if a distribution consumer surfaces it).
 
@@ -958,8 +1015,11 @@ Remaining residuals from the data-structure / encoding differential sweep:
   (`docs/crates/dreamvm-bif-pg.md:209-213`) deferred behind C5 (TLS dist) + D3
   (canary/rollback). Real cross-node pg wire behaviour is already covered without it
   (`pg_cross_node_convergence` -- two real DreamNodes over real dist, both directions
-  + leave-propagation; `pg_host_wiring`; the 3-node Phoenix.PubSub + Presence
-  acceptance), and pg runs as REAL `pg.beam` bytecode with the native
+  + leave-propagation; `pg_host_wiring`; `pg_cross_node_multiscope_diff` -- a real
+  2-node daemon differential of DREAM's live bytecode pg against a genuine OTP-29
+  C BEAM peer, proving per-scope multi-scope convergence + isolation byte-match;
+  the 3-node Phoenix.PubSub + Presence acceptance), and pg runs as REAL `pg.beam`
+  bytecode with the native
   `PgHostBifDispatch` deliberately UNWIRED (wiring the native intercept would SHADOW
   working bytecode -- see [[project_pg_demonitor_flush_already_bytecode]]). Promote
   only if the native substrate path is revived; otherwise retire with it.
@@ -1047,6 +1107,26 @@ Items the design deliberately does NOT own (kept here):
 > tracing, crash stacktraces, the io_server / SASL / logger kernel-boot
 > stack).
 
+- **Crash-report term-print depth (`error_logger_format_depth`) is boot-time
+  only; `limit_term/1` never truncates (investigated 2026-07-03, item 42).**
+  Split from the ACTUAL stacktrace-depth question (which checked out clean:
+  `erlang:system_flag(backtrace_depth, N)` byte-matches OTP including the
+  `N=0` floor-of-one-frame edge case, now covered by
+  `dream_backtrace_depth_zero_diff.rs`). The residual is a DIFFERENT
+  mechanism: `error_logger:get_format_depth/0` reads a Rust-side singleton
+  seeded once at boot from `sys.config`, not a live
+  `application:get_env(kernel, error_logger_format_depth, _)` (confirmed:
+  `application:set_env(kernel, error_logger_format_depth, N)` at runtime is
+  invisible to DREAM but takes effect immediately under OTP), and
+  `error_logger:limit_term/1` is unconditional identity (never applies
+  `io_lib:limit_term/2` truncation), so a crash report with a configured
+  depth limit prints LONGER (never wrong, never shorter) than OTP's. Both
+  are deliberate, documented tradeoffs (`dreamvm-logging/src/bifs.rs`) --
+  fixing them means either threading live `application:get_env` reads
+  through the `BifFn` calling convention (no ETS/process handle today) or
+  implementing `io_lib:limit_term`-equivalent recursive truncation. Promote
+  when a consumer actually configures `error_logger_format_depth` and
+  observes an untruncated report.
 - **Statistics key-parity context (subsumed by ADR 0016).** Per-key
   detail + OTP 29.0.1 citations in
   `docs/process/coverage-status.md`. The former fix-now keys
@@ -1536,21 +1616,6 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 ### BEAM-compat divergences (v0.7 differential residuals)
 
-- **pg per-scope host isolation -- cross-node multi-scope routing.** Single-node
-  per-scope BIF dispatch is wired (each `dreamvm-bif-pg::host_dispatch` `bif_*`
-  routes to the named scope via the `*_in` host methods; `subscriber_map` records
-  the scope so subscriber-exit cleanup demonitors in the right scope). REMAINING
-  (multi-scope CROSS-NODE, ACC+ERLY-gated):
-  `enable_peer_broadcast` /
-  `peer_message` (the node-coordinator inbound + the `SupervisedPgHost`
-  registered-name forwarding) must learn each scope's name so multiple
-  `SupervisedPgHost`s (one per registered scope name) route inbound REG_SENDs to
-  the right scope -- today only the default scope is registered. Cross-node
-  `ToPid` outbound capture also loses the originating scope (`CapturedSend` has no
-  scope tag, erly-layer): single-scope is correct via the default fallback;
-  multi-scope `ToPid` convergence needs `CapturedSend` to carry the scope (a
-  separate erly seam). (The `demonitor/2` flush half is the self-mailbox sweep
-  above, a separate item.)
 - **`+fnl`/`+fnu`/`+fna` warning-mode honoring end-to-end (deferred with reason,
   NOT an inet item).** The `w|i|e` warning-mode suffix parse landed (carried as
   `VmFlags::filename_warning_mode`; `+fnlw`/`+fnlx` report latin1 like OTP).
@@ -1564,6 +1629,21 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   -- see `dreamvm-bif-inet.md` getopts/setopts strictness.)
 ### Test-infra + oracle discipline (ADR 0008)
 
+- **`dreamvm-cli/tests/support` migration (item 47, started 2026-07-03).**
+  ~114 of the ~120 files in `dreamvm-cli/tests/` still hand-roll their own
+  byte-identical copies of `mise_otp_root()` / `dream_bin()` / `tempdir()`
+  instead of the new shared `tests/support/mod.rs` (which also adds
+  `normalize_escript_module_names`, a bindings-aware helper that strips the
+  escript compiler's non-deterministic per-run module-name suffix so a full
+  OTP-vs-DREAM output diff doesn't spuriously fail on it -- previously each
+  test worked around this ad hoc, usually by scraping one output line
+  instead of comparing the whole thing). Only the two differential tests
+  from the item-39/42 lane (`dream_custom_error_handler_diff.rs`,
+  `dream_backtrace_depth_zero_diff.rs`) were migrated as the proof-of-concept;
+  migrating the rest is a mechanical, low-risk-per-file, high-file-count
+  cleanup -- do it opportunistically when touching a given test file, not as
+  a dedicated sweep (thin value per file, real risk of a bulk mechanical
+  pass introducing an unreviewed regression across 100+ files at once).
 - **jiffy compat residuals (separate v0.6 jiffy-compat items).** DREAM
   implements only `jiffy:encode/1` + `jiffy:decode/1` (no arity-2 variants), so
   all of jiffy's encode/decode OPTIONS (`return_maps`, `uescape`, `pretty`,
@@ -1730,6 +1810,21 @@ conformance battery index, and the residuals are consolidated in
 `docs/design/mnesia.md`. Forward residual (fix-on-trigger only): the fragmented-table
 `mnesia_frag` deep API beyond basic frag access (the `mnesia_frag` parallel-load flake
 is a harness contention artifact, not a behaviour gap).
+
+**Env-specific test blocker (NOT a code gap, verified pre-existing 2026-07-04):** the
+distributed `two_node_mnesia_add_table_copy_set_master_partition_matching_otp` battery
+(`dreamvm-acceptance --test mnesia_dist`, `#[ignore]`d) fails at the HEAL step on this
+box's loopback sandbox -- the cluster forms and `add_table_copy` / `set_master` pass, but
+the partition/heal (hard kill9 -> restart -> `change_config(extra_db_nodes)` rejoin)
+`rpc:call(mnesia_dist_driver, heal)` times out after 6 probes (~205s). VERIFIED
+pre-existing: a clean origin/main build fails identically in the same env, so it is not a
+regression; and ENV-specific: the test's own commit notes it "self-skips green in a
+loopback-constrained sandbox" and "Verified: 2 passed on a live cluster." This box's
+loopback is partially-capable (forms the cluster, reaches heal) so the test does NOT
+self-skip -- it runs the heal and times out. Fix-on-trigger: investigate the loopback
+kill9->restart->epmd-pinned-rejoin timing (survivor-pinned epmd + ReconnectBackoff
+re-dial interplay), or tighten the self-skip so a heal-incapable sandbox skips rather
+than fails. Not a v0.7 blocker.
 
 ## BIF coverage to 100% (scope discipline #3)
 

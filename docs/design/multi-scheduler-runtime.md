@@ -918,6 +918,77 @@ resolver.
 
 [`Scheduler::new_sibling`]: ../../crates/dreamvm-sched/src/lib.rs
 
+#### Serving scale-out: FIFO-safe migration (ADR 0022 follow-through, 2026-07-03)
+
+Serving load runs steal-OFF today (`experiments/serving-multisched-stall.md`):
+migrating a connection handler was unsafe, so the serve loop carves itself out of
+steal and sits at the S1 dispatch floor. The blocker was a per-sender-FIFO
+correctness cliff, and the mechanism that closes it is now identified, wired for
+the message path, and loom-proven.
+
+**The gap (single visibility point).** ADR 0022 decouples delivery from placement
+via a migration-stable `Arc<InboxProducer>` per process (the `InboxDirectory`
+addressing map) plus a single consumer-side `ingest` fold. Point 4 of that ADR --
+"no second delivery path" -- is CORRECTNESS-CRITICAL and applies to
+**same-scheduler** sends too (the B.3 refinement). It was NOT enforced: a resident
+same-scheduler send took `ProcessTable::deliver_to_local_pid_routed`'s direct-push
+arm (`send_with_token` -> `push_with_token`) WITHOUT first folding the producer. So
+a sender that reached the receiver cross-scheduler (staged an un-ingested entry in
+the producer) and then became **co-resident** via migration would have its later
+same-scheduler send direct-pushed AHEAD of the earlier staged entry -- the next
+`ingest` folds the older one behind the newer, reordering that sender's stream.
+This is a per-sender FIFO break across a co-residency-flip migration (BEAM-compat
+non-negotiable), and is the reorder class behind the misrouted gen_call replies in
+the serving stall.
+
+**The mechanism (ingest-before-push).** Route EVERY delivery through the
+migration-stable producer with ONE visibility point. For the resident push, that
+means folding the producer (`ingest`) BEFORE the direct push, so the new local
+entry lands strictly after anything already staged -- one ordered queue, one
+consumer, regardless of how the pair's residency flipped mid-stream. Gated on a
+directory being installed (`inbox_directory.is_some()`, i.e. N>1); at `+S 1` no
+producer is ever staged into, so the path is byte-identical (`ingest`'s
+`take_staged` is one relaxed atomic load on the nothing-staged fast path).
+
+**Landed vs owed (2026-07-03):**
+- LANDED: the producer + `ingest` fold, the `InboxDirectory`, cross-scheduler
+  staging, the migrated-away delivery-loss reroute, the migration handoff
+  (`pack_for_migration` / `install_migrated` re-publishing the directory).
+- LANDED (message path): the ingest-before-push in `deliver_to_local_pid_routed`
+  (the single site all local `!` / `send/2` / registered-name sends funnel
+  through), with a failing-test-first regression
+  (`resident_send_folds_staged_producer_first_preserving_sender_fifo` in
+  `dreamvm-process`: mailbox `[2,1]` pre-fix -> `[1,2]` post-fix) and the loom
+  DoD-#6 harness in the decoupled model
+  (`loom_decoupled_inbox::coresidency_flip_*`, plus a negative control pinning the
+  reorder the fold closes).
+- LANDED (signal path): the same ingest-before-push at every resident
+  signal-delivery site that enqueues into a DIFFERENT target's inbox -- the
+  exit-walk link-EXIT propagation + monitor-DOWN (`table.rs`) and the link / unlink
+  / exit-2 BIFs (`dreamvm-bif-erlang/process.rs`), N>1-gated via
+  `ProcessTable::inbox_directory_installed()`. Signals share the per-sender-pair
+  FIFO stream with messages in BEAM, and `push_signal` appends a non-kill signal
+  to the SAME arrival-ordered deque tail messages use, so the fold keeps a staged
+  message ahead of a later signal (`['m','s']`, never `['s','m']`). Proven by a
+  table-level exit-walk regression (teeth-checked), deterministic model tests, and
+  a mixed message+signal loom scenario. NOT hazards (left untouched): live-local
+  link/unlink/monitor/demonitor are synchronous set bookkeeping (no inbox signal);
+  `group_leader/2` local is a field write; a direct KILL is exempt (high-priority
+  preempt lane).
+- OWED: a hot-path optimization (the resident sites pay a second `processes`
+  lookup inside `ingest` -- fold it into the existing lookup) and socket-follow on
+  migration (a separate strand; see below).
+
+**Throughput verification is ENV-BLOCKED.** Re-enabling steal for serving (drop
+the serve-loop `disable_steal`) and MEASURING the +S serving scale-out needs a
+serving-load rig on a quiet box; this box has neither. So serving stays steal-OFF
+by default until the signal sites land AND the multi-daemon serving throughput
+gate runs green on a real rig. The mechanism + FIFO correctness (loom + the
+table-level regression + the mnesia contended-txn cross-scheduler differential,
+steal-on) is proven in-repo; the throughput number is not claimed here. See
+`experiments/serving-multisched-stall.md` for the caveat and the re-enable
+checklist.
+
 ### After R6: scoped follow-ons (deferred with triggers)
 
 - **Periodic rebalance** beyond steal-on-idle. Trigger: a fairness

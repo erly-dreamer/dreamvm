@@ -34,6 +34,87 @@ homes:
 > primary way to locate hot allocations/`from_iter`; the "portable in-VM counters"
 > note above is superseded for CPU attribution.
 
+## v0.7 completion / release-readiness (2026-07-04)
+
+The single at-a-glance record for cutting v0.7 (the performance + native-code
+release, ADR 0023). Numbers referenced are the measured tables further down this
+doc; re-run the meter on the final cut binary before tagging.
+
+### SHIPPED -- the v0.7 headline (on main)
+- **NIF native-code track (ADR 0025):** BifReturn->NativeOutcome boundary, registry
+  unification, typed conversion, resources round two, dirty scheduler; `zstd`
+  (compress/decompress) the first differentially-validated consumer. C-ABI
+  permanently out. `experiments/nif-abi.md`.
+- **`unsafe-jit` DEFAULT-ON (ADR 0024):** self + mutual recursion native; Tier-2
+  fixnum arith/comparison/Y-operand fast paths. Opt-out = pure interpreter, CI-covered.
+- **PGO release recipe (`just release-pgo`):** ~11-22% over plain release; the PGO'd
+  JIT binary beats the plain interpreter on pure message-passing.
+- **R6 compute half (steal-on-idle DEFAULT ON):** flat +S compute curve; the +S8
+  regression (trace-gate Arc RMW) fixed; monotonic to +S16.
+- **Compute microbenches off the interpreter floor:** fib 70x->19.3x (now JIT-native),
+  sieve ~8.1x, factorial 0.33x (faster). See the microbench table.
+
+### CORRECTNESS HARDENING (the shipped-default config is now safe)
+v0.7 ships moving collector (`unsafe-arena`) + `unsafe-jit` + N=CPU multi-scheduler as
+the DEFAULT. This cycle closed the memory-safety + FIFO gaps that config exposes.
+- **arc-A UAF class -- CLOSED.** Any Term stored in process-independent state must be
+  off-heap-detached + atomic. Fixed across the cycle: ETS `tid_term`, `system_monitor`/
+  `system_profile` opts, and (this batch, THIRD STRIKE) the three `system_flag`
+  trace-config statics (cpu_topology / error_logger / system_logger). ASan-validated
+  RED->clean (heap-UAF at `term.rs` raw_word via the read-back compare); a PERMANENT
+  monitor/profile/logger-enabled ASan-matrix slice (`rigs/trace_config_uaf.escript`)
+  now guards all five stores -- the slice compute/serving/ETS rigs never reached, which
+  is how three of this class hid. Workspace grep confirms no other static-Term site.
+  `serving-multisched-stall.md` THIRD STRIKE.
+- **R6 cross-scheduler FIFO (ADR 0022) -- CLOSED, both paths.** The co-residency-flip
+  per-sender FIFO break is fixed for message AND signal delivery (ingest-before-push the
+  migration-stable producer, N>1-gated, +S1 byte-identical). Fold order nailed (messages
+  + non-kill signals share one arrival deque -> ['m','s']; kill preempts via the hi-pri
+  lane). ADR-0014 loom DoD green (7 scenarios incl. mixed msg+signal); mnesia
+  contended-txn steal-on byte-matches OTP. `serving-multisched-stall.md` SEAM REPAIR.
+- **K-A 5f node-global introspection (already on main):** is_process_alive/1 is
+  node-global (`dreamvm-process/live_set.rs`); cross-process process_info/2 routes to the
+  owner via the IntrospectRequest/Reply primitive. Closed the N>1 logger is_process_alive
+  {badmatch,false} handler-death class (test un-ignored + green at N=2).
+Net: moving-collector + N>1-default is memory-safe + FIFO-correct on main.
+
+### DEFERRED-WITH-REASON (not v0.7 blockers)
+- **R6 SERVING throughput scale-out + socket-follow:** env-blocked (needs a multi-daemon
+  serving-load rig + quiet host). Serving runs steal-OFF at the correct S1 floor; the old
+  10.8k rt/s reading rode unsafe migration and is VOID.
+- **Old-heap-discard-on-major GC divergence:** real garbage_collection_info differential
+  (OTP zeroes old_heap_block_size on fullsweep; DREAM keeps survivors), but a VM-internal
+  introspection value + a UAF-prone generational change -> its own post-cut pass.
+  Failing-first repro committed live (#[ignore]d).
+- **EEP-76 priority messages:** real parity gap but niche ("very seldom needed"),
+  all-or-nothing receive-lane rework, parity not perf/native.
+- **io_uring / dist small-msg RTT** (~1.46x near-bar, DREAM lever rejected, erly-owned);
+  **ssh reader-starvation** (rides the JIT arc); **+C time-warp mode** (observable time
+  already byte-matches); **native-record repr** (trigger-gated); `investigate-later.md`
+  levers.
+
+### RETIRED AS STALE (verify-first confirmed already-satisfied)
+The verify-first sweeps confirmed the parity-tail is already-satisfied on main; the
+BEAM-shaped parity backlog (v0.6's gate) stays EMPTY. This cycle: pg #6 (per-scope
+dispatch wired) + #19 (demonitor flush already bytecode); fprof return_to #22 (gate
+already OTP-correct); system_profile #23 (runnable_procs edge-triggered); Tracker.Shard
+#2 (fixed + regression-guarded by `cluster.rs`); seq_trace_token #48 (full OTP 5-tuple,
+`process.rs`); reconnect backoff #50 (exponential, `node.rs`). Plus the earlier 4-lane
+sweep's ~18/21. Real-fix-landed alongside: coverage BIFs #25 (-> OTP badarg),
+error_handler module-not-found #39, backtrace_depth=0 floor #42.
+
+### REMAINING BEFORE CUT
+1. This batch's validation green (full workspace + `just acceptance`).
+2. Re-run the perf meter on the final cut binary; refresh the tables below.
+3. Tag.
+(#5 rpc/erpc GL leg is already satisfied on main -- a newer, more-correct committed
+differential test `rpc_io_redirection_diff.rs` [3-probe GL identity] + the companion
+`remote_group_leader_io_sync_diff.rs`; only the separate `-remsh` pty leg remains,
+deferred.)
+No category-1 surprise remains.
+
+---
+
 ## Message-passing hot path (`docs/perf/rigs/pingpong.escript`, +S1) -- 2026-07-02
 
 The `pingpong` exit-criterion class (two processes exchanging 400K messages,

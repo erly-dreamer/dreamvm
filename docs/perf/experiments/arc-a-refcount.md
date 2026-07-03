@@ -28,7 +28,13 @@ build; FOUR multi-scheduler ASan (`-Zsanitizer=address`) stress rigs CLEAN at -S
 `spawn_stress` -- all double-freeing under a blanket swap, all byte-identical to OTP.
 **Perf:** message-passing ~2-4% (pingpong 1700->1670, gen_server 3652->3496); modest
 because atoms/literals stay atomic. VALIDATE any change with `mscheduler_stress` +
-`ets_stress` under ASan.
+`ets_stress` under ASan. A FIFTH, permanent slice covers the process-independent
+STATIC stores that the stress rigs never reach: `trace_config_uaf` (cpu_topology /
+error_logger / system_logger / system_monitor / system_profile) -- three of those
+were shipped raw-box UB found via this rig (2026-07-03, the third strike of the
+stored-term-outlives-arena class). See `experiments/serving-multisched-stall.md`
+("THIRD STRIKE") for the recipe + before/after; the rig is
+`docs/perf/rigs/trace_config_uaf.escript`.
 - **Confirmed the top structural lever (2026-07-02):** `perf` of
   `docs/perf/rigs/gs_pingpong.escript` (gen_server:call, the real pingpong
   exit-criterion class, 13.8x off OTP) showed the app-path cost SPREAD, with

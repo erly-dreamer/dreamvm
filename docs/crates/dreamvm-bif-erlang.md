@@ -2575,23 +2575,13 @@ Change compression level and strategy mid-stream. Returns `ok`. Raises
 Valid strategy atoms per OTP `zlib.erl:arg_strategy/1`:
 `default | filtered | huffman_only | rle`.
 
-Implementation: flushes any pending input with `FlushCompress::Sync`, then
-replaces the live `Compress` object with a fresh one at the new level.
-
-**Strategy limitation**: `flate2`'s public API exposes `set_level` (available
-with the `zlib-rs` feature) but has no public `set_strategy` API. The strategy
-argument is validated and accepted but not forwarded. v0.6-IN backlog.
-
-**Mid-stream continuity limitation**: DREAM's base streaming implementation
-uses `FlushCompress::Finish` for sync/full flushes, which closes the current
-zlib stream. After a prior finish flush, `set_level` on the existing encoder
-fails (Z_STREAM_ERROR). `deflateParams` therefore resets the encoder at the
-new level. The observable contract for the common pattern
-(flush → `deflateParams` → `deflate(finish)`) is correct: each post-params
-`deflate(finish)` produces a valid independent zlib stream. A true mid-stream
-level change without a prior finish flush is not supported. v0.6-IN backlog:
-"deflateParams mid-stream continuity (requires live Sync/Full flushes in base
-streaming)".
+Implementation: drives a raw `z_stream` directly via `libz-sys` FFI
+(`zlib_deflate_ffi::RawDeflate`, ADR 0021 necessary-FFI) rather than `flate2`'s
+`Compress` wrapper. `deflateParams/3` sync-flushes any pending input
+(`RawDeflate::run(.., DeflateFlush::Sync)`), then calls the live-stream
+`deflateParams` FFI directly (`RawDeflate::params`) -- both level AND strategy
+change the SAME `z_stream`, so the pre- and post-change output forms one
+inflatable stream, matching OTP's NIF exactly (no encoder reset).
 
 OTP source: `erts/preloaded/src/zlib.erl` `deflateParams/3` ->
 `deflateParams_nif/3`; NIF calls `deflate(Z_SYNC_FLUSH)` then
@@ -2602,6 +2592,15 @@ OTP probe (OTP 29.0.1):
   flush.
 - `deflate(finish)` after `deflateParams` produces valid compressed output.
 - Unknown strategy (`fixed`) raises `error:bad_compression_strategy`.
+
+Differential oracle: `zlib_deflate_params_oracle.rs` drives
+`init(L1,S1) -> deflate(sync) -> deflateParams(L2,S2) -> deflate(finish)` and
+asserts DREAM's concatenated output is byte-identical to OTP 29.0.1's own
+`deflateParams` stream across level-only AND strategy-only changes
+(`huffman_only`, `rle`), both directions of inflation (DREAM output via DREAM,
+OTP's own bytes via DREAM). Both the strategy-forwarding and mid-stream-
+continuity gaps this section used to carry as deferred are closed by the raw
+`z_stream` FFI landing (see git history: `zlib_deflate_ffi.rs`).
 
 ### `zlib:inflateSetDictionary/2`
 
@@ -2662,15 +2661,6 @@ Inline `#[cfg(test)]` tests in `zlib_mod.rs` (red-before-green):
 
 ### Deferred (zlib reset batch)
 
-- **`deflateParams/3` strategy forwarding**: `flate2` does not expose a
-  public `set_strategy` API; strategy is validated but ignored. Engineering
-  reason: no public API in `flate2`. Fix when `flate2` or `zlib-rs` exposes
-  it. v0.6-IN.
-- **`deflateParams/3` mid-stream continuity**: true in-stream level change
-  without prior finish requires live Sync/Full flushes in the base streaming
-  implementation. Engineering reason: `compress_all_with_enc` uses `Finish`
-  which closes the stream; rewriting the base streaming to use Sync/Block
-  flushes is a broader change. v0.6-IN.
 - ~~**`zlib:inflateInit/3`**~~: RESOLVED (see below).
 - **`zlib:set_controlling_process/2`**: changes owning pid of a zlib stream.
   Needs scheduler context not available to BIFs. Deferred until a consumer

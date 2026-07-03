@@ -232,6 +232,27 @@ impl DecoupledInbox {
         self.message_count += 1;
     }
 
+    /// Direct same-scheduler signal push (the resident `&mut` fast path at the
+    /// link/unlink/exit/monitor-DOWN signal sites). A non-kill signal appends at
+    /// the arrival-ordered deque tail -- the SAME deque messages use, so a mixed
+    /// message/signal stream keeps arrival order -- and a direct kill routes to the
+    /// high-priority lane. Mirrors `Inbox::push_signal`.
+    pub fn push_signal_direct(&mut self, producer: u32, seq: u32, kind: SigKind) {
+        if matches!(kind, SigKind::Kill) {
+            self.high_prio.push_back(Entry::Signal {
+                producer,
+                seq,
+                kind,
+            });
+        } else {
+            self.entries.push_back(Entry::Signal {
+                producer,
+                seq,
+                kind,
+            });
+        }
+    }
+
     // -- message side (verbatim from Inbox) ---------------------------------
 
     /// Number of queued messages (excludes signals).
@@ -308,6 +329,20 @@ impl DecoupledInbox {
             .iter()
             .copied()
             .filter(|e| matches!(e, Entry::Message { .. }))
+            .collect()
+    }
+
+    /// Arrival-ordered snapshot of the inner deque as `(kind, producer, seq)` --
+    /// `'m'` for a message, `'s'` for a signal -- so a MIXED message/signal fold
+    /// order is directly assertable (the signal-vs-message fold order at ingest).
+    /// Excludes the high-priority (kill) lane, which legitimately preempts.
+    pub fn entry_stream(&self) -> Vec<(char, u32, u32)> {
+        self.entries
+            .iter()
+            .map(|e| match e {
+                Entry::Message { producer, seq } => ('m', *producer, *seq),
+                Entry::Signal { producer, seq, .. } => ('s', *producer, *seq),
+            })
             .collect()
     }
 
@@ -462,6 +497,101 @@ mod tests {
             vec![msg(1, 1), msg(9, 9), msg(1, 2)],
             "converted message keeps the signal's arrival position",
         );
+    }
+
+    #[test]
+    fn ingest_before_direct_push_preserves_sender_fifo_across_flip() {
+        // The B.3 single-visibility-point mechanism (ADR 0022 point 4), single-
+        // threaded shape: a sender's msg1 was staged cross-scheduler; the sender
+        // then migrated co-resident and direct-pushes msg2. Folding the producer
+        // (ingest) BEFORE the direct push keeps the sender's stream ordered.
+        let mut ib = DecoupledInbox::new();
+        let p = ib.producer();
+        p.push_message(1, 1); // msg1: staged cross-scheduler (un-ingested)
+        ib.ingest(); // <-- the fix: fold staged entries first
+        ib.push_message_direct(1, 2); // msg2: resident direct push
+        assert_eq!(
+            ib.message_snapshot(),
+            vec![msg(1, 1), msg(1, 2)],
+            "ingest-before-push keeps S's stream [1, 2] across the co-residency flip",
+        );
+    }
+
+    #[test]
+    fn direct_push_before_ingest_reorders_sender_fifo() {
+        // Negative control: the pre-fix ordering (direct push, THEN a later
+        // ingest folds the still-staged msg1 at the tail) reorders S's stream.
+        // This is the exact defect the ingest-before-push closes.
+        let mut ib = DecoupledInbox::new();
+        let p = ib.producer();
+        p.push_message(1, 1); // msg1 staged
+        ib.push_message_direct(1, 2); // msg2 direct-pushed AHEAD of the fold
+        ib.ingest(); // folds msg1 to the tail -- behind msg2
+        assert_eq!(
+            ib.message_snapshot(),
+            vec![msg(1, 2), msg(1, 1)],
+            "without ingest-before-push, S's stream reorders to [2, 1]",
+        );
+    }
+
+    #[test]
+    fn ingest_before_direct_signal_keeps_message_ahead_of_signal() {
+        // The signal-vs-message fold order at ingest (the prior dead-end the lead
+        // wanted nailed). A sender staged a MESSAGE cross-scheduler (msg1), then
+        // migrated co-resident and delivers a SIGNAL (e.g. a link-EXIT). With the
+        // ingest-before-push fold, the staged message lands ahead of the signal in
+        // the ONE arrival-ordered deque -- msg BEFORE sig -- because push_signal
+        // appends a non-kill signal to the same tail messages use.
+        let mut ib = DecoupledInbox::new();
+        let p = ib.producer();
+        p.push_message(1, 1); // msg1 staged cross-scheduler
+        ib.ingest(); // <-- the fix: fold staged entries first
+        ib.push_signal_direct(1, 2, SigKind::Normal); // the resident signal push
+        assert_eq!(
+            ib.entry_stream(),
+            vec![('m', 1, 1), ('s', 1, 2)],
+            "ingest-before-push keeps the staged message ahead of the later signal",
+        );
+    }
+
+    #[test]
+    fn direct_signal_before_ingest_reorders_message_behind_signal() {
+        // Negative control: the pre-fix ordering folds the still-staged message
+        // BEHIND the signal -- the receiver would process the link-EXIT before the
+        // earlier message (the gen:call-reply-vs-EXIT divergence, co-residency-flip
+        // shape). This is the reorder the fold closes.
+        let mut ib = DecoupledInbox::new();
+        let p = ib.producer();
+        p.push_message(1, 1); // msg1 staged
+        ib.push_signal_direct(1, 2, SigKind::Normal); // signal pushed AHEAD of the fold
+        ib.ingest(); // folds msg1 to the tail -- behind the signal
+        assert_eq!(
+            ib.entry_stream(),
+            vec![('s', 1, 2), ('m', 1, 1)],
+            "without the fold, the resident signal reorders ahead of the staged message",
+        );
+    }
+
+    #[test]
+    fn staged_kill_signal_preempts_regardless_of_fold() {
+        // A direct kill is the ONE signal exempt from arrival-order FIFO: it routes
+        // to the high-priority lane and preempts, whether staged or pushed. So the
+        // fold does not (and must not) reorder it into the arrival deque -- guarding
+        // that the signal-vs-message fold change did not disturb kill preemption.
+        let mut ib = DecoupledInbox::new();
+        let p = ib.producer();
+        p.push_message(1, 1);
+        p.push_signal(1, 2, SigKind::Kill);
+        ib.ingest();
+        // The kill is NOT in the arrival deque; only the message is.
+        assert_eq!(ib.entry_stream(), vec![('m', 1, 1)]);
+        assert!(matches!(
+            ib.pop_high_prio_signal(),
+            Some(Entry::Signal {
+                kind: SigKind::Kill,
+                ..
+            })
+        ));
     }
 
     #[test]

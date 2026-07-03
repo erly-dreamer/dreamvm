@@ -2352,6 +2352,32 @@ impl ProcessTable {
             }
             return Some(target);
         }
+        // ADR 0022 point 4 (single visibility point) -- the resident direct push
+        // must observe the SAME ordered queue every other sender does. Before the
+        // local push, fold any cross-scheduler entries already staged in this
+        // target's migration-stable producer, so the new local message lands
+        // strictly AFTER them.
+        //
+        // WHY: without this fold, a sender that resolved this target
+        // cross-scheduler (staged into the producer, not yet ingested) and then
+        // became CO-RESIDENT with it via migration would have its later
+        // same-scheduler send direct-pushed AHEAD of the earlier staged one -- the
+        // next `ingest` folds the older entry behind the newer, reordering that
+        // sender's stream. That is the B.3 dual-path hazard (ADR 0022's
+        // "no second delivery path" is correctness-critical for same-scheduler
+        // sends too), and it is a per-sender FIFO break across a co-residency-flip
+        // migration -- BEAM-compat non-negotiable.
+        //
+        // Gated on a directory being installed: at `+S 1` no producer is ever
+        // staged into (`inbox_directory` is `None`), so this is skipped and the
+        // path stays byte-identical. At N>1 the fold is a single relaxed atomic
+        // load on the overwhelmingly-common nothing-staged path (`take_staged`),
+        // and only touches the producer lock when a cross-scheduler entry is
+        // genuinely in flight. `ingest` is a no-op when the target is absent
+        // (dead) -- the OTP dead-pid drop below is unaffected.
+        if self.inbox_directory.is_some() {
+            self.ingest(&target);
+        }
         // Self-owned (or N=1): deliver into the local mailbox / signal queue.
         if self.send_with_token(&target, msg, token) {
             if wake_target_on_success {
@@ -2534,6 +2560,15 @@ impl ProcessTable {
     /// directory to see those processes.
     pub fn install_inbox_directory(&mut self, directory: Arc<InboxDirectory>) {
         self.inbox_directory = Some(directory);
+    }
+
+    /// Whether a cross-scheduler inbox directory is installed (N>1). Callers on
+    /// the resident signal-delivery path (the link/unlink/monitor/exit BIFs) use
+    /// this to gate the ADR-0022 ingest-before-push fold: at `+S 1` no producer is
+    /// ever staged into, so the fold is skipped and the path stays byte-identical.
+    #[inline]
+    pub fn inbox_directory_installed(&self) -> bool {
+        self.inbox_directory.is_some()
     }
 
     /// Install the cross-scheduler wakeup poke (multi-scheduler R6).
@@ -4505,6 +4540,20 @@ impl ProcessTable {
             }) {
                 continue;
             }
+            // ADR 0022 point 4 (single visibility point): fold any cross-scheduler
+            // entries already staged for this linked peer BEFORE the resident
+            // signal push, so this link-EXIT lands in per-sender arrival order
+            // behind an earlier still-staged message/signal. Without it, a sender
+            // that reached this peer cross-scheduler (staged, un-ingested) then
+            // migrated co-resident and now push_signal's the EXIT would have the
+            // EXIT folded AHEAD of the earlier staged entry -- the co-residency
+            // -flip FIFO reorder (the same class fixed for messages in
+            // deliver_to_local_pid_routed). N>1-gated (+S1 stages nothing, so this
+            // is skipped and byte-identical). See the signal/message FIFO note
+            // below.
+            if self.inbox_directory.is_some() {
+                self.ingest(link_pid);
+            }
             if let Some(linked_proc) = self.processes.get_mut(link_pid) {
                 let signal_reason: ExitReason = if is_normal {
                     ExitReason::Normal
@@ -4682,6 +4731,14 @@ impl ProcessTable {
                 reason: detach_remote_msg(reason_term.clone()),
             }) {
                 continue;
+            }
+            // ADR 0022 point 4 (single visibility point): fold staged cross-
+            // scheduler entries for this observer BEFORE the resident DOWN push, so
+            // the monitor-DOWN keeps per-sender arrival order behind an earlier
+            // still-staged message/signal across a co-residency-flip migration.
+            // N>1-gated (+S1 byte-identical). Mirrors the link-EXIT site above.
+            if self.inbox_directory.is_some() {
+                self.ingest(observer_pid);
             }
             if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
                 observer_proc.push_signal(Signal::Down {
@@ -8135,6 +8192,120 @@ mod tests {
             sched_a.deliver_to_local_pid_routed(ghost, Term::from(1i64), None, true),
             None,
             "a truly-dead target (absent from the directory) stays an OTP no-op drop"
+        );
+    }
+
+    /// ADR 0022 point 4 (single visibility point), the B.3 dual-path FIFO hazard:
+    /// a sender that reached the receiver CROSS-SCHEDULER (staged an un-ingested
+    /// message into its producer) and then became CO-RESIDENT via migration must
+    /// keep its per-sender send order. The later same-scheduler send goes through
+    /// `deliver_to_local_pid_routed`'s resident direct-push arm; without the
+    /// ingest-before-push fold, that push lands AHEAD of the earlier staged entry
+    /// (the next ingest folds the older one behind the newer -> a FIFO reorder).
+    /// With the fold, the resident push observes the same ordered queue every
+    /// other sender does, so send order survives the co-residency flip.
+    ///
+    /// This is the failing-test-first guard for the mechanism fix: it FAILS
+    /// (mailbox `[2, 1]`) on the pre-fix `deliver_to_local_pid_routed` and PASSES
+    /// (`[1, 2]`) with the ingest-before-push.
+    #[test]
+    fn resident_send_folds_staged_producer_first_preserving_sender_fifo() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_b = ProcessTable::new(atoms);
+
+        // The receiver is resident on THIS scheduler (B).
+        let receiver = sched_b.spawn(SpawnOpts::default());
+        let receiver_producer = sched_b.get(&receiver).expect("receiver").inbox.producer();
+
+        // Step 1 (the sender was cross-scheduler): a message from the sender was
+        // STAGED into the receiver's migration-stable producer, not yet ingested.
+        // This is exactly the state `try_route_cross_sched` leaves behind.
+        let msg1 = Term::from(1i64);
+        receiver_producer.stage_message(msg1.clone(), None);
+
+        // A directory + outbox are installed (N>1). The resolver homes the
+        // receiver to THIS scheduler (index 0), and the receiver is physically
+        // resident, so `home_is_local(receiver)` is true -> the resident
+        // direct-push arm of `deliver_to_local_pid_routed` is taken.
+        let dir = Arc::new(InboxDirectory::new());
+        dir.set(receiver.clone(), 0, Arc::clone(&receiver_producer));
+        let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
+        sched_b.install_cross_sched_outbox(0, vec![b_tx], Box::new(|_pid: &ErlPid| 0));
+        sched_b.install_inbox_directory(Arc::clone(&dir));
+
+        // Step 2 (the sender migrated here and is now co-resident): a
+        // same-scheduler send of a SECOND message via the resident arm.
+        let msg2 = Term::from(2i64);
+        let out = sched_b.deliver_to_local_pid_routed(receiver.clone(), msg2.clone(), None, true);
+        assert_eq!(out, Some(receiver.clone()), "the resident send is accepted");
+
+        // The receiver observes the sender's two messages IN SEND ORDER. The
+        // ingest-before-push folded the staged msg1 ahead of the direct-pushed
+        // msg2; a final ingest is a no-op (nothing left staged).
+        sched_b.ingest(&receiver);
+        assert_eq!(
+            sched_b.get(&receiver).expect("receiver").inbox.peek_all(),
+            vec![msg1, msg2],
+            "per-sender FIFO survives the cross->co-resident flip: staged msg1 \
+             before direct-pushed msg2, never [2, 1]"
+        );
+    }
+
+    /// ADR 0022 point 4, the SIGNAL path (the exit-walk monitor-DOWN site): a
+    /// sender's message and its later signal share ONE per-sender arrival stream
+    /// in BEAM, so a monitor-DOWN delivered to an observer that has an earlier
+    /// still-staged message must land BEHIND that message. Without the
+    /// ingest-before-push fold at the resident push_signal site, the DOWN folds
+    /// AHEAD of the staged message -- the co-residency-flip signal-vs-message
+    /// reorder (the gen:call-reply-vs-EXIT divergence class).
+    ///
+    /// Failing-test-first guard: inbox arrival order is `['s', 'm']` (DOWN before
+    /// message) on the pre-fix push_signal path and `['m', 's']` with the fold.
+    #[test]
+    fn exit_walk_monitor_down_folds_staged_message_first_preserving_fifo() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched = ProcessTable::new(atoms);
+
+        // Observer monitors target; both resident on THIS scheduler.
+        let observer = sched.spawn(SpawnOpts::default());
+        let target = sched.spawn(SpawnOpts::default());
+        let mref = make_ref(7);
+        sched
+            .monitor(&observer, &target, mref)
+            .expect("monitor recorded");
+
+        // A message from the (soon-to-exit) target's peer was STAGED into the
+        // observer's producer cross-scheduler and not yet ingested.
+        let observer_producer = sched.get(&observer).expect("observer").inbox.producer();
+        observer_producer.stage_message(Term::from(1i64), None);
+
+        // Directory + outbox installed (N>1). The resolver homes every pid to THIS
+        // scheduler (index 0); the observer is resident, so the exit-walk's
+        // monitor-DOWN takes the resident push_signal arm (not the cross route),
+        // where the fold now runs.
+        let dir = Arc::new(InboxDirectory::new());
+        dir.set(observer.clone(), 0, Arc::clone(&observer_producer));
+        let (tx, _rx) = Channel::<CrossSchedSignal>::new();
+        sched.install_cross_sched_outbox(0, vec![tx], Box::new(|_pid: &ErlPid| 0));
+        sched.install_inbox_directory(dir);
+
+        // Target exits abnormally: the exit walk delivers a Signal::Down to the
+        // resident observer.
+        sched.exit_process(&target, ExitReason::Abnormal(Term::from(99i64)));
+
+        // The observer observes the staged message AHEAD of the DOWN signal in one
+        // arrival-ordered queue: ['m', 's'], never ['s', 'm'].
+        assert_eq!(
+            sched.get(&observer).expect("observer").inbox.entry_kinds(),
+            vec!['m', 's'],
+            "the monitor-DOWN folds BEHIND the earlier staged message (per-sender \
+             message+signal FIFO across the co-residency flip), never ahead of it"
         );
     }
 

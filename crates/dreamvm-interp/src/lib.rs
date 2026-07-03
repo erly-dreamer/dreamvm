@@ -5506,75 +5506,106 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
         }
 
         // -----------------------------------------------------------------------
-        // OTP 27+ native coverage BIFs (code:coverage_support/{0,1}, etc.)
+        // OTP 27+ native coverage BIFs (code:coverage_support/0, etc.)
         //
         // These are real C BIFs in OTP 27+'s ERTS
         // (erts/emulator/beam/erl_bif_coverage.c), gated on the `BEAMASM` flag.
-        // DREAM has no native coverage substrate, so:
+        // DREAM has no native coverage substrate, so it presents the behaviour
+        // of an OTP runtime that cannot instrument for coverage. Crucially, that
+        // is NOT "return a happy value for everything": OTP raises `badarg` for
+        // every coverage query against a module that carries no coverage mode,
+        // which for DREAM is EVERY module (DREAM never instruments). The former
+        // synthetic `[]`/`ok`/`none` returns matched no real OTP build; these
+        // arms now byte-match the mise-pinned OTP 29.0.1 host oracle for every
+        // input DREAM can reach:
         //
-        //   - `code:coverage_support/0` returns `false` -- the critical gate that
-        //     routes `cover.erl:has_native_coverage/0` to the existing form-patch
-        //     path instead of the native substrate path.
-        //     OTP source: `erl_bif_coverage.c:40-47` (BEAMASM gate, no-BEAMASM
-        //     branch returns `am_false`).
+        //   - `coverage_support/0` -> `false`. The one forced, principled
+        //     divergence (host BEAMASM returns `true`; DREAM has no substrate).
+        //     It routes `cover.erl:has_native_coverage/0` to the working
+        //     form-patch fallback, so `cover` never drives the other five and
+        //     wraps them in `catch error:badarg` besides.
+        //     OTP source: `erl_bif_coverage.c:40-47`.
         //
-        //   - `code:get_coverage_mode/0` -> `none` (no mode set; DREAM never
-        //     instruments at load time).
-        //     OTP source: `erl_bif_coverage.c:100-120` (BEAMASM-only; badarg
-        //     on non-BEAMASM runtimes -- we return `none` instead to keep
-        //     callers that check the mode non-crashing).
+        //   - `get_coverage_mode/0` -> `none`. Global mode is permanently `none`
+        //     (no instrumentation). Matches the host default-state read.
+        //     OTP source: `erl_bif_coverage.c:100-120`.
         //
-        //   - `code:get_coverage_mode/1` -> `none` (per-module mode, same
-        //     rationale).
+        //   - `get_coverage_mode/1` -> `none` for a loaded module, `badarg` for
+        //     a non-atom or unloaded module. OTP badargs `is_not_atom` and
+        //     `modp == NULL`/`hdr == NULL`, else the module's coverage mode
+        //     (always `none` in DREAM).
         //     OTP source: `erl_bif_coverage.c:123-159`.
         //
-        //   - `code:get_coverage/2` -> `[]` (empty result list; no counters).
-        //     OTP source: `erl_bif_coverage.c`; spec
-        //     `lib/kernel/src/code.erl:2220-2232`.
+        //   - `get_coverage/2` -> `badarg`. OTP returns data only for a module
+        //     loaded WITH coverage instrumentation; a NONE-mode (or absent)
+        //     module badargs. DREAM never instruments, so every input badargs.
+        //     OTP source: `erl_bif_coverage.c:407-441`.
         //
-        //   - `code:reset_coverage/1` -> `ok` (no-op; nothing to reset).
-        //     OTP source: `erl_bif_coverage.c:444`; spec
-        //     `lib/kernel/src/code.erl:2347-2350`.
+        //   - `reset_coverage/1` -> `badarg`. OTP resets only a module whose
+        //     coverage mode != NONE; the NONE-mode/absent case hits
+        //     `default: BIF_ERROR(BADARG)`. DREAM never instruments, so every
+        //     input badargs.
+        //     OTP source: `erl_bif_coverage.c:443-484`.
         //
-        //   - `code:set_coverage_mode/1` -> `none` (previous mode; no-op).
-        //     OTP source: `erl_bif_coverage.c:50-97`; spec
-        //     `lib/kernel/src/code.erl:2318-2322`.
+        //   - `set_coverage_mode/1` -> previous mode (`none`) for a valid mode
+        //     atom {none, function, function_counters, line, line_counters},
+        //     `badarg` for anything else. DREAM accepts the valid modes but the
+        //     mode has no effect (no instrumentation), so the previous mode is
+        //     always `none`.
+        //     OTP source: `erl_bif_coverage.c:50-96`.
         //
-        // Classification: all six arms are stubs. The critical correctness
-        // invariant is `coverage_support/0 -> false`; the other five arms are
-        // safe no-ops that keep callers from crashing when they probe the mode
-        // or attempt to reset/set coverage.
+        // Substrate-gated residual (needs real load-time instrumentation, not a
+        // BIF-surface change): a program that calls `set_coverage_mode(line)`
+        // and then reads back a NON-`none` mode -- DREAM's mode is permanently
+        // `none` because instrumentation is a no-op. No consumer (`cover` uses
+        // the fallback), and tracking a mode with no effect would be a costume
+        // that also makes `get_coverage_mode` lie about a coverage state that
+        // does not exist. Verified against the host oracle in
+        // `dispatch_code_bif_coverage_bifs_match_non_native_otp`.
         // -----------------------------------------------------------------------
-
-        // code:coverage_support/0 -> false
-        // CRITICAL: must return `false` so cover.erl:has_native_coverage/0
-        // routes to its existing form-patch path rather than assuming a native
-        // substrate that DREAM does not have.
-        // OTP source: erts/emulator/beam/erl_bif_coverage.c:40-47.
         ("coverage_support", 0) => Some(Ok(atom("false"))),
 
-        // code:get_coverage_mode/0 -> none
-        // OTP source: erts/emulator/beam/erl_bif_coverage.c:100-120.
         ("get_coverage_mode", 0) => Some(Ok(atom("none"))),
 
-        // code:get_coverage_mode/1 -> none
-        // OTP source: erts/emulator/beam/erl_bif_coverage.c:123-159.
-        ("get_coverage_mode", 1) => Some(Ok(atom("none"))),
+        // Loaded module -> `none`; non-atom or unloaded module -> `badarg`.
+        ("get_coverage_mode", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                return Some(Err(Exception::badarg_no_interner()));
+            };
+            let server_arc = ctx.code_server.clone();
+            let mut server_guard = server_arc.as_deref().map(|mu| mu.lock().unwrap());
+            let loaded = server_guard
+                .as_deref_mut()
+                .map(|s| s.is_loaded(&m))
+                .unwrap_or(false);
+            if loaded {
+                Some(Ok(atom("none")))
+            } else {
+                Some(Err(Exception::badarg_no_interner()))
+            }
+        }
 
-        // code:get_coverage/2 -> []
-        // OTP source: erts/emulator/beam/erl_bif_coverage.c; spec
-        // lib/kernel/src/code.erl:2220-2232.
-        ("get_coverage", 2) => Some(Ok(Term::nil())),
+        // No module in DREAM is ever coverage-instrumented -> always `badarg`.
+        ("get_coverage", 2) => Some(Err(Exception::badarg_no_interner())),
 
-        // code:reset_coverage/1 -> ok
-        // OTP source: erts/emulator/beam/erl_bif_coverage.c:444; spec
-        // lib/kernel/src/code.erl:2347-2350.
-        ("reset_coverage", 1) => Some(Ok(atom("ok"))),
+        // No module in DREAM is ever coverage-instrumented -> always `badarg`.
+        ("reset_coverage", 1) => Some(Err(Exception::badarg_no_interner())),
 
-        // code:set_coverage_mode/1 -> none (previous mode; no-op)
-        // OTP source: erts/emulator/beam/erl_bif_coverage.c:50-97; spec
-        // lib/kernel/src/code.erl:2318-2322.
-        ("set_coverage_mode", 1) => Some(Ok(atom("none"))),
+        // Valid mode atom -> previous mode (`none`); otherwise `badarg`.
+        ("set_coverage_mode", 1) => {
+            let valid = matches!(
+                args[0].view(),
+                ReprView::Atom(a) if matches!(
+                    a.atom().as_str(),
+                    "none" | "function" | "function_counters" | "line" | "line_counters"
+                )
+            );
+            if valid {
+                Some(Ok(atom("none")))
+            } else {
+                Some(Err(Exception::badarg_no_interner()))
+            }
+        }
 
         // code:all_loaded/0 -> [{Module, Loaded}]
         //
@@ -10182,6 +10213,74 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         })
     }
 
+    /// Attempt to dispatch an undefined `target_module:target_function/arity`
+    /// call to a CUSTOM `process_flag(error_handler, Module)` handler's
+    /// `undefined_function/3`, returning `true` if the call stack now points
+    /// at the handler's entry (the caller should continue the dispatch loop
+    /// rather than raise `undef`).
+    ///
+    /// OTP's `call_error_handler` (`beam_common.c`) ALWAYS calls
+    /// `<ErrorHandlerModule>:undefined_function(M, F, Args)` first, whether
+    /// or not the target module exists -- the DEFAULT `error_handler`
+    /// module's own body is what runs `code:ensure_loaded/1` and retries.
+    /// DREAM's D1b autoload machinery (`signal_autoload`) already fast-paths
+    /// that default behaviour without executing `error_handler.beam`'s
+    /// bytecode, so this only needs to fire for a genuinely non-default
+    /// handler (e.g. Elixir's `Kernel.ErrorHandler`, installed by
+    /// `Kernel.ParallelCompiler` on every compiler worker process).
+    fn try_dispatch_error_handler(
+        &mut self,
+        target_module: &AtomIndex,
+        target_function: &AtomIndex,
+        arity: u32,
+    ) -> bool {
+        let Some(handler) = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|c| c.table.get(self.process.pid.inner()))
+            .and_then(|proc| proc.flags.error_handler.clone())
+        else {
+            return false;
+        };
+        if handler.atom() == error_handler_atom_index().atom() {
+            return false;
+        }
+        let Some(handler_mod) = self
+            .proc_ctx
+            .as_ref()
+            .and_then(|c| c.module_table.as_ref())
+            .and_then(|mt| mt.get(&handler).cloned())
+        else {
+            return false;
+        };
+        let entry_ip = handler_mod
+            .functions
+            .iter()
+            .find(|f| f.name == undefined_function_atom_index() && f.arity == 3)
+            .and_then(|f| handler_mod.label_offsets.get(&f.entry))
+            .copied();
+        let Some(ip) = entry_ip else {
+            return false;
+        };
+
+        // Build Args list for undefined_function(Mod, Fun, Args) before
+        // mutating the call stack / current module.
+        let args_list = self.args_list_for_undef(arity);
+        self.process.call_stack.push(ReturnFrame {
+            return_ip: self.process.ip + 1,
+            return_module: Some(Arc::clone(&self.cur_module)),
+            caller_y_top: self.process.y_top,
+            return_trace: None,
+        });
+        self.cur_module = handler_mod;
+        self.process.ip = ip;
+        // X[0] = Module, X[1] = Function, X[2] = Args.
+        self.process.x_regs[0] = Term::atom_indexed(target_module.clone());
+        self.process.x_regs[1] = Term::atom_indexed(target_function.clone());
+        self.process.x_regs[2] = args_list;
+        true
+    }
+
     /// Signal the D1b auto-load hook for a cross-module miss.
     ///
     /// `is_tail` is `true` when the originating dispatch was a TAIL call
@@ -10202,6 +10301,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let function_name: &str = function_atom.atom().as_str();
         if !autoload_possible || self.process.autoload_already_failed(&target_module) {
+            // Before giving up on a genuinely-unloadable module, give a
+            // CUSTOM `process_flag(error_handler, Module)` handler a chance
+            // (OTP calls it unconditionally, module-present or not -- see
+            // `try_dispatch_error_handler`). The default handler is already
+            // what this autoload dance simulates, so only a non-default
+            // handler changes the outcome here.
+            if self.try_dispatch_error_handler(&target_module, &function_atom, arity) {
+                return Ok(DispatchStep::Continue);
+            }
             trace_dispatch(
                 site,
                 target_module.atom().as_str(),
@@ -16985,65 +17093,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // reads `c_p->u.error_handler` (set by `process_flag_2`
                 // `am_error_handler` arm) and dispatches to
                 // `ErrorHandler:undefined_function(Mod, Fun, Args)`.
-                // If that dispatch also fails (the handler is not loaded),
-                // fall through to the ordinary undef exception.
-                let error_handler_module: Option<AtomIndex> = self
-                    .proc_ctx
-                    .as_ref()
-                    .and_then(|c| c.table.get(self.process.pid.inner()))
-                    .and_then(|proc| proc.flags.error_handler.clone());
-
-                let undef_fn_idx: AtomIndex = {
-                    use std::sync::OnceLock;
-                    static UF_IDX: OnceLock<AtomIndex> = OnceLock::new();
-                    UF_IDX
-                        .get_or_init(|| {
-                            let atom = erly_symbols::Atom::from_utf8(b"undefined_function")
-                                .expect("static");
-                            AtomIndex::pack(atom, 0, 0)
-                        })
-                        .clone()
-                };
-
-                let handler_mod_arc: Option<Arc<DreamModule>> =
-                    error_handler_module.as_ref().and_then(|h| {
-                        self.proc_ctx
-                            .as_ref()
-                            .and_then(|c| c.module_table.as_ref())
-                            .and_then(|mt| mt.get(h).cloned())
-                    });
-
-                let dispatched_to_handler = if let Some(handler_mod) = handler_mod_arc {
-                    // Find `undefined_function/3` entry in the handler module.
-                    let entry_ip = handler_mod
-                        .functions
-                        .iter()
-                        .find(|f| f.name == undef_fn_idx && f.arity == 3)
-                        .and_then(|f| handler_mod.label_offsets.get(&f.entry))
-                        .copied();
-                    if let Some(ip) = entry_ip {
-                        // Build Args list for undefined_function(Mod, Fun, Args).
-                        let args_list = self.args_list_for_undef(dest_arity);
-                        // Push return frame, switch to handler module.
-                        self.process.call_stack.push(ReturnFrame {
-                            return_ip: self.process.ip + 1,
-                            return_module: Some(Arc::clone(&self.cur_module)),
-                            caller_y_top: self.process.y_top,
-                            return_trace: None,
-                        });
-                        self.cur_module = handler_mod;
-                        self.process.ip = ip;
-                        // X[0] = Module, X[1] = Function, X[2] = Args.
-                        self.process.x_regs[0] = Term::atom_indexed(target_module.clone());
-                        self.process.x_regs[1] = Term::atom_indexed(target_function.clone());
-                        self.process.x_regs[2] = args_list;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
+                // If that dispatch also fails (no CUSTOM handler set, or the
+                // handler is not loaded), fall through to the ordinary undef
+                // exception.
+                let dispatched_to_handler =
+                    self.try_dispatch_error_handler(&target_module, &target_function, dest_arity);
 
                 if dispatched_to_handler {
                     // error_handler dispatch succeeded; continue the dispatch loop.
@@ -22670,6 +22724,19 @@ fn error_handler_atom_index() -> dreamvm_term::AtomIndex {
     .clone()
 }
 
+/// Cached `AtomIndex` for the `undefined_function` function name -- the
+/// `<ErrorHandlerModule>:undefined_function/3` reroute entry
+/// (`try_dispatch_error_handler`).
+fn undefined_function_atom_index() -> dreamvm_term::AtomIndex {
+    use std::sync::OnceLock;
+    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let atom = erly_symbols::Atom::from_utf8(b"undefined_function").expect("static atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
+    })
+    .clone()
+}
+
 /// Cached `AtomIndex` for the `breakpoint` function name -- the
 /// `error_handler:breakpoint/3` reroute entry.
 fn breakpoint_func_atom_index() -> dreamvm_term::AtomIndex {
@@ -22900,8 +22967,13 @@ fn build_stacktrace_term(
 ) -> Term {
     // Read the backtrace depth cap from the VM-wide SpawnDefaults so that
     // `erlang:system_flag(backtrace_depth, N)` takes effect on subsequent
-    // exceptions.
-    let cap = dreamvm_process::SpawnDefaults::get().backtrace_depth;
+    // exceptions. OTP keeps at least one frame even when backtrace_depth is
+    // 0 (`save_stacktrace`, `beam_common.c`: `max_depth = MAX(erts_backtrace_
+    // depth - 1, 0)` still leaves room for the raise-site frame itself, which
+    // is never counted against the cap) -- mirrors the same floor
+    // `cap_provided_stacktrace` already applies to a caller-supplied
+    // `raise/3` trace.
+    let cap = dreamvm_process::SpawnDefaults::get().backtrace_depth.max(1);
     let mut frames: Vec<Term> = Vec::with_capacity(cap);
 
     // Helper: emit one {M, F, A, Loc} tuple for the given module + ip.
@@ -37437,6 +37509,222 @@ mod tests {
             &bif_resolver,
         );
         assert_function_clause("ensure_modules_loaded([123])", result);
+    }
+
+    // OTP 27+ native coverage BIFs: DREAM has no coverage substrate, so it
+    // presents the behaviour of an OTP runtime that cannot instrument for
+    // coverage. That is NOT "return a happy value for everything" -- OTP raises
+    // `badarg` for every coverage query against a module that carries no
+    // coverage mode (which, for DREAM, is every module). The expected values
+    // below are the exact OTP 29.0.1 host outputs (mise-pinned, BEAMASM),
+    // captured via:
+    //
+    //   code:coverage_support()              => true    (BEAMASM; DREAM: false, no substrate)
+    //   code:get_coverage_mode()             => none
+    //   code:get_coverage_mode(lists)        => none     (loaded, mode NONE)
+    //   code:get_coverage_mode(nonexist)     => badarg   (module not loaded)
+    //   code:get_coverage_mode(123)          => badarg   (not an atom)
+    //   code:get_coverage(function, lists)   => badarg   (loaded but mode NONE)
+    //   code:get_coverage(line, nonexist)    => badarg
+    //   code:reset_coverage(lists)           => badarg   (loaded but mode NONE)
+    //   code:reset_coverage(nonexist)        => badarg
+    //   code:set_coverage_mode(none)         => none     (previous mode)
+    //   code:set_coverage_mode(garbage)      => badarg   (invalid mode atom)
+    //
+    // `coverage_support/0 -> false` is the one forced, principled divergence
+    // (DREAM has no BEAMASM/native-coverage substrate), and it routes
+    // `cover.erl:has_native_coverage/0` to the working form-patch fallback, so
+    // cover never drives the other five and always wraps them in `catch
+    // error:badarg` besides. Every other row DREAM matches the host oracle
+    // byte-for-byte -- because DREAM can never reach an instrumented-module
+    // state, the always-`badarg` branch is 100% of its reachable behaviour, so
+    // the former synthetic `[]`/`ok`/`none` returns matched NO real OTP build.
+    // OTP source: erts/emulator/beam/erl_bif_coverage.c (the whole file is
+    // `#ifdef BEAMASM ... #endif; BIF_ERROR(BADARG)` for the five non-support
+    // BIFs; on a non-BEAMASM build they all badarg).
+    #[test]
+    fn dispatch_code_bif_coverage_bifs_match_non_native_otp() {
+        use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
+        use dreamvm_code_server::{CodePath, CodeServer};
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+        let caller_pid = Pid::new(caller_erl_pid);
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(caller_pid);
+
+        let code_server = std::sync::Arc::new(std::sync::Mutex::new(CodeServer::new()));
+        let code_path = std::sync::Arc::new(std::sync::RwLock::new(CodePath::new()));
+        let bif_resolver = BifTable::new();
+
+        // A loaded module for the "loaded, no coverage mode" cases.
+        let lists_atom = erly_symbols::Atom::from_utf8(b"lists").expect("atom: lists");
+        code_server
+            .lock()
+            .unwrap()
+            .register_preloaded(lists_atom.clone());
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.code_server = Some(std::sync::Arc::clone(&code_server));
+        ctx.code_path = Some(std::sync::Arc::clone(&code_path));
+
+        let atom = |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("atom"));
+
+        let assert_atom = |label: &str, result: Option<Result<Term, Exception>>, want: &str| {
+            let Some(Ok(term)) = result else {
+                panic!("code:{label} must intercept and return `{want}`, got {result:?}");
+            };
+            match term.into_repr_owned() {
+                ReprOwned::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    want,
+                    "code:{label} must return the atom `{want}`"
+                ),
+                other => panic!("code:{label} must return the atom `{want}`, got {other:?}"),
+            }
+        };
+        let assert_badarg = |label: &str, result: Option<Result<Term, Exception>>| {
+            let Some(Err(exc)) = result else {
+                panic!("code:{label} must intercept and raise badarg, got {result:?}");
+            };
+            match exc.value.clone().into_repr_owned() {
+                ReprOwned::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "badarg",
+                    "code:{label} must raise `badarg` (OTP)"
+                ),
+                other => panic!("code:{label} reason must be the atom `badarg`, got {other:?}"),
+            }
+        };
+
+        // coverage_support/0 -> false (the one forced divergence; no substrate).
+        assert_atom(
+            "coverage_support/0",
+            dispatch_code_bif(&mut process, &mut ctx, "coverage_support", 0, &bif_resolver),
+            "false",
+        );
+
+        // get_coverage_mode/0 -> none (global mode is permanently none).
+        assert_atom(
+            "get_coverage_mode/0",
+            dispatch_code_bif(
+                &mut process,
+                &mut ctx,
+                "get_coverage_mode",
+                0,
+                &bif_resolver,
+            ),
+            "none",
+        );
+
+        // get_coverage_mode/1: none for a loaded module, badarg otherwise.
+        process.x_regs[0] = atom("lists");
+        assert_atom(
+            "get_coverage_mode(lists)",
+            dispatch_code_bif(
+                &mut process,
+                &mut ctx,
+                "get_coverage_mode",
+                1,
+                &bif_resolver,
+            ),
+            "none",
+        );
+        process.x_regs[0] = atom("nonexist_mod_xyz");
+        assert_badarg(
+            "get_coverage_mode(nonexist)",
+            dispatch_code_bif(
+                &mut process,
+                &mut ctx,
+                "get_coverage_mode",
+                1,
+                &bif_resolver,
+            ),
+        );
+        process.x_regs[0] = Term::int(123);
+        assert_badarg(
+            "get_coverage_mode(123)",
+            dispatch_code_bif(
+                &mut process,
+                &mut ctx,
+                "get_coverage_mode",
+                1,
+                &bif_resolver,
+            ),
+        );
+
+        // get_coverage/2 -> badarg for every reachable DREAM state.
+        process.x_regs[0] = atom("function");
+        process.x_regs[1] = atom("lists");
+        assert_badarg(
+            "get_coverage(function, lists)",
+            dispatch_code_bif(&mut process, &mut ctx, "get_coverage", 2, &bif_resolver),
+        );
+        process.x_regs[0] = atom("line");
+        process.x_regs[1] = atom("nonexist_mod_xyz");
+        assert_badarg(
+            "get_coverage(line, nonexist)",
+            dispatch_code_bif(&mut process, &mut ctx, "get_coverage", 2, &bif_resolver),
+        );
+
+        // reset_coverage/1 -> badarg for every reachable DREAM state.
+        process.x_regs[0] = atom("lists");
+        assert_badarg(
+            "reset_coverage(lists)",
+            dispatch_code_bif(&mut process, &mut ctx, "reset_coverage", 1, &bif_resolver),
+        );
+        process.x_regs[0] = atom("nonexist_mod_xyz");
+        assert_badarg(
+            "reset_coverage(nonexist)",
+            dispatch_code_bif(&mut process, &mut ctx, "reset_coverage", 1, &bif_resolver),
+        );
+
+        // set_coverage_mode/1: previous mode (`none`) for a valid mode atom,
+        // badarg for anything else.
+        for mode in [
+            "none",
+            "function",
+            "function_counters",
+            "line",
+            "line_counters",
+        ] {
+            process.x_regs[0] = atom(mode);
+            assert_atom(
+                "set_coverage_mode(valid)",
+                dispatch_code_bif(
+                    &mut process,
+                    &mut ctx,
+                    "set_coverage_mode",
+                    1,
+                    &bif_resolver,
+                ),
+                "none",
+            );
+        }
+        process.x_regs[0] = atom("garbage_xyz");
+        assert_badarg(
+            "set_coverage_mode(garbage)",
+            dispatch_code_bif(
+                &mut process,
+                &mut ctx,
+                "set_coverage_mode",
+                1,
+                &bif_resolver,
+            ),
+        );
+        process.x_regs[0] = Term::int(123);
+        assert_badarg(
+            "set_coverage_mode(123)",
+            dispatch_code_bif(
+                &mut process,
+                &mut ctx,
+                "set_coverage_mode",
+                1,
+                &bif_resolver,
+            ),
+        );
     }
 
     // code:all_loaded/0 includes register_preloaded modules as {M, preloaded}.

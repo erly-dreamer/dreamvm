@@ -51,23 +51,39 @@ as the first differentially-validated consumer -- all on main. Full record:
 *Last completed* + `docs/perf/experiments/nif-abi.md` + git log. (History is
 NOT re-listed here per the update protocol.)
 
-**Active: v0.7 continues on two fronts.**
+**v0.7 IS RELEASE-READY** (2026-07-04). The native-code half (NIF track + JIT
+default-on + PGO) shipped earlier; this batch closed the two remaining
+correctness blockers and CLEARED the differential-tail. The single at-a-glance
+release-readiness record is **`docs/perf/status.md` -> "v0.7 completion /
+release-readiness"** (SHIPPED / correctness-hardening / deferred-with-reason /
+retired-stale / remaining-before-cut). Summary:
 
-1. **Differential-tail parity sweeps (parallel, verify-first).** The
-   `## v0.7 differential-tail worklist` below is the fan-out driver. The
-   2026-07-03 4-lane sweep CLOSED the inet / gc-term / interp-signals /
-   cli-boot clusters -- 3 real BEAM-compat fixes landed (inet `getopts`
-   einval, gc old-gen-at-spawn, cli `.erlang` startup) and ~18 stale entries
-   were deleted; it also relabeled the (stale) "v0.6-IN" worklist and
-   corrected the crypto compat-matrix. The remaining un-swept clusters (pg,
-   observability, distribution, erly) get the same verify-first treatment --
-   reproduce failing-first before assuming a gap is real (the pattern is
-   mostly-stale, so most "gaps" are already satisfied).
-2. **The parked headline levers.** R6 serving scale-out (ADR 0022 FIFO-safe
-   migration) is the next big perf lever -- parked because its gate is a
-   multi-daemon serving-load timing property needing a rig + quiet env this
-   box lacks. Plus `docs/perf/investigate-later.md`'s attributed levers and
-   the v0.7-state tail below.
+1. **Both v0.7 correctness blockers CLOSED (this batch).** The arc-A UAF class
+   third strike -- three trace-config statics (`system_flag` cpu_topology /
+   error_logger / system_logger) stored raw process-heap boxes -- is fixed
+   (off-heap detach) and ASan-validated (RED->clean), with a PERMANENT
+   monitor/profile/logger-enabled ASan-matrix slice (the slice that would have
+   caught all three). The R6 cross-scheduler FIFO seam (ADR 0022) is closed for
+   BOTH message and signal delivery (ingest-before-push, N>1-gated, +S1
+   byte-identical) with the ADR-0014 loom DoD green. So the shipped-default
+   config (moving collector + `unsafe-jit` + N=CPU multi-scheduler) is now
+   memory-safe + FIFO-correct.
+2. **Differential-tail CLEARED (verify-first).** Every remaining parity-tail
+   item is now classified: real-fix-landed (obs `code:coverage_*` -> OTP badarg;
+   stdlib `error_handler` module-not-found + `backtrace_depth=0` floor),
+   stale-retired (pg #6/#19, fprof #22, system_profile #23, Tracker #2,
+   seq_trace #48, reconnect #50 -- all already-satisfied on main), or
+   deferred-with-reason (below). The BEAM-shaped parity backlog (v0.6's gate)
+   stays EMPTY.
+
+**Deferred-with-reason (NOT v0.7 blockers; full list in the status.md report):**
+R6 serving THROUGHPUT scale-out (env-blocked -- needs a multi-daemon serving-load
+rig; serving stays steal-OFF at the correct S1 floor) + socket-follow-on-migration
+(separate strand); old-heap-discard-on-major GC divergence (VM-internal
+introspection value; a UAF-prone generational change deferred to its own post-cut
+pass -- failing-first repro committed live); EEP-76 priority messages (niche
+parity, all-or-nothing); io_uring/dist-RTT, ssh cliff (JIT arc), `+C` time-warp,
+native-record repr (trigger-gated); `docs/perf/investigate-later.md` levers.
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast
@@ -103,93 +119,50 @@ plus `docs/perf/investigate-later.md` (unmeasured perf levers). The
 v0.7 differential-tail worklist below is the parallel-fan-out INDEX into
 backlog anchors; it fills sessions the NIF track cannot parallelize into.
 
-## v0.7 differential-tail worklist (ranked)
+## v0.7 differential-tail worklist -- CLEARED (2026-07-04)
 
-> **RELABELED 2026-07-03 (was "v0.6-IN").** v0.6 shipped as an internal gate;
-> these are v0.7-era parity POLISH, not v0.6 blockers. A 4-lane verify-first
-> sweep (inet / gc-term / interp-signals / cli-boot clusters) resolved ~21 of
-> the items below: 3 real BEAM-compat fixes landed (inet `getopts` einval, gc
-> old-gen-at-spawn, cli `.erlang` startup) and ~18 were STALE -- already-done,
-> not-a-real-OTP-behaviour, or principled non-gaps -- deleted below. The
-> pattern (mostly-stale) means the REMAINING un-swept items likely also need
-> verify-first before being treated as open gaps; do not assume they are real
-> without reproducing a failing-first test.
+The ranked parity-tail worklist is RETIRED. The verify-first sweeps proved the
+"mostly-stale" hypothesis to completion: every ranked item is now real-fix-landed,
+stale-retired (already-satisfied on main), or deferred-with-reason. Full
+disposition: `docs/perf/status.md` "v0.7 completion / release-readiness"
+(RETIRED-STALE + DEFERRED sections). Retired-stale this cycle: pg #6/#19, fprof
+`return_to` #22, system_profile #23, Tracker-shard #2, seq_trace_token #48,
+reconnect backoff #50. Real-fix-landed: coverage BIFs #25, error_handler
+module-not-found + backtrace_depth=0 (#39/#42).
 
-The parallel-fan-out driver. Ranked biggest/hardest first. This is an INDEX --
-full detail lives in `backlog.md` at the named section anchor (no duplicated
-descriptions). Gate: **CT** = `cargo test --workspace` (+`cbeam_peer`); **ACC** =
-`just acceptance` / 2-node-daemon / liveview; **ERLY** = erly worktree; **DOCS**.
-Effort: S/M/L/XL. Every lane writes a FAILING-FIRST test and confirms it fails on
-origin before fixing (a passing failing-first = already-fixed -> groom, don't
-double-fix). `[*]` = a code lane is already in flight.
-
-### T1 -- keystones (gate the headline)
-1. Chain A `file_server_2` sole front door (erly `get_until` + retire intercept) -- [ERLY+ACC | L] -- `## Application / OTP`
-2. Phoenix.Tracker.Shard 3-daemon noproc race -- [ACC | L] -- `## pg`
-4. user_drv interactive edit-chord differential + job-control verify `[*]` -- [ACC | S] -- `## Observability / introspection` -- stack SHIPPED (OTP user_drv/group/edlin on the prim_tty NIF surface); residual coverage only, no longer headline-gating
-5. rpc:call/4 end-to-end + dist group-leader I/O routing -- [ERLY+ACC | L] -- `## Distribution`
-
-### T2 -- substantial, mostly CT
-6. pg per-scope host-isolation BIF-dispatch wiring -- [CT/ACC | M] -- `### BEAM-compat divergences`
-8. native-record repr (`Repr::NativeRecord`) + put_record/6 -- [CT | XL, trigger-gated] -- `# Concrete v0.6-IN`
-
-### T3 -- 2-node / cluster difftests to add (ACC)
-17. pg dist-acceptor-wire oracle + `Signal::Down` cleanup -- [ACC/CT | M] -- `## pg`
-
-### T4 -- medium code/wire (CT)
-19. pg demonitor/2 self-mailbox flush -- [CT | M] -- `### BEAM-compat divergences`
-22. fprof `return_to`/`{cp}` + IP-tracer port wiring -- [CT/ACC | M] -- `## BIF surface gap-fill` / `## Observability / introspection`
-23. system_profile event hook points -- [CT | M] -- `## Production monitor hooks`
-24. zlib:deflateParams/3 stream continuity -- [CT | M] -- `### Stdlib coverage gaps`
-25. native coverage BIFs (`code:coverage_*`) -- [CT | M] -- `## Stdlib BIFs`
-30. mix test meck/`code:load_binary` + telemetry -- [ACC | M] -- `# Migration documentation`
-
-### T5 -- small / cleanup (CT), parallel filler
-38. re `{offset,N}` option -- [CT | S] -- `### Stdlib coverage gaps`
-39. process_flag(error_handler) Elixir coverage -- [CT | S/M] -- `## Process model + signals`
-42. crash-report stacktrace depth/shape (investigate) -- [CT | S] -- `## Observability / introspection`
-44. retire put_chars/setopts/getopts intercepts -- [CT | S] -- `## Stdlib BIFs`
-47. bindings-aware oracle assertion + centralize test-fixtures dep -- [CT | S] -- `### Test-infra + oracle discipline`
-48. sequential_trace_token live 5-tuple -- [CT | L] -- `## Process model + signals`
-49. SASL reports + logger_olp full smoke (Chain A) -- [ACC | M] -- `## Observability / introspection`
-50. reconnect backoff for `reconnect_dropped` -- [CT | S] -- `## Distribution`
-
-### Fan-out grouping (non-conflicting lanes)
-The 2026-07-03 sweep CLOSED the inet, gc-term (except the serialized #7),
-interp/signals, and cli/boot clusters. Remaining lanes (all un-swept -- verify
-failing-first before assuming real):
-- **dreamvm-gc/term**: 7 (native-record -- SERIALIZES around the C4 flag-day)
-- **dreamvm-bif-pg/host-runtime**: 6, 17, 19 (+ #2 tracker = own hard lane)
-- **dreamvm-interp/sched (signals)**: 42, 48
-- **observability/trace**: 22, 23, 25
-- **distribution/cluster (ACC)**: 5, 50
-- **erly worktrees**: 1 (`get_until`), 5 (rpc), 6 (cross-node scope tag)
-- **test-infra**: 47
-
-Excluded (principled scope, NOT this worklist): the two scheduler run-queue
-ordering FIDELITY items, B1/`net_kernel` + mnesia oracle residuals, the liveview
-env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf tail.
+Residual items that remain genuinely OPEN but are NOT v0.7 blockers (all
+deferred-with-reason, in `backlog.md` at their anchors):
+- **#1 Chain A `file_server_2` sole front door** (erly `get_until`) -- KA-4
+  architectural-purity cleanup; KA-3 already closed the functional gap. Erly-dep.
+- **#5 rpc/erpc GL I/O** -- differential test committed (proves the already-4/4
+  redirection); the `-remsh` pty leg is a separate small verify.
+- **#8 native-record repr** -- trigger-gated (XL); serializes around the C4 flag-day.
+- **#30 mix test meck / telemetry** -- needs hex deps; pre-release docs pass.
+- **#49 SASL / error_logger MULTI-NODE report routing** -- likely
+  satisfied-by-composition (single-node byte-exact; OTP does not cross-route
+  reports); ACC-verify only.
+- **#4 user_drv** -- stack SHIPPED; residual coverage only, not gating.
 
 ## Last completed
 
-**v0.7 differential-tail 4-lane parity sweep (2026-07-03, merged 3168024a).**
-Verify-first triage of the stale "v0.6-IN" worklist across 4 disjoint,
-parallel clusters (inet / gc-term / interp-signals / cli-boot). Result: 3
-genuine BEAM-compat gaps found + fixed (failing-first, OTP-source-verified) --
-inet `getopts` returned `{error,einval}` for recognised-but-unmodelled option
-names where OTP returns live fd values (now a 3-way Value/Omit/Unknown outcome);
-gc pre-allocated the old heap at spawn (total_heap_size 699) where OTP starts
-it NULL and sizes on first tenure (now matches, 233); `dream erl -noshell`
-skipped `$HOME/.erlang` (dream injects `-boot no_dot_erlang`) -- now dispatches
-`c:erlangrc/0` on the scripted boot path. ~18 worklist items were STALE
-(already-done / not-real / principled non-gaps) and DELETED. Plus an interp
-trace consolidation (19 sites -> 1 helper, -130 lines). Reconciliation: the
-worklist relabeled `v0.6-IN` -> `v0.7 differential-tail`, the stale crypto
-compat-matrix row corrected (AEAD/keygen/ECDSA/PQC all implemented), the gc
-old-heap-discard-on-major follow-on filed. Gates: workspace 677/0, `just gate`,
-full acceptance incl. DETS diffs. The 4-lane sweep validated the "mostly
-stale" hypothesis. Prior *Last completed* (the NIF-4/5 dirty-scheduler + zstd
-bundle, bd8515ba; NIF-1/2/3) is in git + `nif-abi.md`.
+**v0.7 completion batch (2026-07-04).** A 4-lane parallel close that made v0.7
+release-ready. The two remaining correctness blockers CLOSED: (1) the arc-A UAF
+class THIRD STRIKE -- three `system_flag` trace-config statics (cpu_topology /
+error_logger / system_logger) stored raw process-heap boxes; fixed by off-heap
+detach, ASan-validated RED->clean (heap-UAF at `term.rs` raw_word reached through
+the read-back compare), plus a PERMANENT monitor/profile/logger-enabled slice
+added to the arc-A ASan matrix (`trace_config_uaf.escript`) -- the slice that
+would have caught all three of this class; (2) the R6 cross-scheduler FIFO seam
+(ADR 0022) closed for BOTH message and signal delivery (ingest-before-push,
+N>1-gated, +S1 byte-identical), with the ADR-0014 loom DoD green (7 scenarios
+incl. mixed message+signal). Plus real parity fixes: `code:coverage_*` -> OTP
+badarg (#25), custom `error_handler` on module-not-found (#39), `backtrace_depth=0`
+stacktrace floor (#42); and verify-first proof that the parity-tail remainder
+(pg #6/#19, fprof #22, system_profile #23, Tracker #2, seq_trace #48, reconnect
+#50) is already-satisfied on main. Gc old-heap-discard divergence CONFIRMED REAL
+with a committed failing-first repro (fix deferred post-cut -- UAF-prone
+generational change). Gates: `just gate`, full workspace, `just acceptance`.
+Release-readiness record: `docs/perf/status.md` "v0.7 completion".
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

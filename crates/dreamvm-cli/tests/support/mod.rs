@@ -1,0 +1,196 @@
+//! Shared support for `dreamvm-cli`'s OTP-vs-DREAM escript differential
+//! tests. This crate's `tests/` directory has ~120 integration-test files;
+//! before this module, each one hand-rolled its OWN copy of
+//! `mise_otp_root()` / `dream_bin()` / `tempdir()` (verified identical
+//! byte-for-byte across dozens of files -- see item 47,
+//! `docs/process/backlog.md` "Test-infra + oracle discipline"). Centralizing
+//! here removes that duplication for every NEW differential test; migrating
+//! the ~110 pre-existing files is tracked as a follow-on (out of scope for
+//! this pass -- a mechanical, high-file-count, low-risk-per-file cleanup, not
+//! a correctness fix).
+//!
+//! `tests/support/mod.rs` (not `tests/support.rs`) is the Cargo-idiomatic
+//! shape for code shared between integration-test binaries: Cargo treats
+//! every direct `tests/*.rs` file as its own test crate, but a `mod.rs`
+//! inside a subdirectory is not itself compiled as a test -- each test file
+//! opts in with `mod support;` (a `#[path]` include, not a dependency).
+//!
+//! ## Bindings-aware oracle comparison
+//!
+//! escript compiles its script into a module whose name embeds
+//! non-deterministic bits (pid, random suffix) that differ between the OTP
+//! and DREAM run of the SAME script -- e.g.
+//! `probe_escript__escript__1783__114380__530258__37` one run,
+//! `..._932199__37` the next. A raw full-text oracle diff would spuriously
+//! fail on this alone. [`normalize_escript_module_names`] replaces every such
+//! generated module name with a fixed placeholder so two escript runs of the
+//! same source compare equal on everything that actually matters -- the
+//! stdout/stderr CONTENT, not the compiler's incidental naming.
+
+#![allow(dead_code)] // Not every consuming test file uses every helper.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// The `mise`-pinned OTP 29.0.1 install root, or `None` if not installed
+/// (differential tests that need it should skip with a message rather than
+/// fail -- see callers).
+pub fn mise_otp_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
+    root.is_dir().then_some(root)
+}
+
+/// The `mise`-pinned Elixir install root (matches the version pinned in the
+/// workspace `mise.toml`).
+pub fn mise_elixir_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let root = Path::new(&home).join(".local/share/mise/installs/elixir/1.20.0-rc.6-otp-29");
+    root.join("lib")
+        .join("elixir")
+        .join("ebin")
+        .is_dir()
+        .then_some(root)
+}
+
+/// Resolve a binary named `name` inside an OTP (or Elixir) install root's
+/// `bin/` directory -- e.g. `otp_bin(&root, "escript")`.
+pub fn otp_bin(root: &Path, name: &str) -> PathBuf {
+    root.join("bin").join(name)
+}
+
+/// The `dreamvm` CLI binary under test. Only resolvable from a
+/// `dreamvm-cli` integration test (Cargo sets `CARGO_BIN_EXE_dreamvm` for
+/// the package that builds that binary target).
+pub fn dream_bin() -> PathBuf {
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
+    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
+    bin
+}
+
+/// A fresh, process- and time-unique temp directory under the system temp
+/// root, named `dream-<label>-<pid>-<nanos>`. Created before return.
+pub fn tempdir(label: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    p.push(format!("dream-{label}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&p).expect("create tempdir");
+    p
+}
+
+/// Run `escript <script> <args...>` under the given OTP root, returning
+/// combined stdout+stderr (escript's warnings and a script's own output both
+/// matter to a differential assertion, so callers get both streams joined).
+pub fn run_otp_escript(otp_root: &Path, script: &Path, args: &[&str]) -> String {
+    let out = Command::new(otp_bin(otp_root, "escript"))
+        .arg(script)
+        .args(args)
+        .output()
+        .expect("spawn OTP escript");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Run `dreamvm escript <script> <args...>` against the given OTP root
+/// (DREAM consumes the OTP stdlib `.beam`s from `DREAM_OTP_ROOT`), returning
+/// combined stdout+stderr.
+pub fn run_dream_escript(otp_root: &Path, script: &Path, args: &[&str]) -> String {
+    let out = Command::new(dream_bin())
+        .arg("escript")
+        .arg(script)
+        .args(args)
+        .env("DREAM_OTP_ROOT", otp_root)
+        .env("RUST_LOG", "off")
+        .output()
+        .expect("spawn dream escript");
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+/// Replace every escript-generated module name (the compiler's synthetic
+/// `<scriptstem>_escript__escript__<pid>__<a>__<b>__<c>` identifier, which
+/// embeds non-deterministic pid/random bits) with a fixed placeholder, so a
+/// bindings-aware oracle comparison of two escript runs -- OTP vs DREAM, or
+/// the same engine run twice -- does not spuriously fail on the compiler's
+/// incidental naming.
+///
+/// The generated name always has the shape `<stem>__escript__N__N__N__N`
+/// (four `_`-joined numeric groups after the literal `__escript__` marker);
+/// this walks the string once, replacing each occurrence.
+pub fn normalize_escript_module_names(s: &str) -> String {
+    const MARKER: &str = "__escript__";
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(marker_pos) = rest.find(MARKER) {
+        // Find the start of the synthetic identifier: walk back from the
+        // marker over identifier characters (alnum + '_') to the stem start.
+        let before_marker = &rest[..marker_pos];
+        let stem_start = before_marker
+            .rfind(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        // Walk forward from just after the marker over four `N__`-shaped
+        // numeric groups (the pid + three counters).
+        let after_marker = &rest[marker_pos + MARKER.len()..];
+        let mut end = 0;
+        for _ in 0..4 {
+            let group_end = after_marker[end..]
+                .find(|c: char| !c.is_ascii_digit())
+                .map(|i| end + i)
+                .unwrap_or(after_marker.len());
+            if group_end == end {
+                break; // Not a digit group after all; stop consuming.
+            }
+            end = group_end;
+            if after_marker[end..].starts_with("__") {
+                end += 2;
+            } else {
+                break;
+            }
+        }
+        out.push_str(&rest[..stem_start]);
+        out.push_str("SCRIPT_MODULE");
+        rest = &after_marker[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_escript_module_names;
+
+    /// Two escript compiles of the SAME source produce DIFFERENT synthetic
+    /// module names (the pid/random-suffix bits change between runs); the
+    /// normalizer must collapse both to the same placeholder so a
+    /// content-only diff is possible.
+    #[test]
+    fn normalizes_differing_runs_to_the_same_placeholder() {
+        let run1 = "{stackdepth_escript__escript__1783__114380__530258__37,level,1,[]}";
+        let run2 = "{stackdepth_escript__escript__1783__114448__932199__37,level,1,[]}";
+        assert_eq!(
+            normalize_escript_module_names(run1),
+            normalize_escript_module_names(run2)
+        );
+        assert_eq!(
+            normalize_escript_module_names(run1),
+            "{SCRIPT_MODULE,level,1,[]}"
+        );
+    }
+
+    /// Text with no synthetic escript module name passes through unchanged.
+    #[test]
+    fn identity_when_no_escript_module_present() {
+        let s = "R={custom_eh_called,really_undefined_module_xyz,foo,[1,2]}";
+        assert_eq!(normalize_escript_module_names(s), s);
+    }
+}

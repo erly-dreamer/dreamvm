@@ -14,7 +14,11 @@
   REMOVES THE TRIGGER (serving no longer migrates), it does NOT repair the seam.
   Seam repair (ADR 0022 follow-through) is the tracked follow-up that re-enables
   serving scale-out. A SEPARATE, still-OPEN arena UAF under migration churn (not
-  masked for compute) is recorded below.
+  masked for compute) is recorded below. **UPDATE (2026-07-03): the MESSAGE-class
+  seam is now repaired -- the single-visibility-point ingest-before-push mechanism,
+  loom-proven + wired for the message path; signal sites + socket-follow +
+  env-blocked throughput gate still owed before serving flips steal-ON. See
+  "## SEAM REPAIR" at the end.**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -513,3 +517,146 @@ boundary) remains the one queued slice -- cluster-gated, unchanged by this work.
 The periodic arc-A ASan check should keep the monitor/profile-enabled slice
 permanently (neither compute nor serving sets a system monitor, which is exactly
 why this hid).
+
+## SEAM REPAIR (2026-07-03): the single-visibility-point mechanism -- message path landed
+
+The "candidate break points, none isolated" list above is resolved for the
+message class. The seam defect is precise, and it is a REORDER (per-sender FIFO
+break), not a routing loss: ADR 0022 point 4 ("no second delivery path") was NOT
+enforced for SAME-scheduler resident sends.
+
+**The mechanism.** Every process has a migration-stable `Arc<InboxProducer>` and a
+single consumer-side `ingest` fold (ADR 0022, landed). A cross-scheduler send
+STAGES into that producer; a same-scheduler resident send took
+`ProcessTable::deliver_to_local_pid_routed`'s direct-push arm (`send_with_token` ->
+`push_with_token`) WITHOUT folding the producer first. So when a sender reaches a
+receiver cross-scheduler (an un-ingested entry sits in the producer) and then
+becomes CO-RESIDENT via migration, its next same-scheduler send is direct-pushed
+AHEAD of the earlier staged entry; the receiver's next `ingest` folds the older
+entry at the tail -- BEHIND the newer -- reordering that sender's stream. That is
+the co-residency-flip FIFO break, and gen_server:call replies (the `{[alias|Ref],
+_}` payload) are exactly the order-sensitive messages that smoking-gun evidence
+showed landing on the wrong process.
+
+**The fix (message path).** `deliver_to_local_pid_routed` now folds the producer
+(`ingest`) BEFORE the resident direct push, gated on a directory being installed
+(N>1) so `+S 1` is byte-identical. One ordered queue, one visibility point,
+regardless of how the pair's residency flipped mid-stream. Single site (all local
+`!` / `send/2` / registered-name / `{Name,Node}` sends funnel through it).
+
+**Proven in-repo:**
+- **Failing-test-first regression** (`dreamvm-process`,
+  `resident_send_folds_staged_producer_first_preserving_sender_fifo`): stages a
+  cross-sched message into a resident receiver's producer, then does a resident
+  send; mailbox is `[2,1]` pre-fix (verified by toggling the fold off) and `[1,2]`
+  post-fix.
+- **Loom DoD-#6** (decoupled model, `loom_decoupled_inbox.rs`):
+  `dual_path_stage_races_direct_push_no_loss_no_dup` (racy no-loss/no-dup),
+  `coresidency_flip_ingest_before_push_preserves_sender_fifo` (the fix, [1,2] under
+  every interleaving with the migration happens-before edge), and
+  `coresidency_flip_without_fold_reorders_sender_stream` (negative control, [2,1] --
+  the reorder the fold closes). All green under `RUSTFLAGS="--cfg loom"`.
+- **Differential**: `dream_mnesia_contended_txn_cross_scheduler_matches_otp`
+  (steal-on) byte-matches OTP; full `dreamvm-sched` suite 0-FAILED; `just gate`
+  green.
+
+**Signal path LANDED (2026-07-03, second commit).** The same ingest-before-push
+now runs at every resident signal-delivery site that enqueues into a *different*
+target's inbox, so a sender's signals stay FIFO w.r.t. its messages across the
+flip (BEAM keeps messages AND signals in ONE per-sender arrival stream):
+- **exit-walk link-EXIT propagation** + **monitor-DOWN** (`table.rs`);
+- the **link / unlink / exit-2 BIFs** (`dreamvm-bif-erlang/process.rs`), each
+  restructured to fold the producer before the resident `get_mut`, N>1-gated via
+  the new `ProcessTable::inbox_directory_installed()`.
+- NOT hazards (verified, left untouched): live-local `link`/`unlink`/`monitor`/
+  `demonitor` are synchronous link/monitor-SET bookkeeping (`table.link` etc.) --
+  they enqueue NO inbox signal; `group_leader/2` local is a direct field write;
+  the dead-target link-EXIT is a self-delivery to the caller. A direct KILL is
+  exempt by design (it preempts via the high-priority lane -- guarded by a model
+  test) and the fold does not touch it.
+
+**The signal-vs-message fold order at ingest (the prior dead-end) is NAILED, not
+papered.** `Inbox::push_signal` appends a non-kill signal to the SAME
+arrival-ordered deque tail messages use, so folding staged entries (via
+`ingest`) before the resident signal push places the staged message ahead of the
+signal in one queue -- `['m','s']`, never `['s','m']`. Proven three ways: a
+table-level exit-walk regression (`exit_walk_monitor_down_folds_staged_message_first_preserving_fifo`,
+verified `['s','m']` pre-fix by toggling the fold off), deterministic model unit
+tests (`ingest_before_direct_signal_keeps_message_ahead_of_signal` + its negative
+control + a kill-preemption guard), and a loom scenario
+(`coresidency_flip_mixed_message_then_signal_stays_ordered`).
+
+**Still owed before serving steal-ON:**
+1. **Hot-path lookup fold**: the resident-signal + message sites pay a second
+   `processes` lookup inside `ingest`; fold it into the existing lookup (a perf,
+   not correctness, follow-up).
+2. **Socket-follow on migration** (separate strand): the handler's active-mode
+   reader registration + in-flight `ssl:send` trap must re-bind to the new
+   scheduler. Not delivery-FIFO; see the socket-pin experiment.
+3. **Throughput verification is ENV-BLOCKED.** Re-enabling steal for serving
+   (dropping the serve-loop `disable_steal`) and measuring the +S serving scale-out
+   needs a serving-load rig on a quiet box -- this box has neither. NO throughput
+   number is claimed. Serving stays steal-OFF by default.
+
+**Re-enable checklist (drop `disable_steal` for serving):** (a) signal sites folded
++ their FIFO regressions green; (b) socket-follow on migration (the handler's
+active-mode reader registration + in-flight `ssl:send` trap re-bind to the new
+scheduler -- a separate strand from delivery FIFO, see the socket-pin experiment);
+(c) the multi-daemon serving throughput gate green on a real rig (+S4 saturation,
+32 clients, nonzero rt/s, 0 errors, siblings actually migrate); (d) the +S serving
+curve joins the scheduler-touching validation set.
+
+## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
+
+The durable rule ("ANY Term stored in process-independent state must be
+off-heap-detached") predicted more of the same class, and a sweep of
+`erlang:system_flag/2`'s remaining term-storing arms found THREE additional
+violators, identical shape to the `system_monitor`/`system_profile` pair:
+`let prev = std::mem::replace(&mut *guard, value)` storing the caller's RAW
+process-heap `Term` into a process-independent `static`, no `copy_into`.
+
+- **Sites (`crates/dreamvm-bif-erlang/src/stdlib.rs`, `bif_system_flag_2`):**
+  `cpu_topology` (`CPU_TOPOLOGY: OnceLock<Mutex<Term>>`, stores topology LISTS),
+  `error_logger` (`ERROR_LOGGER`, the whitelisted `{file, Filename}` 2-tuple),
+  `system_logger` (`SYSTEM_LOGGER`, accepts any term). All three are honest
+  read-back stubs (DREAM has no CPU binding / kernel error_logger routing), but
+  the store is real UB under the moving-collector default.
+- **Fix:** `let value = value.copy_into(&mut dreamvm_term::Arena::off_heap());`
+  immediately before each `mem::replace` -- the exact trace.rs
+  `set_system_monitor` idiom. No-op-shaped under the Box-RAII flip.
+- **ASan before/after (nightly `-Zsanitizer=address`, `--no-default-features
+  --features unsafe-arena`, escript rig below):** pre-fix **SIGABRT,
+  heap-use-after-free** at `dreamvm-term::term::raw_word` (`term.rs:482`) reached
+  through the read-back compare (`bif_exact_eq_inner` -> `Term::view`), freed by
+  the setter child's arena teardown; post-fix **3/3 rounds clean, 0 ASan, all 5
+  sites survive with correct values**.
+- **CRITICAL rig lesson (why the first repro drafts falsely passed):** a boxed
+  value written as a source LITERAL is constant-folded into a MODULE LITERAL
+  (baked into the shared `Arc<DreamModule>`, already off-heap + atomic under
+  arc-A) and never dangles -- masking the bug. The stored term must be a genuine
+  runtime CHILD-arena box: the rig forces it via
+  `binary_to_term(term_to_binary(_))`, and frees the arena via CHILD-PROCESS
+  EXIT (a bare `garbage_collect/0` only RESETS the bump arena and leaves the
+  stale box readable, so it does NOT surface the dangle).
+
+**PERMANENT arc-A ASan-matrix slice added:** `docs/perf/rigs/trace_config_uaf.escript`
+drives all FIVE trace-config stores (cpu_topology / error_logger / system_logger /
+system_monitor / system_profile) with runtime-fresh boxed values from a child that
+exits, then reads each back and dereferences it. This is the monitor/profile-enabled
+slice the residual above said to keep permanently -- now a committed, self-checking
+rig (exit 0 + "all 5 sites survived" = clean; any ASan abort / non-zero exit = a live
+static-store UAF). Recipe:
+```
+ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 \
+  DREAM_OTP_ROOT=<mise-otp> DREAM_BIN=<asan-dreamvm> \
+  <asan-dreamvm> escript docs/perf/rigs/trace_config_uaf.escript
+```
+Build the ASan binary: `RUSTFLAGS="-Zsanitizer=address" cargo +nightly build
+-p dreamvm-cli --bin dreamvm --no-default-features --features unsafe-arena
+--target x86_64-unknown-linux-gnu` (lean: `unsafe-arena` is the flip that triggers
+the UAF; JIT/embed dropped for build speed, OTP supplied via `DREAM_OTP_ROOT`).
+
+**Enumerations have now been wrong THREE times.** The rule stands, and it is the
+only thing to trust: any `Term` stored in a Rust `static` / global registry /
+shared `Arc` and read back MUST be `copy_into(off_heap)` / `OffHeapTerm::detach`.
+Ground truth is the ASan rig, run with a runtime-fresh (non-literal) box.

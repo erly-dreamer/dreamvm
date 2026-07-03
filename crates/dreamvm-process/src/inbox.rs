@@ -815,6 +815,21 @@ impl Inbox {
         self.signal_count
     }
 
+    /// Test-only: the arrival-ordered kinds of the inner deque entries (`'m'`
+    /// message, `'s'` signal), so a MIXED message/signal fold order is directly
+    /// assertable in the ADR-0022 co-residency-flip regressions. Excludes the
+    /// high-priority (kill) lane, which legitimately preempts.
+    #[cfg(test)]
+    pub(crate) fn entry_kinds(&self) -> Vec<char> {
+        self.entries
+            .iter()
+            .map(|e| match e {
+                InboxEntry::Message { .. } => 'm',
+                InboxEntry::Signal(_) => 's',
+            })
+            .collect()
+    }
+
     /// O(n) ground-truth signal count over both queues -- the definition
     /// `signal_count` mirrors. Retained as the debug-build reconciliation oracle
     /// (a missed counter update trips the `debug_assert_eq!` above) and as the

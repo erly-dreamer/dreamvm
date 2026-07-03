@@ -45,6 +45,19 @@
 //!   a message AT ITS ARRIVAL POSITION after ingest, never the tail.
 //! - **Kill preemption.** A direct kill pushed concurrently routes to the
 //!   high-priority lane at ingest and drains before queued messages/signals.
+//! - **Dual-path no-loss/no-dup** (scenario D). A cross-scheduler producer stage
+//!   racing a same-scheduler direct push into one inbox delivers both exactly
+//!   once across every interleaving.
+//! - **Per-sender FIFO across a co-residency-flip migration** (scenario E, the
+//!   ADR-0014 loom-DoD #6 harness in the decoupled model). A sender that reached
+//!   the receiver cross-scheduler (staged) then migrated co-resident keeps its
+//!   send order IFF the resident path ingests before the direct push -- the
+//!   single-visibility-point mechanism `ProcessTable::deliver_to_local_pid_routed`
+//!   now enforces. A negative control pins the reorder the fold closes.
+//! - **Mixed message+signal FIFO across the flip** (scenario F). A staged message
+//!   followed by a resident signal push (link-EXIT / monitor-DOWN / exit BIF)
+//!   stays ordered [message, signal] with the fold -- the signal-vs-message fold
+//!   order at ingest, which the local signal sites now honour.
 
 #![cfg(loom)]
 
@@ -269,6 +282,226 @@ fn concurrent_kill_routes_to_high_prio_and_preempts() {
             observed,
             vec![(1, 1), (1, 2)],
             "messages survive the kill preemption in FIFO order; observed {observed:?}",
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario D: the dual-path hazard -- a cross-scheduler producer stage racing a
+// same-scheduler direct push into the SAME inbox, with the consumer ingesting
+// mid-flight. This is the interleaving space the ADR-0022 B.3 refinement names
+// as correctness-critical ("no second delivery path" applies to same-scheduler
+// sends too): the resident `&mut` direct push (`push_message_direct`) and the
+// producer stage are two delivery paths into one inbox.
+//
+// Here the two messages come from DIFFERENT senders (producer sender 9, resident
+// sender 1), so their mutual order is unconstrained -- the property under test is
+// NO LOSS / NO DUPLICATION across every interleaving of the producer push vs. the
+// consumer's ingest + direct push. (Same-sender FIFO across the flip is scenario
+// E, which needs the migration happens-before edge.)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn dual_path_stage_races_direct_push_no_loss_no_dup() {
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+
+        // A cross-scheduler sender stages one message concurrently.
+        let staged = loom::thread::spawn(move || {
+            producer.push_message(9, 1);
+        });
+
+        // The consumer (owning scheduler), mid-flight: ingest whatever has landed,
+        // then a resident same-scheduler direct push. Races the stage above.
+        inbox.ingest();
+        inbox.push_message_direct(1, 1);
+
+        staged.join().expect("staging producer panicked");
+
+        // Final ingest catches the stage if it landed after the mid-flight ingest.
+        inbox.ingest();
+
+        let observed: Vec<(u32, u32)> = inbox.drain_messages().iter().map(mark).collect();
+        let mut sorted = observed.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec![(1, 1), (9, 1)],
+            "both the staged and the direct-pushed message are delivered exactly \
+             once across every interleaving (no loss, no dup); observed {observed:?}",
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario E: per-sender FIFO across a CO-RESIDENCY-FLIP migration (the ADR-0014
+// loom-DoD #6 harness, in the decoupled-delivery model). This is the mechanism
+// the production fix (`ProcessTable::deliver_to_local_pid_routed`'s
+// ingest-before-push) closes.
+//
+// One sender S sends msg1 then msg2 to receiver R. Between them, S migrates onto
+// R's scheduler (cross-scheduler -> co-resident):
+//   - msg1 is sent CROSS-SCHEDULER  -> staged into R's producer (un-ingested).
+//   - S migrates onto R's scheduler  -> the migration handoff is a happens-before
+//     edge: it completes AFTER msg1 was staged and BEFORE msg2 is sent.
+//   - msg2 is sent SAME-SCHEDULER   -> a resident direct push into R's inbox.
+//
+// The migration edge is modelled by a release/acquire `ready` flag: the
+// pre-migration sender thread stages msg1 then publishes `ready`; the consumer
+// (co-resident) thread spin-acquires `ready` before touching R -- so when it
+// runs, msg1 is guaranteed already staged (exactly what "the migration installed
+// S here, after msg1" means).
+//
+// THE FIX under test: the resident path ingests the producer BEFORE the direct
+// push, so msg1 folds ahead of msg2. Assert R observes S's stream as [1, 2]
+// under every interleaving of the consumer's work vs. the (already-ordered)
+// staging thread.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn coresidency_flip_ingest_before_push_preserves_sender_fifo() {
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        let ready = Arc::new(AtomicBool::new(false));
+
+        // The pre-migration sender (on the victim scheduler): stage msg1 (sender
+        // S = 1, seq 1) cross-scheduler, then publish the migration handoff.
+        let ready_w = Arc::clone(&ready);
+        let pre_migration = loom::thread::spawn(move || {
+            producer.push_message(1, 1);
+            ready_w.store(true, Ordering::Release); // migration installs on R's sched
+        });
+
+        // The consumer (R's scheduler), now co-resident with S post-migration:
+        // wait for the migration handoff, THEN send msg2 same-scheduler. The FIX:
+        // ingest the producer before the resident direct push.
+        while !ready.load(Ordering::Acquire) {
+            loom::thread::yield_now();
+        }
+        inbox.ingest(); // <-- the single-visibility-point fold (the fix)
+        inbox.push_message_direct(1, 2); // msg2, resident direct push
+
+        pre_migration.join().expect("pre-migration sender panicked");
+
+        // A final ingest is a no-op here (nothing left staged), mirroring R's next
+        // receive scan.
+        inbox.ingest();
+
+        let s_stream = stream_of(
+            &inbox.drain_messages().iter().map(mark).collect::<Vec<_>>(),
+            1,
+        );
+        assert_eq!(
+            s_stream,
+            vec![1, 2],
+            "per-sender FIFO survives the cross->co-resident migration flip: the \
+             staged msg1 folds ahead of the direct-pushed msg2 (never [2, 1])",
+        );
+    });
+}
+
+// Negative control for scenario E: the SAME co-residency flip WITHOUT the
+// ingest-before-push fold reorders the sender's stream to [2, 1]. This documents
+// why the fold is load-bearing -- it is the exact defect
+// `deliver_to_local_pid_routed` had before the fix (a resident direct push that
+// lands ahead of an earlier, still-staged cross-scheduler send). Kept as a proof
+// the harness has teeth, not as a supported behaviour.
+#[test]
+fn coresidency_flip_without_fold_reorders_sender_stream() {
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        let ready = Arc::new(AtomicBool::new(false));
+
+        let ready_w = Arc::clone(&ready);
+        let pre_migration = loom::thread::spawn(move || {
+            producer.push_message(1, 1); // msg1 staged cross-scheduler
+            ready_w.store(true, Ordering::Release);
+        });
+
+        while !ready.load(Ordering::Acquire) {
+            loom::thread::yield_now();
+        }
+        // NO ingest-before-push (the pre-fix defect): the resident direct push of
+        // msg2 lands while msg1 is still staged.
+        inbox.push_message_direct(1, 2);
+        pre_migration.join().expect("pre-migration sender panicked");
+        inbox.ingest(); // folds the still-staged msg1 -- now BEHIND msg2.
+
+        let s_stream = stream_of(
+            &inbox.drain_messages().iter().map(mark).collect::<Vec<_>>(),
+            1,
+        );
+        assert_eq!(
+            s_stream,
+            vec![2, 1],
+            "without the fold, the resident direct push reorders S's stream to \
+             [2, 1] -- the defect the ingest-before-push fix closes",
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario F: MIXED message+signal FIFO across a co-residency-flip migration.
+// This is the signal-path counterpart of scenario E and covers the prior
+// dead-end the lead wanted nailed: the signal-vs-message fold order at ingest.
+//
+// A sender S sends a MESSAGE to receiver R cross-scheduler (staged), then
+// migrates co-resident and delivers a SIGNAL to R (a link-EXIT / monitor-DOWN /
+// exit-BIF signal -- the local push_signal sites). BEAM keeps a sender's
+// messages AND signals in ONE per-sender arrival-ordered stream, so R must
+// observe [message, signal]. The fix ingests the producer before the resident
+// signal push, so the staged message lands ahead of the signal in the single
+// arrival-ordered deque (push_signal appends a non-kill signal to the same tail
+// messages use).
+//
+// The migration happens-before edge (msg staged BEFORE the migration installs S
+// here, BEFORE the signal push) is modelled by the same release/acquire `ready`
+// flag as scenario E; loom explores the drain interleavings.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn coresidency_flip_mixed_message_then_signal_stays_ordered() {
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        let ready = Arc::new(AtomicBool::new(false));
+
+        // Pre-migration sender: stage the MESSAGE (S = 1, seq 1) cross-scheduler,
+        // then publish the migration handoff.
+        let ready_w = Arc::clone(&ready);
+        let pre_migration = loom::thread::spawn(move || {
+            producer.push_message(1, 1);
+            ready_w.store(true, Ordering::Release);
+        });
+
+        // Co-resident consumer: wait for the migration handoff, then the FIX --
+        // ingest the producer BEFORE the resident SIGNAL push.
+        while !ready.load(Ordering::Acquire) {
+            loom::thread::yield_now();
+        }
+        inbox.ingest(); // <-- fold the staged message first
+        inbox.push_signal_direct(1, 2, SigKind::Normal); // the resident signal
+
+        pre_migration.join().expect("pre-migration sender panicked");
+        inbox.ingest(); // no-op straggler sweep
+
+        assert_eq!(
+            inbox.entry_stream(),
+            vec![('m', 1, 1), ('s', 1, 2)],
+            "S's message stays ahead of its later signal across the co-residency \
+             flip -- the mixed message/signal per-sender FIFO invariant",
         );
     });
 }

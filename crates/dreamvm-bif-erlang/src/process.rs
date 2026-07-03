@@ -2741,6 +2741,14 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     // Push Signal::Link into the target's signal queue so the drain loop
     // records the link on the target's side during its next LoopRec.
     // OTP: `erts_proc_sig_send_link` -- `erl_proc_sig_queue.c`.
+    // ADR 0022 point 4 (single visibility point): fold any cross-scheduler entries
+    // the caller already staged for this target BEFORE the resident Link push, so
+    // the Link signal keeps per-sender arrival order behind an earlier still-staged
+    // message/signal across a co-residency-flip migration. N>1-gated (+S1 stages
+    // nothing -> byte-identical).
+    if table.inbox_directory_installed() {
+        table.ingest(&target_erl);
+    }
     let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
         target_proc.push_signal(Signal::Link {
             from: caller.clone(),
@@ -3007,6 +3015,13 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // The target is alive (checked above) so the signal reaches it; no stale
     // enqueue on a dead process. OTP: `erts_proc_sig_send_unlink` queues the
     // signal into the target's outer signal queue.
+    // ADR 0022 point 4 (single visibility point): fold staged cross-scheduler
+    // entries for the target BEFORE the resident Unlink push, preserving per-sender
+    // arrival order across a co-residency-flip migration. N>1-gated (+S1 byte-
+    // identical).
+    if table.inbox_directory_installed() {
+        table.ingest(&target_erl);
+    }
     let needs_wake = if let Some(target_proc) = table.get_mut(&target_erl) {
         target_proc.push_signal(Signal::Unlink {
             from: caller.clone(),
@@ -3181,6 +3196,13 @@ pub fn do_exit_2(
     // path -- an exit signal queued onto a corpse is OTP-equivalent to
     // signal-into-the-void (the cleanup sequence ignores newer signals).
     // See `ProcessTable::is_alive`.
+    // ADR 0022 point 4 (single visibility point): fold staged cross-scheduler
+    // entries for the target BEFORE the resident Exit push, so exit/2's signal
+    // keeps per-sender arrival order behind an earlier still-staged message/signal
+    // across a co-residency-flip migration. N>1-gated (+S1 byte-identical).
+    if table.inbox_directory_installed() {
+        table.ingest(target);
+    }
     if table.is_alive(target)
         && let Some(target_proc) = table.get_mut(target)
     {
