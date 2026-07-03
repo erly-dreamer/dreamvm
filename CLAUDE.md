@@ -21,9 +21,15 @@ dropping the v0.6 1.5x ceiling). The headline levers are the
 type-specializing JIT and the R6 scheduler-scaling work (co-equal),
 plus NIFs. **The v0.7 perf program lives in `docs/perf/`** (the goal,
 the meter, the experiment lab notebook, the deeper-investigation
-queue); perf branches are `perf/<lever>` and kept until merged. 1.0
-follows v0.6 after the API soak per ADR 0007. See
-`docs/design/02-roadmap.md` for the milestone arc.
+queue); perf branches are `perf/<lever>` and kept until merged. The
+feature arc past v0.7 is **v0.8** (Erlang<->Rust interop -- the ergonomic
+layer over v0.7's native-call boundary) then **v0.9** (extended
+functionality beyond the BEAM -- DREAM doing what BEAM cannot while staying
+BEAM-compatible, e.g. novel deployment targets). 1.0 is the API-stability
+gate that follows the v0.6 soak per ADR 0007, orthogonal to the feature
+arc. See `docs/design/02-roadmap.md` for the milestone arc; the
+version-organized `docs/process/backlog.md` buckets every item by milestone
+(v0.7 / v0.8 / v0.9 / CONTINGENT / NORTHSTAR / OUT).
 
 This workspace is the implementation home and the authoritative
 source for all design + scope decisions. Workspace docs are self-

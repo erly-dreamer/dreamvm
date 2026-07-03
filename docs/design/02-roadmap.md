@@ -428,7 +428,12 @@ v0.9, we are where v0.9 says.
   writing Rust that plays nice with the BEAM: call Elixir from Rust and vice
   versa, with full BEAM-feature support. The ergonomic layer over v0.7's
   native-call boundary.
-- **v0.9 -- extended functionality beyond the BEAM.**
+- **v0.9 -- extended functionality beyond the BEAM.** DREAM doing what BEAM
+  cannot while staying BEAM-compatible -- e.g. novel deployment targets
+  (WASM / embedded / unikernel), speculative and future-valuable (NOT permanent
+  non-goals). Items land here as the beyond-BEAM surface takes shape; a
+  genuinely far-out item may reach for a theoretical v0.10, but most future work
+  is v0.7-v0.9.
 
 ## North star -- pure-Rust DREAM (post-v0.6)
 
