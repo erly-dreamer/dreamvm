@@ -61,6 +61,7 @@ pub mod live_set;
 pub mod name_registry;
 mod pid_gen;
 mod process;
+pub mod process_bif;
 pub mod signal_queue;
 mod signals;
 mod table;
@@ -76,6 +77,7 @@ pub use process::{
     ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnIntent, SpawnOpts,
     TrapFuture, WaitSignal,
 };
+pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use signal_queue::{Signal, SystemTaskKind};
 pub use signals::{ExitDelivery, ExitReason, MonitorRef, SignalDispatch};
 pub use table::{

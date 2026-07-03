@@ -100,6 +100,11 @@ pub use lifecycle::{
     drain_node_flag_changes, get_default_cookie, parse_halt_options, parse_halt_status,
     request_net_kernel_start, update_node_pool,
 };
+// The process-aware BIF registration types live in `dreamvm-process` (shared
+// with `dreamvm-bif-ssl`, which cannot depend on this crate). Re-exported here
+// for backward compatibility with downstream consumers that referenced
+// `dreamvm_bif_erlang::ProcessBifFn`.
+pub use dreamvm_process::{ProcessBifFn, ProcessBifRegistration};
 pub use process::{
     CANCEL_TIMER_COST,
     DEMONITOR1_COST,
@@ -119,8 +124,6 @@ pub use process::{
     PROCESS_BIF_REGISTRY,
     PROCESS_FLAG_COST,
     PROCESS_INFO_COST,
-    ProcessBifEntry,
-    ProcessBifFn,
     ProcessBifTable,
     // v0.4 name registry BIF costs.
     REGISTER_COST,

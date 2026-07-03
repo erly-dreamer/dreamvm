@@ -532,21 +532,16 @@ impl Environment {
         export_registry: Arc<ExportRegistry>,
         ets_registry: EtsRegistry,
     ) -> Self {
-        // Process-aware BIFs: the `erlang:*` surface (seeded by
-        // `ProcessBifTable::new`) plus other crates' process-aware registries.
-        // `dreamvm-bif-ssl` is the one such crate -- its
-        // `ssl:controlling_process/2` needs `&mut ProcessTable` for the
-        // mailbox-flush owner-handover, so it lives in a process-BIF registry
-        // rather than the stateless `BifTable`. `-inet` and `-pg` have no
-        // process-aware BIFs (inet's `controlling_process/2` is a stateless
-        // `BifFn`; pg dispatches through its own async path), so there is
-        // nothing to aggregate from them. See `docs/crates/dreamvm-bif-erlang.md`.
-        let mut process_bif_table = ProcessBifTable::new();
-        process_bif_table.extend_from(
-            dreamvm_bif_ssl::PROCESS_BIF_REGISTRY
-                .iter()
-                .map(|e| (e.module, e.function, e.arity, e.cost, e.func)),
-        );
+        // Process-aware BIFs: `ProcessBifTable::new` collects the entire
+        // `ProcessBifRegistration` inventory linked into this binary -- both
+        // `dreamvm-bif-erlang`'s `erlang:*` surface and `dreamvm-bif-ssl`'s
+        // `ssl:controlling_process/2` (which needs `&mut ProcessTable` for the
+        // mailbox-flush owner-handover). No manual per-crate aggregation: the
+        // old `extend_from(dreamvm_bif_ssl::PROCESS_BIF_REGISTRY)` step is gone
+        // now that both crates submit against the shared inventory. `-inet` and
+        // `-pg` have no process-aware BIFs (inet's `controlling_process/2` is a
+        // stateless `BifFn`; pg dispatches through its own async path).
+        let process_bif_table = ProcessBifTable::new();
 
         let bifs = Arc::new(BifDispatch {
             bif_table: Arc::new(bif_table),

@@ -8,17 +8,27 @@
 //!
 //! The generated wrappers reference `::dreamvm_bif_traits::SchedulingPolicy`
 //! and `::dreamvm_bif_traits::BifProcess` in their where clauses. Stub impls
-//! below satisfy those bounds so the generated items typecheck. `ProcTable`
-//! is generic with no bound; a local `FakeTable` struct satisfies inference.
+//! below satisfy those bounds so the generated items typecheck.
+//!
+//! The BIF bodies take `&mut ProcessTable` (the real process table): the
+//! `wants_process` expansion emits a `ProcessBifRegistration` whose `func` is
+//! typed `fn(&Pid, &[Term], &mut ProcessTable) -> NativeOutcome`, so the shim's
+//! table type must be the concrete `ProcessTable` for the generated
+//! registration to typecheck. (Before the registration was emitted, a fake
+//! unconstrained table stood in; that shortcut no longer matches the
+//! registration's `func` signature.)
 //!
 //! The wrappers are invoked in `main` to confirm the full generated
 //! signature compiles end-to-end, not just at the item definition level.
 
+use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_macro::bif;
 use dreamvm_bif_traits::{BifProcess, SchedulingPolicy};
 use dreamvm_error::Exception;
+use dreamvm_process::ProcessTable;
 use dreamvm_term::{Pid, Term};
 use erly_symbols::Atom;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // Stubs
@@ -67,23 +77,19 @@ impl BifProcess for TestProcess {
     }
 }
 
-/// Unconstrained table stub -- the `ProcTable` type parameter in the
-/// generated wrapper has no trait bound, so any type works at the call site.
-struct FakeTable;
-
 // ---------------------------------------------------------------------------
 // BIF definitions
 // ---------------------------------------------------------------------------
 
 /// Case 1: arity = 0, no Erlang args between caller and table.
 #[bif(module = "erlang", name = "self", arity = 0, cost = 1, wants_process = true)]
-fn bif_test_self(caller: &Pid, _table: &mut FakeTable) -> Result<Term, Exception> {
+fn bif_test_self(caller: &Pid, _table: &mut ProcessTable) -> Result<Term, Exception> {
     Ok(Term::pid(caller.clone()))
 }
 
 /// Case 2: arity = 1, one Erlang arg.
 #[bif(module = "erlang", name = "echo", arity = 1, cost = 1, wants_process = true)]
-fn bif_test_echo(_caller: &Pid, val: Term, _table: &mut FakeTable) -> Result<Term, Exception> {
+fn bif_test_echo(_caller: &Pid, val: Term, _table: &mut ProcessTable) -> Result<Term, Exception> {
     Ok(val)
 }
 
@@ -94,7 +100,7 @@ fn bif_test_spawn(
     _module: Term,
     _function: Term,
     _args: Term,
-    _table: &mut FakeTable,
+    _table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     Err(Exception::error(Term::int(42)))
 }
@@ -112,7 +118,7 @@ fn make_pid() -> Pid {
 
 fn main() {
     let mut proc = TestProcess::new();
-    let mut table = FakeTable;
+    let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
     let caller = make_pid();
 
     // Case 1: self/0 -- no args from args slice.

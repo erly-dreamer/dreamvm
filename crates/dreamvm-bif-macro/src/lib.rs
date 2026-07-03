@@ -191,11 +191,11 @@
 //! ```
 //!
 //! The `BifRegistration` type lives in `dreamvm-error` (a non-proc-macro
-//! crate -- a proc-macro crate cannot export runtime types). The generated
-//! `inventory::submit!` is suppressed for `wants_process = true` BIFs: those
-//! are hand-wired into `PROCESS_BIF_REGISTRY` because their shim has a
-//! different signature (`caller` + `table`) that `BifRegistration` does not
-//! carry.
+//! crate -- a proc-macro crate cannot export runtime types). For
+//! `wants_process = true` BIFs, whose shim has a different signature
+//! (`caller` + `table`), the generated `inventory::submit!` targets
+//! `dreamvm_process::ProcessBifRegistration` instead -- the shared
+//! process-aware type `ProcessBifTable::new` collects.
 //!
 //! Because the expansion emits `::inventory::submit!`, **a consumer crate
 //! defining normal `#[bif]`s must depend directly on `inventory`** (in
@@ -627,13 +627,14 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         is_native_outcome,
     );
 
-    // Inventory registration: non-process-aware BIFs emit an
-    // `inventory::submit!` so `BifTable::new` can walk
-    // `inventory::iter::<::dreamvm_error::BifRegistration>()` to build the
-    // merged dispatch table rather than a hand-curated static array.
-    //
-    // `wants_process = true` BIFs use `ProcessBifFn` (a different signature)
-    // and live in `PROCESS_BIF_REGISTRY`; they are NOT submitted here.
+    // Inventory registration. Both arms emit an `inventory::submit!` so the
+    // dispatch tables build from collected registrations, not hand-curated
+    // static arrays:
+    //   - non-process BIFs -> `::dreamvm_error::BifRegistration`, walked by
+    //     `BifTable::new`.
+    //   - `wants_process = true` BIFs -> `::dreamvm_process::ProcessBifRegistration`
+    //     (a `ProcessBifFn`-typed body over `&mut ProcessTable`), walked by
+    //     `ProcessBifTable::new`.
     //
     // The static cost token is the cost expression as a constant. For literal
     // and path costs this is a compile-time constant. For DSL expressions
@@ -672,7 +673,33 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
     };
 
     let inventory_submit = if args.wants_process {
-        quote! {}
+        // Process-aware BIFs use `ProcessBifFn` (a `(&Pid, &[Term], &mut
+        // ProcessTable)` signature) and are collected as
+        // `ProcessBifRegistration` rather than the stateless `BifRegistration`.
+        // The shared type lives in `dreamvm-process` (both `dreamvm-bif-erlang`
+        // and `dreamvm-bif-ssl` depend on it); the type reference resolves in
+        // the consumer's link context, exactly like the `dreamvm-error` path.
+        //
+        // `ProcessBifRegistration` carries no `cost_fn`: process BIFs charge a
+        // flat static cost (the `ProcessBifTable` slot has no size-proportional
+        // fast path), so a dynamic `len(argN)` cost has nowhere to go. It folds
+        // to `to_static_cost_token()`'s `0u32` fallback -- the same value the
+        // hand-wired array carried. `origin` is `module_path!()` at the
+        // submission site so a duplicate-MFA collision across crates names both
+        // sides.
+        let static_cost_token = args.cost.to_static_cost_token();
+        quote! {
+            ::inventory::submit! {
+                ::dreamvm_process::ProcessBifRegistration {
+                    module: #module_str,
+                    function: #bif_name_str,
+                    arity: #arity_val,
+                    cost: #static_cost_token,
+                    func: #shim_name,
+                    origin: ::core::module_path!(),
+                }
+            }
+        }
     } else {
         let static_cost_token = args.cost.to_static_cost_token();
         let cost_fn_token = if cost_is_dynamic {

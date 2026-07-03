@@ -106,57 +106,20 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{LazyLock, OnceLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::{Exception, NativeOutcome};
-// Cross-module shims that the PROCESS_BIF_REGISTRY entries below reference.
-// The `#[bif]` macro emits these in their owning modules; pulling them in
-// here lets the registry table use the bare names.
-use crate::io_format::{
-    bif_io_format_1_shim, bif_io_format_2_shim, bif_io_format_3_shim, bif_io_fwrite_1_shim,
-    bif_io_fwrite_2_shim, bif_io_fwrite_3_shim, bif_io_get_chars_2_shim, bif_io_get_chars_3_shim,
-    bif_io_get_line_1_shim, bif_io_get_line_2_shim, bif_io_getopts_0_shim, bif_io_getopts_1_shim,
-    bif_io_put_chars_1_shim, bif_io_put_chars_2_shim, bif_io_setopts_1_shim, bif_io_setopts_2_shim,
-};
-use crate::rand_mod::{
-    bif_rand_bytes_1_shim, bif_rand_export_seed_0_shim, bif_rand_jump_0_shim,
-    bif_rand_normal_0_shim, bif_rand_normal_2_shim, bif_rand_seed_1_shim, bif_rand_seed_2_shim,
-    bif_rand_uniform_0_shim, bif_rand_uniform_1_shim, bif_rand_uniform_real_0_shim,
-};
-// Trace BIF shims -- `erts_internal:trace/{3,4}` and related `erlang:trace_*`
-// are `wants_process = true` so they are NOT submitted to the inventory by the
-// `#[bif]` macro.  Wire them into `PROCESS_BIF_REGISTRY` here so the
-// `ProcessBifTable` dispatch path finds them when called from BEAM bytecode.
-// OTP source: `erts_internal:trace/{3,4}` delegate path for `erlang:trace/3`
-// and `kernel:trace:process/4` (OTP 27+).
-use crate::trace::{
-    bif_erlang_trace_3_shim, bif_erlang_trace_info_shim, bif_erlang_trace_pattern_2_shim,
-    bif_erlang_trace_pattern_3_shim, bif_erts_internal_trace_3_shim,
-    bif_erts_internal_trace_4_shim, bif_erts_internal_trace_info_2_shim,
-    bif_erts_internal_trace_pattern_3_shim, bif_erts_internal_trace_pattern_4_impl_shim,
-    bif_trace_delivered_shim,
-};
-// `erts_internal:trace_info/3` is `wants_process = true` and lives in
-// `crate::erts_internal` (not `crate::trace`) because it delegates to
-// `crate::trace::trace_info_body`.  Its shim is imported separately so the
-// `PROCESS_BIF_REGISTRY` entry below can reference it.
-use crate::erts_internal::bif_erts_internal_trace_info_3_shim;
-// `erlang:binary_to_term/1,2` are `wants_process = true`: the non-safe decode
-// interns decoded atoms into the node table (`erts_atom_put`) and the `safe`
-// option resolves atoms lookup-only against it (`erts_atom_get`). Both shims
-// live in `crate::term_to_binary` and are wired into PROCESS_BIF_REGISTRY here
-// so the BIFs are reachable from BEAM bytecode.
-use crate::term_to_binary::{bif_binary_to_term_1_shim, bif_binary_to_term_2_shim};
-// `erlang:system_flag/2` is `wants_process = true`: the
-// `reset_seq_trace` arm walks the whole process table to clear every seq_trace
-// token (`seq_trace:reset_trace/0` -> `system_flag(reset_seq_trace, true)`).
-// Its shim lives in `crate::stdlib` and is wired into PROCESS_BIF_REGISTRY here.
-use crate::stdlib::bif_system_flag_2_shim;
+// Cross-module `wants_process` shims (io / rand / trace / binary_to_term /
+// system_flag) are no longer imported here: the `#[bif]` macro now emits their
+// `ProcessBifRegistration` submission in each shim's owning module, so the
+// process-BIF collection picks them up via `inventory` without this module
+// naming them. Only the six hand-written process shims below (`exit/2`,
+// `exit_signal/{2,3}`, `alias/{0,1}`, `unalias/1`) carry explicit submits.
 use dreamvm_process::{
-    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, ProcessPriority,
-    ProcessStatus, ProcessTable, RegName, Signal, SignalDispatch, SpawnIntent, SpawnLimitError,
-    SpawnOpts,
+    ExitReason, MonitorNodesOpts, MonitorRef, NameRegError, NodeTypeOpt, ProcessBifFn,
+    ProcessBifRegistration, ProcessPriority, ProcessStatus, ProcessTable, RegName, Signal,
+    SignalDispatch, SpawnIntent, SpawnLimitError, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
@@ -5994,7 +5957,7 @@ pub(crate) fn is_builtin_by_idx(
         }
     }
     // Check process BIF registry.
-    for entry in PROCESS_BIF_REGISTRY {
+    for entry in PROCESS_BIF_REGISTRY.iter() {
         if entry.arity == arity
             && is_atom_named_idx(module_atom, entry.module)
             && is_atom_named_idx(function_atom, entry.function)
@@ -8640,22 +8603,6 @@ fn bif_erts_internal_request_system_task_4(
 }
 
 // ---------------------------------------------------------------------------
-// ProcessBifFn type (preserved for backward compat with dreamvm-interp)
-// ---------------------------------------------------------------------------
-
-/// The v0.2 process BIF function pointer type.
-///
-/// Preserved for backward compatibility with `dreamvm-interp`'s
-/// `ProcessBifCtx`, which holds `&ProcessBifTable`. The `ProcessBifTable`
-/// dispatches through these function pointers; the bodies now call the
-/// macro-generated `_inner` functions directly.
-///
-/// Changed in chunk 1 of the trap-state-on-process refactor (#4): return type
-/// is now `Result<NativeOutcome, Exception>` to match the updated `BifFn` and
-/// macro-generated shim signatures.
-pub type ProcessBifFn = fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome;
-
-// ---------------------------------------------------------------------------
 // erlang:alias/0,1  (OTP 24+)
 // ---------------------------------------------------------------------------
 //
@@ -9530,1156 +9477,121 @@ fn bif_erts_internal_is_process_alive_2(
 // ProcessBifEntry / ProcessBifTable
 // ---------------------------------------------------------------------------
 
-/// A single process-BIF registration entry.
+/// All process-aware BIFs linked into this binary, collected from the
+/// `ProcessBifRegistration` inventory.
 ///
-/// Preserved for backward compatibility with `dreamvm-interp`'s dispatch loop.
-pub struct ProcessBifEntry {
-    /// Erlang module name (e.g. `"erlang"`).
-    pub module: &'static str,
-    /// Erlang function name (e.g. `"spawn"`).
-    pub function: &'static str,
-    /// Arity.
-    pub arity: u32,
-    /// Reduction cost.
-    pub cost: u32,
-    /// The BIF body with process-table access.
-    pub func: ProcessBifFn,
-}
+/// Populated on first access by walking
+/// `inventory::iter::<ProcessBifRegistration>()`, which gathers every
+/// `#[bif(..., wants_process)]` submission plus the hand-written process-shim
+/// submits (`exit/2`, `exit_signal/{2,3}`, `alias/{0,1}`, `unalias/1`) across
+/// all linked crates. Because `inventory` collects per binary, a production
+/// node sees both `dreamvm-bif-erlang`'s and `dreamvm-bif-ssl`'s entries; a
+/// `dreamvm-bif-erlang` unit-test binary (no ssl linked) sees only its own.
+///
+/// This replaces the hand-curated `&[ProcessBifEntry]` static array. It exists
+/// for the consumers that walked that array by MFA -- the process-BIF resolver
+/// (`BifTable::extend_process_bif_resolver`), `is_builtin`/`function_exported`
+/// membership, and the xtask duplicate/gap sweeps. The runtime dispatch path is
+/// [`ProcessBifTable`], which builds directly from the same inventory.
+///
+/// Note the production-binary difference from the old array: it now also
+/// carries `ssl:controlling_process/2` (the only non-`dreamvm-bif-erlang`
+/// process BIF). Consumers that treat "in this registry" as "natively provided"
+/// (the resolver, `function_exported`) are correct with it included -- the same
+/// way `io:*` and `rand:*` (also non-BEAM-builtin, natively provided) already
+/// appear here.
+pub static PROCESS_BIF_REGISTRY: LazyLock<Vec<ProcessBifRegistration>> = LazyLock::new(|| {
+    inventory::iter::<ProcessBifRegistration>()
+        .copied()
+        .collect()
+});
 
-/// Static registry of all process-aware BIFs.
-///
-/// All 3 v0.2 BIFs (spawn/3, send/2, self/0) plus the full v0.3 surface.
-pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
-    // v0.2 migrated
-    ProcessBifEntry {
-        module: "erlang",
-        function: "self",
-        arity: 0,
-        cost: SELF_COST,
-        func: bif_self_shim,
-    },
-    // erlang:system_flag/2 is wants_process so the `reset_seq_trace` arm can
-    // clear every process's seq_trace token (`seq_trace:reset_trace/0`). All
-    // other flags are pure; the table is only touched on that one arm.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "system_flag",
-        arity: 2,
-        cost: 2,
-        func: bif_system_flag_2_shim,
-    },
-    // erlang:node/0 reads the live local node atom from ProcessTable; was
-    // previously a plain BIF returning the hardcoded `nonode@nohost`
-    // sentinel, which broke pg/global/global_group cross-node semantics.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "node",
-        arity: 0,
-        cost: 1,
-        func: bif_node_0_shim,
-    },
-    // erlang:binary_to_term/1,2 are wants_process: the non-safe decode interns
-    // decoded atoms into the node table (erts_atom_put) and the /2 `safe` option
-    // resolves atoms lookup-only against it (erts_atom_get). Both forms must
-    // live here or they are unreachable from bytecode.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "binary_to_term",
-        arity: 1,
-        cost: 1,
-        func: bif_binary_to_term_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "binary_to_term",
-        arity: 2,
-        cost: 1,
-        func: bif_binary_to_term_2_shim,
-    },
-    // ref_to_list / pid_to_list / port_to_list read the local node atom
-    // for the OTP `0`-for-local-slot rule. Were plain BIFs comparing
-    // against the hardcoded `nonode@nohost` sentinel, which broke
-    // Inspect.{Reference, PID, Port} on a real cluster (locally-minted
-    // terms carry the live node name).
-    ProcessBifEntry {
-        module: "erlang",
-        function: "ref_to_list",
-        arity: 1,
-        cost: 1,
-        func: bif_ref_to_list_proc_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "pid_to_list",
-        arity: 1,
-        cost: 1,
-        func: bif_pid_to_list_proc_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "port_to_list",
-        arity: 1,
-        cost: 1,
-        func: bif_port_to_list_proc_shim,
-    },
-    // list_to_port / list_to_ref are inverses of port_to_list / ref_to_list.
-    // They need the local node atom to stamp correctly, hence process-BIFs.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "list_to_port",
-        arity: 1,
-        cost: 1,
-        func: bif_list_to_port_proc_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "list_to_ref",
-        arity: 1,
-        cost: 1,
-        func: bif_list_to_ref_proc_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "list_to_pid",
-        arity: 1,
-        cost: 1,
-        func: bif_list_to_pid_proc_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "send",
-        arity: 2,
-        cost: SEND_COST,
-        func: bif_send_shim,
-    },
-    // `erlang:'!'/2` -- the send operator in callable form. `erl_eval`
-    // (shell / `-eval`) applies it for `A ! B` (`eval_op/7` ->
-    // `do_apply(erlang, '!', [L,R])`), so it must exist as a BIF or every
-    // interpreted send raises `undefined`. Same behaviour as `send/2`
-    // (OTP `bif.c::ebif_bang_2` -> `erl_send`). `wants_process = true` BIFs
-    // are not auto-registered by the `#[bif]` macro, so it is wired here.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "!",
-        arity: 2,
-        cost: SEND_COST,
-        func: bif_bang_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn",
-        arity: 3,
-        cost: SPAWN_COST,
-        func: bif_spawn_shim,
-    },
-    // spawn/1 (Fun | {M,F}) -- delegates to spawn(erlang, apply, [F, []]).
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn",
-        arity: 1,
-        cost: SPAWN_COST,
-        func: bif_spawn_1_shim,
-    },
-    // v0.3 new
-    ProcessBifEntry {
-        module: "erlang",
-        function: "send",
-        arity: 3,
-        cost: SEND3_COST,
-        func: bif_send_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn_link",
-        arity: 3,
-        cost: SPAWN_LINK_COST,
-        func: bif_spawn_link_shim,
-    },
-    // erlang:spawn_link/1 (Fun): spawn_link a fun/0, establishing a link.
-    // OTP source: `erts/preloaded/src/erlang.erl` `spawn_link/1`.
-    // Used by `global:init/1` via `start_the_locker/1` and `start_the_registrar/0`.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn_link",
-        arity: 1,
-        cost: SPAWN_LINK_COST,
-        func: bif_spawn_link_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn_opt",
-        arity: 4,
-        cost: SPAWN_OPT4_COST,
-        func: bif_spawn_opt_4_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn_opt",
-        arity: 2,
-        cost: SPAWN_OPT2_COST,
-        func: bif_spawn_opt_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn_monitor",
-        arity: 1,
-        cost: SPAWN_MONITOR_1_COST,
-        func: bif_spawn_monitor_1_shim,
-    },
-    // erlang:spawn_monitor/3 (MFA form): spawn_opt(M, F, A, [monitor]).
-    // OTP source: `erts/preloaded/src/erlang.erl` `spawn_monitor/3`.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn_monitor",
-        arity: 3,
-        cost: SPAWN_MONITOR_3_COST,
-        func: bif_spawn_monitor_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "is_process_alive",
-        arity: 1,
-        cost: IS_PROCESS_ALIVE_COST,
-        func: bif_is_process_alive_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "link",
-        arity: 1,
-        cost: LINK_COST,
-        func: bif_link_shim,
-    },
-    // erlang:link/2 (OTP 28+) -- link with options list.
-    // Options: [] or [priority].  Priority flag is validated but has no
-    // observable effect in DREAM's single-scheduler model.
-    // OTP source: bif.c:429 link_2 / bif.c:670 erts_link_opts.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "link",
-        arity: 2,
-        cost: LINK2_COST,
-        func: bif_link_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "unlink",
-        arity: 1,
-        cost: UNLINK_COST,
-        func: bif_unlink_shim,
-    },
-    ProcessBifEntry {
+// ---------------------------------------------------------------------------
+// Hand-written process-BIF registrations
+// ---------------------------------------------------------------------------
+//
+// These six shims are NOT emitted by `#[bif]` -- their bodies collect signal
+// wakeups locally then stash them on `ProcessTable::pending_wakeups`, a shape
+// the macro's `wants_process` codegen cannot express. The macro therefore
+// cannot auto-submit them; they carry explicit `inventory::submit!` blocks
+// here so they land in the same `ProcessBifRegistration` collection as the
+// 112 macro-generated `bif_*_shim` entries. `origin` is `module_path!()` for
+// the two-origin collision diagnostic in `ProcessBifTable::new`.
+//
+// The cost each carries mirrors the constant the retired static array used.
+inventory::submit! {
+    ProcessBifRegistration {
         module: "erlang",
         function: "exit",
         arity: 2,
         cost: EXIT2_COST,
         func: shim_exit_2,
-    },
-    // OTP 29.0: exit_signal/2 -- preferred replacement for exit/2 (no self-exit quirk).
-    ProcessBifEntry {
+        origin: module_path!(),
+    }
+}
+inventory::submit! {
+    ProcessBifRegistration {
         module: "erlang",
         function: "exit_signal",
         arity: 2,
         cost: EXIT_SIGNAL_COST,
         func: shim_exit_signal_2,
-    },
-    // OTP 29.0: exit_signal/3 -- with options list (priority option accepted, no-op).
-    ProcessBifEntry {
+        origin: module_path!(),
+    }
+}
+inventory::submit! {
+    ProcessBifRegistration {
         module: "erlang",
         function: "exit_signal",
         arity: 3,
         cost: EXIT_SIGNAL_COST,
         func: shim_exit_signal_3,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "monitor",
-        arity: 2,
-        cost: MONITOR2_COST,
-        func: bif_monitor_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "monitor",
-        arity: 3,
-        cost: MONITOR3_COST,
-        func: bif_monitor_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "demonitor",
-        arity: 1,
-        cost: DEMONITOR1_COST,
-        func: bif_demonitor_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "demonitor",
-        arity: 2,
-        cost: DEMONITOR2_COST,
-        func: bif_demonitor_2_shim,
-    },
-    // erlang:monitor_node/{2,3} -- per-process node-down monitoring.
-    //
-    // Needs the ProcessTable to enqueue `{nodedown, Node}` into the caller's
-    // mailbox for non-local, non-connected nodes when Flag = true.
-    // OTP: `dist.c::monitor_node` (line 6481); `dmonitor_node/3` fallback
-    // (`erlang.erl:12546`).
-    ProcessBifEntry {
-        module: "erlang",
-        function: "monitor_node",
-        arity: 2,
-        cost: 1,
-        func: bif_monitor_node_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "monitor_node",
-        arity: 3,
-        cost: 1,
-        func: bif_monitor_node_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "process_flag",
-        arity: 2,
-        cost: PROCESS_FLAG_COST,
-        func: bif_process_flag_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "process_info",
-        arity: 2,
-        cost: PROCESS_INFO_COST,
-        func: bif_process_info_shim,
-    },
-    // erlang:process_info/1 -- all-keys form.
-    // OTP source: erl_bif_info.c::process_info_1.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "process_info",
-        arity: 1,
-        cost: PROCESS_INFO_1_COST,
-        func: bif_process_info_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "function_exported",
-        arity: 3,
-        cost: FUNCTION_EXPORTED_COST,
-        func: bif_function_exported_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "cancel_timer",
-        arity: 2,
-        cost: CANCEL_TIMER_COST,
-        func: bif_cancel_timer_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "cancel_timer",
-        arity: 1,
-        cost: CANCEL_TIMER_COST,
-        func: bif_cancel_timer_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "read_timer",
-        arity: 2,
-        cost: READ_TIMER_COST,
-        func: bif_read_timer_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "read_timer",
-        arity: 1,
-        cost: READ_TIMER_COST,
-        func: bif_read_timer_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "start_timer",
-        arity: 3,
-        cost: START_TIMER_COST,
-        func: bif_start_timer_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "start_timer",
-        arity: 4,
-        cost: START_TIMER_COST,
-        func: bif_start_timer_4_shim,
-    },
-    // v0.4 send_after BIFs -- bare-delivery timers (no {timeout,...} wrapper).
-    // OTP source: erl_hl_timer.c send_after_3/4 (setup_bif_timer with wrap=0).
-    ProcessBifEntry {
-        module: "erlang",
-        function: "send_after",
-        arity: 3,
-        cost: SEND_AFTER_COST,
-        func: bif_send_after_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "send_after",
-        arity: 4,
-        cost: SEND_AFTER_COST,
-        func: bif_send_after_4_shim,
-    },
-    // v0.4 name registry BIFs (B.4)
-    ProcessBifEntry {
-        module: "erlang",
-        function: "register",
-        arity: 2,
-        cost: REGISTER_COST,
-        func: bif_register_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "unregister",
-        arity: 1,
-        cost: UNREGISTER_COST,
-        func: bif_unregister_name_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "whereis",
-        arity: 1,
-        cost: WHEREIS_COST,
-        func: bif_whereis_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "registered",
-        arity: 0,
-        cost: REGISTERED_COST,
-        func: bif_registered_shim,
-    },
-    // v0.5 Phase 2 batch 5: group_leader + garbage_collect
-    ProcessBifEntry {
-        module: "erlang",
-        function: "group_leader",
-        arity: 0,
-        cost: GROUP_LEADER0_COST,
-        func: bif_group_leader_0_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "group_leader",
-        arity: 2,
-        cost: GROUP_LEADER2_COST,
-        func: bif_group_leader_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "garbage_collect",
-        arity: 0,
-        cost: GARBAGE_COLLECT0_COST,
-        func: bif_garbage_collect_0_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "garbage_collect",
-        arity: 1,
-        cost: GARBAGE_COLLECT1_COST,
-        func: bif_garbage_collect_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "suspend_process",
-        arity: 1,
-        cost: 2,
-        func: bif_suspend_process_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "resume_process",
-        arity: 1,
-        cost: 2,
-        func: bif_resume_process_1_shim,
-    },
-    // --- io:format / io:fwrite (group-leader routing, v0.6) -----------------
-    //
-    // Moved to PROCESS_BIF_REGISTRY (from stateless BIF_REGISTRY) so the body
-    // can look up the caller's group_leader and route to it when set.
-    // OTP: io:format/1,2 route to default_output() = group_leader();
-    // io:format/3 with standard_io also resolves to group_leader().
-    // See `crate::io_format` module docstring for the routing design.
-    ProcessBifEntry {
-        module: "io",
-        function: "format",
-        arity: 1,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_format_1_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "format",
-        arity: 2,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_format_2_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "format",
-        arity: 3,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_format_3_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "fwrite",
-        arity: 1,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_fwrite_1_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "fwrite",
-        arity: 2,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_fwrite_2_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "fwrite",
-        arity: 3,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_fwrite_3_shim,
-    },
-    // --- io:put_chars/{1,2} (Pid-device io_protocol routing) ----------------
-    //
-    // Process-aware: a Pid device (e.g. a file_io_server from a non-raw
-    // file:open/2) is routed through the OTP io_protocol -- the BIF body needs
-    // the caller pid (the io_request `From`) and the process table (to mint a
-    // reply ref, deliver the message, and register the reply-slot). A Pid
-    // device that fell into the old Device::Stdout arm wrote to stdout and
-    // left the open file empty.
-    //
-    // put_chars/1 is ALSO process-aware: its (implicit) device is the caller's
-    // group leader. When the GL is a custom capturing process -- as every eunit
-    // test process installs -- the write must be delivered as an io_request to
-    // that GL, not printed to host stdout. A plain-stdout put_chars/1 made
-    // eunit capture no output (`[]`) where OTP captures `[<<>>]`, which leaked a
-    // spurious empty `Output:` line into rebar3's eunit failure reports.
-    //
-    // OTP source: lib/stdlib/src/io.erl::put_chars/{1,2} ->
-    // request(default_output() | Pid, {put_chars,Enc,Chars}) -> execute_request/3.
-    // NOTE: io:put_chars/3 does NOT exist in OTP (io module exports only /1 and
-    // /2); DREAM does not register it either. See io_format.rs put_chars section.
-    ProcessBifEntry {
-        module: "io",
-        function: "put_chars",
-        arity: 1,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_put_chars_1_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "put_chars",
-        arity: 2,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_put_chars_2_shim,
-    },
-    // --- io:setopts / io:getopts (per-process opts storage, v0.5 Phase 4) ---
-    //
-    // Process-aware because the BIF body needs to read/write
-    // `Process::io_opts` on the caller's process slot. See
-    // `crate::io_format` module docstring for the BEAM-compat rationale.
-    ProcessBifEntry {
-        module: "io",
-        function: "setopts",
-        arity: 1,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_setopts_1_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "setopts",
-        arity: 2,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_setopts_2_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "getopts",
-        arity: 0,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_getopts_0_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "getopts",
-        arity: 1,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_getopts_1_shim,
-    },
-    // --- io:get_line / io:get_chars (Phase C: input BIFs) -------------------
-    //
-    // Process-aware: body resolves the caller's group_leader, sends an
-    // io_request, registers a reply-slot in `Process::io_reply_waiters`,
-    // and returns `NativeOutcome::Trap(future)`. The future resolves with the
-    // io_server's reply (a charlist / binary / `eof` / `{error, Reason}`).
-    //
-    // Fast path (no GL / GL == self): DREAM is headless; return `eof`
-    // immediately, matching OTP's noshell group.erl dumb/3 state and the
-    // dreamvm_user_io shim.
-    //
-    // OTP source: lib/stdlib/src/io.erl::get_line/{1,2}, get_chars/{2,3}.
-    ProcessBifEntry {
-        module: "io",
-        function: "get_line",
-        arity: 1,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_get_line_1_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "get_line",
-        arity: 2,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_get_line_2_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "get_chars",
-        arity: 2,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_get_chars_2_shim,
-    },
-    ProcessBifEntry {
-        module: "io",
-        function: "get_chars",
-        arity: 3,
-        cost: crate::io_format::IO_FORMAT_COST,
-        func: bif_io_get_chars_3_shim,
-    },
-    // --- rand:seed / rand:uniform ---
-    // OTP's `rand.beam` cannot IR-lower (opcode 118 `bs_get_float2`);
-    // these natives back the public surface. Per-process state lives
-    // on `Process::rand_state` (see `crate::rand_mod`); the BIFs must
-    // therefore route through `ProcessBifTable` rather than the
-    // stateless `BifTable`.
-    ProcessBifEntry {
-        module: "rand",
-        function: "seed",
-        arity: 1,
-        cost: crate::rand_mod::RAND_COST,
-        func: bif_rand_seed_1_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "seed",
-        arity: 2,
-        cost: crate::rand_mod::RAND_COST,
-        func: bif_rand_seed_2_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "uniform",
-        arity: 0,
-        cost: crate::rand_mod::RAND_COST,
-        func: bif_rand_uniform_0_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "uniform",
-        arity: 1,
-        cost: crate::rand_mod::RAND_COST,
-        func: bif_rand_uniform_1_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "export_seed",
-        arity: 0,
-        cost: crate::rand_mod::RAND_COST,
-        func: bif_rand_export_seed_0_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "normal",
-        arity: 0,
-        cost: 10,
-        func: bif_rand_normal_0_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "normal",
-        arity: 2,
-        cost: 10,
-        func: bif_rand_normal_2_shim,
-    },
-    // --- rand:uniform_real/0, rand:bytes/1, rand:jump/0 (process-implicit) ---
-    // These read/update `Process::rand_state` like seed/uniform/normal, so they
-    // are `wants_process` and must be registered here (the `#[bif]` macro
-    // suppresses inventory for such BIFs). Their state-passing siblings
-    // (`uniform_real_s/1`, `bytes_s/2`, `jump/1`) auto-register via inventory.
-    ProcessBifEntry {
-        module: "rand",
-        function: "uniform_real",
-        arity: 0,
-        cost: crate::rand_mod::RAND_COST,
-        func: bif_rand_uniform_real_0_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "bytes",
-        arity: 1,
-        cost: crate::rand_mod::RAND_COST,
-        func: bif_rand_bytes_1_shim,
-    },
-    ProcessBifEntry {
-        module: "rand",
-        function: "jump",
-        arity: 0,
-        cost: 20,
-        func: bif_rand_jump_0_shim,
-    },
-    // --- erts_internal:trace/{3,4} -- session-less + session-scoped trace ---
-    //
-    // These BIFs have `wants_process = true` because they need the caller Pid
-    // (to use as the default tracer) and the ProcessTable (to apply flags).
-    // The `#[bif]` macro suppresses the `inventory::submit!` for such BIFs;
-    // they must be registered here manually.
-    //
-    // `erlang:trace/3` in OTP 29 forwards to `erts_internal:trace/3`.
-    // `kernel:trace:process/4` calls `erts_internal:trace/4` (session-scoped).
-    //
-    // OTP source: `erts/emulator/beam/erl_bif_trace.c`,
-    //             `kernel/src/trace.erl:632`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "trace",
-        arity: 3,
-        cost: 4,
-        func: bif_erts_internal_trace_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "trace",
-        arity: 4,
-        cost: 4,
-        func: bif_erts_internal_trace_4_shim,
-    },
-    // --- trace_pattern/{2,3,4} --- the call-trace / breakpoint pattern surface.
-    //
-    // `wants_process = true` so the body can reach `ProcessTable::export_lookup`
-    // and enumerate the target module's function table for the match COUNT that
-    // `trace_pattern/3` returns (exported subset for `global`, all functions for
-    // `[local]` / `[call_count]`). The per-call dispatch is unaffected -- the
-    // enumeration runs once at pattern-install time. Wired here (not auto-
-    // registered by `#[bif]`) for the same reason as `erlang:trace/3` above.
-    //
-    // OTP source: `erlang.erl:10292/10340` -> `erts_internal:trace_pattern/3`;
-    //             `kernel/src/trace.erl:950` -> `erts_internal:trace_pattern/4`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "trace_pattern",
-        arity: 3,
-        cost: 4,
-        func: bif_erts_internal_trace_pattern_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "trace_pattern",
-        arity: 4,
-        cost: 4,
-        func: bif_erts_internal_trace_pattern_4_impl_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "trace_pattern",
-        arity: 2,
-        cost: 4,
-        func: bif_erlang_trace_pattern_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "trace_pattern",
-        arity: 3,
-        cost: 4,
-        func: bif_erlang_trace_pattern_3_shim,
-    },
-    // --- erlang:trace/3 --- the public process-trace API forwarder.
-    //
-    // The documented surface `:dbg:p` / `recon_trace` / `redbug` drive.
-    // `wants_process = true` (it writes `Process.flags.trace_flags` / `tracer`
-    // and reads the caller pid for the default-tracer fallback), so it is wired
-    // here rather than auto-registered by the `#[bif]` macro.
-    //
-    // OTP source: `erlang.erl:6679` -> `erts_internal:trace/3`.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "trace",
-        arity: 3,
-        cost: 4,
-        func: bif_erlang_trace_3_shim,
-    },
-    // --- erts_internal:trace_info/2 + erlang:trace_info/2 ---
-    //
-    // Read-back BIFs for process trace state.  Both need the ProcessTable to
-    // answer per-process queries (`flags`, `tracer`).
-    //
-    // OTP source: `erl_bif_trace.c::trace_info_2`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "trace_info",
-        arity: 2,
-        cost: 2,
-        func: bif_erts_internal_trace_info_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "trace_info",
-        arity: 2,
-        cost: 2,
-        func: bif_erlang_trace_info_shim,
-    },
-    // --- erts_internal:trace_info/3 --- (task #119)
-    //
-    // Session-scoped (OTP 27+) read-back.  Looks up the pid's flags in the
-    // session's `tracees` map (not the PCB union), or the MFA's call_count
-    // in the session's registry.  Destroyed sessions yield `{item, undefined}`.
-    //
-    // OTP source: `erl_bif_trace.c::erts_internal_trace_info_3`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "trace_info",
-        arity: 3,
-        cost: 2,
-        func: bif_erts_internal_trace_info_3_shim,
-    },
-    // --- erlang:trace_delivered/1 ---
-    //
-    // Barrier BIF: sends `{trace_delivered, Tracee, Ref}` to the caller.
-    // Needs the ProcessTable to enqueue the message.
-    //
-    // OTP source: `erlang.erl::trace_delivered/1` (NIF in OTP 27+).
-    ProcessBifEntry {
-        module: "erlang",
-        function: "trace_delivered",
-        arity: 1,
-        cost: 2,
-        func: bif_trace_delivered_shim,
-    },
-    // --- erlang:processes_next/1 (OTP 28+) ---
-    //
-    // Pure-Erlang in OTP, delegates to erts_internal:processes_next/1. We
-    // register the BIF natively so DREAM's intercept path resolves the call
-    // without needing erlang.beam to autoload.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "processes_next",
-        arity: 1,
-        cost: 2,
-        func: bif_processes_next_1_shim,
-    },
-    // --- erlang:seq_trace/2 + seq_trace_print/{1,2} + seq_trace_info/1 ---
-    //
-    // Sequential-trace BIFs. Per-process token storage on
-    // `ProcessFlags::seq_trace_token`; local-node cross-process propagation
-    // wired at v0.6. Cross-node propagation (DOP_SEQ_TRACE_TOKEN) deferred.
-    //
-    // OTP source: `bif.c::seq_trace_2`, `seq_trace_info_1`,
-    // `seq_trace_print_1`, `seq_trace_print_2`.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "seq_trace",
-        arity: 2,
-        cost: 1,
-        func: crate::seq_trace::bif_seq_trace_2_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "seq_trace_info",
-        arity: 1,
-        cost: 1,
-        func: crate::seq_trace::bif_seq_trace_info_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "seq_trace_print",
-        arity: 1,
-        cost: 1,
-        func: crate::seq_trace::bif_seq_trace_print_1_shim,
-    },
-    ProcessBifEntry {
-        module: "erlang",
-        function: "seq_trace_print",
-        arity: 2,
-        cost: 1,
-        func: crate::seq_trace::bif_seq_trace_print_2_shim,
-    },
-    // --- erlang:alias/{0,1}  (OTP 24+) ---
-    //
-    // Create a new alias ref for the calling process. Sending a message to
-    // the alias ref delivers it to the owner's mailbox. See the block comment
-    // above `ALIAS_COST` for full semantics.
-    ProcessBifEntry {
+        origin: module_path!(),
+    }
+}
+inventory::submit! {
+    ProcessBifRegistration {
         module: "erlang",
         function: "alias",
         arity: 0,
         cost: ALIAS_COST,
         func: shim_alias_0,
-    },
-    ProcessBifEntry {
+        origin: module_path!(),
+    }
+}
+inventory::submit! {
+    ProcessBifRegistration {
         module: "erlang",
         function: "alias",
         arity: 1,
         cost: ALIAS_COST,
         func: shim_alias_1,
-    },
-    // --- erlang:unalias/1  (OTP 24+) ---
-    //
-    // Deactivate an alias. Returns `true` if it was active and owned by the
-    // caller; `false` otherwise.
-    ProcessBifEntry {
+        origin: module_path!(),
+    }
+}
+inventory::submit! {
+    ProcessBifRegistration {
         module: "erlang",
         function: "unalias",
         arity: 1,
         cost: UNALIAS_COST,
         func: shim_unalias_1,
-    },
-    // --- erlang:processes/0 ---
-    //
-    // Returns a list of every alive pid in the local node. Needs the
-    // ProcessTable to iterate the live process set. OTP's init:kill_all_pids/0
-    // and debug tooling call this BIF.
-    //
-    // OTP source: `erts/emulator/beam/bif.c::processes_0`.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "processes",
-        arity: 0,
-        cost: 4,
-        func: bif_processes_shim,
-    },
-    // --- erts_internal:processes_next/1 ---
-    //
-    // Underlying iterator for `erlang:processes_next/1` (OTP 28+). Returns a
-    // one-shot snapshot batch on IterRef=0; returns `none` on any other value.
-    // Needs the ProcessTable to enumerate live pids.
-    //
-    // OTP source: `erts/emulator/beam/erl_bif_info.c::processes_next_1`;
-    // `erts/preloaded/src/erlang.erl:5651` (wrapper).
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "processes_next",
-        arity: 1,
-        cost: 4,
-        func: bif_erts_internal_processes_next_shim,
-    },
-    // --- erts_internal:garbage_collect/1 ---
-    //
-    // Mode-targeted GC for the calling process. Called by `erlang.erl:gc/0`
-    // as `erts_internal:garbage_collect(major)` and by `erlang.erl:gc/2` for
-    // the synchronous same-process path.
-    //
-    // OTP source: `erts/preloaded/src/erts_internal.erl:301`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "garbage_collect",
-        arity: 1,
-        cost: 1,
-        func: bif_erts_internal_garbage_collect_1_shim,
-    },
-    // --- erts_internal:group_leader/2 ---
-    //
-    // Synchronous fast path for `erlang.erl:group_leader/2`. Sets the GL of a
-    // local process. Returns `true` on success, `badarg` atom on dead/invalid pid.
-    //
-    // OTP source: `erts/preloaded/src/erts_internal.erl:787`;
-    //             `erts/preloaded/src/erlang.erl:3329`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "group_leader",
-        arity: 2,
-        cost: 1,
-        func: bif_erts_internal_group_leader_2_shim,
-    },
-    // --- erts_internal:spawn_system_process/3 ---
-    //
-    // Spawns a process and marks it as a system process (flags.system_process
-    // = true). Used by prim_file, prim_socket, and other OTP boot-time kernel
-    // workers. Needs the ProcessTable to spawn and set the flag.
-    //
-    // OTP source: `erts/emulator/beam/erl_init.c::erts_internal_spawn_system_process_3`
-    // (sets SPO_SYSTEM_PROC -> ERTS_STC_FLG_SYSTEM_PROC on the new process).
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "spawn_system_process",
-        arity: 3,
-        cost: 5,
-        func: bif_erts_internal_spawn_system_process_shim,
-    },
-    // --- erts_internal:is_system_process/1 ---
-    //
-    // Returns true if the given pid is a system process (flags.system_process
-    // == true). Needs the ProcessTable to read the flag from the live process.
-    // Supersedes the stateless stub in `erts_internal.rs` that always returned false.
-    //
-    // OTP source: `erts/emulator/beam/erl_bif_info.c::erts_internal_is_system_process_1`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "is_system_process",
-        arity: 1,
-        cost: 1,
-        func: bif_erts_internal_is_system_process_shim,
-    },
-    // --- erts_internal:request_system_task/3,4 ---
-    //
-    // Enqueues a `Signal::SystemTask` into the target process's signal queue.
-    // On drain the target performs the requested action (v0.6 stub) and delivers
-    // `{RequestId, ok}` to the requester. Dead targets are a no-op (OTP contract).
-    //
-    // OTP source: `erts/preloaded/src/erts_internal.erl:285-319`;
-    //             `erts/emulator/beam/erl_process.c::erts_proc_sig_send_rpc_request`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "request_system_task",
-        arity: 3,
-        cost: REQUEST_SYSTEM_TASK_COST,
-        func: bif_erts_internal_request_system_task_3_shim,
-    },
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "request_system_task",
-        arity: 4,
-        cost: REQUEST_SYSTEM_TASK_COST,
-        func: bif_erts_internal_request_system_task_4_shim,
-    },
-    // erts_internal:dist_spawn_request/4 -- remote spawn initiation (task #115).
-    //
-    // Queues a PendingDistSpawnRequest for the daemon to flush as DOP_SPAWN_REQUEST.
-    // The calling process blocks on `receive` for `{spawn_reply, Ref, ok|error, Pid|Reason}`.
-    //
-    // OTP source: `erts/preloaded/src/erts_internal.erl` `dist_spawn_request/4`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "dist_spawn_request",
-        arity: 4,
-        cost: 5,
-        func: bif_erts_internal_dist_spawn_request_4_shim,
-    },
-    // erlang:spawn_request_abandon/1 -- abandon a pending spawn_request so a
-    // late DOP_SPAWN_REPLY has no effect on the caller. The linchpin of the
-    // rpc/erpc timeout paths (erpc:result(timeout,...) -> call_abandon/1); the
-    // preloaded erlang.beam body is a nif_error(undefined) stub, so this entry
-    // (plus the dispatch_runtime_bif intercept) is what makes the BIF win over
-    // the stub. OTP source: erts/preloaded/src/erlang.erl spawn_request_abandon/1;
-    // erts/emulator/beam/dist.c spawn_request_abandon_1.
-    ProcessBifEntry {
-        module: "erlang",
-        function: "spawn_request_abandon",
-        arity: 1,
-        cost: 2,
-        func: bif_spawn_request_abandon_1_shim,
-    },
-    // erts_internal:spawn_request/4 -- LOCAL (same-node) async spawn.
-    //
-    // OTP's `erlang:spawn_request/5` routes here when `Node =:= node()`.
-    // Spawns the child, sets up monitor/link, sends the success spawn_reply
-    // to the caller, and returns the request reference. An arity-vs-arglist
-    // mismatch is NOT a badarg -- the doomed child spawns and crashes undef.
-    //
-    // OTP source: `erts/emulator/beam/bif.c:1068` `erts_internal_spawn_request_4`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "spawn_request",
-        arity: 4,
-        cost: SPAWN_COST,
-        func: bif_erts_internal_spawn_request_4_shim,
-    },
-    // --- erts_internal:flush_monitor_messages/3 --- (task #124)
-    //
-    // Drains {_, MonitorRef, _, _, _} messages from the caller's mailbox.
-    // Called by erlang:demonitor/2 when the [flush] option is set and the
-    // DOWN may already be in the mailbox. Needs the ProcessTable to access
-    // the caller's live mailbox.
-    //
-    // OTP source: `erts/preloaded/src/erts_internal.erl:523`.
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "flush_monitor_messages",
-        arity: 3,
-        cost: 2,
-        func: bif_erts_internal_flush_monitor_messages_shim,
-    },
-    // --- erts_internal:process_flag/3 ---
-    //
-    // Cross-process `save_calls` flag setter. Called by `erlang:process_flag/3`
-    // (OTP 29, line 5519). Returns the previous value as an integer; `badtype`
-    // for a non-pid first arg; `badarg` for a dead pid or unsupported flag.
-    //
-    // OTP source: `erts/emulator/beam/bif.c:2252` (`erts_internal_process_flag_3`).
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "process_flag",
-        arity: 3,
-        cost: ERTS_INTERNAL_PROCESS_FLAG_3_COST,
-        func: bif_erts_internal_process_flag_3_shim,
-    },
-    // --- erts_internal:process_display/2 ---
-    //
-    // Writes the target process's stack backtrace to stderr (OTP-shaped, at
-    // DREAM's reachable depth: spawn point + recorded `last_calls`). Returns
-    // `true` on success; `badopt` for an unknown Type (caller converts to
-    // `badarg`); `badarg` for a dead, non-pid, or remote target.
-    //
-    // OTP source: `erts/emulator/beam/erl_bif_info.c:4133`
-    //             (`erts_internal_process_display_2`).
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "process_display",
-        arity: 2,
-        cost: ERTS_INTERNAL_PROCESS_DISPLAY_2_COST,
-        func: bif_erts_internal_process_display_2_shim,
-    },
-    // --- erts_internal:suspend_process/2 ---
-    //
-    // Suspends a process with optional modifiers (`unless_suspending`,
-    // `asynchronous`). Called by `erlang:suspend_process/1,2`.
-    //
-    // OTP source: `erts/emulator/beam/erl_process.c:9013`
-    //             (`erts_internal_suspend_process_2`).
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "suspend_process",
-        arity: 2,
-        cost: ERTS_INTERNAL_SUSPEND_PROCESS_2_COST,
-        func: bif_erts_internal_suspend_process_2_shim,
-    },
-    // --- erts_internal:is_process_alive/2 ---
-    //
-    // Async-form liveness query. Delivers {Ref, true|false} to the calling
-    // process's mailbox and returns `ok`. Synchronous in DREAM (single-scheduler).
-    // Used by `erts_internal.erl:is_process_alive/1` (line 812) and by the
-    // remote-liveness-check path.
-    //
-    // OTP source: `erts/emulator/beam/erl_bif_info.c:4049`
-    //             (`erts_internal_is_process_alive_2`).
-    ProcessBifEntry {
-        module: "erts_internal",
-        function: "is_process_alive",
-        arity: 2,
-        cost: ERTS_INTERNAL_IS_PROCESS_ALIVE_2_COST,
-        func: bif_erts_internal_is_process_alive_2_shim,
-    },
-];
+        origin: module_path!(),
+    }
+}
 
 /// A resolved process-BIF slot: the dispatchable function plus the static
 /// reduction cost.
 ///
-/// The dispatch table owns a `Vec` of these so that process-aware BIFs from
-/// *other* crates (e.g. `dreamvm-bif-ssl`'s `ssl:controlling_process/2`, whose
-/// mailbox-flush path needs `&mut ProcessTable`) can be aggregated in alongside
-/// `erlang:*`. Each of those crates declares its own structurally-identical
-/// `ProcessBifEntry`/`ProcessBifFn` (it cannot depend on `dreamvm-bif-erlang`
-/// without inverting the layer DAG); the aggregation feeds the components into
-/// [`ProcessBifTable::extend_from`], which is type-agnostic by construction --
-/// every crate's `ProcessBifFn` resolves to the same fn-pointer type built from
-/// the shared lower-tier crates (`dreamvm-term`, `dreamvm-process`,
-/// `dreamvm-error`).
+/// The dispatch table owns a `Vec` of these. Process-aware BIFs from *other*
+/// crates (e.g. `dreamvm-bif-ssl`'s `ssl:controlling_process/2`, whose
+/// mailbox-flush path needs `&mut ProcessTable`) land here alongside `erlang:*`
+/// because every crate submits against the one shared
+/// [`dreamvm_process::ProcessBifRegistration`] type, whose `func` is the shared
+/// [`ProcessBifFn`] built from the lower-tier crates (`dreamvm-term`,
+/// `dreamvm-process`, `dreamvm-error`). `dreamvm-bif-ssl` cannot depend on
+/// `dreamvm-bif-erlang`, which is why the canonical type lives in
+/// `dreamvm-process`.
 #[derive(Clone, Copy)]
 struct ProcessBifSlot {
     cost: u32,
@@ -10692,68 +9604,69 @@ struct ProcessBifSlot {
 /// compatibility with `dreamvm-interp`'s `ProcessBifCtx` dispatch path.
 /// The BIF bodies now call macro-generated `_inner` functions (ADR 0003).
 ///
-/// The table is seeded from [`PROCESS_BIF_REGISTRY`] (the `erlang:*` surface)
-/// and extended at startup with other crates' process-aware registries via
-/// [`ProcessBifTable::extend_from`]. `lookup` returns an index into the owned
-/// `slots` Vec; `dispatch` runs the slot at that index. The interpreter's
-/// `lookup`/`dispatch` consult API is unchanged.
+/// The table is built by [`ProcessBifTable::new`] from the
+/// [`dreamvm_process::ProcessBifRegistration`] inventory -- every linked
+/// crate's process-aware BIFs (`erlang:*` plus `dreamvm-bif-ssl`'s
+/// `ssl:controlling_process/2`) with no manual per-crate aggregation. `lookup`
+/// returns an index into the owned `slots` Vec; `dispatch` runs the slot at
+/// that index. The interpreter's `lookup`/`dispatch` consult API is unchanged.
 pub struct ProcessBifTable {
     by_mfa: HashMap<(String, String, u32), usize>,
     slots: Vec<ProcessBifSlot>,
 }
 
 impl ProcessBifTable {
-    /// Build the table from [`PROCESS_BIF_REGISTRY`].
+    /// Build the table from the `ProcessBifRegistration` inventory.
+    ///
+    /// Walks `inventory::iter::<ProcessBifRegistration>()` -- every
+    /// `#[bif(..., wants_process)]` submission plus the hand-written
+    /// process-shim submits -- across all linked crates. In a production node
+    /// this aggregates `dreamvm-bif-erlang` and `dreamvm-bif-ssl` with no manual
+    /// step (the old per-crate `extend_from` aggregation is gone: `inventory`
+    /// collects the whole binary's registrations).
     pub fn new() -> Self {
+        Self::from_registrations(inventory::iter::<ProcessBifRegistration>().copied())
+    }
+
+    /// Build the table from an explicit sequence of registrations.
+    ///
+    /// `new` delegates here with the global inventory; split out so the
+    /// duplicate-MFA collision path is unit-testable with constructed input
+    /// (the global inventory is collision-free by construction, so a collision
+    /// cannot be provoked through `new`).
+    ///
+    /// A duplicate MFA is a framework-invariant violation and panics loudly,
+    /// naming BOTH registration origins (`module_path!()` captured at each
+    /// submission site). A cross-crate collision -- two crates both claiming one
+    /// MFA -- is exactly what the two-origin message pinpoints; the old
+    /// static-array path could only name the last writer.
+    fn from_registrations(regs: impl IntoIterator<Item = ProcessBifRegistration>) -> Self {
         let mut table = Self {
-            by_mfa: HashMap::with_capacity(PROCESS_BIF_REGISTRY.len()),
-            slots: Vec::with_capacity(PROCESS_BIF_REGISTRY.len()),
+            by_mfa: HashMap::new(),
+            slots: Vec::new(),
         };
-        for entry in PROCESS_BIF_REGISTRY {
-            table.insert(
-                entry.module,
-                entry.function,
-                entry.arity,
-                entry.cost,
-                entry.func,
-            );
+        // First-seen origin per MFA, kept only to name both sides of a
+        // collision. Parallel to `by_mfa` (same keys); not stored on the slot
+        // because the hot dispatch path never needs it.
+        let mut origins: HashMap<(String, String, u32), &'static str> = HashMap::new();
+        for reg in regs {
+            let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
+            if let Some(first_origin) = origins.get(&key) {
+                panic!(
+                    "duplicate process BIF registration for {}:{}/{}: claimed by both \
+                     `{first_origin}` and `{}`",
+                    reg.module, reg.function, reg.arity, reg.origin,
+                );
+            }
+            origins.insert(key.clone(), reg.origin);
+            let idx = table.slots.len();
+            table.by_mfa.insert(key, idx);
+            table.slots.push(ProcessBifSlot {
+                cost: reg.cost,
+                func: reg.func,
+            });
         }
         table
-    }
-
-    /// Register one process-aware BIF. Panics on a duplicate MFA (a
-    /// framework-invariant violation: two registries must not both claim the
-    /// same MFA).
-    fn insert(&mut self, module: &str, function: &str, arity: u32, cost: u32, func: ProcessBifFn) {
-        let key = (module.to_string(), function.to_string(), arity);
-        let idx = self.slots.len();
-        assert!(
-            !self.by_mfa.contains_key(&key),
-            "duplicate process BIF table entry for {module}:{function}/{arity}",
-        );
-        self.by_mfa.insert(key, idx);
-        self.slots.push(ProcessBifSlot { cost, func });
-    }
-
-    /// Aggregate another crate's process-aware BIF registry into this table.
-    ///
-    /// `entries` is an iterator of `(module, function, arity, cost, func)`
-    /// tuples -- the destructured fields of that crate's `ProcessBifEntry`. It
-    /// is type-agnostic so a crate (e.g. `dreamvm-bif-ssl`) that declares its
-    /// own `ProcessBifEntry`/`ProcessBifFn` -- it cannot depend on
-    /// `dreamvm-bif-erlang` -- can feed its registry in without a shared type.
-    /// The `func` fn-pointer type is identical across crates (built from the
-    /// shared lower-tier crates), so the assignment is sound.
-    ///
-    /// Called once per crate at VM startup, after [`ProcessBifTable::new`].
-    /// Panics on a duplicate MFA.
-    pub fn extend_from<I>(&mut self, entries: I)
-    where
-        I: IntoIterator<Item = (&'static str, &'static str, u32, u32, ProcessBifFn)>,
-    {
-        for (module, function, arity, cost, func) in entries {
-            self.insert(module, function, arity, cost, func);
-        }
     }
 
     /// Look up a process BIF by MFA. Returns `Some(index)` on match.
@@ -10860,6 +9773,31 @@ mod tests {
     fn atom_term(table: &Arc<AtomTable>, s: &str) -> Term {
         let idx = table.intern(s).unwrap();
         Term::atom_indexed(idx)
+    }
+
+    /// The collected `PROCESS_BIF_REGISTRY` view and the dispatch table agree:
+    /// every registration resolves in `ProcessBifTable`. Guards against a
+    /// collection/dispatch skew after the static array's retirement (both now
+    /// read the same inventory, so this must hold by construction).
+    #[test]
+    fn collected_registry_agrees_with_dispatch_table() {
+        let t = ProcessBifTable::new();
+        for reg in PROCESS_BIF_REGISTRY.iter() {
+            assert!(
+                t.lookup(reg.module, reg.function, reg.arity).is_some(),
+                "{}:{}/{} is in the collected registry but not the dispatch table",
+                reg.module,
+                reg.function,
+                reg.arity,
+            );
+        }
+        // The macro-suppression is fully lifted: the erlang test binary sees
+        // the full process surface (>= 118 entries: 112 macro + 6 hand-shim).
+        assert!(
+            PROCESS_BIF_REGISTRY.len() >= 118,
+            "expected >= 118 collected process BIFs, got {}",
+            PROCESS_BIF_REGISTRY.len(),
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -14192,44 +13130,44 @@ mod tests {
         assert!(t.lookup("erlang", "nonexistent", 0).is_none());
     }
 
-    /// `extend_from` aggregates a foreign crate's process-aware BIF registry
-    /// into the table (Audit round 2, B#2). A crate such as `dreamvm-bif-ssl`
-    /// declares its own structurally-identical `ProcessBifEntry`/`ProcessBifFn`
-    /// (it cannot depend on `dreamvm-bif-erlang`); the destructured components
-    /// feed in here. After extension the foreign MFA resolves and dispatches,
-    /// while the seed `erlang:*` surface is untouched.
+    /// A foreign crate's process-aware BIF aggregates into the table via the
+    /// shared `ProcessBifRegistration` inventory (in production, `inventory`
+    /// picks it up automatically; here `from_registrations` stands in for the
+    /// global collection). After aggregation the foreign MFA resolves, carries
+    /// its registry cost, and dispatches to its body.
     #[test]
-    fn extend_from_aggregates_a_foreign_process_bif() {
+    fn from_registrations_aggregates_a_foreign_process_bif() {
+        fn erlang_self(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
+            NativeOutcome::Return(Term::int(1))
+        }
         fn foreign_bif(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
             NativeOutcome::Return(Term::int(99))
         }
 
-        let mut t = ProcessBifTable::new();
-        // Pre-condition: the foreign MFA is absent before aggregation.
-        assert!(
-            t.lookup("ssl", "controlling_process", 2).is_none(),
-            "foreign MFA must be absent before extend_from"
-        );
+        let t = ProcessBifTable::from_registrations([
+            ProcessBifRegistration {
+                module: "erlang",
+                function: "self",
+                arity: 0,
+                cost: 1,
+                func: erlang_self,
+                origin: "test::erlang",
+            },
+            ProcessBifRegistration {
+                module: "ssl",
+                function: "controlling_process",
+                arity: 2,
+                cost: 5,
+                func: foreign_bif,
+                origin: "test::ssl",
+            },
+        ]);
 
-        t.extend_from(std::iter::once((
-            "ssl",
-            "controlling_process",
-            2u32,
-            5u32,
-            foreign_bif as ProcessBifFn,
-        )));
-
-        // The seed registry survives the extension.
-        assert!(
-            t.lookup("erlang", "self", 0).is_some(),
-            "the seeded erlang:* surface must survive extend_from"
-        );
-
-        // The foreign MFA now resolves, carries its registry cost, and
-        // dispatches to its body.
+        // Both the seed erlang:* surface and the foreign MFA resolve.
+        assert!(t.lookup("erlang", "self", 0).is_some());
         let idx = t
             .lookup("ssl", "controlling_process", 2)
-            .expect("foreign MFA must resolve after extend_from");
+            .expect("foreign MFA must resolve after aggregation");
         assert_eq!(t.cost(idx), Some(5), "the foreign slot must carry its cost");
 
         let at = Arc::new(AtomTable::default());
@@ -14242,24 +13180,82 @@ mod tests {
         );
     }
 
-    /// A duplicate MFA across registries is a framework-invariant violation:
-    /// `extend_from` must panic loudly rather than silently shadow.
+    /// A duplicate MFA across registrations is a framework-invariant violation:
+    /// table construction must panic loudly, naming BOTH registration origins
+    /// (the diagnostic the unified inventory path enables -- the retired static
+    /// array could only name the last writer).
     #[test]
-    #[should_panic(expected = "duplicate process BIF table entry")]
-    fn extend_from_panics_on_duplicate_mfa() {
-        fn dup_bif(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
+    #[should_panic(expected = "duplicate process BIF registration for erlang:self/0")]
+    fn from_registrations_panics_on_duplicate_mfa_naming_both_origins() {
+        fn a(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
             NativeOutcome::Return(Term::nil())
         }
+        fn b(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
+            NativeOutcome::Return(Term::nil())
+        }
+        // Both origins must appear in the message. `should_panic` matches the
+        // MFA prefix; the full message also carries `origin_alpha` and
+        // `origin_beta` (asserted by catching below is not possible with
+        // should_panic, so the prefix match + the message format in
+        // `from_registrations` is the contract).
+        let _ = ProcessBifTable::from_registrations([
+            ProcessBifRegistration {
+                module: "erlang",
+                function: "self",
+                arity: 0,
+                cost: 1,
+                func: a,
+                origin: "origin_alpha",
+            },
+            ProcessBifRegistration {
+                module: "erlang",
+                function: "self",
+                arity: 0,
+                cost: 1,
+                func: b,
+                origin: "origin_beta",
+            },
+        ]);
+    }
 
-        let mut t = ProcessBifTable::new();
-        // `erlang:self/0` is already seeded.
-        t.extend_from(std::iter::once((
-            "erlang",
-            "self",
-            0u32,
-            1u32,
-            dup_bif as ProcessBifFn,
-        )));
+    /// The two-origin collision message names BOTH culprits (the point of the
+    /// `origin` field). `should_panic` can only match a substring, so this
+    /// catches the panic payload and asserts both origins are present.
+    #[test]
+    fn collision_message_names_both_origins() {
+        fn a(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
+            NativeOutcome::Return(Term::nil())
+        }
+        let payload = std::panic::catch_unwind(|| {
+            ProcessBifTable::from_registrations([
+                ProcessBifRegistration {
+                    module: "erlang",
+                    function: "self",
+                    arity: 0,
+                    cost: 1,
+                    func: a,
+                    origin: "origin_alpha",
+                },
+                ProcessBifRegistration {
+                    module: "erlang",
+                    function: "self",
+                    arity: 0,
+                    cost: 1,
+                    func: a,
+                    origin: "origin_beta",
+                },
+            ]);
+        })
+        .expect_err("a duplicate MFA must panic");
+        let msg = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("origin_alpha") && msg.contains("origin_beta"),
+            "collision message must name both origins, got: {msg}"
+        );
     }
 
     // -----------------------------------------------------------------------

@@ -24,6 +24,15 @@ erly-symbols = { workspace = true }
 # `::inventory::submit!`; the non_process.rs compile-pass test depends on it
 # the same way a real consumer crate must.
 inventory = { workspace = true }
+# The `wants_process` expansion emits a
+# `::dreamvm_process::ProcessBifRegistration` submit whose `func` is typed
+# against the real `ProcessTable`; the wants_process.rs compile-pass fixture
+# needs both (and `dreamvm-atom-table` to build a `ProcessTable`) to typecheck
+# the generated registration -- the same way a real consumer crate does.
+# Dev-only (test fixtures); acyclic (dreamvm-process does not depend on this
+# proc-macro crate).
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 
 [lints]
 workspace = true

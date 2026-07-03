@@ -1,18 +1,18 @@
 //! Process-BIF aggregation across crates (Audit round 2, B#2).
 //!
 //! The interpreter's process-aware BIF dispatch consults a single
-//! [`ProcessBifTable`] (`Environment::bifs::process_bif_table`). That table is
-//! seeded from `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY` (the `erlang:*`
-//! surface) and -- as of this change -- extended at VM startup
-//! (`Environment::new`) with other crates' process-aware registries.
+//! [`ProcessBifTable`] (`Environment::bifs::process_bif_table`).
+//! `ProcessBifTable::new` builds it from the shared
+//! `dreamvm_process::ProcessBifRegistration` inventory -- every process-aware
+//! BIF in every linked crate, collected at link time.
 //!
-//! `dreamvm-bif-ssl` is the one such crate: `ssl:controlling_process/2` needs
-//! `&mut ProcessTable` to flush the old owner's mailbox during the ownership
-//! handover, so it lives in `ssl::PROCESS_BIF_REGISTRY` rather than the
-//! stateless `BifTable`. Before the aggregation it was unreachable through the
-//! process-BIF dispatch path (the owner-gated mailbox-flush half).
-//! `dreamvm-bif-inet` and `dreamvm-bif-pg` have no process-aware BIFs, so there
-//! is nothing to aggregate from them.
+//! `dreamvm-bif-ssl` is the one non-`dreamvm-bif-erlang` such crate:
+//! `ssl:controlling_process/2` needs `&mut ProcessTable` to flush the old
+//! owner's mailbox during the ownership handover, so it is a process-aware BIF
+//! rather than a stateless `BifTable` entry. Because it submits against the
+//! shared inventory, `ProcessBifTable::new` collects it automatically in any
+//! binary that links the ssl crate -- no manual `extend_from` aggregation.
+//! `dreamvm-bif-inet` and `dreamvm-bif-pg` have no process-aware BIFs.
 //!
 //! These tests drive the REAL production aggregation -- they build a
 //! `Scheduler` (which runs `Environment::new`, the production wiring) and assert

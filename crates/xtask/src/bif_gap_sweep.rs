@@ -403,11 +403,10 @@ fn known_bifs() -> HashSet<(String, String, u32)> {
     ] {
         set.insert((m.into(), f.into(), a));
     }
-    // Process BIFs (handle_call-style; live in dreamvm-bif-erlang's
-    // ProcessBifRegistry rather than the static table). Hard-code the
-    // module/function set here because the registry's body type uses
-    // the per-process generic; the tool only needs the MFA identity.
-    for e in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY {
+    // Process BIFs (handle_call-style; collected from the shared
+    // `ProcessBifRegistration` inventory rather than the stateless table). The
+    // tool only needs the MFA identity.
+    for e in dreamvm_bif_erlang::PROCESS_BIF_REGISTRY.iter() {
         set.insert((e.module.into(), e.function.into(), e.arity));
     }
     // `erlang:*` MFAs served by interp dispatch / opcodes / erts_internal-backed

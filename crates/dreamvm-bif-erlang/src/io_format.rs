@@ -68,13 +68,6 @@ use erly_etf::Term as EtfTerm;
 use erly_io_lib::{PrintableRange, format_with_printable_range};
 use erly_symbols::Pid as ErlPid;
 
-/// Reduction cost for `io:format` / `io:fwrite`.
-///
-/// Formatting cost scales with the term sizes, but OTP charges these as
-/// ordinary BIF calls; a flat cost is adequate and consistent with the other
-/// stdlib BIF entries.
-pub const IO_FORMAT_COST: u32 = 1;
-
 // ---------------------------------------------------------------------------
 // Atom helpers
 // ---------------------------------------------------------------------------

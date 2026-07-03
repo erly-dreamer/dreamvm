@@ -15,15 +15,16 @@
 //!    `#[bif]`-annotated function in all linked crates. Detects duplicate
 //!    `(module, name, arity)` triples.
 //!
-//! 2. **PROCESS_BIF_REGISTRY**: walks the static `ProcessBifEntry` slice for
-//!    the same uniqueness property.
+//! 2. **PROCESS_BIF_REGISTRY**: walks the collected process-aware BIF view
+//!    (`inventory::iter::<dreamvm_process::ProcessBifRegistration>()`) for the
+//!    same uniqueness property.
 //!
 //! 3. **wants_process coverage**: scans workspace source files for every
 //!    `#[bif(...wants_process = true...)]` declaration. The `#[bif]` macro
-//!    suppresses `inventory::submit!` for wants_process BIFs, so they are
-//!    completely unreachable from BEAM bytecode unless they are also hand-wired
-//!    into `PROCESS_BIF_REGISTRY`. Any declaration missing from the registry
-//!    is a silent dead BIF and is reported as an error.
+//!    emits a `ProcessBifRegistration` `inventory::submit!` for wants_process
+//!    BIFs; this check confirms that submission landed. A macro regression that
+//!    dropped the submit would leave the BIF compiled but unreachable from BEAM
+//!    bytecode -- a silent dead BIF -- and is reported as an error.
 //!
 //! 4. **Interp-BIF overlap**: scans `dreamvm-interp/src/lib.rs` for the
 //!    hard-coded dispatch functions that intercept `erlang:*` and
@@ -149,13 +150,15 @@ fn check_process_bif_registry(errors: &mut Vec<String>) {
 ///
 /// ## Why this is necessary
 ///
-/// The `#[bif]` macro's `wants_process = true` path generates a
-/// `ProcessBifFn`-typed shim but intentionally suppresses the
-/// `inventory::submit!` call (the shim signature is incompatible with the
-/// regular `BifFn` inventory type). That means a wants_process BIF that is
-/// NOT added to `PROCESS_BIF_REGISTRY` is compiled silently but is completely
-/// unreachable from BEAM bytecode -- the BIF does nothing. This check ensures
-/// any such omission is caught at `just gate` time.
+/// The `#[bif]` macro's `wants_process = true` path emits a
+/// `ProcessBifRegistration` `inventory::submit!` (into the process-aware
+/// collection, distinct from the stateless `BifRegistration` one). This check
+/// confirms that submission actually landed for every declared wants_process
+/// BIF: a macro regression that dropped the submit would leave the BIF
+/// compiled but unreachable from BEAM bytecode (it would do nothing). Catching
+/// that at `just gate` time is the point. `PROCESS_BIF_REGISTRY` here is the
+/// collected inventory view, so a covered MFA means the submission reached the
+/// dispatch table.
 ///
 /// ## Scan strategy
 ///

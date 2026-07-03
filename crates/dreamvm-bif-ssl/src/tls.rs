@@ -6021,40 +6021,28 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
 // ssl:controlling_process/2 -- process-context version with mailbox flush
 // ---------------------------------------------------------------------------
 
-/// The ProcessBifFn type for ssl process-context BIFs.
-///
-/// Mirrors `dreamvm_bif_erlang::ProcessBifFn`. Dispatcher: `dreamvm-interp`
-/// must load `ssl::PROCESS_BIF_REGISTRY` the same way it loads
-/// `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY` to enable the flush path.
-pub type ProcessBifFn = fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome;
-
-/// Entry in the ssl process-context BIF registry.
-pub struct ProcessBifEntry {
-    /// The Erlang module name (always `"ssl"` for this crate).
-    pub module: &'static str,
-    /// The Erlang function name.
-    pub function: &'static str,
-    /// The Erlang function arity.
-    pub arity: u32,
-    /// Reduction cost charged to the calling process.
-    pub cost: u32,
-    /// The process-context BIF function pointer.
-    pub func: ProcessBifFn,
+// `ssl:controlling_process/2` registers as a process-aware BIF via the shared
+// `dreamvm_process::ProcessBifRegistration` inventory -- the same collection
+// `dreamvm-bif-erlang`'s process BIFs use. A production node links both crates,
+// so `ProcessBifTable::new` picks this up automatically (no `extend_from`
+// aggregation). The parallel `ProcessBifFn`/`ProcessBifEntry`/array this crate
+// used to declare (because it cannot depend on `dreamvm-bif-erlang`) are gone:
+// the canonical types live in `dreamvm-process`, which both crates depend on.
+//
+// The shim is hand-written rather than macro-generated because its inner
+// (`bif_controlling_process_2_proc_inner`) is not a `#[bif]`, so it carries an
+// explicit submit here. `origin` is `module_path!()` for the two-origin
+// collision diagnostic in `ProcessBifTable::new`.
+inventory::submit! {
+    dreamvm_process::ProcessBifRegistration {
+        module: "ssl",
+        function: "controlling_process",
+        arity: 2,
+        cost: 5,
+        func: shim_controlling_process_2,
+        origin: module_path!(),
+    }
 }
-
-/// Process-context BIF registry for `ssl:*`.
-///
-/// The interpreter must call `BifTable::extend_process_bif_resolver` with
-/// these entries the same way it does for `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`.
-/// Until then, `ssl:controlling_process/2` is dispatched through `BIF_REGISTRY`
-/// (ownership transfer without mailbox flush).
-pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[ProcessBifEntry {
-    module: "ssl",
-    function: "controlling_process",
-    arity: 2,
-    cost: 5,
-    func: shim_controlling_process_2,
-}];
 
 /// Shim: unpack args and call the inner function.
 fn shim_controlling_process_2(

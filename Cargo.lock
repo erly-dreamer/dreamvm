@@ -1363,8 +1363,10 @@ dependencies = [
 name = "dreamvm-bif-macro"
 version = "0.6.0"
 dependencies = [
+ "dreamvm-atom-table",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-process",
  "dreamvm-term",
  "erly-symbols",
  "inventory",
@@ -1934,6 +1936,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-timer",
  "erly-symbols",
+ "inventory",
  "serde",
  "toml 0.8.23",
  "tracing",

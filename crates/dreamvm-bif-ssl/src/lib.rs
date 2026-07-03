@@ -95,7 +95,8 @@ pub use tls::any_socket_owned_by;
 // trap on-slot (mirrors `dreamvm_bif_inet::arm_pending_connect_active`). Called
 // from the scheduler's trap-resume path for an `{ok, Socket}` result.
 pub use tls::arm_pending_connect_active;
-// Process-context BIF registry: `ssl:controlling_process/2` with mailbox flush.
-// The interpreter must register these entries alongside `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY`
-// to enable the full OTP-faithful mailbox-flush behaviour on owner transfer.
-pub use tls::{PROCESS_BIF_REGISTRY, ProcessBifEntry, ProcessBifFn};
+// `ssl:controlling_process/2` (process-context, mailbox flush) registers via
+// the shared `dreamvm_process::ProcessBifRegistration` inventory in `tls.rs`.
+// `ProcessBifTable::new` collects it automatically in any binary that links
+// this crate; there is no longer a per-crate registry symbol to re-export or
+// a manual `extend_from` aggregation step.
