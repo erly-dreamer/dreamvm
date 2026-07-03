@@ -1,14 +1,107 @@
-# Multi-scheduler serving stall -- per-client join-path race (OPEN BUG)
+# Multi-scheduler serving stall -- work-stealing leaked onto the serving path (ROOT-CAUSED + FIXED)
 
 - **What**: under WebSocket serving load at `+S > 1`, individual clients stall
   forever after TCP/TLS connect (no channel-join reply or no first ping reply
-  -- both are `read_frame` timeouts in the load client). On current `main` the
-  per-client trip probability is ~100% (every client of 32 stalls, 0 rt/s); on
-  other binaries it is ~2% (1 of 64). `+S 1` never trips. C BEAM never trips.
-- **Status**: OPEN -- fully characterized, not yet root-caused. The debugging
-  oracle, the statistics, and the dead ends are recorded here so the fix
-  session starts warm. Tracked as the top correctness item; it blocks trusting
-  ANY multi-scheduler serving number.
+  -- both are `read_frame` timeouts in the load client). On the pre-fix binary
+  the per-client trip probability is ~100% (every client of 32 stalls, 0 rt/s);
+  on other binaries it is ~2% (1 of 64). `+S 1` never trips. C BEAM never trips.
+- **Status**: ROOT-CAUSED + FIXED (2026-07-03). See "Root cause (2026-07-03)"
+  below. The "per-client race / layout-modulated" framing in the original
+  characterisation was the *timing signature of an intermittent migration*, not
+  a distinct join-path race -- the real bug is that work-stealing (deliberately
+  held OFF for the v0.6 serving path) was silently re-enabled on that path.
+
+## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
+
+The dist-less daemon boot builds its sibling schedulers through the erl-shim
+scaler `run_erl_shim_flags_scaled` (`daemon_cmd.rs`), which hardcoded
+`SchedulerSet::build_siblings_for(scheduler, n, /* enable_steal */ true)`. On the
+dist-less path (`config.node.is_none()`) those siblings are NOT torn down after
+the shim -- they are handed to `run_until_signal` as `shim_siblings` and REUSED
+as-is by the serve loop's reuse branch. So the SERVING workload ran with
+steal-on-idle ON, even though the serve loop's own fresh-build path explicitly
+forces `steal_on = false` (and `dreamvm-sched`'s `steal_enabled` defaults OFF)
+for exactly this reason: migrating a connection handler is unsafe. The handler
+carries scheduler-pinned socket I/O (its active-mode reader registration + any
+in-flight `ssl:send` trap are bound to the origin scheduler), and the
+per-scheduler-inbox transport breaks per-sender-pair message FIFO across the
+move (ADR 0022). Under 32-client load an idle sibling steals a handler mid-flight
+and the socket / channel-reply plumbing is severed.
+
+**Evidence (live-daemon, +S4, 32 saturation clients):**
+- Reproduced ~100%: 32 clients all stall `{"pong-read": 32}`, 0 rt/s; 1 client
+  works (3522 rt/s) -- the bug needs enough processes for an idle sibling to
+  steal.
+- The daemon is ALIVE during the stall and all 4 scheduler threads are pegged at
+  ~95% CPU (state `R`) -- a busy livelock, NOT a parked lost-wakeup.
+- The inbound path WORKS: `HANDLED ping INCOMING ON ping:satN ... in Nus` is
+  logged for the stalled clients -- `handle_in` runs. The REPLY never reaches the
+  client.
+- The smoking gun: `PingChannel <0.NNN.0> received unexpected message in
+  handle_info/2: {[alias|#Ref<...>], ok}` -- an OTP gen_server:call *reply* (the
+  `[alias|Ref]` reply tag) delivered to the WRONG process. Replies to the real
+  waiters go astray => the round-trip never completes (the stall), and a stray
+  reply eventually lands on the `application_controller`, whose handle_info then
+  crashes in `logger` (`badarg` in `ets:lookup([{response,#{<<"pong">>=>true}},
+  '$primary_config$'])`) and takes the node down.
+- **Collector-independent** (rules out the moving GC): the `--no-default-features`
+  flip-OFF (Box-RAII reference collector) binary stalls AND crashes with the SAME
+  `application_controller` `badarg`. So this is message routing, not an arena UAF.
+  (A separate, rarer moving-collector abort -- `memory allocation of ~3PB failed`
+  -- was also seen on the flip-ON binary under this load; that is a distinct
+  latent arena UAF the migration churn provokes, out of scope for this fix and
+  worth a follow-up.)
+- **JIT-independent**: matches the original doc's interp+jit exoneration.
+
+## Fix (2026-07-03): PHASE-SCOPED steal (ON for the shim compute phase, OFF for serving)
+
+A blanket `enable_steal = false` at the shim sibling builder fixes serving but
+regresses ESCRIPT / `-eval` parallel compute, which ALSO runs through
+`run_erl_shim_flags_scaled` and relies on steal as its parallelism lever (measured
+`parscale.escript 16/3/400K` ~4x slower: steal is safe there -- the shim's
+children are runnable, CPU-bound, socket-free). So the fix is phase-scoped:
+
+- Steal stays ON for the SHIM run (`build_siblings_for(scheduler, n, /* enable_steal */
+  true)`) -- the compute phase, where migrating a runnable compute child is safe.
+- Steal is flipped OFF at the shim->serve HANDOFF, before the serve loop starts,
+  in `drive_scheduler_until_signal`'s reuse branch, via `ShimSiblings::disable_steal()`.
+
+Mechanics: the per-scheduler steal gate `Scheduler::steal_enabled` becomes a
+SHARED `Arc<AtomicBool>` (was a plain `bool`); `new_sibling` CLONES the Arc so one
+gate governs the whole `SchedulerSet`. The siblings are already running on their
+own OS threads at handoff, so the flag MUST be shared to flip them from outside.
+`set_steal_enabled(&mut self)` keeps its signature but writes through the Arc (the
+settle-to-fixpoint + steal harnesses that call it iterate every scheduler setting
+the same value -- idempotent under a shared gate). `ShimSiblings` holds a clone of
+the gate (captured via `Scheduler::steal_enabled_handle`); its `disable_steal()`
+stores `false` and every scheduler (primary + siblings) observes it `Relaxed` in
+the idle-arm steal probe on its next trip.
+
+An escript / `-eval` HALTS inside the shim (never reaches the serve loop), so it
+keeps steal ON throughout -- compute scaling preserved. A serving daemon does NOT
+halt; it hands the siblings to the serve loop, which flips steal OFF -- serving
+correctness restored.
+
+**Serving trade-off unchanged**: +S serving still does not scale across scheduler
+threads (steal is the only distribution lever and is unsafe for socket-pinned
+handlers until ADR 0022's decoupled per-process delivery makes migration
+FIFO-safe). +S4 saturation sits at the S1 dispatch floor (~1750-1900 rt/s). This
+is the already-documented v0.6 posture; the intermittent ~7600 rt/s rode the very
+migration that corrupts delivery.
+
+**Validation**:
+- Serving oracle (`+S4 MODE=saturation CLIENTS=32 DURATION_MS=5000`),
+  default-feature binary: 5/5 PASS (nonzero rt/s, 0 errors, daemon alive, siblings
+  idle state `S`); layout-shaken rebuild: 3/3 PASS.
+- Escript compute (`parscale.escript 16 3 400000`): ~205 ms on the phase-scoped
+  binary vs ~2800 ms with steal blanket-OFF on the same binary -- a ~13x contrast
+  confirming steal scaling is preserved for the compute phase.
+- `dreamvm-sched` steal harnesses `steal_on_idle` / `fairness_redistribution_oracle`
+  / `migration_handoff`: all green (the shared-Arc `set_steal_enabled` semantics).
+- `just gate` green; `dreamvm-node-substrate --test conformance` 5/5 (signal tier).
+- (Pre-existing, NOT this change: `dreamvm-sched` `signal_drain::system_task_signal_drain_delivers_reply_to_requester`
+  fails on the branch's pristine sched == main -- a deterministic single-scheduler
+  `run_one` test independent of the steal flag; confirmed by stashing the fix.)
 
 ## Discovery (2026-07-03, the first-ever +S serving curve)
 

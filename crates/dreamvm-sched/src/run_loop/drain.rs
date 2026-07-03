@@ -1341,8 +1341,13 @@ impl Scheduler {
     /// [`StealState::probe_for_victim`]: crate::migration::StealState::probe_for_victim
     pub(crate) fn try_steal_on_idle(&mut self) {
         // Steal can be paused (e.g. a deterministic settle-to-fixpoint that must
-        // not introduce new migration churn). When paused the idle arm just parks.
-        if !self.steal_enabled {
+        // not introduce new migration churn, or the daemon's shim->serve handoff).
+        // When paused the idle arm just parks. Shared `Arc<AtomicBool>`, so a flip
+        // from another thread is observed here.
+        if !self
+            .steal_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         // N=1 (or un-wired): no steal state, no sibling -- inert.
@@ -1408,7 +1413,10 @@ impl Scheduler {
     pub(crate) fn try_push_rebalance(&mut self) {
         // Same pause gate as steal: a deterministic settle-to-fixpoint must not
         // introduce fresh migration churn.
-        if !self.steal_enabled {
+        if !self
+            .steal_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return;
         }
         // N=1 (or un-wired): no steal state, no sibling -- inert.

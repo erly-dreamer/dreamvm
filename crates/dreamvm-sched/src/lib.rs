@@ -478,7 +478,18 @@ pub struct Scheduler {
     /// MECHANISM is intact and its harnesses (`steal_on_idle`,
     /// `migration_handoff`, ...) opt in to exercise it; only the production default
     /// is off.
-    steal_enabled: bool,
+    ///
+    /// A SHARED `Arc<AtomicBool>` (not a plain `bool`) so a scheduler already
+    /// running on its own OS thread can have its steal gate flipped from outside:
+    /// the daemon's erl-shim runs its siblings with steal ON (compute phase, e.g.
+    /// escript parallel work), then flips this OFF at the moment the same siblings
+    /// are handed to the serving loop (steal on the serving path corrupts
+    /// socket-pinned handler delivery -- see `daemon_cmd.rs`). [`Scheduler::new_sibling`]
+    /// CLONES the Arc, so one gate governs a whole `SchedulerSet` and a single
+    /// [`Self::set_steal_enabled`] / [`Self::steal_enabled_handle`] flip covers the
+    /// primary and every sibling at once. Read `Relaxed` in the idle-arm probe (a
+    /// pure on/off gate; no ordering dependency).
+    steal_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 
     /// Whether freshly-spawned children are distributed across sibling schedulers
     /// at their first enqueue (multi-scheduler M6 spawn-placement balancing).
@@ -719,7 +730,8 @@ impl Scheduler {
             steal: None,
             // Placement-only bridge (ADR 0022): migration defaults OFF; see the
             // `steal_enabled` field doc. Harnesses opt in via set_steal_enabled.
-            steal_enabled: true,
+            // Fresh Arc: siblings CLONE it (new_sibling), so a set shares one gate.
+            steal_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             spawn_placement_enabled: false,
             spawn_placement_cursor: 0,
             msacc_acc: dreamvm_bif_erlang::msacc::SlotAccumulator::new(),
@@ -807,9 +819,10 @@ impl Scheduler {
             // SchedulerSet installs the steal state after building all siblings
             // (it needs every sibling's stealers + notifies first).
             steal: None,
-            // Placement-only bridge (ADR 0022): migration defaults OFF; see the
-            // `steal_enabled` field doc. Harnesses opt in via set_steal_enabled.
-            steal_enabled: true,
+            // Share the parent's steal gate: one `Arc<AtomicBool>` governs the
+            // whole set, so a single flip (e.g. the shim->serve handoff) covers
+            // the primary and every sibling. See the `steal_enabled` field doc.
+            steal_enabled: std::sync::Arc::clone(&self.steal_enabled),
             spawn_placement_enabled: false,
             // Seed the fan-out cursor from this sibling's home so concurrent
             // spawn bursts on different schedulers start at different siblings.
@@ -1531,7 +1544,24 @@ impl Scheduler {
     /// down the installed steal state; resuming re-arms the same probe. A no-op
     /// effect at N=1 (the probe is already inert there).
     pub fn set_steal_enabled(&mut self, enabled: bool) {
-        self.steal_enabled = enabled;
+        // Writes through the shared `Arc<AtomicBool>`, so on a `SchedulerSet` (whose
+        // siblings share the gate) this flips the whole set -- the settle-to-fixpoint
+        // and test callers iterate every scheduler setting the same value, which is
+        // idempotent here. `&mut self` is kept for source-compat with those callers.
+        self.steal_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// A clone of the shared steal-enable gate (`Arc<AtomicBool>`), for a holder
+    /// that must flip steal on a scheduler already moved onto its own OS thread.
+    ///
+    /// The daemon's erl-shim captures this before the siblings enter their threads
+    /// and flips it OFF at the shim->serve handoff (steal is safe for the shim's
+    /// compute children but corrupts socket-pinned serving handlers). Because the
+    /// whole `SchedulerSet` shares one gate ([`Self::new_sibling`] clones it), a
+    /// single `store(false)` disables stealing on the primary and every sibling.
+    pub fn steal_enabled_handle(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.steal_enabled)
     }
 
     /// Enable or disable spawn-placement balancing (multi-scheduler M6). When

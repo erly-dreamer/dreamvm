@@ -4106,6 +4106,12 @@ struct ShimSiblings {
     inbox_notifies: Vec<std::sync::Arc<tokio::sync::Notify>>,
     /// The running sibling thread join handles.
     handles: Vec<std::thread::JoinHandle<()>>,
+    /// The shared steal-enable gate for the whole scheduler set (primary +
+    /// siblings share one `Arc<AtomicBool>`). Held so the serve loop can flip
+    /// steal OFF at the shim->serve handoff -- steal is safe for the shim's
+    /// compute children but unsafe for socket-pinned serving handlers. See
+    /// `Scheduler::steal_enabled_handle` and the serving-stall fix.
+    steal_enabled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl ShimSiblings {
@@ -4115,7 +4121,19 @@ impl ShimSiblings {
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inbox_notifies: Vec::new(),
             handles: Vec::new(),
+            // Inert: no shared set, so this standalone gate is never read.
+            steal_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         }
+    }
+
+    /// Flip the shared steal gate OFF for the whole reused scheduler set. Called
+    /// at the shim->serve handoff, BEFORE the serve loop starts: the shim ran the
+    /// compute phase with steal ON, but serving must not migrate socket-pinned
+    /// connection handlers. `Relaxed` matches the idle-arm probe's load; a running
+    /// sibling observes it on its next park/probe trip.
+    fn disable_steal(&self) {
+        self.steal_enabled
+            .store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether any sibling threads are running.
@@ -4196,7 +4214,23 @@ fn run_erl_shim_flags_scaled(
 
     // Build the N-1 siblings off the borrowed primary with steal-on-idle ON, so
     // idle siblings pull runnable compute children off the busy primary while the
-    // shim drives it synchronously below.
+    // shim drives it synchronously below (the escript / `-eval` / `-run` / `-s`
+    // parallel-compute lever -- steal is SAFE here: the shim's children are
+    // runnable, CPU-bound, and hold no scheduler-pinned I/O).
+    //
+    // PHASE-SCOPED (serving-stall fix): these shim siblings are NOT torn down
+    // between the shim and the serve loop -- on the dist-less path they are handed
+    // to the serve loop as `shim_siblings` and REUSED as-is. Steal is unsafe for
+    // SERVING: an idle sibling steals a connection handler that carries
+    // scheduler-pinned socket I/O (active-mode reader registration + in-flight
+    // `ssl:send` traps bound to the origin scheduler) and the per-scheduler-inbox
+    // transport breaks per-sender-pair FIFO across the move -- severing the socket
+    // and misrouting the channel/gen_call replies, stalling the round-trip forever
+    // and eventually crashing the `application_controller`
+    // (`docs/perf/experiments/serving-multisched-stall.md`). So steal stays ON for
+    // the compute phase here and is flipped OFF at the shim->serve handoff via
+    // `ShimSiblings::disable_steal()` (the shared `steal_enabled` gate), BEFORE the
+    // serve loop starts. See `drive_scheduler_until_signal`'s reuse branch.
     let siblings = SchedulerSet::build_siblings_for(scheduler, n, /* enable_steal */ true);
 
     // Drive each sibling on its own OS thread (entered into the live tokio runtime
@@ -4247,6 +4281,10 @@ fn run_erl_shim_flags_scaled(
         stop,
         inbox_notifies,
         handles,
+        // The primary and every sibling share ONE steal gate (new_sibling clones
+        // it), so the primary's handle IS the whole set's gate. Held so the serve
+        // loop can flip steal OFF at the shim->serve handoff.
+        steal_enabled: scheduler.steal_enabled_handle(),
     };
 
     // Run the shim synchronously on the primary. The siblings steal its spawned
@@ -6941,6 +6979,18 @@ async fn drive_scheduler_until_signal(
         // REUSE: the shim already built + wired + spawned the siblings. Take the
         // already-wired primary; the sibling threads keep running (their handles
         // live in `shim_siblings`). No fresh siblings to drive from here.
+        //
+        // PHASE-SCOPED serving-stall fix: the shim ran its compute phase with
+        // steal ON (escript / `-eval` parallel work). We are now entering the
+        // SERVING phase, where steal is unsafe (it migrates socket-pinned
+        // connection handlers and corrupts their delivery -- the +S>1 WebSocket
+        // stall). Flip the shared steal gate OFF for the whole reused set (primary
+        // + all sibling threads share one `Arc<AtomicBool>`) BEFORE serving starts.
+        // This restores serving correctness without sacrificing the compute-phase
+        // steal scaling. See `docs/perf/experiments/serving-multisched-stall.md`.
+        // (Re-enables to full N>1 serving scale-out when ADR 0022's decoupled
+        // per-process delivery makes migration FIFO-safe.)
+        shim_siblings.disable_steal();
         (scheduler, Vec::new())
     } else {
         let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
