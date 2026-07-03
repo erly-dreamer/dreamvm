@@ -14,7 +14,6 @@
 
 use std::collections::HashMap;
 
-use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
@@ -133,7 +132,7 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
         let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
             panic!(
                 "BifRef({}) out of range (asn1 registry len {})",
@@ -141,7 +140,10 @@ impl BifTable {
                 BIF_REGISTRY.len()
             )
         });
-        (entry.func)(args)
+        match (entry.func)(args) {
+            dreamvm_error::NativeOutcome::Except(e) => Err(e),
+            other => Ok(other),
+        }
     }
 }
 
@@ -193,8 +195,8 @@ mod tests {
             .dispatch(bif_ref, &args)
             .expect("dispatch must succeed");
         let result = match bif_return {
-            dreamvm_error::BifReturn::Term(t) => t,
-            _ => panic!("expected BifReturn::Term, got Trap"),
+            dreamvm_error::NativeOutcome::Return(t) => t,
+            _ => panic!("expected NativeOutcome::Return, got Trap"),
         };
         // Result: {{2, <<0>>}, <<>>}
         match result.view() {

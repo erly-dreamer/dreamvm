@@ -125,7 +125,7 @@ fn main() {
 
     // The shims are part of the generated surface; reference them so the
     // default-path shim is compile-checked too.
-    let _shim: fn(&[Term]) -> Result<::dreamvm_error::BifReturn, Exception> = bif_echo_shim;
+    let _shim: fn(&[Term]) -> ::dreamvm_error::NativeOutcome = bif_echo_shim;
 
     // The generated cost-slice adapter (`cost_fn` for a dynamic `len(argN)/D`
     // cost) must have the `BifCostFn` shape the registry stores. Reference it

@@ -39,7 +39,7 @@
 //!   an independent oracle that does not come from the same backend.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -66,7 +66,7 @@ fn sign4(tbl: &BifTable, args: &[Term]) -> Result<Vec<u8>, Term> {
         .lookup("crypto", "sign", 4)
         .expect("crypto:sign/4 registered");
     match tbl.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => match t.view() {
+        Ok(NativeOutcome::Return(t)) => match t.view() {
             ReprView::Binary(b) => Ok(b.to_vec()),
             other => panic!("crypto:sign/4 returned non-binary: {other:?}"),
         },
@@ -82,7 +82,7 @@ fn verify5(tbl: &BifTable, args: &[Term]) -> Result<bool, Term> {
         .lookup("crypto", "verify", 5)
         .expect("crypto:verify/5 registered");
     match tbl.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => match t.view() {
+        Ok(NativeOutcome::Return(t)) => match t.view() {
             ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(true),
             ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(false),
             other => panic!("crypto:verify/5 returned non-boolean: {other:?}"),

@@ -81,11 +81,7 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
     let bif_ref = table
         .lookup("prim_tty", func, args.len() as u32)
         .unwrap_or_else(|| panic!("prim_tty:{func}/{} not in BifTable", args.len()));
-    table.dispatch(bif_ref, args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => unreachable!("unexpected Trap"),
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => unreachable!("unexpected ApplyFunCall"),
-    })
+    table.dispatch(bif_ref, args).into_sync_result()
 }
 
 // ---------------------------------------------------------------------------

@@ -83,10 +83,7 @@ fn call(
     arity: u32,
     args: &[Term],
 ) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(module, function, arity).func)(args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        other => panic!("unexpected non-Term BifReturn: {other:?}"),
-    })
+    (find_bif(module, function, arity).func)(args).into_sync_result()
 }
 
 /// Pull the f64 out of a Float term, panicking on any other shape.

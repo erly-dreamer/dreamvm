@@ -85,10 +85,7 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        _ => unreachable!("non-trapping pure BIF in this battery"),
-    })
+    (find_bif(function, arity).func)(args).into_sync_result()
 }
 
 fn assert_badarg(function: &str, arity: u32, args: &[Term]) {

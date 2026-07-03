@@ -62,15 +62,7 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("encode/decode_unsigned never trap")
-        }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
-            unreachable!("encode/decode_unsigned are not HO BIFs")
-        }
-    })
+    (find_bif(function, arity).func)(args).into_sync_result()
 }
 
 /// Extract the byte payload of a binary Term for assertions.

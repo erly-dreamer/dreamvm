@@ -26,7 +26,7 @@
 //! native + pinned here): `bin_to_list/2,3`, `encode_hex/1,2`, `decode_hex/1`.
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -73,9 +73,8 @@ fn call(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) -> Outcome {
         .lookup(m, f, ar)
         .unwrap_or_else(|| panic!("{m}:{f}/{ar} in BifTable"));
     match t.dispatch(r, args) {
-        Ok(BifReturn::Term(term)) => Outcome::Term(term),
-        Ok(other) => panic!("{m}:{f}/{ar} is synchronous; unexpected: {other:?}"),
-        Err(e) => {
+        NativeOutcome::Return(term) => Outcome::Term(term),
+        NativeOutcome::Except(e) => {
             assert_eq!(
                 e.class.as_str(),
                 "error",
@@ -88,6 +87,7 @@ fn call(t: &BifTable, m: &str, f: &str, ar: u32, args: &[Term]) -> Outcome {
             );
             Outcome::Badarg
         }
+        other => panic!("{m}:{f}/{ar} is synchronous; unexpected: {other:?}"),
     }
 }
 

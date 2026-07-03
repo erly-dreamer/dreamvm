@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use dreamvm_bif_ssl::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::ServerConfig;
@@ -153,7 +153,7 @@ fn list(items: Vec<Term>) -> Term {
 ///
 /// When `owning_pid_attribution()` is `None` (off-slot: true in all test
 /// contexts), `trap_io` takes the synchronous `block_on` path and returns
-/// `BifReturn::Term` rather than `BifReturn::Trap`. We panic on `Trap` to
+/// `NativeOutcome::Return` rather than `NativeOutcome::Trap`. We panic on `Trap` to
 /// catch any regression that breaks the off-slot path.
 fn dispatch(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Term {
     let arity = args.len() as u32;
@@ -164,12 +164,13 @@ fn dispatch(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Te
         .dispatch(bif_ref, args)
         .unwrap_or_else(|e| panic!("{module}:{function}/{arity} raised exception: {e:?}"));
     match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!(
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => unreachable!("Except is surfaced via the outer Err, not Ok"),
+        NativeOutcome::Trap(_) => panic!(
             "{module}:{function}/{arity} returned Trap in off-slot test -- \
              owning_pid_attribution() must be None here"
         ),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("SSL BIFs are not HO BIFs; ApplyFunCall is impossible")
         }
     }

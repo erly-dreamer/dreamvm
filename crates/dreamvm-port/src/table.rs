@@ -28,7 +28,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
 use tokio::sync::Notify;
 
@@ -363,13 +363,13 @@ impl PortTable {
 
     /// Write data to a port's stdin.
     ///
-    /// Returns `Ok(BifReturn::Trap(future))` in a scheduler slot (parks the
-    /// caller until the write completes) or `Ok(BifReturn::Term(true_atom))`
+    /// Returns `Ok(NativeOutcome::Trap(future))` in a scheduler slot (parks the
+    /// caller until the write completes) or `Ok(NativeOutcome::Return(true_atom))`
     /// off-slot (synchronous `block_on`). Returns `Err(badarg)` if the port is
     /// not open or if the write fails (pipe broken / stdin closed).
     ///
     /// Delegates to [`Port::write`] which uses `trap_io` (chunk 5 path).
-    pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<BifReturn, Exception> {
+    pub fn write(&mut self, port_id: u64, data: &[u8]) -> Result<NativeOutcome, Exception> {
         // ram_file_drv: run the binary command synchronously against the
         // in-memory buffer and queue its reply. `port_command/2` returns the
         // `true` atom; the reply is delivered to the owner's mailbox on the
@@ -379,7 +379,7 @@ impl PortTable {
             ram.command(data);
             let true_atom =
                 Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
-            return Ok(BifReturn::Term(true_atom));
+            return Ok(NativeOutcome::Return(true_atom));
         }
         let port = self
             .ports

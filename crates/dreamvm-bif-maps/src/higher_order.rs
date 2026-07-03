@@ -3,7 +3,7 @@
 //! `maps:update_with/{3,4}` take a `Fun` term as an argument.  They use the
 //! trap+resume substrate (#54): when the implementation is a real interpreter
 //! (`BifProcess::setup_closure_entry` returns `Some`), the closure is set up
-//! for asynchronous dispatch and the BIF returns `BifReturn::ApplyFunCall`.
+//! for asynchronous dispatch and the BIF returns `NativeOutcome::ApplyFunCall`.
 //! On stub processes (unit tests), `setup_closure_entry` returns `None` and
 //! the synchronous `apply_fun` path is used as a fallback.
 //!
@@ -17,11 +17,11 @@
 //!
 //! ## Notes
 //!
-//! - `update_with/{3,4}` use the trap+resume substrate via `BifReturn::
+//! - `update_with/{3,4}` use the trap+resume substrate via `NativeOutcome::
 //!   ApplyFunCall` when the implementation is a real interpreter; sync
 //!   `apply_fun` fallback on stub processes.
 //! - `merge_with`, `intersect_with`, and fun-order `iterator/2` use the sync
-//!   `apply_fun` path. Trap-conversion is deferred to the `BifReturn::Trap` sweep.
+//!   `apply_fun` path. Trap-conversion is deferred to the `NativeOutcome::Trap` sweep.
 //! - `map/2`, `filter/2`, `fold/3`, `foreach/2`, `filtermap/2` intercepts are
 //!   DROPPED (run via maps.beam's user-module body through `erts_internal:map_next`).
 //! - `iterator/1`, `iterator/2` (non-fun), `next/1` are implemented as pure
@@ -30,7 +30,7 @@
 #![forbid(unsafe_code)]
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::{ApplyFunContinuation, BifReturn, Exception};
+use dreamvm_error::{ApplyFunContinuation, Exception, NativeOutcome};
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
@@ -100,7 +100,7 @@ fn callback_requested_halt<P: BifProcess + ?Sized>(
 ///
 /// (#54 chunk 4) When running inside a real interpreter,
 /// `setup_closure_entry` is used to set up the closure for async dispatch.
-/// The BIF returns `BifReturn::ApplyFunCall { cont }` so the scheduler can
+/// The BIF returns `NativeOutcome::ApplyFunCall { cont }` so the scheduler can
 /// park the process. On resume (after the closure returns), `resume_maps_update_with`
 /// splices the new value into the map and returns it.
 ///
@@ -112,7 +112,7 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 3);
     let key = &args[0];
     let fun_term = &args[1];
@@ -151,7 +151,7 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     )? {
         Some(()) => {
             // Closure is set up; return ApplyFunCall so the dispatcher parks.
-            return Ok(BifReturn::ApplyFunCall {
+            return Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::MapsUpdateWith3 {
                     pairs: pairs_owned,
                     key: key.clone(),
@@ -167,10 +167,10 @@ pub fn maps_update_with_3_ho<P: BifProcess + ?Sized>(
     // Synchronous fallback (stub processes, external funs).
     let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
     if callback_requested_halt(process, &ctx) {
-        return Ok(BifReturn::Term(ok_term()));
+        return Ok(NativeOutcome::Return(ok_term()));
     }
     let new_pairs = map_put(pairs_owned, key.clone(), new_value);
-    Ok(BifReturn::Term(make_map_sorted(new_pairs)))
+    Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
 }
 
 // ---------------------------------------------------------------------------
@@ -200,7 +200,7 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 4);
     let key = &args[0];
     let fun_term = &args[1];
@@ -235,7 +235,7 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
                 reborrow_ctx(&mut ctx),
             )? {
                 Some(()) => {
-                    return Ok(BifReturn::ApplyFunCall {
+                    return Ok(NativeOutcome::ApplyFunCall {
                         cont: ApplyFunContinuation::MapsUpdateWith4 {
                             pairs: pairs_owned,
                             key: key.clone(),
@@ -250,16 +250,16 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
 
             let new_value = process.apply_fun(fun_term, &[old_value], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             let new_pairs = map_put(pairs_owned, key.clone(), new_value);
-            Ok(BifReturn::Term(make_map_sorted(new_pairs)))
+            Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
         }
         None => {
             // Key absent: insert Init directly, no fun call. This is a plain
             // single-key upsert with no closure in flight, so it takes the
             // persistent O(log n) path rather than materialising the whole map.
-            Ok(BifReturn::Term(map_put_persistent(
+            Ok(NativeOutcome::Return(map_put_persistent(
                 map,
                 key.clone(),
                 init.clone(),
@@ -278,16 +278,16 @@ pub fn maps_update_with_4_ho<P: BifProcess + ?Sized>(
 /// closure's return value (`closure_result`). Splices `closure_result` as
 /// the new value at `idx` in `pairs` and returns the updated map.
 ///
-/// Returns `BifReturn::Term(updated_map)` -- a single fun call, no next
+/// Returns `NativeOutcome::Return(updated_map)` -- a single fun call, no next
 /// iteration.
 pub fn resume_maps_update_with_3(
     pairs: Vec<(Term, Term)>,
     key: Term,
     _idx: usize,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let new_pairs = map_put(pairs, key, closure_result);
-    Ok(BifReturn::Term(make_map_sorted(new_pairs)))
+    Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
 }
 
 /// Resume hook for `maps:update_with/4`. Same shape as `/3`.
@@ -296,9 +296,9 @@ pub fn resume_maps_update_with_4(
     key: Term,
     _idx: usize,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let new_pairs = map_put(pairs, key, closure_result);
-    Ok(BifReturn::Term(make_map_sorted(new_pairs)))
+    Ok(NativeOutcome::Return(make_map_sorted(new_pairs)))
 }
 
 // ---------------------------------------------------------------------------
@@ -331,7 +331,7 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 3);
     let combiner = &args[0];
     let map1 = &args[1];
@@ -375,7 +375,7 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
     }
 
     if collisions.is_empty() {
-        return Ok(BifReturn::Term(make_map_sorted(result)));
+        return Ok(NativeOutcome::Return(make_map_sorted(result)));
     }
 
     let (_, k, v1, v2) = collisions[0].clone();
@@ -384,7 +384,7 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
         .setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
         .is_some()
     {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsMergeWith {
                 result,
                 collisions,
@@ -398,11 +398,11 @@ pub fn maps_merge_with_3_ho<P: BifProcess + ?Sized>(
             process.charge_reductions(1);
             let combined = process.apply_fun(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             result[idx].1 = combined;
         }
-        Ok(BifReturn::Term(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_sorted(result)))
     }
 }
 
@@ -416,12 +416,12 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
     next_idx: usize,
     fun_term: Term,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // The in-flight call was for collisions[next_idx - 1].
     let prev = &collisions[next_idx - 1];
     result[prev.0].1 = closure_result;
     if next_idx >= collisions.len() {
-        return Ok(BifReturn::Term(make_map_sorted(result)));
+        return Ok(NativeOutcome::Return(make_map_sorted(result)));
     }
     let (_, k, v1, v2) = collisions[next_idx].clone();
     process.charge_reductions(1);
@@ -429,7 +429,7 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
         .setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
         .is_some()
     {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsMergeWith {
                 result,
                 collisions,
@@ -442,11 +442,11 @@ pub fn resume_maps_merge_with<P: BifProcess + ?Sized>(
             process.charge_reductions(1);
             let combined = process.apply_fun(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             result[idx].1 = combined;
         }
-        Ok(BifReturn::Term(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_sorted(result)))
     }
 }
 
@@ -473,7 +473,7 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 3);
     let combiner = &args[0];
     let map1 = &args[1];
@@ -500,7 +500,7 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
     }
 
     if shared.is_empty() {
-        return Ok(BifReturn::Term(make_map_sorted(Vec::new())));
+        return Ok(NativeOutcome::Return(make_map_sorted(Vec::new())));
     }
 
     let (k, v1, v2) = shared[0].clone();
@@ -509,7 +509,7 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
         .setup_closure_entry(combiner, &[k, v1, v2], reborrow_ctx(&mut ctx))?
         .is_some()
     {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsIntersectWith {
                 shared,
                 next_idx: 1,
@@ -524,11 +524,11 @@ pub fn maps_intersect_with_3_ho<P: BifProcess + ?Sized>(
             let combined =
                 process.apply_fun(combiner, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             result.push((k, combined));
         }
-        Ok(BifReturn::Term(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_sorted(result)))
     }
 }
 
@@ -542,11 +542,11 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
     mut result: Vec<(Term, Term)>,
     fun_term: Term,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // The in-flight call was for shared[next_idx - 1].
     result.push((shared[next_idx - 1].0.clone(), closure_result));
     if next_idx >= shared.len() {
-        return Ok(BifReturn::Term(make_map_sorted(result)));
+        return Ok(NativeOutcome::Return(make_map_sorted(result)));
     }
     let (k, v1, v2) = shared[next_idx].clone();
     process.charge_reductions(1);
@@ -554,7 +554,7 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
         .setup_closure_entry(&fun_term, &[k, v1, v2], reborrow_ctx(&mut ctx))?
         .is_some()
     {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::MapsIntersectWith {
                 shared,
                 next_idx: next_idx + 1,
@@ -568,11 +568,11 @@ pub fn resume_maps_intersect_with<P: BifProcess + ?Sized>(
             let combined =
                 process.apply_fun(&fun_term, &[k.clone(), v1, v2], reborrow_ctx(&mut ctx))?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             result.push((k, combined));
         }
-        Ok(BifReturn::Term(make_map_sorted(result)))
+        Ok(NativeOutcome::Return(make_map_sorted(result)))
     }
 }
 
@@ -597,7 +597,7 @@ pub fn maps_iterator_2_fun_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 2);
     let map = &args[0];
     let fun = &args[1];
@@ -739,12 +739,12 @@ mod tests {
         make_map(pairs.into_iter().map(|(k, v)| (int(k), int(v))).collect())
     }
 
-    /// Unwrap a synchronous `BifReturn::Term` (the StubProcess sync-fallback
+    /// Unwrap a synchronous `NativeOutcome::Return` (the StubProcess sync-fallback
     /// path always produces `Term`, never `ApplyFunCall`).
-    fn term_of(result: BifReturn) -> Term {
+    fn term_of(result: NativeOutcome) -> Term {
         match result {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term (sync fallback), got {other:?}"),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return (sync fallback), got {other:?}"),
         }
     }
 
@@ -777,10 +777,10 @@ mod tests {
         let expected = make_map(vec![(a.clone(), int(101)), (b.clone(), int(2))]);
         let result =
             maps_update_with_3_ho(&mut proc, None, &[a, fun_of_arity(6, 1), input]).unwrap();
-        // Stub process: synchronous path returns BifReturn::Term.
+        // Stub process: synchronous path returns NativeOutcome::Return.
         let result_term = match result {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term, got {:?}", other),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return, got {:?}", other),
         };
         assert_eq!(result_term, expected);
     }
@@ -817,8 +817,8 @@ mod tests {
             maps_update_with_4_ho(&mut proc, None, &[a, fun_of_arity(6, 1), int(999), input])
                 .unwrap();
         let result_term = match result {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term, got {:?}", other),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return, got {:?}", other),
         };
         assert_eq!(result_term, expected);
     }
@@ -838,8 +838,8 @@ mod tests {
         )
         .unwrap();
         let result_term = match result {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term, got {:?}", other),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return, got {:?}", other),
         };
         assert_eq!(result_term, expected);
     }
@@ -858,8 +858,8 @@ mod tests {
         let result = resume_maps_update_with_3(pairs, a.clone(), 0, int(200)).unwrap();
         let expected = make_map(vec![(a, int(200)), (b, int(2))]);
         match result {
-            BifReturn::Term(t) => assert_eq!(t, expected),
-            other => panic!("expected BifReturn::Term, got {:?}", other),
+            NativeOutcome::Return(t) => assert_eq!(t, expected),
+            other => panic!("expected NativeOutcome::Return, got {:?}", other),
         }
     }
 

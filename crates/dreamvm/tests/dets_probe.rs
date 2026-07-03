@@ -48,7 +48,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 
 // Tokio is required: `prim_file:pwrite` and `prim_file:pread` are async BIFs
-// that use `BifReturn::Trap(future)`.  The trap mechanism spawns a blocking
+// that use `NativeOutcome::Trap(future)`.  The trap mechanism spawns a blocking
 // task via `tokio::task::spawn_blocking`; without a live runtime on the
 // calling thread `trap_io` falls into its `Err(_) -> badarg` arm and the
 // BIF raises immediately.  We build a multi-thread runtime and enter it so

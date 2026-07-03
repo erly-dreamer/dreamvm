@@ -36,7 +36,7 @@
 //! flag), `passout pass:testpass128`.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprOwned, Term};
 
 // ---------------------------------------------------------------------------
@@ -47,10 +47,10 @@ fn bin_term(b: Vec<u8>) -> Term {
     Term::binary(b)
 }
 
-fn unwrap_term(r: Result<BifReturn, Exception>, ctx: &str) -> Term {
+fn unwrap_term(r: Result<NativeOutcome, Exception>, ctx: &str) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
-        Ok(other) => panic!("{ctx}: unexpected BifReturn: {other:?}"),
+        Ok(NativeOutcome::Return(t)) => t,
+        Ok(other) => panic!("{ctx}: unexpected NativeOutcome: {other:?}"),
         Err(e) => panic!("{ctx}: exception: {:?}", e.value),
     }
 }

@@ -6,7 +6,7 @@
 //!
 //! - `bif_X_inner` -- the user's original body; intended for unit tests and
 //!   intra-crate cross-BIF chaining.
-//! - `bif_X_shim`  -- the registry adapter (`&[Term] -> Result<BifReturn, Exception>`);
+//! - `bif_X_shim`  -- the registry adapter (`&[Term] -> Result<NativeOutcome, Exception>`);
 //!   intended for `BIF_REGISTRY` / `PROCESS_BIF_REGISTRY` field initialisers only.
 //! - `bif_X_bif`   -- the per-pool monomorphized wrapper; intended for pool /
 //!   JIT dispatch paths only.
@@ -439,7 +439,7 @@ fn bif_pk_verify_4_inner(msg: Term, ...) -> Result<Term, Exception> {
 pub fn bif_pk_verify_4_inner(msg: Term, digest_type: Term, signature: Term, key: Term) -> Result<Term, Exception> {
     let args = [algo, digest_type, msg, signature, crypto_key];
     match crate::pubkey::bif_verify_5_shim(&args) {
-        Ok(BifReturn::Term(t)) => Ok(t),
+        Ok(NativeOutcome::Return(t)) => Ok(t),
         Err(e) => Err(e),
     }
 }

@@ -18,7 +18,7 @@
 //! the swap is credential-compatible.
 
 use dreamvm_bif_password::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 
 /// Dispatch an MFA through the password BifTable, returning the result term.
@@ -28,7 +28,7 @@ fn call(table: &BifTable, module: &str, function: &str, args: Vec<Term>) -> Term
         .lookup(module, function, arity)
         .unwrap_or_else(|| panic!("no BIF for {module}:{function}/{arity}"));
     match table.dispatch(bif_ref, &args) {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(_) => panic!("password BIF unexpectedly trapped / returned a fun-call"),
         Err(exc) => panic!("password BIF raised: {exc:?}"),
     }

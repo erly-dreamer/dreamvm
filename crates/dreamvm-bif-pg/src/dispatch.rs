@@ -26,22 +26,22 @@
 //! this client dispatch). This module remains the v0.4 *client* surface
 //! (read-only RPC to a remote C BEAM pg host).
 //!
-//! ## Async bridge (chunk 5.5: BifReturn::Trap)
+//! ## Async bridge (chunk 5.5: NativeOutcome::Trap)
 //!
 //! Each pg BIF is a genuine async RPC -- the underlying `PgScope` methods
 //! drive a real network round-trip over the distribution connection.
-//! `PgBifDispatch::dispatch` returns `Result<BifReturn, Exception>`:
+//! `PgBifDispatch::dispatch` returns `Result<NativeOutcome, Exception>`:
 //!
 //! - On the in-scheduler path (`owning_pid_attribution()` is set), each BIF
 //!   spawns a tokio task that drives the async work and sends its
 //!   `Result<Term, Exception>` over a `tokio::sync::oneshot` channel.
-//!   `BifReturn::Trap(Box::pin(receiver_future))` is returned; the scheduler
+//!   `NativeOutcome::Trap(Box::pin(receiver_future))` is returned; the scheduler
 //!   installs the future on `Process.pending_trap`, parks the caller, and polls
 //!   the receiver with a noop waker each slot. The receiver is already-ready by
 //!   the time the scheduler polls it because the tokio runtime drives the task
 //!   between scheduler slots (Q1 in the design doc).
 //! - On the off-slot path (unit tests, no scheduler slot), the future is driven
-//!   synchronously via `block_on` and `BifReturn::Term(result)` is returned --
+//!   synchronously via `block_on` and `NativeOutcome::Return(result)` is returned --
 //!   the same observable shape as a synchronous BIF from the test's perspective.
 //!
 //! **Error path.** `PgClientError` now surfaces as a real BEAM exception
@@ -58,7 +58,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_term::Term;
 use erly_erldist_tokio::AsyncAdapter;
@@ -133,16 +133,16 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// Dispatch a pg BIF call by id.
     ///
     /// `args` must have the arity registered for `id` (enforced by
-    /// `debug_assert`). Returns `Ok(BifReturn)` on success or `Err(Exception)`
+    /// `debug_assert`). Returns `Ok(NativeOutcome)` on success or `Err(Exception)`
     /// on synchronous failure (bad arguments).
     ///
     /// Argument-validation errors (non-atom Scope etc.) are raised
     /// synchronously as `Err(Exception)` before the async RPC fires.
     /// The RPC itself is driven asynchronously: the BIF returns
-    /// `Ok(BifReturn::Trap(future))` and the scheduler polls the future
+    /// `Ok(NativeOutcome::Trap(future))` and the scheduler polls the future
     /// (chunk 4 per-process pending_trap path) or, in off-slot contexts (unit
     /// tests), falls back to synchronous execution inside the BIF body.
-    pub fn dispatch(&self, id: PgBifId, args: &[Term]) -> Result<BifReturn, Exception> {
+    pub fn dispatch(&self, id: PgBifId, args: &[Term]) -> Result<NativeOutcome, Exception> {
         match id {
             PgBifId::WHICH_GROUPS => self.bif_which_groups(args),
             PgBifId::GET_MEMBERS => self.bif_get_members(args),
@@ -173,7 +173,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     ///   the off-slot / test path).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` which_groups/1 lines 406-413.
-    fn bif_which_groups(&self, args: &[Term]) -> Result<BifReturn, Exception> {
+    fn bif_which_groups(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 1, "pg:which_groups/1 needs exactly 1 arg");
         // Argument validation is synchronous: a non-atom Scope raises
         // function_clause before the async RPC fires (OTP clause guard
@@ -211,11 +211,11 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// (`lib/kernel/src/pg.erl` lines 369-375).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` get_members/2 lines 357-375.
-    fn bif_get_members(&self, args: &[Term]) -> Result<BifReturn, Exception> {
+    fn bif_get_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
-            return Ok(BifReturn::Term(Term::nil()));
+            return Ok(NativeOutcome::Return(Term::nil()));
         };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 
@@ -242,11 +242,11 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
     /// `get_members/2` (`lib/kernel/src/pg.erl` lines 392-398).
     ///
     /// OTP reference: `lib/kernel/src/pg.erl` get_local_members/2 lines 380-398.
-    fn bif_get_local_members(&self, args: &[Term]) -> Result<BifReturn, Exception> {
+    fn bif_get_local_members(&self, args: &[Term]) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 2, "pg:get_local_members/2 needs exactly 2 args");
         // No `is_atom(Scope)` guard in OTP: a non-atom Scope yields `[]`.
         let Some(scope_atom) = scope_atom_opt(&args[0]) else {
-            return Ok(BifReturn::Term(Term::nil()));
+            return Ok(NativeOutcome::Return(Term::nil()));
         };
         let group_etf = dream_to_etf_group(&args[1]).map_err(PgBifError::into_exception)?;
 
@@ -266,7 +266,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 // helpers
 // ---------------------------------------------------------------------------
 
-/// Drive a pg async-RPC future as a `BifReturn::Trap`.
+/// Drive a pg async-RPC future as a `NativeOutcome::Trap`.
 ///
 /// `fut` resolves to `Result<Term, Exception>`: `Ok(term)` is placed in the
 /// resumed process's `X[0]`; `Err(exc)` injects an exception at resume (the
@@ -279,7 +279,7 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 /// 1. Spawns the future on the tokio runtime as a task.
 /// 2. Wraps the `JoinHandle` in a `Box<dyn Future>` that maps the join result
 ///    to `Result<Term, Exception>`.
-/// 3. Returns `Ok(BifReturn::Trap(future))` so the dispatcher installs it on
+/// 3. Returns `Ok(NativeOutcome::Trap(future))` so the dispatcher installs it on
 ///    `Process.pending_trap` and parks the caller.
 ///
 /// The scheduler's `resume_completed_traps` polls the future with a noop waker
@@ -291,10 +291,10 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 /// ## Off-slot path (unit tests)
 ///
 /// When no scheduler slot is active, the future is driven synchronously via
-/// `block_on`. `BifReturn::Term(result)` or `Err(exception)` is returned
+/// `block_on`. `NativeOutcome::Return(result)` or `Err(exception)` is returned
 /// directly. This preserves the off-slot test ergonomics without requiring the
 /// test to set up a scheduler.
-fn pg_trap_async<F>(fut: F) -> Result<BifReturn, Exception>
+fn pg_trap_async<F>(fut: F) -> Result<NativeOutcome, Exception>
 where
     F: Future<Output = Result<Term, Exception>> + Send + 'static,
 {
@@ -322,11 +322,11 @@ where
                     }
                 }
             });
-        Ok(BifReturn::Trap(trap_future))
+        Ok(NativeOutcome::Trap(trap_future))
     } else {
         // Off-slot (unit test / HO-BIF re-entry): drive synchronously.
         match handle.block_on(fut) {
-            Ok(term) => Ok(BifReturn::Term(term)),
+            Ok(term) => Ok(NativeOutcome::Return(term)),
             Err(exc) => Err(exc),
         }
     }

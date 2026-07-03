@@ -39,7 +39,7 @@
 //! Verified: hash(shake256, X) == hash_xof(shake256, X, 256) for both inputs.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
 
@@ -60,15 +60,15 @@ fn call_hash2(tbl: &BifTable, algo: Term, data: Term) -> Result<Term, dreamvm_er
         .lookup("crypto", "hash", 2)
         .expect("crypto:hash/2 must be registered");
     tbl.dispatch(bif_ref, &[algo, data]).map(|br| match br {
-        BifReturn::Term(t) => t,
+        NativeOutcome::Return(t) => t,
         _ => unreachable!("crypto:hash/2 is synchronous"),
     })
 }
 
-fn unwrap_bif(r: Result<BifReturn, dreamvm_error::Exception>) -> Term {
+fn unwrap_bif(r: Result<NativeOutcome, dreamvm_error::Exception>) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
-        Ok(_) => unreachable!("unexpected non-Term BifReturn"),
+        Ok(NativeOutcome::Return(t)) => t,
+        Ok(_) => unreachable!("unexpected non-Term NativeOutcome"),
         Err(e) => panic!("BIF raised exception: {:?}", e.value),
     }
 }

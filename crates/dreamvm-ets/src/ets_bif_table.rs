@@ -1963,7 +1963,7 @@ impl Default for EtsBifTable {
 // ---------------------------------------------------------------------------
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::{BifReturn, EtsFoldKind};
+use dreamvm_error::{EtsFoldKind, NativeOutcome};
 
 /// Which fold direction an ETS HO BIF entry performs.
 ///
@@ -2096,8 +2096,8 @@ impl EtsHoBifTable {
     /// at the interp call site where `P` is known.
     /// Fold a pre-computed object snapshot, calling `Fun(Object, Acc)`.
     ///
-    /// (#54 chunk 5) Returns `BifReturn::ApplyFunCall { cont }` when running
-    /// inside a real interpreter (trap+resume path), or `BifReturn::Term(acc)`
+    /// (#54 chunk 5) Returns `NativeOutcome::ApplyFunCall { cont }` when running
+    /// inside a real interpreter (trap+resume path), or `NativeOutcome::Return(acc)`
     /// when all objects have been processed synchronously (stub processes).
     ///
     /// `args` is the original `[Fun, Acc0, TableId]` slice; `objects` is the
@@ -2110,7 +2110,7 @@ impl EtsHoBifTable {
         args: &[Term],
         objects: Vec<Term>,
         fold_kind: EtsFoldKind,
-    ) -> Result<BifReturn, Exception> {
+    ) -> Result<NativeOutcome, Exception> {
         debug_assert_eq!(args.len(), 3);
         crate::registry::fold_objects(proc, ctx, &args[0], args[1].clone(), objects, fold_kind)
             .map_err(|e| e.into_exception())

@@ -41,29 +41,33 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn call(function: &str, args: &[Term]) -> Term {
-    match (find_bif(function, 1).func)(args).unwrap() {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+    match (find_bif(function, 1).func)(args) {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     }
 }
 
 fn call3(function: &str, args: &[Term]) -> Term {
-    match (find_bif(function, 3).func)(args).unwrap() {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => unreachable!("unexpected Trap"),
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
+    match (find_bif(function, 3).func)(args) {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+        dreamvm_error::NativeOutcome::Trap(_) => unreachable!("unexpected Trap"),
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
     }
 }
 
 fn call3_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
-    (find_bif(function, 3).func)(args).unwrap_err()
+    (find_bif(function, 3).func)(args)
+        .into_sync_result()
+        .unwrap_err()
 }
 
 // ---------------------------------------------------------------------------
@@ -107,7 +111,7 @@ fn is_integer_never_raises() {
     // Guard BIFs must never raise; calling with any term must return Ok.
     let result = (find_bif("is_integer", 1).func)(&[float(3.5)]);
     assert!(
-        result.is_ok(),
+        result.into_sync_result().is_ok(),
         "is_integer/1 must not raise on non-integer arg"
     );
 }
@@ -226,7 +230,10 @@ fn is_atom_of_nil_returns_false() {
 #[test]
 fn is_atom_never_raises() {
     let result = (find_bif("is_atom", 1).func)(&[int(0)]);
-    assert!(result.is_ok(), "is_atom/1 must not raise on non-atom arg");
+    assert!(
+        result.into_sync_result().is_ok(),
+        "is_atom/1 must not raise on non-atom arg"
+    );
 }
 
 #[test]
@@ -250,14 +257,16 @@ fn tuple(elems: &[Term]) -> Term {
 }
 
 fn call_n(function: &str, arity: u32, args: &[Term]) -> Term {
-    match (find_bif(function, arity).func)(args).unwrap() {
-        dreamvm_error::BifReturn::Term(t) => t,
-        other => unreachable!("non-Term BifReturn from {function}/{arity}: {other:?}"),
+    match (find_bif(function, arity).func)(args) {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        other => unreachable!("non-Term NativeOutcome from {function}/{arity}: {other:?}"),
     }
 }
 
 fn call_n_err(function: &str, arity: u32, args: &[Term]) -> dreamvm_error::Exception {
-    (find_bif(function, arity).func)(args).unwrap_err()
+    (find_bif(function, arity).func)(args)
+        .into_sync_result()
+        .unwrap_err()
 }
 
 #[test]

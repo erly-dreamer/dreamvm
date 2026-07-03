@@ -26,7 +26,7 @@ use dreamvm_bif_maps::{
     resume_maps_update_with_4,
 };
 use dreamvm_bif_ssl::SslHoBifTable;
-use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind, Exception};
+use dreamvm_error::{ApplyFunContinuation, EtsFoldKind, Exception, NativeOutcome};
 use dreamvm_ets::resume_ets_fold;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_ir::{
@@ -1277,7 +1277,7 @@ pub enum InterpError {
     Trapped {
         /// Instruction pointer to resume at when the async operation completes.
         resume_ip: usize,
-        /// In-flight trap future. Produced by a `BifReturn::Trap` BIF; always
+        /// In-flight trap future. Produced by a `NativeOutcome::Trap` BIF; always
         /// present (the global-registry bridge state was removed in task #4
         /// chunk 6).
         future: DebugFuture,
@@ -1350,7 +1350,7 @@ pub enum InterpError {
         resume_ip: usize,
     },
 
-    /// A higher-order BIF returned `BifReturn::ApplyFunCall { cont }` (#54).
+    /// A higher-order BIF returned `NativeOutcome::ApplyFunCall { cont }` (#54).
     ///
     /// Analogous to [`Self::Trapped`] for async I/O BIFs. The dispatcher
     /// raises this when a BIF wants the scheduler to park the process with a
@@ -1367,7 +1367,7 @@ pub enum InterpError {
     /// `resume_ip` is stored on `PendingApplyFun.resume_ip` so the scheduler
     /// can return there after the HO BIF's resume hook produces a final result.
     ///
-    /// No BIF body emits `BifReturn::ApplyFunCall` in chunks 1-3 (infrastructure
+    /// No BIF body emits `NativeOutcome::ApplyFunCall` in chunks 1-3 (infrastructure
     /// install). The arm compiles cleanly; it becomes reachable from chunk 4
     /// onward when `maps:update_with` and `ets:foldl/foldr` are migrated.
     #[error(
@@ -1548,7 +1548,7 @@ pub const TAIL_TRACE_RETURN_SENTINEL: usize = usize::MAX - 1;
 /// instead, once the HO BIF produces its final value the sentinel handler must
 /// perform a tail return (pop the next frame, honouring the halt sentinel).
 /// `handle_sentinel_with_pending_apply_fun` special-cases this value in its
-/// `BifReturn::Term` arm.
+/// `NativeOutcome::Return` arm.
 pub const APPLY_FUN_TAIL_RETURN: usize = usize::MAX - 1;
 
 /// One entry on the call-return stack.
@@ -1881,7 +1881,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     ///   these via a recursive `dispatch_loop` call since `setup_closure_entry`
     ///   returns `Ok(None)` for them (no label to set up asynchronously).
     /// - **Any HO BIF that has not yet been migrated** to the
-    ///   `BifReturn::ApplyFunCall` trap+resume shape (all migrated at v0.5).
+    ///   `NativeOutcome::ApplyFunCall` trap+resume shape (all migrated at v0.5).
     ///
     /// The migrated HO BIFs (`ets:foldl/foldr`, `maps:update_with/{3,4}`)
     /// use `setup_closure_entry` + `ApplyFunCall` and do NOT increment this
@@ -2010,7 +2010,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Pending higher-order BIF continuation stack (#54 chunks 4-5, #135).
     ///
     /// Entries are pushed by the interp BIF dispatch site when a HO BIF emits
-    /// `BifReturn::ApplyFunCall { cont }` (after `setup_closure_entry` sets up
+    /// `NativeOutcome::ApplyFunCall { cont }` (after `setup_closure_entry` sets up
     /// the closure entry). The TOP (last) entry is popped by
     /// `handle_sentinel_with_pending_apply_fun` when the APPLY_FUN_RETURN_SENTINEL
     /// is hit. Outer continuations wait below the top entry, supporting nested
@@ -3467,24 +3467,24 @@ fn dispatch_erl_prim_loader(
     let delegate_to_prim_file = |fn_name: &str, args: &[Term]| -> Option<Term> {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         match bif_table.dispatch(bif_ref, args) {
-            Ok(BifReturn::Term(term)) => match term.view() {
+            NativeOutcome::Return(term) => match term.view() {
                 ReprView::Tuple(elems) if elems.len() == 2 => match elems[0].view() {
                     ReprView::Atom(a) if a.atom().as_str() == "ok" => Some(term),
                     _ => Some(atom("error")),
                 },
                 _ => Some(atom("error")),
             },
-            Ok(BifReturn::Trap(_)) => {
+            NativeOutcome::Trap(_) => {
                 // prim_file BIFs are synchronous-only; Trap is unreachable.
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs do not trap")
             }
-            Ok(BifReturn::ApplyFunCall { .. }) => {
+            NativeOutcome::ApplyFunCall { .. } => {
                 // prim_file BIFs are synchronous-only; ApplyFunCall is unreachable.
                 unreachable!(
                     "prim_file BIF returned ApplyFunCall -- prim_file BIFs are not HO BIFs"
                 )
             }
-            Err(_) => Some(atom("error")),
+            NativeOutcome::Except(_) => Some(atom("error")),
         }
     };
 
@@ -3745,16 +3745,16 @@ fn dispatch_file_bif(
     ) -> Option<Result<Term, Exception>> {
         let bif_ref = bif_table.lookup("prim_file", fn_name, args.len() as u32)?;
         Some(match bif_table.dispatch(bif_ref, args) {
-            Ok(BifReturn::Term(t)) => Ok(t),
-            Ok(BifReturn::Trap(_)) => {
+            NativeOutcome::Return(t) => Ok(t),
+            NativeOutcome::Trap(_) => {
                 unreachable!("prim_file BIF returned Trap -- prim_file BIFs are synchronous-only")
             }
-            Ok(BifReturn::ApplyFunCall { .. }) => {
+            NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!(
                     "prim_file BIF returned ApplyFunCall -- prim_file BIFs are not HO BIFs"
                 )
             }
-            Err(e) => Err(e),
+            NativeOutcome::Except(e) => Err(e),
         })
     }
 
@@ -4210,7 +4210,7 @@ fn dispatch_file_consult(
         .lookup("prim_file", "read_file", 1)
         .and_then(|bif_ref| {
             match bif_table.dispatch(bif_ref, std::slice::from_ref(filename_arg)) {
-                Ok(BifReturn::Term(t)) => Some(t),
+                NativeOutcome::Return(t) => Some(t),
                 _ => None,
             }
         });
@@ -6379,15 +6379,17 @@ fn dispatch_runtime_bif(
                 if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, arity) {
                     let caller = Pid::new(caller_pid.clone());
                     return Some(
-                        ctx.process_bif_table
+                        match ctx
+                            .process_bif_table
                             .dispatch(idx, &caller, args, ctx.table)
-                            .map(|r| match r {
-                                dreamvm_error::BifReturn::Term(t) => t,
-                                _ => unreachable!(
-                                    "alias/unalias/spawn_request_abandon BIFs do not trap \
-                                     or use HO dispatch"
-                                ),
-                            }),
+                        {
+                            dreamvm_error::NativeOutcome::Return(t) => Ok(t),
+                            dreamvm_error::NativeOutcome::Except(e) => Err(e),
+                            _ => unreachable!(
+                                "alias/unalias/spawn_request_abandon BIFs do not trap \
+                                 or use HO dispatch"
+                            ),
+                        },
                     );
                 }
             }
@@ -7432,7 +7434,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Set up a regular (label-bearing) closure for asynchronous trap+resume
     /// dispatch (#54 chunks 4-5). Returns `Ok(Some(()))` on success; the
-    /// caller then returns `BifReturn::ApplyFunCall { cont }` and the
+    /// caller then returns `NativeOutcome::ApplyFunCall { cont }` and the
     /// dispatcher issues `InterpError::ApplyFunRequested`.
     ///
     /// Handles regular closures (fun_label != `u32::MAX`) AND external
@@ -7839,14 +7841,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             {
                 return match result {
-                    Ok(BifReturn::Term(v)) => Ok(v),
-                    Ok(BifReturn::Trap(_)) => {
+                    NativeOutcome::Return(v) => Ok(v),
+                    NativeOutcome::Trap(_) => {
                         unreachable!("persistent_term BIFs do not trap")
                     }
-                    Ok(BifReturn::ApplyFunCall { .. }) => {
+                    NativeOutcome::ApplyFunCall { .. } => {
                         unreachable!("persistent_term BIFs are not HO BIFs")
                     }
-                    Err(exc) => Err(exc),
+                    NativeOutcome::Except(exc) => Err(exc),
                 };
             }
             if let Some(file_result) =
@@ -7879,9 +7881,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
             if let Some(bif_ref) = bif_table.lookup(&mod_name, &fun_name, closure.arity) {
-                return bif_table.dispatch(bif_ref, args).map(|br| match br {
-                    BifReturn::Term(t) => t,
-                    BifReturn::Trap(_) => {
+                return match bif_table.dispatch(bif_ref, args) {
+                    NativeOutcome::Return(t) => Ok(t),
+                    NativeOutcome::Except(e) => Err(e),
+                    NativeOutcome::Trap(_) => {
                         // apply_fun_inner returns Result<Term, Exception>;
                         // a trapping BIF here cannot route its future out.
                         // Per design doc: external-fun dispatch through
@@ -7895,7 +7898,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                              trapping BIFs must be called via CallExt/Apply, not apply_fun_inner"
                         )
                     }
-                    BifReturn::ApplyFunCall { .. } => {
+                    NativeOutcome::ApplyFunCall { .. } => {
                         // apply_fun_inner runs synchronously; ApplyFunCall
                         // requires the scheduler to park and resume the closure.
                         // This path becomes reachable only after the full
@@ -7907,7 +7910,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                              HO BIFs must be called via CallExt/Apply after #54 chunk 3"
                         )
                     }
-                });
+                };
             }
             // Process-aware BIF (`fun M:F/A` that resolves to a body needing
             // `&mut ProcessTable`: e.g. a dynamically-applied `spawn`,
@@ -7931,19 +7934,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .lookup(&mod_name, &fun_name, closure.arity)
             {
                 return match c.process_bif_table.dispatch(idx, &self.pid, args, c.table) {
-                    Ok(BifReturn::Term(t)) => {
+                    NativeOutcome::Return(t) => {
                         c.signal_wakeups.extend(c.table.take_pending_wakeups());
                         Ok(t)
                     }
-                    Ok(BifReturn::Trap(_)) => unreachable!(
+                    NativeOutcome::Trap(_) => unreachable!(
                         "process BIF returned Trap inside apply_fun_inner -- \
                          process BIFs do not trap (see the op_call_ext ProcessBif arm)"
                     ),
-                    Ok(BifReturn::ApplyFunCall { .. }) => unreachable!(
+                    NativeOutcome::ApplyFunCall { .. } => unreachable!(
                         "process BIF returned ApplyFunCall inside apply_fun_inner -- \
                          process BIFs do not emit ApplyFunCall (see the op_call_ext arm)"
                     ),
-                    Err(exc) => Err(exc),
+                    NativeOutcome::Except(exc) => Err(exc),
                 };
             }
             // Not a native BIF: dispatch into the user module's exported
@@ -8594,12 +8597,13 @@ enum Apply2Setup {
     /// `trace_dispatch` is emitted inside `prepare_apply2_dispatch` before
     /// returning this variant, so the caller needs no MFA fields here.
     BifResult {
-        /// The BIF's return value (wrapped in `BifReturn::Term`), or its raised
-        /// exception. Changed from `Result<Term, Exception>` in chunk 1 of the
-        /// trap-state-on-process refactor so the Trap variant is preserved if a
-        /// future BIF emits it (chunk 3 wires the interpreter to extract and
-        /// install the future; chunk 1 arms the unreachable! guard).
-        value: Result<BifReturn, Exception>,
+        /// The BIF's outcome (`NativeOutcome`): a value (`Return`), a raised
+        /// exception (`Except`), a trap future (`Trap`), or an HO-BIF resume
+        /// (`ApplyFunCall`). The NIF-1 outcome protocol folds the raise path
+        /// into `Except`, so this is a bare `NativeOutcome` rather than a
+        /// `Result` (the dynamic-apply top frame is applied to the `Except`
+        /// payload at construction).
+        value: NativeOutcome,
     },
     /// The closure's defining module isn't loaded yet. The caller's
     /// arm signals autoload via `signal_autoload` so the dispatcher's
@@ -8770,9 +8774,15 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
             eff_arity,
         )
     {
-        let value = bif_table.dispatch(bif_ref, &expanded).map_err(|exc| {
-            with_dynamic_apply_top_frame(exc, &closure.module, &closure.function, &expanded)
-        });
+        let value = match bif_table.dispatch(bif_ref, &expanded) {
+            NativeOutcome::Except(exc) => NativeOutcome::Except(with_dynamic_apply_top_frame(
+                exc,
+                &closure.module,
+                &closure.function,
+                &expanded,
+            )),
+            other => other,
+        };
         process.charge_reductions(APPLY2_COST);
         // Trace only when a subscriber has enabled the target+level; the
         // `as_str()` borrows are free but we gate them here to make the
@@ -8918,7 +8928,7 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 /// because they cannot borrow the layer-7 `ProcessImpl`.  After each
 /// successful BIF dispatch the interpreter must drain those pairs into
 /// `process.pdict` so that `erlang:get(rand_seed)` observes the post-call
-/// state.  Call this in every `BifReturn::Term` arm that follows a
+/// state.  Call this in every `NativeOutcome::Return` arm that follows a
 /// `ctx.process_bif_table.dispatch(...)` call.
 ///
 /// Takes `process` and `ctx` as separate arguments so the caller can hold a
@@ -8950,7 +8960,7 @@ fn drain_pending_pdict_writes<P: SchedulingPolicy>(
 /// * **before** each `ctx.process_bif_table.dispatch(...)` so that stale
 ///   writes left by a previous errored BIF cannot leak into the current
 ///   call's drain (F1/F2 guard).
-/// * in `BifReturn::Trap`, `BifReturn::ApplyFunCall`, and `Err` arms so the
+/// * in `NativeOutcome::Trap`, `NativeOutcome::ApplyFunCall`, and `Err` arms so the
 ///   scheduling boundary is crossed with an empty vec (invariant:
 ///   `pending_pdict_writes` is always empty at scheduling boundaries).
 ///
@@ -11146,11 +11156,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let dispatch_result = self.bif_table.dispatch(bif, &args);
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 self.process.x_regs[0] = result;
                 self.tail_return_step()
             }
-            Ok(BifReturn::Trap(future)) => {
+            NativeOutcome::Trap(future) => {
                 // An async NIF-intercepted BIF reached via a LOCAL call
                 // (`call`/`call_only` to the `-nifs([...])` function entry)
                 // must suspend+resume like any trapping BIF, not crash and
@@ -11183,7 +11193,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     None => self.trap_terminating_top_level(future),
                 }
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 // A higher-order NIF-intercepted BIF reached via a local
                 // call: this intercept is a tail-return shape (the `-nifs`
                 // function entry stands in for the BIF, so control returns to
@@ -11199,7 +11209,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // is sync I/O, not HO), but threading it keeps the arm honest.
                 self.ho_tail_apply_fun_call(cont)
             }
-            Err(exc) => Err(InterpError::Exception(
+            NativeOutcome::Except(exc) => Err(InterpError::Exception(
                 self.inject_erlang_bif_fault(bif, &args, exc),
             )),
         }
@@ -11839,7 +11849,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         match bif_result {
-            BifReturn::Term(result) => {
+            NativeOutcome::Return(result) => {
                 // HO BIF is done: place result in X[0] and restore the caller's
                 // module (the closure may have run in a different module).
                 self.process.x_regs[0] = result;
@@ -11856,7 +11866,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.ip = resume_ip;
                 Ok(DispatchStep::Continue)
             }
-            BifReturn::ApplyFunCall { cont } => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 // Next iteration: closure entry is already set up in self.process.ip
                 // (done by setup_closure_entry inside the resume hook). The
                 // caller-module stack is unchanged -- the same HO BIF is still
@@ -11880,9 +11890,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Continue dispatch: the next instruction is the closure entry.
                 Ok(DispatchStep::Continue)
             }
-            BifReturn::Trap(_) => {
+            NativeOutcome::Trap(_) => {
                 unreachable!("HO BIF resume hooks do not emit Trap")
             }
+            NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
         }
     }
 
@@ -13319,14 +13330,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::Intercept,
             );
             return Some(match bif_table.dispatch(bif_ref, &args) {
-                Ok(BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
-                Ok(BifReturn::Trap(_)) => {
+                NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+                NativeOutcome::Trap(_) => {
                     unreachable!("password-NIF BIFs are pure compute, never trap")
                 }
-                Ok(BifReturn::ApplyFunCall { .. }) => {
+                NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("password-NIF BIFs are not HO BIFs")
                 }
-                Err(exc) => Err(InterpError::Exception(exc)),
+                NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
             });
         }
 
@@ -13388,14 +13399,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Intercept,
         );
         Some(match bif_table.dispatch(bif_ref, &args) {
-            Ok(BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
-            Ok(BifReturn::Trap(_)) => {
+            NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+            NativeOutcome::Trap(_) => {
                 unreachable!("os_mon /proc-reader BIFs are synchronous, never trap")
             }
-            Ok(BifReturn::ApplyFunCall { .. }) => {
+            NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("os_mon BIFs are not HO BIFs")
             }
-            Err(exc) => Err(InterpError::Exception(exc)),
+            NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
         })
     }
 
@@ -13415,7 +13426,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map(|i| self.process.x_regs[i].clone())
             .collect();
 
-        // Async file BIFs (pread/pwrite) return `BifReturn::Trap` and cannot
+        // Async file BIFs (pread/pwrite) return `NativeOutcome::Trap` and cannot
         // go through the sync-only `dispatch_file_bif` → `finish_intercept_value`
         // path.  We intercept them here and handle Trap correctly.
         //
@@ -13456,8 +13467,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 DispatchOutcome::Intercept,
             );
             return Some(match bif_table.dispatch(bif_ref, &args) {
-                Ok(BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
-                Ok(BifReturn::Trap(future)) => {
+                NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+                NativeOutcome::Trap(future) => {
                     let resume_ip = if is_tail {
                         // Tail call: pop the caller's frame; resume there.
                         match self.process.call_stack.pop() {
@@ -13483,10 +13494,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         future: DebugFuture(future),
                     })
                 }
-                Ok(BifReturn::ApplyFunCall { .. }) => {
+                NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("file:pread/pwrite BIFs are not HO BIFs")
                 }
-                Err(exc) => Err(InterpError::Exception(exc)),
+                NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
             });
         }
 
@@ -13803,7 +13814,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// (falls through to the BIF table stub which returns badarg, which is the
     /// correct pre-v0.6 behaviour for schedulers that do not wire a port table).
     ///
-    /// `port_command` may return `BifReturn::Trap`; in that case this method
+    /// `port_command` may return `NativeOutcome::Trap`; in that case this method
     /// surfaces it as `InterpError::Trapped` with `resume_ip = ip + 1` (or
     /// tail-return-equivalent).
     ///
@@ -13955,14 +13966,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .expect("gen_(tcp|udp):controlling_process/2 is registered in the BifTable");
         let args = [socket_term.clone(), new_owner_term.clone()];
         let ret = match self.bif_table.dispatch(bif_ref, &args) {
-            Ok(BifReturn::Term(v)) => v,
-            Ok(BifReturn::Trap(_)) => {
+            NativeOutcome::Return(v) => v,
+            NativeOutcome::Trap(_) => {
                 unreachable!("gen_(tcp|udp):controlling_process/2 is synchronous, never traps")
             }
-            Ok(BifReturn::ApplyFunCall { .. }) => {
+            NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("gen_(tcp|udp):controlling_process/2 is not a HO BIF")
             }
-            Err(exc) => return Some(Err(InterpError::Exception(exc))),
+            NativeOutcome::Except(exc) => return Some(Err(InterpError::Exception(exc))),
         };
 
         // Step 2: flush only when the transfer was permitted (`ok`). An
@@ -14052,7 +14063,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // reborrow `ctx.table`. See the post-match block below.
         let mut port_close_link_exit: Option<(erly_symbols::Port, erly_symbols::Pid)> = None;
 
-        let result: Result<dreamvm_error::BifReturn, dreamvm_error::Exception> =
+        let result: Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> =
             match (func_name, arity) {
                 // erlang:ports/0 -- return a list of all currently-open Port terms.
                 //
@@ -14070,7 +14081,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     for pt in port_terms.into_iter().rev() {
                         list = Term::cons(pt, list);
                     }
-                    Ok(dreamvm_error::BifReturn::Term(list))
+                    Ok(dreamvm_error::NativeOutcome::Return(list))
                 }
                 // open_port/2 -- both erlang: and erts_internal: forms.
                 //
@@ -14085,7 +14096,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         port_table,
                         &handle,
                     )
-                    .map(dreamvm_error::BifReturn::Term)
+                    .map(dreamvm_error::NativeOutcome::Return)
                 }
                 // port_command/2 -- erlang: direct form (arity 2 with implicit []).
                 //
@@ -14163,7 +14174,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     match dreamvm_port::ops::port_close(args[0].clone(), port_table, &handle) {
                         Ok((result_term, closed_info)) => {
                             port_close_link_exit = closed_info;
-                            Ok(dreamvm_error::BifReturn::Term(result_term))
+                            Ok(dreamvm_error::NativeOutcome::Return(result_term))
                         }
                         Err(exc) => Err(exc),
                     }
@@ -14187,7 +14198,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // has NO `deliver_result` call. The bang-op path
                             // (handled via `op_send` + `dispatch_bang_op`) is where
                             // `{Port, connected}` is emitted (io.c line 2349).
-                            Ok(dreamvm_error::BifReturn::Term(result_term))
+                            Ok(dreamvm_error::NativeOutcome::Return(result_term))
                         }
                         Err(exc) => Err(exc),
                     }
@@ -14197,14 +14208,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // OTP: `erlang.erl:12261` -> `erts_internal:port_info/1` (NIF).
                 // `erts_internal.erl:234`.
                 ("port_info", 1) => dreamvm_port::ops::port_info_1(args[0].clone(), port_table)
-                    .map(dreamvm_error::BifReturn::Term),
+                    .map(dreamvm_error::NativeOutcome::Return),
                 // port_info/2 -- both erlang: and erts_internal: forms.
                 //
                 // OTP: `erlang.erl:12315` -> `erts_internal:port_info/2` (NIF).
                 // `erts_internal.erl:271`.
                 ("port_info", 2) => {
                     dreamvm_port::ops::port_info_2(args[0].clone(), args[1].clone(), port_table)
-                        .map(dreamvm_error::BifReturn::Term)
+                        .map(dreamvm_error::NativeOutcome::Return)
                 }
                 // port_set_data/2 + port_get_data/1 -- the per-port opaque data
                 // slot. Both `erlang:` and `erts_internal:` surfaces accept
@@ -14216,11 +14227,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // OTP: `erts/emulator/beam/erl_bif_port.c:687` / `:734`.
                 ("port_set_data", 2) => {
                     dreamvm_port::ops::port_set_data(args[0].clone(), args[1].clone(), port_table)
-                        .map(dreamvm_error::BifReturn::Term)
+                        .map(dreamvm_error::NativeOutcome::Return)
                 }
                 ("port_get_data", 1) => {
                     dreamvm_port::ops::port_get_data(args[0].clone(), port_table)
-                        .map(dreamvm_error::BifReturn::Term)
+                        .map(dreamvm_error::NativeOutcome::Return)
                 }
                 _ => return None,
             };
@@ -14264,8 +14275,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
 
         Some(match result {
-            Ok(dreamvm_error::BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
-            Ok(dreamvm_error::BifReturn::Trap(future)) => {
+            Ok(dreamvm_error::NativeOutcome::Return(v)) => self.finish_intercept_value(v, is_tail),
+            Ok(dreamvm_error::NativeOutcome::Trap(future)) => {
                 // port_command traps on async write; park the process.
                 //
                 // A tail-called trapping BIF (`call_ext_only`) is NOT a
@@ -14305,9 +14316,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 })
             }
-            Ok(dreamvm_error::BifReturn::ApplyFunCall { .. }) => {
+            Ok(dreamvm_error::NativeOutcome::ApplyFunCall { .. }) => {
                 unreachable!("port BIFs are not HO BIFs -- ApplyFunCall is impossible here")
             }
+            // An inner-body `Except` outcome routes like the `Err` raise path.
+            Ok(dreamvm_error::NativeOutcome::Except(exc)) => Err(InterpError::Exception(exc)),
             Err(exc) => Err(InterpError::Exception(exc)),
         })
     }
@@ -14352,14 +14365,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         );
 
         Some(match result {
-            Ok(dreamvm_error::BifReturn::Term(v)) => self.finish_intercept_value(v, is_tail),
-            Ok(dreamvm_error::BifReturn::Trap(_)) => {
+            dreamvm_error::NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
+            dreamvm_error::NativeOutcome::Trap(_) => {
                 unreachable!("persistent_term BIFs do not trap")
             }
-            Ok(dreamvm_error::BifReturn::ApplyFunCall { .. }) => {
+            dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("persistent_term BIFs are not HO BIFs")
             }
-            Err(exc) => Err(InterpError::Exception(exc)),
+            NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
         })
     }
 
@@ -14725,7 +14738,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Ok(Apply2Setup::BifResult { value }) => {
                 match value {
-                    Ok(BifReturn::Term(result)) => {
+                    NativeOutcome::Return(result) => {
                         self.process.x_regs[0] = result;
                         if is_tail {
                             Some(self.tail_return_step())
@@ -14734,7 +14747,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             Some(Ok(DispatchStep::Continue))
                         }
                     }
-                    Ok(BifReturn::Trap(future)) => {
+                    NativeOutcome::Except(exc) => Some(Err(InterpError::Exception(exc))),
+                    NativeOutcome::Trap(future) => {
                         // BifResult trap in apply_fun closure context.
                         if is_tail {
                             Some(Err(InterpError::UnsupportedInstruction {
@@ -14749,7 +14763,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }))
                         }
                     }
-                    Ok(BifReturn::ApplyFunCall { cont }) => {
+                    NativeOutcome::ApplyFunCall { cont } => {
                         if is_tail {
                             Some(Err(InterpError::UnsupportedInstruction {
                                 opcode: 0,
@@ -14764,7 +14778,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }))
                         }
                     }
-                    Err(exc) => Some(Err(InterpError::Exception(exc))),
                 }
             }
             Ok(Apply2Setup::AutoloadNeeded {
@@ -16289,7 +16302,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // not a pre-dispatch re-walk. Drain on every outcome.
             self.charge_post_hoc_bif_reductions();
             return Handled(match dispatch_result {
-                Ok(BifReturn::Term(result)) => {
+                NativeOutcome::Return(result) => {
                     self.process.x_regs[0] = result;
                     // A.3: erlang:yield/0 forces a reschedule by zeroing fcalls
                     // (fcalls lives here, not in bif-erlang). OTP bif.c yield_0.
@@ -16316,15 +16329,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     self.advance_after_intercept(is_tail)
                 }
-                Ok(BifReturn::Trap(future)) => self.bif_trap_step(future, is_tail),
-                Ok(BifReturn::ApplyFunCall { cont }) => self.bif_apply_fun_call_step(cont, is_tail),
-                Err(exc) => Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
-                    site,
-                    exc,
-                    module_name,
-                    func_name,
-                    &args,
-                ))),
+                NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+                NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
+                NativeOutcome::Except(exc) => Err(InterpError::Exception(
+                    Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
+                )),
             });
         }
 
@@ -16370,7 +16379,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
                 let step = match result {
-                    Ok(BifReturn::Term(value)) => {
+                    NativeOutcome::Return(value) => {
                         self.process.x_regs[0] = value;
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         // Sync trace_flags immediately after erts_internal:trace
@@ -16395,17 +16404,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ctx.signal_wakeups.extend(ctx.table.take_pending_wakeups());
                         self.advance_after_intercept(is_tail)
                     }
-                    Ok(BifReturn::Trap(future)) => {
+                    NativeOutcome::Trap(future) => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         discard_pending_pdict_writes(self.process, ctx);
                         self.bif_trap_step(future, is_tail)
                     }
-                    Ok(BifReturn::ApplyFunCall { cont }) => {
+                    NativeOutcome::ApplyFunCall { cont } => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         discard_pending_pdict_writes(self.process, ctx);
                         self.bif_apply_fun_call_step(cont, is_tail)
                     }
-                    Err(exc) => {
+                    NativeOutcome::Except(exc) => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         discard_pending_pdict_writes(self.process, ctx);
                         Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
@@ -16452,7 +16461,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .and_then(|t| t.lookup(module_name, func_name, arity))
             {
                 // Fallback 2c: higher-order ssl BIF (ssl:filter_cipher_suites/2).
-                // Synchronous apply_fun dispatch -- no BifReturn / trap.
+                // Synchronous apply_fun dispatch -- no NativeOutcome / trap.
                 let args: Vec<Term> = (0..arg_count)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
@@ -16708,12 +16717,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// (the GAP-14 / function_clause-on-accumulator class).
     fn finish_ho_bif_step(
         &mut self,
-        result: Result<BifReturn, Exception>,
+        result: Result<NativeOutcome, Exception>,
         is_tail: bool,
         outer_resume_ip: usize,
     ) -> Result<DispatchStep, InterpError> {
         match result {
-            Ok(BifReturn::Term(value)) => {
+            Ok(NativeOutcome::Return(value)) => {
                 if let Some(ctx) = self.proc_ctx.as_mut()
                     && ctx.halt_caller
                 {
@@ -16728,7 +16737,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(DispatchStep::Continue)
                 }
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            Ok(NativeOutcome::ApplyFunCall { cont }) => {
                 if is_tail {
                     return self.ho_tail_apply_fun_call(cont);
                 }
@@ -16745,7 +16754,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     cont: Box::new(cont),
                 })
             }
-            Ok(BifReturn::Trap(_)) => unreachable!("lists/maps/ETS HO BIFs do not trap"),
+            Ok(NativeOutcome::Trap(_)) => unreachable!("lists/maps/ETS HO BIFs do not trap"),
+            Ok(NativeOutcome::Except(exc)) => Err(InterpError::Exception(exc)),
             Err(exc) => Err(InterpError::Exception(exc)),
         }
     }
@@ -17798,11 +17808,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(future)) => {
+            NativeOutcome::Trap(future) => {
                 // New path (chunk 3): BIF returned a future directly.
                 // resume_ip is ip+1 (past this gc_bif2 instruction).
                 return Err(InterpError::Trapped {
@@ -17810,7 +17820,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     future: DebugFuture(future),
                 });
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 // gc_bif2 dispatches pure BIFs; no HO BIF emits ApplyFunCall
                 // here in chunks 1-3. Wire the arm so the match is exhaustive.
                 return Err(InterpError::ApplyFunRequested {
@@ -17819,10 +17829,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     cont: Box::new(cont),
                 });
             }
-            Err(_) if *fail != Label::NO_FAIL => {
+            NativeOutcome::Except(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 return Err(InterpError::Exception(
                     self.inject_erlang_bif_fault(*bif, &bif_args, exc),
                 ));
@@ -17891,27 +17901,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(future)) => {
+            NativeOutcome::Trap(future) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
                 });
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
             }
-            Err(_) if *fail != Label::NO_FAIL => {
+            NativeOutcome::Except(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 return Err(InterpError::Exception(
                     self.inject_erlang_bif_fault(*bif, &bif_args, exc),
                 ));
@@ -17955,27 +17965,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(future)) => {
+            NativeOutcome::Trap(future) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
                 });
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
             }
-            Err(_) if *fail != Label::NO_FAIL => {
+            NativeOutcome::Except(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 return Err(InterpError::Exception(
                     self.inject_erlang_bif_fault(*bif, &bif_args, exc),
                 ));
@@ -18062,27 +18072,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(future)) => {
+            NativeOutcome::Trap(future) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
                 });
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
             }
-            Err(_) if *fail != Label::NO_FAIL => {
+            NativeOutcome::Except(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 return Err(InterpError::Exception(
                     self.inject_erlang_bif_fault(*bif, &bif_args, exc),
                 ));
@@ -18131,27 +18141,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(future)) => {
+            NativeOutcome::Trap(future) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
                 });
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
             }
-            Err(_) if *fail != Label::NO_FAIL => {
+            NativeOutcome::Except(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 return Err(InterpError::Exception(
                     self.inject_erlang_bif_fault(*bif, &bif_args, exc),
                 ));
@@ -18183,27 +18193,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 store_register(*dst, result, self.process)?;
                 self.process.ip += 1;
             }
-            Ok(BifReturn::Trap(future)) => {
+            NativeOutcome::Trap(future) => {
                 return Err(InterpError::Trapped {
                     resume_ip: self.process.ip + 1,
                     future: DebugFuture(future),
                 });
             }
-            Ok(BifReturn::ApplyFunCall { cont }) => {
+            NativeOutcome::ApplyFunCall { cont } => {
                 return Err(InterpError::ApplyFunRequested {
                     closure_entry_ip: self.process.ip,
                     resume_ip: self.process.ip + 1,
                     cont: Box::new(cont),
                 });
             }
-            Err(_) if *fail != Label::NO_FAIL => {
+            NativeOutcome::Except(_) if *fail != Label::NO_FAIL => {
                 self.process.ip = resolve_label(&self.cur_module, *fail)?;
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 return Err(InterpError::Exception(
                     self.inject_erlang_bif_fault(*bif, &bif_args, exc),
                 ));
@@ -18524,22 +18534,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Try pure BIF table first.
         if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
             trace_dispatch("Bif0", module_name, func_name, 0, DispatchOutcome::Bif);
-            match self
-                .bif_table
-                .dispatch(bif_ref, &[])
-                .map_err(InterpError::Exception)?
-            {
-                BifReturn::Term(result) => {
+            match self.bif_table.dispatch(bif_ref, &[]) {
+                NativeOutcome::Return(result) => {
                     store_register(*dst, result, self.process)?;
                     self.process.ip += 1;
                 }
-                BifReturn::Trap(future) => {
+                NativeOutcome::Except(exc) => return Err(InterpError::Exception(exc)),
+                NativeOutcome::Trap(future) => {
                     return Err(InterpError::Trapped {
                         resume_ip: self.process.ip + 1,
                         future: DebugFuture(future),
                     });
                 }
-                BifReturn::ApplyFunCall { cont } => {
+                NativeOutcome::ApplyFunCall { cont } => {
                     return Err(InterpError::ApplyFunRequested {
                         closure_entry_ip: self.process.ip,
                         resume_ip: self.process.ip + 1,
@@ -18562,19 +18569,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .process_bif_table
                     .dispatch(idx, &self.process.pid, &[], ctx.table)
                 {
-                    Ok(BifReturn::Term(result)) => {
+                    NativeOutcome::Return(result) => {
                         drain_pending_pdict_writes(self.process, ctx);
                         store_register(*dst, result, self.process)?;
                         self.process.ip += 1;
                     }
-                    Ok(BifReturn::Trap(future)) => {
+                    NativeOutcome::Trap(future) => {
                         discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::Trapped {
                             resume_ip: self.process.ip + 1,
                             future: DebugFuture(future),
                         });
                     }
-                    Ok(BifReturn::ApplyFunCall { cont }) => {
+                    NativeOutcome::ApplyFunCall { cont } => {
                         discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::ApplyFunRequested {
                             closure_entry_ip: self.process.ip,
@@ -18582,7 +18589,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             cont: Box::new(cont),
                         });
                     }
-                    Err(exc) => {
+                    NativeOutcome::Except(exc) => {
                         discard_pending_pdict_writes(self.process, ctx);
                         return Err(InterpError::Exception(exc));
                     }
@@ -33776,10 +33783,10 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// A BIF body returning a constant; used to register a known-cost ext BIF.
-    fn bif_returns_ok(_args: &[Term]) -> Result<BifReturn, dreamvm_error::Exception> {
-        Ok(BifReturn::Term(Term::atom(
+    fn bif_returns_ok(_args: &[Term]) -> NativeOutcome {
+        NativeOutcome::Return(Term::atom(
             erly_symbols::Atom::from_utf8(b"ok").expect("atom"),
-        )))
+        ))
     }
 
     /// K3: a BIF's declared reduction cost is charged to `fcalls` on dispatch.
@@ -36888,8 +36895,8 @@ mod tests {
     /// NIF-intercepted BIF reached via a LOCAL call will hit. The future
     /// resolves to a sentinel integer so the test can confirm it survived the
     /// trap rather than being dropped.
-    fn trapping_test_bif(_args: &[Term]) -> Result<BifReturn, dreamvm_error::Exception> {
-        Ok(BifReturn::Trap(Box::pin(async { Ok(Term::from(4242i64)) })))
+    fn trapping_test_bif(_args: &[Term]) -> NativeOutcome {
+        NativeOutcome::Trap(Box::pin(async { Ok(Term::from(4242i64)) }))
     }
 
     /// A trap-returning BIF reached via the `-nifs([...])` LOCAL-call intercept

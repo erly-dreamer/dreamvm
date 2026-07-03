@@ -7513,7 +7513,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     #[test]
     fn pk_verify_5_empty_opts_matches_verify_4() {
         use crate::BifTable;
-        use dreamvm_error::BifReturn;
+        use dreamvm_error::NativeOutcome;
         let tbl = BifTable::new();
         let bif5 = tbl
             .lookup("public_key", "verify", 5)
@@ -7545,7 +7545,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
         // verify/5 with [] must also return true.
         let result5 = tbl.dispatch(bif5, &[msg, t_atom("sha256"), sig, pub_rec, Term::nil()]);
         match result5 {
-            Ok(BifReturn::Term(t)) => assert!(
+            Ok(NativeOutcome::Return(t)) => assert!(
                 matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
                 "verify/5 with [] must return true, got {t:?}"
             ),
@@ -7559,7 +7559,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
     #[test]
     fn pk_verify_5_pss_round_trips() {
         use crate::BifTable;
-        use dreamvm_error::BifReturn;
+        use dreamvm_error::NativeOutcome;
         let tbl = BifTable::new();
         let bif5 = tbl
             .lookup("public_key", "verify", 5)
@@ -7599,7 +7599,7 @@ IeKR5gqRdvA3/JfnD0SzTYAm42oyooPHSw==\n\
             ],
         );
         match result {
-            Ok(BifReturn::Term(t)) => assert!(
+            Ok(NativeOutcome::Return(t)) => assert!(
                 matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true"),
                 "PSS verify/5 must return true for valid signature, got {t:?}"
             ),

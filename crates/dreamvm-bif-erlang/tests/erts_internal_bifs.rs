@@ -51,7 +51,6 @@
 //! ```
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::BifReturn;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -97,11 +96,7 @@ fn call(
     let bif_ref = table
         .lookup(module, func, args.len() as u32)
         .unwrap_or_else(|| panic!("{module}:{func}/{} not registered in BifTable", args.len()));
-    table.dispatch(bif_ref, args).map(|br| match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("unexpected Trap from synchronous BIF"),
-        BifReturn::ApplyFunCall { .. } => unreachable!("unexpected ApplyFunCall"),
-    })
+    table.dispatch(bif_ref, args).into_sync_result()
 }
 
 fn ei_call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {

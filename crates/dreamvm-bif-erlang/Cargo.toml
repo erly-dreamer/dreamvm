@@ -91,6 +91,10 @@ toml = { workspace = true }
 name = "bif_dispatch"
 harness = false
 
+[[bench]]
+name = "nif1_b1_fast_entry"
+harness = false
+
 # The workspace default is `unsafe_code = "forbid"`. This crate needs a small
 # unsafe FFI block in `zlib_deflate_ffi.rs` for `zlib:deflateParams/3` mid-stream
 # continuity (a live libz-sys `z_stream`; no safe wrapper exists -- see the

@@ -94,15 +94,16 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn phash2_1(t: &Term) -> i64 {
-    let br = (find_bif("phash2", 1).func)(std::slice::from_ref(t)).expect("phash2/1 ok");
+    let br = (find_bif("phash2", 1).func)(std::slice::from_ref(t));
     let r = match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(e) => panic!("phash2 unexpectedly raised: {e:?}"),
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -114,15 +115,16 @@ fn phash2_1(t: &Term) -> i64 {
 
 fn phash2_2(t: &Term, range: i64) -> i64 {
     let args = [t.clone(), int(range)];
-    let br = (find_bif("phash2", 2).func)(&args).expect("phash2/2 ok");
+    let br = (find_bif("phash2", 2).func)(&args);
     let r = match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(e) => panic!("phash2 unexpectedly raised: {e:?}"),
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -402,13 +404,29 @@ fn phash2_2_range_reduction() {
 fn phash2_2_rejects_bad_range() {
     let t = int(1);
     // Range must be >= 1; 0 is badarg.
-    assert!((find_bif("phash2", 2).func)(&[t.clone(), int(0)]).is_err());
+    assert!(
+        (find_bif("phash2", 2).func)(&[t.clone(), int(0)])
+            .into_sync_result()
+            .is_err()
+    );
     // Negative range is badarg.
-    assert!((find_bif("phash2", 2).func)(&[t.clone(), int(-5)]).is_err());
+    assert!(
+        (find_bif("phash2", 2).func)(&[t.clone(), int(-5)])
+            .into_sync_result()
+            .is_err()
+    );
     // Range > 2^32 is badarg.
-    assert!((find_bif("phash2", 2).func)(&[t.clone(), int((1i64 << 32) + 1)]).is_err());
+    assert!(
+        (find_bif("phash2", 2).func)(&[t.clone(), int((1i64 << 32) + 1)])
+            .into_sync_result()
+            .is_err()
+    );
     // Non-integer range is badarg.
-    assert!((find_bif("phash2", 2).func)(&[t.clone(), atom_term("x")]).is_err());
+    assert!(
+        (find_bif("phash2", 2).func)(&[t.clone(), atom_term("x")])
+            .into_sync_result()
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -477,16 +495,16 @@ fn port_hashes_64bit_number() {
 // ---------------------------------------------------------------------------
 
 fn term_to_binary_bytes(t: &Term) -> Vec<u8> {
-    let br =
-        (find_bif("term_to_binary", 1).func)(std::slice::from_ref(t)).expect("term_to_binary/1 ok");
+    let br = (find_bif("term_to_binary", 1).func)(std::slice::from_ref(t));
     let r = match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(e) => panic!("phash2 unexpectedly raised: {e:?}"),
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -992,9 +1010,9 @@ fn b2t_decodes_otp_compressed_payload() {
 /// runtime uses, returning the COMPRESSED_EXT-framed bytes.
 fn dreamvm_etf_t2b_compressed(t: &Term) -> Vec<u8> {
     let opts = list_of(&[atom_term("compressed")]);
-    let br = (find_bif("term_to_binary", 2).func)(&[t.clone(), opts]).expect("t2b/2 ok");
+    let br = (find_bif("term_to_binary", 2).func)(&[t.clone(), opts]);
     match br {
-        dreamvm_error::BifReturn::Term(term) => match term.into_repr_owned() {
+        dreamvm_error::NativeOutcome::Return(term) => match term.into_repr_owned() {
             ReprOwned::Binary(bytes) => bytes,
             other => panic!("t2b/2 returned non-binary: {other:?}"),
         },
@@ -1010,9 +1028,9 @@ fn t2b_minor_version_matches_otp() {
     // OTP-29.0.1.
     let mk_opts = |v: i64| list_of(&[tuple(vec![atom_term("minor_version"), int(v)])]);
     let encode = |t: &Term, v: i64| -> Vec<u8> {
-        let br = (find_bif("term_to_binary", 2).func)(&[t.clone(), mk_opts(v)]).expect("t2b/2 ok");
+        let br = (find_bif("term_to_binary", 2).func)(&[t.clone(), mk_opts(v)]);
         match br {
-            dreamvm_error::BifReturn::Term(term) => match term.into_repr_owned() {
+            dreamvm_error::NativeOutcome::Return(term) => match term.into_repr_owned() {
                 ReprOwned::Binary(bytes) => bytes,
                 other => panic!("non-binary: {other:?}"),
             },

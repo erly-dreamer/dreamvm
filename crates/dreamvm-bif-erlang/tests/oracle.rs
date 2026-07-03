@@ -27,7 +27,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::Term;
 use dreamvm_test_harness::load_oracle;
 
@@ -146,7 +146,7 @@ fn bif_oracle_passes() {
 
         match (&result, &entry.expected_value, &entry.expected_exception) {
             // Normal return expected.
-            (Ok(BifReturn::Term(got)), Some(expected_str), None) => {
+            (NativeOutcome::Return(got), Some(expected_str), None) => {
                 let expected = parse_expected(expected_str);
                 assert_eq!(
                     *got,
@@ -160,21 +160,21 @@ fn bif_oracle_passes() {
                     got
                 );
             }
-            (Ok(BifReturn::Trap(_)), _, _) => {
+            (NativeOutcome::Trap(_), _, _) => {
                 unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 )
             }
-            (Ok(BifReturn::ApplyFunCall { .. }), _, _) => unreachable!("not an HO BIF"),
+            (NativeOutcome::ApplyFunCall { .. }, _, _) => unreachable!("not an HO BIF"),
 
             // Exception expected.
-            (Err(_), None, Some(_class_str)) => {
+            (NativeOutcome::Except(_), None, Some(_class_str)) => {
                 // The BIF raised an exception as expected. Class-level
                 // assertion is deferred to v0.2 (requires atom-term comparison).
             }
 
             // Mismatch: expected Ok but got Err.
-            (Err(e), Some(expected_str), None) => {
+            (NativeOutcome::Except(e), Some(expected_str), None) => {
                 panic!(
                     "oracle entry {:?}: erlang:{}/{}({}) -- expected value {:?} but got exception: {:?}",
                     entry.name,
@@ -187,7 +187,7 @@ fn bif_oracle_passes() {
             }
 
             // Mismatch: expected exception but got Ok.
-            (Ok(t), None, Some(class_str)) => {
+            (NativeOutcome::Return(t), None, Some(class_str)) => {
                 panic!(
                     "oracle entry {:?}: erlang:{}/{}({}) -- expected exception {:?} but got Ok({:?})",
                     entry.name,

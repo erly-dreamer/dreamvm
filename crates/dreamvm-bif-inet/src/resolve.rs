@@ -47,7 +47,7 @@
 
 use std::net::IpAddr;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 
 use crate::atoms::{
@@ -193,7 +193,7 @@ fn read_ints(elems: &[Term], max: i64) -> Option<Vec<i64>> {
 /// First address of `getaddrs/2`. OTP: `lib/kernel/src/inet.erl:2809` ->
 /// `getaddr_tm/3` -> `getaddrs_tm/3`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddr", arity = 2, cost = 30)]
-pub fn bif_getaddr_2(host: Term, family: Term) -> Result<BifReturn, Exception> {
+pub fn bif_getaddr_2(host: Term, family: Term) -> Result<NativeOutcome, Exception> {
     resolve_addrs(host, family, /* first_only = */ true)
 }
 
@@ -201,7 +201,7 @@ pub fn bif_getaddr_2(host: Term, family: Term) -> Result<BifReturn, Exception> {
 ///
 /// OTP: `lib/kernel/src/inet.erl:2856` -> `getaddrs_tm/3`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs", arity = 2, cost = 30)]
-pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<BifReturn, Exception> {
+pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<NativeOutcome, Exception> {
     resolve_addrs(host, family, /* first_only = */ false)
 }
 
@@ -219,7 +219,11 @@ pub fn bif_getaddrs_2(host: Term, family: Term) -> Result<BifReturn, Exception> 
 /// traps, neither honouring a BEAM-level deadline -- the same stance the
 /// non-`_tm` intercept takes). OTP: `lib/kernel/src/inet.erl:2827`.
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddr_tm", arity = 3, cost = 30)]
-pub fn bif_getaddr_tm_3(host: Term, family: Term, _timer: Term) -> Result<BifReturn, Exception> {
+pub fn bif_getaddr_tm_3(
+    host: Term,
+    family: Term,
+    _timer: Term,
+) -> Result<NativeOutcome, Exception> {
     resolve_addrs(host, family, /* first_only = */ true)
 }
 
@@ -231,11 +235,15 @@ pub fn bif_getaddr_tm_3(host: Term, family: Term, _timer: Term) -> Result<BifRet
 /// to a literal IP reaches. See `getaddr_tm/3` for the `Timer`-drop rationale.
 /// OTP: `lib/kernel/src/inet.erl:3702` (`getaddrs_tm/3`).
 #[dreamvm_bif_macro::bif(module = "inet", name = "getaddrs_tm", arity = 3, cost = 30)]
-pub fn bif_getaddrs_tm_3(host: Term, family: Term, _timer: Term) -> Result<BifReturn, Exception> {
+pub fn bif_getaddrs_tm_3(
+    host: Term,
+    family: Term,
+    _timer: Term,
+) -> Result<NativeOutcome, Exception> {
     resolve_addrs(host, family, /* first_only = */ false)
 }
 
-fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<BifReturn, Exception> {
+fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<NativeOutcome, Exception> {
     let want_v6 = family_wants_v6(&family);
     match classify_host(&host) {
         // A valid IP-address tuple: only "syntactic" validation + family check
@@ -322,10 +330,10 @@ fn addrs_ok(addrs: &[IpAddr], first_only: bool) -> Term {
     }
 }
 
-/// Wrap an already-computed term as a `BifReturn` (no I/O). Used for the
+/// Wrap an already-computed term as a `NativeOutcome` (no I/O). Used for the
 /// validation arms so they return without trapping.
-fn wrap(term: Term) -> Result<BifReturn, Exception> {
-    Ok(BifReturn::Term(term))
+fn wrap(term: Term) -> Result<NativeOutcome, Exception> {
+    Ok(NativeOutcome::Return(term))
 }
 
 // ---------------------------------------------------------------------------
@@ -338,7 +346,7 @@ fn wrap(term: Term) -> Result<BifReturn, Exception> {
 /// `inet_gethost_native:gethostbyaddr/1`. See the module doc for the reverse
 /// resolution scope.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 1, cost = 30)]
-pub fn bif_gethostbyaddr_1(address: Term) -> Result<BifReturn, Exception> {
+pub fn bif_gethostbyaddr_1(address: Term) -> Result<NativeOutcome, Exception> {
     gethostbyaddr_impl(address)
 }
 
@@ -347,7 +355,7 @@ pub fn bif_gethostbyaddr_1(address: Term) -> Result<BifReturn, Exception> {
 /// DREAM's reverse path is local (hosts file / loopback), so the timeout never
 /// fires; it is accepted and ignored, matching OTP for the cases resolved here.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr", arity = 2, cost = 30)]
-pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<BifReturn, Exception> {
+pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<NativeOutcome, Exception> {
     gethostbyaddr_impl(address)
 }
 
@@ -358,11 +366,11 @@ pub fn bif_gethostbyaddr_2(address: Term, _timeout: Term) -> Result<BifReturn, E
 /// without this intercept it crashes `inet_gethost_native` for every argument.
 /// The `Timer` is dropped (DREAM's reverse path is local). See the module doc.
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyaddr_tm", arity = 2, cost = 30)]
-pub fn bif_gethostbyaddr_tm_2(address: Term, _timer: Term) -> Result<BifReturn, Exception> {
+pub fn bif_gethostbyaddr_tm_2(address: Term, _timer: Term) -> Result<NativeOutcome, Exception> {
     gethostbyaddr_impl(address)
 }
 
-fn gethostbyaddr_impl(address: Term) -> Result<BifReturn, Exception> {
+fn gethostbyaddr_impl(address: Term) -> Result<NativeOutcome, Exception> {
     // The Address is an ip_address() tuple or a string/binary IP literal.
     // A non-address (bad tuple, garbage string, non-list) -> {error,einval},
     // matching OTP (a malformed reverse argument fails the IP parse).
@@ -530,15 +538,15 @@ mod tests {
     //! true differential against C BEAM; the resolver arms exercise loopback
     //! and the hosts file, which are deterministic on a box with the standard
     //! `/etc/hosts` `127.0.0.1 localhost` entry.
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
 
     use super::*;
 
-    /// Drive an async-or-sync BifReturn to its Term (off-slot path returns
+    /// Drive an async-or-sync NativeOutcome to its Term (off-slot path returns
     /// `Term` directly; see `trap::trap_io`).
-    fn term_of(r: Result<BifReturn, Exception>) -> Term {
+    fn term_of(r: Result<NativeOutcome, Exception>) -> Term {
         match r.expect("bif ok") {
-            BifReturn::Term(t) => t,
+            NativeOutcome::Return(t) => t,
             other => panic!("expected an immediate term, got {other:?}"),
         }
     }

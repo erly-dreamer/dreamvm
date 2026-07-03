@@ -32,7 +32,7 @@
 //!             `lib/crypto/c_src/pkey.c:get_pkey_crypt_options`.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
 
@@ -64,10 +64,10 @@ fn list2(a: Term, b: Term) -> Term {
     cons(a, cons(b, nil()))
 }
 
-fn unwrap_ok(r: Result<BifReturn, dreamvm_error::Exception>, ctx: &str) -> Term {
+fn unwrap_ok(r: Result<NativeOutcome, dreamvm_error::Exception>, ctx: &str) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
-        Ok(_) => panic!("{ctx}: unexpected non-Term BifReturn"),
+        Ok(NativeOutcome::Return(t)) => t,
+        Ok(_) => panic!("{ctx}: unexpected non-Term NativeOutcome"),
         Err(e) => panic!("{ctx}: exception {:?}", e.value),
     }
 }
@@ -513,7 +513,7 @@ fn ed25519_rfc8032_test1_kat() {
             list2(bin_term(secret), atom_term("ed25519")),
         ],
     ) {
-        Ok(BifReturn::Term(t)) => match t.into_repr_owned() {
+        Ok(NativeOutcome::Return(t)) => match t.into_repr_owned() {
             ReprOwned::Binary(b) => b,
             other => panic!("sign returned non-binary: {other:?}"),
         },
@@ -536,7 +536,7 @@ fn ed25519_rfc8032_test1_kat() {
             list2(bin_term(pub_key), atom_term("ed25519")),
         ],
     ) {
-        Ok(BifReturn::Term(t)) => {
+        Ok(NativeOutcome::Return(t)) => {
             matches!(t.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "true")
         }
         Ok(_) => panic!("verify trapped"),
@@ -572,7 +572,7 @@ fn ed25519_rfc8032_test3_kat() {
             list2(bin_term(secret), atom_term("ed25519")),
         ],
     ) {
-        Ok(BifReturn::Term(t)) => match t.into_repr_owned() {
+        Ok(NativeOutcome::Return(t)) => match t.into_repr_owned() {
             ReprOwned::Binary(b) => b,
             other => panic!("sign returned non-binary: {other:?}"),
         },
@@ -595,7 +595,7 @@ fn ed25519_rfc8032_test3_kat() {
             list2(bin_term(pub_key), atom_term("ed25519")),
         ],
     ) {
-        Ok(BifReturn::Term(t)) => {
+        Ok(NativeOutcome::Return(t)) => {
             matches!(t.into_repr_owned(), ReprOwned::Atom(a) if a.atom().as_str() == "true")
         }
         Ok(_) => panic!("verify trapped"),

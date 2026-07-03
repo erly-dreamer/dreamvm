@@ -5,17 +5,18 @@
 
 use std::sync::Arc;
 
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_persistent_term::dispatch::dispatch as pt_dispatch;
 use dreamvm_persistent_term::{BifTable, PersistentTermTable};
 use dreamvm_term::{ReprView, Term};
 use dreamvm_test_harness::{OracleProvenance, load_oracle, parse_term_notation};
 
-fn expect_term(br: BifReturn) -> Term {
+fn expect_term(br: NativeOutcome) -> Term {
     match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("unexpected Trap"),
-        BifReturn::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+        NativeOutcome::Trap(_) => unreachable!("unexpected Trap"),
+        NativeOutcome::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
     }
 }
 
@@ -51,9 +52,13 @@ fn call(
     function: &str,
     arity: u32,
     args: &[Term],
-) -> Result<BifReturn, dreamvm_error::Exception> {
-    pt_dispatch("persistent_term", function, arity, args, table)
+) -> Result<NativeOutcome, dreamvm_error::Exception> {
+    match pt_dispatch("persistent_term", function, arity, args, table)
         .unwrap_or_else(|| panic!("persistent_term:{function}/{arity} not handled"))
+    {
+        NativeOutcome::Except(e) => Err(e),
+        other => Ok(other),
+    }
 }
 
 fn dispatch_by_tag(
@@ -64,7 +69,7 @@ fn dispatch_by_tag(
     let m = entry.function.as_str();
     let a = entry.arity;
 
-    let result: Result<BifReturn, _> = match tag {
+    let result: Result<NativeOutcome, _> = match tag {
         "put_new_key" => {
             let _ = call(table, "erase", 1, &[atom("oracle_put_key")]);
             call(table, m, a, &[atom("oracle_put_key"), int(42)])
@@ -464,7 +469,7 @@ fn no_ctx_dispatch(
     function: &str,
     arity: u32,
     args: &[Term],
-) -> Result<BifReturn, dreamvm_error::Exception> {
+) -> Result<NativeOutcome, dreamvm_error::Exception> {
     let bif_ref = table
         .lookup("persistent_term", function, arity)
         .unwrap_or_else(|| panic!("persistent_term:{function}/{arity} not found in BifTable"));

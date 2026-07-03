@@ -30,7 +30,7 @@
 //! `encode_ber_tlv` (line 1276).
 
 use dreamvm_bif_asn1::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -164,13 +164,16 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 )
             });
             let result = match result_br {
-                BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => {
+                NativeOutcome::Return(t) => t,
+                NativeOutcome::Except(_) => {
+                    unreachable!("Except is surfaced via the outer Err, not this arm")
+                }
+                NativeOutcome::Trap(_) => {
                     unreachable!(
                         "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                     )
                 }
-                BifReturn::ApplyFunCall { .. } => {
+                NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
                 }
             };
@@ -272,11 +275,14 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                     panic!("oracle entry {:?}: decode failed: {:?}", entry.name, e)
                 });
             let decoded = match decoded_br {
-                BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => unreachable!(
+                NativeOutcome::Return(t) => t,
+                NativeOutcome::Except(_) => {
+                    unreachable!("Except is surfaced via the outer Err, not this arm")
+                }
+                NativeOutcome::Trap(_) => unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 ),
-                BifReturn::ApplyFunCall { .. } => {
+                NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
                 }
             };
@@ -290,11 +296,14 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 panic!("oracle entry {:?}: encode failed: {:?}", entry.name, e)
             });
             let encoded = match encoded_br {
-                BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => unreachable!(
+                NativeOutcome::Return(t) => t,
+                NativeOutcome::Except(_) => {
+                    unreachable!("Except is surfaced via the outer Err, not this arm")
+                }
+                NativeOutcome::Trap(_) => unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 ),
-                BifReturn::ApplyFunCall { .. } => {
+                NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
                 }
             };
@@ -331,11 +340,14 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 )
             });
             let result = match result_br {
-                BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => unreachable!(
+                NativeOutcome::Return(t) => t,
+                NativeOutcome::Except(_) => {
+                    unreachable!("Except is surfaced via the outer Err, not this arm")
+                }
+                NativeOutcome::Trap(_) => unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 ),
-                BifReturn::ApplyFunCall { .. } => {
+                NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
                 }
             };
@@ -488,11 +500,14 @@ fn run_entry(table: &BifTable, entry: &BerOracleEntry) {
                 )
             });
             let result = match result_br {
-                BifReturn::Term(t) => t,
-                BifReturn::Trap(_) => unreachable!(
+                NativeOutcome::Return(t) => t,
+                NativeOutcome::Except(_) => {
+                    unreachable!("Except is surfaced via the outer Err, not this arm")
+                }
+                NativeOutcome::Trap(_) => unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 ),
-                BifReturn::ApplyFunCall { .. } => {
+                NativeOutcome::ApplyFunCall { .. } => {
                     unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
                 }
             };

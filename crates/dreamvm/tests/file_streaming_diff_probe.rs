@@ -133,7 +133,7 @@ fn compile(erlc: &Path, dir: &Path, name: &str, src: &str) {
 /// Wall-clock budget for parking on an in-flight async-I/O trap before
 /// declaring a genuine deadlock. The `file:*` ops route through
 /// `file_io_server`, which calls `prim_file:*` BIFs that return
-/// `BifReturn::Trap(future)` backed by `tokio::spawn_blocking` (sync,
+/// `NativeOutcome::Trap(future)` backed by `tokio::spawn_blocking` (sync,
 /// datasync, pread, pwrite, ...). On a local SSD those complete in
 /// microseconds, but under heavy CPU contention the blocking thread can
 /// take many milliseconds to be scheduled, so the budget is generous.
@@ -142,7 +142,7 @@ const TRAP_PARK_BUDGET_MS: u64 = 30_000;
 fn drive_to_exit(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Result<Term, String> {
     // A `Drained` slot means no process is currently runnable. That is a
     // deadlock ONLY when nothing is pending. A process parked in
-    // `TrapWaiting` on a `BifReturn::Trap` file-I/O future drains too: its
+    // `TrapWaiting` on a `NativeOutcome::Trap` file-I/O future drains too: its
     // trap runs on a tokio blocking thread and `resume_completed_traps`
     // (fired at the top of the next `run_one`) wakes it once the result
     // lands. Under CPU saturation that blocking thread may not be scheduled

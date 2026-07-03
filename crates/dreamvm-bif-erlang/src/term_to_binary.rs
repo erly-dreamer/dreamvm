@@ -1009,6 +1009,7 @@ mod tests {
 
         let err = table
             .dispatch(bif, &[term, opts])
+            .into_sync_result()
             .expect_err("bad second argument must raise badarg");
 
         assert_eq!(err.value, atom("badarg"));

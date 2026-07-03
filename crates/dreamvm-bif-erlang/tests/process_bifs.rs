@@ -54,17 +54,7 @@ fn dispatch(
         .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
     bif_table
         .dispatch(idx, caller, args, table)
-        .map(|br| match br {
-            dreamvm_error::BifReturn::Term(t) => t,
-            dreamvm_error::BifReturn::Trap(_) => {
-                unreachable!(
-                    "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-                )
-            }
-            dreamvm_error::BifReturn::ApplyFunCall { .. } => {
-                unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-            }
-        })
+        .into_sync_result()
 }
 
 // ---------------------------------------------------------------------------
@@ -2547,7 +2537,12 @@ fn dispatch_allow_trap(
     let idx = bif_table
         .lookup(module, func, arity)
         .unwrap_or_else(|| panic!("BIF {module}:{func}/{arity} not found in ProcessBifTable"));
-    bif_table.dispatch(idx, caller, args, table).map(|_| ())
+    // Trap is a legitimate success here (async I/O parks); only a raised
+    // exception is an error.
+    match bif_table.dispatch(idx, caller, args, table) {
+        dreamvm_error::NativeOutcome::Except(e) => Err(e),
+        _ => Ok(()),
+    }
 }
 
 fn set_group_leader(table: &ProcessBifTable, pt: &mut ProcessTable, who: &Pid, leader: &Pid) {
@@ -2684,11 +2679,9 @@ fn io_put_chars_1_self_group_leader_fast_paths_to_stdout() {
     let idx = table
         .lookup("io", "put_chars", 1)
         .expect("io:put_chars/1 registered");
-    let ret = table
-        .dispatch(idx, &caller, &[chars], &mut pt)
-        .expect("io:put_chars/1 must not raise on the stdout fast path");
+    let ret = table.dispatch(idx, &caller, &[chars], &mut pt);
     match ret {
-        dreamvm_error::BifReturn::Term(t) => assert!(
+        dreamvm_error::NativeOutcome::Return(t) => assert!(
             matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "stdout fast path returns ok"
         ),

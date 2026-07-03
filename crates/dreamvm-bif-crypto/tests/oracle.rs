@@ -23,7 +23,7 @@
 //! citations.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -75,18 +75,19 @@ struct CryptoEntry {
 // ---------------------------------------------------------------------------
 
 /// Decode a hex string to bytes. Empty string -> empty vec.
-/// Convert a `Result<BifReturn, Exception>` to `Result<Term, Exception>`.
+/// Convert a `Result<NativeOutcome, Exception>` to `Result<Term, Exception>`.
 ///
-/// crypto BIFs are synchronous-only; `BifReturn::Trap` is unreachable here.
+/// crypto BIFs are synchronous-only; `NativeOutcome::Trap` is unreachable here.
 fn unwrap_bif_return(
-    r: Result<BifReturn, dreamvm_error::Exception>,
+    r: Result<NativeOutcome, dreamvm_error::Exception>,
 ) -> Result<Term, dreamvm_error::Exception> {
     r.map(|br| match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!(
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => unreachable!("Except is surfaced via the outer Err"),
+        NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     })
@@ -1640,7 +1641,7 @@ fn string_list(s: &str) -> Term {
 
 /// Extract the reason atom string from an expected-error result. Panics if the
 /// result is `Ok` or the reason is not an atom -- both are test failures.
-fn error_reason(result: &Result<BifReturn, dreamvm_error::Exception>) -> String {
+fn error_reason(result: &Result<NativeOutcome, dreamvm_error::Exception>) -> String {
     match result {
         Ok(br) => panic!("expected an exception, got Ok({br:?})"),
         Err(exc) => match exc.value.view() {
@@ -1662,16 +1663,18 @@ fn load_oracle() -> CryptoOracleFile {
 }
 
 fn check_result(
-    result: &Result<BifReturn, dreamvm_error::Exception>,
+    result: &Result<NativeOutcome, dreamvm_error::Exception>,
     entry: &CryptoEntry,
     bif_name: &str,
 ) {
     let term_result: Result<&Term, &dreamvm_error::Exception> = match result {
-        Ok(BifReturn::Term(t)) => Ok(t),
-        Ok(BifReturn::Trap(_)) => unreachable!(
+        Ok(NativeOutcome::Return(t)) => Ok(t),
+        Ok(NativeOutcome::Except(e)) => Err(e),
+        Ok(NativeOutcome::AwaitMailbox(_)) => unreachable!("AwaitMailbox is reserved (v0.8)"),
+        Ok(NativeOutcome::Trap(_)) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
-        Ok(BifReturn::ApplyFunCall { .. }) => {
+        Ok(NativeOutcome::ApplyFunCall { .. }) => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
         Err(e) => Err(e),

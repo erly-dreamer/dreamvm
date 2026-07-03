@@ -38,7 +38,7 @@
 //!
 //! `sendfile(2)` can block for arbitrarily long (e.g. large files, slow
 //! clients). To avoid wedging the scheduler thread, the body spawns the I/O
-//! work as a tokio task and returns `BifReturn::Trap(future)`. The scheduler
+//! work as a tokio task and returns `NativeOutcome::Trap(future)`. The scheduler
 //! resumes the process when the join handle resolves. This mirrors the trap
 //! pattern in `dreamvm-bif-inet::trap` (K1).
 //!
@@ -54,7 +54,7 @@
 use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
@@ -77,12 +77,12 @@ pub(crate) fn sendfile(
     headers: &Term,
     trailers: &Term,
     _flags: &Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // OTP prim_file.erl:438: the clause with non-empty Headers / Trailers /
     // Flags returns {error, enotsup}. The supported clause requires `[], [], _`
     // for those three. We follow the same guard here.
     if !is_nil(headers) || !is_nil(trailers) {
-        return Ok(BifReturn::Term(error_term(atom_enotsup())));
+        return Ok(NativeOutcome::Return(error_term(atom_enotsup())));
     }
 
     // Extract the file handle.
@@ -99,7 +99,7 @@ pub(crate) fn sendfile(
             .lock()
             .expect("PrimFileHandle mutex poisoned in sendfile");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_ebadf()))),
+            None => return Ok(NativeOutcome::Return(error_term(atom_ebadf()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -119,13 +119,13 @@ pub(crate) fn sendfile(
     // transfer-length count bounded by the file (and by addressable memory), so
     // it stays Int-only -- a >1 EB byte count is not a real value.
     let ReprView::Int(bytes_n) = bytes_term.view() else {
-        return Ok(BifReturn::Term(error_term(atom_badarg())));
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
     };
     let Some(offset) = crate::unsigned_offset_arg(offset_term) else {
-        return Ok(BifReturn::Term(error_term(atom_badarg())));
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
     };
     if bytes_n < 0 {
-        return Ok(BifReturn::Term(error_term(atom_badarg())));
+        return Ok(NativeOutcome::Return(error_term(atom_badarg())));
     }
     // Bytes = 0 is OTP's whole-file sentinel (`prim_inet.erl:767`); there is no
     // `infinity` shorthand -- a non-integer Bytes is rejected above.
@@ -140,16 +140,16 @@ pub(crate) fn sendfile(
 // Async dispatch (mirrors trap_io in dreamvm-bif-inet::trap)
 // ---------------------------------------------------------------------------
 
-/// Spawn the sendfile I/O work as a tokio task and return `BifReturn::Trap`.
+/// Spawn the sendfile I/O work as a tokio task and return `NativeOutcome::Trap`.
 ///
 /// Off-slot path (unit tests): drives synchronously via `block_on` and
-/// returns `BifReturn::Term`. Mirrors `dreamvm_bif_inet::trap::trap_io`.
+/// returns `NativeOutcome::Return`. Mirrors `dreamvm_bif_inet::trap::trap_io`.
 fn trap_io_sendfile(
     file: std::fs::File,
     socket_fd: Arc<OwnedFd>,
     offset: u64,
     byte_count: u64,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(h) => h,
         Err(_) => return Err(Exception::badarg_no_interner()),
@@ -169,10 +169,10 @@ fn trap_io_sendfile(
             }
         });
         tracing::trace!(target: "dreamvm_bif_file::sendfile", "sendfile_trap_armed");
-        Ok(BifReturn::Trap(trap))
+        Ok(NativeOutcome::Trap(trap))
     } else {
         // Off-slot (unit tests): drive synchronously.
-        Ok(BifReturn::Term(handle.block_on(fut)))
+        Ok(NativeOutcome::Return(handle.block_on(fut)))
     }
 }
 

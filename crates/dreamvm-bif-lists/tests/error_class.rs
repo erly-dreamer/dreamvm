@@ -46,7 +46,7 @@ fn call(f: &str, args: &[Term]) -> Result<Term, Exception> {
         .lookup("lists", f, args.len() as u32)
         .unwrap_or_else(|| panic!("lists:{}/{} not in BifTable", f, args.len()));
     table.dispatch(bif, args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::NativeOutcome::Return(t) => t,
         _ => panic!("unexpected non-term BIF return"),
     })
 }

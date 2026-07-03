@@ -37,7 +37,7 @@
 //! ADR 0008.
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -138,15 +138,10 @@ fn build_options(entry: &ReEntry) -> Term {
     list(opts)
 }
 
-fn unwrap_bif_return(r: Result<BifReturn, dreamvm_error::Exception>) -> Term {
+fn unwrap_bif_return(r: NativeOutcome) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
-        Ok(other) => panic!("re:run/3 is synchronous; unexpected BifReturn: {other:?}"),
-        Err(e) => panic!(
-            "expected Ok but got exception: class={} reason={:?}",
-            e.class.as_str(),
-            e.value
-        ),
+        NativeOutcome::Return(t) => t,
+        other => panic!("re:run/3 is synchronous; unexpected NativeOutcome: {other:?}"),
     }
 }
 

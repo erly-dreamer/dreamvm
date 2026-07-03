@@ -29,7 +29,7 @@
 //! See ADR 0008 for the oracle curation policy.
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -90,20 +90,18 @@ fn binary_term(bytes: Vec<u8>) -> Term {
     Term::binary(bytes)
 }
 
-fn unwrap_bif_return(r: Result<BifReturn, dreamvm_error::Exception>) -> Term {
+fn unwrap_bif_return(r: NativeOutcome) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
-        Ok(BifReturn::Trap(_)) => {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => {
+            unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        NativeOutcome::Trap(_) => {
             unreachable!("zlib BIFs are synchronous; Trap is impossible here")
         }
-        Ok(BifReturn::ApplyFunCall { .. }) => {
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
-        Err(e) => panic!(
-            "expected Ok but got exception: class={} reason={:?}",
-            e.class.as_str(),
-            e.value
-        ),
     }
 }
 
@@ -684,12 +682,7 @@ fn atom_term(s: &str) -> Term {
 ///
 /// `expected` is a string of the form "class:reason_atom"
 /// (e.g. "error:data_error").
-fn assert_err_matches(
-    result: Result<BifReturn, dreamvm_error::Exception>,
-    expected: &str,
-    entry_name: &str,
-    bif_name: &str,
-) {
+fn assert_err_matches(result: NativeOutcome, expected: &str, entry_name: &str, bif_name: &str) {
     let (expected_class, expected_reason) = expected.split_once(':').unwrap_or_else(|| {
         panic!(
             "entry {entry_name:?}: malformed expected_exception {expected:?}; \
@@ -698,7 +691,7 @@ fn assert_err_matches(
     });
 
     match result {
-        Err(exc) => {
+        NativeOutcome::Except(exc) => {
             assert_eq!(
                 exc.class.as_str(),
                 expected_class,
@@ -719,7 +712,7 @@ fn assert_err_matches(
                 }
             }
         }
-        Ok(br) => panic!(
+        br => panic!(
             "entry {entry_name:?}: {bif_name} expected exception {expected:?} but succeeded: {br:?}"
         ),
     }

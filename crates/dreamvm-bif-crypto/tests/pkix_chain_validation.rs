@@ -90,7 +90,7 @@
 //! `leaf_tampered_vs_int=false`.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -131,7 +131,7 @@ fn verify5(tbl: &BifTable, args: &[Term]) -> Result<bool, Term> {
         .lookup("crypto", "verify", 5)
         .expect("crypto:verify/5 registered");
     match tbl.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => match t.view() {
+        Ok(NativeOutcome::Return(t)) => match t.view() {
             ReprView::Atom(a) if a.atom().as_str() == "true" => Ok(true),
             ReprView::Atom(a) if a.atom().as_str() == "false" => Ok(false),
             other => panic!("crypto:verify/5 returned non-boolean: {other:?}"),
@@ -195,7 +195,7 @@ fn pem_decode_chain_yields_three_certificate_entries() {
         .lookup("public_key", "pem_decode", 1)
         .expect("public_key:pem_decode/1 registered");
     let entries = match tbl.dispatch(bif, &[bin(pem)]) {
-        Ok(BifReturn::Term(t)) => list_to_vec(&t),
+        Ok(NativeOutcome::Return(t)) => list_to_vec(&t),
         other => panic!("pem_decode/1 must return a list, got {other:?}"),
     };
     assert_eq!(entries.len(), 3, "chain PEM has root + intermediate + leaf");

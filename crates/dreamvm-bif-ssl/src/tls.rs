@@ -49,7 +49,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::Resource;
@@ -2176,7 +2176,7 @@ fn sockname_term(addr: SocketAddr) -> Term {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:transport_accept/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "transport_accept", arity = 1, cost = 100)]
-pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match listener_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
@@ -2194,7 +2194,7 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exceptio
     // on a tokio worker thread; it seeds the new socket's owner for the sweep.
     let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap via BifReturn::Trap (the TCP accept + TLS handshake is the
+    // K1: trap via NativeOutcome::Trap (the TCP accept + TLS handshake is the
     // multi-round-trip wait that would otherwise wedge the scheduler). The
     // driver task registers the new TLS socket + builds the result on
     // completion. Shares the inet trap helper.
@@ -2245,7 +2245,7 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<BifReturn, Exceptio
 pub fn bif_transport_accept_2(
     listener_term: Term,
     timeout_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     bif_accept_2_inner(listener_term, timeout_term)
 }
 
@@ -2366,7 +2366,7 @@ fn apply_handshake_opts(socket_term: &Term, opts_term: &Term) -> Result<(), Exce
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/1`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 1, cost = 100)]
-pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     bif_transport_accept_1_inner(listener_term)
 }
 
@@ -2377,7 +2377,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
 ///
 /// OTP: `lib/ssl/src/ssl.erl:accept/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "accept", arity = 2, cost = 100)]
-pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOutcome, Exception> {
     let timeout_ms: Option<u64> = match timeout_term.view() {
         ReprView::Int(n) if n >= 0 => Some(n as u64),
         ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
@@ -2400,7 +2400,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
     // Capture the accepting pid on the scheduler slot (see transport_accept/1).
     let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap via BifReturn::Trap (timeout applied inside the driver future).
+    // K1: trap via NativeOutcome::Trap (timeout applied inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
             None => tls_listener_accept(&cell, &acceptor).await,
@@ -2452,7 +2452,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
 ///
 /// OTP: `lib/ssl/src/ssl.erl:send/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "send", arity = 2, cost = 20)]
-pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
@@ -2487,7 +2487,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Excep
 ///
 /// OTP: `lib/ssl/src/ssl.erl:recv/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "recv", arity = 2, cost = 25)]
-pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome, Exception> {
     let length: usize = match length_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(function_clause()),
@@ -2533,7 +2533,7 @@ pub fn bif_recv_3(
     socket_term: Term,
     length_term: Term,
     timeout_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let length: usize = match length_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(function_clause()),
@@ -2594,7 +2594,7 @@ pub fn bif_recv_3(
 /// without the gen_statem process model. That replication is a v0.5 deferral;
 /// at v0.4 close always returns `ok`. OTP: `lib/ssl/src/ssl.erl:2596-2604`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 1, cost = 10)]
-pub fn bif_close_1(socket_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_close_1(socket_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(function_clause()),
@@ -2672,7 +2672,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<BifReturn, Exception> {
     // Unknown / already-closed handles return ok at v0.4 (best-effort close).
     // OTP can return {error, Reason} from the transport/gen_statem close paths;
     // replicating that is a v0.5 deferral (see the doc comment above).
-    Ok(BifReturn::Term(Term::atom(atom_ok())))
+    Ok(NativeOutcome::Return(Term::atom(atom_ok())))
 }
 
 // ---------------------------------------------------------------------------
@@ -2699,7 +2699,7 @@ pub fn bif_close_1(socket_term: Term) -> Result<BifReturn, Exception> {
 /// OTP: `lib/ssl/src/ssl.erl:close/2`, `ssl_gen_statem:close/2`,
 ///      `ssl_gen_statem:downgrade/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "close", arity = 2, cost = 10)]
-pub fn bif_close_2(socket_term: Term, how_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_close_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome, Exception> {
     // Validate the first argument: must be a resource.
     if !matches!(socket_term.view(), ReprView::Resource(_)) {
         return Err(function_clause());
@@ -2712,7 +2712,9 @@ pub fn bif_close_2(socket_term: Term, how_term: Term) -> Result<BifReturn, Excep
         && elems.len() == 2
         && matches!(elems[0].view(), ReprView::Pid(_))
     {
-        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_notsup()))));
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_notsup()),
+        )));
     }
 
     // Timeout form: `infinity` or non-neg integer.  DREAM ignores the drain
@@ -2755,7 +2757,7 @@ pub fn bif_close_2(socket_term: Term, how_term: Term) -> Result<BifReturn, Excep
 /// OTP: `lib/ssl/src/ssl.erl:shutdown/2` (lines 3392-3408) ->
 /// `ssl_gen_statem:shutdown/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "shutdown", arity = 2, cost = 10)]
-pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<NativeOutcome, Exception> {
     // Validate `How` up front: an unrecognised atom has no matching OTP clause
     // and raises function_clause regardless of the socket kind.
     let how = match how_term.view() {
@@ -2786,7 +2788,7 @@ pub fn bif_shutdown_2(socket_term: Term, how_term: Term) -> Result<BifReturn, Ex
 
     // Listening socket: OTP's listener_config clause -> {error, enotconn}.
     if lookup_tls_listener(&rref).is_some() {
-        return Ok(BifReturn::Term(error_tuple(atom_term("enotconn"))));
+        return Ok(NativeOutcome::Return(error_tuple(atom_term("enotconn"))));
     }
 
     // A resource that is neither a live socket nor a listener (already closed,
@@ -3012,7 +3014,7 @@ pub fn bif_connect_3(
     host_term: Term,
     port_term: Term,
     opts_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     bif_connect_inner(host_term, port_term, opts_term, None)
 }
 
@@ -3025,7 +3027,7 @@ pub fn bif_connect_4(
     port_term: Term,
     opts_term: Term,
     timeout_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let timeout_ms: Option<u64> = match timeout_term.view() {
         ReprView::Int(n) if n >= 0 => Some(n as u64),
         ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
@@ -3039,7 +3041,7 @@ fn bif_connect_inner(
     port_term: Term,
     opts_term: Term,
     timeout_ms: Option<u64>,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let port: u16 = match port_term.view() {
         ReprView::Int(n) if (1..=65535).contains(&n) => n as u16,
         _ => return Err(function_clause()),
@@ -3060,7 +3062,7 @@ fn bif_connect_inner(
     // matching the server-side `verify_fun` + `sni_fun` precedent.
     // OTP: `{verify_fun, {Fun, State}}`, `lib/ssl/src/ssl.erl` `verify_fun`.
     if opt_key_present(&opts_term, "verify_fun") {
-        return Ok(BifReturn::Term(options_error(Term::atom(
+        return Ok(NativeOutcome::Return(options_error(Term::atom(
             erly_symbols::Atom::from_utf8(b"verify_fun").expect("static atom"),
         ))));
     }
@@ -3082,7 +3084,7 @@ fn bif_connect_inner(
             match parse_active_entry(head) {
                 Ok(Some(mode)) => active = Some(mode),
                 Ok(None) => {}
-                Err(err_term) => return Ok(BifReturn::Term(err_term)),
+                Err(err_term) => return Ok(NativeOutcome::Return(err_term)),
             }
             cur = tail;
         }
@@ -4435,7 +4437,7 @@ pub fn bif_filter_cipher_suites_2_inner(
 /// Uses the synchronous `apply_fun` path (same as `lists:sort/2`). The
 /// filter funs are expected to be tiny boolean closures; any fun that parks
 /// on a receive will trip the `apply_fun` fault. The trap-conversion sweep
-/// (`apply_fun -> BifReturn::Trap`) is deferred; it will pick this up when
+/// (`apply_fun -> NativeOutcome::Trap`) is deferred; it will pick this up when
 /// that substrate lands.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:filter_cipher_suites/2`,
@@ -6024,8 +6026,7 @@ pub fn bif_controlling_process_2(socket_term: Term, pid_term: Term) -> Result<Te
 /// Mirrors `dreamvm_bif_erlang::ProcessBifFn`. Dispatcher: `dreamvm-interp`
 /// must load `ssl::PROCESS_BIF_REGISTRY` the same way it loads
 /// `dreamvm_bif_erlang::PROCESS_BIF_REGISTRY` to enable the flush path.
-pub type ProcessBifFn =
-    fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<BifReturn, Exception>;
+pub type ProcessBifFn = fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome;
 
 /// Entry in the ssl process-context BIF registry.
 pub struct ProcessBifEntry {
@@ -6060,10 +6061,12 @@ fn shim_controlling_process_2(
     caller: &Pid,
     args: &[Term],
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> NativeOutcome {
     debug_assert_eq!(args.len(), 2);
-    bif_controlling_process_2_proc_inner(caller, args[0].clone(), args[1].clone(), table)
-        .map(BifReturn::Term)
+    match bif_controlling_process_2_proc_inner(caller, args[0].clone(), args[1].clone(), table) {
+        Ok(t) => NativeOutcome::Return(t),
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 /// `ssl:controlling_process/2` with full mailbox flush.
@@ -6652,31 +6655,32 @@ mod tests {
     use std::io::Write;
     use std::sync::OnceLock;
 
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
 
     use rcgen::generate_simple_self_signed;
 
     use super::*;
 
-    /// Extract the inner `Term` from `BifReturn::Term`.
+    /// Extract the inner `Term` from `NativeOutcome::Return`.
     ///
-    /// Off-slot tests get `BifReturn::Term` from `trap_io`'s synchronous
-    /// fallback. Panics on `BifReturn::Trap`.
-    fn term_of(br: BifReturn) -> Term {
+    /// Off-slot tests get `NativeOutcome::Return` from `trap_io`'s synchronous
+    /// fallback. Panics on `NativeOutcome::Trap`.
+    fn term_of(br: NativeOutcome) -> Term {
         match br {
-            BifReturn::Term(t) => t,
-            BifReturn::Trap(_) => panic!(
-                "test got BifReturn::Trap on off-slot path -- \
+            NativeOutcome::Return(t) => t,
+            NativeOutcome::Except(exc) => panic!("test got NativeOutcome::Except: {exc:?}"),
+            NativeOutcome::Trap(_) => panic!(
+                "test got NativeOutcome::Trap on off-slot path -- \
                  owning_pid_attribution() must be None for off-slot tests"
             ),
-            BifReturn::ApplyFunCall { .. } => {
+            NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("SSL BIFs are not HO BIFs; ApplyFunCall is impossible here")
             }
         }
     }
 
     // Off-slot test wrappers for trapping BIF inner functions. These extract
-    // `Term` from `BifReturn::Term` (the synchronous fallback that `trap_io`
+    // `Term` from `NativeOutcome::Return` (the synchronous fallback that `trap_io`
     // takes when no scheduler slot is active, as in unit tests).
     fn t_accept_1(l: Term) -> Result<Term, dreamvm_error::Exception> {
         bif_accept_1_inner(l).map(term_of)
@@ -9666,12 +9670,12 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // BifReturn::Trap path (chunk 5)
+    // NativeOutcome::Trap path (chunk 5)
     // -----------------------------------------------------------------------
 
     #[test]
     fn transport_accept_returns_bif_return_trap_in_slot() {
-        // Verify that ssl:transport_accept/1 returns BifReturn::Trap when a
+        // Verify that ssl:transport_accept/1 returns NativeOutcome::Trap when a
         // scheduler slot is active (simulated via set_current_pid).
         let rt = rt();
         let _enter = rt.enter();
@@ -9689,12 +9693,15 @@ mod tests {
         dreamvm_resources::async_bif::clear_current_pid();
 
         match result.expect("transport_accept must not raise") {
-            BifReturn::Trap(_) => {} // correct: returned a live future
-            BifReturn::Term(t) => {
-                panic!("expected BifReturn::Trap in-slot for transport_accept, got Term({t:?})")
+            NativeOutcome::Trap(_) => {} // correct: returned a live future
+            NativeOutcome::Except(exc) => {
+                panic!("expected NativeOutcome::Trap in-slot, got Except({exc:?})")
             }
-            BifReturn::ApplyFunCall { .. } => {
-                panic!("expected BifReturn::Trap in-slot, got ApplyFunCall")
+            NativeOutcome::Return(t) => {
+                panic!("expected NativeOutcome::Trap in-slot for transport_accept, got Term({t:?})")
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                panic!("expected NativeOutcome::Trap in-slot, got ApplyFunCall")
             }
         }
         let _ = t_close_1(listener_rref_t);
@@ -9702,7 +9709,7 @@ mod tests {
 
     /// `ssl:transport_accept/2` (the OTP 21+ accept-with-timeout idiom the inets
     /// `httpd` acceptor drives over an essl `{socket_type, {ssl, _}}` server)
-    /// returns `BifReturn::Trap` in-slot, exactly like `transport_accept/1`.
+    /// returns `NativeOutcome::Trap` in-slot, exactly like `transport_accept/1`.
     /// Before this arity was added the httpd-over-TLS acceptor loop raised
     /// `undef` calling `ssl:transport_accept(ListenSocket, 50000)` and never
     /// served a single HTTPS request (see `httpd_https_diff.rs`).
@@ -9724,12 +9731,17 @@ mod tests {
         dreamvm_resources::async_bif::clear_current_pid();
 
         match result.expect("transport_accept/2 must not raise") {
-            BifReturn::Trap(_) => {} // correct: returned a live future
-            BifReturn::Term(t) => {
-                panic!("expected BifReturn::Trap in-slot for transport_accept/2, got Term({t:?})")
+            NativeOutcome::Trap(_) => {} // correct: returned a live future
+            NativeOutcome::Except(exc) => {
+                panic!("expected NativeOutcome::Trap in-slot, got Except({exc:?})")
             }
-            BifReturn::ApplyFunCall { .. } => {
-                panic!("expected BifReturn::Trap in-slot, got ApplyFunCall")
+            NativeOutcome::Return(t) => {
+                panic!(
+                    "expected NativeOutcome::Trap in-slot for transport_accept/2, got Term({t:?})"
+                )
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                panic!("expected NativeOutcome::Trap in-slot, got ApplyFunCall")
             }
         }
         let _ = t_close_1(listener_rref_t);
@@ -13124,7 +13136,7 @@ mod tests {
         let lref = rref_term(&listen_result);
 
         // Call transport_accept/2 with a 50ms timeout and no connecting client.
-        // Off-slot: trap_io returns BifReturn::Term synchronously.
+        // Off-slot: trap_io returns NativeOutcome::Return synchronously.
         let result = term_of(
             bif_transport_accept_2_inner(lref.clone(), int(50))
                 .expect("transport_accept/2 must not raise"),

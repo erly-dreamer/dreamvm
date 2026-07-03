@@ -1,7 +1,7 @@
 # dreamvm-error
 
 Status: ready
-Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b); v0.4 (BigInt exception, undef_no_interner, flag-mask fix, stacktrace plumbing); post-v0.5 (BifFn type alias hoisted here from 12 BIF crates; BifReturn enum added for trap-state-on-process refactor); v0.6 (dedicated exception oracle wired DREAM-side; badkey/try_clause reason-code indices corrected; scope-doc API sync)
+Milestone: v0.2 (badarg_no_interner / badarith_no_interner added at B3b); v0.4 (BigInt exception, undef_no_interner, flag-mask fix, stacktrace plumbing); post-v0.5 (BifFn type alias hoisted here from 12 BIF crates; BifReturn enum added for trap-state-on-process refactor); v0.6 (dedicated exception oracle wired DREAM-side; badkey/try_clause reason-code indices corrected; scope-doc API sync); v0.7 NIF-1 (BifReturn -> NativeOutcome: Except folds the outer Result, AwaitMailbox reserved, ApplyFunCall doc-hidden, Trap non-Clone by construction; BifFn returns bare NativeOutcome, ADR 0025)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -171,28 +171,44 @@ Sits at layer 5, above `dreamvm-term` (which it depends on for
 
 - **`pub type BifFn`** -- the canonical BIF function-pointer alias, hoisted here
   from the 12 BIF crates that previously each redefined it verbatim. Current
-  signature: `fn(args: &[Term]) -> Result<BifReturn, Exception>` (no interner
-  parameter; atom materialisation in BIF bodies uses the `OnceLock`-cached
-  interner-free constructors). Every BIF crate re-exports it via
-  `pub use dreamvm_error::BifFn`. The return type changed from
-  `Result<Term, Exception>` to `Result<BifReturn, Exception>` as part of the
-  trap-state-on-process refactor. Inner `#[bif]` function bodies still return
-  `Result<Term, Exception>`; the shim layer wraps the term in `BifReturn::Term`.
+  signature: `fn(args: &[Term]) -> NativeOutcome` (no interner parameter; atom
+  materialisation in BIF bodies uses the `OnceLock`-cached interner-free
+  constructors). Every BIF crate re-exports it via `pub use dreamvm_error::BifFn`.
+  NIF-1 (ADR 0025) folded the outer `Result`: the FULL-entry shim now returns
+  `NativeOutcome` directly (the raise path is the `Except` variant). Inner
+  `#[bif]` function bodies still return `Result<Term, Exception>` (or
+  `Result<NativeOutcome, Exception>` for trapping/HO bodies); the macro shim
+  performs the fold at the boundary (`Ok(t)` -> `Return(t)`, `Err(e)` ->
+  `Except(e)`).
 
-- **`pub enum BifReturn`** -- the outcome of a BIF dispatch call:
-  - `Term(Term)` -- the BIF returned a value; execution continues normally.
+- **`pub enum NativeOutcome`** (was `BifReturn`) -- the single "native outcome
+  protocol" every native BIF dispatch resolves to (NIF-1, ADR 0025). The
+  author-facing protocol is four outcomes:
+  - `Return(Term)` -- the BIF returned a value; execution continues normally.
+  - `Except(Exception)` -- the BIF raised. Folds what used to be the outer
+    `Result::Err`, so a dispatch site matches ONE exhaustive enum.
   - `Trap(Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>>)`
     -- the BIF cannot complete synchronously. The future resolves to a
     `Result` so an async error can inject an exception at resume. The
     dispatcher installs it on `Process.pending_trap` (routed via
-    `InterpError::Trapped`); BIF bodies emit it from the `trap_io` chunk.
-  - `ApplyFunCall { cont: ApplyFunContinuation }` -- a higher-order BIF
-    (`maps:update_with`, `ets:foldl`/`foldr`) set up closure entry on the
-    process and wants the dispatcher to run the closure through the normal
-    preemptible loop; `cont` carries the HO BIF's resume state.
+    `InterpError::Trapped`); BIF bodies emit it via `trap_io`.
+  - `AwaitMailbox(AwaitReserved)` -- RESERVED for the v0.8 native-process
+    tier; the payload (`AwaitReserved`) is an uninhabited empty enum, so the
+    variant is named + documented but **impossible to construct** until the
+    tier fills it in (the wake plumbing already shipped in NIF-1 checkpoint 1).
+  Plus one INTERNAL, `#[doc(hidden)]` variant not part of the author surface:
+  - `ApplyFunCall { cont: ApplyFunContinuation }` -- the interpreter's
+    higher-order-BIF resume mechanism (`maps:update_with`, `ets:foldl`/`foldr`,
+    lists HO BIFs); `cont` carries the HO BIF's resume state. No NIF author
+    constructs it; the `#[bif]` macro is structurally unable to emit it (the
+    HO resume path is interp-internal, not the macro shim).
   Impls: `Debug` (manual; the boxed future is not `Debug`), `PartialEq`
-  (`Trap` never equal), `Clone` (`Trap` panics -- in-flight futures are not
-  clonable), `From<Term>` (wraps `BifReturn::Term`).
+  (`Trap`/`AwaitMailbox` never equal), `From<Term>` (wraps `Return`), and a
+  convenience `into_sync_result(self) -> Result<Term, Exception>` (`Return` ->
+  `Ok`, `Except` -> `Err`; panics on `Trap`/`ApplyFunCall`). Deliberately NOT
+  `Clone`: a `Trap` future is a live single-owner computation, and the old
+  `BifReturn::Clone` panicked on `Trap` -- that landmine is removed by
+  construction.
 
 - **`pub enum ApplyFunContinuation`** -- typed resume state for a
   higher-order BIF that parked inside `apply_fun`. Variants:

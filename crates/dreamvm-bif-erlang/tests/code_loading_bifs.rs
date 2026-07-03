@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -26,13 +26,16 @@ use erly_symbols::Atom;
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn expect_term(br: BifReturn) -> Term {
+fn expect_term(br: NativeOutcome) -> Term {
     match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!(
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => {
+            unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     }
@@ -132,11 +135,14 @@ fn prepare_loading_badarg_on_non_atom_module() {
     // First arg must be an atom.
     let result = (entry.func)(&[Term::from(42_i64), binary(vec![0x46, 0x4F, 0x52, 0x31])]);
     assert!(
-        result.is_err(),
+        matches!(result, dreamvm_error::NativeOutcome::Except(_)),
         "prepare_loading with non-atom module must badarg"
     );
     // Just verify it was a badarg-style error (error class, badarg reason).
-    let exc = result.unwrap_err();
+    let exc = match result {
+        dreamvm_error::NativeOutcome::Except(e) => e,
+        other => panic!("expected an exception, got {other:?}"),
+    };
     assert_eq!(
         exc.class,
         dreamvm_error::Class::Error,
@@ -150,7 +156,7 @@ fn prepare_loading_badarg_on_non_binary_beam() {
     // Second arg must be a binary.
     let result = (entry.func)(&[atom_term("foo"), Term::from(42_i64)]);
     assert!(
-        result.is_err(),
+        result.into_sync_result().is_err(),
         "prepare_loading with non-binary beam must badarg"
     );
 }
@@ -160,8 +166,7 @@ fn prepare_loading_returns_error_badfile_on_garbage_binary() {
     let entry = find_bif("prepare_loading", 2);
     // Valid atom + invalid bytes -> {error, badfile}, not a raise.
     let result = (entry.func)(&[atom_term("foo"), binary(vec![0xDE, 0xAD, 0xBE, 0xEF])]);
-    let term =
-        expect_term(result.expect("prepare_loading on garbage must return a term, not raise"));
+    let term = expect_term(result);
     match term.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => match (elems[0].view(), elems[1].view()) {
             (ReprView::Atom(e), ReprView::Atom(r)) => {
@@ -183,7 +188,7 @@ fn has_prepared_code_on_load_badarg_on_non_tuple() {
     let entry = find_bif("has_prepared_code_on_load", 1);
     let result = (entry.func)(&[atom_term("not_a_handle")]);
     assert!(
-        result.is_err(),
+        result.into_sync_result().is_err(),
         "has_prepared_code_on_load on non-tuple must badarg"
     );
 }
@@ -199,7 +204,7 @@ fn has_prepared_code_on_load_badarg_on_wrong_sentinel() {
     ]);
     let result = (entry.func)(&[handle]);
     assert!(
-        result.is_err(),
+        result.into_sync_result().is_err(),
         "has_prepared_code_on_load on wrong sentinel must badarg"
     );
 }
@@ -210,7 +215,7 @@ fn has_prepared_code_on_load_badarg_on_wrong_length_tuple() {
     let handle = Term::tuple(vec![atom_term("$dream_prepared_code"), atom_term("foo")]);
     let result = (entry.func)(&[handle]);
     assert!(
-        result.is_err(),
+        result.into_sync_result().is_err(),
         "has_prepared_code_on_load on wrong-length tuple must badarg"
     );
 }
@@ -235,7 +240,7 @@ fn prepare_loading_on_valid_beam_returns_sentinel_tuple() {
 
     let entry = find_bif("prepare_loading", 2);
     let result = (entry.func)(&[atom_term("pl_test_mod"), binary(bytes)]);
-    let handle = expect_term(result.expect("prepare_loading on valid .beam must succeed"));
+    let handle = expect_term(result);
 
     // Shape: {'$dream_prepared_code', pl_test_mod, <<...>>}
     let ReprView::Tuple(elems) = handle.view() else {
@@ -277,14 +282,10 @@ fn has_prepared_code_on_load_false_for_plain_module() {
     );
 
     let prep = find_bif("prepare_loading", 2);
-    let handle = expect_term(
-        (prep.func)(&[atom_term("no_on_load_mod"), binary(bytes)])
-            .expect("prepare_loading must succeed"),
-    );
+    let handle = expect_term((prep.func)(&[atom_term("no_on_load_mod"), binary(bytes)]));
 
     let check = find_bif("has_prepared_code_on_load", 1);
-    let result =
-        expect_term((check.func)(&[handle]).expect("has_prepared_code_on_load must not raise"));
+    let result = expect_term((check.func)(&[handle]));
     match result.view() {
         ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
@@ -318,14 +319,10 @@ fn has_prepared_code_on_load_true_for_on_load_module() {
     );
 
     let prep = find_bif("prepare_loading", 2);
-    let handle = expect_term(
-        (prep.func)(&[atom_term("with_on_load_mod"), binary(bytes)])
-            .expect("prepare_loading must succeed"),
-    );
+    let handle = expect_term((prep.func)(&[atom_term("with_on_load_mod"), binary(bytes)]));
 
     let check = find_bif("has_prepared_code_on_load", 1);
-    let result =
-        expect_term((check.func)(&[handle]).expect("has_prepared_code_on_load must not raise"));
+    let result = expect_term((check.func)(&[handle]));
     match result.view() {
         ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),

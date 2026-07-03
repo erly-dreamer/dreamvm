@@ -56,13 +56,16 @@ fn call(function: &str, args: &[Term]) -> Result<Term, dreamvm_error::Exception>
         .lookup("lists", function, args.len() as u32)
         .unwrap_or_else(|| panic!("lists:{}/{} not in BifTable", function, args.len()));
     table.dispatch(bif, args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(_) => {
+            unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     })

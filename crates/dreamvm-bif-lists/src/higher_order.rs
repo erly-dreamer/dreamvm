@@ -26,7 +26,7 @@
 //! ## Sync-fun path
 //!
 //! All HO BIFs here use the synchronous `apply_fun` path. The trap-conversion
-//! sweep (`apply_fun` -> `BifReturn::Trap`) is deferred and will pick these
+//! sweep (`apply_fun` -> `NativeOutcome::Trap`) is deferred and will pick these
 //! up when that substrate lands. Until then, funs that park on a receive
 //! inside the comparator will trip the apply_fun fault (same as
 //! `maps:update_with/{3,4}`).
@@ -35,8 +35,8 @@
 
 use dreamvm_bif_traits::BifProcess;
 use dreamvm_error::{
-    ApplyFunContinuation, BifReturn, DedupState, DedupSub, Exception, MergePhase, MergeSortState,
-    SortPost,
+    ApplyFunContinuation, DedupState, DedupSub, Exception, MergePhase, MergeSortState,
+    NativeOutcome, SortPost,
 };
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -185,7 +185,7 @@ pub fn lists_sort_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun = &args[0];
     let list = &args[1];
@@ -218,13 +218,13 @@ pub fn start_resumable_sort<P: BifProcess + ?Sized>(
     fun: &Term,
     elems: Vec<Term>,
     post: SortPost,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let (state, step) = sort_start(elems);
     match step {
         SortStep::Done(sorted) => finish_sort(process, ctx, fun, sorted, post),
         SortStep::NeedCompare(a, b) => {
             if try_setup(process, ctx, fun, &[a.clone(), b.clone()])? {
-                Ok(BifReturn::ApplyFunCall {
+                Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsSort {
                         state,
                         fun_term: fun.clone(),
@@ -238,7 +238,7 @@ pub fn start_resumable_sort<P: BifProcess + ?Sized>(
                 let mut cur_b = b;
                 loop {
                     let Some(take_left) = call_ord_fun(process, ctx, fun, &cur_a, &cur_b)? else {
-                        return Ok(BifReturn::Term(ok_term()));
+                        return Ok(NativeOutcome::Return(ok_term()));
                     };
                     match sort_step(&mut state, take_left) {
                         SortStep::Done(sorted) => {
@@ -262,20 +262,20 @@ fn finish_sort<P: BifProcess + ?Sized>(
     fun: &Term,
     sorted: Vec<Term>,
     post: SortPost,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     match post {
-        SortPost::Plain => Ok(BifReturn::Term(vec_to_list(sorted))),
+        SortPost::Plain => Ok(NativeOutcome::Return(vec_to_list(sorted))),
         SortPost::MapsIterator { map } => {
             // [SortedKeys | Map] improper list (maps:iterator/2 fun-order).
-            Ok(BifReturn::Term(Term::cons(vec_to_list(sorted), map)))
+            Ok(NativeOutcome::Return(Term::cons(vec_to_list(sorted), map)))
         }
         SortPost::Usort(_) => {
             // Begin the dedup pass over the sorted Vec; the continuation keeps
             // the `ListsSort` variant with `post = Usort(Some(dedup))`.
             match start_dedup(process, ctx, fun, &sorted)? {
-                DedupStep::Halted => Ok(BifReturn::Term(ok_term())),
-                DedupStep::Done(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
-                DedupStep::Trapped(dedup) => Ok(BifReturn::ApplyFunCall {
+                DedupStep::Halted => Ok(NativeOutcome::Return(ok_term())),
+                DedupStep::Done(survivors) => Ok(NativeOutcome::Return(vec_to_list(survivors))),
+                DedupStep::Trapped(dedup) => Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsSort {
                         // Park the sorted Vec in `src` so resume can read it.
                         state: dedup_carrier_state(sorted),
@@ -450,7 +450,7 @@ pub fn lists_usort_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun = &args[0];
     let list = &args[1];
@@ -478,7 +478,7 @@ pub fn lists_merge_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun = &args[0];
     let list1 = &args[1];
@@ -501,7 +501,7 @@ pub(crate) fn start_resumable_merge<P: BifProcess + ?Sized>(
     a: Vec<Term>,
     b: Vec<Term>,
     dedup: bool,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let out: Vec<Term> = Vec::with_capacity(a.len() + b.len());
     let merge = MergeWork {
         a,
@@ -519,7 +519,7 @@ pub(crate) fn start_resumable_merge<P: BifProcess + ?Sized>(
     let pa = merge.a[merge.ai].clone();
     let pb = merge.b[merge.bi].clone();
     if try_setup(process, ctx, fun, &[pa, pb])? {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: merge.into_continuation(fun, MergePhase::Merge),
         })
     } else {
@@ -561,7 +561,7 @@ impl MergeWork {
         process: &mut P,
         ctx: &mut Option<&mut P::Ctx<'_>>,
         fun: &Term,
-    ) -> Result<BifReturn, Exception> {
+    ) -> Result<NativeOutcome, Exception> {
         while self.ai < self.a.len() {
             self.out.push(self.a[self.ai].clone());
             self.ai += 1;
@@ -571,13 +571,13 @@ impl MergeWork {
             self.bi += 1;
         }
         if !self.dedup {
-            return Ok(BifReturn::Term(vec_to_list(self.out)));
+            return Ok(NativeOutcome::Return(vec_to_list(self.out)));
         }
         // umerge: dedup the merged Vec.
         match start_dedup(process, ctx, fun, &self.out)? {
-            DedupStep::Halted => Ok(BifReturn::Term(ok_term())),
-            DedupStep::Done(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
-            DedupStep::Trapped(dedup) => Ok(BifReturn::ApplyFunCall {
+            DedupStep::Halted => Ok(NativeOutcome::Return(ok_term())),
+            DedupStep::Done(survivors) => Ok(NativeOutcome::Return(vec_to_list(survivors))),
+            DedupStep::Trapped(dedup) => Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::ListsMerge {
                     a: Vec::new(),
                     b: Vec::new(),
@@ -598,11 +598,11 @@ impl MergeWork {
         process: &mut P,
         ctx: &mut Option<&mut P::Ctx<'_>>,
         fun: &Term,
-    ) -> Result<BifReturn, Exception> {
+    ) -> Result<NativeOutcome, Exception> {
         while self.ai < self.a.len() && self.bi < self.b.len() {
             let Some(take_a) = call_ord_fun(process, ctx, fun, &self.a[self.ai], &self.b[self.bi])?
             else {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             };
             if take_a {
                 self.out.push(self.a[self.ai].clone());
@@ -632,7 +632,7 @@ pub fn lists_umerge_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun = &args[0];
     let list1 = &args[1];
@@ -666,7 +666,7 @@ pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 2);
     let fun = &args[0];
     let list = &args[1];
@@ -677,11 +677,11 @@ pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
     let input = list_arg_to_vec(list)?;
     let out: Vec<Term> = Vec::with_capacity(input.len());
     if input.is_empty() {
-        return Ok(BifReturn::Term(vec_to_list(out)));
+        return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     let pending_elem = input[0].clone();
     if try_setup(process, &mut ctx, fun, std::slice::from_ref(&pending_elem))? {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsFiltermap {
                 input,
                 next_idx: 1,
@@ -692,7 +692,7 @@ pub fn lists_filtermap_2_ho<P: BifProcess + ?Sized>(
         })
     } else {
         // Synchronous fallback (stub processes / external funs).
-        lists_filtermap_2_inner(process, ctx, fun, list).map(BifReturn::Term)
+        lists_filtermap_2_inner(process, ctx, fun, list).map(NativeOutcome::Return)
     }
 }
 
@@ -751,7 +751,7 @@ pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 3);
     let fun = &args[0];
     let list1 = &args[1];
@@ -769,10 +769,10 @@ pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
     }
     let out: Vec<Term> = Vec::with_capacity(xs.len());
     if xs.is_empty() {
-        return Ok(BifReturn::Term(vec_to_list(out)));
+        return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     if try_setup(process, &mut ctx, fun, &[xs[0].clone(), ys[0].clone()])? {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsZipwith {
                 xs,
                 ys,
@@ -782,7 +782,7 @@ pub fn lists_zipwith_3_ho<P: BifProcess + ?Sized>(
             },
         })
     } else {
-        lists_zipwith_3_inner(process, ctx, fun, list1, list2).map(BifReturn::Term)
+        lists_zipwith_3_inner(process, ctx, fun, list1, list2).map(NativeOutcome::Return)
     }
 }
 
@@ -829,7 +829,7 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     process: &mut P,
     mut ctx: Option<&mut P::Ctx<'_>>,
     args: &[Term],
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     debug_assert_eq!(args.len(), 4);
     let fun = &args[0];
     let list1 = &args[1];
@@ -847,7 +847,7 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
     }
     let out: Vec<Term> = Vec::with_capacity(xs.len());
     if xs.is_empty() {
-        return Ok(BifReturn::Term(vec_to_list(out)));
+        return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     if try_setup(
         process,
@@ -855,7 +855,7 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
         fun,
         &[xs[0].clone(), ys[0].clone(), zs[0].clone()],
     )? {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsZipwith3 {
                 xs,
                 ys,
@@ -866,7 +866,7 @@ pub fn lists_zipwith3_4_ho<P: BifProcess + ?Sized>(
             },
         })
     } else {
-        lists_zipwith3_4_inner(process, ctx, fun, list1, list2, list3).map(BifReturn::Term)
+        lists_zipwith3_4_inner(process, ctx, fun, list1, list2, list3).map(NativeOutcome::Return)
     }
 }
 
@@ -917,12 +917,12 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
     pending_elem: Term,
     fun_term: Term,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     if let Some(value) = scrutinize_filtermap(closure_result, &pending_elem)? {
         out.push(value);
     }
     if next_idx >= input.len() {
-        return Ok(BifReturn::Term(vec_to_list(out)));
+        return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     let next_elem = input[next_idx].clone();
     if try_setup(
@@ -931,7 +931,7 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
         &fun_term,
         std::slice::from_ref(&next_elem),
     )? {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsFiltermap {
                 input,
                 next_idx: next_idx + 1,
@@ -953,14 +953,14 @@ pub fn resume_lists_filtermap<P: BifProcess + ?Sized>(
                 reborrow_ctx(&mut ctx),
             )?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             if let Some(value) = scrutinize_filtermap(r, &elem)? {
                 acc.push(value);
             }
             idx += 1;
             if idx >= input.len() {
-                return Ok(BifReturn::Term(vec_to_list(acc)));
+                return Ok(NativeOutcome::Return(vec_to_list(acc)));
             }
             elem = input[idx].clone();
         }
@@ -979,10 +979,10 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
     mut out: Vec<Term>,
     fun_term: Term,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     out.push(closure_result);
     if next_idx >= xs.len() {
-        return Ok(BifReturn::Term(vec_to_list(out)));
+        return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     if try_setup(
         process,
@@ -990,7 +990,7 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
         &fun_term,
         &[xs[next_idx].clone(), ys[next_idx].clone()],
     )? {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsZipwith {
                 xs,
                 ys,
@@ -1010,12 +1010,12 @@ pub fn resume_lists_zipwith<P: BifProcess + ?Sized>(
                 reborrow_ctx(&mut ctx),
             )?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             acc.push(r);
             idx += 1;
             if idx >= xs.len() {
-                return Ok(BifReturn::Term(vec_to_list(acc)));
+                return Ok(NativeOutcome::Return(vec_to_list(acc)));
             }
         }
     }
@@ -1034,10 +1034,10 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
     mut out: Vec<Term>,
     fun_term: Term,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     out.push(closure_result);
     if next_idx >= xs.len() {
-        return Ok(BifReturn::Term(vec_to_list(out)));
+        return Ok(NativeOutcome::Return(vec_to_list(out)));
     }
     if try_setup(
         process,
@@ -1049,7 +1049,7 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
             zs[next_idx].clone(),
         ],
     )? {
-        Ok(BifReturn::ApplyFunCall {
+        Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::ListsZipwith3 {
                 xs,
                 ys,
@@ -1070,12 +1070,12 @@ pub fn resume_lists_zipwith3<P: BifProcess + ?Sized>(
                 reborrow_ctx(&mut ctx),
             )?;
             if callback_requested_halt(process, &ctx) {
-                return Ok(BifReturn::Term(ok_term()));
+                return Ok(NativeOutcome::Return(ok_term()));
             }
             acc.push(r);
             idx += 1;
             if idx >= xs.len() {
-                return Ok(BifReturn::Term(vec_to_list(acc)));
+                return Ok(NativeOutcome::Return(vec_to_list(acc)));
             }
         }
     }
@@ -1096,7 +1096,7 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
     dedup: bool,
     phase: MergePhase,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     match phase {
         MergePhase::Merge => {
             let take_a = scrutinize_ord(closure_result)?;
@@ -1123,7 +1123,7 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
             let pa = work.a[work.ai].clone();
             let pb = work.b[work.bi].clone();
             if try_setup(process, &mut ctx, &fun_term, &[pa, pb])? {
-                Ok(BifReturn::ApplyFunCall {
+                Ok(NativeOutcome::ApplyFunCall {
                     cont: work.into_continuation(&fun_term, MergePhase::Merge),
                 })
             } else {
@@ -1134,10 +1134,10 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
             // `out` is the merged Vec being deduped.
             let cmp = scrutinize_ord(closure_result)?;
             if let Some(survivors) = advance_dedup(&mut dedup_state, &out, cmp) {
-                return Ok(BifReturn::Term(vec_to_list(survivors)));
+                return Ok(NativeOutcome::Return(vec_to_list(survivors)));
             }
             if setup_dedup_compare(process, &mut ctx, &fun_term, &out, &dedup_state)? {
-                Ok(BifReturn::ApplyFunCall {
+                Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsMerge {
                         a,
                         b,
@@ -1151,8 +1151,8 @@ pub fn resume_lists_merge<P: BifProcess + ?Sized>(
                 })
             } else {
                 match run_dedup_sync(process, &mut ctx, &fun_term, &out, dedup_state)? {
-                    Some(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
-                    None => Ok(BifReturn::Term(ok_term())),
+                    Some(survivors) => Ok(NativeOutcome::Return(vec_to_list(survivors))),
+                    None => Ok(NativeOutcome::Return(ok_term())),
                 }
             }
         }
@@ -1168,17 +1168,17 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
     fun_term: Term,
     post: SortPost,
     closure_result: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // The usort dedup pass parks under SortPost::Usort(Some(_)); dispatch it
     // separately (state.src carries the sorted source Vec).
     if let SortPost::Usort(Some(mut dedup)) = post {
         let source = state.src;
         let cmp = scrutinize_ord(closure_result)?;
         if let Some(survivors) = advance_dedup(&mut dedup, &source, cmp) {
-            return Ok(BifReturn::Term(vec_to_list(survivors)));
+            return Ok(NativeOutcome::Return(vec_to_list(survivors)));
         }
         if setup_dedup_compare(process, &mut ctx, &fun_term, &source, &dedup)? {
-            return Ok(BifReturn::ApplyFunCall {
+            return Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::ListsSort {
                     state: dedup_carrier_state(source),
                     fun_term,
@@ -1187,8 +1187,8 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
             });
         }
         return match run_dedup_sync(process, &mut ctx, &fun_term, &source, dedup)? {
-            Some(survivors) => Ok(BifReturn::Term(vec_to_list(survivors))),
-            None => Ok(BifReturn::Term(ok_term())),
+            Some(survivors) => Ok(NativeOutcome::Return(vec_to_list(survivors))),
+            None => Ok(NativeOutcome::Return(ok_term())),
         };
     }
 
@@ -1198,7 +1198,7 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
         SortStep::Done(sorted) => finish_sort(process, &mut ctx, &fun_term, sorted, post),
         SortStep::NeedCompare(a, b) => {
             if try_setup(process, &mut ctx, &fun_term, &[a.clone(), b.clone()])? {
-                Ok(BifReturn::ApplyFunCall {
+                Ok(NativeOutcome::ApplyFunCall {
                     cont: ApplyFunContinuation::ListsSort {
                         state,
                         fun_term,
@@ -1212,7 +1212,7 @@ pub fn resume_lists_sort<P: BifProcess + ?Sized>(
                 loop {
                     let Some(tl) = call_ord_fun(process, &mut ctx, &fun_term, &cur_a, &cur_b)?
                     else {
-                        return Ok(BifReturn::Term(ok_term()));
+                        return Ok(NativeOutcome::Return(ok_term()));
                     };
                     match sort_step(&mut state, tl) {
                         SortStep::Done(sorted) => {
@@ -1368,11 +1368,11 @@ mod tests {
         if b { true_term() } else { false_term() }
     }
 
-    /// Run an `*_ho` entry point and unwrap the synchronous `BifReturn::Term`.
-    fn term_of(result: Result<BifReturn, Exception>) -> Term {
+    /// Run an `*_ho` entry point and unwrap the synchronous `NativeOutcome::Return`.
+    fn term_of(result: Result<NativeOutcome, Exception>) -> Term {
         match result.expect("HO BIF must succeed") {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term (sync fallback), got {other:?}"),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return (sync fallback), got {other:?}"),
         }
     }
 

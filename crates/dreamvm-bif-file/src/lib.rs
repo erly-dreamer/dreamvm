@@ -51,7 +51,7 @@
 //! wrapped in tokio types must not `block_on` the scheduler thread). The
 //! potentially long-running positioned / streaming operations (`pread`,
 //! `pwrite`, `sync`, `datasync`, `copy`, `sendfile`) offload their blocking
-//! I/O to the tokio blocking pool and return `BifReturn::Trap` so the
+//! I/O to the tokio blocking pool and return `NativeOutcome::Trap` so the
 //! scheduler thread is not wedged; an off-slot fallback drives the future
 //! synchronously for unit tests.
 //!

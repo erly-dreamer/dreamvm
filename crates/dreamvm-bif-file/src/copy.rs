@@ -34,12 +34,12 @@
 //! ## Async dispatch
 //!
 //! `copy_file_range(2)` and read/write loops can block for arbitrarily long on
-//! large files. The body returns `BifReturn::Trap(future)` so the scheduler
+//! large files. The body returns `NativeOutcome::Trap(future)` so the scheduler
 //! thread is not wedged. Mirrors the pattern in `sendfile.rs`.
 
 use std::fs::File;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
@@ -56,7 +56,7 @@ pub(crate) fn copy(
     src_term: &Term,
     dst_term: &Term,
     length_term: &Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Extract both file handles. Both must be #file_descriptor{module=prim_file}.
     let src_handle = crate::handles::extract_handle(src_term)?;
     let dst_handle = crate::handles::extract_handle(dst_term)?;
@@ -93,7 +93,7 @@ pub(crate) fn copy(
             .lock()
             .expect("PrimFileHandle mutex poisoned in copy (src)");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
+            None => return Ok(NativeOutcome::Return(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -103,7 +103,7 @@ pub(crate) fn copy(
             .lock()
             .expect("PrimFileHandle mutex poisoned in copy (dst)");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
+            None => return Ok(NativeOutcome::Return(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -115,11 +115,11 @@ pub(crate) fn copy(
 // Async dispatch
 // ---------------------------------------------------------------------------
 
-/// Spawn the copy I/O work as a tokio task and return `BifReturn::Trap`.
+/// Spawn the copy I/O work as a tokio task and return `NativeOutcome::Trap`.
 ///
 /// Off-slot path (unit tests): drives synchronously via `block_on`.
 /// Mirrors `trap_io_sendfile` in `sendfile.rs`.
-fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<BifReturn, Exception> {
+fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Exception> {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(h) => h,
         Err(_) => return Err(Exception::badarg_no_interner()),
@@ -139,10 +139,10 @@ fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<BifReturn, Exception
             }
         });
         tracing::trace!(target: "dreamvm_bif_file::copy", "copy_trap_armed");
-        Ok(BifReturn::Trap(trap))
+        Ok(NativeOutcome::Trap(trap))
     } else {
         // Off-slot (unit tests): drive synchronously.
-        Ok(BifReturn::Term(handle.block_on(fut)))
+        Ok(NativeOutcome::Return(handle.block_on(fut)))
     }
 }
 

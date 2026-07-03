@@ -956,7 +956,7 @@ impl Scheduler {
                 // intercept, so a cross-scheduler io_reply (a producer stolen onto
                 // a sibling, its `user` / `standard_error` io-server replying from
                 // the primary) would land in the mailbox and NEVER resolve the
-                // producer's `BifReturn::Trap` -- the producer hangs in
+                // producer's `NativeOutcome::Trap` -- the producer hangs in
                 // `TrapWaiting` and the VM never reaches `halt` (the N>1 `-eval`
                 // io-reply hang). At N=1 this arm is never taken.
                 if self.table.send_with_token(&key, msg, None) {
@@ -3237,7 +3237,7 @@ impl Scheduler {
     /// Resume processes whose blocking-I/O BIF trap (K1) has completed.
     ///
     /// When a process calls a blocking I/O BIF (`gen_tcp:accept/recv/send`,
-    /// `ssl:*`, `pg:*`), the BIF returns `BifReturn::Trap(future)` and the
+    /// `ssl:*`, `pg:*`), the BIF returns `NativeOutcome::Trap(future)` and the
     /// interpreter installs the future on `Process.pending_trap`, then parks
     /// the caller in `TrapWaiting`. This function polls every such future once
     /// per scheduler slot with a noop waker: the futures are `JoinHandle`
@@ -4048,13 +4048,15 @@ impl Scheduler {
     /// `{nocatch, V}` (OTP `beam_common.c` exit-reason construction). The
     /// stacktrace is the BIF's (often empty here), matching what an immediately-
     /// crashing spawned BIF produces.
-    fn spawn_target_bif_exit_reason(
-        &self,
-        result: Result<dreamvm_error::BifReturn, dreamvm_error::Exception>,
-    ) -> ExitReason {
+    fn spawn_target_bif_exit_reason(&self, result: dreamvm_error::NativeOutcome) -> ExitReason {
+        use dreamvm_error::NativeOutcome;
         match result {
-            Ok(_) => ExitReason::Normal,
-            Err(exc) => {
+            // Any non-raising outcome (value / trap / HO resume) -> Normal; the
+            // return value is discarded (OTP-faithful for a spawn target).
+            NativeOutcome::Return(_)
+            | NativeOutcome::Trap(_)
+            | NativeOutcome::ApplyFunCall { .. } => ExitReason::Normal,
+            NativeOutcome::Except(exc) => {
                 let reason = match exc.class {
                     dreamvm_error::Class::Exit => exc.value,
                     dreamvm_error::Class::Throw => {

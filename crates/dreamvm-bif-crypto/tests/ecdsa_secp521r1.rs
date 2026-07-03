@@ -22,7 +22,7 @@
 //! pairing are exercised.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -70,7 +70,7 @@ fn binary_bytes(t: Term) -> Vec<u8> {
 fn sign(tbl: &BifTable, digest: &str, data: Term, key: Term) -> Vec<u8> {
     let bif = tbl.lookup("crypto", "sign", 4).expect("sign/4 registered");
     match tbl.dispatch(bif, &[atom_term("ecdsa"), atom_term(digest), data, key]) {
-        Ok(BifReturn::Term(t)) => binary_bytes(t),
+        Ok(NativeOutcome::Return(t)) => binary_bytes(t),
         other => panic!("sign(ecdsa, {digest}): {other:?}"),
     }
 }
@@ -83,7 +83,7 @@ fn verify_bool(tbl: &BifTable, digest: &str, data: Term, sig: Term, key: Term) -
         bif,
         &[atom_term("ecdsa"), atom_term(digest), data, sig, key],
     ) {
-        Ok(BifReturn::Term(t)) => match t.view() {
+        Ok(NativeOutcome::Return(t)) => match t.view() {
             ReprView::Atom(a) => match a.atom().as_str() {
                 "true" => true,
                 "false" => false,

@@ -38,11 +38,16 @@ generated code references types in the consumer crate's context.
   `P::COST_MULTIPLIER_NUMERATOR / COST_MULTIPLIER_DENOMINATOR`, calls the
   inner function, isolates Rust panics (converting them to `error:rust_panic`
   exceptions), and returns `Term::NON_VALUE` with the exception recorded on
-  the process if the inner function raises or panics. The shim return type is
-  `Result<BifReturn, Exception>` (post-#84); the inner `#[bif]` body still
-  returns `Result<Term, Exception>` unchanged, and the shim wraps a successful
-  `Ok(t)` as `Ok(BifReturn::Term(t))`. See `dreamvm-error` for the `BifReturn`
-  enum.
+  the process if the inner function raises or panics. The FULL-entry shim
+  return type is `NativeOutcome` (NIF-1, ADR 0025): the inner `#[bif]` body
+  still returns `Result<Term, Exception>` (or `Result<NativeOutcome, Exception>`
+  for trapping/HO bodies) unchanged, and the shim folds it at the boundary
+  (`Ok(t)` -> `Return(t)`, `Err(e)` -> `Except(e)`). See `dreamvm-error` for the
+  `NativeOutcome` enum. The two-entry selection is static at macro-expansion: a
+  pure BIF gets both the FULL shim and the FAST `bif_X_bif` pool wrapper (bare
+  `Term`, byte-identical to the pre-NIF-1 codegen); a trapping/HO BIF
+  (`is_native_outcome`) gets the FULL shim ONLY -- no fast entry, which is what
+  removed the old pool-wrapper panic-on-`Trap`/`ApplyFunCall` arms.
 
 - **Generated registry shim** -- `pub fn <fn_name>_shim`. A thin
   registry-adapter wrapper distinct from the per-pool wrapper above:

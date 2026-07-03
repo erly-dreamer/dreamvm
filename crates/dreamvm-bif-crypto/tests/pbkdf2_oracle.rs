@@ -28,7 +28,7 @@
 //! output for the eligible digests.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -49,7 +49,7 @@ fn call(table: &BifTable, args: &[Term]) -> Result<Term, Exception> {
         .lookup("crypto", "pbkdf2_hmac", 5)
         .expect("crypto:pbkdf2_hmac/5 must be registered");
     table.dispatch(bif_ref, args).map(|br| match br {
-        BifReturn::Term(t) => t,
+        NativeOutcome::Return(t) => t,
         _ => unreachable!("crypto:pbkdf2_hmac/5 is synchronous, non-HO"),
     })
 }

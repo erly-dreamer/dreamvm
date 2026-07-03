@@ -820,17 +820,19 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
     let args = [process_atom, target_term];
 
     // Call the BIF.  A `ProcessBifFn` is `fn(&Pid, &[Term], &mut ProcessTable)
-    // -> Result<BifReturn, Exception>`.
-    let bif_result_br = (monitor_bif.func)(&caller_dvm, &args, &mut n1.proc_table)
-        .expect("erlang:monitor/2 must not raise on a valid remote-pid target");
+    // -> Result<NativeOutcome, Exception>`.
+    let bif_result_br = (monitor_bif.func)(&caller_dvm, &args, &mut n1.proc_table);
     let bif_result = match bif_result_br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(e) => {
+            panic!("erlang:monitor/2 must not raise on a valid remote-pid target: {e:?}")
+        }
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("erlang:monitor/2 is not an HO BIF; ApplyFunCall is impossible here")
         }
     };

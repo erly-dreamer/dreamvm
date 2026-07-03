@@ -417,7 +417,7 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
         let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
             panic!(
                 "BifRef({}) out of range (lists registry len {})",
@@ -425,7 +425,10 @@ impl BifTable {
                 BIF_REGISTRY.len()
             )
         });
-        (entry.func)(args)
+        match (entry.func)(args) {
+            dreamvm_error::NativeOutcome::Except(e) => Err(e),
+            other => Ok(other),
+        }
     }
 }
 
@@ -479,7 +482,7 @@ pub struct HoBifEntry {
 /// - `zipwith/3`, `zipwith3/4`: element-wise mapping across 2 or 3 lists.
 ///
 /// All use the sync `apply_fun` path; trap-conversion is deferred to the
-/// `apply_fun -> BifReturn::Trap` sweep.
+/// `apply_fun -> NativeOutcome::Trap` sweep.
 pub static HO_BIF_REGISTRY: &[HoBifEntry] = &[
     HoBifEntry {
         module: "lists",
@@ -585,7 +588,7 @@ impl HoBifTable {
         process: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    ) -> Result<dreamvm_error::NativeOutcome, Exception> {
         use crate::higher_order::{
             lists_filtermap_2_ho, lists_merge_3_ho, lists_sort_2_ho, lists_umerge_3_ho,
             lists_usort_2_ho, lists_zipwith_3_ho, lists_zipwith3_4_ho,

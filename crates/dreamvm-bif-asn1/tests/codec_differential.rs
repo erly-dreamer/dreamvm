@@ -23,7 +23,7 @@
 //! `ber_decode` line 863). Per ADR 0008.
 
 use dreamvm_bif_asn1::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -46,7 +46,7 @@ fn dispatch_term(table: &BifTable, module: &str, name: &str, arg: Term) -> Term 
         .lookup(module, name, 1)
         .unwrap_or_else(|| panic!("{module}:{name}/1 must be registered"));
     match table.dispatch(bif_ref, &[arg]) {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(other) => panic!("{module}:{name}/1 returned non-Term: {other:?}"),
         Err(e) => panic!("{module}:{name}/1 raised: {e:?}"),
     }

@@ -19,7 +19,7 @@
 //!   non-AEAD path -> `badarg`.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -47,9 +47,9 @@ fn bin(b: &[u8]) -> Term {
     Term::binary(b.to_vec())
 }
 
-fn unwrap_term(r: Result<BifReturn, Exception>) -> Result<Term, Exception> {
+fn unwrap_term(r: Result<NativeOutcome, Exception>) -> Result<Term, Exception> {
     r.map(|br| match br {
-        BifReturn::Term(t) => t,
+        NativeOutcome::Return(t) => t,
         _ => unreachable!("crypto BIFs are synchronous"),
     })
 }

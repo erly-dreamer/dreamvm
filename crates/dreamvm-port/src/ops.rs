@@ -22,7 +22,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{Port, ReprOwned, ReprView, Term};
 use erly_symbols::Port as ErlPort;
 use erly_symbols::{Atom, Pid as ErlPid};
@@ -865,8 +865,8 @@ fn validate_busy_limits(value: &Term) -> Result<(), Exception> {
 /// `port_term` must be a `Repr::Port(Box::new(...))` term.
 /// `data` must be a binary or a proper iolist of binaries/bytes.
 ///
-/// Returns `Ok(BifReturn::Trap(future))` on the scheduler hot path (parks the
-/// caller until the write completes). Returns `Ok(BifReturn::Term(true_atom))`
+/// Returns `Ok(NativeOutcome::Trap(future))` on the scheduler hot path (parks the
+/// caller until the write completes). Returns `Ok(NativeOutcome::Return(true_atom))`
 /// off-slot (unit tests, synchronous `block_on`). Raises `error:badarg` if the
 /// port is unknown, closed, or if the write fails.
 ///
@@ -877,29 +877,34 @@ pub fn port_command(
     port_term: Term,
     data: Term,
     table: &mut PortTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let port_id = extract_port_id(&port_term)?;
     let bytes = flatten_iodata(data)?;
     // `PortTable::write` uses `trap_io` (chunk 5): on the scheduler hot path
-    // this returns `BifReturn::Trap(future)` which parks the caller until the
+    // this returns `NativeOutcome::Trap(future)` which parks the caller until the
     // write completes. Off-slot (tests) it falls back to `block_on` and
-    // returns `BifReturn::Term(result)`. The inner term is the `true` atom on
+    // returns `NativeOutcome::Return(result)`. The inner term is the `true` atom on
     // success, or `error` atom on write failure.
     let bif_return = table.write(port_id, &bytes)?;
-    // For the off-slot (BifReturn::Term) path: map `error` atom to badarg.
-    // For the on-slot (BifReturn::Trap) path: the future resolves to the `true`
+    // For the off-slot (NativeOutcome::Return) path: map `error` atom to badarg.
+    // For the on-slot (NativeOutcome::Trap) path: the future resolves to the `true`
     // atom directly; the scheduler writes it into X[0] on resume.
     match &bif_return {
-        BifReturn::Term(t) => match t.view() {
+        NativeOutcome::Return(t) => match t.view() {
             ReprView::Atom(a) if a.atom().as_str() == "error" => Err(badarg()),
             _ => Ok(bif_return),
         },
-        BifReturn::Trap(_) => Ok(bif_return),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::Trap(_) => Ok(bif_return),
+        // `PortTable::write` never raises through the outcome, but the protocol
+        // now carries `Except`; pass it straight through (the shim folds it).
+        NativeOutcome::Except(_) => Ok(bif_return),
+        NativeOutcome::ApplyFunCall { .. } => {
             // port write BIFs are not HO BIFs; ApplyFunCall is architecturally
             // impossible here. Treat as a passthrough the same as Trap.
             unreachable!("port write BIF returned ApplyFunCall -- port BIFs are not HO BIFs")
         }
+        // Reserved (v0.8 native-process tier); uninhabited, cannot be built.
+        NativeOutcome::AwaitMailbox(reserved) => match *reserved {},
     }
 }
 
@@ -2509,13 +2514,14 @@ mod tests {
             port_command(port_term, data, &mut table)
         };
         assert!(result.is_ok(), "port_command must succeed");
-        // Off-slot path: BifReturn::Term(true_atom).
+        // Off-slot path: NativeOutcome::Return(true_atom).
         match result.unwrap() {
-            dreamvm_error::BifReturn::Term(t) => assert_eq!(t, atom_term("true")),
-            dreamvm_error::BifReturn::Trap(_) => {
-                panic!("expected BifReturn::Term off-slot, got Trap")
+            dreamvm_error::NativeOutcome::Return(t) => assert_eq!(t, atom_term("true")),
+            dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+            dreamvm_error::NativeOutcome::Trap(_) => {
+                panic!("expected NativeOutcome::Return off-slot, got Trap")
             }
-            dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("port BIFs are not HO BIFs")
             }
         }
@@ -3203,12 +3209,12 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
-    // BifReturn::Trap path (chunk 5)
+    // NativeOutcome::Trap path (chunk 5)
     // ------------------------------------------------------------------
 
     #[test]
     fn port_command_returns_bif_return_trap_in_slot() {
-        // Verify that `port_command` returns `BifReturn::Trap` when a
+        // Verify that `port_command` returns `NativeOutcome::Trap` when a
         // scheduler slot is active (simulated via `set_current_pid`).
         let handle = local_handle();
         let mut table = PortTable::new();
@@ -3229,12 +3235,13 @@ mod tests {
         dreamvm_resources::async_bif::clear_current_pid();
 
         match result.expect("port_command must not raise in-slot") {
-            dreamvm_error::BifReturn::Trap(_) => {} // correct
-            dreamvm_error::BifReturn::Term(t) => {
-                panic!("expected BifReturn::Trap in-slot, got BifReturn::Term({t:?})")
+            dreamvm_error::NativeOutcome::Trap(_) => {} // correct
+            dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+            dreamvm_error::NativeOutcome::Return(t) => {
+                panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::Return({t:?})")
             }
-            dreamvm_error::BifReturn::ApplyFunCall { .. } => {
-                panic!("expected BifReturn::Trap in-slot, got ApplyFunCall")
+            dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
+                panic!("expected NativeOutcome::Trap in-slot, got ApplyFunCall")
             }
         }
     }
@@ -3242,7 +3249,7 @@ mod tests {
     #[test]
     fn port_command_returns_bif_return_term_off_slot() {
         // Off-slot: `owning_pid_attribution()` returns None, so `trap_io`
-        // drives synchronously and returns `BifReturn::Term`.
+        // drives synchronously and returns `NativeOutcome::Return`.
         let handle = local_handle();
         let mut table = PortTable::new();
         let port_term = make_cat_port(&mut table, &handle);
@@ -3254,11 +3261,12 @@ mod tests {
         };
 
         match result.expect("port_command must succeed off-slot") {
-            dreamvm_error::BifReturn::Term(_) => {} // correct
-            dreamvm_error::BifReturn::Trap(_) => {
-                panic!("expected BifReturn::Term off-slot, got BifReturn::Trap")
+            dreamvm_error::NativeOutcome::Return(_) => {} // correct
+            dreamvm_error::NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+            dreamvm_error::NativeOutcome::Trap(_) => {
+                panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::Trap")
             }
-            dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+            dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("port BIFs are not HO BIFs")
             }
         }

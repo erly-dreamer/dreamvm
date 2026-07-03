@@ -2525,7 +2525,7 @@ impl Scheduler {
             Err(InterpError::Trapped { resume_ip, future }) => {
                 // K1: the process called a blocking I/O BIF that trapped.
                 //
-                // The BIF returned `BifReturn::Trap(future)` directly. Install
+                // The BIF returned `NativeOutcome::Trap(future)` directly. Install
                 // the future on the process's `pending_trap` slot;
                 // `resume_completed_traps` polls it.
                 //
@@ -2887,7 +2887,7 @@ impl Scheduler {
                 resume_ip,
                 cont,
             }) => {
-                // #54 chunks 4-5, #135: a higher-order BIF returned `BifReturn::ApplyFunCall { cont }`.
+                // #54 chunks 4-5, #135: a higher-order BIF returned `NativeOutcome::ApplyFunCall { cont }`.
                 //
                 // `setup_closure_entry` already set up the closure entry on the interpreter
                 // (sentinel on call_stack, ip = closure_entry_ip). Push the continuation

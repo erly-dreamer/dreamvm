@@ -92,7 +92,7 @@
 use std::sync::{Mutex, OnceLock, RwLock};
 
 use dreamvm_bif_macro::bif;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 
 use crate::vm_registries::current_or_fallback;
@@ -1091,7 +1091,7 @@ pub fn drain_connect_requests() -> Vec<ConnectReq> {
 /// OTP source: `lib/kernel/src/net_kernel.erl` `connect_node/1` -> `request/1`
 /// -> `handle_call({connect, _, Node}, ...)` -> `setup/5`.
 #[bif(module = "dreamvm_dist", name = "connect_node", arity = 1, cost = 2)]
-pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<BifReturn, Exception> {
+pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<NativeOutcome, Exception> {
     let ReprView::Atom(a) = node.view() else {
         return Err(Exception::badarg_no_interner());
     };
@@ -1099,13 +1099,13 @@ pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<BifReturn, Exception>
 
     // connect_node(node()) -> true (OTP self-connect is a no-op success).
     if node_name == local_node_name_str() {
-        return Ok(BifReturn::Term(atom_true()));
+        return Ok(NativeOutcome::Return(atom_true()));
     }
 
     // Not distributed: nothing to dial. Resolve false (the surrogate maps a
     // non-`true` reply to `net_kernel:connect_node`'s `ignored`).
     let Some(rx) = request_connect_node(&node_name) else {
-        return Ok(BifReturn::Term(atom(b"false")));
+        return Ok(NativeOutcome::Return(atom(b"false")));
     };
 
     // Trap until the daemon serve loop drives the dial and answers the one-shot.
@@ -1119,7 +1119,7 @@ pub fn bif_dreamvm_dist_connect_node(node: Term) -> Result<BifReturn, Exception>
             atom(b"false")
         })
     });
-    Ok(BifReturn::Trap(fut))
+    Ok(NativeOutcome::Trap(fut))
 }
 
 // ---------------------------------------------------------------------------

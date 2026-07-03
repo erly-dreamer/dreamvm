@@ -14,7 +14,7 @@ use std::fs;
 use std::io::Write;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
@@ -23,14 +23,17 @@ use tempfile::TempDir;
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Extract the `Term` from a `BifReturn::Term`, panicking on `Trap`.
+/// Extract the `Term` from a `NativeOutcome::Return`, panicking on `Trap`.
 ///
-/// prim_file BIFs are synchronous-only and never return `BifReturn::Trap`.
-fn expect_term(br: BifReturn) -> Term {
+/// prim_file BIFs are synchronous-only and never return `NativeOutcome::Trap`.
+fn expect_term(br: NativeOutcome) -> Term {
     match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!("unexpected BifReturn::Trap -- prim_file BIFs do not trap"),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(exc) => panic!("unexpected NativeOutcome::Except: {exc:?}"),
+        NativeOutcome::Trap(_) => {
+            panic!("unexpected NativeOutcome::Trap -- prim_file BIFs do not trap")
+        }
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("prim_file BIFs are not HO BIFs; ApplyFunCall is impossible")
         }
     }
@@ -140,7 +143,7 @@ fn prim_file_read_file_binary_path_ok() {
 
     let bif = lookup("prim_file", "read_file", 1);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     // Expect {ok, <<"hello world">>}.
     if let ReprView::Tuple(elems) = reply.view() {
@@ -159,7 +162,7 @@ fn prim_file_read_file_charlist_path_ok() {
 
     let bif = lookup("prim_file", "read_file", 1);
     let arg = charlist(path.to_str().unwrap());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("ok"), binary_term(b"hi")]));
 }
@@ -171,7 +174,7 @@ fn prim_file_read_file_missing_is_enoent_tuple() {
 
     let bif = lookup("prim_file", "read_file", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     // Expect {error, enoent}.
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
@@ -184,7 +187,7 @@ fn prim_file_read_file_bad_arg_shape_is_badarg_tuple() {
     // (`erts/preloaded/src/prim_file.erl:564-570`), so a non-path argument
     // returns the tuple `{error, badarg}` -- it does NOT raise.
     let bif = lookup("prim_file", "read_file", 1);
-    let reply = expect_term((bif.func)(&[Term::from(42i64)]).expect("must not raise"));
+    let reply = expect_term((bif.func)(&[Term::from(42i64)]));
     assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
 }
 
@@ -207,7 +210,7 @@ fn prim_file_read_file_on_directory_is_eisdir() {
     let dir = TempDir::new().unwrap();
     let bif = lookup("prim_file", "read_file", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("eisdir")]));
 }
@@ -221,7 +224,7 @@ fn prim_file_list_dir_on_regular_file_is_enotdir() {
 
     let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(file_path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enotdir")]));
 }
@@ -235,7 +238,7 @@ fn prim_file_read_file_info_on_nonexistent_parent_is_enoent() {
 
     let bif = lookup("prim_file", "read_file_info", 1);
     let arg = binary_term(nested.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -250,7 +253,7 @@ fn erl_prim_loader_read_file_collapses_eisdir_to_bare_error() {
     let dir = TempDir::new().unwrap();
     let bif = lookup("erl_prim_loader", "read_file", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, atom_term("error"));
 }
@@ -266,7 +269,7 @@ fn prim_file_read_file_info_regular_file_shape() {
 
     let bif = lookup("prim_file", "read_file_info", 1);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     // {ok, {file_info, Size, regular, _, _, _, _, _, _, _, _, _, _, _}}.
     let ReprView::Tuple(outer) = reply.view() else {
@@ -321,7 +324,7 @@ fn prim_file_read_file_info_2_time_posix_returns_seconds() {
     let opts = tuple([atom_term("time"), atom_term("posix")]);
     let opts_list = list([opts]);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, opts_list]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg, opts_list]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple, got {reply:?}");
@@ -347,7 +350,7 @@ fn prim_file_read_file_info_2_time_universal_returns_utc_calendar() {
     let opts = tuple([atom_term("time"), atom_term("universal")]);
     let opts_list = list([opts]);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, opts_list]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg, opts_list]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple");
@@ -382,6 +385,7 @@ fn prim_file_read_file_info_2_non_list_opts_is_function_clause() {
     let bif = lookup("prim_file", "read_file_info", 2);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
     let exc = (bif.func)(&[arg, atom_term("notalist")])
+        .into_sync_result()
         .expect_err("non-list Opts must raise, not return a tuple");
     assert_eq!(
         exc.value,
@@ -400,6 +404,7 @@ fn prim_file_read_link_info_2_non_list_opts_is_function_clause() {
     let bif = lookup("prim_file", "read_link_info", 2);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
     let exc = (bif.func)(&[arg, atom_term("foo")])
+        .into_sync_result()
         .expect_err("non-list Opts must raise, not return a tuple");
     assert_eq!(exc.value, atom_term("function_clause"));
 }
@@ -417,7 +422,7 @@ fn prim_file_read_file_info_2_unknown_proper_list_opts_defaults_local() {
         atom_term("raw"),
         tuple([atom_term("other"), atom_term("v")]),
     ]);
-    let reply = expect_term((bif.func)(&[arg, opts]).expect("proper-list Opts must not raise"));
+    let reply = expect_term((bif.func)(&[arg, opts]));
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple");
     };
@@ -434,7 +439,7 @@ fn prim_file_read_file_info_2_default_time_is_local_calendar() {
 
     let bif = lookup("prim_file", "read_file_info", 2);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg, Term::nil()]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg, Term::nil()]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer tuple");
@@ -457,7 +462,7 @@ fn prim_file_read_file_info_missing_is_enoent() {
 
     let bif = lookup("prim_file", "read_file_info", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -474,7 +479,7 @@ fn prim_file_list_dir_returns_charlist_names() {
 
     let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple, got {reply:?}");
@@ -500,7 +505,7 @@ fn prim_file_list_dir_missing_is_enoent() {
 
     let bif = lookup("prim_file", "list_dir", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -523,7 +528,7 @@ fn prim_file_list_dir_all_returns_charlist_names() {
 
     let bif = lookup("prim_file", "list_dir_all", 1);
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple, got {reply:?}");
@@ -549,12 +554,10 @@ fn prim_file_list_dir_all_matches_list_dir_on_utf8_names() {
     write_fixture(&dir, "two.txt", b"2");
     let arg = binary_term(dir.path().to_str().unwrap().as_bytes());
 
-    let ld = expect_term(
-        (lookup("prim_file", "list_dir", 1).func)(std::slice::from_ref(&arg)).expect("list_dir ok"),
-    );
-    let lda = expect_term(
-        (lookup("prim_file", "list_dir_all", 1).func)(&[arg]).expect("list_dir_all ok"),
-    );
+    let ld = expect_term((lookup("prim_file", "list_dir", 1).func)(
+        std::slice::from_ref(&arg),
+    ));
+    let lda = expect_term((lookup("prim_file", "list_dir_all", 1).func)(&[arg]));
 
     let sorted_names = |t: &Term| {
         let ReprView::Tuple(outer) = t.view() else {
@@ -579,7 +582,7 @@ fn prim_file_list_dir_all_missing_is_enoent() {
 
     let bif = lookup("prim_file", "list_dir_all", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -592,7 +595,7 @@ fn prim_file_list_dir_all_on_regular_file_is_enotdir() {
 
     let bif = lookup("prim_file", "list_dir_all", 1);
     let arg = binary_term(file_path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enotdir")]));
 }
@@ -601,7 +604,7 @@ fn prim_file_list_dir_all_on_regular_file_is_enotdir() {
 fn prim_file_list_dir_all_non_path_arg_is_badarg() {
     // encode_path wrapper: a non-path arg yields {error, badarg}, never a raise.
     let bif = lookup("prim_file", "list_dir_all", 1);
-    let reply = expect_term((bif.func)(&[Term::from(42i64)]).expect("must not raise"));
+    let reply = expect_term((bif.func)(&[Term::from(42i64)]));
     assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
 }
 
@@ -612,7 +615,7 @@ fn prim_file_list_dir_all_non_path_arg_is_badarg() {
 #[test]
 fn prim_file_get_cwd_returns_ok_charlist() {
     let bif = lookup("prim_file", "get_cwd", 0);
-    let reply = expect_term((bif.func)(&[]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple, got {reply:?}");
@@ -629,7 +632,7 @@ fn prim_file_get_cwd_matches_process_cwd() {
     // sandbox-rooted or hard-coded path. This pins the routing through
     // `fs_ops::cwd_raw()`.
     let bif = lookup("prim_file", "get_cwd", 0);
-    let reply = expect_term((bif.func)(&[]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[]));
 
     let expected = std::env::current_dir().expect("current_dir");
 
@@ -657,7 +660,7 @@ fn prim_file_set_cwd_returns_error_for_nonexistent_dir() {
     // -> posix mapping without mutating the real cwd.
     let bif = lookup("prim_file", "set_cwd", 1);
     let arg = binary_term(b"/this/path/should/not/exist/at/all/ever");
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected error tuple, got {reply:?}");
@@ -679,7 +682,7 @@ fn prim_file_set_cwd_returns_badarg_tuple_for_non_path_input() {
     // `{error, badarg}` -- it does NOT raise.
     let bif = lookup("prim_file", "set_cwd", 1);
     let arg = tuple([atom_term("not"), atom_term("a"), atom_term("path")]);
-    let reply = expect_term((bif.func)(&[arg]).expect("must not raise"));
+    let reply = expect_term((bif.func)(&[arg]));
     assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
 }
 
@@ -745,10 +748,7 @@ fn prim_file_path_bifs_return_badarg_tuple_for_non_path_input() {
         ),
     ] {
         let bif = lookup(module, function, arity);
-        let reply = expect_term(
-            (bif.func)(&args)
-                .unwrap_or_else(|e| panic!("{module}:{function}/{arity} raised: {e:?}")),
-        );
+        let reply = expect_term((bif.func)(&args));
         assert_eq!(
             reply, want,
             "{module}:{function}/{arity} on a non-path arg must yield {{error, badarg}}"
@@ -767,7 +767,7 @@ fn erl_prim_loader_read_file_returns_ok_binary_on_success() {
 
     let bif = lookup("erl_prim_loader", "read_file", 1);
     let arg = binary_term(path.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     assert_eq!(
         reply,
@@ -782,7 +782,7 @@ fn erl_prim_loader_read_file_returns_bare_error_on_missing() {
 
     let bif = lookup("erl_prim_loader", "read_file", 1);
     let arg = binary_term(missing.to_str().unwrap().as_bytes());
-    let reply = expect_term((bif.func)(&[arg]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg]));
 
     // Crucially the gen_server downgrade: bare `error`, not `{error, enoent}`.
     // Matches `erl_prim_loader.erl`'s `check_file_result` collapse.
@@ -825,10 +825,10 @@ fn prim_file_read_file_info_2_bogus_time_on_existing_file_is_badarg() {
 
     let bif = lookup("prim_file", "read_file_info", 2);
     let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), opts])
-            .expect("bogus time on existing file must return, not raise"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        opts,
+    ]));
     assert_eq!(
         reply,
         tuple([atom_term("error"), atom_term("badarg")]),
@@ -858,10 +858,10 @@ fn prim_file_read_file_info_2_bogus_time_on_missing_file_is_enoent() {
 
     let bif = lookup("prim_file", "read_file_info", 2);
     let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(missing.to_str().unwrap().as_bytes()), opts])
-            .expect("must return, not raise"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(missing.to_str().unwrap().as_bytes()),
+        opts,
+    ]));
     assert_eq!(
         reply,
         tuple([atom_term("error"), atom_term("enoent")]),
@@ -879,10 +879,10 @@ fn prim_file_read_link_info_2_bogus_time_on_existing_file_is_badarg() {
 
     let bif = lookup("prim_file", "read_link_info", 2);
     let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), opts])
-            .expect("bogus time on existing file must return, not raise"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        opts,
+    ]));
     assert_eq!(
         reply,
         tuple([atom_term("error"), atom_term("badarg")]),
@@ -898,10 +898,10 @@ fn prim_file_read_link_info_2_bogus_time_on_missing_file_is_enoent() {
 
     let bif = lookup("prim_file", "read_link_info", 2);
     let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(missing.to_str().unwrap().as_bytes()), opts])
-            .expect("must return, not raise"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(missing.to_str().unwrap().as_bytes()),
+        opts,
+    ]));
     assert_eq!(
         reply,
         tuple([atom_term("error"), atom_term("enoent")]),
@@ -929,7 +929,7 @@ fn prim_file_write_file_2_creates_file() {
     let bif = lookup("prim_file", "write_file", 2);
     let arg_path = binary_term(path.to_str().unwrap().as_bytes());
     let arg_data = binary_term(b"hello");
-    let reply = expect_term((bif.func)(&[arg_path, arg_data]).expect("BIF body ok"));
+    let reply = expect_term((bif.func)(&[arg_path, arg_data]));
 
     // OTP: `ok` on success.
     assert_eq!(reply, atom_term("ok"));
@@ -942,13 +942,10 @@ fn prim_file_write_file_2_overwrites_existing() {
     let path = write_fixture(&dir, "existing.txt", b"old content");
 
     let bif = lookup("prim_file", "write_file", 2);
-    let reply = expect_term(
-        (bif.func)(&[
-            binary_term(path.to_str().unwrap().as_bytes()),
-            binary_term(b"new content"),
-        ])
-        .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        binary_term(b"new content"),
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     assert_eq!(fs::read(&path).unwrap(), b"new content");
@@ -960,13 +957,10 @@ fn prim_file_write_file_2_missing_parent_is_enoent() {
     let path = dir.path().join("no_such_dir").join("out.txt");
 
     let bif = lookup("prim_file", "write_file", 2);
-    let reply = expect_term(
-        (bif.func)(&[
-            binary_term(path.to_str().unwrap().as_bytes()),
-            binary_term(b"x"),
-        ])
-        .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        binary_term(b"x"),
+    ]));
 
     // POSIX ENOENT: parent directory does not exist.
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
@@ -985,9 +979,10 @@ fn prim_file_write_file_2_accepts_iolist_bytes() {
     ]);
 
     let bif = lookup("prim_file", "write_file", 2);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), iolist]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        iolist,
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     assert_eq!(fs::read(&path).unwrap(), b"hello");
@@ -1004,14 +999,11 @@ fn prim_file_write_file_3_append_mode() {
 
     let bif = lookup("prim_file", "write_file", 3);
     let modes = list([atom_term("append")]);
-    let reply = expect_term(
-        (bif.func)(&[
-            binary_term(path.to_str().unwrap().as_bytes()),
-            binary_term(b"second"),
-            modes,
-        ])
-        .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        binary_term(b"second"),
+        modes,
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     assert_eq!(fs::read(&path).unwrap(), b"firstsecond");
@@ -1023,14 +1015,11 @@ fn prim_file_write_file_3_empty_modes_overwrites() {
     let path = write_fixture(&dir, "over.txt", b"old");
 
     let bif = lookup("prim_file", "write_file", 3);
-    let reply = expect_term(
-        (bif.func)(&[
-            binary_term(path.to_str().unwrap().as_bytes()),
-            binary_term(b"new"),
-            Term::nil(),
-        ])
-        .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        binary_term(b"new"),
+        Term::nil(),
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     assert_eq!(fs::read(&path).unwrap(), b"new");
@@ -1057,10 +1046,11 @@ fn prim_file_write_file_info_3_sets_posix_mtime() {
     let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
 
     let bif = lookup("prim_file", "write_file_info", 3);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info, opts])
-            .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        info,
+        opts,
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     let modified = fs::metadata(&path)
@@ -1090,9 +1080,10 @@ fn prim_file_write_file_info_2_sets_mode_with_local_default() {
     );
 
     let bif = lookup("prim_file", "write_file_info", 2);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        info,
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1114,10 +1105,11 @@ fn prim_file_write_file_info_3_invalid_time_field_is_badarg_tuple() {
     let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
 
     let bif = lookup("prim_file", "write_file_info", 3);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info, opts])
-            .expect("invalid field returns a tuple"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        info,
+        opts,
+    ]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("badarg")]));
 }
@@ -1135,6 +1127,7 @@ fn prim_file_write_file_info_3_malformed_record_raises_badmatch() {
         info.clone(),
         opts,
     ])
+    .into_sync_result()
     .expect_err("malformed #file_info{} must raise like OTP prim_file");
     assert_eq!(exc.value, tuple([atom_term("badmatch"), info]));
 }
@@ -1154,10 +1147,11 @@ fn prim_file_write_file_info_3_missing_path_is_enoent() {
     let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
 
     let bif = lookup("prim_file", "write_file_info", 3);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), info, opts])
-            .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        info,
+        opts,
+    ]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -1172,9 +1166,9 @@ fn prim_file_delete_removes_file() {
     let path = write_fixture(&dir, "to_delete.txt", b"x");
 
     let bif = lookup("prim_file", "delete", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(
+        path.to_str().unwrap().as_bytes(),
+    )]));
 
     assert_eq!(reply, atom_term("ok"));
     assert!(!path.exists());
@@ -1186,9 +1180,9 @@ fn prim_file_delete_missing_is_enoent() {
     let missing = dir.path().join("ghost.txt");
 
     let bif = lookup("prim_file", "delete", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(missing.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(
+        missing.to_str().unwrap().as_bytes(),
+    )]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -1204,13 +1198,10 @@ fn prim_file_rename_moves_file() {
     let dst = dir.path().join("after.txt");
 
     let bif = lookup("prim_file", "rename", 2);
-    let reply = expect_term(
-        (bif.func)(&[
-            binary_term(src.to_str().unwrap().as_bytes()),
-            binary_term(dst.to_str().unwrap().as_bytes()),
-        ])
-        .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(src.to_str().unwrap().as_bytes()),
+        binary_term(dst.to_str().unwrap().as_bytes()),
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     assert!(!src.exists());
@@ -1225,13 +1216,10 @@ fn prim_file_rename_missing_source_is_enoent() {
     let dst = dir.path().join("dst.txt");
 
     let bif = lookup("prim_file", "rename", 2);
-    let reply = expect_term(
-        (bif.func)(&[
-            binary_term(src.to_str().unwrap().as_bytes()),
-            binary_term(dst.to_str().unwrap().as_bytes()),
-        ])
-        .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(src.to_str().unwrap().as_bytes()),
+        binary_term(dst.to_str().unwrap().as_bytes()),
+    ]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -1246,9 +1234,9 @@ fn prim_file_make_dir_creates_directory() {
     let new_dir = dir.path().join("new_subdir");
 
     let bif = lookup("prim_file", "make_dir", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(new_dir.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(
+        new_dir.to_str().unwrap().as_bytes(),
+    )]));
 
     assert_eq!(reply, atom_term("ok"));
     assert!(new_dir.is_dir());
@@ -1259,9 +1247,9 @@ fn prim_file_make_dir_existing_is_eexist() {
     let dir = TempDir::new().unwrap();
 
     let bif = lookup("prim_file", "make_dir", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(dir.path().to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(
+        dir.path().to_str().unwrap().as_bytes(),
+    )]));
 
     // POSIX EEXIST: directory already exists.
     assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
@@ -1278,9 +1266,7 @@ fn prim_file_del_dir_removes_empty_directory() {
     fs::create_dir(&sub).unwrap();
 
     let bif = lookup("prim_file", "del_dir", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(sub.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(sub.to_str().unwrap().as_bytes())]));
 
     assert_eq!(reply, atom_term("ok"));
     assert!(!sub.exists());
@@ -1293,9 +1279,9 @@ fn prim_file_del_dir_nonempty_is_eexist() {
     write_fixture(&dir, "occupant.txt", b"x");
 
     let bif = lookup("prim_file", "del_dir", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(dir.path().to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(
+        dir.path().to_str().unwrap().as_bytes(),
+    )]));
 
     // OTP `efile_del_dir` remaps the raw `rmdir(2)` ENOTEMPTY to EEXIST:
     // `file:del_dir/1` over a non-empty directory returns `{error, eexist}`,
@@ -1316,22 +1302,18 @@ fn prim_file_make_symlink_and_read_link_round_trip() {
 
     // Create symlink.
     let make_bif = lookup("prim_file", "make_symlink", 2);
-    let make_reply = expect_term(
-        (make_bif.func)(&[
-            binary_term(target.to_str().unwrap().as_bytes()),
-            binary_term(link.to_str().unwrap().as_bytes()),
-        ])
-        .expect("make_symlink BIF body ok"),
-    );
+    let make_reply = expect_term((make_bif.func)(&[
+        binary_term(target.to_str().unwrap().as_bytes()),
+        binary_term(link.to_str().unwrap().as_bytes()),
+    ]));
     assert_eq!(make_reply, atom_term("ok"));
     assert!(link.exists());
 
     // Read the symlink target.
     let read_bif = lookup("prim_file", "read_link", 1);
-    let read_reply = expect_term(
-        (read_bif.func)(&[binary_term(link.to_str().unwrap().as_bytes())])
-            .expect("read_link BIF body ok"),
-    );
+    let read_reply = expect_term((read_bif.func)(&[binary_term(
+        link.to_str().unwrap().as_bytes(),
+    )]));
 
     let ReprView::Tuple(outer) = read_reply.view() else {
         panic!("expected tuple, got {read_reply:?}");
@@ -1348,9 +1330,9 @@ fn prim_file_read_link_on_non_symlink_is_einval() {
     let regular = write_fixture(&dir, "regular.txt", b"x");
 
     let bif = lookup("prim_file", "read_link", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(regular.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(
+        regular.to_str().unwrap().as_bytes(),
+    )]));
 
     // prim_file:read_link returns {error, einval} for non-symlinks
     // (OTP: `translate_raw_name` with AcceptRawNames=false -> einval).
@@ -1370,9 +1352,9 @@ fn prim_file_read_link_info_follows_symlink_to_regular() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     let bif = lookup("prim_file", "read_link_info", 1);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(link.to_str().unwrap().as_bytes())]).expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[binary_term(
+        link.to_str().unwrap().as_bytes(),
+    )]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected tuple");
@@ -1396,13 +1378,10 @@ fn prim_file_make_link_creates_hard_link() {
     let link = dir.path().join("hardlink.txt");
 
     let bif = lookup("prim_file", "make_link", 2);
-    let reply = expect_term(
-        (bif.func)(&[
-            binary_term(src.to_str().unwrap().as_bytes()),
-            binary_term(link.to_str().unwrap().as_bytes()),
-        ])
-        .expect("BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(src.to_str().unwrap().as_bytes()),
+        binary_term(link.to_str().unwrap().as_bytes()),
+    ]));
 
     assert_eq!(reply, atom_term("ok"));
     // Both paths should read the same content.
@@ -1423,10 +1402,10 @@ fn prim_file_open_write_close_round_trip() {
     let close_bif = lookup("prim_file", "close", 1);
 
     let modes = list([atom_term("write")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
 
     // {ok, {file_descriptor, prim_file, <Resource>}}
     let ReprView::Tuple(outer) = open_reply.view() else {
@@ -1444,28 +1423,21 @@ fn prim_file_open_write_close_round_trip() {
     assert_eq!(fd_tuple[1], atom_term("prim_file"));
 
     // Write two chunks.
-    let write1 = expect_term(
-        (write_bif.func)(&[fd.clone(), binary_term(b"hello ")])
-            .expect("write BIF body ok (chunk 1)"),
-    );
+    let write1 = expect_term((write_bif.func)(&[fd.clone(), binary_term(b"hello ")]));
     assert_eq!(write1, atom_term("ok"));
 
-    let write2 = expect_term(
-        (write_bif.func)(&[fd.clone(), binary_term(b"world")])
-            .expect("write BIF body ok (chunk 2)"),
-    );
+    let write2 = expect_term((write_bif.func)(&[fd.clone(), binary_term(b"world")]));
     assert_eq!(write2, atom_term("ok"));
 
     // Close.
-    let close_reply =
-        expect_term((close_bif.func)(std::slice::from_ref(&fd)).expect("close BIF body ok"));
+    let close_reply = expect_term((close_bif.func)(std::slice::from_ref(&fd)));
     assert_eq!(close_reply, atom_term("ok"));
 
     // Verify on-disk content.
     assert_eq!(fs::read(&path).unwrap(), b"hello world");
 
     // Close is idempotent.
-    let close2 = expect_term((close_bif.func)(&[fd]).expect("second close BIF body ok"));
+    let close2 = expect_term((close_bif.func)(&[fd]));
     assert_eq!(close2, atom_term("ok"));
 }
 
@@ -1476,10 +1448,10 @@ fn prim_file_open_nonexistent_parent_is_enoent() {
 
     let bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("write")]);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
 
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enoent")]));
 }
@@ -1495,10 +1467,10 @@ fn prim_file_open_exclusive_on_existing_is_eexist() {
 
     let bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("write"), atom_term("exclusive")]);
-    let reply = expect_term(
-        (bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let reply = expect_term((bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     assert_eq!(reply, tuple([atom_term("error"), atom_term("eexist")]));
 }
 
@@ -1512,16 +1484,16 @@ fn prim_file_open_exclusive_creates_new_file() {
     let open_bif = lookup("prim_file", "open", 2);
     let close_bif = lookup("prim_file", "close", 1);
     let modes = list([atom_term("write"), atom_term("exclusive")]);
-    let reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected open to succeed, got {reply:?}");
     };
     assert_eq!(outer[0], atom_term("ok"), "exclusive create must succeed");
     assert!(path.exists(), "exclusive open must create the file");
-    expect_term((close_bif.func)(std::slice::from_ref(&outer[1])).expect("close ok"));
+    expect_term((close_bif.func)(std::slice::from_ref(&outer[1])));
 }
 
 #[test]
@@ -1534,24 +1506,23 @@ fn prim_file_write_to_closed_handle_is_einval() {
     let close_bif = lookup("prim_file", "close", 1);
 
     let modes = list([atom_term("write")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
 
     // Close first.
-    expect_term((close_bif.func)(std::slice::from_ref(&fd)).expect("close ok"));
+    expect_term((close_bif.func)(std::slice::from_ref(&fd)));
 
     // Write after close -- OTP's prim_file NIF `file_handle_wrapper` returns
     // `{error, einval}` for a CLOSED descriptor and `write/2` passes the tuple
     // through unchanged (`erts/preloaded/src/prim_file.erl:247-262`,
     // `erts/emulator/nifs/common/prim_file_nif.c:339-354`).
-    let write_reply =
-        expect_term((write_bif.func)(&[fd, binary_term(b"x")]).expect("write BIF body ok"));
+    let write_reply = expect_term((write_bif.func)(&[fd, binary_term(b"x")]));
     assert_eq!(
         write_reply,
         tuple([atom_term("error"), atom_term("einval")])
@@ -1580,17 +1551,17 @@ fn prim_file_read_line_single_line_with_newline() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed, got {open_reply:?}");
     };
     let fd = outer[1].clone();
 
     let bif = lookup("prim_file", "read_line", 1);
-    let reply = expect_term((bif.func)(&[fd]).expect("read_line BIF body ok"));
+    let reply = expect_term((bif.func)(&[fd]));
     assert_eq!(
         reply,
         tuple([atom_term("ok"), Term::binary(b"hello\n".to_vec())]),
@@ -1608,19 +1579,19 @@ fn prim_file_read_line_multiple_lines_in_order() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
 
     let bif = lookup("prim_file", "read_line", 1);
-    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
-    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
-    let r3 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)));
+    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)));
+    let r3 = expect_term((bif.func)(std::slice::from_ref(&fd)));
 
     assert_eq!(
         r1,
@@ -1645,17 +1616,17 @@ fn prim_file_read_line_eof_on_empty_file() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
 
     let bif = lookup("prim_file", "read_line", 1);
-    let reply = expect_term((bif.func)(&[fd]).expect("read_line BIF body ok"));
+    let reply = expect_term((bif.func)(&[fd]));
     assert_eq!(
         reply,
         atom_term("eof"),
@@ -1671,18 +1642,18 @@ fn prim_file_read_line_no_trailing_newline_returns_partial() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
 
     let bif = lookup("prim_file", "read_line", 1);
-    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
-    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)));
+    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)));
 
     assert_eq!(
         r1,
@@ -1702,18 +1673,18 @@ fn prim_file_read_line_crlf_normalized_to_lf() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
 
     let bif = lookup("prim_file", "read_line", 1);
-    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
-    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)).expect("read_line ok"));
+    let r1 = expect_term((bif.func)(std::slice::from_ref(&fd)));
+    let r2 = expect_term((bif.func)(std::slice::from_ref(&fd)));
 
     assert_eq!(
         r1,
@@ -1751,17 +1722,17 @@ fn prim_file_read_handle_info_1_matches_read_file_info_1() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
 
     let bif = lookup("prim_file", "read_handle_info", 1);
-    let reply = expect_term((bif.func)(&[fd]).expect("read_handle_info BIF body ok"));
+    let reply = expect_term((bif.func)(&[fd]));
 
     // Outer shape: {ok, {file_info, ...}}.
     let ReprView::Tuple(outer) = reply.view() else {
@@ -1792,10 +1763,10 @@ fn prim_file_read_handle_info_2_posix_time_returns_integer_times() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
@@ -1803,7 +1774,7 @@ fn prim_file_read_handle_info_2_posix_time_returns_integer_times() {
 
     let bif = lookup("prim_file", "read_handle_info", 2);
     let opts = list([tuple([atom_term("time"), atom_term("posix")])]);
-    let reply = expect_term((bif.func)(&[fd, opts]).expect("read_handle_info/2 BIF body ok"));
+    let reply = expect_term((bif.func)(&[fd, opts]));
 
     let ReprView::Tuple(outer) = reply.view() else {
         panic!("expected outer ok-tuple");
@@ -1843,10 +1814,10 @@ fn prim_file_read_handle_info_2_bogus_time_on_open_fd_is_badarg() {
 
     let open_bif = lookup("prim_file", "open", 2);
     let modes = list([atom_term("read"), atom_term("binary")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
@@ -1854,9 +1825,7 @@ fn prim_file_read_handle_info_2_bogus_time_on_open_fd_is_badarg() {
 
     let bif = lookup("prim_file", "read_handle_info", 2);
     let opts = list([tuple([atom_term("time"), atom_term("bogus")])]);
-    let reply = expect_term(
-        (bif.func)(&[fd, opts]).expect("read_handle_info/2 must not raise on bogus time"),
-    );
+    let reply = expect_term((bif.func)(&[fd, opts]));
     assert_eq!(
         reply,
         tuple([atom_term("error"), atom_term("badarg")]),
@@ -1879,8 +1848,7 @@ fn prim_file_altname_returns_enotsup_on_linux() {
     // OTP 29.0.1 probe:
     //   prim_file:altname("/etc/hostname") -> {error, enotsup}
     let bif = lookup("prim_file", "altname", 1);
-    let reply =
-        expect_term((bif.func)(&[binary_term(b"/etc/hostname")]).expect("altname BIF body ok"));
+    let reply = expect_term((bif.func)(&[binary_term(b"/etc/hostname")]));
     assert_eq!(
         reply,
         tuple([atom_term("error"), atom_term("enotsup")]),
@@ -1893,8 +1861,7 @@ fn prim_file_altname_on_nonexistent_path_still_enotsup() {
     // Linux altname NIF returns enotsup unconditionally (does not stat the path).
     // OTP 29.0.1: prim_file:altname("/no/such/path") -> {error, enotsup}
     let bif = lookup("prim_file", "altname", 1);
-    let reply =
-        expect_term((bif.func)(&[binary_term(b"/no/such/path")]).expect("altname BIF body ok"));
+    let reply = expect_term((bif.func)(&[binary_term(b"/no/such/path")]));
     assert_eq!(reply, tuple([atom_term("error"), atom_term("enotsup")]));
 }
 
@@ -1908,17 +1875,17 @@ fn prim_file_open_append_mode_appends() {
     let close_bif = lookup("prim_file", "close", 1);
 
     let modes = list([atom_term("append")]);
-    let open_reply = expect_term(
-        (open_bif.func)(&[binary_term(path.to_str().unwrap().as_bytes()), modes])
-            .expect("open BIF body ok"),
-    );
+    let open_reply = expect_term((open_bif.func)(&[
+        binary_term(path.to_str().unwrap().as_bytes()),
+        modes,
+    ]));
     let ReprView::Tuple(outer) = open_reply.view() else {
         panic!("expected open to succeed");
     };
     let fd = outer[1].clone();
 
-    expect_term((write_bif.func)(&[fd.clone(), binary_term(b"_appended")]).expect("write ok"));
-    expect_term((close_bif.func)(&[fd]).expect("close ok"));
+    expect_term((write_bif.func)(&[fd.clone(), binary_term(b"_appended")]));
+    expect_term((close_bif.func)(&[fd]));
 
     assert_eq!(fs::read(&path).unwrap(), b"initial_appended");
 }

@@ -22,7 +22,7 @@
 //! these answers are per-BIF behavioural facts that need no VM round-trip.
 
 use dreamvm_bif_ssl::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -66,9 +66,9 @@ fn call(table: &BifTable, func: &str, arity: u32, args: &[Term]) -> Result<Term,
         .lookup("ssl", func, arity)
         .unwrap_or_else(|| panic!("ssl:{func}/{arity} must be registered in BifTable"));
     match table.dispatch(bif_ref, args) {
-        Ok(BifReturn::Term(t)) => Ok(t),
-        Ok(BifReturn::Trap(_)) => panic!("ssl:{func}/{arity} unexpectedly trapped"),
-        Ok(other) => panic!("ssl:{func}/{arity} unexpected BifReturn: {other:?}"),
+        Ok(NativeOutcome::Return(t)) => Ok(t),
+        Ok(NativeOutcome::Trap(_)) => panic!("ssl:{func}/{arity} unexpectedly trapped"),
+        Ok(other) => panic!("ssl:{func}/{arity} unexpected NativeOutcome: {other:?}"),
         Err(e) => match e.value.view() {
             ReprView::Atom(a) => Err(a.atom().as_str().to_string()),
             other => panic!("ssl:{func}/{arity} non-atom exception reason: {other:?}"),

@@ -29,7 +29,7 @@
 //!   `lib/crypto/c_src/mac.c:281`  (hmac digest lookup).
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -40,7 +40,7 @@ fn atom_term(s: &str) -> Term {
 /// Extract the error reason atom string from a BIF result.
 ///
 /// Returns the atom string if the reason is an atom, panics otherwise.
-fn error_reason(result: &Result<BifReturn, dreamvm_error::Exception>) -> String {
+fn error_reason(result: &Result<NativeOutcome, dreamvm_error::Exception>) -> String {
     match result {
         Ok(br) => panic!("expected an exception, got Ok({br:?})"),
         Err(exc) => match exc.value.view() {

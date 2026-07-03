@@ -53,7 +53,7 @@ pub use stack_trace::{Location, StackFrame, StackTrace};
 /// the continuation primarily for diagnostic trace; the objects Vec is
 /// already ordered correctly before the continuation is constructed.
 ///
-/// Defined here (alongside `BifReturn` and `ApplyFunContinuation`) so that
+/// Defined here (alongside `NativeOutcome` and `ApplyFunContinuation`) so that
 /// `dreamvm-process` can carry a `PendingApplyFun` without depending on the
 /// ETS crate.
 #[derive(Debug, Clone, PartialEq)]
@@ -155,7 +155,7 @@ pub enum SortPost {
 /// Typed continuation for a higher-order BIF that has called `apply_fun` and
 /// needs to resume after the closure parks (receive / yield / async trap).
 ///
-/// Lives in `dreamvm-error` (alongside `BifReturn`) so both `dreamvm-process`
+/// Lives in `dreamvm-error` (alongside `NativeOutcome`) so both `dreamvm-process`
 /// (layer 6, carries the continuation on `PendingApplyFun`) and
 /// `dreamvm-interp` (layer 7, installs and consumes it at the dispatch sites)
 /// can name the type without a same-layer cycle. `dreamvm-bif-traits` already
@@ -164,7 +164,7 @@ pub enum SortPost {
 /// Variants are added one-per-migrated HO BIF (#54 chunks 4-5). The enum is
 /// empty for chunks 1-3 (infrastructure install); the dispatcher arm that
 /// produces a `PendingApplyFun` is wired but never reached until a BIF emits
-/// `BifReturn::ApplyFunCall`.
+/// `NativeOutcome::ApplyFunCall`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApplyFunContinuation {
     /// `maps:update_with/3` -- single fun call on the matched entry.
@@ -517,35 +517,40 @@ impl ApplyFunContinuation {
     }
 }
 
-/// The return value from a BIF dispatch call.
+/// The outcome of a native BIF dispatch -- the single "native outcome protocol"
+/// every native call resolves to (NIF-1, ADR 0025).
+///
+/// This is the FULL-entry return type: the per-arity shim the `#[bif]` macro
+/// emits (held in [`BifRegistration::func`], typed [`BifFn`]) returns it
+/// directly, and `BifTable::dispatch` forwards it to the interpreter / JIT
+/// dispatch sites. It folds what used to be `Result<NativeOutcome, Exception>` into
+/// ONE enum: the synchronous-raise path is the [`Except`](Self::Except) variant,
+/// so a dispatch site matches one exhaustive protocol rather than an outer
+/// `Result` wrapping an inner enum.
+///
+/// The author-facing protocol is four outcomes -- [`Return`](Self::Return) /
+/// [`Except`](Self::Except) / [`Trap`](Self::Trap) /
+/// [`AwaitMailbox`](Self::AwaitMailbox) (reserved). [`ApplyFunCall`](Self::ApplyFunCall)
+/// is an additional INTERNAL variant (the interpreter's higher-order-BIF resume
+/// mechanism), doc-hidden because no NIF author constructs it.
 ///
 /// `Debug` is implemented manually because the `Trap` variant holds a boxed
-/// future that is not `Debug`.
-///
-/// Covers all three exits a BIF can produce:
-/// - `Term(t)`: synchronous value -- the normal case.
-/// - `Trap(fut)`: the BIF cannot complete synchronously; the future resolves
-///   to `Result<Term, Exception>` so async errors can inject an exception at
-///   resume. No BIF body emits this yet (chunk 5 wires `trap_io`);
-///   the dispatch sites are wired in chunk 3 to install the future on
-///   `Process.pending_trap` when a BIF does return `Trap`.
-/// - `ApplyFunCall(cont)`: a higher-order BIF has set up closure entry on
-///   the process and wants the dispatcher to run it through the normal
-///   preemptible dispatch loop. The continuation carries the HO BIF's
-///   iteration state so it can resume when the closure returns.
-///
-/// The outer `Err(Exception)` on `BifFn` covers synchronous raises (badarg,
-/// function_clause, etc.).
-pub enum BifReturn {
+/// future that is not `Debug`. The type is deliberately NOT `Clone` -- see the
+/// note below the impls.
+pub enum NativeOutcome {
     /// BIF produced a value normally.
-    Term(dreamvm_term::Term),
+    Return(dreamvm_term::Term),
+    /// BIF raised. Folds the error path that used to be the outer
+    /// `Result::Err(Exception)` into the protocol, so a dispatch site matches
+    /// ONE exhaustive enum rather than an outer `Result` around an inner one.
+    /// The macro shim maps an inner-body `Err(exc)` to this variant.
+    Except(Exception),
     /// BIF cannot complete synchronously; hand the future to the dispatcher.
     ///
     /// Resolves to `Result<Term, Exception>` so async errors can inject an
-    /// exception at resume. No BIF body emits this variant in chunk 1;
-    /// it is present so the type system is complete from the start. The
-    /// dispatcher routes it through `InterpError::Trapped { future }` →
-    /// `Process.pending_trap` (chunk 3); BIF bodies emit it from chunk 5.
+    /// exception at resume. The dispatcher routes it through
+    /// `InterpError::Trapped { future }` -> `Process.pending_trap`; BIF bodies
+    /// emit it via `trap_io`.
     Trap(
         std::pin::Pin<
             Box<
@@ -555,13 +560,13 @@ pub enum BifReturn {
             >,
         >,
     ),
-    /// A higher-order BIF set up closure entry on the process and wants
-    /// the dispatcher to run the closure body through the normal preemptible
-    /// dispatch loop. The continuation carries the HO BIF's iteration state.
-    ///
-    /// No BIF body emits this variant in chunks 1-3 (infrastructure install);
-    /// it is present so the dispatcher arm compiles from the start. BIF bodies
-    /// emit it from chunk 4 onward (`maps:update_with`, `ets:foldl/foldr`).
+    /// INTERNAL (not part of the NIF author surface): a higher-order BIF set up
+    /// closure entry on the process and wants the dispatcher to run the closure
+    /// body through the normal preemptible dispatch loop, resuming the HO BIF
+    /// with the closure's result. The continuation carries the HO BIF's
+    /// iteration state. Emitted by the lists/maps/ETS HO BIFs; never by a NIF
+    /// author -- hence `#[doc(hidden)]`.
+    #[doc(hidden)]
     ApplyFunCall {
         /// The HO BIF's saved iteration state. Installed on
         /// `Process.pending_apply_fun` by the dispatcher; consumed at
@@ -569,69 +574,107 @@ pub enum BifReturn {
         /// hook with the closure's result.
         cont: ApplyFunContinuation,
     },
+    /// RESERVED (v0.8 native-process tier): a native call that parks awaiting a
+    /// mailbox arrival. Named + documented now so `NativeOutcome` never takes a
+    /// breaking change when the tier lands; the wake plumbing
+    /// ([`crate`]-external `Process::wake_eligible()` + the `trap_wants_mailbox`
+    /// bit) already shipped in NIF-1 checkpoint 1. The payload is uninhabited,
+    /// so this variant CANNOT be constructed anywhere (including in this crate);
+    /// downstream code matches it as an unreachable arm but nothing can build
+    /// one until the tier fills it in.
+    AwaitMailbox(AwaitReserved),
 }
 
-impl From<dreamvm_term::Term> for BifReturn {
+/// Uninhabited payload for the reserved [`NativeOutcome::AwaitMailbox`] variant.
+///
+/// An empty enum has no values, so `NativeOutcome::AwaitMailbox` is impossible
+/// to construct until the v0.8 native-process tier replaces this with a real
+/// payload. A dispatch site discharges the arm with `match reserved {}` (an
+/// owned scrutinee) -- provably total, no runtime cost.
+#[derive(Debug)]
+pub enum AwaitReserved {}
+
+impl From<dreamvm_term::Term> for NativeOutcome {
     fn from(t: dreamvm_term::Term) -> Self {
-        BifReturn::Term(t)
+        NativeOutcome::Return(t)
     }
 }
 
-impl std::fmt::Debug for BifReturn {
+impl std::fmt::Debug for NativeOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            BifReturn::Term(t) => f.debug_tuple("Term").field(t).finish(),
-            BifReturn::Trap(_) => f.write_str("Trap(<future>)"),
-            BifReturn::ApplyFunCall { cont } => {
+            NativeOutcome::Return(t) => f.debug_tuple("Return").field(t).finish(),
+            NativeOutcome::Except(e) => f.debug_tuple("Except").field(e).finish(),
+            NativeOutcome::Trap(_) => f.write_str("Trap(<future>)"),
+            NativeOutcome::ApplyFunCall { cont } => {
                 f.debug_struct("ApplyFunCall").field("cont", cont).finish()
             }
+            // Uninhabited: never reached; the arm exists only for exhaustiveness.
+            NativeOutcome::AwaitMailbox(_) => f.write_str("AwaitMailbox(<reserved>)"),
         }
     }
 }
 
-/// `PartialEq` for test convenience: two `BifReturn::Term` values are equal iff
-/// their terms are equal. `Trap` is never equal to anything -- futures have no
-/// identity; equality would require polling. `ApplyFunCall` compares by
-/// continuation identity.
-impl PartialEq for BifReturn {
+/// `PartialEq` for test convenience: two `NativeOutcome::Return` values are
+/// equal iff their terms are equal. `Except` compares by exception equality.
+/// `Trap` is never equal to anything -- futures have no identity; equality
+/// would require polling. `ApplyFunCall` compares by continuation identity.
+/// `AwaitMailbox` is uninhabited and falls into the `_ => false` catch-all.
+impl PartialEq for NativeOutcome {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (BifReturn::Term(a), BifReturn::Term(b)) => a == b,
-            (BifReturn::ApplyFunCall { cont: a }, BifReturn::ApplyFunCall { cont: b }) => a == b,
+            (NativeOutcome::Return(a), NativeOutcome::Return(b)) => a == b,
+            (NativeOutcome::Except(a), NativeOutcome::Except(b)) => a == b,
+            (NativeOutcome::ApplyFunCall { cont: a }, NativeOutcome::ApplyFunCall { cont: b }) => {
+                a == b
+            }
             _ => false,
         }
     }
 }
 
-/// `Clone` for test convenience. Cloning a `Trap` panics -- `Trap` futures are
-/// not clonable. A `BifReturn::Trap` is a live in-flight future owned by the
-/// interpreter; it is never cloned in production code.
-impl Clone for BifReturn {
-    fn clone(&self) -> Self {
+// `NativeOutcome` is deliberately NOT `Clone`. A `Trap` future is a live,
+// single-owner in-flight computation; the old `BifReturn` carried a `Clone`
+// impl whose `Trap` arm panicked at runtime. That landmine is removed by
+// construction -- the type simply does not implement `Clone`.
+
+impl NativeOutcome {
+    /// Collapse a *synchronous* outcome back to `Result<Term, Exception>` --
+    /// `Return` -> `Ok`, `Except` -> `Err`.
+    ///
+    /// Convenience for callers (chiefly tests and the differential oracle
+    /// harness) that dispatch a known-synchronous BIF and want the classic
+    /// value-or-raise shape. Panics on `Trap` / `ApplyFunCall`: those are async
+    /// / higher-order outcomes with no synchronous value, so reaching them here
+    /// is a test/harness bug (the BIF under test is not synchronous).
+    pub fn into_sync_result(self) -> Result<dreamvm_term::Term, Exception> {
         match self {
-            BifReturn::Term(t) => BifReturn::Term(t.clone()),
-            BifReturn::Trap(_) => {
-                unreachable!("BifReturn::Trap cannot be cloned -- in-flight futures are not Clone")
+            NativeOutcome::Return(t) => Ok(t),
+            NativeOutcome::Except(e) => Err(e),
+            NativeOutcome::Trap(_) => {
+                panic!("NativeOutcome::into_sync_result called on a Trap (async) outcome")
             }
-            BifReturn::ApplyFunCall { cont } => BifReturn::ApplyFunCall { cont: cont.clone() },
+            NativeOutcome::ApplyFunCall { .. } => {
+                panic!("NativeOutcome::into_sync_result called on an ApplyFunCall (HO) outcome")
+            }
         }
     }
 }
 
-/// Signature for a hand-written or macro-emitted BIF shim.
+/// Signature for a hand-written or macro-emitted BIF shim (the FULL entry).
 ///
 /// Every BIF crate's dispatch table holds entries of this type. Changing
-/// this signature (e.g. for the BifReturn refactor) updates one place.
+/// this signature updates one place.
 ///
 /// The type was previously duplicated verbatim across all 12 BIF crates;
 /// it now lives here because `dreamvm-error` already defines `Exception`
 /// and is a dependency of every BIF crate.
 ///
-/// Changed in chunk 1 of the trap-state-on-process refactor (#4): the
-/// return type is now `Result<BifReturn, Exception>` instead of
-/// `Result<Term, Exception>`. The `BifReturn::Trap` variant is present
-/// in the type but no BIF body emits it until chunk 5 wires `trap_io`.
-pub type BifFn = fn(args: &[dreamvm_term::Term]) -> Result<BifReturn, Exception>;
+/// Returns [`NativeOutcome`] directly (NIF-1): the outcome protocol folds the
+/// synchronous-raise path into `NativeOutcome::Except`, so there is no outer
+/// `Result`. The macro shim performs that fold at the boundary (an inner-body
+/// `Err(exc)` becomes `NativeOutcome::Except(exc)`).
+pub type BifFn = fn(args: &[dreamvm_term::Term]) -> NativeOutcome;
 
 /// A size-proportional reduction-cost function for a BIF (K3 Gap B).
 ///
@@ -664,7 +707,7 @@ pub type BifCostFn = fn(args: &[dreamvm_term::Term]) -> u32;
 ///
 /// ## Why this lives in `dreamvm-error`
 ///
-/// `dreamvm-error` already owns `BifFn` and `BifReturn`; every BIF crate
+/// `dreamvm-error` already owns `BifFn` and `NativeOutcome`; every BIF crate
 /// depends on it. The macro emits `::dreamvm_error::BifRegistration { ... }`,
 /// which resolves in the consumer's link context. The macro crate itself has
 /// no runtime dependency on `dreamvm-error` -- the type reference is purely

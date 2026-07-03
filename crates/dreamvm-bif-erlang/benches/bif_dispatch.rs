@@ -53,9 +53,7 @@ fn bench_add_throughput(c: &mut Criterion) {
     group.bench_function("add_x1000", |b| {
         b.iter(|| {
             for _ in 0..ITERS {
-                let _ = bif_table
-                    .dispatch(black_box(add_ref), black_box(&args))
-                    .expect("add must not fail");
+                let _ = bif_table.dispatch(black_box(add_ref), black_box(&args));
             }
         });
     });
@@ -80,9 +78,7 @@ fn bench_mul_throughput(c: &mut Criterion) {
     group.bench_function("mul_x1000", |b| {
         b.iter(|| {
             for _ in 0..ITERS {
-                let _ = bif_table
-                    .dispatch(black_box(mul_ref), black_box(&args))
-                    .expect("mul must not fail");
+                let _ = bif_table.dispatch(black_box(mul_ref), black_box(&args));
             }
         });
     });

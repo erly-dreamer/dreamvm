@@ -33,7 +33,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
-use dreamvm_error::Exception;
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
@@ -55,42 +54,42 @@ use crate::store::PersistentTermTable;
 //
 // OTP sources cited in the module-level doc.
 
-fn fallback_get_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_get_0(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Empty table -> empty list.
-    Ok(dreamvm_error::BifReturn::Term(Term::nil()))
+    dreamvm_error::NativeOutcome::Return(Term::nil())
 }
 
-fn fallback_get_1(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_get_1(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Key absent in empty table -> badarg.
-    Err(badarg())
+    dreamvm_error::NativeOutcome::Except(badarg())
 }
 
-fn fallback_get_2(args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_get_2(args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Key absent -> return Default (args[1]).
-    Ok(dreamvm_error::BifReturn::Term(args[1].clone()))
+    dreamvm_error::NativeOutcome::Return(args[1].clone())
 }
 
-fn fallback_erase_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_erase_0(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Nothing to erase from an empty store -> true.
     static TRUE_ATOM: OnceLock<Atom> = OnceLock::new();
-    Ok(dreamvm_error::BifReturn::Term(Term::atom(
+    dreamvm_error::NativeOutcome::Return(Term::atom(
         TRUE_ATOM
             .get_or_init(|| Atom::from_utf8(b"true").expect("atom"))
             .clone(),
-    )))
+    ))
 }
 
-fn fallback_erase_1(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_erase_1(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Key absent in empty table -> false.
     static FALSE_ATOM: OnceLock<Atom> = OnceLock::new();
-    Ok(dreamvm_error::BifReturn::Term(Term::atom(
+    dreamvm_error::NativeOutcome::Return(Term::atom(
         FALSE_ATOM
             .get_or_init(|| Atom::from_utf8(b"false").expect("atom"))
             .clone(),
-    )))
+    ))
 }
 
-fn fallback_info_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_info_0(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // Empty table -> #{count => 0, memory => 0}.
     // Matches OTP's `do_info` MAP2(count_term, memory_term) with both zeroed.
     static COUNT_KEY: OnceLock<Atom> = OnceLock::new();
@@ -103,17 +102,17 @@ fn fallback_info_0(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception
         (count_key, Term::from(0i64)),
         (memory_key, Term::from(0i64)),
     ]);
-    Ok(dreamvm_error::BifReturn::Term(map))
+    dreamvm_error::NativeOutcome::Return(map)
 }
 
-fn fallback_put_2(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_put_2(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // No table reachable without proc_ctx -- honest failure.
-    Err(badarg())
+    dreamvm_error::NativeOutcome::Except(badarg())
 }
 
-fn fallback_put_new_2(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
+fn fallback_put_new_2(_args: &[Term]) -> dreamvm_error::NativeOutcome {
     // No table reachable without proc_ctx -- honest failure.
-    Err(badarg())
+    dreamvm_error::NativeOutcome::Except(badarg())
 }
 
 /// Dispatch a `persistent_term:*` call through the per-VM table.
@@ -126,7 +125,7 @@ pub fn dispatch(
     arity: u32,
     args: &[Term],
     table: &Arc<PersistentTermTable>,
-) -> Option<Result<dreamvm_error::BifReturn, Exception>> {
+) -> Option<dreamvm_error::NativeOutcome> {
     if module != "persistent_term" {
         return None;
     }
@@ -141,7 +140,10 @@ pub fn dispatch(
         ("info", 0) => persistent_term_info_0_inner(table),
         _ => return None,
     };
-    Some(result.map(dreamvm_error::BifReturn::Term))
+    Some(match result {
+        Ok(t) => dreamvm_error::NativeOutcome::Return(t),
+        Err(e) => dreamvm_error::NativeOutcome::Except(e),
+    })
 }
 
 /// The BIF function pointer type (mirrors `dreamvm-bif-erlang`).
@@ -278,11 +280,14 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
         let entry = BIF_REGISTRY
             .get(bif.index() as usize)
             .expect("BifRef out of range");
-        (entry.func)(args)
+        match (entry.func)(args) {
+            dreamvm_error::NativeOutcome::Except(e) => Err(e),
+            other => Ok(other),
+        }
     }
 }
 

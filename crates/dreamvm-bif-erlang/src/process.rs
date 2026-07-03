@@ -109,7 +109,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use dreamvm_bif_macro::bif;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 // Cross-module shims that the PROCESS_BIF_REGISTRY entries below reference.
 // The `#[bif]` macro emits these in their owning modules; pulling them in
 // here lets the registry table use the bare names.
@@ -8651,10 +8651,9 @@ fn bif_erts_internal_request_system_task_4(
 /// macro-generated `_inner` functions directly.
 ///
 /// Changed in chunk 1 of the trap-state-on-process refactor (#4): return type
-/// is now `Result<BifReturn, Exception>` to match the updated `BifFn` and
+/// is now `Result<NativeOutcome, Exception>` to match the updated `BifFn` and
 /// macro-generated shim signatures.
-pub type ProcessBifFn =
-    fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Result<BifReturn, Exception>;
+pub type ProcessBifFn = fn(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome;
 
 // ---------------------------------------------------------------------------
 // erlang:alias/0,1  (OTP 24+)
@@ -8727,13 +8726,16 @@ fn create_alias(caller: &Pid, table: &mut ProcessTable) -> Term {
 /// Creates a new alias for the calling process. Returns a `reference()`.
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `alias/0`.
-fn shim_alias_0(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    debug_assert_eq!(args.len(), 0);
-    Ok(BifReturn::Term(create_alias(caller, table)))
+fn shim_alias_0(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome {
+    #[allow(clippy::redundant_closure_call)]
+    let __outcome: Result<NativeOutcome, Exception> = (|| {
+        debug_assert_eq!(args.len(), 0);
+        Ok(NativeOutcome::Return(create_alias(caller, table)))
+    })();
+    match __outcome {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 /// `erlang:alias/1` -- create a new alias with options.
@@ -8743,14 +8745,17 @@ fn shim_alias_0(
 /// deferred (see module doc Deferrals).
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `alias/1`.
-fn shim_alias_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    parse_alias_opts(&args[0])?;
-    Ok(BifReturn::Term(create_alias(caller, table)))
+fn shim_alias_1(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome {
+    #[allow(clippy::redundant_closure_call)]
+    let __outcome: Result<NativeOutcome, Exception> = (|| {
+        debug_assert_eq!(args.len(), 1);
+        parse_alias_opts(&args[0])?;
+        Ok(NativeOutcome::Return(create_alias(caller, table)))
+    })();
+    match __outcome {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8781,25 +8786,28 @@ pub const UNALIAS_COST: u32 = 2;
 ///
 /// OTP source: `erts/preloaded/src/erlang.erl` `unalias/1`;
 ///             `erts/emulator/beam/bif.c` `unalias_1`.
-fn shim_unalias_1(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    debug_assert_eq!(args.len(), 1);
-    let erl_ref: ErlRef = match args[0].view() {
-        ReprView::Ref(r) => r.inner().clone(),
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    // Check if this ref is an active alias owned by the caller.
-    let caller_erl = caller.inner();
-    if let Some(owner) = table.resolve_alias(&erl_ref)
-        && &owner == caller_erl
-    {
-        table.remove_alias(&erl_ref);
-        return Ok(BifReturn::Term(cached_atom!("true")));
+fn shim_unalias_1(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome {
+    #[allow(clippy::redundant_closure_call)]
+    let __outcome: Result<NativeOutcome, Exception> = (|| {
+        debug_assert_eq!(args.len(), 1);
+        let erl_ref: ErlRef = match args[0].view() {
+            ReprView::Ref(r) => r.inner().clone(),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        // Check if this ref is an active alias owned by the caller.
+        let caller_erl = caller.inner();
+        if let Some(owner) = table.resolve_alias(&erl_ref)
+            && &owner == caller_erl
+        {
+            table.remove_alias(&erl_ref);
+            return Ok(NativeOutcome::Return(cached_atom!("true")));
+        }
+        Ok(NativeOutcome::Return(cached_atom!("false")))
+    })();
+    match __outcome {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
     }
-    Ok(BifReturn::Term(cached_atom!("false")))
 }
 
 // ---------------------------------------------------------------------------
@@ -8810,41 +8818,44 @@ fn shim_unalias_1(
 // that `ProcessBifTable` expects. Each shim unpacks the args slice and calls
 // the corresponding macro-generated `_inner` function.
 
-fn shim_exit_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    // Wakeups cannot be passed through the `ProcessBifFn` signature directly.
-    // We collect them locally then stash on `ProcessTable::pending_wakeups`;
-    // the interp drains that buffer into `ProcessBifCtx::signal_wakeups` after
-    // each process-BIF dispatch so the scheduler sees them.
-    // OTP: `erts_proc_notify_new_sig` is called after the signal is enqueued.
-    let mut local_wakeups = Vec::new();
-    let target_erl: ErlPid = match args[0].view() {
-        ReprView::Pid(p) => p.inner().clone(),
-        // OTP `exit/2` accepts a process ALIAS (a ref) as the target -- never
-        // `badarg`. Route it via the alias (local resolve or remote
-        // ALTACT_SIG exit). See `route_exit_to_alias`.
-        ReprView::Ref(r) => {
-            let alias = r.inner().clone();
-            let result =
-                route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
-            table.pending_wakeups.extend(local_wakeups);
-            return result.map(BifReturn::Term);
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let result = do_exit_2(
-        caller,
-        &target_erl,
-        args[1].clone(),
-        table,
-        &mut local_wakeups,
-    );
-    table.pending_wakeups.extend(local_wakeups);
-    result.map(BifReturn::Term)
+fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome {
+    #[allow(clippy::redundant_closure_call)]
+    let __outcome: Result<NativeOutcome, Exception> = (|| {
+        debug_assert_eq!(args.len(), 2);
+        // Wakeups cannot be passed through the `ProcessBifFn` signature directly.
+        // We collect them locally then stash on `ProcessTable::pending_wakeups`;
+        // the interp drains that buffer into `ProcessBifCtx::signal_wakeups` after
+        // each process-BIF dispatch so the scheduler sees them.
+        // OTP: `erts_proc_notify_new_sig` is called after the signal is enqueued.
+        let mut local_wakeups = Vec::new();
+        let target_erl: ErlPid = match args[0].view() {
+            ReprView::Pid(p) => p.inner().clone(),
+            // OTP `exit/2` accepts a process ALIAS (a ref) as the target -- never
+            // `badarg`. Route it via the alias (local resolve or remote
+            // ALTACT_SIG exit). See `route_exit_to_alias`.
+            ReprView::Ref(r) => {
+                let alias = r.inner().clone();
+                let result =
+                    route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+                table.pending_wakeups.extend(local_wakeups);
+                return result.map(NativeOutcome::Return);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let result = do_exit_2(
+            caller,
+            &target_erl,
+            args[1].clone(),
+            table,
+            &mut local_wakeups,
+        );
+        table.pending_wakeups.extend(local_wakeups);
+        result.map(NativeOutcome::Return)
+    })();
+    match __outcome {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -8930,74 +8941,80 @@ fn do_exit_signal_2(
     }
 }
 
-fn shim_exit_signal_2(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    debug_assert_eq!(args.len(), 2);
-    let mut local_wakeups = Vec::new();
-    let target_erl: ErlPid = match args[0].view() {
-        ReprView::Pid(p) => p.inner().clone(),
-        // `exit_signal/2` shares `exit/2`'s target validation (OTP
-        // `send_exit_signal_bif`): a process alias (ref) is a valid target. The
-        // only `exit/2` vs `exit_signal/2` difference is the self-suicide quirk,
-        // which never applies to an alias target, so the routing is identical.
-        ReprView::Ref(r) => {
-            let alias = r.inner().clone();
-            let result =
-                route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
-            table.pending_wakeups.extend(local_wakeups);
-            return result.map(BifReturn::Term);
-        }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let result = do_exit_signal_2(
-        caller,
-        &target_erl,
-        args[1].clone(),
-        table,
-        &mut local_wakeups,
-    );
-    table.pending_wakeups.extend(local_wakeups);
-    result.map(BifReturn::Term)
+fn shim_exit_signal_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome {
+    #[allow(clippy::redundant_closure_call)]
+    let __outcome: Result<NativeOutcome, Exception> = (|| {
+        debug_assert_eq!(args.len(), 2);
+        let mut local_wakeups = Vec::new();
+        let target_erl: ErlPid = match args[0].view() {
+            ReprView::Pid(p) => p.inner().clone(),
+            // `exit_signal/2` shares `exit/2`'s target validation (OTP
+            // `send_exit_signal_bif`): a process alias (ref) is a valid target. The
+            // only `exit/2` vs `exit_signal/2` difference is the self-suicide quirk,
+            // which never applies to an alias target, so the routing is identical.
+            ReprView::Ref(r) => {
+                let alias = r.inner().clone();
+                let result =
+                    route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+                table.pending_wakeups.extend(local_wakeups);
+                return result.map(NativeOutcome::Return);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let result = do_exit_signal_2(
+            caller,
+            &target_erl,
+            args[1].clone(),
+            table,
+            &mut local_wakeups,
+        );
+        table.pending_wakeups.extend(local_wakeups);
+        result.map(NativeOutcome::Return)
+    })();
+    match __outcome {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
-fn shim_exit_signal_3(
-    caller: &Pid,
-    args: &[Term],
-    table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
-    debug_assert_eq!(args.len(), 3);
-    // args[2] is the options list -- accepted, not yet acted on.
-    // Priority option requires priority aliases (v0.6-deferred; see backlog).
-    // Validate: must be a list ([] or [priority]).
-    match args[2].view() {
-        ReprView::Nil | ReprView::Cons(_, _) => {}
-        _ => return Err(Exception::badarg_no_interner()),
-    }
-    let mut local_wakeups = Vec::new();
-    let target_erl: ErlPid = match args[0].view() {
-        ReprView::Pid(p) => p.inner().clone(),
-        // A process alias (ref) is a valid `exit_signal/3` target, same as /2.
-        ReprView::Ref(r) => {
-            let alias = r.inner().clone();
-            let result =
-                route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
-            table.pending_wakeups.extend(local_wakeups);
-            return result.map(BifReturn::Term);
+fn shim_exit_signal_3(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome {
+    #[allow(clippy::redundant_closure_call)]
+    let __outcome: Result<NativeOutcome, Exception> = (|| {
+        debug_assert_eq!(args.len(), 3);
+        // args[2] is the options list -- accepted, not yet acted on.
+        // Priority option requires priority aliases (v0.6-deferred; see backlog).
+        // Validate: must be a list ([] or [priority]).
+        match args[2].view() {
+            ReprView::Nil | ReprView::Cons(_, _) => {}
+            _ => return Err(Exception::badarg_no_interner()),
         }
-        _ => return Err(Exception::badarg_no_interner()),
-    };
-    let result = do_exit_signal_2(
-        caller,
-        &target_erl,
-        args[1].clone(),
-        table,
-        &mut local_wakeups,
-    );
-    table.pending_wakeups.extend(local_wakeups);
-    result.map(BifReturn::Term)
+        let mut local_wakeups = Vec::new();
+        let target_erl: ErlPid = match args[0].view() {
+            ReprView::Pid(p) => p.inner().clone(),
+            // A process alias (ref) is a valid `exit_signal/3` target, same as /2.
+            ReprView::Ref(r) => {
+                let alias = r.inner().clone();
+                let result =
+                    route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+                table.pending_wakeups.extend(local_wakeups);
+                return result.map(NativeOutcome::Return);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        let result = do_exit_signal_2(
+            caller,
+            &target_erl,
+            args[1].clone(),
+            table,
+            &mut local_wakeups,
+        );
+        table.pending_wakeups.extend(local_wakeups);
+        result.map(NativeOutcome::Return)
+    })();
+    match __outcome {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 /// Reduction cost for `exit_signal/{2,3}`.
@@ -10101,7 +10118,7 @@ pub static PROCESS_BIF_REGISTRY: &[ProcessBifEntry] = &[
     //
     // Process-aware: body resolves the caller's group_leader, sends an
     // io_request, registers a reply-slot in `Process::io_reply_waiters`,
-    // and returns `BifReturn::Trap(future)`. The future resolves with the
+    // and returns `NativeOutcome::Trap(future)`. The future resolves with the
     // io_server's reply (a charlist / binary / `eof` / `{error, Reason}`).
     //
     // Fast path (no GL / GL == self): DREAM is headless; return `eof`
@@ -10777,7 +10794,7 @@ impl ProcessBifTable {
         caller: &Pid,
         args: &[Term],
         table: &mut ProcessTable,
-    ) -> Result<BifReturn, Exception> {
+    ) -> NativeOutcome {
         let slot = self.slots.get(idx).unwrap_or_else(|| {
             panic!(
                 "ProcessBifTable index {} out of range (len {})",
@@ -10798,11 +10815,9 @@ impl ProcessBifTable {
     /// body to drive through the public API, so the test passes a panicking
     /// closure directly. On a caught panic the offending process raises and
     /// the scheduler thread (and VM) survives.
-    fn dispatch_isolated(
-        call: impl FnOnce() -> Result<BifReturn, Exception>,
-    ) -> Result<BifReturn, Exception> {
+    fn dispatch_isolated(call: impl FnOnce() -> NativeOutcome) -> NativeOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
-            Ok(result) => result,
+            Ok(outcome) => outcome,
             Err(_payload) => {
                 tracing::error!(
                     "process BIF body panicked during dispatch; isolated to error:rust_panic \
@@ -10810,7 +10825,7 @@ impl ProcessBifTable {
                      instead). A panicking BIF body is a DREAM bug -- a release build masks it \
                      as a typed error, a debug build surfaces the original panic in tests."
                 );
-                Err(crate::dispatch::rust_panic_exception())
+                NativeOutcome::Except(crate::dispatch::rust_panic_exception())
             }
         }
     }
@@ -10869,7 +10884,7 @@ mod tests {
             panic!("simulated process-BIF body panic reachable from user bytecode");
         });
 
-        let exc = result.expect_err(
+        let exc = result.into_sync_result().expect_err(
             "a panicking process-BIF body must surface as Err(Exception), not unwind through \
              dispatch",
         );
@@ -12029,7 +12044,9 @@ mod tests {
         let args = vec![Term::pid(Pid::new(target_erl.clone())), reason_term];
 
         // Drive through the shim (same code path as the interp dispatch).
-        shim_exit_2(&caller, &args, &mut pt).unwrap();
+        shim_exit_2(&caller, &args, &mut pt)
+            .into_sync_result()
+            .unwrap();
 
         let wakeups = pt.take_pending_wakeups();
         assert_eq!(
@@ -14183,12 +14200,8 @@ mod tests {
     /// while the seed `erlang:*` surface is untouched.
     #[test]
     fn extend_from_aggregates_a_foreign_process_bif() {
-        fn foreign_bif(
-            _caller: &Pid,
-            _args: &[Term],
-            _table: &mut ProcessTable,
-        ) -> Result<BifReturn, Exception> {
-            Ok(BifReturn::Term(Term::int(99)))
+        fn foreign_bif(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
+            NativeOutcome::Return(Term::int(99))
         }
 
         let mut t = ProcessBifTable::new();
@@ -14222,11 +14235,9 @@ mod tests {
         let at = Arc::new(AtomTable::default());
         let mut pt = ProcessTable::new(Arc::clone(&at));
         let caller = make_pid();
-        let result = t
-            .dispatch(idx, &caller, &[], &mut pt)
-            .expect("foreign process BIF must dispatch");
+        let result = t.dispatch(idx, &caller, &[], &mut pt);
         assert!(
-            matches!(result, BifReturn::Term(term) if term == Term::int(99)),
+            matches!(result, NativeOutcome::Return(term) if term == Term::int(99)),
             "dispatch must run the aggregated foreign body"
         );
     }
@@ -14236,12 +14247,8 @@ mod tests {
     #[test]
     #[should_panic(expected = "duplicate process BIF table entry")]
     fn extend_from_panics_on_duplicate_mfa() {
-        fn dup_bif(
-            _caller: &Pid,
-            _args: &[Term],
-            _table: &mut ProcessTable,
-        ) -> Result<BifReturn, Exception> {
-            Ok(BifReturn::Term(Term::nil()))
+        fn dup_bif(_caller: &Pid, _args: &[Term], _table: &mut ProcessTable) -> NativeOutcome {
+            NativeOutcome::Return(Term::nil())
         }
 
         let mut t = ProcessBifTable::new();
@@ -15207,9 +15214,9 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
 
-        let result = shim_alias_0(&caller, &[], &mut pt).unwrap();
+        let result = shim_alias_0(&caller, &[], &mut pt);
         let alias_term = match result {
-            BifReturn::Term(t) => t,
+            NativeOutcome::Return(t) => t,
             _ => panic!("alias/0 must return a Term"),
         };
 
@@ -15240,9 +15247,9 @@ mod tests {
             Term::atom(erly_symbols::Atom::from_utf8(b"explicit_unalias").expect("valid atom"));
         let opts = Term::cons(opt, Term::nil());
 
-        let result = shim_alias_1(&caller, &[opts], &mut pt).unwrap();
+        let result = shim_alias_1(&caller, &[opts], &mut pt);
         let alias_term = match result {
-            BifReturn::Term(t) => t,
+            NativeOutcome::Return(t) => t,
             _ => panic!("alias/1 must return a Term"),
         };
         assert!(
@@ -15269,9 +15276,9 @@ mod tests {
         let opt = Term::atom(erly_symbols::Atom::from_utf8(b"reply").expect("valid atom"));
         let opts = Term::cons(opt, Term::nil());
 
-        let result = shim_alias_1(&caller, &[opts], &mut pt).unwrap();
+        let result = shim_alias_1(&caller, &[opts], &mut pt);
         let alias_term = match result {
-            BifReturn::Term(t) => t,
+            NativeOutcome::Return(t) => t,
             _ => panic!("alias/1 must return a Term"),
         };
         assert!(
@@ -15290,7 +15297,9 @@ mod tests {
         let bad_opt = Term::atom(erly_symbols::Atom::from_utf8(b"bogus").expect("valid atom"));
         let opts = Term::cons(bad_opt, Term::nil());
 
-        let err = shim_alias_1(&caller, &[opts], &mut pt).unwrap_err();
+        let err = shim_alias_1(&caller, &[opts], &mut pt)
+            .into_sync_result()
+            .unwrap_err();
         assert!(
             matches!(err.class, dreamvm_error::Class::Error),
             "alias/1 with bad option must raise error:badarg"
@@ -15304,7 +15313,9 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
 
-        let err = shim_alias_1(&caller, &[Term::from(42i64)], &mut pt).unwrap_err();
+        let err = shim_alias_1(&caller, &[Term::from(42i64)], &mut pt)
+            .into_sync_result()
+            .unwrap_err();
         assert!(
             matches!(err.class, dreamvm_error::Class::Error),
             "alias/1 with non-list must raise error:badarg"
@@ -15318,12 +15329,12 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
 
-        let r1 = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
-            BifReturn::Term(t) => t,
+        let r1 = match shim_alias_0(&caller, &[], &mut pt) {
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
-        let r2 = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
-            BifReturn::Term(t) => t,
+        let r2 = match shim_alias_0(&caller, &[], &mut pt) {
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
         assert_ne!(r1, r2, "each alias/0 call must return a unique ref");
@@ -15346,8 +15357,8 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
 
         // Create alias.
-        let alias_term = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
-            BifReturn::Term(t) => t,
+        let alias_term = match shim_alias_0(&caller, &[], &mut pt) {
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
         assert_eq!(
@@ -15360,9 +15371,9 @@ mod tests {
         );
 
         // Unalias.
-        let result = shim_unalias_1(&caller, std::slice::from_ref(&alias_term), &mut pt).unwrap();
+        let result = shim_unalias_1(&caller, std::slice::from_ref(&alias_term), &mut pt);
         let result_term = match result {
-            BifReturn::Term(t) => t,
+            NativeOutcome::Return(t) => t,
             _ => panic!("unalias/1 must return a Term"),
         };
         assert!(
@@ -15385,18 +15396,20 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
 
-        let alias_term = match shim_alias_0(&caller, &[], &mut pt).unwrap() {
-            BifReturn::Term(t) => t,
+        let alias_term = match shim_alias_0(&caller, &[], &mut pt) {
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
 
         // First unalias: should return true.
-        shim_unalias_1(&caller, std::slice::from_ref(&alias_term), &mut pt).unwrap();
+        shim_unalias_1(&caller, std::slice::from_ref(&alias_term), &mut pt)
+            .into_sync_result()
+            .unwrap();
 
         // Second unalias on same ref: should return false.
-        let result = shim_unalias_1(&caller, &[alias_term], &mut pt).unwrap();
+        let result = shim_unalias_1(&caller, &[alias_term], &mut pt);
         let result_term = match result {
-            BifReturn::Term(t) => t,
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
         assert!(
@@ -15415,15 +15428,15 @@ mod tests {
         let b = Pid::new(b_erl.clone());
 
         // A creates an alias.
-        let alias_term = match shim_alias_0(&a, &[], &mut pt).unwrap() {
-            BifReturn::Term(t) => t,
+        let alias_term = match shim_alias_0(&a, &[], &mut pt) {
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
 
         // B tries to unalias A's alias.
-        let result = shim_unalias_1(&b, &[alias_term], &mut pt).unwrap();
+        let result = shim_unalias_1(&b, &[alias_term], &mut pt);
         let result_term = match result {
-            BifReturn::Term(t) => t,
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
         assert!(
@@ -15448,7 +15461,9 @@ mod tests {
         let caller_erl = pt.spawn(SpawnOpts::default());
         let caller = Pid::new(caller_erl.clone());
 
-        let err = shim_unalias_1(&caller, &[Term::from(42i64)], &mut pt).unwrap_err();
+        let err = shim_unalias_1(&caller, &[Term::from(42i64)], &mut pt)
+            .into_sync_result()
+            .unwrap_err();
         assert!(
             matches!(err.class, dreamvm_error::Class::Error),
             "unalias/1 with non-Ref must raise error:badarg"
@@ -15466,8 +15481,8 @@ mod tests {
         let owner = Pid::new(owner_erl.clone());
 
         // Owner creates an alias.
-        let alias_term = match shim_alias_0(&owner, &[], &mut pt).unwrap() {
-            BifReturn::Term(t) => t,
+        let alias_term = match shim_alias_0(&owner, &[], &mut pt) {
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
 
@@ -15499,11 +15514,13 @@ mod tests {
         let owner = Pid::new(owner_erl.clone());
 
         // Create and immediately unalias.
-        let alias_term = match shim_alias_0(&owner, &[], &mut pt).unwrap() {
-            BifReturn::Term(t) => t,
+        let alias_term = match shim_alias_0(&owner, &[], &mut pt) {
+            NativeOutcome::Return(t) => t,
             _ => panic!(),
         };
-        shim_unalias_1(&owner, std::slice::from_ref(&alias_term), &mut pt).unwrap();
+        shim_unalias_1(&owner, std::slice::from_ref(&alias_term), &mut pt)
+            .into_sync_result()
+            .unwrap();
 
         // Send to the now-inactive alias.
         let sender = make_pid();

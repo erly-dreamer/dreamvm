@@ -52,17 +52,7 @@ fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_
     let bif_ref = table
         .lookup("os", func, args.len() as u32)
         .unwrap_or_else(|| panic!("os:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!(
-                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-            )
-        }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
-            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-        }
-    })
+    table.dispatch(bif_ref, args).into_sync_result()
 }
 
 /// Flatten a proper charlist into a Rust String. Returns None if the term

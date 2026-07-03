@@ -31,17 +31,7 @@ fn call_os(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_
     let bif_ref = table
         .lookup("os", func, args.len() as u32)
         .unwrap_or_else(|| panic!("os:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!(
-                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-            )
-        }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
-            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-        }
-    })
+    table.dispatch(bif_ref, args).into_sync_result()
 }
 
 fn flatten_charlist(t: &Term) -> Option<String> {
@@ -451,10 +441,10 @@ fn pre_loaded_returns_full_otp_29_preloaded_set() {
     let bif_ref = t
         .lookup("erlang", "pre_loaded", 0)
         .expect("erlang:pre_loaded/0 registered");
-    let result_br = t.dispatch(bif_ref, &[]).expect("pre_loaded dispatch");
+    let result_br = t.dispatch(bif_ref, &[]);
     let result = match result_br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        _ => panic!("expected BifReturn::Term"),
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        _ => panic!("expected NativeOutcome::Return"),
     };
 
     // Walk the list, collect the atom names.

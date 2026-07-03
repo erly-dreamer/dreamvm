@@ -10,7 +10,7 @@
 mod mock_interner;
 
 use dreamvm_bif_erlang::{BIF_REGISTRY, BifTable};
-use dreamvm_error::{BifReturn, Class};
+use dreamvm_error::{Class, NativeOutcome};
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -119,12 +119,15 @@ fn entry_for_out_of_range_bif_ref_returns_none() {
 fn dispatch_add_returns_correct_result() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "+", 2).unwrap();
-    let result = match table.dispatch(bif_ref, &[int(3), int(4)]).unwrap() {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!(
+    let result = match table.dispatch(bif_ref, &[int(3), int(4)]) {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => {
+            unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -135,12 +138,15 @@ fn dispatch_add_returns_correct_result() {
 fn dispatch_sub_returns_correct_result() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "-", 2).unwrap();
-    let result = match table.dispatch(bif_ref, &[int(10), int(3)]).unwrap() {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!(
+    let result = match table.dispatch(bif_ref, &[int(10), int(3)]) {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => {
+            unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -151,7 +157,10 @@ fn dispatch_sub_returns_correct_result() {
 fn dispatch_error_raises_error_class() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "error", 1).unwrap();
-    let err = table.dispatch(bif_ref, &[int(42)]).unwrap_err();
+    let err = table
+        .dispatch(bif_ref, &[int(42)])
+        .into_sync_result()
+        .unwrap_err();
     assert_eq!(err.class, Class::Error);
     assert_eq!(err.value, int(42));
 }
@@ -160,7 +169,10 @@ fn dispatch_error_raises_error_class() {
 fn dispatch_exit_raises_exit_class() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "exit", 1).unwrap();
-    let err = table.dispatch(bif_ref, &[int(99)]).unwrap_err();
+    let err = table
+        .dispatch(bif_ref, &[int(99)])
+        .into_sync_result()
+        .unwrap_err();
     assert_eq!(err.class, Class::Exit);
 }
 
@@ -168,7 +180,10 @@ fn dispatch_exit_raises_exit_class() {
 fn dispatch_throw_raises_throw_class() {
     let table = BifTable::new();
     let bif_ref = table.lookup("erlang", "throw", 1).unwrap();
-    let err = table.dispatch(bif_ref, &[int(7)]).unwrap_err();
+    let err = table
+        .dispatch(bif_ref, &[int(7)])
+        .into_sync_result()
+        .unwrap_err();
     assert_eq!(err.class, Class::Throw);
 }
 

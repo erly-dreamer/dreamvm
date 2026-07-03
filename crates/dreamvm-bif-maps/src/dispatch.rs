@@ -37,7 +37,7 @@ use crate::higher_order::{
 use crate::iteration::{
     maps_iterator_1_shim, maps_iterator_2_shim, maps_keys_shim, maps_next_shim, maps_values_shim,
 };
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 
 // ---------------------------------------------------------------------------
 // BifFn
@@ -318,7 +318,7 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
         let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
             panic!(
                 "BifRef({}) out of range (maps registry len {})",
@@ -326,7 +326,10 @@ impl BifTable {
                 BIF_REGISTRY.len()
             )
         });
-        (entry.func)(args)
+        match (entry.func)(args) {
+            dreamvm_error::NativeOutcome::Except(e) => Err(e),
+            other => Ok(other),
+        }
     }
 }
 
@@ -453,9 +456,9 @@ impl HoBifTable {
 
     /// Dispatch a higher-order BIF call.
     ///
-    /// Returns `Result<BifReturn, Exception>` so that the caller (the interp
-    /// dispatch site) can handle both synchronous results (`BifReturn::Term`)
-    /// and the trap+resume path (`BifReturn::ApplyFunCall`). (#54 chunk 4)
+    /// Returns `Result<NativeOutcome, Exception>` so that the caller (the interp
+    /// dispatch site) can handle both synchronous results (`NativeOutcome::Return`)
+    /// and the trap+resume path (`NativeOutcome::ApplyFunCall`). (#54 chunk 4)
     ///
     /// Generic over `P` (not `dyn`) so the HO BIF bodies can name
     /// `P::Ctx<'_>`; the interp monomorphizes at the call site. The registry
@@ -467,7 +470,7 @@ impl HoBifTable {
         process: &mut P,
         ctx: Option<&mut P::Ctx<'_>>,
         args: &[Term],
-    ) -> Result<BifReturn, Exception> {
+    ) -> Result<NativeOutcome, Exception> {
         let entry = HO_BIF_REGISTRY.get(idx).unwrap_or_else(|| {
             panic!(
                 "HoBifTable index {} out of range (HO_BIF_REGISTRY len {})",

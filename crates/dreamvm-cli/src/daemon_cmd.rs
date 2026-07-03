@@ -12559,7 +12559,7 @@ mod tests {
     #[test]
     fn configure_vm_flags_plus_fnl_sets_native_name_encoding_latin1() {
         use dreamvm_bif_file::BIF_REGISTRY;
-        use dreamvm_error::BifReturn;
+        use dreamvm_error::NativeOutcome;
         use dreamvm_term::ReprView;
 
         let report = || {
@@ -12569,8 +12569,8 @@ mod tests {
                     e.module == "file" && e.function == "native_name_encoding" && e.arity == 0
                 })
                 .expect("native_name_encoding/0 registered");
-            match (bif.func)(&[]).expect("must not raise") {
-                BifReturn::Term(t) => match t.view() {
+            match (bif.func)(&[]) {
+                NativeOutcome::Return(t) => match t.view() {
                     ReprView::Atom(a) => a.atom().as_str().to_owned(),
                     other => panic!("expected atom, got {other:?}"),
                 },
@@ -12606,7 +12606,7 @@ mod tests {
     /// its registry after the boot wiring runs.
     #[test]
     fn sys_config_error_logger_format_depth_wires_to_get_format_depth_bif() {
-        use dreamvm_error::BifReturn;
+        use dreamvm_error::NativeOutcome;
         use dreamvm_logging::BIF_REGISTRY;
         use dreamvm_term::ReprView;
 
@@ -12619,8 +12619,8 @@ mod tests {
                     e.module == "error_logger" && e.function == "get_format_depth" && e.arity == 0
                 })
                 .expect("get_format_depth/0 registered");
-            match (bif.func)(&[]).expect("must not raise") {
-                BifReturn::Term(t) => match t.view() {
+            match (bif.func)(&[]) {
+                NativeOutcome::Return(t) => match t.view() {
                     ReprView::Atom(a) => a.atom().as_str().to_owned(),
                     ReprView::Int(n) => n.to_string(),
                     other => panic!("expected atom or integer, got {other:?}"),

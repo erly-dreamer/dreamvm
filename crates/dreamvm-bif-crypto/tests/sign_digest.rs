@@ -14,7 +14,7 @@
 //! wrong-answer divergence.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 use sha2::{Digest, Sha256};
@@ -48,9 +48,9 @@ fn tuple2(a: Term, b: Term) -> Term {
     Term::tuple(vec![a, b])
 }
 
-fn unwrap_term(r: Result<BifReturn, Exception>, context: &str) -> Term {
+fn unwrap_term(r: Result<NativeOutcome, Exception>, context: &str) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(_) => unreachable!("no Trap/HO-call from pubkey BIFs"),
         Err(e) => panic!("{context}: exception {:?}", e.value),
     }

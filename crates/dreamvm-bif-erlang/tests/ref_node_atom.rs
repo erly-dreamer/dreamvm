@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifTable, VmRegistries, lifecycle::seed_live_node, vm_registries};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_process::{PidGenerator, ProcessTable, SpawnOpts};
 use dreamvm_term::{OffHeapTerm, ReprView, Term};
 use dreamvm_timer::{DeliveryKind, TimerWheel};
@@ -48,9 +48,9 @@ fn invoke_make_ref(t: &BifTable) -> Term {
     let bif_ref = t
         .lookup("erlang", "make_ref", 0)
         .expect("erlang:make_ref/0 must be in BifTable");
-    match t.dispatch(bif_ref, &[]).expect("make_ref/0 must not fail") {
-        BifReturn::Term(term) => term,
-        other => panic!("make_ref/0 returned unexpected BifReturn variant: {other:?}"),
+    match t.dispatch(bif_ref, &[]) {
+        NativeOutcome::Return(term) => term,
+        other => panic!("make_ref/0 returned unexpected NativeOutcome variant: {other:?}"),
     }
 }
 

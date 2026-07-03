@@ -9,7 +9,7 @@
 //! `/proc` file and recomputes the OTP transform to compare exactly.
 
 use dreamvm_bif_os_mon::{BifTable, read_loadavg, sunify};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 
 /// Dispatch an os_mon MFA through the registered table with the given args.
@@ -19,7 +19,7 @@ fn call(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Term {
         .lookup(module, function, arity)
         .unwrap_or_else(|| panic!("no os_mon BIF for {module}:{function}/{arity}"));
     match table.dispatch(bif_ref, args) {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(_) => panic!("os_mon BIF unexpectedly trapped / returned a fun-call"),
         Err(exc) => panic!("os_mon BIF raised: {exc:?}"),
     }

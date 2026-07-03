@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_term::{ReprView, Term};
@@ -770,7 +770,7 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/1`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 1, cost = 50)]
-pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match listener_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -781,7 +781,9 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
         // A listener DREAM closed -> {error, closed}, matching OTP `gen_tcp:accept`
         // on a dead listen port (`prim_inet:accept` over a closed port).
         None if is_closed_handle(&rref) => {
-            return Ok(BifReturn::Term(error_tuple(Term::atom(atom_closed()))));
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_closed()),
+            )));
         }
         None => return Err(badarg()),
     };
@@ -797,7 +799,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
     // is not the caller). It seeds the new socket's owner for the owner-EOL sweep.
     let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap via BifReturn::Trap. The driver task awaits the accept, and on
+    // K1: trap via NativeOutcome::Trap. The driver task awaits the accept, and on
     // completion registers the new socket resource (the tables are now global)
     // and builds the `{ok, Socket}` / `{error, Reason}` term itself. The
     // scheduler parks the caller and resumes it with this term.
@@ -820,7 +822,7 @@ pub fn bif_accept_1(listener_term: Term) -> Result<BifReturn, Exception> {
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:accept/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "accept", arity = 2, cost = 50)]
-pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOutcome, Exception> {
     let timeout_ms: Option<u64> = match timeout_term.view() {
         ReprView::Int(n) if n >= 0 => Some(n as u64),
         ReprView::Atom(a) if a.atom().as_str() == "infinity" => None,
@@ -835,7 +837,9 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
     let listener_res = match lookup_listener(&rref) {
         Some(res) => res,
         None if is_closed_handle(&rref) => {
-            return Ok(BifReturn::Term(error_tuple(Term::atom(atom_closed()))));
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_closed()),
+            )));
         }
         None => return Err(badarg()),
     };
@@ -846,7 +850,7 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<BifReturn
     // Capture the accepting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap via BifReturn::Trap (with the optional timeout inside the driver future).
+    // K1: trap via NativeOutcome::Trap (with the optional timeout inside the driver future).
     trap_io(async move {
         let result = match timeout_ms {
             None => listener_accept(&cell).await,
@@ -1162,7 +1166,11 @@ pub fn bif_inet_db_register_socket_2(
 /// `lib/kernel/src/inet.erl` `getaddrs_tm/3` (atom/tuple address handling) and
 /// `inet_res` / `inet_gethost_native` (DNS resolution).
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "connect", arity = 3, cost = 30)]
-pub fn bif_connect_3(host_term: Term, port_term: Term, opts: Term) -> Result<BifReturn, Exception> {
+pub fn bif_connect_3(
+    host_term: Term,
+    port_term: Term,
+    opts: Term,
+) -> Result<NativeOutcome, Exception> {
     let host = parse_connect_host(&host_term)?;
 
     // OTP's `inet:port_number()` is `0..65535` (`inet.erl:377`). Port 0 is
@@ -1192,7 +1200,7 @@ pub fn bif_connect_3(host_term: Term, port_term: Term, opts: Term) -> Result<Bif
     // Capture the connecting pid on the scheduler slot (see accept/1).
     let owner = async_bif::owning_pid_attribution();
 
-    // K1: trap via BifReturn::Trap. The driver future resolves the host (DNS
+    // K1: trap via NativeOutcome::Trap. The driver future resolves the host (DNS
     // may block), connects, and on success registers the socket + builds `{ok, Socket}`.
     trap_io(async move {
         let result = match host {
@@ -1273,7 +1281,7 @@ pub fn bif_connect_4(
     port_term: Term,
     opts: Term,
     timeout_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let host = parse_connect_host(&host_term)?;
 
     // OTP's `inet:port_number()` is `0..65535` (`inet.erl:377`). Port 0 is
@@ -1480,7 +1488,7 @@ fn parse_ip_tuple(elems: &[Term]) -> Result<IpAddr, Exception> {
 /// `erts/emulator/drivers/common/inet_drv.c` `tcp_senddata` / `send_timeout`
 /// field.
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "send", arity = 2, cost = 15)]
-pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -1490,7 +1498,7 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Excep
 
     let socket_res = match lookup_socket(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(data_path_dead_handle(&rref)?)),
     };
     // Read both the inner handles, the timeout settings, and the framing mode in
     // one with_value call.
@@ -1713,7 +1721,7 @@ pub(crate) fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
 ///
 /// OTP: `lib/kernel/src/gen_tcp.erl:recv/2`
 #[dreamvm_bif_macro::bif(module = "gen_tcp", name = "recv", arity = 2, cost = 20)]
-pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome, Exception> {
     let length: usize = match length_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(badarg()),
@@ -1726,7 +1734,7 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
 
     let socket_res = match lookup_socket(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(data_path_dead_handle(&rref)?)),
     };
     let (inner_arc, packet, binary_mode, header) = socket_res
         .with_value(|ss| {
@@ -1740,7 +1748,9 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exc
     // (`{packet, 0}`) mode; a framed mode rejects an explicit length with
     // `{error, einval}` (`prim_inet:recv0` -> `ctl_error(EINVAL, ...)`).
     if length > 0 && frame_mode.is_some() {
-        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
     }
 
     // K1: trap. recv is the HTTP request leg -- it parks the process until the
@@ -1801,7 +1811,7 @@ pub fn bif_recv_3(
     socket_term: Term,
     length_term: Term,
     timeout_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let length: usize = match length_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => return Err(badarg()),
@@ -1820,7 +1830,7 @@ pub fn bif_recv_3(
 
     let socket_res = match lookup_socket(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(data_path_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(data_path_dead_handle(&rref)?)),
     };
     let (inner_arc, packet, binary_mode, header) = socket_res
         .with_value(|ss| {
@@ -1832,7 +1842,9 @@ pub fn bif_recv_3(
 
     // OTP rejects an explicit positive length outside raw mode (see recv/2).
     if length > 0 && frame_mode.is_some() {
-        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
     }
 
     // K1: trap (timeout applied inside the driver future). The recv future
@@ -4426,11 +4438,11 @@ mod tests {
 
     use std::sync::OnceLock;
 
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
 
     use super::*;
 
-    /// Extract the inner `Term` from a `BifReturn::Term` result.
+    /// Extract the inner `Term` from a `NativeOutcome::Return` result.
     ///
     /// Shared multi-threaded runtime for all tests.
     /// One process-wide inbox the off-slot async-accept tests share.
@@ -4488,29 +4500,30 @@ mod tests {
         items.into_iter().rev().fold(nil(), |t, h| Term::cons(h, t))
     }
 
-    /// Extract the inner `Term` from a `BifReturn::Term`.
+    /// Extract the inner `Term` from a `NativeOutcome::Return`.
     ///
-    /// Off-slot tests get `BifReturn::Term(t)` from `trap_io`'s synchronous
-    /// fallback. Panics on `BifReturn::Trap` -- that would indicate the off-slot
+    /// Off-slot tests get `NativeOutcome::Return(t)` from `trap_io`'s synchronous
+    /// fallback. Panics on `NativeOutcome::Trap` -- that would indicate the off-slot
     /// detection failed.
-    fn term_of(br: BifReturn) -> Term {
+    fn term_of(br: NativeOutcome) -> Term {
         match br {
-            BifReturn::Term(t) => t,
-            BifReturn::Trap(_) => panic!(
-                "test got BifReturn::Trap on off-slot path -- \
+            NativeOutcome::Return(t) => t,
+            NativeOutcome::Except(exc) => panic!("test got NativeOutcome::Except: {exc:?}"),
+            NativeOutcome::Trap(_) => panic!(
+                "test got NativeOutcome::Trap on off-slot path -- \
                  owning_pid_attribution() must be None for off-slot tests"
             ),
-            BifReturn::ApplyFunCall { .. } => {
-                panic!("test got BifReturn::ApplyFunCall -- inet BIFs are not HO BIFs")
+            NativeOutcome::ApplyFunCall { .. } => {
+                panic!("test got NativeOutcome::ApplyFunCall -- inet BIFs are not HO BIFs")
             }
         }
     }
 
     // Off-slot test wrappers: call the trapping BIF inner functions and extract
-    // the Term from `BifReturn::Term`. These exist because the inner functions
-    // now return `Result<BifReturn, Exception>` (chunk 5), but the test helpers
+    // the Term from `NativeOutcome::Return`. These exist because the inner functions
+    // now return `Result<NativeOutcome, Exception>` (chunk 5), but the test helpers
     // (`rref_term`, `is_ok_atom`, etc.) still operate on `Term`. In production
-    // these BIFs return `BifReturn::Trap`; off-slot they return `BifReturn::Term`
+    // these BIFs return `NativeOutcome::Trap`; off-slot they return `NativeOutcome::Return`
     // via trap_io's synchronous fallback.
     fn t_accept_1(l: Term) -> Result<Term, dreamvm_error::Exception> {
         bif_accept_1_inner(l).map(term_of)
@@ -7384,11 +7397,11 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // BifReturn::Trap path (chunk 5)
+    // NativeOutcome::Trap path (chunk 5)
     // -----------------------------------------------------------------------
     //
-    // Verify that trapping BIFs return `BifReturn::Trap` when a scheduler
-    // slot is active (simulated via `set_current_pid`) and `BifReturn::Term`
+    // Verify that trapping BIFs return `NativeOutcome::Trap` when a scheduler
+    // slot is active (simulated via `set_current_pid`) and `NativeOutcome::Return`
     // off-slot.  These are unit-level checks for the `trap_io` migration.
 
     #[test]
@@ -7405,7 +7418,7 @@ mod tests {
         let fake_pid = pid_term(88001);
         dreamvm_resources::async_bif::set_current_pid(pid_of(&fake_pid));
 
-        // accept/1 must return BifReturn::Trap (a live future, not a Term).
+        // accept/1 must return NativeOutcome::Trap (a live future, not a Term).
         // We cannot drive it without a real connect, so we just assert the
         // variant.  The scheduler integration test (`async_bif_trap.rs`) covers
         // full end-to-end park/resume.
@@ -7413,12 +7426,15 @@ mod tests {
         dreamvm_resources::async_bif::clear_current_pid();
 
         match result.expect("accept must not raise") {
-            BifReturn::Trap(_) => {} // correct
-            BifReturn::Term(t) => {
-                panic!("expected BifReturn::Trap in-slot, got BifReturn::Term({t:?})")
+            NativeOutcome::Trap(_) => {} // correct
+            NativeOutcome::Return(t) => {
+                panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::Return({t:?})")
             }
-            BifReturn::ApplyFunCall { .. } => {
-                panic!("expected BifReturn::Trap in-slot, got BifReturn::ApplyFunCall")
+            NativeOutcome::Except(exc) => {
+                panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::Except({exc:?})")
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                panic!("expected NativeOutcome::Trap in-slot, got NativeOutcome::ApplyFunCall")
             }
         }
 
@@ -7445,10 +7461,17 @@ mod tests {
         // No set_current_pid -- off-slot.
         let result = bif_accept_1_inner(listener_rref_t.clone()).expect("accept must succeed");
         match result {
-            BifReturn::Term(_) => {} // correct
-            BifReturn::Trap(_) => panic!("expected BifReturn::Term off-slot, got BifReturn::Trap"),
-            BifReturn::ApplyFunCall { .. } => {
-                panic!("expected BifReturn::Term off-slot, got BifReturn::ApplyFunCall")
+            NativeOutcome::Return(_) => {} // correct
+            NativeOutcome::Except(exc) => {
+                panic!(
+                    "expected NativeOutcome::Return off-slot, got NativeOutcome::Except({exc:?})"
+                )
+            }
+            NativeOutcome::Trap(_) => {
+                panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::Trap")
+            }
+            NativeOutcome::ApplyFunCall { .. } => {
+                panic!("expected NativeOutcome::Return off-slot, got NativeOutcome::ApplyFunCall")
             }
         }
 

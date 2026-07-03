@@ -58,17 +58,7 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
     let bif_ref = table
         .lookup("erlang", func, args.len() as u32)
         .unwrap_or_else(|| panic!("erlang:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!(
-                "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
-            )
-        }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
-            unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
-        }
-    })
+    table.dispatch(bif_ref, args).into_sync_result()
 }
 
 fn as_int(t: &Term) -> i64 {

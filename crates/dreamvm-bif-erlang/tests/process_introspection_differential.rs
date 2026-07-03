@@ -66,10 +66,7 @@ fn call_pure(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_
         .iter()
         .find(|e| e.module == "erlang" && e.function == function && e.arity == arity)
         .unwrap_or_else(|| panic!("BIF erlang:{function}/{arity} not in registry"));
-    (entry.func)(args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        _ => unreachable!("non-trapping pure BIF must return Term"),
-    })
+    (entry.func)(args).into_sync_result()
 }
 
 /// Drive a `wants_process` BIF through the `ProcessBifTable`.
@@ -86,10 +83,7 @@ fn call_proc(
         .unwrap_or_else(|| panic!("erlang:{func}/{arity} not in ProcessBifTable"));
     bif_table
         .dispatch(idx, caller, args, table)
-        .map(|br| match br {
-            dreamvm_error::BifReturn::Term(t) => t,
-            _ => unreachable!("non-trapping process BIF must return Term"),
-        })
+        .into_sync_result()
 }
 
 /// Collect a proper list of `{Key, Value}` 2-tuples into a `Vec<(key_name, value)>`.

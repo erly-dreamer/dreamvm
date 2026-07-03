@@ -22,7 +22,7 @@
 //!
 //! The user's original function body, renamed. Carries the user's exact
 //! parameter list and return type (`Result<Term, Exception>` for normal BIFs,
-//! `Result<BifReturn, Exception>` for trapping BIFs, etc.).
+//! `Result<NativeOutcome, Exception>` for trapping BIFs, etc.).
 //!
 //! **Intended callers**: unit tests and cross-BIF chaining (one BIF
 //! delegating to another's logic directly, without going through the
@@ -31,7 +31,7 @@
 //! assertion overhead and gives back the original return type.
 //!
 //! **Not intended for**: interp dispatch code. The interpreter must go
-//! through `BifTable::dispatch` so reduction accounting and `BifReturn`
+//! through `BifTable::dispatch` so reduction accounting and `NativeOutcome`
 //! wrapping are applied uniformly.
 //!
 //! ### `bif_X_shim`
@@ -40,7 +40,7 @@
 //!
 //! Normal BIF (`wants_process = false`):
 //! ```text
-//! pub fn bif_X_shim(args: &[Term]) -> Result<BifReturn, Exception>
+//! pub fn bif_X_shim(args: &[Term]) -> NativeOutcome
 //! ```
 //!
 //! Process-aware BIF (`wants_process = true`):
@@ -49,7 +49,7 @@
 //!     caller: <caller_type>,
 //!     args: &[Term],
 //!     table: <table_type>,
-//! ) -> Result<BifReturn, Exception>
+//! ) -> NativeOutcome
 //! ```
 //!
 //! The shim asserts arity (`debug_assert_eq!`), clones args out of the slice,
@@ -86,7 +86,7 @@
 //! | Callable      | Signature shape            | Intended caller             |
 //! |---------------|----------------------------|-----------------------------|
 //! | `bif_X_inner` | user's original signature  | unit tests, cross-BIF chain |
-//! | `bif_X_shim`  | `&[Term] -> BifReturn`     | BIF_REGISTRY field only     |
+//! | `bif_X_shim`  | `&[Term] -> NativeOutcome`     | BIF_REGISTRY field only     |
 //! | `bif_X_bif`   | `<P, Proc>(...) -> Term`   | pool / JIT dispatch path    |
 //!
 //! ## Generated code shape (normal BIF)
@@ -538,11 +538,19 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
 
     let is_result = is_result_return(&user_fn.sig.output);
     // `is_bif_return` is true when the inner function already returns
-    // `Result<BifReturn, Exception>` (chunk 5 of the trap-state-on-process
+    // `Result<NativeOutcome, Exception>` (chunk 5 of the trap-state-on-process
     // refactor, task #4). In that case the shim must NOT apply
-    // `.map(BifReturn::Term)` -- the result is already the correct type.
-    let is_bif_return = is_bif_return_result(&user_fn.sig.output);
-    let wrapper_fn = if args.wants_process {
+    // `.map(NativeOutcome::Term)` -- the result is already the correct type.
+    let is_native_outcome = is_native_outcome_result(&user_fn.sig.output);
+    // The FAST entry (`bif_X_bif`, the monomorphized pool/JIT wrapper returning
+    // a bare `Term`) is emitted ONLY for pure/non-trapping BIFs -- selected
+    // statically here at macro-expansion, no runtime branch. A trapping/HO BIF
+    // (`is_bif_return`) cannot carry `Trap`/`ApplyFunCall` through a `-> Term`
+    // signature, so it gets NO fast entry (it dispatches through the full shim);
+    // this is what removes the old pool-wrapper panic-on-Trap/ApplyFunCall arms.
+    let wrapper_fn = if is_native_outcome {
+        quote! {}
+    } else if args.wants_process {
         let caller = caller_name
             .as_ref()
             .expect("wants_process guarantees caller_name is Some")
@@ -567,7 +575,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             table_type,
             args.arity,
             is_result,
-            is_bif_return,
         )
     } else {
         build_wrapper_fn(
@@ -577,7 +584,6 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
             &erlang_param_names,
             args.arity,
             is_result,
-            is_bif_return,
         )
     };
 
@@ -618,7 +624,7 @@ fn expand_bif(attr: TokenStream2, user_fn: ItemFn) -> syn::Result<TokenStream2> 
         all_param_types.first().map(|v| &**v),
         args.arity,
         is_result,
-        is_bif_return,
+        is_native_outcome,
     );
 
     // Inventory registration: non-process-aware BIFs emit an
@@ -745,7 +751,7 @@ fn build_shim_fn(
     caller_type: Option<&Type>,
     arity: u32,
     is_result: bool,
-    is_bif_return: bool,
+    is_native_outcome: bool,
 ) -> TokenStream2 {
     let _ = erlang_param_names; // names only matter inside build_inner_fn's body
     let arg_indices: Vec<usize> = (0..arity as usize).collect();
@@ -766,19 +772,31 @@ fn build_shim_fn(
             )
         }
     };
-    // Inner functions return either:
-    //   - `Result<BifReturn, Exception>` (is_bif_return = true, chunk 5+): pass
-    //     through directly -- the inner body already carries the trap future.
-    //   - `Result<Term, Exception>` (is_result = true, normal): wrap with
-    //     `.map(BifReturn::Term)` so the shim's return type is uniform.
-    //   - bare `Term` (is_result = false): wrap in `Ok(BifReturn::Term(...))`.
-    let inner_call = if is_bif_return {
-        // Already `Result<BifReturn, Exception>` -- no wrapping needed.
-        raw_call
+    // The shim (FULL entry) returns `NativeOutcome` directly -- the outcome
+    // protocol folds the synchronous-raise path into `NativeOutcome::Except`
+    // (NIF-1), so there is no outer `Result`. Fold the inner body here:
+    //   - `Result<NativeOutcome, Exception>` (is_bif_return = true, trapping/HO
+    //     BIFs): the Ok payload is already a `NativeOutcome`; map `Err` to
+    //     `Except`.
+    //   - `Result<Term, Exception>` (is_result = true, normal): `Ok(t)` ->
+    //     `Return(t)`, `Err(e)` -> `Except(e)`.
+    //   - bare `Term` (is_result = false): `Return(t)`.
+    let inner_call = if is_native_outcome {
+        quote! {
+            match #raw_call {
+                ::std::result::Result::Ok(__outcome) => __outcome,
+                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+            }
+        }
     } else if is_result {
-        quote! { #raw_call.map(::dreamvm_error::BifReturn::Term) }
+        quote! {
+            match #raw_call {
+                ::std::result::Result::Ok(__t) => ::dreamvm_error::NativeOutcome::Return(__t),
+                ::std::result::Result::Err(__exc) => ::dreamvm_error::NativeOutcome::Except(__exc),
+            }
+        }
     } else {
-        quote! { ::std::result::Result::Ok(::dreamvm_error::BifReturn::Term(#raw_call)) }
+        quote! { ::dreamvm_error::NativeOutcome::Return(#raw_call) }
     };
 
     if wants_process {
@@ -794,20 +812,17 @@ fn build_shim_fn(
             /// `PROCESS_BIF_REGISTRY` expects. The caller and table types
             /// are taken verbatim from the user's inner function signature.
             ///
-            /// Returns `Result<BifReturn, Exception>`. When the inner function
-            /// returns `Result<Term, Exception>` the `BifReturn::Term` wrapper
-            /// is applied here (chunk 1). When it returns `Result<BifReturn,
-            /// Exception>` directly (chunk 5 trapping BIFs) the result is
-            /// forwarded unchanged.
+            /// Returns [`NativeOutcome`] directly (the outcome protocol folds
+            /// the error path into `Except`). An inner `Result<Term, Exception>`
+            /// maps `Ok`->`Return` / `Err`->`Except`; an inner
+            /// `Result<NativeOutcome, Exception>` (trapping/HO BIFs) forwards the
+            /// `Ok` outcome and maps `Err`->`Except`.
             #[doc(hidden)]
             pub fn #shim_name(
                 #caller: #caller_ty,
                 args: &[::dreamvm_term::Term],
                 #table: #table_ty,
-            ) -> ::std::result::Result<
-                ::dreamvm_error::BifReturn,
-                ::dreamvm_error::Exception,
-            > {
+            ) -> ::dreamvm_error::NativeOutcome {
                 debug_assert_eq!(
                     args.len(),
                     #arity as usize,
@@ -822,21 +837,18 @@ fn build_shim_fn(
             /// Per-registry shim (generated by `#[bif]`).
             ///
             /// Asserts arity, clones args out of the slice, and calls the
-            /// inner function with the `&[Term] -> Result<BifReturn, Exception>`
-            /// shape `BIF_REGISTRY` expects.
+            /// inner function with the `&[Term] -> NativeOutcome` shape
+            /// `BIF_REGISTRY` expects.
             ///
-            /// Returns `Result<BifReturn, Exception>`. When the inner function
-            /// returns `Result<Term, Exception>` the `BifReturn::Term` wrapper
-            /// is applied here (chunk 1). When it returns `Result<BifReturn,
-            /// Exception>` directly (chunk 5 trapping BIFs) the result is
-            /// forwarded unchanged.
+            /// Returns [`NativeOutcome`] directly (the outcome protocol folds
+            /// the error path into `Except`). An inner `Result<Term, Exception>`
+            /// maps `Ok`->`Return` / `Err`->`Except`; an inner
+            /// `Result<NativeOutcome, Exception>` (trapping/HO BIFs) forwards the
+            /// `Ok` outcome and maps `Err`->`Except`.
             #[doc(hidden)]
             pub fn #shim_name(
                 args: &[::dreamvm_term::Term],
-            ) -> ::std::result::Result<
-                ::dreamvm_error::BifReturn,
-                ::dreamvm_error::Exception,
-            > {
+            ) -> ::dreamvm_error::NativeOutcome {
                 debug_assert_eq!(
                     args.len(),
                     #arity as usize,
@@ -893,7 +905,6 @@ fn build_wrapper_fn(
     param_names: &[Ident],
     arity: u32,
     is_result: bool,
-    is_bif_return: bool,
 ) -> TokenStream2 {
     // Extract each argument from the `args` slice.
     // Term: !Copy -- must clone out of &[Term].
@@ -935,41 +946,7 @@ fn build_wrapper_fn(
         }
     };
 
-    let call_and_convert = if is_bif_return {
-        // Inner fn returns `Result<BifReturn, Exception>`. The wrapper returns
-        // `Term` (for the pool/JIT path). `BifReturn::Trap` and
-        // `BifReturn::ApplyFunCall` cannot be surfaced through this synchronous
-        // wrapper -- trapping/HO BIFs must go through the shim path (via
-        // `BIF_REGISTRY`). Panic here to catch mis-routing.
-        quote! {
-            let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#param_names),*))
-            );
-            match __result {
-                Ok(Ok(::dreamvm_error::BifReturn::Term(t))) => t,
-                Ok(Ok(::dreamvm_error::BifReturn::Trap(_))) => {
-                    panic!(
-                        "trapping BIF called through pool wrapper -- \
-                         trapping BIFs must be dispatched via BIF_REGISTRY shim"
-                    );
-                }
-                Ok(Ok(::dreamvm_error::BifReturn::ApplyFunCall { .. })) => {
-                    panic!(
-                        "HO BIF returned ApplyFunCall through pool wrapper -- \
-                         HO BIFs must be dispatched via the direct dispatch path"
-                    );
-                }
-                Ok(Err(exc)) => {
-                    process.set_exception(exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-                Err(_payload) => {
-                    process.set_exception(#panic_to_exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-            }
-        }
-    } else if is_result {
+    let call_and_convert = if is_result {
         quote! {
             let __result = ::std::panic::catch_unwind(
                 ::std::panic::AssertUnwindSafe(|| #inner_name(#(#param_names),*))
@@ -1096,7 +1073,6 @@ fn build_process_wrapper_fn(
     table_type: &Type,
     arity: u32,
     is_result: bool,
-    is_bif_return: bool,
 ) -> TokenStream2 {
     // Extract each Erlang argument from the `args` slice.
     let arg_extractions: Vec<TokenStream2> = (0..arity as usize)
@@ -1136,39 +1112,7 @@ fn build_process_wrapper_fn(
         v
     };
 
-    let call_and_convert = if is_bif_return {
-        // Inner fn returns `Result<BifReturn, Exception>`. Same as normal wrapper
-        // but `BifReturn::Trap` and `BifReturn::ApplyFunCall` cannot be surfaced
-        // here -- panic to catch mis-routing.
-        quote! {
-            let __result = ::std::panic::catch_unwind(
-                ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
-            );
-            match __result {
-                Ok(Ok(::dreamvm_error::BifReturn::Term(t))) => t,
-                Ok(Ok(::dreamvm_error::BifReturn::Trap(_))) => {
-                    panic!(
-                        "trapping BIF called through pool wrapper -- \
-                         trapping BIFs must be dispatched via BIF_REGISTRY shim"
-                    );
-                }
-                Ok(Ok(::dreamvm_error::BifReturn::ApplyFunCall { .. })) => {
-                    panic!(
-                        "HO BIF returned ApplyFunCall through pool wrapper -- \
-                         HO BIFs must be dispatched via the direct dispatch path"
-                    );
-                }
-                Ok(Err(exc)) => {
-                    process.set_exception(exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-                Err(_payload) => {
-                    process.set_exception(#panic_to_exc);
-                    ::dreamvm_term::Term::NON_VALUE
-                }
-            }
-        }
-    } else if is_result {
+    let call_and_convert = if is_result {
         quote! {
             let __result = ::std::panic::catch_unwind(
                 ::std::panic::AssertUnwindSafe(|| #inner_name(#(#inner_call_args),*))
@@ -1268,14 +1212,14 @@ fn is_result_return(ret: &ReturnType) -> bool {
     }
 }
 
-/// Returns `true` if the return type is `Result<BifReturn, _>`.
+/// Returns `true` if the return type is `Result<NativeOutcome, _>`.
 ///
 /// Heuristic: checks that the outermost path segment is `Result` and the
-/// first generic argument's path ends with `BifReturn`. Used in chunk 5 of
+/// first generic argument's path ends with `NativeOutcome`. Used in chunk 5 of
 /// the trap-state-on-process refactor (task #4) to detect inner functions that
-/// already produce the full `BifReturn` variant (including `Trap`) so the
-/// shim does not double-wrap them with `.map(BifReturn::Term)`.
-fn is_bif_return_result(ret: &ReturnType) -> bool {
+/// already produce the full `NativeOutcome` variant (including `Trap`) so the
+/// shim does not double-wrap them with `.map(NativeOutcome::Term)`.
+fn is_native_outcome_result(ret: &ReturnType) -> bool {
     use syn::PathArguments;
     let ReturnType::Type(_, ty) = ret else {
         return false;
@@ -1292,7 +1236,7 @@ fn is_bif_return_result(ret: &ReturnType) -> bool {
     let PathArguments::AngleBracketed(ab) = &last_seg.arguments else {
         return false;
     };
-    // First generic argument must be a path ending in `BifReturn`.
+    // First generic argument must be a path ending in `NativeOutcome`.
     let Some(first_arg) = ab.args.first() else {
         return false;
     };
@@ -1306,6 +1250,6 @@ fn is_bif_return_result(ret: &ReturnType) -> bool {
         .path
         .segments
         .last()
-        .map(|seg| seg.ident == "BifReturn")
+        .map(|seg| seg.ident == "NativeOutcome")
         .unwrap_or(false)
 }

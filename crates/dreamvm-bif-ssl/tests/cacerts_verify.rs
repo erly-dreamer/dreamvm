@@ -34,7 +34,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use dreamvm_bif_ssl::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use rcgen::{CertificateParams, KeyPair};
 use rustls::ServerConfig;
@@ -94,7 +94,7 @@ fn dispatch(table: &BifTable, module: &str, function: &str, args: &[Term]) -> Te
         .lookup(module, function, arity)
         .unwrap_or_else(|| panic!("{module}:{function}/{arity} must be in BifTable"));
     match table.dispatch(bif_ref, args) {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(_) => panic!("{module}:{function}/{arity} must not trap off-slot"),
         Err(e) => panic!("{module}:{function}/{arity} raised: {e:?}"),
     }

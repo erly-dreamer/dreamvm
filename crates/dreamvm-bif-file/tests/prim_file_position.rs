@@ -36,7 +36,7 @@ use std::io::Write;
 use std::sync::OnceLock;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
@@ -73,11 +73,12 @@ fn list1(a: Term) -> Term {
     Term::cons(a, Term::nil())
 }
 
-fn expect_bif_term(br: BifReturn) -> Term {
+fn expect_bif_term(br: NativeOutcome) -> Term {
     match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(fut) => rt().block_on(fut).expect("trap future ok"),
-        BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(exc) => panic!("unexpected NativeOutcome::Except: {exc:?}"),
+        NativeOutcome::Trap(fut) => rt().block_on(fut).expect("trap future ok"),
+        NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
     }
 }
 
@@ -101,14 +102,14 @@ fn open_rw(dir: &TempDir, name: &str) -> Term {
     let open_bif = lookup_bif("prim_file", "open", 2);
     let path_term = binary_term(path.to_str().unwrap().as_bytes());
     let modes = Term::cons(atom_term("read"), list1(atom_term("write")));
-    let reply = (open_bif.func)(&[path_term, modes]).expect("open ok");
+    let reply = (open_bif.func)(&[path_term, modes]);
     expect_ok(&expect_bif_term(reply))
 }
 
 /// `prim_file:position(Fd, Loc)` reply term.
 fn position(fd: &Term, loc: Term) -> Term {
     let bif = lookup_bif("prim_file", "position", 2);
-    let reply = (bif.func)(&[fd.clone(), loc]).expect("position call ok");
+    let reply = (bif.func)(&[fd.clone(), loc]);
     expect_bif_term(reply)
 }
 

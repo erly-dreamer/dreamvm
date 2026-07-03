@@ -1,7 +1,7 @@
-//! Chunk 3 bridge test: `BifReturn::Trap(future)` routes through
+//! Chunk 3 bridge test: `NativeOutcome::Trap(future)` routes through
 //! `InterpError::Trapped { future: Some(...) }` → `Process.pending_trap` → resume.
 //!
-//! Constructs a synthetic BIF that returns `BifReturn::Trap` directly (an
+//! Constructs a synthetic BIF that returns `NativeOutcome::Trap` directly (an
 //! immediately-ready async block), feeds it through the real interpreter +
 //! scheduler, and asserts:
 //!
@@ -16,17 +16,17 @@
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label};
 use dreamvm_process::{ProcessStatus, SpawnOpts};
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{AtomIndex, Term};
 
-/// Synthetic trapping BIF: returns `BifReturn::Trap(future)` where the future
+/// Synthetic trapping BIF: returns `NativeOutcome::Trap(future)` where the future
 /// resolves immediately to `Ok(Term::int(42))`. No captures; fits `fn(&[Term])`.
-fn trapping_bif(_args: &[Term]) -> Result<BifReturn, Exception> {
+fn trapping_bif(_args: &[Term]) -> NativeOutcome {
     let future = Box::pin(async { Ok(Term::from(42i64)) });
-    Ok(BifReturn::Trap(future))
+    NativeOutcome::Trap(future)
 }
 
 /// Build a module whose single function calls `test:trap_bif/0` via `CallExt`.
@@ -84,7 +84,7 @@ fn drive_to_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid, max_slots: usiz
     panic!("process did not exit within {max_slots} slots");
 }
 
-/// Verify that a BIF returning `BifReturn::Trap(future)` parks the process in
+/// Verify that a BIF returning `NativeOutcome::Trap(future)` parks the process in
 /// `TrapWaiting` with `pending_trap = Some(...)`, and that the scheduler's
 /// `resume_completed_traps` (called inside `run_one`) correctly resumes it
 /// with the future's result in `X[0]`.
@@ -118,13 +118,13 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
         SpawnOpts::default(),
     );
 
-    // Slot 1: the process runs CallExt → trapping_bif → BifReturn::Trap.
+    // Slot 1: the process runs CallExt → trapping_bif → NativeOutcome::Trap.
     // The interpreter raises InterpError::Trapped { future: Some(...) }.
     // The scheduler installs the future on proc.pending_trap and parks.
     let r1 = sched.run_one();
     assert!(
         matches!(r1, RunResult::Waiting(_)),
-        "expected Waiting after BifReturn::Trap; got {r1:?}"
+        "expected Waiting after NativeOutcome::Trap; got {r1:?}"
     );
 
     // Verify TrapWaiting status and pending_trap presence via process_table.
@@ -138,7 +138,7 @@ fn bif_return_trap_parks_and_resumes_with_future_result() {
         );
         assert!(
             proc.pending_trap.is_some(),
-            "pending_trap must be Some after BifReturn::Trap installation"
+            "pending_trap must be Some after NativeOutcome::Trap installation"
         );
     }
 

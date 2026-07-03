@@ -34,7 +34,7 @@
 //!             `lib/crypto/src/crypto.erl:generate_key/3`.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
 
@@ -47,9 +47,9 @@ fn bin_term(b: Vec<u8>) -> Term {
     Term::binary(b)
 }
 
-fn unwrap_term(r: Result<BifReturn, Exception>, context: &str) -> Term {
+fn unwrap_term(r: Result<NativeOutcome, Exception>, context: &str) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(other) => panic!("{context}: expected Term, got {other:?}"),
         Err(e) => panic!("{context}: exception {:?}", e.value),
     }

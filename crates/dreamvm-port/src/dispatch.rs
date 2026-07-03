@@ -70,8 +70,8 @@ pub struct BifEntry {
 // Stub bodies (v0.3 placeholder; real dispatch is out-of-band)
 // ---------------------------------------------------------------------------
 
-fn stub_badarg(_args: &[Term]) -> Result<dreamvm_error::BifReturn, Exception> {
-    Err(Exception::badarg_no_interner())
+fn stub_badarg(_args: &[Term]) -> dreamvm_error::NativeOutcome {
+    dreamvm_error::NativeOutcome::Except(Exception::badarg_no_interner())
 }
 
 // ---------------------------------------------------------------------------
@@ -186,17 +186,13 @@ impl BifTable {
     /// **v0.3 note**: port BIFs cannot be dispatched through this path; the
     /// stubs always return `error:badarg`.  Real dispatch is out-of-band via
     /// `PortTable` methods.
-    pub fn dispatch(
-        &self,
-        bif: BifRef,
-        args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> dreamvm_error::NativeOutcome {
         // Out-of-range BifRef is a caller bug at a protocol boundary; return
         // badarg rather than panic (stewardship resilience principle:
         // errors-as-values at boundaries).
-        let entry = BIF_REGISTRY
-            .get(bif.index() as usize)
-            .ok_or_else(Exception::badarg_no_interner)?;
+        let Some(entry) = BIF_REGISTRY.get(bif.index() as usize) else {
+            return dreamvm_error::NativeOutcome::Except(Exception::badarg_no_interner());
+        };
         (entry.func)(args)
     }
 }
@@ -282,7 +278,7 @@ mod tests {
         let out_of_range = BifRef::new(9999);
         let result = table.dispatch(out_of_range, &[]);
         assert!(
-            result.is_err(),
+            result.into_sync_result().is_err(),
             "dispatch with out-of-range BifRef must return Err, not panic"
         );
     }

@@ -47,7 +47,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::TimeZone as _;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_file::{FileTimeFormat, PosixError};
 use erly_file_host_core::{fs_ops, posix::io_error_to_posix};
@@ -1030,11 +1030,14 @@ pub fn bif_prim_file_close_1(fd: Term) -> Result<Term, Exception> {
 ///
 /// `prim_file:read(Fd, Size) -> eof | {ok, Binary} | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:162`.
-pub fn bif_prim_file_read_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_read_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::read_pos::read(&args[0], &args[1])
+    match crate::read_pos::read(&args[0], &args[1]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1045,11 +1048,14 @@ pub fn bif_prim_file_read_2_shim(args: &[Term]) -> Result<BifReturn, Exception> 
 ///
 /// `prim_file:position(Fd, Location) -> {ok, NewPos} | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:306`.
-pub fn bif_prim_file_position_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_position_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::read_pos::position(&args[0], &args[1])
+    match crate::read_pos::position(&args[0], &args[1]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,11 +1066,14 @@ pub fn bif_prim_file_position_2_shim(args: &[Term]) -> Result<BifReturn, Excepti
 ///
 /// `prim_file:truncate(Fd) -> ok | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:265`.
-pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::read_pos::truncate(&args[0])
+    match crate::read_pos::truncate(&args[0]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1082,11 +1091,14 @@ pub fn bif_prim_file_truncate_1_shim(args: &[Term]) -> Result<BifReturn, Excepti
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:461` wraps
 /// `prim_file_nif.c:ipread_s32bu_p32bu_nif`.
-pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::pread_pwrite::ipread_s32bu_p32bu3(&args[0], &args[1], &args[2])
+    match crate::pread_pwrite::ipread_s32bu_p32bu3(&args[0], &args[1], &args[2]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1097,11 +1109,14 @@ pub fn bif_prim_file_ipread_s32bu_p32bu_3_shim(args: &[Term]) -> Result<BifRetur
 ///
 /// `prim_file:pread(Fd, Offset, Size) -> eof | {ok, Binary} | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:336`.
-pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::pread_pwrite::pread3(&args[0], &args[1], &args[2])
+    match crate::pread_pwrite::pread3(&args[0], &args[1], &args[2]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1112,11 +1127,14 @@ pub fn bif_prim_file_pread_3_shim(args: &[Term]) -> Result<BifReturn, Exception>
 ///
 /// `prim_file:pread(Fd, LocNums) -> {ok, [eof | Binary]} | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:344`.
-pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::pread_pwrite::pread2(&args[0], &args[1])
+    match crate::pread_pwrite::pread2(&args[0], &args[1]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,11 +1145,14 @@ pub fn bif_prim_file_pread_2_shim(args: &[Term]) -> Result<BifReturn, Exception>
 ///
 /// `prim_file:pwrite(Fd, Offset, IOData) -> ok | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:370`.
-pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::pread_pwrite::pwrite3(&args[0], &args[1], &args[2])
+    match crate::pread_pwrite::pwrite3(&args[0], &args[1], &args[2]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1142,11 +1163,14 @@ pub fn bif_prim_file_pwrite_3_shim(args: &[Term]) -> Result<BifReturn, Exception
 ///
 /// `prim_file:pwrite(Fd, LocBytes) -> ok | {error, {N, Reason}}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:393`.
-pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::pread_pwrite::pwrite2(&args[0], &args[1])
+    match crate::pread_pwrite::pwrite2(&args[0], &args[1]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1157,11 +1181,14 @@ pub fn bif_prim_file_pwrite_2_shim(args: &[Term]) -> Result<BifReturn, Exception
 ///
 /// `prim_file:sync(Fd) -> ok | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:290`.
-pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::sync_datasync::sync(&args[0])
+    match crate::sync_datasync::sync(&args[0]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1172,11 +1199,14 @@ pub fn bif_prim_file_sync_1_shim(args: &[Term]) -> Result<BifReturn, Exception> 
 ///
 /// `prim_file:datasync(Fd) -> ok | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:298`.
-pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::sync_datasync::datasync(&args[0])
+    match crate::sync_datasync::datasync(&args[0]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1187,11 +1217,14 @@ pub fn bif_prim_file_datasync_1_shim(args: &[Term]) -> Result<BifReturn, Excepti
 ///
 /// `prim_file:advise(Fd, Offset, Length, Advise) -> ok | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:274`.
-pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 4 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::advise_allocate::advise(&args[0], &args[1], &args[2], &args[3])
+    match crate::advise_allocate::advise(&args[0], &args[1], &args[2], &args[3]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,11 +1235,14 @@ pub fn bif_prim_file_advise_4_shim(args: &[Term]) -> Result<BifReturn, Exception
 ///
 /// `prim_file:allocate(Fd, Offset, Length) -> ok | {error, Reason}`.
 /// OTP reference: `erts/preloaded/src/prim_file.erl:282`.
-pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::advise_allocate::allocate(&args[0], &args[1], &args[2])
+    match crate::advise_allocate::allocate(&args[0], &args[1], &args[2]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1220,11 +1256,14 @@ pub fn bif_prim_file_allocate_3_shim(args: &[Term]) -> Result<BifReturn, Excepti
 /// CRLF (`\r\n`) is normalised to `\n`.
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:206`.
-pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::read_line::read_line(&args[0])
+    match crate::read_line::read_line(&args[0]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1237,11 +1276,14 @@ pub fn bif_prim_file_read_line_1_shim(args: &[Term]) -> Result<BifReturn, Except
 /// fstat on the open handle, returning a `#file_info{}` with local times.
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:667`.
-pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 1 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::read_line::read_handle_info_1(&args[0]).map(BifReturn::Term)
+    match crate::read_line::read_handle_info_1(&args[0]).map(NativeOutcome::Return) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1254,11 +1296,14 @@ pub fn bif_prim_file_read_handle_info_1_shim(args: &[Term]) -> Result<BifReturn,
 /// fstat on the open handle with `{time, posix | local | universal}` option.
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:669`.
-pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_read_handle_info_2_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 2 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::read_line::read_handle_info_2(&args[0], &args[1]).map(BifReturn::Term)
+    match crate::read_line::read_handle_info_2(&args[0], &args[1]).map(NativeOutcome::Return) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,11 +1353,14 @@ pub fn bif_prim_file_altname_1(_path: Term) -> Result<Term, Exception> {
 /// OTP references:
 /// - `erts/preloaded/src/prim_file.erl:124` `copy/3`.
 /// - `lib/kernel/src/file.erl:2141` `copy_opened_int/4`.
-pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 3 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::copy::copy(&args[0], &args[1], &args[2])
+    match crate::copy::copy(&args[0], &args[1], &args[2]) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1335,13 +1383,16 @@ pub fn bif_prim_file_copy_3_shim(args: &[Term]) -> Result<BifReturn, Exception> 
 /// - `erts/preloaded/src/prim_file.erl:420` `sendfile/8`.
 /// - `erts/preloaded/src/prim_inet.erl:735` `sendfile/4`.
 ///
-/// The shim signature matches `BifFn` (`fn(&[Term]) -> Result<BifReturn, Exception>`).
+/// The shim signature matches `BifFn` (`fn(&[Term]) -> Result<NativeOutcome, Exception>`).
 /// `dispatch.rs` registers this directly in `BIF_REGISTRY`.
-pub fn bif_prim_file_sendfile_8_shim(args: &[Term]) -> Result<BifReturn, Exception> {
+pub fn bif_prim_file_sendfile_8_shim(args: &[Term]) -> NativeOutcome {
     if args.len() != 8 {
-        return Err(Exception::badarg_no_interner());
+        return NativeOutcome::Except(Exception::badarg_no_interner());
     }
-    crate::sendfile::sendfile(
+    match crate::sendfile::sendfile(
         &args[0], &args[1], &args[2], &args[3], &args[4], &args[5], &args[6], &args[7],
-    )
+    ) {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
 }

@@ -49,7 +49,7 @@
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -73,7 +73,7 @@ fn dispatch(tbl: &BifTable, func: &str, args: &[Term]) -> Result<Term, Exception
         .lookup("public_key", func, arity)
         .unwrap_or_else(|| panic!("public_key:{func}/{arity} must be registered"));
     match tbl.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => Ok(t),
+        Ok(NativeOutcome::Return(t)) => Ok(t),
         Ok(_) => panic!("public_key:{func}/{arity} must not trap"),
         Err(e) => Err(e),
     }

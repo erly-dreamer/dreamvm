@@ -58,7 +58,7 @@ use std::process::Command;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::{BifFn, BifTable};
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::NativeOutcome;
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
@@ -115,9 +115,9 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 ///
 /// Returning a fixed atom is enough to disambiguate "native dispatched"
 /// from "stub body ran" (which would raise `undef`).
-fn bif_stub_fn(_args: &[Term]) -> Result<BifReturn, Exception> {
+fn bif_stub_fn(_args: &[Term]) -> NativeOutcome {
     let atom = erly_symbols::Atom::from_utf8(b"native_wins").expect("valid atom");
-    Ok(BifReturn::Term(Term::atom(atom)))
+    NativeOutcome::Return(Term::atom(atom))
 }
 
 /// Build a `BifTable` extended with the synthetic `d1c_stub:stub_fn/1` BIF.

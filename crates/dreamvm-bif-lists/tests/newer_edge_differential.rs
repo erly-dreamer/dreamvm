@@ -19,7 +19,7 @@
 //! receive-park fixtures; it cannot be dispatched from this layer-6 test.
 
 use dreamvm_bif_lists::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -99,8 +99,8 @@ fn call(func: &str, args: &[Term]) -> Result<Term, Exception> {
         .lookup("lists", func, args.len() as u32)
         .unwrap_or_else(|| panic!("lists:{func}/{} not registered", args.len()));
     match table.dispatch(bif, args) {
-        Ok(BifReturn::Term(t)) => Ok(t),
-        Ok(other) => panic!("lists:{func} returned non-Term BifReturn: {other:?}"),
+        Ok(NativeOutcome::Return(t)) => Ok(t),
+        Ok(other) => panic!("lists:{func} returned non-Term NativeOutcome: {other:?}"),
         Err(e) => Err(e),
     }
 }

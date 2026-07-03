@@ -24,7 +24,7 @@
 //!             `lib/crypto/c_src/ec.c` (ECDH X-coordinate), `dh.c` (DH).
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
 
@@ -58,16 +58,19 @@ fn list2(a: Term, b: Term) -> Term {
 }
 
 fn unwrap_result(
-    r: Result<BifReturn, dreamvm_error::Exception>,
+    r: Result<NativeOutcome, dreamvm_error::Exception>,
 ) -> Result<Term, dreamvm_error::Exception> {
     r.map(|br| match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("no Trap from compute_key/generate_key"),
-        BifReturn::ApplyFunCall { .. } => unreachable!("no HO call here"),
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => {
+            unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        NativeOutcome::Trap(_) => unreachable!("no Trap from compute_key/generate_key"),
+        NativeOutcome::ApplyFunCall { .. } => unreachable!("no HO call here"),
     })
 }
 
-fn unwrap_or_panic(r: Result<BifReturn, dreamvm_error::Exception>, context: &str) -> Term {
+fn unwrap_or_panic(r: Result<NativeOutcome, dreamvm_error::Exception>, context: &str) -> Term {
     unwrap_result(r).unwrap_or_else(|e| panic!("{context}: exception {:?}", e.value))
 }
 

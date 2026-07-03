@@ -75,7 +75,7 @@
 //! See `tests/oracles/zlib_edge_gaps.txt` for the committed OTP byte streams.
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
@@ -94,15 +94,15 @@ fn atom_term(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
 }
 
-fn ok_term(r: Result<BifReturn, dreamvm_error::Exception>) -> Term {
+fn ok_term(r: NativeOutcome) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
-        Ok(other) => panic!("expected a plain Term return, got {other:?}"),
-        Err(e) => panic!(
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(e) => panic!(
             "expected Ok but got exception class={} reason={:?}",
             e.class.as_str(),
             e.value
         ),
+        other => panic!("expected a plain Term return, got {other:?}"),
     }
 }
 
@@ -351,7 +351,7 @@ fn close_twice_raises_not_initialized() {
 
     // Second close: error:not_initialized.
     match bif.dispatch(close_ref, &[z]) {
-        Err(exc) => {
+        NativeOutcome::Except(exc) => {
             assert_eq!(exc.class.as_str(), "error", "double-close class");
             match exc.value.view() {
                 ReprView::Atom(a) => {
@@ -360,7 +360,7 @@ fn close_twice_raises_not_initialized() {
                 other => panic!("expected not_initialized atom, got {other:?}"),
             }
         }
-        Ok(br) => panic!("double-close must raise, got {br:?}"),
+        br => panic!("double-close must raise, got {br:?}"),
     }
 }
 
@@ -401,7 +401,7 @@ fn inflate_end_on_never_used_stream_raises_data_error() {
     ok_term(bif.dispatch(inflate_init_ref, std::slice::from_ref(&z)));
 
     match bif.dispatch(inflate_end_ref, std::slice::from_ref(&z)) {
-        Err(exc) => {
+        NativeOutcome::Except(exc) => {
             assert_eq!(
                 exc.class.as_str(),
                 "error",
@@ -417,7 +417,7 @@ fn inflate_end_on_never_used_stream_raises_data_error() {
                 other => panic!("inflateEnd on never-used stream: non-atom reason: {other:?}"),
             }
         }
-        Ok(br) => {
+        br => {
             panic!("inflateEnd on never-used stream must raise data_error but returned {br:?}")
         }
     }
@@ -450,15 +450,11 @@ fn inflate_end_on_complete_stream_returns_ok() {
 
     let end_result = bif.dispatch(inflate_end_ref, std::slice::from_ref(&z));
     match end_result {
-        Ok(BifReturn::Term(t)) => assert!(
+        NativeOutcome::Return(t) => assert!(
             matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "inflateEnd after complete inflate must return ok, got {t:?}"
         ),
-        Ok(other) => panic!("inflateEnd after complete inflate: unexpected return {other:?}"),
-        Err(e) => panic!(
-            "inflateEnd after complete inflate must return ok, raised {:?}:{:?}",
-            e.class, e.value
-        ),
+        other => panic!("inflateEnd after complete inflate: unexpected return {other:?}"),
     }
 
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
@@ -510,7 +506,7 @@ fn deflate_end_with_buffered_input_raises_data_error() {
 
     // deflateEnd while data is buffered (no finish flush): data_error.
     match bif.dispatch(deflate_end_ref, std::slice::from_ref(&z)) {
-        Err(exc) => {
+        NativeOutcome::Except(exc) => {
             assert_eq!(
                 exc.class.as_str(),
                 "error",
@@ -526,7 +522,7 @@ fn deflate_end_with_buffered_input_raises_data_error() {
                 other => panic!("deflateEnd with buffered input: non-atom reason: {other:?}"),
             }
         }
-        Ok(br) => {
+        br => {
             panic!("deflateEnd with buffered input must raise data_error but returned {br:?}")
         }
     }
@@ -612,7 +608,7 @@ fn dictionary_inflate2_roundtrip() {
     // inflate(Z, Compressed) must raise error:{need_dictionary, Adler32}.
     let r = bif.dispatch(inflate_ref, &[z2.clone(), Term::binary(compressed)]);
     match r {
-        Err(exc) => {
+        NativeOutcome::Except(exc) => {
             assert_eq!(exc.class.as_str(), "error", "need_dict exception class");
             match exc.value.view() {
                 ReprView::Tuple(elems) => {
@@ -632,7 +628,7 @@ fn dictionary_inflate2_roundtrip() {
                 other => panic!("expected {{need_dictionary, Adler}} tuple, got {other:?}"),
             }
         }
-        Ok(br) => panic!("inflate on dict-compressed must raise need_dictionary, got {br:?}"),
+        br => panic!("inflate on dict-compressed must raise need_dictionary, got {br:?}"),
     }
 
     // inflateSetDictionary + inflate(Z, <<>>) must recover the original input.
@@ -1340,16 +1336,11 @@ fn set_controlling_process_returns_ok_for_valid_args() {
     // set_controlling_process on an open stream -> ok.
     let r1 = bif.dispatch(set_ctrl_ref, &[z.clone(), pid_term.clone()]);
     match r1 {
-        Ok(BifReturn::Term(t)) => assert!(
+        NativeOutcome::Return(t) => assert!(
             matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "set_controlling_process on open stream must return ok, got {t:?}"
         ),
-        Ok(other) => panic!("unexpected BifReturn: {other:?}"),
-        Err(e) => panic!(
-            "set_controlling_process must not raise; got {}:{:?}",
-            e.class.as_str(),
-            e.value
-        ),
+        other => panic!("unexpected NativeOutcome: {other:?}"),
     }
 
     // close the stream, then call again -- OTP returns ok even after close
@@ -1357,23 +1348,18 @@ fn set_controlling_process_returns_ok_for_valid_args() {
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
     let r2 = bif.dispatch(set_ctrl_ref, &[z.clone(), pid_term]);
     match r2 {
-        Ok(BifReturn::Term(t)) => assert!(
+        NativeOutcome::Return(t) => assert!(
             matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "set_controlling_process after close must return ok (OTP does), got {t:?}"
         ),
-        Ok(other) => panic!("unexpected BifReturn after close: {other:?}"),
-        Err(e) => panic!(
-            "set_controlling_process after close must not raise; got {}:{:?}",
-            e.class.as_str(),
-            e.value
-        ),
+        other => panic!("unexpected NativeOutcome after close: {other:?}"),
     }
 
     // Non-pid second argument -> error:badarg.
     let z2 = ok_term(bif.dispatch(open_ref, &[]));
     let r3 = bif.dispatch(set_ctrl_ref, &[z2.clone(), atom_term("not_a_pid")]);
     match r3 {
-        Err(e) => {
+        NativeOutcome::Except(e) => {
             assert_eq!(
                 e.class.as_str(),
                 "error",
@@ -1390,7 +1376,7 @@ fn set_controlling_process_returns_ok_for_valid_args() {
                 other => panic!("expected atom reason, got {other:?}"),
             }
         }
-        Ok(other) => panic!("non-pid arg should raise error:badarg but succeeded: {other:?}"),
+        other => panic!("non-pid arg should raise error:badarg but succeeded: {other:?}"),
     }
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z2)));
 }
@@ -1426,15 +1412,11 @@ fn deflate_end_after_finish_returns_ok() {
     // deflateEnd after finish: ok.
     let end_result = bif.dispatch(deflate_end_ref, std::slice::from_ref(&z));
     match end_result {
-        Ok(BifReturn::Term(t)) => assert!(
+        NativeOutcome::Return(t) => assert!(
             matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
             "deflateEnd after finish must return ok, got {t:?}"
         ),
-        Ok(other) => panic!("deflateEnd after finish: unexpected return {other:?}"),
-        Err(e) => panic!(
-            "deflateEnd after finish must return ok, raised {:?}:{:?}",
-            e.class, e.value
-        ),
+        other => panic!("deflateEnd after finish: unexpected return {other:?}"),
     }
 
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));

@@ -753,7 +753,7 @@ impl BifTable {
         &self,
         bif: BifRef,
         args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    ) -> Result<dreamvm_error::NativeOutcome, dreamvm_error::Exception> {
         let entry = BIF_REGISTRY.get(bif.index() as usize).unwrap_or_else(|| {
             panic!(
                 "BifRef({}) out of range (inet registry len {})",
@@ -761,7 +761,10 @@ impl BifTable {
                 BIF_REGISTRY.len()
             )
         });
-        (entry.func)(args)
+        match (entry.func)(args) {
+            dreamvm_error::NativeOutcome::Except(e) => Err(e),
+            other => Ok(other),
+        }
     }
 }
 

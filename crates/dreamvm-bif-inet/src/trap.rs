@@ -5,7 +5,7 @@
 //! first scheduled Thousand-Island acceptor looping `gen_tcp:accept` at
 //! `infinity` would freeze every other process forever). Instead it *traps*:
 //! [`trap_io`] spawns a tokio task to drive the operation's future, wraps the
-//! `JoinHandle` in a `Box<dyn Future>`, and returns `BifReturn::Trap(future)`
+//! `JoinHandle` in a `Box<dyn Future>`, and returns `NativeOutcome::Trap(future)`
 //! so the interpreter installs it on `Process.pending_trap` and parks the
 //! caller. The scheduler polls the per-process future and resumes the process
 //! when it resolves.
@@ -24,7 +24,7 @@
 //!
 //! When `owning_pid_attribution()` returns `None` (no scheduler slot is
 //! active), the future is driven synchronously via `block_on` and
-//! `BifReturn::Term(result)` is returned. This preserves the off-slot test
+//! `NativeOutcome::Return(result)` is returned. This preserves the off-slot test
 //! ergonomics without requiring tests to spin up a full scheduler.
 //!
 //! This is shared by both socket BIF crates: `dreamvm-bif-inet` (this crate)
@@ -35,7 +35,7 @@
 use std::future::Future;
 use std::pin::Pin;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery;
 use dreamvm_term::Term;
@@ -48,7 +48,7 @@ use dreamvm_term::Term;
 /// 1. Spawns `fut` as a tokio task (so the reactor drives the I/O work).
 /// 2. Wraps the `JoinHandle` in a pinned `Box<dyn Future<Output =
 ///    Result<Term, Exception>>>` (a join error maps to `{error, closed}`).
-/// 3. Returns `Ok(BifReturn::Trap(future))` so the interpreter installs the
+/// 3. Returns `Ok(NativeOutcome::Trap(future))` so the interpreter installs the
 ///    future on `Process.pending_trap` and parks the caller. The scheduler's
 ///    `resume_completed_traps` polls the future with a noop waker on each
 ///    iteration; the handle is already-ready by then because tokio runs the
@@ -56,11 +56,11 @@ use dreamvm_term::Term;
 ///
 /// When no scheduler slot is active (`owning_pid_attribution()` returns
 /// `None`), drives the future synchronously and returns
-/// `Ok(BifReturn::Term(result))`. This path is only taken in unit tests or
+/// `Ok(NativeOutcome::Return(result))`. This path is only taken in unit tests or
 /// off-slot HO-BIF re-entries; production execution always has a slot.
 ///
 /// Requires a tokio runtime; without one returns `Err(badarg)`.
-pub fn trap_io<F>(fut: F) -> Result<BifReturn, Exception>
+pub fn trap_io<F>(fut: F) -> Result<NativeOutcome, Exception>
 where
     F: Future<Output = Term> + Send + 'static,
 {
@@ -124,10 +124,10 @@ where
             target: "dreamvm_resources::trap",
             "trap_io_armed",
         );
-        Ok(BifReturn::Trap(trap_future))
+        Ok(NativeOutcome::Trap(trap_future))
     } else {
         // Off-slot (unit test / HO-BIF re-entry): drive synchronously.
         // This path never runs in production execution.
-        Ok(BifReturn::Term(handle.block_on(fut)))
+        Ok(NativeOutcome::Return(handle.block_on(fut)))
     }
 }

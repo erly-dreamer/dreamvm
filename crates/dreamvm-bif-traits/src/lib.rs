@@ -260,7 +260,7 @@ pub trait BifProcess {
     /// - Pushed an `APPLY_FUN_RETURN_SENTINEL` frame on the call stack.
     /// - Set `self.ip` to the closure's entry label offset.
     ///
-    /// The BIF body then returns `BifReturn::ApplyFunCall { cont }` to the
+    /// The BIF body then returns `NativeOutcome::ApplyFunCall { cont }` to the
     /// dispatcher; the dispatcher issues `InterpError::ApplyFunRequested`,
     /// and the scheduler parks the process with `pending_apply_fun = Some(cont)`.
     /// The closure runs through the normal preemptible dispatch loop on the

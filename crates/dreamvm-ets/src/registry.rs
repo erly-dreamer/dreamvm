@@ -25,7 +25,7 @@ use erly_symbols::Pid as ErlPid;
 use erly_symbols::Ref as ErlRef;
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::{ApplyFunContinuation, BifReturn, EtsFoldKind};
+use dreamvm_error::{ApplyFunContinuation, EtsFoldKind, NativeOutcome};
 
 use crate::error::EtsError;
 use crate::match_spec::{
@@ -1760,7 +1760,7 @@ impl EtsRegistry {
         caller: &ErlPid,
         fun_term: &Term,
         initial_acc: Term,
-    ) -> Result<BifReturn, EtsError> {
+    ) -> Result<NativeOutcome, EtsError> {
         let objects = self.snapshot_foldl(tid, caller)?;
         fold_objects(proc, ctx, fun_term, initial_acc, objects, EtsFoldKind::Left)
     }
@@ -1787,7 +1787,7 @@ impl EtsRegistry {
         caller: &ErlPid,
         fun_term: &Term,
         initial_acc: Term,
-    ) -> Result<BifReturn, EtsError> {
+    ) -> Result<NativeOutcome, EtsError> {
         let objects = self.snapshot_foldr(tid, caller)?;
         fold_objects(
             proc,
@@ -2430,7 +2430,7 @@ impl Default for EtsRegistry {
 ///
 /// (#54 chunk 5) When running inside a real interpreter, tries the
 /// trap+resume path: calls `setup_closure_entry` for the first object and
-/// returns `BifReturn::ApplyFunCall { cont: EtsFold { ... } }` so the
+/// returns `NativeOutcome::ApplyFunCall { cont: EtsFold { ... } }` so the
 /// scheduler can park the process and resume after the closure returns.
 /// On stub processes (unit tests), `setup_closure_entry` returns `None` and
 /// the synchronous loop is used as a fallback.
@@ -2449,10 +2449,10 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
     initial_acc: Term,
     objects: Vec<Term>,
     kind: EtsFoldKind,
-) -> Result<BifReturn, EtsError> {
+) -> Result<NativeOutcome, EtsError> {
     // Empty table: return accumulator immediately.
     if objects.is_empty() {
-        return Ok(BifReturn::Term(initial_acc));
+        return Ok(NativeOutcome::Return(initial_acc));
     }
 
     // Try the trap+resume path for the first object.
@@ -2465,7 +2465,7 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
     {
         Some(()) => {
             // Closure is set up; return ApplyFunCall so the dispatcher parks.
-            return Ok(BifReturn::ApplyFunCall {
+            return Ok(NativeOutcome::ApplyFunCall {
                 cont: ApplyFunContinuation::EtsFold {
                     objects,
                     next_idx: 1,
@@ -2490,11 +2490,11 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
             .apply_fun(fun_term, &args, ctx_ref)
             .map_err(|_| EtsError::BadArg)?;
         if callback_requested_halt(proc, &ctx) {
-            return Ok(BifReturn::Term(atom_term("ok")));
+            return Ok(NativeOutcome::Return(atom_term("ok")));
         }
         acc = result;
     }
-    Ok(BifReturn::Term(acc))
+    Ok(NativeOutcome::Return(acc))
 }
 
 /// Resume hook for `ets:foldl/3` and `ets:foldr/3` (#54 chunk 5).
@@ -2504,9 +2504,9 @@ pub(crate) fn fold_objects<P: BifProcess + ?Sized>(
 /// the next closure call (via `proc.setup_closure_entry`) or returns the
 /// final accumulator.
 ///
-/// Returns `BifReturn::Term(acc)` when all objects are exhausted, or
-/// `BifReturn::ApplyFunCall { cont }` when there are more objects to fold.
-/// Returns `Err` (as `Option<BifReturn>` = `None`) when `setup_closure_entry`
+/// Returns `NativeOutcome::Return(acc)` when all objects are exhausted, or
+/// `NativeOutcome::ApplyFunCall { cont }` when there are more objects to fold.
+/// Returns `Err` (as `Option<NativeOutcome>` = `None`) when `setup_closure_entry`
 /// falls back to `None` (external fun); the caller should invoke
 /// `apply_fun` synchronously in that case (deferred; treated as no-op error).
 #[allow(clippy::too_many_arguments)]
@@ -2519,13 +2519,13 @@ pub fn resume_ets_fold<P: BifProcess + ?Sized>(
     fun_term: Term,
     kind: EtsFoldKind,
     closure_result: Term,
-) -> Result<BifReturn, dreamvm_error::Exception> {
+) -> Result<NativeOutcome, dreamvm_error::Exception> {
     // The closure_result IS the new accumulator (Fun(Obj, Acc) -> NewAcc).
     let new_acc = closure_result;
 
     if next_idx >= objects.len() {
         // All objects consumed: return final accumulator.
-        return Ok(BifReturn::Term(new_acc));
+        return Ok(NativeOutcome::Return(new_acc));
     }
 
     // Set up next closure call.
@@ -2533,7 +2533,7 @@ pub fn resume_ets_fold<P: BifProcess + ?Sized>(
     let next_obj = objects[next_idx].clone();
     let next_args = [next_obj, new_acc.clone()];
     match proc.setup_closure_entry(&fun_term, &next_args, ctx)? {
-        Some(()) => Ok(BifReturn::ApplyFunCall {
+        Some(()) => Ok(NativeOutcome::ApplyFunCall {
             cont: ApplyFunContinuation::EtsFold {
                 objects,
                 next_idx: next_idx + 1,
@@ -2545,7 +2545,7 @@ pub fn resume_ets_fold<P: BifProcess + ?Sized>(
         None => {
             // External fun / stub: shouldn't happen in real interp.
             // Return current acc as a safe fallback.
-            Ok(BifReturn::Term(new_acc))
+            Ok(NativeOutcome::Return(new_acc))
         }
     }
 }
@@ -5028,10 +5028,10 @@ mod tests {
             .foldl(&mut proc, None, &tid, &owner, &fun_term, int(0))
             .unwrap();
         // Sum of values: 10 + 20 + 30 = 60.
-        // Stub process uses synchronous apply_fun path: returns BifReturn::Term.
+        // Stub process uses synchronous apply_fun path: returns NativeOutcome::Return.
         let result = match bif_return {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term, got {:?}", other),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return, got {:?}", other),
         };
         assert_eq!(result, int(60));
         // Three calls made.
@@ -5109,8 +5109,8 @@ mod tests {
             .foldl(&mut proc, None, &tid, &owner, &atom("f"), int(42))
             .unwrap();
         let result = match bif_return {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term, got {:?}", other),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return, got {:?}", other),
         };
         assert_eq!(result, int(42));
         assert!(proc.calls.is_empty());
@@ -5137,8 +5137,8 @@ mod tests {
             .foldr(&mut proc, None, &tid, &owner, &atom("f"), int(0))
             .unwrap();
         let result = match bif_return {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term, got {:?}", other),
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return, got {:?}", other),
         };
         assert_eq!(result, int(20));
         assert_eq!(proc.calls.len(), 2);

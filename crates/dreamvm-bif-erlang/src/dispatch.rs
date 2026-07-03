@@ -556,11 +556,7 @@ impl BifTable {
     /// sentinel (index >= [`PROCESS_BIF_SENTINEL_BASE`]): those BIFs require
     /// `ProcessTable` access and must be dispatched via the
     /// `ProcessBifCtx` path, not the `BifFn` path.
-    pub fn dispatch(
-        &self,
-        bif: BifRef,
-        args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    pub fn dispatch(&self, bif: BifRef, args: &[Term]) -> dreamvm_error::NativeOutcome {
         let idx = bif.index() as usize;
         if bif.index() >= PROCESS_BIF_SENTINEL_BASE {
             panic!(
@@ -592,20 +588,16 @@ impl BifTable {
 
     /// Invoke a BIF body `func`, isolating a panic into a typed exception.
     ///
-    /// `func` is a `fn(&[Term]) -> Result<BifReturn, Exception>` pointer and
-    /// `args` is a shared slice, so the closure is `UnwindSafe` by
-    /// construction (no interior mutability crosses the boundary). On a
-    /// caught panic this raises `error:rust_panic` -- the same reason atom and
+    /// `func` is a `fn(&[Term]) -> NativeOutcome` pointer and `args` is a shared
+    /// slice, so the closure is `UnwindSafe` by construction (no interior
+    /// mutability crosses the boundary). On a caught panic this yields
+    /// `NativeOutcome::Except(error:rust_panic)` -- the same reason atom and
     /// class the `#[bif]` pool wrapper produces -- so the interpreter's
-    /// existing `Err(exc)` dispatch arm routes it through normal
-    /// catch/try/exit handling. The process dies (or the user's `catch`
-    /// handles it); the VM survives.
-    fn dispatch_isolated(
-        func: BifFn,
-        args: &[Term],
-    ) -> Result<dreamvm_error::BifReturn, Exception> {
+    /// `Except` dispatch arm routes it through normal catch/try/exit handling.
+    /// The process dies (or the user's `catch` handles it); the VM survives.
+    fn dispatch_isolated(func: BifFn, args: &[Term]) -> dreamvm_error::NativeOutcome {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| func(args))) {
-            Ok(result) => result,
+            Ok(outcome) => outcome,
             Err(_payload) => {
                 tracing::error!(
                     "BIF body panicked during dispatch; isolated to error:rust_panic so the \
@@ -613,7 +605,7 @@ impl BifTable {
                      A panicking BIF body is a DREAM bug -- a release build masks it as a typed \
                      error, a debug build surfaces the original panic in tests."
                 );
-                Err(rust_panic_exception())
+                dreamvm_error::NativeOutcome::Except(rust_panic_exception())
             }
         }
     }
@@ -637,7 +629,7 @@ impl BifTable {
     ///
     /// **Why resolver stubs, not real entries.** Process BIFs require `&Pid`
     /// and `&mut ProcessTable` context that the `BifFn` signature
-    /// (`fn(&[Term]) -> Result<BifReturn, Exception>`) cannot carry. OTP never
+    /// (`fn(&[Term]) -> Result<NativeOutcome, Exception>`) cannot carry. OTP never
     /// emits `gc_bif*` / `bif1` / `bif2` for process-context BIFs (they
     /// arrive via `call_ext` and are intercepted by `ProcessBifCtx`). If a
     /// future OTP version changes that, [`BifTable::dispatch`] detects the
@@ -777,10 +769,8 @@ mod tests {
     // BifTable::extend: ext entries are reachable via lookup + entry_view
     // -----------------------------------------------------------------------
 
-    fn dummy_bif(args: &[Term]) -> Result<dreamvm_error::BifReturn, dreamvm_error::Exception> {
-        Ok(dreamvm_error::BifReturn::Term(
-            args.first().cloned().unwrap_or(Term::from(0i64)),
-        ))
+    fn dummy_bif(args: &[Term]) -> dreamvm_error::NativeOutcome {
+        dreamvm_error::NativeOutcome::Return(args.first().cloned().unwrap_or(Term::from(0i64)))
     }
 
     #[test]
@@ -860,12 +850,10 @@ mod tests {
             .lookup("lists", "last", 1)
             .expect("lists:last/1 must resolve");
         let arg = Term::from(42i64);
-        let bif_return = table
-            .dispatch(bif_ref, std::slice::from_ref(&arg))
-            .expect("dispatch must not error");
+        let bif_return = table.dispatch(bif_ref, std::slice::from_ref(&arg));
         let result = match bif_return {
-            dreamvm_error::BifReturn::Term(t) => t,
-            _ => panic!("expected BifReturn::Term from dummy_bif"),
+            dreamvm_error::NativeOutcome::Return(t) => t,
+            _ => panic!("expected NativeOutcome::Return from dummy_bif"),
         };
         assert_eq!(result, arg, "dummy_bif returns the first argument");
     }
@@ -877,7 +865,7 @@ mod tests {
     /// before it was converted to a typed error; this test guards the general
     /// case at the dispatch boundary so the NEXT panicking body cannot crash
     /// the VM either.
-    fn panicking_bif(_args: &[Term]) -> Result<dreamvm_error::BifReturn, dreamvm_error::Exception> {
+    fn panicking_bif(_args: &[Term]) -> dreamvm_error::NativeOutcome {
         panic!("simulated BIF-body panic reachable from user bytecode");
     }
 
@@ -902,7 +890,7 @@ mod tests {
 
         let result = table.dispatch(bif_ref, &[]);
 
-        let exc = result.expect_err(
+        let exc = result.into_sync_result().expect_err(
             "a panicking BIF body must surface as Err(Exception), not unwind through dispatch",
         );
         assert_eq!(

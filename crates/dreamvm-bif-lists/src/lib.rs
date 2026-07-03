@@ -27,7 +27,7 @@
 //!    [`higher_order`] and registered in `HO_BIF_REGISTRY` /
 //!    `HoBifTable`. They invoke the user-supplied `Fun` via
 //!    `BifProcess::setup_closure_entry`, which lays the closure out as a
-//!    preemptible dispatch step and returns `BifReturn::ApplyFunCall {
+//!    preemptible dispatch step and returns `NativeOutcome::ApplyFunCall {
 //!    cont }`. Each item's result re-enters the matching `resume_*` hook
 //!    ([`higher_order::resume_lists_filtermap`], `resume_lists_sort`, ...),
 //!    which sets up the next item the same way -- so a `.beam` callback

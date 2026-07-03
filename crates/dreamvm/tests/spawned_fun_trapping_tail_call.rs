@@ -26,7 +26,7 @@
 //!
 //! 2. **HO-BIF callback (empty call stack + live `pending_apply_fun`).** A native
 //!    higher-order BIF (`ets:foldl/3`, `lists:filtermap/2`, ...) returns
-//!    `BifReturn::ApplyFunCall` and runs the closure body on its own preemptible
+//!    `NativeOutcome::ApplyFunCall` and runs the closure body on its own preemptible
 //!    slot, tracking the fold/map continuation in `pending_apply_fun` (NOT a
 //!    frame on the call stack). When the callback traps (a blocking-I/O BIF like
 //!    `prim_file:sync`), it resumes at `ip+1` with the body's own frame unwound,

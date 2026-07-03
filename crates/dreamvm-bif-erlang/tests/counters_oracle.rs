@@ -67,11 +67,7 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
     let bif_ref = table
         .lookup("counters", func, args.len() as u32)
         .unwrap_or_else(|| panic!("counters:{func}/{} not registered", args.len()));
-    table.dispatch(bif_ref, args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => unreachable!("non-trapping BIF only"),
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
-    })
+    table.dispatch(bif_ref, args).into_sync_result()
 }
 
 fn new_counter(table: &BifTable, size: i64, kind: &str) -> Term {

@@ -25,7 +25,7 @@
 //! OTP verification expression as documentation.
 
 use dreamvm_bif_traits::BifProcess;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_ets::{AccessMode, EtsError, EtsRegistry, TableOptions, TableType};
 use dreamvm_ets::{term_to_list, vec_to_list};
 use dreamvm_term::{ReprView, Term};
@@ -2314,8 +2314,8 @@ fn oracle_foldl_sums_values() {
         .foldl(&mut proc, None, &tid, &owner, &fun_term, int(0))
         .unwrap();
     let result = match bif_return {
-        BifReturn::Term(t) => t,
-        other => panic!("expected BifReturn::Term, got {:?}", other),
+        NativeOutcome::Return(t) => t,
+        other => panic!("expected NativeOutcome::Return, got {:?}", other),
     };
     assert_eq!(result, int(60));
 }
@@ -2334,8 +2334,8 @@ fn oracle_foldl_empty_table_returns_acc0() {
         .foldl(&mut proc, None, &tid, &owner, &nil(), atom_term("seed"))
         .unwrap();
     let result = match bif_return {
-        BifReturn::Term(t) => t,
-        other => panic!("expected BifReturn::Term, got {:?}", other),
+        NativeOutcome::Return(t) => t,
+        other => panic!("expected NativeOutcome::Return, got {:?}", other),
     };
     assert_eq!(result, atom_term("seed"));
 }
@@ -2363,8 +2363,8 @@ fn oracle_foldr_sums_values() {
         .foldr(&mut proc, None, &tid, &owner, &nil(), int(0))
         .unwrap();
     let result = match bif_return {
-        BifReturn::Term(t) => t,
-        other => panic!("expected BifReturn::Term, got {:?}", other),
+        NativeOutcome::Return(t) => t,
+        other => panic!("expected NativeOutcome::Return, got {:?}", other),
     };
     assert_eq!(result, int(20));
 }

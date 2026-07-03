@@ -25,7 +25,7 @@ use dreamvm_bif_pg::term_conv::{
     dream_to_etf_group, etf_groups_to_dream_list, etf_pids_to_dream_list, extract_scope_atom,
 };
 use dreamvm_bif_pg::{PgBifDispatch, PgScope};
-use dreamvm_error::{BifReturn, Class};
+use dreamvm_error::{Class, NativeOutcome};
 use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_otp_harness::mock_async::{MockAsyncAdapter, mock_peer_info, mock_rpc};
@@ -462,9 +462,9 @@ fn pg_bif_error_unsupported_shape_maps_to_badarg() {
 /// The mock adapter returns `[workers, managers]` as the pg:which_groups reply.
 /// The DREAM result must be a proper list of two atom terms.
 ///
-/// `dispatch` now returns `Result<BifReturn, Exception>`. On the off-slot path
+/// `dispatch` now returns `Result<NativeOutcome, Exception>`. On the off-slot path
 /// (no `owning_pid_attribution`) the BIF drives the future synchronously and
-/// returns `Ok(BifReturn::Term(...))`.
+/// returns `Ok(NativeOutcome::Return(...))`.
 #[test]
 fn pg_bif_dispatch_which_groups_returns_group_list() {
     let reply = proper_etf_list(vec![etf_atom("workers"), etf_atom("managers")]);
@@ -483,11 +483,12 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
         .dispatch(id, &[atom_term("pg")])
         .expect("dispatch must succeed");
 
-    // Off-slot path: must return BifReturn::Term (synchronous result).
+    // Off-slot path: must return NativeOutcome::Return (synchronous result).
     let result = match bif_return {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!("off-slot dispatch must not return Trap"),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(exc) => panic!("off-slot dispatch raised: {exc:?}"),
+        NativeOutcome::Trap(_) => panic!("off-slot dispatch must not return Trap"),
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -523,7 +524,7 @@ fn pg_bif_dispatch_which_groups_returns_group_list() {
 /// `ets:lookup_element` raise `error:badarg`, which the surrounding
 /// `try`/`catch` swallows to `[]` (`lib/kernel/src/pg.erl` lines 369-375).
 /// The non-atom Scope short-circuits before any RPC, so no mock reply is
-/// consumed and the BIF returns `Ok(BifReturn::Term(Nil))` synchronously.
+/// consumed and the BIF returns `Ok(NativeOutcome::Return(Nil))` synchronously.
 #[test]
 fn pg_bif_dispatch_get_members_non_atom_scope_returns_empty() {
     let (scope, _rt) = build_test_scope(vec![]);
@@ -539,9 +540,10 @@ fn pg_bif_dispatch_get_members_non_atom_scope_returns_empty() {
         .expect("non-atom Scope must return [] not raise");
 
     let result = match bif_return {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!("sync short-circuit must not return Trap"),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(exc) => panic!("sync short-circuit raised: {exc:?}"),
+        NativeOutcome::Trap(_) => panic!("sync short-circuit must not return Trap"),
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -570,9 +572,10 @@ fn pg_bif_dispatch_get_local_members_non_atom_scope_returns_empty() {
         .expect("non-atom Scope must return [] not raise");
 
     let result = match bif_return {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!("sync short-circuit must not return Trap"),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(exc) => panic!("sync short-circuit raised: {exc:?}"),
+        NativeOutcome::Trap(_) => panic!("sync short-circuit must not return Trap"),
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };

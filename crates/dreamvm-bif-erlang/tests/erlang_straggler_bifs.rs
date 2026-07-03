@@ -72,11 +72,7 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => unreachable!("non-trapping BIFs only in this test"),
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => unreachable!("not an HO BIF"),
-    })
+    (find_bif(function, arity).func)(args).into_sync_result()
 }
 
 fn expect_int(t: &Term) -> i64 {

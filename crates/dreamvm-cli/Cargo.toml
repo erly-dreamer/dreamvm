@@ -163,7 +163,7 @@ zip = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-# +fnl/+fnu native_name_encoding test: matches on BifReturn from the BIF shim.
+# +fnl/+fnu native_name_encoding test: matches on NativeOutcome from the BIF shim.
 dreamvm-error = { path = "../dreamvm-error" }
 assert_cmd = { workspace = true }
 predicates = { workspace = true }

@@ -35,7 +35,7 @@
 //! differential oracle that drives each HO BIF through a real closure.
 
 use dreamvm_bif_lists::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::Term;
 use dreamvm_test_harness::{load_oracle, parse_term_notation};
 
@@ -135,7 +135,7 @@ fn lists_oracle_passes() {
 
         match (&result, &entry.expected_value, &entry.expected_exception) {
             // Normal return expected.
-            (Ok(BifReturn::Term(got)), Some(expected_str), None) => {
+            (Ok(NativeOutcome::Return(got)), Some(expected_str), None) => {
                 let expected = parse_expected(expected_str);
                 assert_eq!(
                     *got,
@@ -149,12 +149,12 @@ fn lists_oracle_passes() {
                     got
                 );
             }
-            (Ok(BifReturn::Trap(_)), _, _) => {
+            (Ok(NativeOutcome::Trap(_)), _, _) => {
                 unreachable!(
                     "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
                 )
             }
-            (Ok(BifReturn::ApplyFunCall { .. }), _, _) => unreachable!("not an HO BIF"),
+            (Ok(NativeOutcome::ApplyFunCall { .. }), _, _) => unreachable!("not an HO BIF"),
 
             // Exception expected.
             (Err(exc), None, Some(class_str)) => {

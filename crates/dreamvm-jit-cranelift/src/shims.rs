@@ -68,7 +68,7 @@ mod shims_impl {
 
     use std::ptr;
 
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
     use dreamvm_term::{BifRef, ReprView, Term};
 
     use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
@@ -446,12 +446,12 @@ mod shims_impl {
         let b = unsafe { x_read(frame, b_idx) };
 
         match bif_table.dispatch(bif_ref, &[a, b]) {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 // SAFETY: frame is valid.
                 unsafe { x_write(frame, dst, result) };
                 0
             }
-            Ok(BifReturn::Trap(_)) => {
+            NativeOutcome::Trap(_) => {
                 // JIT shims cannot carry a TrapFuture through the C ABI.
                 // Trapping BIFs are not reachable through JIT-compiled code
                 // until a JITFRAME_TRAPPED status + future-ptr slot is added
@@ -460,10 +460,10 @@ mod shims_impl {
                     "shim_bif2: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
                 )
             }
-            Ok(BifReturn::ApplyFunCall { .. }) => {
+            NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 if !guarded {
                     // Unguarded BIF failure: propagate as exception.
                     let boxed = Box::new(exc);
@@ -506,22 +506,22 @@ mod shims_impl {
         let a = unsafe { x_read(frame, a_idx as usize) };
 
         match bif_table.dispatch(bif_ref, &[a]) {
-            Ok(BifReturn::Term(result)) => {
+            NativeOutcome::Return(result) => {
                 // SAFETY: frame is valid.
                 unsafe { x_write(frame, dst, result) };
                 0
             }
-            Ok(BifReturn::Trap(_)) => {
+            NativeOutcome::Trap(_) => {
                 // See shim_bif2: JIT trap path not wired until JitFrame gains
                 // a JITFRAME_TRAPPED status + future-ptr slot.
                 unreachable!(
                     "shim_bif1: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
                 )
             }
-            Ok(BifReturn::ApplyFunCall { .. }) => {
+            NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
             }
-            Err(exc) => {
+            NativeOutcome::Except(exc) => {
                 if !guarded {
                     // Unguarded BIF failure: propagate as exception.
                     let boxed = Box::new(exc);

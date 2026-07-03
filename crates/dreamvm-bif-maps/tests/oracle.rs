@@ -159,15 +159,16 @@ fn dispatch_by_tag(
     bif_table: &BifTable,
     entry: &MapsOracleEntry,
 ) -> Option<Result<Term, dreamvm_error::Exception>> {
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
 
-    // Extract a Term from BifReturn; panics on Trap (unreachable in chunk 1).
-    let unwrap_br = |br: BifReturn| match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!(
+    // Extract a Term from NativeOutcome; panics on Trap (unreachable in chunk 1).
+    let unwrap_br = |br: NativeOutcome| match br {
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(e) => panic!("unexpected raise: {e:?}"),
+        NativeOutcome::Trap(_) => unreachable!(
             "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
         ),
-        BifReturn::ApplyFunCall { .. } => {
+        NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -190,7 +191,7 @@ fn dispatch_by_tag(
         )
     });
 
-    let result: Result<BifReturn, dreamvm_error::Exception> = match tag {
+    let result: Result<NativeOutcome, dreamvm_error::Exception> = match tag {
         // --- new/0 ---
         "map_shape" => bif_table.dispatch(bif_ref, &[]),
 
@@ -568,7 +569,7 @@ fn map_of_two_int_entries() -> Term {
 
 /// Create a `maps:iterator(Map)` term using the `iterator/1` BIF.
 fn make_iterator_for_map(bif_table: &BifTable, map: Term) -> Term {
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
     let bif_ref = bif_table
         .lookup("maps", "iterator", 1)
         .expect("maps:iterator/1");
@@ -576,8 +577,8 @@ fn make_iterator_for_map(bif_table: &BifTable, map: Term) -> Term {
         .dispatch(bif_ref, &[map])
         .expect("maps:iterator/1 dispatch")
     {
-        BifReturn::Term(t) => t,
-        other => panic!("maps:iterator/1 returned unexpected BifReturn: {other:?}"),
+        NativeOutcome::Return(t) => t,
+        other => panic!("maps:iterator/1 returned unexpected NativeOutcome: {other:?}"),
     }
 }
 

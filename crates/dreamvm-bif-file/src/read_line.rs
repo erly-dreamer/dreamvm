@@ -53,7 +53,7 @@
 
 use std::os::unix::io::AsRawFd;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::Term;
 use erly_file::FileTimeFormat;
 use erly_file_host_core::fs_ops;
@@ -73,7 +73,7 @@ use crate::reply::{error_named_reason, ok_binary, ok_file_info};
 /// to EOF, whichever comes first.  CRLF (`\r\n`) is normalised to `\n`.
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:206` `read_line/1`.
-pub(crate) fn read_line(fd_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn read_line(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let handle = extract_handle(fd_term)?;
 
     // Clone the File so we can call read(2) without holding the mutex across
@@ -85,12 +85,12 @@ pub(crate) fn read_line(fd_term: &Term) -> Result<BifReturn, Exception> {
             .lock()
             .expect("PrimFileHandle mutex poisoned in read_line");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_einval())),
+            None => return Ok(NativeOutcome::Return(error_einval())),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
 
-    Ok(BifReturn::Term(blocking_read_line(file)))
+    Ok(NativeOutcome::Return(blocking_read_line(file)))
 }
 
 /// Blocking read-line loop: reads one byte at a time until `\n` or EOF.

@@ -10,7 +10,7 @@
 //! these assert the exact OTP-produced bytes.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -39,7 +39,7 @@ fn call(table: &BifTable, args: &[Term]) -> Result<Term, Exception> {
         .lookup("crypto", "mac", 4)
         .expect("crypto:mac/4 must be registered");
     table.dispatch(bif_ref, args).map(|br| match br {
-        BifReturn::Term(t) => t,
+        NativeOutcome::Return(t) => t,
         _ => unreachable!("crypto:mac/4 is synchronous, non-HO"),
     })
 }

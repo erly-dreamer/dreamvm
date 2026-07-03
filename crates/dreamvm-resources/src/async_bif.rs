@@ -40,7 +40,7 @@
 //! - `set_pending_trap`, `take_pending_trap` functions.
 //!
 //! The per-process `Process.pending_trap` field (installed by the interpreter
-//! when a BIF returns `BifReturn::Trap(future)`) and the per-process polling
+//! when a BIF returns `NativeOutcome::Trap(future)`) and the per-process polling
 //! loop in `Scheduler::resume_completed_traps` are the surviving substrate.
 
 use std::cell::RefCell;

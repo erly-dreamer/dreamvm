@@ -3774,7 +3774,7 @@ impl ProcessTable {
             // and SHORT-CIRCUIT -- do NOT push the message to the mailbox.
             //
             // Why skip the mailbox: the slot is the rendezvous for the
-            // `BifReturn::Trap` future (IoReplyFuture / IoReplyPassthrough).
+            // `NativeOutcome::Trap` future (IoReplyFuture / IoReplyPassthrough).
             // Delivering the same message to the mailbox as well causes
             // catch-all receive clauses in io_server-adjacent modules (notably
             // epp.beam's `loop/1`) to see the stray `{io_reply, ...}` and
@@ -5791,7 +5791,7 @@ mod tests {
         let erl_ref = make_ref(1);
 
         // Register a reply-slot on the target process (mirrors what the
-        // io:format BIF does before returning BifReturn::Trap).
+        // io:format BIF does before returning NativeOutcome::Trap).
         let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
         t.get_mut(&target)
             .unwrap()

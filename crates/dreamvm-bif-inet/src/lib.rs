@@ -23,7 +23,7 @@
 //!
 //! The wait-bearing operations -- `gen_tcp:accept/1,2`, `connect/3,4`,
 //! `recv/2,3`, `send/2`, and the `gen_udp` send/recv + `inet:gethostbyname`
-//! paths -- return `BifReturn::Trap(future)` via [`trap_io`]: the I/O future
+//! paths -- return `NativeOutcome::Trap(future)` via [`trap_io`]: the I/O future
 //! is driven on a tokio worker thread while the scheduler parks the calling
 //! BEAM process and resumes it with the result. A parked socket op never
 //! occupies a scheduler slot, so it does not stall other BEAM processes.

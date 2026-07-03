@@ -7,7 +7,7 @@
 //!
 //! - **Client surface** ([`PgBifDispatch`], v0.4 C3): the read-only BIFs
 //!   (`which_groups`, `get_members`, `get_local_members`) as async RPC to a peer
-//!   pg host via `erly-pg-tokio`, returning `BifReturn::Trap(future)` so the
+//!   pg host via `erly-pg-tokio`, returning `NativeOutcome::Trap(future)` so the
 //!   scheduler thread never blocks.
 //! - **Host surface** ([`PgHostBifDispatch`], v0.5 C7): the mutating BIFs OTP
 //!   keeps node-local (`join/3`, `leave/3`, `monitor_scope/1`, `monitor/2`,

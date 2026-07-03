@@ -15,12 +15,12 @@
 //! ## Async dispatch
 //!
 //! `fsync(2)` / `fdatasync(2)` can block for arbitrarily long on HDDs or
-//! remote filesystems. Both use `BifReturn::Trap(future)` per the established
+//! remote filesystems. Both use `NativeOutcome::Trap(future)` per the established
 //! pattern from `sendfile.rs` / `copy.rs`.
 
 use std::fs::File;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_term::Term;
 use erly_symbols::Atom;
@@ -32,9 +32,9 @@ use erly_symbols::Atom;
 /// `prim_file:sync(Fd) -> ok | {error, Reason}`.
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:290`.
-pub(crate) fn sync(fd_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn sync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
-        return Ok(BifReturn::Term(error_term(atom_einval())));
+        return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_fsync(&file))
@@ -61,9 +61,9 @@ fn blocking_fsync(file: &File) -> Term {
 /// `prim_file:datasync(Fd) -> ok | {error, Reason}`.
 ///
 /// OTP reference: `erts/preloaded/src/prim_file.erl:298`.
-pub(crate) fn datasync(fd_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn datasync(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let Some(file) = extract_file(fd_term)? else {
-        return Ok(BifReturn::Term(error_term(atom_einval())));
+        return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
     trap_io(async move {
         tokio::task::spawn_blocking(move || blocking_fdatasync(&file))
@@ -110,12 +110,12 @@ fn extract_file(fd_term: &Term) -> Result<Option<File>, Exception> {
     }
 }
 
-/// Spawn an async task and return `BifReturn::Trap`, or drive synchronously
+/// Spawn an async task and return `NativeOutcome::Trap`, or drive synchronously
 /// when running outside the scheduler (unit tests). Mirrors `trap_io` in
 /// `read_pos.rs`.
 fn trap_io(
     fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(h) => h,
         Err(_) => return Err(Exception::badarg_no_interner()),
@@ -131,9 +131,9 @@ fn trap_io(
                 Err(_) => Ok(error_term(atom_closed())),
             }
         });
-        Ok(BifReturn::Trap(trap))
+        Ok(NativeOutcome::Trap(trap))
     } else {
-        Ok(BifReturn::Term(handle.block_on(fut)))
+        Ok(NativeOutcome::Return(handle.block_on(fut)))
     }
 }
 
@@ -194,11 +194,12 @@ mod tests {
         RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"))
     }
 
-    fn unwrap_bif(br: BifReturn) -> Term {
+    fn unwrap_bif(br: NativeOutcome) -> Term {
         match br {
-            BifReturn::Term(t) => t,
-            BifReturn::Trap(_) => panic!("unexpected Trap in off-slot test"),
-            BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+            NativeOutcome::Return(t) => t,
+            NativeOutcome::Except(exc) => panic!("unexpected Except in off-slot test: {exc:?}"),
+            NativeOutcome::Trap(_) => panic!("unexpected Trap in off-slot test"),
+            NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
         }
     }
 

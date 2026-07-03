@@ -1031,7 +1031,7 @@ fn drive_until_exit(
                     continue;
                 }
                 // When the run queue is empty, check whether any processes are
-                // `TrapWaiting` (parked on a `BifReturn::Trap` async I/O BIF).
+                // `TrapWaiting` (parked on a `NativeOutcome::Trap` async I/O BIF).
                 // If so, sleep briefly to let the tokio blocking thread
                 // complete and then retry -- `resume_completed_traps` fires
                 // at the top of the next `run_one` call and wakes the process.

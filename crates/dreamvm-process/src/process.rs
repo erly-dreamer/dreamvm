@@ -139,7 +139,7 @@ pub enum WaitSignal {
 #[derive(Debug)]
 pub struct PendingApplyFun {
     /// The HO BIF's typed iteration state. Produced by the BIF via
-    /// `BifReturn::ApplyFunCall { cont }`; consumed at
+    /// `NativeOutcome::ApplyFunCall { cont }`; consumed at
     /// `APPLY_FUN_RETURN_SENTINEL` pop.
     pub continuation: dreamvm_error::ApplyFunContinuation,
     /// Why the closure parked. `None` until the scheduler observes the park
@@ -1895,7 +1895,7 @@ pub struct Process {
     /// Non-empty iff `status == ProcessStatus::ApplyFunWaiting`. The ACTIVE
     /// (innermost) continuation is at the TOP of the stack (last element);
     /// outer continuations wait below it. Each entry is pushed when a BIF
-    /// returns `BifReturn::ApplyFunCall { cont }` and popped when the closure
+    /// returns `NativeOutcome::ApplyFunCall { cont }` and popped when the closure
     /// returns via `APPLY_FUN_RETURN_SENTINEL`.
     ///
     /// Using a stack rather than a single `Option` supports nested HO BIF

@@ -24,7 +24,7 @@
 //!   Poly1305 bad-tag value cases live in `cipher_oracle.rs` / `oracle.rs`.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -52,9 +52,9 @@ fn bin(b: &[u8]) -> Term {
     Term::binary(b.to_vec())
 }
 
-fn unwrap_term(r: Result<BifReturn, Exception>) -> Result<Term, Exception> {
+fn unwrap_term(r: Result<NativeOutcome, Exception>) -> Result<Term, Exception> {
     r.map(|br| match br {
-        BifReturn::Term(t) => t,
+        NativeOutcome::Return(t) => t,
         _ => unreachable!("crypto one-shot BIFs are synchronous, non-HO"),
     })
 }
@@ -501,7 +501,7 @@ fn strong_rand_range_contract_matches_otp() {
     for n in [1i64, 2, 10, 100, 1_000_000] {
         let result = table.dispatch(srr, &[Term::int(n)]).expect("dispatch ok");
         let v = match result {
-            dreamvm_error::BifReturn::Term(t) => t,
+            dreamvm_error::NativeOutcome::Return(t) => t,
             _ => panic!("expected Term"),
         };
         let x = match v.view() {
@@ -550,7 +550,7 @@ fn rand_uniform_contract_matches_otp() {
             .dispatch(ru, &[Term::int(lo), Term::int(hi)])
             .expect("dispatch ok");
         let v = match result {
-            dreamvm_error::BifReturn::Term(t) => t,
+            dreamvm_error::NativeOutcome::Return(t) => t,
             _ => panic!("expected Term"),
         };
         let x = match v.view() {

@@ -24,7 +24,7 @@
 //! ## Async dispatch
 //!
 //! All three may block on slow/remote storage. They follow the established
-//! `BifReturn::Trap(future)` pattern from `sendfile.rs` / `copy.rs`:
+//! `NativeOutcome::Trap(future)` pattern from `sendfile.rs` / `copy.rs`:
 //! the I/O work is offloaded to the tokio blocking pool so the scheduler
 //! thread is not wedged.
 //!
@@ -33,7 +33,7 @@
 
 use std::fs::File;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -50,12 +50,12 @@ use erly_symbols::Atom;
 /// and calls `read(2)` directly -- the read-ahead is an optimisation inside
 /// the OTP NIF shim; the NIF-boundary contract is the plain read semantics
 /// DREAM implements here.
-pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<NativeOutcome, Exception> {
     // A malformed Size (non-integer, negative) is the VALUE {error, badarg},
     // not a raise -- OTP's prim_file:read/2 catches badarg. See badarg_value.
     let size: usize = match size_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Ok(BifReturn::Term(badarg_value())),
+        _ => return Ok(NativeOutcome::Return(badarg_value())),
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
@@ -65,12 +65,12 @@ pub(crate) fn read(fd_term: &Term, size_term: &Term) -> Result<BifReturn, Except
             .lock()
             .expect("PrimFileHandle mutex poisoned in read");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
+            None => return Ok(NativeOutcome::Return(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
 
-    Ok(BifReturn::Term(blocking_read(&file, size)))
+    Ok(NativeOutcome::Return(blocking_read(&file, size)))
 }
 
 /// Blocking `read(2)` -- reads up to `size` bytes from the current position.
@@ -115,7 +115,7 @@ fn blocking_read(file: &File, size: usize) -> Term {
 /// - `{bof, N}` -> absolute seek, N must be >= 0.
 /// - atom `cur` or `{cur, N}` -> seek relative to current position.
 /// - atom `eof` or `{eof, N}` -> seek relative to end of file.
-pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<NativeOutcome, Exception> {
     // OTP's `prim_file:position/2` wraps the seek in `try ... catch
     // error:badarg -> {error, badarg}` (`prim_file.erl:306-320`): a malformed
     // `Location` (bad mark atom, non-integer offset, wrong shape) is returned
@@ -124,7 +124,7 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn
     // sees `{error, terminated}` -- a silent BEAM divergence. Keep the badarg
     // as a value.
     let Some(seek_from) = parse_location(location_term) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
@@ -134,7 +134,7 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<BifReturn
             .lock()
             .expect("PrimFileHandle mutex poisoned in position");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
+            None => return Ok(NativeOutcome::Return(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -229,7 +229,7 @@ fn blocking_seek(file: &File, seek_from: rustix::fs::SeekFrom) -> Term {
 /// OTP reference: `erts/preloaded/src/prim_file.erl:265` `truncate/1` ->
 /// `truncate_nif/1`. The NIF reads the current seek offset (via
 /// `lseek(fd, 0, SEEK_CUR)`) then calls `ftruncate(fd, pos)`.
-pub(crate) fn truncate(fd_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn truncate(fd_term: &Term) -> Result<NativeOutcome, Exception> {
     let handle = crate::handles::extract_handle(fd_term)?;
     let file = {
         let guard = handle
@@ -237,7 +237,7 @@ pub(crate) fn truncate(fd_term: &Term) -> Result<BifReturn, Exception> {
             .lock()
             .expect("PrimFileHandle mutex poisoned in truncate");
         match &*guard {
-            None => return Ok(BifReturn::Term(error_term(atom_einval()))),
+            None => return Ok(NativeOutcome::Return(error_term(atom_einval()))),
             Some(f) => f.try_clone().map_err(|_| Exception::badarg_no_interner())?,
         }
     };
@@ -285,7 +285,7 @@ fn blocking_truncate(file: &File) -> Term {
 /// the full async trap equivalent is a later v0.6 optimisation.
 fn trap_io(
     fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Try block_in_place first: works when inside a multi-thread tokio runtime.
     // block_in_place temporarily moves the current task off the thread so
     // blocking code can run without starving the event loop. It panics in
@@ -298,14 +298,14 @@ fn trap_io(
             // requires a multi-thread runtime; if this panics in a single-thread
             // context, the test should use a multi-thread runtime.
             let result = tokio::task::block_in_place(|| handle.block_on(fut));
-            Ok(BifReturn::Term(result))
+            Ok(NativeOutcome::Return(result))
         }
         Err(_) => {
             // Outside any runtime (unit tests): create a fresh runtime.
             let rt = tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("trap_io off-runtime fallback");
-            Ok(BifReturn::Term(rt.block_on(fut)))
+            Ok(NativeOutcome::Return(rt.block_on(fut)))
         }
     }
 }
@@ -463,12 +463,13 @@ mod tests {
         }
     }
 
-    /// Extract the inner `Term` from a `BifReturn::Term`, panicking on `Trap`.
-    fn unwrap_bif(br: BifReturn) -> Term {
+    /// Extract the inner `Term` from a `NativeOutcome::Return`, panicking on `Trap`.
+    fn unwrap_bif(br: NativeOutcome) -> Term {
         match br {
-            BifReturn::Term(t) => t,
-            BifReturn::Trap(_) => panic!("unexpected Trap in off-slot test"),
-            BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+            NativeOutcome::Return(t) => t,
+            NativeOutcome::Except(exc) => panic!("unexpected Except in off-slot test: {exc:?}"),
+            NativeOutcome::Trap(_) => panic!("unexpected Trap in off-slot test"),
+            NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
         }
     }
 
@@ -689,7 +690,7 @@ mod tests {
         crate::handles::extract_handle(&fd)
             .expect("extract")
             .force_close();
-        // truncate checks closed before async dispatch -> BifReturn::Term({error, einval})
+        // truncate checks closed before async dispatch -> NativeOutcome::Return({error, einval})
         let _guard = rt().enter();
         let result = unwrap_bif(truncate(&fd).expect("truncate should not raise"));
         let (tag, reason_str) = if let ReprView::Tuple(elems) = result.view() {

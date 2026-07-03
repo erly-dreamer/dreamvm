@@ -34,7 +34,7 @@
 //!             `lib/crypto/c_src/pkey.c:get_pkey_sign_options`.
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -86,9 +86,9 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn unwrap_term(r: Result<BifReturn, Exception>, ctx: &str) -> Term {
+fn unwrap_term(r: Result<NativeOutcome, Exception>, ctx: &str) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(_) => unreachable!("no Trap/HO-call from pubkey BIFs"),
         Err(e) => panic!("{ctx}: exception {:?}", e.value),
     }
@@ -98,7 +98,7 @@ fn is_true(t: &Term) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
 }
 
-fn err_reason(r: Result<BifReturn, Exception>) -> String {
+fn err_reason(r: Result<NativeOutcome, Exception>) -> String {
     match r {
         Err(e) => match e.value.into_repr_owned() {
             ReprOwned::Atom(a) => a.atom().as_str().to_string(),

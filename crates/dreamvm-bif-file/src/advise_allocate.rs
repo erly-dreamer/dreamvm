@@ -43,12 +43,12 @@
 //!
 //! `posix_fadvise(2)` and `fallocate(2)` can block (the latter writes zero
 //! extents, the former may evict cache); OTP marks both NIFs
-//! `ERL_NIF_DIRTY_JOB_IO_BOUND`. Both shims use `BifReturn::Trap(future)` via
+//! `ERL_NIF_DIRTY_JOB_IO_BOUND`. Both shims use `NativeOutcome::Trap(future)` via
 //! `spawn_blocking`, mirroring `sync_datasync.rs`.
 
 use std::fs::File;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_term::Term;
 use erly_symbols::Atom;
@@ -100,7 +100,7 @@ pub(crate) fn advise(
     offset_term: &Term,
     length_term: &Term,
     advise_term: &Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Non-integer Offset/Length -> the VALUE {error, badarg} (the NIF's
     // `enif_is_number` check, demoted to `{error, badarg}` by the wrapper's
     // catch). Returning a value, not raising, keeps the io_server alive to
@@ -109,23 +109,23 @@ pub(crate) fn advise(
         signed_offset_arg(offset_term),
         signed_offset_arg(length_term),
     ) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
 
     // Negative Offset/Length -> {error, einval} (value, not exception).
     if offset < 0 || length < 0 {
-        return Ok(BifReturn::Term(error_term(atom_einval())));
+        return Ok(NativeOutcome::Return(error_term(atom_einval())));
     }
 
     // Unknown advise atom -> {error, einval} (value, not exception).
     let advice = match parse_advise(advise_term) {
         Advise::Known(a) => a,
-        Advise::Unknown => return Ok(BifReturn::Term(error_term(atom_einval()))),
+        Advise::Unknown => return Ok(NativeOutcome::Return(error_term(atom_einval()))),
     };
 
     // Closed fd -> {error, einval}; malformed fd term -> badarg.
     let Some(file) = extract_file(fd_term)? else {
-        return Ok(BifReturn::Term(error_term(atom_einval())));
+        return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
 
     let offset = offset as u64;
@@ -164,23 +164,23 @@ pub(crate) fn allocate(
     fd_term: &Term,
     offset_term: &Term,
     length_term: &Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Non-integer Offset/Length -> the VALUE {error, badarg} (see advise).
     let (Some(offset), Some(length)) = (
         signed_offset_arg(offset_term),
         signed_offset_arg(length_term),
     ) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
 
     // Negative Offset/Length -> {error, einval} (value, not exception).
     if offset < 0 || length < 0 {
-        return Ok(BifReturn::Term(error_term(atom_einval())));
+        return Ok(NativeOutcome::Return(error_term(atom_einval())));
     }
 
     // Closed fd -> {error, einval}; malformed fd term -> badarg.
     let Some(file) = extract_file(fd_term)? else {
-        return Ok(BifReturn::Term(error_term(atom_einval())));
+        return Ok(NativeOutcome::Return(error_term(atom_einval())));
     };
 
     let offset = offset as u64;
@@ -231,12 +231,12 @@ fn extract_file(fd_term: &Term) -> Result<Option<File>, Exception> {
     }
 }
 
-/// Spawn an async task and return `BifReturn::Trap`, or drive synchronously
+/// Spawn an async task and return `NativeOutcome::Trap`, or drive synchronously
 /// when running outside the scheduler (unit tests). Mirrors `trap_io` in
 /// `sync_datasync.rs`.
 fn trap_io(
     fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(h) => h,
         Err(_) => return Err(Exception::badarg_no_interner()),
@@ -252,9 +252,9 @@ fn trap_io(
                 Err(_) => Ok(error_term(atom_closed())),
             }
         });
-        Ok(BifReturn::Trap(trap))
+        Ok(NativeOutcome::Trap(trap))
     } else {
-        Ok(BifReturn::Term(handle.block_on(fut)))
+        Ok(NativeOutcome::Return(handle.block_on(fut)))
     }
 }
 
@@ -327,11 +327,12 @@ mod tests {
         RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"))
     }
 
-    fn unwrap_bif(br: BifReturn) -> Term {
+    fn unwrap_bif(br: NativeOutcome) -> Term {
         match br {
-            BifReturn::Term(t) => t,
-            BifReturn::Trap(_) => panic!("unexpected Trap in off-slot test"),
-            BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+            NativeOutcome::Return(t) => t,
+            NativeOutcome::Except(exc) => panic!("unexpected Except in off-slot test: {exc:?}"),
+            NativeOutcome::Trap(_) => panic!("unexpected Trap in off-slot test"),
+            NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
         }
     }
 

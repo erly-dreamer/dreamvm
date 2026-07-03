@@ -15,7 +15,7 @@
 //! surface -- it promoted the signal to `apply_fun_interp_fault`.
 //!
 //! Post-#54 (chunks 4-5): `ets:foldl` uses `setup_closure_entry` +
-//! `BifReturn::ApplyFunCall { cont: EtsFold { ... } }`.  The closure body
+//! `NativeOutcome::ApplyFunCall { cont: EtsFold { ... } }`.  The closure body
 //! runs through the normal preemptible dispatch loop.  `receive after 0`
 //! parks via `InterpError::WaitingForTimeout`; the scheduler arms a zero-ms
 //! timer, fires it on the next tick, resumes the closure at `timeout_ip`

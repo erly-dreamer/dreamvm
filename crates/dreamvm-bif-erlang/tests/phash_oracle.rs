@@ -87,13 +87,16 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 
 fn phash(t: &Term, range: i64) -> i64 {
     let args = [t.clone(), int(range)];
-    let br = (find_bif("phash", 2).func)(&args).expect("phash/2 ok");
+    let br = (find_bif("phash", 2).func)(&args);
     let r = match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(_) => {
+            unreachable!("Except is surfaced via the outer Err, not this arm")
+        }
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!("phash/2 is non-trapping")
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("phash/2 is not an HO BIF")
         }
     };
@@ -359,13 +362,29 @@ fn range_reduction_is_one_based() {
 fn rejects_bad_range() {
     let t = int(1);
     // Range must be >= 1; 0 is badarg.
-    assert!((find_bif("phash", 2).func)(&[t.clone(), int(0)]).is_err());
+    assert!(
+        (find_bif("phash", 2).func)(&[t.clone(), int(0)])
+            .into_sync_result()
+            .is_err()
+    );
     // Negative range is badarg.
-    assert!((find_bif("phash", 2).func)(&[t.clone(), int(-5)]).is_err());
+    assert!(
+        (find_bif("phash", 2).func)(&[t.clone(), int(-5)])
+            .into_sync_result()
+            .is_err()
+    );
     // Range > 2^32 is badarg.
-    assert!((find_bif("phash", 2).func)(&[t.clone(), int((1i64 << 32) + 1)]).is_err());
+    assert!(
+        (find_bif("phash", 2).func)(&[t.clone(), int((1i64 << 32) + 1)])
+            .into_sync_result()
+            .is_err()
+    );
     // Non-integer range is badarg.
-    assert!((find_bif("phash", 2).func)(&[t.clone(), atom_term("x")]).is_err());
+    assert!(
+        (find_bif("phash", 2).func)(&[t.clone(), atom_term("x")])
+            .into_sync_result()
+            .is_err()
+    );
 }
 
 // ---------------------------------------------------------------------------

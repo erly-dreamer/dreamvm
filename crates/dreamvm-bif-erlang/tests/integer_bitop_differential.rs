@@ -80,15 +80,7 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn call(function: &str, arity: u32, args: &[Term]) -> Result<Term, dreamvm_error::Exception> {
-    (find_bif(function, arity).func)(args).map(|br| match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
-            unreachable!("integer/bitop BIFs never trap")
-        }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
-            unreachable!("not a higher-order BIF")
-        }
-    })
+    (find_bif(function, arity).func)(args).into_sync_result()
 }
 
 /// Decimal-string view of an integer term, so bignum assertions pin the value

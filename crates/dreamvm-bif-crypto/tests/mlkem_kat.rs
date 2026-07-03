@@ -33,7 +33,7 @@
 //! OTP source: `lib/crypto/c_src/evp.c` (EVP_PKEY ML-KEM decapsulate path).
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprOwned, Term};
 use erly_symbols::Atom;
 
@@ -53,9 +53,9 @@ fn unhex(s: &str) -> Vec<u8> {
         .collect()
 }
 
-fn unwrap_term(r: Result<BifReturn, Exception>, ctx: &str) -> Term {
+fn unwrap_term(r: Result<NativeOutcome, Exception>, ctx: &str) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         Ok(_) => unreachable!("no Trap/HO-call from ML-KEM BIFs"),
         Err(e) => panic!("{ctx}: exception {:?}", e.value),
     }

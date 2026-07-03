@@ -2,8 +2,8 @@
 //!
 //! ## Test strategy
 //!
-//! The sendfile BIF returns `BifReturn::Trap` in-scheduler and falls back to
-//! `BifReturn::Term` (via `block_on`) off-slot.  Tests run off-slot with a
+//! The sendfile BIF returns `NativeOutcome::Trap` in-scheduler and falls back to
+//! `NativeOutcome::Return` (via `block_on`) off-slot.  Tests run off-slot with a
 //! tokio multi-thread runtime in scope (`rt().enter()`), which means the BIF
 //! body can reach `Handle::current()` and drives the async future synchronously.
 //!
@@ -25,7 +25,7 @@ use std::io::Write;
 use std::sync::OnceLock;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
@@ -88,12 +88,13 @@ fn list1(a: Term) -> Term {
     Term::cons(a, Term::nil())
 }
 
-/// Extract the `Term` from a `BifReturn`, panicking on `Trap`.
-fn expect_bif_term(br: BifReturn) -> Term {
+/// Extract the `Term` from a `NativeOutcome`, panicking on `Trap`.
+fn expect_bif_term(br: NativeOutcome) -> Term {
     match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!("unexpected Trap off-slot"),
-        BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(exc) => panic!("unexpected NativeOutcome::Except: {exc:?}"),
+        NativeOutcome::Trap(_) => panic!("unexpected Trap off-slot"),
+        NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
     }
 }
 
@@ -128,12 +129,11 @@ fn make_socket_pair() -> (Term, std::net::TcpStream) {
     let port_bif = lookup_inet_bif("inet", "port", 1);
 
     // Listen on port 0.
-    let listen_reply = expect_bif_term((listen_bif.func)(&[int_term(0), nil()]).expect("listen"));
+    let listen_reply = expect_bif_term((listen_bif.func)(&[int_term(0), nil()]));
     let listener_term = expect_ok(listen_reply);
 
     // Get the bound port.
-    let port_reply =
-        expect_bif_term((port_bif.func)(std::slice::from_ref(&listener_term)).expect("port"));
+    let port_reply = expect_bif_term((port_bif.func)(std::slice::from_ref(&listener_term)));
     let port = if let ReprView::Int(n) = expect_ok(port_reply).view() {
         n as u16
     } else {
@@ -150,7 +150,7 @@ fn make_socket_pair() -> (Term, std::net::TcpStream) {
     });
 
     // Accept (drives via block_on off-slot).
-    let accept_reply = expect_bif_term((accept_bif.func)(&[listener_term]).expect("accept"));
+    let accept_reply = expect_bif_term((accept_bif.func)(&[listener_term]));
     let server_socket_term = expect_ok(accept_reply);
 
     let client = client_rx.recv().expect("client stream");
@@ -170,7 +170,7 @@ fn open_fixture(dir: &TempDir, name: &str, content: &[u8]) -> Term {
     let open_bif = lookup_file_bif("prim_file", "open", 2);
     let path_term = binary_term(path.to_str().unwrap().as_bytes());
     let modes = list1(atom_term("read"));
-    let reply = (open_bif.func)(&[path_term, modes]).expect("open ok");
+    let reply = (open_bif.func)(&[path_term, modes]);
     expect_ok(expect_bif_term(reply))
 }
 
@@ -183,7 +183,7 @@ fn close_fd(fd: &Term) {
 // sendfile BIF helper
 // ---------------------------------------------------------------------------
 
-fn call_sendfile(fd: &Term, socket: &Term, offset: i64, bytes: i64) -> BifReturn {
+fn call_sendfile(fd: &Term, socket: &Term, offset: i64, bytes: i64) -> NativeOutcome {
     let sendfile_bif = lookup_file_bif("prim_file", "sendfile", 8);
     (sendfile_bif.func)(&[
         fd.clone(),
@@ -195,7 +195,6 @@ fn call_sendfile(fd: &Term, socket: &Term, offset: i64, bytes: i64) -> BifReturn
         nil(),       // trailers: []
         nil(),       // flags: []
     ])
-    .expect("sendfile BIF body should not raise")
 }
 
 // ---------------------------------------------------------------------------
@@ -282,19 +281,16 @@ fn sendfile_nonempty_headers_returns_enotsup() {
 
     let sendfile_bif = lookup_file_bif("prim_file", "sendfile", 8);
     let non_empty_headers = list1(binary_term(b"X-Header: val\r\n"));
-    let reply = expect_bif_term(
-        (sendfile_bif.func)(&[
-            fd.clone(),
-            server_sock,
-            int_term(0),
-            int_term(0),
-            int_term(0),
-            non_empty_headers, // non-nil headers -> enotsup
-            nil(),
-            nil(),
-        ])
-        .expect("BIF should not raise"),
-    );
+    let reply = expect_bif_term((sendfile_bif.func)(&[
+        fd.clone(),
+        server_sock,
+        int_term(0),
+        int_term(0),
+        int_term(0),
+        non_empty_headers, // non-nil headers -> enotsup
+        nil(),
+        nil(),
+    ]));
 
     if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems[0], atom_term("error"), "expected error tuple");
@@ -321,19 +317,16 @@ fn sendfile_atom_bytes_is_badarg() {
     let (server_sock, _client) = make_socket_pair();
 
     let sendfile_bif = lookup_file_bif("prim_file", "sendfile", 8);
-    let reply = expect_bif_term(
-        (sendfile_bif.func)(&[
-            fd.clone(),
-            server_sock,
-            int_term(0),
-            atom_term("infinity"), // non-integer Bytes -> badarg, NOT whole-file
-            int_term(0),
-            nil(),
-            nil(),
-            nil(),
-        ])
-        .expect("BIF should not raise"),
-    );
+    let reply = expect_bif_term((sendfile_bif.func)(&[
+        fd.clone(),
+        server_sock,
+        int_term(0),
+        atom_term("infinity"), // non-integer Bytes -> badarg, NOT whole-file
+        int_term(0),
+        nil(),
+        nil(),
+        nil(),
+    ]));
     if let ReprView::Tuple(elems) = reply.view() {
         assert_eq!(elems[0], atom_term("error"), "expected error tuple");
         assert_eq!(elems[1], atom_term("badarg"), "expected badarg");

@@ -29,7 +29,7 @@
 //! the brainpool/binary/k1 families stay an honest notsup, promote per consumer.)
 
 use dreamvm_bif_crypto::BifTable;
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprOwned, ReprView, Term};
 use erly_symbols::Atom;
 
@@ -56,7 +56,7 @@ fn gen_p256(tbl: &BifTable) -> (Vec<u8>, Vec<u8>) {
         .lookup("crypto", "generate_key", 2)
         .expect("generate_key/2 registered");
     let res = match tbl.dispatch(bif, &[atom_term("ecdh"), atom_term("secp256r1")]) {
-        Ok(BifReturn::Term(t)) => t,
+        Ok(NativeOutcome::Return(t)) => t,
         other => panic!("generate_key(ecdh, secp256r1): {other:?}"),
     };
     match res.into_repr_owned() {
@@ -77,7 +77,7 @@ fn binary_bytes(t: Term) -> Vec<u8> {
     }
 }
 
-fn sign(tbl: &BifTable, digest: &str, data: Term, key: Term) -> Result<BifReturn, Exception> {
+fn sign(tbl: &BifTable, digest: &str, data: Term, key: Term) -> Result<NativeOutcome, Exception> {
     let bif = tbl.lookup("crypto", "sign", 4).expect("sign/4 registered");
     tbl.dispatch(bif, &[atom_term("ecdsa"), atom_term(digest), data, key])
 }
@@ -88,7 +88,7 @@ fn verify(
     data: Term,
     sig: Term,
     key: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let bif = tbl
         .lookup("crypto", "verify", 5)
         .expect("verify/5 registered");
@@ -99,7 +99,7 @@ fn verify(
 }
 
 /// Assert a result is an `error:Reason` exception whose reason atom == `expected`.
-fn assert_error_reason(r: Result<BifReturn, Exception>, expected: &str, context: &str) {
+fn assert_error_reason(r: Result<NativeOutcome, Exception>, expected: &str, context: &str) {
     match r {
         Err(e) => match e.value.view() {
             ReprView::Atom(a) => assert_eq!(
@@ -114,9 +114,9 @@ fn assert_error_reason(r: Result<BifReturn, Exception>, expected: &str, context:
     }
 }
 
-fn assert_bool(r: Result<BifReturn, Exception>, expected: bool, context: &str) {
+fn assert_bool(r: Result<NativeOutcome, Exception>, expected: bool, context: &str) {
     match r {
-        Ok(BifReturn::Term(t)) => match t.view() {
+        Ok(NativeOutcome::Return(t)) => match t.view() {
             ReprView::Atom(a) => {
                 let got = a.atom().as_str();
                 let want = if expected { "true" } else { "false" };
@@ -145,7 +145,7 @@ fn ecdsa_verify_bogus_curve_is_badarg() {
         bin_term(b"hello".to_vec()),
         list2(bin_term(priv_scalar), atom_term("secp256r1")),
     ) {
-        Ok(BifReturn::Term(t)) => binary_bytes(t),
+        Ok(NativeOutcome::Return(t)) => binary_bytes(t),
         other => panic!("baseline sign: {other:?}"),
     };
 
@@ -192,7 +192,7 @@ fn ecdsa_verify_md5_good_curve_returns_false() {
         bin_term(b"hello".to_vec()),
         list2(bin_term(priv_scalar), atom_term("secp256r1")),
     ) {
-        Ok(BifReturn::Term(t)) => binary_bytes(t),
+        Ok(NativeOutcome::Return(t)) => binary_bytes(t),
         other => panic!("baseline sign: {other:?}"),
     };
 
@@ -218,7 +218,7 @@ fn ecdsa_md5_sign_verify_round_trips_true() {
         bin_term(b"hello".to_vec()),
         list2(bin_term(priv_scalar), atom_term("secp256r1")),
     ) {
-        Ok(BifReturn::Term(t)) => binary_bytes(t),
+        Ok(NativeOutcome::Return(t)) => binary_bytes(t),
         other => panic!("(b) md5 sign: {other:?}"),
     };
 
@@ -249,7 +249,7 @@ fn ecdsa_unknown_digest_is_badarg_bad_digest_type() {
         bin_term(b"hello".to_vec()),
         list2(bin_term(priv_scalar), atom_term("secp256r1")),
     ) {
-        Ok(BifReturn::Term(t)) => binary_bytes(t),
+        Ok(NativeOutcome::Return(t)) => binary_bytes(t),
         other => panic!("baseline sign: {other:?}"),
     };
 
@@ -296,7 +296,7 @@ fn ecdsa_md5_plus_bogus_curve_is_badarg() {
         bin_term(b"hello".to_vec()),
         list2(bin_term(priv_scalar), atom_term("secp256r1")),
     ) {
-        Ok(BifReturn::Term(t)) => binary_bytes(t),
+        Ok(NativeOutcome::Return(t)) => binary_bytes(t),
         other => panic!("baseline sign: {other:?}"),
     };
 

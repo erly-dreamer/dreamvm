@@ -71,7 +71,7 @@
 //! the protocol device a custom GL routes through. Migrating the BIF custom-GL
 //! send to *await* this device's `{io_reply, ...}` (the synchronous round-trip
 //! the `io_format` doc defers) is a follow-on: it needs the BIF to trap
-//! (`BifReturn::Trap`) on the reply, the same scheduler-callback shape C9/C10
+//! (`NativeOutcome::Trap`) on the reply, the same scheduler-callback shape C9/C10
 //! sequence. C8 wires the device + records the migration, exactly as C7 wired
 //! the code query host alongside the existing ADR-0010 dynamic-load front door.
 //!

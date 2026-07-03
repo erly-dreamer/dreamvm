@@ -19,7 +19,7 @@ use std::io::{Read, Write};
 use std::sync::OnceLock;
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 use tempfile::TempDir;
@@ -64,12 +64,13 @@ fn list1(a: Term) -> Term {
     Term::cons(a, Term::nil())
 }
 
-/// Extract the inner `Term` from a `BifReturn`, panicking on `Trap`.
-fn expect_bif_term(br: BifReturn) -> Term {
+/// Extract the inner `Term` from a `NativeOutcome`, panicking on `Trap`.
+fn expect_bif_term(br: NativeOutcome) -> Term {
     match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => panic!("unexpected Trap off-slot"),
-        BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(exc) => panic!("unexpected NativeOutcome::Except: {exc:?}"),
+        NativeOutcome::Trap(_) => panic!("unexpected Trap off-slot"),
+        NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
     }
 }
 
@@ -113,7 +114,7 @@ fn open_file(dir: &TempDir, name: &str, mode: &str) -> Term {
     let path = dir.path().join(name);
     let path_term = binary_term(path.to_str().unwrap().as_bytes());
     let modes = list1(atom_term(mode));
-    let reply = (open_bif.func)(&[path_term, modes]).expect("open ok");
+    let reply = (open_bif.func)(&[path_term, modes]);
     expect_ok(expect_bif_term(reply))
 }
 
@@ -136,10 +137,10 @@ fn read_dst_bytes(dir: &TempDir, name: &str) -> Vec<u8> {
 // copy/3 helper
 // ---------------------------------------------------------------------------
 
-/// Call `prim_file:copy(Src, Dst, Length)` and return the `BifReturn`.
-fn call_copy(src: &Term, dst: &Term, length: Term) -> BifReturn {
+/// Call `prim_file:copy(Src, Dst, Length)` and return the `NativeOutcome`.
+fn call_copy(src: &Term, dst: &Term, length: Term) -> NativeOutcome {
     let copy_bif = lookup_bif("prim_file", "copy", 3);
-    (copy_bif.func)(&[src.clone(), dst.clone(), length]).expect("copy BIF body should not raise")
+    (copy_bif.func)(&[src.clone(), dst.clone(), length])
 }
 
 /// Call `prim_file:copy` and return `{ok, N}` -> `N` or panic.

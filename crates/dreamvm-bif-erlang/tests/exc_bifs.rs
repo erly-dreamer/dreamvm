@@ -35,7 +35,9 @@ fn find_bif(function: &str, arity: u32) -> dreamvm_bif_erlang::BifEntry {
 }
 
 fn call_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
-    (find_bif(function, 1).func)(args).unwrap_err()
+    (find_bif(function, 1).func)(args)
+        .into_sync_result()
+        .unwrap_err()
 }
 
 // ---------------------------------------------------------------------------
@@ -45,7 +47,10 @@ fn call_err(function: &str, args: &[Term]) -> dreamvm_error::Exception {
 #[test]
 fn error_1_always_raises() {
     let result = (find_bif("error", 1).func)(&[int(42)]);
-    assert!(result.is_err(), "erlang:error/1 must always return Err");
+    assert!(
+        result.into_sync_result().is_err(),
+        "erlang:error/1 must always return Err"
+    );
 }
 
 #[test]
@@ -63,7 +68,9 @@ fn error_1_value_is_the_reason_term() {
 #[test]
 fn error_1_value_is_atom_reason() {
     let reason = atom_term("my_error");
-    let ex = (find_bif("error", 1).func)(std::slice::from_ref(&reason)).unwrap_err();
+    let ex = (find_bif("error", 1).func)(std::slice::from_ref(&reason))
+        .into_sync_result()
+        .unwrap_err();
     assert_eq!(ex.class, Class::Error);
     assert_eq!(ex.value, reason);
 }
@@ -94,13 +101,18 @@ fn error_1_cost_is_1() {
 // ---------------------------------------------------------------------------
 
 fn error_2(reason: Term, args: Term) -> dreamvm_error::Exception {
-    (find_bif("error", 2).func)(&[reason, args]).unwrap_err()
+    (find_bif("error", 2).func)(&[reason, args])
+        .into_sync_result()
+        .unwrap_err()
 }
 
 #[test]
 fn error_2_always_raises() {
     let result = (find_bif("error", 2).func)(&[int(42), Term::nil()]);
-    assert!(result.is_err(), "erlang:error/2 must always return Err");
+    assert!(
+        result.into_sync_result().is_err(),
+        "erlang:error/2 must always return Err"
+    );
 }
 
 #[test]
@@ -152,7 +164,10 @@ fn error_2_cost_is_1() {
 #[test]
 fn throw_1_always_raises() {
     let result = (find_bif("throw", 1).func)(&[int(42)]);
-    assert!(result.is_err(), "erlang:throw/1 must always return Err");
+    assert!(
+        result.into_sync_result().is_err(),
+        "erlang:throw/1 must always return Err"
+    );
 }
 
 #[test]
@@ -189,7 +204,10 @@ fn throw_1_cost_is_1() {
 #[test]
 fn exit_1_always_raises() {
     let result = (find_bif("exit", 1).func)(&[int(42)]);
-    assert!(result.is_err(), "erlang:exit/1 must always return Err");
+    assert!(
+        result.into_sync_result().is_err(),
+        "erlang:exit/1 must always return Err"
+    );
 }
 
 #[test]
@@ -219,7 +237,9 @@ fn exit_1_has_savetrace_no_log_flag() {
 
 fn call_raise_3(class: Term, reason: Term, stacktrace: Term) -> dreamvm_error::Exception {
     let entry = find_bif("raise", 3);
-    (entry.func)(&[class, reason, stacktrace]).unwrap_err()
+    (entry.func)(&[class, reason, stacktrace])
+        .into_sync_result()
+        .unwrap_err()
 }
 
 fn tuple(elems: Vec<Term>) -> Term {
@@ -384,16 +404,18 @@ fn external_fun() -> Term {
 }
 
 fn fun_info(fun: &Term, key: &str) -> Term {
-    let br = (find_bif("fun_info", 2).func)(&[fun.clone(), atom_term(key)])
-        .expect("fun_info/2 must succeed for a fun + known key");
+    let br = (find_bif("fun_info", 2).func)(&[fun.clone(), atom_term(key)]);
     let res = match br {
-        dreamvm_error::BifReturn::Term(t) => t,
-        dreamvm_error::BifReturn::Trap(_) => {
+        dreamvm_error::NativeOutcome::Return(t) => t,
+        dreamvm_error::NativeOutcome::Except(e) => {
+            panic!("fun_info/2 must succeed for a fun + known key: {e:?}")
+        }
+        dreamvm_error::NativeOutcome::Trap(_) => {
             unreachable!(
                 "test BIF unexpectedly returned Trap -- non-trapping BIFs only in this test"
             )
         }
-        dreamvm_error::BifReturn::ApplyFunCall { .. } => {
+        dreamvm_error::NativeOutcome::ApplyFunCall { .. } => {
             unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
         }
     };
@@ -448,10 +470,9 @@ fn fun_info_new_uniq_returns_undefined_for_unknown_md5() {
     // 16-byte module MD5 is only attached when `op_make_fun3` runs against a
     // loaded `DreamModule`). With no MD5 available, OTP returns
     // `{new_uniq, undefined}`; we do the same.
-    let res = (find_bif("fun_info", 2).func)(&[local_fun(vec![]), atom_term("new_uniq")]);
-    let val = res.expect("new_uniq must not raise; returns undefined for unknown MD5");
+    let val = (find_bif("fun_info", 2).func)(&[local_fun(vec![]), atom_term("new_uniq")]);
     let t = match val {
-        dreamvm_error::BifReturn::Term(t) => t,
+        dreamvm_error::NativeOutcome::Return(t) => t,
         other => panic!("fun_info(new_uniq) must return a Term, got {other:?}"),
     };
     // Expect {new_uniq, undefined} tuple shape.
@@ -469,7 +490,10 @@ fn fun_info_new_uniq_returns_undefined_for_unknown_md5() {
 #[test]
 fn fun_info_non_fun_is_badarg() {
     let res = (find_bif("fun_info", 2).func)(&[int(42), atom_term("type")]);
-    assert!(res.is_err(), "fun_info/2 on a non-fun must raise badarg");
+    assert!(
+        res.into_sync_result().is_err(),
+        "fun_info/2 on a non-fun must raise badarg"
+    );
 }
 
 #[test]

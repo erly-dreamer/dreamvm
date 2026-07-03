@@ -23,7 +23,7 @@
 //! `deflateParams/3` -> `deflate(finish)`). See ADR 0008 (differential oracle).
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 
 // The two plaintext halves fed across the param change. These MUST match the
@@ -99,15 +99,15 @@ fn atom_term(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
 }
 
-fn ok_term(r: Result<BifReturn, dreamvm_error::Exception>) -> Term {
+fn ok_term(r: NativeOutcome) -> Term {
     match r {
-        Ok(BifReturn::Term(t)) => t,
-        Ok(_) => unreachable!("zlib BIFs are synchronous"),
-        Err(e) => panic!(
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(e) => panic!(
             "expected Ok, got exception class={} reason={:?}",
             e.class.as_str(),
             e.value
         ),
+        _ => unreachable!("zlib BIFs are synchronous"),
     }
 }
 

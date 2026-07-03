@@ -43,7 +43,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ExitReason;
 use dreamvm_term::Term;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -779,16 +779,16 @@ impl Port {
 
     /// Write bytes to the child's stdin.
     ///
-    /// Returns `Ok(BifReturn::Term(true_atom))` on success (sync path) or
-    /// `Ok(BifReturn::Trap(future))` (scheduler slot path, parks the caller
+    /// Returns `Ok(NativeOutcome::Return(true_atom))` on success (sync path) or
+    /// `Ok(NativeOutcome::Trap(future))` (scheduler slot path, parks the caller
     /// until the write completes). Returns `Err(badarg)` if the port stdin is
     /// closed or if the write fails (child exited / pipe broken).
     ///
     /// The write is driven via `trap_io` (chunk 5 path): when called during a
     /// scheduler slot (`owning_pid_attribution()` is `Some`), `trap_io` spawns
-    /// a tokio task for the write and returns `BifReturn::Trap(future)`. When
+    /// a tokio task for the write and returns `NativeOutcome::Trap(future)`. When
     /// called off-slot (unit tests), `trap_io` falls back to synchronous
-    /// `block_on` and returns `BifReturn::Term(result)`.
+    /// `block_on` and returns `NativeOutcome::Return(result)`.
     ///
     /// The stdin handle is shared via `Arc<AsyncMutex<_>>` so it can be moved
     /// into the async future without exclusive ownership of `Port`.
@@ -810,7 +810,7 @@ impl Port {
     /// OTP: `port_command(Port, Data)` -- `erl_port.c` `erts_port_command`.
     /// The BEAM process is suspended until the port accepts the command; the
     /// write is genuinely async (the pipe buffer may be full).
-    pub fn write(&mut self, data: &[u8]) -> Result<BifReturn, Exception> {
+    pub fn write(&mut self, data: &[u8]) -> Result<NativeOutcome, Exception> {
         let payload_len = data.len();
         let framed = frame_packet_output(self.packet, data)?;
 

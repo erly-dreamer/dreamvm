@@ -29,12 +29,12 @@
 //! ## Async dispatch
 //!
 //! Positioned reads and writes can block on slow/remote storage. All four
-//! variants use `BifReturn::Trap(future)` per the established pattern from
+//! variants use `NativeOutcome::Trap(future)` per the established pattern from
 //! `sendfile.rs` / `copy.rs`.
 
 use std::fs::File;
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
@@ -52,7 +52,7 @@ pub(crate) fn pread3(
     fd_term: &Term,
     offset_term: &Term,
     size_term: &Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Offset may exceed the i61 immediate range (boxed bignum); OTP accepts a
     // large integer offset (ADR 0013). Size stays Int-only: a read size beyond
     // i61 is an unallocatable >1 EB request that both OTP (system_limit) and
@@ -63,17 +63,17 @@ pub(crate) fn pread3(
     // returns EINVAL -> {error, einval}, matching position/2 (probed OTP 29.0.1:
     // prim_file:pread(Fd, -1, 2) -> {error, einval}).
     let Some(offset) = crate::signed_offset_arg(offset_term) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
     let offset = offset as u64;
     let size: usize = match size_term.view() {
         ReprView::Int(n) if n >= 0 => n as usize,
-        _ => return Ok(BifReturn::Term(badarg_value())),
+        _ => return Ok(NativeOutcome::Return(badarg_value())),
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
-        return Ok(BifReturn::Term(closed_einval_term()));
+        return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
     trap_io(async move {
@@ -119,17 +119,17 @@ fn blocking_pread_once(file: &File, offset: u64, size: usize) -> Term {
 /// OTP reference: `erts/preloaded/src/prim_file.erl:344` + `pread_list/3`.
 /// Each `{Offset, Size}` pair is read independently; individual EOF becomes
 /// the atom `eof` in the result list; the first I/O error aborts the call.
-pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<NativeOutcome, Exception> {
     // Parse the [{Offset, Size}] list eagerly to catch shape errors before the
     // async task runs. A bad shape is the VALUE {error, badarg}, not a raise --
     // OTP's prim_file:pread/2 catches badarg (see badarg_value).
     let Some(pairs) = parse_loc_nums(loc_nums_term) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
-        return Ok(BifReturn::Term(closed_einval_term()));
+        return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
     trap_io(async move {
@@ -223,23 +223,23 @@ pub(crate) fn pwrite3(
     fd_term: &Term,
     offset_term: &Term,
     data_term: &Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // A malformed Offset/Data is the VALUE {error, badarg}, not a raise -- OTP's
     // prim_file:pwrite/3 catches badarg (see badarg_value). A *negative* integer
     // offset is NOT badarg: it casts to a large u64 and the pwrite(2) syscall
     // returns EINVAL -> {error, einval} (probed OTP 29.0.1:
     // prim_file:pwrite(Fd, -1, <<"x">>) -> {error, einval}).
     let Some(offset) = crate::signed_offset_arg(offset_term) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
     let offset = offset as u64;
     let Some(data) = flatten_iolist(data_term) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
-        return Ok(BifReturn::Term(closed_einval_term()));
+        return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
     trap_io(async move {
@@ -286,16 +286,16 @@ fn blocking_pwrite_loop(file: &File, mut offset: u64, data: &[u8]) -> Term {
 /// OTP reference: `erts/preloaded/src/prim_file.erl:393` + `pwrite_list/3`.
 /// Failure shape: `{error, {SuccessCount, Reason}}` where `SuccessCount` is
 /// the number of pairs that succeeded before the failure.
-pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<BifReturn, Exception> {
+pub(crate) fn pwrite2(fd_term: &Term, loc_bytes_term: &Term) -> Result<NativeOutcome, Exception> {
     // A bad [{Offset, IOData}] shape is the VALUE {error, badarg}, not a raise
     // -- OTP's prim_file:pwrite/2 catches badarg (see badarg_value).
     let Some(pairs) = parse_loc_bytes(loc_bytes_term) else {
-        return Ok(BifReturn::Term(badarg_value()));
+        return Ok(NativeOutcome::Return(badarg_value()));
     };
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
-        return Ok(BifReturn::Term(closed_pwrite2_einval_term()));
+        return Ok(NativeOutcome::Return(closed_pwrite2_einval_term()));
     };
 
     trap_io(async move {
@@ -400,7 +400,7 @@ pub(crate) fn ipread_s32bu_p32bu3(
     fd_term: &Term,
     offset_term: &Term,
     max_size_term: &Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let pointer_offset: u64 =
         crate::unsigned_offset_arg(offset_term).ok_or_else(Exception::badarg_no_interner)?;
     // `infinity` is substituted by prim_file.erl before calling the NIF, but
@@ -413,7 +413,7 @@ pub(crate) fn ipread_s32bu_p32bu3(
 
     let handle = crate::handles::extract_handle(fd_term)?;
     let Some(file) = clone_file(handle)? else {
-        return Ok(BifReturn::Term(closed_einval_term()));
+        return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
     trap_io(async move {
@@ -547,12 +547,12 @@ fn clone_file(handle: &crate::handles::PrimFileHandle) -> Result<Option<File>, E
     }
 }
 
-/// Spawn an async task and return `BifReturn::Trap`, or drive synchronously
+/// Spawn an async task and return `NativeOutcome::Trap`, or drive synchronously
 /// when running outside the scheduler (unit tests). Mirrors `trap_io` in
 /// `read_pos.rs`.
 fn trap_io(
     fut: impl std::future::Future<Output = Term> + Send + 'static,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let handle = match tokio::runtime::Handle::try_current() {
         Ok(h) => h,
         Err(_) => return Err(Exception::badarg_no_interner()),
@@ -568,9 +568,9 @@ fn trap_io(
                 Err(_) => Ok(error_term(atom_closed())),
             }
         });
-        Ok(BifReturn::Trap(trap))
+        Ok(NativeOutcome::Trap(trap))
     } else {
-        Ok(BifReturn::Term(handle.block_on(fut)))
+        Ok(NativeOutcome::Return(handle.block_on(fut)))
     }
 }
 
@@ -687,11 +687,12 @@ mod tests {
         RT.get_or_init(|| tokio::runtime::Runtime::new().expect("test tokio runtime"))
     }
 
-    fn unwrap_bif(br: BifReturn) -> Term {
+    fn unwrap_bif(br: NativeOutcome) -> Term {
         match br {
-            BifReturn::Term(t) => t,
-            BifReturn::Trap(_) => panic!("unexpected Trap in off-slot test"),
-            BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+            NativeOutcome::Return(t) => t,
+            NativeOutcome::Except(exc) => panic!("unexpected Except in off-slot test: {exc:?}"),
+            NativeOutcome::Trap(_) => panic!("unexpected Trap in off-slot test"),
+            NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
         }
     }
 

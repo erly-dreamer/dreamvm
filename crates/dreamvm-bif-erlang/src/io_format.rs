@@ -46,7 +46,7 @@
 //!   `execute_request` blocks until the GL replies; the synchronous
 //!   round-trip is deferred until a consumer (eunit per-test capture, or a
 //!   custom logger handler) surfaces the need. When it does, the BIF will
-//!   need to trap (return `BifReturn::Trap(future)`) and that future awaits
+//!   need to trap (return `NativeOutcome::Trap(future)`) and that future awaits
 //!   the reply. Tracked in the backlog as "io:format synchronous GL
 //!   round-trip".
 //!
@@ -59,7 +59,7 @@ use std::io::Write as _;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_etf::dream_to_etf_for_format;
 use dreamvm_process::ProcessTable;
 use dreamvm_resources::cross_sched::CrossSchedSignal;
@@ -407,7 +407,7 @@ fn render_with_range(
 /// `io_request(Pid, {format,F,A}) -> bc_req(Pid, {put_chars,unicode,io_lib,
 /// format,[F,A]}, false)` (io.erl:1752) -> `execute_request/3` sends
 /// `{io_request, self(), MRef, Req}` and blocks on `{io_reply, MRef, Reply}`.
-/// DREAM replaces the blocking `receive` with a `BifReturn::Trap` future polled
+/// DREAM replaces the blocking `receive` with a `NativeOutcome::Trap` future polled
 /// by `Scheduler::resume_completed_traps` using a noop waker.
 /// The output encoding of a `standard_io` / `standard_error` device, read
 /// from the caller's per-process `io_opts`. Mirrors OTP's io_server
@@ -576,7 +576,7 @@ fn format_and_write(
     args: &Term,
     enc: OutputEncoding,
     caller_pid_for_gl: Option<(&Pid, &mut ProcessTable)>,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // The IoServer path forwards Format/Args UNEVALUATED -- it must NOT render
     // locally (rendering badargs on a deep-iolist Format and hides the function
     // form a custom io_server pattern-matches). Handle it before the local
@@ -586,7 +586,7 @@ fn format_and_write(
         let Some((caller, table)) = caller_pid_for_gl else {
             // No table context -- should not occur in production (IoServer is
             // only produced by resolve_gl_device which requires a table).
-            return Ok(BifReturn::Term(atom_ok()));
+            return Ok(NativeOutcome::Return(atom_ok()));
         };
         let gl_term = Term::pid(Pid::new(gl_pid));
         return format_to_io_pid(caller, &gl_term, func, format, args, table);
@@ -602,14 +602,14 @@ fn format_and_write(
             let cooked = crate::prim_tty::cook_stdout_nl(&encoded);
             count_console_output(cooked.len());
             let _ = std::io::stdout().write_all(&cooked);
-            Ok(BifReturn::Term(atom_ok()))
+            Ok(NativeOutcome::Return(atom_ok()))
         }
         Device::Stderr => {
             let encoded = encode_for_device(&s, enc);
             let cooked = crate::prim_tty::cook_stdout_nl(&encoded);
             count_console_output(cooked.len());
             let _ = std::io::stderr().write_all(&cooked);
-            Ok(BifReturn::Term(atom_ok()))
+            Ok(NativeOutcome::Return(atom_ok()))
         }
         Device::PrimFileFd(fd_term) => {
             // Write directly to the underlying prim_file handle.
@@ -621,7 +621,7 @@ fn format_and_write(
             // OTP's io:format semantics: the function always returns ok and does
             // not propagate I/O errors via its return value.
             dreamvm_bif_file::write_prim_file_fd(&fd_term, &encode_for_device(&s, enc))?;
-            Ok(BifReturn::Term(atom_ok()))
+            Ok(NativeOutcome::Return(atom_ok()))
         }
         // Unreachable: IoServer handled above.
         Device::IoServer(_) => unreachable!("IoServer handled before local render"),
@@ -898,7 +898,7 @@ fn deliver_io_request_to_local_pid(
 ///
 /// `caller` is the `dreamvm_term::Pid` of the calling BIF process.
 /// `io_pid_term` must be a `Repr::Pid` term; `Err(badarg)` otherwise.
-/// Returns `Ok(BifReturn::Term(ok))` if the delivery fails (pid is dead).
+/// Returns `Ok(NativeOutcome::Return(ok))` if the delivery fails (pid is dead).
 ///
 /// `mode` selects how the trap future interprets the reply (see
 /// [`IoReplyMode`]): `DiscardOk` always resolves `ok` (`io:setopts`),
@@ -910,7 +910,7 @@ fn deliver_io_request_to_local_pid(
 ///   `Mref = erlang:monitor(process, Pid); Pid ! {io_request, self(), Mref, Req};
 ///    receive {io_reply, Mref, Reply} -> Reply; {'DOWN',...} -> {error,terminated} end`.
 ///
-/// DREAM replaces the blocking `receive` with `BifReturn::Trap(future)`
+/// DREAM replaces the blocking `receive` with `NativeOutcome::Trap(future)`
 /// polled by `Scheduler::resume_completed_traps`.
 fn send_io_request_to_pid(
     caller: &Pid,
@@ -918,7 +918,7 @@ fn send_io_request_to_pid(
     request: Term,
     mode: IoReplyMode,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let ReprView::Pid(io_pid) = io_pid_term.view() else {
         return Err(Exception::badarg_no_interner());
     };
@@ -949,7 +949,7 @@ fn send_io_request_to_pid(
         // the prior fire-and-forget `ok` rather than trap the caller forever.
         if !crate::lifecycle::is_alive_override() {
             let _ = table.deliver_send(caller.inner(), io_pid_term, msg, true);
-            return Ok(BifReturn::Term(atom_ok()));
+            return Ok(NativeOutcome::Return(atom_ok()));
         }
 
         // Route the io_request over distribution. `deliver_send` queues a
@@ -998,7 +998,7 @@ fn send_io_request_to_pid(
             IoReplyMode::ORequest => Box::pin(IoReplyORequest { slot }),
             IoReplyMode::DiscardOk => Box::pin(IoReplyFuture { slot }),
         };
-        return Ok(BifReturn::Trap(fut));
+        return Ok(NativeOutcome::Trap(fut));
     }
 
     let delivered = deliver_io_request_to_local_pid(caller, io_pid_term, msg, table);
@@ -1013,7 +1013,7 @@ fn send_io_request_to_pid(
         // surfaces before the getopts reply). A future cleanup could return
         // `{error, terminated}` for the `Passthrough` mode to more closely
         // mirror OTP's DOWN arm. See fresh-eyes-v5-findings.md F9.
-        return Ok(BifReturn::Term(atom_ok()));
+        return Ok(NativeOutcome::Return(atom_ok()));
     }
 
     // Register reply slot keyed by ref; monitor the io_pid for early death.
@@ -1035,7 +1035,7 @@ fn send_io_request_to_pid(
             // Always return ok (for io:setopts; reply body discarded).
             IoReplyMode::DiscardOk => Box::pin(IoReplyFuture { slot }),
         };
-    Ok(BifReturn::Trap(fut))
+    Ok(NativeOutcome::Trap(fut))
 }
 
 /// Forward `Format`/`Args` to an io_server `Pid` device as the OTP
@@ -1087,7 +1087,7 @@ fn format_to_io_pid(
     format: &Term,
     args: &Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Function-form io_request: {put_chars, unicode, io_lib, Func, [Format, Args]}.
     // Format and Args are forwarded unevaluated -- the io_server renders them.
     let format_args = Term::cons(format.clone(), Term::cons(args.clone(), Term::nil()));
@@ -1140,7 +1140,7 @@ fn put_chars_to_io_pid(
     io_pid_term: &Term,
     chars: &Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let request = Term::tuple(vec![
         term_atom("put_chars"),
         term_atom("unicode"),
@@ -1174,7 +1174,7 @@ pub fn bif_io_format_1(
     caller: &Pid,
     format: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
@@ -1204,7 +1204,7 @@ pub fn bif_io_format_2(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
@@ -1236,7 +1236,7 @@ pub fn bif_io_format_3(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // An explicit Pid device (e.g. a file_io_server returned by a non-raw
     // file:open/2) speaks the io_protocol: forward Format/Args UNEVALUATED as
     // the function-form io_request {io_request, From, ReplyAs, {put_chars,
@@ -1272,7 +1272,7 @@ pub fn bif_io_fwrite_1(
     caller: &Pid,
     format: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
@@ -1298,7 +1298,7 @@ pub fn bif_io_fwrite_2(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(device, Device::IoServer(_));
@@ -1324,7 +1324,7 @@ pub fn bif_io_fwrite_3(
     format: Term,
     args: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Pid device -> function-form io_protocol round-trip (see bif_io_format_3).
     // fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
     if matches!(device.view(), ReprView::Pid(_)) {
@@ -1450,13 +1450,13 @@ pub fn bif_io_put_chars_1(
     caller: &Pid,
     chars: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     match resolve_gl_device(caller, table) {
         Device::IoServer(gl_pid) => {
             let gl_term = Term::pid(Pid::new(gl_pid));
             put_chars_to_io_pid(caller, &gl_term, &chars, table)
         }
-        device => put_chars_to(device, &chars).map(BifReturn::Term),
+        device => put_chars_to(device, &chars).map(NativeOutcome::Return),
     }
 }
 
@@ -1507,7 +1507,7 @@ pub fn bif_io_put_chars_2(
     device: Term,
     chars: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     if matches!(device.view(), ReprView::Pid(_)) {
         return put_chars_to_io_pid(caller, &device, &chars, table);
     }
@@ -1519,7 +1519,7 @@ pub fn bif_io_put_chars_2(
             let server_term = Term::pid(Pid::new(server_pid));
             put_chars_to_io_pid(caller, &server_term, &chars, table)
         }
-        device => put_chars_to(device, &chars).map(BifReturn::Term),
+        device => put_chars_to(device, &chars).map(NativeOutcome::Return),
     }
 }
 
@@ -1600,7 +1600,7 @@ pub fn bif_io_setopts_2(
     io: Term,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
         // setopts always returns ok; use the DiscardOk future.
@@ -1614,14 +1614,16 @@ pub fn bif_io_setopts_2(
         // is no real GL.
         IoDeviceTarget::GroupLeader => forward_setopts_to_gl_or_store(caller, opts, table),
         // `standard_error` / `user` / local fd: per-process store (shim).
-        IoDeviceTarget::LocalStore => apply_setopts(caller, &opts, table).map(BifReturn::Term),
+        IoDeviceTarget::LocalStore => {
+            apply_setopts(caller, &opts, table).map(NativeOutcome::Return)
+        }
         // Registered name: forward the io_request to the resolved process.
         IoDeviceTarget::Pid(pid) => {
             let request = Term::tuple(vec![term_atom("setopts"), opts]);
             send_io_request_to_pid(caller, &pid, request, IoReplyMode::DiscardOk, table)
         }
         // Unregistered/invalid device: OTP returns {error, arguments}.
-        IoDeviceTarget::Unknown => Ok(BifReturn::Term(io_error_arguments())),
+        IoDeviceTarget::Unknown => Ok(NativeOutcome::Return(io_error_arguments())),
     }
 }
 
@@ -1643,7 +1645,7 @@ pub fn bif_io_setopts_1(
     caller: &Pid,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     forward_setopts_to_gl_or_store(caller, opts, table)
 }
 
@@ -1673,7 +1675,7 @@ pub fn bif_io_getopts_1(
     caller: &Pid,
     io: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     if matches!(io.view(), ReprView::Pid(_)) {
         // Forward to the io_server Pid via io_request round-trip.
         // getopts returns the opts list verbatim; use the Passthrough future.
@@ -1690,7 +1692,7 @@ pub fn bif_io_getopts_1(
         // is live, else fall back to the caller's per-process store.
         IoDeviceTarget::GroupLeader => forward_getopts_to_gl_or_store(caller, table),
         // `standard_error` / `user` / local fd: per-process store (shim).
-        IoDeviceTarget::LocalStore => Ok(BifReturn::Term(build_getopts_reply(caller, table))),
+        IoDeviceTarget::LocalStore => Ok(NativeOutcome::Return(build_getopts_reply(caller, table))),
         // Registered name: forward the getopts request to the resolved process.
         IoDeviceTarget::Pid(pid) => send_io_request_to_pid(
             caller,
@@ -1700,7 +1702,7 @@ pub fn bif_io_getopts_1(
             table,
         ),
         // Unregistered/invalid device: OTP returns {error, arguments}.
-        IoDeviceTarget::Unknown => Ok(BifReturn::Term(io_error_arguments())),
+        IoDeviceTarget::Unknown => Ok(NativeOutcome::Return(io_error_arguments())),
     }
 }
 
@@ -1715,7 +1717,10 @@ pub fn bif_io_getopts_1(
     cost = 1,
     wants_process = true
 )]
-pub fn bif_io_getopts_0(caller: &Pid, table: &mut ProcessTable) -> Result<BifReturn, Exception> {
+pub fn bif_io_getopts_0(
+    caller: &Pid,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
     forward_getopts_to_gl_or_store(caller, table)
 }
 
@@ -1735,12 +1740,12 @@ fn forward_setopts_to_gl_or_store(
     caller: &Pid,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     if let Some(gl) = gl_io_server_target(caller, table) {
         let request = Term::tuple(vec![term_atom("setopts"), opts]);
         return send_io_request_to_pid(caller, &gl, request, IoReplyMode::DiscardOk, table);
     }
-    apply_setopts(caller, &opts, table).map(BifReturn::Term)
+    apply_setopts(caller, &opts, table).map(NativeOutcome::Return)
 }
 
 /// `io:getopts` against the `standard_io` / default device: forward `getopts`
@@ -1751,7 +1756,7 @@ fn forward_setopts_to_gl_or_store(
 fn forward_getopts_to_gl_or_store(
     caller: &Pid,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     if let Some(gl) = gl_io_server_target(caller, table) {
         return send_io_request_to_pid(
             caller,
@@ -1761,7 +1766,7 @@ fn forward_getopts_to_gl_or_store(
             table,
         );
     }
-    Ok(BifReturn::Term(build_getopts_reply(caller, table)))
+    Ok(NativeOutcome::Return(build_getopts_reply(caller, table)))
 }
 
 /// Apply a parsed opts list to the caller's `Process::io_opts`.
@@ -2028,13 +2033,13 @@ fn atom_index(name: &str) -> AtomIndex {
 /// io_request to the caller's group leader and trap-wait for the reply.
 ///
 /// Returns:
-///   - `BifReturn::Term(eof)` if there is no custom GL (headless fast path),
+///   - `NativeOutcome::Return(eof)` if there is no custom GL (headless fast path),
 ///     or the GL is remote on a non-distributed node (can never reply).
-///   - `BifReturn::Trap(future)` if the GL is a live local process OR a remote
+///   - `NativeOutcome::Trap(future)` if the GL is a live local process OR a remote
 ///     io-server reachable over distribution. The future resolves with the
 ///     reply data (`Passthrough`) once the GL replies, or `{error, terminated}`
 ///     if the GL dies first.
-///   - `BifReturn::Term(eof)` (dead local GL fallback) if a LOCAL GL exists in
+///   - `NativeOutcome::Return(eof)` (dead local GL fallback) if a LOCAL GL exists in
 ///     the table but `deliver_send` finds it exited.
 ///
 /// `request_inner` is the tuple to place in position 4 of the io_request
@@ -2043,7 +2048,7 @@ fn send_input_request(
     caller: &Pid,
     table: &mut ProcessTable,
     request_inner: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let device = resolve_gl_device(caller, table);
     match device {
         // No custom GL -> headless: eof immediately.
@@ -2051,7 +2056,7 @@ fn send_input_request(
         // classify_device for explicit device args), so it is treated as
         // the headless fast path here.
         Device::Stdout | Device::Stderr | Device::PrimFileFd(_) => {
-            Ok(BifReturn::Term(term_atom("eof")))
+            Ok(NativeOutcome::Return(term_atom("eof")))
         }
         Device::IoServer(gl_pid) => {
             let is_local_gl = gl_pid.node() == table.local_node();
@@ -2079,7 +2084,7 @@ fn send_input_request(
                 // reply, so degrade to the historical immediate `eof` (input's
                 // safe answer) rather than trap the caller forever.
                 if !crate::lifecycle::is_alive_override() {
-                    return Ok(BifReturn::Term(term_atom("eof")));
+                    return Ok(NativeOutcome::Return(term_atom("eof")));
                 }
                 let gl_term = Term::pid(Pid::new(gl_pid));
                 return send_io_request_to_pid(
@@ -2109,7 +2114,7 @@ fn send_input_request(
                 // GL is dead: no reply can arrive. Treat as eof (matches
                 // OTP's `{error, terminated}` -> caller's `receive` never
                 // fires; DREAM degrades to eof rather than hanging).
-                return Ok(BifReturn::Term(term_atom("eof")));
+                return Ok(NativeOutcome::Return(term_atom("eof")));
             }
 
             // Register the reply-slot.
@@ -2122,7 +2127,7 @@ fn send_input_request(
                 Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
             > = Box::pin(IoReplyPassthrough { slot });
 
-            Ok(BifReturn::Trap(fut))
+            Ok(NativeOutcome::Trap(fut))
         }
     }
 }
@@ -2143,12 +2148,12 @@ fn send_input_request_to_device(
     device: &Term,
     table: &mut ProcessTable,
     request_inner: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     if let ReprView::Pid(device_pid) = device.view() {
         let is_local = device_pid.inner().node() == table.local_node();
         if !is_local {
             // Remote device: distributed I/O is deferred; degrade to eof.
-            return Ok(BifReturn::Term(term_atom("eof")));
+            return Ok(NativeOutcome::Return(term_atom("eof")));
         }
 
         // Local device Pid: standard io_request round-trip (same protocol as
@@ -2165,7 +2170,7 @@ fn send_input_request_to_device(
 
         if !delivered {
             // Device Pid is dead: return eof (OTP: {error, terminated}).
-            return Ok(BifReturn::Term(term_atom("eof")));
+            return Ok(NativeOutcome::Return(term_atom("eof")));
         }
 
         let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
@@ -2175,7 +2180,7 @@ fn send_input_request_to_device(
         let fut: Pin<
             Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
         > = Box::pin(IoReplyPassthrough { slot });
-        return Ok(BifReturn::Trap(fut));
+        return Ok(NativeOutcome::Trap(fut));
     }
 
     // standard_io / user / atoms -> the caller's group leader.
@@ -2203,7 +2208,7 @@ pub fn bif_io_get_line_1(
     caller: &Pid,
     prompt: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let request_inner = Term::tuple(vec![term_atom("get_line"), term_atom("unicode"), prompt]);
     send_input_request(caller, table, request_inner)
 }
@@ -2229,7 +2234,7 @@ pub fn bif_io_get_line_2(
     device: Term,
     prompt: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let request_inner = Term::tuple(vec![term_atom("get_line"), term_atom("unicode"), prompt]);
     send_input_request_to_device(caller, &device, table, request_inner)
 }
@@ -2258,7 +2263,7 @@ pub fn bif_io_get_chars_2(
     prompt: Term,
     count: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Validate N: must be a non-negative integer (OTP guard).
     match count.view() {
         ReprView::Int(n) if n >= 0 => {}
@@ -2289,7 +2294,7 @@ pub fn bif_io_get_chars_3(
     prompt: Term,
     count: Term,
     table: &mut ProcessTable,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // Validate N: must be a non-negative integer.
     match count.view() {
         ReprView::Int(n) if n >= 0 => {}
@@ -3089,12 +3094,12 @@ mod phase4_iter_tests {
         None
     }
 
-    /// Unwrap a `Result<BifReturn, Exception>` to the inner `Term` for tests.
+    /// Unwrap a `Result<NativeOutcome, Exception>` to the inner `Term` for tests.
     /// Panics if the result is a trap (which tests for non-Pid devices never produce).
-    fn unwrap_term(r: Result<BifReturn, Exception>) -> Term {
-        match r.expect("BifReturn must be Ok") {
-            BifReturn::Term(t) => t,
-            other => panic!("expected BifReturn::Term but got {other:?}"),
+    fn unwrap_term(r: Result<NativeOutcome, Exception>) -> Term {
+        match r.expect("NativeOutcome must be Ok") {
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return but got {other:?}"),
         }
     }
 
@@ -3358,7 +3363,7 @@ mod gl_routing_tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::{ReprView, Term};
 
@@ -3411,7 +3416,7 @@ mod gl_routing_tests {
         // No GL set -> GL == self -> fast path: write to stdout, return ok.
         let (mut table, caller) = make_table_with_caller();
         let r = bif_io_format_1_inner(&caller, estr("hello~n"), &mut table).unwrap();
-        assert_eq!(r, BifReturn::Term(atom("ok")));
+        assert_eq!(r, NativeOutcome::Return(atom("ok")));
     }
 
     #[test]
@@ -3425,7 +3430,7 @@ mod gl_routing_tests {
             &mut table,
         )
         .unwrap();
-        assert_eq!(r, BifReturn::Term(atom("ok")));
+        assert_eq!(r, NativeOutcome::Return(atom("ok")));
     }
 
     #[test]
@@ -3434,7 +3439,7 @@ mod gl_routing_tests {
         // 1. Send the function-form io_request {io_request, From, ReplyAs,
         //    {put_chars, unicode, io_lib, format, [Format, Args]}} to GL --
         //    Format/Args forwarded UNEVALUATED (B-CT-IOFMT; io.erl:1752).
-        // 2. Return BifReturn::Trap (parked waiting for {io_reply, ReplyAs, _}).
+        // 2. Return NativeOutcome::Trap (parked waiting for {io_reply, ReplyAs, _}).
         //
         // OTP source: lib/stdlib/src/io.erl::execute_request/3 sends
         // `{io_request, self(), MRef, Converted}` and blocks for the reply.
@@ -3454,8 +3459,8 @@ mod gl_routing_tests {
         let r = bif_io_format_1_inner(&caller, estr("hi"), &mut table).unwrap();
         // Phase B: io:format with a live local GL returns Trap (not Term(ok)).
         assert!(
-            matches!(r, BifReturn::Trap(_)),
-            "io:format with live local GL must return BifReturn::Trap, got {r:?}"
+            matches!(r, NativeOutcome::Trap(_)),
+            "io:format with live local GL must return NativeOutcome::Trap, got {r:?}"
         );
 
         // The GL process should have received the io_request message.
@@ -3516,8 +3521,8 @@ mod gl_routing_tests {
         )
         .unwrap();
         assert!(
-            matches!(r, BifReturn::Trap(_)),
-            "io:format/2 with live local GL must return BifReturn::Trap"
+            matches!(r, NativeOutcome::Trap(_)),
+            "io:format/2 with live local GL must return NativeOutcome::Trap"
         );
 
         let messages = peek_mailbox(&table, &gl);
@@ -3571,8 +3576,8 @@ mod gl_routing_tests {
         )
         .unwrap();
         assert!(
-            matches!(r, BifReturn::Trap(_)),
-            "standard_io with live local GL must return BifReturn::Trap"
+            matches!(r, NativeOutcome::Trap(_)),
+            "standard_io with live local GL must return NativeOutcome::Trap"
         );
 
         let messages = peek_mailbox(&table, &gl);
@@ -3582,7 +3587,7 @@ mod gl_routing_tests {
     #[test]
     fn format_3_standard_error_always_goes_to_stderr() {
         // Device == standard_error: not GL-routed, goes to stderr directly.
-        // Fast path: returns BifReturn::Term(ok) immediately.
+        // Fast path: returns NativeOutcome::Return(ok) immediately.
         let (mut table, caller) = make_table_with_caller();
         let r = bif_io_format_3_inner(
             &caller,
@@ -3592,13 +3597,13 @@ mod gl_routing_tests {
             &mut table,
         )
         .unwrap();
-        assert_eq!(r, BifReturn::Term(atom("ok")));
+        assert_eq!(r, NativeOutcome::Return(atom("ok")));
     }
 
     #[test]
     fn format_1_dead_gl_drops_silently() {
         // If the GL pid is set but the process is dead/not in the table,
-        // the send fails and the BIF falls back to BifReturn::Term(ok)
+        // the send fails and the BIF falls back to NativeOutcome::Return(ok)
         // immediately (no trap -- the reply can never arrive from a dead GL).
         let mut table = ProcessTable::new(Arc::new(AtomTable::default()));
         let caller_erl = table.spawn(SpawnOpts::default());
@@ -3615,9 +3620,9 @@ mod gl_routing_tests {
             proc.group_leader = Some(gl_erl.clone());
         }
 
-        // Dead GL -> fast-path fallback: BifReturn::Term(ok), never Trap.
+        // Dead GL -> fast-path fallback: NativeOutcome::Return(ok), never Trap.
         let r = bif_io_format_1_inner(&caller, estr("lost"), &mut table).unwrap();
-        assert_eq!(r, BifReturn::Term(atom("ok")));
+        assert_eq!(r, NativeOutcome::Return(atom("ok")));
     }
 
     #[test]
@@ -3651,8 +3656,8 @@ mod gl_routing_tests {
         // Remote GL: fire-and-forget, no trap.
         assert_eq!(
             r,
-            BifReturn::Term(atom("ok")),
-            "io:format with remote GL must return BifReturn::Term(ok) immediately"
+            NativeOutcome::Return(atom("ok")),
+            "io:format with remote GL must return NativeOutcome::Return(ok) immediately"
         );
 
         // The io_request must be queued as a pending dist send, not dropped.
@@ -3704,7 +3709,7 @@ mod gl_routing_tests {
     /// Verify the full io:format synchronous round-trip with a live local GL:
     ///
     /// 1. BIF sends `{io_request, From, ReplyAs, {put_chars, unicode, Chars}}`
-    ///    to the GL's mailbox and returns `BifReturn::Trap(future)`.
+    ///    to the GL's mailbox and returns `NativeOutcome::Trap(future)`.
     /// 2. The GL processes the request and sends `{io_reply, ReplyAs, ok}`
     ///    back to the caller via `table.send_with_token`.
     /// 3. `send_with_token` detects the `{io_reply, Ref, _}` shape and fills
@@ -3737,7 +3742,7 @@ mod gl_routing_tests {
         // BIF call: returns Trap.
         let r = bif_io_format_1_inner(&caller, estr("sync~n"), &mut table).unwrap();
         let mut trap_future = match r {
-            BifReturn::Trap(f) => f,
+            NativeOutcome::Trap(f) => f,
             other => panic!("expected Trap, got {other:?}"),
         };
 
@@ -3772,7 +3777,7 @@ mod gl_routing_tests {
         // The io_reply ref matched a pending waiter slot, so `send_with_token`
         // short-circuits BEFORE the mailbox push. The mailbox must stay empty.
         //
-        // Rationale: the slot is the rendezvous for the BifReturn::Trap future
+        // Rationale: the slot is the rendezvous for the NativeOutcome::Trap future
         // (IoReplyPassthrough). Delivering the same message to the mailbox as
         // well would cause catch-all `receive` clauses in io_server-adjacent
         // modules (notably epp.beam's loop/1) to see the stray `{io_reply,...}`
@@ -3968,8 +3973,8 @@ mod gl_routing_tests {
         // BIF call: local live GL -> returns Trap.
         let r = bif_io_format_1_inner(&caller, estr("will_be_lost"), &mut table).unwrap();
         let mut trap_future = match r {
-            BifReturn::Trap(f) => f,
-            other => panic!("expected BifReturn::Trap, got {other:?}"),
+            NativeOutcome::Trap(f) => f,
+            other => panic!("expected NativeOutcome::Trap, got {other:?}"),
         };
 
         // Noop waker -- mirrors the scheduler's resume_completed_traps poll.
@@ -4072,7 +4077,7 @@ mod gl_routing_tests {
         // monitor on the GL (keyed by the reply ref).
         let r = bif_io_format_1_inner(&caller, estr("hello~n"), &mut table).unwrap();
         assert!(
-            matches!(r, BifReturn::Trap(_)),
+            matches!(r, NativeOutcome::Trap(_)),
             "live local GL must return a Trap"
         );
 
@@ -4150,7 +4155,7 @@ mod get_line_get_chars_tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::{ReprView, Term};
 
@@ -4206,8 +4211,8 @@ mod get_line_get_chars_tests {
         let r = bif_io_get_line_1_inner(&caller, atom("prompt"), &mut table).unwrap();
         assert_eq!(
             r,
-            BifReturn::Term(atom("eof")),
-            "get_line/1 with no GL must return BifReturn::Term(eof)"
+            NativeOutcome::Return(atom("eof")),
+            "get_line/1 with no GL must return NativeOutcome::Return(eof)"
         );
     }
 
@@ -4216,7 +4221,7 @@ mod get_line_get_chars_tests {
         let (mut table, caller) = make_table_with_caller();
         let r = bif_io_get_line_2_inner(&caller, atom("standard_io"), atom("prompt"), &mut table)
             .unwrap();
-        assert_eq!(r, BifReturn::Term(atom("eof")));
+        assert_eq!(r, NativeOutcome::Return(atom("eof")));
     }
 
     // --- get_chars fast path -------------------------------------------------
@@ -4226,7 +4231,7 @@ mod get_line_get_chars_tests {
         let (mut table, caller) = make_table_with_caller();
         let r =
             bif_io_get_chars_2_inner(&caller, atom("prompt"), Term::int(10), &mut table).unwrap();
-        assert_eq!(r, BifReturn::Term(atom("eof")));
+        assert_eq!(r, NativeOutcome::Return(atom("eof")));
     }
 
     #[test]
@@ -4240,7 +4245,7 @@ mod get_line_get_chars_tests {
             &mut table,
         )
         .unwrap();
-        assert_eq!(r, BifReturn::Term(atom("eof")));
+        assert_eq!(r, NativeOutcome::Return(atom("eof")));
     }
 
     // --- get_chars badarg on non-integer N -----------------------------------
@@ -4265,7 +4270,7 @@ mod get_line_get_chars_tests {
     fn get_line_1_live_gl_sends_io_request_and_traps() {
         // When the caller has a live local GL, io:get_line/1 must:
         // 1. Send {io_request, From, ReplyAs, {get_line, unicode, Prompt}} to GL.
-        // 2. Return BifReturn::Trap (waiting for {io_reply, ReplyAs, Data}).
+        // 2. Return NativeOutcome::Trap (waiting for {io_reply, ReplyAs, Data}).
         //
         // OTP source: lib/stdlib/src/io.erl::execute_request/3 sends the
         // io_request and blocks until {io_reply, MRef, Reply}.
@@ -4281,8 +4286,8 @@ mod get_line_get_chars_tests {
 
         let r = bif_io_get_line_1_inner(&caller, atom("prompt>"), &mut table).unwrap();
         assert!(
-            matches!(r, BifReturn::Trap(_)),
-            "get_line/1 with live local GL must return BifReturn::Trap, got {r:?}"
+            matches!(r, NativeOutcome::Trap(_)),
+            "get_line/1 with live local GL must return NativeOutcome::Trap, got {r:?}"
         );
 
         // GL must have received the io_request.
@@ -4338,7 +4343,7 @@ mod get_line_get_chars_tests {
 
         let r = bif_io_get_line_1_inner(&caller, atom(">"), &mut table).unwrap();
         let mut fut = match r {
-            BifReturn::Trap(f) => f,
+            NativeOutcome::Trap(f) => f,
             other => panic!("expected Trap, got {other:?}"),
         };
 
@@ -4380,8 +4385,8 @@ mod get_line_get_chars_tests {
 
         let r = bif_io_get_chars_2_inner(&caller, atom("read:"), Term::int(8), &mut table).unwrap();
         assert!(
-            matches!(r, BifReturn::Trap(_)),
-            "get_chars/2 with live GL must return BifReturn::Trap"
+            matches!(r, NativeOutcome::Trap(_)),
+            "get_chars/2 with live GL must return NativeOutcome::Trap"
         );
 
         let msgs = table
@@ -4423,7 +4428,7 @@ mod prim_file_fd_routing_tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::Term;
 
@@ -4565,7 +4570,7 @@ mod prim_file_fd_routing_tests {
 
         assert_eq!(
             r,
-            BifReturn::Term(atom("ok")),
+            NativeOutcome::Return(atom("ok")),
             "io:format/3 to prim_file fd must return ok immediately (not Trap)"
         );
 
@@ -4635,7 +4640,7 @@ mod pid_device_routing_tests {
     use std::sync::Arc;
 
     use dreamvm_atom_table::AtomTable;
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
     use dreamvm_mailbox::RecvResult;
     use dreamvm_process::{ProcessTable, SpawnOpts};
     use dreamvm_term::Term;
@@ -4833,7 +4838,7 @@ mod pid_device_routing_tests {
                 .expect("format to a live device pid must not error");
 
         assert!(
-            matches!(ret, BifReturn::Trap(_)),
+            matches!(ret, NativeOutcome::Trap(_)),
             "a live local device pid must produce a Trap (awaiting io_reply)"
         );
         let msg = take_device_msg(&mut table, &device);
@@ -4874,7 +4879,7 @@ mod pid_device_routing_tests {
         .expect("deep-iolist Format to a pid device must NOT badarg (the bug)");
 
         assert!(
-            matches!(ret, BifReturn::Trap(_)),
+            matches!(ret, NativeOutcome::Trap(_)),
             "live device pid -> Trap even with a deep-iolist Format"
         );
         let msg = take_device_msg(&mut table, &device);
@@ -4902,7 +4907,10 @@ mod pid_device_routing_tests {
             bif_io_fwrite_3_inner(&caller, device_term, fmt.clone(), args.clone(), &mut table)
                 .expect("fwrite to a live device pid must not error");
 
-        assert!(matches!(ret, BifReturn::Trap(_)), "live device pid -> Trap");
+        assert!(
+            matches!(ret, NativeOutcome::Trap(_)),
+            "live device pid -> Trap"
+        );
         let msg = take_device_msg(&mut table, &device);
         let (sent_fmt, sent_args) = assert_format_function_form(&msg, &caller, "fwrite");
         assert!(terms_equal(&sent_fmt, &fmt), "Format unevaluated");
@@ -4918,7 +4926,7 @@ mod pid_device_routing_tests {
             .expect("put_chars to a live device pid must not error");
 
         assert!(
-            matches!(ret, BifReturn::Trap(_)),
+            matches!(ret, NativeOutcome::Trap(_)),
             "a live local device pid must produce a Trap"
         );
         let msg = take_device_msg(&mut table, &device);
@@ -4941,7 +4949,10 @@ mod pid_device_routing_tests {
         let chars = elist(vec![Term::int(0x41), Term::int(0xE9), Term::int(0x20AC)]);
         let ret = bif_io_put_chars_2_inner(&caller, device_term, chars, &mut table)
             .expect("put_chars to a live device pid must not error");
-        assert!(matches!(ret, BifReturn::Trap(_)), "live device pid -> Trap");
+        assert!(
+            matches!(ret, NativeOutcome::Trap(_)),
+            "live device pid -> Trap"
+        );
 
         let msg = take_device_msg(&mut table, &device);
         assert_put_chars_io_request(&msg, &caller, &[0x41, 0xC3, 0xA9, 0xE2, 0x82, 0xAC]);
@@ -4967,7 +4978,7 @@ mod pid_device_routing_tests {
         )
         .expect("format to a dead device pid must not error");
         match ret {
-            BifReturn::Term(t) => assert!(
+            NativeOutcome::Return(t) => assert!(
                 matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
                 "dead device pid must return ok, got {t:?}"
             ),
@@ -5038,7 +5049,7 @@ mod pid_device_routing_tests {
         let ret = bif_io_put_chars_2_inner(&caller, host_stdout, estr(payload), &mut table)
             .expect("put_chars to the host sink must not error");
         assert!(
-            matches!(ret, BifReturn::Term(ref t) if matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
+            matches!(ret, NativeOutcome::Return(ref t) if matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "ok")),
             "put_chars to a host sink returns ok, got {ret:?}"
         );
 

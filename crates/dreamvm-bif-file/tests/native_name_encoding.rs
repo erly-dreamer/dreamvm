@@ -8,7 +8,7 @@
 //! ordering deterministic without a mutex.
 
 use dreamvm_bif_file::{BIF_REGISTRY, BifEntry, NativeNameEncoding, set_native_name_encoding};
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::ReprView;
 
 fn lookup(module: &str, function: &str, arity: u32) -> &'static BifEntry {
@@ -22,8 +22,8 @@ fn lookup(module: &str, function: &str, arity: u32) -> &'static BifEntry {
 /// reported atom name as a `String`.
 fn native_name_encoding() -> String {
     let bif = lookup("file", "native_name_encoding", 0);
-    let reply = match (bif.func)(&[]).expect("native_name_encoding/0 must not raise") {
-        BifReturn::Term(t) => t,
+    let reply = match (bif.func)(&[]) {
+        NativeOutcome::Return(t) => t,
         _ => panic!("native_name_encoding/0 must return a Term"),
     };
     match reply.view() {

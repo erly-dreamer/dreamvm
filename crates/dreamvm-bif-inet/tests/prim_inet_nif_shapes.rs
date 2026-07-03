@@ -29,7 +29,7 @@
 //! mis-shaped tuple that misses both arms.
 
 use dreamvm_bif_inet::BifTable;
-use dreamvm_error::BifReturn;
+use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
@@ -43,9 +43,10 @@ fn call(table: &BifTable, func: &str, args: &[Term]) -> Result<Term, dreamvm_err
         .lookup("prim_inet", func, args.len() as u32)
         .unwrap_or_else(|| panic!("prim_inet:{func}/{} not registered", args.len()));
     table.dispatch(bif_ref, args).map(|br| match br {
-        BifReturn::Term(t) => t,
-        BifReturn::Trap(_) => unreachable!("prim_inet open stubs do not trap"),
-        BifReturn::ApplyFunCall { .. } => unreachable!("unexpected ApplyFunCall"),
+        NativeOutcome::Return(t) => t,
+        NativeOutcome::Except(_) => unreachable!("Except is surfaced via the outer Err, not Ok"),
+        NativeOutcome::Trap(_) => unreachable!("prim_inet open stubs do not trap"),
+        NativeOutcome::ApplyFunCall { .. } => unreachable!("unexpected ApplyFunCall"),
     })
 }
 

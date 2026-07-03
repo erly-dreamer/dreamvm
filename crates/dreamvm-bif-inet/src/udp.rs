@@ -49,7 +49,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 
-use dreamvm_error::{BifReturn, Exception};
+use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::Resource;
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -1029,7 +1029,7 @@ pub fn bif_udp_send_3(
     socket_term: Term,
     dest_term: Term,
     data_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -1044,7 +1044,7 @@ pub fn bif_udp_send_3(
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
     let inner = res
         .with_value(|us| us.clone_inner())
@@ -1073,7 +1073,7 @@ pub fn bif_udp_send_4(
     host_term: Term,
     port_term: Term,
     data_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -1089,7 +1089,7 @@ pub fn bif_udp_send_4(
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
     let inner = res
         .with_value(|us| us.clone_inner())
@@ -1191,7 +1191,7 @@ fn parse_dest_tuple(t: &Term) -> Result<(crate::tcp::ConnectHost, u16), Exceptio
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:recv/2`
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "recv", arity = 2, cost = 20)]
-pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome, Exception> {
     // Validate length argument shape (must be non-negative integer), then
     // discard it (UDP recv always returns a full datagram regardless).
     match length_term.view() {
@@ -1206,14 +1206,16 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<BifReturn,
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
     // A passive `recv` on a socket in any active mode is `{error, einval}` in
     // OTP -- the driver refuses (`prim_inet:recv0` -> `ctl` returns einval when
     // the socket is active). DREAM previously trapped, stealing the datagram
     // from (or deadlocking against) the active-mode reader task.
     if udp_is_active(&res) {
-        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
     }
     let (inner, binary_mode) = res
         .with_value(|us| (us.clone_inner(), us.binary_mode()))
@@ -1256,7 +1258,7 @@ pub fn bif_udp_recv_3(
     socket_term: Term,
     length_term: Term,
     timeout_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     match length_term.view() {
         ReprView::Int(n) if n >= 0 => {}
         _ => return Err(badarg()),
@@ -1275,10 +1277,12 @@ pub fn bif_udp_recv_3(
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
     if udp_is_active(&res) {
-        return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
     }
     let (inner, binary_mode) = res
         .with_value(|us| (us.clone_inner(), us.binary_mode()))
@@ -1469,7 +1473,7 @@ pub fn bif_udp_connect_3(
     socket_term: Term,
     addr_term: Term,
     port_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -1480,7 +1484,7 @@ pub fn bif_udp_connect_3(
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
     let inner = res
         .with_value(|us| us.clone_inner())
@@ -1531,7 +1535,7 @@ pub fn bif_udp_connect_3(
 ///
 /// OTP: `lib/kernel/src/gen_udp.erl:send/2`.
 #[dreamvm_bif_macro::bif(module = "gen_udp", name = "send", arity = 2, cost = 15)]
-pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, Exception> {
+pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, Exception> {
     let rref = match socket_term.view() {
         ReprView::Resource(r) => r.clone(),
         _ => return Err(badarg()),
@@ -1541,7 +1545,7 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, E
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
     let (inner, peer) = res
         .with_value(|us| (us.clone_inner(), us.connected_peer()))
@@ -1549,7 +1553,7 @@ pub fn bif_udp_send_2(socket_term: Term, data_term: Term) -> Result<BifReturn, E
 
     let Some(dest) = peer else {
         // Not connected: OTP's driver returns enotconn for an addressless send.
-        return Ok(BifReturn::Term(error_tuple(Term::atom(
+        return Ok(NativeOutcome::Return(error_tuple(Term::atom(
             crate::atoms::atom_enotconn(),
         ))));
     };
@@ -1585,14 +1589,16 @@ pub fn bif_udp_send_5(
     port_term: Term,
     anc_term: Term,
     data_term: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     // OTP guards `send/5` with `is_list(AncData)`; a non-list fails the clause
     // (a raised error). An empty list is the no-ancillary path == send/4. A
     // non-empty list carries TOS/TTL/TCLASS we do not thread to sendmsg.
     match anc_term.view() {
         ReprView::Nil => {}
         ReprView::Cons(_, _) => {
-            return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval()))));
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_einval()),
+            )));
         }
         _ => return Err(badarg()),
     }
@@ -1608,7 +1614,7 @@ pub fn bif_udp_send_5(
 
     let res = match lookup_udp(&rref) {
         Some(res) => res,
-        None => return Ok(BifReturn::Term(udp_dead_handle(&rref)?)),
+        None => return Ok(NativeOutcome::Return(udp_dead_handle(&rref)?)),
     };
     let inner = res
         .with_value(|us| us.clone_inner())
@@ -2027,7 +2033,7 @@ fn apply_udp_active_mode_inner(
 ///
 /// OTP: `lib/kernel/src/inet.erl:gethostbyname/1`
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 1, cost = 30)]
-pub fn bif_gethostbyname_1(hostname: Term) -> Result<BifReturn, Exception> {
+pub fn bif_gethostbyname_1(hostname: Term) -> Result<NativeOutcome, Exception> {
     bif_gethostbyname_impl(hostname, false)
 }
 
@@ -2045,14 +2051,22 @@ pub fn bif_gethostbyname_1(hostname: Term) -> Result<BifReturn, Exception> {
 ///
 /// OTP: `lib/kernel/src/inet.erl:gethostbyname/2`
 #[dreamvm_bif_macro::bif(module = "inet", name = "gethostbyname", arity = 2, cost = 30)]
-pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<BifReturn, Exception> {
+pub fn bif_gethostbyname_2(hostname: Term, family: Term) -> Result<NativeOutcome, Exception> {
     let want_v6 = match family.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "inet" => false,
             "inet6" => true,
-            _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+            _ => {
+                return Ok(NativeOutcome::Return(error_tuple(
+                    Term::atom(atom_einval()),
+                )));
+            }
         },
-        _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+        _ => {
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_einval()),
+            )));
+        }
     };
     bif_gethostbyname_impl(hostname, want_v6)
 }
@@ -2076,14 +2090,22 @@ pub fn bif_gethostbyname_tm_3(
     hostname: Term,
     family: Term,
     _timer: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let want_v6 = match family.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "inet" => false,
             "inet6" => true,
-            _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+            _ => {
+                return Ok(NativeOutcome::Return(error_tuple(
+                    Term::atom(atom_einval()),
+                )));
+            }
         },
-        _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+        _ => {
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_einval()),
+            )));
+        }
     };
     bif_gethostbyname_impl(hostname, want_v6)
 }
@@ -2112,14 +2134,22 @@ pub fn bif_gethostbyname_3(
     hostname: Term,
     family: Term,
     _timeout: Term,
-) -> Result<BifReturn, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let want_v6 = match family.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
             "inet" => false,
             "inet6" => true,
-            _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+            _ => {
+                return Ok(NativeOutcome::Return(error_tuple(
+                    Term::atom(atom_einval()),
+                )));
+            }
         },
-        _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+        _ => {
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_einval()),
+            )));
+        }
     };
     bif_gethostbyname_impl(hostname, want_v6)
 }
@@ -2151,7 +2181,7 @@ pub fn bif_gethostbyname_3(
 /// defaults to `inet` unless `res_option(inet6)` is set, which DREAM leaves
 /// false).
 #[dreamvm_bif_macro::bif(module = "inet", name = "ip", arity = 1, cost = 30)]
-pub fn bif_ip_1(arg: Term) -> Result<BifReturn, Exception> {
+pub fn bif_ip_1(arg: Term) -> Result<NativeOutcome, Exception> {
     // `{A,B,C,D}` with every octet a byte -> short-circuit, no resolution.
     if let ReprView::Tuple(elems) = arg.view()
         && elems.len() == 4
@@ -2169,7 +2199,7 @@ pub fn bif_ip_1(arg: Term) -> Result<BifReturn, Exception> {
         }
         if all_bytes {
             let tuple = ip_addr_to_tuple(IpAddr::V4(Ipv4Addr::from(octets)));
-            return Ok(BifReturn::Term(ok_tuple(tuple)));
+            return Ok(NativeOutcome::Return(ok_tuple(tuple)));
         }
     }
 
@@ -2187,7 +2217,11 @@ pub fn bif_ip_1(arg: Term) -> Result<BifReturn, Exception> {
         }
         // A non-4-tuple / integer / float / pid: OTP's gethostbyname rejects it
         // with {error,einval}, and ip/1 returns that error unchanged.
-        _ => return Ok(BifReturn::Term(error_tuple(Term::atom(atom_einval())))),
+        _ => {
+            return Ok(NativeOutcome::Return(error_tuple(
+                Term::atom(atom_einval()),
+            )));
+        }
     };
 
     // A literal IP string short-circuits with no network round-trip.
@@ -2210,7 +2244,7 @@ pub fn bif_ip_1(arg: Term) -> Result<BifReturn, Exception> {
     })
 }
 
-fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<BifReturn, Exception> {
+fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome, Exception> {
     let name: String = match hostname.view() {
         ReprView::Binary(b) => std::str::from_utf8(b).map_err(|_| badarg())?.to_string(),
         ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -2331,7 +2365,7 @@ fn ip_addr_to_tuple(ip: IpAddr) -> Term {
 mod tests {
     use std::sync::OnceLock;
 
-    use dreamvm_error::BifReturn;
+    use dreamvm_error::NativeOutcome;
     use dreamvm_term::ReprView;
 
     use super::*;
@@ -2371,11 +2405,12 @@ mod tests {
         tuple(vec![atom_term("active"), atom_term("false")])
     }
 
-    fn term_of(br: BifReturn) -> Term {
+    fn term_of(br: NativeOutcome) -> Term {
         match br {
-            BifReturn::Term(t) => t,
-            BifReturn::Trap(_) => panic!("test got BifReturn::Trap on off-slot path"),
-            BifReturn::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
+            NativeOutcome::Return(t) => t,
+            NativeOutcome::Except(exc) => panic!("test got NativeOutcome::Except: {exc:?}"),
+            NativeOutcome::Trap(_) => panic!("test got NativeOutcome::Trap on off-slot path"),
+            NativeOutcome::ApplyFunCall { .. } => panic!("unexpected ApplyFunCall"),
         }
     }
 
