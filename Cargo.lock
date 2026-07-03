@@ -1958,6 +1958,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "erly-symbols",
+ "tracing",
 ]
 
 [[package]]

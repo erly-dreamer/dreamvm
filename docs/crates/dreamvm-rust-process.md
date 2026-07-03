@@ -91,6 +91,15 @@ queue integration is deferred to the milestone that needs it. The
 `RustProcess` trait body must not block the driving thread (see the
 `handle_message` contract in `trait_def.rs`).
 
+**Panic containment.** A panic in a `RustProcess` body is caught at the
+drive site (`RustProcessHost::drive` wraps each `handle_message` call in
+`catch_unwind`); it never unwinds into the driving scheduler thread or
+takes the VM down. The panicking process instead exits abnormally with
+reason `rust_panic` -- the same reason atom the `#[bif]` macro raises for
+a BIF-body panic -- routed through `ProcessTable::exit_process` so links
+and monitors observe it BEAM-faithfully. The panic payload is logged via
+`tracing::error!` so the fault is not lost behind the bare reason atom.
+
 ## Dependencies
 
 - `dreamvm-term` (path dep). `Term`, `Repr`, `ResourceRef`.

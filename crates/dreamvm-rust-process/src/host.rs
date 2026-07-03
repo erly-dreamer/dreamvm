@@ -1,10 +1,13 @@
 //! `RustProcessHost` -- the runtime wrapper that drives a `RustProcess` impl.
 
+use std::any::Any;
+use std::panic::AssertUnwindSafe;
+
 use dreamvm_mailbox::RecvResult;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_resources::Resource;
 use dreamvm_term::{ResourceRef, Term};
-use erly_symbols::Pid as ErlPid;
+use erly_symbols::{Atom, Pid as ErlPid};
 
 use crate::trait_def::RustProcess;
 
@@ -101,6 +104,11 @@ pub trait DriveRustProcess: Send {
     /// separately, never via an inline `handle_message` return. Returning
     /// `&mut self` keeps the trait object-safe while letting the impl mutate
     /// its own state.
+    ///
+    /// A panic in the host body is contained at the drive site (an abnormal
+    /// `rust_panic` exit; see [`RustProcessHost::drive`]) and never unwinds
+    /// into the scheduler thread. The panicked host exits, so the following
+    /// [`Self::is_closed`] returns `true` and the scheduler reaps it.
     fn drive(&mut self, table: &mut ProcessTable);
 
     /// Returns `true` if the wrapped resource has been closed (the process
@@ -146,10 +154,23 @@ impl<T: RustProcess> RustProcessHost<T> {
     /// Returns all reply terms produced across the entire drain. The caller
     /// is responsible for routing replies to their intended targets.
     ///
+    /// ## Panic isolation
+    ///
+    /// A panic inside the `RustProcess` body is caught here and converted to a
+    /// BEAM-faithful *abnormal exit* (reason `rust_panic`) rather than being
+    /// allowed to unwind into the driving scheduler thread and take the whole
+    /// VM down. The abnormal exit runs through `ProcessTable::exit_process`, so
+    /// linked processes receive the exit signal and monitors receive
+    /// `{'DOWN', Ref, process, Pid, rust_panic}` -- the same `rust_panic` reason
+    /// atom the `#[bif]` macro raises when a BIF body panics. Draining stops at
+    /// the panicking message; the host's resource is force-closed and the
+    /// scheduler reaps it via [`DriveRustProcess::is_closed`].
+    ///
     /// ## Panics
     ///
     /// Panics if the process's `Resource<T>` is already closed -- indicates
-    /// a programming error (driving a process after `exit()` was called).
+    /// a programming error (driving a process after `exit()` was called), not a
+    /// process-body fault, so it stays fail-loud.
     pub fn drive(&mut self, table: &mut ProcessTable) -> Vec<Term> {
         let mut replies = Vec::new();
 
@@ -170,15 +191,53 @@ impl<T: RustProcess> RustProcessHost<T> {
             // `with_value_mut` was added to Resource<T> at B2 to support
             // mutable dispatch; it holds the Mutex only for the closure
             // duration (uncontended at v0.4).
-            let mut msg_replies = self
-                .resource
-                .with_value_mut(|impl_ref: &mut T| impl_ref.handle_message(msg))
-                .expect("RustProcessHost::drive called on a closed resource");
+            //
+            // The dispatch is wrapped in `catch_unwind`: a panicking body must
+            // not unwind past the drive into the scheduler thread. `AssertUnwindSafe`
+            // is sound because the panic path tears the process down (the
+            // resource is force-closed below), so no observer ever sees `T` in
+            // the torn state a panic left behind.
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.resource
+                    .with_value_mut(|impl_ref: &mut T| impl_ref.handle_message(msg))
+            }));
 
-            replies.append(&mut msg_replies);
+            match outcome {
+                Ok(Ok(mut msg_replies)) => replies.append(&mut msg_replies),
+                // The resource closed underneath the driver (`exit()` already
+                // ran) -- a programming error, not a body panic. Stay loud.
+                Ok(Err(_closed)) => {
+                    panic!("RustProcessHost::drive called on a closed resource")
+                }
+                // The body panicked: isolate it to an abnormal `rust_panic`
+                // exit and stop draining this (now dead) process.
+                Err(payload) => {
+                    self.exit_on_panic(table, &*payload);
+                    break;
+                }
+            }
         }
 
         replies
+    }
+
+    /// Convert a caught `handle_message` panic into an abnormal process exit.
+    ///
+    /// Propagates a `rust_panic` reason through the BEAM-faithful exit path
+    /// (`ProcessTable::exit_process`: link propagation + monitor DOWN delivery +
+    /// table removal), then force-closes the resource so `T::drop` runs now. The
+    /// panic payload is logged loudly so the fault is not lost behind the bare
+    /// `rust_panic` reason atom the observer receives.
+    fn exit_on_panic(&mut self, table: &mut ProcessTable, payload: &(dyn Any + Send)) {
+        tracing::error!(
+            pid = ?self.pid,
+            payload = panic_payload_str(payload),
+            "RustProcess body panicked; isolating to an abnormal `rust_panic` exit"
+        );
+        table.exit_process(&self.pid, ExitReason::Abnormal(rust_panic_reason()));
+        // Idempotent with the `Drop` safety-net close: `force_close` is a no-op
+        // once the inner `Option<T>` is already `None`.
+        self.resource.as_resource_ref().close();
     }
 
     /// Exit the process: propagate exit signals to links, deliver DOWN to
@@ -231,4 +290,24 @@ impl<T: RustProcess> RustProcessHost<T> {
     pub fn as_resource_ref(&self) -> ResourceRef {
         self.resource.as_resource_ref()
     }
+}
+
+/// The abnormal-exit reason for a panicked `RustProcess` body: the bare
+/// `rust_panic` atom, matching the `#[bif]` macro's catch_unwind convention
+/// (`dreamvm-bif-erlang::dispatch::rust_panic_exception`). Message enrichment
+/// (attaching the panic string) is a separate, later delta -- the bare atom is
+/// the reason a linked / monitoring process observes.
+fn rust_panic_reason() -> Term {
+    Term::atom(Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom"))
+}
+
+/// Render a caught panic payload to a `&str` for the isolation log line. Rust
+/// panic payloads are `&'static str` or `String` for the common `panic!`
+/// macros; anything else logs a placeholder.
+fn panic_payload_str(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("<non-string panic payload>")
 }

@@ -45,8 +45,11 @@ pub trait RustProcess: Send + Sync + 'static {
     ///
     /// ## Contract
     ///
-    /// - Must not panic; panics propagate to the scheduler and terminate the
-    ///   process abnormally (same as an un-trapped exit in BEAM).
+    /// - Should not panic, but a panic is *contained*: the drive site catches
+    ///   it and terminates this process with an abnormal `rust_panic` exit
+    ///   (propagated to links and monitors, same as an un-trapped exit in BEAM).
+    ///   It never unwinds into the driving scheduler thread or takes the VM
+    ///   down. See `RustProcessHost::drive`.
     /// - Must not perform blocking I/O on the caller thread unless the caller
     ///   is known to be async-aware (e.g. a `tokio::spawn` context).
     fn handle_message(&mut self, msg: Term) -> Vec<Term>;

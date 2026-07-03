@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_process::{ProcessStatus, ProcessTable, SpawnOpts};
-use dreamvm_term::Term;
+use dreamvm_process::{ProcessStatus, ProcessTable, Signal, SpawnOpts};
+use dreamvm_term::{ReprView, Term};
+use erly_symbols::Ref as ErlRef;
 
 use crate::{RustProcess, spawn_rust_process};
 
@@ -62,6 +63,19 @@ impl Drop for DropNotifier {
 impl RustProcess for DropNotifier {
     fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
         vec![]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panicker: blows up inside handle_message. Models a native process body that
+// hits an unexpected invariant -- the P1 hazard the drive site must contain.
+// ---------------------------------------------------------------------------
+
+struct Panicker;
+
+impl RustProcess for Panicker {
+    fn handle_message(&mut self, _msg: Term) -> Vec<Term> {
+        panic!("Panicker::handle_message blew up");
     }
 }
 
@@ -263,6 +277,63 @@ fn force_close_hook_ignores_non_resource_terms() {
     hook.on_term_dropped(&Term::from(42_i64));
     hook.on_term_dropped(&Term::from(0_i64));
     // No panic = pass.
+}
+
+#[test]
+fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
+    // P1: a panic inside a RustProcess body must NOT unwind into the driving
+    // (scheduler) thread and take the VM down. The drive site catches it and
+    // converts it to a BEAM-faithful abnormal process exit, so a monitoring
+    // process observes a DOWN carrying `rust_panic` -- the same reason atom the
+    // #[bif] macro's catch_unwind raises for a BIF-body panic.
+    let mut table = make_table();
+
+    // A plain observer process monitors the native process.
+    let observer = table.spawn(SpawnOpts::default());
+    let (target, mut host) = spawn_rust_process(Panicker, SpawnOpts::default(), &mut table);
+    let mref = ErlRef::new(target.node().clone(), 0, &[1]).expect("valid local ref");
+    table
+        .monitor(&observer, &target, mref)
+        .expect("monitor must record while both processes are live");
+
+    // Deliver a message and drive. Pre-fix this panics through the driving
+    // thread; post-fix `drive` returns normally (the VM survives).
+    table.send(&target, Term::from(1_i64));
+    let replies = host.drive(&mut table);
+    assert!(
+        replies.is_empty(),
+        "a panicking message produces no replies"
+    );
+
+    // The native process exited abnormally: gone from the table, resource closed.
+    assert!(
+        !table.contains(&target),
+        "a panicking native process must exit and leave the table"
+    );
+    assert!(
+        host.is_resource_closed(),
+        "the panic-exit path must force-close the process resource"
+    );
+
+    // The observer saw a DOWN carrying the `rust_panic` reason atom.
+    let obs_proc = table.get_mut(&observer).expect("observer is still live");
+    let sig = obs_proc
+        .next_signal()
+        .expect("observer must have a Signal::Down after the target's abnormal exit");
+    match sig {
+        Signal::Down { reason, pid, .. } => {
+            assert_eq!(pid.0, target, "DOWN must name the panicking process");
+            match reason.view() {
+                ReprView::Atom(idx) => assert_eq!(
+                    idx.atom().as_str(),
+                    "rust_panic",
+                    "the abnormal-exit reason must be the `rust_panic` atom"
+                ),
+                other => panic!("DOWN reason must be an atom; got {other:?}"),
+            }
+        }
+        other => panic!("pending signal must be Signal::Down; got {other:?}"),
+    }
 }
 
 #[test]
