@@ -1870,6 +1870,24 @@ pub struct Process {
     /// resume (the old `TrapResult = Term` channel could only return a value).
     pub pending_trap: Option<TrapFuture>,
 
+    /// Whether a mailbox-await trap (`NativeOutcome::AwaitMailbox`, NIF-1) is
+    /// parked on this process.
+    ///
+    /// RESERVED for the v0.8 native selective-receive path. `AwaitMailbox` is
+    /// named but not yet constructible (NIF-1 ships the outcome variant and
+    /// this wake bit; the selective-receive IMPLEMENTATION is v0.8), so this
+    /// bit is presently NEVER set and [`Process::wake_eligible`] behaves
+    /// identically to a bare `status == Waiting` check.
+    ///
+    /// When a mailbox-await trap IS installed, this bit is set alongside
+    /// `pending_trap`/`TrapWaiting` and cleared on resume. It is the one thing
+    /// that lets [`Process::wake_eligible`] distinguish a plain I/O trap (only
+    /// `resume_completed_traps` wakes it) from a mailbox-await trap (which must
+    /// also wake on message / DOWN / EXIT / timer arrivals, exactly like
+    /// `Waiting`). See the NIF-1 wake-consolidation notes in
+    /// `docs/perf/experiments/nif-abi.md`.
+    pub trap_wants_mailbox: bool,
+
     /// In-flight higher-order BIF continuation stack (#54, #135).
     ///
     /// Non-empty iff `status == ProcessStatus::ApplyFunWaiting`. The ACTIVE
@@ -2064,6 +2082,47 @@ impl Process {
             && self.pending_introspect.is_empty()
     }
 
+    /// Whether a message / signal / DOWN / timer arrival should wake this
+    /// process (flip it `Waiting`/parked -> `Runnable`).
+    ///
+    /// This is the ONE predicate every wake path consults, replacing the ~20
+    /// scattered `status == ProcessStatus::Waiting` gates across
+    /// `dreamvm-process` and `dreamvm-sched` (NIF-1 wake consolidation). A wake
+    /// path that hand-rolls `== Waiting` structurally skips any
+    /// mailbox-eligible trap state and silently drops that arrival kind; routing
+    /// them all through here makes the eligibility rule single-sourced.
+    ///
+    /// Today it returns exactly what a bare `== Waiting` returned:
+    ///
+    /// - [`ProcessStatus::Waiting`] -- a `receive` parked on the mailbox; any
+    ///   arrival wakes it (BEAM `Waiting -> Runnable` at the `LoopRec`
+    ///   boundary).
+    /// - [`ProcessStatus::TrapWaiting`] with [`Process::trap_wants_mailbox`] set
+    ///   -- a mailbox-await trap (`NativeOutcome::AwaitMailbox`). The bit is
+    ///   never set yet (`AwaitMailbox` is reserved, not constructible until
+    ///   v0.8), so this arm is presently unreachable and behavior is identical
+    ///   to the old checks. When v0.8 lands native selective-receive, setting
+    ///   the bit is all that is needed for every wake path to wake the trap.
+    ///
+    /// A plain I/O `TrapWaiting` (no `trap_wants_mailbox`) stays NON-eligible:
+    /// only `Scheduler::resume_completed_traps` wakes it (ADR 0014). Likewise
+    /// `Hibernated`, `Suspended`, `Created`, `Running`, `Exiting`, `Exited` are
+    /// never wake-eligible here.
+    ///
+    /// NOTE (forward-hook): `ApplyFunWaiting` is deliberately NOT covered. Today
+    /// no process is ever parked in that state -- the `ApplyFunRequested` path
+    /// re-enqueues as `Runnable`/`Yielded` immediately and `wait_signal` is only
+    /// ever `None`, so no wake gate keys on it. If v0.8 wires real
+    /// `ApplyFunWaiting` parking (a closure parked on `receive`), THAT work must
+    /// extend this predicate to return `true` for an `ApplyFunWaiting` whose top
+    /// `pending_apply_fun.wait_signal` is `Receive`/`ReceiveTimeout` (and
+    /// `false` for `AsyncTrap`), mirroring the `TrapWaiting` split above.
+    #[inline]
+    pub fn wake_eligible(&self) -> bool {
+        matches!(self.status, ProcessStatus::Waiting)
+            || (matches!(self.status, ProcessStatus::TrapWaiting) && self.trap_wants_mailbox)
+    }
+
     /// Allocate a new process in `Created` state with empty mailbox and empty
     /// link/monitor sets.
     ///
@@ -2139,6 +2198,7 @@ impl Process {
             io_reply_waiters: HashMap::new(),
             introspect_reply_waiters: HashMap::new(),
             pending_trap: None,
+            trap_wants_mailbox: false,
             pending_apply_fun: Vec::new(),
             rand_state: None,
             pending_pdict_writes: Vec::new(),

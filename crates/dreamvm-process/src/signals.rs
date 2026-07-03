@@ -554,7 +554,7 @@ impl SignalDispatch {
                 let reason_term = reason.term_clone(atom_table);
                 let msg = exit_message(from_pid, reason_term, atom_table);
                 // Waiting process wakes up to receive the message.
-                if target.status == ProcessStatus::Waiting {
+                if target.wake_eligible() {
                     target.status = ProcessStatus::Runnable;
                 }
                 return ExitDelivery::Trapped {
@@ -590,7 +590,7 @@ impl SignalDispatch {
                 reason.term_clone(atom_table)
             };
             let msg = exit_message(from_pid, reason_term, atom_table);
-            if target.status == ProcessStatus::Waiting {
+            if target.wake_eligible() {
                 target.status = ProcessStatus::Runnable;
             }
             ExitDelivery::Trapped {

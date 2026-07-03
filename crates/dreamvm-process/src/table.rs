@@ -3925,7 +3925,7 @@ impl ProcessTable {
         // fix.)
         let needs_wake = matches!(
             self.processes.get_mut(target),
-            Some(proc) if proc.status == ProcessStatus::Waiting
+            Some(proc) if proc.wake_eligible()
         );
         if needs_wake {
             if let Some(proc) = self.processes.get_mut(target) {
@@ -4083,7 +4083,7 @@ impl ProcessTable {
         };
         if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
             observer_proc.push_with_token(down, None);
-            if observer_proc.status == ProcessStatus::Waiting {
+            if observer_proc.wake_eligible() {
                 observer_proc.status = ProcessStatus::Runnable;
                 self.pending_wakeups.push(observer_pid.clone());
             }
@@ -4130,7 +4130,7 @@ impl ProcessTable {
             let msg = Term::tuple(vec![exit_atom, port_term, badsig_atom]);
             if let Some(owner_proc) = self.processes.get_mut(owner) {
                 owner_proc.push_with_token(msg, None);
-                if owner_proc.status == ProcessStatus::Waiting {
+                if owner_proc.wake_eligible() {
                     owner_proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(owner.clone());
                 }
@@ -4550,7 +4550,7 @@ impl ProcessTable {
                 // double-enqueue its PID and break the run-queue/task-map
                 // invariant. (OTP `erts_proc_notify_new_sig` likewise only
                 // schedules a process that is not already in a run queue.)
-                if linked_proc.status == ProcessStatus::Waiting {
+                if linked_proc.wake_eligible() {
                     linked_proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(link_pid.clone());
                 }
@@ -4659,7 +4659,7 @@ impl ProcessTable {
                     if observer_proc.monitors_out.contains_key(monitor_ref) {
                         observer_proc.push_with_token(down, None);
                         observer_proc.monitors_out.remove(monitor_ref);
-                        if observer_proc.status == ProcessStatus::Waiting {
+                        if observer_proc.wake_eligible() {
                             observer_proc.status = ProcessStatus::Runnable;
                             self.pending_wakeups.push(observer_pid.clone());
                         }
@@ -4692,8 +4692,10 @@ impl ProcessTable {
                 // Re-enqueue Waiting observers: they are parked at a receive
                 // and need a slot to drain the newly-queued signal.
                 // (`TrapWaiting` must NOT be woken here -- same rule as for
-                // arriving messages: only the trap-completion path wakes it.)
-                if observer_proc.status == ProcessStatus::Waiting {
+                // arriving messages: only the trap-completion path wakes it.
+                // `wake_eligible()` encodes that rule: a plain I/O trap stays
+                // non-eligible; only a mailbox-await trap would wake here.)
+                if observer_proc.wake_eligible() {
                     observer_proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(observer_pid.clone());
                 }
@@ -5190,7 +5192,7 @@ impl ProcessTable {
                         // clause (and a message wakeup, which never sets this,
                         // resumes at the LoopRec).
                         proc.receive_timed_out = proc.receive_timeout_ip.take();
-                        if proc.status == ProcessStatus::Waiting {
+                        if proc.wake_eligible() {
                             proc.status = ProcessStatus::Runnable;
                         }
                         self.pending_wakeups.push(target);
@@ -5256,7 +5258,7 @@ impl ProcessTable {
                 // the routed delivery already woke it on the owning scheduler, and it
                 // is absent from `self.processes` here, so this `get_mut` is a no-op.
                 if let Some(proc) = self.processes.get_mut(&target_for_wake)
-                    && proc.status == ProcessStatus::Waiting
+                    && proc.wake_eligible()
                 {
                     proc.status = ProcessStatus::Runnable;
                 }
