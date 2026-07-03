@@ -56,10 +56,15 @@ pub(crate) fn trap_io_cancellable<F>(op: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce(CancelToken) -> Term + Send + 'static,
 {
-    match async_bif::owning_pid_attribution() {
-        Some(_) => {
-            // Guaranteed inside the scheduler's multi-thread runtime.
-            let handle = tokio::runtime::Handle::current();
+    // Gate the trap on BOTH a live tokio runtime AND a scheduler slot. The
+    // interp runs in two modes: daemon-under-tokio (a real runtime -> trap) and
+    // a SYNCHRONOUS no-runtime mode (escript / dream_erl / epp), where
+    // `owning_pid_attribution()` is ALSO `Some` but there is no runtime to
+    // offload onto -- `Handle::current()` would PANIC there. So gate on
+    // `try_current()` first; in the no-runtime mode (and in unit tests, which
+    // have no attribution) run the op synchronously and return its value.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if async_bif::owning_pid_attribution().is_some() => {
             let token = CancelToken::new();
             let closure_token = token.clone();
             let join_handle = handle.spawn_blocking(move || op(closure_token));
@@ -88,7 +93,7 @@ where
             });
             Ok(NativeOutcome::Trap(trap))
         }
-        None => Ok(NativeOutcome::Return(op(CancelToken::never()))),
+        _ => Ok(NativeOutcome::Return(op(CancelToken::never()))),
     }
 }
 
@@ -212,6 +217,36 @@ mod tests {
             drain_start.elapsed() < Duration::from_secs(1),
             "blocking pool must drain promptly after the kill storm"
         );
+    }
+
+    /// Regression: the SYNCHRONOUS no-runtime interp mode (escript / dream_erl /
+    /// epp) stamps `owning_pid_attribution()` = `Some` but has NO tokio runtime.
+    /// Gating the trap on attribution alone and calling `Handle::current()`
+    /// panics there ("there is no reactor running"); it must gate on
+    /// `try_current()` and fall back to running the op synchronously. This is a
+    /// fast local guard for the invariant the dreamvm-crate `beam_lib_epp` tests
+    /// exercise end to end.
+    #[test]
+    fn attributed_but_no_runtime_runs_synchronously() {
+        // Attribution Some (as under a scheduler slot) but this is a plain test
+        // thread with no tokio runtime -- the no-runtime mode's shape.
+        async_bif::set_current_pid(test_pid());
+
+        let outcome = trap_io_cancellable(move |token| {
+            assert!(
+                !token.is_cancelled(),
+                "sync path hands a never-cancelled token"
+            );
+            ok_term()
+        })
+        .expect("must not error");
+
+        match outcome {
+            NativeOutcome::Return(t) => assert_eq!(t, ok_term()),
+            other => panic!("no-runtime mode must run synchronously, got {other:?}"),
+        }
+
+        async_bif::clear_current_pid();
     }
 
     /// Off a scheduler slot (`owning_pid_attribution()` is `None`) the op runs
