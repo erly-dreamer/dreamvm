@@ -292,12 +292,23 @@ join-path race: at `+S > 1` individual WS clients stall FOREVER after connect;
 on current main the trip rate is ~100% of clients (0 rt/s at S4/8/16), on
 other binaries ~2% -- the per-binary rate is set by code LAYOUT, which is why
 it survived every functional suite and cannot be bisected (a docs-only commit
-flips the verdict). The race predates the measured range; JIT, the batch, and
-the socket-pin relax are all exonerated by statistics. When it does not trip,
-serving SCALES: 1911 -> 7600 -> ~10800 rt/s at S1 -> S4 -> S8/16 (the R6 #32
-curve answer, incidentally). Full statistics, symptom localisation, and the
-fix session's warm start: `experiments/serving-multisched-stall.md`. Until
-fixed, NO multi-scheduler serving number is trustworthy.
+flips the verdict). **ROOT-CAUSED + FIXED same day (phase-scoped steal)**: the erl-shim scaler
+built the daemon's sibling schedulers with steal ON, and the dist-less serve
+loop REUSED them as-is -- so serving ran with work-stealing the serve path
+deliberately holds OFF; a stolen connection handler's socket + reply plumbing
+severs (live evidence incl. a gen_call [alias|Ref] reply delivered to the
+WRONG process and an eventual application_controller crash). Fix: one shared
+`Arc<AtomicBool>` steal gate per SchedulerSet, flipped OFF at the shim->serve
+handoff -- compute (escript/-eval) keeps steal ON and its scaling (parscale
+~790ms restored; a first fix draft that blanket-disabled steal cost 4.1x and
+was caught in review), serving is correct at the S1 dispatch floor (~1800
+rt/s at any +S, 0 errors, oracle 5/5 + layout-shaken 3/3). IMPORTANT
+correction: the earlier "serving scales 1911 -> 10800 rt/s" reading RODE THE
+UNSAFE MIGRATION and is void -- real serving scale-out returns with ADR
+0022's FIFO-safe migration (the true remaining R6 #32). A latent
+migration-churn arena UAF (~3PB alloc abort, flip-ON) surfaced during the
+debug and is tracked separately. Full trail:
+`experiments/serving-multisched-stall.md`.
 
 ## Distribution throughput, Class-3 (`perf-dist-throughput.sh`)
 
