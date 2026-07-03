@@ -141,7 +141,6 @@ double-fix). `[*]` = a code lane is already in flight.
 
 ### T3 -- 2-node / cluster difftests to add (ACC)
 17. pg dist-acceptor-wire oracle + `Signal::Down` cleanup -- [ACC/CT | M] -- `## pg`
-18. LiveDashboard OS-data web-boot smoke -- [ACC | M] -- `## Observability / introspection`
 
 ### T4 -- medium code/wire (CT)
 19. pg demonitor/2 self-mailbox flush -- [CT | M] -- `### BEAM-compat divergences`

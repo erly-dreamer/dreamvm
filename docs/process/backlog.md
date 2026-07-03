@@ -1380,6 +1380,10 @@ specific v0.6 use case + wire-up location.
 
 ## Erly-side roadmap items DREAM should track
 
+- **erly `erly-io-lib` broken intra-doc links fail erly's `doc` preflight
+  stage** (`write.rs:36`, `PrintableRange`/format links; pre-existing from
+  erly base `3278ebe7`, confirmed unrelated by two 2026-07-03 erly lanes).
+  Fix in the next erly session so the doc stage stops crying wolf.
 - **`erly-etf` is the leading 1.0 candidate per erly's plan.**
   `dreamvm-etf` + `dreamvm-distribution` + `dreamvm-bif-erlang` +
   `dreamvm-loader` all depend. Ensure DREAM's thin wrappers are
@@ -1552,8 +1556,11 @@ could not touch); each carries its OTP citation, fix location, and decision inli
   synthesis (`daemon_cmd.rs` + `rpc_erpc_surface_diff.rs`, carve-out now empty),
   and the phase6.3 thread-split WIP (dead-end, superseded by ADR 0014's N-thread
   runtime). erly `worktree-agent-a65ba6bd...` (5 doc/comment fixes) all present
-  on erly main. Remaining HOLD (work for OPEN backlog items, NOT adjudicated
-  here): `preserved/livedashboard-os-data-smoke` (worklist #18),
+  on erly main. `preserved/livedashboard-os-data-smoke` ADJUDICATED SUPERSEDED
+  2026-07-03 (the identical test + fixture edits landed on main via a superset
+  commit with the deps-compile fixture fix; verified green 4/4 with real
+  LiveDashboard prereqs; branch deleted, worklist #18 removed). Remaining HOLD
+  (work for OPEN backlog items):
   `worktree-agent-af354a85...` (rpc/erpc GL io-redirection differential --
   worklist #5), `worktree-agent-abc9e8f6...` (logger rotation/OLP -- worklist
   #49), `probe/ssh-handshake-blockers` (the open ssh reader-starvation
