@@ -372,3 +372,34 @@ drivable): dist + pg under ASan (the 3-node acceptance cluster with the ASan
 binary). That is the one part of the matrix a single escript cannot reach;
 queued with the same proven recipe. The serving + ETS + compute + spawn slices
 are now ASan-clean post-fix.
+
+## Completeness -- ANALYTIC closure (2026-07-03): tid_term was the unique violator
+
+The hazard is precise: a RUST-SIDE global registry that stores a boxed `Term`
+and CLONES THE SHARED BOX concurrently from multiple scheduler threads (so a
+non-atomic `Rc` count is RMW'd in parallel). Enumerating every Rust-side
+shared-Term surface against that pattern:
+
+- **ETS `tid_refs`**: stored a boxed `Term`, cloned the shared box (`tid_term_for`)
+  -> THE BUG (fixed: atomic via `with_shared_boxes`).
+- **Named-process registry** (`register`/`whereis`, the other obvious
+  candidate): stores the IDENTITY types (`RegName` = `ErlPid`/`ErlPort`, NOT a
+  boxed `Term`) and `whereis` mints a FRESH `Term::pid(pid.clone())` per call
+  (table.rs:5288) -- the SAFE store-identity/construct-fresh pattern, no shared
+  box. SAFE by construction.
+- **ETS row data / persistent_term**: `Stored::detach` / `OffHeapTerm::detach`
+  (off-heap ATOMIC). **Module literals**: `with_shared_boxes`. **Atoms**:
+  atomic/immediate. **ETS `name_term`**: an atom. **pg**: runs as OTP `pg.beam`
+  bytecode -- its group state is an Erlang PROCESS heap (process-local `Rc`,
+  crossed only by message-copy), not a Rust shared registry, so it is outside
+  the class entirely.
+
+So across the whole Rust-side shared-Term surface, EVERY holder uses a safe
+pattern (identity+construct-fresh / off-heap detach / with_shared_boxes /
+atomic atom) -- tid_term was the lone site that stored-and-cloned a plain box.
+Combined with the ASan matrix (9/9 clean post-fix), the concurrent-shared-box
+UAF class is closed. The only surface an escript+ASan run cannot reach is
+CROSS-NODE dist (ETF decode delivering terms across a 2+-node boundary); that
+remains the one queued ASan slice (needs a cluster), but note dist inbound
+terms are delivered via the normal message path (mailbox copy), so the same
+identity/detach discipline applies -- a future cluster-ASan run confirms it.
