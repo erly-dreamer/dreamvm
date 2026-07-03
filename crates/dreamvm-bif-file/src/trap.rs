@@ -1,13 +1,19 @@
 //! Shared dirty-I/O trap helper for the prim_file BIFs (NIF-4).
 //!
-//! Every blocking prim_file operation (`sync`, `datasync`, `pread`, `pwrite`,
-//! `seek`, `truncate`, `advise`, `allocate`) offloads its syscall to the tokio
-//! blocking pool and parks the calling process on a trap. Before NIF-4 each of
-//! the four modules that host these ops carried its own copy of a `trap_io`
-//! helper -- three byte-identical (`sync_datasync`, `advise_allocate`,
-//! `pread_pwrite`) plus a fourth (`read_pos`) that had drifted to a synchronous
-//! `block_in_place` variant that never actually trapped. This module unifies all
-//! four onto one [`trap_io_cancellable`].
+//! Two shapes, chosen by op cost:
+//!
+//! - **Long-blocking ops** (`sync`, `datasync`, `advise`, `allocate`, and
+//!   `pread`/`pwrite`) offload to the tokio blocking pool and PARK the process
+//!   on a trap ([`trap_io_cancellable`]) -- freeing the scheduler thread pays
+//!   for the park. `sync_datasync`, `advise_allocate`, and `pread_pwrite` each
+//!   carried a byte-identical `trap_io` helper before NIF-4; this module unifies
+//!   them onto one cancellable helper.
+//! - **Cheap, high-frequency ops** (`read_pos`'s `seek`/`truncate`) run INLINE
+//!   and NEVER park ([`run_io_inline`]). `read_pos` was always inline
+//!   (`block_in_place`); NIF-4 briefly folded it into the parking path, which
+//!   regressed DETS (thousands of small seeks -> per-op trap floor ~100x + a
+//!   mid-operation yield that diverged the on-disk layout from OTP). The inline
+//!   behavior is load-bearing, not drift.
 //!
 //! ## What "cancellable" adds
 //!
@@ -69,7 +75,7 @@ where
     // third into "trap"; the attribution check keeps an off-slot caller (a unit
     // test with a multi-thread runtime but no scheduler to resume the trap)
     // synchronous. See `docs/crates/dreamvm-bif-zstd.md` for the rule.
-    if should_offload() && async_bif::owning_pid_attribution().is_some() {
+    if on_multi_thread_runtime() && async_bif::owning_pid_attribution().is_some() {
         let handle = tokio::runtime::Handle::current();
         let token = CancelToken::new();
         let closure_token = token.clone();
@@ -103,19 +109,47 @@ where
     }
 }
 
-/// Whether a dirty/blocking op should offload to the tokio blocking pool.
+/// Whether we are running under a multi-thread tokio runtime (the daemon).
 ///
-/// True ONLY under a multi-thread runtime (the daemon), where offloading frees
-/// a scheduler thread for other BEAM processes and the pool is actually pumped.
-/// A no-runtime drive (escript / epp) and a current-thread runtime driven by a
-/// manual poll loop (`Vm::run_scheduled`) both run the op inline: a
-/// current-thread drive does not pump the blocking pool, so a `spawn_blocking`
-/// trap would never resolve, and with one thread there is nothing to free.
-/// Shared rule with the `#[bif(schedule="dirty_*")]` macro shim.
-fn should_offload() -> bool {
+/// The gate for BOTH offload decisions:
+/// - [`trap_io_cancellable`] offloads+parks ONLY here (a current-thread drive
+///   does not pump the blocking pool, so a `spawn_blocking` trap would never
+///   resolve, and with one thread there is nothing to free). Shared rule with
+///   the `#[bif(schedule="dirty_*")]` macro shim.
+/// - [`run_io_inline`] uses it to choose `block_in_place` (valid only on a
+///   multi-thread runtime) vs a direct sync call.
+fn on_multi_thread_runtime() -> bool {
     tokio::runtime::Handle::try_current()
         .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
         .unwrap_or(false)
+}
+
+/// Run a CHEAP, high-frequency blocking op INLINE -- never parking the BEAM
+/// process on a trap.
+///
+/// This is the correct shape for `read_pos`'s `seek`/`truncate` (and any op that
+/// fires thousands of times in a tight loop, e.g. DETS random access): parking
+/// each one on a `spawn_blocking` trap would (a) pay the per-op trap floor
+/// ~100x, and (b) YIELD the process mid-operation so file writes interleave
+/// differently from OTP -- diverging the on-disk layout. Only genuinely
+/// long-blocking ops (fsync, copy, sendfile, fadvise/fallocate) earn the park;
+/// those keep using [`trap_io_cancellable`].
+///
+/// On a multi-thread runtime the op runs under `block_in_place` so a slow disk
+/// syscall does not starve the tokio event loop; off it (`Vm::run_scheduled`'s
+/// current-thread drive, or no runtime -- where `block_in_place` would panic)
+/// it runs directly. Either way the result returns via [`NativeOutcome::Return`]
+/// with no trap and no yield.
+pub(crate) fn run_io_inline<F>(op: F) -> Result<NativeOutcome, Exception>
+where
+    F: FnOnce() -> Term,
+{
+    let result = if on_multi_thread_runtime() {
+        tokio::task::block_in_place(op)
+    } else {
+        op()
+    };
+    Ok(NativeOutcome::Return(result))
 }
 
 /// The `{error, closed}` term -- the shape a closed fd / abandoned op yields.

@@ -139,7 +139,11 @@ pub(crate) fn position(fd_term: &Term, location_term: &Term) -> Result<NativeOut
         }
     };
 
-    crate::trap::trap_io_cancellable(move |_token| blocking_seek(&file, seek_from))
+    // Cheap, high-frequency op (DETS does thousands of small random-access
+    // seeks): run INLINE, never park. Parking each seek on a trap would pay the
+    // trap floor ~100x AND yield mid-operation, diverging the on-disk layout
+    // from OTP. See `trap::run_io_inline`.
+    crate::trap::run_io_inline(move || blocking_seek(&file, seek_from))
 }
 
 /// Parse an OTP `Location` into a `rustix::fs::SeekFrom`.
@@ -238,7 +242,8 @@ pub(crate) fn truncate(fd_term: &Term) -> Result<NativeOutcome, Exception> {
         }
     };
 
-    crate::trap::trap_io_cancellable(move |_token| blocking_truncate(&file))
+    // Inline like `seek` -- cheap, and truncate mid-DETS-op must not yield.
+    crate::trap::run_io_inline(move || blocking_truncate(&file))
 }
 
 /// Blocking truncate: seek to get current position, then `ftruncate(2)`.
