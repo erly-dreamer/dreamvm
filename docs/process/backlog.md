@@ -1166,6 +1166,18 @@ Items the design deliberately does NOT own (kept here):
   full crashdump (overwriting the previous) + a stderr line for every
   CAUGHT, recovered BIF panic -- noisy, and it masks real crashes; gate
   the hook so isolated-dispatch catches don't dump.
+- **Proactive sweep: raw process-heap Terms in Rust statics (the arc-A
+  class, third strike prevention -- 2026-07-03).** The trace-config UAF
+  (system_monitor/profile, fixed) was the SECOND missed violator of "any
+  Term in process-independent state must be off-heap-detached + atomic."
+  Candidates seen but not chased: the stdlib `SYSTEM_LOGGER` /
+  `ERROR_LOGGER` / `CPU_TOPOLOGY` `OnceLock<Mutex<Term>>` statics -- their
+  write paths move (no concurrent clone), but a reader cloning out while
+  the setter GCs would dangle under the moving collector. Sweep every
+  `static`-stored `Term` in the workspace against the rule, and add a
+  monitor/profile/logger-ENABLED slice to the periodic arc-A ASan matrix
+  permanently (the compute/serving rigs never set one, which is how the
+  last one hid).
 - **The four event inboxes are unbounded with no backpressure**
   (per-socket delivery mpsc, inet-async inbox, dist inbox, connect
   queue -- all drained per slot). Under a flood each grows without limit
@@ -1341,6 +1353,15 @@ specific v0.6 use case + wire-up location.
   buy nothing. Named here so a cold reader sees the decline.
 
 ## Crate splits
+
+- **`dreamvm-oracle-format` leaf crate (2026-07-03, from the dreamvm-test
+  facade).** `dreamvm-test` reuses `dreamvm-test-harness` for the
+  committed-TOML oracle format, which drags the full committed fixture set
+  into every out-of-tree consumer's dependency graph. Split the
+  parser/assert core (load_oracle / parse_term_notation /
+  assert_matches_oracle / CallResult) into a tiny leaf crate both depend
+  on. Promote when the first out-of-tree consumer exists; noted in
+  `docs/crates/dreamvm-test.md`.
 
 - **`dreamvm-sched` god-object decomposition** (also under
   Substrate). Split into `dreamvm-sched` (run loop), `dreamvm-env`
