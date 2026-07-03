@@ -58,6 +58,7 @@ mod global_host;
 mod handle;
 mod io_host;
 mod net_kernel_host;
+mod supervise;
 mod task;
 
 // ADR 0015 C7: the code_server query host. `install_code_host` is the K-C C-4

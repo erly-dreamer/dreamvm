@@ -168,7 +168,11 @@ impl SupervisedGlobalHost {
             pid: supervisor_pid,
         });
 
-        runtime.spawn(drive(inbound.rx, host_op_tx, query_tx, pid_gen, atom_table));
+        crate::supervise::spawn_supervised(
+            runtime,
+            "global_name_server",
+            drive(inbound.rx, host_op_tx, query_tx, pid_gen, atom_table),
+        );
     }
 }
 

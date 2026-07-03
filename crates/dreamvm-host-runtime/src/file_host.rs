@@ -279,16 +279,20 @@ impl SupervisedFileHost {
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, device_msg_rx) = tokio_unbounded_channel::<(ErlPid, DreamTerm)>();
 
-        runtime.spawn(drive(
-            inbound.rx,
-            device_msg_rx,
-            lifecycle_tx,
-            host_op_tx,
-            pid_gen,
-            atom_table,
-            root,
-            config,
-        ));
+        crate::supervise::spawn_supervised(
+            runtime,
+            "file_server_2",
+            drive(
+                inbound.rx,
+                device_msg_rx,
+                lifecycle_tx,
+                host_op_tx,
+                pid_gen,
+                atom_table,
+                root,
+                config,
+            ),
+        );
 
         FileDeviceDriver::new(supervisor_pid, lifecycle_rx, device_msg_tx)
     }

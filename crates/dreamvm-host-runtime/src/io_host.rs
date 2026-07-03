@@ -220,7 +220,11 @@ impl SupervisedIoHost {
             pid: supervisor_pid,
         });
 
-        runtime.spawn(drive(inbound.rx, host_op_tx, pid_gen, atom_table, sink));
+        crate::supervise::spawn_supervised(
+            runtime,
+            "group_leader",
+            drive(inbound.rx, host_op_tx, pid_gen, atom_table, sink),
+        );
     }
 }
 

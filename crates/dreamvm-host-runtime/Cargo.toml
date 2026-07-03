@@ -77,6 +77,10 @@ erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 # Runtime handle + channels for the async<->sync bridge.
 tokio = { workspace = true }
+# Structured logging: `supervise::spawn_supervised` surfaces a panicked host
+# task via `tracing::error!` (service name + payload) instead of letting it
+# vanish into a dropped JoinHandle.
+tracing = { workspace = true }
 # select_all: the pg host task multiplexes one mailbox per scope registry (the
 # per-scope `PgHost` each owns its own erly mailbox for member MonitorDowns and
 # inbound peer protocol), so the event loop awaits a ready mailbox across the

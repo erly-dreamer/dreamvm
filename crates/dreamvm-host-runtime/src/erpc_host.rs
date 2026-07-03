@@ -184,13 +184,17 @@ impl SupervisedErpcHost {
             query_tx: _,
         } = wiring;
 
-        runtime.spawn(drive(
-            inbound.rx,
-            host_op_tx,
-            pid_gen,
-            atom_table,
-            ErpcHost::build(handler),
-        ));
+        crate::supervise::spawn_supervised(
+            runtime,
+            "erpc",
+            drive(
+                inbound.rx,
+                host_op_tx,
+                pid_gen,
+                atom_table,
+                ErpcHost::build(handler),
+            ),
+        );
     }
 }
 

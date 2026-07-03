@@ -201,7 +201,11 @@ impl SupervisedNetKernelHost {
             net_ticktime,
             longnames,
         };
-        runtime.spawn(drive(inbound.rx, host_op_tx, pid_gen, atom_table, config));
+        crate::supervise::spawn_supervised(
+            runtime,
+            "net_kernel",
+            drive(inbound.rx, host_op_tx, pid_gen, atom_table, config),
+        );
     }
 }
 
@@ -430,15 +434,19 @@ fn spawn_connect_reply(
     let pid_gen = Arc::clone(pid_gen);
     let atom_table = Arc::clone(atom_table);
     let envelope = envelope.clone();
-    tokio::spawn(async move {
-        // A dropped sender (nothing drained the queue -- distribution is not
-        // being served) resolves `false`, so the caller's `gen_server:call`
-        // returns rather than hanging.
-        let connected = orx.await.unwrap_or(false);
-        let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, atom_table);
-        let reply = atom(if connected { "true" } else { "false" });
-        let _ = tx.reply_gen_call(&envelope, reply);
-    });
+    crate::supervise::spawn_supervised(
+        &Handle::current(),
+        "net_kernel_connect_reply",
+        async move {
+            // A dropped sender (nothing drained the queue -- distribution is not
+            // being served) resolves `false`, so the caller's `gen_server:call`
+            // returns rather than hanging.
+            let connected = orx.await.unwrap_or(false);
+            let mut tx = DreamSubstrateTx::new(host_op_tx, pid_gen, atom_table);
+            let reply = atom(if connected { "true" } else { "false" });
+            let _ = tx.reply_gen_call(&envelope, reply);
+        },
+    );
 }
 
 /// Lift a forwarded node-event sentinel term to a [`SubstrateEvent`].

@@ -554,6 +554,22 @@ machinery proven by `dreamvm-node/tests/daemon_spawn_reply_monitor.rs`.
   the pg host into overload; a backpressure policy with no load to validate it
   against would be untested. Folds into the v0.6 cluster-ops hardening pass.
 
+## Host-task panic surfacing
+
+Every host runs its event loop as a tokio task. Those tasks are spawned through
+`supervise::spawn_supervised(runtime, service, fut)`, which owns the task's
+`JoinHandle` in a sibling watcher and, on a panic, logs a structured
+`tracing::error!` with the service name and the panic payload. Before this, each
+site spawned with a bare `runtime.spawn(...)` and dropped the handle, so a
+panicked host task vanished silently -- the task's channels closed and peers saw
+only a closed channel with no reason.
+
+This is deliberately *not* a restart supervisor: the crate ties a host task's
+lifetime to its `RustProcess` (`Supervised*::Drop`), and there is no tokio-side
+restart loop to hook. `spawn_supervised` makes the existing failure signal ("the
+task is gone, its channels closed") *observable* rather than silent; a restart
+policy folds into the same v0.6 cluster-ops hardening pass as backpressure.
+
 ## Dependencies (v0.5)
 
 - `dreamvm-term` (workspace, layer 4) -- `Term`, the `RustProcess::handle_message`

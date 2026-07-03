@@ -138,14 +138,18 @@ impl PgHostHandle {
             Ok::<_, HostRuntimeError>((node, pg))
         })?;
 
-        runtime.spawn(task::run(
-            node,
-            default_scope.clone(),
-            pg,
-            command_rx,
-            event_tx,
-            outbound_tx,
-        ));
+        crate::supervise::spawn_supervised(
+            &runtime,
+            "pg",
+            task::run(
+                node,
+                default_scope.clone(),
+                pg,
+                command_rx,
+                event_tx,
+                outbound_tx,
+            ),
+        );
 
         Ok((
             Self {

@@ -222,7 +222,11 @@ impl SupervisedCodeHost {
             pid: supervisor_pid,
         });
 
-        runtime.spawn(drive(inbound.rx, host_op_tx, pid_gen, atom_table, modules));
+        crate::supervise::spawn_supervised(
+            runtime,
+            "code_server",
+            drive(inbound.rx, host_op_tx, pid_gen, atom_table, modules),
+        );
     }
 }
 

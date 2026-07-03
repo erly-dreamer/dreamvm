@@ -830,3 +830,52 @@ fn host_gone_after_shutdown() {
         "query after shutdown must report HostGone, got {last:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// P2: a panicking supervised host task must die loudly, not silently.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn supervised_host_task_panic_is_reported_not_silent() {
+    // Pre-fix, every host spawned its drive task with a bare `runtime.spawn`
+    // and dropped the JoinHandle, so a panicked task vanished -- peers saw only
+    // a closed channel with no reason. `spawn_supervised` owns the handle and
+    // surfaces the panic. Observe it via the test hook (a tracing subscriber
+    // would not reach the watcher task on another worker thread).
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use crate::supervise::{self, test_hook};
+
+    let runtime = Runtime::new().expect("multi-thread runtime");
+
+    let (tx, rx) = std::sync::mpsc::channel::<(&'static str, String)>();
+    let tx = Mutex::new(Some(tx));
+    test_hook::install(move |panic| {
+        if let Some(tx) = tx.lock().unwrap().take() {
+            let _ = tx.send((panic.service, panic.payload.clone()));
+        }
+    });
+
+    runtime.block_on(async {
+        supervise::spawn_supervised(&tokio::runtime::Handle::current(), "test_service", async {
+            panic!("boom in the host task");
+        });
+    });
+
+    // The watcher awaits the JoinHandle on a runtime worker; give it a bounded
+    // window to observe the panic and fire the hook.
+    let (service, payload) = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a panicked supervised task must be reported within 5s (pre-fix: never)");
+    test_hook::clear();
+
+    assert_eq!(
+        service, "test_service",
+        "the report must carry the service label"
+    );
+    assert!(
+        payload.contains("boom in the host task"),
+        "the report must carry the panic payload; got {payload:?}"
+    );
+}
