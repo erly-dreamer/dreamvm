@@ -325,3 +325,34 @@ steal-off) and this UAF (moving-collector-only, fixed by the atomic tid_term).
 The stall investigation surfaced the UAF, but the steal-off stall fix did NOT
 cover it -- the UAF is shipped UB on any multi-scheduler ETS-heavy workload
 regardless of the serving path, now fixed on the box side.
+
+## arc-A shared-source completeness audit (2026-07-03, post-fix)
+
+Because the tid_term was a MISSED shared source, swept the other cross-thread
+term holders for the same shape (a PLAIN `Term` -- not `OffHeapTerm`/atom --
+held in a process-independent store and `.clone()`d out by concurrent
+schedulers). Result: no additional hole found.
+
+- **ETS registry** (the crate that had the bug): `tid_refs` FIXED (atomic);
+  `ets:all/0`'s `name_term` is always an ATOM (atomic/immediate) so its clone
+  is safe; the ETS-TRANSFER message now carries the fixed atomic tid_term; the
+  `heir` pid is transferred on a single owner-exit event, not concurrently
+  cloned; `compiled_ms` is BORROWED (`.get()`), never cloned-out;
+  `named`/`ref_to_id` hold no boxed Terms. Row DATA already uses
+  `Stored::detach` (off-heap atomic).
+- **persistent_term**: keys `copy_into(off_heap)`, values `OffHeapTerm::detach`
+  -- both atomic by construction.
+- **Module literals**: lowered under `with_shared_boxes` (the original arc-A
+  fix). **Atoms/interned**: atomic/immediate.
+- **io-reply cells** (`Arc<Mutex<Option<Term>>>`): a single-use handoff, Mutex-
+  serialized (no concurrent refcount race).
+
+**Durable completeness mechanism**: a grep audit is suggestive; the GROUND
+TRUTH is ASan under a workload that exercises the source. The tid_term hole was
+invisible to the arc-A validation (four stress rigs, `-S8`) because none hit
+`ets:whereis` concurrently -- the SERVING workload did. Recommendation: run the
+nightly `-Zsanitizer=address` binary under a BROADER matrix (serving +
+ETS-churn + dist + pg), not just the compute stress rigs, as the periodic
+arc-A completeness check. The recipe (DREAM_BIN override so the rig can't
+rebuild over the ASan binary; KEEP_TMP=1; read the daemon's dream.log; the
+steal-on diagnostic to force migration churn) is now proven.
