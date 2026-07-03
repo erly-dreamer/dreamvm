@@ -2094,13 +2094,20 @@ The N=CPU default is shipped. Known residuals (multi-scheduler, K-A):
 - **io-strand / reader-starvation dispatch cliff** under HEAVY N>1 contention:
   the io-reply leg of the migration strand can lose a trailing `io:format` line
   (`dream_mnesia_deep_diff` flaked under full-acceptance load; retry-absorbed by
-  real tests today). A real output-loss-under-load bug at the shipped default;
-  v0.7 / chunk-8 (socket-resource migration) territory.
-- **socket-holder steal-pin scaling ceiling.** 5h pins socket-resource holders
-  NON-stealable (the v0.6-lite mitigation for the socket-migration hazard), so
-  socket-bound work (connection handlers) cannot rebalance across schedulers --
-  a serving-throughput ceiling at N=CPU until full socket-resource migration
-  lands (chunk 8 / v0.7).
+  real tests today). **LIKELY the same root cause as the +S>1 serving stall
+  (2026-07-03): steal migration corrupts cross-scheduler reply delivery.** Now
+  mitigated for the daemon serving path (steal-off), but the underlying
+  migration-delivery seam is the ADR 0022 follow-up. See
+  `docs/perf/experiments/serving-multisched-stall.md`.
+- **serving does not core-scale (updated 2026-07-03).** The old "pin
+  socket-holders non-stealable" mitigation was RELAXED by R6 #32 -- which
+  UNMASKED a correctness disaster: a stolen connection handler severs its
+  scheduler-pinned socket I/O and MISROUTES its gen_call replies (the serving
+  stall), and the churn tripped an ETS tid_term use-after-free -- both found +
+  fixed 2026-07-03. Serving now deliberately runs STEAL-OFF (correct, at the S1
+  dispatch floor). Serving core-scaling returns only when ADR 0022's FIFO-safe
+  migration + socket-follow repairs the delivery seam (the true remaining R6
+  half). `docs/perf/experiments/serving-multisched-stall.md`.
 - **`suspend_process`/`resume_process` of a SIBLING-owned pid: unbuilt** at N>1
   (debugger-only). The cross-scheduler request/reply RESUME primitive now EXISTS
   (built for process_info); these need their own `Suspend`/`Resume` signal+ack

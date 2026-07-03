@@ -48,8 +48,12 @@ Per plan.md C1: `dreamvm-jit-cranelift` (Tier 1, non-specialized).
   unsupported opcodes fall back permanently to the interpreter.
 - `run_or_interpret`: unified entry point that compiles on first call and
   routes to native or interpreter thereafter.
-- `unsafe-jit` Cargo feature gate (default off) per ADR 0009; compilation
-  is always safe, only execution requires the gate.
+- `unsafe-jit` Cargo feature gate, **DEFAULT-ON in the shipped binary as of
+  ADR 0024** (2026-07-03; the evidence gate -- compute multiples, the recursion
+  correctness gate, the acceptance battery green on the JIT binary -- was met).
+  Per ADR 0009 compilation is always safe; only execution requires the gate.
+  The flag now exists for OPT-OUT (`--no-default-features` gives the pure
+  interpreter build).
 - Integration tests: 24 tests -- 17 in `tests/compile_and_run.rs`
   (compilation, fallback, cache invariants, `FunctionNotFound`, the
   Y-register deopt pre-scan, function-slice boundary, module-qualified
@@ -104,9 +108,12 @@ The per-instruction loop is the re-entrant `emit_instrs`, which recurses at a
 `Call { label }` (resolved via a per-module `label -> FunctionIr` reverse map),
 namespaces label blocks by inline-instance id, and turns an inlined callee's
 `Return` into a `jump` to the caller's continuation block. Region formation is
-gated by `region_inlinable` (cycle guard against self/mutual recursion, an
-`S3_INLINE_BUDGET` instruction cap, whole-region rejection on any non-inlinable
-op -- no partial regions). The rejection set (`unsupported_name`, threaded the
+gated by `region_inlinable` (an `S3_INLINE_BUDGET` instruction cap,
+whole-region rejection on any non-inlinable op -- no partial regions). NOTE:
+self/mutual recursion is NO LONGER rejected -- a head on a local recursion SCC
+compiles in RECURSION MODE (`recursion_scc` + `compile_scc`, Shape-1
+unwind-to-interp; see the "recursion" section below); the old cycle-guard-
+rejects-recursion framing is retired. The rejection set (`unsupported_name`, threaded the
 compiler's `bif_table`) also rejects any `Bif1`/`Bif2` whose `BifRef`
 `is_pdict_bif` (`erlang:get/1`, `erase/1`, `get_keys/1`, `put/2`): those are
 served by `dreamvm-interp`'s process-dictionary intercept, which reads the live
@@ -149,9 +156,13 @@ was fixed: the `register_leaf_jit_factory` call moved from `Vm::new` to the
 `docs/perf/status.md`): the JIT is a NET LOSS on the classic microbenches** -- fib
 ~47% SLOWER, sieve ~1.7x, neutral elsewhere. Not a contradiction of the region win:
 fib/factorial RECURSE and sieve LOOPS, so they cannot form a JIT region (loop-free +
-non-recursive only) and fall onto the per-call leaf-via-seam path (the S7 A/B's ~2.4x
-net loss). So the JIT is a NARROW win (loop-free non-recursive hot regions) and a
-net loss on common recursion/loop shapes -- which is why `unsafe-jit` is DEFAULT-OFF.
+non-recursive only). **SUPERSEDED (2026-07-03):** the "narrow win, net loss on
+recursion/loop shapes" framing described the pre-recursion state. The JIT now
+compiles self-tail loops (S3b), general self-recursion AND mutual recursion
+(Shape-1 unwind-to-interp increments 1+2), with Tier-2 fixnum arithmetic +
+comparison + Y-operand fast paths -- fib is 70x -> 19.3x vs OTP, win-or-neutral
+on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
+(`docs/perf/experiments/pgo-release-build.md`).
 
 ### Deferred / next
 
@@ -165,13 +176,19 @@ net loss on common recursion/loop shapes -- which is why `unsafe-jit` is DEFAULT
   frame.fcalls / sub iter_cost / store / brif <=0 -> yield`; `JITFRAME_YIELD` + a
   `LeafJitOutcome::Yielded` seam arm returning `InterpError::Yielded`). ~28% faster
   than interp on a self-tail accumulator loop, fair on a single scheduler, Y-empty
-  fenced. See `docs/perf/experiments/jit-s3b.md`. REMAINING increments: mutual +
-  general (non-tail) recursion via the S3d native-call stack; loop-carried Y frames;
-  `young_alloc_pressure` at the backedge; `iter_cost` reduction parity.
-- **JIT policy fast-follow (cheap).** The `>=2x -> native-call` rule is runtime-
-  suboptimal (inline beats native ~10%); correct policy is inline-when-it-fits +
-  native ONLY as the over-budget/recursion safety valve, with a raised
-  `S3_INLINE_BUDGET` (measure the right value on a multi-hot-function workload).
+  fenced. See `docs/perf/experiments/jit-s3b.md`. **General/mutual recursion NOW
+  LANDED (2026-07-02/03):** the Shape-1 unwind-to-interp deopt (side-table-free:
+  the interp call_stack/y_stack IS the reconstruction target; spill innermost-
+  first, reconstruct outermost-first; burst-clamped native self/SCC calls). Both
+  self (increment 1) and MUTUAL (increment 2, `recursion_scc` + `compile_scc`)
+  are native. `docs/perf/experiments/jit-recursion-deopt.md`. Residual
+  increments: `young_alloc_pressure` at the backedge; loop-carried Y (a proven
+  non-case for tail loops).
+- **JIT inline policy -- LANDED (2026-07-02).** The `>=2x -> native-call` rule
+  was runtime-suboptimal (inline beats native ~10%); the corrected policy
+  (inline-when-it-fits via a pure pre-scan, native ONLY as the over-budget
+  valve) shipped. The raised-`S3_INLINE_BUDGET` half was measured FLAT across a
+  64x sweep on a multi-hot-function rig (`multihot.escript`) -- keep 256.
 - **`CallOnly` (tail) + `CallExt` (cross-module) inlining.** S3a covers non-tail
   local `Call` only.
 

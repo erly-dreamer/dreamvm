@@ -26,13 +26,22 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 > workspace 632/0, real multi-node serving/LiveView acceptance. See ADR 0022's
 > ROOT-CAUSE CORRECTION + `experiments/scheduler-decoupled-delivery.md`.
 >
-> STILL REMAINING (the SERVING half, R6 increments 2-3 below): connection handlers
-> hold sockets bound to the acceptor's scheduler, so they stay SOCKET-PINNED and do
-> NOT migrate -- so serving does not yet core-scale (the flat-+S serving curve is
-> unchanged). Closing it needs socket-resource migration (`scheduler-socket-pin.md`).
-> Also open: steal cadence/cooldown tuning (+S8 regresses vs +S4 on the compute bench
-> -- steal-churn overhead at high scheduler counts). The per-thread dispatch cliff
-> (orthogonal closer) is `docs/crates/dreamvm-interp.md` + `experiments/jit-tier2.md`.
+> STILL REMAINING (the SERVING half): serving does not core-scale, and the
+> reason is now precisely established (2026-07-03). **CORRECTION to the old
+> "handlers stay socket-pinned and do not migrate" framing:** the R6 #32
+> socket-pin relax MADE connection handlers migratable at the process level --
+> and that UNMASKED a correctness disaster: a stolen handler severs its
+> scheduler-pinned socket I/O and MISROUTES its gen_call replies (the +S>1
+> serving stall), and the same churn tripped an ETS tid_term use-after-free.
+> Both found + fixed 2026-07-03 (`experiments/serving-multisched-stall.md`).
+> So serving now deliberately runs STEAL-OFF (a shared-`AtomicBool` gate flipped
+> at the shim->serve handoff; compute/escript keeps steal ON), sitting at the S1
+> dispatch floor. The socket-resource-migration path below (increments 2-3) is
+> the RIGHT closer but it is now understood as the ADR 0022 FIFO-safe-migration +
+> socket-follow seam repair -- serving scale-out returns only when that lands.
+> Also open: steal cadence/cooldown tuning at high +S. The per-thread dispatch
+> cliff (orthogonal closer) is now the DEFAULT-ON JIT (ADR 0024) --
+> `docs/crates/dreamvm-jit-cranelift.md` + `experiments/jit-net-win.md`.
 
 DREAM currently does NOT scale with cores on the serving workload: BEAM
 spawn is local (child runs on the spawning scheduler) and inbound

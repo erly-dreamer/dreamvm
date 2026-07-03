@@ -166,12 +166,20 @@ inlining + scratch-reuse, 1.6-3.7x over interp at realistic head sizes, behind
 comparison guards specialize to native ops, killing the `shim_bif2` wall S3 flagged),
 and the JIT dispatch **net-win** advanced -- the skip-bitmap cut the message-passing
 regression from ~5-7% to ~2%, near-neutral. Message-passing itself is 2.75x faster
-this cycle (trace-gate + pid-keying + arc-A/B term model). **The remaining JIT lever
-is the recursion deopt cliff** (`docs/perf/experiments/jit-recursion-deopt.md`): the
-JIT compiles only leaves, so recursive code (most real Erlang -- e.g. `fib`) runs
-interpreted and gets no win; closing the cliff both extends the compute win to
-recursive code AND is the correctness gate for `unsafe-jit` default-on. See
-`docs/perf/status.md` + `branches.md` + `experiments/jit-net-win.md`.
+this cycle (trace-gate + pid-keying + arc-A/B term model). **UPDATE 2026-07-03:
+the recursion deopt cliff is CLOSED and `unsafe-jit` is DEFAULT-ON (ADR 0024).**
+The JIT now compiles self AND mutual recursion natively (Shape-1 unwind-to-interp
+increments 1+2) plus Tier-2 fixnum arithmetic/comparison/Y-operand fast paths, so
+recursive code -- most real Erlang -- gets the compute win: `fib` is 70x -> 19.3x
+vs OTP. PGO adds another ~11-22%. The shipped binary runs the JIT; the pure
+interpreter is the opt-out. Remaining JIT work is residual (young-alloc backedge,
+further Tier-2 ops) not a cliff. See `docs/perf/status.md` +
+`experiments/jit-recursion-deopt.md` + `experiments/jit-net-win.md`. The other
+open v0.7 scheduler item is R6 SERVING scaling, now gated behind ADR 0022
+FIFO-safe migration (migrating a connection handler corrupts its socket I/O +
+reply delivery -- the +S>1 serving stall + ETS UAF found + fixed 2026-07-03;
+serving runs steal-off for correctness until the seam is repaired,
+`experiments/serving-multisched-stall.md`).
 
 The usable, OTP-faithful milestone (ADR 0020): *you can use it, we
 think it should work, maybe not in production yet, but give it a try

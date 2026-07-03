@@ -44,11 +44,30 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**SESSION 2026-07-02: perf tooling unblocked; message-passing cut 2.75x; the JIT
-default-on question measured + corrected.** `perf`/`hyperfine` now work in-sandbox
-(user-space `task-clock:u`; the "dev box has no perf" blocker is retired --
-`RUSTFLAGS=-Cforce-frame-pointers=yes` + `perf --call-graph fp` is the way to
-attribute hot `Vec::from_iter`, release dwarf too shallow). **24 commits.**
+**SESSION 2026-07-03: `unsafe-jit` is DEFAULT-ON (ADR 0024) + two shipped
+correctness bugs found & fixed.** The v0.7 headline milestone landed: the shipped
+binary runs the type-specializing JIT, with self AND mutual recursion native
+(Shape-1 unwind-to-interp increments 1+2), Tier-2 fixnum arith/comparison/Y-operand
+fast paths, a PGO release recipe (~11-22% on top, beats the old interpreter build
+everywhere measured), and the message-passing residual root-caused + fixed (the
+hook prelude's speculative X-bank growth taxing the per-slot GC rootset).
+Re-measured on final main: **fib 70x -> 19.3x vs OTP** (recursion no longer the
+interpreter floor). Two correctness bugs found by running the first-ever +S
+serving curve: the multi-scheduler serving STALL (steal leaking onto the serving
+path -> misrouted replies; phase-scoped steal-off fix, compute intact) and an ETS
+tid_term USE-AFTER-FREE (a missed arc-A shared source -> shipped UB on any
+multi-scheduler ETS-heavy workload; one-line atomic fix, ASan-validated 5/5 + 9/9
+matrix + analytic proof it was the unique violator). Both validated on the
+acceptance battery (cluster 11/11, liveview_deep 9/9, 0 FAILED). Full trail:
+`docs/perf/experiments/{jit-recursion-deopt,jit-net-win,pgo-release-build,serving-multisched-stall}.md`.
+Remaining v0.7: R6 SERVING scale-out (ADR 0022 FIFO-safe migration -- serving runs
+steal-off for correctness until then), cross-node dist ASan (cluster-gated), the
+fun-closure lazy-detach design (meter landed), BOLT (no package), the zeek MAYBE
+tail.
+
+**PRIOR SESSION 2026-07-02: perf tooling unblocked; message-passing cut 2.75x.**
+`perf`/`hyperfine` now work in-sandbox (user-space `task-clock:u`;
+`RUSTFLAGS=-Cforce-frame-pointers=yes` + `perf --call-graph fp` for attribution).
 
 *Message-passing (pingpong +S1, the exit-criterion class): 4686 -> ~1700ms = 2.75x,
 28x -> 10.4x off OTP.* The wins, all `perf`-attributed: #31 trace-gate `Arc<VmRegistries>`
