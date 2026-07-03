@@ -1844,6 +1844,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-nif"
+version = "0.6.0"
+dependencies = [
+ "dreamvm-error",
+ "dreamvm-term",
+ "erly-symbols",
+]
+
+[[package]]
 name = "dreamvm-node"
 version = "0.6.0"
 dependencies = [

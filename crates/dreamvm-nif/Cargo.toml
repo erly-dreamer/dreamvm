@@ -1,0 +1,15 @@
+[package]
+name = "dreamvm-nif"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The typed conversion layer of DREAM's native (NIF) boundary: FromTerm / IntoTerm plus the scalar and zero-copy borrowing reference impls. The seed of the public NIF-author surface (ADR 0025, NIF-2)."
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+erly-symbols = { workspace = true }
+
+[lints]
+workspace = true

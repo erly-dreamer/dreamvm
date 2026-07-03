@@ -24,6 +24,7 @@ members = [
     "crates/dreamvm-test-epmd",
     "crates/dreamvm-bif-macro",
     "crates/dreamvm-bif-traits",
+    "crates/dreamvm-nif",
     "crates/dreamvm-mailbox",
     "crates/dreamvm-resources",
     "crates/dreamvm-gc",
