@@ -7025,15 +7025,17 @@ async fn drive_scheduler_until_signal(
         //     win WITHOUT it -- the safe lever stands alone.
         // Inert at N=1 (no siblings, no steal state installed).
         //
-        // PLACEMENT-ONLY BRIDGE (ADR 0022): held OFF for v0.6. Steal-on-idle
-        // migrates a process between per-scheduler tables, and the
-        // per-scheduler-inbox delivery transport breaks per-sender-pair message
-        // FIFO across that move (the mnesia contended-transaction wedge under
-        // N>=2, root-caused 2026-06-29). `dreamvm-sched`'s `steal_enabled` now
-        // defaults OFF for the same reason; this explicit `false` keeps the
-        // daemon compute path from re-enabling it (the K-A rationale above stands
-        // for when migration is safe again). Returns to `n > 1` when ADR 0022's
-        // decoupled per-process delivery lands and migration is always FIFO-safe.
+        // SERVING CARVE-OUT (updated 2026-07-03): steal-on-idle is the COMPUTE
+        // default since the R6 decoupled-delivery merge (2026-07-01; the mnesia
+        // wedge bugs are fixed and compute scaling is validated). The SERVING
+        // path alone holds steal OFF: migrating a connection handler severs its
+        // scheduler-pinned socket I/O and misroutes its gen_call replies (the
+        // +S>1 serving stall, root-caused 2026-07-03 --
+        // docs/perf/experiments/serving-multisched-stall.md). This explicit
+        // `false` is the serving mitigation, matched by the shim->serve handoff
+        // flip in `run_erl_shim_flags_scaled`'s reuse path. Serving returns to
+        // steal-on when the migration-delivery seam is repaired (ADR 0022
+        // follow-through: FIFO-safe migration + socket-follow).
         let steal_on = false;
         for s in set_schedulers.iter_mut() {
             s.set_steal_enabled(steal_on);

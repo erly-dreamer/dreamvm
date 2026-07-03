@@ -459,19 +459,18 @@ pub struct Scheduler {
 
     /// Whether the idle-arm steal trigger is allowed to fire (multi-scheduler M2).
     ///
-    /// **Default OFF -- the v0.6 placement-only bridge (ADR 0022).** Steal-on-idle
-    /// process migration moves a process between per-scheduler `ProcessTable`s, and
-    /// the per-scheduler-inbox delivery transport breaks per-sender-pair message
-    /// FIFO across that move (the receiver's inbound messages split across the old
-    /// home's forward-on-miss and the new home's direct route, draining at
-    /// different slot boundaries -- the mnesia contended-transaction wedge under
-    /// N>=2, root-caused 2026-06-29). Until message delivery is decoupled from
-    /// scheduler placement (ADR 0022's decoupled per-process `Inbox` producer),
-    /// migration is unsafe, so it defaults OFF and the runtime distributes load by
-    /// PLACEMENT only (the design's R6 posture). Both migration mechanisms
-    /// (`try_steal_on_idle` pull + `try_push_rebalance` push) gate on this flag, so
-    /// the default disables both on every path that shares it
-    /// (`dream escript`/`run`/`-eval`/the daemon compute path).
+    /// **Default ON since the R6 decoupled-delivery merge (2026-07-01)** -- the
+    /// mnesia-wedge migration-completeness bugs are fixed and compute-parallel
+    /// steal scaling is validated, so `dream escript`/`run`/`-eval` and the
+    /// daemon's shim compute phase steal by default. The ONE carve-out is the
+    /// SERVING path: migrating a connection handler severs its scheduler-pinned
+    /// socket I/O and misroutes its gen_call replies (the +S>1 serving stall,
+    /// root-caused 2026-07-03 --
+    /// `docs/perf/experiments/serving-multisched-stall.md`), so the daemon's
+    /// serve paths flip this OFF (fresh-build sets it false; the shim->serve
+    /// reuse handoff flips the shared gate) until the migration-delivery seam is
+    /// repaired (ADR 0022 follow-through). Both migration mechanisms
+    /// (`try_steal_on_idle` pull + `try_push_rebalance` push) gate on this flag.
     ///
     /// Flipped back to default-ON when ADR 0022's decoupled delivery lands.
     /// [`Self::set_steal_enabled`] still enables it explicitly -- the migration
