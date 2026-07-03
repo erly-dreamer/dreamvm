@@ -63,8 +63,7 @@ fn bench_plus(c: &mut Criterion) {
     group.bench_function("plus_const_x1000", |b| {
         b.iter(|| {
             for _ in 0..ITERS {
-                let _ = bif_table
-                    .dispatch(black_box(plus_ref), black_box(&args));
+                let _ = bif_table.dispatch(black_box(plus_ref), black_box(&args));
             }
         });
     });
@@ -83,8 +82,7 @@ fn bench_byte_size(c: &mut Criterion) {
     group.bench_function("byte_size_binary_x1000", |b| {
         b.iter(|| {
             for _ in 0..ITERS {
-                let _ = bif_table
-                    .dispatch(black_box(bs_ref), black_box(&args));
+                let _ = bif_table.dispatch(black_box(bs_ref), black_box(&args));
             }
         });
     });
@@ -103,8 +101,7 @@ fn bench_length(c: &mut Criterion) {
     group.bench_function("length_lencost_x1000", |b| {
         b.iter(|| {
             for _ in 0..ITERS {
-                let _ = bif_table
-                    .dispatch(black_box(len_ref), black_box(&args));
+                let _ = bif_table.dispatch(black_box(len_ref), black_box(&args));
             }
         });
     });
