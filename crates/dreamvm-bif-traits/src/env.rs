@@ -1,0 +1,148 @@
+//! `Env` -- the native-BIF call context (NIF-1, ADR 0025).
+//!
+//! `Env` is the single handle a native BIF body reaches every privileged VM
+//! effect through: reduction charging, exception recording, self-identity, the
+//! yield check, the cross-process verbs (send / link / monitor / demonitor /
+//! exit), and `apply` (re-entering the dispatch loop for a user fun).
+//!
+//! ## Shape: a zero-cost two-tier forwarder
+//!
+//! `Env` is a plain struct of two references plus a `Pid` over the exact parts
+//! the `#[bif(wants_process = true)]` wrapper already holds -- the executing
+//! `proc: &mut Proc` (the self-directed tier: charge / set_exception /
+//! should_yield / apply) and `ctx: &mut Proc::Ctx<'_>` (the cross-process tier:
+//! the `ProcessTable` the verbs drive). Construction is a field move the
+//! optimizer erases; every method is an `#[inline]` forward to the exact call
+//! the hand-written body already makes, so there is no added indirection,
+//! bounds check, or allocation. A pure BIF that never asks for `Env` gets none
+//! constructed -- the macro selects the fast entry statically.
+//!
+//! ## Why the verbs live on `BifProcess`, not here
+//!
+//! At layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name
+//! its `ProcessTable` or call `.deliver_send`. Only the interpreter (which sets
+//! `Ctx = ProcessBifCtx`) can drive a verb, so each verb is a defaulted
+//! [`BifProcess`] method that takes the `ctx`; `Env` is a thin generic
+//! forwarder that pairs `self.proc` with `self.ctx` in a disjoint split borrow.
+//! `apply` uses the same split (`self.proc.apply_fun(.., Some(&mut *self.ctx))`)
+//! under the two-lifetime signature `Env<'e, 'a>` that dodges the invariant
+//! `&'a mut Ctx<'a>` lifetime trap. This is the shape the `perf/nif1-env-*`
+//! prototype compile-proved; see `docs/perf/experiments/nif-1-env-prototype-
+//! findings.md`.
+//!
+//! ## Ambient term construction (no `heap()` method)
+//!
+//! `Env` deliberately has no `heap()` / builder handle. Term construction is
+//! ambient -- `Term::tuple/cons/binary/reference` take no heap argument (the
+//! per-slot thread-local arena) -- so a body freely interleaves self-directed
+//! charges, cross-process verbs, and term building with no borrow held across
+//! the boundary.
+
+use dreamvm_error::Exception;
+use dreamvm_term::Term;
+use erly_symbols::{Pid, Ref};
+
+use crate::BifProcess;
+
+/// The native-BIF call context. See the module doc for the design.
+///
+/// `'e` is the call-duration borrow of the process + context; `'a` is the
+/// lifetime parameter of `Proc::Ctx<'a>` (the service handles it borrows),
+/// kept distinct from `'e` so the ctx borrow is `&'e mut Ctx<'a>`, never the
+/// invariant `&'a mut Ctx<'a>`.
+pub struct Env<'e, 'a, Proc: BifProcess> {
+    /// Self-directed tier: reduction charging, exception recording, yield
+    /// check, and `apply` re-entry.
+    proc: &'e mut Proc,
+    /// Cross-process tier: the opaque per-call context (`ProcessBifCtx` in the
+    /// interpreter) every privileged verb routes through.
+    ctx: &'e mut Proc::Ctx<'a>,
+    /// The executing process's pid -- the implicit sender / linker / observer
+    /// for the verbs, and the value `self_pid` reports. The
+    /// `wants_process = true` wrapper already holds this as `caller: &Pid`, so
+    /// carrying an owned clone here costs a cheap interned-handle copy.
+    caller: Pid,
+}
+
+impl<'e, 'a, Proc: BifProcess> Env<'e, 'a, Proc> {
+    /// Construct from the exact parts a `wants_process` wrapper already holds.
+    #[inline]
+    pub fn new(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid) -> Self {
+        Env { proc, ctx, caller }
+    }
+
+    // --- self-directed tier ----------------------------------------------
+
+    /// The executing process's pid.
+    #[inline]
+    pub fn self_pid(&self) -> Pid {
+        self.caller.clone()
+    }
+
+    /// Charge `reductions` against the executing process's budget.
+    #[inline]
+    pub fn charge(&mut self, reductions: u32) {
+        self.proc.charge_reductions(reductions);
+    }
+
+    /// Record the exception this BIF raises.
+    #[inline]
+    pub fn set_exception(&mut self, exc: Exception) {
+        self.proc.set_exception(exc);
+    }
+
+    /// Whether the process has exhausted its reduction budget and should yield.
+    #[inline]
+    pub fn should_yield(&self) -> bool {
+        self.proc.should_yield()
+    }
+
+    /// Re-enter the dispatch loop to apply a user fun with `args`. The
+    /// `proc`/`ctx` disjoint split borrow is what makes this type-check.
+    #[inline]
+    pub fn apply(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
+        self.proc.apply_fun(fun_term, args, Some(&mut *self.ctx))
+    }
+
+    // --- cross-process tier ----------------------------------------------
+
+    /// BEAM `!`: deliver `msg` to `to`. Bad target -> `error:badarg`; a dead pid
+    /// succeeds silently.
+    #[inline]
+    pub fn send(&mut self, to: &Term, msg: Term) -> Result<(), Exception> {
+        self.proc.send(&mut *self.ctx, to, msg)
+    }
+
+    /// Link the executing process to `target`. Returns whether a link was
+    /// established.
+    #[inline]
+    pub fn link(&mut self, target: &Pid) -> bool {
+        self.proc.link(&mut *self.ctx, target)
+    }
+
+    /// Remove the link to `target`. Returns whether one existed.
+    #[inline]
+    pub fn unlink(&mut self, target: &Pid) -> bool {
+        self.proc.unlink(&mut *self.ctx, target)
+    }
+
+    /// Monitor `target`, returning the freshly-minted monitor `Ref` (or `None`
+    /// if it cannot be monitored).
+    #[inline]
+    pub fn monitor(&mut self, target: &Pid) -> Option<Ref> {
+        self.proc.monitor(&mut *self.ctx, target)
+    }
+
+    /// Drop the monitor `mref` on `target`; `flush` also removes an
+    /// already-queued `DOWN`. Returns whether a live monitor was removed.
+    #[inline]
+    pub fn demonitor(&mut self, target: &Pid, mref: &Ref, flush: bool) -> bool {
+        self.proc.demonitor(&mut *self.ctx, target, mref, flush)
+    }
+
+    /// Send an exit signal to `target` with `reason` (BEAM `exit/2`).
+    #[inline]
+    pub fn send_exit(&mut self, target: &Pid, reason: Term) {
+        self.proc.send_exit(&mut *self.ctx, target, reason);
+    }
+}

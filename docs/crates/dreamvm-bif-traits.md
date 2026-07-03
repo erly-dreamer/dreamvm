@@ -1,7 +1,7 @@
 # dreamvm-bif-traits
 
 Status: ready
-Milestone: v0.2; v0.4 (P3 apply_fun added to BifProcess trait; F.3 Ctx GAT replaces the BifCtx raw-pointer hatch)
+Milestone: v0.2; v0.4 (P3 apply_fun added to BifProcess trait; F.3 Ctx GAT replaces the BifCtx raw-pointer hatch); v0.7 NIF-1 (the `Env` native-BIF facade + the privileged-verb methods on `BifProcess`)
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -142,6 +142,43 @@ HO BIF dispatch tables (`dreamvm-bif-lists`, `dreamvm-bif-maps`,
 rather than a `dyn BifProcess` + `fn`-pointer registry: a GAT makes
 `BifProcess` non-object-safe, and the interp monomorphizes the dispatch
 at its single call site where the concrete `P` is known.
+
+### `Env` and the NIF-1 privileged verbs (v0.7)
+
+`Env<'e, 'a, Proc: BifProcess>` (`src/env.rs`) is the native-BIF call context
+of the NIF-1 boundary (ADR 0025). It is a plain forwarder over
+`(proc: &'e mut Proc, ctx: &'e mut Proc::Ctx<'a>, caller: Pid)` -- the exact
+parts a `#[bif(wants_process = true)]` wrapper already holds -- and exposes:
+reduction charging (`charge`), exception recording (`set_exception`),
+self-identity (`self_pid`, read from the stored `caller`), the yield check
+(`should_yield`), `apply` (re-enter dispatch for a user fun, the
+`self.proc.apply_fun(.., Some(&mut *self.ctx))` disjoint split borrow), and the
+cross-process verbs `send` / `link` / `unlink` / `monitor` / `demonitor` /
+`send_exit`.
+
+The verbs are DEFAULTED methods ON `BifProcess`, not methods on `Env`, because
+at layer 5 `Proc::Ctx<'a>` is an OPAQUE associated type -- `Env` cannot name its
+`ProcessTable` or call `.deliver_send`. Only `dreamvm-interp` (which sets
+`Ctx = ProcessBifCtx`) can drive a verb; it overrides each one to route through
+`ctx.table` using the process's own `self.pid` as caller. Every verb has a
+default (`Ok(())` / `false` / `None` / no-op) so the ~10 non-interpreter
+`BifProcess` stubs (test mocks, the macro compile-pass fixtures) keep compiling
+untouched. This is the same layering trick as the F.3 GAT: layer 5 names the
+layer-7 effect surface through the trait without a layer inversion. The shape
+was compile-proved on `perf/nif1-env-prototype` (borrow structure + the
+two-lifetime `apply` split) before it shipped here.
+
+Zero-added-cost: `Env` is two references + a `Pid`; `new` is a field move the
+optimizer erases; every method is `#[inline]`. Pure BIFs construct no `Env`
+(the macro selects the fast entry statically). Term construction is ambient (no
+`heap()` method). The whole surface is DORMANT until NIF-2+ consumers build an
+`Env`; the interp routing is covered by the wiring test
+`env_verbs_route_through_process_impl_into_the_table` in `dreamvm-interp`.
+
+`spawn` is deliberately NOT a verb: native-process spawn semantics (MFA vs
+native closure, run-queue fairness) belong to the NativeProcess process-tier
+chunk (substrate change #3 in `docs/perf/experiments/nif-abi.md`), which has no
+NIF-1 consumer and no settled shape -- a spawn verb now would be a costume.
 
 ### Out of scope
 

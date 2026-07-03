@@ -11,7 +11,10 @@
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
-use erly_symbols::Atom;
+use erly_symbols::{Atom, Pid, Ref};
+
+mod env;
+pub use env::Env;
 
 /// A per-Scheduler view of the loaded-module export table queried by
 /// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
@@ -162,6 +165,87 @@ pub trait BifProcess {
     fn apply_fun_requested_halt(&self, _ctx: Option<&Self::Ctx<'_>>) -> bool {
         false
     }
+
+    // -- NIF-1 privileged verbs -------------------------------------------
+    //
+    // The cross-process effects a native BIF reaches through [`Env`]. They are
+    // trait methods (not [`Env`] methods) because at layer 5 `Self::Ctx<'_>` is
+    // OPAQUE -- only the interpreter, which sets `Ctx = ProcessBifCtx`, can name
+    // its `ProcessTable` and drive the verb. `Env` is a thin generic forwarder
+    // over `(&mut Proc, &mut Proc::Ctx, caller_pid)`; each verb here takes the
+    // `ctx` (the cross-process tier) and uses the implementor's own identity as
+    // the caller. Every verb has a default so the ~10 non-interpreter
+    // `BifProcess` stubs (test mocks, macro compile-pass fixtures) keep
+    // compiling untouched; `ProcessImpl<P>` overrides them with the real
+    // `ProcessTable` routing. All are dormant until NIF-2+ consumers arrive.
+
+    /// The executing process's own pid. `Env::self_pid` reads the caller pid it
+    /// was constructed with rather than this method; the default here fabricates
+    /// nothing and is never reached through `Env`.
+    ///
+    /// Reserved for a future direct-on-trait call; the default panics because a
+    /// stub has no identity to report.
+    fn self_pid(&self) -> Pid {
+        unimplemented!("BifProcess::self_pid has no identity on a stub process")
+    }
+
+    /// Whether the process has exhausted its reduction budget and should yield
+    /// after this BIF. `ProcessImpl<P>` answers from its scheduling policy over
+    /// the live `fcalls` counter; stubs never yield.
+    fn should_yield(&self) -> bool {
+        false
+    }
+
+    /// BEAM `!`: deliver `msg` to `to`. A structurally invalid target is
+    /// `error:badarg`; sending to a dead pid succeeds silently (BEAM has no
+    /// liveness error on send). Default no-op-ok for stubs.
+    fn send(&mut self, _ctx: &mut Self::Ctx<'_>, _to: &Term, _msg: Term) -> Result<(), Exception> {
+        Ok(())
+    }
+
+    /// Link the executing process to `target` (bidirectional). Returns whether a
+    /// link was established (`false` if the target is gone). Default `false`.
+    fn link(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid) -> bool {
+        false
+    }
+
+    /// Remove the link to `target`. Returns whether a link existed. Default
+    /// `false`.
+    fn unlink(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid) -> bool {
+        false
+    }
+
+    /// Monitor `target`, minting a fresh monitor reference. Returns the minted
+    /// `Ref` (`None` if the target cannot be monitored). The two-pid table cliff
+    /// stays inside the implementor's `ProcessTable::monitor`; the verb never
+    /// exposes a `&mut Process` handle. Default `None`.
+    fn monitor(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid) -> Option<Ref> {
+        None
+    }
+
+    /// Drop the monitor identified by `mref` on `target`. When `flush` is set,
+    /// any already-queued `DOWN` for it is removed from the mailbox. Returns
+    /// whether a live monitor was removed. Default `false`.
+    fn demonitor(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _target: &Pid,
+        _mref: &Ref,
+        _flush: bool,
+    ) -> bool {
+        false
+    }
+
+    /// Send an exit signal to `target` with `reason` (BEAM `exit/2`). Default
+    /// no-op.
+    fn send_exit(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid, _reason: Term) {}
+
+    // NOTE: `spawn` is intentionally NOT a verb here. Native-process spawn
+    // semantics (MFA vs native closure, the run-queue-fairness question) are
+    // owned by the NativeProcess process-tier chunk (substrate change #3 in
+    // `docs/perf/experiments/nif-abi.md`), which has no NIF-1 consumer and no
+    // settled shape. Adding a spawn verb now would be a costume; it lands with
+    // its forcing consumer.
 
     /// Set up a closure for asynchronous trap+resume dispatch (#54 chunks 4-5).
     ///
