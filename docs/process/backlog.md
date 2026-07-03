@@ -263,13 +263,44 @@ migration, DEFAULT ON), what REMAINS is the SERVING half -- [[scheduler-socket-p
 > cross-scheduler send. The entries below are the residuals the runtime
 > buildout did not close.
 
-- **Time-warp modes: verify what the timer epoch models (2026-07-03).**
-  OTP's `+C multi_time_warp` / monotonic-offset events
-  (`erlang:monitor(time_offset, ...)`, `time_offset/0` changes) have no
-  known DREAM coverage; the single time epoch may or may not model offset
-  changes. Survey the surface (what does `time_offset/0` return, does the
-  monitor fire), then either document the supported mode honestly or
-  design the gap. Interacts with any future virtual-clock/simulation work.
+- **Time-warp modes: observable time surface MATCHES OTP; the only gap is
+  `+C` mode selection (surveyed 2026-07-03, pinned OTP 29.0.1).** DREAM
+  models a fixed monotonic epoch (`std::time::Instant` via
+  `dreamvm-timer`) plus a boot-captured system offset, and reports the
+  `multi_time_warp` family of keys honestly. Verified DREAM == OTP 29.0.1
+  byte-for-byte (differential escript) on every observable time surface:
+  `system_info(time_warp_mode)` = `multi_time_warp` (OTP 29's default --
+  `erl_init.c::set_default_time_adj`, cited in
+  `dreamvm-interp/src/dispatch/runtime_system_info.rs:794`);
+  `system_info(time_offset)` = `volatile`; `system_info(time_correction)`
+  = `true`; `time_offset/0` returns an integer and the invariant
+  `system_time == monotonic_time + time_offset` holds;
+  `monitor(time_offset, clock_service)` returns a real ref
+  (`process.rs:3401`) and `demonitor([flush])` works. The offset never
+  actually changes (fixed at boot), so no `{'CHANGE',Ref,time_offset,
+  clock_service,_}` message ever fires -- but OTP's default node does not
+  fire one within an observation window either (only a real OS-clock step
+  moves it), so this is not observable in practice.
+  The one real divergence is the **`+C Mode` emulator flag**: OTP honours
+  it (`erl +C no_time_warp` -> `system_info(time_warp_mode)` = `no_time_
+  warp`), whereas DREAM classifies `+C` as `RaiseNotYet`
+  (`dreamvm-cli/src/daemon_cmd.rs:781`) -> WARN-and-ignore in normal mode,
+  hard-error under `DREAM_STRICT_VM_FLAGS=1`, and *always* reports
+  `multi_time_warp` regardless of the requested mode. So `+C
+  multi_time_warp` coincidentally matches (DREAM already claims that mode)
+  but `+C no_time_warp` / `+C single_time_warp` diverge: OTP switches the
+  reported mode + tightens the monotonic-time/offset guarantees, DREAM
+  ignores the request. Deeper honesty note: DREAM claims `multi_time_warp`
+  (offset MAY change, monitor MAY fire) while behaving like `no_time_warp`
+  (offset never moves) -- acceptable for a drop-in (OTP's offset also
+  rarely moves) but the residual to close if virtual-clock/simulation work
+  ever lands. Sizing (small): either (a) honour `+C no_time_warp`/
+  `single_time_warp` by making `time_warp_mode`/`time_offset`/
+  `tolerant_timeofday` reads reflect the requested mode, or (b) if the
+  fixed-offset model is deemed the permanent supported mode, document that
+  DREAM is effectively a no-warp-behaviour node that reports the OTP-
+  default mode label, and decide whether `+C <non-multi>` should error
+  loudly instead of being silently ignored. NOT blocking; low priority.
 - **(low-priority cleanliness) Boot-driver "retry on Drained" special-case
   accretion.** The synchronous boot driver (`-s`/`-run`/`-eval`/escript,
   `boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external
@@ -470,13 +501,55 @@ remaining work items.
 
 ## Process model + signals
 
-- **EEP-76 priority messages (OTP 28): verify coverage, then design if
-  uncovered (2026-07-03).** The unified Inbox's high-priority lane carries
-  kill signals only; user-level priority messages
-  (`process_flag(priority_messages, true)` + priority markers on send) are
-  a receive-semantics surface the inbox reshape predates. Check what OTP 28
-  actually ships and whether any differential coverage exists; if DREAM is
-  silent here it is a parity gap on a shipped OTP feature.
+- **EEP-76 priority messages (OTP 28): REAL GAP -- surface partly present,
+  semantics absent (surveyed 2026-07-03, pinned OTP 29.0.1).** DREAM
+  accepts the enabling *options* but implements none of the priority
+  *semantics*, and rejects/mis-validates parts of the send surface.
+  Note the survey corrected the entry's own framing: there is **no**
+  `process_flag(priority_messages, true)` in OTP -- grep of
+  `erts/preloaded/src/erlang.erl` + the whole tree finds no such flag.
+  Priority reception is enabled only per-relationship via a *priority
+  alias* (`alias([priority])`), a *priority link* (`link(P,[priority])`),
+  or a *priority monitor* (`monitor(process,P,[priority])`); a message is
+  sent *as* priority only via `erlang:send(Dest,Msg,[priority])` or
+  `erlang:exit_signal(Dest,Reason,[priority])` (not via `!`, which is
+  always ordinary -- verified: sending `!` to a priority alias is a normal
+  message). Semantics: every priority message/signal is received ahead of
+  *all* ordinary ones regardless of arrival order
+  (`erts/emulator/test/signal_SUITE.erl:priority_messages_order` expected
+  list -- prio group first in send order, then the ordinary group).
+  Verified DREAM vs OTP 29.0.1 divergences (differential escripts):
+  1. `erlang:send/3` with `[priority]` -> **badarg** in DREAM (OTP: `ok`).
+     Root: `parse_send_opts` (`dreamvm-bif-erlang/src/process.rs:1152`)
+     whitelists only `noconnect`/`nosuspend` and badargs anything else --
+     it predates the OTP-28 `priority` option.
+  2. `process_info(P, priority_messages)` -> hardcoded `{_, false}`
+     (`process.rs:5632`). OTP returns `true` once the process has any
+     priority-reception enabler active (verified: `true` immediately after
+     `alias([priority])` on self; OTP src `erl_bif_info.c:2320`
+     `FS_PRIO_MQ`).
+  3. Priority *receive ordering* unimplemented: the unified Inbox
+     high-priority lane carries kill signals only, so priority messages
+     (once sendable) would land FIFO. No priority queue in the mailbox.
+  4. `erlang:exit_signal/3` exists (`process.rs:9763`) and returns `true`,
+     but does **not validate its option list** -- `[bogus]` returns `true`
+     where OTP badargs; the `[priority]` effect is inert.
+  5. `erlang:exit/3` (the deprecated OTP-28 options form) is **undef** in
+     DREAM (OTP: `true`).
+  6. `alias([priority])` / `link(P,[priority])` / `monitor(process,P,
+     [priority])` are surface-accepted (correct: no badarg, ref/`true`
+     returned) but semantically inert -- no reception is enabled.
+  Sizing (medium, receive-semantics surface): a priority lane in the
+  process mailbox scanned before the ordinary queue on every `receive`;
+  enable-state tracking (per link/monitor/alias) surfaced through
+  `process_info(priority_messages)`; `parse_send_opts` + `exit_signal/3`
+  option plumbing to route `[priority]` sends/signals into the lane; add
+  `exit/3`; priority-alias exit-signal routing. Distribution carries a
+  hopefull-encoded priority marker (`signal_SUITE:priority_messages_
+  hopefull_encoding` / `..._old_nodes`) -- a follow-on wire leg. OTP's own
+  docs flag priority messages as "very seldom needed," so this is a niche
+  but genuine parity gap on the pinned reference; not blocking, but not
+  covered.
 - **Module-loaded `error_handler` dispatch fallback** needs more empirical coverage
   of Elixir's `Kernel.ErrorHandler` path (`process_flag(error_handler)` itself is
   wired).
