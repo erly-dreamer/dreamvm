@@ -1,0 +1,48 @@
+# Differential oracle for the `factorial` fixture's `fact/1`, in the base
+# `OracleFile` shape (dreamvm-test-harness): a `[provenance]` block plus
+# `[[entries]]`, each carrying `args` and an `expected_value` in term notation.
+#
+# AUTHORED (not machine-generated): `factorial:fact/1` is pure integer
+# arithmetic with no OTP-state dependency, so its values are ground truth --
+# n! is the same on OTP 29.0.1 and DREAM by construction. These are the same
+# values the harness's own in-crate oracle test pins (fact_0 / fact_1 /
+# fact_20). This file exists to exercise `dreamvm_test::replay_oracle`'s
+# reuse wiring end to end -- it is a mechanism demonstration for out-of-tree
+# consumers, not a differential proof of a stateful surface.
+#
+# If DREAM ever diverges here, fix DREAM, not the value (ADR 0008).
+
+[provenance]
+otp_version = "29.0.1"
+generated_at = "2026-07-03T00:00:00Z"
+xtask_command = "authored: deterministic factorial sequence (fact/1 is pure arithmetic)"
+
+[[entries]]
+name = "fact_0"
+args = ["0"]
+expected_value = "1"
+
+[[entries]]
+name = "fact_1"
+args = ["1"]
+expected_value = "1"
+
+[[entries]]
+name = "fact_5"
+args = ["5"]
+expected_value = "120"
+
+[[entries]]
+name = "fact_10"
+args = ["10"]
+expected_value = "3628800"
+
+[[entries]]
+name = "fact_13"
+args = ["13"]
+expected_value = "6227020800"
+
+[[entries]]
+name = "fact_20"
+args = ["20"]
+expected_value = "2432902008176640000"

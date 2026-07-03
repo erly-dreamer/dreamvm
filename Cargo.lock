@@ -2017,6 +2017,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dreamvm-test"
+version = "0.6.0"
+dependencies = [
+ "dreamvm",
+ "dreamvm-code-server",
+ "dreamvm-test-fixtures",
+ "dreamvm-test-harness",
+ "thiserror",
+]
+
+[[package]]
 name = "dreamvm-test-epmd"
 version = "0.6.0"
 dependencies = [

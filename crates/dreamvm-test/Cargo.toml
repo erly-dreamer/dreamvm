@@ -1,0 +1,25 @@
+[package]
+name = "dreamvm-test"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Public embedded-VM test facade: boot a headless DREAM VM, apply an MFA, replay a committed differential oracle -- the out-of-tree test story for native crates"
+
+[dependencies]
+dreamvm = { path = "../dreamvm" }
+dreamvm-code-server = { path = "../dreamvm-code-server" }
+# Single source of truth for the committed-oracle format + assertion
+# primitives (parse_term_notation / OracleFile / assert_matches_oracle).
+# Reused, never forked (ADR 0008). See the scope doc's Open questions for
+# the follow-on that would split the parser into a leaf crate so this
+# normal dependency stops dragging the fixture set into consumer graphs.
+dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+# Committed .beam bytes (factorial) for the crate's own integration test.
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+
+[lints]
+workspace = true
