@@ -54,32 +54,32 @@ decision, boundary contracts, sequencing, bench gates) --
 `docs/perf/experiments/nif-abi.md` is the track home; the NIF-0 ADR is the
 first chunk.
 
-Execution sequence:
+Execution sequence (updated 2026-07-03 after the first lane batch):
 
-1. **Migration-churn arena UAF triage** -- pre-pivot correctness debt (the
-   ~3PB-abort follower from the serving-stall session; the ASan recipe is
-   proven: DREAM_BIN override + KEEP_TMP + steal-on diag). Confirm whether it
-   reproduces under the shipped default (steal-on compute); fix if small,
-   else a backlog entry with the repro attached.
-2. **Native panic fixes P1+P2** -- present-day production hazards: a
-   `RustProcess::handle_message` panic unwinds into the scheduler and KILLS
-   THE VM (no catch at the drive); a panicking tokio host task dies SILENTLY
-   (JoinHandles dropped, no is_panic handling). Small fixes; NIF-1 builds on
-   the same seams. (P3-P7 land with their owning chunks -- see
-   `nif-abi.md` + backlog `## Other resilience`.)
-3. **NIF-0** -- adopt the boundary ADR (B-spine; general C `erl_nif` compat
-   permanently out of scope; curated shim trigger-gated; NIF-package
-   interception promoted to registry data; dispatch precedence baked at
-   table-construction time; rustler = port guide). Verify factual claims
-   against source on lift.
-4. **NIF-1** -- `Env` + `NativeOutcome` + inventory registrations + the
-   `wake_eligible()` consolidation + `AwaitMailbox` named-not-built. The Env
-   borrow prototype and bench B1 (fast-entry regression) are the acceptance
-   gates. Details + the substrate-change list: `nif-abi.md`.
-5. **NIF-2/3/4** (conversion traits + the `dreamvm-test` facade; resources
-   round two; dirty_cpu cancel discipline), then **NIF-5 = zstd**, then a
-   crypto streaming surface. esock stays consumer-gated (out of the first
-   wave).
+1. DONE -- **UAF triage**: the migration-churn UAF does NOT reproduce (it
+   was the tid_term bug; 22/22 ASan clean under shipped defaults) AND the
+   arc-A lens found + fixed a NEW shipped UAF (system_monitor/profile opts
+   stored in process-independent statics without off-heap detach). The
+   "unique violator" completeness claim is falsified TWICE now --
+   proactive Term-in-static sweep queued in backlog `## Other resilience`.
+2. DONE -- **P1+P2 panic fixes**: RustProcess panics contained as
+   `rust_panic` abnormal exits (VM survives); host-task panics surfaced via
+   `spawn_supervised` (all 8 spawn sites). P3-P7 land with their owning
+   chunks.
+3. DONE -- **NIF-0**: ADR 0025 adopted. Also done in parallel: the NIF-1
+   de-risking prototype (zero-cost Env CONFIRMED; layer-5 generic
+   refinement; 18-site wake inventory; B1 bench skeleton -- all on
+   `perf/nif1-env-prototype`) and the `dreamvm-test` facade (merged).
+4. **NIF-1 (IN FLIGHT)** -- `Env` + `NativeOutcome` + inventory
+   registrations + the `wake_eligible()` consolidation + `AwaitMailbox`
+   named-not-built. Lifts the prototype branch; the B1 fast-entry bench on
+   a quiet box is the merge gate. Details + the substrate-change list:
+   `nif-abi.md`.
+5. **NIF-2/3/4** (conversion traits; resources round two; dirty_cpu cancel
+   discipline), then **NIF-5 = zstd**, then a crypto streaming surface.
+   esock stays consumer-gated (out of the first wave). Parallel fillers
+   while NIF-1 builds: the known-limitations freshness sweep + the
+   EEP-76/time-warp parity surveys (both queued in backlog, 2026-07-03).
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast

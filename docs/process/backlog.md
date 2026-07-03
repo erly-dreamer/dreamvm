@@ -1457,6 +1457,26 @@ could not touch); each carries its OTP citation, fix location, and decision inli
 
 ### Cleanups / low
 
+- **Unpicked-branch review (2026-07-03 audit residue).** The branch audit
+  deleted 93 verifiably-merged local branches (both repos); these survivors
+  hold commits NOT patch-present on main and need a per-branch decision.
+  HOLD (work for OPEN backlog items): `preserved/livedashboard-os-data-smoke`
+  (worklist #18), `worktree-agent-af354a85...` (rpc/erpc GL io-redirection
+  differential -- worklist #5), `worktree-agent-abc9e8f6...` (logger
+  rotation/OLP -- worklist #49), `probe/ssh-handshake-blockers` (the open ssh
+  reader-starvation residual). VERIFY-THEN-DROP (likely landed reworked):
+  `wip-batch-decode-monitor-udp-code` (decode_packet was rewritten),
+  `worktree-agent-a7a054d3...` (erpc+io daemon hosts -- shipped),
+  `worktree-agent-af5485e3...` (KA-0/KA-1 -- K-A shipped),
+  `worktree-agent-aa469d10...` (D9+D1 sweep fixes),
+  `worktree-agent-a5d3ddcd...` (io_reply error propagation),
+  `fix/erpc-multicall-noconn`, `experimental/phase6.3-thread-split`
+  (superseded by ADR 0014?). erly: `perf-dist-small-msg-zerocopy` (a real
+  unmeasured perf lever -- consider promoting to investigate-later instead
+  of dropping), `worktree-agent-a65ba6bd...` (scope-doc sync, trivial).
+  Remote calls for Daniel: erly `origin/lila/wishlist-changes` (merged) +
+  `origin/lila/unknown` (fully picked) are remote-deletion candidates;
+  zeek's remotes have unpicked commits -- keep.
 - **`docs/known-limitations.md` freshness sweep (2026-07-03).** The
   flat prim_buffer contradiction is fixed (the doc said MISSING; the
   compat matrix + `dreamvm-bif-erlang` scope doc + source document a
