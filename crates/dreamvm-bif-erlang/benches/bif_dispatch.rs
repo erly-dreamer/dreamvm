@@ -3,9 +3,9 @@
 // Three workloads:
 //
 //   add_tight   -- `erlang:+/2` called in a tight loop via BifTable::dispatch.
-//                  Measures the hand-written v0.1 BIF path. B3 will rewrite
-//                  this onto the #[bif] macro; this benchmark detects any
-//                  regression or improvement from that rewrite.
+//                  Measures the `#[bif]`-macro dispatch path (the canonical BIF
+//                  surface since v0.2); this benchmark detects any regression
+//                  in that path.
 //
 //   mul_tight   -- `erlang:*/2` called in a tight loop. Arith BIFs share the
 //                  same dispatch path; this confirms +/2 is not a special case.
@@ -20,7 +20,7 @@
 // Performance budget (from `docs/crates/dreamvm-bif-erlang.md`):
 //   Arith BIF dispatch: O(10 ns) per call at v0.2 baseline.
 //   Lookup: O(100 ns) per call (HashMap with owned-String keys; acceptable
-//   at v0.1; B3 rewrite to static str keys may improve this).
+//   at v0.1; a future rewrite to static str keys may improve this).
 
 #![allow(missing_docs)]
 
