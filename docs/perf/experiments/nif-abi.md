@@ -118,9 +118,22 @@ The track:
   `NativeOutcome` (production interp/JIT); the test-only per-crate
   `BifTable::dispatch` methods wrap it back to `Result<NativeOutcome, Exception>`.
   The fast pool wrapper (`bif_X_bif`) keeps today's codegen byte-identical for
-  pure BIFs (B1 met by construction) and is not emitted for trapping/HO BIFs
-  (killing the panic arms). Gates: build+clippy clean, unsafe-jit equivalence
-  48/48, full `cargo test --workspace` green.
+  pure BIFs and is not emitted for trapping/HO BIFs (killing the panic arms).
+  Gates: build+clippy clean, unsafe-jit equivalence 48/48, full
+  `cargo test --workspace` green.
+  **B1 measured, not just argued** (whole-binary interleaved A/B,
+  interp-only builds, old=pre-fold main vs new, N=11-15/workload): fib(32)
+  median **-3.3%**, sieve(50k) **-1.3%** -- the op_bif/op_gc_bif arms that
+  changed are FASTER (each dispatch match collapsed 2-level
+  Result+BifReturn -> 1-level NativeOutcome). pingpong 400K read
+  +0.3% min / ~+1.0% median across 3 passes on a not-fully-quiet box
+  (min<->median gaps 1.3-2.0%, one 6-min transient); the one changed path it
+  exercises (`self/0` via ProcessBifTable dispatch) was DISASSEMBLY-VERIFIED
+  strictly simpler (lost a match level; `AwaitMailbox` is uninhabited = no
+  arm; `Except` is the cold raise arm), so the residual median delta is
+  whole-binary layout jitter (the documented pingpong ~1% band), not B logic.
+  Verdict method: mechanism ruled out by code comparison, not by re-running
+  the bench until it agreed.
 - **NIF-1 REMAINING (follow-on lanes off deliverable B)**:
   - **C registration unification**: fold the hand-wired `PROCESS_BIF_REGISTRY`
     into the inventory path with boot-time collision errors; make the dispatch
