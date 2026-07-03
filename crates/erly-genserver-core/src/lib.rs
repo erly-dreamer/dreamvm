@@ -22,6 +22,11 @@
 //! - [`apply_outcome`] -- performs reply I/O via the substrate seam and
 //!   reports loop continuation. Generic over `St` (not a callback trait) so
 //!   both runtimes call it.
+//! - [`Timeout`] + [`TimeoutTimer`] -- the receive-timeout leg (OTP's
+//!   `{noreply, State, Timeout}` / `{reply, Reply, State, Timeout}` / `{ok,
+//!   State, Timeout}`), expressed over the substrate `start_timer` /
+//!   `cancel_timer` ops. A drive loop threads each inbound event through
+//!   [`TimeoutTimer::intercept`] and arms what the applied outcome requested.
 //!
 //! Layer 8 per `crates/xtask/src/main.rs::layer_map`. Depends only on
 //! `erly-node-substrate` (6), `erly-symbols` (1), `erly-etf` (2). See
@@ -33,6 +38,7 @@
 mod callback;
 mod dispatch;
 mod error;
+mod timeout;
 
 pub use callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
 pub use dispatch::{
@@ -41,6 +47,7 @@ pub use dispatch::{
     outcome_from_sys_reply, spawn_genserver,
 };
 pub use error::GenServerError;
+pub use timeout::{Timeout, TimeoutTimer, TimerVerdict};
 
 // Re-export `SystemMessage` so consumers implementing `GenServer::handle_sys`
 // can name the parameter type without taking a direct dep on

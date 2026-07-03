@@ -18,8 +18,11 @@ use std::time::Duration;
 
 use erly_node_blocking::{Mailbox, MailboxError, Node, NodeEvent, node_down_reason_term};
 use erly_node_substrate::SubstrateEvent;
+use erly_symbols::Pid;
 
-use erly_genserver_core::{ApplyResult, GenServer, apply_outcome, dispatch_event};
+use erly_genserver_core::{
+    ApplyResult, GenServer, Timeout, TimeoutTimer, TimerVerdict, apply_outcome, dispatch_event,
+};
 
 /// How long each poll+recv slice runs in the drive loop.
 ///
@@ -48,11 +51,37 @@ const POLL_SLICE: Duration = Duration::from_millis(10);
 ///
 /// - `node`: the concrete `Node` used to drive I/O and send gen_call / sys
 ///   replies. Must be on the same thread as the `Node` owner.
-/// - `mailbox`: the hosted pid's mailbox from [`spawn_genserver`](crate::spawn_genserver).
+/// - `pid`: the hosted pid from [`spawn_genserver`](crate::spawn_genserver) --
+///   the receive-timeout is armed to (and cancelled by) this pid.
+/// - `mailbox`: the hosted pid's mailbox.
 /// - `state`: the initial state produced by the caller's `G::init`.
+/// - `init_timeout`: the timeout from [`GenServer::init_timeout`] (OTP's `{ok,
+///   State, Timeout}`), armed before the first mailbox wait.
+///
+/// # Receive-timeout
+///
+/// Each inbound mailbox event is threaded through
+/// [`TimeoutTimer::intercept`](erly_genserver_core::TimeoutTimer) before
+/// dispatch (recognising this server's own timer fire, dropping a stale one, and
+/// cancelling a pending timeout on any other message), and the applied outcome's
+/// [`ApplyResult::ContinueTimeout`] arms the next one. **`erly-node-blocking`'s
+/// `Node` hosts no timer engine**, so any timeout return (init or callback)
+/// panics loud at the arm rather than being silently dropped -- the
+/// receive-timeout leg is usable only on a timer-hosting substrate (DREAM's
+/// wheel), which drives its own loop over the same core primitives.
 ///
 /// Returns when a `Stop` callback variant fires or the mailbox is killed.
-pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut state: G::State) {
+pub fn run_drive_loop<G: GenServer>(
+    node: &mut Node,
+    pid: Pid,
+    mailbox: &mut Mailbox,
+    mut state: G::State,
+    init_timeout: Timeout,
+) {
+    let mut timer = TimeoutTimer::new();
+    if let Timeout::After { after_ms } = init_timeout {
+        timer.arm(node, &pid, after_ms);
+    }
     loop {
         // Drive I/O first so peer-connect/disconnect events reach the
         // gen_server before the mailbox slice begins. Without this step,
@@ -61,6 +90,15 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
         for event in node.poll(POLL_SLICE) {
             match handle_node_event::<G>(node, state, event) {
                 ApplyResult::Continue(next) => state = next,
+                ApplyResult::ContinueTimeout {
+                    state: next,
+                    after_ms,
+                } => {
+                    // A node-event callback returned a timeout. On `Node` (no
+                    // wheel) this arm panics loud, same as the mailbox path.
+                    timer.arm(node, &pid, after_ms);
+                    state = next;
+                }
                 ApplyResult::Stop { reason, state } => {
                     G::terminate(reason, state);
                     return;
@@ -89,9 +127,24 @@ pub fn run_drive_loop<G: GenServer>(node: &mut Node, mailbox: &mut Mailbox, mut 
             }
             Ok(None) => continue,
             Ok(Some(event)) => {
-                let outcome = dispatch_event::<G>(SubstrateEvent::from(event), state);
+                // Arbitrate the event against the pending receive-timeout: a
+                // stale timer fire is dropped, this server's live fire becomes
+                // the synthesised `timeout` info message, and any other message
+                // cancels a pending timeout (OTP decode_msg, gen_server.erl:2373-2388).
+                let event = match timer.intercept(node, &pid, SubstrateEvent::from(event)) {
+                    TimerVerdict::Stale => continue,
+                    TimerVerdict::Deliver(event) => *event,
+                };
+                let outcome = dispatch_event::<G>(event, state);
                 match apply_outcome::<G::State, Node>(node, outcome) {
                     ApplyResult::Continue(next) => state = next,
+                    ApplyResult::ContinueTimeout {
+                        state: next,
+                        after_ms,
+                    } => {
+                        timer.arm(node, &pid, after_ms);
+                        state = next;
+                    }
                     ApplyResult::Stop { reason, state } => {
                         G::terminate(reason, state);
                         return;

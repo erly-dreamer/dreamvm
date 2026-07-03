@@ -5,8 +5,8 @@ use std::future::Future;
 use erly_etf::Term;
 use erly_genserver_core::{
     ApplyResult, CallReply, CastReply, Dispatch, GenServerError, InfoReply, Outcome, SysReply,
-    apply_outcome, classify, outcome_from_call_reply, outcome_from_cast_reply,
-    outcome_from_info_reply, outcome_from_sys_reply,
+    Timeout, TimeoutTimer, TimerVerdict, apply_outcome, classify, outcome_from_call_reply,
+    outcome_from_cast_reply, outcome_from_info_reply, outcome_from_sys_reply,
 };
 use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, SubstrateEvent, SystemMessage};
 use erly_node_tokio::{AsyncMailbox, MailboxEvent, Node, NodeEvent, node_down_reason_term};
@@ -77,6 +77,19 @@ pub trait AsyncGenServer: Send + 'static {
     fn init(args: Term) -> impl Future<Output = Result<Self::State, Term>> + Send
     where
         Self: Sized;
+
+    /// The receive-timeout to arm immediately after a successful [`init`](Self::init),
+    /// OTP's `init` return `{ok, State, Timeout}`.
+    ///
+    /// Default: [`Timeout::Infinity`] (no init-time timer). Mirrors the blocking
+    /// [`GenServer::init_timeout`](erly_genserver_core::GenServer::init_timeout);
+    /// a pure decision from the initialised state, so it is **not** async.
+    fn init_timeout(_state: &Self::State) -> Timeout
+    where
+        Self: Sized,
+    {
+        Timeout::Infinity
+    }
 
     /// Handle an inbound `gen_server:call` request.
     fn handle_call(
@@ -189,9 +202,11 @@ pub async fn spawn_genserver<G: AsyncGenServer>(
         }
     };
 
+    let init_timeout = G::init_timeout(&state);
     let node_clone = node.clone();
+    let loop_pid = pid.clone();
     tokio::spawn(async move {
-        run_drive_loop::<G>(node_clone, mailbox, state).await;
+        run_drive_loop::<G>(node_clone, loop_pid, mailbox, state, init_timeout).await;
     });
 
     Ok(pid)
@@ -284,9 +299,21 @@ pub async fn handle_node_event<G: AsyncGenServer>(
 
 async fn run_drive_loop<G: AsyncGenServer>(
     node: Node,
+    pid: Pid,
     mut mailbox: AsyncMailbox,
     mut state: G::State,
+    init_timeout: Timeout,
 ) {
+    // The receive-timeout tracker. `erly-node-tokio`'s `Node` hosts no timer
+    // engine, so any timeout return (init or callback) panics loud at the arm --
+    // the leg is usable only on a timer-hosting substrate (DREAM's wheel), which
+    // drives its own loop over the same core primitives. See
+    // `erly-genserver-blocking::run_drive_loop`.
+    let mut timer = TimeoutTimer::new();
+    if let Timeout::After { after_ms } = init_timeout {
+        let mut sub = node.substrate().await;
+        timer.arm(&mut sub, &pid, after_ms);
+    }
     loop {
         // Arm the node-event notifier BEFORE draining so a push that arrives
         // between the drain and the select! still wakes us. See
@@ -301,6 +328,17 @@ async fn run_drive_loop<G: AsyncGenServer>(
         for ev in node.take_pending_events().await {
             match handle_node_event::<G>(&node, state, ev).await {
                 ApplyResult::Continue(next) => state = next,
+                ApplyResult::ContinueTimeout {
+                    state: next,
+                    after_ms,
+                } => {
+                    // A node-event callback returned a timeout. On `Node` (no
+                    // wheel) this arm panics loud, same as the mailbox path.
+                    let mut sub = node.substrate().await;
+                    timer.arm(&mut sub, &pid, after_ms);
+                    drop(sub);
+                    state = next;
+                }
                 ApplyResult::Stop {
                     reason,
                     state: stopped,
@@ -349,6 +387,20 @@ async fn run_drive_loop<G: AsyncGenServer>(
                     }
                 };
 
+                // Arbitrate the event against the pending receive-timeout before
+                // dispatch (sync; the guard is dropped before the next await): a
+                // stale timer fire is dropped, this server's live fire becomes
+                // the synthesised `timeout` info message, and any other message
+                // cancels a pending timeout (OTP decode_msg, gen_server.erl:2373-2388).
+                let verdict = {
+                    let mut sub = node.substrate().await;
+                    timer.intercept(&mut sub, &pid, substrate_event)
+                };
+                let substrate_event = match verdict {
+                    TimerVerdict::Stale => continue,
+                    TimerVerdict::Deliver(ev) => *ev,
+                };
+
                 let outcome = dispatch_async::<G>(substrate_event, state).await;
 
                 // Apply via a transient substrate guard; apply_outcome is sync.
@@ -361,6 +413,15 @@ async fn run_drive_loop<G: AsyncGenServer>(
 
                 match applied {
                     ApplyResult::Continue(next) => state = next,
+                    ApplyResult::ContinueTimeout {
+                        state: next,
+                        after_ms,
+                    } => {
+                        let mut sub = node.substrate().await;
+                        timer.arm(&mut sub, &pid, after_ms);
+                        drop(sub);
+                        state = next;
+                    }
                     ApplyResult::Stop {
                         reason,
                         state: stopped,

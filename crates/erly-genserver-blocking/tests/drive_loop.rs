@@ -16,7 +16,7 @@ use erly_erldist_blocking::{
 };
 use erly_etf::Term;
 use erly_genserver_blocking::{
-    ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, SysReply,
+    ApplyResult, CallReply, CastReply, GenServer, GenServerError, InfoReply, SysReply, Timeout,
     handle_node_event, run_drive_loop, spawn_genserver,
 };
 use erly_node_blocking::{
@@ -208,7 +208,6 @@ fn killed_mailbox_forwards_real_reason_to_terminate() {
     let (pid, mailbox) = node
         .spawn_local_named(name.clone(), options)
         .expect("spawn");
-    let _ = pid;
 
     // Trip the kill: send 2 messages to the local name so the slot overflows.
     node.send(
@@ -223,7 +222,7 @@ fn killed_mailbox_forwards_real_reason_to_terminate() {
     .expect("send 2");
 
     let mut mailbox = mailbox;
-    run_drive_loop::<ReasonCapturingServer>(&mut node, &mut mailbox, ());
+    run_drive_loop::<ReasonCapturingServer>(&mut node, pid, &mut mailbox, (), Timeout::Infinity);
 
     let captured = TERMINATE_REASON.with(|slot| slot.borrow().clone());
     assert_eq!(
@@ -352,7 +351,7 @@ fn drive_one_sys_command(request: Term) -> Term {
     )
     .expect("send stop");
 
-    run_drive_loop::<SysServer>(&mut node, &mut mailbox, ());
+    run_drive_loop::<SysServer>(&mut node, pid, &mut mailbox, (), Timeout::Infinity);
 
     let reply =
         poll_for_reply(&mut node, &mut peer_conn, 500).expect("peer should receive a reply");
@@ -459,7 +458,7 @@ fn gen_cast_mailbox_event_reaches_handle_cast() {
         policy: MailboxOverflowPolicy::Unbounded,
         trap_exit: false,
     };
-    let (_pid, mut mailbox) = node
+    let (pid, mut mailbox) = node
         .spawn_local_named(name.clone(), options)
         .expect("spawn local");
 
@@ -477,7 +476,7 @@ fn gen_cast_mailbox_event_reaches_handle_cast() {
     )
     .expect("send stop");
 
-    run_drive_loop::<CastCapturingServer>(&mut node, &mut mailbox, ());
+    run_drive_loop::<CastCapturingServer>(&mut node, pid, &mut mailbox, (), Timeout::Infinity);
 
     let msgs = CAST_MSGS.with(|v| v.borrow().clone());
     assert_eq!(
@@ -488,6 +487,76 @@ fn gen_cast_mailbox_event_reaches_handle_cast() {
     );
 
     node.shutdown().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// Receive-timeout: loud fail on a timerless substrate
+// ---------------------------------------------------------------------------
+
+/// A gen_server whose `handle_cast` returns `{noreply, State, Timeout}`.
+struct TimeoutOnCastServer;
+
+impl GenServer for TimeoutOnCastServer {
+    type State = ();
+
+    fn init(_args: Term) -> Result<Self::State, Term> {
+        Ok(())
+    }
+
+    fn handle_call(
+        state: Self::State,
+        _envelope: erly_node_blocking::GenCallEnvelope,
+    ) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: Term::Atom(Atom::known("ok")),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: Term) -> CastReply<Self::State> {
+        CastReply::ContinueTimeout {
+            state,
+            after_ms: 100,
+        }
+    }
+
+    fn handle_info(state: Self::State, _msg: Term) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+/// `run_drive_loop` arms the receive-timeout a callback returns, so returning
+/// one on `erly-node-blocking`'s `Node` -- which hosts no timer engine -- fails
+/// loud rather than silently dropping the requested timeout (the timer
+/// contract's `Unsupported` case, part of the OTP receive-timeout leg). This
+/// proves the bridge actually wires the arm, not just the core primitives.
+#[test]
+#[should_panic(expected = "no timer engine")]
+fn timeout_return_on_timerless_node_panics_loud() {
+    let mut node =
+        Node::start_no_epmd(make_config("timeout@127.0.0.1", "timeout_cookie")).expect("start");
+
+    let name = Atom::known("timeout_server");
+    let options = MailboxOptions {
+        policy: MailboxOverflowPolicy::Unbounded,
+        trap_exit: false,
+    };
+    let (pid, mut mailbox) = node
+        .spawn_local_named(name.clone(), options)
+        .expect("spawn local");
+
+    // Deliver a cast whose handle_cast returns a timeout. The drive loop arms it
+    // against `Node`, which reports Unsupported -> panic.
+    node.send(
+        SendTarget::LocalName(name.clone()),
+        Term::Tuple(vec![
+            Term::Atom(Atom::known("$gen_cast")),
+            Term::Atom(Atom::known("go")),
+        ]),
+    )
+    .expect("send cast");
+
+    run_drive_loop::<TimeoutOnCastServer>(&mut node, pid, &mut mailbox, (), Timeout::Infinity);
 }
 
 // ---------------------------------------------------------------------------
@@ -546,7 +615,7 @@ fn failed_init_frees_mailbox_slot() {
         &mut node,
         name.clone(),
         Term::Atom(Atom::known("ignored_args")),
-        |_mailbox, _state, _pid| {
+        |_mailbox, _state, _pid, _init_timeout| {
             panic!("thread_fn must not run when init fails");
         },
     );

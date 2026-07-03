@@ -16,10 +16,12 @@ description = "Thin blocking bridge over erly-genserver-core: adds run_drive_loo
 erly-genserver-core = { path = "../erly-genserver-core" }
 erly-node-blocking = { path = "../erly-node-blocking" }
 erly-node-substrate = { path = "../erly-node-substrate" }
+# The receive-timeout leg names `Pid` (the arm/cancel owner) in
+# `run_drive_loop`'s signature. Layer 1, below this crate's layer 8.
+erly-symbols = { path = "../erly-symbols" }
 
 [dev-dependencies]
 erly-erldist = { path = "../erly-erldist" }
 erly-erldist-blocking = { path = "../erly-erldist-blocking" }
 erly-epmd-blocking = { path = "../erly-epmd-blocking" }
 erly-etf = { path = "../erly-etf" }
-erly-symbols = { path = "../erly-symbols" }

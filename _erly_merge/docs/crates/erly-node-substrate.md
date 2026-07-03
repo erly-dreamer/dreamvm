@@ -492,12 +492,18 @@ supported path). The delivery / cancel-timing / cancel-after-fire
 semantics are exercised against the stub's deterministic wheel in
 `erly-node-substrate-conformance`'s `tests/timer_delivery.rs`.
 
-**Follow-on (NOT this lane):** the `erly-genserver-core` consumer half --
-wiring `{noreply, State, Timeout}` and `gen_server:call` timeouts onto
-these two ops (arm a wrapped timer to self on return, cancel on the next
-delivered event, filter a stale timeout message by ref). Observable
+**Follow-on (LANDED in `erly-genserver-core`):** the consumer half --
+wiring `{noreply, State, Timeout}` / `{reply, Reply, State, Timeout}` /
+`{ok, State, Timeout}` onto these two ops (arm a wrapped timer to self on
+return, cancel on the next delivered event, filter a stale timeout message
+by ref) -- shipped as `erly-genserver-core`'s `Timeout` / `TimeoutTimer`
+(`src/timeout.rs`); see `docs/crates/erly-genserver-core.md`. Observable
 semantics match OTP's receive-after formulation; the fidelity note (OTP's
-form consumes no ref) belongs to that wiring ticket, not this seam.
+form consumes no ref) lives in that module's docs. The **client-side**
+`gen_server:call` timeout is *not* an `erly-genserver-core` concern: that
+crate is the server callback model, and OTP's `gen:call` client waits on a
+monitor + its own `receive ... after Timeout` (a runtime wait primitive),
+not a self-armed wheel timer -- so it is not wired onto these two ops.
 
 ### Relationship to `erly-node-blocking`'s public surface
 

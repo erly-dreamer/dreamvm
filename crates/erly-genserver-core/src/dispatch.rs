@@ -27,6 +27,7 @@ use erly_symbols::{Atom, Pid};
 
 use crate::callback::{CallReply, CastReply, GenServer, InfoReply, SysReply};
 use crate::error::GenServerError;
+use crate::timeout::Timeout;
 
 fn gen_cast_atom() -> Atom {
     Atom::known("$gen_cast")
@@ -180,9 +181,28 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
             reply_term,
             state,
         },
+        CallReply::ReplyTimeout {
+            reply_term,
+            state,
+            after_ms,
+        } => Outcome::ReplyTimeout {
+            envelope,
+            reply_term,
+            state,
+            after_ms,
+        },
         CallReply::Defer { envelope: _, state } => {
             // Consumer holds the envelope; the driver does not reply.
             Outcome::Continue(state)
+        }
+        CallReply::DeferTimeout {
+            envelope: _,
+            state,
+            after_ms,
+        } => {
+            // Consumer holds the envelope; the driver does not reply, but arms
+            // the requested receive-timeout.
+            Outcome::ContinueTimeout { state, after_ms }
         }
         CallReply::Stop {
             reply_term,
@@ -207,6 +227,9 @@ pub fn outcome_from_call_reply<St>(reply: CallReply<St>, envelope: GenCallEnvelo
 pub fn outcome_from_cast_reply<St>(reply: CastReply<St>) -> Outcome<St> {
     match reply {
         CastReply::Continue { state } => Outcome::Continue(state),
+        CastReply::ContinueTimeout { state, after_ms } => {
+            Outcome::ContinueTimeout { state, after_ms }
+        }
         CastReply::Stop { reason, state } => Outcome::Stop { reason, state },
     }
 }
@@ -215,6 +238,9 @@ pub fn outcome_from_cast_reply<St>(reply: CastReply<St>) -> Outcome<St> {
 pub fn outcome_from_info_reply<St>(reply: InfoReply<St>) -> Outcome<St> {
     match reply {
         InfoReply::Continue { state } => Outcome::Continue(state),
+        InfoReply::ContinueTimeout { state, after_ms } => {
+            Outcome::ContinueTimeout { state, after_ms }
+        }
         InfoReply::Stop { reason, state } => Outcome::Stop { reason, state },
     }
 }
@@ -293,7 +319,10 @@ pub fn dispatch_event<G: GenServer>(event: SubstrateEvent, state: G::State) -> O
 ///    `thread_fn` call; OTP runs `init` inside the spawned `proc_lib` process.
 ///    Substrate-generic init has no equivalent of `proc_lib`'s pid handshake,
 ///    so init is kept synchronous.
-/// 3. Hand `(mailbox, state, pid)` to `thread_fn` for the consumer to drive.
+/// 3. Compute the init receive-timeout via [`GenServer::init_timeout`] (OTP's
+///    `{ok, State, Timeout}`) and hand `(mailbox, state, pid, init_timeout)` to
+///    `thread_fn` for the consumer to drive. A convenience driver arms
+///    `init_timeout` before its first mailbox wait.
 ///
 /// **`init` return shape:** `Result<State, Term>` collapses OTP's five init
 /// shapes into two: `Ok(State)` (= `{ok, State}`, no init-time action) and
@@ -321,7 +350,7 @@ pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
     substrate: &mut S,
     name: Atom,
     init_args: Term,
-    thread_fn: impl FnOnce(S::Mailbox, G::State, Pid),
+    thread_fn: impl FnOnce(S::Mailbox, G::State, Pid, Timeout),
 ) -> Result<Pid, GenServerError<S::Error>> {
     let options = SpawnOptions {
         trap_exit: G::trap_exit(),
@@ -342,7 +371,8 @@ pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
         }
     };
 
-    thread_fn(mailbox, state, pid.clone());
+    let init_timeout = G::init_timeout(&state);
+    thread_fn(mailbox, state, pid.clone(), init_timeout);
     Ok(pid)
 }
 
@@ -355,6 +385,19 @@ pub fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
 pub enum Outcome<S> {
     /// Continue with the new state; no reply.
     Continue(S),
+    /// Continue with the new state and arm a receive-timeout `after_ms` out.
+    ///
+    /// The reply-bearing continue with a timeout is [`ReplyTimeout`](Self::ReplyTimeout);
+    /// this is the no-reply continue (from `handle_cast` / `handle_info`
+    /// `{noreply, State, Timeout}`, or a call's deferred `{noreply, State,
+    /// Timeout}`). The drive loop arms the timer via
+    /// [`TimeoutTimer::arm`](crate::TimeoutTimer::arm) after `apply_outcome`.
+    ContinueTimeout {
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
+    },
     /// Stop the server; `reason` goes to [`GenServer::terminate`].
     Stop {
         /// The exit reason.
@@ -370,6 +413,21 @@ pub enum Outcome<S> {
         reply_term: Term,
         /// The next state.
         state: S,
+    },
+    /// Reply to a `'$gen_call'`, continue, and arm a receive-timeout.
+    ///
+    /// OTP's `{reply, Reply, State, Timeout}`. `apply_outcome` sends the reply
+    /// and reports the timeout back as [`ApplyResult::ContinueTimeout`] so the
+    /// drive loop arms it.
+    ReplyTimeout {
+        /// The envelope to reply to.
+        envelope: GenCallEnvelope,
+        /// The reply term.
+        reply_term: Term,
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
     },
     /// Stop the server without sending a reply to the `'$gen_call'` caller.
     ///
@@ -427,6 +485,21 @@ pub enum Outcome<S> {
 pub enum ApplyResult<S> {
     /// The loop continues with this state.
     Continue(S),
+    /// The loop continues with this state and must arm a receive-timeout
+    /// `after_ms` out (any reply the outcome carried has already been sent).
+    ///
+    /// The drive loop threads this into
+    /// [`TimeoutTimer::arm`](crate::TimeoutTimer::arm). A plain
+    /// [`Continue`](Self::Continue) leaves the timer untouched -- correct both
+    /// after a real message (whose delivery already cancelled any pending
+    /// timeout via [`TimeoutTimer::intercept`](crate::TimeoutTimer::intercept))
+    /// and after a `sys` message (which OTP lets a pending timeout survive).
+    ContinueTimeout {
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
+    },
     /// The loop stops with no pending reply; `reason` goes to
     /// [`GenServer::terminate`].
     Stop {
@@ -478,6 +551,9 @@ pub fn apply_outcome<St, S: NodeSubstrate>(
 ) -> ApplyResult<St> {
     match outcome {
         Outcome::Continue(state) => ApplyResult::Continue(state),
+        Outcome::ContinueTimeout { state, after_ms } => {
+            ApplyResult::ContinueTimeout { state, after_ms }
+        }
         Outcome::Stop { reason, state } => ApplyResult::Stop { reason, state },
         Outcome::StopNoReply { reason, state } => ApplyResult::Stop { reason, state },
         Outcome::Reply {
@@ -487,6 +563,18 @@ pub fn apply_outcome<St, S: NodeSubstrate>(
         } => {
             let _ = substrate.reply_gen_call(&envelope, reply_term);
             ApplyResult::Continue(state)
+        }
+        Outcome::ReplyTimeout {
+            envelope,
+            reply_term,
+            state,
+            after_ms,
+        } => {
+            // Send the reply now (fire-and-forget), then hand the timeout to the
+            // drive loop to arm -- OTP arms the `after` only once the reply has
+            // been sent and the loop re-entered.
+            let _ = substrate.reply_gen_call(&envelope, reply_term);
+            ApplyResult::ContinueTimeout { state, after_ms }
         }
         Outcome::StopWithReply {
             envelope,

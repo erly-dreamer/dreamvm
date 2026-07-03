@@ -82,6 +82,9 @@ fn step<S: NodeSubstrate>(substrate: &mut S, event: SubstrateEvent, state: i64) 
     let outcome = dispatch_event::<Counter>(event, state);
     match apply_outcome(substrate, outcome) {
         ApplyResult::Continue(next) => next,
+        // Counter never returns a timeout; unreachable here. This helper drives
+        // no TimeoutTimer, so just thread the state through.
+        ApplyResult::ContinueTimeout { state, .. } => state,
         ApplyResult::Stop { state, .. } => state,
         // Counter::handle_call never returns CallReply::Stop, so this is
         // unreachable in practice. Return the state to stay exhaustive.
@@ -104,7 +107,7 @@ fn counter_runs_on_foreign_stub_substrate() {
         &mut stub,
         Atom::known("counter"),
         Term::Nil,
-        |_mailbox, state, pid| captured = Some((state, pid)),
+        |_mailbox, state, pid, _init_timeout| captured = Some((state, pid)),
     )
     .expect("spawn");
     let (mut state, hosted_pid) = captured.expect("thread_fn ran with the initial state");
@@ -181,7 +184,7 @@ fn failing_init_frees_slot_on_foreign_substrate() {
         &mut stub,
         Atom::known("doomed"),
         Term::Nil,
-        |_mailbox, _state, _pid| panic!("thread_fn must not run when init fails"),
+        |_mailbox, _state, _pid, _init_timeout| panic!("thread_fn must not run when init fails"),
     );
 
     assert!(
@@ -455,7 +458,9 @@ fn stop_with_reply_drive_loop_terminate_before_reply() {
             StopOnCallServer::terminate(reason, state);
             let _ = substrate.reply_gen_call(&envelope, reply_term);
         }
-        ApplyResult::Continue(_) | ApplyResult::Stop { .. } => {
+        ApplyResult::Continue(_)
+        | ApplyResult::ContinueTimeout { .. }
+        | ApplyResult::Stop { .. } => {
             panic!("expected StopWithReply from a CallReply::Stop; got wrong variant");
         }
     }

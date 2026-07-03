@@ -30,7 +30,13 @@ pieces:
   `dispatch_event` exactly, with `.await` on each callback. Consumes
   core's `classify` + mappers; routing logic is not duplicated.
 - **`run_drive_loop`** (private) -- the async convenience driver, owned
-  internally by `spawn_genserver`.
+  internally by `spawn_genserver`. Carries the receive-timeout leg: each
+  mailbox event is threaded through core's `TimeoutTimer::intercept` before
+  dispatch and the applied outcome's `ContinueTimeout` arms the next timer
+  (`AsyncGenServer::init_timeout` supplies the init timeout). `erly-node-tokio`'s
+  `Node` hosts no timer engine, so a timeout return panics loud at the arm --
+  the leg is usable only on a timer-hosting substrate, matching the blocking
+  sibling.
 - **`handle_node_event`** -- free-function driver helper; see below.
 
 All other public items are re-exported from `erly-genserver-core`.

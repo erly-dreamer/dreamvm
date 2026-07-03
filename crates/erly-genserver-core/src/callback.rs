@@ -3,6 +3,8 @@
 use erly_etf::Term;
 use erly_node_substrate::{GenCallEnvelope, SystemMessage};
 
+use crate::timeout::Timeout;
+
 /// The reply returned by [`GenServer::handle_call`].
 pub enum CallReply<S> {
     /// Reply immediately and continue with the new state.
@@ -13,6 +15,22 @@ pub enum CallReply<S> {
         reply_term: Term,
         /// The next state.
         state: S,
+    },
+    /// Reply immediately, continue, and arm a receive-timeout.
+    ///
+    /// OTP's `{reply, Reply, State, Timeout}` (gen_server.erl:139): send
+    /// `reply_term`, continue with `state`, and deliver the atom `timeout` to
+    /// [`GenServer::handle_info`] after `after_ms` ms if no other message
+    /// arrives first. `infinity` is expressed by the plain [`Reply`](Self::Reply)
+    /// variant (no timer); `after_ms == 0` is the immediate-timeout case. See
+    /// [`Timeout`].
+    ReplyTimeout {
+        /// The term to send back to the caller.
+        reply_term: Term,
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
     },
     /// Defer the reply: hand off the `GenCallEnvelope` to a worker thread
     /// (or anywhere), reply later via `Node::reply_gen_call`, and continue
@@ -27,6 +45,20 @@ pub enum CallReply<S> {
         envelope: GenCallEnvelope,
         /// The next state.
         state: S,
+    },
+    /// Defer the reply and arm a receive-timeout.
+    ///
+    /// OTP's `{noreply, State, Timeout}` returned from `handle_call`
+    /// (gen_server.erl:148): reply later (the consumer holds the envelope) and
+    /// deliver the atom `timeout` to [`GenServer::handle_info`] after `after_ms`
+    /// ms if no other message arrives first.
+    DeferTimeout {
+        /// The envelope to reply to later, from any thread.
+        envelope: GenCallEnvelope,
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
     },
     /// Stop the server after replying. The drive loop exits after sending the
     /// reply; [`GenServer::terminate`] is called with `reason`.
@@ -62,6 +94,18 @@ pub enum CastReply<S> {
         /// The next state.
         state: S,
     },
+    /// Continue and arm a receive-timeout.
+    ///
+    /// OTP's `{noreply, State, Timeout}` returned from `handle_cast`: continue
+    /// with `state` and deliver the atom `timeout` to [`GenServer::handle_info`]
+    /// after `after_ms` ms if no other message arrives first. `infinity` is the
+    /// plain [`Continue`](Self::Continue) variant. See [`Timeout`].
+    ContinueTimeout {
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
+    },
     /// Stop the server. [`GenServer::terminate`] is called with `reason`.
     Stop {
         /// The exit reason, delivered to [`GenServer::terminate`].
@@ -77,6 +121,19 @@ pub enum InfoReply<S> {
     Continue {
         /// The next state.
         state: S,
+    },
+    /// Continue and arm a receive-timeout.
+    ///
+    /// OTP's `{noreply, State, Timeout}` returned from `handle_info`: continue
+    /// with `state` and deliver the atom `timeout` to `handle_info` after
+    /// `after_ms` ms if no other message arrives first -- a self-rearming
+    /// timeout loop. `infinity` is the plain [`Continue`](Self::Continue)
+    /// variant. See [`Timeout`].
+    ContinueTimeout {
+        /// The next state.
+        state: S,
+        /// Milliseconds until the receive-timeout fires.
+        after_ms: u64,
     },
     /// Stop the server. [`GenServer::terminate`] is called with `reason`.
     Stop {
@@ -150,6 +207,28 @@ pub trait GenServer: Send + 'static {
     fn init(args: Term) -> Result<Self::State, Term>
     where
         Self: Sized;
+
+    /// The receive-timeout to arm immediately after a successful [`init`](Self::init),
+    /// OTP's `init` return `{ok, State, Timeout}` (gen_server.erl:2240-2247).
+    ///
+    /// Default: [`Timeout::Infinity`] -- the `{ok, State}` shape, no init-time
+    /// timer. Override to arm a timeout from `init`; the initialised `state` is
+    /// passed so the deadline can derive from it (the common case -- a poll
+    /// interval or deadline the server just computed lives in its state).
+    ///
+    /// This is split from [`init`](Self::init) rather than folded into its
+    /// return so the overwhelmingly common no-timeout `init` stays
+    /// `Result<State, Term>` -- the same "keep the common path clean, opt into
+    /// the timeout surface" shape as the `…Timeout` reply variants. A timeout
+    /// that depends on a value computed in `init` but neither stored in `state`
+    /// nor derivable from `args` is the one shape this cannot express; no
+    /// consumer needs that today.
+    fn init_timeout(_state: &Self::State) -> Timeout
+    where
+        Self: Sized,
+    {
+        Timeout::Infinity
+    }
 
     /// Handle an inbound `gen_server:call` request.
     fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State>;

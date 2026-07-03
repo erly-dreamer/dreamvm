@@ -66,6 +66,15 @@ sync/async split forces them to:
     `init` return collapsed to `Result<State, Term>`), and the sync
     `dispatch_event<G>(SubstrateEvent, G::State) -> Outcome` -- the
     ready-made sync surface a synchronous BYO runtime drives directly.
+  - The **receive-timeout** leg (`Timeout`, `TimeoutTimer`,
+    `GenServer::init_timeout`, the `…Timeout` reply / `Outcome` /
+    `ApplyResult` variants) -- OTP's `{noreply, State, Timeout}` /
+    `{reply, Reply, State, Timeout}` / `{ok, State, Timeout}` expressed over
+    the substrate `start_timer` / `cancel_timer` ops. A drive loop threads
+    each inbound event through `TimeoutTimer::intercept` (arbitrate live /
+    stale / cancel) and arms what the applied outcome requested; the engine
+    lives substrate-side (only a timer-hosting substrate honours it, a
+    timerless one fails loud at the arm). See `src/timeout.rs`.
 
 - **Per-runtime (the bridge crates):** the callback trait flavour (sync
   `GenServer` here / async `AsyncGenServer` in `-tokio`),
@@ -91,26 +100,39 @@ model ("which callback, with what").
 
 ```text
 // callback.rs
-trait GenServer { type State; init; handle_call; handle_cast;
-                  handle_info; handle_sys (default ignore);
+trait GenServer { type State; init; init_timeout (default Infinity);
+                  handle_call; handle_cast; handle_info;
+                  handle_sys (default ignore);
                   trap_exit (default true); terminate }
-enum CallReply<S> { Reply, Defer, Stop, StopNoReply }
-enum CastReply<S> { Continue, Stop }
-enum InfoReply<S> { Continue, Stop }
+enum CallReply<S> { Reply, ReplyTimeout, Defer, DeferTimeout, Stop, StopNoReply }
+enum CastReply<S> { Continue, ContinueTimeout, Stop }
+enum InfoReply<S> { Continue, ContinueTimeout, Stop }
 enum SysReply<S>  { Reply, Ignore }
+
+// timeout.rs -- the receive-timeout leg (OTP's {noreply|reply, .., Timeout} /
+// {ok, State, Timeout}), over the substrate start_timer / cancel_timer ops.
+enum Timeout { Infinity, After { after_ms: u64 } }
+enum TimerVerdict { Deliver(SubstrateEvent), Stale }
+struct TimeoutTimer { /* one in-flight receive-timeout */ }
+    fn intercept(&mut S, owner, SubstrateEvent) -> TimerVerdict
+    fn arm(&mut S, owner, after_ms)   // panics on TimerError::Unsupported
+    fn is_armed() -> bool
 
 // dispatch.rs
 enum Dispatch { Call(GenCallEnvelope), Cast(Term), Info(Term),
                 Sys { from_pid: Pid, tag: GenCallTag, message: SystemMessage },
                 Ignore }
 fn classify(SubstrateEvent) -> Dispatch
-enum Outcome<S> { Continue(S), Stop { reason, state },
+enum Outcome<S> { Continue(S), ContinueTimeout { state, after_ms },
+                  Stop { reason, state },
                   Reply { envelope, reply_term, state },
+                  ReplyTimeout { envelope, reply_term, state, after_ms },
                   StopNoReply { reason, state },
                   StopWithReply { envelope, reply_term, reason, state },
                   SysReply { envelope, reply_term, state } }
 enum ApplyResult<S> {
     Continue(S),
+    ContinueTimeout { state: S, after_ms: u64 },
     Stop { reason: Term, state: S },
     StopWithReply { envelope: Box<GenCallEnvelope>, reply_term: Term,
                     reason: Term, state: S },
@@ -121,8 +143,9 @@ fn outcome_from_info_reply<St>(InfoReply<St>) -> Outcome<St>
 fn outcome_from_sys_reply<St>(SysReply<St>, Pid, GenCallTag) -> Outcome<St>
 fn dispatch_event<G: GenServer>(SubstrateEvent, G::State) -> Outcome<G::State>
 fn spawn_genserver<G: GenServer, S: NodeSubstrate>(
-       &mut S, Atom, Term, impl FnOnce(S::Mailbox, G::State, Pid))
+       &mut S, Atom, Term, impl FnOnce(S::Mailbox, G::State, Pid, Timeout))
        -> Result<Pid, GenServerError<S::Error>>
+//   (the Timeout is init_timeout(&state) -- OTP {ok, State, Timeout})
 fn apply_outcome<St, S: NodeSubstrate>(&mut S, Outcome<St>) -> ApplyResult<St>
 
 // error.rs
@@ -163,24 +186,31 @@ pub use erly_node_substrate::SystemMessage;
   init-time work must yield to the message loop quickly without blocking
   the mailbox.
 
-- **Action support (timeout, hibernate, `{timeout, T, Msg}`).** OTP
-  callbacks can return a timeout or hibernate action alongside any reply
-  variant (`gen_server.erl:678-744` action type, `:2596-2626` handling).
-  The current `CallReply` / `CastReply` / `InfoReply` enums carry only
-  state; they have no action slot. Adding actions requires widening every
-  reply enum and threading action dispatch through the drive loops.
-  Trigger: a consumer needing timeout-driven retries or hibernation that
-  today must drive its own deadline tracking through the message loop.
+- **Hibernate + named-timeout actions (`hibernate`, `{timeout, T, Msg}`).**
+  The **integer receive-timeout** leg (`{noreply, State, Timeout}` /
+  `{reply, Reply, State, Timeout}` / init `{ok, State, Timeout}`, delivering
+  the atom `timeout` to `handle_info`) **landed**: the `…Timeout` reply
+  variants, [`Timeout`], and [`TimeoutTimer`] express it over the substrate
+  `start_timer` / `cancel_timer` ops (arm a wrapped self-timer on return,
+  cancel on the next delivered message, drop a stale fire by ref;
+  gen_server.erl:2328-2334, :2373-2388). What remains deferred is the rest of
+  OTP's action type (`gen_server.erl:678-744`): the `hibernate` action, and
+  the **named** timeout `{timeout, T, Msg}` (a custom message rather than the
+  atom `timeout`, plus the `{abs, Bool}` option). Trigger: a consumer needing
+  hibernation, or a named/absolute timeout distinct from the plain
+  receive-timeout.
 
-- **Extended `init` return shapes.** OTP's `gen_server:init/1` can return
-  `{ok, State}`, `{ok, State, Action}`, `{stop, Reason}`, `{stop, Reason,
-  State}`, or `{error, Reason}` (`gen_server.erl:394-400`). The current
-  `init` return is `Result<State, Term>`, which collapses all five into two
-  branches: `Ok(State)` (treated as `{ok, State}`, no init-time action)
-  and `Err(reason)` (treated as `{stop, Reason}`). The distinction between
-  `{stop, Reason}` and `{error, Reason}` matters for supervisor restart
-  accounting. Trigger: a consumer needing to distinguish init-time stop
-  from init-time error for correct supervisor restart semantics.
+- **Extended `init` return shapes (stop vs error).** OTP's
+  `gen_server:init/1` can return `{ok, State}`, `{ok, State, Action}`, `{stop,
+  Reason}`, `{stop, Reason, State}`, or `{error, Reason}`
+  (`gen_server.erl:394-400`). The **timeout** action is now covered:
+  [`GenServer::init_timeout`] supplies the `{ok, State, Timeout}` timeout
+  (defaulting to `Timeout::Infinity`, so the common `Ok(State)` init stays a
+  bare `Result<State, Term>`). What remains collapsed is the failure side:
+  `Err(reason)` still folds `{stop, Reason}` and `{error, Reason}` into one
+  branch, and the distinction matters for supervisor restart accounting.
+  Trigger: a consumer needing to distinguish init-time stop from init-time
+  error for correct supervisor restart semantics.
 
 ## ADR-0008 oracle posture
 
@@ -246,6 +276,16 @@ this crate; neither requires that this crate know about their runtimes.
       `classify` -- each `SubstrateEvent` variant mapped to the
       expected `Dispatch`, each reply variant mapped to the expected
       `Outcome`.
+- [x] The receive-timeout leg (`Timeout` / `TimeoutTimer`): the `…Timeout`
+      reply variants + `init_timeout` arm a wrapped self-timer over the
+      substrate `start_timer` / `cancel_timer` ops; the next delivered message
+      cancels it, a stale fire is dropped by ref, a `sys` message leaves it
+      armed, and a timerless substrate fails loud. Exercised over the stub
+      wheel in `tests/receive_timeout.rs` (9 tests): noreply-timeout fires ->
+      `handle_info(timeout)`, message-arrival cancels, reply-timeout replies +
+      arms, `Timeout == 0` fires-when-empty / yields-to-queued, stale-fire
+      drop, sys-survives, `init_timeout` arms, and the `Unsupported` loud
+      panic.
 - [x] `cargo xtask check-layers` accepts `erly-genserver-core` at layer 8.
 - [x] `just preflight` green.
 

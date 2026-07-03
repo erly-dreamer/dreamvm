@@ -70,15 +70,23 @@ The substrate-generic gen_server model (the `GenServer` trait, reply enums,
   - `apply_outcome::<G, S: NodeSubstrate>(&mut substrate, Outcome)
     -> ApplyResult<G::State>` -- performs the reply I/O the outcome carries
     (`NodeSubstrate::reply_gen_call`) and reports loop continuation.
-- `run_drive_loop::<G>(&mut node, &mut mailbox, state)` -- the **concrete
-  blocking convenience driver** (concrete `&mut Node`, the one place this
-  crate names a concrete type). Each iteration calls `Node::poll(10ms)` first
-  to drive I/O and dispatch peer connect/disconnect events (`NodeEvent::PeerConnected`
-  / `PeerDisconnected`) through the gen_server callbacks, then
-  `Mailbox::recv(10ms)` for the next inbound message. Without the `poll` step,
-  no I/O is driven and `SubstrateEvent::NodeUp` / `NodeDown` dispatch arms are
-  unreachable. Returns when a `Stop` reply fires or the mailbox is killed; on
-  kill, `terminate` receives the killed mailbox's real exit reason (`shutdown`,
+- `run_drive_loop::<G>(&mut node, pid, &mut mailbox, state, init_timeout)` --
+  the **concrete blocking convenience driver** (concrete `&mut Node`, the one
+  place this crate names a concrete type). Each iteration calls
+  `Node::poll(10ms)` first to drive I/O and dispatch peer connect/disconnect
+  events (`NodeEvent::PeerConnected` / `PeerDisconnected`) through the
+  gen_server callbacks, then `Mailbox::recv(10ms)` for the next inbound
+  message. Without the `poll` step, no I/O is driven and
+  `SubstrateEvent::NodeUp` / `NodeDown` dispatch arms are unreachable. The
+  `pid` + `init_timeout` params carry the receive-timeout leg: each mailbox
+  event is threaded through `TimeoutTimer::intercept` before dispatch and the
+  applied outcome's `ContinueTimeout` arms the next timer. **`Node` hosts no
+  timer engine**, so any timeout return (init or callback) panics loud at the
+  arm rather than being silently dropped -- the leg is usable only on a
+  timer-hosting substrate (DREAM's wheel), which drives its own loop over the
+  same core primitives. Returns when a `Stop` reply fires or the mailbox is
+  killed; on kill, `terminate` receives the killed mailbox's real exit reason
+  (`shutdown`,
   `killed`, or a crash term) verbatim, matching OTP's gen_server passing the
   parent EXIT's reason through (gen_server.erl:2377-2379).
 - `SubstrateEvent` routing (in `dispatch_event`):
