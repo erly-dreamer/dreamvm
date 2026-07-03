@@ -240,3 +240,29 @@ machinery once and works; the pipelined burst right after gets nothing.
 4. When fixed: the +S serving curve joins the standard validation set for
    scheduler-touching changes (this is the THIRD scheduler-class bug the
    functional suite missed: N=CPU flip, mnesia steal wedge, this).
+
+## Arena-UAF hunt round 1 (2026-07-03): ASan clean on the compute stress rig
+
+Built the nightly `-Zsanitizer=address` binary at current main (escript shim
+keeps steal ON post-fix, so the rig migrates) and ran
+`mscheduler_stress.escript` 8x with `detect_leaks=0`: **8/8 clean, checksum
+correct every run**. So the compute-shaped churn does not reproduce the ~3PB
+abort under ASan -- consistent with (a) the abort having come from the
+SERVING-shaped churn (32 TLS WebSocket handlers + steal, the exact config the
+fix now prevents) and/or (b) ASan's ~5-10x slowdown suppressing the timing
+window.
+
+Refined repro recipe for the focused session: in a WORKTREE (never main),
+locally patch `ShimSiblings::disable_steal` to a no-op (or gate it behind a
+debug env var in the worktree build only -- do NOT land such a bypass), build
+that with ASan, and drive `SCHEDULERS=4 MODE=saturation CLIENTS=32` with
+DURATION_MS stretched ~4x for the ASan slowdown; `detect_leaks=0`,
+`abort_on_error=1`. If ASan still suppresses the window, fall back to the
+corrupted-length signature hunt: run the same non-ASan and catch the abort in
+a debugger (the bogus-length read site names the seam).
+
+Incidental observation from round 1 (probably benign, one grep from settled):
+LeakSanitizer reports ~575MB / 12M allocations unreclaimed at VM halt on the
+stress run -- consistent with deliberate fast-exit (halt without running
+destructors); confirm intent once, then set `detect_leaks=0` permanently in
+any ASan recipe docs.
