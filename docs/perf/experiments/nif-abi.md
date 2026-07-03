@@ -347,22 +347,26 @@ its own validated chunk, not bundled with an unrelated change.
   makes the abandoned closure's pool-thread reclaim prompt. Differential-
   excluded.
 
-  **NIF-4b -- macro `schedule` codegen: DEFERRED to land with NIF-5/zstd
-  (trap-spine fork).** Correct dirty codegen must make each input arg
-  heap-independent AND `Send` before the `spawn_blocking` handoff. Moving an
-  input `Term` across the boundary is UNSOUND on the default build: `Term`'s
-  cons boxes are `Rc`-refcounted (non-atomic) unless the `unsafe-arena` flip is
-  on, so a killed process's heap reclaim races the closure's read -- a
-  cross-thread refcount UAF. The brief's "owned data + token only" is therefore
-  literal: dirty args must arrive as genuinely-owned Rust types (`Vec<u8>`,
-  `i64`, `String`) via NIF-2 conversion, but NIF-2's `FromTerm<'a>` is
-  borrow-shaped -- an OWNED dirty-arg conversion ABI is real design work that
-  wants a real consumer (zstd) to validate the authoring shape. The
-  borrowed-param compile-error + `schedule` attr parsing are fork-independent
-  but a parse-only attr that silently no-ops a dirty BIF onto the scheduler
-  thread is worse than nothing, so the whole macro half sequences with the
-  first dirty consumer. `async fn` sugar is scoped OUT (no consumer;
-  incompatible with `spawn_blocking`'s synchronous `FnOnce`).
+  **NIF-4b -- macro `schedule` codegen LANDED (2026-07-03, branch
+  `nif4-dirty`).** `#[bif(schedule = "dirty_cpu" | "dirty_io")]` generates a
+  shim that decodes each arg to its declared OWNED type via
+  `dreamvm_nif::FromTerm` on the scheduler thread, then offloads the body to the
+  blocking pool behind the NIF-4a cancellable trap (CancelToken + CancelOnDrop,
+  guard outside the async block, `try_current` gating). The heap-independence
+  concern that made this a fork is resolved by the owned-arg discipline:
+  `Term`'s cons boxes are `Rc` (non-atomic) unless the `unsafe-arena` flip is
+  on, so an input `Term` cannot cross the boundary -- but a `Vec<u8>` / `i64` /
+  `String` decoded off it is genuinely owned + `Send + 'static`. "How the macro
+  selects the per-arg conversion" = the declared param type's `FromTerm` impl. A
+  borrowed param (`&[u8]`) is a COMPILE ERROR (aliases the term backing; cannot
+  cross threads) with a spanned message + `compile_fail` fixture; `schedule` +
+  `wants_process` is a compile error; no fast `_bif` entry (dirty returns
+  `Trap`); a panicking dirty closure surfaces as `error:rust_panic`. Validated
+  by trybuild: `compile_pass/dirty_bif` (the generated dirty code compiles AND
+  runs its synchronous path), `compile_fail/dirty_borrowed_param`,
+  `compile_fail/dirty_wants_process`. `async fn` sugar stays scoped OUT (no
+  consumer; incompatible with `spawn_blocking`'s synchronous `FnOnce`). NIF-5's
+  zstd `compress`/`decompress` are the first live dirty_cpu consumers.
 - **NIF-5 (M per surface)** first consumers, resequenced: **zstd FIRST**
   (pure compute + binaries + exercises the dirty_cpu cancel token; crate
   intel: crate `zstd` = C-libzstd bindings, `ruzstd` = pure-Rust
