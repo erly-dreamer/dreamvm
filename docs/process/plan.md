@@ -44,45 +44,30 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**PIVOT 2026-07-03: the NIF track (the native-code half of v0.7) is the
-active program.** R6 serving scale-out (ADR 0022 FIFO-safe migration) is
-PARKED as the next headline lever behind it: serving stays steal-off for
-correctness, and the R6 gate is a multi-daemon timing property needing a
-serving-load rig + quiet env this box lacks, while the NIF track is CT-gated
-and fits the sandbox. The NIF design program is fully resolved (fork
-decision, boundary contracts, sequencing, bench gates) --
-`docs/perf/experiments/nif-abi.md` is the track home; the NIF-0 ADR is the
-first chunk.
+**The v0.7 native-code half (the NIF track) is COMPLETE** (2026-07-03):
+ADR 0025, the boundary + registry unification, typed conversion, resources
+round two, the dirty scheduler, and zstd (`compress/1,2` + `decompress/1,2`)
+as the first differentially-validated consumer -- all on main. Full record:
+*Last completed* + `docs/perf/experiments/nif-abi.md` + git log. (History is
+NOT re-listed here per the update protocol.)
 
-**Core NIF track (NIF-0..NIF-5 first consumer) COMPLETE** (2026-07-03). The
-arc -- ADR 0025, the boundary + registry unification, typed conversion,
-resources round two, the dirty scheduler, and zstd as the first real consumer
--- is on main and differentially validated. Full record: *Last completed* +
-`docs/perf/experiments/nif-abi.md` + git log. (History is NOT re-listed here
-per the update protocol.)
+**Active: v0.7 continues on two fronts.**
 
-Two things now in flight:
-
-1. **NIF-5 follow-on (finishing).** `zstd:compress/2` (`#{compressionLevel=>N}`)
-   + `decompress/2` are committed on `nif4-dirty`, in authoritative validation
-   -> merge closes the specced first zstd surface. Remaining NIF-5 expansion
-   is SMALLER than the roadmap implied (verified against OTP source): crypto
-   streaming + AEAD + keygen + ECDSA + PQC are ALREADY implemented and already
-   `Resource<T>`-backed (the compat matrix is stale); `term_to_binary
-   {compressed,zstd}` is NOT a real OTP option (external.c is zlib-only) --
-   dropped; zstd streaming/context/dict is the only genuine remainder and has
-   no consumer, so it is trigger-gated (backlog), not built speculatively.
-2. **v0.7 differential-tail triage (3 parallel lanes, 2026-07-03).** The
-   `## v0.6-IN worklist` below is STALE-LABELED -- v0.6 shipped as an internal
-   gate; that list is v0.7-era parity POLISH, not blockers, and (the crypto
-   finding proved) carries already-done / not-real entries. Three verify-first
-   lanes are triaging disjoint clusters -- `triage-inet-network` (inet packet
-   modes / option handling), `triage-gc-term` (GC budget / flat_size /
-   arena-capacity), `triage-interp-signals` (function_exported/3 / process-flag
-   audit / halt drain / existing-atom / dynamic-apply) -- each reproducing a
-   gap with a failing test before fixing, and DELETING backlog entries it
-   disproves. A 4th lane follows when a slot frees. Their real-vs-stale tallies
-   drive the worklist relabel + the crypto compat-matrix refresh (task #13).
+1. **Differential-tail parity sweeps (parallel, verify-first).** The
+   `## v0.7 differential-tail worklist` below is the fan-out driver. The
+   2026-07-03 4-lane sweep CLOSED the inet / gc-term / interp-signals /
+   cli-boot clusters -- 3 real BEAM-compat fixes landed (inet `getopts`
+   einval, gc old-gen-at-spawn, cli `.erlang` startup) and ~18 stale entries
+   were deleted; it also relabeled the (stale) "v0.6-IN" worklist and
+   corrected the crypto compat-matrix. The remaining un-swept clusters (pg,
+   observability, distribution, erly) get the same verify-first treatment --
+   reproduce failing-first before assuming a gap is real (the pattern is
+   mostly-stale, so most "gaps" are already satisfied).
+2. **The parked headline levers.** R6 serving scale-out (ADR 0022 FIFO-safe
+   migration) is the next big perf lever -- parked because its gate is a
+   multi-daemon serving-load timing property needing a rig + quiet env this
+   box lacks. Plus `docs/perf/investigate-later.md`'s attributed levers and
+   the v0.7-state tail below.
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast
@@ -187,23 +172,24 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**NIF-4 + NIF-5 first surface: the dirty scheduler + zstd, the core NIF track
-closer (2026-07-03, merged bd8515ba).** NIF-4 = the cancel-on-drop token +
-`trap_io_cancellable`, gated by a TWO-axis rule: `should_offload()` (offload
-only under a multi-thread daemon; inline under `run_scheduled`/no-runtime) AND
-park-only-for-long-blocking-ops (`read_pos` seek/truncate run inline via
-`run_io_inline`, never park). The macro `#[bif(schedule="dirty_cpu")]`
-(owned-arg `FromTerm` marshaling, borrowed-param compile_fail). NIF-5 =
-`dreamvm-bif-zstd` (`zstd:compress/1` + `decompress/1`) over libzstd 1.5.7
-(ADR 0021 necessary-FFI, Daniel-ratified -- no pure-Rust encoder), Route A
-native-BIF-wins (crypto precedent, no interp surgery), differential green both
-the sync facade and a daemon-offload harness (decompress byte-exact vs OTP
-frames). TWO regressions caught pre-push by MY validation and fixed: the epp
-no-runtime trap panic, and the DETS perf+ordering regression from parking
-cheap file ops. Gates: workspace 676/0, acceptance green incl. DETS diffs.
-**Closes the core NIF track (NIF-0..NIF-5 first consumer).** Prior *Last
-completed* (NIF-1 39f4f357, NIF-2 852055aa, NIF-3 242999e4) are in git +
-`nif-abi.md`.
+**v0.7 differential-tail 4-lane parity sweep (2026-07-03, merged 3168024a).**
+Verify-first triage of the stale "v0.6-IN" worklist across 4 disjoint,
+parallel clusters (inet / gc-term / interp-signals / cli-boot). Result: 3
+genuine BEAM-compat gaps found + fixed (failing-first, OTP-source-verified) --
+inet `getopts` returned `{error,einval}` for recognised-but-unmodelled option
+names where OTP returns live fd values (now a 3-way Value/Omit/Unknown outcome);
+gc pre-allocated the old heap at spawn (total_heap_size 699) where OTP starts
+it NULL and sizes on first tenure (now matches, 233); `dream erl -noshell`
+skipped `$HOME/.erlang` (dream injects `-boot no_dot_erlang`) -- now dispatches
+`c:erlangrc/0` on the scripted boot path. ~18 worklist items were STALE
+(already-done / not-real / principled non-gaps) and DELETED. Plus an interp
+trace consolidation (19 sites -> 1 helper, -130 lines). Reconciliation: the
+worklist relabeled `v0.6-IN` -> `v0.7 differential-tail`, the stale crypto
+compat-matrix row corrected (AEAD/keygen/ECDSA/PQC all implemented), the gc
+old-heap-discard-on-major follow-on filed. Gates: workspace 677/0, `just gate`,
+full acceptance incl. DETS diffs. The 4-lane sweep validated the "mostly
+stale" hypothesis. Prior *Last completed* (the NIF-4/5 dirty-scheduler + zstd
+bundle, bd8515ba; NIF-1/2/3) is in git + `nif-abi.md`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
