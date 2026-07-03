@@ -135,23 +135,35 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 ## Compute microbenches (`perf-throughput.sh`) -- DIAGNOSTICS, not v0.6 gates
 
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
-comparison is interpreter-vs-JIT and 1.5x is structurally unreachable by any
-v0.6-scoped interpreter lever (ADR 0018/0019/0020). Reported, not gated. Ratio =
-DREAM / C-BEAM compute (lower is better); results matched on both VMs (no BEAM-
-compat divergence). Numbers are a fresh SAFE-vs-UNSAFE re-measurement (2026-07-01,
-best-of-2 on the dev box); ring/gen_server ratios are noisy because their C-BEAM
-compute is sub-2ms (the DREAM compute ms is the stable signal).
+comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
+compute (lower is better); results matched on both VMs (no BEAM-compat
+divergence). **Numbers below are a FRESH re-measurement on the FINAL main
+binary (2026-07-03, `unsafe-jit` DEFAULT-ON, recursion increments 1+2 native,
+7-rep median via `perf-throughput.sh` on this 32-core box).** ring/gen_server
+ratios are noisy because their C-BEAM compute is sub-2ms (the DREAM D-cmp ms is
+the stable signal); this is the plain release, NOT the PGO build (which is
+another ~11-22% on top -- `experiments/pgo-release-build.md`).
 
-| Workload   | safe (interp) | unsafe-jit (post-fix) | JIT effect | Dominant cost |
-|------------|---------------|------------|------------|---------------|
-| factorial  | **0.33x** PASS | **0.34x** PASS | inert | bignum-dominated (DREAM faster) |
-| gen_server | **~11-13x**   | **~11-13x** | at floor   | mailbox + spawn (JIT can't touch) |
-| ring       | **~130x** (D-cmp ~190ms) | **~99-140x** (D-cmp ~190ms) | neutral | spawn/scheduler + per-proc footprint |
-| sieve      | **~13-18x**   | **~13-19x** | at floor | list-comp recursion (interp_only) |
-| fib        | **~70x** (D-cmp ~3530ms) | **~69-74x** (D-cmp ~3800ms) | at floor | pure recursion (interp_only) |
+| Workload   | D-cmp ms | C-cmp ms | ratio (2026-07-03) | vs prior | Dominant cost |
+|------------|----------|----------|--------------------|----------|---------------|
+| factorial  | 215      | 656      | **0.33x** PASS | = | bignum-dominated (DREAM faster) |
+| sieve      | 4.4      | 0.54     | **8.13x**      | was ~13-18x | list recursion (now native) |
+| gen_server | 19.6     | 1.82     | **10.78x**     | ~11-13x | mailbox + spawn (JIT can't touch) |
+| fib        | 1072     | 55.5     | **19.30x**     | **was ~70x** | pure recursion -- NOW JIT-NATIVE (Shape-1) |
+| ring       | 64.9     | 1.54     | **42.07x**     | was ~130x | spawn/scheduler + per-proc footprint |
 
-**KEY FINDING (2026-07-01): `unsafe-jit` is now WIN-OR-NEUTRAL on every microbench,
-never a net loss.** (It was a net loss -- fib ~104x, sieve ~23-31x -- until the
+**HEADLINE (2026-07-03): the recursion program shows up in the microbench floor.**
+`fib` -- the documented "structural interpreter floor, recursion is
+interpreter_only" for the whole arc -- is now **19.3x, down from ~70x** (D-cmp
+3530 -> 1072ms, ~3.3x) because self-recursion compiles NATIVE (the Shape-1
+unwind-to-interp increments 1+2 + Tier-2 Y-operand loads + burst tuning, all
+landed 2026-07-02/03). `sieve` (~13-18x -> 8.13x) and `ring` (~130x -> 42x)
+also improved materially across the arc's accumulated levers. The old "fib/sieve
+are interpreter_only at floor" framing is RETIRED -- recursion is no longer the
+interpreter floor; it is compiled.
+
+**KEY FINDING (2026-07-01, still holds): `unsafe-jit` is WIN-OR-NEUTRAL on every
+microbench, never a net loss.** (It was a net loss -- fib ~104x, sieve ~23-31x -- until the
 `perf/jit-admission-policy` fix; see `experiments/jit-admission-policy.md`.) The
 earlier "leaf-via-seam net loss" diagnosis was WRONG: recursion/loop functions
 already fail region formation and are marked `interpreter_only` (never compiled,
@@ -259,11 +271,17 @@ Two levers, named by in-VM attribution + the scaling axis:
   steal-on-idle migration is now DEFAULT ON. A compute-bound parallel bench (16
   independent CPU-bound workers) went from a FLAT curve (steal off: +S1 == +S2 ==
   12.3s) to 2.3x at +S4 (steal on) -- the flat-`+S` curve for compute-parallel work
-  is CLOSED (`experiments/scheduler-decoupled-delivery.md`). The earlier flat
-  SATURATION-serving numbers (489 -> 583 -> 600/s at +S1/4/32) are still ~flat for
-  the SERVING path -- connection handlers are socket-pinned and do not migrate, so
-  serving core-scaling needs socket-resource migration (`dreamvm-sched.md` R6
-  increments 2-3, still open). **The +S8-compute regression is FIXED (#31,
+  is CLOSED (`experiments/scheduler-decoupled-delivery.md`). The SERVING path
+  does NOT scale across schedulers, and the reason is now precisely known
+  (2026-07-03): migrating a connection handler is UNSAFE -- it severs
+  scheduler-pinned socket I/O and misroutes gen_call replies (the +S>1 serving
+  stall + the ETS tid_term UAF, `experiments/serving-multisched-stall.md`), so
+  serving deliberately runs steal-OFF and sits at the S1 dispatch floor.
+  (CORRECTION: the earlier "connection handlers are socket-pinned and do not
+  migrate" line was invalidated by the R6 #32 socket-pin relax, which is what
+  UNMASKED the stall.) Serving core-scaling returns only when ADR 0022's
+  FIFO-safe migration + socket-follow lands (`dreamvm-sched.md` R6 increments,
+  still open -- now the true remaining R6 half). **The +S8-compute regression is FIXED (#31,
   2026-07-02):** `perf` pinned it to a shared-`Arc<VmRegistries>` refcount RMW on
   the per-local-call trace gate (85% CPU at +S8); reading the counter through a
   borrow (`with_current_or_fallback`) restored monotonic scaling (+S8 5522 -> 687ms,
@@ -325,17 +343,20 @@ lever is erly-owned, the dist-client RTT path). Large-msg wire-format across the
 
 - **PASS today:** factorial (compute), per-proc RSS (~1.7x), cold-start (on a
   quiesced host), dist small-msg, the pingpong app class.
-- **FAIL (the dispatch cliff):** fib/sieve/ring/gen_server compute proxies, and
-  the Class-1 saturation/fanout app modes. All attribute to the **interpreter
-  dispatch cost** (the narrow-`Term` width flip already landed; the residual
-  representation cost is the boxed interiors, not the `Term` word) -- the SAME
-  root across micro and app. The v0.6-scoped interpreter levers
-  (IR move-elim, operand pre-resolution, superinstruction encoding,
-  switch->threaded dispatch) are EXHAUSTED + proven insufficient (ADR 0018).
-- **The closer is v0.7:** the type-specializing tiered cranelift JIT
-  (`dreamvm-jit-cranelift.md`) + R6 socket-resource migration
-  (`dreamvm-sched.md`) + narrow-`Term` (ADR 0013). v0.6 ships on functional
-  parity + perceptible app LATENCY (Application-latency report), NOT the dispatch ratio.
+- **IMPROVING (the v0.7 JIT closer is landing):** fib **70x -> 19.3x** and
+  sieve **~15x -> 8.1x** as of 2026-07-03 -- the type-specializing JIT with
+  native recursion (the v0.7 closer) is now moving the compute microbenches, not
+  a floor anymore. ring (~130x -> 42x) improved on the scheduler/pid-keying
+  arc; gen_server (~11x) is still mailbox+spawn-bound (the JIT can't touch that
+  path). The Class-1 saturation/fanout app modes remain the app-side of the same
+  dispatch cost. The v0.6-scoped INTERPRETER levers are EXHAUSTED (ADR 0018);
+  the JIT is what is now closing the gap.
+- **The closer is v0.7, LANDING:** the type-specializing cranelift JIT is
+  DEFAULT-ON (ADR 0024) with self+mutual recursion native; PGO adds another
+  ~11-22%. R6 serving-scaling is gated behind ADR 0022 FIFO-safe migration (the
+  serving path runs steal-off for correctness until then). v0.6 shipped on
+  functional parity + perceptible app LATENCY, NOT the dispatch ratio; v0.7 is
+  closing the ratio.
 
 ## Residual follow-ons (no longer blocking the report)
 
