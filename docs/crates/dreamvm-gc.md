@@ -546,6 +546,22 @@ Sans-io. No async, no I/O, no `tokio`. GC runs synchronously in
 the process's scheduler slot. Per ADR 0002, layer-6 crates that
 are not the scheduler may be sans-io.
 
+### Off-heap retention-store rule (standing discipline, arc-A)
+
+Any new LONG-LIVED `Term` store that outlives the owning process's heap --
+a Rust `static`, a global registry, a shared `Arc`, a cross-process
+retention -- MUST detach at the boundary via `OffHeapTerm` /
+`copy_into(off_heap)` so the stored term is heap-independent and atomic under
+the moving collector. A LIVE-arena destination (mailbox send, trap-resume,
+ETS read copy-out) stays raw and is covered by the debug-build
+`Term::debug_assert_off_heap` checker. Storing a raw process-heap `Term` in
+process-independent state is a use-after-free once that process GCs/exits --
+the "arc-A" class (tid_term, system_monitor/profile, the `system_flag`
+trace-config statics; enumerations of "all such sites" have been wrong three
+times, so ground truth is ASan under a workload that exercises the source,
+never a grep). See `docs/perf/experiments/serving-multisched-stall.md`
+(THIRD STRIKE) + the permanent ASan slice `docs/perf/rigs/trace_config_uaf.escript`.
+
 ## Dependencies
 
 - `dreamvm-term` (path dep, layer 4). The `Term` type that GC traces
