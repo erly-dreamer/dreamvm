@@ -439,6 +439,13 @@ Measure AFTER steal/spawn-placement come back on, or it reads as flat.
 
 ## Cheap papercuts (bundle as one low-risk pass, gen_server-throughput A/B)
 
+- **`is_atom_named` / `is_atom_named_idx` near-duplicates, each with its own
+  `OnceLock<Mutex<HashMap>>`** (`bif-erlang/process.rs:8383/8397`, 2026-07-03
+  exit sweep) -- a process-wide lock taken on every atom-name compare;
+  multi-scheduler contention smell + duplication. One cache, or a lock-free
+  read path. (The 2026-07-02 armed-lock retirement measured the atom TABLE
+  flat -- this is a different, bif-local lock it did not cover.)
+
 - Binary construction grows the `Vec` per-segment (`dispatch/binary.rs`
   `create_bin`, `BinaryBuilder::new()`). The opcode's `alloc` operand is NOT a
   usable capacity hint: verified against OTP `bs_instrs.tab` (`i_bs_create_bin`)
@@ -484,7 +491,10 @@ never executed, or a "measure later" trigger has since been ARMED.
 - **Shim/BIF clone-on-read ABI.** JIT shims `x_read` CLONE each operand
   (matching the interpreter's clone-on-read), and the `#[bif]` macro
   double-clones (interp -> slice -> inner params; the "Double-clone of BIF
-  args" medium item above). Post-arc-A a process-local clone is a non-atomic
+  args" medium item above). Locator (2026-07-03 exit sweep): the
+  `wants_process` wrapper clones every arg too --
+  `build_process_wrapper_fn`'s `args[#i].clone()` -- confirm no regression
+  vs a borrow for larger-arity BIFs when the NIF-1 fast-entry bench exists. Post-arc-A a process-local clone is a non-atomic
   RMW, but it is still a refcount touch per operand per call. A borrowed
   `&Term` inner ABI for the ~20 hottest BIFs (or guard-BIFs specifically)
   would remove it. Same shape as the medium item; re-ranked here because the

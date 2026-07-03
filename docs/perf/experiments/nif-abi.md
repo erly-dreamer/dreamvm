@@ -99,10 +99,19 @@ The track:
   entry carries Return/Except/Trap) + inventory registrations all the way down
   (runtime-insertable tables -- RwLock/CoW-Arc, not frozen statics).
   **Also owed by NIF-1**: name (not implement) the `AwaitMailbox` variant so
-  `NativeOutcome` never takes a breaking change; consolidate the ~8 scattered
+  `NativeOutcome` never takes a breaking change; consolidate the scattered
   `== Waiting` wake checks into one `Process::wake_eligible()` +
   a `trap_wants_mailbox` bit (an AwaitMailbox that only patches the send path
-  silently hangs on DOWN/timeout arrivals).
+  silently hangs on DOWN/timeout arrivals). The prototype lane's survey
+  (2026-07-03, findings doc on `perf/nif1-env-prototype`) counted ~18 real
+  sites across six arrival kinds -- 2x the design's ~8 guess -- including
+  THREE hand-rolled monitor-DOWN delivery paths; it also flagged that
+  `ApplyFunWaiting` (a HO-BIF closure parked on receive) likely needs
+  `wake_eligible()` coverage alongside `TrapWaiting` -- confirm during the
+  build. The prototype CONFIRMED zero-cost Env (no fallback needed) with one
+  refinement: Env is layer-5 generic over `BifProcess` (verbs join the
+  trait; `apply` reaches `ProcessBifCtx` via a proven disjoint split
+  borrow), not a concrete layer-6 type.
   **Acceptance gates**: the Env borrow-checker prototype against the nastiest
   `wants_process` BIFs (zero-added-cost is a REQUIREMENT, paper-validated
   only), and bench B1 (fast-entry regression: A/B interleaved old-vs-new
