@@ -107,11 +107,21 @@ impl Scheduler {
         // reuse one allocation instead of reallocating pending_wakeups from zero.
         let mut pending = self.table.take_pending_wakeups();
         for pid in pending.drain(..) {
-            let status = self.table.get(&pid).map(|p| p.status.clone());
+            let (status, wake_eligible) = self
+                .table
+                .get(&pid)
+                .map(|p| (Some(p.status.clone()), p.wake_eligible()))
+                .unwrap_or((None, false));
             match status {
-                Some(ProcessStatus::Waiting) => {
-                    // Category B producer: status not pre-flipped. Flip here
-                    // so pool.wake sees Runnable and can enqueue.
+                // Wake-eligible: a plain `Waiting` (Category B producer) OR a
+                // mailbox-await trap (`TrapWaiting` + `trap_wants_mailbox`). The
+                // guard catches the latter BEFORE the `TrapWaiting` arm below so a
+                // mailbox-await trap wakes on message/DOWN like `Waiting` rather
+                // than being confined to the EXIT-only trap arm. The bit is never
+                // set today, so this fires exactly when `status == Waiting`.
+                Some(_) if wake_eligible => {
+                    // Status not pre-flipped. Flip here so pool.wake sees
+                    // Runnable and can enqueue.
                     if let Some(proc) = self.table.get_mut(&pid) {
                         proc.status = ProcessStatus::Runnable;
                     }
@@ -3384,7 +3394,7 @@ impl Scheduler {
         if self
             .table
             .get(pid)
-            .map(|p| p.status == ProcessStatus::Waiting)
+            .map(|p| p.wake_eligible())
             .unwrap_or(false)
         {
             if let Some(proc) = self.table.get_mut(pid) {

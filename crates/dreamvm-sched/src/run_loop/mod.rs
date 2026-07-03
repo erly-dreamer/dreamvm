@@ -1227,7 +1227,7 @@ impl Scheduler {
                     if self
                         .table
                         .get(&mon_pid_clone)
-                        .map(|p| p.status == ProcessStatus::Waiting)
+                        .map(|p| p.wake_eligible())
                         .unwrap_or(false)
                     {
                         if let Some(proc) = self.table.get_mut(&mon_pid_clone) {
@@ -1276,7 +1276,7 @@ impl Scheduler {
                 if self
                     .table
                     .get(&mon_pid_clone)
-                    .map(|p| p.status == ProcessStatus::Waiting)
+                    .map(|p| p.wake_eligible())
                     .unwrap_or(false)
                 {
                     if let Some(proc) = self.table.get_mut(&mon_pid_clone) {
@@ -1408,7 +1408,7 @@ impl Scheduler {
             if self
                 .table
                 .get(&wake_pid)
-                .map(|p| p.status == ProcessStatus::Waiting)
+                .map(|p| p.wake_eligible())
                 .unwrap_or(false)
             {
                 if let Some(proc) = self.table.get_mut(&wake_pid) {
@@ -1441,9 +1441,16 @@ impl Scheduler {
         // transitions the receiving process from `Waiting` to `Runnable` if it
         // is parked in a receive.
         for wake_pid in signal_wakeups {
-            let status = self.table.get(&wake_pid).map(|p| p.status.clone());
+            let (status, wake_eligible) = self
+                .table
+                .get(&wake_pid)
+                .map(|p| (Some(p.status.clone()), p.wake_eligible()))
+                .unwrap_or((None, false));
             match status {
-                Some(ProcessStatus::Waiting) => {
+                // Plain `Waiting`, or a mailbox-await trap (never set today);
+                // the guard runs ahead of the `TrapWaiting` arm so a
+                // mailbox-await trap wakes on the signal like `Waiting`.
+                Some(_) if wake_eligible => {
                     if let Some(proc) = self.table.get_mut(&wake_pid) {
                         proc.status = ProcessStatus::Runnable;
                     }
@@ -2249,7 +2256,7 @@ impl Scheduler {
                     if self
                         .table
                         .get(&mon_pid_clone)
-                        .map(|p| p.status == ProcessStatus::Waiting)
+                        .map(|p| p.wake_eligible())
                         .unwrap_or(false)
                     {
                         if let Some(proc) = self.table.get_mut(&mon_pid_clone) {

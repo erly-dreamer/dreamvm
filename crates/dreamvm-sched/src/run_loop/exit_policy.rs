@@ -241,7 +241,7 @@ impl Scheduler {
                 });
                 // Wake the (parked, in its main_loop receive) master so it
                 // drains the shutdown signal and tears its tree down.
-                if master_proc.status == ProcessStatus::Waiting {
+                if master_proc.wake_eligible() {
                     master_proc.status = ProcessStatus::Runnable;
                     self.pool.wake(master.clone());
                 }

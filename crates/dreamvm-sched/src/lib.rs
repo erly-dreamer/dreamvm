@@ -2122,7 +2122,7 @@ impl Scheduler {
         if self
             .table
             .get(&pid)
-            .map(|p| p.status == ProcessStatus::Waiting)
+            .map(|p| p.wake_eligible())
             .unwrap_or(false)
         {
             if let Some(proc) = self.table.get_mut(&pid) {

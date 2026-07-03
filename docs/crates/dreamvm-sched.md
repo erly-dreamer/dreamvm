@@ -184,6 +184,17 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   two-table unit test (`dreamvm-process`). R6 installs the outbox across N
   threads + wires stealing. See ADR 0014 /
   `docs/design/multi-scheduler-runtime.md` (R2).
+- Wake-eligibility is single-sourced (NIF-1). Every scheduler wake path
+  (`wake_for_signal`, `drain_table_signal_wakeups`, the message/signal-wakeups
+  loops, `deliver_to_mailbox`, the system_monitor/GC monitor-proc wakes, the
+  app-master shutdown wake, the boot `stuck_waiters` recovery) routes its
+  `Waiting -> Runnable` flip through `Process::wake_eligible()` instead of a
+  hand-rolled `status == Waiting`. The predicate is `Waiting || (TrapWaiting &&
+  trap_wants_mailbox)`; the bit is never set today so behavior is identical, but
+  the two drain-table `match`es guard the wake arm on `wake_eligible()` ahead of
+  their `TrapWaiting` (EXIT-interrupt-only) arm so a future
+  `NativeOutcome::AwaitMailbox` trap wakes on message/DOWN/timer rather than
+  being confined to the trap-completion path.
 - Slot-boundary wakeup discipline (the wakeup-loss-wedge fix, backlog §7).
   `run_one` drains `ProcessTable::pending_wakeups` TWICE in its prologue: once
   after `expire_timers` (for timer wakeups, which also carry a resume-IP the
