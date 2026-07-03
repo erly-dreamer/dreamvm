@@ -153,6 +153,18 @@ The track:
 
 ### NIF-1 C+D checkpoint (2026-07-03) -- decisions + the D finding
 
+> **C LANDED 2026-07-03 (`feat(nif1): unify process-BIF registry onto the
+> inventory path`, merged 39f4f357).** The recipe below was executed exactly.
+> Real surface was 118 bif-erlang entries (112 macro + 6 hand shims: exit/2,
+> exit_signal/{2,3}, alias/{0,1}, unalias/1) + 1 bif-ssl + 7 consumers -- the
+> "57 + 3" estimate ran ~2x low, caught by enumerate-first. The static array
+> is now a `LazyLock<Vec>` collected from `inventory::iter`; `ProcessBifTable::
+> new` -> `from_registrations` panics on duplicate MFA naming both origins
+> (constructed-input `#[should_panic]` test). Transitional audit reconstructed
+> the 118 entries EXACTLY (0 cost/MFA divergences) before deletion. Gates:
+> workspace 639/0, gate, conformance 11/11, `just acceptance` 23/23. Net -972
+> lines. **NIF-1 is now complete.** (D needed no code, as found below.)
+
 Investigation of the C+D surfaces resolved both design questions and found
 D is already satisfied. The surface maps above understated both surfaces the
 same way the deliverable-B "~6 match sites" estimate did (real: ~28); the

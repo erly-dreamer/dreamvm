@@ -70,28 +70,40 @@ Execution sequence (updated 2026-07-03 after the first lane batch):
    de-risking prototype (zero-cost Env CONFIRMED; layer-5 generic
    refinement; 18-site wake inventory; B1 bench skeleton -- all on
    `perf/nif1-env-prototype`) and the `dreamvm-test` facade (merged).
-4. **NIF-1 -- ONE SLICE REMAINING (paused 2026-07-03 end of session).**
-   Checkpoints 1+2 MERGED+PUSHED: the wake consolidation
-   (`Process::wake_eligible()` + reserved `trap_wants_mailbox`), the dormant
-   layer-5 Env facade, and the NativeOutcome fold (`BifReturn` is GONE; B1
-   measured: fib -3.3%, sieve -1.3%, pingpong ~1% median = layout jitter
-   with the self/0 path disassembly-verified simpler). Checkpoint 3
-   adjudicated: **D (precedence-at-table-build) is ALREADY SATISFIED** --
-   no code owed (BifRef bakes at module load; 5 genuinely-dynamic intercept
-   arms must STAY per-call routing); **C (registry unification) is
-   design-resolved** (CoW-Arc snapshot-swap, collision = loud boot error)
-   with ONLY THE WIRING remaining as its own chunk -- recipe + exact
-   surface in `nif-abi.md` "NIF-1 C+D checkpoint"; its validation bar is
-   full workspace + unsafe-jit equivalence + `just acceptance` on a clean
-   env (it converts the spawn/monitor/link/send dispatch spine).
-5. **NIF-2/3/4** (conversion traits -- the merged `dreamvm-test` facade is
-   waiting to dogfood NIF-2; resources round two; dirty_cpu cancel
-   discipline), then **NIF-5 = zstd**, then a crypto streaming surface.
-   esock stays consumer-gated (out of the first wave). The parallel fillers
-   ran 2026-07-03: known-limitations sweep DONE (12 stale entries fixed),
-   EEP-76 = real gap (verified, backlog), time-warp = non-gap (only `+C`
-   mode selection diverges, backlog). Erly-side v0.8 head start DONE (timer
-   contract + gen_server timeout leg, both on erly main).
+4. DONE -- **NIF-1** (the native boundary). Checkpoints 1+2 landed earlier
+   (wake consolidation `Process::wake_eligible()` + reserved
+   `trap_wants_mailbox`; the dormant layer-5 Env facade; the NativeOutcome
+   fold -- `BifReturn` GONE, B1 measured fib -3.3%/sieve -1.3%). The C slice
+   landed 2026-07-03 (`feat(nif1): unify process-BIF registry onto the
+   inventory path`): the 118-entry hand-wired `PROCESS_BIF_REGISTRY` arrays
+   (bif-erlang + bif-ssl) folded onto the `inventory::submit!`/collect path,
+   shared `ProcessBifRegistration`/`ProcessBifFn` homed once in
+   `dreamvm-process`, macro emits the submit for `wants_process` (suppression
+   gone), and `ProcessBifTable::new` builds from inventory with a LOUD
+   duplicate-MFA collision naming BOTH origins (constructed-input
+   `#[should_panic]` test). D was ALREADY SATISFIED (BifRef bakes at module
+   load; 5 genuinely-dynamic intercept arms stay per-call). Gates cleared:
+   transitional audit reconstructs the retired 118 entries EXACTLY (0
+   divergences), clean workspace 639/0, `just gate`, conformance 11/11,
+   full `just acceptance` 23/23. Net -972 lines.
+5. **NIF-2 in integration; NIF-3/4 next.** NIF-2 (typed conversion:
+   `FromTerm`/`IntoTerm` + derives in the new `dreamvm-nif` +
+   `dreamvm-nif-derive` crates, dogfooded via the merged `dreamvm-test`
+   facade over a real `.beam` fixture) is committed on `nif2-conversion`,
+   rebased onto the NIF-1 main, in final full-workspace validation. Then
+   **NIF-3** (resources round two -- typed downcast via `FromTerm`,
+   on_owner_down, `dream:resource_info`; P3+P7 land here) and **NIF-4**
+   (dirty_cpu macro codegen + cancel-on-drop token; the macro crate is now
+   free post-C-wiring) fan out, then **NIF-5 = zstd**, then a crypto
+   streaming surface. esock stays consumer-gated (out of the first wave).
+   NIF-4 seed surface mapped: `trap_io` is duplicated across the file BIFs
+   (unify into one `trap_io_cancellable`); the cancel token is a cooperative
+   checkpoint (the `pending_trap` drop detaches the tokio task but the
+   `spawn_blocking` closure runs to completion); the macro has no `schedule`
+   attr yet (greenfield). Parallel fillers done 2026-07-03: known-limitations
+   sweep (12 stale entries fixed), EEP-76 = real gap (backlog), time-warp =
+   non-gap (backlog). Erly-side v0.8 head start DONE (timer contract +
+   gen_server timeout leg, both on erly main).
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast
@@ -207,21 +219,25 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**NIF-1 deliverable B: the `NativeOutcome` fold (2026-07-03).** `BifReturn`
-is gone: one outcome protocol (`Return`/`Except`/`Trap`/reserved
-`AwaitMailbox` as an uninhabited payload/internal doc-hidden `ApplyFunCall`),
-the outer `Result` folded into the enum, the panicking `Trap` Clone deleted,
-the pool wrapper's panic-on-Trap arms killed (fast entry byte-identical for
-pure BIFs, not emitted for trapping/HO). 156 files atomic (the sanctioned
-foundation-type exception); ~28 interp functions / ~100 arms + the JIT shims
-+ sched migrated, compiler-verified complete. B1 MEASURED: fib(32) -3.3%,
-sieve -1.3% (the changed arms collapsed a match level); pingpong ~1% median
-ruled layout jitter -- the one changed path it exercises (`self/0`,
-`erlc -S`-pinned) was disassembly-verified strictly simpler. Gates:
-unsafe-jit equivalence 48/48, workspace 639/0/8852, merged-main revalidated.
-Same session: checkpoint 1 (wake_eligible + dormant Env), the C/D
-adjudication (D already satisfied; C wiring = the remaining slice), and the
-supporting-cast day -- see the Now sequence + `nif-abi.md`. Full trail:
+**NIF-1 complete: the process-BIF registry unification (C slice, 2026-07-03).**
+The 118-entry hand-wired `PROCESS_BIF_REGISTRY` static arrays (112
+macro-generated `bif_*_shim` + 6 hand shims in bif-erlang, 1 in bif-ssl)
+folded onto the same `inventory::submit!`/collect path the stateless
+`BifTable` already uses. The shared `ProcessBifRegistration` +
+`ProcessBifFn` now live once in `dreamvm-process` (both bif-erlang and
+bif-ssl submit against it, retiring the two structurally-identical
+`ProcessBifEntry` clones); the `#[bif(wants_process)]` macro emits the
+submit directly (suppression deleted); `ProcessBifTable::new` builds from
+`inventory::iter` with a LOUD duplicate-MFA collision naming BOTH origins
+(`module_path!()` at each submission site) -- the old array could only name
+the last writer. `environment.rs`'s manual `extend_from` aggregation is gone.
+The enumerate-first discipline caught the recipe's estimate low AGAIN (real
+118 entries + 7 consumers vs. estimated 57 + 3). A transitional audit test
+proved the inventory set reconstructs the retired array EXACTLY by (module,
+function, arity, cost) with ZERO divergences before the array was deleted.
+Gates: clean workspace 639/0, `just gate`, node-substrate conformance 11/11,
+full `just acceptance` 23/23, the `from_registrations` constructed-input
+collision `#[should_panic]`. Net -972 lines. Merged 39f4f357. Full trail:
 `docs/perf/experiments/nif-abi.md` + git log.
 
 
