@@ -94,30 +94,37 @@ Execution sequence (updated 2026-07-03 after the first lane batch):
    before GC force_close via a Weak registry, `dream:resource_info/0,1`,
    P3 poison + P7 drop-catch; merged 242999e4, workspace 671/0 + acceptance
    23/23).
-6. **NIF-4 + NIF-5 in flight (bundled on `nif4-dirty`).** NIF-4a landed on
-   the branch (cancel-on-drop token + unifying the 4 duplicated file `trap_io`
-   helpers into one `trap_io_cancellable`; a regression -- gating the trap on
-   pid-attribution instead of `Handle::try_current()`, which panicked the
-   no-tokio-runtime epp/escript path -- was CAUGHT by my pre-push
-   full-workspace validation and fixed, [[project_interp_two_execution_modes_trap_runtime]]).
-   NIF-4b landed (`#[bif(schedule="dirty_cpu"|"dirty_io")]` macro codegen:
-   per-arg owned `FromTerm` marshaling on the scheduler thread before the
-   spawn_blocking handoff, borrowed-param + schedule/wants_process
-   compile_fail, panic->`error:rust_panic`). NIF-5 = **zstd** building now:
-   Route A (a `dreamvm-bif-zstd` crate + native-BIF-wins over loaded
-   `zstd.beam`, the crypto precedent -- NO interp surgery), **C `zstd` crate
-   (libzstd 1.5.7) for BOTH compress + decompress** (Daniel-ratified: no
-   sound pure-Rust encoder exists -- ruzstd is decode-only -- so it's ADR
-   0021 necessary-FFI like crypto's `ring`, and libzstd is OTP's own impl so
-   byte-match is by construction). Differential = cross-impl round-trip
-   (decompress byte-exact vs OTP frames; compress round-trips, NOT
-   byte-identical output -- documented principled divergence). Surface:
-   compress/1,2 (`#{compressionLevel=>N}`), decompress/1,2; dict + advanced
-   params + streaming DEFER to the Resource<T> surface (notsup-loud). Then a
-   crypto streaming surface; esock stays consumer-gated (out of first wave).
-   Parallel fillers done 2026-07-03: known-limitations sweep (12 fixed),
-   EEP-76 = real gap (backlog), time-warp = non-gap (backlog). Erly-side
-   v0.8 head start DONE (timer contract + gen_server timeout leg, erly main).
+6. DONE -- **NIF-4 + NIF-5 first surface** (merged bd8515ba). NIF-4a: the
+   cancel-on-drop token + unifying the file `trap_io` helpers into
+   `trap_io_cancellable`, gated by `should_offload()` (offload only under a
+   MULTI-thread runtime; inline under current-thread `run_scheduled` /
+   no-runtime epp -- one predicate that subsumed the epp no-runtime panic fix,
+   [[project_interp_two_execution_modes_trap_runtime]]) with a SECOND axis for
+   cheap high-frequency ops (`read_pos` seek/truncate run inline via
+   `run_io_inline`, never park -- folding them into the parking path regressed
+   DETS both on perf and ordering, caught pre-push by acceptance,
+   [[project_dirty_bif_traps_dont_resolve_in_run_scheduled]]). NIF-4b: the
+   `#[bif(schedule="dirty_cpu"|"dirty_io")]` macro (per-arg owned `FromTerm`
+   marshaling before spawn_blocking, borrowed-param + schedule/wants_process
+   compile_fail, panic->`error:rust_panic`). NIF-5: `dreamvm-bif-zstd`
+   (`zstd:compress/1` + `decompress/1`) via **Route A** (native-BIF-wins over
+   loaded `zstd.beam`, the crypto precedent -- no interp surgery) over the C
+   `zstd` crate (**libzstd 1.5.7, Daniel-ratified** -- no sound pure-Rust
+   encoder, so ADR 0021 necessary-FFI like `ring`; byte-match by construction).
+   Differential (ADR 0008) green BOTH paths: sync facade + a daemon-offload
+   harness; decompress byte-exact vs OTP frames, compress cross-impl round-trip
+   (non-byte-compared output is a documented principled divergence). Gates:
+   workspace 676/0, acceptance green incl. the DETS diffs, B7-by-construction.
+   **The core NIF track (NIF-0..NIF-5 first consumer) is COMPLETE.**
+7. **NIF-5 follow-ons (incremental, optional).** Round out the specced first
+   zstd surface: `compress/2` (`#{compressionLevel=>N}`) + `decompress/2`;
+   then the larger `Resource<T>` streaming/context + dictionary surface, the
+   `term_to_binary(T,[{compressed,zstd}])` erts path, and the crypto streaming
+   surface (the second `Resource<T>` consumer). esock stays consumer-gated
+   (out of the first wave). Parallel fillers done 2026-07-03:
+   known-limitations sweep (12 fixed), EEP-76 = real gap (backlog), time-warp =
+   non-gap (backlog). Erly-side v0.8 head start DONE (timer contract +
+   gen_server timeout leg, erly main).
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast
@@ -233,21 +240,23 @@ env-degradation entry, and the `# v0.6-CONTINGENT` / `# v0.6-OUT` / v0.7-perf ta
 
 ## Last completed
 
-**NIF-3: resources round two (2026-07-03, merged 242999e4).** Typed
-`Resource<T>` downcast via `FromTerm` (the `ErasedResource: Any+Send+Sync`
-free-supertrait needed ZERO impl churn), the `#[resource]` counting macro +
-opt-in `OnOwnerDown` hook (serde-style two-trait split), an owner-down sweep
-fired on the scheduler during process exit BEFORE GC force_close (a Weak
-registry that never pins against the collector; drain-per-pid = idempotent;
-`T::drop` stays Env-free), `dream:resource_info/0,1`, and the P3 (poison ->
-defined `ResourceError::Poisoned`, not silent recovery -- failing-first test
-updated) + P7 (catch_unwind around `T::drop`) panic contract. Enumerate-first
-caught the exit-sweep was 6 branches, not the "one call site" I briefed. B6:
-single-Mutex owner registry adequate (registration is create-path, sharding
-is a documented escape hatch; no pre-sharding). Gates: full workspace 671/0,
-`just acceptance` 23/23, `just gate`, 10 lifecycle + 4 real-`.beam` dogfood
-tests. Prior *Last completed* (NIF-1 C-slice registry unification, 39f4f357;
-NIF-2 conversion layer, 852055aa) are in git + `nif-abi.md`.
+**NIF-4 + NIF-5 first surface: the dirty scheduler + zstd, the core NIF track
+closer (2026-07-03, merged bd8515ba).** NIF-4 = the cancel-on-drop token +
+`trap_io_cancellable`, gated by a TWO-axis rule: `should_offload()` (offload
+only under a multi-thread daemon; inline under `run_scheduled`/no-runtime) AND
+park-only-for-long-blocking-ops (`read_pos` seek/truncate run inline via
+`run_io_inline`, never park). The macro `#[bif(schedule="dirty_cpu")]`
+(owned-arg `FromTerm` marshaling, borrowed-param compile_fail). NIF-5 =
+`dreamvm-bif-zstd` (`zstd:compress/1` + `decompress/1`) over libzstd 1.5.7
+(ADR 0021 necessary-FFI, Daniel-ratified -- no pure-Rust encoder), Route A
+native-BIF-wins (crypto precedent, no interp surgery), differential green both
+the sync facade and a daemon-offload harness (decompress byte-exact vs OTP
+frames). TWO regressions caught pre-push by MY validation and fixed: the epp
+no-runtime trap panic, and the DETS perf+ordering regression from parking
+cheap file ops. Gates: workspace 676/0, acceptance green incl. DETS diffs.
+**Closes the core NIF track (NIF-0..NIF-5 first consumer).** Prior *Last
+completed* (NIF-1 39f4f357, NIF-2 852055aa, NIF-3 242999e4) are in git +
+`nif-abi.md`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

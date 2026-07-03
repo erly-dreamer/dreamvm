@@ -64,6 +64,46 @@ Division of labour:
 per the rule above), reclassify stale, promote ripe. This doc is
 forward-looking; tombstones belong in git.
 
+## TOP: test-suite parallelism / developer velocity
+
+**Problem.** Integration validation (`cargo test --workspace` + `just
+acceptance`) leaves most cores idle -- observed 2026-07-03: a single core at
+~20% through the whole acceptance phase on a many-core box. The acceptance
+suite is largely SEQUENTIAL and latency-bound (daemon boots, OTP-oracle `erl`
+subprocesses, epmd/TLS handshakes, fixed retry/backoff sleeps), and several
+diffs (the DETS oracle tests) are pinned `--test-threads=1`. Every integration
+validation pays this wall-clock, so it compounds. This is a developer-velocity
+lever (not a v0.6/v0.7 product gate), but it sits at the top because it taxes
+every merge.
+
+**Levers, cheapest first:**
+
+1. **Run `cargo test --workspace` and `just acceptance` CONCURRENTLY in the
+   validation flow.** They are independent and their resource profiles are
+   complementary -- workspace is CPU-bound, acceptance is I/O/latency-bound --
+   so overlapping them hides the acceptance idle time behind workspace
+   compute. Orchestration change only (two background jobs, gate the merge on
+   BOTH), no code. Do this immediately for the next integration.
+2. **Parallelize the acceptance suite itself.** Most acceptance tests are
+   independent daemon scenarios serialized only by RESOURCE COLLISION (fixed
+   epmd ports, node names, TCP ports, tmp dirs, a shared OTP-oracle), NOT by
+   inherent dependency. Give each test isolated ports + node-names + epmd
+   instance + tmp dir so `cargo test` can fan them across cores. The
+   `--test-threads=1` pin on the DETS/OTP-oracle diffs exists because they
+   "flake under parallel cargo load" -- that is a resource-isolation bug to
+   fix, not an inherent serialization.
+3. **Adopt `cargo-nextest`** for workspace + acceptance: per-test process
+   isolation, better parallel scheduling, and per-test timeouts (which would
+   also have surfaced the DETS 610s hang as a timeout, not a wall-clock
+   mystery). Evaluate against the OTP-oracle subprocess tests.
+4. **Audit the `#[ignore]`d OTP-oracle-subprocess tests** (`just acceptance`
+   runs them serially) for which can parallelize once (2) lands.
+
+Owner: test-infra (see also `# Test infrastructure`). Gate for any change:
+the differential/oracle tests must stay deterministic under the new
+parallelism (isolation is the whole point -- a flake means isolation is
+incomplete).
+
 ## Classification
 
 Per `docs/stewardship/scope-and-completeness.md` + ADR 0020 (the
