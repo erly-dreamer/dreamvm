@@ -266,3 +266,40 @@ LeakSanitizer reports ~575MB / 12M allocations unreclaimed at VM halt on the
 stress run -- consistent with deliberate fast-exit (halt without running
 destructors); confirm intent once, then set `detect_leaks=0` permanently in
 any ASan recipe docs.
+
+## Arena-UAF ROOT-CAUSED (2026-07-03, round 2): ETS tid_term is a missed arc-A shared source
+
+The worktree-local steal-on-serving ASan build (diagnostic `disable_steal`
+no-op, DREAM_BIN override so the rig can't rebuild over it) caught it on run 1.
+NOT the migration term-shipping seam predicted -- it is **ETS**, a
+heap-use-after-free with exact sites:
+
+- **alloc** (T0): `EtsRegistry::new_table` -> `Term::reference(DreamRef::new)`
+  -> `boxed_alloc` (registry.rs:308). Under the `unsafe-arena` flip
+  `boxed_alloc` is non-atomic `Rc`.
+- **free** (T36): a scheduler dropping its `Term` via `tagged::drop_word` in
+  `dispatch_instr`.
+- **use-after-free** (T37): a DIFFERENT scheduler cloning the SAME tid_term in
+  `EtsRegistry::tid_term_for` -> `shim_whereis_1` -> `Term::clone`.
+
+Root cause: the ETS tid_term (the reference `ets:new/2` returns, cloned by
+`whereis`/`all`/`info`) lives in the process-independent `EtsRegistry`
+(`tid_refs` map, shared across ALL scheduler threads), but is minted with a
+plain `Term::reference` -- so its box is `Rc` under the flip while genuinely
+shared cross-thread. Two schedulers concurrently clone/drop it -> non-atomic
+refcount race -> premature free -> UAF. This is the SAME class arc-A already
+fixed for module literals + off-heap terms; the tid_term is a MISSED shared
+source in that enumeration (the arc-A doc names this as the completeness-
+critical risk). The freed 72-byte box reused with a garbage length word is
+exactly how the lane saw the ~3PB alloc abort.
+
+**Fix**: wrap the tid_term construction in `with_shared_boxes(|| ...)` (arc-A's
+existing helper that tags boxes ATOMIC; registry.rs:308) so the box is `Arc`
+and every subsequent clone/drop uses the atomic refcount. One site; every
+clone inherits the atomic flag from the box word.
+
+**Scope**: the free/use stacks carry NO migration frame -- just two schedulers
+touching the shared tid_term -- so this is NOT steal-gated: it is shipped UB on
+ANY multi-scheduler ETS-heavy workload (all of Phoenix). The serving steal-off
+fix does NOT cover it. (Scope confirmed by the steal-OFF real-main ASan run --
+see below.) This is a memory-safety bug, priority above the stall itself.
