@@ -1,0 +1,26 @@
+[package]
+name = "dreamvm-bif-zstd"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "zstd:compress/1 + decompress/1 BIFs -- OTP 28 stdlib:zstd, dirty_cpu (NIF-5)"
+
+[dependencies]
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-error = { path = "../dreamvm-error" }
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
+dreamvm-resources = { path = "../dreamvm-resources" }
+dreamvm-nif = { path = "../dreamvm-nif" }
+erly-symbols = { workspace = true }
+inventory = { workspace = true }
+tokio = { workspace = true }
+# C-backed libzstd bindings. No mature pure-Rust *encoder* exists (ruzstd is
+# decode-only), so compress requires the C library; using it for decompress too
+# keeps one mature codec + one API. FFI is isolated to `backend.rs` per the
+# ADR 0021 necessary-FFI carve-out (same posture as dreamvm-bif-crypto's `ring`).
+zstd = { workspace = true }
+
+[lints]
+workspace = true

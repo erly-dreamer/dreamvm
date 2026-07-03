@@ -279,6 +279,10 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     // `flate2` (zlib.erl is a NIF stub module; DREAM owns the
                     // surface). See `crate::zlib_mod`.
                     | "zlib"
+                    // v0.7 NIF-5: `zstd:compress`/`decompress` implemented
+                    // natively via libzstd (zstd.erl is a NIF module; DREAM owns
+                    // the surface). See `dreamvm-bif-zstd`.
+                    | "zstd"
                     // `erts_debug:*` term-size calculators (flat_size/1,
                     // size/1); see `crate::erts_debug`.
                     | "erts_debug"

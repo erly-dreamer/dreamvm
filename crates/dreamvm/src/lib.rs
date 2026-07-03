@@ -135,6 +135,17 @@ pub fn build_bif_table() -> dreamvm_bif_erlang::BifTable {
         )
     }));
 
+    // --- zstd:* (NIF-5, dirty_cpu) ---
+    table.extend(dreamvm_bif_zstd::BIF_REGISTRY.iter().map(|e| {
+        (
+            e.module,
+            e.function,
+            e.arity,
+            e.cost,
+            e.func as dreamvm_bif_erlang::BifFn,
+        )
+    }));
+
     // --- persistent_term:* ---
     table.extend(dreamvm_persistent_term::BIF_REGISTRY.iter().map(|e| {
         (

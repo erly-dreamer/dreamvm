@@ -186,6 +186,8 @@ static CROSS_MODULE_HO_FUN_CALLER_BEAM: &[u8] =
 static CROSS_MODULE_HO_FUN_CALLEE_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_ho_fun_callee.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
+/// NIF-5 zstd differential driver (`zstd:compress`/`decompress` via bytecode).
+static ZSTD_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/zstd_probe.beam");
 // v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
 // erl_prim_loader:read_file/1 BIFs from interpreted Erlang.
 static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.beam");
@@ -1745,6 +1747,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cross_module_ho_fun_caller" => CROSS_MODULE_HO_FUN_CALLER_BEAM,
         "cross_module_ho_fun_callee" => CROSS_MODULE_HO_FUN_CALLEE_BEAM,
         "factorial" => FACTORIAL_BEAM,
+        "zstd_probe" => ZSTD_PROBE_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
         "gc_stress" => GC_STRESS_BEAM,

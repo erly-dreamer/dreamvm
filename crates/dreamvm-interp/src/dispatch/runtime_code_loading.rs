@@ -739,11 +739,15 @@ fn nif_basename(path: &str) -> &str {
 /// - `crypto`: `dreamvm-bif-crypto`. Without this, `crypto:on_load/0`'s
 ///   rollback intermittently broke `ssh` kex (strict-kex sequence violation /
 ///   "Bad packet: Couldn't decrypt") -- see the call site for the full trace.
+/// - `zstd`: `dreamvm-bif-zstd` (NIF-5). OTP's `zstd:on_load/0` is
+///   `ok = erlang:load_nif("zstd", zstd)`, so a non-`ok` return is a `badmatch`
+///   that fails the module load; faking `ok` lets `zstd.beam` commit while
+///   DREAM's native `zstd:compress`/`decompress` answer at MFA dispatch.
 ///
 /// `prim_tty` is handled separately (its `load/0` wants `{error, {reload, _}}`,
 /// not `ok`), so it is deliberately NOT in this set.
 fn nif_load_is_already_loaded(basename: &str) -> bool {
-    matches!(basename, "bcrypt_nif" | "argon2_nif" | "crypto")
+    matches!(basename, "bcrypt_nif" | "argon2_nif" | "crypto" | "zstd")
 }
 
 fn charlist_to_string(term: &Term) -> Option<String> {
