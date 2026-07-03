@@ -1,11 +1,16 @@
 //! `Resource<T>` -- the typed, reference-counted resource wrapper.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::erased::ErasedResource;
 use crate::error::ResourceError;
+use crate::nif_resource::{NifResource, OnOwnerDown};
+use crate::resource_registry::OwnerDownHook;
 // ResourceRef re-exported from dreamvm-term; used in as_resource_ref() below.
 use crate::resource_ref::ResourceRef;
+use dreamvm_term::Pid;
 
 // ---------------------------------------------------------------------------
 // ResourceState -- marker trait
@@ -48,6 +53,13 @@ pub(crate) struct ResourceInner<T: ResourceState> {
     value: Mutex<Option<T>>,
     /// Rust type name of `T`, stored for `ResourceError::TypeMismatch` messages.
     type_name: &'static str,
+    /// Live-instance counter for `dream:resource_info` (NIF-3), or `None` for a
+    /// plain (non-NIF) resource created via [`Resource::new`]. When `Some`, it
+    /// was incremented at construction and is decremented exactly once when this
+    /// allocation is dropped -- so it tracks *live allocations*, not open-ness
+    /// (a force-closed but still-referenced resource still counts until its last
+    /// `Arc` is gone, matching OTP's "collected when the last handle drops").
+    count: Option<&'static AtomicUsize>,
 }
 
 impl<T: ResourceState> ResourceInner<T> {
@@ -55,6 +67,18 @@ impl<T: ResourceState> ResourceInner<T> {
         Self {
             value: Mutex::new(Some(value)),
             type_name: std::any::type_name::<T>(),
+            count: None,
+        }
+    }
+
+    /// Construct a counted inner: bump `count` now, store it for the matching
+    /// decrement in `Drop`. Used by the NIF constructors (`new_nif`/`new_owned`).
+    fn new_counted(value: T, count: &'static AtomicUsize) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self {
+            value: Mutex::new(Some(value)),
+            type_name: std::any::type_name::<T>(),
+            count: Some(count),
         }
     }
 }
@@ -64,7 +88,9 @@ impl<T: ResourceState> ErasedResource for ResourceInner<T> {
         // Mutex::lock can only fail if the lock is poisoned; treat poisoning
         // as closed (the value was lost when the thread holding the lock
         // panicked). This is conservative but correct: the value may no longer
-        // be in a valid state.
+        // be in a valid state. NIF-3 P3 makes this observable-closed consistent
+        // with the access path: `with_value` on a poisoned resource returns
+        // `ResourceError::Poisoned`, and `is_closed()` reports it closed.
         self.value
             .lock()
             .map(|guard| guard.is_none())
@@ -75,9 +101,16 @@ impl<T: ResourceState> ErasedResource for ResourceInner<T> {
         // Take the value out, dropping it immediately. If the lock is poisoned,
         // the value is already gone (the panicking thread dropped it). Either
         // way, idempotent with respect to the "already closed" observable state.
-        if let Ok(mut guard) = self.value.lock() {
-            let _ = guard.take(); // T::drop runs here if Some
-        }
+        //
+        // P7: run `T::drop` inside `catch_unwind` so a panicking destructor can
+        // never unwind into the GC collector (`force_close` is called from the
+        // GC drop hook). The value's storage is reclaimed regardless; only the
+        // panic is contained.
+        let taken = match self.value.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(_poisoned) => None,
+        };
+        drop_caught(taken);
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -87,6 +120,36 @@ impl<T: ResourceState> ErasedResource for ResourceInner<T> {
         // Alternatively, custom `ErasedResource` implementors (like the
         // streaming hash BIF's `HashStateResource`) return `self` directly.
         self
+    }
+}
+
+impl<T: ResourceState> Drop for ResourceInner<T> {
+    fn drop(&mut self) {
+        // P7: a panicking `T::drop` on the natural (last-`Arc`-gone) collection
+        // path must not unwind into the GC / `Arc` drop machinery either. Take
+        // the value via `get_mut` (no lock needed under `&mut self`) and drop it
+        // caught. On an already-closed resource the value is `None` -- no
+        // double-drop.
+        let taken = match self.value.get_mut() {
+            Ok(slot) => slot.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        drop_caught(taken);
+        // NIF-3 resource_info: this allocation is going away -- decrement the
+        // per-type live count. Runs exactly once (this is `Drop`).
+        if let Some(c) = self.count {
+            c.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Drop `taken` (if any) inside `catch_unwind`, swallowing a panicking
+/// destructor (P7). Isolated so both the explicit-close and the natural-drop
+/// paths share one containment point. `AssertUnwindSafe` is sound here: we are
+/// deliberately isolating a panic and the value is being discarded regardless.
+fn drop_caught<T: Send + 'static>(taken: Option<T>) {
+    if let Some(v) = taken {
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(v)));
     }
 }
 
@@ -198,11 +261,14 @@ impl<T: ResourceState> Resource<T> {
     where
         F: FnOnce(&T) -> R,
     {
+        // P3: a poisoned lock (a holder panicked mid-mutation) refuses access
+        // with `Poisoned` rather than handing back possibly-torn state. The
+        // resource behaves as dead, not as a source of undefined behaviour.
         let guard = self
             .inner
             .value
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .map_err(|_| ResourceError::Poisoned)?;
         match guard.as_ref() {
             Some(value) => Ok(f(value)),
             None => Err(ResourceError::AlreadyClosed),
@@ -227,11 +293,12 @@ impl<T: ResourceState> Resource<T> {
     where
         F: FnOnce(&mut T) -> R,
     {
+        // P3: see `with_value` -- a poisoned lock refuses access with `Poisoned`.
         let mut guard = self
             .inner
             .value
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .map_err(|_| ResourceError::Poisoned)?;
         match guard.as_mut() {
             Some(value) => Ok(f(value)),
             None => Err(ResourceError::AlreadyClosed),
@@ -259,6 +326,103 @@ impl<T: ResourceState> Resource<T> {
     /// Useful for `ResourceError::TypeMismatch` messages and tracing.
     pub fn type_name(&self) -> &'static str {
         self.inner.type_name
+    }
+
+    /// Recover a typed `Resource<T>` from a type-erased [`ResourceRef`] (the
+    /// NIF-3 typed-decode path; `enif_get_resource` analog).
+    ///
+    /// Succeeds only for a `ResourceRef` whose backing allocation is a
+    /// `ResourceInner<T>` for exactly this `T` -- i.e. a resource created
+    /// through `Resource::<T>::new*`. The returned handle shares the same
+    /// allocation (same `strong_count` family), it is not a copy.
+    ///
+    /// Custom `ErasedResource` implementors that store their concrete type
+    /// directly (e.g. `CountersResource`) are NOT `Resource<T>`-wrapped, so this
+    /// returns `TypeMismatch` for them; those use
+    /// [`ResourceRef::as_erased_any`] + `downcast_ref` instead.
+    ///
+    /// # Errors
+    ///
+    /// `ResourceError::TypeMismatch` if the ref's backing type is not
+    /// `ResourceInner<T>`.
+    pub fn from_resource_ref(rref: &ResourceRef) -> Result<Self, ResourceError> {
+        // Upcast the erased Arc to `Arc<dyn Any>` (stable trait upcasting) then
+        // `Arc::downcast` to the concrete inner. No unsafe, no new allocation.
+        Arc::downcast::<ResourceInner<T>>(rref.clone_any_arc())
+            .map(|inner| Self { inner })
+            .map_err(|_| ResourceError::TypeMismatch {
+                expected: std::any::type_name::<T>(),
+                actual: rref.type_name(),
+            })
+    }
+}
+
+impl<T: NifResource> Resource<T> {
+    /// Create a NIF resource that participates in `dream:resource_info` live
+    /// counts, without owner-down tracking.
+    ///
+    /// Use this for resources that need no owner-exit cleanup (pure in-memory
+    /// state: hash contexts, counters, buffers). For a resource that must run a
+    /// hook when its owning process dies, implement [`OnOwnerDown`] and use
+    /// [`Resource::new_owned`].
+    pub fn new_nif(value: T) -> Self {
+        Self {
+            inner: Arc::new(ResourceInner::new_counted(value, T::live_count())),
+        }
+    }
+}
+
+impl<T: OnOwnerDown> Resource<T> {
+    /// Create a NIF resource that is both counted (`dream:resource_info`) and
+    /// **owner-down tracked**: when the process that created it exits, its
+    /// [`OnOwnerDown::on_owner_down`] hook fires during the exit sweep, before
+    /// the GC force-close (NIF-3).
+    ///
+    /// Ownership is attributed to the process currently being driven on this
+    /// scheduler slot (`owning_pid_attribution`, the same ambient-pid stamp the
+    /// socket resources use). Called off a scheduler slot (unit tests, HO-BIF
+    /// re-entries) there is no owner to attribute, so owner-down tracking is
+    /// skipped -- the resource is still counted and still GC-collected normally.
+    pub fn new_owned(value: T) -> Self {
+        let res = Self {
+            inner: Arc::new(ResourceInner::new_counted(value, T::live_count())),
+        };
+        if let Some(owner) = crate::async_bif::owning_pid_attribution() {
+            res.track_owner(owner);
+        }
+        res
+    }
+
+    /// Explicitly register this resource for owner-down cleanup under `owner`.
+    ///
+    /// [`Resource::new_owned`] calls this with the ambient owner; a resource
+    /// whose owner changes (a hand-off analog to `controlling_process/2`) can
+    /// re-register under the new owner. Registration holds only a `Weak`
+    /// handle, so it never pins the resource against GC.
+    pub fn track_owner(&self, owner: Pid) {
+        let hook: std::sync::Weak<dyn OwnerDownHook> = Arc::downgrade(&self.inner) as _;
+        crate::resource_registry::current_or_fallback().register(owner, hook);
+    }
+}
+
+/// A `ResourceInner<T>` whose `T` opts into owner-down cleanup can be fired by
+/// the (type-erased) owner registry. The hook runs the user's
+/// [`OnOwnerDown::on_owner_down`] once, caught so a panicking hook poisons the
+/// resource rather than unwinding into the scheduler (P3/P7).
+impl<T: OnOwnerDown> OwnerDownHook for ResourceInner<T> {
+    fn fire_owner_down(&self, owner: &Pid) {
+        // Hold the lock across the hook so it is mutually exclusive with
+        // `with_value*` and with `force_close`. A poisoned lock means the value
+        // is already dead -- nothing to fire.
+        let Ok(guard) = self.value.lock() else {
+            return;
+        };
+        if let Some(value) = guard.as_ref() {
+            // P7: a panicking hook must not unwind into the exit sweep. Catching
+            // here re-poisons nothing (we hold a shared ref); the panic is
+            // contained and the resource proceeds to its normal force-close.
+            let _ = catch_unwind(AssertUnwindSafe(|| value.on_owner_down(owner)));
+        }
     }
 }
 

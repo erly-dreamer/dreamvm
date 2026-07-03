@@ -123,6 +123,14 @@ becomes a priority.
 - `env_store` module (v0.6): the VM-owned environment-variable table backing
   `os:getenv/{0,1,2}`, `os:putenv/2`, `os:unsetenv/1`, and the child-spawn base
   environment. See below.
+- `nif_resource` module (v0.7 NIF-3): the NIF resource lifecycle traits
+  (`NifResource` counting marker + `OnOwnerDown` opt-in hook) and the
+  `dream:resource_info` type registry (`ResourceTypeInfo` + `inventory`,
+  `resource_info_all`/`resource_info_one`). See below.
+- `resource_registry` module (v0.7 NIF-3): the per-VM owner-down registry
+  (`ResourceOwnerRegistry`, `OwnerDownHook`) that fires a dying process's
+  resource hooks during the scheduler exit sweep -- the generic analog of
+  `close_owned_sockets_for_owner`. Installed per-slot like `async_bif`. See below.
 
 ## `env_store` -- VM-owned environment table (v0.6)
 
@@ -255,6 +263,79 @@ task feeding the channel lives in the BIF crates. Public surface: `register`,
 `message_term` / `passive_term` term builders (which intern atoms via a caller
 closure, keeping this module free of an atom-table dependency).
 
+## NIF resources round two (v0.7 NIF-3)
+
+NIF-3 layers the typed + lifecycle + observability surface on top of the generic
+`Resource<T>` substrate. Design decisions:
+
+- **Typed downcast (`enif_get_resource` analog).**
+  `Resource::<T>::from_resource_ref(&ResourceRef) -> Result<Resource<T>,
+  ResourceError>` recovers a typed owning handle from a term-carried resource.
+  Mechanism: `ResourceRef::clone_any_arc()` upcasts the erased
+  `Arc<dyn ErasedResource>` to `Arc<dyn Any + Send + Sync>` (stable trait
+  upcasting -- `ErasedResource: Any` is a free supertrait, auto-satisfied by
+  every `'static` implementor), then `Arc::downcast::<ResourceInner<T>>`. No
+  `unsafe`. Only resources created through `Resource::<T>::new*` are
+  `ResourceInner`-wrapped; custom `ErasedResource` implementors (counters,
+  crypto streaming) store their concrete type directly and use
+  `ResourceRef::as_erased_any().downcast_ref` instead -- `from_resource_ref`
+  returns `TypeMismatch` for them. The `FromTerm`/`IntoTerm` impls for
+  `Resource<T>` live in `dreamvm-nif` (the public author prelude).
+
+- **Two lifecycle traits (the serde split).** `NifResource` (marker:
+  `RESOURCE_NAME` + `live_count()`) is the mechanical, macro-generated impl that
+  makes a type *counted* by `dream:resource_info`. `OnOwnerDown: NifResource` is
+  the *opt-in, hand-written* behavioural trait carrying `on_owner_down(&self,
+  owner: &Pid)`. A single trait impl cannot be part macro-generated (the count
+  boilerplate) and part hand-written (the hook body), so they are split: the
+  common "just count it" case is a one-line `#[resource]`, and the owner-down
+  hook is an explicit, reviewable choice. `#[resource]` (in
+  `dreamvm-nif-derive`) generates the `NifResource` impl + a `ResourceTypeInfo`
+  inventory submission; it does not touch the type or generate behaviour.
+
+- **Counting.** `ResourceInner<T>` carries an optional `&'static AtomicUsize`.
+  `Resource::new_nif`/`new_owned` bump it at construction; `ResourceInner`'s
+  `Drop` decrements it exactly once when the last handle drops -- so the count
+  reads as *live allocations of the type* (OTP's "collected when the last handle
+  drops"), not open-ness. Plain `Resource::new` sets it `None` (uncounted).
+  `dream:resource_info/0` returns `#{Name => Count}` over every registered type
+  (types with zero live instances still appear -- link-time registration -- so
+  the key set is stable for a before/after leak watch); `/1` returns one type's
+  count by atom name, or `undefined`.
+
+- **Owner-down (`ResourceOwnerRegistry`).** Per-VM, keyed by owning `Pid`,
+  holding `Weak<dyn OwnerDownHook>` (never strong -- a strong clone would pin the
+  resource against GC, the leak the socket table must actively sweep). A resource
+  created via `Resource::new_owned` (or `track_owner`) registers under the
+  ambient owner (`owning_pid_attribution`, the socket attribution stamp). The
+  scheduler installs the registry per-slot (like `async_bif`) so creation
+  registers, and fires a dying process's hooks from `Scheduler::
+  cleanup_owned_resources` during the exit sweep -- BEFORE `exit_process` drops
+  the heap (so the hook runs before the GC force-close the heap-drop triggers on
+  the `ResourceRef`s). Draining the owner's entry makes the fire idempotent per
+  pid; dead weaks (already-collected resources) are skipped.
+
+- **P3 poisoned = dead.** A `Mutex` poisoned by a panicking holder is refused:
+  `with_value`/`with_value_mut` return `ResourceError::Poisoned` (a defined
+  error, never possibly-torn state), and `is_closed()` reports it closed. This
+  replaces the prior silent poison-recovery (`into_inner`).
+
+- **P7 drop-catch.** `T::drop` runs inside `catch_unwind` on BOTH the
+  explicit-close path (`force_close`) and the natural last-`Arc`-drop path
+  (`ResourceInner::drop`), so a panicking destructor can never unwind into the
+  GC collector / `Arc` machinery. The owner-down hook fire is likewise caught.
+
+Threading contract: `T::drop` may run on any thread (a message send moves the
+last handle across processes), so a `Drop` impl must not touch `Env`/scheduler
+state; owner-visible teardown goes in `on_owner_down` (scheduler thread, table
+access). Both must be idempotent (owner-down then GC-close must not double-fire).
+
+B6 contention (`benches/b6_resource_contention.rs`, diagnostic -> guidance): the
+single-`Mutex<HashMap>` owner registry is adequate -- registration is a
+create-path op amortising ~406 ns/reg even at 8 contending threads; counting
+adds ~8 ns/create and downcast ~9 ns. Sharding by owner-pid hash is the
+documented escape hatch if a real resource-creation storm ever shows it.
+
 ## Public API
 
 ```rust
@@ -303,6 +384,7 @@ impl Debug for ResourceRef { /* shows type/closed/count */ }
 pub enum ResourceError {
     AlreadyClosed,
     TypeMismatch { expected: &'static str, actual: &'static str },
+    Poisoned, // NIF-3 P3: a holder panicked; access refused (also is_closed()==true)
 }
 
 impl Display + Error for ResourceError {}
@@ -316,8 +398,14 @@ live at layer 4 without inverting the dependency graph. `dreamvm-resources`
 implements `ErasedResource` on its `ResourceInner<T>` and re-exports both
 types for backwards-compat. `erly-symbols` supplies the canonical `Pid` the
 `async_bif`, `dist_inbox`, and inbox modules use (identity types live once in
-`erly-symbols`, ADR 0004). `loom` is a `cfg(loom)`-only dev dependency for the
-model-checking harness. No other DREAM-crate dependencies.
+`erly-symbols`, ADR 0004). At v0.7 NIF-3, `inventory` was added: the
+`#[resource]` macro and hand-written NIF resource impls submit
+`ResourceTypeInfo` registrations collected at startup for `dream:resource_info`
+(the same link-time mechanism the BIF registries use). `criterion` is a
+dev-dependency for the B6 contention rig. `loom` is a `cfg(loom)`-only dev
+dependency for the model-checking harness. No other DREAM-crate dependencies
+(in particular NOT `dreamvm-nif`: the `FromTerm for Resource<T>` edge points
+the other way -- `dreamvm-nif` depends on this crate).
 
 ## Out of scope
 
@@ -355,26 +443,10 @@ model-checking harness. No other DREAM-crate dependencies.
 
 ### Deferred (with engineering reason)
 
-- **`#[resource]` proc-macro.** v0.4+. Engineering reason: no
-  internal consumer exercises the macro surface until
-  `dreamvm-rust-process` lands (v0.3+); a non-trivial proc-macro
-  without a real consumer is speculative infrastructure. The macro
-  would generate explicit-close BIF wiring and the `Closed` variant;
-  those are hand-wired at v0.2 in the handful of resource types that
-  land.
-- **Typed downcast from `ResourceRef`.**  v0.3+. Engineering reason:
-  the only v0.2 consumers of `Resource<T>` are internal BIFs that
-  hold `Resource<T>` directly (not through `ResourceRef`); no
-  term-level downcast is needed until per-resource-type BIFs land.
 - **Weak references / observer pattern.** v0.3+. Engineering reason:
   the only v0.2 consumers hold strong refs; weak-ref semantics require
   a use-case (e.g., process monitors over resource handles) that does
   not exist until v0.3 distribution work.
-- **Per-resource-type type tags for Erlang introspection
-  (`erlang:resource_info/2`).** v0.3+. Engineering reason: the BIF
-  machinery to expose type metadata safely requires the `#[bif]`
-  macro surface (B3) to be stable first; the metadata shape is
-  spec'd there.
 - **Differential oracle.** v0.2 C3 chunk. Engineering reason: oracle
   entries for resource lifecycle require atom/tuple term notation
   (C2 chunk) to express the resource-closed error in oracle form.
@@ -466,9 +538,9 @@ crates, not here.
   case is a programming error detectable by a `try_lock` + explicit error,
   but the API change is non-trivial. v0.6-IN hardening.
 
-- **Mutex poisoning is treated as closed.** If a thread panics while
-  holding the `ResourceInner` lock, the Mutex becomes poisoned. The
-  current impl treats a poisoned lock as "closed" in `is_closed` and
-  silently skips `force_close`. This is conservative (no double-drop)
-  but may silently leak the resource if the panic didn't actually
-  drop the value. v0.6-IN hardening.
+- **Mutex poisoning.** *(resolved at v0.7 NIF-3, P3.)* A poisoned
+  `ResourceInner` lock is now a *defined* error, not silent recovery:
+  `with_value`/`with_value_mut` return `ResourceError::Poisoned` and
+  `is_closed()` reports it closed. A poisoned resource behaves as a dead
+  resource -- never handing back possibly-torn state (P3). See the NIF-3
+  section.

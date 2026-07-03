@@ -16,6 +16,11 @@ dreamvm-term = { path = "../dreamvm-term" }
 # uses to build the `{error, closed}` resume term without an atom interner
 # (content-addressed atoms). Identity types live once in erly-symbols (ADR 0004).
 erly-symbols = { workspace = true }
+# inventory (NIF-3): the `#[resource]` macro and hand-written NIF resource impls
+# submit `ResourceTypeInfo` registrations collected at startup so
+# `dream:resource_info/0` can enumerate every resource type. Same link-time
+# collection mechanism the BIF registries use.
+inventory = { workspace = true }
 
 # Loom: model-checking concurrency harness for the tests/loom_*.rs suite.
 # Activated by `RUSTFLAGS="--cfg loom" cargo test --test loom_socket_delivery`.
@@ -23,6 +28,15 @@ erly-symbols = { workspace = true }
 # overhead. See docs/stewardship/resilience.md for the model-checking discipline.
 [target.'cfg(loom)'.dependencies]
 loom = { workspace = true }
+
+[dev-dependencies]
+# B6 resource-contention measurement rig (NIF-3). Diagnostic -> guidance, not a
+# pass/fail gate: answers whether the owner-registry lock is a contention point.
+criterion = { workspace = true }
+
+[[bench]]
+name = "b6_resource_contention"
+harness = false
 
 [lints]
 workspace = true

@@ -52,9 +52,11 @@ pub mod env_store;
 mod erased;
 mod error;
 pub mod inet_async_inbox;
+mod nif_resource;
 pub mod os_signal_inbox;
 mod resource;
 mod resource_ref;
+pub mod resource_registry;
 pub mod socket_delivery;
 
 pub use cross_sched::{
@@ -66,7 +68,19 @@ pub use dist_inbox::{
 };
 pub use error::ResourceError;
 pub use inet_async_inbox::{InetAsyncCompletion, InetAsyncInbox};
+#[doc(hidden)]
+pub use nif_resource::load_count;
+pub use nif_resource::{
+    NifResource, OnOwnerDown, ResourceTypeInfo, resource_info_all, resource_info_one,
+};
 pub use resource::{Resource, ResourceState};
+pub use resource_registry::{OwnerDownHook, ResourceOwnerRegistry};
+
+// Re-exported so `#[resource]`-generated code (and hand-written NIF resource
+// impls) can submit `ResourceTypeInfo` registrations through a single
+// `dreamvm-resources` dependency without naming the `inventory` crate directly.
+#[doc(hidden)]
+pub use inventory;
 // ResourceRef lives in dreamvm-term since v0.4 P1; re-exported here for
 // backwards-compat of any code that imports it from dreamvm-resources.
 pub use resource_ref::ResourceRef;

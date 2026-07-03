@@ -192,6 +192,29 @@ hand-rolled counting global allocator; pointer identity is the stronger
 safe proof anyway (zero allocations is necessary-but-not-sufficient for
 zero-copy, whereas aliasing the source is exactly the guarantee).
 
+## Resource handles (v0.7 NIF-3)
+
+The conversion layer extends to opaque resource handles:
+
+- `impl<'a, T: ResourceState> FromTerm<'a> for Resource<T>` -- decode a typed
+  `Resource<T>` out of a resource term (`enif_get_resource` analog). Fails
+  `WrongType` if the term is not a resource, or if its backing type is not
+  `Resource<T>` for this `T`. The returned handle shares the term's allocation.
+- `impl<T: ResourceState> IntoTerm for Resource<T>` -- encode a handle into an
+  opaque resource term (`enif_make_resource` analog).
+
+The downcast mechanism lives in `dreamvm-resources`
+(`Resource::from_resource_ref` -> `ResourceRef::clone_any_arc` upcast +
+`Arc::downcast`); this crate holds only the trait glue. That is why
+`dreamvm-nif` gains a same-layer dependency on `dreamvm-resources` (acyclic:
+`dreamvm-resources` does not depend back). `dreamvm-nif` is the public NIF-author
+prelude, so it re-exports the resource surface (`Resource`, `ResourceRef`,
+`NifResource`, `OnOwnerDown`, `resource_info_all/one`, and the `#[resource]`
+attribute) -- an author writes `use dreamvm_nif::{Resource, resource,
+OnOwnerDown};`. The `#[resource]` macro emits `::dreamvm_resources::` paths (a
+resource author depends on `dreamvm-resources`, the resource home); see
+`docs/crates/dreamvm-resources.md` for the lifecycle/owner-down/counting design.
+
 ## The derive layer (Phase B spec)
 
 `#[derive(FromTerm, IntoTerm)]` on structs and enums.
@@ -270,10 +293,15 @@ Per ADR 0005, the proc-macro sibling's scope is recorded here (it is
 the macro arm of this one public surface, the way `dreamvm-bif-macro`
 relates to the BIF crates -- one surface, two crates).
 
-- **What it is**: `#[derive(FromTerm, IntoTerm)]` -- nothing else. It
-  emits impls that call the `dreamvm_nif::__private` runtime helpers, so
-  a consumer crate needs only `dreamvm-nif` as a dependency (the derive
-  output names no `dreamvm-term` path directly).
+- **What it is**: `#[derive(FromTerm, IntoTerm)]` plus (v0.7 NIF-3) the
+  `#[resource]` attribute macro. The derives emit impls that call the
+  `dreamvm_nif::__private` runtime helpers, so a consumer needs only
+  `dreamvm-nif`. `#[resource]` (NIF-3) generates the `NifResource` counting
+  impl + a `ResourceTypeInfo` inventory submission for `dream:resource_info`;
+  it emits `::dreamvm_resources::` paths (a resource author depends on
+  `dreamvm-resources`), does not touch the type, and does not generate the
+  owner-down hook (`OnOwnerDown` is a separate hand-written impl -- the serde
+  split, since one impl cannot be half macro-generated and half hand-written).
 - **Why its own crate, not `dreamvm-bif-macro`**: `#[bif]` is an
   *attribute* macro for the internal BIF surface; `#[derive(FromTerm)]`
   is a *derive* for the public NIF-author surface -- different audiences,

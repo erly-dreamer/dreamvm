@@ -59,6 +59,7 @@ mod counters;
 mod decode_packet;
 mod dispatch;
 mod dist_ctrl;
+mod dream_mod;
 mod erts_debug;
 mod erts_internal;
 mod exc;

@@ -45,6 +45,16 @@ use dreamvm_term::{ReprView, Term};
 #[cfg(feature = "derive")]
 pub use dreamvm_nif_derive::{FromTerm, IntoTerm};
 
+// NIF-3: the resource surface is part of the public NIF-author prelude. Re-export
+// it here so an author writes `use dreamvm_nif::{Resource, resource, OnOwnerDown};`.
+#[cfg(feature = "derive")]
+pub use dreamvm_nif_derive::resource;
+pub use dreamvm_resources::{
+    NifResource, OnOwnerDown, Resource, ResourceError, ResourceState, resource_info_all,
+    resource_info_one,
+};
+pub use dreamvm_term::ResourceRef;
+
 /// Decode a Rust value out of a borrowed [`Term`].
 ///
 /// `'a` is the term's borrow. A borrowing impl (`&'a [u8]` / `&'a str`) aliases
@@ -330,6 +340,37 @@ impl IntoTerm for String {
     #[inline]
     fn into_term(self) -> Term {
         Term::binary(self.into_bytes())
+    }
+}
+
+// --- resource handles (NIF-3) ----------------------------------------------
+
+/// Decode a typed [`Resource<T>`] out of a resource term (`enif_get_resource`
+/// analog). Fails with `WrongType` if the term is not a resource, or if its
+/// backing type is not `Resource<T>` for this `T` (see
+/// `Resource::from_resource_ref` for the custom-`ErasedResource` caveat).
+///
+/// The returned handle shares the term's allocation; it is not a copy. The
+/// `'a` borrow is unused (the handle is owned, ref-counted).
+impl<'a, T: ResourceState> FromTerm<'a> for Resource<T> {
+    #[inline]
+    fn from_term(term: &'a Term) -> Result<Self, TermError> {
+        let rref = term.as_resource().ok_or(TermError::WrongType {
+            expected: "resource",
+        })?;
+        Resource::from_resource_ref(rref).map_err(|_| TermError::WrongType {
+            expected: "resource",
+        })
+    }
+}
+
+/// Encode a [`Resource<T>`] into an opaque resource term (`enif_make_resource`
+/// analog). The term shares the handle's allocation; when the last term / handle
+/// is collected the resource is dropped (or force-closed by the GC hook first).
+impl<T: ResourceState> IntoTerm for Resource<T> {
+    #[inline]
+    fn into_term(self) -> Term {
+        Term::resource(self.as_resource_ref())
     }
 }
 

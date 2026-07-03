@@ -91,6 +91,87 @@ pub fn derive_from_term(input: TokenStream) -> TokenStream {
         .into()
 }
 
+/// `#[resource]` / `#[resource(name = "...")]`: mark a type as a NIF resource
+/// so it is counted by `dream:resource_info` (NIF-3).
+///
+/// Generates the mechanical [`NifResource`] impl -- the reported name (default:
+/// snake_case of the type ident; override with `name = "..."`) and a private
+/// per-type live-instance counter -- and submits a `ResourceTypeInfo` so the
+/// type shows up in `dream:resource_info/0` even at zero live instances. It does
+/// **not** touch the type definition and does **not** generate owner-down
+/// behaviour: a resource that must clean up when its owner exits implements the
+/// separate [`OnOwnerDown`] trait by hand (its body is application logic, not
+/// boilerplate) and is created via `Resource::new_owned`.
+///
+/// Requires `dreamvm-resources` in scope (the emitted impl names
+/// `::dreamvm_resources::...`); resource-holding BIF crates already depend on it.
+///
+/// [`NifResource`]: ../dreamvm_resources/trait.NifResource.html
+/// [`OnOwnerDown`]: ../dreamvm_resources/trait.OnOwnerDown.html
+#[proc_macro_attribute]
+pub fn resource(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let input = parse_macro_input!(item as DeriveInput);
+    let args = proc_macro2::TokenStream::from(attr);
+    expand_resource(input, args)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
+}
+
+fn expand_resource(
+    input: DeriveInput,
+    args: proc_macro2::TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let ident = &input.ident;
+
+    // `#[resource]` types are opaque owned state -- generics would make the
+    // per-type static counter ill-defined (which monomorphization owns it?), so
+    // reject them with a clear message rather than emitting broken code.
+    if !input.generics.params.is_empty() {
+        return Err(syn::Error::new(
+            input.generics.span(),
+            "#[resource] does not support generic types; wrap the concrete state",
+        ));
+    }
+
+    // Parse the optional `name = "..."`; default to snake_case(ident).
+    let mut name: Option<String> = None;
+    if !args.is_empty() {
+        let parser = syn::meta::parser(|meta| {
+            if meta.path.is_ident("name") {
+                name = Some(meta.value()?.parse::<syn::LitStr>()?.value());
+                Ok(())
+            } else {
+                Err(meta.error("unknown #[resource(...)] option; expected `name = \"...\"`"))
+            }
+        });
+        syn::parse::Parser::parse2(parser, args)?;
+    }
+    let name = name.unwrap_or_else(|| to_snake_case(&ident.to_string()));
+
+    Ok(quote! {
+        // Re-emit the type unchanged.
+        #input
+
+        impl ::dreamvm_resources::NifResource for #ident {
+            const RESOURCE_NAME: &'static str = #name;
+            fn live_count() -> &'static ::std::sync::atomic::AtomicUsize {
+                static COUNT: ::std::sync::atomic::AtomicUsize =
+                    ::std::sync::atomic::AtomicUsize::new(0);
+                &COUNT
+            }
+        }
+
+        ::dreamvm_resources::inventory::submit! {
+            ::dreamvm_resources::ResourceTypeInfo {
+                name: #name,
+                live: || ::dreamvm_resources::load_count(
+                    <#ident as ::dreamvm_resources::NifResource>::live_count(),
+                ),
+            }
+        }
+    })
+}
+
 // ---------------------------------------------------------------------------
 // IntoTerm
 // ---------------------------------------------------------------------------

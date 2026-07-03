@@ -24,6 +24,16 @@ pub enum ResourceError {
         /// The Rust type name stored in the resource.
         actual: &'static str,
     },
+
+    /// The resource is **poisoned**: a thread panicked while holding the
+    /// internal lock, so the wrapped value may be in a torn / half-updated
+    /// state. Access is refused rather than handing back possibly-corrupt data
+    /// (NIF-3 P3: a poisoned resource behaves as a dead resource -- a defined
+    /// error, never undefined behaviour).
+    ///
+    /// A poisoned resource is also observably closed (`is_closed()` is `true`),
+    /// so callers that only branch on closed-ness need no new arm.
+    Poisoned,
 }
 
 impl fmt::Display for ResourceError {
@@ -36,6 +46,7 @@ impl fmt::Display for ResourceError {
                     "resource type mismatch: expected {expected}, got {actual}"
                 )
             }
+            Self::Poisoned => write!(f, "resource poisoned (a holder panicked)"),
         }
     }
 }

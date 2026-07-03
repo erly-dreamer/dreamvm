@@ -386,17 +386,14 @@ fn with_value_safe_during_concurrent_close() {
 
 /// Test C: Mutex-poisoning -- `is_closed` and `with_value` behaviour.
 ///
-/// A thread panics inside `with_value`, poisoning the inner `Mutex`. After
-/// the panic the impl treats poisoning as closed in `is_closed()`. `with_value`
-/// recovers from the poisoned lock via `into_inner()` and still finds `Some(T)`,
-/// so it returns `Ok` rather than `Err(AlreadyClosed)`.
-///
-/// This asymmetry between `is_closed()` and `with_value()` under poisoning is
-/// a known design inconsistency documented in the scope doc Open questions
-/// section ("Mutex poisoning is treated as closed"). This test pins the
-/// current behaviour so any future fix is deliberate.
+/// A thread panics inside `with_value`, poisoning the inner `Mutex`. NIF-3 (P3)
+/// makes a poisoned resource behave as a dead resource: `is_closed()` reports it
+/// closed AND `with_value` refuses access with `ResourceError::Poisoned` rather
+/// than recovering possibly-torn state via `into_inner()`. This test pins the
+/// P3 contract (it previously pinned the old silent-recovery behaviour, tracked
+/// as a design inconsistency in the scope doc's Open questions -- now resolved).
 #[test]
-fn poisoning_is_closed_true_with_value_recovers() {
+fn poisoning_is_closed_true_with_value_returns_poisoned() {
     let r1 = Resource::new(PlainValue(7));
     let r2 = r1.clone();
 
@@ -413,14 +410,12 @@ fn poisoning_is_closed_true_with_value_recovers() {
         "poisoned lock is treated as closed by is_closed()"
     );
 
-    // `with_value` recovers from the poisoned lock via into_inner() and still
-    // finds Some(T) -- it does NOT return AlreadyClosed. This is the current
-    // documented behaviour; tracked for v0.5 multi-tenant hardening.
-    let result = r2.with_value(|v| v.0);
-    assert!(
-        result.is_ok(),
-        "with_value recovers from poisoned lock and finds Some(T): {:?}",
-        result
+    // P3: `with_value` refuses a poisoned resource with `Poisoned` -- it never
+    // hands back the possibly-torn value.
+    assert_eq!(
+        r2.with_value(|v| v.0).unwrap_err(),
+        ResourceError::Poisoned,
+        "with_value on a poisoned resource returns Poisoned"
     );
 }
 

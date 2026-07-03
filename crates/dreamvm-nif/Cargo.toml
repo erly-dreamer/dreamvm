@@ -17,6 +17,11 @@ derive = ["dep:dreamvm-nif-derive"]
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
+# dreamvm-resources (same layer 5, same-layer DAG): the typed `Resource<T>`
+# downcast (`FromTerm for Resource<T>`, NIF-3) lives here, so this crate -- the
+# public NIF-author prelude -- re-exports the resource surface. dreamvm-resources
+# does not depend on dreamvm-nif, so the edge is acyclic.
+dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-nif-derive = { path = "../dreamvm-nif-derive", optional = true }
 erly-symbols = { workspace = true }
 num-bigint = { workspace = true }

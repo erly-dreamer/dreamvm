@@ -45,7 +45,16 @@ use std::sync::Arc;
 /// Implementors live in `dreamvm-resources`; this trait is the minimal
 /// type-erased view DREAM's term layer needs to GC-trace resources without
 /// depending on the typed-wrapper crate.
-pub trait ErasedResource: Send + Sync {
+///
+/// ## `Any` supertrait
+///
+/// `Any` is a supertrait so that a `ResourceRef`'s erased `Arc` can be
+/// **upcast** to `Arc<dyn Any + Send + Sync>` (stable trait upcasting) and then
+/// `Arc::downcast`-ed to the concrete backing type -- the mechanism behind
+/// `ResourceRef::clone_any_arc` and the typed `Resource<T>` decode (NIF-3). The
+/// bound is free: every resource state is `'static`, so `Any` is already
+/// auto-implemented for every existing implementor -- no implementor changes.
+pub trait ErasedResource: Any + Send + Sync {
     /// Returns `true` if the resource has been closed (the inner value was
     /// taken out and dropped).
     fn is_closed(&self) -> bool;
@@ -188,6 +197,21 @@ impl ResourceRef {
     /// OTP analog: `enif_get_resource` in `erl_nif.c`.
     pub fn as_erased_any(&self) -> &dyn Any {
         self.inner.as_any()
+    }
+
+    /// Clone the backing `Arc` upcast to `Arc<dyn Any + Send + Sync>`.
+    ///
+    /// Unlike [`as_erased_any`](Self::as_erased_any) (a borrow), this yields an
+    /// **owned** `Arc` that can be `Arc::downcast`-ed to the concrete backing
+    /// type, recovering a typed owning handle that shares this allocation.
+    /// `dreamvm_resources::Resource::<T>::from_resource_ref` uses it to rebuild
+    /// a `Resource<T>` from a resource term (the typed-decode path, NIF-3).
+    ///
+    /// The upcast (`Arc<dyn ErasedResource>` -> `Arc<dyn Any + Send + Sync>`)
+    /// relies on `ErasedResource: Any + Send + Sync` and stable trait
+    /// upcasting; it is a pointer-metadata change, not a new allocation.
+    pub fn clone_any_arc(&self) -> Arc<dyn Any + Send + Sync> {
+        self.inner.clone()
     }
 }
 

@@ -156,6 +156,7 @@ Status key:
 | `jiffy` | partial | `jiffy:decode/1,2`, `jiffy:encode/1,2` implemented natively; used by JSON paths |
 | `counters` | faithful | `counters:new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, `info/1` implemented natively in `dreamvm-bif-erlang::counters`. Both `atomics` and `write_concurrency` backends backed by `Arc<Vec<AtomicI64>>`. |
 | `atomics` | faithful | `atomics:new/2` (via `erts_internal:atomics_new/2`), `get/2`, `put/3`, `add/3`, `add_get/3`, `exchange/3`, `compare_exchange/4`, `info/1` all implemented natively in `dreamvm-bif-erlang::erts_internal`. The `atomics.erl` wrapper auto-loads and routes to DREAM's native BIFs. |
+| `dream` | native (DREAM-only) | First-party observability namespace, NOT an OTP module -- purely additive (pure-BEAM code never calls `dream:*`). `dream:resource_info/0,1` (v0.7 NIF-3) reports the live NIF resource types registered via `#[resource]` and their live-instance counts, from `dreamvm-bif-erlang::dream_mod`. No differential oracle applies (no OTP counterpart). |
 | `inet_db` | partial | `register_socket/2` shadowed natively (`dreamvm-bif-inet`) to accept a DREAM socket `Resource`; OTP's `is_port`-guarded clause `function_clause`s on it. Unblocks `peer.erl`'s socket-alternative accept path (`peer:start_link(#{connection => Port})`). Rest of `inet_db` runs as bytecode. |
 | `peer` | unimplemented | |
 | `ssh` | unimplemented | |

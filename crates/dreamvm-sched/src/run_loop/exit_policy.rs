@@ -88,6 +88,23 @@ impl Scheduler {
         }
     }
 
+    /// Fire the owner-down hooks of every NIF resource `pid` created (NIF-3).
+    ///
+    /// The generic analog of `close_owned_sockets_for_owner`: where the socket
+    /// path special-cases sockets, this drains the per-VM owner registry for
+    /// `pid` and runs each `OnOwnerDown::on_owner_down` hook. It runs on the
+    /// scheduler (so hooks have table access) and BEFORE `exit_process` drops
+    /// the process heap -- so the hook fires before the GC force-close that the
+    /// heap drop triggers on the resource's `ResourceRef`s. The registry holds
+    /// only `Weak` handles, so a resource already collected while its owner was
+    /// alive is simply skipped; draining the entry makes the fire idempotent
+    /// per pid. A no-op (empty entry) for a process that created no owner-down
+    /// resource, so it is cheap on every exit branch.
+    pub(super) fn cleanup_owned_resources(&mut self, pid: &ErlPid) {
+        let owner = dreamvm_term::Pid::new(pid.clone());
+        self.env.resource_owner_registry.fire_owner_down(&owner);
+    }
+
     /// Apply the application start-type exit policy when a process exits (B1b).
     ///
     /// If `exited_pid` was an application master (linked to the

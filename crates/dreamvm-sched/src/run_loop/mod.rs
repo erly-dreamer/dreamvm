@@ -19,7 +19,7 @@ use dreamvm_interp::{
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, SpawnOpts};
-use dreamvm_resources::{async_bif, inet_async_inbox, socket_delivery};
+use dreamvm_resources::{async_bif, inet_async_inbox, resource_registry, socket_delivery};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Pid as ErlPid;
 
@@ -380,7 +380,9 @@ impl Scheduler {
         // (e.g. `erl_epmd:names/1`'s NAMES round-trip hung forever). Paired with
         // the clear immediately after.
         socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
+        resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
         self.resume_completed_traps();
+        resource_registry::clear_current_registry();
         socket_delivery::clear_current_registry();
 
         // Drain the persistent DistInbox and apply every queued event to the
@@ -661,6 +663,7 @@ impl Scheduler {
             self.pool.remove_task(&erl_pid);
             self.close_owned_ports(&erl_pid);
             self.cleanup_owned_ets_tables(&erl_pid);
+            self.cleanup_owned_resources(&erl_pid);
             let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
             maybe_emit_exit_trace(&mut self.table, &erl_pid, reason.clone());
             self.table
@@ -902,6 +905,7 @@ impl Scheduler {
             // same thread sequentially.
             dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
             socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
+            resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
             inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
             // Pre-seed `dispatch_module` with the task's Arc on the first slot
             // so `Dispatcher::new` takes the `Some(saved)` path and reuses the
@@ -930,6 +934,7 @@ impl Scheduler {
             )
             .run();
             socket_delivery::clear_current_registry();
+            resource_registry::clear_current_registry();
             inet_async_inbox::clear_current_inbox();
             dreamvm_bif_erlang::clear_current_vm();
             async_bif::clear_current_vm_state();
@@ -1344,6 +1349,7 @@ impl Scheduler {
             self.pool.remove_task(&erl_pid);
             self.close_owned_ports(&erl_pid);
             self.cleanup_owned_ets_tables(&erl_pid);
+            self.cleanup_owned_resources(&erl_pid);
             let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
             maybe_emit_exit_trace(&mut self.table, &erl_pid, reason.clone());
             self.table
@@ -2369,6 +2375,7 @@ impl Scheduler {
             self.pool.remove_task(&erl_pid);
             self.close_owned_ports(&erl_pid);
             self.cleanup_owned_ets_tables(&erl_pid);
+            self.cleanup_owned_resources(&erl_pid);
             let node_down = self.apply_app_master_exit_policy(&erl_pid, &killed_atom);
             maybe_emit_exit_trace(&mut self.table, &erl_pid, killed_atom.clone());
             self.table
@@ -2400,6 +2407,7 @@ impl Scheduler {
                 // are freed before monitors/links see the death signal.
                 self.close_owned_ports(&erl_pid);
                 self.cleanup_owned_ets_tables(&erl_pid);
+                self.cleanup_owned_resources(&erl_pid);
                 // B1b: a master exiting `normal` only takes the node down for a
                 // `permanent` app; check before exit_process consumes the pid.
                 let normal_atom = Term::atom_indexed(
@@ -2754,6 +2762,7 @@ impl Scheduler {
                 // Post-mortem #4: close ports owned by this process.
                 self.close_owned_ports(&erl_pid);
                 self.cleanup_owned_ets_tables(&erl_pid);
+                self.cleanup_owned_resources(&erl_pid);
                 if is_normal_exit {
                     // `exit(normal)` is a clean process termination, not an
                     // exception: C BEAM's `op_normal_exit` calls
@@ -2961,6 +2970,7 @@ impl Scheduler {
                 self.pool.remove_task(&erl_pid);
                 self.close_owned_ports(&erl_pid);
                 self.cleanup_owned_ets_tables(&erl_pid);
+                self.cleanup_owned_resources(&erl_pid);
                 self.table.remove_process_halted(&erl_pid);
                 RunResult::Exited(erl_pid, ExitReason::Normal, Term::nil())
             }

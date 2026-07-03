@@ -23,6 +23,13 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 # NIF-2 dogfood: round-trip FromTerm/IntoTerm through a real headless VM
 # (nif_convert_fixture.beam). The worked example for a native-crate author.
 dreamvm-nif = { path = "../dreamvm-nif" }
+# NIF-3 dogfood: building atom-typed args (`dream:resource_info/1`) for the
+# real-VM resource test.
+erly-symbols = { workspace = true }
+# NIF-3 dogfood: `#[resource]` emits `::dreamvm_resources::` paths (a resource
+# author depends on dreamvm-resources, its home), so it must be in scope even
+# though the macro is imported via the dreamvm-nif prelude.
+dreamvm-resources = { path = "../dreamvm-resources" }
 
 [lints]
 workspace = true

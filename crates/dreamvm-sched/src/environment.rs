@@ -50,6 +50,7 @@ use dreamvm_code_server::{CodePath, CodeServer};
 use dreamvm_config::BootMode;
 use dreamvm_ets::{EtsBifTable, EtsHoBifTable, EtsRegistry};
 use dreamvm_persistent_term::PersistentTermTable as PtTable;
+use dreamvm_resources::ResourceOwnerRegistry;
 use dreamvm_resources::cross_sched::MigrationOverride;
 use dreamvm_resources::inet_async_inbox::InetAsyncInbox;
 use dreamvm_resources::socket_delivery::SocketDeliveryRegistry;
@@ -362,6 +363,17 @@ pub struct Environment {
     /// dispatch step, mirroring the `VmRegistries` discipline.
     pub socket_delivery_registry: Arc<SocketDeliveryRegistry>,
 
+    /// Per-VM owner-down registry for NIF resources (NIF-3).
+    ///
+    /// Maps an owning pid to the `OnOwnerDown` resources it created (as `Weak`
+    /// handles). The Scheduler installs this `Arc` into the per-thread
+    /// `resource_registry::CURRENT_REGISTRY` slot around every dispatch step
+    /// (so resource creation in a BIF body registers here) and fires a dying
+    /// process's hooks from it during the exit sweep -- the generic analog of
+    /// `close_owned_sockets_for_owner`. Same per-VM install discipline as
+    /// `socket_delivery_registry`.
+    pub resource_owner_registry: Arc<ResourceOwnerRegistry>,
+
     /// Per-VM `prim_inet:async_accept/2` completion inbox.
     ///
     /// Holds the `{inet_async, ...}` (and `prim_tty` `enif_select`) completion
@@ -562,6 +574,7 @@ impl Environment {
             persistent_term_table: Arc::new(PtTable::new()),
             vm_registries: Arc::new(VmRegistries::new()),
             socket_delivery_registry: Arc::new(SocketDeliveryRegistry::new()),
+            resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
             inet_async_inbox: Arc::new(InetAsyncInbox::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),

@@ -403,6 +403,12 @@ static NESTED_HO_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/nested_ho_bi
 // FromTerm/IntoTerm dogfood a real VM round-trip (ADR 0025).
 static NIF_CONVERT_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_convert_fixture.beam");
 
+// NIF-3 resource dogfood: echo/1 round-trips a Rust-built Resource<T> term
+// through real bytecode; resource_info/0,1 call the first-party
+// `dream:resource_info` observability BIFs so the native dispatch route is
+// exercised end-to-end (ADR 0025, NIF-3).
+static NIF_RESOURCE_FIXTURE_BEAM: &[u8] = include_bytes!("../fixtures/nif_resource_fixture.beam");
+
 // ---------------------------------------------------------------------------
 // on_load execution fixtures (v0.6 G1 on_load actual execution).
 //
@@ -1841,6 +1847,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // #135: nested HO BIF stack (outer ets:foldl + inner ets:foldl per closure).
         "nested_ho_bif_test" => NESTED_HO_BIF_TEST_BEAM,
         "nif_convert_fixture" => NIF_CONVERT_FIXTURE_BEAM,
+        "nif_resource_fixture" => NIF_RESOURCE_FIXTURE_BEAM,
         // v0.6 G1: on_load actual execution fixtures.
         "on_load_ok" => ON_LOAD_OK_BEAM,
         "on_load_fail" => ON_LOAD_FAIL_BEAM,
@@ -2409,6 +2416,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_offheap_mailbox",
         "nested_ho_bif_test",
         "nif_convert_fixture",
+        "nif_resource_fixture",
         "on_load_fail",
         "on_load_ok",
         "os_mon_callback_probe",
