@@ -9,8 +9,8 @@
   is a NIF (zstd, exotic-curve/PQC crypto, user NIFs; esock is consumer-gated,
   see below), and the shared foundation for v0.8 Erlang<->Rust interop.
 - **Branch**: `perf/nif-abi`
-- **Status**: ACTIVE (2026-07-03). The design fork is resolved -- the NIF-0 ADR
-  (see below) adopts the Rust-native boundary as the spine. The design program
+- **Status**: ACTIVE (2026-07-03). The design fork is resolved -- ADR 0025
+  (NIF-0, accepted) adopts the Rust-native boundary as the spine. The design program
   behind this track was worked out in full archive-side (Daniel, 2026-07-02)
   and is being lifted inline into the workspace as each chunk starts; this doc
   and the ADR carry everything the track needs (the workspace stays
@@ -44,7 +44,7 @@ per-call Eterm-emulation arena + marshaling shims at every `enif_*` boundary --
 large, unsafe, coupled to ADR 0013 internals exactly while the perf program
 wants freedom to move them.
 
-**Decision (the NIF-0 ADR, being adopted as the track's first chunk):**
+**Decision (ADR 0025, accepted 2026-07-03):**
 
 - **(B) the DREAM-native Rust boundary is the spine.** One call context
   (`Env`), one outcome protocol (return / exception / trap / await-reserved),
@@ -88,9 +88,9 @@ Pre-track correctness (not NIF chunks, land first):
 
 The track:
 
-- **NIF-0 (S)** adopt the ADR above (next free decisions/ number). Verify its
-  factual claims against workspace source on lift (interception sites, Eterm
-  impedance). Gating.
+- **NIF-0 (S)** DONE 2026-07-03: ADR 0025 adopted; factual claims verified
+  against source (the `("load_nif", 2)` interception arms in
+  `runtime_code_loading.rs`, the ADR 0013 Eterm impedance).
 - **NIF-1 (M/L)** the boundary: `Env<'a>` facade (verbs-not-handles over the
   existing `BifProcess::Ctx` GAT; ambient term construction -- no `heap()`
   method; two-tier facade over the `ProcessImpl` / `ProcessBifCtx` disjoint

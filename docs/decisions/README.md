@@ -30,6 +30,7 @@ supersede older ones.
 - [0022 -- Decouple message delivery from scheduler placement](0022-decouple-delivery-from-scheduler-placement.md) (proposed; the steal re-enabler)
 - [0023 -- v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)](0023-v07-performance-goal.md) (accepted; supersedes the v0.6 1.5x bar of 0019/0020)
 - [0024 -- `unsafe-jit` is DEFAULT-ON in the shipped binary](0024-unsafe-jit-default-on.md) (accepted; amends 0009's default-off posture for the JIT feature -- evidence gate met)
+- [0025 -- Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision -- curated shim trigger-gated as a future ADR)
 
 ## How to add an ADR
 
