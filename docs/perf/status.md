@@ -328,7 +328,18 @@ root-caused it to the ETS tid_term (a shared-cross-thread box minted
 non-atomic under the flip -- a missed arc-A shared source), fixed by an atomic
 `with_shared_boxes` mint, validated 0-ASan across 5 steal-on rounds (was a
 run-1 hit). It was shipped UB on any multi-scheduler ETS-heavy workload,
-independent of the serving stall. Full trail:
+independent of the serving stall. A follow-up triage (2026-07-03) re-ran the
+migration-churn workload under ASan at the shipped defaults and confirmed the
+UAF does NOT recur (22/22 clean) -- it WAS the tid_term box, not migration
+term-sharing. That triage also FOUND + FIXED a distinct arena UAF of the same
+class the earlier "analytic completeness" claim had declared closed:
+`erlang:system_monitor/2` + `system_profile/2` stored their boxed opts term in a
+process-independent Rust static without off-heap detach (the setter's major GC
+frees the arena the stored term points into -> heap-use-after-free; ASan 5/5
+abort -> 7/7 clean after `copy_into(off_heap)` at the store sites). The
+completeness claim is corrected in the trail; the durable rule: ANY Term stored
+in process-independent state must be off-heap-detached + atomic (enumerations of
+"all such places" have now been wrong twice). Full trail:
 `experiments/serving-multisched-stall.md`.
 
 ## Distribution throughput, Class-3 (`perf-dist-throughput.sh`)

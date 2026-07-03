@@ -128,7 +128,14 @@ removed and serving joins the compute scaling curve.
   fails on the branch's pristine sched == main -- a deterministic single-scheduler
   `run_one` test independent of the steal flag; confirmed by stashing the fix.)
 
-## OPEN (separate bug): arena use-after-free under migration churn (flip-ON)
+## CLOSED (was OPEN, separate bug): arena use-after-free under migration churn (flip-ON)
+
+**Triaged + closed 2026-07-03 (round 3, below).** The ~3PB abort described in
+this section WAS the ETS tid_term UAF (root-caused + fixed in round 2); the
+"migration term-sharing" framing here was a red herring. See "## Migration-churn
+UAF triage -- CLOSED" at the end of this doc for the analytic migration-state
+audit + the post-fix ASan matrix that confirm it. The historical narrative
+below is preserved as the discovery trail.
 
 Surfaced while reproducing the serving stall; a DISTINCT bug from the delivery
 misroute above, and **NOT masked by this fix** -- the steal-off is scoped to
@@ -403,3 +410,106 @@ CROSS-NODE dist (ETF decode delivering terms across a 2+-node boundary); that
 remains the one queued ASan slice (needs a cluster), but note dist inbound
 terms are delivered via the normal message path (mailbox copy), so the same
 identity/detach discipline applies -- a future cluster-ASan run confirms it.
+
+## Migration-churn UAF triage -- CLOSED (2026-07-03, round 3)
+
+Re-opened the "OPEN (separate bug)" migration-churn arena UAF above to answer
+one question: does it still reproduce post-`tid_term`-fix under the SHIPPED
+DEFAULTS (steal-on compute, moving collector), or was it the same root cause
+wearing another hat? Conclusion: it does NOT reproduce; it was the `tid_term`
+bug. No distinct migration-specific violator exists.
+
+**Analytic audit of the migration-specific state** (the class flagged as a
+possible missed shared source: `pack_for_migration` / `install_migrated` /
+producer staging / migration overrides):
+
+- **The handoff is a MOVE, not a share.** `Pool::pack_task` *removes* the
+  `Task` from the victim pool (`tasks.remove`) and returns it owned;
+  `install_migrated` *inserts* it into the thief pool. The process's whole arena
+  (its `Rc`-bearing boxes) moves with it, exclusive-ownership transferred at the
+  handoff -- no box is aliased cross-thread. This is the safe pattern arc-A
+  option (a) relies on; it cannot be the concurrent-shared-box class.
+- **`MigrationOverride`** stores only `pid -> usize` (identity keys + a home
+  index) -- no boxed `Term`.
+- **`MigratePayload`** is an opaque `Box<dyn MigrationPayload>` moved once;
+  `clone_box` exists only to satisfy a derive and is never called in production.
+- **The cross-scheduler SEND path** (which migration churn exercises hardest)
+  detaches via `copy_into(&mut Arena::off_heap())` at the drain seams -- atomic
+  off-heap boxes, the safe pattern.
+
+So the migration surface has no plain-boxed-`Term`-shared-cross-thread holder.
+
+**Empirical (ASan, shipped defaults, +S8 steal-on):** built the nightly
+`-Zsanitizer=address` release binary at the post-`tid_term`-fix base and ran the
+escript-reachable migration-churn matrix -- `mscheduler_stress` x10 (64 procs
+exchanging boxed terms cross-scheduler, the migration-churn-shaped rig),
+`ets_stress` x6, `spawn_stress` x6 = **22/22 clean, rc=0, stable checksums, 0
+ASan aborts** (binary confirmed instrumented: 1583 `__asan_` symbols). This is
+consistent with round 1/round 2: the ~3PB abort came from the `tid_term` shared
+box, not migration term-sharing.
+
+## NEW UAF found + FIXED during this triage: system_monitor / system_profile store raw process-heap terms
+
+The migration audit came up clean, but the arc-A completeness lens turned up a
+DISTINCT, previously-unenumerated violator on the **trace-config** surface --
+the class the "analytic closure" above claimed was fully swept (it enumerated
+ETS / persistent_term / module literals / atoms / pg, but NOT the
+`system_monitor` / `system_profile` stores).
+
+- **Sites:** `erlang:system_monitor/2` (`trace.rs::set_system_monitor`) and
+  `erlang:system_profile/2` (`trace.rs::bif_system_profile_2`) stored their
+  boxed opts `Term` (a cons list of `{long_gc, N}` / `{large_heap, N}` tuples,
+  bignums, atoms) DIRECTLY into a process-independent Rust `static`
+  (`SYSTEM_MONITOR` / `SYSTEM_PROFILE`, `RwLock<Option<(ErlPid, Term)>>`) with
+  NO off-heap detach.
+- **The UAF (ASan-confirmed, 5/5 abort):** the stored term points into the
+  SETTER process's arena. Its next MAJOR GC (`ProcessHeap::gc_major_arena`)
+  frees that arena slab, and a subsequent reader
+  (`get_system_monitor_snapshot` / `read_system_monitor` /
+  `system_profile_target`, called on the scheduler slot path by the profile /
+  monitor emitters) dereferences the freed box in `tagged::view` ->
+  heap-use-after-free. Note the cruel irony: `large_heap` monitoring exists to
+  observe exactly the GC that frees the term. This is the C15
+  stored-term-outlives-arena class, NOT steal/migration-gated. There is also a
+  latent concurrent-clone angle (readers `opts.clone()` under the RwLock READ
+  lock -- simultaneous readers RMW a non-atomic `Rc` count), but ASan fired on
+  the deterministic dangling path first.
+- **Reachability:** the standard `erlang:system_monitor/2` production monitoring
+  API (long_gc / large_heap / long_schedule alerts -- observer, recon, custom
+  telemetry). Shipped UB on the default moving-collector build whenever a
+  monitor/profiler is set. Not exercised by pure compute/serving rigs, which is
+  why the arc-A ASan matrix (compute/serving/ETS/spawn) missed it.
+- **Fix:** detach the opts off-heap at both store sites
+  (`opts.copy_into(&mut Arena::off_heap())`), making the box heap-independent
+  (fixes the dangle) AND atomic (fixes the concurrent-clone race) -- the same
+  rule ETS / persistent_term / the timer wheel already follow. No-op-shaped
+  under the Box-RAII flip. **Validation:** the repro rig (set a monitor with a
+  boxed opts list, churn the setter's heap under `garbage_collect` while 16
+  reader procs spin `system_monitor/0` at +S8) went 5/5 ASan-abort pre-fix ->
+  7/7 clean post-fix.
+
+**Correction to the "unique violator / analytic closure" claim above (the
+"tid_term was the lone site" / "the concurrent-shared-box UAF class is closed"
+paragraphs):** that closure is FALSIFIED. The enumeration did not consider the
+`system_monitor` / `system_profile` config stores, which are a genuine
+additional stored-and-cloned-plain-box surface. So the analytic closure was
+enumeration-complete only over the surfaces it LISTED (ETS / persistent_term /
+module literals / atoms / pg / named-process registry) -- not over the whole
+Rust-side shared-Term surface, which it claimed.
+
+**The durable rule (this is what to trust, not any enumeration):** ANY `Term`
+stored in process-independent state (a Rust `static` / global registry / shared
+`Arc`) and read back by schedulers MUST be off-heap-detached (`copy_into(off_heap)`
+/ `OffHeapTerm::detach`) so it is heap-independent AND atomic -- the ETS /
+persistent_term / timer-wheel pattern. Enumerations of "all such places" have now
+been wrong TWICE (the original arc-A audit missed module literals until ASan named
+them; this analytic closure missed the trace-config stores). Ground truth is ASan
+under a workload that exercises the source, never a grep or an analytic sweep.
+
+**Residual (ASan matrix coverage after this fix):** compute (`mscheduler` /
+`parscale`) + ETS + spawn + **monitor/profile-set** are now ASan-clean
+post-fix. Cross-node dist ASan (ETF decode delivering terms across a 2+-node
+boundary) remains the one queued slice -- cluster-gated, unchanged by this work.
+The periodic arc-A ASan check should keep the monitor/profile-enabled slice
+permanently (neither compute nor serving sets a system monitor, which is exactly
+why this hid).

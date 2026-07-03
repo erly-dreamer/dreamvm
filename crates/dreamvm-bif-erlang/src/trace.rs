@@ -2329,6 +2329,15 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
             // Validate + canonicalise BEFORE committing so a bad option leaves
             // the prior profiler untouched (OTP commits only on success).
             let canon = canonicalize_system_profile_opts(&options)?;
+            // The opts term is stored in the process-independent SYSTEM_PROFILE
+            // static, so it outlives the setter's arena (its next major GC frees
+            // the slab a raw process-heap term points into -> heap-use-after-free)
+            // and is cloned concurrently by readers under the RwLock READ lock (a
+            // non-atomic `Rc` refcount RMW race under the moving-collector flip).
+            // Detach off-heap so the box is heap-independent AND atomic -- the same
+            // rule ETS / persistent_term / the timer wheel follow. No-op-shaped
+            // under the Box-RAII flip.
+            let canon = canon.copy_into(&mut dreamvm_term::Arena::off_heap());
             *guard = Some((p.inner().clone(), canon));
             SYSTEM_PROFILE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
         }
@@ -2374,7 +2383,14 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
     };
     match pid {
         None => *guard = None,
-        Some(p) => *guard = Some((p, opts)),
+        // Detach off-heap before storing in the process-independent
+        // SYSTEM_MONITOR static: the setter's next major GC frees the arena a raw
+        // process-heap term points into (heap-use-after-free -- exactly what
+        // `large_heap` monitoring provokes, ASan-confirmed), and readers clone the
+        // stored opts concurrently under the RwLock read lock (a non-atomic `Rc`
+        // refcount race). Off-heap is heap-independent + atomic, like ETS /
+        // persistent_term / the timer wheel. No-op-shaped under the Box-RAII flip.
+        Some(p) => *guard = Some((p, opts.copy_into(&mut dreamvm_term::Arena::off_heap()))),
     }
     prev
 }
