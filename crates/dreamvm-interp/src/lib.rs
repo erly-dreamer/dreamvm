@@ -7347,6 +7347,73 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         ctx.is_some_and(|ctx| ctx.halt_caller)
     }
 
+    // -- NIF-1 privileged verbs (the `Env` cross-process tier) -------------
+    //
+    // Each routes to `ctx.table` (the `ProcessTable`) using this process's own
+    // identity (`self.pid`) as the caller -- the same shape the hand-written
+    // `wants_process` BIFs (`bif_send`, `bif_link`, `bif_monitor_2`, ...) use.
+    // Dormant until NIF-2+ consumers construct an `Env`.
+
+    fn self_pid(&self) -> erly_symbols::Pid {
+        self.pid.inner().clone()
+    }
+
+    fn should_yield(&self) -> bool {
+        P::YieldStrategy::should_yield(self.fcalls)
+    }
+
+    fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
+        ctx.table
+            .deliver_send(self.pid.inner(), to, msg, true)
+            .map(|_| ())
+            .map_err(|_| Exception::badarg_no_interner())
+    }
+
+    fn link(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid) -> bool {
+        ctx.table.link(self.pid.inner(), target)
+    }
+
+    fn unlink(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid) -> bool {
+        ctx.table.unlink(self.pid.inner(), target)
+    }
+
+    fn monitor(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        target: &erly_symbols::Pid,
+    ) -> Option<erly_symbols::Ref> {
+        // Mint a fresh monitor ref on the local node -- the same counter
+        // `make_ref/0` and the hand-written `bif_monitor_2` draw from.
+        let counter = dreamvm_term::next_ref_counter();
+        let (lo, hi) = dreamvm_term::ref_counter_words(counter);
+        let node = ctx.table.local_node().clone();
+        let mref = erly_symbols::Ref::new(node, 0, &[lo, hi, 0])
+            .expect("fresh monitor ref: valid node + counter words");
+        ctx.table
+            .monitor(self.pid.inner(), target, mref)
+            .map(|dreamvm_process::MonitorRef(r)| r)
+    }
+
+    fn demonitor(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        target: &erly_symbols::Pid,
+        mref: &erly_symbols::Ref,
+        flush: bool,
+    ) -> bool {
+        ctx.table.demonitor(
+            self.pid.inner(),
+            target,
+            &dreamvm_process::MonitorRef(mref.clone()),
+            flush,
+        )
+    }
+
+    fn send_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, target: &erly_symbols::Pid, reason: Term) {
+        ctx.table
+            .exit_process(target, dreamvm_process::ExitReason::from_exit_term(reason));
+    }
+
     fn setup_closure_entry(
         &mut self,
         fun_term: &Term,
@@ -25181,6 +25248,54 @@ mod tests {
         let (result, halt) = call_dispatch_init_with_halt("stop", &[Term::int(0)]);
         assert!(matches!(result, Some(Ok(_))), "init:stop(0) must return ok");
         assert_eq!(halt, Some(0), "init:stop(0) halt code = 0");
+    }
+
+    // NIF-1: prove the `Env` verbs route through `ProcessImpl<P>`'s `BifProcess`
+    // impl into the real `ProcessTable` -- not just the borrow-structure the
+    // prototype compile-proved, but the end-to-end wiring (self-identity, the
+    // `link` verb, and `monitor`'s ref-mint + table insert).
+    #[test]
+    fn env_verbs_route_through_process_impl_into_the_table() {
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+
+        let atom_table = std::sync::Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(std::sync::Arc::clone(&atom_table));
+        let caller_erl = process_table.spawn(SpawnOpts::default());
+        let target_erl = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(caller_erl.clone()));
+
+        // Env borrows `process` + `ctx` (which borrows the table); collect the
+        // verb results inside the borrow scope, then assert on the table after.
+        let (self_pid, linked, mref) = {
+            let mut ctx =
+                ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+            let mut env = dreamvm_bif_traits::Env::new(&mut process, &mut ctx, caller_erl.clone());
+            let self_pid = env.self_pid();
+            let linked = env.link(&target_erl);
+            let mref = env.monitor(&target_erl);
+            (self_pid, linked, mref)
+        };
+
+        assert_eq!(self_pid, caller_erl, "self_pid must report the caller pid");
+        assert!(linked, "env.link must establish the link");
+        let mref = mref.expect("env.monitor must mint and return a ref");
+        assert!(
+            process_table
+                .get(&caller_erl)
+                .unwrap()
+                .links
+                .contains(&target_erl),
+            "env.link must route to ProcessTable::link (caller now linked to target)"
+        );
+        assert!(
+            process_table
+                .get(&caller_erl)
+                .unwrap()
+                .monitors_out
+                .contains_key(&mref),
+            "env.monitor must route to ProcessTable::monitor (monitors_out records the ref)"
+        );
     }
 
     // OTP: init:stop(atom) -> badarg.
