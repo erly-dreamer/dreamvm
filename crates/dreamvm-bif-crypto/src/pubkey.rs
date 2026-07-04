@@ -1057,14 +1057,21 @@ fn check_prehash_len(digest_type: &str, prehash: &[u8]) -> Result<(), Exception>
 
 /// The RSA signature padding selected by the `sign/5` / `verify/6` `Options`
 /// proplist. Defaults to PKCS#1 v1.5 (matching OTP's default for `rsa`).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RsaSigPadding {
     Pkcs1,
-    /// PSS with a resolved salt length in bytes. MGF1 uses the signing digest
-    /// (OTP's default: `opt->rsa_mgf1_md = md` when none is given).
+    /// PSS with a resolved salt length in bytes.
     Pss {
         /// Resolved PSS salt length semantics.
         salt_len: PssSaltLen,
+        /// The MGF1 digest, when it differs from the signing digest. `None`
+        /// means MGF1 uses the signing digest (OTP's default:
+        /// `opt->rsa_mgf1_md = md` when `{rsa_mgf1_md, _}` is absent) -- that
+        /// case takes the fast `rsa`-crate path. `Some(md)` means a distinct
+        /// MGF1 digest was requested (`{rsa_mgf1_md, X}` with `X != digest`),
+        /// which the `rsa` crate cannot express, so it takes the hand-rolled
+        /// EMSA-PSS path (`emsa_pss_sign` / `emsa_pss_verify`).
+        mgf1_md: Option<String>,
     },
 }
 
@@ -1101,11 +1108,14 @@ enum PssSaltLen {
 ///   `RSA_PSS_SALTLEN_AUTO`): accepts any valid salt embedded in the signature.
 ///   OTP probe: all salt lengths 0..=222 verify true under saltlen=-2.
 ///
-/// Not supported (documented divergence -- returns `notsup`):
-/// - `{rsa_mgf1_md, X}` where X differs from the signing digest: the `rsa`
-///   crate ties the MGF1 hash to the signing digest and cannot vary it. OTP
-///   probe confirmed OTP DOES support distinct MGF1 md; DREAM cannot with the
-///   current backend. See scope doc: "Bounded PSS residual".
+/// - `{rsa_mgf1_md, X}` where X differs from the signing digest -> the distinct
+///   MGF1 digest is carried on `RsaSigPadding::Pss.mgf1_md` and handled by the
+///   hand-rolled EMSA-PSS path (`emsa_pss_sign` / `emsa_pss_verify`), since the
+///   `rsa` crate ties MGF1 to the signing digest. `X` must be a built
+///   fixed-length digest (an unknown atom / `sha1` is `badarg` "Bad digest
+///   type", matching OTP). A matching `X` stays on the fast rsa-crate path.
+///
+/// Not supported (documented divergence -- returns `badarg`):
 /// - `{rsa_pss_saltlen, N}` with `N < -2`: `badarg` (matches OTP's range check
 ///   in `lib/crypto/c_src/pkey.c:462`).
 ///
@@ -1119,6 +1129,9 @@ fn parse_rsa_sig_options(
     let digest_bytes = digest_len(digest_type);
     let mut is_pss = false;
     let mut explicit_saltlen: Option<i64> = None;
+    // The MGF1 digest, if a distinct one was requested. `None` = default (MGF1
+    // uses the signing digest -> fast rsa-crate path).
+    let mut mgf1_md: Option<String> = None;
 
     let mut cursor = options;
     loop {
@@ -1157,15 +1170,26 @@ fn parse_rsa_sig_options(
                         _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                     },
                     "rsa_mgf1_md" => {
-                        // The `rsa` crate ties MGF1 to the signing digest; only a
-                        // matching md is supported. A distinct md is a documented
-                        // divergence (notsup), not a silent wrong answer.
-                        // Note: OTP 29.0.1 probe confirmed OTP DOES support distinct
-                        // MGF1 md. DREAM cannot with the current backend.
+                        // A distinct MGF1 digest (X != signing digest) is now
+                        // supported via the hand-rolled EMSA-PSS path -- the `rsa`
+                        // crate ties MGF1 to the signing digest, so we compute
+                        // EMSA-PSS directly (num-bigint RSA primitive + an
+                        // independent MGF1 hash). A matching md stays on the fast
+                        // rsa-crate path (`mgf1_md` remains `None`).
                         match pair[1].view() {
                             ReprView::Atom(v) if v.atom().as_str() == digest_type => {}
-                            ReprView::Atom(_) => {
-                                return Err(Exception::error(Term::atom(atom_notsup().clone())));
+                            ReprView::Atom(v) => {
+                                let md = v.atom().as_str().to_string();
+                                // The MGF1 digest must be a built fixed-length
+                                // digest (OTP validates it via `EVP_get_digestbyname`
+                                // -> "Bad digest type" `badarg` otherwise). `sha1`
+                                // and any unknown atom have no `digest_len`.
+                                if digest_len(&md).is_none() {
+                                    return Err(Exception::error(Term::atom(
+                                        atom_badarg().clone(),
+                                    )));
+                                }
+                                mgf1_md = Some(md);
                             }
                             _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
                         }
@@ -1197,7 +1221,7 @@ fn parse_rsa_sig_options(
         Some(-2) => PssSaltLen::Exact(digest_bytes), // MAX on SIGN -> digest length (OTP probe).
         Some(n) => PssSaltLen::Exact(n as usize), // n >= 0: explicit.
     };
-    Ok(RsaSigPadding::Pss { salt_len })
+    Ok(RsaSigPadding::Pss { salt_len, mgf1_md })
 }
 
 // ---------------------------------------------------------------------------
@@ -1521,6 +1545,222 @@ fn rsa_pss_verify_auto_salt(
     rsa_pss_verify(digest_type, s_len, input, sig_bytes, pub_key)
 }
 
+// ---------------------------------------------------------------------------
+// Hand-rolled EMSA-PSS with an independent MGF1 digest
+//
+// OTP/OpenSSL let the MGF1 hash differ from the signing hash
+// (`{rsa_mgf1_md, X}`). The `rsa` crate ties MGF1 to the signing digest and
+// cannot express this, so for the distinct-MGF1 case we compute EMSA-PSS
+// directly per RFC 8017 sec 9.1, with the RSA primitive as a `BigUint::modpow`
+// (the same operation `mod_pow/3` and `rsa_pss_verify_auto_salt` already use).
+//
+// The signing hash (`sign_md`) is used for `mHash` and the `H = Hash(M')`
+// step; the MGF1 hash (`mgf_md`) is used only inside `mgf1`. Both accept any
+// built fixed-length digest via `digest_fixed` -- matching OTP, which pairs any
+// digest with any MGF1 digest.
+// ---------------------------------------------------------------------------
+
+/// MGF1 (RFC 8017 App. B.2.1) over an arbitrary built digest. Returns `None`
+/// only if `mgf_md` is not a built digest (guarded upstream, so it does not
+/// occur in practice).
+fn mgf1(mgf_md: &str, seed: &[u8], mask_len: usize) -> Option<Vec<u8>> {
+    let mut mask = Vec::with_capacity(mask_len + 64);
+    let mut counter: u32 = 0;
+    while mask.len() < mask_len {
+        let mut buf = Vec::with_capacity(seed.len() + 4);
+        buf.extend_from_slice(seed);
+        buf.extend_from_slice(&counter.to_be_bytes());
+        mask.extend_from_slice(&digest_fixed(mgf_md, &buf)?);
+        counter += 1;
+    }
+    mask.truncate(mask_len);
+    Some(mask)
+}
+
+/// Resolve the message hash (`mHash`) for an EMSA-PSS operation from the
+/// `SignInput`: hash the plaintext with `sign_md`, or take (and length-check)
+/// the pre-hashed `{digest, H}` form -- matching the fast-path helpers.
+fn emsa_mhash(sign_md: &str, input: &SignInput) -> Result<Vec<u8>, Exception> {
+    match input {
+        SignInput::Plaintext(msg) => digest_fixed(sign_md, msg)
+            .ok_or_else(|| Exception::error(Term::atom(atom_notsup().clone()))),
+        SignInput::Prehashed(prehash) => {
+            check_prehash_len(sign_md, prehash)?;
+            Ok(prehash.clone())
+        }
+    }
+}
+
+/// EMSA-PSS-ENCODE + RSASP1 (RFC 8017 sec 9.1.1 + 8.1.1) with a distinct MGF1
+/// digest. Produces the `k`-byte signature. Salt is fresh random of `salt_len`
+/// bytes (OTP's default is digest-length salt).
+fn emsa_pss_sign(
+    sign_md: &str,
+    mgf_md: &str,
+    salt_len: usize,
+    mhash: &[u8],
+    priv_key: &rsa::RsaPrivateKey,
+) -> Result<Vec<u8>, Exception> {
+    use rand::RngCore;
+    use rsa::traits::{PrivateKeyParts, PublicKeyParts};
+
+    let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    let n = priv_key.n();
+    let d = priv_key.d();
+    let k = priv_key.size();
+    let h_len = digest_len(sign_md).ok_or_else(badarg)?;
+
+    // em_bits = modBits - 1 (RFC 8017 sec 8.1.1 step 2 / 9.1.1).
+    let em_bits = n.bits() - 1;
+    let em_len = em_bits.div_ceil(8);
+
+    // Encoding feasibility (RFC 8017 sec 9.1.1 step 3).
+    if em_len < h_len + salt_len + 2 {
+        return Err(badarg());
+    }
+
+    let mut salt = vec![0u8; salt_len];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+
+    // M' = 0x00_00_00_00_00_00_00_00 || mHash || salt; H = Hash(M').
+    let mut m_prime = Vec::with_capacity(8 + mhash.len() + salt_len);
+    m_prime.extend_from_slice(&[0u8; 8]);
+    m_prime.extend_from_slice(mhash);
+    m_prime.extend_from_slice(&salt);
+    let h = digest_fixed(sign_md, &m_prime).ok_or_else(badarg)?;
+
+    // DB = PS(0x00*) || 0x01 || salt, length em_len - h_len - 1.
+    let ps_len = em_len - salt_len - h_len - 2;
+    let mut db = Vec::with_capacity(em_len - h_len - 1);
+    db.resize(ps_len, 0u8);
+    db.push(0x01);
+    db.extend_from_slice(&salt);
+
+    // maskedDB = DB XOR MGF1(H, em_len - h_len - 1) using the MGF1 digest.
+    let db_mask = mgf1(mgf_md, &h, em_len - h_len - 1).ok_or_else(badarg)?;
+    for (b, m) in db.iter_mut().zip(db_mask.iter()) {
+        *b ^= m;
+    }
+
+    // Clear the leftmost 8*em_len - em_bits bits (RFC 8017 sec 9.1.1 step 11).
+    let top_bits = (8 * em_len - em_bits) as u32;
+    if top_bits > 0 {
+        db[0] &= 0xFFu8 >> top_bits;
+    }
+
+    // EM = maskedDB || H || 0xBC.
+    let mut em = db;
+    em.extend_from_slice(&h);
+    em.push(0xBC);
+
+    // RSASP1: s = EM^d mod n, then I2OSP to k bytes.
+    let m_int = rsa::BigUint::from_bytes_be(&em);
+    if &m_int >= n {
+        return Err(badarg());
+    }
+    let s_int = m_int.modpow(d, n);
+    let s_bytes = s_int.to_bytes_be();
+    if s_bytes.len() > k {
+        return Err(badarg());
+    }
+    let mut sig = vec![0u8; k];
+    sig[k - s_bytes.len()..].copy_from_slice(&s_bytes);
+    Ok(sig)
+}
+
+/// RSAVP1 + EMSA-PSS-VERIFY (RFC 8017 sec 8.1.2 + 9.1.2) with a distinct MGF1
+/// digest. `salt_len = None` auto-detects the salt from the EM structure
+/// (OpenSSL `RSA_PSS_SALTLEN_AUTO`); `Some(n)` verifies against exactly `n`
+/// salt bytes. Fails closed to `false` (never a spurious `true`).
+fn emsa_pss_verify(
+    sign_md: &str,
+    mgf_md: &str,
+    salt_len: Option<usize>,
+    mhash: &[u8],
+    sig_bytes: &[u8],
+    pub_key: &rsa::RsaPublicKey,
+) -> Result<bool, Exception> {
+    use rsa::traits::PublicKeyParts;
+
+    let n = pub_key.n();
+    let e = pub_key.e();
+    let k = pub_key.size();
+    let h_len = match digest_len(sign_md) {
+        Some(v) => v,
+        None => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+
+    if sig_bytes.len() != k {
+        return Ok(false);
+    }
+
+    // RSAVP1: m = sig^e mod n.
+    let s_int = rsa::BigUint::from_bytes_be(sig_bytes);
+    if &s_int >= n {
+        return Ok(false);
+    }
+    let m_int = s_int.modpow(e, n);
+
+    let em_bits = n.bits() - 1;
+    let em_len = em_bits.div_ceil(8);
+    let m_bytes = m_int.to_bytes_be();
+    if m_bytes.len() > em_len {
+        return Ok(false);
+    }
+    let mut em = vec![0u8; em_len];
+    em[em_len - m_bytes.len()..].copy_from_slice(&m_bytes);
+
+    // 0xBC trailer + minimum length.
+    if em_len < h_len + 2 || em[em_len - 1] != 0xBC {
+        return Ok(false);
+    }
+
+    let top_bits = (8 * em_len - em_bits) as u32;
+    if top_bits > 0 && (em[0] & (0xFFu8 << (8 - top_bits))) != 0 {
+        return Ok(false);
+    }
+
+    // Split maskedDB || H.
+    let (masked_db, rest) = em.split_at(em_len - h_len - 1);
+    let h = rest[..h_len].to_vec();
+
+    // DB = maskedDB XOR MGF1(H, em_len - h_len - 1) using the MGF1 digest.
+    let db_mask = match mgf1(mgf_md, &h, em_len - h_len - 1) {
+        Some(v) => v,
+        None => return Ok(false),
+    };
+    let mut db: Vec<u8> = masked_db.iter().zip(db_mask.iter()).map(|(a, b)| a ^ b).collect();
+    if top_bits > 0 {
+        db[0] &= 0xFFu8 >> top_bits;
+    }
+
+    // Locate the 0x01 separator: DB = 0x00* || 0x01 || salt.
+    let sep = match db.iter().position(|&b| b != 0x00) {
+        Some(p) if db[p] == 0x01 => p,
+        _ => return Ok(false),
+    };
+    let recovered_salt = &db[sep + 1..];
+
+    // Enforce the requested salt length when one was given (strict verify).
+    if let Some(want) = salt_len
+        && recovered_salt.len() != want
+    {
+        return Ok(false);
+    }
+
+    // H' = Hash(0x00*8 || mHash || salt); accept iff H' == H.
+    let mut m_prime = Vec::with_capacity(8 + mhash.len() + recovered_salt.len());
+    m_prime.extend_from_slice(&[0u8; 8]);
+    m_prime.extend_from_slice(mhash);
+    m_prime.extend_from_slice(recovered_salt);
+    let h_prime = match digest_fixed(sign_md, &m_prime) {
+        Some(v) => v,
+        None => return Ok(false),
+    };
+    Ok(h_prime == h)
+}
+
 /// `crypto:sign(Algorithm, DigestType, Data, Key, Options)` -- RSA with an
 /// explicit padding option (PKCS#1 v1.5 or PSS). ECDSA/EdDSA accept no options
 /// (OTP: `get_pkey_sign_options` rejects a non-empty list for non-RSA).
@@ -1537,7 +1777,7 @@ fn rsa_sign_with_options(
     reject_sha1_digest(&dt)?;
     match parse_rsa_sig_options(options, &dt, false)? {
         RsaSigPadding::Pkcs1 => rsa_sign(digest_type, data, key),
-        RsaSigPadding::Pss { salt_len } => {
+        RsaSigPadding::Pss { salt_len, mgf1_md } => {
             let input = get_sign_input(data)?;
             let priv_key = parse_rsa_private_key(key)?;
             // `PssSaltLen::Auto` cannot occur for sign (for_verify=false).
@@ -1545,7 +1785,15 @@ fn rsa_sign_with_options(
                 PssSaltLen::Exact(n) => n,
                 PssSaltLen::Auto => unreachable!("Auto salt only valid for verify"),
             };
-            let sig = rsa_pss_sign(&dt, salt, &input, priv_key)?;
+            let sig = match mgf1_md {
+                // Distinct MGF1 digest: hand-rolled EMSA-PSS.
+                Some(mgf_md) => {
+                    let mhash = emsa_mhash(&dt, &input)?;
+                    emsa_pss_sign(&dt, &mgf_md, salt, &mhash, &priv_key)?
+                }
+                // MGF1 == signing digest: fast rsa-crate path.
+                None => rsa_pss_sign(&dt, salt, &input, priv_key)?,
+            };
             Ok(Term::binary(sig))
         }
     }
@@ -1565,13 +1813,27 @@ fn rsa_verify_with_options(
     reject_sha1_digest(&dt)?;
     match parse_rsa_sig_options(options, &dt, true)? {
         RsaSigPadding::Pkcs1 => rsa_verify(digest_type, data, signature, key),
-        RsaSigPadding::Pss { salt_len } => {
+        RsaSigPadding::Pss { salt_len, mgf1_md } => {
             let input = get_sign_input(data)?;
             let sig_bytes = flatten_iodata(signature)?;
             let pub_key = parse_rsa_public_key(key)?;
-            match salt_len {
-                PssSaltLen::Exact(salt) => rsa_pss_verify(&dt, salt, &input, &sig_bytes, pub_key),
-                PssSaltLen::Auto => rsa_pss_verify_auto_salt(&dt, &input, &sig_bytes, pub_key),
+            match mgf1_md {
+                // Distinct MGF1 digest: hand-rolled EMSA-PSS verify.
+                Some(mgf_md) => {
+                    let mhash = emsa_mhash(&dt, &input)?;
+                    let salt = match salt_len {
+                        PssSaltLen::Exact(n) => Some(n),
+                        PssSaltLen::Auto => None, // auto-detect (RSA_PSS_SALTLEN_AUTO)
+                    };
+                    emsa_pss_verify(&dt, &mgf_md, salt, &mhash, &sig_bytes, &pub_key)
+                }
+                // MGF1 == signing digest: fast rsa-crate path.
+                None => match salt_len {
+                    PssSaltLen::Exact(salt) => {
+                        rsa_pss_verify(&dt, salt, &input, &sig_bytes, pub_key)
+                    }
+                    PssSaltLen::Auto => rsa_pss_verify_auto_salt(&dt, &input, &sig_bytes, pub_key),
+                },
             }
         }
     }

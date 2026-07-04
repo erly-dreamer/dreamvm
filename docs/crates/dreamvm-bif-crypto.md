@@ -457,8 +457,8 @@ signatures (the common Phoenix / web-PKI cases). The pure-BEAM chain logic
 *above* the leaf -- name-constraint and policy processing, full
 `pkix_path_validation/3` end-to-end in the VM -- is exercised by acceptance/
 integration tests, not by this crate's unit tests. Residual chain gaps (e.g.
-DSS/EdDSA/ML-DSA leaf algorithms, RSASSA-PSS certs with distinct MGF1 md) are
-routed to the backlog.
+DSS/ML-DSA leaf algorithms) are routed to the backlog; EdDSA (Ed25519) and
+RSASSA-PSS certs with a distinct MGF1 md are now both handled at the leaf.
 
 `tests/pkix_chain_validation.rs` pins the multi-link leaf against a real OTP
 29.0.1 three-cert chain (root -> intermediate -> leaf, ECDSA P-256/SHA-256,
@@ -704,28 +704,34 @@ A BEAM caller that uses `supports/1` as a capability gate and then calls
 `notsup`. The advertised set also satisfies the OTP TLS-1.3 discovery gate
 (`tls_record:sufficient_crypto_support('tlsv1.3')`) used by `ssl:versions/0`.
 
-**Bounded PSS residual (documented divergence, not a silent wrong answer).**
-The PSS subset covers: MGF1 = signing digest, salt length = digest length by
-default (overridable to any explicit `N >= 0`), `{rsa_pss_saltlen, -1}`
-(RSA_PSS_SALTLEN_DIGEST), and `{rsa_pss_saltlen, -2}` (OpenSSL semantics):
+**PSS option coverage (full parity).** The PSS subset covers: salt length =
+digest length by default (overridable to any explicit `N >= 0`),
+`{rsa_pss_saltlen, -1}` (RSA_PSS_SALTLEN_DIGEST), `{rsa_pss_saltlen, -2}`
+(OpenSSL semantics), and `{rsa_mgf1_md, X}` for any built digest `X` (distinct
+from or equal to the signing digest):
 
 - `-2` on SIGN resolves to digest length. OTP-29 probe confirmed: a `-2`-signed
   sha256 PSS signature strict-verifies only under salt length 32, not 222. DREAM
   matches.
 - `-2` on VERIFY is implemented as `RSA_PSS_SALTLEN_AUTO` (auto-detect any valid
   salt from the EMSA-PSS structure). OTP probe: all salt lengths 0..=222 verify
-  true under saltlen=-2. DREAM now matches via `rsa_pss_verify_auto_salt` (inline
+  true under saltlen=-2. DREAM matches via `rsa_pss_verify_auto_salt` (inline
   EMSA-PSS EM decode + MGF1 unmask + 0x01 separator scan). KAT vectors for both
   digest-salt and max-salt signatures verified against OTP 29.0.1.
-
-One option surface remains NOT wired and fails loud: `{rsa_mgf1_md, X}` where
-X != the signing digest raises `notsup`. The `rsa` crate ties MGF1 to the signing
-digest and cannot vary it independently. OTP 29.0.1 probe confirmed OTP DOES
-support distinct MGF1 md (`sign` with sha256 digest + sha512 MGF1 produces a
-valid 256-byte signature); DREAM cannot match this with the current backend. This
-is the remaining divergence -- documented here, not silent. Promote if a consumer
-requires distinct MGF1 md (the forcing function is adding a PSS backend that
-accepts two independent digests).
+- **`{rsa_mgf1_md, X}` with `X != signing digest` -- IMPLEMENTED.** The `rsa`
+  crate ties MGF1 to the signing digest and cannot express a distinct one, so
+  DREAM computes EMSA-PSS by hand for this case (`pubkey.rs::emsa_pss_sign` /
+  `emsa_pss_verify`): RFC 8017 sec 9.1 EMSA-PSS-ENCODE/VERIFY with the RSA
+  primitive as a `BigUint::modpow` (the same operation `mod_pow/3` uses) and an
+  MGF1 built over the independent `X` digest. The signing digest is used for
+  `mHash` and `H = Hash(M')`; `X` is used only inside MGF1 -- matching
+  OTP/OpenSSL, which pair any digest with any MGF1 digest. `X` must be a built
+  fixed-length digest (`sha1` / any unknown atom -> `badarg` "Bad digest type").
+  Cross-verified against OTP 29.0.1 (`tests/pss.rs`): DREAM `verify/6` accepts an
+  OTP sha256-digest / sha512-MGF1 signature, **rejects** it under the default
+  sha256 MGF1 (proving the MGF1 digest genuinely varies), and round-trips its own
+  distinct-MGF1 `sign/5`. Auto-salt (`-2`) verify also works with a distinct
+  MGF1. A matching `X` stays on the fast rsa-crate path (unchanged).
 
 **DH `generate_key/3` explicit-private-key (documented divergence, not silent).**
 OTP 29 links OpenSSL 3.0, whose `EVP_PKEY_keygen` *ignores* a caller-supplied DH
@@ -915,9 +921,9 @@ with the crate (ADR 0005).
   for **Ed25519** (`crypto:verify(eddsa, none, ...)`; see "EdDSA (Ed25519)
   sign/verify"). Remaining leaf gaps that would still break a non-standard
   chain: DSS / ed448 / Ed25519ph / ML-DSA leaf algorithms (DREAM's verify
-  supports `rsa`/`ecdsa`/Ed25519) and RSASSA-PSS certs that demand a distinct
-  MGF1 md (see "Bounded PSS residual"). All raise loud (`notsup`), not a silent
-  wrong answer; routed to the backlog.
+  supports `rsa`/`ecdsa`/Ed25519). RSASSA-PSS certs with a distinct MGF1 md are
+  now handled (see "PSS option coverage"). The remaining gaps raise loud
+  (`notsup`), not a silent wrong answer; routed to the backlog.
 
 ## Definition of done (v0.6 extended surface)
 
@@ -943,9 +949,9 @@ with the crate (ADR 0005).
 - [x] Oracle entries for blake2b/blake2s added; old "deferred-notsup" entries replaced.
 - [x] All tests green (39 oracle test entries + constructed-input tests + 3 new PSS saltlen-auto KAT tests).
 - [x] Scope doc updated; deferred items documented with engineering reasons.
-      Remaining PSS divergence: distinct `{rsa_mgf1_md, X}` raises `notsup`
-      (rsa crate cannot vary MGF1 independently; OTP probe confirmed OTP supports
-      it -- see "Bounded PSS residual" section above).
+      PSS is now full-parity: distinct `{rsa_mgf1_md, X}` (X != signing digest)
+      is handled by the hand-rolled EMSA-PSS path (`emsa_pss_sign`/`_verify`),
+      cross-verified against OTP 29.0.1 -- see "PSS option coverage" above.
 
 ## v0.6 `:public_key` essential surface (#pk-1 / #pk-2 / #pk-3)
 

@@ -20,9 +20,13 @@
 //! 2. **Self round-trip.** DREAM `sign/5` then DREAM `verify/6` for the default
 //!    salt length and an explicit salt length.
 //!
-//! 3. **Documented divergence is honest.** A distinct `{rsa_mgf1_md, X}` raises
-//!    `notsup` (the `rsa` crate ties MGF1 to the signing digest); `{rsa_pss_saltlen, N}`
-//!    with `N < -2` raises `badarg` (OTP's range check).
+//! 3. **Distinct MGF1 digest (`{rsa_mgf1_md, X}` with `X != signing digest`).**
+//!    The `rsa` crate ties MGF1 to the signing digest, so DREAM computes
+//!    EMSA-PSS by hand for this case. Cross-verified: DREAM `verify/6` accepts an
+//!    OTP-29.0.1 signature made with sha256 digest + sha512 MGF1, and rejects it
+//!    under the default MGF1 -- proving the MGF1 digest actually varies. A
+//!    `{rsa_pss_saltlen, N}` with `N < -2` still raises `badarg` (OTP's range
+//!    check); an unknown MGF1 digest atom raises `badarg` ("Bad digest type").
 //!
 //! 4. **MAX-salt auto-detect (`{rsa_pss_saltlen, -2}` on verify).** OTP maps
 //!    `-2` on verify to OpenSSL `RSA_PSS_SALTLEN_AUTO`, which accepts any valid
@@ -336,18 +340,149 @@ fn pss_saltlen_digest_alias_round_trip() {
 // Documented divergence / error cases
 // ---------------------------------------------------------------------------
 
-#[test]
-fn pss_distinct_mgf1_md_is_notsup() {
-    let tbl = BifTable::new();
-    let (_pub, priv_key) = gen_rsa(&tbl);
-    let sign = tbl.lookup("crypto", "sign", 5).expect("sign/5 registered");
+// Distinct-MGF1 KAT: fixed RSA-2048 key + an OTP-29.0.1 signature produced with
+// sha256 digest, sha512 MGF1, salt length = digest length (-1). OTP self-verified
+// `true` under matching opts and `false` under default MGF1 (see the generator in
+// the lane report). DREAM's hand-rolled EMSA-PSS must reproduce both.
+//
+//   {[E,N],[E,N,D|_]} = crypto:generate_key(rsa, {2048, 65537}),
+//   Msg = <<"distinct MGF1 PSS differential vector">>,
+//   Opts = [{rsa_padding, rsa_pkcs1_pss_padding}, {rsa_mgf1_md, sha512},
+//           {rsa_pss_saltlen, -1}],
+//   crypto:sign(rsa, sha256, Msg, [E,N,D], Opts).
+const MGF1_N_HEX: &str = "C233130E74EA8B8591FA0C91953D577DDF2F9ABFC28D590C4C3FD37BBFA7FBE53\
+4839C08E1BFFED8577D596395FBEDF7574F762BBC98B03B1D34FA340A38C2BA04E47233761497D6C027BB011FDE20196\
+0D209CD1E7FEF329E74DE7FDFED3AC7C29A0C3E633413F22D265F56B5B03B83BA6813C745B8B9D62E46CB4DFCE27F1C0\
+43D9CD30528D999E2CEFB8B4ACC2BB9EC936796059F699F76AA73EE5A7A1FAC3B00D6F29FFB2DC2599DAB59C632D02CC\
+ACF650DC501180DC2E4DD9D8D95177046387C2B5D5800AE475C59FE4AE9E2B3ED3A381D2F45EADA7AA6814EF00040D96\
+C4D4264F7ECB774920BBD8BA57ECD5FDD4A89263B389D5A65F1CC7855D96ACB";
+const MGF1_MSG_HEX: &str = "64697374696E6374204D47463120505353206469666665726\
+56E7469616C20766563746F72";
+const MGF1_SIG_HEX: &str = "90DD3331EDD3F9AA697C2DE013147E995ABA4A1BFC33390DB3B29F65D5E529F0\
+EFDB28872282670AED222F648182F546BA71CAC81AD2233DCA3DB1C6E66261D35C6FC2AB1D9482DE89ACB07DF62B5E6D\
+995FD08780C47C247F3AF5D500C9AAB761DC03DB4FEAE7D7E7F406FEAC6184636DF5CE4B256A7B4998CF07180E436BC9\
+5AF4FD110F495D9F0C9B8906E7F30259B32DC21711B97F42A4E59A78EDFB191FB2CF9AF8D1CEADE02E574FF1D8D300AD\
+330CC28D1F124D8AE6B85E2287C93AFA17E92000D7D35C70CCB97B9B6DCC99FC08568FE7383F443ACB51240E1BC3A1CC\
+DAA604C66E5645A4EAEDE5509084EDB5348BF081CCFFE4DA02D164B9F6477A50";
 
-    // sha512 MGF1 differs from the sha256 signing digest: the `rsa` crate cannot
-    // vary MGF1, so DREAM returns notsup (a documented divergence, not a wrong
-    // answer).
+fn mgf1_pub_key() -> Term {
+    list(vec![bin_term(unhex(E_HEX)), bin_term(unhex(MGF1_N_HEX))])
+}
+
+fn verify6_mgf1(tbl: &BifTable, mgf1_atom: Option<&str>, saltlen: i64) -> Term {
+    let verify = tbl
+        .lookup("crypto", "verify", 6)
+        .expect("verify/6 registered");
+    let mut opt_items = vec![
+        tuple2(atom_term("rsa_padding"), atom_term("rsa_pkcs1_pss_padding")),
+        tuple2(atom_term("rsa_pss_saltlen"), int_term(saltlen)),
+    ];
+    if let Some(md) = mgf1_atom {
+        opt_items.push(tuple2(atom_term("rsa_mgf1_md"), atom_term(md)));
+    }
+    unwrap_term(
+        tbl.dispatch(
+            verify,
+            &[
+                atom_term("rsa"),
+                atom_term("sha256"),
+                bin_term(unhex(MGF1_MSG_HEX)),
+                bin_term(unhex(MGF1_SIG_HEX)),
+                mgf1_pub_key(),
+                list(opt_items),
+            ],
+        ),
+        "verify/6 distinct-MGF1",
+    )
+}
+
+#[test]
+fn verify6_accepts_otp_distinct_mgf1_signature() {
+    let tbl = BifTable::new();
+    // sha256 digest + sha512 MGF1, saltlen -1: DREAM's hand-rolled EMSA-PSS must
+    // accept the OTP-produced signature (proves the MGF1 digest + EMSA layout).
+    let out = verify6_mgf1(&tbl, Some("sha512"), -1);
+    assert!(
+        is_true(&out),
+        "DREAM verify/6 must accept an OTP sha256/sha512-MGF1 PSS signature"
+    );
+}
+
+#[test]
+fn verify6_rejects_distinct_mgf1_signature_under_default_mgf1() {
+    let tbl = BifTable::new();
+    // The same signature MUST fail under the default MGF1 (= sha256): this is
+    // exactly OTP's behaviour (probed OTP_VERIFY_WRONG_MGF => false), and proves
+    // the MGF1 digest genuinely varies rather than being ignored.
+    let out = verify6_mgf1(&tbl, None, -1);
+    assert!(
+        !is_true(&out),
+        "an sha512-MGF1 signature must NOT verify under the default sha256 MGF1"
+    );
+}
+
+#[test]
+fn pss_distinct_mgf1_md_round_trip() {
+    // DREAM sign/5 with sha256 digest + sha512 MGF1, then DREAM verify/6 under the
+    // same opts must round-trip (exercises the hand-rolled EMSA-PSS sign arm).
+    let tbl = BifTable::new();
+    let (pub_key, priv_key) = gen_rsa(&tbl);
+    let sign = tbl.lookup("crypto", "sign", 5).expect("sign/5 registered");
+    let verify = tbl
+        .lookup("crypto", "verify", 6)
+        .expect("verify/6 registered");
     let opts = list(vec![
         tuple2(atom_term("rsa_padding"), atom_term("rsa_pkcs1_pss_padding")),
         tuple2(atom_term("rsa_mgf1_md"), atom_term("sha512")),
+        tuple2(atom_term("rsa_pss_saltlen"), int_term(48)),
+    ]);
+    let msg = b"distinct mgf1 self round trip".to_vec();
+    let sig = unwrap_term(
+        tbl.dispatch(
+            sign,
+            &[
+                atom_term("rsa"),
+                atom_term("sha256"),
+                bin_term(msg.clone()),
+                priv_key,
+                opts.clone(),
+            ],
+        ),
+        "distinct-MGF1 sign/5",
+    );
+    let sig_bytes = match sig.into_repr_owned() {
+        ReprOwned::Binary(b) => b,
+        other => panic!("expected signature binary, got {other:?}"),
+    };
+    let out = unwrap_term(
+        tbl.dispatch(
+            verify,
+            &[
+                atom_term("rsa"),
+                atom_term("sha256"),
+                bin_term(msg),
+                bin_term(sig_bytes),
+                pub_key,
+                opts,
+            ],
+        ),
+        "distinct-MGF1 verify/6",
+    );
+    assert!(
+        is_true(&out),
+        "DREAM distinct-MGF1 sign/5 must verify under verify/6"
+    );
+}
+
+#[test]
+fn pss_unknown_mgf1_md_is_badarg() {
+    // An MGF1 digest atom that is not a built digest is "Bad digest type" badarg.
+    let tbl = BifTable::new();
+    let (_pub, priv_key) = gen_rsa(&tbl);
+    let sign = tbl.lookup("crypto", "sign", 5).expect("sign/5 registered");
+    let opts = list(vec![
+        tuple2(atom_term("rsa_padding"), atom_term("rsa_pkcs1_pss_padding")),
+        tuple2(atom_term("rsa_mgf1_md"), atom_term("not_a_digest")),
     ]);
     let reason = err_reason(tbl.dispatch(
         sign,
@@ -359,7 +494,7 @@ fn pss_distinct_mgf1_md_is_notsup() {
             opts,
         ],
     ));
-    assert_eq!(reason, "notsup", "distinct MGF1 md must raise notsup");
+    assert_eq!(reason, "badarg", "unknown MGF1 md must raise badarg");
 }
 
 #[test]
