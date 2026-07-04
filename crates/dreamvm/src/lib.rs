@@ -710,10 +710,16 @@ impl Vm {
         // resolve cross-module calls at runtime.  When `configure_code_path` was
         // not called (the path is empty / default), auto-load falls back to the
         // already-registered modules only -- preserving the prior behaviour.
+        //
+        // Transfer the whole `CodePath`, not just its directory list: an embedded
+        // OTP set (the in-memory stdlib blob registered via `set_embedded_otp`)
+        // is the *byte source* for its virtual `<EMBEDDED_OTP_ROOT>/lib/*/ebin`
+        // dirs. Copying only `get_path()` left those dirs on the scheduler with
+        // no archive behind them, so callee auto-load found the virtual dir but
+        // read `nofile` -- the embedded stdlib was unreachable from a scheduled
+        // run (e.g. the `dream run` result printer driving `io_lib:format`).
         if !self.code_path.is_empty() {
-            sched
-                .code_path_mut()
-                .set_path(self.code_path.get_path().to_vec());
+            *sched.code_path_mut() = self.code_path.clone();
         }
 
         // Register all loaded modules for cross-module dispatch (G1b).

@@ -1042,6 +1042,9 @@ mod cluster_cmd;
 mod daemon_cmd;
 // The `doctor` health-check subcommand (v0.6).
 mod doctor_cmd;
+// `dream run` result pretty-printing: format the returned term through the VM's
+// real `io_lib:format` so wide results line-wrap byte-identically to `erl`.
+mod result_format;
 // HTTP health probe server for k8s deployments (#77).
 // Shared with `daemon_cmd` via the module path `crate::health_probe`.
 pub(crate) mod health_probe;
@@ -1996,11 +1999,16 @@ fn cmd_run(
     // run subcommand, which must support process-bearing modules.
     match vm.run_scheduled(&module, &function, &args) {
         Ok(result) => {
-            // Term::Display renders OTP's `~p` term grammar, flat on a single
-            // line (no `io_lib_pretty` column-80 wrap). The atom name is
-            // embedded in each AtomIndex directly, so no atom table lookup is
-            // needed at display time.
-            println!("{result}");
+            // Match `erl -noshell -eval 'io:format("~p~n",[T])'`: drive the VM's
+            // real `io_lib:format` so a wide result line-wraps (io_lib_pretty)
+            // byte-identically to C BEAM. The rendered string already carries the
+            // trailing `~n`, so it is written raw. If io_lib is unavailable (no
+            // embedded OTP) or the format call fails, fall back to the flat
+            // single-line `Display` -- the prior behaviour.
+            match result_format::pretty_format_result(&mut vm, &result) {
+                Some(rendered) => print!("{rendered}"),
+                None => println!("{result}"),
+            }
             ExitCode::from(EXIT_SUCCESS)
         }
         Err(dreamvm::VmError::UnknownModule(name)) => {
