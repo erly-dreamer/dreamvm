@@ -102,8 +102,8 @@ pub use seed::{
 };
 pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
 pub use vm_args::{
-    RECOGNIZED_VM_FLAGS, parse_vm_flags, report_unrecognized_vm_flags, validate_mode_flag,
-    vm_arg_value,
+    RECOGNIZED_VM_FLAGS, parse_vm_flags, report_unrecognized_vm_flags, resolve_epmd_module,
+    validate_mode_flag, vm_arg_value,
 };
 pub use vm_args_include::{VmArgsIncludeError, load_vm_args};
 pub use vm_config::{

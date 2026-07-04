@@ -466,6 +466,54 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// Resolve the distribution `epmd_module` from a parsed [`VmArgs`], mirroring
+/// `net_kernel:epmd_module/0`.
+///
+/// OTP reads exactly two sources (`lib/kernel/src/net_kernel.erl:2509`):
+///
+/// - the kernel application env `epmd_module` -- on the command line / in
+///   `vm.args` this is `-kernel epmd_module Mod` (a `-Application Par Val` pair,
+///   so the `-kernel` flag carries `["epmd_module", "Mod"]` among its args);
+/// - the init argument `-epmd_module Mod`
+///   (`init:get_argument(epmd_module)`).
+///
+/// Resolution, faithful to OTP's `case {ModuleParameterResult,
+/// ModuleArgumentResult}`:
+///
+/// - neither set   -> `Ok(None)` (the effective module is the default
+///   `erl_epmd`; callers use [`super::DistConfig::effective_epmd_module`]);
+/// - only one set  -> `Ok(Some(module))`;
+/// - both set      -> [`ConfigError::EpmdModuleConflict`], byte-identical to
+///   OTP's `{invalid_configuration, "either -epmd_module or kernel epmd_module
+///   should be specified, not both"}` (`net_kernel.erl:2530`).
+///
+/// Like [`validate_mode_flag`], this is split out of the infallible
+/// [`CliOverrides::from_vm_args`] projection so the startup path can surface the
+/// conflict as a hard error while quiet paths ignore it. The boot path stores
+/// the `Ok(Some(_))` / `Ok(None)` result into
+/// [`super::DistConfig::epmd_module`].
+pub fn resolve_epmd_module(args: &VmArgs) -> Result<Option<String>, ConfigError> {
+    // `-kernel epmd_module Mod`: scan every `-kernel` flag's args as sequential
+    // `Par Val` pairs (OTP's `-Application Par1 Val1 Par2 Val2 ...` form) and
+    // take the first `epmd_module` value.
+    let kernel_module = args
+        .flags_named("-kernel")
+        .flat_map(|f| f.args.chunks_exact(2))
+        .find(|pair| pair[0] == "epmd_module")
+        .map(|pair| pair[1].clone());
+
+    // `-epmd_module Mod`: the init-argument form; first occurrence wins.
+    let arg_module = args
+        .flags_named("-epmd_module")
+        .find_map(|f| f.args.first().cloned());
+
+    match (kernel_module, arg_module) {
+        (Some(_), Some(_)) => Err(ConfigError::EpmdModuleConflict),
+        (Some(m), None) | (None, Some(m)) => Ok(Some(m)),
+        (None, None) => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1084,5 +1132,75 @@ mod tests {
             Err(crate::ConfigError::BadBootMode(v)) => assert_eq!(v, "blastoff"),
             other => panic!("expected BadBootMode, got {other:?}"),
         }
+    }
+
+    // ---- epmd_module resolution (OTP net_kernel:epmd_module/0 parity) ----
+    //
+    // Differential ground truth (mise-pinned OTP 29, verified against
+    // `erl ... -eval 'net_kernel:epmd_module()'`):
+    //   default            -> erl_epmd
+    //   -epmd_module M      -> M
+    //   -kernel epmd_module M -> M
+    //   both               -> {invalid_configuration, "either -epmd_module or
+    //                          kernel epmd_module should be specified, not both"}
+
+    #[test]
+    fn epmd_module_absent_resolves_to_none_default_erl_epmd() {
+        // Neither source set: OTP's `{undefined, undefined} -> erl_epmd` arm,
+        // which `resolve_epmd_module` represents as `None`.
+        let args = parse("-name n@h\n");
+        assert_eq!(resolve_epmd_module(&args).expect("no conflict"), None);
+    }
+
+    #[test]
+    fn epmd_module_init_arg_form_resolves() {
+        let args = parse("-epmd_module my_custom_epmd\n");
+        assert_eq!(
+            resolve_epmd_module(&args).expect("no conflict"),
+            Some("my_custom_epmd".to_string())
+        );
+    }
+
+    #[test]
+    fn epmd_module_kernel_app_env_form_resolves() {
+        // `-kernel Par Val` pair form: `-kernel epmd_module my_kernel_epmd`.
+        let args = parse("-kernel epmd_module my_kernel_epmd\n");
+        assert_eq!(
+            resolve_epmd_module(&args).expect("no conflict"),
+            Some("my_kernel_epmd".to_string())
+        );
+    }
+
+    #[test]
+    fn epmd_module_kernel_pair_amongst_other_kernel_pairs_resolves() {
+        // A realistic vm.args `-kernel` line carrying several Par/Val pairs; the
+        // resolver must pick the epmd_module pair out of the sequence.
+        let args = parse("-kernel inet_dist_listen_min 9100 epmd_module my_epmd\n");
+        assert_eq!(
+            resolve_epmd_module(&args).expect("no conflict"),
+            Some("my_epmd".to_string())
+        );
+    }
+
+    #[test]
+    fn epmd_module_both_sources_is_conflict_error() {
+        // OTP errors when both `-epmd_module` and `-kernel epmd_module` are set;
+        // the DREAM message is byte-identical for a differential match.
+        let args = parse("-epmd_module foo\n-kernel epmd_module bar\n");
+        match resolve_epmd_module(&args) {
+            Err(crate::ConfigError::EpmdModuleConflict) => {}
+            other => panic!("expected EpmdModuleConflict, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn epmd_module_conflict_message_matches_otp() {
+        let args = parse("-epmd_module foo\n-kernel epmd_module bar\n");
+        let err = resolve_epmd_module(&args).expect_err("conflict");
+        assert_eq!(
+            err.to_string(),
+            "invalid_configuration: either -epmd_module or kernel epmd_module \
+             should be specified, not both"
+        );
     }
 }

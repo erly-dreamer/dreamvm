@@ -650,6 +650,29 @@ pub struct DistConfig {
     /// connect directly without EPMD lookup). Takes precedence over `port_range`
     /// and `--listen-port`. `None` = use `port_range` / ephemeral + EPMD.
     pub erl_dist_port: Option<u16>,
+    /// The resolved distribution `epmd_module` (OTP parity for
+    /// `net_kernel:epmd_module/0`). `None` = the default `erl_epmd` (contact an
+    /// `epmd` daemon); `Some(mod)` names a custom module supplied via
+    /// `-epmd_module Mod` or `-kernel epmd_module Mod` in `vm.args`. Resolved by
+    /// [`resolve_epmd_module`] with OTP's precedence and its both-specified
+    /// error. Read [`DistConfig::effective_epmd_module`] for the effective name.
+    ///
+    /// OTP source: `net_kernel:epmd_module/0`
+    /// (`lib/kernel/src/net_kernel.erl:2509`) reads exactly these two sources --
+    /// `application:get_env(kernel, epmd_module)` and
+    /// `init:get_argument(epmd_module)` -- and defaults to `erl_epmd`.
+    pub epmd_module: Option<String>,
+}
+
+impl DistConfig {
+    /// The effective distribution `epmd_module`: the configured module, or the
+    /// OTP default `erl_epmd` when none is set.
+    ///
+    /// Mirrors `net_kernel:epmd_module/0`'s `{undefined, undefined} -> erl_epmd`
+    /// arm (`lib/kernel/src/net_kernel.erl:2509`).
+    pub fn effective_epmd_module(&self) -> &str {
+        self.epmd_module.as_deref().unwrap_or("erl_epmd")
+    }
 }
 
 /// Cluster-formation knobs.
@@ -1518,6 +1541,17 @@ pub enum ConfigError {
          (hint: set DREAM_STRICT_VM_FLAGS=1 to turn any unrecognised flag into an error)"
     )]
     UnrecognizedVmFlag(String),
+    /// Both `-epmd_module Mod` and `-kernel epmd_module Mod` were given.
+    ///
+    /// Mirrors `net_kernel:epmd_module/0`'s
+    /// `error({invalid_configuration, "either -epmd_module or kernel epmd_module
+    /// should be specified, not both"})` arm
+    /// (`lib/kernel/src/net_kernel.erl:2530`). The message is byte-identical to
+    /// OTP's so a differential harness matches on it.
+    #[error(
+        "invalid_configuration: either -epmd_module or kernel epmd_module should be specified, not both"
+    )]
+    EpmdModuleConflict,
 }
 
 impl DreamToml {
@@ -2148,6 +2182,13 @@ pub fn resolve(
         // equivalent -- use --listen-port for a CLI pin, or port_range in
         // dream.toml for a file pin).
         erl_dist_port: env.erl_dist_port.or(defaults.dist.erl_dist_port),
+        // epmd_module is a vm.args-only knob (`-epmd_module` / `-kernel
+        // epmd_module`) with no dream.toml / env / CLI-flag rung, so it does not
+        // flow through this precedence fold. The boot path projects it from the
+        // parsed `VmArgs` via `resolve_epmd_module` and deposits the result
+        // here -- the same split `report_unrecognized_vm_flags` uses. Default
+        // (`None`) means the OTP default `erl_epmd`.
+        epmd_module: defaults.dist.epmd_module.clone(),
     };
 
     // Seed nodes come only from dream.toml (a deployment-topology concern, like
