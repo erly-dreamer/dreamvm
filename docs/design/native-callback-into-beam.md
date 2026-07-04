@@ -1,9 +1,10 @@
 # Native-callback-into-BEAM: a native op applies an Erlang MFA and resumes
 
 Status: PRIMITIVE LANDED 2026-07-04. Consumers wired: custom `epmd_module`
-(MFA path), custom `erl_tracer`, and dynamic TLS `{sni_fun, F}` (closure path --
-Blocker A relocation + Blocker B `ApplyFunNative` both cleared). Authority for
-the primitive shape and the per-consumer path below.
+(MFA path), custom `erl_tracer`, dynamic TLS `{sni_fun, F}` (closure path --
+Blocker A relocation + Blocker B `ApplyFunNative` both cleared), and dynamic TLS
+`{verify_fun, {F, InitState}}` (closure path, per-cert, over a blocking verifier
+seam). Authority for the primitive shape and the per-consumer path below.
 
 ## Problem: several v0.7 parity gaps converge on one primitive
 
@@ -268,16 +269,33 @@ degradation is preserved for the no-substrate case.
 `{sni_fun, F}` and `{sni_hosts, _}` remain mutually exclusive
 (`{error, {options, incompatible, [sni_fun, sni_hosts]}}`), unchanged.
 
-### TLS `verify_fun`-across-trap
+### TLS `verify_fun`-across-trap (LANDED)
 
-Same synchronous-trait constraint: rustls' `ServerCertVerifier` /
-`ClientCertVerifier` `verify_*` methods are synchronous. The route is
-the same shape as `sni_fun` -- surface the certificate chain at a
-point on the handshake task where a native callback can be `await`ed
-(around the accept/verify seam), not inside the synchronous verifier
-callback. This needs a custom verifier that defers to a pausable seam;
-document as a follow-on once `sni_fun` proves the `LazyConfigAcceptor`
-route.
+Wired in `dreamvm-bif-ssl` (`crate::verify_fun` + the `VerifyFunServerVerifier`
+/ `VerifyFunClientVerifier` rustls wrappers), proven end-to-end by
+`dreamvm-sched/tests/verify_fun_dynamic.rs`: a real `Scheduler` runs an
+OTP-29-`erlc` verify_fun `.beam` per presented certificate on the VM, receives
+the decoded `#'OTPCertificate'{}` + the OTP-faithful `valid`/`valid_peer` event,
+threads `UserState`, and a `{fail,_}` return aborts.
+
+The route differs from `sni_fun` in one essential way. `sni_fun`'s
+`LazyConfigAcceptor` parks on a normal `.await` BEFORE the certificate chain
+exists; but the chain is available ONLY inside rustls' SYNCHRONOUS
+`verify_server_cert` / `verify_client_cert` callback, and OTP's abort-DURING-
+handshake semantics require returning the verdict synchronously. So the
+verify_fun apply happens inside that sync callback, over a BLOCKING seam:
+`NativeCallbackHandle::request_fun` + `block_in_place` on the one-shot while the
+scheduler (a separate thread) runs the transient applier and fulfils it. No
+scheduler thread blocks -- only the one handshake tokio worker, freed by
+`block_in_place`. This requires a multi-thread runtime (the daemon); on a
+current-thread drive (where the trap runs inline on the scheduler thread, so
+blocking would deadlock) the option keeps its honest `{error, {options,
+verify_fun}}` -- the `sni_fun` no-handle precedent. The wrapped inner verifier
+still does the real chain/host/signature checks; its verdict becomes the OTP
+event sequence (`valid`/`valid_peer` on success, `{bad_cert, Reason}` on
+rejection, which the fun may override). RESIDUALS (no `{extension,_}` events;
+peer-attributed `{bad_cert,_}`; rustls alert atom; bare `OTPCertificate` shape;
+3-arity fun only) are enumerated in `docs/crates/dreamvm-bif-ssl.md`.
 
 ### Socket `select`/`nowait`
 

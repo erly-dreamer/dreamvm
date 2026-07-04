@@ -258,7 +258,6 @@ C-FFI ADR (ADR 0009); native-record `put_record` is an XL `Repr::NativeRecord`.
 
 Networking / distribution (OTP 29 esock is default-on; OTP ships ssh) -- `[Network]`:
 
-- **[Network/TLS]** `ssl` `{verify_fun, {F, InitState}}` callback -- apply the user's verify fun on the VM per cert during chain validation, then honour its `{valid,_}`/`{valid_peer,_}`/`{fail,_}`/`{unknown,_}` return. The native-callback seam that landed dynamic `sni_fun` is the vehicle: the relocated `NativeCallbackHandle` (now in `dreamvm-node-substrate`, reachable from `dreamvm-bif-ssl`) + `apply_fun` off the scheduler, driven from the rustls `ServerCertVerifier`/`ClientCertVerifier`. Match OTP's verify_fun contract (`ssl_handshake:path_validation`).
 - **[Dist]** `-epmd_module Mod` residual: the custom-module dispatch (start_link/register_node/port_please/address_please via the native-callback primitive) works for the boot listen/connect path. Remaining: (a) the inbound-handshake ADVERTISED creation stays at the bind-time placeholder -- adopting the `register_node` creation there needs an erly `DistListenerNoEpmd::set_creation` seam (erly pool); (b) custom-epmd OUTBOUND dials during the serve loop / `wait_sync_nodes` barrier need the `pump_scheduler_until` wrapper applied at those call sites (boot listen + inbound accepts already work).
 
 Native records:

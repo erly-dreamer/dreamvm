@@ -2000,6 +2000,29 @@ fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
     decode_cert_with_tags(der, &OTP_CERT_TAGS)
 }
 
+/// Decode a DER-encoded X.509 certificate into the `#'OTPCertificate'{}` VM
+/// term shape -- the exact term OTP's `public_key:der_decode('OTPCertificate',
+/// Der)` produces (the bare ASN.1 record, see [`decode_cert`]).
+///
+/// This is the public entry the TLS `verify_fun` seam
+/// (`dreamvm-bif-ssl::tls`) reuses to build the `OtpCert` argument OTP passes
+/// its `fun(OtpCert, Event, UserState)`. Exposed so the verifier does not fork
+/// the DER walker; the ssl crate converts the returned VM `Term` to the
+/// `Send`-safe ETF currency (`dream_to_etf_unindexed`) the native-callback
+/// handle carries.
+///
+/// FIDELITY NOTE: this is the bare `der_decode('OTPCertificate', _)` shape, NOT
+/// the deeply-transformed `pkix_decode_cert(Der, otp)` shape OTP's path
+/// validation actually hands `verify_fun` (which deep-decodes the SPKI + the
+/// known extensions). The outer record structure, serial, issuer/subject RDNs,
+/// validity, and signature match; the SPKI stays a raw BIT STRING and
+/// extensions stay as raw `#'Extension'{}` open types. A `verify_fun` that
+/// inspects those inner fields sees the bare shape. Documented in
+/// `docs/design/native-callback-into-beam.md`.
+pub fn decode_otp_certificate(der: &[u8]) -> Result<Term, Exception> {
+    decode_cert(der)
+}
+
 /// Walk a DER certificate into the OTP record shape selected by `tags`.
 ///
 /// See the module-level "Plain `Certificate` decode" section for the exact

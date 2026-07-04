@@ -549,6 +549,228 @@ fn shared_no_client_auth() -> Arc<dyn rustls::client::ResolvesClientCert> {
 /// Shorthand for a type-erased shared server-cert verifier `Arc`.
 type SharedServerVerifier = Arc<dyn rustls::client::danger::ServerCertVerifier>;
 
+/// A `ServerCertVerifier` that runs OTP's `{verify_fun, {F, InitState}}` per
+/// presented certificate on the VM (CLIENT side -- verifying the SERVER's
+/// chain).
+///
+/// The wrapped `inner` verifier still performs the real chain/host/signature
+/// checks; its overall verdict becomes the OTP event sequence: `Ok` fires
+/// `valid`/`valid_peer`, a certificate error becomes `{bad_cert, Reason}` the
+/// fun may override. The signature-verification hooks pass straight through to
+/// `inner`. See `crate::verify_fun`.
+#[derive(Debug)]
+struct VerifyFunServerVerifier {
+    inner: SharedServerVerifier,
+    driver: Arc<crate::verify_fun::VerifyFunDriver>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for VerifyFunServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let inner_verdict = match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(_) => Ok(()),
+            // Only a CERTIFICATE error becomes a `{bad_cert, _}` event the fun
+            // can override; a non-certificate (protocol / decode) error is a
+            // hard failure rustls surfaces regardless, so pass it through.
+            Err(e @ rustls::Error::InvalidCertificate(_)) => {
+                Err(crate::verify_fun::bad_cert_reason(&e))
+            }
+            Err(e) => return Err(e),
+        };
+        let intermediate_ders: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
+        match self
+            .driver
+            .run(end_entity.as_ref(), &intermediate_ders, inner_verdict)
+        {
+            Ok(()) => Ok(rustls::client::danger::ServerCertVerified::assertion()),
+            Err(rej) => {
+                tracing::debug!(target: "dreamvm_bif_ssl::verify_fun", reject = %rej, "verify_fun rejected the server certificate");
+                Err(rej.to_rustls_error())
+            }
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// A `ClientCertVerifier` that runs OTP's `{verify_fun, {F, InitState}}` per
+/// presented client certificate on the VM (SERVER side -- verifying the
+/// CLIENT's chain under mutual TLS).
+///
+/// Mirror of [`VerifyFunServerVerifier`]; wraps the resolved
+/// `WebPkiClientVerifier` (`verify_peer` + roots) and defers the auth-policy
+/// hooks (`root_hint_subjects` / `offer_client_auth` / `client_auth_mandatory`)
+/// to it so the server still requests a client certificate.
+#[derive(Debug)]
+struct VerifyFunClientVerifier {
+    inner: Arc<dyn rustls::server::danger::ClientCertVerifier>,
+    driver: Arc<crate::verify_fun::VerifyFunDriver>,
+}
+
+impl rustls::server::danger::ClientCertVerifier for VerifyFunClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.inner.root_hint_subjects()
+    }
+    fn offer_client_auth(&self) -> bool {
+        self.inner.offer_client_auth()
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        self.inner.client_auth_mandatory()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        let inner_verdict = match self
+            .inner
+            .verify_client_cert(end_entity, intermediates, now)
+        {
+            Ok(_) => Ok(()),
+            Err(e @ rustls::Error::InvalidCertificate(_)) => {
+                Err(crate::verify_fun::bad_cert_reason(&e))
+            }
+            Err(e) => return Err(e),
+        };
+        let intermediate_ders: Vec<&[u8]> = intermediates.iter().map(|c| c.as_ref()).collect();
+        match self
+            .driver
+            .run(end_entity.as_ref(), &intermediate_ders, inner_verdict)
+        {
+            Ok(()) => Ok(rustls::server::danger::ClientCertVerified::assertion()),
+            Err(rej) => {
+                tracing::debug!(target: "dreamvm_bif_ssl::verify_fun", reject = %rej, "verify_fun rejected the client certificate");
+                Err(rej.to_rustls_error())
+            }
+        }
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
+/// Wrap a server-cert verifier in [`VerifyFunServerVerifier`] when a
+/// `{verify_fun, _}` driver is present; otherwise return `inner` unchanged.
+fn wrap_verify_fun_server(
+    inner: SharedServerVerifier,
+    driver: &Option<Arc<crate::verify_fun::VerifyFunDriver>>,
+) -> SharedServerVerifier {
+    match driver {
+        Some(driver) => Arc::new(VerifyFunServerVerifier {
+            inner,
+            driver: Arc::clone(driver),
+        }),
+        None => inner,
+    }
+}
+
+/// Extract `{verify_fun, {Fun, InitState}}` from an options proplist, returning
+/// the `Fun` and `InitState` VM terms. `None` when the key is absent.
+///
+/// OTP accepts both `{verify_fun, {Fun, InitState}}` (the documented shape) and
+/// a bare `{verify_fun, Fun}` (arity-3 fun, empty init state). DREAM handles the
+/// tuple form here; the bare form is uncommon and left to the option-error path.
+///
+/// OTP: `lib/ssl/src/ssl.erl` `verify_fun` option processing.
+fn parse_verify_fun(opts: &Term) -> Option<(Term, Term)> {
+    let mut current = opts;
+    while let ReprView::Cons(head, tail) = current.view() {
+        if let ReprView::Tuple(elems) = head.view()
+            && elems.len() == 2
+            && let ReprView::Atom(k) = elems[0].view()
+            && k.atom().as_str() == "verify_fun"
+            && let ReprView::Tuple(inner) = elems[1].view()
+            && inner.len() == 2
+        {
+            return Some((inner[0].clone(), inner[1].clone()));
+        }
+        current = tail;
+    }
+    None
+}
+
+/// Build a [`crate::verify_fun::VerifyFunDriver`] from an on-slot `{verify_fun,
+/// {Fun, InitState}}` option, capturing the native-callback handle so the fun
+/// runs on the VM during the handshake.
+///
+/// Returns `Ok(None)` when `{verify_fun, _}` is absent -- the standard verifier
+/// stays in force. Returns `Err(())` when the option is present but the seam is
+/// unavailable (no native-callback handle installed, or not on a multi-thread
+/// runtime that can drive the blocking apply, or the fun/state cannot be
+/// ETF-encoded); the caller then keeps OTP's honest `{error, {options,
+/// verify_fun}}` rather than silently running the DEFAULT chain verifier while
+/// the caller believes their predicate is in force -- the `sni_fun` precedent.
+fn build_verify_fun_driver(
+    opts_term: &Term,
+) -> Result<Option<Arc<crate::verify_fun::VerifyFunDriver>>, ()> {
+    let Some((fun, init_state)) = parse_verify_fun(opts_term) else {
+        return Ok(None);
+    };
+    // The blocking seam (block_in_place on the handle's one-shot) is valid only
+    // on a multi-thread runtime; on a current-thread drive the trap runs inline
+    // on the scheduler thread, where blocking would deadlock. Require both a
+    // handle AND a multi-thread runtime, else keep the honest option error.
+    let on_multi_thread = tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if !on_multi_thread {
+        return Err(());
+    }
+    let handle = dreamvm_node_substrate::current_native_callback_handle().ok_or(())?;
+    let fun_etf = dreamvm_etf::dream_to_etf_unindexed(&fun).map_err(|_| ())?;
+    let init_etf = dreamvm_etf::dream_to_etf_unindexed(&init_state).map_err(|_| ())?;
+    let invoker = Arc::new(crate::verify_fun::HandleInvoker::new(handle, fun_etf));
+    Ok(Some(Arc::new(crate::verify_fun::VerifyFunDriver::new(
+        invoker, init_etf,
+    ))))
+}
+
 /// Process-global cache of `verify_peer` server-cert verifiers, keyed by the
 /// (sorted, concatenated) DER bytes of the trust-anchor set.
 ///
@@ -2196,23 +2418,28 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         }
     };
 
-    // Reject a server-side `{verify_fun, _}`. OTP calls this fun per cert in the
-    // client's chain to OVERRIDE the default chain-verification decision (e.g.
-    // accept an otherwise-untrusted client cert, or reject a WebPki-valid one on
-    // a custom policy). rustls's `WebPkiClientVerifier` has no equivalent hook,
-    // and the rustls handshake runs on a tokio worker with no path back to the
-    // Erlang scheduler to call the fun. Silently ignoring it would run the
-    // server with DEFAULT WebPki client-cert validation while the operator
-    // believes their custom predicate is in force -- a silent security-relevant
-    // divergence (it can both wrongly accept and wrongly reject). An honest
-    // option error is required, matching the `sni_fun` precedent.
-    // OTP: `{verify_fun, {Fun, State}}`, `lib/ssl/src/ssl.erl` `verify_fun`
-    // option; callback contract `ssl_handshake:path_validation_cb/...`.
-    if opt_key_present(&opts_term, "verify_fun") {
-        return Ok(options_error(Term::atom(
+    // Dynamic server-side `{verify_fun, {F, InitState}}`. OTP applies the fun
+    // per cert in the CLIENT's presented chain (mutual TLS) to OVERRIDE the
+    // default chain-verification decision. DREAM captures the fun + handle here
+    // and wraps the resolved `ClientCertVerifier` in `VerifyFunClientVerifier`
+    // below so the fun runs on the VM per cert (see `crate::verify_fun`).
+    //
+    // When the seam is unavailable (no handle / current-thread drive /
+    // un-encodable fun), OR when no client-cert verification is requested at all
+    // (`verify_none` server -- the fun would never fire), keep OTP's honest
+    // `{error, {options, verify_fun}}` rather than silently running DEFAULT
+    // client-cert validation while the operator believes their predicate is in
+    // force (a security-relevant divergence). This mirrors the `sni_fun`
+    // precedent. OTP: `{verify_fun, {Fun, State}}`, `lib/ssl/src/ssl.erl`.
+    let verify_fun_options_error = || {
+        options_error(Term::atom(
             erly_symbols::Atom::from_utf8(b"verify_fun").expect("static atom"),
-        )));
-    }
+        ))
+    };
+    let verify_fun_driver = match build_verify_fun_driver(&opts_term) {
+        Ok(driver) => driver,
+        Err(()) => return Ok(verify_fun_options_error()),
+    };
 
     // OCSP stapling is a CLIENT-ONLY option in OTP 29: the ssl server never
     // sends a CertificateStatus (`#certificate_status{}` is only ever DECODED,
@@ -2239,6 +2466,18 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
             Err(err_term) => return Ok(err_term),
         },
         Err(err_term) => return Ok(err_term),
+    };
+
+    // Wrap the resolved client-cert verifier with the `{verify_fun, _}` driver.
+    // A verify_fun with no underlying client-cert verification (`verify_none`
+    // server) has nothing to run against -> the honest option error.
+    let client_verifier = match verify_fun_driver {
+        Some(driver) => match client_verifier {
+            Some(inner) => Some(Arc::new(VerifyFunClientVerifier { inner, driver })
+                as Arc<dyn rustls::server::danger::ClientCertVerifier>),
+            None => return Ok(verify_fun_options_error()),
+        },
+        None => client_verifier,
     };
 
     // Server-side ALPN: `{alpn_preferred_protocols, [binary()]}`. The server
@@ -3543,24 +3782,31 @@ fn bif_connect_inner(
         _ => return Err(function_clause()),
     };
     let host_str = extract_host_string(&host_term)?;
-    let connect_opts = parse_connect_opts(&opts_term);
+    let mut connect_opts = parse_connect_opts(&opts_term);
 
-    // Reject a client-side `{verify_fun, _}`. OTP calls this fun per cert in the
-    // SERVER's chain to OVERRIDE the default chain-verification decision -- it
-    // can both accept an otherwise-untrusted server cert AND reject a WebPki-
-    // valid one. rustls's `ServerCertVerifier` hook runs on a tokio worker with
-    // no path back to the Erlang scheduler to invoke the fun. Silently ignoring
-    // it would run DEFAULT WebPki server-cert validation while the caller
-    // believes their predicate is in force -- a silent, security-relevant
-    // divergence (verified against OTP 29.0.1: a `{fail, _}` fun is ignored and
-    // DREAM connects where OTP rejects; a `{valid, _}` override is ignored and
-    // DREAM rejects where OTP accepts). An honest option error is required,
-    // matching the server-side `verify_fun` + `sni_fun` precedent.
+    // Dynamic client-side `{verify_fun, {F, InitState}}`. OTP applies the fun
+    // per certificate in the SERVER's presented chain to OVERRIDE the default
+    // chain-verification decision -- it can both accept an otherwise-untrusted
+    // server cert AND reject a WebPki-valid one. DREAM captures the fun + the
+    // native-callback handle here on-slot and wraps the server-cert verifier in
+    // `VerifyFunServerVerifier` (in `build_client_config`), so the fun runs on
+    // the VM per cert during the handshake (see `crate::verify_fun`).
+    //
+    // When the seam is unavailable (no handle installed / current-thread drive /
+    // un-encodable fun), fall back to OTP's honest `{error, {options,
+    // verify_fun}}`: silently running the DEFAULT WebPki verifier while the
+    // caller believes their predicate is in force is a security-relevant
+    // divergence (verified vs OTP 29.0.1: a `{fail,_}` fun ignored -> DREAM
+    // connects where OTP rejects; a `{valid,_}` override ignored -> DREAM
+    // rejects where OTP accepts). This mirrors the `sni_fun` precedent.
     // OTP: `{verify_fun, {Fun, State}}`, `lib/ssl/src/ssl.erl` `verify_fun`.
-    if opt_key_present(&opts_term, "verify_fun") {
-        return Ok(NativeOutcome::Return(options_error(Term::atom(
-            erly_symbols::Atom::from_utf8(b"verify_fun").expect("static atom"),
-        ))));
+    match build_verify_fun_driver(&opts_term) {
+        Ok(driver) => connect_opts.verify_fun = driver,
+        Err(()) => {
+            return Ok(NativeOutcome::Return(options_error(Term::atom(
+                erly_symbols::Atom::from_utf8(b"verify_fun").expect("static atom"),
+            ))));
+        }
     }
 
     // Payload mode: OTP's `ssl` default is `list`; `binary` / `{mode, binary}`
@@ -3838,6 +4084,17 @@ struct TlsConnectOpts {
     /// OTP: `{depth, integer()}`, default `1` -- `lib/ssl/src/ssl.erl`
     /// `common_option/0`; enforced in `ssl_handshake:path_validation/...`.
     depth: Option<usize>,
+    /// `{verify_fun, {Fun, InitState}}` -- a per-certificate path-validation
+    /// callback applied on the VM. `None` (default) leaves the standard chain
+    /// verifier in force. `Some(driver)` is installed on-slot by
+    /// `bif_connect_inner` (which captures the native-callback handle + the fun)
+    /// ONLY when a handle is reachable and the runtime can drive the blocking
+    /// seam; `build_client_config` then wraps the server-cert verifier in
+    /// `VerifyFunServerVerifier` so the fun runs per presented certificate.
+    ///
+    /// OTP: `{verify_fun, {Fun, InitialUserState}}` -- `lib/ssl/src/ssl.erl`;
+    /// invoked by `ssl_handshake:apply_user_fun/8`.
+    verify_fun: Option<Arc<crate::verify_fun::VerifyFunDriver>>,
 }
 
 /// How `ssl:connect/3,4` should configure rustls's resumption store from the
@@ -4359,9 +4616,15 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
         // Use the shared process-global verifier `Arc` so a resumption ticket
         // stored on an earlier connect is `compatible_config`-eligible on a
         // later one (rustls binds the session to the verifier `Arc` identity).
+        // A `{verify_fun, _}` wraps it (a fresh per-connect `Arc`, so resumption
+        // is not shared -- acceptable for the rare verify_fun case): under
+        // `verify_none` the inner verifier always accepts, so the fun sees
+        // `valid`/`valid_peer` for every cert and can still `{fail,_}` -- OTP's
+        // verify_none + verify_fun behaviour.
+        let verifier = wrap_verify_fun_server(shared_verify_none(), &opts.verify_fun);
         let builder = base_builder
             .dangerous()
-            .with_custom_certificate_verifier(shared_verify_none());
+            .with_custom_certificate_verifier(verifier);
         let mut cfg = match client_cert_material {
             // No client cert: use the shared no-auth resolver so the
             // `ResolvesClientCert` `Arc` is also stable across connects (a
@@ -4445,8 +4708,16 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     // `Weak::ptr_eq`). So stapling forces the fresh (non-shared) verifier path.
     // A stapling client that cannot abbreviate simply does a full handshake,
     // which re-presents (and re-enforces) the staple -- the safe outcome.
+    // A `{verify_fun, _}` also forces the fresh path: the verify_fun wrapper is
+    // a fresh per-connect `Arc` (incompatible with the resumption-shared cached
+    // verifier), and it must wrap the depth/stapling verifier the fresh path
+    // builds.
     let want_resumption = opts.resumption.to_rustls().is_some();
-    let shared_verifier = if want_resumption && client_cert_material.is_none() && !opts.stapling {
+    let shared_verifier = if want_resumption
+        && client_cert_material.is_none()
+        && !opts.stapling
+        && opts.verify_fun.is_none()
+    {
         let key = root_set_key(&root_ders);
         // OTP's `{depth, N}` default is 1; the cached verifier is depth-limited
         // and keyed by (root set, depth) so resumption AND depth enforcement
@@ -4489,6 +4760,9 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
         } else {
             verifier
         };
+        // `{verify_fun, _}`: wrap the (depth/stapling) verifier so the fun runs
+        // per presented certificate on the VM, over the real chain verdict.
+        let verifier = wrap_verify_fun_server(verifier, &opts.verify_fun);
         let builder = versioned_client_builder(&version_filter_vp)
             .dangerous()
             .with_custom_certificate_verifier(verifier);
@@ -11825,20 +12099,21 @@ mod tests {
         );
     }
 
-    /// `ssl:listen/2` with `{verify_fun, {Fun, State}}` returns
-    /// `{error, {options, verify_fun}}` rather than silently running with
-    /// default WebPki client-cert validation.
+    /// `ssl:listen/2` with `{verify_fun, {Fun, State}}` degrades to
+    /// `{error, {options, verify_fun}}` when the native-callback seam is
+    /// UNAVAILABLE, rather than silently running default WebPki client-cert
+    /// validation.
     ///
-    /// Differential finding (mutual-TLS/SNI sweep): OTP's server-side
-    /// `verify_fun` OVERRIDES the chain-verification decision per cert. rustls
-    /// has no equivalent hook on `WebPkiClientVerifier` and the handshake task
-    /// cannot call back into the scheduler, so honouring it is unreachable.
-    /// Silently ignoring it is a security-relevant divergence (the operator's
-    /// custom accept/reject predicate would be dropped while default validation
-    /// runs); an honest option error is required, matching the `sni_fun`
-    /// precedent. OTP: `{verify_fun, {Fun, State}}` `lib/ssl/src/ssl.erl`.
+    /// verify_fun now RUNS the fun per cert on the VM when a native-callback
+    /// handle is installed on a multi-thread runtime (the daemon; wired in
+    /// `VerifyFunClientVerifier` + `build_verify_fun_driver`). In this unit test
+    /// there is no tokio runtime, so the seam is unavailable and DREAM keeps the
+    /// honest option error -- silently ignoring the fun would drop the operator's
+    /// custom accept/reject predicate (a security-relevant divergence). The
+    /// on-VM path is proven end-to-end in `dreamvm-sched/tests/verify_fun_dynamic`.
+    /// OTP: `{verify_fun, {Fun, State}}` `lib/ssl/src/ssl.erl`.
     #[test]
-    fn listen_with_verify_fun_returns_options_error() {
+    fn listen_with_verify_fun_without_seam_returns_options_error() {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-vfun", &cert_pem);
         let key_path = write_temp_pem("key-vfun", &key_pem);
@@ -11864,21 +12139,21 @@ mod tests {
     }
 
     /// SECURITY-CRITICAL differential: client `ssl:connect` with
-    /// `{verify_fun, {Fun, State}}` returns `{error, {options, verify_fun}}`
-    /// rather than SILENTLY IGNORING the fun and running default WebPki
-    /// validation.
+    /// `{verify_fun, {Fun, State}}` degrades to `{error, {options, verify_fun}}`
+    /// when the native-callback seam is UNAVAILABLE, rather than SILENTLY
+    /// IGNORING the fun and running default WebPki validation.
     ///
-    /// OTP 29.0.1 loopback (verified): a `verify_fun` returning `{fail, _}` on a
-    /// CA-valid server cert makes OTP REJECT the handshake, while DREAM (ignoring
-    /// the fun) connected -- accepting where OTP rejects. Conversely a
-    /// `{valid, _}` override on an untrusted self-signed server cert makes OTP
-    /// ACCEPT, while DREAM rejected. Both are silent divergences in opposite
-    /// directions. DREAM cannot call the fun from the rustls handshake task
-    /// (tokio worker, no path to the scheduler), so the honest option error is
-    /// required -- matching the server-side `verify_fun` + `sni_fun` precedent.
-    /// The error must surface BEFORE any TCP/TLS connect.
+    /// verify_fun now RUNS the fun per cert on the VM when a native-callback
+    /// handle is installed on a multi-thread runtime (wired in
+    /// `VerifyFunServerVerifier` + `build_verify_fun_driver`). In this unit test
+    /// there is no tokio runtime, so the seam is unavailable and DREAM keeps the
+    /// honest option error: OTP 29.0.1 (verified) has `{fail,_}` REJECT a
+    /// CA-valid server cert and `{valid,_}` ACCEPT an untrusted one, so silently
+    /// ignoring the fun diverges in both directions. The error surfaces BEFORE
+    /// any TCP/TLS connect. The on-VM path is proven end-to-end in
+    /// `dreamvm-sched/tests/verify_fun_dynamic`.
     #[test]
-    fn connect_with_verify_fun_returns_options_error() {
+    fn connect_with_verify_fun_without_seam_returns_options_error() {
         let opts = list(vec![
             Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
             Term::tuple(vec![

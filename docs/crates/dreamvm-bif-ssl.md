@@ -476,22 +476,45 @@ options:
   `depth_limited_verifier_rejects_overlong_chain` +
   `parse_connect_opts_depth_is_recorded`.
 
-**Client `{verify_fun, {Fun, State}}` -- honest option error.** OTP calls the
-fun per cert in the SERVER's chain to OVERRIDE the default decision (it can both
-accept an untrusted cert AND reject a WebPki-valid one). rustls'
-`ServerCertVerifier` hook runs on a tokio worker with no path back to the Erlang
-scheduler to invoke the fun, so `ssl:connect` with `{verify_fun, _}` returns
-`{error, {options, verify_fun}}` BEFORE any connect -- rather than silently
-ignoring the fun and running default WebPki validation. The differential found
-the silent-ignore divergence in BOTH directions (loopback-verified against OTP
-29.0.1: a `{fail, _}` fun made DREAM connect where OTP rejects; a `{valid, _}`
-override made DREAM reject where OTP accepts). The honest error matches the
-server-side `verify_fun` + `sni_fun` precedent. Covered by
-`connect_with_verify_fun_returns_options_error`. (`{partial_chain, _}`,
-`{crl_check, _}`, and `{customize_hostname_check, _}` are currently accepted and
-ignored; on the realistic happy path they converge with OTP, and they only alter
-outcomes on narrow chains rustls' webpki validates differently -- a lower-yield
-silent-ignore left as a backlog note.)
+**Client `{verify_fun, {Fun, State}}` -- runs the fun on the VM per cert.** OTP
+calls the fun per cert in the SERVER's chain to OVERRIDE the default decision (it
+can both accept an untrusted cert AND reject a WebPki-valid one). DREAM captures
+the fun + the native-callback handle on-slot (`build_verify_fun_driver`) and
+wraps the server-cert verifier in `VerifyFunServerVerifier` (`crate::verify_fun`);
+inside the rustls callback it applies `F(OtpCert, Event, UserState)` on the VM
+per presented certificate over the real chain verdict, threading `UserState` and
+honouring the return: `{valid,_}`/`{valid_peer,_}` continue (or OVERRIDE a
+`{bad_cert,_}`), `{unknown,_}` continues on the `{bad_cert,_}` arm, `{fail,_}`
+aborts the handshake. The `OtpCert` is the decoded `#'OTPCertificate'{}` term
+(`dreamvm_bif_crypto::decode_otp_certificate`); `Event` is `valid` (CA) /
+`valid_peer` (peer) on a valid chain or `{bad_cert, Reason}` on a rejected one.
+The apply is driven from the SYNCHRONOUS verifier via a blocking seam
+(`block_in_place` on the native-callback one-shot; the scheduler thread fulfils
+it), so it needs a multi-thread runtime with a handle installed. Where the seam
+is UNAVAILABLE (no daemon / current-thread drive / un-encodable fun) DREAM keeps
+the honest `{error, {options, verify_fun}}` rather than silently running default
+WebPki validation -- the divergence was loopback-verified in BOTH directions vs
+OTP 29.0.1 (`{fail,_}` made DREAM connect where OTP rejects; `{valid,_}` made
+DREAM reject where OTP accepts). Contract logic covered by the `verify_fun::tests`
+(real rcgen cert fixtures + a recording invoker); the on-VM apply + `{fail,_}`
+abort proven end-to-end on a real `Scheduler` running an OTP-29-`erlc` fixture in
+`dreamvm-sched/tests/verify_fun_dynamic.rs`; the seam-unavailable degradation by
+`connect_with_verify_fun_without_seam_returns_options_error`.
+
+RESIDUALS (precise): (a) `{extension, #'Extension'{}}` events do not fire --
+rustls' verifier callback surfaces no unknown-extension event, only an
+accept/reject verdict; (b) on a rejected chain the `{bad_cert, Reason}` event is
+attributed to the PEER certificate (rustls gives one chain-level verdict, not
+per-cert), and an override does not re-run validation of the remaining certs;
+(c) the abort's TLS alert atom is rustls' mapping (`ApplicationVerificationFailure
+-> access_denied`), not OTP's per-`Reason` alert (`{fail,{bad_cert,_}}` ->
+bad_certificate / `{fail,Other}` -> handshake_failure) -- the same class of
+alert-atom residual as `sni_fun`/`StaplingVerifier`; (d) the `OtpCert` is the
+bare `der_decode('OTPCertificate',_)` shape, not the deep `pkix_decode_cert/2`
+shape (raw SPKI BIT STRING + raw `#'Extension'{}` open types); (e) only the
+3-arity `F(OtpCert, Event, UserState)` fun is wired (not the 4-arity
+`F(OtpCert, DerCert, Event, UserState)`). (`{partial_chain, _}`, `{crl_check, _}`,
+and `{customize_hostname_check, _}` remain accepted-and-ignored backlog notes.)
 
 Mutual TLS (`{certfile, ...}` + `{keyfile, ...}` for client cert) deferred
 (see Deferred section).
@@ -1076,29 +1099,31 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
 `opt_verification/3`, `lib/ssl/src/ssl.erl:2088-2094`
 (`fail_if_no_peer_cert` semantics).
 
+**Landed:**
+
+- **Custom `{verify_fun, {Fun, State}}` -- runs the fun on the VM per cert
+  (client + server).** OTP lets callers override the default chain-verification
+  predicate with an Erlang fun called per cert (it can both accept an
+  otherwise-untrusted cert and reject a WebPki-valid one). DREAM wraps the
+  resolved verifier in `VerifyFunServerVerifier` (client, server-cert) /
+  `VerifyFunClientVerifier` (server, mTLS client-cert) and applies
+  `F(OtpCert, Event, UserState)` on the VM per presented certificate via the
+  native-callback handle (`crate::verify_fun`), threading `UserState` and
+  honouring `{valid,_}`/`{valid_peer,_}`/`{unknown,_}`/`{fail,_}`. See the
+  client-side "`{verify_fun, ...}` -- runs the fun on the VM per cert" note above
+  for the full contract, the blocking-seam gate, the seam-unavailable degradation
+  (both `ssl:connect` and `ssl:listen` keep the honest `{error, {options,
+  verify_fun}}` when no daemon handle / current-thread drive), and the RESIDUALS
+  (no `{extension,_}` events; peer-attributed `{bad_cert,_}`; rustls alert atom;
+  bare `OTPCertificate` shape; 3-arity fun only). Server-side wiring additionally
+  requires an underlying client-cert verifier (`verify_peer` + roots); a
+  `verify_none` server keeps the honest option error. Proven end-to-end on a real
+  `Scheduler` in `dreamvm-sched/tests/verify_fun_dynamic.rs`.
+  `{customize_hostname_check, [{match_fun, _}]}` is still not honoured (rustls
+  uses its built-in RFC 6125 hostname matching); bounded gap.
+
 **Deferred (routed to backlog):**
 
-- **Custom `{verify_fun, {Fun, State}}` -- now an HONEST ERROR (mutual-TLS/SNI
-  sweep).** OTP lets callers override the default chain-verification predicate
-  with an Erlang fun called per cert in the chain (it can both accept an
-  otherwise-untrusted cert and reject a WebPki-valid one). rustls has no
-  equivalent hook on `WebPkiClientVerifier`, and (like `sni_fun`) calling an
-  Erlang fun from inside the rustls handshake task would require crossing the
-  tokio/scheduler boundary. **`ssl:listen/2` now rejects `{verify_fun, _}` with
-  `{error, {options, verify_fun}}`** rather than silently running default
-  WebPki client-cert validation -- silently dropping the operator's custom
-  verification predicate is a security-relevant divergence (it can both wrongly
-  accept and wrongly reject). This matches the `sni_fun` precedent. Full
-  per-cert dispatch (Option B, the async bridge back to the scheduler) stays a
-  backlog item. Covered by `listen_with_verify_fun_returns_options_error`.
-  Verified against an OTP 29.0.1 loopback probe (a client `verify_fun`
-  overriding `{bad_cert, unknown_ca} -> {valid, St}` connects to an untrusted
-  server). The client-side `ssl:connect/3,4` `verify_fun` is not yet rejected
-  (it would risk breaking HTTP-client code mid-sweep); it remains a documented
-  bounded gap -- a client passing `verify_fun` gets DREAM's default WebPki
-  server-cert validation. `{customize_hostname_check, [{match_fun, _}]}` is
-  likewise not honoured (rustls uses its built-in RFC 6125 hostname matching);
-  bounded gap.
 - **Server-side mTLS differential oracle entry.** The handshake oracle
   (`tests/tls_handshake_oracle.rs`) currently drives only the *client*
   side (`ssl:connect` against a rustls server). Adding a server-driving

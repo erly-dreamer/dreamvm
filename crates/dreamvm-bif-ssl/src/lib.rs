@@ -83,6 +83,7 @@ mod dispatch;
 mod pq_kx;
 mod resource;
 mod tls;
+mod verify_fun;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
 // Dynamic `{sni_fun, F}` accept surface: the LazyConfigAcceptor + per-ClientHello
@@ -91,6 +92,13 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
 // client) can drive the exact accept path `transport_accept` traps into.
 pub use resource::{SniFunState, TlsListenerCell};
 pub use tls::tls_listener_accept_sni;
+// End-to-end proof seam for `{verify_fun, {F, InitState}}`: runs the fun per
+// presented certificate on the VM through the native-callback handle (the exact
+// logic the rustls verifier wrappers run). Exposed (doc-hidden) so a real
+// Scheduler test can drive the on-VM apply + `{fail,_}` abort. See
+// `dreamvm-sched/tests/verify_fun_dynamic.rs`.
+#[doc(hidden)]
+pub use verify_fun::drive_verify_fun_over_chain;
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;
