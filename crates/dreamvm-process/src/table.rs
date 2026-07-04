@@ -9151,6 +9151,53 @@ mod tests {
         assert!(table.pack_for_migration(&ghost).is_none());
     }
 
+    /// M1 + ADR 0014 invariant #5 ("trap futures never cross schedulers"): a
+    /// trap-parked process is refused by `pack_for_migration`, so its in-flight
+    /// async-BIF future -- `handle.spawn`ed and polled only by its current
+    /// scheduler via `Scheduler::resume_completed_traps` -- is never yanked to a
+    /// sibling. `Process::is_migratable` is the predicate; this pins that the
+    /// pack ENTRY POINT honours it for a genuinely trap-parked record (status
+    /// `TrapWaiting` + a live `pending_trap`), which is the trap-future-
+    /// preservation guarantee at the migration seam. The sibling test
+    /// `pack_for_migration_removes_eligible_and_refuses_ineligible` covers the
+    /// system-process pin; this covers the trap pin, the one the serving
+    /// connection-handler (mid-`ssl:send`/`recv`/`accept` trap) relies on.
+    #[test]
+    fn pack_for_migration_refuses_trap_parked_process_preserving_its_future() {
+        let atoms = Arc::new(AtomTable::default());
+        let mut table = ProcessTable::new(atoms);
+
+        let p = table.spawn(SpawnOpts::default());
+        // Park the process on an in-flight async-BIF trap: status TrapWaiting +
+        // a real (unpolled) future in `pending_trap`, exactly the shape the
+        // scheduler installs on `InterpError::Trapped { future }`.
+        {
+            let proc = table.get_mut(&p).unwrap();
+            proc.status = ProcessStatus::TrapWaiting;
+            let fut: crate::process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
+            proc.pending_trap = Some(fut);
+        }
+
+        // The pack seam refuses it: the record -- and its trap future -- stay put.
+        assert!(
+            table.pack_for_migration(&p).is_none(),
+            "a trap-parked process must NOT migrate (ADR 0014 invariant #5: \
+             trap futures never cross schedulers)"
+        );
+        let proc = table
+            .get(&p)
+            .expect("a refused pack leaves the process in the table");
+        assert!(
+            proc.pending_trap.is_some(),
+            "the in-flight trap future is preserved on the origin scheduler"
+        );
+        assert_eq!(
+            proc.status,
+            ProcessStatus::TrapWaiting,
+            "the trap-parked status is untouched by the refused pack"
+        );
+    }
+
     /// M1: `install_migrated` re-seats a packed process verbatim; `owns` reports
     /// table membership for the forward-on-miss seam.
     #[test]
