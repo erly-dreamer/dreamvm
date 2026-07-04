@@ -1472,6 +1472,114 @@ mod shims_impl {
         }
     }
 
+    /// `put_record {fail, id, src, dst, updates}` (opcode 189) -- CONSTRUCT a
+    /// native record and write it to `dst`. This is the ONLY allocating
+    /// native-record opcode: `Term::native_record` bumps the SAME slot-collected
+    /// arena as `shim_put_tuple` / `shim_put_list` (`Term::from_boxed`), so it is
+    /// GC-safe for the identical reason -- DREAM's collector runs only at
+    /// slot boundaries, never mid-instruction, and a JIT leaf returns before the
+    /// next boundary, so the freshly-boxed record is a normal root the next slot.
+    ///
+    /// Construction reuses the interpreter's OWN core (`build_created_record` /
+    /// `build_updated_record` in `dreamvm-interp`); no record layout is
+    /// re-implemented here. The shim handles the cases resolvable from the
+    /// executing module and DEOPTS (returns 1, NO write) on anything the
+    /// interpreter re-run must own or raise:
+    ///   - CREATE (`src == nil`) with a foreign external id (a different module):
+    ///     needs the process module table -> deopt.
+    ///   - CREATE with an unknown / external-not-exported definition, a malformed
+    ///     id, or a non-atom update field: -> deopt (interp raises `badrecord`).
+    ///   - Any `badfield` / `novalue`: -> deopt (interp raises with the fvalue).
+    ///   - UPDATE (`src` not nil) with a non-record src: -> deopt (`badrecord`).
+    ///
+    /// Pure up to the single success write, so the whole-region re-run reproduces
+    /// the exact result/exception -- same deopt-on-failure discipline as
+    /// `shim_get_record_field`.
+    ///
+    /// `updates_ptr` -> flat `[field_enc, val_enc, ...]` (`count` pairs);
+    /// `packed = (count << 32) | dst_idx`; `idsrc_ptr` -> `[id_enc, src_enc]`.
+    pub extern "C" fn shim_put_record(
+        frame: *mut JitFrame,
+        ctx: u64,
+        updates_ptr: u64,
+        packed: u64,
+        idsrc_ptr: u64,
+    ) -> u64 {
+        use dreamvm_interp::RecordBuild;
+
+        let count = (packed >> 32) as usize;
+        let dst_idx = (packed & 0xffff_ffff) as usize;
+
+        // SAFETY: idsrc_ptr is a pinned `[id_enc, src_enc]` slice kept alive in
+        // `CompiledFunction._pinned_encodings`.
+        let idsrc: &[u64] = unsafe { std::slice::from_raw_parts(idsrc_ptr as *const u64, 2) };
+        let id_term = unsafe { decode_operand(frame, idsrc[0]) };
+        let src_term = unsafe { decode_operand(frame, idsrc[1]) };
+
+        // Decode the update list into (field_atom, value) pairs, mirroring the
+        // interpreter's `operand_atom` + `eval_operand`. A non-atom field -> deopt
+        // (the interpreter re-run raises `badrecord`).
+        let mut supplied: Vec<(dreamvm_term::AtomIndex, Term)> = Vec::with_capacity(count);
+        if count != 0 {
+            // SAFETY: updates_ptr is a pinned flat `[field_enc, val_enc, ...]`
+            // slice (2*count u64) kept alive in `_pinned_encodings`.
+            let ups: &[u64] =
+                unsafe { std::slice::from_raw_parts(updates_ptr as *const u64, count * 2) };
+            for i in 0..count {
+                let field = unsafe { decode_operand(frame, ups[2 * i]) };
+                let value = unsafe { decode_operand(frame, ups[2 * i + 1]) };
+                let Some(field_atom) = field.as_atom().cloned() else {
+                    return 1; // non-atom field -> deopt (interp raises badrecord)
+                };
+                supplied.push((field_atom, value));
+            }
+        }
+
+        let build = if src_term.is_nil() {
+            // CREATE path. The record definition + executing module name come from
+            // the live `DreamModule` in `ShimCtx` (as `shim_is_record_accessible`
+            // does).
+            let ctx = ctx as *const ShimCtx;
+            // SAFETY: `ctx` is the `*const ShimCtx` `execute_jit` passed; its
+            // `module` points to the live `DreamModule` for the whole JIT call.
+            let module = unsafe { &*(*ctx).module };
+            let Some((rec_module, rec_name, is_external)) =
+                dreamvm_interp::classify_record_id(&id_term, &module.name)
+            else {
+                return 1; // malformed id -> deopt (interp raises badrecord)
+            };
+            if is_external && rec_module != module.name {
+                // Foreign-module definition resolution needs the process module
+                // table, which the shim does not have -> deopt to the interpreter.
+                return 1;
+            }
+            let Some(def) = module.records.iter().find(|d| d.name == rec_name) else {
+                return 1; // unknown record -> deopt (interp raises badrecord)
+            };
+            if is_external && !def.is_exported {
+                return 1; // external create of a non-exported record -> deopt
+            }
+            dreamvm_interp::build_created_record(&rec_module, &rec_name, def, &supplied)
+        } else {
+            // UPDATE path: the source instance is self-describing (no registry).
+            let Some(record) = src_term.as_native_record() else {
+                return 1; // non-record src -> deopt (interp raises badrecord)
+            };
+            dreamvm_interp::build_updated_record(record, &supplied)
+        };
+
+        match build {
+            RecordBuild::Ok(record) => {
+                // Allocate into the slot-collected arena (like put_tuple) and store.
+                unsafe { x_write(frame, dst_idx, Term::native_record(record)) };
+                0
+            }
+            // badfield / novalue -> deopt; the interpreter re-runs and raises with
+            // the exact `{{Module,Name},Field}` fvalue payload. No write happened.
+            RecordBuild::Badfield(_) | RecordBuild::Novalue(_) => 1,
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Exception helpers
     // -----------------------------------------------------------------------
@@ -1549,6 +1657,7 @@ mod shims_impl {
     pub use shim_put_list as shim_put_list_impl;
     pub use shim_put_map_assoc as shim_put_map_assoc_impl;
     pub use shim_put_map_exact as shim_put_map_exact_impl;
+    pub use shim_put_record as shim_put_record_impl;
     pub use shim_put_tuple as shim_put_tuple_impl;
     pub use shim_select_tuple_arity as shim_select_tuple_arity_impl;
     pub use shim_select_val as shim_select_val_impl;
@@ -1615,6 +1724,7 @@ mod shims_safe {
     safe_stub!(shim_put_list_impl);
     safe_stub!(shim_put_map_assoc_impl);
     safe_stub!(shim_put_map_exact_impl);
+    safe_stub!(shim_put_record_impl);
     safe_stub!(shim_put_tuple_impl);
     safe_stub!(shim_is_eq_exact_impl);
     safe_stub!(shim_is_ge_impl);
@@ -1673,8 +1783,8 @@ pub use shims_impl::{
     shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
-    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
-    shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
+    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
     take_frame_exception,
@@ -1705,8 +1815,8 @@ pub use shims_safe::{
     shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
-    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
-    shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
+    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
 };

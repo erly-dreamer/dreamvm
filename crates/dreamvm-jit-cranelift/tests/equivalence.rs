@@ -1677,16 +1677,18 @@ fn chained_is_list_then_is_nonempty_list_equivalence() {
 // Native-record guards (always branch to fail in DREAM)
 // ---------------------------------------------------------------------------
 
-/// The deopt BOUNDARY for native records: the PURE (read / type-test) opcodes
-/// now JIT-compile, while `put_record` (record CONSTRUCTION -- it allocates)
-/// stays interpreter-only. This pins the split: a function whose only record
-/// opcode is a READ compiles, but adding a `put_record` demotes it.
+/// Native records now JIT-compile end to end: the PURE (read / type-test)
+/// opcodes AND `put_record` (record CONSTRUCTION -- the one allocating opcode).
+/// This pins that a record-CONSTRUCTING function is no longer demoted to
+/// interpreter-only; a Y-register operand is the only thing that deopts it. The
+/// execution equivalence for the construction paths is pinned by the
+/// `put_record_*_equivalence` tests below (run through interp AND JIT).
 #[test]
-fn record_read_compiles_but_put_record_stays_interpreter_only() {
+fn record_read_and_put_record_both_compile() {
     let table = AtomTable::default();
     let bif = BifTable::new();
 
-    // A record-READING function (`is_any_native_record`) now JIT-compiles: the
+    // A record-READING function (`is_any_native_record`) JIT-compiles: the
     // equivalence harness asserts it is compiled (not interpreter-only) and that
     // JIT == interp for a real record instance.
     let (read_mod, read_fn) = branch_module(
@@ -1715,9 +1717,10 @@ fn record_read_compiles_but_put_record_stays_interpreter_only() {
         "is_any_native_record(record) -> pass (JIT-compiled)"
     );
 
-    // A record-CONSTRUCTING function (`put_record`) allocates and MUST stay
-    // interpreter-only -- the JIT deopts it. Compile-only check (never executed;
-    // no record defs needed to prove the pre-scan rejects it).
+    // A record-CONSTRUCTING function (`put_record`) now COMPILES: the alloc shim
+    // is GC-safe (slot-boundary collector, same as `put_tuple`) and reuses the
+    // interpreter's construction core. Compile-only check here (the value
+    // equivalence is proven by the dedicated tests below).
     let module_atom = table.intern("recput_mod").expect("intern module");
     let func_atom = table.intern("recput_fn").expect("intern func");
     let instrs = vec![
@@ -1754,10 +1757,55 @@ fn record_read_compiles_but_put_record_stays_interpreter_only() {
         label_offsets,
     );
     let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
-    let err = compiler.compile_function(&put_module, func_atom, 0);
+    let compiled = compiler.compile_function(&put_module, func_atom, 0);
     assert!(
-        err.is_err(),
-        "a put_record-bearing function must be rejected by the JIT (interpreter-only)"
+        compiled.is_ok(),
+        "a put_record-bearing function must now JIT-compile (record construction lowered)"
+    );
+
+    // A Y-register operand still deopts the construction (the shim is X-reg /
+    // literal only): the pre-scan keeps such a function interpreter-only.
+    let ymod_atom = table.intern("recputy_mod").expect("intern module");
+    let yfn_atom = table.intern("recputy_fn").expect("intern func");
+    let yinstrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: ymod_atom.clone(),
+            function: yfn_atom.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutRecord {
+            fail: Label(0),
+            id: Operand::Literal(atom_term(&table, "point")),
+            src: Operand::Literal(Term::nil()),
+            dst: Register::X(0),
+            // A Y-register value operand -> deopt.
+            updates: vec![(
+                Operand::Literal(atom_term(&table, "x")),
+                Operand::Register(Register::Y(0)),
+            )],
+        },
+        Instruction::Return,
+    ];
+    let mut ylabels = dreamvm_ir::LabelOffsets::new();
+    ylabels.insert(Label(1), 0);
+    ylabels.insert(Label(2), 2);
+    let ymodule = DreamModule::with_defaults(
+        ymod_atom,
+        vec![FunctionIr {
+            name: yfn_atom.clone(),
+            arity: 0,
+            entry: Label(2),
+        }],
+        yinstrs,
+        ylabels,
+    );
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let yerr = compiler.compile_function(&ymodule, yfn_atom, 0);
+    assert!(
+        yerr.is_err(),
+        "a put_record with a Y-register operand must be rejected (interpreter-only)"
     );
 }
 
@@ -3191,6 +3239,240 @@ fn get_record_field_guard_fail_deopts_to_interp() {
         &bif,
     );
     assert_eq!(r, Term::int(0), "non-record -> deopt -> branch to fail");
+}
+
+// ---------------------------------------------------------------------------
+// `put_record` (opcode 189) -- record CONSTRUCTION, the one ALLOCATING native-
+// record opcode. The alloc shim builds the instance through the interpreter's
+// OWN construction core (`build_created_record` / `build_updated_record`) and
+// writes `Term::native_record` into the SAME slot-collected arena `put_tuple`
+// uses, so it is GC-safe for the identical slot-boundary reason. These tests
+// run a record-CONSTRUCTING fixture through BOTH the interpreter and
+// `run_or_interpret`; under `--features unsafe-jit` the second path executes
+// native JIT'd code, so the assertion is a genuine interp-vs-JIT differential
+// over the construction lowering. The `create_then_read_back` test additionally
+// READS the freshly-constructed record in the SAME JIT region (a subsequent
+// `get_record_field`), proving the allocated record is a valid, usable term the
+// collector will trace as a normal root the next slot boundary.
+//
+// GC coverage: DREAM's collector runs ONLY at slot boundaries, never mid-
+// instruction, and a JIT leaf returns before the next boundary -- so a mid-shim
+// collection cannot occur by construction (exactly why the alloc leaf is sound).
+// Run under both GC configs: the moving default AND `dreamvm-term/unsafe-arena`.
+// ---------------------------------------------------------------------------
+
+/// The `point` record definition used by the construction tests: field `x` is
+/// mandatory (no default -> `novalue` if unset) and `y` defaults to `7`.
+fn point_record_def(table: &AtomTable) -> dreamvm_ir::RecordDef {
+    dreamvm_ir::RecordDef {
+        name: table.intern("point").expect("intern point"),
+        is_exported: false,
+        fields: vec![
+            dreamvm_ir::RecordFieldDef {
+                name: table.intern("x").expect("intern x"),
+                default: None,
+            },
+            dreamvm_ir::RecordFieldDef {
+                name: table.intern("y").expect("intern y"),
+                default: Some(Term::int(7)),
+            },
+        ],
+    }
+}
+
+#[test]
+fn put_record_create_equivalence() {
+    // CREATE path (`src == nil`): build `#point{x = X0, y = <default 7>}` and
+    // return it. JIT == interp over the FULL record value (module/name/fields).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("prc_mod").expect("intern module");
+    let func_atom = table.intern("prc_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutRecord {
+            fail: Label(0),
+            id: Operand::Literal(atom_term(&table, "point")),
+            src: Operand::Literal(Term::nil()),
+            dst: Register::X(1),
+            updates: vec![(
+                Operand::Literal(atom_term(&table, "x")),
+                Operand::Register(Register::X(0)),
+            )],
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let mut module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    module.records = vec![point_record_def(&table)];
+
+    let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::int(99)], &bif);
+    let rec = r
+        .as_native_record()
+        .expect("result must be a native record");
+    assert_eq!(rec.name, table.intern("point").unwrap(), "record name");
+    assert_eq!(
+        rec.field(&table.intern("x").unwrap()),
+        Some(&Term::int(99)),
+        "x = supplied value"
+    );
+    assert_eq!(
+        rec.field(&table.intern("y").unwrap()),
+        Some(&Term::int(7)),
+        "y = default 7"
+    );
+}
+
+#[test]
+fn put_record_create_then_read_back_equivalence() {
+    // Use-after-construct in ONE JIT region: build `#point{x = X0}` then READ the
+    // defaulted `y` field back with `get_record_field`, returning it. If the
+    // freshly-allocated record were malformed/dangling, the in-region read would
+    // diverge from the interpreter. JIT == interp -> the record is a valid,
+    // traceable arena term the instant after construction.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("prcr_mod").expect("intern module");
+    let func_atom = table.intern("prcr_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutRecord {
+            fail: Label(0),
+            id: Operand::Literal(atom_term(&table, "point")),
+            src: Operand::Literal(Term::nil()),
+            dst: Register::X(1),
+            updates: vec![(
+                Operand::Literal(atom_term(&table, "x")),
+                Operand::Register(Register::X(0)),
+            )],
+        },
+        Instruction::GetRecordField {
+            fail: Label(0), // body context
+            rec: Operand::Register(Register::X(1)),
+            id: Operand::Literal(atom_term(&table, "point")),
+            field: Operand::Literal(atom_term(&table, "y")),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let mut module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    module.records = vec![point_record_def(&table)];
+
+    let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::int(5)], &bif);
+    assert_eq!(
+        r,
+        Term::int(7),
+        "read back the defaulted y from the new record"
+    );
+}
+
+#[test]
+fn put_record_update_equivalence() {
+    // UPDATE path (`src` holds a record): copy `X0` applying `x = X1`, return the
+    // new instance. The source is self-describing (no RecordDef needed). JIT ==
+    // interp over the full updated record (x replaced, y preserved).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("pru_mod").expect("intern module");
+    let func_atom = table.intern("pru_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutRecord {
+            fail: Label(0),
+            id: Operand::Literal(atom_term(&table, "point")),
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(2),
+            updates: vec![(
+                Operand::Literal(atom_term(&table, "x")),
+                Operand::Register(Register::X(1)),
+            )],
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(2)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    let src = record_term(
+        &table,
+        "pru_mod",
+        "point",
+        false,
+        &[("x", Term::int(1)), ("y", Term::int(2))],
+    );
+    let r = assert_jit_matches_interp(&module, func_atom, 2, &[src, Term::int(42)], &bif);
+    let rec = r
+        .as_native_record()
+        .expect("result must be a native record");
+    assert_eq!(
+        rec.field(&table.intern("x").unwrap()),
+        Some(&Term::int(42)),
+        "x updated to 42"
+    );
+    assert_eq!(
+        rec.field(&table.intern("y").unwrap()),
+        Some(&Term::int(2)),
+        "y preserved"
+    );
 }
 
 // ---------------------------------------------------------------------------

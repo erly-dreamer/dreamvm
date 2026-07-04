@@ -72,8 +72,8 @@ use crate::shims::{
     shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
     shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
-    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity,
-    shim_select_val, shim_spill_frame, shim_store_int, shim_test_arity,
+    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_record, shim_put_tuple,
+    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_int, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -342,6 +342,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_put_list", shim_put_list as *const u8);
         jit_builder.symbol("shim_put_map_assoc", shim_put_map_assoc as *const u8);
         jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
+        jit_builder.symbol("shim_put_record", shim_put_record as *const u8);
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
         jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
         jit_builder.symbol("shim_spill_frame", shim_spill_frame as *const u8);
@@ -803,6 +804,7 @@ fn emit_body(
         put_list: declare_shim(jit_module, "shim_put_list", &sig)?,
         put_map_assoc: declare_shim(jit_module, "shim_put_map_assoc", &sig)?,
         put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
+        put_record: declare_shim(jit_module, "shim_put_record", &sig)?,
         put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
         store_int: declare_shim(jit_module, "shim_store_int", &sig)?,
         spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
@@ -2198,19 +2200,64 @@ fn emit_instrs(
                 block_terminated = false;
             }
 
-            // `put_record` (OTP 29 record construction) allocates and is REJECTED
-            // by the `unsupported_name` pre-scan (a record-CONSTRUCTING function
-            // stays interpreter-only). This codegen arm is therefore unreachable
-            // for a compiled function; keep it as a defensive DEOPT (never a
-            // silent skip, which would drop the record construction) in case a
-            // future pre-scan change lets one through. The record READ / type-test
-            // opcodes are lowered above.
-            Instruction::PutRecord { .. } => {
+            // `put_record {fail, id, src, dst, updates}` (OTP 29 record
+            // construction) -- allocate a native record and write it to `dst`
+            // (S1b-class allocating, GC-safe for the same slot-boundary reason as
+            // `put_tuple`). The shim reuses the interpreter's OWN construction core
+            // (`build_created_record` / `build_updated_record`), constructing when
+            // the definition resolves from the executing module and the build
+            // succeeds; it DEOPTS (ret 1) on a foreign external id, an
+            // unknown/non-exported/malformed definition, a badfield/novalue, or a
+            // non-record update src -- the interpreter re-runs and reproduces the
+            // exact result or `badrecord`/`badfield`/`novalue`. Pure up to the
+            // single success write, so the whole-region re-run is sound (same as
+            // `get_record_field`). `id`/`src` pinned FLAT as `[id_enc, src_enc]`;
+            // the `(field, value)` updates pinned FLAT; `packed = (count << 32) |
+            // dst`. Y operands deopted by the pre-scan.
+            Instruction::PutRecord {
+                id,
+                src,
+                dst,
+                updates,
+                ..
+            } => {
                 if block_terminated {
                     continue;
                 }
-                builder.ins().jump(deopt_block, &[]);
-                block_terminated = true;
+                let di = match dst {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let id_e = encode_cmp_operand(state, id);
+                let src_e = encode_cmp_operand(state, src);
+                let idsrc_ptr = state.pin_encodings(vec![id_e, src_e]);
+                let mut flat: Vec<u64> = Vec::with_capacity(updates.len() * 2);
+                for (field_op, val_op) in updates {
+                    flat.push(encode_cmp_operand(state, field_op));
+                    flat.push(encode_cmp_operand(state, val_op));
+                }
+                let count = updates.len() as u64;
+                let ups_ptr = state.pin_encodings(flat);
+                let upv = builder.ins().iconst(I64, ups_ptr as i64);
+                let packed = (count << 32) | (di as u64);
+                let pv = builder.ins().iconst(I64, packed as i64);
+                let isv = builder.ins().iconst(I64, idsrc_ptr as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.put_record,
+                    frame_ptr,
+                    ctx_ptr,
+                    upv,
+                    pv,
+                    isv
+                );
+                let cont = builder.create_block();
+                // ret==0: record built + written; ret==1: any failure -> deopt.
+                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
             }
 
             // `is_tagged_tuple {fail, src, arity, tag}` -- a tuple of `arity`
@@ -3123,6 +3170,7 @@ struct ShimIds {
     put_list: FuncId,
     put_map_assoc: FuncId,
     put_map_exact: FuncId,
+    put_record: FuncId,
     put_tuple: FuncId,
     store_int: FuncId,
     spill_frame: FuncId,
@@ -3949,12 +3997,26 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
                 None
             }
         }
-        // `put_record` (opcode 189) CONSTRUCTS a record: it allocates and consults
-        // the module's record definitions (a GC-touching, trigger-gated step), so
-        // it stays on the interpreter DEOPT path. A record-CONSTRUCTING function
-        // remains interpreter-only; the read/type-test opcodes above let a
-        // function that only READS / MATCHES records stay JIT-compiled.
-        Instruction::PutRecord { .. } => Some("PutRecord-alloc"),
+        // `put_record` (opcode 189) CONSTRUCTS a record: it allocates a native
+        // record (GC-safe for the same slot-boundary reason as `put_tuple`) and
+        // reuses the interpreter's OWN construction core, so a record-CONSTRUCTING
+        // function now JIT-compiles. Deopt only when a runtime term / dst operand
+        // is a Y-register (the shim reads/writes X-registers or pinned literals,
+        // never a Y slot); the atom-literal id/field operands encode as pinned
+        // `Term`s but a Y there is deopted defensively.
+        Instruction::PutRecord {
+            id, src, dst, updates, ..
+        } => {
+            if is_y_reg(id)
+                || is_y_reg(src)
+                || reg_is_y(*dst)
+                || updates.iter().any(|(f, v)| is_y_reg(f) || is_y_reg(v))
+            {
+                Some("PutRecord-YReg")
+            } else {
+                None
+            }
+        }
         Instruction::IsTaggedTuple { src, .. } => {
             if is_y_reg(src) {
                 Some("IsTaggedTuple-YReg")

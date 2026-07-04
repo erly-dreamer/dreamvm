@@ -470,10 +470,22 @@ keystone.** The detailed per-step ledger + the live A/B verdict live in
    id-mismatch / missing-field), pure up to the single success write so the
    whole-region re-run reproduces the exact `badrecord`/`badfield`/branch
    behaviour -- the same discipline as `GetTupleElement`.
-   **DEFERRED: `PutRecord` (189, record CONSTRUCTION)** -- it allocates
-   (and consults the module's record definitions), a GC-touching
-   trigger-gated step, so a record-CONSTRUCTING function stays
-   interpreter-only. **`erlang:is_record/3`** is a `Bif3`, which the Tier-1
+   **`PutRecord` (189, record CONSTRUCTION) -- DONE.** The one allocating
+   native-record opcode now lowers via `shim_put_record`: it writes
+   `Term::native_record` into the SAME slot-collected arena `PutTuple`
+   already bumps (`Term::from_boxed`), so it is GC-safe for the identical
+   slot-boundary reason (step 3 below) -- no per-basic-block stack map.
+   Construction reuses the interpreter's OWN core (`classify_record_id` /
+   `build_created_record` / `build_updated_record`, extracted as pub free
+   functions in `dreamvm-interp` and shared by `op_put_record`); no record
+   layout is re-implemented in the JIT. The shim constructs when the
+   definition resolves from the executing module (`ShimCtx.module`) and the
+   build succeeds; it DEOPTS (like `GetRecordField`) on a foreign external
+   id (needs the process module table), an unknown / non-exported /
+   malformed definition, a non-atom update field, any `badfield`/`novalue`,
+   or a non-record UPDATE src -- pure up to the single success write, so the
+   whole-region re-run raises the exact `badrecord`/`badfield`/`novalue`.
+   Y operands deopt via the pre-scan. **`erlang:is_record/3`** is a `Bif3`, which the Tier-1
    JIT does not lower at all (no `shim_bif3` / codegen arm); it stays on the
    deopt path (in practice the compiler inlines is_record/3 guards to
    primitive tuple tests, so a surviving `Bif3` call is rare).

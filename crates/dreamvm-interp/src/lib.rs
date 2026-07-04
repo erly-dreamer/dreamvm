@@ -64,6 +64,138 @@ pub fn pinned_erts_version() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Native-record construction core (shared: interpreter `op_put_record` +
+// the `dreamvm-jit-cranelift` `shim_put_record` alloc shim)
+// ---------------------------------------------------------------------------
+//
+// `put_record` (opcode 189) is the ONLY native-record opcode that allocates
+// (`Term::native_record`) and, on the CREATE path, consults the module's
+// `RecordDef` set for field order / defaults / mandatory-field semantics. The
+// pure assembly of the field vector -- given an already-resolved definition (or
+// an already-borrowed source instance) -- lives in these free functions so the
+// interpreter and the JIT shim share ONE construction path (no re-implemented
+// record layout). The interpreter maps a failure marker to the full OTP
+// exception (with its `{{Module,Name},Field}` fvalue); the JIT shim deopts on
+// any non-`Ok`, so the interpreter re-runs the op and raises identically.
+
+/// Outcome of the pure native-record construction core. `Ok` is the built
+/// instance; the failure markers name the field that triggered the
+/// interpreter's `badfield` / `novalue` error. (`badrecord` -- unknown/foreign
+/// definition, malformed id, external-not-exported -- is decided by the caller
+/// *before* these functions, since it needs the caller's definition resolution;
+/// see [`classify_record_id`].)
+pub enum RecordBuild {
+    /// The fully-assembled record instance.
+    Ok(dreamvm_term::NativeRecord),
+    /// A supplied update names a field absent from the definition/instance
+    /// (`error:{badfield, {{Module,Name},Field}}`).
+    Badfield(AtomIndex),
+    /// A mandatory field (no default) was left unset on the CREATE path
+    /// (`error:{novalue, {{Module,Name},Field}}`).
+    Novalue(AtomIndex),
+}
+
+/// Classify a `put_record` id operand into `(record_module, record_name,
+/// is_external)`. A bare atom names a local record in `exec_module`; a
+/// `{Module, Name}` 2-tuple is an external reference. Returns `None` for a
+/// malformed id (neither an atom nor a `{atom, atom}` pair) -- the interpreter
+/// raises `badrecord`, the JIT shim deopts. Shared by `put_record_create` and
+/// the JIT `shim_put_record`. Mirrors the id match in `op_put_record`.
+pub fn classify_record_id(
+    id: &Term,
+    exec_module: &AtomIndex,
+) -> Option<(AtomIndex, AtomIndex, bool)> {
+    match id.view() {
+        ReprView::Atom(name) => Some((exec_module.clone(), name.clone(), false)),
+        _ => match id.as_tuple() {
+            Some(pair) if pair.len() == 2 => {
+                match (pair[0].as_atom().cloned(), pair[1].as_atom().cloned()) {
+                    (Some(m), Some(n)) => Some((m, n, true)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+    }
+}
+
+/// CREATE-path core (`Src == nil`): fill each field of the already-resolved
+/// `def` in definition order from `supplied` or its default, detecting badfield
+/// (a supplied field not in the definition -- higher priority) and novalue (a
+/// mandatory field left unset). `rec_module`/`rec_name` label the resulting
+/// instance. Pure -- shared by `put_record_create` and the JIT shim. Mirrors
+/// the field-assembly half of the interpreter's `put_record_create`.
+pub fn build_created_record(
+    rec_module: &AtomIndex,
+    rec_name: &AtomIndex,
+    def: &dreamvm_ir::RecordDef,
+    supplied: &[(AtomIndex, Term)],
+) -> RecordBuild {
+    let mut fields: Vec<(AtomIndex, Term)> = Vec::with_capacity(def.fields.len());
+    let mut novalue_field: Option<AtomIndex> = None;
+    for field_def in &def.fields {
+        if let Some((_, v)) = supplied.iter().find(|(k, _)| *k == field_def.name) {
+            fields.push((field_def.name.clone(), v.clone()));
+        } else if let Some(default) = &field_def.default {
+            fields.push((field_def.name.clone(), default.clone()));
+        } else {
+            // Mandatory field left unset; record the first, keep going so a
+            // later badfield can still take priority.
+            if novalue_field.is_none() {
+                novalue_field = Some(field_def.name.clone());
+            }
+            fields.push((field_def.name.clone(), Term::nil()));
+        }
+    }
+    // badfield (a supplied field name absent from the definition) beats novalue.
+    if let Some((bad, _)) = supplied
+        .iter()
+        .find(|(k, _)| !def.fields.iter().any(|d| d.name == *k))
+    {
+        return RecordBuild::Badfield(bad.clone());
+    }
+    if let Some(missing) = novalue_field {
+        return RecordBuild::Novalue(missing);
+    }
+    RecordBuild::Ok(dreamvm_term::NativeRecord {
+        module: rec_module.clone(),
+        name: rec_name.clone(),
+        is_exported: def.is_exported,
+        fields,
+    })
+}
+
+/// UPDATE-path core (`Src` holds a record): copy the self-describing `record`
+/// applying `supplied`. A supplied field absent from the instance is a
+/// badfield. Pure -- shared. Mirrors the copy half of the interpreter's
+/// `put_record_update`.
+pub fn build_updated_record(
+    record: &dreamvm_term::NativeRecord,
+    supplied: &[(AtomIndex, Term)],
+) -> RecordBuild {
+    if let Some((bad, _)) = supplied
+        .iter()
+        .find(|(k, _)| !record.fields.iter().any(|(f, _)| f == k))
+    {
+        return RecordBuild::Badfield(bad.clone());
+    }
+    let new_fields: Vec<(AtomIndex, Term)> = record
+        .fields
+        .iter()
+        .map(|(f, old)| match supplied.iter().find(|(k, _)| k == f) {
+            Some((_, v)) => (f.clone(), v.clone()),
+            None => (f.clone(), old.clone()),
+        })
+        .collect();
+    RecordBuild::Ok(dreamvm_term::NativeRecord {
+        module: record.module.clone(),
+        name: record.name.clone(),
+        is_exported: record.is_exported,
+        fields: new_fields,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Chain B -- call trace emission helper (part f)
 // ---------------------------------------------------------------------------
 
@@ -19065,26 +19197,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // Resolve (record_module, record_name, is_external). A local atom id
         // names a record in the executing module; a `{Module, Name}` tuple id
-        // is external (must resolve AND be exported).
-        let (rec_module, rec_name, is_external) = match id_term.view() {
-            ReprView::Atom(name) => (module.name.clone(), name.clone(), false),
-            _ => match id_term.as_tuple() {
-                Some(pair) if pair.len() == 2 => {
-                    match (pair[0].as_atom().cloned(), pair[1].as_atom().cloned()) {
-                        (Some(m), Some(n)) => (m, n, true),
-                        _ => {
-                            return Err(InterpError::Exception(
-                                dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
-                            ));
-                        }
-                    }
-                }
-                _ => {
-                    return Err(InterpError::Exception(
-                        dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
-                    ));
-                }
-            },
+        // is external (must resolve AND be exported). A malformed id -> badrecord.
+        let Some((rec_module, rec_name, is_external)) = classify_record_id(&id_term, &module.name)
+        else {
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
+            ));
         };
 
         // Resolve the defining module's record set. The executing module owns a
@@ -19137,52 +19255,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             supplied.push((field_atom, value));
         }
 
-        // Build the instance in definition order. A supplied value wins; else
-        // the default; a mandatory field (no default) left unset is a delayed
-        // novalue. A supplied field NOT in the definition is a badfield, which
-        // takes priority over novalue (OTP `erl_create_local_native_record`).
-        let mut fields: Vec<(AtomIndex, Term)> = Vec::with_capacity(def.fields.len());
-        let mut novalue_field: Option<AtomIndex> = None;
-        for field_def in &def.fields {
-            if let Some((_, v)) = supplied.iter().find(|(k, _)| *k == field_def.name) {
-                fields.push((field_def.name.clone(), v.clone()));
-            } else if let Some(default) = &field_def.default {
-                fields.push((field_def.name.clone(), default.clone()));
-            } else {
-                // Mandatory field left unset; record the first, keep going so a
-                // later badfield can still take priority.
-                if novalue_field.is_none() {
-                    novalue_field = Some(field_def.name.clone());
-                }
-                // Fill nil as a placeholder (never observed -- we error below).
-                fields.push((field_def.name.clone(), Term::nil()));
+        // Build the instance in definition order (supplied value wins, else the
+        // default; badfield beats a mandatory-field novalue) via the shared
+        // construction core. On a failure marker, map it to the full OTP
+        // exception with its `{{Module,Name},Field}` fvalue payload.
+        match build_created_record(&rec_module, &rec_name, def, &supplied) {
+            RecordBuild::Ok(record) => Ok(Term::native_record(record)),
+            RecordBuild::Badfield(bad) => {
+                let fvalue = self.record_field_fvalue(&rec_module, &rec_name, &bad);
+                Err(InterpError::Exception(
+                    dreamvm_error::Exception::badfield_no_interner(fvalue),
+                ))
+            }
+            RecordBuild::Novalue(missing) => {
+                let fvalue = self.record_field_fvalue(&rec_module, &rec_name, &missing);
+                Err(InterpError::Exception(
+                    dreamvm_error::Exception::novalue_no_interner(fvalue),
+                ))
             }
         }
-
-        // badfield: a supplied field name not present in the definition.
-        if let Some((bad, _)) = supplied
-            .iter()
-            .find(|(k, _)| !def.fields.iter().any(|d| d.name == *k))
-        {
-            let fvalue = self.record_field_fvalue(&rec_module, &rec_name, bad);
-            return Err(InterpError::Exception(
-                dreamvm_error::Exception::badfield_no_interner(fvalue),
-            ));
-        }
-        // novalue: a mandatory field was left unset (lower priority than badfield).
-        if let Some(missing) = &novalue_field {
-            let fvalue = self.record_field_fvalue(&rec_module, &rec_name, missing);
-            return Err(InterpError::Exception(
-                dreamvm_error::Exception::novalue_no_interner(fvalue),
-            ));
-        }
-
-        Ok(Term::native_record(dreamvm_term::NativeRecord {
-            module: rec_module,
-            name: rec_name,
-            is_exported: def.is_exported,
-            fields,
-        }))
     }
 
     /// `put_record` update path (`Src` is a register holding a record). Copies
@@ -19208,36 +19299,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             ));
         };
 
-        // A supplied field not present in the instance is a badfield.
-        if let Some((bad, _)) = supplied
-            .iter()
-            .find(|(k, _)| !record.fields.iter().any(|(f, _)| f == k))
-        {
-            let fvalue = self.record_field_fvalue(&record.module, &record.name, bad);
-            return Err(InterpError::Exception(
-                dreamvm_error::Exception::badfield_no_interner(fvalue),
-            ));
+        // Copy the self-describing instance applying the updates via the shared
+        // construction core; a supplied field absent from the instance is a
+        // badfield (mapped to its full fvalue payload here).
+        match build_updated_record(record, &supplied) {
+            RecordBuild::Ok(new_record) => Ok(Term::native_record(new_record)),
+            RecordBuild::Badfield(bad) => {
+                let fvalue = self.record_field_fvalue(&record.module, &record.name, &bad);
+                Err(InterpError::Exception(
+                    dreamvm_error::Exception::badfield_no_interner(fvalue),
+                ))
+            }
+            // The UPDATE path has no mandatory-field concept (the instance is
+            // self-describing and fully populated), so novalue cannot arise.
+            RecordBuild::Novalue(_) => unreachable!("update path yields no novalue"),
         }
-
-        let new_fields: Vec<(AtomIndex, Term)> = record
-            .fields
-            .iter()
-            .map(|(f, old)| match supplied.iter().find(|(k, _)| k == f) {
-                Some((_, v)) => (f.clone(), v.clone()),
-                None => (f.clone(), old.clone()),
-            })
-            .collect();
-        let (module_a, name_a, exported) = (
-            record.module.clone(),
-            record.name.clone(),
-            record.is_exported,
-        );
-        Ok(Term::native_record(dreamvm_term::NativeRecord {
-            module: module_a,
-            name: name_a,
-            is_exported: exported,
-            fields: new_fields,
-        }))
     }
 
     /// Branch to `fail` for a native-record guard/test that did not match.
