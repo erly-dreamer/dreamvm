@@ -283,7 +283,7 @@ syscalls rather than blocking on a tokio future.
   `socket_delivery` active-mode registry.
 - `erly-symbols` (workspace). `Atom`.
 - `inventory` (workspace). Collects the `#[bif]`-submitted registrations.
-- `tracing` (workspace). Structured warnings (e.g. unimplemented OCSP stapling).
+- `tracing` (workspace). Structured trace-level diagnostics on the socket paths.
 - `tokio` (workspace). Async runtime and net primitives.
 - `rustls` (workspace). TLS 1.2 + 1.3 with ring backend.
 - `ml-kem` (workspace). Pure-Rust FIPS 203 ML-KEM-768 for the `x25519mlkem768`
@@ -530,6 +530,71 @@ The underlying socket is wrapped in `TlsStreamWrapper::Client` and
 registered in `TLS_SOCKET_TABLE`. All post-connect BIFs (send/recv/close/
 setopts/getopts/peercert/connection_information) work on client sockets
 identically to server sockets.
+
+### OCSP stapling -- `{stapling, staple | no_staple | map()}` (client-only in OTP)
+
+**OCSP stapling is a CLIENT-ONLY option in OTP 29.** Verified against the pinned
+OTP 29.0 source: `#certificate_status{}` (the stapled-response handshake record)
+is only ever *decoded* in `lib/ssl` -- the OTP ssl server never *encodes/sends*
+one, and there is no server-side option anywhere in OTP 29 to provide or load an
+OCSP response. `ssl_config:opt_stapling/3` accepts `{stapling, _}` only on the
+client role; on a server role it calls `assert_client_only(stapling, _)`. This
+contradicts the common assumption that an OTP server can staple -- it cannot.
+DREAM matches OTP exactly rather than inventing a non-OTP server extension (which
+would be a NO-SURPRISES divergence: OTP errors where DREAM would succeed).
+
+**Server side (`ssl:listen/2`, `handshake/2,3`):** a `{stapling, _}` option is
+rejected with `{error, {option, client_only, stapling}}` BEFORE binding the
+listener (`client_only_option_error`, `opt_key_present`), matching OTP's
+`role_error(true, client_only, stapling)`. Serving staples is deliberately NOT
+implemented -- OTP provides no such option, so it belongs (if ever) to a
+DREAM-only NORTHSTAR extension under a distinct, non-OTP option name, never under
+`stapling`.
+
+**Client side (`ssl:connect/3,4`):** OTP's option shape is honoured:
+- `{stapling, staple}` or `{stapling, #{ocsp_nonce => bool}}` (any map) enables
+  stapling.
+- `{stapling, no_staple}` (OTP default) disables it.
+- Any other value -- **including `true` / `false`** -- is `{error, {options,
+  {stapling, Value}}}`, raised before the dial (`validate_client_stapling`,
+  `stapling_opt_verdict`), matching OTP's `option_error(stapling, Value)`. (A
+  prior DREAM build wrongly accepted `{stapling, true}`.)
+
+The *request* leg needs no extra wiring: rustls always emits the `status_request`
+extension in the ClientHello (`CertificateStatusRequest::build_ocsp()`) and
+passes the server's stapled response -- possibly empty -- to the
+`ServerCertVerifier`'s `ocsp_response` argument (TLS 1.2 and TLS 1.3). The
+*enforcement* leg is `StaplingVerifier`: when stapling is enabled under
+`{verify, verify_peer}`, `build_client_config` wraps the (depth-limited webpki)
+verifier so that an **empty** `ocsp_response` hard-fails the handshake with a
+`bad_certificate` alert -- reproducing OTP's `{bad_cert, missing_ocsp_staple}`
+-> `?BAD_CERTIFICATE` (`ssl_certificate:cert_status_check/5`,
+`ssl_handshake.erl`). Before this wrapper a DREAM stapling client SUCCEEDED
+against a non-stapling server where OTP FAILS -- the dominant observable
+divergence, now closed. Under `{verify, verify_none}` no cert validation runs, so
+(as in OTP) the staple is not enforced. Stapling forces the fresh (non-shared)
+verifier path, so it does not share the resumption-cached verifier `Arc`; a
+stapling client that cannot abbreviate simply does a full handshake that
+re-presents and re-enforces the staple.
+
+Covered by `stapling_verifier_rejects_missing_staple_with_bad_certificate` (a
+real rcgen CA->leaf chain: empty staple -> `bad_certificate` alert atom via
+`tls_alert_reason`; present staple -> inner verifier accepts),
+`stapling_opt_verdict_classifies_values`,
+`validate_client_stapling_accepts_valid_and_absent`,
+`validate_client_stapling_rejects_bool_with_options_error`,
+`listen_with_stapling_opt_is_client_only_error`, and
+`parse_connect_opts_stapling_staple_sets_flag` (staple + map forms).
+
+**Deferred remainder (documented, not a silent gap):** full OCSP-response DER
+validation -- signature check, `good`/`revoked`/`unknown` cert-status
+interpretation, and `ocsp_nonce` match (OTP's `public_key:pkix_ocsp_validate/5`).
+DREAM enforces staple *presence* but currently *trusts a present staple's
+content*. Closing it needs an OCSP-response verification path (an ASN.1 OCSP
+parser + responder-cert trust check) DREAM does not yet carry; the `ocsp_nonce`
+map field is parsed-but-not-acted-on for the same reason. This narrows the parity
+gap to the case where a server returns a *present but revoked/invalid* staple --
+strictly rarer than the missing-staple case that is now enforced.
 
 ### ssl:setopts/2 and inet:setopts/2 -- real kernel socket options
 

@@ -349,6 +349,80 @@ impl rustls::client::danger::ServerCertVerifier for DepthLimitedVerifier {
     }
 }
 
+/// A `ServerCertVerifier` that enforces OTP's OCSP-stapling requirement: when
+/// the client configured `{stapling, staple}` (or a map), the server MUST return
+/// a stapled OCSP response.  OTP hard-fails certificate validation with
+/// `{bad_cert, missing_ocsp_staple}` when the staple is missing -- there is no
+/// fallback to a direct OCSP query or CRL check -- and surfaces it as a
+/// `bad_certificate` alert (`ssl_certificate:cert_status_check/5` returning
+/// `{bad_cert, missing_ocsp_staple}` -> `ssl_handshake.erl` `?BAD_CERTIFICATE`).
+///
+/// rustls always emits the `status_request` extension in the ClientHello
+/// (`CertificateStatusRequest::build_ocsp()`) and passes the server's stapled
+/// response -- possibly empty -- to `verify_server_cert`'s `ocsp_response`
+/// argument (TLS 1.2 and TLS 1.3).  The default WebPki verifier ignores those
+/// bytes, so without this wrapper a DREAM stapling client SUCCEEDS against a
+/// non-stapling server where OTP FAILS -- a silent BEAM divergence.  This
+/// wrapper rejects an empty `ocsp_response` before delegating chain/host
+/// validation to the inner verifier.
+///
+/// **Presence enforcement only.**  Full OCSP response validation (signature +
+/// good/revoked status + nonce match, OTP's `public_key:pkix_ocsp_validate/5`)
+/// is the deferred remainder -- a *present* staple is currently trusted.  The
+/// missing-staple case is the dominant OTP-observable divergence (stapling
+/// client vs a server that does not staple), so the presence gate closes the
+/// surprise; validating the DER content of a returned staple needs an OCSP
+/// verification path DREAM does not yet carry.  See the OCSP stapling scope note.
+#[derive(Debug)]
+struct StaplingVerifier {
+    inner: SharedServerVerifier,
+}
+
+impl rustls::client::danger::ServerCertVerifier for StaplingVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp_response: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        if ocsp_response.is_empty() {
+            // OTP: `{bad_cert, missing_ocsp_staple}` -> `?BAD_CERTIFICATE` alert.
+            // `CertificateError::BadEncoding` is the rustls variant whose
+            // `AlertDescription` mapping is `BadCertificate`, so DREAM sends the
+            // same `bad_certificate` alert atom -- the load-bearing part of
+            // `{tls_alert, {bad_certificate, _}}` (the description STRING is
+            // DREAM's own, as with the other cert faults).  The variant is chosen
+            // for its alert-atom mapping, not its literal "encoding" meaning.
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::BadEncoding,
+            ));
+        }
+        self.inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 /// Process-global shared `VerifyNone` for the resumption path. See `VerifyNone`.
 static SHARED_VERIFY_NONE: OnceLock<SharedServerVerifier> = OnceLock::new();
 
@@ -542,6 +616,20 @@ fn function_clause() -> Exception {
 /// `lib/ssl/src/ssl.erl:3241,3260` (`getopts/2`).
 fn options_error(detail: Term) -> Term {
     error_tuple(Term::tuple(vec![Term::atom(atom_options()), detail]))
+}
+
+/// Build OTP's `{error, {option, client_only, Option}}` term for a client-only
+/// option passed to a server-role BIF.
+///
+/// OTP: `ssl_config:role_error(true, client_only, Option)` ->
+/// `throw_error({option, client_only, Option})` -> `{error, {option, client_only, Option}}`
+/// (note singular `option`, unlike the `{options, _}` value-error shape).
+fn client_only_option_error(option: &[u8]) -> Term {
+    error_tuple(Term::tuple(vec![
+        Term::atom(erly_symbols::Atom::from_utf8(b"option").expect("static atom")),
+        Term::atom(erly_symbols::Atom::from_utf8(b"client_only").expect("static atom")),
+        Term::atom(erly_symbols::Atom::from_utf8(option).expect("static atom")),
+    ]))
 }
 
 /// Map an `std::io::Error` to an OTP-style error atom term.
@@ -1604,71 +1692,79 @@ fn parse_sni_fun_present(opts: &Term) -> bool {
 // OCSP stapling helpers
 // ---------------------------------------------------------------------------
 
-/// Parse the value term of a `{stapling, Value}` option.
+/// The verdict for a `{stapling, Value}` option value on the CLIENT side.
 ///
-/// Accepts:
-/// - atom `staple` or boolean-equivalent atom `true` -> `true`
-/// - atom `no_staple` or boolean-equivalent atom `false` -> `false`
-/// - a map (the detailed `#{required => bool, ocsp_nonce => bool}` form) ->
-///   `true` (the map enables stapling; DREAM does not inspect the fields yet)
+/// OTP (`ssl_config:opt_stapling/3`) accepts exactly:
+/// - atom `staple` -> enabled (ocsp_nonce defaults false)
+/// - a map -> enabled (ocsp_nonce read from the `ocsp_nonce` key, default false)
+/// - atom `no_staple` -> disabled (the default)
 ///
-/// An unrecognised value is silently treated as `false` (defensive: an unknown
-/// stapling option shape must not break connection setup).
+/// Any other value (including the atoms `true` / `false`) is `option_error`:
+/// `{error, {options, {stapling, Value}}}`.  DREAM does not yet act on the
+/// `ocsp_nonce` field (it only affects full OCSP-response validation, which is
+/// deferred), so a map collapses to `Enabled` -- the request + staple-presence
+/// enforcement is nonce-independent.
+#[derive(Debug, PartialEq, Eq)]
+enum StaplingVerdict {
+    Enabled,
+    Disabled,
+    Invalid,
+}
+
+/// Classify a `{stapling, Value}` option value.  See `StaplingVerdict`.
 ///
 /// OTP: `{stapling, Stapling :: staple | no_staple | map()}` --
-/// `lib/ssl/src/ssl.erl` line 1550.
-fn parse_stapling_value(val: &Term) -> bool {
+/// `lib/ssl/src/ssl.erl` line 1550; `ssl_config:opt_stapling/3`.
+fn stapling_opt_verdict(val: &Term) -> StaplingVerdict {
     match val.view() {
-        ReprView::Atom(a) => matches!(a.atom().as_str(), "staple" | "true"),
-        // A map value means stapling is enabled (detailed config).
-        ReprView::Map(_) => true,
-        _ => false,
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "staple" => StaplingVerdict::Enabled,
+            "no_staple" => StaplingVerdict::Disabled,
+            _ => StaplingVerdict::Invalid,
+        },
+        // A map value means stapling is enabled (detailed `#{ocsp_nonce => _}`).
+        ReprView::Map(_) => StaplingVerdict::Enabled,
+        _ => StaplingVerdict::Invalid,
     }
 }
 
-/// Scan an options proplist for `{stapling, Value}` and return whether
-/// stapling was requested.
+/// Whether a client `{stapling, Value}` option enables stapling.  Used by
+/// `parse_connect_opts` to set the `stapling` flag; an `Invalid` value is
+/// rejected separately by `validate_client_stapling` before the connect.
+fn stapling_opt_enabled(val: &Term) -> bool {
+    stapling_opt_verdict(val) == StaplingVerdict::Enabled
+}
+
+/// Validate a client-side `{stapling, Value}` option against OTP's accepted
+/// value set BEFORE dialing.  Returns `Err({error, {options, {stapling, Value}}})`
+/// for an unrecognised value (e.g. `true` / `false`), mirroring OTP's
+/// `option_error(stapling, Value)` config-validation error.  Absent or valid
+/// (`staple` / `no_staple` / map) -> `Ok(())`.
 ///
-/// Used by `bif_listen_2` (which does not otherwise need a full parsed-opts
-/// struct). Returns `false` when the key is absent.
-///
-/// OTP: `ssl:listen/2` `{stapling, staple | no_staple | map()}` option --
-/// `lib/ssl/src/ssl.erl` line 1550.
-fn parse_listen_stapling(opts: &Term) -> bool {
+/// OTP: `ssl_config:opt_stapling/3` -> `option_error(stapling, Value)`.
+fn validate_client_stapling(opts: &Term) -> Result<(), Term> {
     let mut current = opts;
     loop {
         match current.view() {
-            ReprView::Nil => return false,
             ReprView::Cons(cell_h, cell_t) => {
                 if let ReprView::Tuple(elems) = cell_h.view()
                     && elems.len() == 2
                     && let ReprView::Atom(k) = elems[0].view()
                     && k.atom().as_str() == "stapling"
+                    && stapling_opt_verdict(&elems[1]) == StaplingVerdict::Invalid
                 {
-                    return parse_stapling_value(&elems[1]);
+                    return Err(options_error(Term::tuple(vec![
+                        Term::atom(
+                            erly_symbols::Atom::from_utf8(b"stapling").expect("static atom"),
+                        ),
+                        elems[1].clone(),
+                    ])));
                 }
                 current = cell_t;
             }
-            _ => return false,
+            _ => return Ok(()),
         }
     }
-}
-
-/// Emit a one-shot `warn!` when OCSP stapling was requested but is not
-/// yet implemented.
-///
-/// `tracing::warn!` is safe to call from any context (scheduler thread,
-/// tokio task, off-slot).  The message is rate-limited at the application
-/// level: real deployments log to a shipper and the volume is bounded by
-/// the number of `ssl:listen/2` or `ssl:connect/3,4` calls, not by
-/// connection count.
-fn warn_ocsp_stapling_unimplemented() {
-    tracing::warn!(
-        target: "dreamvm_bif_ssl::ocsp",
-        "OCSP stapling requested but DREAM v0.6 does not implement it; \
-         falling back to no stapling. PCI-DSS deployments require this -- \
-         see the \"OCSP stapling\" entry in docs/process/backlog.md.",
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1788,12 +1884,17 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         )));
     }
 
-    // Warn once if the operator requested OCSP stapling. The knob is accepted
-    // and recorded in the options (parse_listen_stapling) but the rustls
-    // integration is deferred. OTP: `{stapling, staple | no_staple | map()}`
-    // -- `lib/ssl/src/ssl.erl` line 1550.
-    if parse_listen_stapling(&opts_term) {
-        warn_ocsp_stapling_unimplemented();
+    // OCSP stapling is a CLIENT-ONLY option in OTP 29: the ssl server never
+    // sends a CertificateStatus (`#certificate_status{}` is only ever DECODED,
+    // never encoded, in lib/ssl), and `ssl_config:opt_stapling/3` on a server
+    // role calls `assert_client_only(stapling, _)`. So a server-side
+    // `{stapling, _}` fails with `{error, {option, client_only, stapling}}`
+    // BEFORE binding the listener. OTP provides no server-side staple-provisioning
+    // option; serving staples would be a non-OTP extension (NO-SURPRISES parity
+    // requires DREAM raise the same client_only error, not silently staple).
+    // See the OCSP stapling scope note in docs/crates/dreamvm-bif-ssl.md.
+    if opt_key_present(&opts_term, "stapling") {
+        return Ok(client_only_option_error(b"stapling"));
     }
 
     // Resolve the mutual-TLS client-cert verifier from `{verify, _}` +
@@ -3125,12 +3226,15 @@ fn bif_connect_inner(
         active
     };
 
-    // Warn once if the operator requested OCSP stapling. The knob is parsed
-    // (TlsConnectOpts::stapling) but the rustls integration is deferred.
-    // OTP: `{stapling, staple | no_staple | map()}` --
-    // `lib/ssl/src/ssl.erl` line 1550.
-    if connect_opts.stapling {
-        warn_ocsp_stapling_unimplemented();
+    // Reject an invalid `{stapling, Value}` before the (expensive) dial, matching
+    // OTP's config-validation error. OTP accepts only `staple` / `no_staple` / a
+    // map; anything else (including `true` / `false`) ->
+    // `{error, {options, {stapling, Value}}}` (`ssl_config:opt_stapling/3` ->
+    // `option_error(stapling, Value)`). A `staple` / map value sets
+    // `connect_opts.stapling`, which arms the status_request + staple-presence
+    // enforcement in `build_client_config`; `no_staple` (default) disables it.
+    if let Err(err_term) = validate_client_stapling(&opts_term) {
+        return Ok(NativeOutcome::Return(err_term));
     }
 
     let owner = async_bif::owning_pid_attribution();
@@ -3339,15 +3443,21 @@ struct TlsConnectOpts {
     /// OTP: `{versions, Versions}` in `ssl:connect/3,4` option processing.
     /// `lib/ssl/src/ssl.erl` `tls_option()` type (line ~600+).
     versions: Option<Vec<String>>,
-    /// Whether the caller requested OCSP stapling via `{stapling, staple}`
-    /// or `{stapling, true}`.
+    /// Whether the caller requested OCSP stapling via `{stapling, staple}` or a
+    /// `{stapling, #{...}}` map. `no_staple` (the default) and absence leave it
+    /// `false`; an invalid value is rejected by `validate_client_stapling`
+    /// before the connect.
     ///
     /// OTP: `{stapling, Stapling :: staple | no_staple | map()}` option --
-    /// `lib/ssl/src/ssl.erl` line 1550.
+    /// `lib/ssl/src/ssl.erl` line 1550; `ssl_config:opt_stapling/3`.
     ///
-    /// DREAM v0.6 does not implement OCSP stapling; when this is `true` a
-    /// `tracing::warn!` is emitted once per call and the connection proceeds
-    /// without stapling.  See the "OCSP stapling" backlog entry.
+    /// When `true`, `build_client_config` wraps the server-cert verifier in
+    /// `StaplingVerifier` (under `verify_peer`), which hard-fails a handshake
+    /// where the server returns no stapled OCSP response -- matching OTP's
+    /// `{bad_cert, missing_ocsp_staple}` -> `bad_certificate` alert. rustls
+    /// always emits the `status_request` extension, so the request leg needs no
+    /// extra wiring. Full OCSP-response DER validation is deferred (see
+    /// `StaplingVerifier`).
     stapling: bool,
     /// TLS session resumption policy assembled from the OTP knobs
     /// `{session_tickets, _}` (TLS 1.3) and `{reuse_sessions, _}` (TLS 1.2).
@@ -3598,11 +3708,13 @@ fn parse_connect_opts(opts: &Term) -> TlsConnectOpts {
                                 key_der = Some(der.to_vec());
                             }
                         }
-                        // `{stapling, staple | true}` -> request OCSP stapling.
-                        // `{stapling, no_staple | false}` -> explicitly disable (default).
-                        // OTP: `lib/ssl/src/ssl.erl` line 1550.
+                        // `{stapling, staple | map()}` -> request OCSP stapling.
+                        // `{stapling, no_staple}` -> explicitly disable (default).
+                        // An invalid value is rejected by `validate_client_stapling`
+                        // at the connect entry (before this parse is consumed).
+                        // OTP: `ssl_config:opt_stapling/3`, `lib/ssl/src/ssl.erl` line 1550.
                         "stapling" => {
-                            result.stapling = parse_stapling_value(&elems[1]);
+                            result.stapling = stapling_opt_enabled(&elems[1]);
                         }
                         // `{session_tickets, auto | disabled | manual}` -- TLS 1.3
                         // session-ticket resumption policy (client side). `auto`
@@ -3966,8 +4078,14 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     // so a stored ticket/session is `compatible_config`-eligible on a later
     // connect. Without resumption, keep the lighter default path (a fresh
     // per-connect verifier) -- it carries no cross-connect state to preserve.
+    // When stapling is requested we must wrap the verifier in `StaplingVerifier`,
+    // which is a fresh per-connect `Arc`; that Arc identity is incompatible with
+    // the resumption-shared cached verifier (`persist::compatible_config` does a
+    // `Weak::ptr_eq`). So stapling forces the fresh (non-shared) verifier path.
+    // A stapling client that cannot abbreviate simply does a full handshake,
+    // which re-presents (and re-enforces) the staple -- the safe outcome.
     let want_resumption = opts.resumption.to_rustls().is_some();
-    let shared_verifier = if want_resumption && client_cert_material.is_none() {
+    let shared_verifier = if want_resumption && client_cert_material.is_none() && !opts.stapling {
         let key = root_set_key(&root_ders);
         // OTP's `{depth, N}` default is 1; the cached verifier is depth-limited
         // and keyed by (root set, depth) so resumption AND depth enforcement
@@ -3991,6 +4109,14 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
             .build()
             .map_err(|_| error_tuple(Term::atom(atom_einval())))?;
         let verifier = depth_limited(webpki, opts.depth.unwrap_or(1));
+        // `{stapling, staple | map()}`: require the server to staple an OCSP
+        // response. OTP hard-fails a missing staple with `bad_certificate`
+        // (`{bad_cert, missing_ocsp_staple}`); see `StaplingVerifier`.
+        let verifier: SharedServerVerifier = if opts.stapling {
+            Arc::new(StaplingVerifier { inner: verifier })
+        } else {
+            verifier
+        };
         let builder = versioned_client_builder(&version_filter_vp)
             .dangerous()
             .with_custom_certificate_verifier(verifier);
@@ -11431,51 +11557,91 @@ mod tests {
     // OCSP stapling option parsing
     // -----------------------------------------------------------------------
 
-    /// `parse_stapling_value` accepts atom `staple` and atom `true`.
+    /// `stapling_opt_verdict` classifies values exactly as OTP's
+    /// `ssl_config:opt_stapling/3` accepts them: `staple`/map enable, `no_staple`
+    /// disables, and everything else (incl. `true`/`false`) is invalid.
     #[test]
-    fn parse_stapling_value_staple_atom_is_true() {
-        assert!(parse_stapling_value(&atom_term("staple")));
-        assert!(parse_stapling_value(&atom_term("true")));
+    fn stapling_opt_verdict_classifies_values() {
+        assert_eq!(
+            stapling_opt_verdict(&atom_term("staple")),
+            StaplingVerdict::Enabled
+        );
+        assert_eq!(
+            stapling_opt_verdict(&Term::map_from_pairs(vec![(
+                atom_term("ocsp_nonce"),
+                atom_term("true"),
+            )])),
+            StaplingVerdict::Enabled
+        );
+        assert_eq!(
+            stapling_opt_verdict(&atom_term("no_staple")),
+            StaplingVerdict::Disabled
+        );
+        // `true` / `false` are NOT valid stapling values in OTP.
+        assert_eq!(
+            stapling_opt_verdict(&atom_term("true")),
+            StaplingVerdict::Invalid
+        );
+        assert_eq!(
+            stapling_opt_verdict(&atom_term("false")),
+            StaplingVerdict::Invalid
+        );
     }
 
-    /// `parse_stapling_value` treats `no_staple` and `false` as false.
+    /// `validate_client_stapling` accepts absent / `staple` / `no_staple` / map.
     #[test]
-    fn parse_stapling_value_no_staple_atom_is_false() {
-        assert!(!parse_stapling_value(&atom_term("no_staple")));
-        assert!(!parse_stapling_value(&atom_term("false")));
+    fn validate_client_stapling_accepts_valid_and_absent() {
+        assert!(validate_client_stapling(&list(vec![])).is_ok());
+        for v in ["staple", "no_staple"] {
+            let opts = list(vec![Term::tuple(vec![atom_term("stapling"), atom_term(v)])]);
+            assert!(validate_client_stapling(&opts).is_ok(), "must accept {v}");
+        }
+        let map_opts = list(vec![Term::tuple(vec![
+            atom_term("stapling"),
+            Term::map_from_pairs(vec![(atom_term("ocsp_nonce"), atom_term("true"))]),
+        ])]);
+        assert!(
+            validate_client_stapling(&map_opts).is_ok(),
+            "must accept map"
+        );
     }
 
-    /// `parse_listen_stapling` extracts `{stapling, staple}` from a proplist.
+    /// `validate_client_stapling` rejects an invalid value with OTP's
+    /// `{error, {options, {stapling, Value}}}` shape (the `Value` is echoed).
     ///
-    /// OTP: `ssl:listen/2` `{stapling, staple | no_staple | map()}` option --
-    /// `lib/ssl/src/ssl.erl` line 1550.
+    /// OTP: `ssl_config:opt_stapling/3` -> `option_error(stapling, Value)`.
     #[test]
-    fn parse_listen_stapling_finds_staple_atom() {
+    fn validate_client_stapling_rejects_bool_with_options_error() {
         let opts = list(vec![Term::tuple(vec![
             atom_term("stapling"),
-            atom_term("staple"),
+            atom_term("true"),
         ])]);
-        assert!(parse_listen_stapling(&opts));
+        let err = validate_client_stapling(&opts).expect_err("must reject {stapling, true}");
+        // {error, {options, {stapling, true}}}
+        let ReprView::Tuple(top) = err.view() else {
+            panic!("expected a 2-tuple error: {err:?}")
+        };
+        assert_eq!(top.len(), 2);
+        assert!(matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"));
+        let ReprView::Tuple(detail) = top[1].view() else {
+            panic!("expected {{options, _}}: {err:?}")
+        };
+        assert_eq!(detail.len(), 2);
+        assert!(matches!(detail[0].view(), ReprView::Atom(a) if a.atom().as_str() == "options"));
+        let ReprView::Tuple(inner) = detail[1].view() else {
+            panic!("expected {{stapling, Value}}: {err:?}")
+        };
+        assert_eq!(inner.len(), 2);
+        assert!(matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "stapling"));
+        assert!(matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "true"));
     }
 
-    /// `parse_listen_stapling` returns false when the key is absent.
+    /// `ssl:listen/2` (a server-role BIF) with `{stapling, _}` fails with OTP's
+    /// `{error, {option, client_only, stapling}}` -- OCSP stapling is a
+    /// client-only option in OTP 29 (`ssl_config:opt_stapling/3` on a server
+    /// role calls `assert_client_only(stapling, _)`).
     #[test]
-    fn parse_listen_stapling_absent_is_false() {
-        let opts = list(vec![Term::tuple(vec![
-            atom_term("certfile"),
-            binary(b"/dev/null"),
-        ])]);
-        assert!(!parse_listen_stapling(&opts));
-    }
-
-    /// `ssl:listen/2` with `{stapling, staple}` succeeds (returns `{ok,
-    /// Listener}`) and does not raise.  The stapling warn is emitted but we
-    /// do not assert on tracing output in unit tests; the absence of a panic
-    /// or an `{error, ...}` is the observable assertion here.
-    ///
-    /// OTP: `ssl:listen/2` -- `lib/ssl/src/ssl.erl` line 1550.
-    #[test]
-    fn listen_with_stapling_opt_parses_and_succeeds() {
+    fn listen_with_stapling_opt_is_client_only_error() {
         let rt = rt();
         let _g = rt.enter();
 
@@ -11486,31 +11652,48 @@ mod tests {
         let opts = list(vec![
             Term::tuple(vec![atom_term("certfile"), binary(cert_path.as_bytes())]),
             Term::tuple(vec![atom_term("keyfile"), binary(key_path.as_bytes())]),
-            // The OCSP stapling option.
+            // The client-only OCSP stapling option on a server-role listen.
             Term::tuple(vec![atom_term("stapling"), atom_term("staple")]),
         ]);
 
         let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        // {error, {option, client_only, stapling}}
+        let ReprView::Tuple(top) = result.view() else {
+            panic!("expected an error tuple: {result:?}")
+        };
+        assert_eq!(top.len(), 2);
+        assert!(matches!(top[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"));
+        let ReprView::Tuple(reason) = top[1].view() else {
+            panic!("expected {{option, client_only, stapling}}: {result:?}")
+        };
+        assert_eq!(reason.len(), 3);
+        assert!(matches!(reason[0].view(), ReprView::Atom(a) if a.atom().as_str() == "option"));
         assert!(
-            is_ok_tuple(&result),
-            "listen with {{stapling, staple}} must return {{ok, Listener}}: {result:?}"
+            matches!(reason[1].view(), ReprView::Atom(a) if a.atom().as_str() == "client_only")
         );
-        let listener_t = rref_term(&result);
-        let _ = t_close_1(listener_t);
+        assert!(matches!(reason[2].view(), ReprView::Atom(a) if a.atom().as_str() == "stapling"));
     }
 
-    /// `parse_connect_opts` sets `stapling = true` when `{stapling, staple}`
-    /// is present in the proplist.
+    /// `parse_connect_opts` sets `stapling = true` for `{stapling, staple}` and
+    /// for the `{stapling, #{...}}` map form.
     #[test]
     fn parse_connect_opts_stapling_staple_sets_flag() {
         let opts = list(vec![Term::tuple(vec![
             atom_term("stapling"),
             atom_term("staple"),
         ])]);
-        let parsed = parse_connect_opts(&opts);
         assert!(
-            parsed.stapling,
+            parse_connect_opts(&opts).stapling,
             "stapling flag must be set for {{stapling, staple}}"
+        );
+
+        let map_opts = list(vec![Term::tuple(vec![
+            atom_term("stapling"),
+            Term::map_from_pairs(vec![(atom_term("ocsp_nonce"), atom_term("true"))]),
+        ])]);
+        assert!(
+            parse_connect_opts(&map_opts).stapling,
+            "stapling flag must be set for the {{stapling, #{{...}}}} map form"
         );
     }
 
@@ -11786,6 +11969,80 @@ mod tests {
         let v1 = depth_limited(webpki, 1);
         v1.verify_server_cert(&leaf_der, &[int_der], &server_name, &[], now)
             .expect("{{depth, 1}} must accept a 1-intermediate chain");
+    }
+
+    /// `StaplingVerifier` reproduces OTP's `{stapling, staple}` hard-fail on a
+    /// missing staple: an empty `ocsp_response` is rejected with the
+    /// `bad_certificate` alert atom (OTP's `{bad_cert, missing_ocsp_staple}` ->
+    /// `?BAD_CERTIFICATE`), and a present staple delegates to the inner verifier.
+    /// This is the exact OTP-observable divergence -- before this wrapper a
+    /// stapling DREAM client SUCCEEDED against a non-stapling server.
+    #[test]
+    fn stapling_verifier_rejects_missing_staple_with_bad_certificate() {
+        use rcgen::{CertificateParams, KeyPair};
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // CA -> leaf(localhost), a valid direct chain (so the ONLY reason a
+        // handshake fails is the missing staple, not chain/host validation).
+        let ca_kp = KeyPair::generate().expect("ca kp");
+        let mut ca_params =
+            CertificateParams::new(vec!["staple-ca".to_string()]).expect("ca params");
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_kp).expect("ca self-sign");
+
+        let leaf_kp = KeyPair::generate().expect("leaf kp");
+        let leaf_params =
+            CertificateParams::new(vec!["localhost".to_string()]).expect("leaf params");
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_kp, &ca_cert, &ca_kp)
+            .expect("leaf sign");
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca_cert.der().to_vec()))
+            .expect("add ca root");
+        let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+            .build()
+            .expect("webpki verifier");
+        // Bind as a trait object so `verify_server_cert` resolves via the vtable
+        // (matching the depth test) without importing the sealed trait here.
+        let verifier: SharedServerVerifier = Arc::new(StaplingVerifier {
+            inner: depth_limited(webpki, 1),
+        });
+
+        let leaf_der = CertificateDer::from(leaf_cert.der().to_vec());
+        let server_name = ServerName::try_from("localhost").expect("server name");
+        let now = UnixTime::now();
+
+        // Missing staple: empty ocsp_response -> rejected as bad_certificate.
+        let err = verifier
+            .verify_server_cert(&leaf_der, &[], &server_name, &[], now)
+            .expect_err("missing OCSP staple must be rejected");
+        let io_err = std::io::Error::other(err);
+        let reason = tls_alert_reason(&io_err).expect("missing staple must map to a tls_alert");
+        let ReprView::Tuple(outer) = reason.view() else {
+            panic!("{{tls_alert, _}} expected: {reason:?}")
+        };
+        let ReprView::Tuple(inner) = outer[1].view() else {
+            panic!("{{Atom, Desc}} expected: {reason:?}")
+        };
+        let ReprView::Atom(atom) = inner[0].view() else {
+            panic!("alert atom expected: {reason:?}")
+        };
+        assert_eq!(
+            atom.atom().as_str(),
+            "bad_certificate",
+            "missing OCSP staple must surface as OTP's bad_certificate alert atom"
+        );
+
+        // Present staple: any non-empty bytes clear the presence gate and the
+        // inner verifier accepts the valid direct chain. (Full DER validation of
+        // the staple content is the deferred remainder -- see StaplingVerifier.)
+        verifier
+            .verify_server_cert(&leaf_der, &[], &server_name, b"non-empty-ocsp-der", now)
+            .expect("a present staple over a valid chain must be accepted");
     }
 
     // -----------------------------------------------------------------------
