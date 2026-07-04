@@ -767,6 +767,25 @@ constructors, and the projection shims) are step 4's fix list.
   (`erl_bits.c:1019`): MSB-first layout, big/little byte order,
   two's-complement truncation to the field width.
 
+### `NativeRecord` -- OTP 29 typed records (v0.7)
+
+- **`pub struct NativeRecord { module, name, is_exported, fields:
+  Vec<(AtomIndex, Term)> }`** and the `Boxed::NativeRecord(Box<NativeRecord>)`
+  arm (boxed like `Fun`/`MagicRef` -- a cold, larger, rare payload). A native
+  record instance is a distinct boxed term (NOT a tuple), self-describing: it
+  carries the defining module + name + export flag + the field values paired
+  with their field-name atoms, in definition order. Constructor
+  `Term::native_record`, accessors `Term::as_native_record` /
+  `Term::is_native_record`.
+- **GC:** each field VALUE is a GC-traced interior `Term` slot
+  (`visit_boxed_interior_slots` / `deep_copy_boxed` / `clone_boxed`); the field
+  atoms are immediates. Term equality/order/hash are structural over
+  `(module, name, is_exported, fields)`; records rank between tuples and maps
+  (OTP `_DEF` tags). `~p` prints `#Module:Name{k = v,...}` in field order.
+- Consumed by the native-record opcode arms in `dreamvm-interp` and the
+  `erlang:is_record/1,2,3` BIFs. ETF (`RECORD_EXT`) encoding is deferred (honest
+  `UnsupportedTermShape`); see `docs/crates/dreamvm-interp.md`.
+
 ## Out of scope
 
 ### Out of domain

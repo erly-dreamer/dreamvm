@@ -231,6 +231,8 @@ static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 
 static SIEVE_BEAM: &[u8] = include_bytes!("../fixtures/sieve.beam");
 static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
+/// Native records (OTP 29 typed records). Source: sources/native_records.erl.
+static NATIVE_RECORDS_BEAM: &[u8] = include_bytes!("../fixtures/native_records.beam");
 // JIT Shape-1 recursion-unwind validation fixtures (non-tail self-recursion).
 static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
 static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
@@ -1757,6 +1759,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.6 perf-bar benchmark fixtures.
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
+        "native_records" => NATIVE_RECORDS_BEAM,
         // JIT Shape-1 recursion-unwind validation fixtures.
         "rec_raise" => REC_RAISE_BEAM,
         "rec_hold" => REC_HOLD_BEAM,
@@ -2417,6 +2420,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_mailbox_flood",
         "max_heap_size_monitor_down",
         "max_heap_size_offheap_mailbox",
+        "native_records",
         "nested_ho_bif_test",
         "nif_convert_fixture",
         "nif_resource_fixture",

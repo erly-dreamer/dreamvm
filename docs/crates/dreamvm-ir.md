@@ -341,6 +341,19 @@ directly.
   `bs_create_bin`; the legacy `bs_init`/`bs_put*` family is absent, so no
   lowering arms for it exist.
 
+### Native records (OTP 29 typed records)
+
+- **`DreamModule::records: Vec<RecordDef>`** -- lowered from the loader's
+  `RawRecordDef`s (the `"Recs"` chunk). `RecordDef { name, is_exported,
+  fields: Vec<RecordFieldDef { name, default: Option<Term> }> }`; a `None`
+  default is a mandatory field. Defaults are `convert_etf_to_term`-converted
+  under the `lower()` `OffHeapScope`, so each is the immortal off-heap form
+  (VM-owned, process-independent -- the arc-A discipline).
+- The six record opcodes (186-191) lower with their full operands: the
+  `GetRecordElements` `elements: Vec<(field_atom, dst_reg)>` list and the
+  `GetRecordField` `id` / `field` operands (previously dropped) are now carried;
+  `PutRecord` keeps its `updates` list. `dreamvm-interp` executes them.
+
 ## Out of scope
 
 ### Out of domain

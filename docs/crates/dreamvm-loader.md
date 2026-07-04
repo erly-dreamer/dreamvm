@@ -92,6 +92,17 @@ once the bytes are read the rest is pure transformation.
   `beam_lib:md5_chunks/0` (`Atom`, `AtU8`, `Code`, `StrT`, `ImpT`,
   `ExpT`, `FunT`, `LitT`, `Meta`, `Recs`, `DbgB`).
 
+- **`records: Vec<RawRecordDef>`** -- native-record definitions from the OTP 29
+  `"Recs"` chunk (empty for the vast majority of modules). The chunk is a
+  three-`u32` header (version, record count, field count) followed by one
+  beam-encoded `call_last/3` instruction per record:
+  `{Name, IsExported, [FieldAtom, Default | Absent, ...]}`. `records.rs` carries
+  a minimal self-contained compact-term operand reader for exactly the tags the
+  chunk uses (`a` atom, `i` inline int, `z=4` literal, `z=1` list; a `u`-tag `0`
+  is the Absent/mandatory-field marker) -- it does NOT reuse
+  `erly-beam-disasm`'s `pub(crate)` decoder. Defaults are surfaced as raw
+  `erly_etf::Term`; `dreamvm-ir` converts them and registers per-`DreamModule`.
+
 ## Out of scope
 
 ### Out of domain

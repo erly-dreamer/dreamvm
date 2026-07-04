@@ -456,6 +456,68 @@ per the design's section-8 normalisation). Unblocks O5's `:dbg` smoke.
 
 OTP source: `erts/emulator/beam/erl_trace.c::erts_trace_call`.
 
+## v0.7 -- native records (OTP 29 typed records, opcodes 186-191)
+
+OTP 29 introduced *native records* (`-record #name{...}` /
+`-export_record([...])`), a new boxed term type distinct from tuples, with six
+dedicated opcodes. DREAM implements the full INTERPRETER path.
+
+**Runtime shape.** `dreamvm_term::Boxed::NativeRecord` wraps a
+`NativeRecord { module, name, is_exported, fields: Vec<(AtomIndex, Term)> }`. The
+instance is **self-describing**: it carries the module + name + export flag + the
+field values paired with their field-name atoms, in definition order. Every
+observation EXCEPT construction -- field read, update-copy, pattern match,
+`is_record`, accessibility -- answers from the instance alone with no registry
+lookup (OTP reaches the definition through the instance's `record_definition`
+pointer for the same reads; DREAM inlines the small slice each read needs). The
+moving collector traces each field VALUE via
+`arena_kernel::visit_boxed_interior_slots` / `tagged::deep_copy_boxed` (the field
+atoms are immediates); records are ranked between tuples and maps in term order
+(OTP `_DEF` tags), and `~p`-print as `#Module:Name{k = v,...}` in field order.
+
+**Definitions.** Only `put_record` *creation* consults the record definition
+(full field set, defaults, export flag, mandatory-field/`novalue` semantics). The
+definitions live in the beam `"Recs"` chunk, decoded in `dreamvm-loader`
+(`records.rs`, a minimal self-contained compact-term reader -- absent field = a
+`u`-tag `0`, a default = an inline `i`/`a`-tag or a `z=4` literal) into
+`dreamvm-ir` `RecordDef`s on each `DreamModule`. Defaults are converted under the
+lowering `OffHeapScope`, so a module-owned default `Term` is the immortal
+off-heap form -- safe to share into a process-heap record instance at creation
+and never freed by a process GC (the arc-A discipline).
+
+**Opcode arms** (`Dispatcher::op_*` in `lib.rs`): `is_any_native_record` (186),
+`is_native_record` (187), `get_record_elements` (188), `put_record` (189, create
+local/external + update), `is_record_accessible` (190), `get_record_field` (191).
+Errors are OTP-faithful: `{badrecord, Term}`, `{badfield, {{M,N}, F}}`,
+`{novalue, {{M,N}, F}}` (badfield priority over novalue on create). The
+`erlang:is_record/1,2,3` BIFs (`dreamvm-bif-erlang`) were flipped from
+always-false to the real record type-tests. The `Dispatcher::op_put_record` /
+`op_get_record_field` success paths advance `ip += 1` like the guard family (a
+record op that only branched on failure would loop on success).
+
+**JIT.** The Cranelift JIT does not lower record opcodes; `unsupported_name`
+rejects any record-bearing function so it stays interpreter-only (correctness
+over speed). Pinned by `dreamvm-jit-cranelift/tests/equivalence.rs`
+(`is_any_native_record_deopts_to_interpreter`).
+
+**Validated** against OTP 29.0.1 by `tests/native_records.rs` over the real
+`native_records.beam` fixture (create/read/update/match/`is_record`/errors + a
+GC-survival case), in BOTH the default and `unsafe-arena` (moving-collector) GC
+configs.
+
+**Deferred (documented, non-blocking; the fixture does not exercise these):**
+
+- **Cross-MODULE external records.** An external `{Module, Name}` id whose
+  `Module` is NOT the executing module is not yet resolved against the other
+  module's `RecordDef`s (a code-server cross-reference). The common same-module
+  external form (`#?MODULE:Name{}`, the compiler's shape for an exported record)
+  works. A foreign-module external create raises `badrecord`.
+- **`term_to_binary` (`RECORD_EXT`).** OTP encodes native records with the
+  `RECORD_EXT` tag; DREAM's ETF encoder returns an honest `UnsupportedTermShape`
+  rather than wrong bytes (`dreamvm-etf`).
+- **`phash2` of a record** is deterministic and `Hash`/`Eq`-consistent within
+  DREAM but not OTP-wire-faithful (OTP folds in the definition's `phash2`).
+
 ## v0.6 -- dynamic-apply interp intercepts
 
 The `CallExt` / `CallExtOnly` path resolves runtime-state BIFs

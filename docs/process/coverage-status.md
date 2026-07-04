@@ -28,19 +28,29 @@ honest-`notsup` with an OTP-source citation): crypto/`public_key` exotic-curve +
 PQC, `jiffy` arity-2 + option matrix, `re` PCRE2 residue + `{newline, cr|any}`,
 and the per-module `## Stdlib BIFs` residuals.
 
-## Opcode coverage -- 91.7% (132 active; 11 unsupported)
+## Opcode coverage -- native records LANDED (interp path)
 
-All opcodes a STANDARD OTP 29 `erlc` emits are covered. The 11 unsupported
-(`backlog.md` cross-cutting):
+All opcodes a STANDARD OTP 29 `erlc` emits are covered. Remaining unsupported:
 
 - `set_tuple_element/3` -- pre-OTP-29 `.beam` only; zero impact on OTP-29 code.
 - `executable_line/2`, `debug_line/4` -- coverage-instrumentation only.
-- native-record opcodes 187/188/190/191 -- stubbed as always-branch (no
-  widespread OTP-29 stdlib use; `is_native_record` always branches away).
-- `put_record/6` (opcode 189) -- stub: modules load cleanly, a stale call raises
-  `error:{badrecord, Id}`. Full impl rated XL (needs `Repr::NativeRecord` + GC +
-  the per-VM `ErtsRecordEntry` table); trigger = a real OTP-29 consumer compiles
-  with native records. The actionable entry is in `backlog.md`.
+
+**Native records (OTP 29 typed records, opcodes 186-191) -- IMPLEMENTED for the
+interpreter path.** `-record #name{...}` / `-export_record([...])` modules now
+construct, read, update, pattern-match, and type-test native records with
+OTP-faithful `badrecord`/`badfield`/`novalue` semantics. Runtime shape:
+`Boxed::NativeRecord` in `dreamvm-term` (a self-describing instance carrying
+module + name + export flag + field values, GC-traced by the moving collector);
+the `"Recs"` beam chunk is decoded in `dreamvm-loader` into per-`DreamModule`
+`RecordDef`s (defaults off-heap-detached at lowering); the six opcode arms plus
+`erlang:is_record/1,2,3` live in `dreamvm-interp` / `dreamvm-bif-erlang`. The JIT
+deopts any record-bearing function to the interpreter. Validated against OTP
+29.0.1 by `crates/dreamvm-interp/tests/native_records.rs` (real fixture
+`native_records.beam`) in both GC configs. Deferred (documented, non-blocking):
+cross-MODULE external records (record defined in module A, used in module B --
+the same-module external `#?MODULE:Name{}` form works); `term_to_binary`
+`RECORD_EXT` ETF encoding; OTP-wire-faithful `phash2` of a record. See
+`docs/crates/dreamvm-interp.md`.
 
 ## Stdlib coverage
 
