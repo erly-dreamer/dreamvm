@@ -271,6 +271,21 @@ fn alloc_connection_id() -> u64 {
     }
 }
 
+/// Normalise a configured `epmd_module` name to the coordinator's internal
+/// representation: `None` for the default, `Some(module)` for a custom module.
+///
+/// The default `"erl_epmd"` -- and an empty / whitespace name, which cannot
+/// select a real module -- collapse to `None` so "the default" has exactly one
+/// representation. Any other name is a custom module. Mirrors
+/// `net_kernel:epmd_module/0`'s `{undefined, undefined} -> erl_epmd` default
+/// (`lib/kernel/src/net_kernel.erl:2527`).
+fn normalise_epmd_module(module: Option<&str>) -> Option<String> {
+    module
+        .map(str::trim)
+        .filter(|m| !m.is_empty() && *m != "erl_epmd")
+        .map(str::to_owned)
+}
+
 /// One peer in the unified cluster pool: its live connection + how it joined.
 struct PooledPeer {
     /// The established distribution connection (handshake + codec + per-conn
@@ -532,6 +547,27 @@ pub struct DreamNode {
     /// daemon. DREAM's fixed-port mode is the Rust-native equivalent.
     erl_dist_port: Option<u16>,
 
+    /// The configured distribution `epmd_module`, the single source of truth the
+    /// register / connect paths consult (`DistConfig::effective_epmd_module`).
+    ///
+    /// `None` (the default) is OTP's `erl_epmd`: contact an `epmd` daemon for
+    /// registration (`ALIVE2_REQ`) and `port_please` lookups -- the unchanged
+    /// Rust-native path. `Some(module)` is a custom `epmd_module`
+    /// (`-epmd_module Mod` / `-kernel epmd_module Mod`): OTP starts it as a
+    /// supervised `net_sup` child (`start_link/0`) and routes
+    /// `register_node/3` + `port_please/2` through it instead of contacting
+    /// `epmd`. `"erl_epmd"` is normalised to `None` at the builder so the two
+    /// representations of "the default" never diverge.
+    ///
+    /// # OTP citation
+    ///
+    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`) resolves
+    /// the module (default `erl_epmd`); `erl_distribution.erl:79-90` starts it as
+    /// the `net_sup` child `#{start => {EpmdMod, start_link, []}}`;
+    /// `inet_tcp_dist.erl` `fam_listen` / `fam_setup` invoke its
+    /// `register_node/3` / `port_please/2` callbacks.
+    epmd_module: Option<String>,
+
     /// Per-peer-node last-seen creation counter (cross-node creation history).
     ///
     /// Records the `peer_creation` observed in the most recent successful
@@ -651,6 +687,7 @@ impl DreamNode {
             pg_outbound: None,
             dropped_peers: HashMap::new(),
             erl_dist_port: None,
+            epmd_module: None,
             peer_creations: HashMap::new(),
             pending_restart_fanouts: std::collections::VecDeque::new(),
         })
@@ -782,6 +819,45 @@ impl DreamNode {
         self
     }
 
+    /// Set the distribution `epmd_module`, the single source of truth the
+    /// register / connect paths consult (`DistConfig::effective_epmd_module`).
+    ///
+    /// Pass `effective_epmd_module()` straight through from the resolved
+    /// `DistConfig`. The default `"erl_epmd"` (and the empty string) normalise to
+    /// `None` -- the unchanged Rust-native `epmd`-contacting path. Any other name
+    /// selects a custom module: at [`listen`](Self::listen) DREAM would invoke
+    /// its `register_node/3`, and at [`connect`](Self::connect) its
+    /// `port_please/2`, instead of contacting `epmd`.
+    ///
+    /// Must be set before `listen` / `connect` to take effect. Builder-style;
+    /// returns `self`. Call from the daemon after reading
+    /// `VmConfig::dist::effective_epmd_module()`.
+    ///
+    /// # OTP citation
+    ///
+    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`; default
+    /// `erl_epmd`); the custom module is a supervised `net_sup` child
+    /// (`erl_distribution.erl:79-90`, `#{start => {EpmdMod, start_link, []}}`)
+    /// whose `register_node/3` + `port_please/2` `inet_tcp_dist.erl` invokes.
+    pub fn with_epmd_module(mut self, module: Option<&str>) -> Self {
+        self.epmd_module = normalise_epmd_module(module);
+        self
+    }
+
+    /// The effective distribution `epmd_module` name -- the configured custom
+    /// module, or `"erl_epmd"` for the default. Mirrors
+    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`).
+    pub fn effective_epmd_module(&self) -> &str {
+        self.epmd_module.as_deref().unwrap_or("erl_epmd")
+    }
+
+    /// Whether a custom `epmd_module` (anything other than the default
+    /// `erl_epmd`) is configured. When `true`, the register / connect paths must
+    /// route through the module's BEAM callbacks rather than contact `epmd`.
+    pub fn uses_custom_epmd_module(&self) -> bool {
+        self.epmd_module.is_some()
+    }
+
     /// Attach a supervised pg host so the coordinator drives its cross-node
     /// peer lifecycle and outbound protocol re-emission (v0.5 C7 / ERLY-4).
     ///
@@ -904,6 +980,20 @@ impl DreamNode {
     /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
     /// Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
     pub async fn listen(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
+        // Custom epmd_module: OTP's `inet_tcp_dist` `fam_listen` registers via
+        // `EpmdMod:register_node(Name, Port, Family)` instead of contacting
+        // `epmd`. DREAM's Rust-native registration does not yet invoke that BEAM
+        // callback, so fail loud here rather than silently contacting `epmd` --
+        // the exact surprise a custom module was named to avoid. `ERL_DIST_PORT`
+        // is DREAM's own EPMD-less bypass and takes precedence (it never
+        // contacts `epmd`, so no epmd_module callback applies).
+        if self.uses_custom_epmd_module() && self.erl_dist_port.is_none() {
+            return Err(NodeCoordError::CustomEpmdModuleUnsupported {
+                module: self.effective_epmd_module().to_owned(),
+                callback: "register_node/3",
+            });
+        }
+
         // Tear down any prior listener + its EPMD registration before binding the
         // new one, so we never momentarily hold two registrations for the same
         // name. Dropping the old `DistListener` closes its registration socket.
@@ -1435,6 +1525,19 @@ impl DreamNode {
     /// `lib/kernel/src/dist_util.erl::handshake_we_started/1` -- initiator
     /// side of the dist handshake.
     pub async fn connect(&mut self, peer_node: &str) -> Result<(), NodeCoordError> {
+        // Custom epmd_module: OTP's `inet_tcp_dist` `fam_setup` resolves the
+        // peer's port via `EpmdMod:port_please(Name, Ip)` instead of contacting
+        // `epmd`. DREAM's Rust-native dialer does not yet invoke that BEAM
+        // callback, so fail loud rather than silently doing an `epmd`
+        // `port_please`. `ERL_DIST_PORT` bypasses `epmd` entirely and takes
+        // precedence.
+        if self.uses_custom_epmd_module() && self.erl_dist_port.is_none() {
+            return Err(NodeCoordError::CustomEpmdModuleUnsupported {
+                module: self.effective_epmd_module().to_owned(),
+                callback: "port_please/2",
+            });
+        }
+
         // ERL_DIST_PORT mode: skip EPMD and connect directly to peer_host:port.
         // Standard mode: EPMD port_please lookup + TCP connect.
         let conn = match self.erl_dist_port {
@@ -2997,6 +3100,7 @@ impl DreamNode {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -3071,6 +3175,99 @@ mod tests {
         let at = atom_table();
         let node = DreamNode::start("mynode@myhost", "cookie", at).unwrap();
         assert_eq!(node.local_name().as_str(), "mynode@myhost");
+    }
+
+    // -----------------------------------------------------------------------
+    // epmd_module (single source of truth for register / port_please routing)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn default_epmd_module_is_erl_epmd_and_not_custom() {
+        let at = atom_table();
+        let node = dream_node(&at);
+        // Mirrors `net_kernel:epmd_module/0`'s `{undefined,undefined} -> erl_epmd`.
+        assert_eq!(node.effective_epmd_module(), "erl_epmd");
+        assert!(!node.uses_custom_epmd_module());
+    }
+
+    #[test]
+    fn with_epmd_module_none_stays_default() {
+        let at = atom_table();
+        let node = dream_node(&at).with_epmd_module(None);
+        assert_eq!(node.effective_epmd_module(), "erl_epmd");
+        assert!(!node.uses_custom_epmd_module());
+    }
+
+    #[test]
+    fn with_epmd_module_erl_epmd_normalises_to_default() {
+        let at = atom_table();
+        // The default named explicitly (and a blank name) must not read as custom
+        // -- "the default" has exactly one internal representation.
+        for name in ["erl_epmd", "", "  "] {
+            let node = dream_node(&at).with_epmd_module(Some(name));
+            assert_eq!(node.effective_epmd_module(), "erl_epmd", "name={name:?}");
+            assert!(!node.uses_custom_epmd_module(), "name={name:?}");
+        }
+    }
+
+    #[test]
+    fn with_epmd_module_custom_is_recognised() {
+        let at = atom_table();
+        let node = dream_node(&at).with_epmd_module(Some("my_epmd"));
+        assert_eq!(node.effective_epmd_module(), "my_epmd");
+        assert!(node.uses_custom_epmd_module());
+    }
+
+    #[tokio::test]
+    async fn custom_epmd_module_listen_fails_loud_naming_register_node() {
+        // A custom epmd_module routes registration through `register_node/3`
+        // (`inet_tcp_dist.erl` `fam_listen`), which DREAM does not yet invoke.
+        // `listen` must fail loud naming that callback -- never silently contact
+        // `epmd`. The gate is at the top of `listen`, so no socket is bound.
+        let at = atom_table();
+        let mut node = dream_node(&at).with_epmd_module(Some("my_epmd"));
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        match node.listen(addr).await {
+            Err(NodeCoordError::CustomEpmdModuleUnsupported { module, callback }) => {
+                assert_eq!(module, "my_epmd");
+                assert_eq!(callback, "register_node/3");
+            }
+            other => panic!("expected CustomEpmdModuleUnsupported, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_epmd_module_connect_fails_loud_naming_port_please() {
+        // Outbound dial resolves the peer port via `port_please/2`
+        // (`inet_tcp_dist.erl` `fam_setup`); DREAM does not yet invoke it. The
+        // gate is at the top of `connect`, so no `epmd`/peer contact happens.
+        let at = atom_table();
+        let mut node = dream_node(&at).with_epmd_module(Some("my_epmd"));
+        match node.connect("peer@localhost").await {
+            Err(NodeCoordError::CustomEpmdModuleUnsupported { module, callback }) => {
+                assert_eq!(module, "my_epmd");
+                assert_eq!(callback, "port_please/2");
+            }
+            other => panic!("expected CustomEpmdModuleUnsupported, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn erl_dist_port_takes_precedence_over_custom_epmd_module() {
+        // `ERL_DIST_PORT` is DREAM's own EPMD-less bypass: it never contacts
+        // `epmd`, so no epmd_module callback applies and the custom-module gate
+        // must NOT fire even when a module is also configured. `listen` binds
+        // without `epmd` (ephemeral loopback port) and succeeds.
+        let at = atom_table();
+        let mut node = dream_node(&at)
+            .with_epmd_module(Some("my_epmd"))
+            .with_erl_dist_port(Some(0));
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        let res = node.listen(addr).await;
+        assert!(
+            !matches!(res, Err(NodeCoordError::CustomEpmdModuleUnsupported { .. })),
+            "ERL_DIST_PORT must bypass the custom-epmd_module gate, got {res:?}"
+        );
     }
 
     // -----------------------------------------------------------------------

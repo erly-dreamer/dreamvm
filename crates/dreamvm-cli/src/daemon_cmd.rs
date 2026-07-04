@@ -2860,7 +2860,12 @@ async fn run_node(
     let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| DaemonError::usage(format!("invalid node configuration: {e}")))?
         .with_visibility(true)
-        .with_erl_dist_port(config.dist.erl_dist_port);
+        .with_erl_dist_port(config.dist.erl_dist_port)
+        // Single source of truth for register / port_please routing: the
+        // resolved `epmd_module` (`net_kernel:epmd_module/0`; default
+        // `erl_epmd`). A custom module makes `listen` / `connect` fail loud
+        // (see `DreamNode`) instead of silently contacting `epmd`.
+        .with_epmd_module(Some(config.dist.effective_epmd_module()));
 
     // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
     if let Some(tls_params) = &config.dist.tls {
