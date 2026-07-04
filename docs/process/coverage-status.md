@@ -111,7 +111,7 @@ The promote-per-consumer residuals (`re {offset,N}`,
 `net_kernel:dflag_unicode_io/1`, the `rand` handler-map closures) are tracked in
 `backlog.md` "## Stdlib BIFs" / "## Stdlib coverage gaps".
 
-## Introspection key parity -- RESOLVED
+## Introspection key parity -- RESOLVED (one enumerated residual)
 
 `statistics/1`, `process_info/1,2`, `system_info/1`, `port_info/1,2`,
 `scheduler_wall_time` key shapes match OTP 29.0.1 (cross-process `process_info`
@@ -119,6 +119,15 @@ completeness verified -- `backtrace`/`stack_size`/`dictionary`/`catchlevel`/
 `garbage_collection_info`/live `sequential_trace_token` all OTP-shaped; VM-internal
 values like `stack_size` differ as documented). The former fix-now keys are done
 (`statistics(io)` live counters, `statistics(garbage_collection)` shape-correct).
+The w19 completeness census closed the `system_info/1` read-keys (`async_dist`,
+`cpu_quota`, `delayed_node_table_gc`, `halt_flush_timeout`, the two
+`multi_scheduling_blockers`, `trace_control_word`, `update_cpu_info`) and the
+`system_flag/2` setters (`max_heap_size`, `outstanding_system_requests_limit`,
+`trace_control_word`, `time_offset` finalize). SOLE remaining introspection
+residual: the `system_info(info|dist|loaded)` binary text dumps (need erts
+`alloc_util`/dist-table/per-module-code accounting DREAM lacks; honest-`badarg`,
+red-guard-tested) + `system_flag(scheduler_bind_type,_)` (needs CPU-topology +
+multi-scheduler binding substrate). See `backlog.md`.
 DEFER-to-multi-scheduler keys (`run_queue_lengths`/`active_tasks_all`/
 `microstate_accounting`) + architectural non-fixes (`time_warp_mode`) are
 classified in `docs/design/beam-observability-surface.md` section 4.
