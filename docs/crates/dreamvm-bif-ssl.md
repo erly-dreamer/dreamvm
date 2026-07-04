@@ -495,8 +495,14 @@ arity is rejected with the honest `{error, {options, verify_fun}}` (OTP's
 (`dreamvm_bif_crypto::decode_otp_certificate_deep`): normalised `'SignatureAlgorithm'`
 tags, a deep `'OTPSubjectPublicKeyInfo'` SPKI with the deep-decoded key
 (`{'RSAPublicKey',N,E}` / `{'ECPoint',<<_>>}`), and deep-decoded `keyUsage` /
-`basicConstraints` / `extKeyUsage` extension values -- all byte-exact vs OTP 29.0.1
-(`dreamvm-bif-crypto` `deep_otp_certificate_matches_pkix_decode_cert`). `Event` is
+`basicConstraints` / `extKeyUsage` / `subjectAltName` / `subjectKeyIdentifier` /
+`authorityKeyIdentifier` / `certificatePolicies` / `authorityInfoAccess` extension
+values -- all byte-exact vs OTP 29.0.1 (`dreamvm-bif-crypto`
+`deep_otp_certificate_matches_pkix_decode_cert`,
+`deep_otp_certificate_san_ski_aki_match_otp`,
+`deep_subject_alt_name_directory_name_matches_otp`,
+`deep_authority_info_access_matches_otp`, `deep_certificate_policies_matches_otp`).
+`Event` is
 `valid` (CA) / `valid_peer` (peer) on a valid chain or `{bad_cert, Reason}` on a
 rejected one. The apply is driven from the SYNCHRONOUS verifier via a blocking seam
 (`block_in_place` on the native-callback one-shot; the scheduler thread fulfils
@@ -542,15 +548,22 @@ per-Reason alert would require rustls to accept a caller-chosen `AlertDescriptio
 from the verifier (it does not). Same alert-atom residual class as
 `sni_fun`/`StaplingVerifier`.
 
-(d) Extension deep-decode is bounded to `keyUsage` / `basicConstraints` /
-`extKeyUsage` (byte-exact vs OTP). OTP's `pkix_decode_cert(_, otp)` deep-decodes
-its FULL standard-extension set; DREAM keeps every OTHER extension
-(`subjectKeyIdentifier`, `authorityKeyIdentifier`, `subjectAltName`,
-`crlDistributionPoints`, `authorityInfoAccess`, certificate policies, name
-constraints, ...) as the raw `#'Extension'{extnValue = <<DER>>}` open type. A
-`verify_fun` that pattern-matches one of those deep values sees raw bytes. Unlike
-(a)-(c) this is NOT rustls-bounded -- it is a finite ASN.1-decode surface that can
-be closed incrementally (extend `deep_extension_value` in `dreamvm-bif-crypto`).
+(d) Extension deep-decode covers the load-bearing set a `verify_fun` / chain
+validator inspects: `keyUsage`, `basicConstraints`, `extKeyUsage`,
+`subjectAltName` (the `GeneralName` list -- `dNSName` / `iPAddress` / `rfc822Name`
+/ `uniformResourceIdentifier` / `registeredID` / `directoryName`),
+`subjectKeyIdentifier`, `authorityKeyIdentifier`, `authorityInfoAccess`, and
+`certificatePolicies` -- all byte-exact vs OTP 29.0.1. Bounded residual (finite
+ASN.1-decode surface, NOT rustls-bounded -- extend `deep_extension_value` in
+`dreamvm-bif-crypto` to close): `cRLDistributionPoints` stays RAW BY DESIGN --
+OTP's OTP-cert path calls `decode_extensions(_, crl_later)`, whose workaround
+leaves it as the raw open type, so matching means keeping it raw here too; the
+rarer standard extensions (`nameConstraints`, `policyConstraints`,
+`policyMappings`, `issuerAltName`, `subjectInfoAccess`, `inhibitAnyPolicy`,
+`subjectDirectoryAttributes`, ...) plus a `certificatePolicies` `UserNotice`
+qualifier and the exotic `GeneralName` alternatives (`otherName` / `x400Address` /
+`ediPartyName`) stay raw. A `verify_fun` that pattern-matches one of those rarer
+deep values sees raw bytes.
 
 (`{partial_chain, _}`, `{crl_check, _}`, and `{customize_hostname_check, _}`
 remain accepted-and-ignored backlog notes.)
@@ -1183,9 +1196,12 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
   (both `ssl:connect` and `ssl:listen` keep the honest `{error, {options,
   verify_fun}}` when no daemon handle / current-thread drive), and the RESIDUALS
   (rustls-bounded: no `{extension,_}` events; peer-attributed `{bad_cert,_}`;
-  rustls alert atom -- plus a bounded extension-decode surface: only
-  `keyUsage`/`basicConstraints`/`extKeyUsage` deep-decoded in the otherwise-deep
-  `pkix_decode_cert(_, otp)` `OtpCert`). Server-side wiring additionally
+  rustls alert atom -- plus a bounded extension-decode surface: the load-bearing
+  set `keyUsage`/`basicConstraints`/`extKeyUsage`/`subjectAltName`/
+  `subjectKeyIdentifier`/`authorityKeyIdentifier`/`authorityInfoAccess`/
+  `certificatePolicies` is deep-decoded in the `pkix_decode_cert(_, otp)`
+  `OtpCert`; `cRLDistributionPoints` stays raw by design and the rarer standard
+  extensions remain raw open types). Server-side wiring additionally
   requires an underlying client-cert verifier (`verify_peer` + roots); a
   `verify_none` server keeps the honest option error. Proven end-to-end on a real
   `Scheduler` in `dreamvm-sched/tests/verify_fun_dynamic.rs`.

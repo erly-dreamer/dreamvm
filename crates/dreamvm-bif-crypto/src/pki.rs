@@ -1908,11 +1908,28 @@ fn extensions_term(seq_body: &[u8], deep: bool) -> Result<Term, DerErr> {
 /// - `2.5.29.15` keyUsage -> named-flag list (`[digitalSignature, ...]`).
 /// - `2.5.29.19` basicConstraints -> `{'BasicConstraints', Bool, Int|asn1_NOVALUE}`.
 /// - `2.5.29.37` extKeyUsage -> `[Oid, ...]`.
+/// - `2.5.29.17` subjectAltName -> `[{dNSName, Str}|{iPAddress, <<>>}|...]`.
+/// - `2.5.29.14` subjectKeyIdentifier -> `<<KeyId>>`.
+/// - `2.5.29.35` authorityKeyIdentifier -> `{'AuthorityKeyIdentifier',
+///   KeyId|asn1_NOVALUE, Issuer|asn1_NOVALUE, Serial|asn1_NOVALUE}`.
+/// - `2.5.29.32` certificatePolicies -> `[{'PolicyInformation', Oid, Quals}]`.
+/// - `1.3.6.1.5.5.7.1.1` authorityInfoAccess -> `[{'AccessDescription', Oid, GN}]`.
+///
+/// NOTE: `2.5.29.31` cRLDistributionPoints is deliberately NOT deep-decoded --
+/// OTP's `pkix_decode_cert(_, otp)` path calls `decode_extensions(_, crl_later)`
+/// (`pubkey_cert_records:dec_transform/1`), whose `crl_later` workaround leaves
+/// cRLDistributionPoints as the raw `<<DER>>` open type. Matching means keeping
+/// it raw here too (the `None` fallback). Probed against OTP 29.0.1.
 fn deep_extension_value(oid_content: &[u8], raw: &[u8]) -> Option<Term> {
     match oid_content {
         [0x55, 0x1d, 0x0f] => decode_key_usage(raw),
         [0x55, 0x1d, 0x13] => decode_basic_constraints(raw),
         [0x55, 0x1d, 0x25] => decode_ext_key_usage(raw),
+        [0x55, 0x1d, 0x11] => decode_subject_alt_name(raw),
+        [0x55, 0x1d, 0x0e] => decode_subject_key_id(raw),
+        [0x55, 0x1d, 0x23] => decode_authority_key_id(raw),
+        [0x55, 0x1d, 0x20] => decode_certificate_policies(raw),
+        [0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01] => decode_authority_info_access(raw),
         _ => None,
     }
 }
@@ -2001,6 +2018,225 @@ fn decode_ext_key_usage(raw: &[u8]) -> Option<Term> {
         pos += tlv.total;
     }
     Some(t_list(oids))
+}
+
+/// Build a `GeneralName` CHOICE tuple `{Alt, Value}`.
+fn general_name_tuple(alt: &'static str, value: Term) -> Term {
+    Term::tuple(vec![
+        Term::atom(Atom::from_utf8(alt.as_bytes()).expect("ascii")),
+        value,
+    ])
+}
+
+/// Decode one `GeneralName` CHOICE TLV to OTP's `{Alt, Value}` tuple.
+///
+/// `GeneralName` is IMPLICITLY tagged (module `PKIX1Implicit-2009`), so each
+/// alternative carries a context tag in place of its base type's universal tag:
+/// `[1] rfc822Name` / `[2] dNSName` / `[6] uniformResourceIdentifier` are
+/// `IA5String` -> charlist; `[7] iPAddress` is `OCTET STRING` -> binary;
+/// `[8] registeredID` is `OBJECT IDENTIFIER` -> OID tuple. `[4] directoryName`
+/// wraps a `Name` CHOICE, which ASN.1 forces to EXPLICIT tagging (0xa4), so its
+/// content is the `RDNSequence` SEQUENCE rendered as `{rdnSequence, [...]}`.
+///
+/// Returns `None` for the alternatives OTP models with nested records we do not
+/// reproduce here (`[0] otherName` / `[3] x400Address` / `[5] ediPartyName`);
+/// the caller then keeps the whole extension raw.
+///
+/// OTP source: `GeneralName ::= CHOICE {...}` in
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+fn general_name_term(tlv: &DerTlv<'_>) -> Option<Term> {
+    match tlv.tag {
+        0x81 => Some(general_name_tuple("rfc822Name", charlist(tlv.content))),
+        0x82 => Some(general_name_tuple("dNSName", charlist(tlv.content))),
+        0x86 => Some(general_name_tuple(
+            "uniformResourceIdentifier",
+            charlist(tlv.content),
+        )),
+        0x87 => Some(general_name_tuple(
+            "iPAddress",
+            Term::binary(tlv.content.to_vec()),
+        )),
+        0x88 => Some(general_name_tuple(
+            "registeredID",
+            oid_bytes_to_term(tlv.content),
+        )),
+        0xa4 => {
+            // [4] directoryName EXPLICIT Name -> {rdnSequence, [...]}.
+            let inner = der_tlv(tlv.content).ok()?;
+            if inner.tag != 0x30 {
+                return None;
+            }
+            let name = name_term(inner.content).ok()?;
+            Some(general_name_tuple("directoryName", name))
+        }
+        _ => None,
+    }
+}
+
+/// Decode a `GeneralNames` SEQUENCE-OF body to the OTP list of GeneralName
+/// tuples. Returns `None` if any element is an unmodelled alternative (see
+/// [`general_name_term`]).
+fn general_names_list(body: &[u8]) -> Option<Term> {
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let tlv = der_tlv(&body[pos..]).ok()?;
+        pos += tlv.total;
+        items.push(general_name_term(&tlv)?);
+    }
+    Some(t_list(items))
+}
+
+/// `subjectAltName` extnValue (`GeneralNames ::= SEQUENCE OF GeneralName`) ->
+/// the OTP list of GeneralName tuples. Probed byte-exact against OTP 29.0.1.
+fn decode_subject_alt_name(raw: &[u8]) -> Option<Term> {
+    let body = der_seq(raw).ok()?;
+    general_names_list(body)
+}
+
+/// `subjectKeyIdentifier` extnValue (`KeyIdentifier ::= OCTET STRING`) -> the
+/// raw key-id binary. OTP renders it as the bare `<<KeyId>>` octet string.
+fn decode_subject_key_id(raw: &[u8]) -> Option<Term> {
+    let (content, _) = der_oct_str(raw).ok()?;
+    Some(Term::binary(content.to_vec()))
+}
+
+/// `authorityKeyIdentifier` extnValue -> `{'AuthorityKeyIdentifier', KeyId,
+/// AuthorityCertIssuer, AuthorityCertSerialNumber}`, each field `asn1_NOVALUE`
+/// when absent.
+///
+/// `AuthorityKeyIdentifier ::= SEQUENCE { keyIdentifier [0] KeyIdentifier
+/// OPTIONAL, authorityCertIssuer [1] GeneralNames OPTIONAL,
+/// authorityCertSerialNumber [2] CertificateSerialNumber OPTIONAL }` (IMPLICIT
+/// tags: `[0]` = 0x80 OCTET STRING -> binary; `[1]` = 0xa1 GeneralNames -> the
+/// GeneralName list; `[2]` = 0x82 INTEGER -> integer). OTP source:
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+fn decode_authority_key_id(raw: &[u8]) -> Option<Term> {
+    let body = der_seq(raw).ok()?;
+    let mut key_id = Term::atom(atom_novalue().clone());
+    let mut issuer = Term::atom(atom_novalue().clone());
+    let mut serial = Term::atom(atom_novalue().clone());
+    let mut pos = 0;
+    while pos < body.len() {
+        let tlv = der_tlv(&body[pos..]).ok()?;
+        pos += tlv.total;
+        match tlv.tag {
+            0x80 => key_id = Term::binary(tlv.content.to_vec()),
+            0xa1 => issuer = general_names_list(tlv.content)?,
+            0x82 => serial = signed_int_term(tlv.content),
+            _ => {}
+        }
+    }
+    Some(record(
+        "AuthorityKeyIdentifier",
+        vec![key_id, issuer, serial],
+    ))
+}
+
+/// `authorityInfoAccess` extnValue (`AuthorityInfoAccessSyntax ::= SEQUENCE OF
+/// AccessDescription`) -> `[{'AccessDescription', AccessMethodOid,
+/// AccessLocationGeneralName}]`.
+///
+/// `AccessDescription ::= SEQUENCE { accessMethod OBJECT IDENTIFIER,
+/// accessLocation GeneralName }`. OTP source:
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+fn decode_authority_info_access(raw: &[u8]) -> Option<Term> {
+    let body = der_seq(raw).ok()?;
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let ad = der_tlv(&body[pos..]).ok()?;
+        pos += ad.total;
+        if ad.tag != 0x30 {
+            return None;
+        }
+        let method_oid = der_oid_bytes(ad.content).ok()?;
+        let after_method = der_tlv(ad.content).ok()?.total;
+        let loc_tlv = der_tlv(&ad.content[after_method..]).ok()?;
+        let loc = general_name_term(&loc_tlv)?;
+        items.push(record(
+            "AccessDescription",
+            vec![oid_bytes_to_term(method_oid), loc],
+        ));
+    }
+    Some(t_list(items))
+}
+
+/// `certificatePolicies` extnValue (`CertificatePolicies ::= SEQUENCE OF
+/// PolicyInformation`) -> `[{'PolicyInformation', PolicyOid, Quals}]` where
+/// `Quals` is `asn1_NOVALUE` (no qualifiers) or a `PolicyQualifierInfo` list.
+///
+/// `PolicyInformation ::= SEQUENCE { policyIdentifier CertPolicyId,
+/// policyQualifiers SEQUENCE OF PolicyQualifierInfo OPTIONAL }`. OTP source:
+/// `lib/public_key/asn1/PKIX1Implicit-2009.asn1`; probed against OTP 29.0.1.
+///
+/// RESIDUAL: a `PolicyQualifierInfo` whose qualifier is anything but the CPS
+/// `IA5String` URI (i.e. an `id-qt-unotice` `UserNotice` -- a nested
+/// `noticeRef` / `explicitText` record) is not reproduced; the whole extension
+/// then keeps its raw `<<DER>>` open type (`None`). See [`decode_policy_qualifiers`].
+fn decode_certificate_policies(raw: &[u8]) -> Option<Term> {
+    let body = der_seq(raw).ok()?;
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let pi = der_tlv(&body[pos..]).ok()?;
+        pos += pi.total;
+        if pi.tag != 0x30 {
+            return None;
+        }
+        let pol_oid = der_oid_bytes(pi.content).ok()?;
+        let after_oid = der_tlv(pi.content).ok()?.total;
+        let quals = if after_oid < pi.content.len() {
+            let q_tlv = der_tlv(&pi.content[after_oid..]).ok()?;
+            if q_tlv.tag != 0x30 {
+                return None;
+            }
+            decode_policy_qualifiers(q_tlv.content)?
+        } else {
+            Term::atom(atom_novalue().clone())
+        };
+        items.push(record(
+            "PolicyInformation",
+            vec![oid_bytes_to_term(pol_oid), quals],
+        ));
+    }
+    Some(t_list(items))
+}
+
+/// Decode a `SEQUENCE OF PolicyQualifierInfo` body to
+/// `[{'PolicyQualifierInfo', QualifierOid, Qualifier}]`.
+///
+/// `PolicyQualifierInfo ::= SEQUENCE { policyQualifierId PolicyQualifierId,
+/// qualifier ANY DEFINED BY policyQualifierId }`. Only the CPS qualifier
+/// (`id-qt-cps` = 1.3.6.1.5.5.7.2.1, `CPSuri ::= IA5String`) is reproduced --
+/// OTP renders it as the bare URI charlist. A `UserNotice` qualifier
+/// (`id-qt-unotice` = ...2.2) is a nested record we do not reproduce; returning
+/// `None` keeps the parent extension raw (documented residual). Probed against
+/// OTP 29.0.1.
+fn decode_policy_qualifiers(body: &[u8]) -> Option<Term> {
+    // id-qt-cps 1.3.6.1.5.5.7.2.1 (OID content bytes).
+    const CPS: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x02, 0x01];
+    let mut items = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let pq = der_tlv(&body[pos..]).ok()?;
+        pos += pq.total;
+        if pq.tag != 0x30 {
+            return None;
+        }
+        let qid = der_oid_bytes(pq.content).ok()?;
+        let after_qid = der_tlv(pq.content).ok()?.total;
+        let qual_tlv = der_tlv(&pq.content[after_qid..]).ok()?;
+        if qid != CPS || qual_tlv.tag != 0x16 {
+            // UserNotice / unknown qualifier: keep the parent extension raw.
+            return None;
+        }
+        items.push(record(
+            "PolicyQualifierInfo",
+            vec![oid_bytes_to_term(qid), charlist(qual_tlv.content)],
+        ));
+    }
+    Some(t_list(items))
 }
 
 /// The deep SPKI term OTP's `pkix_decode_cert(_, otp)` produces:
@@ -2160,17 +2396,23 @@ fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
 /// - `subjectPublicKeyInfo` becomes `{'OTPSubjectPublicKeyInfo',
 ///   {'PublicKeyAlgorithm', Oid, Params}, KeyRecord}` where `KeyRecord` is the
 ///   deep-decoded key (`{'RSAPublicKey', N, E}` / `{'ECPoint', <<Point>>}`).
-/// - The `keyUsage` / `basicConstraints` / `extKeyUsage` extension values are
-///   deep-decoded (named-flag list / `#'BasicConstraints'{}` / OID list).
+/// - The `keyUsage` / `basicConstraints` / `extKeyUsage` / `subjectAltName` /
+///   `subjectKeyIdentifier` / `authorityKeyIdentifier` / `certificatePolicies`
+///   / `authorityInfoAccess` extension values are deep-decoded to their OTP
+///   nested shapes (see [`deep_extension_value`]).
 ///
 /// GRACEFUL DEGRADATION / RESIDUAL: an SPKI key algorithm the deep decoder does
 /// not model (DSA / ML-DSA / ML-KEM / ...) keeps the bare `'SubjectPublicKeyInfo'`
-/// record rather than raising -- never worse than [`decode_cert`]. Extensions
-/// OTHER than the three above stay as raw `#'Extension'{extnValue = <<DER>>}`
-/// open types; OTP deep-decodes its full standard-extension set, so a
-/// `verify_fun` that pattern-matches (say) `subjectAltName`'s deep value still
-/// sees raw bytes. That remaining extension-decode surface is a documented
-/// residual (see `docs/crates/dreamvm-bif-ssl.md`).
+/// record rather than raising -- never worse than [`decode_cert`]. The
+/// load-bearing extensions a `verify_fun` / chain validator inspects (SAN, key
+/// identifiers, basic constraints, key usage) are all deep-decoded. Extensions
+/// OUTSIDE the modelled set stay as raw `#'Extension'{extnValue = <<DER>>}` open
+/// types: `cRLDistributionPoints` INTENTIONALLY so (OTP's `crl_later` workaround
+/// leaves it raw on the OTP-cert path), and the rarer standard extensions
+/// (`nameConstraints`, `policyConstraints`, `policyMappings`, `issuerAltName`,
+/// `subjectInfoAccess`, `inhibitAnyPolicy`, ...) plus a `certificatePolicies`
+/// `UserNotice` qualifier as a bounded, documented residual (see
+/// `docs/crates/dreamvm-bif-ssl.md`).
 fn decode_cert_deep(der: &[u8]) -> Result<Term, Exception> {
     decode_cert_with_tags(der, &OTP_CERT_TAGS, DecodeDepth::Deep)
 }
@@ -5346,8 +5588,9 @@ mod tests {
     /// `decode_otp_certificate_deep` produces the `pkix_decode_cert(Der, otp)`
     /// shape verify_fun receives: normalised `'SignatureAlgorithm'` tags, a deep
     /// `'OTPSubjectPublicKeyInfo'` SPKI, and deep `keyUsage`/`basicConstraints`
-    /// extension values -- all byte-exact vs OTP 29.0.1. The `subjectAltName` /
-    /// key-identifier extensions intentionally stay raw (documented residual).
+    /// extension values -- all byte-exact vs OTP 29.0.1. `subjectAltName` and the
+    /// key-identifier extensions now deep-decode too (see
+    /// `deep_otp_certificate_san_ski_aki_match_otp`).
     #[test]
     fn deep_otp_certificate_matches_pkix_decode_cert() {
         // -- EC P-256 fixture: deep SPKI (byte-exact) + basicConstraints deep --
@@ -5373,11 +5616,12 @@ mod tests {
             format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x13])),
             "{'BasicConstraints',false,asn1_NOVALUE}"
         );
-        // subjectAltName (2.5.29.17) stays a raw binary -- documented residual.
-        assert!(matches!(
-            ext_value(&tbs[10], &[0x55, 0x1d, 0x11]).view(),
-            ReprView::Binary(_)
-        ));
+        // subjectAltName (2.5.29.17) deep-decodes to the GeneralName list.
+        // OTP 29.0.1: [{dNSName,"ministry.example.org"}].
+        assert_eq!(
+            format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x11])),
+            "[{dNSName,\"ministry.example.org\"}]"
+        );
 
         // -- RSA-2048 fixture: RSA deep SPKI + keyUsage deep + basicConstraints --
         let rsa = hex_to_bytes(RSA_CERT_ROUNDTRIP_HEX);
@@ -5424,6 +5668,172 @@ mod tests {
         let der = hex_to_bytes("301406082b0601050507030106082b06010505070302");
         let t = decode_ext_key_usage(&der).expect("extKeyUsage decodes");
         assert_eq!(format!("{t}"), "[{1,3,6,1,5,5,7,3,1},{1,3,6,1,5,5,7,3,2}]");
+    }
+
+    /// `decode_otp_certificate_deep` deep-decodes the `subjectAltName`,
+    /// `subjectKeyIdentifier`, and `authorityKeyIdentifier` extensions to the
+    /// exact `pkix_decode_cert(Der, otp)` shape verify_fun / a chain validator
+    /// inspects. Goldens probed live against OTP 29.0.1 on the committed
+    /// `DN_LEAF_HEX` fixture (SAN with two `dNSName` + an `iPAddress`, plus a
+    /// key-identifier SKI and a bare-keyid AKI):
+    ///
+    /// ```erlang
+    /// {2,5,29,17} => [{dNSName,"leaf.dream.test"},
+    ///                 {dNSName,"*.wild.dream.test"},
+    ///                 {iPAddress,<<127,0,0,1>>}]
+    /// {2,5,29,14} => <<155,144,220,123,5,6,126,60,217,159,148,68,
+    ///                  223,80,64,189,108,63,147,127>>
+    /// {2,5,29,35} => {'AuthorityKeyIdentifier',
+    ///                  <<167,70,47,53,227,209,87,254,80,116,128,60,
+    ///                    142,62,64,241,22,132,219,157>>,
+    ///                  asn1_NOVALUE,asn1_NOVALUE}
+    /// ```
+    #[test]
+    fn deep_otp_certificate_san_ski_aki_match_otp() {
+        let der = hex_to_bytes(DN_LEAF_HEX);
+        let deep = decode_otp_certificate_deep(&der).unwrap();
+        let ReprView::Tuple(cert) = deep.view() else {
+            panic!("OTPCertificate tuple")
+        };
+        let ReprView::Tuple(tbs) = cert[1].view() else {
+            panic!("OTPTBSCertificate tuple")
+        };
+
+        // subjectAltName (2.5.29.17): the GeneralName list, dNSName as charlist
+        // and iPAddress as the raw octet-string binary.
+        assert_eq!(
+            format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x11])),
+            "[{dNSName,\"leaf.dream.test\"},{dNSName,\"*.wild.dream.test\"},\
+             {iPAddress,<<127,0,0,1>>}]"
+        );
+
+        // subjectKeyIdentifier (2.5.29.14): the bare key-id octet string.
+        let ski = ext_value(&tbs[10], &[0x55, 0x1d, 0x0e]);
+        let ReprView::Binary(b) = ski.view() else {
+            panic!("SKI must be a binary")
+        };
+        assert_eq!(
+            b,
+            &[
+                155, 144, 220, 123, 5, 6, 126, 60, 217, 159, 148, 68, 223, 80, 64, 189, 108, 63,
+                147, 127
+            ]
+        );
+
+        // authorityKeyIdentifier (2.5.29.35): keyId present, issuer + serial
+        // absent -> asn1_NOVALUE.
+        assert_eq!(
+            format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x23])),
+            "{'AuthorityKeyIdentifier',<<167,70,47,53,227,209,87,254,80,116,128,60,\
+             142,62,64,241,22,132,219,157>>,asn1_NOVALUE,asn1_NOVALUE}"
+        );
+    }
+
+    /// A `subjectAltName` bearing a `directoryName` GeneralName decodes to the
+    /// nested `{directoryName, {rdnSequence, [...]}}` shape, and an
+    /// `authorityKeyIdentifier` carrying `authorityCertIssuer` +
+    /// `authorityCertSerialNumber` fills those fields (issuer as a GeneralName
+    /// list, serial as an integer). Goldens probed against OTP 29.0.1 on a
+    /// constructed leaf cert (an openssl `dirName` SAN + `keyid,issuer` AKI):
+    ///
+    /// ```erlang
+    /// SAN => [{dNSName,"leaf.example.com"},
+    ///         {directoryName,{rdnSequence,[[{'AttributeTypeAndValue',{2,5,4,3},
+    ///           {utf8String,<<"Some Directory Name">>}}], ...]}}]
+    /// ```
+    #[test]
+    fn deep_subject_alt_name_directory_name_matches_otp() {
+        // subjectAltName extnValue: SEQUENCE { [2] dNSName "d.test",
+        //   [4] directoryName EXPLICIT rdnSequence [ [ CN=Hi ] ] }.
+        let san = hex_to_bytes("30198206642e74657374a40f300d310b300906035504030c024869");
+        let t = decode_subject_alt_name(&san).expect("SAN decodes");
+        // NB: OTP renders the utf8String value <<"Hi">>; DREAM's Display prints
+        // the printable binary as decimal bytes (<<72,105>>) -- a `dreamvm-term`
+        // Display cosmetic, not a structural divergence (see the country-name
+        // test). The record SHAPE is identical.
+        assert_eq!(
+            format!("{t}"),
+            "[{dNSName,\"d.test\"},{directoryName,{rdnSequence,\
+             [[{'AttributeTypeAndValue',{2,5,4,3},{utf8String,<<72,105>>}}]]}}]"
+        );
+
+        // authorityKeyIdentifier: [0] keyId=<<1,2,3>>, [1] issuer=dNSName "d.test",
+        // [2] serial=0x0102 = 258.
+        let aki = hex_to_bytes("30138003010203a1088206642e7465737482020102");
+        let t = decode_authority_key_id(&aki).expect("AKI decodes");
+        assert_eq!(
+            format!("{t}"),
+            "{'AuthorityKeyIdentifier',<<1,2,3>>,[{dNSName,\"d.test\"}],258}"
+        );
+    }
+
+    /// `authorityInfoAccess` decodes to the `#'AccessDescription'{}` list. Golden
+    /// probed against OTP 29.0.1 via `'PKIX1Implicit-2009':decode(
+    /// 'AuthorityInfoAccessSyntax', _)` (the same shape `pkix_decode_cert`
+    /// produces): one OCSP access method with a `uniformResourceIdentifier`.
+    #[test]
+    fn deep_authority_info_access_matches_otp() {
+        // SEQUENCE { SEQUENCE { OID 1.3.6.1.5.5.7.48.1, [6] URI "http://ocsp/" } }.
+        let der = hex_to_bytes(concat!(
+            "301a",
+            "3018",
+            "06082b06010505073001",
+            "860c",
+            "687474703a2f2f6f6373702f"
+        ));
+        let t = decode_authority_info_access(&der).expect("AIA decodes");
+        assert_eq!(
+            format!("{t}"),
+            "[{'AccessDescription',{1,3,6,1,5,5,7,48,1},\
+             {uniformResourceIdentifier,\"http://ocsp/\"}}]"
+        );
+    }
+
+    /// `certificatePolicies` decodes to the `#'PolicyInformation'{}` list. Both
+    /// the no-qualifier (`asn1_NOVALUE`) and CPS-URI (`#'PolicyQualifierInfo'{}`)
+    /// forms are probed against OTP 29.0.1 via `'PKIX1Implicit-2009':decode(
+    /// 'CertificatePolicies', _)`. A `UserNotice` qualifier is the documented
+    /// residual (kept raw -- see `decode_policy_qualifiers`).
+    #[test]
+    fn deep_certificate_policies_matches_otp() {
+        // One policy OID 1.3.6.1.4.1.17551, no qualifiers.
+        let no_qual = hex_to_bytes("300c300a06082b0601040181890f");
+        let t = decode_certificate_policies(&no_qual).expect("policies decode");
+        assert_eq!(
+            format!("{t}"),
+            "[{'PolicyInformation',{1,3,6,1,4,1,17551},asn1_NOVALUE}]"
+        );
+
+        // Same policy + a CPS-URI PolicyQualifierInfo ("http://cp").
+        let cps = hex_to_bytes(concat!(
+            "3025",
+            "3023",
+            "06082b0601040181890f", // policyIdentifier
+            "3017",
+            "3015",
+            "06082b06010505070201", // policyQualifierId id-qt-cps
+            "1609",
+            "687474703a2f2f6370" // IA5String "http://cp"
+        ));
+        let t = decode_certificate_policies(&cps).expect("policies decode");
+        assert_eq!(
+            format!("{t}"),
+            "[{'PolicyInformation',{1,3,6,1,4,1,17551},\
+             [{'PolicyQualifierInfo',{1,3,6,1,5,5,7,2,1},\"http://cp\"}]}]"
+        );
+
+        // A UserNotice qualifier (id-qt-unotice 1.3.6.1.5.5.7.2.2) is not
+        // reproduced: the whole extension stays raw (None).
+        let unotice = hex_to_bytes(concat!(
+            "3019",
+            "3017",
+            "06082b0601040181890f",
+            "300b",
+            "3009",
+            "06082b06010505070202",
+            "3000"
+        ));
+        assert!(decode_certificate_policies(&unotice).is_none());
     }
 
     /// Helper: the tag atom of a `{Tag, Oid, Params}` AlgorithmIdentifier term.
