@@ -731,9 +731,9 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
     }
     // 2. Non-blocking accept attempt.
     match try_accept_now(&listener) {
-        AcceptNow::Ready(stream) => {
-            Ok(NativeOutcome::Return(ok_tuple(register_accepted(stream, domain))))
-        }
+        AcceptNow::Ready(stream) => Ok(NativeOutcome::Return(ok_tuple(register_accepted(
+            stream, domain,
+        )))),
         AcceptNow::Error(e) => Ok(NativeOutcome::Return(io_err(&e))),
         AcceptNow::WouldBlock => {
             // 3. Would block: arm a readiness future that performs the real
@@ -772,7 +772,11 @@ pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Except
 /// reference term.
 fn register_accepted(stream: TcpStream, domain: SockDomain) -> Term {
     let (ref_term, key) = mint_ref();
-    let new_slot = Arc::new(Slot::new(domain, SockType::Stream, make_stream_state(stream)));
+    let new_slot = Arc::new(Slot::new(
+        domain,
+        SockType::Stream,
+        make_stream_state(stream),
+    ));
     table().lock().expect("socket table").insert(key, new_slot);
     ref_term
 }
