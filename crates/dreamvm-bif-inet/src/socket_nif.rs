@@ -25,17 +25,29 @@
 //!
 //! ## Async stance (resilience: no `block_on` on a scheduler thread)
 //!
-//! The wait-bearing operations -- `accept`, `connect`, `send`, `recv`,
-//! `sendto`, `recvfrom` -- return `NativeOutcome::Trap(future)` via
-//! [`crate::trap::trap_io`]: the I/O future is driven on a tokio worker thread
-//! while the scheduler parks the calling process and resumes it with the final
-//! result. Because `socket.erl`'s driver clauses accept a *direct*
-//! `ok` / `{ok, _}` / `{error, _}` from the first NIF call (the `select` /
-//! `completion` async-message protocol is only entered when the NIF returns the
-//! bare `select` / `completion` atom), returning the completed result from the
-//! trap composes cleanly without DREAM having to deliver `{'$socket', _, select,
-//! _}` messages. Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`,
-//! `getopt`, `sockname`, `peername`, `shutdown`) stay synchronous.
+//! Two styles of wait-bearing op coexist:
+//!
+//! - `recv`, `accept`, `connect` implement OTP's `select` async protocol
+//!   directly (see "Async select-protocol delivery" below). They never block:
+//!   a non-blocking attempt runs on the scheduler thread and, on would-block,
+//!   returns the bare `select` atom and arms an off-scheduler readiness future
+//!   that delivers `{'$socket', Socket, select, Handle}` (or `abort`) when the
+//!   fd is ready. This is *required* for the `nowait` / `select_handle` mode
+//!   (`socket:recv(S, Len, nowait)` must return `{select, SelectInfo}`
+//!   immediately, not block), and because `socket.erl` calls `prim_socket` with
+//!   an indistinguishable `reference()` handle for both the nowait and the
+//!   blocking paths, the blocking (`*_deadline`) path is driven by `socket.erl`'s
+//!   own `receive`-loop off those same messages.
+//! - `send`, `sendto`, `recvfrom`, `shutdown` still return
+//!   `NativeOutcome::Trap(future)` via [`crate::trap::trap_io`]: the I/O future
+//!   is driven on a tokio worker thread while the scheduler parks the caller and
+//!   resumes it with the final result. `socket.erl`'s driver clauses accept a
+//!   direct `ok` / `{ok, _}` / `{error, _}`, so the completed trap result
+//!   composes without a select message. Their `nowait` (`select` / `completion`)
+//!   mode is enumerated follow-on work.
+//!
+//! Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
+//! `sockname`, `peername`) stay synchronous.
 //!
 //! ## Socket handle
 //!
@@ -49,14 +61,19 @@
 //! `erts/preloaded/src/prim_socket.erl`.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Poll, Waker};
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_term::{ReprView, Term};
+use dreamvm_resources::async_bif;
+use dreamvm_resources::inet_async_inbox::{self, InetAsyncInbox};
+use dreamvm_resources::socket_delivery::{self, SocketDeliveryWaker};
+use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
@@ -116,6 +133,93 @@ fn io_reason(e: &io::Error) -> &'static str {
 
 fn io_err(e: &io::Error) -> Term {
     err_atom(io_reason(e))
+}
+
+// ---------------------------------------------------------------------------
+// Async select-protocol delivery (nowait / select mode)
+// ---------------------------------------------------------------------------
+//
+// OTP's modern `socket` API exposes an asynchronous mode: a wait-bearing op
+// (`recv`/`accept`/`connect`/...) called with the `Timeout` argument set to the
+// atom `nowait` or a `reference()` returns `{select, SelectInfo}` *immediately*
+// when it would block, then later delivers a `{'$socket', Socket, select,
+// Handle}` message to the caller when the fd is ready (the caller retries).
+//
+// Crucially, `socket.erl` cannot be told apart at the `prim_socket` boundary:
+// both the `nowait` path (`recv_nowait`) and the blocking path (`recv_deadline`)
+// call `prim_socket:recv(SockRef, Length, Flags, Handle)` with a *plain
+// reference* handle. The NIF therefore always operates in "select" mode -- it
+// never blocks; it returns `select` on would-block and sends the select message
+// when ready. `socket.erl` then either returns `{select, SelectInfo}` (nowait)
+// or does `receive ... after Timeout` and retries (deadline). Only the poll-only
+// `zero` atom handle (Timeout == 0) is non-select.
+//
+// So DREAM's wait-bearing `prim_socket` ops do a *non-blocking* attempt on the
+// scheduler thread and, on would-block, arm an off-scheduler readiness future
+// that delivers the select (or `abort`) message when the fd is ready. The
+// blocking (`deadline`) path stays observably correct because `socket.erl`'s
+// own `receive`-loop drives it off those same messages.
+//
+// OTP sources: `lib/kernel/src/socket.erl` (`recv_nowait`/`recv_deadline`,
+// `accept_nowait`/`accept_deadline`, `connect_nowait`/`connect_deadline`, the
+// `?socket_msg`/`?SELECT_INFO` macros); `erts/emulator/nifs/common/
+// prim_socket_nif.c` (`esock_mk_socket_msg` -> `{'$socket', Socket, Tag, Info}`,
+// `esock_mk_socket` -> `{'$socket', SockRef}`).
+
+/// Wrap a bare socket reference into the `socket:socket()` tuple
+/// `{'$socket', SockRef}` (OTP `esock_mk_socket`).
+fn socket_handle(sref: &Term) -> Term {
+    Term::tuple(vec![atom("$socket"), sref.clone()])
+}
+
+/// Build the async socket message `{'$socket', {'$socket', SockRef}, Tag, Info}`
+/// (OTP `esock_mk_socket_msg`). `tag` is `select` or `abort`.
+fn socket_async_msg(sref: &Term, tag: &str, info: Term) -> Term {
+    Term::tuple(vec![atom("$socket"), socket_handle(sref), atom(tag), info])
+}
+
+/// The async-mode select handle carried by a wait-bearing op, if this call is
+/// in select mode.
+///
+/// `socket.erl` passes a `reference()` handle for BOTH the `nowait` and the
+/// blocking (`deadline`) paths, so a reference selects async mode. The poll-only
+/// `zero` atom (Timeout == 0) and any other shape are non-select (return
+/// `timeout` on would-block, never a select message).
+fn select_handle(arg: &Term) -> Option<Term> {
+    match arg.view() {
+        ReprView::Ref(_) => Some(arg.clone()),
+        _ => None,
+    }
+}
+
+/// Arm an off-scheduler readiness future that, once it resolves to a message
+/// term, delivers it to `to` and wakes a parked scheduler.
+///
+/// Mirrors `prim_inet:async_accept/2`'s delivery discipline: the per-VM async
+/// inbox and the socket-delivery fan-out waker are captured on-slot (before the
+/// spawn) so the worker-thread task pushes to the *right* VM's inbox and wakes
+/// the parked scheduler. The scheduler's per-slot drain
+/// (`inet_async_inbox::drain_where`) then routes the message into the owner's
+/// mailbox. A `None` future output suppresses delivery.
+///
+/// Off-slot (no caller pid) or without a tokio runtime this is a no-op: those
+/// paths are only reached by unit tests that never drive a live `socket.erl`.
+fn arm_ready<F>(to: Option<Pid>, fut: F)
+where
+    F: Future<Output = Option<Term>> + Send + 'static,
+{
+    let Some(to) = to else { return };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let inbox: Arc<InetAsyncInbox> = inet_async_inbox::current_or_fallback();
+    let waker: SocketDeliveryWaker = socket_delivery::waker();
+    handle.spawn(async move {
+        if let Some(msg) = fut.await {
+            inbox.push(to, msg);
+            waker.wake();
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -197,6 +301,24 @@ struct Slot {
     domain: SockDomain,
     typ: SockType,
     state: Mutex<SockState>,
+    /// Listener-only: socket-ref terms for connections that a `select`-mode
+    /// accept's readiness future has already dequeued from the backlog, awaiting
+    /// the caller's retry `prim_socket:accept` to hand back. FIFO. `TcpListener`
+    /// exposes no non-consuming readiness wait, so the readiness future performs
+    /// the real `accept(2)` and stashes the accepted socket here; the retry pops
+    /// it. Empty for non-listeners.
+    pending_accepts: Mutex<std::collections::VecDeque<Term>>,
+}
+
+impl Slot {
+    fn new(domain: SockDomain, typ: SockType, state: SockState) -> Self {
+        Slot {
+            domain,
+            typ,
+            state: Mutex::new(state),
+            pending_accepts: Mutex::new(std::collections::VecDeque::new()),
+        }
+    }
 }
 
 fn table() -> &'static Mutex<HashMap<RefKey, Arc<Slot>>> {
@@ -463,11 +585,7 @@ pub fn bif_ps_open_4(
     };
 
     let (ref_term, key) = mint_ref();
-    let slot = Arc::new(Slot {
-        domain,
-        typ,
-        state: Mutex::new(SockState::Raw(sock)),
-    });
+    let slot = Arc::new(Slot::new(domain, typ, SockState::Raw(sock)));
     table().lock().expect("socket table").insert(key, slot);
     Ok(ok_tuple(ref_term))
 }
@@ -578,15 +696,20 @@ pub fn bif_ps_listen_2(sref: Term, backlog: Term) -> Result<Term, Exception> {
 // prim_socket:accept/2  (traps)
 // ---------------------------------------------------------------------------
 
-/// `prim_socket:accept(LSockRef, AccRef) -> {ok, SockRef} | {error, _}`
+/// `prim_socket:accept(LSockRef, AccRef) -> {ok, SockRef} | select | {error, _}`
 ///
-/// Traps and resumes with the accepted connection. `socket.erl`'s
-/// `accept_deadline` accepts a direct `{ok, SockRef}` (its `Result` clause), so
-/// no `{'$socket', _, select, _}` message is required.
+/// Non-blocking accept. When a connection is queued, registers the accepted
+/// socket and returns `{ok, SockRef}` directly (`socket.erl`'s `accept_result`
+/// clause). When it would block, arms an fd-readiness future that delivers
+/// `{'$socket', {'$socket', LSockRef}, select, AccRef}` when the listen socket
+/// becomes readable, and returns the bare `select` atom -- which `socket.erl`'s
+/// `accept_nowait` wraps as `{select, {select_info, accept, AccRef}}` and
+/// `accept_deadline` waits on in its `receive` loop.
 ///
-/// OTP: `prim_socket.erl` `accept/2` -> `nif_accept/2`.
+/// OTP: `prim_socket.erl` `accept/2` -> `nif_accept/2`; `socket.erl`
+/// `accept_nowait`/`accept_deadline`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "accept", arity = 2, cost = 50)]
-pub fn bif_ps_accept_2(lref: Term, _accref: Term) -> Result<NativeOutcome, Exception> {
+pub fn bif_ps_accept_2(lref: Term, accref: Term) -> Result<NativeOutcome, Exception> {
     let slot = match get_slot(&lref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
@@ -600,37 +723,107 @@ pub fn bif_ps_accept_2(lref: Term, _accref: Term) -> Result<NativeOutcome, Excep
         }
     };
     let domain = slot.domain;
-    trap_io(async move {
-        match listener.accept().await {
-            Ok((stream, _peer)) => {
-                let (ref_term, key) = mint_ref();
-                let new_slot = Arc::new(Slot {
-                    domain,
-                    typ: SockType::Stream,
-                    state: Mutex::new(make_stream_state(stream)),
-                });
-                table().lock().expect("socket table").insert(key, new_slot);
-                ok_tuple(ref_term)
-            }
-            Err(e) => io_err(&e),
+    // 1. A prior readiness future may have pre-accepted a connection; hand it
+    //    back before touching the listener (this is the caller's retry after a
+    //    `select` message).
+    if let Some(ref_term) = slot.pending_accepts.lock().expect("pending").pop_front() {
+        return Ok(NativeOutcome::Return(ok_tuple(ref_term)));
+    }
+    // 2. Non-blocking accept attempt.
+    match try_accept_now(&listener) {
+        AcceptNow::Ready(stream) => {
+            Ok(NativeOutcome::Return(ok_tuple(register_accepted(stream, domain))))
         }
-    })
+        AcceptNow::Error(e) => Ok(NativeOutcome::Return(io_err(&e))),
+        AcceptNow::WouldBlock => {
+            // 3. Would block: arm a readiness future that performs the real
+            //    accept, stashes the accepted socket for the retry, and delivers
+            //    the select message. `TcpListener` exposes no non-consuming
+            //    readiness wait, so the future does the accept itself.
+            let to = async_bif::owning_pid_attribution();
+            let lref_c = lref.clone();
+            let slot_c = slot.clone();
+            arm_ready(to, async move {
+                match listener.accept().await {
+                    Ok((stream, _peer)) => {
+                        let ref_term = register_accepted(stream, domain);
+                        slot_c
+                            .pending_accepts
+                            .lock()
+                            .expect("pending")
+                            .push_back(ref_term);
+                        Some(socket_async_msg(&lref_c, "select", accref))
+                    }
+                    // Accept error: surface it as an `abort` so `socket.erl`'s
+                    // `accept_deadline` abort clause returns `{error, Reason}`.
+                    Err(e) => Some(socket_async_msg(
+                        &lref_c,
+                        "abort",
+                        Term::tuple(vec![accref, atom(io_reason(&e))]),
+                    )),
+                }
+            });
+            Ok(NativeOutcome::Return(atom("select")))
+        }
+    }
+}
+
+/// Register a freshly-accepted stream in the socket table, returning its socket
+/// reference term.
+fn register_accepted(stream: TcpStream, domain: SockDomain) -> Term {
+    let (ref_term, key) = mint_ref();
+    let new_slot = Arc::new(Slot::new(domain, SockType::Stream, make_stream_state(stream)));
+    table().lock().expect("socket table").insert(key, new_slot);
+    ref_term
+}
+
+/// Result of a single non-blocking `accept(2)` attempt.
+enum AcceptNow {
+    /// A connection was dequeued.
+    Ready(TcpStream),
+    /// The listen socket had no queued connection (would block).
+    WouldBlock,
+    /// A real accept error.
+    Error(io::Error),
+}
+
+/// Attempt one non-blocking accept on a reactor-registered `TcpListener`.
+///
+/// `TcpListener` exposes no synchronous `try_accept`; a single `poll_accept`
+/// with a no-op waker is the non-blocking equivalent (`Poll::Pending` == the
+/// `EAGAIN`/`EWOULDBLOCK` would-block case). The readiness wait itself is armed
+/// separately (via a real `accept().await` in the readiness future), so
+/// discarding the no-op waker's (absent) wakeup is correct.
+fn try_accept_now(listener: &TcpListener) -> AcceptNow {
+    let mut cx = Context::from_waker(Waker::noop());
+    match listener.poll_accept(&mut cx) {
+        Poll::Ready(Ok((stream, _peer))) => AcceptNow::Ready(stream),
+        Poll::Ready(Err(e)) => AcceptNow::Error(e),
+        Poll::Pending => AcceptNow::WouldBlock,
+    }
 }
 
 // ---------------------------------------------------------------------------
 // prim_socket:connect/3  (traps) and connect/1 (finalize)
 // ---------------------------------------------------------------------------
 
-/// `prim_socket:connect(SockRef, ConnectRef, SockAddr) -> ok | {error, _}`
+/// `prim_socket:connect(SockRef, ConnectRef, SockAddr) -> ok | select | {error, _}`
 ///
-/// Traps: sets the raw socket non-blocking, issues `connect(2)` (EINPROGRESS),
-/// converts to a `TcpStream`, and awaits writability (connection completion).
-/// Returns `ok` directly, which `socket.erl`'s `connect_deadline` handles via
-/// its `Result` clause.
+/// Sets the raw socket non-blocking and issues `connect(2)`. When the connect
+/// completes immediately (rare on TCP), finalizes the stream and returns `ok`.
+/// On the usual `EINPROGRESS`, converts to a `TcpStream`, arms a writability
+/// future, and returns the bare `select` atom -- which `socket.erl`'s
+/// `connect_nowait` wraps as `{select, {select_info, connect, Handle}}` and
+/// `connect_deadline` waits on. When writable, the armed future finalizes the
+/// stream and delivers `{'$socket', {'$socket', SockRef}, select, ConnectRef}`;
+/// on a connect error it delivers `{'$socket', {'$socket', SockRef}, abort,
+/// {ConnectRef, Reason}}` (`socket.erl`'s `abort` clause). The `select`-path
+/// finalize is `connect/1` below.
 ///
-/// OTP: `prim_socket.erl` `connect/3` -> `nif_connect/3`.
+/// OTP: `prim_socket.erl` `connect/3` -> `nif_connect/3`; `socket.erl`
+/// `connect_nowait`/`connect_deadline`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "connect", arity = 3, cost = 30)]
-pub fn bif_ps_connect_3(sref: Term, _cref: Term, addr: Term) -> Result<NativeOutcome, Exception> {
+pub fn bif_ps_connect_3(sref: Term, cref: Term, addr: Term) -> Result<NativeOutcome, Exception> {
     let slot = match get_slot(&sref) {
         Some(s) => s,
         None => return Ok(NativeOutcome::Return(err_atom("closed"))),
@@ -656,49 +849,77 @@ pub fn bif_ps_connect_3(sref: Term, _cref: Term, addr: Term) -> Result<NativeOut
             }
         }
     };
-    let slot2 = slot.clone();
-    trap_io(async move {
-        if let Err(e) = raw.set_nonblocking(true) {
-            *slot2.state.lock().expect("slot") = SockState::Closed;
-            return io_err(&e);
+    if let Err(e) = raw.set_nonblocking(true) {
+        *slot.state.lock().expect("slot") = SockState::Closed;
+        return Ok(NativeOutcome::Return(io_err(&e)));
+    }
+    let s2addr: socket2::SockAddr = sa.into();
+    let in_progress = match raw.connect(&s2addr) {
+        Ok(()) => false,
+        Err(ref e) if connect_in_progress(e) => true,
+        Err(e) => {
+            *slot.state.lock().expect("slot") = SockState::Closed;
+            return Ok(NativeOutcome::Return(io_err(&e)));
         }
-        let s2addr: socket2::SockAddr = sa.into();
-        match raw.connect(&s2addr) {
-            Ok(()) => {}
-            Err(ref e) if connect_in_progress(e) => {}
-            Err(e) => {
-                *slot2.state.lock().expect("slot") = SockState::Closed;
-                return io_err(&e);
-            }
+    };
+    // `from_std` registers with the reactor; done here on-slot (which runs in
+    // the daemon's tokio context) before any move into the readiness task.
+    let std_stream: std::net::TcpStream = raw.into();
+    let stream = match TcpStream::from_std(std_stream) {
+        Ok(s) => s,
+        Err(e) => {
+            *slot.state.lock().expect("slot") = SockState::Closed;
+            return Ok(NativeOutcome::Return(io_err(&e)));
         }
-        let std_stream: std::net::TcpStream = raw.into();
-        let stream = match TcpStream::from_std(std_stream) {
-            Ok(s) => s,
-            Err(e) => {
-                *slot2.state.lock().expect("slot") = SockState::Closed;
-                return io_err(&e);
-            }
-        };
+    };
+    if !in_progress {
+        // Connect completed synchronously: finalize now, return `ok`.
+        *slot.state.lock().expect("slot") = make_stream_state(stream);
+        return Ok(NativeOutcome::Return(ok()));
+    }
+    // EINPROGRESS: arm a writability future that finalizes (or aborts) the
+    // connection and delivers the select/abort message.
+    let to = async_bif::owning_pid_attribution();
+    let sref_c = sref.clone();
+    let slot_c = slot.clone();
+    arm_ready(to, async move {
         // Writable => the non-blocking connect has completed (success or error).
-        if let Err(e) = stream.writable().await {
-            *slot2.state.lock().expect("slot") = SockState::Closed;
-            return io_err(&e);
+        match stream.writable().await {
+            Ok(()) => match stream.take_error() {
+                Ok(Some(err)) => {
+                    *slot_c.state.lock().expect("slot") = SockState::Closed;
+                    Some(socket_async_msg(
+                        &sref_c,
+                        "abort",
+                        Term::tuple(vec![cref, atom(io_reason(&err))]),
+                    ))
+                }
+                _ => {
+                    *slot_c.state.lock().expect("slot") = make_stream_state(stream);
+                    Some(socket_async_msg(&sref_c, "select", cref))
+                }
+            },
+            Err(err) => {
+                *slot_c.state.lock().expect("slot") = SockState::Closed;
+                Some(socket_async_msg(
+                    &sref_c,
+                    "abort",
+                    Term::tuple(vec![cref, atom(io_reason(&err))]),
+                ))
+            }
         }
-        if let Ok(Some(err)) = stream.take_error() {
-            *slot2.state.lock().expect("slot") = SockState::Closed;
-            return io_err(&err);
-        }
-        *slot2.state.lock().expect("slot") = make_stream_state(stream);
-        ok()
-    })
+    });
+    Ok(NativeOutcome::Return(atom("select")))
 }
 
 /// `prim_socket:connect(SockRef) -> ok | {error, _}`
 ///
-/// The `select`-path finalize. DREAM's `connect/3` completes the connection
-/// synchronously (from `socket.erl`'s perspective) via the trap, so this
-/// finalize is only reached if a caller drives the `nowait` API by hand; report
-/// the socket's current connected state.
+/// The `select`-path finalize, called by `socket.erl` after the `connect`
+/// select message arrives (both the `nowait` and the blocking `connect_deadline`
+/// paths funnel through here). By the time the caller receives that message the
+/// armed readiness future has already transitioned the socket to `Stream`
+/// (success) or `Closed` (which surfaces as an `abort` message instead, so
+/// `connect/1` is not reached), so this simply reports the connected state.
 ///
 /// OTP: `prim_socket.erl` `connect/1` -> `nif_connect/1`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "connect", arity = 1, cost = 10)]
@@ -763,20 +984,27 @@ pub fn bif_ps_send_4(
 // prim_socket:recv/4  (traps)
 // ---------------------------------------------------------------------------
 
-/// `prim_socket:recv(SockRef, Length, Flags, RecvRef) -> {ok, Bin} | {error, _}`
+/// `prim_socket:recv(SockRef, Length, Flags, RecvRef) ->`
+///     `{ok, Bin} | select | {select, Bin} | timeout | {timeout, Bin} | {error, _}`
 ///
 /// `Length == 0` means "return whatever is available" (a single read);
-/// `Length > 0` reads exactly that many bytes. `socket.erl`'s `recv_deadline`
-/// takes its `{ok, Bin} when Buf =:= []` clause on a direct `{ok, Bin}`, so no
-/// select machinery is needed.
+/// `Length > 0` reads exactly that many bytes. Non-blocking: a `RecvRef`
+/// reference selects async mode -- on would-block it arms an fd-readiness future
+/// that delivers `{'$socket', {'$socket', SockRef}, select, RecvRef}` when the
+/// socket becomes readable and returns `select` (or `{select, PartialBin}` when
+/// a `Length > 0` read got some but not all bytes). The poll-only `zero` handle
+/// (Timeout == 0) instead returns `timeout` / `{timeout, PartialBin}` and arms
+/// nothing. `socket.erl`'s `recv_nowait` / `recv_deadline` / `recv_zero` drive
+/// the rest.
 ///
-/// OTP: `prim_socket.erl` `recv/4` -> `nif_recv/4`.
+/// OTP: `prim_socket.erl` `recv/4` -> `nif_recv/4`; `socket.erl` `recv_nowait`
+/// / `recv_deadline` / `recv_zero`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "recv", arity = 4, cost = 20)]
 pub fn bif_ps_recv_4(
     sref: Term,
     length: Term,
     _flags: Term,
-    _recvref: Term,
+    recvref: Term,
 ) -> Result<NativeOutcome, Exception> {
     let slot = match get_slot(&sref) {
         Some(s) => s,
@@ -794,28 +1022,97 @@ pub fn bif_ps_recv_4(
         ReprView::Int(n) if n >= 0 => n as usize,
         _ => 0,
     };
-    trap_io(async move {
-        let mut g = rd.lock().await;
-        if want == 0 {
-            let mut buf = vec![0u8; 65536];
-            match g.read(&mut buf).await {
-                Ok(0) => err_atom("closed"),
-                Ok(n) => {
-                    buf.truncate(n);
-                    ok_tuple(Term::binary(buf))
+    match try_read_now(&rd, want) {
+        ReadNow::Data(bytes) => Ok(NativeOutcome::Return(ok_tuple(Term::binary(bytes)))),
+        ReadNow::Closed => Ok(NativeOutcome::Return(err_atom("closed"))),
+        ReadNow::WouldBlock(partial) => match select_handle(&recvref) {
+            // Async/select mode: arm readiness, return `select` / `{select, Bin}`.
+            Some(handle) => {
+                let to = async_bif::owning_pid_attribution();
+                let sref_c = sref.clone();
+                let rd_c = Arc::clone(&rd);
+                arm_ready(to, async move {
+                    // Await readability without consuming: the caller's retry
+                    // performs the real read. The lock is released before the
+                    // select message is delivered, so the retry can acquire it.
+                    {
+                        let g = rd_c.lock().await;
+                        let _ = g.readable().await;
+                    }
+                    Some(socket_async_msg(&sref_c, "select", handle))
+                });
+                Ok(NativeOutcome::Return(select_or_partial("select", partial)))
+            }
+            // Poll-only (`zero` handle, Timeout == 0): no select machinery.
+            None => Ok(NativeOutcome::Return(select_or_partial("timeout", partial))),
+        },
+    }
+}
+
+/// Result of a single non-blocking stream read attempt.
+enum ReadNow {
+    /// The requested data (all of `Length`, or whatever was available for
+    /// `Length == 0`).
+    Data(Vec<u8>),
+    /// EOF / peer close (or a read error, reported as closed -- a bounded gap
+    /// vs OTP's `{error, {Reason, PartialBin}}`).
+    Closed,
+    /// Would block; carries any partial bytes already read (only non-empty for
+    /// a `Length > 0` short read).
+    WouldBlock(Vec<u8>),
+}
+
+/// Build a `select` / `timeout` return, degrading to the 2-tuple `{Tag, Bin}`
+/// form when a `Length > 0` read produced partial data (OTP's `{select, Bin}` /
+/// `{timeout, Bin}` shapes).
+fn select_or_partial(tag: &str, partial: Vec<u8>) -> Term {
+    if partial.is_empty() {
+        atom(tag)
+    } else {
+        Term::tuple(vec![atom(tag), Term::binary(partial)])
+    }
+}
+
+/// Attempt one non-blocking read on the stream's read half.
+///
+/// `Length == 0` does a single `try_read` (return whatever is available);
+/// `Length > 0` loops `try_read` accumulating until `want` bytes are collected
+/// or the socket would block. A failed `try_lock` (a concurrent reader, e.g. an
+/// in-flight readiness wait) is treated as would-block.
+fn try_read_now(rd: &Arc<tokio::sync::Mutex<OwnedReadHalf>>, want: usize) -> ReadNow {
+    let Ok(g) = rd.try_lock() else {
+        return ReadNow::WouldBlock(Vec::new());
+    };
+    if want == 0 {
+        let mut buf = vec![0u8; 65536];
+        return match g.try_read(&mut buf) {
+            Ok(0) => ReadNow::Closed,
+            Ok(n) => {
+                buf.truncate(n);
+                ReadNow::Data(buf)
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => ReadNow::WouldBlock(Vec::new()),
+            Err(_) => ReadNow::Closed,
+        };
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(want);
+    let mut tmp = vec![0u8; want];
+    loop {
+        let remaining = want - out.len();
+        match g.try_read(&mut tmp[..remaining]) {
+            Ok(0) => return ReadNow::Closed,
+            Ok(n) => {
+                out.extend_from_slice(&tmp[..n]);
+                if out.len() >= want {
+                    return ReadNow::Data(out);
                 }
-                Err(e) => io_err(&e),
             }
-        } else {
-            let mut buf = vec![0u8; want];
-            match g.read_exact(&mut buf).await {
-                Ok(_) => ok_tuple(Term::binary(buf)),
-                // A short read at EOF loses the partial data (a bounded gap vs
-                // OTP's `{error, {Reason, PartialBin}}`); report closed.
-                Err(_) => err_atom("closed"),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return ReadNow::WouldBlock(out);
             }
+            Err(_) => return ReadNow::Closed,
         }
-    })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1154,9 +1451,14 @@ pub fn bif_ps_getopt_2(sref: Term, option: Term) -> Result<Term, Exception> {
 
 /// `prim_socket:cancel(SockRef, Op, Ref) -> ok | {error, _}`
 ///
-/// DREAM completes wait-bearing ops via traps (never returning `select`), so a
-/// pending async op the caller could cancel never exists on the DREAM side.
-/// Report `ok` (nothing to cancel).
+/// Called by `socket.erl` when a blocking op's deadline fires while an async
+/// (`select`) operation is outstanding. DREAM's armed readiness futures are
+/// fire-and-forget, so cancel currently cannot abort an in-flight one: report
+/// `ok` (the readiness future may still deliver a now-stray `{'$socket', _,
+/// select, Ref}` to the caller's mailbox). This only matters on the exact
+/// deadline-fires-as-fd-becomes-ready race; the common `nowait` and
+/// `infinity`-timeout paths never call cancel. Tracking readiness handles for
+/// real cancellation is enumerated follow-on work.
 ///
 /// OTP: `prim_socket.erl` `cancel/3` -> `nif_cancel/3`.
 #[dreamvm_bif_macro::bif(module = "prim_socket", name = "cancel", arity = 3, cost = 3)]
