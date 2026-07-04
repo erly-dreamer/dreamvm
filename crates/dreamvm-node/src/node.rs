@@ -907,6 +907,27 @@ impl DreamNode {
         self.epmd_module.is_some()
     }
 
+    /// Whether this node's OUTBOUND dials resolve the peer through a custom
+    /// `epmd_module`'s BEAM callbacks (`address_please/3` / `port_please/2`)
+    /// rather than contacting `epmd` -- exactly the condition [`connect`] branches
+    /// on to take the [`connect_via_epmd_module`] path (a custom module is
+    /// configured AND no fixed `ERL_DIST_PORT` overrides it; `ERL_DIST_PORT`
+    /// bypasses `epmd` and takes precedence).
+    ///
+    /// The daemon consults this to decide whether an outbound dial that happens
+    /// AFTER boot -- inside the serve loop or the `sync_nodes` barrier -- must be
+    /// wrapped in a scheduler pump: those callbacks are real BEAM applies routed
+    /// across the native-callback boundary, and their replies only land while
+    /// something drives the scheduler. The boot listen path already pumps; this
+    /// exposes the same gate for the post-boot dial sites. The default `erl_epmd`
+    /// / `ERL_DIST_PORT` dial is pure Rust I/O and needs no pump.
+    ///
+    /// [`connect`]: Self::connect
+    /// [`connect_via_epmd_module`]: Self::connect_via_epmd_module
+    pub fn dials_via_epmd_module(&self) -> bool {
+        self.uses_custom_epmd_module() && self.erl_dist_port.is_none()
+    }
+
     /// Give the coordinator a [`NativeCallbackHandle`] so it can apply a custom
     /// `epmd_module`'s BEAM callbacks on the VM.
     ///

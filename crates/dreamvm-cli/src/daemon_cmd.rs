@@ -2941,7 +2941,7 @@ async fn run_node(
     // at the daemon boot path, after the dist listener is bound so the node
     // is reachable (peers dialling us can connect during the wait).
     let sync = extract_sync_nodes_config(&args, release_layout.as_ref())?;
-    wait_sync_nodes(&mut node, &sync).await?;
+    wait_sync_nodes(&mut node, &mut scheduler, &sync).await?;
 
     // R5b: post-barrier distributed-application placement.
     //
@@ -6768,7 +6768,39 @@ where
     }
 }
 
-async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result<(), DaemonError> {
+/// Wrap an outbound-dial future in [`pump_scheduler_until`] WHEN the node
+/// resolves peers through a custom `epmd_module`'s BEAM callbacks
+/// ([`DreamNode::dials_via_epmd_module`]); otherwise await it directly.
+///
+/// A custom-`epmd_module` dial applies `address_please/3` / `port_please/2` as
+/// real BEAM processes across the native-callback boundary, and those replies
+/// only land while the scheduler runs. The boot listen path already pumps
+/// around its `node.listen` future; every outbound dial that happens AFTER boot
+/// -- inside the serve loop (`run_until_signal`) or the `sync_nodes` barrier
+/// (`wait_sync_nodes`) -- needs the same wrapper, because the awaiting call site
+/// is itself what would otherwise drive the scheduler, so a bare `.await`
+/// deadlocks (the dial waits on a callback reply that waits on the scheduler
+/// that waits on the dial to return). The default `erl_epmd` / `ERL_DIST_PORT`
+/// dial is pure Rust I/O and takes the unchanged direct-await path (zero
+/// behaviour change). `pump` is [`DreamNode::dials_via_epmd_module`], evaluated
+/// by the caller BEFORE the dial future borrows the node.
+async fn maybe_pump_dial<F: std::future::Future>(
+    pump: bool,
+    scheduler: &mut Scheduler,
+    fut: F,
+) -> F::Output {
+    if pump {
+        pump_scheduler_until(scheduler, fut).await
+    } else {
+        fut.await
+    }
+}
+
+async fn wait_sync_nodes(
+    node: &mut DreamNode,
+    scheduler: &mut Scheduler,
+    sync: &SyncNodesConfig,
+) -> Result<(), DaemonError> {
     use std::time::{Duration, Instant};
 
     // Nothing to do when both lists are empty (the common case).
@@ -6808,7 +6840,11 @@ async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result
     // at this point (the peer may not be up yet). We ignore errors here and
     // rely on the poll loop to observe when connections succeed.
     for peer in sync.mandatory.iter().chain(sync.optional.iter()) {
-        if let Err(e) = node.connect(peer).await {
+        // A custom-`epmd_module` node resolves the peer's port through BEAM
+        // callbacks; pump the scheduler around the dial so those applies resolve
+        // (the barrier runs before the serve loop, so nothing else drives them).
+        let pump = node.dials_via_epmd_module();
+        if let Err(e) = maybe_pump_dial(pump, scheduler, node.connect(peer)).await {
             tracing::debug!(peer = %peer, err = %e, "sync_nodes: initial connect attempt failed (will retry)");
         }
     }
@@ -7725,7 +7761,11 @@ async fn run_until_signal(
     // quietly. An unreachable seed at boot (it is still starting) is expected,
     // not an error -- the sweep heals it.
     if !seeds.is_empty() {
-        let outcome = node.dial_seeds(seeds).await;
+        // Custom-`epmd_module` seeds resolve via BEAM callbacks; pump the
+        // scheduler around the dial (see `maybe_pump_dial`). Default dials await
+        // directly, unchanged.
+        let pump = node.dials_via_epmd_module();
+        let outcome = maybe_pump_dial(pump, scheduler, node.dial_seeds(seeds)).await;
         for name in &outcome.connected {
             daemon_note!("dreamvm daemon: connected to seed {name}");
         }
@@ -7813,7 +7853,7 @@ async fn run_until_signal(
         //     buffered `[noconnect]` send + the monitor flush ride it -- OTP's
         //     "the monitor sets up the connection, then the message rides it"
         //     ordering.
-        drain_beam_connect_requests(node).await;
+        drain_beam_connect_requests(node, scheduler).await;
 
         // 3a. Flush any outbound dist sends accumulated by `bif_send` /
         //     `bif_send_3` for remote pids or `{Name, Node}` targets. The
@@ -7924,15 +7964,20 @@ async fn run_until_signal(
         //    Newly-connected peers are announced; failed dials stay quiet (an
         //    unreachable peer during bring-up retries on the next sweep).
         if Instant::now() >= next_reconnect {
+            // Custom-`epmd_module` re-dials resolve via BEAM callbacks; pump the
+            // scheduler around them (see `maybe_pump_dial`). Default dials await
+            // directly, unchanged.
+            let pump = node.dials_via_epmd_module();
             if !seeds.is_empty() {
-                let outcome = node.dial_seeds(seeds).await;
+                let outcome = maybe_pump_dial(pump, scheduler, node.dial_seeds(seeds)).await;
                 for name in &outcome.connected {
                     daemon_note!("dreamvm daemon: connected to seed {name}");
                 }
             }
             // Reconnect previously-connected non-seed peers (growing backoff
             // per peer, so a permanently-dead one is not re-dialed every sweep).
-            let dropped = node.reconnect_dropped(Instant::now()).await;
+            let dropped =
+                maybe_pump_dial(pump, scheduler, node.reconnect_dropped(Instant::now())).await;
             for name in &dropped.connected {
                 daemon_note!("dreamvm daemon: reconnected to {name}");
             }
@@ -8344,7 +8389,7 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
 
     // BEAM-triggered outbound connect, BEFORE the send/monitor flush (same
     // ordering rationale as run_until_signal).
-    drain_beam_connect_requests(node).await;
+    drain_beam_connect_requests(node, scheduler).await;
 
     // Flush outbound dist work parked by the BIF layer. KEEP this order: the
     // spawn-reply-before-link-exit ordering is load-bearing (see run_until_signal).
@@ -8722,12 +8767,17 @@ fn halt_from_break(code: i32) -> ! {
 ///
 /// OTP source: `lib/kernel/src/net_kernel.erl` `setup/5` (the dial the
 /// `{connect, _, Node}` handle_call drives).
-async fn drain_beam_connect_requests(node: &mut DreamNode) {
+async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Scheduler) {
     for req in dreamvm_bif_erlang::drain_connect_requests() {
         let connected = if node.is_connected(&req.node) {
             true
         } else {
-            match node.connect(&req.node).await {
+            // A custom-`epmd_module` dial resolves the peer via BEAM callbacks;
+            // pump the scheduler around it (see `maybe_pump_dial`). This drain
+            // runs inside the serve loop, whose per-iteration batch is NOT running
+            // during this await, so a bare custom-epmd `.await` would deadlock.
+            let pump = node.dials_via_epmd_module();
+            match maybe_pump_dial(pump, scheduler, node.connect(&req.node)).await {
                 Ok(()) => {
                     daemon_note!("dreamvm daemon: BEAM-triggered connect to {}", req.node);
                     true
@@ -12956,9 +13006,13 @@ mod tests {
         let at = Arc::new(dreamvm_atom_table::AtomTable::default());
         let mut node = dreamvm_node::DreamNode::start("test@localhost", "cookie", at)
             .expect("DreamNode::start");
+        let mut scheduler = dreamvm_sched::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
 
         let sync = dreamvm_config::SyncNodesConfig::default();
-        let result = wait_sync_nodes(&mut node, &sync).await;
+        let result = wait_sync_nodes(&mut node, &mut scheduler, &sync).await;
         assert!(
             result.is_ok(),
             "wait_sync_nodes must return Ok(()) when both lists are empty"
@@ -12975,10 +13029,14 @@ mod tests {
         let at = Arc::new(dreamvm_atom_table::AtomTable::default());
         let mut node = dreamvm_node::DreamNode::start("test2@localhost", "cookie", at)
             .expect("DreamNode::start");
+        let mut scheduler = dreamvm_sched::Scheduler::new(
+            dreamvm_atom_table::AtomTable::default(),
+            dreamvm_bif_erlang::BifTable::new(),
+        );
 
         let sync = dreamvm_config::SyncNodesConfig::default();
         let start = Instant::now();
-        let result = wait_sync_nodes(&mut node, &sync).await;
+        let result = wait_sync_nodes(&mut node, &mut scheduler, &sync).await;
         let elapsed = start.elapsed();
 
         assert!(result.is_ok(), "must return Ok for empty config");
@@ -12986,6 +13044,167 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "empty sync_nodes must return in <100 ms (no sleep), took {elapsed:?}"
         );
+    }
+
+    /// A custom-`epmd_module` node dials a mandatory peer THROUGH the daemon's
+    /// `wait_sync_nodes` barrier -- a POST-boot outbound dial -- and connects with
+    /// NO `epmd` contacted. This is the regression guard for the serve-loop /
+    /// sync-barrier pump wiring: `wait_sync_nodes` resolves the peer's port by
+    /// applying `address_please/3` + `port_please/2` on the VM across the
+    /// native-callback boundary, and those replies only land while the scheduler
+    /// is pumped. Before the fix nothing drove the scheduler during the barrier's
+    /// `node.connect`, so the dial deadlocked and the barrier timed out with
+    /// `mandatory_nodes_down`. With `maybe_pump_dial` wrapping the dial it
+    /// resolves and the barrier returns `Ok`.
+    ///
+    /// The nodes carry a BOGUS `epmd` address (`127.0.0.1:1`, nothing listening);
+    /// any stray `epmd` dial would fail against it, so a clean connect is the
+    /// proof `epmd` was bypassed. Mirrors the node crate's
+    /// `custom_epmd_module_dispatch` fixture but drives the ACTUAL daemon
+    /// `wait_sync_nodes` code path rather than a hand-rolled pump.
+    ///
+    /// Skips when the pinned `erlc` is absent (matches the repo's erlc-gated
+    /// tests). `multi_thread` flavor is required: the pump uses `block_in_place`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wait_sync_nodes_dials_custom_epmd_peer_through_barrier() {
+        use std::net::SocketAddr;
+        use std::path::{Path, PathBuf};
+        use std::process::Command;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use dreamvm_atom_table::AtomTable;
+        use dreamvm_bif_erlang::BifTable;
+        use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+        use dreamvm_node::DreamNode;
+        use dreamvm_sched::Scheduler;
+
+        // Slot-3-distinct port + node names so a parallel run of the node crate's
+        // custom-epmd fixture (base 47810) never collides on the bind port.
+        const PORT: u16 = 47895;
+        const COOKIE: &str = "serve_loop_epmd_cookie";
+        const BOGUS_EPMD: SocketAddr =
+            SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
+
+        fn erlc_path() -> Option<PathBuf> {
+            let home = std::env::var_os("HOME")?;
+            let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+            erlc.is_file().then_some(erlc)
+        }
+
+        let Some(erlc) = erlc_path() else {
+            eprintln!("skip: pinned erlc not installed");
+            return;
+        };
+
+        // A fixed-port `my_epmd`: listen binds PORT, register_node demands the
+        // exact bound port (proving the real port is passed) and assigns creation
+        // 42, address_please returns the IP, port_please returns PORT.
+        let src = format!(
+            "-module(my_epmd).
+-export([start_link/0, listen_port_please/2, register_node/3, address_please/3, port_please/2]).
+start_link() -> ignore.
+listen_port_please(_Name, _Host) -> {{ok, {PORT}}}.
+register_node(_Name, {PORT}, _Family) -> {{ok, 42}};
+register_node(_Name, _OtherPort, _Family) -> {{error, wrong_port}}.
+address_please(_Name, _Host, _Family) -> {{ok, {{127,0,0,1}}}}.
+port_please(_Name, _Ip) -> {{port, {PORT}, 6}}.
+"
+        );
+
+        let dir = {
+            let mut p = std::env::temp_dir();
+            p.push(format!(
+                "dreamvm-serve-epmd-{}-{:?}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&p).expect("mkdir");
+            p
+        };
+
+        // Compile my_epmd.beam with the pinned erlc.
+        let erl = dir.join("my_epmd.erl");
+        std::fs::write(&erl, &src).expect("write .erl");
+        let status = Command::new(&erlc)
+            .arg("-o")
+            .arg(&dir)
+            .arg(&erl)
+            .status()
+            .expect("spawn erlc");
+        assert!(status.success(), "erlc failed for my_epmd");
+        let beam = std::fs::read(dir.join("my_epmd.beam")).expect("read .beam");
+
+        struct TableLowerer<'a>(&'a AtomTable);
+        impl AtomLowerer for TableLowerer<'_> {
+            fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+                self.0.intern(atom.as_str()).expect("atom table cap")
+            }
+        }
+
+        let build_scheduler = |beam: &[u8]| -> Scheduler {
+            let mut sched = Scheduler::new(AtomTable::default(), BifTable::new());
+            let repr = dreamvm_loader::parse_beam(beam).expect("parse .beam");
+            let lowered: DreamModule =
+                lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+            sched.register_module(Arc::new(lowered));
+            sched
+        };
+
+        let build_node = |name: &str, sched: &Scheduler| -> DreamNode {
+            DreamNode::with_epmd(name, COOKIE, sched.arc_atom_table(), BOGUS_EPMD)
+                .expect("valid node")
+                .with_visibility(true)
+                .with_epmd_module(Some("my_epmd"))
+                .with_native_callback_handle(sched.native_callback_handle())
+        };
+
+        let mut sched_a = build_scheduler(&beam);
+        let mut sched_b = build_scheduler(&beam);
+        let mut node_a = build_node("sa3@127.0.0.1", &sched_a);
+        let mut node_b = build_node("sb3@127.0.0.1", &sched_b);
+
+        // A listens (boot path -- pumped, the working example we mirror).
+        let bound = pump_scheduler_until(
+            &mut sched_a,
+            node_a.listen(SocketAddr::from(([127, 0, 0, 1], 0))),
+        )
+        .await
+        .expect("A.listen via my_epmd");
+        assert_eq!(bound, PORT, "listen_port_please must fix the bind port");
+
+        // B dials A THROUGH the daemon barrier: A is a mandatory sync peer. The
+        // barrier's outbound `node.connect` now pumps sched_b so the custom-epmd
+        // callbacks resolve. A accepts the inbound handshake concurrently (inbound
+        // needs no pump). Without the pump wiring this join would time out.
+        let sync = dreamvm_config::SyncNodesConfig {
+            mandatory: vec!["sa3@127.0.0.1".to_owned()],
+            optional: Vec::new(),
+            timeout_ms: Some(10_000),
+        };
+        let (b_res, a_acc) = tokio::join!(
+            wait_sync_nodes(&mut node_b, &mut sched_b, &sync),
+            node_a.accept_loop(Some(1), Some(Duration::from_secs(10))),
+        );
+
+        b_res.expect("wait_sync_nodes must connect B to the mandatory custom-epmd peer");
+        let accepted = a_acc.expect("A.accept_loop");
+        assert_eq!(
+            accepted,
+            vec!["sb3@127.0.0.1".to_owned()],
+            "A must accept B's inbound dial routed through the barrier"
+        );
+        assert!(
+            node_b
+                .nodes_connected()
+                .contains(&"sa3@127.0.0.1".to_owned()),
+            "B's pool must hold the mandatory peer after the barrier returns"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- reopen_stderr_log_fd ---------------------------------------------------
