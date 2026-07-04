@@ -141,6 +141,16 @@ fn term_heap_words(term: &Term) -> usize {
             // Resource: opaque handle; no heap decomposition.
             ReprView::Resource(_) => {}
 
+            // Native record instance: 2 header words (thing_word +
+            // record_definition, `RECORD_INST_SIZE(0)`) + one value word per
+            // field, then recurse into the field values (OTP `erl_record.h`).
+            ReprView::NativeRecord(rec) => {
+                words += 2 + rec.fields.len();
+                for (_, v) in &rec.fields {
+                    stack.push(v);
+                }
+            }
+
             // Internal sentinels: never stored in the persistent-term table.
             ReprView::NonValue | ReprView::MatchContext(_) => {}
         }

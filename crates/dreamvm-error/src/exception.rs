@@ -441,6 +441,36 @@ impl Exception {
         Self::error_with_code(value, 20)
     }
 
+    /// `error:{badfield, FValue}` -- a native-record (OTP 29 typed records)
+    /// create/update/access named a field the record does not have. `fvalue`
+    /// is the OTP `{{Module, Name}, Field}` shape.
+    ///
+    /// OTP: `EXC_BADFIELD` (index 21); `error.h` line 172.
+    pub fn badfield_no_interner(fvalue: Term) -> Self {
+        use std::sync::OnceLock;
+        static BADFIELD_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = BADFIELD_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"badfield").expect("valid ASCII atom"))
+            .clone();
+        let value = Term::tuple(vec![dreamvm_term::Term::atom(atom), fvalue]);
+        Self::error_with_code(value, 21)
+    }
+
+    /// `error:{novalue, FValue}` -- a native-record creation left a mandatory
+    /// field (one with no default) unset. `fvalue` is the OTP
+    /// `{{Module, Name}, Field}` shape.
+    ///
+    /// OTP: `EXC_NOVALUE` (index 22); `error.h` line 174.
+    pub fn novalue_no_interner(fvalue: Term) -> Self {
+        use std::sync::OnceLock;
+        static NOVALUE_ATOM: OnceLock<erly_symbols::Atom> = OnceLock::new();
+        let atom = NOVALUE_ATOM
+            .get_or_init(|| erly_symbols::Atom::from_utf8(b"novalue").expect("valid ASCII atom"))
+            .clone();
+        let value = Term::tuple(vec![dreamvm_term::Term::atom(atom), fvalue]);
+        Self::error_with_code(value, 22)
+    }
+
     /// `error:function_clause` -- no function clause matched the arguments.
     ///
     /// Interner-free variant used by the `func_info` dispatch arm in

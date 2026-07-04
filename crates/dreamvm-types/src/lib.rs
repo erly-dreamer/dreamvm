@@ -223,6 +223,11 @@ pub fn classify(term: &Term) -> Type {
         // A binary match context is an internal interpreter value, never a
         // BEAM value the type lattice classifies. Map to None.
         ReprView::MatchContext(_) => Type::None,
+        // A native record (OTP 29 typed records) has no dedicated lattice type;
+        // classify as `Any` so JIT type inference makes no assumptions about it
+        // and the record opcodes fall to the interpreter (the JIT deopts on
+        // record-bearing functions). Correctness over precision.
+        ReprView::NativeRecord(_) => Type::Any,
     }
 }
 

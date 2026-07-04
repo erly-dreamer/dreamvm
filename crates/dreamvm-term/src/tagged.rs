@@ -255,6 +255,13 @@ pub(crate) enum Boxed {
     BitBinary(BitBinary),
     /// An internal binary match context (transient interpreter value).
     MatchContext(BinaryMatchContext),
+    /// A native-record instance (OTP 29 typed records, opcodes 186-191).
+    /// BOXED behind a `Box` -- like `Fun`/`MagicRef`, native records are a COLD,
+    /// larger payload (`NativeRecord` carries a `Vec` of field pairs) that must
+    /// not inflate every common boxed alloc. The interior field VALUES are GC-
+    /// traced interior `Term` slots (see `visit_boxed_interior_slots` /
+    /// `deep_copy_boxed`).
+    NativeRecord(Box<crate::term::NativeRecord>),
 }
 
 /// A list cons cell: head (CAR) and tail (CDR). 16 bytes, 8-aligned.
@@ -1020,6 +1027,16 @@ fn deep_copy_boxed(b: &Boxed) -> Boxed {
             }
             Boxed::Fun(c2)
         }
+        // A native record's field VALUES are interior slots -- deep-copy each so
+        // any interior cons/box lands in the dest arena (like `Tuple`/`Fun`).
+        // The field-name atoms are immediates.
+        Boxed::NativeRecord(rec) => {
+            let mut r2 = rec.clone();
+            for (_, v) in r2.fields.iter_mut() {
+                *v = Term::from_raw_word(deep_copy_word(v.raw_word()));
+            }
+            Boxed::NativeRecord(r2)
+        }
         // HamtMap interiors are off-heap `Box`-RAII (C1.6, section 9.9.2); a
         // clone shares them, which is sound across the boundary.
         Boxed::HamtMap(hamt) => Boxed::HamtMap(hamt.clone()),
@@ -1049,6 +1066,7 @@ fn clone_boxed(b: &Boxed) -> Boxed {
         Boxed::Binary(bytes) => Boxed::Binary(bytes.clone()),
         Boxed::BitBinary(bb) => Boxed::BitBinary(bb.clone()),
         Boxed::MatchContext(c) => Boxed::MatchContext(c.clone()),
+        Boxed::NativeRecord(rec) => Boxed::NativeRecord(rec.clone()),
     }
 }
 
@@ -1093,6 +1111,7 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
                 // ^ `&Arc<[u8]>` coerces to `&[u8]` (Deref) -- read sites unchanged.
                 Boxed::BitBinary(bb) => ReprView::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprView::MatchContext(c),
+                Boxed::NativeRecord(rec) => ReprView::NativeRecord(rec),
             }
         }
     }
@@ -1164,6 +1183,9 @@ pub(crate) fn contains_poison_word(t: &Term) -> bool {
                         }
                     }
                     Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
+                    Boxed::NativeRecord(rec) => {
+                        work.extend(rec.fields.iter().map(|(_, v)| v.raw_word()))
+                    }
                     // HamtMap interiors are off-heap Box-RAII; never arena-resident.
                     _ => {}
                 }
@@ -1213,6 +1235,9 @@ pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, u
                         }
                     }
                     Boxed::Fun(c) => work.extend(c.env.iter().map(Term::raw_word)),
+                    Boxed::NativeRecord(rec) => {
+                        work.extend(rec.fields.iter().map(|(_, v)| v.raw_word()))
+                    }
                     _ => {}
                 }
             }
@@ -1323,6 +1348,7 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
                 Boxed::Binary(bytes) => ReprViewMut::Binary(bytes),
                 Boxed::BitBinary(bb) => ReprViewMut::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprViewMut::MatchContext(c),
+                Boxed::NativeRecord(rec) => ReprViewMut::NativeRecord(rec),
             }
         }
     }
@@ -1371,6 +1397,7 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
                 Boxed::Binary(bytes) => ReprOwned::Binary(bytes.to_vec()),
                 Boxed::BitBinary(bb) => ReprOwned::BitBinary(bb),
                 Boxed::MatchContext(c) => ReprOwned::MatchContext(c),
+                Boxed::NativeRecord(rec) => ReprOwned::NativeRecord(*rec),
             }
         }
     }

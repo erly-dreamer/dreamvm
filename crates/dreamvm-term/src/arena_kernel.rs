@@ -221,6 +221,14 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
                 visit(e);
             }
         }
+        // A native record's field VALUES are interior `Term` slots (like a
+        // tuple's elements); the field-name atoms are immediates. The moving
+        // collector evacuates any interior cons and rewrites the value slot.
+        Boxed::NativeRecord(rec) => {
+            for (_, v) in rec.fields.iter_mut() {
+                visit(v);
+            }
+        }
         // HamtMap interiors are off-heap `Box`-RAII (design section 9.9.2), never
         // arena-resident, so there is NOTHING to evacuate: the arm is a no-op and
         // -- decisively -- it NEVER calls `visit`, so it never rewrites an

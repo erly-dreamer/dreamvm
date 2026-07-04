@@ -108,6 +108,8 @@ pub enum ReprView<'a> {
     NonValue,
     /// An internal binary match context (`Repr::MatchContext`), borrowed.
     MatchContext(&'a BinaryMatchContext),
+    /// A native-record instance (OTP 29 typed records), borrowed.
+    NativeRecord(&'a crate::term::NativeRecord),
 }
 
 /// A mutably-borrowed projection of a [`Term`]'s representation.
@@ -162,6 +164,8 @@ pub enum ReprViewMut<'a> {
     NonValue,
     /// An internal binary match context (`Repr::MatchContext`), mutably borrowed.
     MatchContext(&'a mut BinaryMatchContext),
+    /// A native-record instance (OTP 29 typed records), mutably borrowed.
+    NativeRecord(&'a mut crate::term::NativeRecord),
 }
 
 /// An owned, by-value projection of a [`Term`]'s representation.
@@ -209,6 +213,8 @@ pub enum ReprOwned {
     NonValue,
     /// An internal binary match context (`Repr::MatchContext`), owned.
     MatchContext(BinaryMatchContext),
+    /// A native-record instance (OTP 29 typed records), owned.
+    NativeRecord(crate::term::NativeRecord),
 }
 
 impl Term {
@@ -273,6 +279,7 @@ impl Term {
             ReprOwned::BitBinary(bb) => Term::from_boxed(Boxed::BitBinary(bb)),
             ReprOwned::NonValue => Term::NON_VALUE,
             ReprOwned::MatchContext(c) => Term::from_boxed(Boxed::MatchContext(c)),
+            ReprOwned::NativeRecord(rec) => Term::from_boxed(Boxed::NativeRecord(Box::new(rec))),
         }
     }
 
@@ -401,6 +408,14 @@ impl Term {
             ReprView::Binary(b) => bytes_words(b.len() as u64),
             ReprView::BitBinary(bb) => bytes_words(bb.bit_len().div_ceil(8)),
             ReprView::Resource(_) => 3,
+            // OTP native-record instance: `RECORD_INST_SIZE(FieldCount)` =
+            // 2 header words (thing_word + record_definition) + one value word
+            // per field, plus the transitive size of each field value
+            // (`erl_record.h`).
+            ReprView::NativeRecord(rec) => {
+                let body: u64 = rec.fields.iter().map(|(_, v)| v.heap_word_size()).sum();
+                2 + rec.fields.len() as u64 + body
+            }
             // Internal transient terms (in-progress bs_match contexts, the
             // NON_VALUE sentinel): not user-observable; never reach flat_size.
             ReprView::NonValue | ReprView::MatchContext(_) => 0,
@@ -577,6 +592,7 @@ mod tests {
             ReprView::BitBinary(_) => "bitbinary",
             ReprView::NonValue => "nonvalue",
             ReprView::MatchContext(_) => "matchcontext",
+            ReprView::NativeRecord(_) => "nativerecord",
         }
     }
 
@@ -600,6 +616,7 @@ mod tests {
             ReprOwned::BitBinary(_) => "bitbinary",
             ReprOwned::NonValue => "nonvalue",
             ReprOwned::MatchContext(_) => "matchcontext",
+            ReprOwned::NativeRecord(_) => "nativerecord",
         }
     }
 }

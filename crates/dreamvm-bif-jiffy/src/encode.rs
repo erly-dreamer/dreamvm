@@ -89,6 +89,7 @@ impl Encoder<'_> {
             | ReprOwned::Pid(_)
             | ReprOwned::Fun(_)
             | ReprOwned::BitBinary(_)
+            | ReprOwned::NativeRecord(_)
             | ReprOwned::NonValue
             | ReprOwned::MatchContext(_)) => {
                 return Err(jiffy_error::invalid_ejson(Term::from_repr_owned(other)));

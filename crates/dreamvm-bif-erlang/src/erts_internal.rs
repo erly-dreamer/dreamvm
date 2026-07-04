@@ -908,6 +908,12 @@ pub fn bif_erts_internal_term_type(term: Term) -> Result<Term, Exception> {
         },
         ReprView::Port(_) => "port",
         ReprView::Ref(_) => "reference",
+        // Native record (OTP 29 typed records): OTP's `erts_internal:term_type/1`
+        // (`erl_map.c` `erts_internal_term_type_1`) has no classification for the
+        // RECORD subtag in the pinned build -- it is an internal debug BIF never
+        // applied to records. Return an honest `badarg` rather than fabricate a
+        // type atom OTP does not define.
+        ReprView::NativeRecord(_) => return Err(Exception::badarg_no_interner()),
         // Internal sentinels: not valid BEAM terms, should never reach here.
         ReprView::NonValue | ReprView::MatchContext(_) => {
             // Sentinel: guard against impossible states rather than silently

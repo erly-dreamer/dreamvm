@@ -549,6 +549,16 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
         ReprView::MatchContext(_) => Err(EtfError::UnsupportedTermShape {
             reason: "binary match context must never be serialised",
         }),
+
+        // Native records (OTP 29 typed records). OTP encodes these with the
+        // `RECORD_EXT` tag (external.c:4002), carrying the definition + field
+        // values. DREAM's interpreter path constructs and reads native records
+        // faithfully, but the RECORD_EXT wire format (definition hashing +
+        // staging) is not yet implemented, so encoding is an HONEST error
+        // rather than wrong bytes. Tracked in docs/crates/dreamvm-interp.md.
+        ReprView::NativeRecord(_) => Err(EtfError::UnsupportedTermShape {
+            reason: "native-record ETF (RECORD_EXT) encoding is not yet implemented",
+        }),
     }
 }
 

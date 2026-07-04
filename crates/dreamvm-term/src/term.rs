@@ -405,6 +405,49 @@ pub struct FunClosure {
     pub creator: Option<Pid>,
 }
 
+/// A native-record instance (OTP 29 typed records, opcodes 186-191).
+///
+/// OTP's runtime native record (`erts/emulator/beam/erl_record.h`
+/// `ErtsRecordInstance`) is a boxed term with a `RECORD` header tag holding a
+/// pointer to a per-module `ErtsRecordDefinition` plus the field values. DREAM
+/// stores a **self-describing** instance: the module + name + export flag +
+/// the field values paired with their field-name atoms, all inline. That means
+/// every observation *except construction* -- field read, update-copy, pattern
+/// match, `is_record`, accessibility -- answers from the instance alone with no
+/// registry lookup (OTP reaches the definition through the instance's
+/// `record_definition` pointer for the same reads; DREAM inlines the small
+/// slice of the definition each read needs). Only `put_record` *creation*
+/// (`Src == nil`) consults the per-VM record-definition registry, for the full
+/// field set / defaults / mandatory-field (`novalue`) semantics.
+///
+/// Fields are stored in the record's canonical (atom-index-sorted) key order,
+/// matching OTP's `ErtsRecordDefinition::keys` ordering, so a linear field scan
+/// mirrors `erl_get_record_elements` / `erl_get_record_field`.
+///
+/// GC: the `value` half of each field pair is an interior `Term` slot the
+/// moving collector must trace (see `arena_kernel::visit_boxed_interior_slots`
+/// and `tagged::deep_copy_boxed`). The `field` atoms are immediates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NativeRecord {
+    /// The module that defines this record.
+    pub module: AtomIndex,
+    /// The record name.
+    pub name: AtomIndex,
+    /// Whether the record is exported (`-export_record`), i.e. accessible from
+    /// other modules. Read by `is_record_accessible` and cross-module reads.
+    pub is_exported: bool,
+    /// Field values in canonical (atom-sorted) key order, each paired with its
+    /// field-name atom. The `Term` half is a GC-traced interior slot.
+    pub fields: Vec<(AtomIndex, Term)>,
+}
+
+impl NativeRecord {
+    /// The value of `field`, if present. Linear scan (records are small).
+    pub fn field(&self, field: &AtomIndex) -> Option<&Term> {
+        self.fields.iter().find(|(k, _)| k == field).map(|(_, v)| v)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Repr (deleted as storage -- narrow-Term N3 step 4)
 // ---------------------------------------------------------------------------
@@ -973,6 +1016,30 @@ impl Term {
     #[inline]
     pub fn is_fun(&self) -> bool {
         matches!(self.view(), ReprView::Fun(_))
+    }
+
+    /// Construct a native-record instance `Term` (OTP 29 typed records).
+    ///
+    /// `fields` must be in the record's canonical (atom-sorted) key order, each
+    /// paired with its field-name atom -- the same order the definition's
+    /// `keys` array uses, so field reads / `get_record_elements` scan linearly.
+    pub fn native_record(record: NativeRecord) -> Term {
+        Term::from_boxed(Boxed::NativeRecord(Box::new(record)))
+    }
+
+    /// Borrow this term as a native record, or `None` for any other shape.
+    #[inline]
+    pub fn as_native_record(&self) -> Option<&NativeRecord> {
+        match self.view() {
+            ReprView::NativeRecord(rec) => Some(rec),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` iff this term is a native record (`erlang:is_record/1`).
+    #[inline]
+    pub fn is_native_record(&self) -> bool {
+        matches!(self.view(), ReprView::NativeRecord(_))
     }
 
     /// Construct the empty-list (`[]`) `Term`.
@@ -1677,6 +1744,13 @@ fn debug_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         ReprView::MatchContext(c) => {
             write!(f, "MatchContext(pos={}/{})", c.bit_pos(), c.bit_len())
         }
+        ReprView::NativeRecord(rec) => write!(
+            f,
+            "NativeRecord({:?}:{:?}/{})",
+            rec.module.atom(),
+            rec.name.atom(),
+            rec.fields.len()
+        ),
     }
 }
 
@@ -2009,6 +2083,28 @@ fn display_term(t: &Term, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Internal binary-match cursor; never a user-visible term. Printed in
         // a distinct form for debugging, like NonValue.
         ReprView::MatchContext(c) => write!(f, "#MatchContext<{}/{}>", c.bit_pos(), c.bit_len()),
+
+        // --- native record (OTP 29 typed records) ---
+        // OTP source: `erts/emulator/beam/erl_printf_term.c` RECORD_DEF case:
+        // `#Module:Name{key1=val1, key2=val2, ...}` with fields in the
+        // definition's atom-sorted key order -- exactly the order DREAM's
+        // instance stores them.
+        ReprView::NativeRecord(rec) => {
+            write!(f, "#")?;
+            display_atom(rec.module.atom().as_str(), f)?;
+            write!(f, ":")?;
+            display_atom(rec.name.atom().as_str(), f)?;
+            write!(f, "{{")?;
+            for (i, (k, v)) in rec.fields.iter().enumerate() {
+                if i > 0 {
+                    write!(f, ",")?;
+                }
+                display_atom(k.atom().as_str(), f)?;
+                write!(f, " = ")?;
+                display_term(v, f)?;
+            }
+            write!(f, "}}")
+        }
     }
 }
 
@@ -3301,13 +3397,20 @@ fn term_rank(repr: ReprView<'_>) -> u8 {
         ReprView::Resource(_) => 2,
         ReprView::Pid(_) => 5,
         ReprView::Tuple(_) => 6,
-        ReprView::Map(_) | ReprView::HamtMap(_) => 7,
-        ReprView::Nil => 8,
-        ReprView::Cons(_, _) => 9,
-        // A whole-byte binary and a sub-byte bitstring share rank 10: OTP
+        // Native records sort AFTER tuples and BEFORE maps. OTP's cross-type
+        // fallthrough is `j = b_tag - a_tag` over `tag_val_def` (`utils.c`
+        // ~2459), and the `_DEF` constants (`erl_term.h:1442-1446`) place
+        // `RECORD_DEF (0x04)` between `TUPLE_DEF (0x05)` and `MAP_DEF (0x03)`
+        // -- and a SMALLER `_DEF` sorts LARGER under that subtraction, so the
+        // term order is tuple < record < map.
+        ReprView::NativeRecord(_) => 7,
+        ReprView::Map(_) | ReprView::HamtMap(_) => 8,
+        ReprView::Nil => 9,
+        ReprView::Cons(_, _) => 10,
+        // A whole-byte binary and a sub-byte bitstring share the top rank: OTP
         // gives both the `BITSTRING_DEF` tag and compares them by bits then
         // bit length (`utils.c` `compare_terms`, line ~2322).
-        ReprView::Binary(_) | ReprView::BitBinary(_) => 10,
+        ReprView::Binary(_) | ReprView::BitBinary(_) => 11,
         // NonValue is not a BEAM term and has no rank. The dispatch loop gates
         // on is_non_value() before invoking any comparison; reaching here is
         // a bug in the calling code.
@@ -3469,6 +3572,13 @@ impl PartialEq for Term {
             // works in the dispatch loop. NonValue != any valid BEAM term
             // (cross-type wildcard below handles those cases).
             (ReprView::NonValue, ReprView::NonValue) => true,
+            // Native record `=:=`: same module + name + field values (in the
+            // canonical key order both instances store). The field-name atoms
+            // are equal by construction when module+name match, but comparing
+            // the `(atom, value)` pairs directly is total and cheap.
+            (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => {
+                a.module == b.module && a.name == b.name && a.fields == b.fields
+            }
             // Cross-type (different discriminants): never equal.
             _ => false,
         }
@@ -3673,6 +3783,22 @@ impl Ord for Term {
                     }
                 }
             }
+            // Native record within-rank comparison. OTP (`utils.c` ~1878)
+            // compares module, then name, then is_exported, then the field
+            // keys, then the field values. DREAM's instance stores fields in
+            // canonical key order, so a lexicographic compare of module, name,
+            // is_exported, then the `(key, value)` field pairs is order-
+            // consistent and total. NOTE: the atom sub-order here is DREAM's
+            // `AtomIndex` order (index-based), not OTP's name-based
+            // `erts_cmp_atoms`; this only affects record-vs-record ordering
+            // (never same-record equality, which stays byte-faithful), an edge
+            // not exercised by pure-BEAM record semantics.
+            (ReprView::NativeRecord(a), ReprView::NativeRecord(b)) => a
+                .module
+                .cmp(&b.module)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.is_exported.cmp(&b.is_exported))
+                .then_with(|| a.fields.cmp(&b.fields)),
             (ReprView::Binary(a), ReprView::Binary(b)) => compare_binaries(a, b),
             // Bitstring ordering: compare significant bits MSB-first up to the
             // shorter length, then by bit length. A whole-byte binary and a
@@ -3926,6 +4052,19 @@ impl Hash for Term {
             // because no two match contexts are ever compared for equality.
             ReprView::MatchContext(_) => {
                 254u8.hash(state);
+            }
+            // Native record: discriminant 14u8 + module + name + is_exported +
+            // the ordered field (key, value) pairs. Consistent with the `=:=`
+            // arm, which compares exactly module + name + fields.
+            ReprView::NativeRecord(rec) => {
+                14u8.hash(state);
+                rec.module.hash(state);
+                rec.name.hash(state);
+                rec.is_exported.hash(state);
+                for (k, v) in &rec.fields {
+                    k.hash(state);
+                    v.hash(state);
+                }
             }
         }
     }

@@ -230,6 +230,8 @@ pub fn dream_to_etf_group(term: &Term) -> Result<EtfTerm, PgBifError> {
         // the same shaped error as the other not-yet-encoded shapes until
         // chunk 5 lands.
         ReprView::BitBinary(_) => Err(PgBifError::UnsupportedGroupShape("BitBinary")),
+        // Native records (OTP 29 typed records) are not `pg`-group-encodable.
+        ReprView::NativeRecord(_) => Err(PgBifError::UnsupportedGroupShape("NativeRecord")),
     }
 }
 

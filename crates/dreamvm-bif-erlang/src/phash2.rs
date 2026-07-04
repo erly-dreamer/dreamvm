@@ -705,6 +705,26 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
             h.uint32_hash((ptr & 0xFFFF_FFFF) as u32, HCONST);
             h.uint32_hash((ptr >> 32) as u32, HCONST_14);
         }
+        ReprOwned::NativeRecord(rec) => {
+            // Native records (OTP 29 typed records). OTP's `make_hash2`
+            // RECORD_DEF case folds in the record definition's `phash2` hash;
+            // DREAM does not yet compute that definition hash, so this is a
+            // DETERMINISTIC-but-not-OTP-wire-faithful hash over the module,
+            // name, field names, and field values. Consistent with `Term`'s
+            // `Hash`/`Eq` (same components), so a `HashMap` keyed on a record
+            // behaves correctly WITHIN DREAM; it just will not byte-match OTP's
+            // `phash2` for a native record. Documented in
+            // docs/crates/dreamvm-interp.md.
+            h.uint32_hash(atom_hash(rec.module.atom().as_bytes()), HCONST_3);
+            h.uint32_hash(atom_hash(rec.name.atom().as_bytes()), HCONST_9);
+            h.uint32_hash(rec.fields.len() as u32, HCONST_9);
+            for (k, _) in &rec.fields {
+                h.uint32_hash(atom_hash(k.atom().as_bytes()), HCONST_3);
+            }
+            for (_, v) in rec.fields.into_iter().rev() {
+                stack.push(Work::Term(v));
+            }
+        }
         ReprOwned::NonValue | ReprOwned::MatchContext(_) => {
             // NON_VALUE and a binary match context are internal sentinels,
             // never user terms; if one reaches here it is a dispatch bug. Hash
@@ -1151,6 +1171,22 @@ fn make_hash_one(h: &mut LegacyHasher, stack: &mut Vec<LegacyWork>, term: Term) 
             let ptr = r.as_ptr() as usize as u64;
             h.uint32_hash_step((ptr & 0xffff_ffff) as u32, FUNNY_NUMBER5);
             h.uint32_hash_step((ptr >> 32) as u32, FUNNY_NUMBER6);
+        }
+        ReprOwned::NativeRecord(rec) => {
+            // Native records (OTP 29 typed records) -- legacy `make_hash`.
+            // Deterministic-but-not-OTP-faithful, consistent with the `phash2`
+            // record arm and `Term`'s `Hash`/`Eq`. See that arm's note.
+            let mod_av = atom_hash(rec.module.atom().as_bytes());
+            h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(mod_av);
+            let name_av = atom_hash(rec.name.atom().as_bytes());
+            h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(name_av);
+            for (k, _) in &rec.fields {
+                let kav = atom_hash(k.atom().as_bytes());
+                h.hash = h.hash.wrapping_mul(FUNNY_NUMBER1).wrapping_add(kav);
+            }
+            for (_, v) in rec.fields.into_iter().rev() {
+                stack.push(LegacyWork::Term(v));
+            }
         }
         ReprOwned::NonValue | ReprOwned::MatchContext(_) => {
             // Internal sentinels, never user terms. Hash deterministically
