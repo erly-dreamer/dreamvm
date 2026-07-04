@@ -981,6 +981,37 @@ mod tests {
         }
     }
 
+    /// `{compressed, <atom>}` (e.g. `{compressed, zstd}`) is `badarg`, matching
+    /// OTP 29. OTP does NOT support a zstd-compressed external term format: the
+    /// external term format's only compression tag is COMPRESSED (80), which is
+    /// always zlib. `parse_t2b_opts` accepts `{compressed, L}` only when
+    /// `is_small(tp[2])` and `0 <= L < 10`; any non-small second element (an
+    /// atom) falls through to `return 0 /* badarg */`
+    /// (`erts/emulator/beam/external.c:1516-1519`, then `:1533-1534`). The
+    /// `zstd` atom that appears in `erlang:system_info(embedded_3pps)` merely
+    /// reports that the zstd *library* is linked into the emulator; it is not a
+    /// term_to_binary format.
+    ///
+    /// Live oracle (OTP 29.0.1): `term_to_binary(lists:seq(1,1000),
+    /// [{compressed,zstd}])` => `error:badarg` (also `zstd`, `{zstd,3}`,
+    /// `{compressed,{zstd,3}}` -- all badarg). DREAM must reject it too, and
+    /// must NOT invent a non-portable zstd wire framing that no other BEAM node
+    /// could decode. This guards that parity.
+    #[test]
+    fn t2b_2_compressed_zstd_is_badarg_like_otp() {
+        let term = atom("x");
+        for opts in [
+            list(vec![tuple(vec![atom("compressed"), atom("zstd")])]),
+            list(vec![atom("zstd")]),
+            list(vec![tuple(vec![atom("zstd"), Term::from(3i64)])]),
+        ] {
+            assert!(
+                bif_term_to_binary_2_inner(term.clone(), opts).is_err(),
+                "zstd compression is not an OTP 29 term_to_binary option; must be badarg"
+            );
+        }
+    }
+
     #[test]
     fn term_to_binary_2_badarg_carries_erl_erts_error_info() {
         let term = atom("foo");
