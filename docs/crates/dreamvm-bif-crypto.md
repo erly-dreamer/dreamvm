@@ -992,21 +992,6 @@ with the crate (ADR 0005).
   absence IS the parity outcome**, and no PKCS#12 BIF is added. (If a `.p12`
   import path ever becomes a DREAM-only value-add, it belongs in the v0.9
   DREAM-beyond-BEAM bucket with its own ADR, not the v0.7 parity program.)
-- **`public_key:der_encode('Certificate'|'OTPCertificate', _)` re-encode
-  round-trip.** Still deferred. The decode side (`decode_cert`) renders the
-  validity times as the original ASN.1 time charlist and the extensions as raw
-  `extnValue` DER -- byte-faithful for *reading*, but the hand-coded raw-DER walk
-  does not retain enough structure to re-serialise a `#'Certificate'{}` /
-  `#'OTPCertificate'{}` record back to byte-exact DER, so `der_encode` of a
-  decoded cert raises `notsup` rather than emit bytes that might not round-trip.
-  A byte-exact round-trip needs a non-lossy cert decoder (preserve every TLV's
-  exact encoding, incl. the AlgorithmIdentifier open-type params and the DER
-  string sub-types) paired with a faithful encoder -- a substantial decoder
-  rewrite. Engineering reason: no acceptance consumer re-encodes a decoded cert
-  (cert *reading* / pinning / inspection is byte-exact today; cert *signing*
-  goes through `public_key:sign` over a caller-built TBS, not a decode->mutate->
-  re-encode cycle). Promote when a consumer needs the round-trip; the RSA/EC
-  key-record and raw-SPKI `der_encode` round-trips already hold.
 - **`public_key:der_decode/2` for PKCS#7/OCSP types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
   (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their
@@ -1215,15 +1200,55 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
 
 - **`public_key:der_encode/2`**: the inverse of `der_decode/2`. Re-encodes the
   OTP record shapes DREAM decodes back to byte-exact DER. Supported types:
-  `'RSAPublicKey'`, `'RSAPrivateKey'`, `'ECPrivateKey'`,
-  `'SubjectPublicKeyInfo'`. The encoders are hand-written minimal-DER
-  (definite length, minimal-length INTEGER with the leading-zero rule, the
-  BIT STRING unused-bits byte) so the wire bytes match OTP exactly. Round-trip
-  holds: `der_encode(T, der_decode(T, Der)) == Der` for OTP-produced DER
-  (verified vs OTP 29.0.1 for RSA priv/pub, EC priv, raw SPKI). `'Certificate'`
-  / `'OTPCertificate'` re-encode is deferred (the decode side lossily renders
-  validity times + extension values; see deviations below).
-  OTP reference: `public_key:der_encode/2`.
+  `'Certificate'`, `'OTPCertificate'`, `'RSAPublicKey'`, `'RSAPrivateKey'`,
+  `'ECPrivateKey'`, `'SubjectPublicKeyInfo'`. The encoders are hand-written
+  minimal-DER (definite length, minimal-length INTEGER with the leading-zero
+  rule, the BIT STRING unused-bits byte) so the wire bytes match OTP exactly.
+  Round-trip holds: `der_encode(T, der_decode(T, Der)) == Der` for OTP-produced
+  DER (verified vs OTP 29.0.1 for RSA priv/pub, EC priv, raw SPKI, and full
+  RSA/EC `'Certificate'` / `'OTPCertificate'` -- see the cert re-encode note
+  below). OTP reference: `public_key:der_encode/2`.
+
+### `'Certificate'` / `'OTPCertificate'` re-encode (byte-exact round-trip)
+
+`der_encode('Certificate', _)` and `der_encode('OTPCertificate', _)` re-encode a
+decoded cert record back to byte-exact DER (`encode_certificate` in `pki.rs`),
+the inverse of the plain-cert decode walk. OTP itself round-trips a DER cert
+byte-for-byte (`der_encode(T, der_decode(T, Der)) == Der`) because the plain
+record preserves every field losslessly: the validity times as their original
+ASN.1 time charlists, the `AlgorithmIdentifier` parameters as raw
+`{asn1_OPENTYPE, <<TLV>>}` open types, each extension `extnValue` as its raw
+OCTET STRING content, and the SPKI / signature as raw BIT STRING bytes. DREAM's
+decode already matches OTP's record byte-for-byte (pinned above), so a
+byte-exact decode->encode is parity with OTP's generated `OTP-PUB-KEY:enc_*`.
+The encoder emits canonical DER: `[0]` version omitted for `v1` (DEFAULT),
+minimal two's-complement `serialNumber` (bignum-capable), `critical BOOLEAN`
+emitted only when TRUE (DEFAULT FALSE omitted), extensions wrapped in `[3]
+EXPLICIT`. It reads the record positionally, so the plain and `OTP*` tag sets
+share one path. Differential-verified vs OTP 29.0.1 and pinned in
+`pki.rs::cert_der_encode_round_trips_byte_exact` over real RSA-2048/sha256,
+EC-P256/sha256, and EC-P384/sha384 self-signed certs (with multi-attribute
+subjects incl. `emailAddress`/`countryName`, SKI/AKI/SAN, and critical
+basicConstraints/keyUsage), both `'Certificate'` and `'OTPCertificate'`.
+
+**Bare-string tag fix (in passing).** OTP's decoder renders the four bare-string
+`Name` attributes (`countryName`, `serialNumber` -> `PrintableString`;
+`domainComponent`, `emailAddress` -> `IA5String`) as a plain charlist with the
+concrete string tag dropped. The Name encoder (`enc_atav`, also used by the CSR
+codec) now re-derives that tag from the attribute OID
+(`bare_string_tag_for_oid`) instead of unconditionally emitting
+`PrintableString` -- so an `emailAddress` / `domainComponent` subject attribute
+re-encodes as `IA5String`, byte-exact. (Previously the shared `enc_name` would
+mis-tag those two as `PrintableString`.)
+
+**Stays a loud `notsup`/`badarg`:** a `Name` attribute whose value OTP rendered
+as a *bare binary* -- an ASN.1 string type outside {`utf8String`,
+`printableString`, `ia5String`, `teletexString`} and outside the four
+bare-string OIDs -- cannot be re-encoded, because the concrete string tag was
+dropped on decode and cannot be reconstructed (`enc_atav_value` raises `badarg`
+for a non-charlist/non-binary value). This is exotic in practice; the common web
+PKI / Phoenix string types all round-trip. A non-DER (BER) source cert does not
+round-trip -- but OTP does not round-trip those either, so matching is parity.
 
 - **`public_key:pem_entry_encode/2`**: `pem_entry_encode(Asn1Type, Entity) ->
   {Asn1Type, DerBin, not_encrypted}`. For `'SubjectPublicKeyInfo'` it wraps a
