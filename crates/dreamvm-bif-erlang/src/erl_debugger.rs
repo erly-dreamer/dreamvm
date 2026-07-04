@@ -8,7 +8,7 @@
 //! native `erts_internal:notify_breakpoint_hit/3` intercept (see
 //! [`crate::debugger`] for the protocol and the shared registry).
 //!
-//! ## Implemented (the attach + install core)
+//! ## Implemented (the attach + install core + auto-hit + badkey taxonomy)
 //!
 //! - `supported/0` -- DREAM models the debugger as always available (it has no
 //!   `+D` emulator-flag layer to gate on). OTP returns `false` unless started
@@ -21,16 +21,51 @@
 //! - `register/1`, `unregister/2`, `whereis/0` -- the single-debugger
 //!   registration, mirroring OTP's `debugger_pid` / `debugger_ref` globals.
 //! - `breakpoint/3` -- install / remove a line breakpoint at `(Module, Line)`.
+//!   A worker that RUNS an installed line auto-suspends via the interpreter's
+//!   `line`-marker hook (`dreamvm-interp` `ProcessImpl::op_line_marker`),
+//!   delivering the same `{breakpoint, Pid, {M,F,A}, Line, Resume}` event OTP's
+//!   `+beam_debug_info` executable line raises -- no explicit
+//!   `erts_internal:breakpoint/4` call is needed. The `{error, {badkey,
+//!   Module}}` verdict for a not-loaded module is supplied by the interpreter
+//!   intercept `try_intercept_erl_debugger_breakpoint_badkey` (the layer-6
+//!   `#[bif]` cannot see the code table); argument-shape `badarg` stays here.
 //!
 //! ## Residual (substrate-blocked; documented, not implemented here)
 //!
-//! `breakpoints/1,3`, `stack_frames/2`, `peek_stack_frame_slot/4`,
-//! `xregs_count/1`, `peek_xreg/3` all require introspecting a *suspended*
-//! process's stack frames / X-Y registers, or enumerating a module's available
-//! breakpoint lines from its line table. That register / stack-walking
-//! substrate is not built; these remain `nif_error(undef)` (their preloaded
-//! `erl_debugger.beam` bodies) as the honest "not yet" signal. The attach /
-//! set-breakpoint / hit / suspend / resume loop is complete without them.
+//! Two classes remain `nif_error(undef)` (their honest preloaded
+//! `erl_debugger.beam` bodies), each for a *precise* substrate reason:
+//!
+//! 1. **Suspended-process register / stack inspection** -- `stack_frames/2`,
+//!    `peek_stack_frame_slot/4`, `xregs_count/1`, `peek_xreg/3`. OTP reads a
+//!    process suspended INSIDE `erts_internal:breakpoint/4`: the emulator's
+//!    `i_enabled_line_breakpoint` saves the live X registers into a cleanup
+//!    stack frame and calls `breakpoint/4`, which blocks in `receive`
+//!    (`beam_bp.c` `erts_line_breakpoint_hit__prepare_call`). The debugger then
+//!    walks `rp->stop` (CP-and-Y-interleaved stack), `rp->arg_reg` / `rp->arity`
+//!    (the live X count), and reports each frame's `code` as a *raw machine
+//!    address*. DREAM's breakpoint suspend is a native park of the *caller*
+//!    frame (`DispatchStep::Wait` from `op_line_marker` /
+//!    `try_debugger_breakpoint_hit`): it never enters `breakpoint/4`, never
+//!    builds the xreg-saving cleanup frame, keeps `call_stack` + `y_stack` as
+//!    separate structures (not one CP/Y-interleaved stack), and tracks no
+//!    live-X-register count. So a DREAM-suspended process's state does not
+//!    correspond to what OTP's `rp->stop` / `arg_reg` / `arity` hold at the same
+//!    logical point, and `code` has no address analogue. Reconstructing OTP's
+//!    tuple shape from DREAM's differently-structured state would be a
+//!    false-parity mock, so these stay `undef` until DREAM models the OTP
+//!    suspend-frame substrate.
+//! 2. **Available-breakpoint enumeration + line-level taxonomy** --
+//!    `breakpoints/1,3`, and `breakpoint/3`'s `{unsupported, Module}` /
+//!    `{badkey | unsupported, Line}` verdicts. All need the module's
+//!    `+beam_debug_info` `debugger_flags` + executable-line table. DREAM's
+//!    loader DROPS the `debug_line` / `executable_line` markers at lowering
+//!    (`dreamvm-ir` `lower.rs`, mirroring the un-instrumented emulator) and
+//!    drives auto-hit off the ordinary `line` markers, so it carries no
+//!    `+beam_debug_info` discriminator and cannot distinguish an executable
+//!    line from a function head / comment. These stay `undef`.
+//!
+//! The attach / set-breakpoint / AUTO-HIT / suspend / resume loop + the
+//! badkey-module taxonomy are complete without them.
 //!
 //! OTP source: `erts/emulator/beam/erl_debugger.c`.
 
@@ -158,13 +193,18 @@ pub fn bif_erl_debugger_whereis() -> Result<Term, Exception> {
 /// the breakpoint via the interpreter's `line`-marker hook (see
 /// [`crate::debugger`]).
 ///
-/// **Error-taxonomy residual.** OTP additionally returns `{error,
-/// {badkey, Module}}` (module not loaded), `{error, {unsupported, Module}}`
-/// (loaded without line-breakpoint support), and `{error, {badkey | unsupported,
-/// Line}}` (line not executable / a function head). Those verdicts require the
-/// module's code + line table, which is not reachable from the BIF layer; DREAM
-/// installs unconditionally and returns `ok`. Argument-shape `badarg` (non-atom
-/// module, non-positive-integer line, non-boolean flag) is still enforced.
+/// **Error taxonomy.** OTP additionally returns `{error, {badkey, Module}}`
+/// (module not loaded), `{error, {unsupported, Module}}` (loaded without
+/// line-breakpoint support), and `{error, {badkey | unsupported, Line}}` (line
+/// not executable / a function head). The `{badkey, Module}` verdict IS
+/// supplied -- by the interpreter intercept
+/// `try_intercept_erl_debugger_breakpoint_badkey`, which sees the code table
+/// this layer-6 BIF cannot -- so this `#[bif]` body runs (and installs
+/// unconditionally, returning `ok`) only once the intercept has confirmed the
+/// module is loaded. The `unsupported` + line-level verdicts stay unreachable
+/// (DREAM drops the `+beam_debug_info` executable-line table; see the module
+/// doc). Argument-shape `badarg` (non-atom module, non-positive-integer line,
+/// non-boolean flag) is enforced here.
 ///
 /// OTP source: `erl_debugger.c::erl_debugger_breakpoint_3`.
 #[dreamvm_bif_macro::bif(module = "erl_debugger", name = "breakpoint", arity = 3, cost = 1)]

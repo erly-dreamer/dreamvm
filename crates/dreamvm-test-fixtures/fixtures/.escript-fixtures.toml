@@ -25,3 +25,4 @@
 # combined SHA-256 of ALL files in that recipe directory.
 [recipes]
 cover_gen = ["cover_compiled", "debug_line_compiled"]
+autohit_gen = ["erl_debugger_autohit_test"]

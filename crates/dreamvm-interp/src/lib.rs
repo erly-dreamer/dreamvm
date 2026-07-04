@@ -10684,11 +10684,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // to `dispatch_cold`.
         match instr {
             // --- trivial straight-line handlers: pure local `*ip += 1` ---
-            Instruction::Label { .. } | Instruction::Line { .. } => {
+            Instruction::Label { .. } => {
                 let _ = module;
                 *ip += 1;
                 Ok(DispatchStep::Continue)
             }
+
+            // `line` markers are trivial `*ip += 1` UNLESS a debugger is
+            // attached with a line breakpoint installed: the handler gates on a
+            // single relaxed atomic load, so the no-debugger hot path is
+            // unchanged. See [`Self::op_line_marker`].
+            Instruction::Line { .. } => self.op_line_marker(module, ip),
 
             Instruction::Move { src, dst } => self.op_move_local(src, dst, ip),
 
@@ -16332,14 +16338,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `erts_internal_notify_breakpoint_hit_3` + `erts_send_debugger_event`;
     /// `erts/preloaded/src/erts_internal.erl` `breakpoint/4`.
     fn try_debugger_breakpoint_hit(&mut self) -> Option<Result<DispatchStep, InterpError>> {
-        let (debugger_pid, session) = dreamvm_bif_erlang::debugger::registered()?;
-        let worker = self.process.pid.inner().clone();
-        if worker == debugger_pid {
-            // The debugger hit its own breakpoint: OTP returns `abort` and the
-            // pure-Erlang body runs on without suspending. Fall through.
-            return None;
-        }
-
         // Call args: x0 = Module, x1 = Function, x2 = Arity, x3 = Line.
         let mfa = Term::tuple(vec![
             self.process.x_regs[0].clone(),
@@ -16347,6 +16345,47 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.x_regs[2].clone(),
         ]);
         let line = self.process.x_regs[3].clone();
+        // Park: resume at the instruction after this (non-tail) call.
+        let resume_ip = self.process.ip + 1;
+        let step = self.deliver_breakpoint_hit(mfa, line, resume_ip)?;
+        // breakpoint/4 returns `ok`; the caller reads x0 when it resumes. Set
+        // it only after `deliver_breakpoint_hit` has read the MFA out of the
+        // register bank (it does not touch x0..x3).
+        self.process.x_regs[0] =
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom"));
+        Some(Ok(step))
+    }
+
+    /// Deliver a `{debugger_event, Session, {breakpoint, Pid, MFA, Line,
+    /// Resume}}` event to the registered debugger and produce the park step for
+    /// the hitting process. Shared by the explicit `erts_internal:breakpoint/4`
+    /// intercept ([`Self::try_debugger_breakpoint_hit`]) and the auto-hit
+    /// `line`-marker path ([`Self::op_line_marker`]).
+    ///
+    /// `mfa` is the `{Module, Function, Arity}` tuple, `line` the line term, and
+    /// `resume_ip` the offset at which the parked process resumes once the
+    /// debugger fires the `Resume()` closure (the `bp_resume_marker` fun applied
+    /// via `dispatch_call_fun_term`).
+    ///
+    /// Returns `None` (no suspend -- the caller falls through) when no debugger
+    /// is registered, when the caller IS the debugger (OTP's `abort`
+    /// self-breakpoint guard), or when the event cannot be delivered.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_debugger.c`
+    /// `erts_internal_notify_breakpoint_hit_3` + `erts_send_debugger_event`.
+    fn deliver_breakpoint_hit(
+        &mut self,
+        mfa: Term,
+        line: Term,
+        resume_ip: usize,
+    ) -> Option<DispatchStep> {
+        let (debugger_pid, session) = dreamvm_bif_erlang::debugger::registered()?;
+        let worker = self.process.pid.inner().clone();
+        if worker == debugger_pid {
+            // The debugger hit its own breakpoint: OTP returns `abort` and the
+            // pure-Erlang body runs on without suspending. Fall through.
+            return None;
+        }
 
         let worker_pid_term = Term::pid(dreamvm_term::Pid::new(worker.clone()));
         let resume = Term::fun(FunClosure {
@@ -16381,12 +16420,158 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         ctx.wakeups.push(debugger_pid);
 
-        // breakpoint/4 returns `ok`; the caller reads x0 when it resumes.
-        self.process.x_regs[0] =
-            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom"));
-        // Park: resume at the instruction after this (non-tail) call.
-        let resume_ip = self.process.ip + 1;
-        Some(Ok(DispatchStep::Wait { resume_ip }))
+        Some(DispatchStep::Wait { resume_ip })
+    }
+
+    /// `line`-marker hook: fire an auto-installed line breakpoint.
+    ///
+    /// OTP compiles a module built with `+beam_debug_info` so every source line
+    /// carries an `executable_line` instruction; when a line breakpoint is
+    /// enabled on it (`erl_debugger:breakpoint(M, Line, true)`), the emulator's
+    /// `i_enabled_line_breakpoint` calls `erts_internal:breakpoint(M, F, A,
+    /// Line)` with the *current function's* MFA + line, which notifies the
+    /// debugger and suspends the process (`beam_bp.c`
+    /// `erts_line_breakpoint_hit__prepare_call`). DREAM has no per-line
+    /// instruction flag; instead every `line` marker checks the debugger's
+    /// line-breakpoint registry here and, on a match, drives the identical
+    /// notify + park path -- so a breakpoint set purely via
+    /// `erl_debugger:breakpoint/3` auto-suspends a worker running the line, with
+    /// no explicit `erts_internal:breakpoint/4` call in the source.
+    ///
+    /// The check is gated on [`dreamvm_bif_erlang::debugger::attached`] (one
+    /// relaxed atomic load) so a VM with no debugger attached pays nothing on
+    /// this hot marker; the second gate
+    /// ([`dreamvm_bif_erlang::debugger::any_line_breakpoint`]) skips the
+    /// per-marker location resolve unless a line breakpoint is actually
+    /// installed.
+    ///
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab`
+    /// `i_enabled_line_breakpoint`; `erts/emulator/beam/beam_bp.c`
+    /// `erts_line_breakpoint_hit__prepare_call`.
+    fn op_line_marker(
+        &mut self,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        if dreamvm_bif_erlang::debugger::attached()
+            && dreamvm_bif_erlang::debugger::any_line_breakpoint()
+            && let Some(loc) = module.location_at_ip(*ip)
+        {
+            let module_atom = self.cur_module.name.atom().clone();
+            if dreamvm_bif_erlang::debugger::is_line_breakpoint(&module_atom, loc.line) {
+                // Synthesize the breakpoint/4 MFA exactly as OTP does: the
+                // enclosing function's {Module, Function, Arity} + the line.
+                let mfa = match module.function_at_ip(*ip) {
+                    Some(func) => Term::tuple(vec![
+                        Term::atom_indexed(self.cur_module.name.clone()),
+                        Term::atom_indexed(func.name.clone()),
+                        Term::int(func.arity as i64),
+                    ]),
+                    // No enclosing function (should not occur for a `line` in a
+                    // function body); fall through without suspending.
+                    None => {
+                        *ip += 1;
+                        return Ok(DispatchStep::Continue);
+                    }
+                };
+                let line_term = Term::int(loc.line as i64);
+                // Resume past the marker so the line's own instructions run once
+                // the debugger releases the process. Flush the canonical ip so
+                // the loop's post-step boundary matches.
+                self.process.ip = *ip;
+                if let Some(step) = self.deliver_breakpoint_hit(mfa, line_term, *ip + 1) {
+                    return Ok(step);
+                }
+            }
+        }
+        *ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// `erl_debugger:breakpoint/3` error-taxonomy intercept: return
+    /// `{error, {badkey, Module}}` when the target module is not loaded.
+    ///
+    /// OTP's `erl_debugger_breakpoint_3` (`erl_debugger.c:359-368`) fails with
+    /// `{badkey, Module}` before installing when the module has no current code
+    /// (`erts_get_module` / `code_hdr` null). The public `#[bif]`
+    /// (`erl_debugger::bif_erl_debugger_breakpoint`) installs unconditionally
+    /// because it cannot see the code table from the layer-6 BIF surface; this
+    /// intercept supplies the missing verdict from the interpreter's module
+    /// table + code server (the same callable-set union `erlang:module_loaded/1`
+    /// consults).
+    ///
+    /// Returns `None` -- fall through to the installing `#[bif]` -- when the
+    /// module IS loaded, OR when any argument is malformed (a non-atom module,
+    /// non-`pos_integer` line, or non-boolean flag). Deferring the malformed
+    /// cases preserves OTP's validation order: `breakpoint/3` raises the
+    /// argument `badarg` (checked first, `erl_debugger.c:326-344`) *before* the
+    /// module-loaded `badkey` check, so a bad line on an unloaded module must
+    /// surface `badarg`, not `badkey`.
+    ///
+    /// **Residual (substrate-blocked, documented in `crate::erl_debugger`).**
+    /// OTP's `{unsupported, Module}` (module loaded WITHOUT `+beam_debug_info`
+    /// line-breakpoint support) and the line-level `{badkey | unsupported,
+    /// Line}` verdicts need the module's `debugger_flags` + executable-line
+    /// table. DREAM's loader DROPS the `debug_line` / `executable_line` markers
+    /// at lowering (`dreamvm-ir` `lower.rs`), mirroring the un-instrumented
+    /// emulator, so it carries no `+beam_debug_info` discriminator and drives
+    /// auto-hit off the ordinary `line` markers instead -- those two verdicts
+    /// are not faithfully reachable and are not synthesized here.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_debugger.c::erl_debugger_breakpoint_3`.
+    fn try_intercept_erl_debugger_breakpoint_badkey(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        if module_name != "erl_debugger" || func_name != "breakpoint" || arity != 3 {
+            return None;
+        }
+        // x0 = Module, x1 = Line, x2 = Flag. Only intervene once every argument
+        // is well-shaped; a malformed arg falls through so the `#[bif]` raises
+        // the canonical `badarg` (OTP checks argument shape before module code).
+        let m_atom = match self.process.x_regs[0].view() {
+            ReprView::Atom(a) => a.atom().clone(),
+            _ => return None,
+        };
+        let line_ok = matches!(self.process.x_regs[1].view(),
+            ReprView::Int(n) if n > 0 && n <= u32::MAX as i64);
+        let flag_ok = matches!(self.process.x_regs[2].view(),
+            ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false"));
+        if !line_ok || !flag_ok {
+            return None;
+        }
+
+        // Callable-set union: the dispatch `module_table` (a strict superset of
+        // the code server's current generation -- it also holds preloaded
+        // modules) plus the code server. Mirrors `erlang:module_loaded/1`.
+        let ctx = self.proc_ctx.as_ref()?;
+        let in_module_table = ctx.module_table.as_ref().is_some_and(|mt| {
+            ctx.atom_table
+                .intern(m_atom.as_str())
+                .is_ok_and(|idx| mt.contains_key(&idx))
+        });
+        let in_code_server = ctx
+            .code_server
+            .as_deref()
+            .map(|mu| mu.lock().unwrap())
+            .as_deref()
+            .is_some_and(|server| server.is_loaded(&m_atom));
+        if in_module_table || in_code_server {
+            // Loaded: fall through to the installing `#[bif]`.
+            return None;
+        }
+
+        // Not loaded -> {error, {badkey, Module}}.
+        let atom =
+            |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static atom"));
+        self.process.x_regs[0] = Term::tuple(vec![
+            atom("error"),
+            Term::tuple(vec![atom("badkey"), Term::atom(m_atom)]),
+        ]);
+        Some(self.advance_after_intercept(is_tail))
     }
 
     /// Reroute a call into an interpreted module to
@@ -16647,6 +16832,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && let Some(step) = self.try_debugger_breakpoint_hit()
         {
             return Handled(step);
+        }
+
+        // --- erl_debugger:breakpoint/3 badkey taxonomy ---
+        // Supply OTP's `{error, {badkey, Module}}` verdict for a not-loaded
+        // module before the installing `#[bif]` runs (the BIF cannot see the
+        // code table). Falls through for a loaded module / malformed args.
+        if let Some(res) = self.try_intercept_erl_debugger_breakpoint_badkey(
+            module_name,
+            func_name,
+            arity,
+            is_tail,
+        ) {
+            return Handled(res);
         }
 
         // --- Ordered intercept chain (shared with the direct CallExt path) ---
