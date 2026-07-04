@@ -1421,3 +1421,115 @@ fn deflate_end_after_finish_returns_ok() {
 
     ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
 }
+
+// ---------------------------------------------------------------------------
+// N. zlib:set_controlling_process/2 + the not_on_controlling_process contract
+// ---------------------------------------------------------------------------
+
+use dreamvm_resources::async_bif::{clear_current_pid, set_current_pid};
+use dreamvm_term::Pid;
+
+/// A distinct local pid (`nonode@nohost`, serial `n`).
+fn test_pid(n: u32) -> Pid {
+    let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("node atom");
+    Pid::new(erly_symbols::Pid::new(node, n, 0, 0))
+}
+
+/// Assert a dispatch returned `error:not_on_controlling_process`.
+fn assert_not_on_controlling_process(outcome: NativeOutcome, ctx: &str) {
+    match outcome {
+        NativeOutcome::Except(exc) => {
+            assert_eq!(exc.class.as_str(), "error", "{ctx}: class");
+            match exc.value.view() {
+                ReprView::Atom(a) => assert_eq!(
+                    a.atom().as_str(),
+                    "not_on_controlling_process",
+                    "{ctx}: reason"
+                ),
+                other => panic!("{ctx}: expected not_on_controlling_process atom, got {other:?}"),
+            }
+        }
+        other => panic!("{ctx}: expected an exception, got {other:?}"),
+    }
+}
+
+/// The zlib controlling-process contract, differentially verified against OTP
+/// 29.0.1 (`zprobe.erl`): the owner recorded at `open/0` gates every stream op;
+/// a non-owner raises `error:not_on_controlling_process`;
+/// `set_controlling_process/2` transfers the right, after which the original
+/// owner loses access; a bad second arg is `badarg`; and the transfer works even
+/// after `close/1`.
+///
+/// The scheduler stamps the running pid via `set_current_pid` before driving a
+/// process; this test drives the same attribution API off-slot so the exact
+/// dispatch path (`BifTable::dispatch` + `owning_pid_attribution`) is exercised.
+#[test]
+fn zlib_controlling_process_contract() {
+    let bif = BifTable::new();
+    let open_ref = bif.lookup("zlib", "open", 0).expect("zlib:open/0");
+    let init_ref = bif
+        .lookup("zlib", "deflateInit", 1)
+        .expect("zlib:deflateInit/1");
+    let close_ref = bif.lookup("zlib", "close", 1).expect("zlib:close/1");
+    let scp_ref = bif
+        .lookup("zlib", "set_controlling_process", 2)
+        .expect("zlib:set_controlling_process/2");
+
+    let owner = test_pid(1001);
+    let other = test_pid(1002);
+    let owner_t = Term::from(owner.clone());
+    let other_t = Term::from(other.clone());
+
+    // Owner opens the stream: the creating process becomes the controller.
+    set_current_pid(owner.clone());
+    let z = ok_term(bif.dispatch(open_ref, &[]));
+
+    // Owner may set the controller to itself -> ok.
+    let self_set = ok_term(bif.dispatch(scp_ref, &[z.clone(), owner_t.clone()]));
+    assert!(
+        matches!(self_set.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "owner self-set must be ok, got {self_set:?}"
+    );
+
+    // A non-owner may not operate on the stream, nor transfer it.
+    set_current_pid(other.clone());
+    assert_not_on_controlling_process(
+        bif.dispatch(init_ref, std::slice::from_ref(&z)),
+        "deflateInit by non-owner",
+    );
+    assert_not_on_controlling_process(
+        bif.dispatch(scp_ref, &[z.clone(), other_t.clone()]),
+        "set_controlling_process by non-owner",
+    );
+
+    // Bad second arg (not a pid) is badarg -- and OTP evaluates that badarg
+    // BEFORE the controller check, so it wins even for a non-owner caller.
+    match bif.dispatch(scp_ref, &[z.clone(), atom_term("not_a_pid")]) {
+        NativeOutcome::Except(exc) => assert_eq!(exc.class.as_str(), "error"),
+        other => panic!("bad-pid arg must raise, got {other:?}"),
+    }
+
+    // The owner transfers control to `other`; now `other` is the controller and
+    // the original owner loses access.
+    set_current_pid(owner.clone());
+    ok_term(bif.dispatch(scp_ref, &[z.clone(), other_t.clone()]));
+    assert_not_on_controlling_process(
+        bif.dispatch(init_ref, std::slice::from_ref(&z)),
+        "original owner after transfer",
+    );
+
+    // The new controller may operate on and close the stream.
+    set_current_pid(other.clone());
+    ok_term(bif.dispatch(init_ref, std::slice::from_ref(&z)));
+    ok_term(bif.dispatch(close_ref, std::slice::from_ref(&z)));
+
+    // set_controlling_process succeeds even after close (the resource term is
+    // still resolvable; OTP returns ok).
+    let after_close = ok_term(bif.dispatch(scp_ref, &[z.clone(), other_t.clone()]));
+    assert!(
+        matches!(after_close.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
+        "set_controlling_process after close must be ok, got {after_close:?}"
+    );
+
+    clear_current_pid();
+}

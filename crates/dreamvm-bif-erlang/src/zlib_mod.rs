@@ -25,7 +25,7 @@
 //! ### Streaming operations (stateful via Repr::Resource):
 //! - `zlib:open/0`                  -- allocate stream, return `ZlibStreamResource`
 //! - `zlib:close/1`                 -- release stream
-//! - `zlib:set_controlling_process/2` -- transfer stream ownership (no-op in single-scheduler DREAM)
+//! - `zlib:set_controlling_process/2` -- transfer stream ownership (owner-enforced)
 //! - `zlib:deflateInit/1,2,6`       -- initialize deflate stream
 //! - `zlib:deflateSetDictionary/2`  -- set preset dictionary; returns adler32
 //! - `zlib:deflate/2,3`             -- feed data, return compressed output
@@ -82,7 +82,7 @@ use crate::zlib_deflate_ffi::{
 };
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
+use dreamvm_term::{ErasedResource, Pid, ReprView, ResourceRef, Term};
 
 // ---------------------------------------------------------------------------
 // Error helpers
@@ -335,12 +335,20 @@ impl std::fmt::Debug for InflateStream {
 /// runs single-scheduler so there is no contention; the Mutex adds < 10 ns.
 pub(crate) struct ZlibStreamResource {
     state: Mutex<StreamState>,
+    /// The controlling process, recorded at `open/0` and updated by
+    /// `set_controlling_process/2`. `None` when the stream was opened off a
+    /// scheduler slot (unit tests) where no caller pid is attributable; in that
+    /// case ownership is not enforced (there is no identity to enforce against).
+    /// This mirrors OTP's `zlib_data_t.controlling_process`
+    /// (`zlib_nif.c::zlib_process_check`).
+    owner: Mutex<Option<Pid>>,
 }
 
 impl ZlibStreamResource {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(StreamState::Uninit),
+            owner: Mutex::new(None),
         })
     }
 
@@ -373,8 +381,27 @@ impl ErasedResource for ZlibStreamResource {
 // Typed downcast
 // ---------------------------------------------------------------------------
 
-/// Borrow `&ZlibStreamResource` from a `Term`.
+/// Borrow `&ZlibStreamResource` from a `Term`, enforcing the controlling-process
+/// contract first. Every user-facing stream op routes through here, so this is
+/// the single point where OTP's `not_on_controlling_process` guard is applied
+/// (`zlib_nif.c`: every op calls `zlib_process_check` before touching the
+/// stream). `set_controlling_process/2` reaches the resource via
+/// [`with_stream_transfer`], which applies the same guard and then rebinds the
+/// owner.
 fn with_stream<F, R>(term: &Term, f: F) -> Result<R, Exception>
+where
+    F: FnOnce(&ZlibStreamResource) -> Result<R, Exception>,
+{
+    with_stream_raw(term, |stream| {
+        check_controller(stream)?;
+        f(stream)
+    })
+}
+
+/// Borrow `&ZlibStreamResource` from a `Term` WITHOUT the controlling-process
+/// check. Only the two ownership-aware entry points ([`with_stream`],
+/// [`with_stream_transfer`]) build on this.
+fn with_stream_raw<F, R>(term: &Term, f: F) -> Result<R, Exception>
 where
     F: FnOnce(&ZlibStreamResource) -> Result<R, Exception>,
 {
@@ -390,6 +417,30 @@ where
             f(stream)
         }
         _ => Err(badarg()),
+    }
+}
+
+/// The pid of the process currently executing this BIF, or `None` when invoked
+/// off a scheduler slot (direct unit-test calls to the `_inner` bodies).
+fn caller_pid() -> Option<Pid> {
+    dreamvm_resources::async_bif::owning_pid_attribution()
+}
+
+/// Enforce OTP's controlling-process contract: a stream may only be operated on
+/// by the process that owns it (`zlib_nif.c::zlib_process_check`, raising
+/// `error:not_on_controlling_process`).
+///
+/// The guard is applied only when BOTH a caller pid is attributable AND an owner
+/// was recorded. Off-slot invocations (unit tests) have no caller identity, so
+/// the check is skipped rather than fabricating a mismatch.
+fn check_controller(stream: &ZlibStreamResource) -> Result<(), Exception> {
+    let Some(caller) = caller_pid() else {
+        return Ok(());
+    };
+    let owner = stream.owner.lock().unwrap_or_else(|p| p.into_inner());
+    match &*owner {
+        Some(current) if *current != caller => Err(not_on_controlling_process()),
+        _ => Ok(()),
     }
 }
 
@@ -541,6 +592,11 @@ pub fn bif_zlib_gunzip(data: Term) -> Result<Term, Exception> {
 #[dreamvm_bif_macro::bif(module = "zlib", name = "open", arity = 0, cost = 5)]
 pub fn bif_zlib_open() -> Result<Term, Exception> {
     let arc = ZlibStreamResource::new();
+    // Record the creating process as the initial controller (OTP:
+    // `zlib_open` does `enif_self(env, &d->controlling_process)`).
+    if let Some(pid) = caller_pid() {
+        *arc.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(pid);
+    }
     Ok(Term::resource(arc.into_resource_ref()))
 }
 
@@ -1442,49 +1498,60 @@ pub fn bif_zlib_inflate_get_dictionary(z: Term) -> Result<Term, Exception> {
 
 /// `zlib:set_controlling_process(Z, Pid) -> ok`
 ///
-/// Transfers ownership of a zlib stream to `Pid`. In the C emulator this is a
-/// true ownership transfer enforced by the NIF resource scheduler: operations
-/// from any process OTHER than the current owner raise
-/// `error:not_on_controlling_process`. DREAM is single-scheduler, so the
-/// enforcement surface is not present; the only observable contract is:
+/// Transfers ownership of a zlib stream to `Pid`. Ownership is a real,
+/// per-process contract (not per-scheduler): every stream op is guarded by
+/// [`check_controller`], and this call rebinds the owner. Contract, matching
+/// OTP `zlib_nif.c::zlib_set_controller`:
 ///
-/// - Returns `ok` if `Z` is a valid zlib resource (open or already closed) and
-///   `Pid` is a pid.
-/// - Raises `error:badarg` if `Pid` is not a pid.
+/// - `error:badarg` if `Z` is not a zlib resource OR `Pid` is not a local pid
+///   (both are in OTP's single `badarg` guard, evaluated before the owner check).
+/// - `error:not_on_controlling_process` if the caller is not the current owner.
+/// - Otherwise the owner is set to `Pid` and `ok` is returned -- including after
+///   `close/1` (the resource term is still resolvable).
 ///
 /// OTP source: `erts/preloaded/src/zlib.erl` `set_controlling_process/2` ->
-/// `set_controller_nif/2` (a C NIF). The Erlang stub body is
-/// `erlang:nif_error(undef)`, which is replaced by the real NIF at load time;
-/// DREAM intercepts at the public `zlib:set_controlling_process/2` level so
-/// the stub path is never reached.
+/// `set_controller_nif/2` -> `zlib_nif.c::zlib_set_controller`. DREAM intercepts
+/// at the public `zlib:set_controlling_process/2` level so the `nif_error(undef)`
+/// stub path is never reached.
 ///
-/// OTP probe (29.0.1):
+/// OTP probe (29.0.1) -- verified against the pinned build:
 /// ```erlang
 /// Z = zlib:open(),
-/// ok = zlib:set_controlling_process(Z, self()),   %% -> ok
+/// ok = zlib:set_controlling_process(Z, self()),         %% -> ok
+/// %% a non-owner process raises on any op AND on the transfer itself:
+/// %%   zlib:deflateInit(Z)                    -> error:not_on_controlling_process
+/// %%   zlib:set_controlling_process(Z, self)  -> error:not_on_controlling_process
+/// try zlib:set_controlling_process(Z, not_a_pid)         %% -> error:badarg
+/// catch error:badarg -> ok end,
 /// ok = zlib:close(Z),
-/// ok = zlib:set_controlling_process(Z, self()),   %% -> ok even after close
-/// try zlib:set_controlling_process(Z, not_a_pid)
-/// catch error:badarg -> ok end.                   %% -> error:badarg
+/// ok = zlib:set_controlling_process(Z, self()).         %% -> ok even after close
 /// ```
 #[dreamvm_bif_macro::bif(module = "zlib", name = "set_controlling_process", arity = 2, cost = 2)]
 pub fn bif_zlib_set_controlling_process(z: Term, pid: Term) -> Result<Term, Exception> {
-    // Second arg must be a pid; reject everything else with badarg.
-    match pid.view() {
-        ReprView::Pid(_) => {}
-        _ => return Err(badarg()),
-    }
-    // The first arg must be a valid zlib resource term (open or closed).
-    // with_stream raises not_initialized for a closed resource and badarg for
-    // a non-resource. OTP returns ok in both cases when Z is the right type,
-    // so we accept both StreamState::Closed and open states.
-    match z.view() {
-        ReprView::Resource(r) if r.type_name() == std::any::type_name::<ZlibStreamResource>() => {
-            // Valid zlib resource -- transfer is a no-op in single-scheduler DREAM.
-            Ok(atom_ok())
-        }
-        _ => Err(badarg()),
-    }
+    // OTP's guard is a single `badarg` over (bad resource | bad pid), evaluated
+    // before the controller check. `as_pid` accepts only a pid term; extracting
+    // it first reproduces "bad pid wins over not_on_controlling_process".
+    let new_owner = match z.as_pid() {
+        // Guard against the (invalid) `set_controlling_process(Pid, Pid)` shape:
+        // z must be the resource, not a pid.
+        Some(_) => return Err(badarg()),
+        None => match pid.as_pid() {
+            Some(p) => p.clone(),
+            None => return Err(badarg()),
+        },
+    };
+    with_stream_transfer(&z, new_owner)
+}
+
+/// The ownership-transfer entry point: resolve `Z`, apply the controlling-process
+/// guard, then rebind the owner. Kept separate from [`with_stream`] because the
+/// transfer is the one op that WRITES the owner after the check.
+fn with_stream_transfer(z: &Term, new_owner: Pid) -> Result<Term, Exception> {
+    with_stream_raw(z, |stream| {
+        check_controller(stream)?;
+        *stream.owner.lock().unwrap_or_else(|p| p.into_inner()) = Some(new_owner);
+        Ok(atom_ok())
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1600,6 +1667,19 @@ fn data_error() -> Exception {
     static DATA_ERROR: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
     let atom = DATA_ERROR
         .get_or_init(|| erly_symbols::Atom::from_utf8(b"data_error").expect("data_error atom"))
+        .clone();
+    Exception::error(Term::atom(atom))
+}
+
+/// Return the `not_on_controlling_process` error (`zlib_nif.c` raises this atom
+/// via `enif_raise_exception`, which surfaces as an `error`-class exception).
+fn not_on_controlling_process() -> Exception {
+    static NOCP: std::sync::OnceLock<erly_symbols::Atom> = std::sync::OnceLock::new();
+    let atom = NOCP
+        .get_or_init(|| {
+            erly_symbols::Atom::from_utf8(b"not_on_controlling_process")
+                .expect("not_on_controlling_process atom")
+        })
         .clone();
     Exception::error(Term::atom(atom))
 }

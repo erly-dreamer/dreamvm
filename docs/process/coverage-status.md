@@ -47,9 +47,9 @@ All opcodes a STANDARD OTP 29 `erlc` emits are covered. The 11 unsupported
 Every OTP 29.0.1 BIF-backed stdlib/kernel/erts-preloaded export cross-checked
 against DREAM's BIF surface + interp dispatch intercepts: covered, or honest
 `notsup`/`badarg` matching a NIF-absent build, or pure-Erlang-bytecode (auto-load).
-The promote-per-consumer residuals (`zlib:set_controlling_process/2`,
-`re {offset,N}`, `net_kernel:dflag_unicode_io/1`, the `rand` handler-map closures)
-are tracked in `backlog.md` "## Stdlib BIFs" / "## Stdlib coverage gaps".
+The promote-per-consumer residuals (`re {offset,N}`,
+`net_kernel:dflag_unicode_io/1`, the `rand` handler-map closures) are tracked in
+`backlog.md` "## Stdlib BIFs" / "## Stdlib coverage gaps".
 
 ## Introspection key parity -- RESOLVED
 
