@@ -28,6 +28,12 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 socket2 = { workspace = true }
+# ML-KEM-768 (FIPS 203) for the x25519mlkem768 PQ-hybrid TLS 1.3 kx group
+# (draft-ietf-tls-ecdhe-mlkem). Pure-Rust RustCrypto crate -- the same primitive
+# dreamvm-bif-crypto ships; pulled directly here (not a cross-crate edge to
+# dreamvm-bif-crypto) to keep the layer DAG intact. The X25519 half reuses
+# rustls's own ring kx group. See src/pq_kx.rs.
+ml-kem = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -13,7 +13,9 @@ Milestone: v0.4 (C2); post-v0.4 audit (iodata send, option-error shapes,
   v0.6 negotiated-parameter introspection (ssl:suite_to_str/1,
   suite_to_openssl_str/1, str_to_suite/1; prepend/append_cipher_suites/2;
   ssl:versions/0; ssl:groups/0,1; ssl:eccs/0,1 -- honest rustls-backed
-  subset, PQ x25519mlkem768 unavailable in the rustls ring provider);
+  subset); v0.7 PQ-hybrid TLS (x25519mlkem768 custom SupportedKxGroup:
+  RustCrypto ml-kem + ring X25519, draft-ietf-tls-ecdhe-mlkem, default-offered
+  leading -- see src/pq_kx.rs);
   v0.6 options-sweep (list-vs-binary payload mode default; ssl:handshake/3 +
   handshake/2 options-list form; connection_information legacy cipher_suite
   item -> {ok, []})
@@ -284,6 +286,9 @@ syscalls rather than blocking on a tokio future.
 - `tracing` (workspace). Structured warnings (e.g. unimplemented OCSP stapling).
 - `tokio` (workspace). Async runtime and net primitives.
 - `rustls` (workspace). TLS 1.2 + 1.3 with ring backend.
+- `ml-kem` (workspace). Pure-Rust FIPS 203 ML-KEM-768 for the `x25519mlkem768`
+  PQ-hybrid kx group (`src/pq_kx.rs`). Direct external dep, not a cross-crate
+  edge to `dreamvm-bif-crypto` (keeps the layer DAG intact).
 - `tokio-rustls` (workspace). Async TLS I/O via tokio.
 - `rustls-pemfile` (workspace). PEM cert + key parsing.
 - `socket2` (workspace). `setsockopt`/`getsockopt` on a dup fd.
@@ -647,16 +652,18 @@ advertised list -- a fabricated capability is a silent BEAM divergence).
   `implemented` report `['tlsv1.3','tlsv1.2']` (rustls); the DTLS lists are
   empty. DREAM honestly omits the deprecated `tlsv1.1` / `tlsv1` that OTP
   still lists under `available` / `implemented` -- rustls cannot speak them.
-- `ssl:groups/0,1` -- `[x25519, secp384r1, secp256r1]`, the rustls ring
-  provider's `ALL_KX_GROUPS`. `groups(default)` returns the same; any other
-  argument raises `function_clause`.
+- `ssl:groups/0,1` -- `[x25519mlkem768, x25519, secp384r1, secp256r1]`: the PQ
+  hybrid `x25519mlkem768` leads (matching OTP 29's default ordering), then the
+  rustls ring provider's classical groups as fallback. `groups(default)` returns
+  the same; any other argument raises `function_clause`. See *Post-quantum
+  (ML-KEM) hybrid* below.
 - `ssl:eccs/0,1` -- the same curve set for ECDHE. `eccs('tlsv1.2')` (and the
   older TLS / DTLS versions) returns the list; `eccs('tlsv1.3')` returns OTP's
   `{error, {badarg, not_sup_in, 'tlsv1.3'}}` (1.3 negotiates curves via
   `supported_groups`, not the ECC extension); other versions raise
   `function_clause`.
 
-**Post-quantum (ML-KEM) gap -- classical fallback, LOUD not silent.** OTP 29
+**Post-quantum (ML-KEM) hybrid -- CLOSED (pure Rust, no aws-lc-rs).** OTP 29
 ships PQ-hybrid TLS default-on. Verified against OTP 29.0.1
 (`mise exec -- erl`, `ssl:groups(default)`):
 
@@ -668,29 +675,54 @@ ships PQ-hybrid TLS default-on. Verified against OTP 29.0.1
 The default-offered TLS 1.3 `supported_groups` LEAD with the hybrid
 `x25519mlkem768` (ML-KEM-768 + X25519), gated on the linked OpenSSL 3.5+
 exposing ML-KEM (`tls_v1:default_pqc_hybrid_groups/0`, filtered by
-`crypto:supports(kems)`). rustls 0.23.40's ring provider exposes **only**
-`[X25519, SECP256R1, SECP384R1]` -- no ML-KEM, no X448, no brainpool, no FFDHE.
-ML-KEM in rustls lives in the **aws-lc-rs** provider, which DREAM does not link.
-DREAM therefore **does not advertise or negotiate the PQ `x25519mlkem768`
-group**.
+`crypto:supports(kems)`). rustls 0.23.40's ring provider ships only classical
+groups; its ML-KEM lives in the **aws-lc-rs** provider (C toolchain / NASM),
+which DREAM does not link.
 
-**This is a "no PQ protection" gap, NOT a "no interop" gap.** OTP 29 offers
-`x25519mlkem768` first but ALSO classical `x25519`, so a DREAM<->OTP-29 TLS 1.3
-handshake falls back to classical x25519 and succeeds. Differential evidence
-(this lane): an OTP client restricted to
-`{supported_groups, [x25519, secp256r1, secp384r1]}` -- DREAM's exact
-ring-provider offer -- completes a TLS 1.3 handshake against a default-config
-OTP 29 server. The cross-crate `httpc_https_verify_diff` / `httpd_https_diff`
-tests already exercise real DREAM-rustls <-> OTP-29-ssl TLS 1.3 interop green.
+DREAM closes this the DREAM-aligned way instead. `src/pq_kx.rs` implements
+`x25519mlkem768` as a custom rustls `SupportedKxGroup`:
 
-The gap lifts when DREAM's rustls provider gains an ML-KEM kx group -- either by
-linking the aws-lc-rs provider (build/portability cost: C toolchain / NASM), or
-a custom `SupportedKxGroup` bridging the FIPS-203 ML-KEM impl DREAM already ships
-in `dreamvm-bif-crypto::mlkem` (used by `crypto:generate_key(mlkem*)` and the
-proven SSH `mlkem768x25519-sha256` kex; NOT wired into rustls TLS). Both are out
-of this lane's scope. The
-`cipher_negotiation_oracle::groups_reports_rustls_backed_set` test pins the
-honest subset and must be updated alongside this doc when that happens.
+- **ML-KEM-768** via the pure-Rust RustCrypto `ml-kem` crate (FIPS 203) -- the
+  same primitive `dreamvm-bif-crypto` already ships for
+  `crypto:encapsulate_key/2` and the SSH `mlkem768x25519-sha256` kex. Pulled as
+  a direct external dep on `dreamvm-bif-ssl` (not a cross-crate edge to
+  `dreamvm-bif-crypto`, which would add a same-layer DAG edge for one primitive);
+  `cargo xtask check-layers` stays green.
+- **X25519** via rustls's own ring `kx_group::X25519`, reused unchanged.
+- Combined per **`draft-ietf-tls-ecdhe-mlkem`** (codepoint `0x11ec`,
+  post-quantum-first): ClientHello share = ML-KEM-768 encapsulation key (1184) ++
+  X25519 public (32); ServerHello share = ML-KEM-768 ciphertext (1088) ++ X25519
+  public (32); shared secret = ML-KEM secret (32) ++ X25519 secret (32). The
+  `Hybrid`/`Layout` combinator is a faithful port of rustls 0.23.40's own
+  `crypto::aws_lc_rs::pq::hybrid` reference (upstream's is `pub(crate)`), so the
+  wire construction stays auditable against the authority byte-for-byte.
+
+`dream_provider()` prepends the hybrid to the ring group set, and BOTH the
+client (`versioned_client_builder`) and server (`versioned_server_builder`)
+config paths build from it via `builder_with_provider` -- so the hybrid is
+offered regardless of any process-default provider another crate installs. The
+classical groups are preserved as fallback (offered second; via
+`ActiveKeyExchange::hybrid_component` the classical x25519 share also rides in
+the same ClientHello, so a classical-only peer completes without a
+HelloRetryRequest).
+
+**Evidence.** `tls::tests::x25519mlkem768_negotiated_in_dream_handshake` drives a
+real TLS 1.3 handshake between two DREAM peers built from the production config
+builders and asserts both sides negotiate `x25519mlkem768`
+(`negotiated_key_exchange_group()`); `pq_kx`'s unit round trips verify the KEM +
+full-hybrid secret agreement and the wire-share lengths. The OTP-interop leg: a
+default OTP 29 peer leads its own offer with `x25519mlkem768`, so it is selected
+against DREAM (both lead with it) -- and the classical fallback keeps the
+existing `httpc_https_verify_diff` / `httpd_https_diff` DREAM<->OTP-29 interop
+tests green. Headless OTP<->DREAM live-handshake packet capture was not driven in
+this lane; the DREAM-side negotiation proof plus OTP's documented default
+ordering establish parity.
+
+Residual honest narrowness vs OTP (still flagged, not closed here): the
+classical tail lacks x448 / brainpool / FFDHE (a rustls ring limitation, not a
+PQ gap). The `cipher_negotiation_oracle::groups_reports_pq_hybrid_lead_then_classical_fallback`
+test pins the offered set and must be updated alongside this doc if that tail
+widens.
 
 ### ssl:connection_information/1,2
 

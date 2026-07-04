@@ -355,19 +355,26 @@ fn versions_reports_dream_support_set() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn groups_reports_rustls_backed_set() {
+fn groups_reports_pq_hybrid_lead_then_classical_fallback() {
     let table = BifTable::new();
-    // rustls ring provider: [X25519, SECP256R1, SECP384R1].
     // OTP 29.0.1 default (verified via `mise exec -- erl`, ssl:groups(default))
     // LEADS with the PQ hybrid x25519mlkem768, then x25519, x448, secp521r1,
-    // secp384r1, secp256r1, brainpoolP{512,384,256}r1tls13. rustls 0.23.x's ring
-    // provider offers NONE of the PQ / x448 / brainpool / ffdhe groups (ML-KEM
-    // lives only in the aws-lc-rs provider), so DREAM honestly omits them. The
-    // classical x25519 fallback keeps DREAM<->OTP-29 TLS 1.3 handshakes working
-    // (see the PQ-status block in tls.rs). This assertion pins the honest subset;
-    // if DREAM's rustls provider later gains ML-KEM, this test AND the PQ gap
-    // doc must update.
-    let want = list(vec![atom("x25519"), atom("secp384r1"), atom("secp256r1")]);
+    // secp384r1, secp256r1, brainpoolP{512,384,256}r1tls13.
+    //
+    // DREAM now MATCHES that lead: `crate::pq_kx` implements x25519mlkem768 as a
+    // custom rustls SupportedKxGroup (ML-KEM-768 via the RustCrypto `ml-kem`
+    // crate + rustls's ring X25519), prepended to the ring group set. So DREAM
+    // offers, in order: [x25519mlkem768, x25519, secp384r1, secp256r1]. The
+    // classical tail is still honestly narrower than OTP's (no x448 / brainpool /
+    // ffdhe -- a rustls ring limitation), but the post-quantum lead now matches.
+    // If that classical tail ever widens, this test AND the PQ block in tls.rs
+    // and `docs/crates/dreamvm-bif-ssl.md` must update together.
+    let want = list(vec![
+        atom("x25519mlkem768"),
+        atom("x25519"),
+        atom("secp384r1"),
+        atom("secp256r1"),
+    ]);
     assert_eq!(ok(&table, "groups", 0, &[]), want.clone());
     assert_eq!(ok(&table, "groups", 1, &[atom("default")]), want);
     // groups(Other) has no OTP clause -> function_clause.

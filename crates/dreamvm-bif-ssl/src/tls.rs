@@ -1353,16 +1353,22 @@ fn apply_server_ticketer(config: &mut ServerConfig) {
 fn versioned_server_builder(
     filter: &VersionFilter,
 ) -> rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier> {
+    // Build from DREAM's provider (ring + the x25519mlkem768 PQ-hybrid kx group,
+    // see `crate::pq_kx`) rather than the process-default, so the hybrid group is
+    // offered regardless of which provider some other crate installed as the
+    // process default. The provider is known to carry usable TLS 1.2/1.3 cipher
+    // suites, so version selection cannot fail here (invariant -> `expect`).
+    let provider = crate::pq_kx::dream_provider();
     match filter {
-        VersionFilter::Tls13Only => {
-            static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-            ServerConfig::builder_with_protocol_versions(TLS13_ONLY)
-        }
-        VersionFilter::Tls12Only => {
-            static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
-            ServerConfig::builder_with_protocol_versions(TLS12_ONLY)
-        }
-        VersionFilter::Both => ServerConfig::builder(),
+        VersionFilter::Tls13Only => ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("dream provider supports TLS 1.3"),
+        VersionFilter::Tls12Only => ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("dream provider supports TLS 1.2"),
+        VersionFilter::Both => ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("dream provider supports TLS 1.2 + 1.3"),
     }
 }
 
@@ -3801,16 +3807,22 @@ fn parse_version_filter(versions: &[String]) -> VersionFilter {
 fn versioned_client_builder(
     filter: &VersionFilter,
 ) -> rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier> {
+    // Build from DREAM's provider (ring + the x25519mlkem768 PQ-hybrid kx group,
+    // see `crate::pq_kx`) rather than the process-default, so a DREAM client
+    // ClientHello leads with the hybrid group -- matching OTP 29 -- irrespective
+    // of the process-default provider. The provider carries usable TLS 1.2/1.3
+    // cipher suites, so version selection cannot fail (invariant -> `expect`).
+    let provider = crate::pq_kx::dream_provider();
     match filter {
-        VersionFilter::Tls13Only => {
-            static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
-            rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
-        }
-        VersionFilter::Tls12Only => {
-            static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
-            rustls::ClientConfig::builder_with_protocol_versions(TLS12_ONLY)
-        }
-        VersionFilter::Both => rustls::ClientConfig::builder(),
+        VersionFilter::Tls13Only => rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("dream provider supports TLS 1.3"),
+        VersionFilter::Tls12Only => rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .expect("dream provider supports TLS 1.2"),
+        VersionFilter::Both => rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("dream provider supports TLS 1.2 + 1.3"),
     }
 }
 
@@ -3863,28 +3875,14 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
     };
 
     if opts.verify_none {
-        // Apply optional `{versions, [...]}` constraint.
-        // The dangerous() builder does not have a builder_with_protocol_versions
-        // equivalent, so we select the right base builder first, then chain
-        // dangerous().with_custom_certificate_verifier().
+        // Apply optional `{versions, [...]}` constraint via the shared
+        // DREAM-provider builder (offers x25519mlkem768 + classical fallback).
         let version_filter = opts
             .versions
             .as_deref()
             .map(parse_version_filter)
             .unwrap_or_default();
-        let base_builder = match version_filter {
-            VersionFilter::Tls13Only => {
-                static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] =
-                    &[&rustls::version::TLS13];
-                rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
-            }
-            VersionFilter::Tls12Only => {
-                static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] =
-                    &[&rustls::version::TLS12];
-                rustls::ClientConfig::builder_with_protocol_versions(TLS12_ONLY)
-            }
-            VersionFilter::Both => rustls::ClientConfig::builder(),
-        };
+        let base_builder = versioned_client_builder(&version_filter);
         // Use the shared process-global verifier `Arc` so a resumption ticket
         // stored on an earlier connect is `compatible_config`-eligible on a
         // later one (rustls binds the session to the verifier `Arc` identity).
@@ -3981,19 +3979,7 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
 
     let mut cfg = if let Some(verifier) = shared_verifier {
         // Resumption-compatible path: shared verifier + shared no-auth resolver.
-        let base_builder = match version_filter_vp {
-            VersionFilter::Tls13Only => {
-                static TLS13_ONLY: &[&rustls::SupportedProtocolVersion] =
-                    &[&rustls::version::TLS13];
-                rustls::ClientConfig::builder_with_protocol_versions(TLS13_ONLY)
-            }
-            VersionFilter::Tls12Only => {
-                static TLS12_ONLY: &[&rustls::SupportedProtocolVersion] =
-                    &[&rustls::version::TLS12];
-                rustls::ClientConfig::builder_with_protocol_versions(TLS12_ONLY)
-            }
-            VersionFilter::Both => rustls::ClientConfig::builder(),
-        };
+        let base_builder = versioned_client_builder(&version_filter_vp);
         base_builder
             .dangerous()
             .with_custom_certificate_verifier(verifier)
@@ -5265,25 +5251,27 @@ pub fn bif_append_cipher_suites_2(
 // i.e. OTP 29's DEFAULT-offered TLS 1.3 supported_groups LEAD with the hybrid
 // `x25519mlkem768` (ML-KEM-768 + X25519), gated on the linked OpenSSL 3.5+
 // exposing ML-KEM (`tls_v1:default_pqc_hybrid_groups/0`, filtered by
-// `crypto:supports(kems)`). rustls 0.23.x's ring provider exposes only
-// `[X25519, SECP256R1, SECP384R1]` -- no ML-KEM (that lives in the aws-lc-rs
-// provider, which DREAM does not link), no X448, no brainpool, no FFDHE. So
-// DREAM neither advertises nor negotiates the PQ group.
+// `crypto:supports(kems)`).
 //
-// This is NOT a handshake failure against a default OTP 29 peer: OTP offers
-// x25519mlkem768 FIRST but also classical x25519, so a DREAM<->OTP-29 TLS 1.3
-// handshake falls back to classical x25519 and SUCCEEDS. Differential evidence:
-// an OTP client restricted to `{supported_groups,[x25519,secp256r1,secp384r1]}`
-// (DREAM's exact ring-provider offer) completes TLS 1.3 against a default-config
-// OTP 29 server -- and the cross-crate `httpc_https_verify_diff` /
-// `httpd_https_diff` tests already exercise real DREAM-rustls <-> OTP-29-ssl
-// TLS 1.3 interop green. The gap is "no PQ protection", not "no interop"; it is
-// flagged LOUDLY here, in `groups_reports_rustls_backed_set`, and in
-// `docs/crates/dreamvm-bif-ssl.md`. It lifts only when DREAM's rustls provider
-// gains an ML-KEM kx group (aws-lc-rs provider, or a custom SupportedKxGroup
-// bridging the FIPS-203 impl in `dreamvm-bif-crypto::mlkem`). NOTE: the SSH
-// `mlkem768x25519-sha256` kex proves DREAM HAS the ML-KEM primitive, but it is
-// not wired into the rustls TLS key-exchange path -- a separate integration.
+// DREAM now MATCHES that lead. `crate::pq_kx` implements `x25519mlkem768` as a
+// custom rustls `SupportedKxGroup` -- ML-KEM-768 via the pure-Rust RustCrypto
+// `ml-kem` crate (the FIPS-203 primitive DREAM already ships), X25519 via
+// rustls's own ring group, combined per `draft-ietf-tls-ecdhe-mlkem`
+// (post-quantum-first, codepoint 0x11ec). DREAM's provider (`dream_provider()`)
+// prepends it to the ring group set, so both the client ClientHello and the
+// server offer LEAD with `x25519mlkem768`, then fall back to classical
+// `[x25519, secp384r1, secp256r1]`. No aws-lc-rs / C toolchain is linked.
+//
+// The classical groups are still offered second, so interop with a non-PQ TLS
+// 1.3 peer is preserved (and via `ActiveKeyExchange::hybrid_component` the
+// classical x25519 share rides in the same ClientHello, so a classical-only
+// server completes without a HelloRetryRequest). Evidence: a DREAM<->DREAM
+// TLS 1.3 handshake negotiates `x25519mlkem768` (see
+// `x25519mlkem768_negotiated_in_dream_handshake` in the tls tests and the
+// pq_kx unit round trips); the cross-crate `httpc_https_verify_diff` /
+// `httpd_https_diff` tests keep real DREAM-rustls <-> OTP-29-ssl interop green.
+// The remaining honest narrowness vs OTP (no x448 / brainpool / FFDHE) is a
+// pure rustls-ring limitation, still flagged in `docs/crates/dreamvm-bif-ssl.md`.
 
 fn atom_term(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static ASCII atom"))
@@ -5315,17 +5303,19 @@ pub fn bif_versions_0() -> Result<Term, Exception> {
     ]))
 }
 
-/// The key-exchange groups DREAM's rustls ring provider can negotiate, named
-/// with OTP's `ssl:groups/0` atoms. rustls ring exposes `[X25519, SECP256R1,
-/// SECP384R1]`; OTP names them `x25519`, `secp256r1`, `secp384r1`.
-const DREAM_GROUPS: &[&str] = &["x25519", "secp384r1", "secp256r1"];
+/// The key-exchange groups DREAM's rustls provider (`crate::pq_kx`) offers,
+/// named with OTP's `ssl:groups/0` atoms and in the SAME order they are offered
+/// on the wire: the PQ hybrid `x25519mlkem768` leads (matching OTP 29's
+/// default), then the classical ring fallback `[x25519, secp384r1, secp256r1]`.
+const DREAM_GROUPS: &[&str] = &["x25519mlkem768", "x25519", "secp384r1", "secp256r1"];
 
 /// `ssl:groups() -> [group()]`
 ///
-/// Returns the TLS key-exchange groups DREAM can negotiate. This is the
-/// rustls ring provider's set (`x25519`, `secp384r1`, `secp256r1`), honestly
-/// narrower than OTP 29's list (which leads with the PQ `x25519mlkem768` and
-/// includes x448 / brainpool / FFDHE / ML-KEM groups rustls does not provide).
+/// Returns the TLS key-exchange groups DREAM negotiates, leading with the PQ
+/// hybrid `x25519mlkem768` (ML-KEM-768 + X25519, see `crate::pq_kx`) exactly as
+/// OTP 29 does, then the classical fallback. Still honestly narrower than OTP's
+/// full list on the classical tail (no x448 / brainpool / FFDHE -- rustls ring
+/// limitation), but no longer missing the post-quantum lead.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:groups/0` (line 3202).
 #[dreamvm_bif_macro::bif(module = "ssl", name = "groups", arity = 0, cost = 3)]
@@ -13212,5 +13202,107 @@ mod tests {
         }
 
         let _ = t_close_1(lref);
+    }
+
+    /// End-to-end proof that DREAM's *production* TLS config path offers AND
+    /// negotiates the PQ-hybrid `x25519mlkem768` group.
+    ///
+    /// Both peers are built from the same production builders the `ssl:connect`
+    /// / `ssl:listen` BIFs use (`versioned_client_builder` /
+    /// `versioned_server_builder`), which now route through
+    /// `crate::pq_kx::dream_provider()`. A full TLS 1.3 handshake is driven over
+    /// in-memory buffers, then both sides are asked which key-exchange group they
+    /// actually negotiated. Because the hybrid leads DREAM's offer on both sides,
+    /// the negotiated group is `x25519mlkem768` -- exactly the group a default
+    /// OTP 29 peer leads with. This is the DREAM<->DREAM leg of the parity claim;
+    /// the OTP-interop leg is documented in the PQ block above (a default OTP 29
+    /// peer offers x25519mlkem768 first, so it is selected against DREAM too).
+    #[test]
+    fn x25519mlkem768_negotiated_in_dream_handshake() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (cert_pem, key_pem) = gen_self_signed();
+
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut &cert_pem[..])
+                .map(|c| c.expect("parse test cert"))
+                .collect();
+        let key = rustls_pemfile::private_key(&mut &key_pem[..])
+            .expect("read test key")
+            .expect("test key present");
+
+        // Server: production builder + self-signed cert, no client auth.
+        let server_config = versioned_server_builder(&VersionFilter::Both)
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server config");
+
+        // Client: production builder + verify_none (self-signed cert).
+        let client_config = versioned_client_builder(&VersionFilter::Both)
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(VerifyNone))
+            .with_no_client_auth();
+
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            rustls::pki_types::ServerName::try_from("localhost").expect("server name"),
+        )
+        .expect("client conn");
+        let mut server =
+            rustls::ServerConnection::new(Arc::new(server_config)).expect("server conn");
+
+        // Drive the handshake over in-memory buffers until both sides settle.
+        for _ in 0..16 {
+            let mut c2s = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut c2s).expect("client write_tls");
+            }
+            if !c2s.is_empty() {
+                let mut rd: &[u8] = &c2s;
+                while !rd.is_empty() {
+                    server.read_tls(&mut rd).expect("server read_tls");
+                }
+                server.process_new_packets().expect("server process");
+            }
+
+            let mut s2c = Vec::new();
+            while server.wants_write() {
+                server.write_tls(&mut s2c).expect("server write_tls");
+            }
+            if !s2c.is_empty() {
+                let mut rd: &[u8] = &s2c;
+                while !rd.is_empty() {
+                    client.read_tls(&mut rd).expect("client read_tls");
+                }
+                client.process_new_packets().expect("client process");
+            }
+
+            if !client.is_handshaking() && !server.is_handshaking() {
+                break;
+            }
+        }
+
+        assert!(
+            !client.is_handshaking() && !server.is_handshaking(),
+            "handshake did not complete"
+        );
+
+        let client_group = client
+            .negotiated_key_exchange_group()
+            .expect("client negotiated a kx group")
+            .name();
+        let server_group = server
+            .negotiated_key_exchange_group()
+            .expect("server negotiated a kx group")
+            .name();
+        assert_eq!(
+            client_group,
+            rustls::NamedGroup::X25519MLKEM768,
+            "DREAM client must negotiate the PQ hybrid group"
+        );
+        assert_eq!(
+            server_group,
+            rustls::NamedGroup::X25519MLKEM768,
+            "DREAM server must negotiate the PQ hybrid group"
+        );
     }
 }

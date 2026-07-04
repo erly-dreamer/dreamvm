@@ -1479,6 +1479,7 @@ dependencies = [
  "dreamvm-term",
  "erly-symbols",
  "inventory",
+ "ml-kem",
  "rcgen",
  "rustls",
  "rustls-pemfile",
