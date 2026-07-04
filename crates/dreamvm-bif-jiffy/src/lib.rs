@@ -1,38 +1,52 @@
-//! `dreamvm-bif-jiffy`: `jiffy:encode/1` and `jiffy:decode/1` via `serde_json`.
+//! `dreamvm-bif-jiffy`: `jiffy:encode/1,2` and `jiffy:decode/1,2`.
 //!
 //! ## What this crate is
 //!
 //! A DREAM NIF reimplementation of the `jiffy` JSON library
-//! (<https://github.com/davisp/jiffy>). Provides `jiffy:encode/1` and
-//! `jiffy:decode/1` as `#[bif]`-annotated Rust functions backed by `serde_json`.
+//! (<https://github.com/davisp/jiffy>), matching jiffy 2.0.1's observable
+//! behaviour (the pinned oracle version). Provides `jiffy:encode/1,2` and
+//! `jiffy:decode/1,2` as `#[bif]`-annotated Rust functions. Parsing delegates to
+//! `serde_json`; the EJSON surface, option matrix, and byte-exact
+//! `pretty` / `uescape` / `escape_forward_slashes` output are handled directly.
 //!
-//! Demonstrates the nested-term-construction NIF pattern: Erlang terms flow in, a
-//! JSON binary comes out (encode), or a JSON binary flows in and an Erlang term
-//! tree comes out (decode).
+//! ## EJSON <-> JSON mapping (jiffy 2.0.1)
 //!
-//! ## Term-JSON mapping (v0.3)
+//! | Erlang (EJSON)                    | JSON            | decodes back as       |
+//! |----------------------------------|-----------------|-----------------------|
+//! | `null` / `true` / `false`        | literals        | atoms                 |
+//! | integer / bignum                 | number          | `Int` / `BigInt`      |
+//! | float                            | number          | `Float`               |
+//! | `<<"hi">>` / `hi` (atom)         | `"hi"`          | `<<"hi">>` (binary)   |
+//! | proper list                      | array           | proper list           |
+//! | `{[{K, V}, ...]}` (EJSON tuple)   | object          | `{[{K, V}]}` (default) |
+//! | `#{K => V}` (map)                | object          | `#{}` w/ `return_maps` |
+//! | `{json, IoData}`                 | spliced verbatim | -                    |
 //!
-//! | Erlang term                 | JSON                             |
-//! |-----------------------------|----------------------------------|
-//! | `integer`                   | number (integer)                 |
-//! | `float`                     | number (float, via serde_json)   |
-//! | `atom 'true'`               | `true`                           |
-//! | `atom 'false'`              | `false`                          |
-//! | `atom 'null'`               | `null`                           |
-//! | other `atom`                | JSON string (atom name as UTF-8) |
-//! | `binary` (UTF-8)            | JSON string                      |
-//! | proper list `[T1, T2, ...]` | JSON array                       |
-//! | `[]` (nil)                  | JSON array `[]`                  |
-//! | `map` (string/atom keys)    | JSON object                      |
+//! By default a JSON object decodes to the EJSON tuple `{[{K, V}, ...]}` --
+//! preserving document order and duplicate keys -- exactly like jiffy; the
+//! `return_maps` decode option produces a map instead. Encode is lenient like
+//! jiffy: integer / float object keys stringify, bignums encode as decimal
+//! digits, and improper lists truncate at the improper tail.
 //!
-//! JSON objects decode to `Repr::Map`; keys decode to `Binary` (not `Atom`).
-//! See `decode.rs` for the key-asymmetry note.
+//! ## Options (arity-2)
 //!
-//! ## Deferred from v0.3
+//! - decode: `return_maps`, `use_nil`, `{null_term, T}`, `return_trailer`,
+//!   `dedupe_keys`, `copy_strings`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`.
+//! - encode: `uescape`, `pretty`, `force_utf8`, `use_nil`,
+//!   `escape_forward_slashes`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`.
 //!
-//! - `jiffy:encode/2` and `jiffy:decode/2` (option-bearing variants). jiffy's option
-//!   matrix is large and the v0.3 headline does not require it.
-//! - Proplist `[{K, V}, ...]` -> JSON object encoding. Deferred to a follow-up sub-chunk.
+//! See `crate::options`. An unrecognised option raises `error:badarg`.
+//!
+//! ## Residual divergences from real jiffy
+//!
+//! - **Decode error atoms.** jiffy distinguishes `invalid_literal` /
+//!   `invalid_string` / `invalid_number`; DREAM (serde_json-backed) determines
+//!   `truncated_json` (EOF) and `invalid_trailing_data`, and otherwise reports
+//!   `invalid_json`. The `{Pos, Atom}` shape matches; the position is
+//!   best-effort.
+//! - **Float formatting.** Floats go through serde_json (ryu); jiffy's own ryu
+//!   differs on some values (`1.0e10` vs `10000000000.0`). Both are valid JSON
+//!   for the same number.
 //!
 //! ## Layer
 //!
@@ -46,7 +60,9 @@
 
 mod decode;
 mod encode;
+mod iodata;
 mod jiffy_error;
+mod options;
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
@@ -68,49 +84,87 @@ pub use encode::ENCODE_COST;
 /// ## Errors
 ///
 /// Raises structured jiffy-faithful `error:Reason` terms for terms that cannot
-/// be represented in JSON: `{invalid_string, Bin}` for a non-UTF-8 binary,
-/// `{invalid_object_member_key, Key}` for a non-string-like map key, and
-/// `{invalid_ejson, Term}` for any other un-encodable term (tuple, fun, pid,
-/// ref, port, bignum, improper-list tail). These match the inner reason terms
-/// `jiffy`'s wrapper raises (see `jiffy_error`); never a bare `badarg`.
+/// be represented in JSON: `{invalid_string, Bin}` for a non-UTF-8 binary
+/// (unless `force_utf8`), `{invalid_object_member_key, Key}` for a
+/// non-stringifiable object key, and `{invalid_ejson, Term}` for any other
+/// un-encodable term (an arbitrary tuple, fun, pid, ref, port). Bignums,
+/// integer/float keys, and improper lists are handled leniently like jiffy
+/// (decimal digits, stringified keys, truncation). See `jiffy_error`.
 ///
-/// ## v0.3 deferral
+/// ## Options
 ///
-/// The option-bearing variant `jiffy:encode/2` is deferred. See crate doc.
+/// The option-bearing variant is `jiffy:encode/2` (see [`bif_encode2`]).
 #[dreamvm_bif_macro::bif(module = "jiffy", name = "encode", arity = 1, cost = 10)]
 pub fn bif_encode(term: Term) -> Result<Term, Exception> {
-    encode::encode_term(term)
+    encode::encode_default(term)
+}
+
+// ---------------------------------------------------------------------------
+// BIF entry point: jiffy:encode/2
+// ---------------------------------------------------------------------------
+
+/// `jiffy:encode/2` -- encode an Erlang term to a JSON binary under options.
+///
+/// ## Options (jiffy 2.0.1)
+///
+/// `uescape`, `pretty`, `force_utf8`, `use_nil`, `escape_forward_slashes`, and
+/// the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls (accepted
+/// and ignored -- DREAM does not chunk the work into reductions). An
+/// unrecognised option raises `error:badarg`. See `crate::options`.
+#[dreamvm_bif_macro::bif(module = "jiffy", name = "encode", arity = 2, cost = 10)]
+pub fn bif_encode2(term: Term, opts: Term) -> Result<Term, Exception> {
+    let opts = options::parse_encode_options(opts)?;
+    encode::encode_with(term, &opts)
 }
 
 // ---------------------------------------------------------------------------
 // BIF entry point: jiffy:decode/1
 // ---------------------------------------------------------------------------
 
-/// `jiffy:decode/1` -- decode a JSON binary to an Erlang term.
+/// `jiffy:decode/1` -- decode a JSON iodata argument to an Erlang term.
 ///
 /// ## Input
 ///
-/// The argument must be a `Binary` containing valid UTF-8 JSON. A non-binary
-/// argument raises `error:invalid_argument`; malformed or non-UTF-8 JSON raises
-/// `error:{Position, invalid_json}` (see `jiffy_error`).
+/// The argument is `iolist() | binary()` (flattened via `iolist_to_binary/1`).
+/// A non-iodata argument (e.g. a bare integer) raises `error:function_clause`;
+/// malformed JSON raises `error:{Position, Atom}` (see `jiffy_error`).
 ///
 /// ## Mapping
 ///
 /// See the crate-level documentation for the JSON-to-term mapping table.
-/// JSON strings decode to `Binary` (UTF-8 bytes), matching jiffy's default
-/// behaviour (without the `return_maps` option).
+/// JSON strings decode to `Binary` (UTF-8 bytes).
 ///
-/// ## Errors
+/// ## Object shape
 ///
-/// Raises `error:invalid_argument` for non-binary input and
-/// `error:{Position, invalid_json}` for non-UTF-8 bytes or malformed JSON.
+/// By default a JSON object decodes to the EJSON tuple `{[{K, V}, ...]}`
+/// (document order, duplicate keys preserved), matching jiffy. The
+/// `return_maps` option (via [`bif_decode2`]) returns a `#{}` map instead.
 ///
-/// ## v0.3 deferral
+/// ## Options
 ///
-/// The option-bearing variant `jiffy:decode/2` is deferred. See crate doc.
+/// The option-bearing variant is `jiffy:decode/2` (see [`bif_decode2`]).
 #[dreamvm_bif_macro::bif(module = "jiffy", name = "decode", arity = 1, cost = 10)]
 pub fn bif_decode(term: Term) -> Result<Term, Exception> {
-    decode::decode_term(term)
+    decode::decode_default(term)
+}
+
+// ---------------------------------------------------------------------------
+// BIF entry point: jiffy:decode/2
+// ---------------------------------------------------------------------------
+
+/// `jiffy:decode/2` -- decode a JSON iodata argument to an Erlang term under
+/// options.
+///
+/// ## Options (jiffy 2.0.1)
+///
+/// `return_maps`, `use_nil`, `{null_term, Term}`, `return_trailer`,
+/// `dedupe_keys`, `copy_strings` (accepted; no observable effect for DREAM),
+/// and the `{bytes_per_red, N}` / `{bytes_per_iter, N}` yielding controls. An
+/// unrecognised option raises `error:badarg`. See `crate::options`.
+#[dreamvm_bif_macro::bif(module = "jiffy", name = "decode", arity = 2, cost = 10)]
+pub fn bif_decode2(term: Term, opts: Term) -> Result<Term, Exception> {
+    let opts = options::parse_decode_options(opts)?;
+    decode::decode_with(term, &opts)
 }
 
 // ---------------------------------------------------------------------------
@@ -139,10 +193,10 @@ pub struct BifEntry {
     pub func: BifFn,
 }
 
-/// The v0.3 jiffy BIF registry.
+/// The jiffy BIF registry.
 ///
-/// Two entries: `jiffy:encode/1` and `jiffy:decode/1`. Suitable for consumption
-/// by a unified BIF table at the interpreter layer.
+/// Four entries: `jiffy:encode/1,2` and `jiffy:decode/1,2`. Suitable for
+/// consumption by a unified BIF table at the interpreter layer.
 pub static BIF_REGISTRY: &[BifEntry] = &[
     BifEntry {
         module: "jiffy",
@@ -153,10 +207,24 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
     },
     BifEntry {
         module: "jiffy",
+        function: "encode",
+        arity: 2,
+        cost: ENCODE_COST,
+        func: bif_encode2_shim,
+    },
+    BifEntry {
+        module: "jiffy",
         function: "decode",
         arity: 1,
         cost: DECODE_COST,
         func: bif_decode_shim,
+    },
+    BifEntry {
+        module: "jiffy",
+        function: "decode",
+        arity: 2,
+        cost: DECODE_COST,
+        func: bif_decode2_shim,
     },
 ];
 
@@ -165,7 +233,7 @@ mod tests {
     use dreamvm_error::Exception;
     use dreamvm_term::{ReprOwned, ReprView, Term};
 
-    use super::{bif_decode_inner, bif_encode_inner};
+    use super::{bif_decode_inner, bif_decode2_inner, bif_encode_inner, bif_encode2_inner};
 
     // -----------------------------------------------------------------------
     // Helpers
@@ -185,6 +253,39 @@ mod tests {
             .into_iter()
             .rev()
             .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+    }
+
+    /// Build an option list `Term` from a vec of option elements.
+    fn opts(elems: Vec<Term>) -> Term {
+        list(elems)
+    }
+
+    /// `{null_term, T}` / `{bytes_per_red, N}`-style 2-tuple option.
+    fn opt_tuple(name: &str, value: Term) -> Term {
+        Term::tuple(vec![atom(name), value])
+    }
+
+    /// Build an EJSON object term `{[{K, V}, ...]}` (the default decode shape).
+    fn ejson(pairs: Vec<(Term, Term)>) -> Term {
+        let inner = pairs.into_iter().rev().fold(Term::nil(), |tail, (k, v)| {
+            Term::cons(Term::tuple(vec![k, v]), tail)
+        });
+        Term::tuple(vec![inner])
+    }
+
+    /// `jiffy:decode/2` over raw JSON bytes.
+    fn decode2(json: Term, options: Term) -> Result<Term, Exception> {
+        bif_decode2_inner(json, options)
+    }
+
+    /// `jiffy:decode/2` over a JSON string literal.
+    fn decode2_str(json: &[u8], options: Term) -> Result<Term, Exception> {
+        bif_decode2_inner(Term::binary(json.to_vec()), options)
+    }
+
+    /// `jiffy:encode/2`.
+    fn encode2(term: Term, options: Term) -> Result<Term, Exception> {
+        bif_encode2_inner(term, options)
     }
 
     fn expect_binary(t: Term) -> Vec<u8> {
@@ -450,40 +551,39 @@ mod tests {
     // error-shape tests below (encode_integer_map_key_reason_is_...).
 
     #[test]
-    fn decode_json_object_to_map() {
+    fn decode_json_object_to_ejson_by_default() {
+        // jiffy default: an object decodes to the EJSON tuple {[{K,V}]}, NOT a
+        // map. Verified: jiffy:decode(<<"{\"a\":1}">>) => {[{<<"a">>,1}]}.
         let result = bif_decode_inner(binary(br#"{"a":1}"#)).unwrap();
-        let expected = map(vec![(binary(b"a"), Term::from(1i64))]);
+        let expected = ejson(vec![(binary(b"a"), Term::from(1i64))]);
         assert_eq!(result, expected);
     }
 
     #[test]
-    fn decode_empty_json_object() {
+    fn decode_empty_json_object_to_ejson() {
+        // jiffy: jiffy:decode(<<"{}">>) => {[]}.
         let result = bif_decode_inner(binary(b"{}")).unwrap();
-        let expected = map(vec![]);
-        assert_eq!(result, expected);
+        assert_eq!(result, ejson(vec![]));
     }
 
     #[test]
-    fn round_trip_map_values() {
-        // Encode a binary-keyed map; decode it; values round-trip exactly.
-        // Keys decode as Binary (not Atom) -- this is the documented asymmetry.
+    fn round_trip_map_values_via_return_maps() {
+        // Encode a binary-keyed map; decode with return_maps; values round-trip.
         let key = binary(b"x");
         let val = Term::from(99i64);
         let original = map(vec![(key.clone(), val.clone())]);
         let encoded = bif_encode_inner(original).unwrap();
-        let decoded = bif_decode_inner(encoded).unwrap();
-        // Key comes back as Binary; value is unchanged.
+        let decoded = decode2(encoded, opts(vec![atom("return_maps")])).unwrap();
         let expected = map(vec![(key, val)]);
         assert_eq!(decoded, expected);
     }
 
     #[test]
-    fn round_trip_atom_key_becomes_binary() {
+    fn round_trip_atom_key_becomes_binary_via_return_maps() {
         // Atom key encodes to a JSON string; decodes back as Binary, not Atom.
         let original = map(vec![(atom("foo"), Term::from(7i64))]);
         let encoded = bif_encode_inner(original).unwrap();
-        let decoded = bif_decode_inner(encoded).unwrap();
-        // The decoded key is Binary(b"foo"), not atom("foo").
+        let decoded = decode2(encoded, opts(vec![atom("return_maps")])).unwrap();
         let expected = map(vec![(binary(b"foo"), Term::from(7i64))]);
         assert_eq!(decoded, expected);
     }
@@ -575,26 +675,26 @@ mod tests {
     }
 
     #[test]
-    fn encode_integer_map_key_reason_is_invalid_object_member_key() {
-        let m = map(vec![(Term::from(1i64), Term::from(2i64))]);
-        let reason = error_reason(bif_encode_inner(m));
-        assert_eq!(
-            reason,
-            reason_tuple("invalid_object_member_key", Term::from(1i64)),
-            "integer map key should raise error:{{invalid_object_member_key, Key}}"
-        );
+    fn encode_integer_map_key_is_stringified() {
+        // jiffy is lenient: an integer map key stringifies. Verified:
+        // jiffy:encode(#{123 => <<"bar">>}) => <<"{\"123\":\"bar\"}">>.
+        let m = map(vec![(Term::from(123i64), binary(b"bar"))]);
+        let result = bif_encode_inner(m).unwrap();
+        assert_eq!(json_str(result), r#"{"123":"bar"}"#);
     }
 
     #[test]
-    fn encode_improper_list_reason_is_invalid_ejson() {
-        // Tail of the improper list is the offending term.
+    fn encode_improper_list_truncates() {
+        // jiffy is lenient: an improper list drops the improper tail. Verified:
+        // jiffy:encode([1 | 2]) => <<"[1]">>; jiffy:encode([1,2 | 3]) => <<"[1,2]">>.
         let improper = Term::cons(Term::from(1i64), Term::from(2i64));
-        let reason = error_reason(bif_encode_inner(improper));
-        assert_eq!(
-            reason,
-            reason_tuple("invalid_ejson", Term::from(2i64)),
-            "improper list should raise error:{{invalid_ejson, Tail}}"
+        assert_eq!(json_str(bif_encode_inner(improper).unwrap()), "[1]");
+
+        let improper2 = Term::cons(
+            Term::from(1i64),
+            Term::cons(Term::from(2i64), Term::from(3i64)),
         );
+        assert_eq!(json_str(bif_encode_inner(improper2).unwrap()), "[1,2]");
     }
 
     #[test]
@@ -609,16 +709,14 @@ mod tests {
     }
 
     #[test]
-    fn encode_bigint_reason_is_invalid_ejson() {
+    fn encode_bigint_is_lenient_decimal() {
+        // jiffy is lenient: a bignum encodes as its decimal digits. Verified:
+        // jiffy:encode(123456789012345678901234567890) => the decimal binary.
         use num_bigint::BigInt as NumBigInt;
         use std::str::FromStr;
         let big = Term::bigint(NumBigInt::from_str("123456789012345678901234567890").unwrap());
-        let reason = error_reason(bif_encode_inner(big.clone()));
-        assert_eq!(
-            reason,
-            reason_tuple("invalid_ejson", big),
-            "BigInt should raise error:{{invalid_ejson, Term}}"
-        );
+        let result = bif_encode_inner(big).unwrap();
+        assert_eq!(json_str(result), "123456789012345678901234567890");
     }
 
     #[test]
@@ -646,13 +744,33 @@ mod tests {
     }
 
     #[test]
-    fn decode_non_binary_arg_reason_is_invalid_argument() {
+    fn decode_non_iodata_arg_reason_is_function_clause() {
+        // jiffy's decode/2 has no clause for a bare integer (neither binary nor
+        // list), so the BEAM raises function_clause. Verified:
+        // jiffy:decode(42) => error:function_clause.
         let reason = error_reason(bif_decode_inner(Term::from(42i64)));
         assert_eq!(
             reason,
-            atom("invalid_argument"),
-            "non-binary decode arg should raise error:invalid_argument"
+            atom("function_clause"),
+            "non-iodata decode arg should raise error:function_clause"
         );
+    }
+
+    #[test]
+    fn decode_iolist_input_is_flattened() {
+        // jiffy accepts iolist() input (iolist_to_binary/1). Verified:
+        // jiffy:decode([<<"[1,">>, "2,3]"]) => [1,2,3]. Here we build "[1,2,3]"
+        // from a mixed iolist of binaries and a byte-list "2,".
+        let iolist = Term::cons(
+            binary(b"[1,"),
+            Term::cons(
+                list(vec![Term::from(b'2' as i64), Term::from(b',' as i64)]),
+                Term::cons(binary(b"3]"), Term::nil()),
+            ),
+        );
+        let result = bif_decode_inner(iolist).unwrap();
+        let expected = list(vec![Term::from(1i64), Term::from(2i64), Term::from(3i64)]);
+        assert_eq!(result, expected);
     }
 
     // -----------------------------------------------------------------------
@@ -749,5 +867,480 @@ mod tests {
             cafe_bytes,
             "non-ASCII binary must survive encode -> decode round-trip"
         );
+    }
+
+    // =======================================================================
+    // Arity-2 option matrix. Every expected value below is oracle-verified
+    // against the pinned jiffy 2.0.1 NIF (built from source, driven by
+    // escript). The escript probes live in the lane's scratchpad.
+    // =======================================================================
+
+    // -- decode/2: return_maps ----------------------------------------------
+
+    #[test]
+    fn decode2_return_maps_object() {
+        // jiffy:decode(<<"{\"foo\":1}">>, [return_maps]) => #{<<"foo">> => 1}.
+        let got = decode2_str(br#"{"foo":1}"#, opts(vec![atom("return_maps")])).unwrap();
+        assert_eq!(got, map(vec![(binary(b"foo"), Term::from(1i64))]));
+    }
+
+    #[test]
+    fn decode2_return_maps_empty_object() {
+        let got = decode2_str(b"{}", opts(vec![atom("return_maps")])).unwrap();
+        assert_eq!(got, map(vec![]));
+    }
+
+    #[test]
+    fn decode2_return_maps_nested() {
+        // jiffy:decode(<<"{\"a\":{\"b\":[1,2]}}">>, [return_maps]) =>
+        //   #{<<"a">> => #{<<"b">> => [1,2]}}.
+        let inner = map(vec![(
+            binary(b"b"),
+            list(vec![Term::from(1i64), Term::from(2i64)]),
+        )]);
+        let got = decode2_str(br#"{"a":{"b":[1,2]}}"#, opts(vec![atom("return_maps")])).unwrap();
+        assert_eq!(got, map(vec![(binary(b"a"), inner)]));
+    }
+
+    // -- decode/2: null handling --------------------------------------------
+
+    #[test]
+    fn decode2_use_nil() {
+        // jiffy:decode(<<"null">>, [use_nil]) => nil.
+        let got = decode2_str(b"null", opts(vec![atom("use_nil")])).unwrap();
+        assert_eq!(got, atom("nil"));
+    }
+
+    #[test]
+    fn decode2_null_term_custom() {
+        // jiffy:decode(<<"null">>, [{null_term, undefined}]) => undefined.
+        let got = decode2_str(
+            b"null",
+            opts(vec![opt_tuple("null_term", atom("undefined"))]),
+        )
+        .unwrap();
+        assert_eq!(got, atom("undefined"));
+    }
+
+    #[test]
+    fn decode2_null_term_applies_in_nested_positions() {
+        // jiffy:decode(<<"[null,1]">>, [use_nil]) => [nil,1].
+        let got = decode2_str(b"[null,1]", opts(vec![atom("use_nil")])).unwrap();
+        assert_eq!(got, list(vec![atom("nil"), Term::from(1i64)]));
+    }
+
+    // -- decode/2: duplicate keys -------------------------------------------
+
+    #[test]
+    fn decode2_default_keeps_duplicate_keys() {
+        // jiffy default (no dedupe): {[{<<"a">>,1},{<<"a">>,2}]}.
+        let got = decode2_str(br#"{"a":1,"a":2}"#, opts(vec![])).unwrap();
+        assert_eq!(
+            got,
+            ejson(vec![
+                (binary(b"a"), Term::from(1i64)),
+                (binary(b"a"), Term::from(2i64)),
+            ])
+        );
+    }
+
+    #[test]
+    fn decode2_dedupe_keys_last_wins_and_position() {
+        // jiffy:decode(<<"{\"a\":1,\"b\":3,\"a\":2}">>, [dedupe_keys]) =>
+        //   {[{<<"b">>,3},{<<"a">>,2}]} -- the surviving key keeps its LAST
+        //   position and LAST value.
+        let got = decode2_str(br#"{"a":1,"b":3,"a":2}"#, opts(vec![atom("dedupe_keys")])).unwrap();
+        assert_eq!(
+            got,
+            ejson(vec![
+                (binary(b"b"), Term::from(3i64)),
+                (binary(b"a"), Term::from(2i64)),
+            ])
+        );
+    }
+
+    #[test]
+    fn decode2_return_maps_dedupes_naturally() {
+        // jiffy:decode(<<"{\"a\":1,\"a\":2}">>, [return_maps]) =>
+        //   #{<<"a">> => 2}.
+        let got = decode2_str(br#"{"a":1,"a":2}"#, opts(vec![atom("return_maps")])).unwrap();
+        assert_eq!(got, map(vec![(binary(b"a"), Term::from(2i64))]));
+    }
+
+    // -- decode/2: return_trailer -------------------------------------------
+
+    #[test]
+    fn decode2_return_trailer_wraps_rest() {
+        // jiffy:decode(<<"1 2 3">>, [return_trailer]) =>
+        //   {has_trailer, 1, <<"2 3">>} (leading whitespace stripped from rest).
+        let got = decode2_str(b"1 2 3", opts(vec![atom("return_trailer")])).unwrap();
+        assert_eq!(
+            got,
+            Term::tuple(vec![atom("has_trailer"), Term::from(1i64), binary(b"2 3")])
+        );
+    }
+
+    #[test]
+    fn decode2_return_trailer_after_object() {
+        // jiffy:decode(<<"{\"a\":1} rest">>, [return_trailer]) =>
+        //   {has_trailer, {[{<<"a">>,1}]}, <<"rest">>}.
+        let got = decode2_str(br#"{"a":1} rest"#, opts(vec![atom("return_trailer")])).unwrap();
+        assert_eq!(
+            got,
+            Term::tuple(vec![
+                atom("has_trailer"),
+                ejson(vec![(binary(b"a"), Term::from(1i64))]),
+                binary(b"rest"),
+            ])
+        );
+    }
+
+    #[test]
+    fn decode2_return_trailer_no_trailer_is_unwrapped() {
+        // jiffy:decode(<<"42">>, [return_trailer]) => 42 (no wrapping when the
+        // remainder is empty / whitespace-only).
+        let got = decode2_str(b"42  ", opts(vec![atom("return_trailer")])).unwrap();
+        assert_eq!(got, Term::from(42i64));
+    }
+
+    #[test]
+    fn decode_trailing_data_without_option_is_error() {
+        // jiffy:decode(<<"1 2">>) => error:{3, invalid_trailing_data}.
+        let reason = error_reason(bif_decode_inner(binary(b"1 2")));
+        assert_eq!(
+            reason,
+            Term::tuple(vec![Term::from(3i64), atom("invalid_trailing_data")])
+        );
+    }
+
+    // -- decode/2: copy_strings + yielding controls are accepted no-ops -----
+
+    #[test]
+    fn decode2_copy_strings_is_transparent() {
+        // jiffy:decode(<<"\"hello\"">>, [copy_strings]) => <<"hello">>.
+        let got = decode2_str(br#""hello""#, opts(vec![atom("copy_strings")])).unwrap();
+        assert_eq!(expect_binary(got), b"hello");
+    }
+
+    #[test]
+    fn decode2_bytes_per_red_is_accepted() {
+        let got = decode2_str(
+            b"[1,2]",
+            opts(vec![opt_tuple("bytes_per_red", Term::from(10i64))]),
+        )
+        .unwrap();
+        assert_eq!(got, list(vec![Term::from(1i64), Term::from(2i64)]));
+    }
+
+    #[test]
+    fn decode2_unknown_option_is_badarg() {
+        // jiffy:decode(<<"1">>, [bogus_opt]) => error:badarg.
+        let reason = error_reason(decode2_str(b"1", opts(vec![atom("bogus_opt")])));
+        assert_eq!(reason, atom("badarg"));
+    }
+
+    // -- decode: big-double range -------------------------------------------
+
+    #[test]
+    fn decode_big_double_is_range_error() {
+        // jiffy:decode(<<"1e400">>) => error:{range, <<"1e400">>}. The reason
+        // atom and {range, Bin} shape are the stable contract; the source-bytes
+        // field is best-effort (serde normalises the exponent to `1e+400`),
+        // like the decode position -- so we pin the shape, not the exact bytes.
+        let reason = error_reason(bif_decode_inner(binary(b"1e400")));
+        match reason.into_repr_owned() {
+            ReprOwned::Tuple(elems) => {
+                assert_eq!(elems.len(), 2);
+                assert_eq!(elems[0], atom("range"));
+                assert!(
+                    matches!(elems[1].view(), ReprView::Binary(_)),
+                    "range detail should be the source binary, got {:?}",
+                    elems[1]
+                );
+            }
+            other => panic!("expected {{range, Bin}}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decode_empty_input_is_truncated_json() {
+        // jiffy:decode(<<>>) => error:{1, truncated_json}.
+        let reason = error_reason(bif_decode_inner(binary(b"")));
+        match reason.into_repr_owned() {
+            ReprOwned::Tuple(elems) => {
+                assert_eq!(elems.len(), 2);
+                assert_eq!(elems[1], atom("truncated_json"));
+            }
+            other => panic!("expected {{Pos, truncated_json}}, got {other:?}"),
+        }
+    }
+
+    // -- encode/2: EJSON object surface -------------------------------------
+
+    #[test]
+    fn encode_ejson_object() {
+        // jiffy:encode({[{<<"foo">>,<<"bar">>}]}) => <<"{\"foo\":\"bar\"}">>.
+        let doc = ejson(vec![(binary(b"foo"), binary(b"bar"))]);
+        assert_eq!(json_str(bif_encode_inner(doc).unwrap()), r#"{"foo":"bar"}"#);
+    }
+
+    #[test]
+    fn encode_ejson_empty_object() {
+        // jiffy:encode({[]}) => <<"{}">>.
+        let doc = Term::tuple(vec![Term::nil()]);
+        assert_eq!(json_str(bif_encode_inner(doc).unwrap()), "{}");
+    }
+
+    #[test]
+    fn encode_ejson_atom_key() {
+        // jiffy:encode({[{foo,1}]}) => <<"{\"foo\":1}">>.
+        let doc = ejson(vec![(atom("foo"), Term::from(1i64))]);
+        assert_eq!(json_str(bif_encode_inner(doc).unwrap()), r#"{"foo":1}"#);
+    }
+
+    #[test]
+    fn encode_ejson_float_key_stringified() {
+        // jiffy:encode({[{1.5,<<"bar">>}]}) => <<"{\"1.5\":\"bar\"}">>.
+        let doc = ejson(vec![(Term::from(1.5f64), binary(b"bar"))]);
+        assert_eq!(json_str(bif_encode_inner(doc).unwrap()), r#"{"1.5":"bar"}"#);
+    }
+
+    #[test]
+    fn encode_ejson_nested() {
+        // jiffy:encode({[{foo,[<<"bing">>,2.3,true]}]}) =>
+        //   <<"{\"foo\":[\"bing\",2.3,true]}">>.
+        let arr = list(vec![binary(b"bing"), Term::from(2.3f64), atom("true")]);
+        let doc = ejson(vec![(atom("foo"), arr)]);
+        assert_eq!(
+            json_str(bif_encode_inner(doc).unwrap()),
+            r#"{"foo":["bing",2.3,true]}"#
+        );
+    }
+
+    #[test]
+    fn encode_ejson_member_wrong_arity_is_error() {
+        // jiffy:encode({[{a}]}) => error:{invalid_object_member_arity, {a}}.
+        let doc = Term::tuple(vec![list(vec![Term::tuple(vec![atom("a")])])]);
+        let reason = error_reason(bif_encode_inner(doc));
+        assert_eq!(
+            reason,
+            reason_tuple("invalid_object_member_arity", Term::tuple(vec![atom("a")]))
+        );
+    }
+
+    #[test]
+    fn encode_ejson_non_tuple_member_is_error() {
+        // jiffy:encode({[1]}) => error:{invalid_object_member, 1}.
+        let doc = Term::tuple(vec![list(vec![Term::from(1i64)])]);
+        let reason = error_reason(bif_encode_inner(doc));
+        assert_eq!(
+            reason,
+            reason_tuple("invalid_object_member", Term::from(1i64))
+        );
+    }
+
+    #[test]
+    fn encode_random_tuple_is_invalid_ejson() {
+        // jiffy:encode({1,2}) => error:{invalid_ejson, {1,2}}.
+        let tup = Term::tuple(vec![Term::from(1i64), Term::from(2i64)]);
+        let reason = error_reason(bif_encode_inner(tup.clone()));
+        assert_eq!(reason, reason_tuple("invalid_ejson", tup));
+    }
+
+    // -- encode/2: {json, IoData} pre-encoded splice ------------------------
+
+    #[test]
+    fn encode_preencoded_json_in_array() {
+        // jiffy:encode([1, {json, <<"{\"cached\":true}">>}, 3]) =>
+        //   <<"[1,{\"cached\":true},3]">>.
+        let pre = Term::tuple(vec![atom("json"), binary(br#"{"cached":true}"#)]);
+        let doc = list(vec![Term::from(1i64), pre, Term::from(3i64)]);
+        assert_eq!(
+            json_str(bif_encode_inner(doc).unwrap()),
+            r#"[1,{"cached":true},3]"#
+        );
+    }
+
+    #[test]
+    fn encode_preencoded_json_iolist_in_object() {
+        // jiffy:encode({[{<<"a">>, {json, [<<"[1,">>, "2,3]"]}}]}) =>
+        //   <<"{\"a\":[1,2,3]}">>.
+        let iolist = Term::cons(
+            binary(b"[1,"),
+            Term::cons(
+                list(vec![Term::from(b'2' as i64), Term::from(b',' as i64)]),
+                Term::cons(binary(b"3]"), Term::nil()),
+            ),
+        );
+        let pre = Term::tuple(vec![atom("json"), iolist]);
+        let doc = ejson(vec![(binary(b"a"), pre)]);
+        assert_eq!(json_str(bif_encode_inner(doc).unwrap()), r#"{"a":[1,2,3]}"#);
+    }
+
+    // -- encode/2: use_nil ---------------------------------------------------
+
+    #[test]
+    fn encode2_use_nil() {
+        // jiffy:encode(nil, [use_nil]) => <<"null">>.
+        let got = encode2(atom("nil"), opts(vec![atom("use_nil")])).unwrap();
+        assert_eq!(json_str(got), "null");
+    }
+
+    #[test]
+    fn encode_nil_without_option_is_string() {
+        // jiffy:encode(nil) => <<"\"nil\"">>.
+        assert_eq!(json_str(bif_encode_inner(atom("nil")).unwrap()), r#""nil""#);
+    }
+
+    // -- encode/2: escape_forward_slashes -----------------------------------
+
+    #[test]
+    fn encode_forward_slash_default_unescaped() {
+        // jiffy:encode(<<"a/b">>) => <<"\"a/b\"">>.
+        assert_eq!(
+            json_str(bif_encode_inner(binary(b"a/b")).unwrap()),
+            r#""a/b""#
+        );
+    }
+
+    #[test]
+    fn encode2_escape_forward_slashes() {
+        // jiffy:encode(<<"a/b">>, [escape_forward_slashes]) => <<"\"a\\/b\"">>.
+        let got = encode2(binary(b"a/b"), opts(vec![atom("escape_forward_slashes")])).unwrap();
+        assert_eq!(json_str(got), r#""a\/b""#);
+    }
+
+    // -- encode/2: uescape ---------------------------------------------------
+
+    #[test]
+    fn encode2_uescape_bmp() {
+        // jiffy:encode(<<"caf",195,169>>, [uescape]) => <<"\"caf\\u00E9\"">>
+        // (uppercase hex).
+        let cafe: Vec<u8> = vec![b'c', b'a', b'f', 0xC3, 0xA9];
+        let got = encode2(Term::binary(cafe), opts(vec![atom("uescape")])).unwrap();
+        assert_eq!(json_str(got), "\"caf\\u00E9\"");
+    }
+
+    #[test]
+    fn encode2_uescape_surrogate_pair() {
+        // jiffy:encode(<<240,159,152,128>>, [uescape]) =>
+        //   <<"\"\\uD83D\\uDE00\"">> (U+1F600 as a surrogate pair, uppercase).
+        let emoji: Vec<u8> = vec![0xF0, 0x9F, 0x98, 0x80];
+        let got = encode2(Term::binary(emoji), opts(vec![atom("uescape")])).unwrap();
+        assert_eq!(json_str(got), "\"\\uD83D\\uDE00\"");
+    }
+
+    #[test]
+    fn encode2_uescape_in_object_key() {
+        // jiffy:encode({[{<<"k",195,169>>,1}]}, [uescape]) =>
+        //   <<"{\"k\\u00E9\":1}">>.
+        let key: Vec<u8> = vec![b'k', 0xC3, 0xA9];
+        let doc = ejson(vec![(Term::binary(key), Term::from(1i64))]);
+        let got = encode2(doc, opts(vec![atom("uescape")])).unwrap();
+        assert_eq!(json_str(got), "{\"k\\u00E9\":1}");
+    }
+
+    // -- encode/2: pretty ----------------------------------------------------
+
+    #[test]
+    fn encode2_pretty_object() {
+        // jiffy:encode({[{<<"foo">>,1},{<<"bar">>,2}]}, [pretty]) =>
+        //   <<"{\n  \"foo\" : 1,\n  \"bar\" : 2\n}">>.
+        let doc = ejson(vec![
+            (binary(b"foo"), Term::from(1i64)),
+            (binary(b"bar"), Term::from(2i64)),
+        ]);
+        let got = encode2(doc, opts(vec![atom("pretty")])).unwrap();
+        assert_eq!(json_str(got), "{\n  \"foo\" : 1,\n  \"bar\" : 2\n}");
+    }
+
+    #[test]
+    fn encode2_pretty_array() {
+        // jiffy:encode([1,2,3], [pretty]) => <<"[\n  1,\n  2,\n  3\n]">>.
+        let doc = list(vec![Term::from(1i64), Term::from(2i64), Term::from(3i64)]);
+        let got = encode2(doc, opts(vec![atom("pretty")])).unwrap();
+        assert_eq!(json_str(got), "[\n  1,\n  2,\n  3\n]");
+    }
+
+    #[test]
+    fn encode2_pretty_nested() {
+        // jiffy:encode({[{<<"a">>,[1,2]}]}, [pretty]) =>
+        //   <<"{\n  \"a\" : [\n    1,\n    2\n  ]\n}">>.
+        let doc = ejson(vec![(
+            binary(b"a"),
+            list(vec![Term::from(1i64), Term::from(2i64)]),
+        )]);
+        let got = encode2(doc, opts(vec![atom("pretty")])).unwrap();
+        assert_eq!(json_str(got), "{\n  \"a\" : [\n    1,\n    2\n  ]\n}");
+    }
+
+    #[test]
+    fn encode2_pretty_empty_containers() {
+        // jiffy:encode([], [pretty]) => <<"[\n  \n]">>;
+        // jiffy:encode({[]}, [pretty]) => <<"{\n  \n}">>.
+        let arr = encode2(Term::nil(), opts(vec![atom("pretty")])).unwrap();
+        assert_eq!(json_str(arr), "[\n  \n]");
+        let obj = encode2(Term::tuple(vec![Term::nil()]), opts(vec![atom("pretty")])).unwrap();
+        assert_eq!(json_str(obj), "{\n  \n}");
+    }
+
+    // -- encode/2: force_utf8 ------------------------------------------------
+
+    #[test]
+    fn encode_bad_utf8_without_force_is_invalid_string() {
+        // jiffy:encode(<<"caf",255,254>>) => error:{invalid_string, <<...>>}.
+        let bad: Vec<u8> = vec![b'c', b'a', b'f', 0xFF, 0xFE];
+        let reason = error_reason(bif_encode_inner(Term::binary(bad.clone())));
+        assert_eq!(reason, reason_tuple("invalid_string", Term::binary(bad)));
+    }
+
+    #[test]
+    fn encode2_force_utf8_repairs_with_replacement() {
+        // jiffy:encode(<<"caf",255,254>>, [force_utf8]) replaces the broken
+        // bytes with U+FFFD (encoded as UTF-8 EF BF BD, twice).
+        let bad: Vec<u8> = vec![b'c', b'a', b'f', 0xFF, 0xFE];
+        let got = encode2(Term::binary(bad), opts(vec![atom("force_utf8")])).unwrap();
+        let mut expected = vec![b'"', b'c', b'a', b'f'];
+        expected.extend_from_slice(&[0xEF, 0xBF, 0xBD]); // U+FFFD
+        expected.extend_from_slice(&[0xEF, 0xBF, 0xBD]); // U+FFFD
+        expected.push(b'"');
+        assert_eq!(expect_binary(got), expected);
+    }
+
+    // -- encode/2: control-character escaping -------------------------------
+
+    #[test]
+    fn encode_control_characters_are_escaped() {
+        // jiffy:encode(<<"a\tb\nc">>) => <<"\"a\\tb\\nc\"">>.
+        let got = bif_encode_inner(binary(b"a\tb\nc")).unwrap();
+        assert_eq!(json_str(got), r#""a\tb\nc""#);
+    }
+
+    #[test]
+    fn encode2_unknown_option_is_badarg() {
+        // jiffy:encode(1, [bogus_opt]) => error:badarg.
+        let reason = error_reason(encode2(Term::from(1i64), opts(vec![atom("bogus_opt")])));
+        assert_eq!(reason, atom("badarg"));
+    }
+
+    #[test]
+    fn encode2_bytes_per_iter_accepted() {
+        let got = encode2(
+            list(vec![Term::from(1i64), Term::from(2i64)]),
+            opts(vec![opt_tuple("bytes_per_iter", Term::from(5i64))]),
+        )
+        .unwrap();
+        assert_eq!(json_str(got), "[1,2]");
+    }
+
+    // -- decode/2 round-trip through EJSON encode ---------------------------
+
+    #[test]
+    fn round_trip_ejson_object() {
+        // Decode default (EJSON), re-encode: byte-identical to the input.
+        let json = br#"{"a":1,"b":[2,3]}"#;
+        let ejson_term = bif_decode_inner(binary(json)).unwrap();
+        let reencoded = bif_encode_inner(ejson_term).unwrap();
+        assert_eq!(json_str(reencoded), r#"{"a":1,"b":[2,3]}"#);
     }
 }

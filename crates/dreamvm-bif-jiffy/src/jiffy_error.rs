@@ -1,24 +1,30 @@
-//! jiffy-faithful error reasons for `encode/1` and `decode/1`.
+//! jiffy-faithful error reasons for `encode/1,2` and `decode/1,2`.
 //!
 //! Real jiffy is a C NIF. Its Erlang wrapper (`src/jiffy.erl`) unwraps the
 //! `{error, Reason}` tuple the NIF returns and raises `error(Reason)` -- so a
 //! pure-BEAM `try/catch error:{invalid_string, _}` matches the *inner* reason
-//! term, never `badarg`. DREAM previously raised a flat `error(badarg)` for
-//! every failure, which a jiffy-aware `try/catch` would silently fail to catch.
+//! term, never a bare `badarg`.
 //!
-//! These constructors build the reason terms the BEAM observes, matching the
-//! shapes in davisp/jiffy:
+//! These constructors build the reason terms the BEAM observes. Shapes are
+//! verified against the pinned jiffy 2.0.1 NIF (built from source in the
+//! scratchpad and driven via escript) and against `c_src/encoder.c` /
+//! `c_src/decoder.c`:
 //!
-//! - `c_src/encoder.c` `make_error`     -> `{error, ReasonAtom}` -> `error(ReasonAtom)`
-//! - `c_src/encoder.c` `make_obj_error` -> `{error, {ReasonAtom, Term}}` -> `error({ReasonAtom, Term})`
-//! - `src/jiffy.erl` `encode/2` / `decode/2`: `{error, Error} -> error(Error)`
-//!
-//! Encode error atoms come from `encoder.c` (`invalid_string`,
-//! `invalid_object_member_key`, `invalid_ejson`). Decode malformed-JSON errors
-//! take jiffy's `{Position, invalid_json}` shape (`decoder.c`); DREAM is
-//! serde_json-backed and cannot reproduce jiffy's exact byte offset, so the
-//! position is best-effort -- the *shape* and reason atom are what a `try/catch`
-//! pattern matches on.
+//! - Encode value errors (`encoder.c`): `{invalid_string, Bin}`,
+//!   `{invalid_object_member_key, Key}`, `{invalid_object_member, Item}`,
+//!   `{invalid_object_member_arity, Item}`, `{invalid_ejson, Term}`.
+//! - Decode parse errors (`decoder.c` `dec_error`): `{error, {Pos, Atom}}`
+//!   where `Pos` is a 1-based byte offset and `Atom` is one of
+//!   `invalid_literal`, `invalid_string`, `invalid_number`, `invalid_json`,
+//!   `invalid_trailing_data`, `truncated_json`. DREAM is `serde_json`-backed
+//!   and cannot reproduce jiffy's full atom taxonomy (serde does not expose
+//!   the literal/string/number distinction); it maps the categories it can
+//!   determine (`truncated_json` on EOF, `invalid_trailing_data` on trailing
+//!   bytes) and falls back to `invalid_json`. The position is best-effort
+//!   (serde column, which equals the byte offset for single-line ASCII input).
+//! - Big-double range: `{range, Bin}` (`jiffy.erl` `finish_decode`).
+//! - Option-list faults and a non-iodata decode argument raise `badarg` /
+//!   `function_clause`, matching the jiffy wrapper's guard behaviour.
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
@@ -30,56 +36,81 @@ fn atom(name: &str) -> Term {
 }
 
 /// `error({invalid_string, Binary})` -- a value (or map key) binary was not
-/// valid UTF-8 and so cannot be emitted as a JSON string.
-///
-/// jiffy: `encoder.c` emits `{error, {invalid_string, Bin}}`; the wrapper
-/// raises `error({invalid_string, Bin})`.
+/// valid UTF-8 and so cannot be emitted as a JSON string (encode).
 pub fn invalid_string(bytes: Vec<u8>) -> Exception {
-    let reason = Term::tuple(vec![atom("invalid_string"), Term::binary(bytes)]);
-    Exception::error(reason)
+    Exception::error(Term::tuple(vec![
+        atom("invalid_string"),
+        Term::binary(bytes),
+    ]))
 }
 
-/// `error({invalid_object_member_key, Key})` -- a map key was not a string-like
-/// term (binary or atom) and so cannot be a JSON object key.
-///
-/// jiffy: `encoder.c` `make_obj_error` with `invalid_object_member_key`.
+/// `error({invalid_object_member_key, Key})` -- an object key was not a
+/// stringifiable term (binary, atom, integer or float).
 pub fn invalid_object_member_key(key: Term) -> Exception {
-    let reason = Term::tuple(vec![atom("invalid_object_member_key"), key]);
-    Exception::error(reason)
+    Exception::error(Term::tuple(vec![atom("invalid_object_member_key"), key]))
+}
+
+/// `error({invalid_object_member, Item})` -- an EJSON object member was not a
+/// tuple at all (e.g. `{[1]}`).
+pub fn invalid_object_member(item: Term) -> Exception {
+    Exception::error(Term::tuple(vec![atom("invalid_object_member"), item]))
+}
+
+/// `error({invalid_object_member_arity, Item})` -- an EJSON object member was a
+/// tuple of the wrong arity (not a 2-tuple, e.g. `{[{a}]}`).
+pub fn invalid_object_member_arity(item: Term) -> Exception {
+    Exception::error(Term::tuple(vec![atom("invalid_object_member_arity"), item]))
 }
 
 /// `error({invalid_ejson, Term})` -- a term has no JSON representation
-/// (tuple, fun, pid, ref, port, resource, bignum, improper-list tail).
-///
-/// jiffy: `encoder.c` `make_obj_error` with the offending term as detail.
+/// (an arbitrary tuple, fun, pid, ref, port, resource, ...).
 pub fn invalid_ejson(term: Term) -> Exception {
-    let reason = Term::tuple(vec![atom("invalid_ejson"), term]);
-    Exception::error(reason)
+    Exception::error(Term::tuple(vec![atom("invalid_ejson"), term]))
 }
 
-/// `error({Position, invalid_json})` -- malformed JSON on decode.
-///
-/// jiffy: `decoder.c` returns `{error, {Pos, invalid_json}}`; the wrapper
-/// raises `error({Pos, invalid_json})`. `position` is best-effort (serde_json
-/// column); the reason atom and tuple shape are the stable contract.
+/// `error({Position, invalid_json})` -- generic malformed-JSON decode fault.
 pub fn invalid_json(position: i64) -> Exception {
-    let reason = Term::tuple(vec![Term::from(position), atom("invalid_json")]);
-    Exception::error(reason)
+    Exception::error(Term::tuple(vec![
+        Term::from(position),
+        atom("invalid_json"),
+    ]))
 }
 
-/// `error({Position, invalid_json})` with a zero position -- used where DREAM
-/// has no byte offset to report (e.g. non-UTF-8 input bytes that never reach
-/// the JSON parser). jiffy would report position 0 for a leading-byte fault.
-pub fn invalid_json_at_start() -> Exception {
-    invalid_json(0)
+/// `error({Position, truncated_json})` -- the input ended before a complete
+/// JSON term was parsed (serde EOF). jiffy uses this atom for empty / truncated
+/// input.
+pub fn truncated_json(position: i64) -> Exception {
+    Exception::error(Term::tuple(vec![
+        Term::from(position),
+        atom("truncated_json"),
+    ]))
 }
 
-/// `error(invalid_argument)` -- the decode argument was not iodata (a binary).
-///
-/// jiffy's `decode/1` requires iodata; a non-binary argument fails the NIF's
-/// input check. DREAM reports this as `error(invalid_argument)` rather than a
-/// flat `badarg`, keeping decode failures inside the `error` class with a
-/// descriptive reason atom.
-pub fn invalid_argument() -> Exception {
-    Exception::error(atom("invalid_argument"))
+/// `error({Position, invalid_trailing_data})` -- a complete JSON term was
+/// parsed but non-whitespace bytes follow it, and `return_trailer` was not set.
+pub fn invalid_trailing_data(position: i64) -> Exception {
+    Exception::error(Term::tuple(vec![
+        Term::from(position),
+        atom("invalid_trailing_data"),
+    ]))
+}
+
+/// `error({range, Bin})` -- a numeric token was a "big double" whose magnitude
+/// overflows an Erlang float (e.g. `1e400`). `Bin` is the source token bytes.
+pub fn range(source: Vec<u8>) -> Exception {
+    Exception::error(Term::tuple(vec![atom("range"), Term::binary(source)]))
+}
+
+/// `error(badarg)` -- an unrecognised or malformed option in the option list.
+/// jiffy's option parser (`util.c` `should_encode` / the opts loop) returns
+/// `{error, badarg}` for any option it does not understand.
+pub fn badarg() -> Exception {
+    Exception::error(atom("badarg"))
+}
+
+/// `error(function_clause)` -- the decode argument was neither a binary nor an
+/// iolist. jiffy's `decode/2` has no matching clause (`is_binary` and
+/// `is_list` both fail), so the BEAM raises `function_clause`.
+pub fn function_clause() -> Exception {
+    Exception::error(atom("function_clause"))
 }

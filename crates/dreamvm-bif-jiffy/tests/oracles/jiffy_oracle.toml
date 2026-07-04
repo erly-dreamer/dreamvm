@@ -301,24 +301,25 @@ expected_value = "<<195,169>>"
 # regeneration time so the divergence stays honest.
 # ---------------------------------------------------------------------------
 
-# DREAM decodes a JSON object to a Repr::Map; real jiffy (no return_maps) decodes
-# to the EJSON tuple {[{<<"a">>,1}]}.
+# FAITHFUL: a JSON object decodes to the EJSON tuple {[{<<"a">>,1}]} by default,
+# matching real jiffy 2.0.1 (no return_maps). The return_maps map shape is
+# covered by the arity-2 unit tests.
 [[entries]]
-name = "decode_json_object_to_map"
+name = "decode_json_object_to_ejson"
 function = "decode"
 args = ["{\"a\":1}"]
 curated = true
-curated_reason = "DREAM decodes JSON objects to maps (#{<<\"a\">> => 1}); real jiffy 2.0.1 (no return_maps) returns the EJSON tuple {[{<<\"a\">>,1}]}. Pins DREAM's behavior; v0.6 compat item."
-expected_value = "map_bin_kv:a=1"
+curated_reason = "Faithful to jiffy 2.0.1: decode(<<\"{\\\"a\\\":1}\">>) => {[{<<\"a\">>,1}]}. Curated because the harness EJSON notation is not driveable by the value-only fmt path."
+expected_value = "ejson_bin_kv:a=1"
 
-# DREAM decodes {} to an empty map; real jiffy returns {[]}.
+# FAITHFUL: the empty JSON object decodes to {[]}, matching real jiffy 2.0.1.
 [[entries]]
-name = "decode_empty_object_to_empty_map"
+name = "decode_empty_object_to_ejson"
 function = "decode"
 args = ["{}"]
 curated = true
-curated_reason = "DREAM decodes the empty JSON object to #{}; real jiffy 2.0.1 (no return_maps) returns {[]}. Pins DREAM's behavior; v0.6 compat item."
-expected_value = "map_empty"
+curated_reason = "Faithful to jiffy 2.0.1: decode(<<\"{}\">>) => {[]}. Curated because the harness EJSON notation is not driveable by the value-only fmt path."
+expected_value = "ejson_empty"
 
 # ---------------------------------------------------------------------------
 # CURATED: error cases.
@@ -342,16 +343,17 @@ curated_reason = "value-only harness cannot represent a raise; ALSO divergent: D
 expected_exception = "error"
 expected_reason = "invalid_json_shape"
 
-# Divergent: DREAM raises error:invalid_argument for a non-binary arg; jiffy
-# raises error:function_clause.
+# FAITHFUL: a non-iodata (bare integer) argument raises error:function_clause,
+# matching real jiffy 2.0.1 (its decode/2 has no matching clause). Curated only
+# because the value-only harness cannot represent a raise.
 [[entries]]
 name = "decode_non_binary_arg"
 function = "decode"
 args = ["integer_arg:99"]
 curated = true
-curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:invalid_argument, real jiffy 2.0.1 raises error:function_clause for a non-binary argument."
+curated_reason = "value-only harness cannot represent a raise. Faithful to jiffy 2.0.1: decode(99) raises error:function_clause in both DREAM and real jiffy."
 expected_exception = "error"
-expected_reason = "atom:invalid_argument"
+expected_reason = "atom:function_clause"
 
 # Faithful raise (DREAM and jiffy agree): non-UTF-8 binary -> {invalid_string, Bin}.
 # Curated only because the harness is value-only.
@@ -364,27 +366,25 @@ curated_reason = "value-only harness cannot represent a raise. Faithful to jiffy
 expected_exception = "error"
 expected_reason = "tuple_atom_binbytes:invalid_string=255.254"
 
-# Divergent: DREAM raises {invalid_object_member_key, 1}; jiffy stringifies the
-# integer key and encodes {"1":2}.
+# FAITHFUL: an integer map key is stringified, matching real jiffy 2.0.1:
+# encode(#{1 => 2}) => {"1":2}.
 [[entries]]
 name = "encode_integer_map_key"
 function = "encode"
 args = ["map_int_key:1=2"]
 curated = true
-curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{invalid_object_member_key, 1}, real jiffy 2.0.1 stringifies the key and encodes {\"1\":2}."
-expected_exception = "error"
-expected_reason = "tuple_atom_int:invalid_object_member_key=1"
+curated_reason = "Faithful to jiffy 2.0.1: encode(#{1 => 2}) stringifies the key => {\"1\":2}. Curated because the map_int_key arg notation is not driveable by the fmt path."
+expected_value = "{\"1\":2}"
 
-# Divergent: DREAM raises {invalid_ejson, 2} (the improper tail); jiffy silently
-# truncates and encodes [1].
+# FAITHFUL: an improper list truncates at the improper tail, matching real
+# jiffy 2.0.1: encode([1|2]) => [1].
 [[entries]]
 name = "encode_improper_list"
 function = "encode"
 args = ["improper_list"]
 curated = true
-curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{invalid_ejson, 2}, real jiffy 2.0.1 silently truncates [1|2] and encodes [1]."
-expected_exception = "error"
-expected_reason = "tuple_atom_int:invalid_ejson=2"
+curated_reason = "Faithful to jiffy 2.0.1: encode([1|2]) silently truncates the improper tail => [1]. Curated because the improper_list arg notation is not driveable by the fmt path."
+expected_value = "[1]"
 
 # Faithful raise (DREAM and jiffy agree): a bare tuple -> {invalid_ejson, Tuple}.
 # Curated only because the harness is value-only.
@@ -397,13 +397,12 @@ curated_reason = "value-only harness cannot represent a raise. Faithful to jiffy
 expected_exception = "error"
 expected_reason = "tuple_atom_tuple_ints:invalid_ejson=1,2"
 
-# Divergent: DREAM raises {invalid_ejson, BigInt}; jiffy encodes the big integer
-# as its decimal string.
+# FAITHFUL: a bignum encodes as its decimal digits, matching real jiffy 2.0.1:
+# encode(9223372036854775808) => 9223372036854775808.
 [[entries]]
 name = "encode_bigint"
 function = "encode"
 args = ["bigint:9223372036854775808"]
 curated = true
-curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{invalid_ejson, 9223372036854775808}, real jiffy 2.0.1 encodes the big integer as the decimal 9223372036854775808."
-expected_exception = "error"
-expected_reason = "tuple_atom_bigint:invalid_ejson=9223372036854775808"
+curated_reason = "Faithful to jiffy 2.0.1: encode(9223372036854775808) => the decimal digits. Curated because the bigint arg notation is not driveable by the fmt path."
+expected_value = "9223372036854775808"

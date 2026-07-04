@@ -406,23 +406,40 @@ fn parse_expected_for_function(function: &str, s: &str, curated: bool) -> Expect
     }
 }
 
-/// Parse a curated decode `expected_value` (legacy map notation read through by
-/// the regenerator). Only the object-to-map divergence entries use this.
+/// Parse a curated decode `expected_value` (map / EJSON notation read through
+/// by the regenerator). Used by the object-decode entries.
+///
+/// - `map_empty` / `map_bin_kv:K=V` -- a `#{}` map (the `return_maps` shape).
+/// - `ejson_empty` -- `{[]}` (jiffy's default empty-object shape).
+/// - `ejson_bin_kv:K=V` -- `{[{<<"K">>, V}]}` (jiffy's default object shape).
 fn parse_curated_decode_expected(s: &str) -> ExpectedOutcome {
     if s == "map_empty" {
         return ExpectedOutcome::Term(Term::map_from_pairs(vec![]));
     }
+    if s == "ejson_empty" {
+        return ExpectedOutcome::Term(Term::tuple(vec![Term::nil()]));
+    }
     if let Some(rest) = s.strip_prefix("map_bin_kv:") {
-        let (key_str, val_str) = rest
-            .split_once('=')
-            .unwrap_or_else(|| panic!("invalid map_bin_kv expected: {s}"));
-        let val: i64 = val_str
-            .parse()
-            .unwrap_or_else(|_| panic!("invalid int val in map_bin_kv expected: {s}"));
-        let key = Term::binary(key_str.as_bytes().to_vec());
-        return ExpectedOutcome::Term(Term::map_from_pairs(vec![(key, Term::from(val))]));
+        let (key, val) = parse_bin_kv(rest, s);
+        return ExpectedOutcome::Term(Term::map_from_pairs(vec![(key, val)]));
+    }
+    if let Some(rest) = s.strip_prefix("ejson_bin_kv:") {
+        let (key, val) = parse_bin_kv(rest, s);
+        let inner = Term::cons(Term::tuple(vec![key, val]), Term::nil());
+        return ExpectedOutcome::Term(Term::tuple(vec![inner]));
     }
     panic!("unsupported curated decode expected_value notation {s:?} in oracle");
+}
+
+/// Parse a `K=INTVAL` pair into a `(Binary(K), Int(V))` term pair.
+fn parse_bin_kv(rest: &str, whole: &str) -> (Term, Term) {
+    let (key_str, val_str) = rest
+        .split_once('=')
+        .unwrap_or_else(|| panic!("invalid bin_kv expected: {whole}"));
+    let val: i64 = val_str
+        .parse()
+        .unwrap_or_else(|_| panic!("invalid int val in bin_kv expected: {whole}"));
+    (Term::binary(key_str.as_bytes().to_vec()), Term::from(val))
 }
 
 enum ExpectedOutcome {

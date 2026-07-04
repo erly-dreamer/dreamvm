@@ -1,181 +1,332 @@
-//! `jiffy:decode/1` -- JSON binary to Erlang term.
+//! `jiffy:decode/1,2` -- JSON iodata to Erlang term.
 //!
-//! Converts a `Binary` containing UTF-8 JSON into an Erlang `Term`, using
-//! `serde_json::Value` as the intermediate representation.
+//! Parses JSON into an order- and duplicate-preserving AST ([`JVal`]) and then
+//! projects it to an Erlang `Term` under the active [`DecodeOptions`].
 //!
-//! ## Mapping
+//! ## Why a bespoke AST instead of `serde_json::Value`
 //!
-//! | JSON value     | Erlang term                              |
+//! `serde_json::Value` stores objects in a `Map` that sorts keys and collapses
+//! duplicates. jiffy's default EJSON output (`{[{K, V}]}`) preserves *document
+//! order* and *keeps duplicate keys*:
+//!
+//! ```text
+//! jiffy:decode(<<"{\"a\":1,\"a\":2}">>) => {[{<<"a">>,1},{<<"a">>,2}]}
+//! ```
+//!
+//! To match that byte-for-byte, [`JVal::Obj`] holds a `Vec<(String, JVal)>`.
+//!
+//! ## Mapping (JSON -> Erlang, verified against jiffy 2.0.1)
+//!
+//! | JSON value     | Erlang term (default)                    |
 //! |----------------|------------------------------------------|
-//! | `null`         | atom `null`                              |
-//! | `true`         | atom `true`                              |
-//! | `false`        | atom `false`                             |
-//! | integer number | `Int(i64)`, or `BigInt` if out of i64 range |
-//! | float number   | `Float(f64)`                             |
-//! | string         | `Binary` (UTF-8 bytes)                   |
+//! | `null`         | atom `null` (or `null_term` / `use_nil`) |
+//! | `true`/`false` | atom `true` / `false`                    |
+//! | integer        | `Int`, or `BigInt` if out of i64 range   |
+//! | float          | `Float`; `{range, Bin}` if it overflows  |
+//! | string         | `Binary` (raw UTF-8 bytes)               |
 //! | array          | proper list                              |
-//! | object         | `Repr::Map` (keys as `Binary`)           |
-//!
-//! ## Key asymmetry
-//!
-//! JSON object keys are always strings. They decode to `Binary` (UTF-8 bytes),
-//! not `Atom`. This means atom-keyed maps round-trip as binary-keyed maps when
-//! passed through jiffy, matching jiffy's default behaviour (without
-//! `return_maps` / `atom_keys` options, which are v0.3 deferred).
+//! | object         | EJSON `{[{K, V}]}`, or `#{}` w/ `return_maps` |
 
+use std::fmt;
 use std::str::FromStr;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprOwned, Term};
+use dreamvm_term::{ReprView, Term};
 use num_bigint::BigInt as NumBigInt;
+use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 
 use crate::jiffy_error;
+use crate::options::DecodeOptions;
 
-/// Reduction cost for `jiffy:decode/1`.
-///
-/// JSON decoding parses the input bytes and constructs a term tree. A flat
-/// cost of 10 is a conservative starting value; a `len(arg0)`-proportional
-/// cost DSL expression may be warranted for large inputs.
+/// Reduction cost for `jiffy:decode/1,2`.
 pub const DECODE_COST: u32 = 10;
 
-// ---------------------------------------------------------------------------
-// Public decode entry point
-// ---------------------------------------------------------------------------
-
-/// Decode a JSON binary to an Erlang term.
+/// serde_json's internal marker key for an arbitrary-precision number under
+/// `deserialize_any`. When the `arbitrary_precision` feature is on, a JSON
+/// number is surfaced to a generic visitor as a single-entry map keyed by this
+/// token whose value is the raw numeric text. We detect it in [`visit_map`] and
+/// treat it as a number. (A real JSON object using this exact key -- absurdly
+/// unlikely -- would be misread; jiffy has no such guard either.)
 ///
-/// Called by the `#[bif]`-generated wrapper in `lib.rs`.
-///
-/// Returns a structured jiffy error for:
-/// - Non-binary input: `error:invalid_argument`.
-/// - Input bytes that are not valid UTF-8: `error:{0, invalid_json}`.
-/// - Malformed JSON: `error:{Position, invalid_json}`.
-pub fn decode_term(term: Term) -> Result<Term, Exception> {
-    let bytes = match term.into_repr_owned() {
-        ReprOwned::Binary(b) => b,
-        // jiffy's decode requires iodata; a non-binary argument fails the
-        // NIF input check rather than producing a parse error.
-        _ => return Err(jiffy_error::invalid_argument()),
-    };
+/// [`visit_map`]: JValVisitor::visit_map
+const SERDE_NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
-    // Non-UTF-8 input bytes never reach the JSON grammar; jiffy reports a
-    // position-0 parse fault for a leading-byte problem.
-    let json_str = std::str::from_utf8(&bytes).map_err(|_| jiffy_error::invalid_json_at_start())?;
+// ---------------------------------------------------------------------------
+// Order/duplicate-preserving JSON AST
+// ---------------------------------------------------------------------------
 
-    let value: serde_json::Value = serde_json::from_str(json_str).map_err(|e| {
-        // serde_json's column is 1-based; jiffy reports a byte position. The
-        // exact integer cannot match jiffy without its parser, but the
-        // `{Position, invalid_json}` shape and reason atom are the contract a
-        // try/catch pattern matches on.
-        jiffy_error::invalid_json(e.column() as i64)
-    })?;
-
-    json_to_term(value)
+/// A JSON value that preserves object key order and duplicates, and captures
+/// numbers as their exact source text (so a bignum keeps full precision).
+enum JVal {
+    Null,
+    Bool(bool),
+    /// The exact numeric source token (e.g. `"42"`, `"1.5"`, `"1e400"`,
+    /// `"123456789012345678901234567890"`).
+    Num(String),
+    Str(String),
+    Arr(Vec<JVal>),
+    Obj(Vec<(String, JVal)>),
 }
 
-// ---------------------------------------------------------------------------
-// serde_json::Value -> Term
-// ---------------------------------------------------------------------------
-
-/// Convert a `serde_json::Value` into an Erlang `Term`.
-fn json_to_term(value: serde_json::Value) -> Result<Term, Exception> {
-    match value {
-        serde_json::Value::Null => Ok(make_atom("null")),
-        serde_json::Value::Bool(true) => Ok(make_atom("true")),
-        serde_json::Value::Bool(false) => Ok(make_atom("false")),
-        serde_json::Value::Number(n) => json_number_to_term(n),
-        serde_json::Value::String(s) => {
-            // JSON strings decode to Binary (UTF-8 bytes). This matches jiffy's
-            // default behaviour (without the `return_maps` / `return_binary` options).
-            Ok(Term::binary(s.into_bytes()))
-        }
-        serde_json::Value::Array(items) => json_array_to_term(items),
-        serde_json::Value::Object(obj) => json_object_to_term(obj),
+impl<'de> Deserialize<'de> for JVal {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(JValVisitor)
     }
 }
 
-/// Make an atom `Term` from a string literal.
+struct JValVisitor;
+
+impl<'de> Visitor<'de> for JValVisitor {
+    type Value = JVal;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<JVal, E> {
+        Ok(JVal::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<JVal, E> {
+        Ok(JVal::Bool(v))
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<JVal, E> {
+        Ok(JVal::Num(v.to_string()))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<JVal, E> {
+        Ok(JVal::Num(v.to_string()))
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<JVal, E> {
+        Ok(JVal::Num(v.to_string()))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<JVal, E> {
+        Ok(JVal::Str(v.to_owned()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<JVal, E> {
+        Ok(JVal::Str(v))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<JVal, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element()? {
+            items.push(item);
+        }
+        Ok(JVal::Arr(items))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<JVal, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        // First key decides whether this is a real object or the
+        // arbitrary-precision number token (see `SERDE_NUMBER_TOKEN`).
+        let first_key: Option<String> = map.next_key()?;
+        match first_key {
+            None => Ok(JVal::Obj(Vec::new())),
+            Some(k) if k == SERDE_NUMBER_TOKEN => {
+                let num: String = map.next_value()?;
+                Ok(JVal::Num(num))
+            }
+            Some(k) => {
+                let mut pairs = Vec::new();
+                let v: JVal = map.next_value()?;
+                pairs.push((k, v));
+                while let Some((k2, v2)) = map.next_entry::<String, JVal>()? {
+                    pairs.push((k2, v2));
+                }
+                Ok(JVal::Obj(pairs))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public decode entry points
+// ---------------------------------------------------------------------------
+
+/// Decode with default options (`jiffy:decode/1`). Objects become EJSON tuples.
+pub fn decode_default(term: Term) -> Result<Term, Exception> {
+    decode_with(term, &DecodeOptions::default())
+}
+
+/// Decode under the given options (`jiffy:decode/2`).
+pub fn decode_with(term: Term, opts: &DecodeOptions) -> Result<Term, Exception> {
+    let bytes = decode_input_bytes(term)?;
+
+    // Parse exactly one JSON value; keep the byte offset so trailing bytes can
+    // be handled per `return_trailer`.
+    let mut stream = serde_json::Deserializer::from_slice(&bytes).into_iter::<JVal>();
+    let jval = match stream.next() {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => return Err(map_parse_error(&e)),
+        // Empty or whitespace-only input yields no value.
+        None => return Err(jiffy_error::truncated_json(1)),
+    };
+    let consumed = stream.byte_offset();
+
+    let value = jval_to_term(jval, opts)?;
+
+    // Anything after the first term, minus leading JSON whitespace, is a
+    // trailer.
+    let rest = &bytes[consumed..];
+    let ws = rest
+        .iter()
+        .take_while(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+        .count();
+    let trailer = &rest[ws..];
+
+    if trailer.is_empty() {
+        Ok(value)
+    } else if opts.return_trailer {
+        Ok(Term::tuple(vec![
+            atom("has_trailer"),
+            value,
+            Term::binary(trailer.to_vec()),
+        ]))
+    } else {
+        // 1-based byte offset of the first trailing non-whitespace byte.
+        Err(jiffy_error::invalid_trailing_data(
+            (consumed + ws + 1) as i64,
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input normalisation (iodata -> bytes)
+// ---------------------------------------------------------------------------
+
+/// Normalise a `decode` argument to bytes. jiffy accepts `iolist() | binary()`
+/// (the wrapper runs `iolist_to_binary/1`); a bare integer / atom / tuple has
+/// no matching clause and raises `function_clause`.
+fn decode_input_bytes(term: Term) -> Result<Vec<u8>, Exception> {
+    match term.view() {
+        ReprView::Binary(_) | ReprView::Cons(_, _) | ReprView::Nil => {
+            let mut out = Vec::new();
+            crate::iodata::flatten(&term, &mut out).map_err(|()| jiffy_error::function_clause())?;
+            Ok(out)
+        }
+        _ => Err(jiffy_error::function_clause()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JVal -> Term
+// ---------------------------------------------------------------------------
+
+fn jval_to_term(jval: JVal, opts: &DecodeOptions) -> Result<Term, Exception> {
+    match jval {
+        JVal::Null => Ok(opts.null_term.clone()),
+        JVal::Bool(true) => Ok(atom("true")),
+        JVal::Bool(false) => Ok(atom("false")),
+        JVal::Num(s) => number_token_to_term(&s),
+        JVal::Str(s) => Ok(Term::binary(s.into_bytes())),
+        JVal::Arr(items) => {
+            let terms = items
+                .into_iter()
+                .map(|v| jval_to_term(v, opts))
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(terms
+                .into_iter()
+                .rev()
+                .fold(Term::nil(), |tail, head| Term::cons(head, tail)))
+        }
+        JVal::Obj(pairs) => {
+            let mut kvs: Vec<(Term, Term)> = Vec::with_capacity(pairs.len());
+            for (k, v) in pairs {
+                kvs.push((Term::binary(k.into_bytes()), jval_to_term(v, opts)?));
+            }
+            if opts.return_maps {
+                // `map_from_pairs` sorts by term order and keeps the last value
+                // for a duplicate key -- matching jiffy's `return_maps` result.
+                Ok(Term::map_from_pairs(kvs))
+            } else {
+                let pairs = if opts.dedupe_keys {
+                    dedupe_last_wins(kvs)
+                } else {
+                    kvs
+                };
+                // EJSON object: {[{K, V}, ...]} -- a 1-tuple wrapping the
+                // proplist, preserving document order.
+                let list = pairs.into_iter().rev().fold(Term::nil(), |tail, (k, v)| {
+                    Term::cons(Term::tuple(vec![k, v]), tail)
+                });
+                Ok(Term::tuple(vec![list]))
+            }
+        }
+    }
+}
+
+/// Collapse duplicate keys, keeping each key at its *last* position with its
+/// *last* value -- e.g. `[{a,1},{b,3},{a,2}]` -> `[{b,3},{a,2}]` (verified
+/// against jiffy 2.0.1 `dedupe_keys`).
+fn dedupe_last_wins(kvs: Vec<(Term, Term)>) -> Vec<(Term, Term)> {
+    let mut seen_keys: Vec<Term> = Vec::new();
+    let mut result: Vec<(Term, Term)> = Vec::new();
+    for (k, v) in kvs.into_iter().rev() {
+        if !seen_keys.contains(&k) {
+            seen_keys.push(k.clone());
+            result.push((k, v));
+        }
+    }
+    result.reverse();
+    result
+}
+
+/// Convert a numeric source token to a `Term`.
 ///
-/// Uses `erly_symbols::Atom::from_utf8` for ASCII atoms. Panics on invalid
-/// UTF-8 (unreachable for the static atom names used here).
-fn make_atom(s: &str) -> Term {
-    let a: erly_symbols::Atom = s.parse().expect("static atom names are valid");
+/// - Fits in `i64` -> `Int` (`Term::from` re-boxes to `BigInt` above the
+///   immediate range, matching OTP's small-int limit).
+/// - Fractional / exponent token -> `Float`; if it overflows to a non-finite
+///   float (e.g. `1e400`), raise `{range, Bin}` like jiffy's `bigdbl` path.
+/// - Otherwise an out-of-range integer -> exact `BigInt`.
+fn number_token_to_term(s: &str) -> Result<Term, Exception> {
+    if let Ok(i) = s.parse::<i64>() {
+        return Ok(Term::from(i));
+    }
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        return match s.parse::<f64>() {
+            Ok(f) if f.is_finite() => Ok(Term::from(f)),
+            _ => Err(jiffy_error::range(s.as_bytes().to_vec())),
+        };
+    }
+    match NumBigInt::from_str(s) {
+        Ok(b) => Ok(Term::bigint(b)),
+        Err(_) => Err(jiffy_error::invalid_json(0)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn atom(name: &str) -> Term {
+    let a: erly_symbols::Atom = name.parse().expect("static atom name is valid");
     Term::atom(a)
 }
 
-/// Convert a `serde_json::Number` to an Erlang `Term`.
+/// Map a serde_json parse error to a jiffy `{Pos, Atom}` reason.
 ///
-/// Strategy (mirrors jiffy's behaviour):
-/// 1. If the number fits in `i64`, return `Term::Int`.
-/// 2. If the number is fractional (contains `.` or `e`/`E` in the source),
-///    return `Term::Float` via `f64` conversion. Fractional numbers are not
-///    integers; BigInt is integer-only.
-/// 3. If the number is an out-of-i64-range integer, parse its string
-///    representation as a `BigInt` and return `Term::BigInt`.
-/// 4. Raises `error:{0, invalid_json}` if none of the above applies (not
-///    reachable for grammatically-valid JSON).
-///
-/// Post-mortem #C cross-ref: the previous implementation silently fell back
-/// to `Float` for out-of-range integers, losing precision. This is corrected
-/// here: out-of-range integers produce `BigInt`, not `Float`.
-fn json_number_to_term(n: serde_json::Number) -> Result<Term, Exception> {
-    if let Some(i) = n.as_i64() {
-        return Ok(Term::from(i));
+/// serde does not expose jiffy's full atom taxonomy (`invalid_literal` /
+/// `invalid_string` / `invalid_number`), so this determines what it can --
+/// `truncated_json` on EOF -- and falls back to `invalid_json`. The position is
+/// serde's column, which equals jiffy's byte offset for single-line ASCII
+/// input.
+fn map_parse_error(e: &serde_json::Error) -> Exception {
+    let pos = e.column().max(1) as i64;
+    if e.is_eof() {
+        jiffy_error::truncated_json(pos)
+    } else {
+        jiffy_error::invalid_json(pos)
     }
-    // Get the raw string representation from serde_json. If the number
-    // contains a decimal point or exponent, it is fractional -> Float path.
-    let s = n.to_string();
-    if s.contains('.') || s.contains('e') || s.contains('E') {
-        // Fractional number: use f64. BigInt is integer-only.
-        if let Some(f) = n.as_f64() {
-            return Ok(Term::from(f));
-        }
-        // serde_json accepted a fractional token it cannot realise as f64.
-        // This is not reachable for grammatically-valid JSON, but if it
-        // happens the token is effectively un-parseable.
-        return Err(jiffy_error::invalid_json(0));
-    }
-    // No decimal point or exponent: it is an integer that doesn't fit in i64.
-    // Parse as BigInt. serde_json preserves the exact decimal string.
-    let big = NumBigInt::from_str(&s).map_err(|_| jiffy_error::invalid_json(0))?;
-    Ok(Term::bigint(big))
-}
-
-/// Convert a JSON array to a proper Erlang list.
-///
-/// An empty array produces `Repr::Nil`. A non-empty array produces a chain of
-/// `Repr::Cons` cells terminated by `Repr::Nil`.
-fn json_array_to_term(items: Vec<serde_json::Value>) -> Result<Term, Exception> {
-    let terms: Vec<Term> = items
-        .into_iter()
-        .map(json_to_term)
-        .collect::<Result<Vec<_>, _>>()?;
-
-    Ok(terms
-        .into_iter()
-        .rev()
-        .fold(Term::nil(), |tail, head| Term::cons(head, tail)))
-}
-
-/// Convert a JSON object to a `Repr::Map`.
-///
-/// JSON object keys are always strings. They decode to `Binary` (UTF-8 bytes),
-/// not `Atom` -- this is intentional and matches jiffy's default behaviour.
-/// Atom-keyed maps round-trip as binary-keyed maps when passed through
-/// `encode/decode` without options.
-///
-/// Pairs are sorted by key in BEAM term order to satisfy the `Repr::Map`
-/// sorted-Vec invariant.
-fn json_object_to_term(obj: serde_json::Map<String, serde_json::Value>) -> Result<Term, Exception> {
-    let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(obj.len());
-    for (k, v) in obj {
-        let key = Term::binary(k.into_bytes());
-        let val = json_to_term(v)?;
-        pairs.push((key, val));
-    }
-    // serde_json preserves JSON object key order (insertion order); JSON
-    // does not mandate any order, so we delegate sort + dedup to
-    // `map_from_pairs` (which enforces BEAM term order + last-value-wins
-    // for duplicates, matching `maps:from_list/1`).
-    Ok(Term::map_from_pairs(pairs))
 }
