@@ -1162,6 +1162,10 @@ pub fn collect_dist_events(
                         // alias was registered under in `alias_table`.
                         alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
                         msg: dream_msg,
+                        // Legacy DOP_ALIAS_SEND (op 33/34) has no priority form on
+                        // the wire: always ordinary. A priority alias-send arrives
+                        // as DOP_ALTACT_SIG_SEND (op 37) instead.
+                        priority: false,
                     });
                     Ok(true)
                 }
@@ -1297,6 +1301,7 @@ pub fn collect_dist_events(
             from,
             to,
             is_exit,
+            prio,
             payload,
             trace_token: altact_trace_token,
             ..
@@ -1351,12 +1356,18 @@ pub fn collect_dist_events(
                     }
                 }
                 (false, AltactTarget::Alias(alias)) => {
-                    // Alias-targeted message: same as DOP_ALIAS_SEND.
+                    // Alias-targeted message: same as DOP_ALIAS_SEND, but the
+                    // op-37 wire form can carry the EEP-76 priority flag
+                    // (`ERTS_DOP_ALTACT_SIG_FLG_PRIO`). Forward it; the apply site
+                    // only honours it when the resolved alias is itself an active
+                    // priority alias (OTP's receiver-side `prio &
+                    // ERTS_ML_FLG_PRIO_ALIAS` gate).
                     match decode_inbound_payload(payload, atom_table, local_node, local_creation)? {
                         Some(dream_msg) => {
                             inbox.push(DistEvent::AliasSend {
                                 alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
                                 msg: dream_msg,
+                                priority: *prio,
                             });
                             Ok(true)
                         }
@@ -1817,12 +1828,22 @@ pub fn apply_events_to_table(
             // matching OTP `erts_proc_sig_send_alias_msg` (alias absent = no-op).
             //
             // OTP citation: `dist.c:2555-2576`.
-            DistEvent::AliasSend { alias, msg } => {
+            DistEvent::AliasSend {
+                alias,
+                msg,
+                priority,
+            } => {
                 // The alias ref is `dreamvm_term::Ref`; `alias_table` keys on
                 // `erly_symbols::Ref`.  `.into_inner()` unwraps the wrapper.
                 let alias_inner = alias.into_inner();
+                // EEP-76: honour priority ONLY when the wire flag was set AND the
+                // resolved alias is itself an active priority alias -- OTP's
+                // receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate
+                // (`erl_proc_sig_queue.c`). A priority send to an ordinary alias
+                // is an ordinary message.
+                let is_prio = priority && table.is_priority_alias(&alias_inner);
                 if let Some(owner) = table.resolve_alias(&alias_inner)
-                    && table.deliver_external(&owner, msg)
+                    && table.deliver_external_prio(&owner, msg, is_prio)
                 {
                     outcome.delivered += 1;
                 }
@@ -3204,6 +3225,7 @@ pub fn route_message(
             from,
             to,
             is_exit,
+            prio,
             payload,
             ..
         } => {
@@ -3243,12 +3265,16 @@ pub fn route_message(
                     }
                 }
                 (false, AltactTarget::Alias(alias)) => {
-                    // Alias-targeted message: same resolution as DOP_ALIAS_SEND.
+                    // Alias-targeted message: same resolution as DOP_ALIAS_SEND,
+                    // but op 37 can carry the EEP-76 priority flag. Honour it only
+                    // when the resolved alias is an active priority alias (OTP's
+                    // `prio & ERTS_ML_FLG_PRIO_ALIAS` receiver-side gate).
                     match etf_to_dream(&payload, atom_table) {
                         Ok(dream_msg) => {
                             let alias_key = strip_ref_creation(&alias);
+                            let is_prio = prio && table.is_priority_alias(&alias_key);
                             if let Some(owner) = table.resolve_alias(&alias_key)
-                                && table.deliver_external(&owner, dream_msg)
+                                && table.deliver_external_prio(&owner, dream_msg, is_prio)
                             {
                                 return RouteOutcome::Delivered { to: owner };
                             }
@@ -5556,6 +5582,66 @@ mod tests {
                     "wire alias ref creation must be normalized to the creation-0 key shape"
                 );
                 assert_eq!(alias.inner().ids(), &[88], "alias ref id words preserved");
+            }
+            other => panic!("expected DistEvent::AliasSend; got {other:?}"),
+        }
+    }
+
+    /// EEP-76 residual (dist priority): an `ALTACT_SIG_SEND` (op 37) alias
+    /// message carrying the PRIO flag decodes to `DistEvent::AliasSend` with
+    /// `priority: true`, so the apply site can honour it (gated on the resolved
+    /// alias being an active priority alias). An op-37 alias send WITHOUT the
+    /// flag -- and the legacy `DOP_ALIAS_SEND` (op 33), which has no priority
+    /// form -- decode to `priority: false`.
+    #[test]
+    fn collect_altact_alias_message_carries_priority_flag() {
+        use dreamvm_resources::{DistEvent, DistInbox};
+
+        let at = atom_table();
+        let sender = make_erl_pid("sender@host");
+        let wire_ref = wire_round_tripped_ref("dream@host", 7, 88);
+
+        // op 37, alias target, PRIO flag set.
+        let prio_msg = DistMessage::AltactSigSend {
+            from: sender.clone(),
+            to: AltactTarget::Alias(wire_ref.clone()),
+            is_exit: false,
+            prio: true,
+            payload: EtfTerm::Integer(42),
+            trace_token: None,
+        };
+        let (tx, rx) = DistInbox::new();
+        assert!(collect_dist_events(&prio_msg, &at, &tx, None, 7).unwrap());
+        drop(tx);
+        let events = rx.drain();
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            DistEvent::AliasSend {
+                alias, priority, ..
+            } => {
+                assert!(*priority, "PRIO flag must plumb through to DistEvent");
+                assert_eq!(alias.inner().creation(), 0, "ref normalized to key shape");
+                assert_eq!(alias.inner().ids(), &[88], "alias ref id words preserved");
+            }
+            other => panic!("expected DistEvent::AliasSend; got {other:?}"),
+        }
+
+        // op 37, alias target, PRIO flag CLEAR -> ordinary.
+        let plain = DistMessage::AltactSigSend {
+            from: sender,
+            to: AltactTarget::Alias(wire_ref),
+            is_exit: false,
+            prio: false,
+            payload: EtfTerm::Integer(42),
+            trace_token: None,
+        };
+        let (tx, rx) = DistInbox::new();
+        assert!(collect_dist_events(&plain, &at, &tx, None, 7).unwrap());
+        drop(tx);
+        let events = rx.drain();
+        match &events[0] {
+            DistEvent::AliasSend { priority, .. } => {
+                assert!(!*priority, "no PRIO flag -> ordinary alias send")
             }
             other => panic!("expected DistEvent::AliasSend; got {other:?}"),
         }

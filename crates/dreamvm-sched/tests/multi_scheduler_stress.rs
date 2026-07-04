@@ -224,6 +224,7 @@ fn n_schedulers_cross_thread_delivery_loses_nothing_and_duplicates_nothing() {
                                 .try_route_cross_sched(CrossSchedSignal::Send {
                                     target: dreamvm_term::Pid::new(target.clone()),
                                     msg: Term::from(payload),
+                                    priority: false,
                                 });
                         assert!(routed, "a sibling-owned send must route through the inbox");
                     }

@@ -924,6 +924,9 @@ fn route_send(
                 // would dangle, design section 3.1). The receiver re-copies it
                 // into the target process's arena on delivery (`push_with_token`).
                 msg: msg.copy_into(&mut Arena::off_heap()),
+                // A bare `Pid ! Msg` / `send/2` is never an EEP-76 priority
+                // message: priority requires an active priority alias (OTP).
+                priority: false,
             });
             if routed {
                 return Ok(msg);

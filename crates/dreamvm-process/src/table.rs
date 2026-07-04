@@ -50,7 +50,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::inbox::InboxEntry;
+use crate::inbox::StagedEntry;
 use crate::inbox_directory::InboxDirectory;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_traits::ExportLookup;
@@ -2353,6 +2353,7 @@ impl ProcessTable {
             if self.try_route_cross_sched(CrossSchedSignal::Send {
                 target: Pid::new(target.clone()),
                 msg: transient,
+                priority,
             }) {
                 // The receiving scheduler wakes its own target on drain; nothing to
                 // push onto our `pending_wakeups` (the target is not in our table).
@@ -2380,7 +2381,14 @@ impl ProcessTable {
             let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
             #[cfg(not(feature = "unsafe-arena"))]
             let transient = msg.clone();
-            producer.stage_message(transient, token.into_installable_boxed());
+            // Preserve the EEP-76 priority flag across the steal seam: a
+            // priority-alias send to a migrated-away target stages into the
+            // priority prefix, not the tail.
+            if priority {
+                producer.stage_priority_message(transient, token.into_installable_boxed());
+            } else {
+                producer.stage_message(transient, token.into_installable_boxed());
+            }
             if let Some(outbox) = &self.cross_sched {
                 outbox.senders[home].send(CrossSchedSignal::Wake {
                     target: Pid::new(target.clone()),
@@ -2774,7 +2782,17 @@ impl ProcessTable {
             return;
         };
         match signal {
-            CrossSchedSignal::Send { msg, .. } => producer.stage_message(msg, None),
+            CrossSchedSignal::Send { msg, priority, .. } => {
+                // EEP-76: a priority-alias send that resolved to this sibling
+                // stages into the receiver's priority prefix, not the tail, so it
+                // stays priority-first after the seam. Ordinary sends
+                // (`priority == false`) are byte-identical to before.
+                if priority {
+                    producer.stage_priority_message(msg, None)
+                } else {
+                    producer.stage_message(msg, None)
+                }
+            }
             CrossSchedSignal::Exit {
                 from,
                 reason,
@@ -2890,19 +2908,27 @@ impl ProcessTable {
         };
         for entry in staged {
             match entry {
-                InboxEntry::Message { term, token } => {
+                StagedEntry::Message {
+                    term,
+                    token,
+                    priority,
+                } => {
                     // send_msg_token_prio runs the io_reply intercept and
-                    // otherwise pushes to the mailbox tail -- arrival order is
-                    // preserved because we route the taken buffer in its recorded
-                    // order. The staged three-state `MsgToken` is forwarded
-                    // verbatim (a cross-scheduler staging buffer only ever holds
-                    // the `Undefined` / `Token` subset -- the `Nil` reset state
+                    // otherwise pushes to the mailbox (front prefix when
+                    // `priority`, else tail) -- arrival order is preserved
+                    // because we route the taken buffer in its recorded order.
+                    // The staged three-state `MsgToken` is forwarded verbatim (a
+                    // cross-scheduler staging buffer only ever holds the
+                    // `Undefined` / `Token` subset -- the `Nil` reset state
                     // collapsed to `None` at stage time via
                     // `into_installable_boxed` -- so this preserves that subset
-                    // exactly).
-                    self.send_msg_token_prio(pid, term, token, false);
+                    // exactly). `priority` carries the EEP-76 flag across the
+                    // scheduler seam (residual: a priority-alias send resolving to
+                    // a sibling now stays priority instead of collapsing to
+                    // ordinary).
+                    self.send_msg_token_prio(pid, term, token, priority);
                 }
-                InboxEntry::Signal(signal) => {
+                StagedEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut(pid) {
                         proc.inbox.push_signal(*signal);
                     }
@@ -4041,6 +4067,35 @@ impl ProcessTable {
     /// unified delivery shape.
     pub fn deliver_external(&mut self, target: &ErlPid, msg: Term) -> bool {
         self.deliver_external_with_token(target, msg, None)
+    }
+
+    /// Priority-aware form of [`Self::deliver_external`] (EEP-76). Delivers a
+    /// tokenless (`am_undefined` / PRESERVE) inbound-distribution message to a
+    /// local `target`, inserting it into the mailbox's priority prefix when
+    /// `priority` is set. Used by the dist alias-send apply path for a remote
+    /// `erlang:send(PrioAlias, Msg, [priority])` that arrived as
+    /// `DOP_ALTACT_SIG_SEND` with the PRIO flag: the caller has already
+    /// confirmed the resolved alias is an active priority alias (OTP's
+    /// receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate), so `priority` here is
+    /// the already-gated verdict. With `priority == false` this is
+    /// byte-identical to [`Self::deliver_external`].
+    pub fn deliver_external_prio(&mut self, target: &ErlPid, msg: Term, priority: bool) -> bool {
+        if !self.send_msg_token_prio(target, msg, MsgToken::from_opt(None), priority) {
+            return false;
+        }
+        // Only generate a wakeup obligation when the receiver was actually
+        // parked -- identical to `deliver_external_with_token`.
+        let needs_wake = matches!(
+            self.processes.get_mut(target),
+            Some(proc) if proc.wake_eligible()
+        );
+        if needs_wake {
+            if let Some(proc) = self.processes.get_mut(target) {
+                proc.status = ProcessStatus::Runnable;
+            }
+            self.pending_wakeups.push(target.clone());
+        }
+        true
     }
 
     /// Deliver `msg` to a local `target`'s mailbox carrying a `NIL` seq_trace
@@ -5655,6 +5710,51 @@ mod tests {
             .parse::<Atom>()
             .expect("static atom is valid");
         ErlRef::new(node, 0, &[n]).expect("valid ref")
+    }
+
+    /// EEP-76 residual (dist priority alias, receiver side): the apply path for
+    /// an inbound `DOP_ALTACT_SIG_SEND` priority alias message delivers with
+    /// priority ONLY when the resolved alias is an active priority alias
+    /// (`erlang:alias([priority])`) -- OTP's `prio & ERTS_ML_FLG_PRIO_ALIAS`
+    /// receiver-side gate. A priority send to an ORDINARY alias is ordinary.
+    #[test]
+    fn deliver_external_prio_honours_priority_only_for_a_priority_alias() {
+        // -- Priority alias: the message jumps ahead of a queued ordinary one.
+        let mut t = table();
+        let owner = t.spawn(SpawnOpts::default());
+        let prio_alias = make_ref(1);
+        t.insert_priority_alias(prio_alias.clone(), owner.clone());
+        assert!(t.send(&owner, Term::from(1i64)), "seed an ordinary message");
+
+        // Mirror the apply-site gate: is_prio = wire_prio && is_priority_alias.
+        let wire_prio = true;
+        let is_prio = wire_prio && t.is_priority_alias(&prio_alias);
+        assert!(is_prio, "an active priority alias passes the gate");
+        let resolved = t.resolve_alias(&prio_alias).expect("alias resolves");
+        assert!(t.deliver_external_prio(&resolved, Term::from(99i64), is_prio));
+        assert_eq!(
+            t.get(&owner).expect("owner").inbox.peek_all(),
+            vec![Term::from(99i64), Term::from(1i64)],
+            "a priority alias-send lands ahead of the queued ordinary message"
+        );
+
+        // -- Ordinary alias: the wire PRIO flag is gated OFF -> tail append.
+        let mut t = table();
+        let owner = t.spawn(SpawnOpts::default());
+        let plain_alias = make_ref(2);
+        t.insert_alias(plain_alias.clone(), owner.clone());
+        assert!(t.send(&owner, Term::from(1i64)), "seed an ordinary message");
+
+        let wire_prio = true;
+        let is_prio = wire_prio && t.is_priority_alias(&plain_alias);
+        assert!(!is_prio, "an ordinary alias fails the priority gate");
+        let resolved = t.resolve_alias(&plain_alias).expect("alias resolves");
+        assert!(t.deliver_external_prio(&resolved, Term::from(99i64), is_prio));
+        assert_eq!(
+            t.get(&owner).expect("owner").inbox.peek_all(),
+            vec![Term::from(1i64), Term::from(99i64)],
+            "a priority send to an ordinary alias is an ordinary tail append"
+        );
     }
 
     /// Drain one queued `Signal::Exit` from `pid` and apply it via
@@ -8285,6 +8385,7 @@ mod tests {
         let routed = t.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(pid),
             msg: Term::from(1i64),
+            priority: false,
         });
         assert!(
             !routed,
@@ -8340,6 +8441,7 @@ mod tests {
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
             msg: msg.clone(),
+            priority: false,
         });
         assert!(routed, "a sibling-homed send must route through the inbox");
         assert!(
@@ -8354,7 +8456,7 @@ mod tests {
         assert_eq!(queued.len(), 1, "exactly one signal must reach B's inbox");
         for signal in queued {
             match signal {
-                CrossSchedSignal::Send { target, msg } => {
+                CrossSchedSignal::Send { target, msg, .. } => {
                     let key = target.into_inner();
                     if sched_b.send(&key, msg) {
                         sched_b.pending_wakeups.push(key);
@@ -8423,6 +8525,7 @@ mod tests {
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
             msg: msg.clone(),
+            priority: false,
         });
         assert!(routed, "a sibling-homed send must be handled");
 
@@ -8454,6 +8557,71 @@ mod tests {
             sched_b.get(&receiver).expect("receiver").inbox.peek_all(),
             vec![msg],
             "the staged message is delivered into the mailbox on ingest"
+        );
+    }
+
+    /// EEP-76 residual (N>1 cross-scheduler priority): a `CrossSchedSignal::Send`
+    /// carrying `priority: true` (an `erlang:send(PrioAlias, Msg, [priority])`
+    /// resolving to a SIBLING scheduler) must stage into the receiver's PRIORITY
+    /// PREFIX, so on ingest it lands AHEAD of an ordinary message already queued
+    /// -- not collapse to an ordinary tail append. Before the fix the flag was
+    /// dropped at the seam and a sibling-scheduler priority send delivered
+    /// ordinary (N=1 was exact; only N>1 lost it).
+    #[test]
+    fn cross_scheduler_priority_send_stages_into_the_priority_prefix() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+
+        let atoms = Arc::new(AtomTable::default());
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::new(atoms);
+
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, _b_rx) = Channel::<CrossSchedSignal>::new();
+
+        let receiver = sched_b.spawn(SpawnOpts::default());
+
+        // An ORDINARY message is already sitting in the receiver's mailbox.
+        let ordinary = Term::from(1i64);
+        assert!(sched_b.send(&receiver, ordinary.clone()));
+
+        // Shared producer directory: publish B's receiver at home 1.
+        let dir = Arc::new(InboxDirectory::new());
+        let receiver_producer = sched_b
+            .get(&receiver)
+            .expect("receiver on B")
+            .inbox
+            .producer();
+        dir.set(receiver.clone(), 1, Arc::clone(&receiver_producer));
+
+        let receiver_for_resolver = receiver.clone();
+        sched_a.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(
+                move |pid: &ErlPid| {
+                    if *pid == receiver_for_resolver { 1 } else { 0 }
+                },
+            ),
+        );
+        sched_a.install_inbox_directory(Arc::clone(&dir));
+
+        // Route a PRIORITY Send from A -> stages into the receiver's producer.
+        let prio_msg = Term::from(99i64);
+        let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
+            target: Pid::new(receiver.clone()),
+            msg: prio_msg.clone(),
+            priority: true,
+        });
+        assert!(routed, "a sibling-homed priority send must be handled");
+
+        // B ingests: the priority message jumps AHEAD of the ordinary one.
+        sched_b.ingest(&receiver);
+        assert_eq!(
+            sched_b.get(&receiver).expect("receiver").inbox.peek_all(),
+            vec![prio_msg, ordinary],
+            "the cross-scheduler priority send must land ahead of the ordinary \
+             message already in the mailbox (priority prefix, not tail)"
         );
     }
 

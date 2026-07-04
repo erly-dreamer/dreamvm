@@ -12,7 +12,7 @@ use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResp
 use dreamvm_port::PortMessage;
 use dreamvm_process::signal_queue::Signal;
 use dreamvm_process::{
-    DistSendTarget, ExitReason, MonitorRef, PendingDistDemonitor, PendingDistMonitor,
+    DistSendTarget, ExitReason, MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor,
     PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken, SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
@@ -946,20 +946,32 @@ impl Scheduler {
     /// genuinely dead pid.
     fn apply_local_cross_sched_signal(&mut self, signal: CrossSchedSignal) {
         match signal {
-            CrossSchedSignal::Send { target, msg } => {
+            CrossSchedSignal::Send {
+                target,
+                msg,
+                priority,
+            } => {
                 let key = target.into_inner();
-                // Route through `send_with_token` (no token: the cross-scheduler
-                // transport does not carry the sender's seq_trace token), NOT the
-                // bare `send`. `send_with_token` runs the `{io_reply, Ref, _}`
-                // intercept that fills a pending `io_reply_waiters` trap slot and
-                // short-circuits the mailbox push. The bare `send` skips that
-                // intercept, so a cross-scheduler io_reply (a producer stolen onto
-                // a sibling, its `user` / `standard_error` io-server replying from
-                // the primary) would land in the mailbox and NEVER resolve the
-                // producer's `NativeOutcome::Trap` -- the producer hangs in
-                // `TrapWaiting` and the VM never reaches `halt` (the N>1 `-eval`
-                // io-reply hang). At N=1 this arm is never taken.
-                if self.table.send_with_token(&key, msg, None) {
+                // Route through `send_msg_token_prio` (no token: the
+                // cross-scheduler transport does not carry the sender's seq_trace
+                // token; `MsgToken::from_opt(None)` == `am_undefined` PRESERVE,
+                // exactly what `send_with_token(_, None)` used), NOT the bare
+                // `send`. It runs the `{io_reply, Ref, _}` intercept that fills a
+                // pending `io_reply_waiters` trap slot and short-circuits the
+                // mailbox push. The bare `send` skips that intercept, so a
+                // cross-scheduler io_reply (a producer stolen onto a sibling, its
+                // `user` / `standard_error` io-server replying from the primary)
+                // would land in the mailbox and NEVER resolve the producer's
+                // `NativeOutcome::Trap` -- the producer hangs in `TrapWaiting` and
+                // the VM never reaches `halt` (the N>1 `-eval` io-reply hang).
+                // `priority` carries the EEP-76 flag (this per-scheduler-inbox arm
+                // is the no-directory fallback; the production N>1 Send rides the
+                // decoupled producer path in `try_route_cross_sched`). At N=1 this
+                // arm is never taken.
+                if self
+                    .table
+                    .send_msg_token_prio(&key, msg, MsgToken::from_opt(None), priority)
+                {
                     self.table.pending_wakeups.push(key);
                 }
             }
@@ -2993,10 +3005,18 @@ impl Scheduler {
                 // `erts_proc_sig_send_alias_msg` semantics.
                 //
                 // OTP citation: `dist.c:2555-2576`.
-                DistEvent::AliasSend { alias, msg } => {
+                DistEvent::AliasSend {
+                    alias,
+                    msg,
+                    priority,
+                } => {
                     let alias_inner = alias.into_inner();
+                    // EEP-76: priority only when the wire flag was set AND the
+                    // resolved alias is an active priority alias (OTP's
+                    // `prio & ERTS_ML_FLG_PRIO_ALIAS` receiver-side gate).
+                    let is_prio = priority && self.table.is_priority_alias(&alias_inner);
                     if let Some(owner) = self.table.resolve_alias(&alias_inner) {
-                        self.table.deliver_external(&owner, msg);
+                        self.table.deliver_external_prio(&owner, msg, is_prio);
                     }
                     // Alias absent or owner dead: silent drop.
                 }

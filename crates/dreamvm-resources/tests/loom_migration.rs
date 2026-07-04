@@ -62,6 +62,7 @@ fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
     CrossSchedSignal::Send {
         target: test_pid(target),
         msg: Term::int(n),
+        priority: false,
     }
 }
 
@@ -302,7 +303,7 @@ fn migration_strand_reply_delivered_regardless_of_inbox_merge_order() {
                          delivered: &mut Vec<i64>| {
                 for sig in signals {
                     match sig {
-                        CrossSchedSignal::Send { target, msg } => {
+                        CrossSchedSignal::Send { target, msg, .. } => {
                             let pid = target.inner().id();
                             let n = match msg.view() {
                                 ReprView::Int(i) => i,
@@ -343,7 +344,7 @@ fn migration_strand_reply_delivered_regardless_of_inbox_merge_order() {
         // apply it (the scheduler's later slots).
         for sig in t_rx.drain() {
             match sig {
-                CrossSchedSignal::Send { target, msg } => {
+                CrossSchedSignal::Send { target, msg, .. } => {
                     let pid = target.inner().id();
                     let n = match msg.view() {
                         ReprView::Int(i) => i,

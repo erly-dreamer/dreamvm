@@ -88,6 +88,16 @@ pub enum CrossSchedSignal {
         target: Pid,
         /// The message term.
         msg: Term,
+        /// EEP-76 priority flag: `true` when this is an
+        /// `erlang:send(PrioAlias, Msg, [priority])` that resolved to a target
+        /// owned by a sibling scheduler. The owning scheduler honours it by
+        /// folding the staged message into the mailbox's priority prefix
+        /// (`Inbox::push_priority_message`) rather than the tail, so a priority
+        /// send that crosses the scheduler seam stays priority-first instead of
+        /// collapsing to an ordinary message. `false` for every ordinary send
+        /// (the overwhelming common case; byte-identical to the pre-EEP-76
+        /// envelope).
+        priority: bool,
     },
     /// A link request from `from` to `target` (`erlang:link/1`). The target
     /// scheduler records the reverse link under its `&mut`.
@@ -894,6 +904,7 @@ mod tests {
         let sig = CrossSchedSignal::Send {
             target: p.clone(),
             msg: Term::atom(erly_symbols::Atom::from_utf8(b"hello").expect("valid")),
+            priority: false,
         };
         assert_eq!(sig.target(), &p);
     }

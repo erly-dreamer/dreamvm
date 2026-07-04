@@ -87,6 +87,39 @@ pub enum InboxEntry {
     Signal(Box<Signal>),
 }
 
+/// One element of the thread-safe outer staging buffer ([`InboxProducer`]).
+///
+/// Distinct from [`InboxEntry`] (the inner arrival-ordered deque element)
+/// because the staging buffer must remember one extra bit the deque tracks
+/// POSITIONALLY: whether a cross-scheduler message is an EEP-76 *priority*
+/// message. In the inner deque priority is a positional prefix
+/// (`Inbox::prio_count`) with no per-entry tag, so [`InboxEntry::Message`]
+/// carries no priority field and the message hot path stays untouched. A staged
+/// message, by contrast, has not yet been folded into the deque, so it carries
+/// its priority *intent* here; [`Inbox::ingest`] consumes the intent and routes
+/// the entry to [`Inbox::push_priority_message`] vs [`Inbox::push_message`],
+/// after which the positional prefix is authoritative again.
+///
+/// The overwhelming common case (`stage_message`, an ordinary cross-scheduler
+/// send) sets `priority: false`; only an `erlang:send(PrioAlias, Msg,
+/// [priority])` that resolves to a sibling scheduler stages `priority: true`.
+pub enum StagedEntry {
+    /// A staged message with its seq_trace token and EEP-76 priority intent.
+    Message {
+        /// The message term (heap-independent per the producer's off-heap
+        /// detach contract).
+        term: Term,
+        /// The three-state seq_trace token attached at stage time.
+        token: MsgToken,
+        /// `true` when this was staged by the priority-alias cross-scheduler
+        /// path (`erlang:send(PrioAlias, Msg, [priority])` resolving to a
+        /// sibling); folds via [`Inbox::push_priority_message`].
+        priority: bool,
+    },
+    /// A staged control signal (folds verbatim, arrival-ordered).
+    Signal(Box<Signal>),
+}
+
 // ---------------------------------------------------------------------------
 // InboxProducer -- the thread-safe outer staging buffer (ADR 0022)
 // ---------------------------------------------------------------------------
@@ -118,7 +151,7 @@ pub enum InboxEntry {
 pub struct InboxProducer {
     /// Newly-arrived entries awaiting the consumer's next [`Inbox::ingest`], in
     /// producer-arrival (lock-acquisition) order.
-    staged: Mutex<Vec<InboxEntry>>,
+    staged: Mutex<Vec<StagedEntry>>,
     /// Count of staged entries, maintained UNDER `staged`'s lock and read
     /// lock-free by [`Self::take_staged`] so the nothing-staged path (every
     /// ingest at `+S 1`, and every ingest of a process no sibling is sending to)
@@ -142,14 +175,36 @@ impl InboxProducer {
     /// producers is the lock-acquisition order (the `Mutex` serialises them),
     /// which is the order [`Inbox::ingest`] folds them into the inner deque.
     pub fn stage_message(&self, term: Term, token: Option<Box<SeqTraceToken>>) {
+        self.stage_message_prio(term, token, false)
+    }
+
+    /// Stage a *priority* message (EEP-76) for the owning process: the
+    /// cross-scheduler counterpart of [`Inbox::push_priority_message`]. Used when
+    /// an `erlang:send(PrioAlias, Msg, [priority])` resolves to a target owned by
+    /// a sibling scheduler; the priority intent is carried on the staged entry
+    /// and honoured at [`Inbox::ingest`] fold time. Ordinary sends use
+    /// [`Self::stage_message`].
+    pub fn stage_priority_message(&self, term: Term, token: Option<Box<SeqTraceToken>>) {
+        self.stage_message_prio(term, token, true)
+    }
+
+    /// Stage a message with an explicit EEP-76 priority intent. Arrival order
+    /// among concurrent producers is the lock-acquisition order (the `Mutex`
+    /// serialises them), which is the order [`Inbox::ingest`] folds them into the
+    /// inner deque.
+    fn stage_message_prio(&self, term: Term, token: Option<Box<SeqTraceToken>>, priority: bool) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
-        // The cross-scheduler staging path only carries plain / dist sends,
-        // which classify as `am_undefined` (PRESERVE) when tokenless -- never a
-        // `Nil` reset (exit-signal and port-exit hops deliver in-slot, not via
-        // the staging buffer). Project the boxed `Option` onto that two-state
-        // subset of [`MsgToken`].
+        // The cross-scheduler staging path only carries plain / dist / priority
+        // sends, which classify as `am_undefined` (PRESERVE) when tokenless --
+        // never a `Nil` reset (exit-signal and port-exit hops deliver in-slot,
+        // not via the staging buffer). Project the boxed `Option` onto that
+        // two-state subset of [`MsgToken`].
         let token = MsgToken::from_opt_boxed(token);
-        guard.push(InboxEntry::Message { term, token });
+        guard.push(StagedEntry::Message {
+            term,
+            token,
+            priority,
+        });
         // Published under the lock so a lock-free `take_staged` reader that
         // observes a non-zero count is guaranteed to see the entry once it
         // acquires the lock.
@@ -161,7 +216,7 @@ impl InboxProducer {
     /// at fold time, so it is identical to a directly-pushed signal.
     pub fn stage_signal(&self, signal: Signal) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
-        guard.push(InboxEntry::Signal(Box::new(signal)));
+        guard.push(StagedEntry::Signal(Box::new(signal)));
         self.staged_len.store(guard.len(), Ordering::Release);
     }
 
@@ -177,7 +232,7 @@ impl InboxProducer {
     /// atomic load, not a lock acquisition. A stager publishes the count under the
     /// lock (Release) after pushing, so a reader that sees a non-zero count and
     /// then locks is guaranteed to observe the staged entry.
-    fn take_staged(&self) -> Vec<InboxEntry> {
+    fn take_staged(&self) -> Vec<StagedEntry> {
         if self.staged_len.load(Ordering::Acquire) == 0 {
             return Vec::new();
         }
@@ -315,7 +370,7 @@ impl Inbox {
     /// callers with no intercept concern (the inbox unit tests). The nothing-
     /// staged fast path returns an empty un-allocated `Vec` after one relaxed
     /// atomic load (see [`InboxProducer::take_staged`]).
-    pub fn take_staged(&self) -> Vec<InboxEntry> {
+    pub fn take_staged(&self) -> Vec<StagedEntry> {
         self.producer.take_staged()
     }
 
@@ -323,11 +378,22 @@ impl Inbox {
     /// deque (message or non-high-priority signal at the tail, high-prio kill to
     /// the preempt queue) -- the per-entry counterpart of [`Inbox::ingest`], for
     /// the routing caller ([`Inbox::take_staged`]) that has to handle messages
-    /// specially but folds signals verbatim.
-    pub fn fold_entry(&mut self, entry: InboxEntry) {
+    /// specially but folds signals verbatim. A staged priority message
+    /// (EEP-76) folds via [`Inbox::push_priority_message`] into the front
+    /// prefix; an ordinary message tail-appends.
+    pub fn fold_entry(&mut self, entry: StagedEntry) {
         match entry {
-            InboxEntry::Message { term, token } => self.push_message(term, token),
-            InboxEntry::Signal(signal) => self.push_signal(*signal),
+            StagedEntry::Message {
+                term,
+                token,
+                priority: false,
+            } => self.push_message(term, token),
+            StagedEntry::Message {
+                term,
+                token,
+                priority: true,
+            } => self.push_priority_message(term, token),
+            StagedEntry::Signal(signal) => self.push_signal(*signal),
         }
     }
 
@@ -354,8 +420,17 @@ impl Inbox {
         // non-allocating header swap, then the loop runs zero times.
         for entry in self.producer.take_staged() {
             match entry {
-                InboxEntry::Message { term, token } => self.push_message(term, token),
-                InboxEntry::Signal(signal) => self.push_signal(*signal),
+                StagedEntry::Message {
+                    term,
+                    token,
+                    priority: false,
+                } => self.push_message(term, token),
+                StagedEntry::Message {
+                    term,
+                    token,
+                    priority: true,
+                } => self.push_priority_message(term, token),
+                StagedEntry::Signal(signal) => self.push_signal(*signal),
             }
         }
     }

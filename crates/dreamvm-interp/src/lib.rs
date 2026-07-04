@@ -19686,6 +19686,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         dreamvm_resources::cross_sched::CrossSchedSignal::Send {
                             target: (*p).clone(),
                             msg: msg_term.copy_into(&mut dreamvm_term::Arena::off_heap()),
+                            // The bare `!` operator on a Pid is never an EEP-76
+                            // priority message (priority requires an active
+                            // priority alias + the `[priority]` send option).
+                            priority: false,
                         },
                     );
                     if routed {

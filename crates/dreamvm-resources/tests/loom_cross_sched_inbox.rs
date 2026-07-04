@@ -63,6 +63,7 @@ fn send_sig(target: u32, n: i64) -> CrossSchedSignal {
     CrossSchedSignal::Send {
         target: test_pid(target),
         msg: Term::int(n),
+        priority: false,
     }
 }
 

@@ -873,6 +873,9 @@ fn deliver_io_request_to_local_pid(
             let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
                 target: (*p).clone(),
                 msg: msg.copy_into(&mut Arena::off_heap()),
+                // An io-request forward is an ordinary send, never a priority
+                // message (priority requires an active priority alias).
+                priority: false,
             });
             if routed {
                 return true;

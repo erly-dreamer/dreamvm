@@ -408,6 +408,15 @@ pub enum DistEvent {
         alias: ErlRef,
         /// The message payload, already converted from ETF.
         msg: Term,
+        /// EEP-76 priority flag. `true` only when the message arrived via
+        /// `DOP_ALTACT_SIG_SEND` (op 37) with the `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
+        /// bit set. The apply site delivers it as a priority message ONLY when
+        /// the resolved alias is ALSO an active priority alias
+        /// (`erlang:alias([priority])`) -- matching OTP's receiver-side gate
+        /// `prio & (flags & ERTS_ML_FLG_PRIO_ALIAS)` in
+        /// `erl_proc_sig_queue.c`. Always `false` for the legacy `DOP_ALIAS_SEND`
+        /// (op 33/34), which has no priority form on the wire.
+        priority: bool,
     },
 
     /// A remote node requested a spawn on this node (`DOP_SPAWN_REQUEST`, op 29/30).
