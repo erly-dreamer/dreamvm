@@ -234,9 +234,12 @@ Two BEAM-compat contracts that differ from the rest of the crypto surface:
     `crates/dreamvm/tests/beam_lib_encrypted_debug_info_probe.rs`.
 
   - **ECB** (`aes_*_ecb`) is the /4 form (no IV): each 16-byte block is
-    enciphered independently, no chaining, no padding (block-aligned input
-    required; an unaligned message raises `error:badarg`). KAT-pinned against
-    OTP 29.0.1 for all three key sizes plus the `aes_ecb` key-length alias.
+    enciphered independently, no chaining, no padding. A non-block-aligned input
+    returns the **block-aligned prefix** and drops the trailing partial block
+    (OTP's no-padding EVP semantics -- `<<>>` for a sub-block input), NOT
+    `error:badarg`. KAT-pinned against OTP 29.0.1 for all three key sizes plus
+    the `aes_ecb` key-length alias; the unaligned stance is pinned in
+    `tests/aes_unaligned_oracle.rs`.
   - **`chacha20`** is the standalone ChaCha20 stream cipher (RFC 8439 / OpenSSL
     `EVP_chacha20`). The 16-byte IV is laid out exactly as OpenSSL expects: the
     first 4 bytes are the initial block counter (little-endian) and the
@@ -862,14 +865,29 @@ with the crate (ADR 0005).
 
 - **Padding-bearing cipher modes** (`pkcs_padding`, `zero`, `random`) in
   `crypto_init/crypto_update/crypto_final`. Only the no-padding path is wired:
-  data must be block-aligned for CBC, and `crypto_final/1` returns `<<>>`. The
-  padding-bearing modes buffer partial blocks and emit/strip a padded final
-  block in OTP; rather than silently ignore the `{padding, _}` option (which
-  would yield ciphertext OTP cannot round-trip), DREAM rejects the
-  padding-bearing values with `error:notsup` and accepts only
-  `{padding, none}` / `{padding, undefined}`. Engineering reason: no v0.6
-  consumer relies on cipher padding; the OpenSSL-style block buffering is the
+  `crypto_final/1` returns `<<>>`. The padding-bearing modes buffer partial
+  blocks and emit/strip a padded final block in OTP; rather than silently ignore
+  the `{padding, _}` option (which would yield ciphertext OTP cannot
+  round-trip), DREAM rejects the padding-bearing values with `error:notsup` and
+  accepts only `{padding, none}` / `{padding, undefined}`. Engineering reason:
+  no consumer relies on cipher padding; the OpenSSL-style block buffering is the
   forcing function for the full implementation. Promote when a consumer needs it.
+- **Streaming (`crypto_update/2`) partial-block buffering for the block modes.**
+  For a *single* `crypto_one_time` call DREAM matches OTP byte-for-byte on
+  unaligned input (block-aligned prefix; see the known-deviations note). For the
+  incremental streaming API, OpenSSL's EVP_CipherUpdate *buffers* a sub-block
+  remainder and emits it once a later `crypto_update` completes the block
+  (probed live: `crypto_update(CbcState, <<"abc">>)` = `<<>>`, then a 13-byte
+  update emits the completed 16-byte block). DREAM's block-mode states instead
+  drop a cross-update partial block, so a caller that deliberately splits a
+  stream on non-block boundaries diverges. This is a pre-existing gap shared with
+  the legacy block ciphers (`des_*`/`blowfish_*`/`rc2_cbc`/`sm4_*`), which use
+  the same no-buffer `chunks_exact` loop; the fix is one cross-cutting residual
+  buffer on the block-mode state, not a per-cipher change. Engineering reason: no
+  consumer splits a cipher stream mid-block, and `crypto_one_time` -- the
+  dominant path -- is already exact. Promote if a consumer streams misaligned
+  chunks. Stream modes (CFB/OFB/CTR) are unaffected: they carry a byte offset and
+  are already exact across arbitrary `crypto_update` splits.
 - **AES-CCM AEAD mode -- IMPLEMENTED.** `crypto_one_time_aead/{6,7}` for
   `aes_128_ccm`/`aes_192_ccm`/`aes_256_ccm` (+ the `aes_ccm` key-length alias),
   hand-rolled per NIST SP 800-38C (`cipher.rs::ccm_op`: CBC-MAC + CTR over the
@@ -1416,12 +1434,23 @@ New dev-dep in `dreamvm-bif-crypto/Cargo.toml`:
 - **`crypto_update/2` is mutating, not functional.** OTP's NIF destructively updates
   the cipher state resource. DREAM mirrors this. Fixed-length `hash_update/2` is
   copy-on-update for functional BEAM semantics; cipher `crypto_update/2` is not.
-- **AES-CBC requires block-aligned input (no-padding path only).** OTP pads via
-  `crypto_final/1` with PKCS7 if `{padding, pkcs_padding}` is set. DREAM wires
-  only the no-padding path: `crypto_final/1` returns `<<>>`, unaligned input
-  raises `error:badarg`, and a padding-bearing `{padding, _}` option raises
-  `error:notsup` (fail loud rather than silently drop the option). See the
-  deferred section for the residual.
+- **Block modes emit the block-aligned prefix; stream modes are byte-streams
+  (no-padding path only).** OTP pads via `crypto_final/1` with PKCS7 if
+  `{padding, pkcs_padding}` is set. DREAM wires only the no-padding path:
+  `crypto_final/1` returns `<<>>`, and a padding-bearing `{padding, _}` option
+  raises `error:notsup` (fail loud rather than silently drop the option).
+  Unaligned input is NOT an error -- it matches OpenSSL EVP with padding
+  disabled: block modes (CBC/ECB/3DES-CBC) return the block-aligned prefix and
+  drop a trailing partial block (`<<>>` for a sub-block input), and stream modes
+  (CFB8/CFB128/OFB/CTR) accept any length as a byte-stream, carrying the
+  keystream offset across `crypto_update/2` calls. Probed live against OTP
+  29.0.1; pinned in `tests/aes_unaligned_oracle.rs`. (An earlier DREAM version
+  raised `error:badarg` on any non-block-aligned input to CBC/ECB/3DES-CBC/
+  CFB128/OFB -- a BEAM-compat divergence, since normal byte-granular CFB/OFB use
+  and OTP's no-padding block prefix both hit it; now fixed.) One known residual:
+  the streaming API drops a cross-`crypto_update` partial block for the block
+  modes rather than buffering it OpenSSL-style -- see the deferred section.
+  See the deferred section for the padding residual.
 - **ChaCha20-Poly1305 nonce is 12 bytes.** OTP maps it the same way; any non-12-byte
   IV raises `error:badarg`.
 - **ECDSA signatures are DER-encoded.** OTP's `pkey_sign_nif` returns DER (the same

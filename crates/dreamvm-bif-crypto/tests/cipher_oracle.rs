@@ -513,11 +513,13 @@ fn cbc_short_iv_is_badarg() {
 }
 
 #[test]
-fn cbc_non_block_aligned_input_is_badarg() {
+fn cbc_non_block_aligned_input_returns_block_aligned_prefix() {
     let table = BifTable::new();
-    // 15 bytes is not a multiple of the 16-byte AES block; OTP raises badarg
-    // (no padding requested).
-    let err = call(
+    // 15 bytes is not a multiple of the 16-byte AES block. OTP runs OpenSSL EVP
+    // with padding disabled, so a sub-block input returns the block-aligned
+    // prefix -- here `<<>>` (zero whole blocks) -- NOT `badarg`. Probed live
+    // against OTP 29.0.1. See tests/aes_unaligned_oracle.rs for the full sweep.
+    let ct = call(
         &table,
         "crypto_one_time",
         &[
@@ -528,8 +530,11 @@ fn cbc_non_block_aligned_input_is_badarg() {
             atom("true"),
         ],
     )
-    .expect_err("non-block-aligned CBC input must fail");
-    assert_eq!(error_reason(&err), "badarg");
+    .expect("sub-block CBC input must return the prefix, not raise");
+    assert!(
+        term_bytes(&ct).is_empty(),
+        "15-byte input yields the empty block-aligned prefix"
+    );
 }
 
 #[test]

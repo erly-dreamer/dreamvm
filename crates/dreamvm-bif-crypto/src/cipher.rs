@@ -63,7 +63,9 @@
 //!
 //! ## Padding
 //!
-//! No-padding path only (data must be block-aligned for CBC). Padding-bearing
+//! No-padding path only. Block modes (CBC/ECB) emit the block-aligned prefix
+//! and drop a trailing partial block; stream modes (CFB/OFB/CTR) accept any
+//! length -- both matching OTP's no-padding EVP semantics. Padding-bearing
 //! `{padding, _}` modes (`pkcs_padding`, `zero`, `random`) are rejected with
 //! `error:notsup` rather than silently ignored -- silently dropping the option
 //! would emit ciphertext OTP cannot round-trip. Only `{padding, none}` /
@@ -135,9 +137,10 @@ struct CbcState {
 
 impl CbcState {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
-        if !data.len().is_multiple_of(16) {
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
-        }
+        // Whole blocks only; a trailing partial block is dropped (OTP's
+        // no-padding EVP semantics: `crypto_one_time(aes_128_cbc, K, IV, D, _)`
+        // returns the block-aligned prefix -- `<<>>` for a sub-block input --
+        // never `badarg`). Probed live against OTP 29.0.1.
         if self.encrypt {
             cbc_encrypt(&self.key, &mut self.iv, data)
         } else {
@@ -187,14 +190,14 @@ impl Des3CbcState {
         // cipher 0.5, incompatible with the 0.4 ecosystem aes/ctr/des use).
         use des::cipher::generic_array::GenericArray;
         use des::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-        if !data.len().is_multiple_of(8) {
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
-        }
+        // Whole blocks only; a trailing partial block is dropped (OTP no-padding
+        // EVP: a sub-block input yields the block-aligned prefix, `<<>>` when
+        // shorter than a block). Probed live against OTP 29.0.1.
         let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
         let cipher = des::TdesEde3::new_from_slice(&self.key).map_err(|_| badarg())?;
-        let mut out = vec![0u8; data.len()];
+        let mut out = vec![0u8; data.len() / 8 * 8];
         if self.encrypt {
-            for (block_in, block_out) in data.chunks(8).zip(out.chunks_mut(8)) {
+            for (block_in, block_out) in data.chunks_exact(8).zip(out.chunks_mut(8)) {
                 let mut xored = [0u8; 8];
                 for i in 0..8 {
                     xored[i] = block_in[i] ^ self.iv[i];
@@ -205,7 +208,7 @@ impl Des3CbcState {
                 self.iv.copy_from_slice(ga.as_slice());
             }
         } else {
-            for (block_in, block_out) in data.chunks(8).zip(out.chunks_mut(8)) {
+            for (block_in, block_out) in data.chunks_exact(8).zip(out.chunks_mut(8)) {
                 let next_iv: [u8; 8] = block_in.try_into().expect("8-byte chunk");
                 let mut ga = GenericArray::clone_from_slice(block_in);
                 cipher.decrypt_block(&mut ga);
@@ -229,9 +232,8 @@ struct EcbState {
 
 impl EcbState {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
-        if !data.len().is_multiple_of(16) {
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
-        }
+        // Whole blocks only; a trailing partial block is dropped (OTP no-padding
+        // EVP prefix, `<<>>` for a sub-block input). Probed live vs OTP 29.0.1.
         if self.encrypt {
             ecb_encrypt(&self.key, data)
         } else {
@@ -333,40 +335,40 @@ impl Cfb8State {
     }
 }
 
-/// CFB128 state (16-byte segment CFB, also known as CFB-full-block).
+/// CFB128 state (128-bit segment CFB).
 ///
-/// NIST SP 800-38A Section 6.3 with s=128 (one full block per step): encrypt
-/// the 16-byte IV, XOR with 16 plaintext bytes to get 16 ciphertext bytes,
-/// then feed the ciphertext block back as the next IV.
-/// OTP: EVP_aes_*_cfb128.
+/// NIST SP 800-38A Section 6.3 with s=128. OTP exposes this via OpenSSL
+/// EVP_aes_*_cfb128, which treats CFB as a **byte-stream**, not a block mode:
+/// any-length input is valid (byte-granular CFB is the normal case), and the
+/// keystream/feedback offset carries across `crypto_update/2` calls. So `reg`
+/// is the feedback register (init = IV), `ks` the enciphered keystream block,
+/// and `num` the offset consumed within it -- a fresh block is enciphered every
+/// 16 bytes. For a block-aligned input this coincides with full-block CFB.
+/// Probed live vs OTP 29.0.1 (`crypto_one_time(aes_128_cfb128, K, IV, <<"abc">>,
+/// true)` returns 3 bytes, not `badarg`).
 #[derive(Clone)]
 struct Cfb128State {
     key: Vec<u8>,
-    iv: [u8; 16],
+    reg: [u8; 16],
+    ks: [u8; 16],
+    num: usize,
     encrypt: bool,
 }
 
 impl Cfb128State {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
-        if !data.len().is_multiple_of(16) {
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
-        }
         let mut out = Vec::with_capacity(data.len());
-        for block in data.chunks(16) {
-            let mut enc = self.iv;
-            aes_ecb_encrypt_block(&self.key, &mut enc)
-                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            let mut out_block = [0u8; 16];
-            for i in 0..16 {
-                out_block[i] = block[i] ^ enc[i];
+        for &inb in data {
+            if self.num == 0 {
+                self.ks = self.reg;
+                aes_ecb_encrypt_block(&self.key, &mut self.ks)
+                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             }
-            // Next IV is the ciphertext block (encrypt) or the input block (decrypt).
-            self.iv = if self.encrypt {
-                out_block
-            } else {
-                block.try_into().unwrap()
-            };
-            out.extend_from_slice(&out_block);
+            let cb = self.ks[self.num] ^ inb;
+            // Feed the ciphertext byte back (encrypt) or the input byte (decrypt).
+            self.reg[self.num] = if self.encrypt { cb } else { inb };
+            out.push(cb);
+            self.num = (self.num + 1) % 16;
         }
         Ok(out)
     }
@@ -374,33 +376,30 @@ impl Cfb128State {
 
 /// OFB state (Output Feedback Mode).
 ///
-/// NIST SP 800-38A Section 6.4: encrypt IV each step to get an output block,
-/// XOR with plaintext, and the encrypted output (NOT the ciphertext) is the
-/// next IV. Symmetric: encrypt and decrypt use the same keystream.
-/// OTP: EVP_aes_*_ofb.
+/// NIST SP 800-38A Section 6.4: encrypt the register each step to get a
+/// keystream block, XOR with plaintext, and the enciphered output (NOT the
+/// ciphertext) is fed back. Symmetric: encrypt and decrypt use the same
+/// keystream. OTP's EVP_aes_*_ofb is a **byte-stream** (any length, offset
+/// carried across calls), so `reg` doubles as feedback and keystream --
+/// re-enciphered in place every 16 bytes -- and `num` is the offset within it.
+/// Probed live vs OTP 29.0.1 (sub-block input returns that many bytes).
 #[derive(Clone)]
 struct OfbState {
     key: Vec<u8>,
-    iv: [u8; 16],
+    reg: [u8; 16],
+    num: usize,
 }
 
 impl OfbState {
     fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
-        if !data.len().is_multiple_of(16) {
-            return Err(Exception::error(Term::atom(atom_badarg().clone())));
-        }
         let mut out = Vec::with_capacity(data.len());
-        for block in data.chunks(16) {
-            let mut ks = self.iv;
-            aes_ecb_encrypt_block(&self.key, &mut ks)
-                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-            // Feed the keystream block (not ciphertext) back as the next IV.
-            self.iv = ks;
-            let mut out_block = [0u8; 16];
-            for i in 0..16 {
-                out_block[i] = block[i] ^ ks[i];
+        for &inb in data {
+            if self.num == 0 {
+                aes_ecb_encrypt_block(&self.key, &mut self.reg)
+                    .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             }
-            out.extend_from_slice(&out_block);
+            out.push(self.reg[self.num] ^ inb);
+            self.num = (self.num + 1) % 16;
         }
         Ok(out)
     }
@@ -1038,9 +1037,18 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
         | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" | "chacha20_poly1305" => Ok(CipherKind::Aead),
         // Legacy block ciphers (OTP 29 crypto:supports(ciphers)). Hand-rolled
         // modes over the cipher-0.4 block function.
-        "des_cbc" => Ok(CipherKind::Legacy(LegacyBlockKind::Des, LegacyModeKind::Cbc)),
-        "des_ecb" => Ok(CipherKind::Legacy(LegacyBlockKind::Des, LegacyModeKind::Ecb)),
-        "des_cfb" => Ok(CipherKind::Legacy(LegacyBlockKind::Des, LegacyModeKind::Cfb)),
+        "des_cbc" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Des,
+            LegacyModeKind::Cbc,
+        )),
+        "des_ecb" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Des,
+            LegacyModeKind::Ecb,
+        )),
+        "des_cfb" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Des,
+            LegacyModeKind::Cfb,
+        )),
         "des_ede3_cfb" => Ok(CipherKind::Legacy(
             LegacyBlockKind::TripleDes,
             LegacyModeKind::Cfb,
@@ -1061,12 +1069,30 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
             LegacyBlockKind::Blowfish,
             LegacyModeKind::Ofb,
         )),
-        "rc2_cbc" => Ok(CipherKind::Legacy(LegacyBlockKind::Rc2, LegacyModeKind::Cbc)),
-        "sm4_cbc" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Cbc)),
-        "sm4_ecb" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Ecb)),
-        "sm4_cfb" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Cfb)),
-        "sm4_ofb" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Ofb)),
-        "sm4_ctr" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Ctr)),
+        "rc2_cbc" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Rc2,
+            LegacyModeKind::Cbc,
+        )),
+        "sm4_cbc" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Sm4,
+            LegacyModeKind::Cbc,
+        )),
+        "sm4_ecb" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Sm4,
+            LegacyModeKind::Ecb,
+        )),
+        "sm4_cfb" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Sm4,
+            LegacyModeKind::Cfb,
+        )),
+        "sm4_ofb" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Sm4,
+            LegacyModeKind::Ofb,
+        )),
+        "sm4_ctr" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Sm4,
+            LegacyModeKind::Ctr,
+        )),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -1282,7 +1308,9 @@ fn build_cipher_state(
             iv_arr.copy_from_slice(iv);
             Ok(CipherStateInner::Cfb128(Cfb128State {
                 key: key.to_vec(),
-                iv: iv_arr,
+                reg: iv_arr,
+                ks: [0u8; 16],
+                num: 0,
                 encrypt,
             }))
         }
@@ -1300,7 +1328,8 @@ fn build_cipher_state(
             iv_arr.copy_from_slice(iv);
             Ok(CipherStateInner::Ofb(OfbState {
                 key: key.to_vec(),
-                iv: iv_arr,
+                reg: iv_arr,
+                num: 0,
             }))
         }
         // AEAD ciphers never reach the streaming state machine: `crypto_init`
@@ -2242,8 +2271,7 @@ pub(crate) fn cbc_encrypt(
     iv: &mut [u8; 16],
     data: &[u8],
 ) -> Result<Vec<u8>, Exception> {
-    debug_assert_eq!(data.len() % 16, 0);
-    let mut out = vec![0u8; data.len()];
+    let mut out = vec![0u8; data.len() / 16 * 16];
     match key.len() {
         16 => cbc_enc_with::<aes::Aes128>(key, iv, data, &mut out)?,
         24 => cbc_enc_with::<aes::Aes192>(key, iv, data, &mut out)?,
@@ -2262,7 +2290,7 @@ fn cbc_enc_with<C: BlockEncrypt + KeyInit>(
     use aes::cipher::generic_array::GenericArray;
     let cipher =
         C::new_from_slice(key).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    for (block_in, block_out) in data.chunks(16).zip(out.chunks_mut(16)) {
+    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
         let mut xored: [u8; 16] = [0u8; 16];
         for i in 0..16 {
             xored[i] = block_in[i] ^ iv[i];
@@ -2281,8 +2309,7 @@ pub(crate) fn cbc_decrypt(
     iv: &mut [u8; 16],
     data: &[u8],
 ) -> Result<Vec<u8>, Exception> {
-    debug_assert_eq!(data.len() % 16, 0);
-    let mut out = vec![0u8; data.len()];
+    let mut out = vec![0u8; data.len() / 16 * 16];
     match key.len() {
         16 => cbc_dec_with::<aes::Aes128>(key, iv, data, &mut out)?,
         24 => cbc_dec_with::<aes::Aes192>(key, iv, data, &mut out)?,
@@ -2320,7 +2347,7 @@ fn cbc_dec_with<C: BlockDecrypt + KeyInit>(
     use aes::cipher::generic_array::GenericArray;
     let cipher =
         C::new_from_slice(key).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    for (block_in, block_out) in data.chunks(16).zip(out.chunks_mut(16)) {
+    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
         let next_iv: [u8; 16] = block_in.try_into().expect("16-byte chunk");
         let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
             GenericArray::clone_from_slice(block_in);
@@ -2338,8 +2365,7 @@ fn cbc_dec_with<C: BlockDecrypt + KeyInit>(
 // ---------------------------------------------------------------------------
 
 fn ecb_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
-    debug_assert_eq!(data.len() % 16, 0);
-    let mut out = vec![0u8; data.len()];
+    let mut out = vec![0u8; data.len() / 16 * 16];
     match key.len() {
         16 => ecb_enc_with::<aes::Aes128>(key, data, &mut out)?,
         24 => ecb_enc_with::<aes::Aes192>(key, data, &mut out)?,
@@ -2357,7 +2383,7 @@ fn ecb_enc_with<C: BlockEncrypt + KeyInit>(
     use aes::cipher::generic_array::GenericArray;
     let cipher =
         C::new_from_slice(key).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    for (block_in, block_out) in data.chunks(16).zip(out.chunks_mut(16)) {
+    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
         let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
             GenericArray::clone_from_slice(block_in);
         cipher.encrypt_block(&mut ga);
@@ -2367,8 +2393,7 @@ fn ecb_enc_with<C: BlockEncrypt + KeyInit>(
 }
 
 fn ecb_decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
-    debug_assert_eq!(data.len() % 16, 0);
-    let mut out = vec![0u8; data.len()];
+    let mut out = vec![0u8; data.len() / 16 * 16];
     match key.len() {
         16 => ecb_dec_with::<aes::Aes128>(key, data, &mut out)?,
         24 => ecb_dec_with::<aes::Aes192>(key, data, &mut out)?,
@@ -2386,7 +2411,7 @@ fn ecb_dec_with<C: BlockDecrypt + KeyInit>(
     use aes::cipher::generic_array::GenericArray;
     let cipher =
         C::new_from_slice(key).map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
-    for (block_in, block_out) in data.chunks(16).zip(out.chunks_mut(16)) {
+    for (block_in, block_out) in data.chunks_exact(16).zip(out.chunks_mut(16)) {
         let mut ga: GenericArray<u8, <C as aes::cipher::BlockSizeUser>::BlockSize> =
             GenericArray::clone_from_slice(block_in);
         cipher.decrypt_block(&mut ga);

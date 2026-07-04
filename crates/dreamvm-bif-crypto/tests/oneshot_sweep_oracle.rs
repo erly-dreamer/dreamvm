@@ -132,20 +132,25 @@ fn aes_ecb_one_shot_matches_otp() {
     }
 }
 
-/// ECB requires block-aligned input (no padding): a 3-byte message raises
-/// `error:badarg`. (OTP's no-padding ECB silently drops a partial block; DREAM
-/// rejects it loud rather than emit a non-round-trippable result, the same
-/// posture as the CBC no-padding path.)
+/// ECB with a sub-block input returns the block-aligned prefix (`<<>>` here),
+/// NOT `badarg`: OTP runs OpenSSL EVP with padding disabled, which drops a
+/// trailing partial block. Probed live against OTP 29.0.1
+/// (`crypto:crypto_one_time(aes_128_ecb, K16, <<"abc">>, true) =:= <<>>`). The
+/// full unaligned sweep across CBC/ECB/CFB128/OFB/3DES lives in
+/// `tests/aes_unaligned_oracle.rs`.
 #[test]
-fn aes_ecb_unaligned_input_raises_badarg() {
+fn aes_ecb_sub_block_input_returns_empty_prefix() {
     let table = BifTable::new();
-    let err = call(
+    let ct = call(
         &table,
         "crypto_one_time",
         &[atom("aes_128_ecb"), bin(K16), bin(b"abc"), atom("true")],
     )
-    .expect_err("unaligned ECB input must raise");
-    assert_eq!(error_reason(&err), "badarg");
+    .expect("sub-block ECB input must return the (empty) prefix, not raise");
+    assert!(
+        term_bytes(&ct).is_empty(),
+        "sub-block ECB input yields the empty block-aligned prefix"
+    );
 }
 
 // ---------------------------------------------------------------------------
