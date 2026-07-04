@@ -1,257 +1,609 @@
-//! `dreamvm-bif-zstd`: the OTP 28 `zstd` stdlib module's one-shot codec, as
-//! native dirty-CPU BIFs (NIF-5, the first NIF-boundary consumer).
+//! `dreamvm-bif-zstd`: the OTP `zstd` stdlib module, answered natively over
+//! libzstd (NIF-5). DREAM implements the low-level `-nifs([...])` primitives;
+//! the real `zstd.beam` bytecode drives them.
 //!
-//! ## What this crate is
+//! ## Why the low-level NIF surface, not the high-level MFAs
 //!
-//! `zstd:compress/1` and `zstd:decompress/1` answered by compiled-in Rust
-//! (over libzstd), the way `crypto:*` is. OTP's `zstd` module is NIF-backed
-//! (`-on_load` calls `erlang:load_nif("zstd", zstd)`); DREAM fake-`ok`s that
-//! load (see `runtime_code_loading.rs`) so the module commits, then answers the
-//! MFAs natively -- `zstd.beam` never runs its C-NIF codec loop. This closes the
-//! `zstd` honest-`notsup` surface (ADR 0025 "NIF support" = the Erlang-visible
-//! contract satisfied by Rust, differentially verified; the `.so` never loads).
+//! OTP's `zstd` is NIF-backed. `zstd.beam` carries the *orchestration* as
+//! ordinary bytecode -- `context/2` builds a context and applies options,
+//! `compress/2`/`decompress/2` run `codec_loop` over the streaming NIF,
+//! `finish/2` runs `finish_1`, `stream/2` handles the `iodata`/`iovec` split,
+//! `dict/2,3` wraps the dict NIFs, `get_dict_id/1` routes frame-vs-dict via
+//! `get_frame_header/1`. Only the leaves are native: `init_compress_nif`,
+//! `compress_stream_nif`, `set_compress_parameter_nif`, ... DREAM answers
+//! exactly those ~23 leaves, so the entire surface -- one-shot, streaming,
+//! dictionary, parameters, frame introspection -- works by running OTP's own
+//! bytecode over DREAM's primitives. (Earlier the one-shot `compress`/
+//! `decompress` MFAs were intercepted directly; that shadowed the beam,
+//! returned a single binary where OTP returns an iolist, and could not honour
+//! `#{dictionary => ...}`. Driving the beam is both simpler and more faithful.)
 //!
-//! ## Why interception at the module MFA, not the low-level NIF
+//! DREAM fake-`ok`s `zstd:on_load/0`'s `load_nif` (see
+//! `dreamvm-interp`'s `runtime_code_loading.rs`) so `zstd.beam` commits, and the
+//! `-nifs([...])` local-call BIF intercept (`dreamvm-ir`'s lower pass) routes
+//! the module's own local calls to these native BIFs -- the `.so` never loads
+//! (ADR 0025: "NIF support" = the Erlang-visible contract satisfied by Rust).
 //!
-//! OTP's one-shot `zstd:compress/2` is NOT a single NIF call: its `.beam` body
-//! builds a compression context, sets the pledged source size, and runs a
-//! `codec_loop` over the streaming `compress_stream_nif` accumulating an
-//! iolist. Emulating that low-level streaming protocol would mean porting the
-//! context/stream/flush NIF surface (the `Resource<T>` streaming API, which
-//! defers). Intercepting the high-level `zstd:compress` / `zstd:decompress`
-//! MFAs with a one-shot native kernel is both simpler and the ADR 0025 shape.
+//! ## Streaming is bounded, so these NIFs are regular (not dirty)
 //!
-//! ## Dirty-CPU + the cancel token
+//! Each `*_stream_nif` call compresses/decompresses at most one output-buffer
+//! chunk before returning, exactly as OTP marks them regular (flag 0). The
+//! `codec_loop` bytecode yields between calls under normal reduction accounting,
+//! so a large payload never monopolises a scheduler thread -- the "compression
+//! is unbounded CPU" concern the retired one-shot faced is dissolved by the
+//! chunked loop. See `backend.rs`.
 //!
-//! Compression/decompression is unbounded CPU over a binary, so both BIFs are
-//! `#[bif(schedule = "dirty_cpu")]`: the body runs on the tokio blocking pool
-//! behind the NIF-4 cancellable trap, keeping the scheduler thread free. libzstd
-//! is invoked one-shot (`encode_all` / `decode_all`), a single uninterruptible C
-//! call, so the closure can only observe cancellation at ENTRY (before the call
-//! starts) -- the documented "non-checkpointing CPU closure" limit. A killed
-//! process's in-flight libzstd call therefore runs to completion on its pool
-//! thread; a future streaming surface (chunked) could checkpoint between blocks.
+//! ## Ownership (`not_on_controlling_process`)
 //!
-//! ## First-surface scope + known limitations (flagged, never silent)
+//! A libzstd context is single-owner in OTP (`get_zstd_context` compares the
+//! caller pid to the creator). DREAM captures the creating process
+//! (`owning_pid_attribution`) at `init_*_nif` and enforces the same guard on
+//! every subsequent context NIF; a cross-process use raises
+//! `error:not_on_controlling_process`. Off a scheduler slot (unit tests) there
+//! is no ambient pid, so the guard is inert -- single-process test use is
+//! unaffected.
 //!
-//! Shipped: `zstd:compress/1,2` + `zstd:decompress/1,2`, over BINARY input.
-//! `compress/2` honors `#{compressionLevel => N}` (libzstd range -22..22;
-//! default 3 for `#{}`); `decompress/2` accepts `#{}` (== `decompress/1`). Any
-//! option key beyond `compressionLevel` (compress) or any key at all
-//! (decompress) raises loud `error:notsup`. Deferred, each a documented
-//! `notsup`/`badarg` until its surface lands:
-//! - dictionary + advanced params (windowLog/strategy/LDM/frame params on
-//!   compress; dictionary/windowLogMax on decompress).
-//! - iodata (iolist) input: `Vec<u8>` decodes from a binary only; an iolist
-//!   argument raises `badarg` (OTP accepts iodata). Follow-on.
-//! - the streaming/context/dict API (`context`, `stream`, `flush`, `finish`,
-//!   `set_parameter`, `dict`): the `Resource<T>` surface. A context tuple in
-//!   the `Options` position (`{compress, Ref}`) is not a map -> `badarg`.
-//! - `term_to_binary(T, [{compressed, zstd}])`: a separate erts surface that
-//!   reuses this backend; follow-on.
+//! ## Differential contract (ADR 0008)
 //!
-//! ## Differential contract (ADR 0008) -- a PRINCIPLED, KNOWN divergence
+//! zstd frames are non-canonical (output varies by libzstd version / level /
+//! platform), so compressed output is not byte-compared to OTP's. The
+//! differential is cross-impl round-trip + interop, which is what a user
+//! observes: a frame DREAM produces decompresses under OTP 29 and the `zstd`
+//! CLI, and DREAM decompresses their frames -- byte-exact on the decoded bytes.
+//! DREAM uses the same libzstd (1.5.x) OTP bundles, so interop is structural.
 //!
-//! zstd frames are non-canonical (libzstd's own output varies across versions,
-//! levels, and platforms), so DREAM's `compress` output is NOT byte-compared to
-//! OTP's -- that would be both over-strict and unachievable. The differential is
-//! cross-impl ROUND-TRIP, which proves behavioural equivalence (the observable
-//! is the decompressed bytes):
-//! - `decompress` is byte-EXACT: `our_decompress(frame) == original` for frames
-//!   from BOTH backends -- the strong test.
-//! - `compress`: `decompress(compress(X)) == X`, plus
-//!   `OTP_decompress(our_compress(X)) == X` and `our_decompress(OTP_compress(X))
-//!   == X` -- DREAM emits OTP-readable frames and reads OTP's.
+//! ## `get_parameter/2` fidelity (verified against the OTP 29 oracle)
 //!
-//! This exclusion from byte-comparison is the same discipline as the file-BIF
-//! `{error, closed}` deviation: documented here and in the differential test, so
-//! a reader sees WHY compress output is not byte-matched.
+//! Served from tracked set-values plus each parameter's fresh-context default:
+//! `compressionLevel` = 3, `windowLog`/LDM/... = 0, `strategy` = `default`,
+//! `windowLogMax` = 27 -- all confirmed against OTP 29. Two deliberate matches
+//! to OTP's own behaviour:
+//!
+//! - **Boolean flags always read back `false`** (`checksumFlag`,
+//!   `contentSizeFlag`, `dictIDFlag`, `enableLongDistanceMatching`), even
+//!   immediately after being set `true`. OTP's `get_compress_parameter_nif`
+//!   returns `res ? true : false` on `ZSTD_CCtx_getParameter`'s success code
+//!   (`0`), not the value -- so it is always `false`. DREAM matches this (NO
+//!   SURPRISES). Looks like an upstream bug; worth an OTP issue.
+//! - A query of an *unset* integer parameter that libzstd would silently clamp
+//!   on a future set returns the tracked/default value, which is the one narrow
+//!   case the tracked model need not match a live `ZSTD_CCtx_getParameter`.
+//!
+//! Flagged here, not silent.
 
 mod backend;
 mod dispatch;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
 
+use backend::{
+    CodecOutcome, CompressCtx, CompressDict, DecompressCtx, DecompressDict, EndDirective,
+    ParamError, ParamGet, ParamValue,
+};
+use dreamvm_bif_macro::bif;
 use dreamvm_error::Exception;
-use dreamvm_nif::{FromTerm, TermError};
-use dreamvm_resources::cancel::CancelToken;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_nif::IntoTerm;
+use dreamvm_resources::Resource;
+use dreamvm_resources::async_bif::owning_pid_attribution;
+use dreamvm_term::{Pid, ReprView, Term};
 use erly_symbols::Atom;
 
-use dreamvm_bif_macro::bif;
+// ---------------------------------------------------------------------------
+// Term helpers
+// ---------------------------------------------------------------------------
 
-/// `error:notsup` -- raised for an options key beyond this first surface's
-/// support (loud, never a silent drop). The advanced compress/decompress
-/// parameters + dictionary land with the streaming/context surface.
-fn notsup_exception() -> Exception {
-    Exception::error(Term::atom(Atom::from_utf8(b"notsup").expect("static atom")))
+/// A first-party (compile-time) atom term -- untabled, bounded by the type.
+fn atom(name: &str) -> Term {
+    Term::atom(Atom::known(name))
 }
 
-/// Iterate an options map's `(key, value)` pairs uniformly across the small
-/// (`SortedMap`) and large (`HamtMap`) representations. An options map is tiny
-/// so it is always small in practice; the large arm keeps the decode total.
-/// Returns `Err` (`WrongType`) if the term is not a map.
-fn map_pairs(term: &Term) -> Result<Vec<(Term, Term)>, TermError> {
-    match term.view() {
-        ReprView::Map(sm) => Ok(sm.as_slice().to_vec()),
-        ReprView::HamtMap(hamt) => Ok(hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect()),
-        _ => Err(TermError::WrongType {
-            expected: "options map",
-        }),
+fn ok() -> Term {
+    atom("ok")
+}
+
+fn badarg() -> Exception {
+    Exception::badarg_no_interner()
+}
+
+/// `error:not_on_controlling_process` -- a context used off its creating
+/// process (OTP `get_zstd_context`).
+fn not_on_controlling_process() -> Exception {
+    Exception::error(atom("not_on_controlling_process"))
+}
+
+/// `error:{zstd_error, <<Msg>>}` -- a libzstd error, the shape
+/// `zstd:get_frame_header/1` catches and `make_zstd_error` produces.
+fn zstd_error(msg: &str) -> Exception {
+    Exception::error(Term::tuple(vec![
+        atom("zstd_error"),
+        Term::binary(msg.as_bytes().to_vec()),
+    ]))
+}
+
+/// Map a [`ParamError`] to the precise OTP exception, given the original key /
+/// value terms for the `{badarg, {invalid_*, _}}` reasons.
+fn param_exception(e: ParamError, key: &Term, value: &Term) -> Exception {
+    match e {
+        ParamError::InvalidKey => Exception::error(Term::tuple(vec![
+            atom("badarg"),
+            Term::tuple(vec![atom("invalid_key"), key.clone()]),
+        ])),
+        ParamError::InvalidValue => Exception::error(Term::tuple(vec![
+            atom("badarg"),
+            Term::tuple(vec![atom("invalid_value"), value.clone()]),
+        ])),
+        ParamError::Zstd(msg) => zstd_error(&msg),
     }
 }
 
-/// Owned, `Send` decode of a `zstd:compress/2` options map. First surface:
-/// only `compressionLevel`. Any other key sets `unsupported` so the BIF body
-/// raises `notsup` (the decode itself only fails -- `badarg` -- for a non-map
-/// or a non-integer `compressionLevel`, both genuine type errors).
-struct CompressOpts {
-    level: i32,
-    unsupported: bool,
+/// Encode a `get_parameter` result as its term (integer / boolean atom /
+/// strategy atom).
+fn param_get_term(g: ParamGet) -> Term {
+    match g {
+        ParamGet::Int(n) => Term::int(n),
+        ParamGet::Bool(b) => atom(if b { "true" } else { "false" }),
+        ParamGet::Strategy(s) => atom(s),
+    }
 }
 
-impl<'a> FromTerm<'a> for CompressOpts {
-    fn from_term(term: &'a Term) -> Result<Self, TermError> {
-        let level_key = Term::atom(Atom::from_utf8(b"compressionLevel").expect("static atom"));
-        let mut level = backend::DEFAULT_LEVEL;
-        let mut unsupported = false;
-        for (k, v) in map_pairs(term)? {
-            if k == level_key {
-                match v.view() {
-                    ReprView::Int(n) => level = n as i32,
-                    _ => {
-                        return Err(TermError::WrongType {
-                            expected: "integer compressionLevel",
-                        });
-                    }
-                }
-            } else {
-                unsupported = true;
-            }
+/// Decode a `set_parameter` value term into the representation-agnostic
+/// [`ParamValue`]. `None` for a value that is neither an integer nor an atom --
+/// an `invalid_value` for every parameter kind, matching the C NIF.
+fn decode_param_value(t: &Term) -> Option<ParamValue> {
+    if let Some(a) = t.as_atom() {
+        return Some(match a.atom().as_str() {
+            "true" => ParamValue::Bool(true),
+            "false" => ParamValue::Bool(false),
+            other => ParamValue::Atom(other.to_owned()),
+        });
+    }
+    match t.view() {
+        ReprView::Int(n) => Some(ParamValue::Int(n)),
+        _ => None,
+    }
+}
+
+/// Decode a BIF argument term into `T` via [`FromTerm`], folding a type
+/// mismatch to `badarg` -- the same contract a C NIF's `enif_get_*` failure
+/// produces. Normal (non-dirty) BIFs receive raw `Term`s from the `#[bif]`
+/// shim, so each typed argument is decoded here at the top of the body.
+fn decode<'a, T: dreamvm_nif::FromTerm<'a>>(t: &'a Term) -> Result<T, Exception> {
+    T::from_term(t).map_err(|_| badarg())
+}
+
+// ---------------------------------------------------------------------------
+// Context access + owner guard
+// ---------------------------------------------------------------------------
+
+/// Types that record their creating process for the controlling-process guard.
+trait Owned {
+    fn owner(&self) -> Option<&Pid>;
+}
+impl Owned for CompressCtx {
+    fn owner(&self) -> Option<&Pid> {
+        CompressCtx::owner(self)
+    }
+}
+impl Owned for DecompressCtx {
+    fn owner(&self) -> Option<&Pid> {
+        DecompressCtx::owner(self)
+    }
+}
+
+/// Enforce OTP's context guards, then run `f` on `&mut T`:
+///
+/// - a closed / freed context is `badarg` (OTP's `handle == NULL` check);
+/// - a use by a process other than the creator is
+///   `not_on_controlling_process`.
+///
+/// The owner check is skipped when there is no ambient pid (off a scheduler
+/// slot) -- single-process test use is unaffected.
+fn with_ctx_mut<T: Owned + Send + Sync + 'static, R>(
+    ctx: &Resource<T>,
+    f: impl FnOnce(&mut T) -> Result<R, Exception>,
+) -> Result<R, Exception> {
+    let ambient = owning_pid_attribution();
+    match ctx.with_value_mut(|c| {
+        if let (Some(owner), Some(a)) = (c.owner(), ambient.as_ref())
+            && owner != a
+        {
+            return Err(not_on_controlling_process());
         }
-        Ok(CompressOpts { level, unsupported })
+        f(c)
+    }) {
+        Ok(inner) => inner,
+        Err(_closed) => Err(badarg()),
     }
 }
 
-/// Owned, `Send` decode of a `zstd:decompress/2` options map. First surface
-/// supports no decompress parameters (dictionary / windowLogMax defer to the
-/// Resource<T> surface), so a non-empty map sets `unsupported` -> `notsup`; an
-/// empty map behaves like `decompress/1`.
-struct DecompressOpts {
-    unsupported: bool,
-}
-
-impl<'a> FromTerm<'a> for DecompressOpts {
-    fn from_term(term: &'a Term) -> Result<Self, TermError> {
-        Ok(DecompressOpts {
-            unsupported: !map_pairs(term)?.is_empty(),
-        })
+/// Shared-borrow counterpart of [`with_ctx_mut`] for the read-only NIFs
+/// (`get_*_parameter_nif`).
+fn with_ctx<T: Owned + Send + Sync + 'static, R>(
+    ctx: &Resource<T>,
+    f: impl FnOnce(&T) -> Result<R, Exception>,
+) -> Result<R, Exception> {
+    let ambient = owning_pid_attribution();
+    match ctx.with_value(|c| {
+        if let (Some(owner), Some(a)) = (c.owner(), ambient.as_ref())
+            && owner != a
+        {
+            return Err(not_on_controlling_process());
+        }
+        f(c)
+    }) {
+        Ok(inner) => inner,
+        Err(_closed) => Err(badarg()),
     }
 }
 
-/// `zstd:compress(Data) -> iodata()` -- compress a binary at libzstd's default
-/// level (3), the same default as OTP's `zstd:compress/1`.
-///
-/// Returns a single binary (valid `iodata()`); OTP returns an iolist of chunks.
-/// Both decompress to `Data`; the representation is not observable-equivalent
-/// and is excluded from byte-comparison (see the crate-level differential note).
+/// Build the `{continue|flush|done, ...}` result term for a codec step, exactly
+/// as `codec_nif` in `zstd_nif.c`.
+fn codec_term(outcome: CodecOutcome) -> Term {
+    match outcome {
+        CodecOutcome::ContinueRem { remainder, output } => Term::tuple(vec![
+            atom("continue"),
+            Term::binary(remainder),
+            Term::binary(output),
+        ]),
+        CodecOutcome::Continue { output } => {
+            Term::tuple(vec![atom("continue"), Term::binary(output)])
+        }
+        CodecOutcome::Flush { output } => Term::tuple(vec![atom("flush"), Term::binary(output)]),
+        CodecOutcome::Done { output } => Term::tuple(vec![atom("done"), Term::binary(output)]),
+    }
+}
+
+// ===========================================================================
+// Compression context NIFs
+// ===========================================================================
+
+#[bif(module = "zstd", name = "init_compress_nif", arity = 0, cost = 20)]
+fn init_compress_nif() -> Result<Term, Exception> {
+    let ctx = CompressCtx::new(owning_pid_attribution());
+    Ok(Resource::new_nif(ctx).into_term())
+}
+
+#[bif(module = "zstd", name = "compress_stream_nif", arity = 3, cost = 100)]
+fn compress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    let data: Vec<u8> = decode(&data)?;
+    let directive: i64 = decode(&directive)?;
+    let dir = EndDirective::from_i64(directive).ok_or_else(badarg)?;
+    with_ctx_mut(&ctx, |c| {
+        c.stream(&data, dir)
+            .map(codec_term)
+            .map_err(|e| zstd_error(&e.0))
+    })
+}
+
 #[bif(
     module = "zstd",
-    name = "compress",
-    arity = 1,
-    cost = 100,
-    schedule = "dirty_cpu"
-)]
-fn bif_compress_1(data: Vec<u8>, token: CancelToken) -> Result<Term, Exception> {
-    // A kill that landed before the pool picked up this closure: bail early
-    // (the result is discarded -- the trap future was dropped). libzstd's
-    // one-shot call below is uninterruptible, so this ENTRY check is the only
-    // cancellation point.
-    if token.is_cancelled() {
-        return Ok(Term::binary(Vec::new()));
-    }
-    let frame = backend::compress(&data, backend::DEFAULT_LEVEL)
-        .map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::binary(frame))
-}
-
-/// `zstd:decompress(Data) -> iodata()` -- decompress a complete zstd frame back
-/// to its original bytes.
-///
-/// A truncated or malformed frame raises `badarg` (OTP raises
-/// `{zstd_error, Msg}`; the error-shape divergence is documented -- valid frames
-/// are the differential-tested path).
-#[bif(
-    module = "zstd",
-    name = "decompress",
-    arity = 1,
-    cost = 100,
-    schedule = "dirty_cpu"
-)]
-fn bif_decompress_1(data: Vec<u8>, token: CancelToken) -> Result<Term, Exception> {
-    if token.is_cancelled() {
-        return Ok(Term::binary(Vec::new()));
-    }
-    let bytes = backend::decompress(&data).map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::binary(bytes))
-}
-
-/// `zstd:compress(Data, Options) -> iodata()` -- compress a binary honoring
-/// `#{compressionLevel => N}` (libzstd range -22..22; default 3 for `#{}`). Any
-/// options key beyond `compressionLevel` raises `error:notsup` (the streaming/
-/// dictionary parameters defer to the Resource<T> surface). A context tuple in
-/// the `Options` position (OTP's `{compress, Ref}` form) is not a map, so it
-/// raises `badarg` -- that reuse-the-context path is the deferred streaming API.
-#[bif(
-    module = "zstd",
-    name = "compress",
+    name = "set_pledged_src_size_nif",
     arity = 2,
-    cost = 100,
-    schedule = "dirty_cpu"
+    cost = 20
 )]
-fn bif_compress_2(
-    data: Vec<u8>,
-    opts: CompressOpts,
-    token: CancelToken,
-) -> Result<Term, Exception> {
-    if opts.unsupported {
-        return Err(notsup_exception());
-    }
-    if token.is_cancelled() {
-        return Ok(Term::binary(Vec::new()));
-    }
-    let frame =
-        backend::compress(&data, opts.level).map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::binary(frame))
+fn set_pledged_src_size_nif(ctx: Term, size: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    let size: u64 = decode(&size)?;
+    with_ctx_mut(&ctx, |c| {
+        c.set_pledged_src_size(size)
+            .map(|_| ok())
+            .map_err(|e| zstd_error(&e.0))
+    })
 }
 
-/// `zstd:decompress(Data, Options) -> iodata()` -- decompress honoring an EMPTY
-/// options map (`#{}`, == `decompress/1`). Any decompress parameter (dictionary,
-/// windowLogMax) raises `error:notsup` on this first surface.
 #[bif(
     module = "zstd",
-    name = "decompress",
-    arity = 2,
-    cost = 100,
-    schedule = "dirty_cpu"
+    name = "set_compress_parameter_nif",
+    arity = 3,
+    cost = 20
 )]
-fn bif_decompress_2(
-    data: Vec<u8>,
-    opts: DecompressOpts,
-    token: CancelToken,
-) -> Result<Term, Exception> {
-    if opts.unsupported {
-        return Err(notsup_exception());
-    }
-    if token.is_cancelled() {
-        return Ok(Term::binary(Vec::new()));
-    }
-    let bytes = backend::decompress(&data).map_err(|_| Exception::badarg_no_interner())?;
-    Ok(Term::binary(bytes))
+fn set_compress_parameter_nif(ctx: Term, key: Term, value: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    let pv = decode_param_value(&value);
+    with_ctx_mut(&ctx, |c| {
+        let key_name = key.as_atom().map(|a| a.atom().as_str().to_owned());
+        let result = match (key_name, pv) {
+            (Some(k), Some(v)) => c.set_parameter(&k, &v),
+            // A non-atom key names no parameter -> invalid_key (OTP's
+            // `get_cparam` returns 0). A non-int/atom value is invalid_value.
+            (None, _) => Err(ParamError::InvalidKey),
+            (Some(_), None) => Err(ParamError::InvalidValue),
+        };
+        result
+            .map(|_| ok())
+            .map_err(|e| param_exception(e, &key, &value))
+    })
 }
 
-/// The `zstd` atom -- the module name, for callers building MFA references.
-#[doc(hidden)]
-pub fn zstd_module_atom() -> Atom {
-    Atom::from_utf8(b"zstd").expect("static atom")
+#[bif(
+    module = "zstd",
+    name = "get_compress_parameter_nif",
+    arity = 2,
+    cost = 20
+)]
+fn get_compress_parameter_nif(ctx: Term, key: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    with_ctx(&ctx, |c| {
+        let key_name = key.as_atom().map(|a| a.atom().as_str().to_owned());
+        match key_name {
+            Some(k) => c
+                .get_parameter(&k)
+                .map(param_get_term)
+                .map_err(|e| param_exception(e, &key, &key)),
+            None => Err(param_exception(ParamError::InvalidKey, &key, &key)),
+        }
+    })
+}
+
+#[bif(
+    module = "zstd",
+    name = "load_compress_dictionary_nif",
+    arity = 2,
+    cost = 60
+)]
+fn load_compress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    let dict: Vec<u8> = decode(&dict)?;
+    with_ctx_mut(&ctx, |c| {
+        c.load_dictionary(&dict)
+            .map(|_| ok())
+            .map_err(|e| zstd_error(&e.0))
+    })
+}
+
+#[bif(
+    module = "zstd",
+    name = "ref_compress_dictionary_nif",
+    arity = 2,
+    cost = 20
+)]
+fn ref_compress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    let dict: Resource<CompressDict> = decode(&dict)?;
+    with_ctx_mut(&ctx, |c| {
+        c.ref_cdict(&dict)
+            .map(|_| ok())
+            .map_err(|e| zstd_error(&e.0))
+    })
+}
+
+#[bif(module = "zstd", name = "compress_reset_nif", arity = 1, cost = 20)]
+fn compress_reset_nif(ctx: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    with_ctx_mut(&ctx, |c| {
+        c.reset();
+        Ok(ok())
+    })
+}
+
+#[bif(module = "zstd", name = "compress_close_nif", arity = 1, cost = 20)]
+fn compress_close_nif(ctx: Term) -> Result<Term, Exception> {
+    let ctx: Resource<CompressCtx> = decode(&ctx)?;
+    // `close` drops the wrapped context immediately (OTP's
+    // `enif_release_resource` / free); subsequent use sees a closed resource ->
+    // badarg. Idempotent and owner-agnostic (OTP's close does not owner-check).
+    ctx.close();
+    Ok(ok())
+}
+
+// ===========================================================================
+// Decompression context NIFs
+// ===========================================================================
+
+#[bif(module = "zstd", name = "init_decompress_nif", arity = 0, cost = 20)]
+fn init_decompress_nif() -> Result<Term, Exception> {
+    let ctx = DecompressCtx::new(owning_pid_attribution());
+    Ok(Resource::new_nif(ctx).into_term())
+}
+
+#[bif(module = "zstd", name = "decompress_stream_nif", arity = 3, cost = 100)]
+fn decompress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term, Exception> {
+    let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    let data: Vec<u8> = decode(&data)?;
+    let directive: i64 = decode(&directive)?;
+    let dir = EndDirective::from_i64(directive).ok_or_else(badarg)?;
+    with_ctx_mut(&ctx, |c| {
+        c.stream(&data, dir)
+            .map(codec_term)
+            .map_err(|e| zstd_error(&e.0))
+    })
+}
+
+#[bif(
+    module = "zstd",
+    name = "set_decompress_parameter_nif",
+    arity = 3,
+    cost = 20
+)]
+fn set_decompress_parameter_nif(ctx: Term, key: Term, value: Term) -> Result<Term, Exception> {
+    let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    let pv = decode_param_value(&value);
+    with_ctx_mut(&ctx, |c| {
+        let key_name = key.as_atom().map(|a| a.atom().as_str().to_owned());
+        let result = match (key_name, pv) {
+            (Some(k), Some(v)) => c.set_parameter(&k, &v),
+            (None, _) => Err(ParamError::InvalidKey),
+            (Some(_), None) => Err(ParamError::InvalidValue),
+        };
+        result
+            .map(|_| ok())
+            .map_err(|e| param_exception(e, &key, &value))
+    })
+}
+
+#[bif(
+    module = "zstd",
+    name = "get_decompress_parameter_nif",
+    arity = 2,
+    cost = 20
+)]
+fn get_decompress_parameter_nif(ctx: Term, key: Term) -> Result<Term, Exception> {
+    let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    with_ctx(&ctx, |c| {
+        let key_name = key.as_atom().map(|a| a.atom().as_str().to_owned());
+        match key_name {
+            Some(k) => c
+                .get_parameter(&k)
+                .map(param_get_term)
+                .map_err(|e| param_exception(e, &key, &key)),
+            None => Err(param_exception(ParamError::InvalidKey, &key, &key)),
+        }
+    })
+}
+
+#[bif(
+    module = "zstd",
+    name = "load_decompress_dictionary_nif",
+    arity = 2,
+    cost = 60
+)]
+fn load_decompress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception> {
+    let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    let dict: Vec<u8> = decode(&dict)?;
+    with_ctx_mut(&ctx, |c| {
+        c.load_dictionary(&dict)
+            .map(|_| ok())
+            .map_err(|e| zstd_error(&e.0))
+    })
+}
+
+#[bif(
+    module = "zstd",
+    name = "ref_decompress_dictionary_nif",
+    arity = 2,
+    cost = 20
+)]
+fn ref_decompress_dictionary_nif(ctx: Term, dict: Term) -> Result<Term, Exception> {
+    let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    let dict: Resource<DecompressDict> = decode(&dict)?;
+    with_ctx_mut(&ctx, |c| {
+        c.ref_ddict(&dict)
+            .map(|_| ok())
+            .map_err(|e| zstd_error(&e.0))
+    })
+}
+
+#[bif(module = "zstd", name = "decompress_reset_nif", arity = 1, cost = 20)]
+fn decompress_reset_nif(ctx: Term) -> Result<Term, Exception> {
+    let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    with_ctx_mut(&ctx, |c| {
+        c.reset();
+        Ok(ok())
+    })
+}
+
+#[bif(module = "zstd", name = "decompress_close_nif", arity = 1, cost = 20)]
+fn decompress_close_nif(ctx: Term) -> Result<Term, Exception> {
+    let ctx: Resource<DecompressCtx> = decode(&ctx)?;
+    ctx.close();
+    Ok(ok())
+}
+
+// ===========================================================================
+// Dictionary NIFs
+// ===========================================================================
+
+#[bif(module = "zstd", name = "create_cdict_nif", arity = 2, cost = 100)]
+fn create_cdict_nif(dict: Term, level: Term) -> Result<Term, Exception> {
+    let dict: Vec<u8> = decode(&dict)?;
+    let level: i64 = decode(&level)?;
+    let level = i32::try_from(level).map_err(|_| badarg())?;
+    match backend::create_cdict(&dict, level) {
+        Some(cdict) => Ok(Resource::new_nif(cdict).into_term()),
+        // The (rare) null return; the beam wraps the nif result, so this value
+        // surfaces as `{ok, {cdict, {error, invalid_compress_dict}}}` -- matching
+        // OTP's `create_cdict_nif` returning the same tuple.
+        None => Ok(Term::tuple(vec![
+            atom("error"),
+            atom("invalid_compress_dict"),
+        ])),
+    }
+}
+
+#[bif(module = "zstd", name = "create_ddict_nif", arity = 1, cost = 100)]
+fn create_ddict_nif(dict: Term) -> Result<Term, Exception> {
+    let dict: Vec<u8> = decode(&dict)?;
+    match backend::create_ddict(&dict) {
+        Some(ddict) => Ok(Resource::new_nif(ddict).into_term()),
+        None => Ok(Term::tuple(vec![
+            atom("error"),
+            atom("invalid_decompress_dict"),
+        ])),
+    }
+}
+
+#[bif(
+    module = "zstd",
+    name = "getDictId_fromCDict_nif",
+    arity = 1,
+    cost = 10
+)]
+fn get_dict_id_from_cdict_nif(dict: Term) -> Result<Term, Exception> {
+    let dict: Resource<CompressDict> = decode(&dict)?;
+    dict.with_value(|d| backend::cdict_id(d).into_term())
+        .map_err(|_| badarg())
+}
+
+#[bif(
+    module = "zstd",
+    name = "getDictId_fromDDict_nif",
+    arity = 1,
+    cost = 10
+)]
+fn get_dict_id_from_ddict_nif(dict: Term) -> Result<Term, Exception> {
+    let dict: Resource<DecompressDict> = decode(&dict)?;
+    dict.with_value(|d| backend::ddict_id(d).into_term())
+        .map_err(|_| badarg())
+}
+
+#[bif(module = "zstd", name = "getDictId_fromDict_nif", arity = 1, cost = 10)]
+fn get_dict_id_from_dict_nif(dict: Term) -> Result<Term, Exception> {
+    let dict: Vec<u8> = decode(&dict)?;
+    Ok(backend::dict_id_from_dict(&dict).into_term())
+}
+
+#[bif(
+    module = "zstd",
+    name = "getDictId_fromFrame_nif",
+    arity = 1,
+    cost = 10
+)]
+fn get_dict_id_from_frame_nif(frame: Term) -> Result<Term, Exception> {
+    let frame: Vec<u8> = decode(&frame)?;
+    Ok(backend::dict_id_from_frame(&frame).into_term())
+}
+
+// ===========================================================================
+// Frame header NIF
+// ===========================================================================
+
+#[bif(module = "zstd", name = "get_frame_header_nif", arity = 1, cost = 10)]
+fn get_frame_header_nif(frame: Term) -> Result<Term, Exception> {
+    let frame: Vec<u8> = decode(&frame)?;
+    let hdr = backend::get_frame_header(&frame).map_err(|msg| zstd_error(&msg))?;
+    let content_size = match hdr.frame_content_size {
+        Some(n) => n.into_term(),
+        None => atom("undefined"),
+    };
+    let map = Term::map_from_pairs(vec![
+        (atom("frameContentSize"), content_size),
+        (atom("windowSize"), hdr.window_size.into_term()),
+        (atom("blockSizeMax"), hdr.block_size_max.into_term()),
+        (
+            atom("frameType"),
+            atom(if hdr.is_skippable {
+                "ZSTD_skippableFrame"
+            } else {
+                "ZSTD_frame"
+            }),
+        ),
+        (atom("headerSize"), hdr.header_size.into_term()),
+        (atom("dictID"), hdr.dict_id.into_term()),
+        (
+            atom("checksumFlag"),
+            atom(if hdr.checksum_flag { "true" } else { "false" }),
+        ),
+    ]);
+    Ok(Term::tuple(vec![atom("ok"), map]))
 }

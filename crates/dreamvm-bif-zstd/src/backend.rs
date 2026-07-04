@@ -1,81 +1,845 @@
-//! The zstd codec backend -- the one module that touches the C `zstd` crate.
+//! The zstd codec backend -- the one module that touches libzstd.
 //!
 //! FFI isolation (ADR 0021 necessary-FFI carve-out): every call into libzstd is
 //! confined here, exactly as `dreamvm-bif-crypto` confines `ring`. The BIF
-//! bodies (`lib.rs`) speak only `&[u8]` / `Vec<u8>` to this module.
+//! bodies (`lib.rs`) speak only Rust values (`&[u8]`, `Vec<u8>`, [`ParamValue`],
+//! the [`Resource`](dreamvm_resources::Resource)-wrapped context types) to this
+//! module; they never name a `zstd_safe` / `zstd_sys` type.
 //!
 //! ## Why C, not pure Rust
 //!
-//! There is no mature pure-Rust zstd *encoder*: `ruzstd` is decode-only, and the
-//! only pure-Rust codec claiming compression (`rust-zstd`) is 0.1.0 and unproven
-//! -- staking the compress capability and the ADR 0008 differential on it is not
-//! defensible. The C `zstd` crate wraps the same libzstd (1.5.x) OTP itself
-//! bundles, so the frames interoperate. If a mature pure-Rust encoder lands, it
-//! swaps in behind this module with no change above it.
+//! There is no mature pure-Rust zstd *encoder* (`ruzstd` is decode-only), so the
+//! codec is libzstd via the safe `zstd_safe` wrappers. libzstd (1.5.x) is the
+//! same library OTP bundles, so frames interoperate byte-for-byte.
 //!
-//! ## Default level
+//! ## The streaming context surface (NIF-5 streaming)
 //!
-//! libzstd's default compression level is 3 (`ZSTD_CLEVEL_DEFAULT`), matching
-//! OTP's `zstd:compress/1`.
+//! This models OTP's low-level `zstd` NIF primitives 1:1 so the real `zstd.beam`
+//! bytecode (`context/2`, `stream/2`, `finish/2`, `flush/1`, `codec_loop`,
+//! `compress/2`, `decompress/2`, `dict/2,3`, `get_dict_id/1`,
+//! `get_frame_header/1`) can drive them unchanged -- DREAM answers the
+//! `-nifs([...])` functions natively (via the local-call BIF intercept) while
+//! the orchestration stays OTP's own bytecode. The context is a
+//! [`Resource<T>`](dreamvm_resources::Resource) wrapping a libzstd streaming
+//! `CCtx` / `DCtx`; the codec loop ([`CompressCtx::stream`] /
+//! [`DecompressCtx::stream`]) replicates OTP's `codec_nif` output-buffer
+//! protocol exactly (see [`CodecOutcome`]).
+//!
+//! ## Bounded per call (why no dirty offload here)
+//!
+//! Unlike the retired one-shot `encode_all`/`decode_all` (a single
+//! uninterruptible C call over the whole binary, which had to run dirty), each
+//! streaming step compresses/decompresses at most one output-buffer chunk
+//! (`ZSTD_CStreamOutSize` ~= 128 KiB) before returning to the scheduler. OTP
+//! marks these NIFs regular (flag 0) for the same reason: the `codec_loop`
+//! bytecode yields between calls under normal reduction accounting, so a large
+//! payload never monopolises a scheduler thread. DREAM keeps them regular BIFs
+//! too -- the "compression is unbounded CPU" concern the one-shot faced is
+//! dissolved by the chunked loop.
 
-/// libzstd's default compression level (`ZSTD_CLEVEL_DEFAULT`), used by
-/// `zstd:compress/1`.
+use std::collections::HashMap;
+
+use dreamvm_nif::resource;
+use dreamvm_resources::Resource;
+use dreamvm_term::Pid;
+use zstd::zstd_safe::{self, CCtx, CDict, CParameter, DCtx, DDict, DParameter, Strategy, zstd_sys};
+
+/// libzstd's default compression level (`ZSTD_CLEVEL_DEFAULT`); the value
+/// `zstd:compress/1` and a fresh context report for `compressionLevel`.
 pub(crate) const DEFAULT_LEVEL: i32 = 3;
 
-/// Compress `data` into a single zstd frame at `level`.
-///
-/// The output is a complete, self-contained frame that OTP's `zstd:decompress`
-/// reads back to `data` (the cross-impl round-trip the differential asserts).
-/// Note zstd frames are NOT canonical: this need not byte-match OTP's compressed
-/// output, only decompress to the same bytes.
-pub(crate) fn compress(data: &[u8], level: i32) -> std::io::Result<Vec<u8>> {
-    zstd::encode_all(data, level)
+/// libzstd's `ZSTD_EndDirective`, decoded from the integer the beam passes as
+/// the third `*_stream_nif` argument (`?ZSTD_e_continue|flush|end`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EndDirective {
+    Continue,
+    Flush,
+    End,
 }
 
-/// Decompress a zstd `frame` back to its original bytes.
+impl EndDirective {
+    /// Decode the beam's directive integer (`0|1|2`); any other value is a
+    /// caller error (`badarg`), matching `enif_get_int` + the compile-time
+    /// `ZSTD_e_*` assertions in `zstd_nif.c`.
+    pub(crate) fn from_i64(n: i64) -> Option<Self> {
+        match n {
+            0 => Some(Self::Continue),
+            1 => Some(Self::Flush),
+            2 => Some(Self::End),
+            _ => None,
+        }
+    }
+
+    fn to_zstd(self) -> zstd_sys::ZSTD_EndDirective {
+        match self {
+            Self::Continue => zstd_sys::ZSTD_EndDirective::ZSTD_e_continue,
+            Self::Flush => zstd_sys::ZSTD_EndDirective::ZSTD_e_flush,
+            Self::End => zstd_sys::ZSTD_EndDirective::ZSTD_e_end,
+        }
+    }
+}
+
+/// One step of the streaming codec -- the exact shape OTP's `codec_nif` returns,
+/// which `zstd.beam`'s `codec_loop`/`finish_1` pattern-match on.
 ///
-/// Reads a complete frame produced by any conforming zstd encoder (ours or
-/// OTP's libzstd); the byte-exact result is the strong half of the differential.
-/// Returns an error for a truncated or malformed frame.
-pub(crate) fn decompress(frame: &[u8]) -> std::io::Result<Vec<u8>> {
-    zstd::decode_all(frame)
+/// - `ContinueRem` -> `{continue, Remainder, Output}` (input not fully consumed;
+///   the output buffer filled first).
+/// - `Continue`    -> `{continue, Output}` (input consumed, frame not ended).
+/// - `Flush`       -> `{flush, Output}` (end/flush directive, output buffer full
+///   with data still pending -- the beam re-drives with empty input).
+/// - `Done`        -> `{done, Output}` (end/flush directive, everything flushed).
+pub(crate) enum CodecOutcome {
+    ContinueRem { remainder: Vec<u8>, output: Vec<u8> },
+    Continue { output: Vec<u8> },
+    Flush { output: Vec<u8> },
+    Done { output: Vec<u8> },
+}
+
+/// A libzstd error, carrying its human-readable name (`ZSTD_getErrorName`) --
+/// surfaced to Erlang as `{zstd_error, <<Name>>}`, exactly as the C NIF's
+/// `make_zstd_error` does.
+#[derive(Debug)]
+pub(crate) struct ZstdError(pub(crate) String);
+
+fn check(code: zstd_safe::SafeResult) -> Result<usize, ZstdError> {
+    code.map_err(|e| ZstdError(zstd_safe::get_error_name(e).to_owned()))
+}
+
+/// A parameter value decoded from the Erlang term the beam passes to
+/// `set_*_parameter_nif`. Kept representation-agnostic so `lib.rs` does the
+/// `Term` decode and this module owns the libzstd mapping.
+pub(crate) enum ParamValue {
+    Int(i64),
+    Bool(bool),
+    Atom(String),
+}
+
+/// A parameter value read back by `get_*_parameter_nif`, ready for `lib.rs` to
+/// encode as a term (integer, boolean atom, or strategy atom).
+pub(crate) enum ParamGet {
+    Int(i64),
+    Bool(bool),
+    Strategy(&'static str),
+}
+
+/// Why a `set_*_parameter_nif` / `get_*_parameter_nif` call failed -- mapped by
+/// `lib.rs` to the precise OTP exception term (`{badarg, {invalid_key, K}}`,
+/// `{badarg, {invalid_value, V}}`, or `{zstd_error, Msg}`).
+#[derive(Debug)]
+pub(crate) enum ParamError {
+    InvalidKey,
+    InvalidValue,
+    Zstd(String),
+}
+
+// ---------------------------------------------------------------------------
+// Parameter tables
+// ---------------------------------------------------------------------------
+
+/// How a compression parameter's value is shaped, so one table drives set
+/// (term -> libzstd), get formatting, and the fresh-context default.
+enum CKind {
+    /// Signed integer parameter (currently only `compressionLevel`).
+    Signed,
+    /// Non-negative integer parameter (`windowLog`, LDM logs, ...).
+    Unsigned,
+    /// Boolean flag parameter (`checksumFlag`, `enableLongDistanceMatching`).
+    Flag,
+    /// The compression `strategy` enum.
+    Strategy,
+}
+
+/// `(erlang key, kind, fresh-context default int)`. The default is what
+/// `ZSTD_CCtx_getParameter` reports before the parameter is set (verified
+/// against the OTP 29 oracle in the crate tests). Keys mirror `get_cparam` in
+/// `zstd_nif.c`.
+const CPARAMS: &[(&str, CKind, i32)] = &[
+    ("compressionLevel", CKind::Signed, DEFAULT_LEVEL),
+    ("windowLog", CKind::Unsigned, 0),
+    ("hashLog", CKind::Unsigned, 0),
+    ("chainLog", CKind::Unsigned, 0),
+    ("searchLog", CKind::Unsigned, 0),
+    ("minMatch", CKind::Unsigned, 0),
+    ("targetLength", CKind::Unsigned, 0),
+    ("strategy", CKind::Strategy, 0),
+    ("targetCBlockSize", CKind::Unsigned, 0),
+    ("enableLongDistanceMatching", CKind::Flag, 0),
+    ("ldmHashLog", CKind::Unsigned, 0),
+    ("ldmMinMatch", CKind::Unsigned, 0),
+    ("ldmBucketSizeLog", CKind::Unsigned, 0),
+    ("ldmHashRateLog", CKind::Unsigned, 0),
+    ("contentSizeFlag", CKind::Flag, 1),
+    ("checksumFlag", CKind::Flag, 0),
+    ("dictIDFlag", CKind::Flag, 1),
+];
+
+fn cparam_entry(key: &str) -> Option<&'static (&'static str, CKind, i32)> {
+    CPARAMS.iter().find(|(k, _, _)| *k == key)
+}
+
+/// The nine `t:strategy/0` atoms, in `ZSTD_strategy` numeric order (`fast` = 1).
+/// `default` maps to 0 (and reads back as `default`). Mirrors the switch in
+/// `set_compress_parameter_nif` / `get_compress_parameter_nif`.
+const STRATEGIES: &[(&str, i32)] = &[
+    ("fast", 1),
+    ("dfast", 2),
+    ("greedy", 3),
+    ("lazy", 4),
+    ("lazy2", 5),
+    ("btlazy2", 6),
+    ("btopt", 7),
+    ("btultra", 8),
+    ("btultra2", 9),
+];
+
+fn strategy_from_atom(name: &str) -> Option<i32> {
+    if name == "default" {
+        return Some(0);
+    }
+    STRATEGIES.iter().find(|(a, _)| *a == name).map(|(_, v)| *v)
+}
+
+fn strategy_to_atom(value: i32) -> ParamGet {
+    if value == 0 {
+        return ParamGet::Strategy("default");
+    }
+    match STRATEGIES.iter().find(|(_, v)| *v == value) {
+        Some((a, _)) => ParamGet::Strategy(a),
+        // A value libzstd stored that names no known strategy: report the raw
+        // integer rather than fabricate an atom (defensive; unreachable for
+        // values set through this API).
+        None => ParamGet::Int(i64::from(value)),
+    }
+}
+
+fn cparameter(key: &str, value: i32) -> Option<CParameter> {
+    Some(match key {
+        "compressionLevel" => CParameter::CompressionLevel(value),
+        "windowLog" => CParameter::WindowLog(value as u32),
+        "hashLog" => CParameter::HashLog(value as u32),
+        "chainLog" => CParameter::ChainLog(value as u32),
+        "searchLog" => CParameter::SearchLog(value as u32),
+        "minMatch" => CParameter::MinMatch(value as u32),
+        "targetLength" => CParameter::TargetLength(value as u32),
+        "targetCBlockSize" => CParameter::TargetCBlockSize(value as u32),
+        "strategy" => CParameter::Strategy(strategy_int(value)),
+        "enableLongDistanceMatching" => CParameter::EnableLongDistanceMatching(value != 0),
+        "ldmHashLog" => CParameter::LdmHashLog(value as u32),
+        "ldmMinMatch" => CParameter::LdmMinMatch(value as u32),
+        "ldmBucketSizeLog" => CParameter::LdmBucketSizeLog(value as u32),
+        "ldmHashRateLog" => CParameter::LdmHashRateLog(value as u32),
+        "contentSizeFlag" => CParameter::ContentSizeFlag(value != 0),
+        "checksumFlag" => CParameter::ChecksumFlag(value != 0),
+        "dictIDFlag" => CParameter::DictIdFlag(value != 0),
+        _ => return None,
+    })
+}
+
+fn strategy_int(value: i32) -> Strategy {
+    match value {
+        1 => Strategy::ZSTD_fast,
+        2 => Strategy::ZSTD_dfast,
+        3 => Strategy::ZSTD_greedy,
+        4 => Strategy::ZSTD_lazy,
+        5 => Strategy::ZSTD_lazy2,
+        6 => Strategy::ZSTD_btlazy2,
+        7 => Strategy::ZSTD_btopt,
+        8 => Strategy::ZSTD_btultra,
+        9 => Strategy::ZSTD_btultra2,
+        // 0 = "use the strategy implied by the level"; libzstd treats strategy 0
+        // as default. Only reached for the `default` atom, whose set is a no-op.
+        _ => Strategy::ZSTD_fast,
+    }
+}
+
+/// Decode a `set_parameter` value against a parameter's kind, returning the
+/// signed integer libzstd stores (and this module tracks for `get_parameter`).
+fn decode_value(kind: &CKind, value: &ParamValue) -> Result<i32, ParamError> {
+    match (kind, value) {
+        (CKind::Signed | CKind::Unsigned, ParamValue::Int(n)) => {
+            i32::try_from(*n).map_err(|_| ParamError::InvalidValue)
+        }
+        (CKind::Flag, ParamValue::Bool(b)) => Ok(i32::from(*b)),
+        (CKind::Strategy, ParamValue::Atom(a)) => {
+            strategy_from_atom(a).ok_or(ParamError::InvalidValue)
+        }
+        _ => Err(ParamError::InvalidValue),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compression context
+// ---------------------------------------------------------------------------
+
+/// A streaming compression context (`ZSTD_CCtx`), the resource behind OTP's
+/// `{compress, Ref}`. Created by `init_compress_nif`, driven by
+/// `compress_stream_nif`, and reset/closed by the matching NIFs.
+#[resource(name = "zstd_compress_context")]
+pub(crate) struct CompressCtx {
+    cctx: CCtx<'static>,
+    /// The process that created the context (`enif_self` in `init_compress_nif`).
+    /// `Some` under the multi-process scheduler; `None` off a scheduler slot
+    /// (unit tests). Used for the `not_on_controlling_process` guard.
+    owner: Option<Pid>,
+    /// Parameters explicitly set, by canonical key -> stored int. Backs
+    /// `get_compress_parameter_nif` (set values read back; unset keys fall to the
+    /// `CPARAMS` default).
+    params: HashMap<&'static str, i32>,
+    /// A referenced `CDict` (`ZSTD_CCtx_refCDict`) pinned alive for as long as
+    /// the context may use it -- the moving-collector-safe analog of OTP copying
+    /// the dict term into `ctx->dict`.
+    pinned_dict: Option<Resource<CompressDict>>,
+}
+
+impl CompressCtx {
+    pub(crate) fn new(owner: Option<Pid>) -> Self {
+        Self {
+            cctx: CCtx::create(),
+            owner,
+            params: HashMap::new(),
+            pinned_dict: None,
+        }
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Pid> {
+        self.owner.as_ref()
+    }
+
+    pub(crate) fn set_pledged_src_size(&mut self, size: u64) -> Result<(), ZstdError> {
+        check(self.cctx.set_pledged_src_size(Some(size))).map(|_| ())
+    }
+
+    pub(crate) fn set_parameter(
+        &mut self,
+        key: &str,
+        value: &ParamValue,
+    ) -> Result<(), ParamError> {
+        let (canon, kind, _default) = cparam_entry(key).ok_or(ParamError::InvalidKey)?;
+        let stored = decode_value(kind, value)?;
+        let param = cparameter(canon, stored).ok_or(ParamError::InvalidKey)?;
+        self.cctx
+            .set_parameter(param)
+            .map_err(|e| ParamError::Zstd(zstd_safe::get_error_name(e).to_owned()))?;
+        self.params.insert(canon, stored);
+        Ok(())
+    }
+
+    pub(crate) fn get_parameter(&self, key: &str) -> Result<ParamGet, ParamError> {
+        let (canon, kind, default) = cparam_entry(key).ok_or(ParamError::InvalidKey)?;
+        let value = self.params.get(canon).copied().unwrap_or(*default);
+        Ok(match kind {
+            // OTP 29 parity: `get_compress_parameter_nif` returns `res ? true :
+            // false` where `res` is `ZSTD_CCtx_getParameter`'s *success code*
+            // (0), not the value -- so a boolean flag ALWAYS reads back `false`,
+            // even right after being set `true`. Verified against the OTP 29
+            // oracle; DREAM matches it (NO SURPRISES) rather than the value one
+            // might expect. (Looks like an upstream bug; worth an OTP issue.)
+            CKind::Flag => ParamGet::Bool(false),
+            CKind::Strategy => strategy_to_atom(value),
+            CKind::Signed | CKind::Unsigned => ParamGet::Int(i64::from(value)),
+        })
+    }
+
+    /// Load a raw dictionary (`ZSTD_CCtx_loadDictionary`, copies internally). An
+    /// empty dictionary resets the context to "no dictionary". Clears any
+    /// previously pinned `CDict`.
+    pub(crate) fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), ZstdError> {
+        self.pinned_dict = None;
+        check(self.cctx.load_dictionary(dict)).map(|_| ())
+    }
+
+    /// Reference a prepared `CDict` (`ZSTD_CCtx_refCDict`) and pin it alive.
+    pub(crate) fn ref_cdict(&mut self, dict: &Resource<CompressDict>) -> Result<(), ZstdError> {
+        dict.with_value(|d| check(self.cctx.ref_cdict(&d.cdict)).map(|_| ()))
+            .map_err(|_| ZstdError("dictionary resource is closed".to_owned()))??;
+        self.pinned_dict = Some(dict.clone());
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) {
+        // `ZSTD_reset_session_only` -- drop any in-flight stream but keep the
+        // parameters (OTP's `reset_compress_context`).
+        let _ = self.cctx.reset(zstd_safe::ResetDirective::SessionOnly);
+    }
+
+    /// One streaming compression step -- the `compress_stream_nif` body.
+    pub(crate) fn stream(
+        &mut self,
+        input: &[u8],
+        dir: EndDirective,
+    ) -> Result<CodecOutcome, ZstdError> {
+        let chunk = CCtx::out_size();
+        let outcome = run_codec(chunk, input, dir, |out, inb| {
+            check(self.cctx.compress_stream2(out, inb, dir.to_zstd()))
+        });
+        if outcome.is_err() {
+            // Match zstd_nif.c: a failed stream resets the session so the context
+            // is reusable.
+            self.reset();
+        }
+        outcome
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decompression context
+// ---------------------------------------------------------------------------
+
+/// A streaming decompression context (`ZSTD_DCtx`), the resource behind OTP's
+/// `{decompress, Ref}`.
+#[resource(name = "zstd_decompress_context")]
+pub(crate) struct DecompressCtx {
+    dctx: DCtx<'static>,
+    owner: Option<Pid>,
+    /// `windowLogMax` if set, for `get_decompress_parameter_nif`. The only
+    /// gettable decompression parameter.
+    window_log_max: Option<i32>,
+    pinned_dict: Option<Resource<DecompressDict>>,
+}
+
+impl DecompressCtx {
+    pub(crate) fn new(owner: Option<Pid>) -> Self {
+        Self {
+            dctx: DCtx::create(),
+            owner,
+            window_log_max: None,
+            pinned_dict: None,
+        }
+    }
+
+    pub(crate) fn owner(&self) -> Option<&Pid> {
+        self.owner.as_ref()
+    }
+
+    pub(crate) fn set_parameter(
+        &mut self,
+        key: &str,
+        value: &ParamValue,
+    ) -> Result<(), ParamError> {
+        // The C NIF `enif_get_int`s the value before looking at the key, so a
+        // non-integer value is `badarg` regardless of the key.
+        let ParamValue::Int(n) = value else {
+            return Err(ParamError::InvalidValue);
+        };
+        let v = i32::try_from(*n).map_err(|_| ParamError::InvalidValue)?;
+        if key != "windowLogMax" {
+            return Err(ParamError::InvalidKey);
+        }
+        self.dctx
+            .set_parameter(DParameter::WindowLogMax(v as u32))
+            .map_err(|e| ParamError::Zstd(zstd_safe::get_error_name(e).to_owned()))?;
+        self.window_log_max = Some(v);
+        Ok(())
+    }
+
+    pub(crate) fn get_parameter(&self, key: &str) -> Result<ParamGet, ParamError> {
+        if key != "windowLogMax" {
+            return Err(ParamError::InvalidKey);
+        }
+        // Fresh-context default: ZSTD_WINDOWLOG_LIMIT_DEFAULT (27).
+        Ok(ParamGet::Int(i64::from(self.window_log_max.unwrap_or(27))))
+    }
+
+    pub(crate) fn load_dictionary(&mut self, dict: &[u8]) -> Result<(), ZstdError> {
+        self.pinned_dict = None;
+        check(self.dctx.load_dictionary(dict)).map(|_| ())
+    }
+
+    pub(crate) fn ref_ddict(&mut self, dict: &Resource<DecompressDict>) -> Result<(), ZstdError> {
+        dict.with_value(|d| check(self.dctx.ref_ddict(&d.ddict)).map(|_| ()))
+            .map_err(|_| ZstdError("dictionary resource is closed".to_owned()))??;
+        self.pinned_dict = Some(dict.clone());
+        Ok(())
+    }
+
+    pub(crate) fn reset(&mut self) {
+        let _ = self.dctx.reset(zstd_safe::ResetDirective::SessionOnly);
+    }
+
+    /// One streaming decompression step -- the `decompress_stream_nif` body.
+    /// `ZSTD_decompressStream` ignores the end directive for the actual decode,
+    /// but the directive still governs the `{done|flush|continue, ...}` tagging.
+    pub(crate) fn stream(
+        &mut self,
+        input: &[u8],
+        dir: EndDirective,
+    ) -> Result<CodecOutcome, ZstdError> {
+        let chunk = DCtx::out_size();
+        let outcome = run_codec(chunk, input, dir, |out, inb| {
+            check(self.dctx.decompress_stream(out, inb))
+        });
+        if outcome.is_err() {
+            self.reset();
+        }
+        outcome
+    }
+}
+
+/// Shared output-buffer loop for both codecs -- a faithful port of `codec_nif`
+/// in `zstd_nif.c`. `step` runs one libzstd `*Stream*` call over the shared
+/// in/out buffers and returns its "bytes still to flush" hint.
+fn run_codec(
+    chunk: usize,
+    input: &[u8],
+    dir: EndDirective,
+    mut step: impl FnMut(
+        &mut zstd_safe::OutBuffer<'_, Vec<u8>>,
+        &mut zstd_safe::InBuffer<'_>,
+    ) -> Result<usize, ZstdError>,
+) -> Result<CodecOutcome, ZstdError> {
+    let mut out = Vec::with_capacity(chunk);
+    let mut in_buf = zstd_safe::InBuffer::around(input);
+    let mut out_buf = zstd_safe::OutBuffer::around(&mut out);
+
+    // do { codec } while (input not consumed && output not full)
+    let mut remaining;
+    loop {
+        remaining = step(&mut out_buf, &mut in_buf)?;
+        if !(in_buf.pos < input.len() && out_buf.pos() < chunk) {
+            break;
+        }
+    }
+
+    let in_pos = in_buf.pos;
+    // Last use of `out_buf` -- NLL ends its borrow of `out` here, freeing `out`
+    // to be moved into the outcome below. Each `compress_stream2` call already
+    // flushed the written length into `out` (the wrapper's Drop sets the Vec
+    // len), so no explicit flush is needed.
+    let out_full = out_buf.pos() == chunk;
+
+    // Directive nonzero (flush/end) and all input consumed: the frame or flush
+    // is being finalised.
+    if dir != EndDirective::Continue && in_pos == input.len() {
+        return Ok(if out_full && remaining > 0 {
+            CodecOutcome::Flush { output: out }
+        } else {
+            CodecOutcome::Done { output: out }
+        });
+    }
+
+    if in_pos < input.len() {
+        Ok(CodecOutcome::ContinueRem {
+            remainder: input[in_pos..].to_vec(),
+            output: out,
+        })
+    } else {
+        Ok(CodecOutcome::Continue { output: out })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dictionaries
+// ---------------------------------------------------------------------------
+
+/// A prepared compression dictionary (`ZSTD_CDict`), the resource behind OTP's
+/// `{cdict, Ref}`.
+#[resource(name = "zstd_compress_dict")]
+pub(crate) struct CompressDict {
+    cdict: CDict<'static>,
+}
+
+/// A prepared decompression dictionary (`ZSTD_DDict`), the resource behind OTP's
+/// `{ddict, Ref}`.
+#[resource(name = "zstd_decompress_dict")]
+pub(crate) struct DecompressDict {
+    ddict: DDict<'static>,
+}
+
+/// Build a `CDict` at `level` (`create_cdict_nif`). `None` on the (rare) null
+/// return, surfaced by the caller as `{error, invalid_compress_dict}`.
+pub(crate) fn create_cdict(dict: &[u8], level: i32) -> Option<CompressDict> {
+    CDict::try_create(dict, level).map(|cdict| CompressDict { cdict })
+}
+
+/// Build a `DDict` (`create_ddict_nif`). `None` -> `{error,
+/// invalid_decompress_dict}`.
+pub(crate) fn create_ddict(dict: &[u8]) -> Option<DecompressDict> {
+    DDict::try_create(dict).map(|ddict| DecompressDict { ddict })
+}
+
+/// `getDictId_fromCDict_nif` (0 = no / non-conformant dictionary).
+pub(crate) fn cdict_id(dict: &CompressDict) -> u32 {
+    dict.cdict.get_dict_id().map(u32::from).unwrap_or(0)
+}
+
+/// `getDictId_fromDDict_nif`.
+pub(crate) fn ddict_id(dict: &DecompressDict) -> u32 {
+    dict.ddict.get_dict_id().map(u32::from).unwrap_or(0)
+}
+
+/// `getDictId_fromDict_nif` -- the dictID embedded in a raw dictionary binary.
+pub(crate) fn dict_id_from_dict(bytes: &[u8]) -> u32 {
+    zstd_safe::get_dict_id_from_dict(bytes)
+        .map(u32::from)
+        .unwrap_or(0)
+}
+
+/// `getDictId_fromFrame_nif` -- the dictID a frame was compressed with.
+pub(crate) fn dict_id_from_frame(bytes: &[u8]) -> u32 {
+    zstd_safe::get_dict_id_from_frame(bytes)
+        .map(u32::from)
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Frame header
+// ---------------------------------------------------------------------------
+
+/// The `get_frame_header/1` fields (`ZSTD_frameHeader`). `frame_content_size` is
+/// `None` for `ZSTD_CONTENTSIZE_UNKNOWN` (encoded as the atom `undefined`).
+pub(crate) struct FrameHeader {
+    pub(crate) frame_content_size: Option<u64>,
+    pub(crate) window_size: u64,
+    pub(crate) block_size_max: u32,
+    pub(crate) is_skippable: bool,
+    pub(crate) header_size: u32,
+    pub(crate) dict_id: u32,
+    pub(crate) checksum_flag: bool,
+}
+
+/// Read a zstd frame header (`get_frame_header_nif`). Returns the libzstd error
+/// name on a non-frame / malformed input, which the caller raises as
+/// `{zstd_error, Msg}` -- the shape `zstd:get_frame_header/1` catches to yield
+/// `{error, Reason}`, and `zstd:get_dict_id/1` uses to route frame-vs-dict.
+///
+/// The one direct `zstd_sys` call in this crate: `zstd_safe` does not wrap
+/// `ZSTD_getFrameHeader`. It reads a header struct out of a byte slice -- no
+/// context pointer, no aliasing -- so the `unsafe` is a self-contained FFI read
+/// (ADR 0021 necessary-FFI, module-isolated here; the crate's `Cargo.toml`
+/// downgrades the workspace `unsafe_code = "forbid"` to `"deny"` for exactly
+/// this).
+#[allow(unsafe_code)]
+pub(crate) fn get_frame_header(src: &[u8]) -> Result<FrameHeader, String> {
+    // ZSTD_CONTENTSIZE_UNKNOWN == (0ULL - 1).
+    const CONTENTSIZE_UNKNOWN: u64 = u64::MAX;
+
+    let mut hdr = std::mem::MaybeUninit::<zstd_sys::ZSTD_FrameHeader>::zeroed();
+    // Safety: `ZSTD_getFrameHeader` writes `*hdr` and reads `src[..len]`; both
+    // pointers are valid, and the return code is checked before `hdr` is read.
+    let code =
+        unsafe { zstd_sys::ZSTD_getFrameHeader(hdr.as_mut_ptr(), src.as_ptr().cast(), src.len()) };
+    // Safety: `ZSTD_isError` is a pure predicate over the size_t return.
+    if unsafe { zstd_sys::ZSTD_isError(code) } != 0 {
+        return Err(zstd_safe::get_error_name(code).to_owned());
+    }
+    // Safety: a non-error return means libzstd populated the header.
+    let hdr = unsafe { hdr.assume_init() };
+
+    // The libzstd header fields are `c_ulonglong` / `c_uint`, which are `u64` /
+    // `u32` on every platform DREAM targets (LP64/LLP64), so they assign into the
+    // `FrameHeader` fields without a cast.
+    let fcs: u64 = hdr.frameContentSize;
+    Ok(FrameHeader {
+        frame_content_size: (fcs != CONTENTSIZE_UNKNOWN).then_some(fcs),
+        window_size: hdr.windowSize,
+        block_size_max: hdr.blockSizeMax,
+        is_skippable: hdr.frameType == zstd_sys::ZSTD_FrameType_e::ZSTD_skippableFrame,
+        header_size: hdr.headerSize,
+        dict_id: hdr.dictID,
+        checksum_flag: hdr.checksumFlag != 0,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn round_trips_at_default_level() {
-        let data = b"the quick brown fox jumps over the lazy dog".repeat(16);
-        let frame = compress(&data, DEFAULT_LEVEL).expect("compress");
-        assert!(frame.len() < data.len(), "repetitive data should shrink");
-        assert_eq!(decompress(&frame).expect("decompress"), data);
+    /// Drive a streaming compress of `data` end-to-end (the `codec_loop` an OTP
+    /// `zstd:compress/2` runs), returning the concatenated frame.
+    fn stream_compress(data: &[u8], level: i32) -> Vec<u8> {
+        let mut ctx = CompressCtx::new(None);
+        if level != DEFAULT_LEVEL {
+            ctx.set_parameter("compressionLevel", &ParamValue::Int(i64::from(level)))
+                .expect("set level");
+        }
+        ctx.set_pledged_src_size(data.len() as u64).expect("pledge");
+        drive_stream(|d, dir| ctx.stream(d, dir), data)
+    }
+
+    /// Drive a streaming decompress of a complete `frame`.
+    fn stream_decompress(frame: &[u8]) -> Vec<u8> {
+        let mut ctx = DecompressCtx::new(None);
+        drive_stream(|d, dir| ctx.stream(d, dir), frame)
+    }
+
+    /// The essence of `zstd.beam`'s `codec_loop`: feed the whole input with the
+    /// `end` directive, following `{continue, Rem, Out}` / `{flush, Out}` until
+    /// `{done, Out}`, concatenating every output chunk.
+    fn drive_stream(
+        mut step: impl FnMut(&[u8], EndDirective) -> Result<CodecOutcome, ZstdError>,
+        input: &[u8],
+    ) -> Vec<u8> {
+        let mut acc = Vec::new();
+        let mut pending = input.to_vec();
+        loop {
+            match step(&pending, EndDirective::End).expect("codec step") {
+                CodecOutcome::ContinueRem { remainder, output } => {
+                    acc.extend_from_slice(&output);
+                    pending = remainder;
+                }
+                CodecOutcome::Continue { output } | CodecOutcome::Flush { output } => {
+                    acc.extend_from_slice(&output);
+                    pending = Vec::new();
+                }
+                CodecOutcome::Done { output } => {
+                    acc.extend_from_slice(&output);
+                    break;
+                }
+            }
+        }
+        acc
     }
 
     #[test]
-    fn empty_input_round_trips() {
-        // OTP's compress("") yields an empty-content frame that decompresses to
-        // <<>>; libzstd does the same.
-        let frame = compress(b"", DEFAULT_LEVEL).expect("compress empty");
-        assert_eq!(decompress(&frame).expect("decompress empty"), b"");
+    fn streaming_round_trip_small() {
+        let data = b"the quick brown fox jumps over the lazy dog";
+        let frame = stream_compress(data, DEFAULT_LEVEL);
+        assert_eq!(stream_decompress(&frame), data);
+        // A streamed frame is a standard frame the one-shot decoder also reads.
+        assert_eq!(zstd::decode_all(&frame[..]).unwrap(), data);
     }
 
     #[test]
-    fn levels_all_round_trip() {
+    fn streaming_round_trip_large_multichunk() {
+        // Larger than one output buffer, forcing the {continue, Rem, Out} arm.
+        let data: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+        let frame = stream_compress(&data, DEFAULT_LEVEL);
+        assert!(frame.len() < data.len());
+        assert_eq!(stream_decompress(&frame), data);
+        assert_eq!(zstd::decode_all(&frame[..]).unwrap(), data);
+    }
+
+    #[test]
+    fn empty_input_streams_to_empty_frame() {
+        let frame = stream_compress(b"", DEFAULT_LEVEL);
+        assert_eq!(stream_decompress(&frame), b"");
+        assert_eq!(zstd::decode_all(&frame[..]).unwrap(), b"");
+    }
+
+    #[test]
+    fn streamed_frame_decodes_the_one_shot_output_too() {
+        // Cross-path: the streaming decoder reads a one-shot `encode_all` frame.
         let data = b"abcabcabcabc".repeat(64);
+        let frame = zstd::encode_all(&data[..], 9).unwrap();
+        assert_eq!(stream_decompress(&frame), data);
+    }
+
+    #[test]
+    fn levels_round_trip() {
+        let data = b"parametric round trip".repeat(40);
         for level in [1, 3, 9, 19] {
-            let frame = compress(&data, level).expect("compress");
-            assert_eq!(
-                decompress(&frame).expect("decompress"),
-                data,
-                "level {level}"
-            );
+            let frame = stream_compress(&data, level);
+            assert_eq!(stream_decompress(&frame), data, "level {level}");
         }
     }
 
     #[test]
-    fn malformed_frame_errors() {
-        assert!(decompress(b"not a zstd frame at all").is_err());
+    fn get_parameter_reads_back_defaults_and_sets() {
+        let mut ctx = CompressCtx::new(None);
+        assert!(matches!(
+            ctx.get_parameter("compressionLevel"),
+            Ok(ParamGet::Int(3))
+        ));
+        assert!(matches!(
+            ctx.get_parameter("checksumFlag"),
+            Ok(ParamGet::Bool(false))
+        ));
+        assert!(matches!(
+            ctx.get_parameter("strategy"),
+            Ok(ParamGet::Strategy("default"))
+        ));
+        ctx.set_parameter("compressionLevel", &ParamValue::Int(15))
+            .unwrap();
+        assert!(matches!(
+            ctx.get_parameter("compressionLevel"),
+            Ok(ParamGet::Int(15))
+        ));
+        // OTP 29 parity: a boolean flag always reads back `false`, even after
+        // being set `true` (the upstream `res ? true : false` quirk). The `set`
+        // still applies to compression; only the read-back is pinned to `false`.
+        ctx.set_parameter("checksumFlag", &ParamValue::Bool(true))
+            .unwrap();
+        assert!(matches!(
+            ctx.get_parameter("checksumFlag"),
+            Ok(ParamGet::Bool(false))
+        ));
+        ctx.set_parameter("strategy", &ParamValue::Atom("btopt".into()))
+            .unwrap();
+        assert!(matches!(
+            ctx.get_parameter("strategy"),
+            Ok(ParamGet::Strategy("btopt"))
+        ));
+        assert!(matches!(
+            ctx.get_parameter("nonesuch"),
+            Err(ParamError::InvalidKey)
+        ));
+    }
+
+    #[test]
+    fn advanced_params_produce_readable_frames() {
+        // windowLog + strategy + checksum + LDM: an aggressively-parameterised
+        // frame still round-trips (params affect ratio, not correctness).
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 97) as u8).collect();
+        let mut ctx = CompressCtx::new(None);
+        ctx.set_parameter("windowLog", &ParamValue::Int(20))
+            .unwrap();
+        ctx.set_parameter("strategy", &ParamValue::Atom("btultra2".into()))
+            .unwrap();
+        ctx.set_parameter("checksumFlag", &ParamValue::Bool(true))
+            .unwrap();
+        ctx.set_parameter("enableLongDistanceMatching", &ParamValue::Bool(true))
+            .unwrap();
+        ctx.set_pledged_src_size(data.len() as u64).unwrap();
+        let frame = drive_stream(|d, dir| ctx.stream(d, dir), &data);
+        assert_eq!(zstd::decode_all(&frame[..]).unwrap(), data);
+    }
+
+    #[test]
+    fn dictionary_round_trip_and_matching_ids() {
+        let dict_bytes = b"common-prefix-shared-across-records-".repeat(32);
+        let data = b"common-prefix-shared-across-records-payload-42".to_vec();
+
+        let cdict = create_cdict(&dict_bytes, DEFAULT_LEVEL).expect("cdict");
+        let ddict = create_ddict(&dict_bytes).expect("ddict");
+
+        // A cdict and ddict built from the same bytes share a dictID (0 only for
+        // a non-conformant dictionary; this structured sample is conformant).
+        assert_eq!(cdict_id(&cdict), ddict_id(&ddict));
+        assert_eq!(cdict_id(&cdict), dict_id_from_dict(&dict_bytes));
+
+        let cdict_res = Resource::new_nif(cdict);
+        let mut cctx = CompressCtx::new(None);
+        cctx.ref_cdict(&cdict_res).expect("ref cdict");
+        cctx.set_pledged_src_size(data.len() as u64).unwrap();
+        let frame = drive_stream(|d, dir| cctx.stream(d, dir), &data);
+
+        // The frame's embedded dictID matches the dictionary used.
+        assert_eq!(dict_id_from_frame(&frame), cdict_id_res(&cdict_res));
+
+        let ddict_res = Resource::new_nif(ddict);
+        let mut dctx = DecompressCtx::new(None);
+        dctx.ref_ddict(&ddict_res).expect("ref ddict");
+        assert_eq!(drive_stream(|d, dir| dctx.stream(d, dir), &frame), data);
+    }
+
+    fn cdict_id_res(res: &Resource<CompressDict>) -> u32 {
+        res.with_value(cdict_id).expect("cdict live")
+    }
+
+    #[test]
+    fn get_frame_header_reads_a_frame_and_rejects_a_non_frame() {
+        let data = b"header inspection payload".repeat(4);
+        // Compress via the streaming path (pledges the source size, as OTP's
+        // `zstd:compress` does) so the frame header carries the content size --
+        // `zstd::encode_all` streams without a pledge and reports UNKNOWN.
+        let frame = stream_compress(&data, DEFAULT_LEVEL);
+        let hdr = get_frame_header(&frame).expect("valid frame header");
+        assert_eq!(hdr.frame_content_size, Some(data.len() as u64));
+        assert!(!hdr.is_skippable);
+        assert_eq!(hdr.dict_id, 0);
+
+        // A raw (non-frame) binary is an error -- the branch `get_dict_id/1`
+        // uses to route to the dict path.
+        assert!(get_frame_header(b"not a zstd frame").is_err());
     }
 }

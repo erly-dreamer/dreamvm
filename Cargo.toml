@@ -175,8 +175,11 @@ criterion = { version = "0.8", features = ["html_reports"] }
 # v0.3 new crate dependencies.
 ring = "0.17"
 # C-backed libzstd bindings for dreamvm-bif-zstd (NIF-5). FFI isolated to that
-# crate's backend.rs per ADR 0021; no mature pure-Rust encoder exists.
-zstd = "0.13"
+# crate's backend.rs per ADR 0021; no mature pure-Rust encoder exists. The
+# `experimental` feature exposes the advanced streaming/context surface
+# (`ZSTD_getFrameHeader` for `zstd:get_frame_header/1` + `get_dict_id/1` on a
+# frame); its bindings ship pregenerated, so no libclang/bindgen at build time.
+zstd = { version = "0.13", features = ["experimental"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 # Pure-safe-Rust port of the FreeBSD/Sun libm. Used for `math:erf`/`erfc`,

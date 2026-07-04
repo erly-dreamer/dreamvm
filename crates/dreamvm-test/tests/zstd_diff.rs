@@ -90,26 +90,154 @@ fn dream_round_trip_across_levels() {
     }
 }
 
-/// An unsupported compress option raises `error:notsup` (loud, not silent).
+/// Advanced compress parameters (`windowLog`, `strategy`, `checksumFlag`,
+/// `enableLongDistanceMatching`) are now supported -- previously `notsup`, they
+/// now drive `set_compress_parameter_nif` and produce a valid frame.
 #[test]
-fn dream_unsupported_compress_option_is_notsup() {
+fn dream_advanced_compress_params_round_trip() {
     let Some(vm) = vm_with_probe() else {
-        eprintln!("SKIP dream_unsupported_compress_option_is_notsup: no OTP");
+        eprintln!("SKIP dream_advanced_compress_params_round_trip: no OTP");
         return;
     };
-    // `comp_windowlog` calls `zstd:compress(Bin, #{windowLog => 20})` -- a real
-    // OTP option this first surface does not support -> `error:notsup`.
-    let err = vm
+    let data = b"the quick brown fox jumps over the lazy dog".repeat(20);
+    for func in ["comp_windowlog", "comp_advanced"] {
+        let frame = call_binary(&vm, func, &data);
+        let back = call_binary(&vm, "decomp", &frame);
+        assert_eq!(back, data, "{func} must produce a decodable frame");
+    }
+}
+
+/// Explicit streaming through `context/2` + `stream/2` + `flush/1` + `finish/2`
+/// (the low-level surface the beam drives over DREAM's `*_stream_nif`), both
+/// compress and decompress directions.
+#[test]
+fn dream_streaming_round_trip() {
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP dream_streaming_round_trip: no OTP");
+        return;
+    };
+    for data in payloads() {
+        let back = call_binary(&vm, "stream_roundtrip", &data);
+        assert_eq!(back, data, "streaming round-trip over {} bytes", data.len());
+        // Streaming decompress of a one-shot frame.
+        let frame = call_binary(&vm, "comp", &data);
+        let sback = call_binary(&vm, "stream_decompress", &frame);
+        assert_eq!(
+            sback,
+            data,
+            "streaming decompress over {} bytes",
+            data.len()
+        );
+    }
+}
+
+/// Dictionary compression/decompression, both through prepared `dict/0` objects
+/// (`ref_*_dictionary_nif`) and a raw dictionary binary (`load_*_dictionary_nif`).
+#[test]
+fn dream_dictionary_round_trip() {
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP dream_dictionary_round_trip: no OTP");
+        return;
+    };
+    let dict = b"common-prefix-shared-across-records-".repeat(32);
+    let data = b"common-prefix-shared-across-records-payload-42".to_vec();
+    for func in ["dict_roundtrip", "dict_bin_roundtrip"] {
+        let back = vm
+            .call(
+                "zstd_probe",
+                func,
+                &[Term::binary(dict.clone()), Term::binary(data.clone())],
+            )
+            .unwrap_or_else(|e| panic!("{func} failed: {e:?}"))
+            .as_binary()
+            .expect("binary")
+            .to_vec();
+        assert_eq!(back, data, "{func} must reproduce the payload");
+    }
+}
+
+/// `get_parameter/2` reports the values verified against the OTP 29 oracle:
+/// default `compressionLevel` = 3, a set level reads back, and a boolean flag
+/// always reads back `false` (the OTP quirk DREAM matches -- see the crate doc).
+#[test]
+fn dream_get_parameter_matches_otp_29() {
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP dream_get_parameter_matches_otp_29: no OTP");
+        return;
+    };
+    let level_default = vm
+        .call("zstd_probe", "default_level", &[])
+        .expect("default");
+    assert_eq!(level_default, Term::int(3), "default compressionLevel is 3");
+
+    let level_set = vm
+        .call("zstd_probe", "set_get_level", &[Term::int(15)])
+        .expect("set_get_level");
+    assert_eq!(level_set, Term::int(15), "a set level reads back");
+
+    // OTP 29 parity: get_parameter on a flag is always `false`, even after set.
+    let checksum = vm
         .call(
             "zstd_probe",
-            "comp_windowlog",
-            &[Term::binary(b"data".to_vec())],
+            "set_get_checksum",
+            &[Term::atom(erly_symbols::Atom::known("true"))],
         )
-        .expect_err("unsupported option must raise");
-    assert!(
-        format!("{err:?}").contains("notsup"),
-        "expected error:notsup, got {err:?}"
+        .expect("set_get_checksum");
+    assert_eq!(
+        checksum,
+        Term::atom(erly_symbols::Atom::known("false")),
+        "OTP 29 get_parameter(flag) is always false"
     );
+
+    // An unknown parameter key raises `error:{badarg, {invalid_key, _}}`.
+    let err = vm
+        .call("zstd_probe", "get_bad_param", &[])
+        .expect_err("unknown param must raise");
+    let shown = format!("{err:?}");
+    assert!(
+        shown.contains("invalid_key"),
+        "expected invalid_key, got {shown}"
+    );
+}
+
+/// `get_frame_header/1` reports the OTP-verified fields, and `get_dict_id/1`
+/// agrees across the frame / cdict / raw-dict routes.
+#[test]
+fn dream_frame_header_and_dict_id() {
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP dream_frame_header_and_dict_id: no OTP");
+        return;
+    };
+    let data = b"header inspection payload".repeat(4);
+    // A one-shot frame pledges the source size, so the header carries it.
+    let frame = call_binary(&vm, "comp", &data);
+    let content_size = vm
+        .call(
+            "zstd_probe",
+            "frame_content_size",
+            &[Term::binary(frame.clone())],
+        )
+        .expect("frame_content_size");
+    assert_eq!(
+        content_size,
+        Term::int(data.len() as i64),
+        "frame content size matches the payload length"
+    );
+    // No dictionary -> dictID 0 on the frame (matches OTP).
+    let fid = vm
+        .call("zstd_probe", "frame_dict_id", &[Term::binary(frame)])
+        .expect("frame_dict_id");
+    assert_eq!(fid, Term::int(0), "no-dict frame has dictID 0");
+
+    // cdict / raw-dict dictID agree for the same dictionary bytes.
+    let dict = b"common-prefix-shared-across-records-".repeat(32);
+    let cid = vm
+        .call("zstd_probe", "cdict_id", &[Term::binary(dict.clone())])
+        .expect("cdict_id");
+    let did = vm
+        .call("zstd_probe", "dict_dict_id", &[Term::binary(dict)])
+        .expect("dict_dict_id");
+    assert_eq!(cid, did, "cdict and raw-dict dictID agree");
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +324,94 @@ fn otp_decompresses_dream_frames() {
             "OTP must decompress DREAM's {}-byte frame",
             data.len()
         );
+    }
+}
+
+/// A DREAM frame produced by the explicit streaming path (`context`/`stream`/
+/// `flush`/`finish`) must decompress under OTP 29 -- the streaming protocol
+/// emits a standard, interoperable frame.
+#[test]
+fn otp_decompresses_dream_streaming_frames() {
+    let Some(erl) = pinned_erl() else {
+        eprintln!("SKIP otp_decompresses_dream_streaming_frames: no pinned OTP erl");
+        return;
+    };
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP: no OTP (zstd.beam) available");
+        return;
+    };
+    for data in payloads() {
+        let dream_frame = call_binary(&vm, "stream_compress", &data);
+        let expr = format!(
+            "io:put_chars(base64:encode(iolist_to_binary(zstd:decompress({}))))",
+            erl_binary_literal(&dream_frame)
+        );
+        let otp_back = erl_eval_binary(&erl, &expr);
+        assert_eq!(
+            otp_back,
+            data,
+            "OTP must decompress DREAM's {}-byte streamed frame",
+            data.len()
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cross-tool interop with the standard `zstd` CLI (same libzstd 1.5.x)
+// ---------------------------------------------------------------------------
+
+fn zstd_cli() -> Option<PathBuf> {
+    let p = PathBuf::from("/usr/bin/zstd");
+    if p.exists() {
+        return Some(p);
+    }
+    let p = PathBuf::from("/usr/sbin/zstd");
+    p.exists().then_some(p)
+}
+
+/// Run the `zstd` CLI over stdin->stdout with `args`, returning stdout bytes.
+fn zstd_cli_pipe(zstd: &std::path::Path, args: &[&str], input: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut child = Command::new(zstd)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn zstd cli");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input)
+        .expect("write zstd stdin");
+    let out = child.wait_with_output().expect("zstd cli output");
+    assert!(out.status.success(), "zstd cli failed");
+    out.stdout
+}
+
+/// A DREAM frame decompresses under the `zstd` CLI, and a CLI-compressed frame
+/// decompresses under DREAM -- full cross-tool interop on the wire format.
+#[test]
+fn dream_and_zstd_cli_interop() {
+    let Some(zstd) = zstd_cli() else {
+        eprintln!("SKIP dream_and_zstd_cli_interop: no zstd CLI");
+        return;
+    };
+    let Some(vm) = vm_with_probe() else {
+        eprintln!("SKIP: no OTP (zstd.beam) available");
+        return;
+    };
+    for data in payloads() {
+        // DREAM compresses -> `zstd -d` decompresses -> original.
+        let dream_frame = call_binary(&vm, "comp", &data);
+        let cli_back = zstd_cli_pipe(&zstd, &["-d", "-q", "-c"], &dream_frame);
+        assert_eq!(cli_back, data, "zstd CLI must decode DREAM's frame");
+
+        // `zstd` compresses -> DREAM decompresses -> original.
+        let cli_frame = zstd_cli_pipe(&zstd, &["-q", "-c"], &data);
+        let dream_back = call_binary(&vm, "decomp", &cli_frame);
+        assert_eq!(dream_back, data, "DREAM must decode the zstd CLI's frame");
     }
 }
 

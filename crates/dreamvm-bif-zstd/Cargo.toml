@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "zstd:compress/1 + decompress/1 BIFs -- OTP 28 stdlib:zstd, dirty_cpu (NIF-5)"
+description = "OTP stdlib:zstd NIF primitives -- streaming/context/dict/params over libzstd (NIF-5)"
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
@@ -22,5 +22,14 @@ tokio = { workspace = true }
 # ADR 0021 necessary-FFI carve-out (same posture as dreamvm-bif-crypto's `ring`).
 zstd = { workspace = true }
 
-[lints]
-workspace = true
+# The workspace default is `unsafe_code = "forbid"`. This crate needs one small
+# audited FFI block -- `ZSTD_getFrameHeader`, which `zstd_safe` does not wrap --
+# for `zstd:get_frame_header/1` (ADR 0021 necessary-FFI, module-isolated to
+# `backend.rs`, NOT perf-unsafe / ADR 0009). `forbid` cannot be locally
+# overridden, so (mirroring `dreamvm-bif-erlang`) inline the workspace lint set
+# with `unsafe_code = "deny"` and open it for the single function with
+# `#[allow(unsafe_code)]`. Keep in sync with `[workspace.lints.rust]`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(acceptance)', 'cfg(acceptance_strict_perf)', 'cfg(loom)'] }
