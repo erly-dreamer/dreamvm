@@ -450,10 +450,33 @@ keystone.** The detailed per-step ledger + the live A/B verdict live in
 1. **Widen the leaf-function opcode set -- DONE.** The single-operand
    type-test cohort (`IsPid`/`IsList`/`IsNil`/`IsNonemptyList`/`IsTuple`/
    `IsMap`/`IsFloat`/`IsNumber`/`IsBinary`/`IsReference`/`IsPort`/
-   `IsFunction`/`IsBitstring`/`IsBoolean`), the two-operand
-   `IsTaggedTuple`/`IsFunction2`/`TestArity`/`SelectTupleArity`, and the
-   native-record guards all lowered, each a shim mirroring the interp guard
-   + a real-`.beam` differential.
+   `IsFunction`/`IsBitstring`/`IsBoolean`) and the two-operand
+   `IsTaggedTuple`/`IsFunction2`/`TestArity`/`SelectTupleArity` all
+   lowered, each a shim mirroring the interp guard + an interp-differential
+   equivalence test.
+
+   **Native-record READ / type-test opcodes (OTP 29 typed records) -- DONE.**
+   `IsAnyNativeRecord` (186), `IsNativeRecord` (187), `GetRecordElements`
+   (188), `IsRecordAccessible` (190), `GetRecordField` (191), plus the
+   `erlang:is_record/1,2` guard BIFs (which already ride the generic
+   `Bif1`/`Bif2` dispatch), now lower so a function that only READS or
+   MATCHES native records stays JIT-compiled. Each shim reads the record
+   instance through the interpreter's OWN `dreamvm-term` accessors
+   (`Term::is_native_record`/`as_native_record`/`NativeRecord::field`) --
+   no repr layout is reimplemented -- so JIT == interp is the oracle
+   (`tests/equivalence.rs`). The guard ops branch to the fail label
+   (or deopt when the label is out-of-region / `NO_FAIL`);
+   `GetRecordField` deopts-to-interp on ANY failure (non-record /
+   id-mismatch / missing-field), pure up to the single success write so the
+   whole-region re-run reproduces the exact `badrecord`/`badfield`/branch
+   behaviour -- the same discipline as `GetTupleElement`.
+   **DEFERRED: `PutRecord` (189, record CONSTRUCTION)** -- it allocates
+   (and consults the module's record definitions), a GC-touching
+   trigger-gated step, so a record-CONSTRUCTING function stays
+   interpreter-only. **`erlang:is_record/3`** is a `Bif3`, which the Tier-1
+   JIT does not lower at all (no `shim_bif3` / codegen arm); it stays on the
+   deopt path (in practice the compiler inlines is_record/3 guards to
+   primitive tuple tests, so a surviving `Bif3` call is rare).
 2. **Data-access opcodes -- DONE.** `GetTupleElement`/`GetHd`/`GetTl`/
    `PutList`/`PutTuple` + the full map-op family
    (`GetMapElements`/`PutMapAssoc`/`PutMapExact`/`HasMapFields`).

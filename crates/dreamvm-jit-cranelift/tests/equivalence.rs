@@ -1677,77 +1677,87 @@ fn chained_is_list_then_is_nonempty_list_equivalence() {
 // Native-record guards (always branch to fail in DREAM)
 // ---------------------------------------------------------------------------
 
-/// `is_any_native_record {fail, src}`: DREAM has no native-record
-/// representation, so the guard ALWAYS branches to fail -- no term can satisfy
-/// it. The JIT must take the fail path for every input, exactly as the interp
-/// does. (The other four record ops -- IsNativeRecord, GetRecordElements,
-/// IsRecordAccessible, GetRecordField -- share the identical always-fail
-/// codegen arm; IsAnyNativeRecord is the representative with the simplest
-/// operand shape.)
+/// The deopt BOUNDARY for native records: the PURE (read / type-test) opcodes
+/// now JIT-compile, while `put_record` (record CONSTRUCTION -- it allocates)
+/// stays interpreter-only. This pins the split: a function whose only record
+/// opcode is a READ compiles, but adding a `put_record` demotes it.
 #[test]
-fn is_any_native_record_deopts_to_interpreter() {
-    // Native records (OTP 29 typed records) are now real: `is_any_native_record`
-    // succeeds for a record and fails for anything else. The JIT does not lower
-    // record opcodes, so a record-bearing function is REJECTED by the pre-scan
-    // and runs interpreter-only (the deopt path). This test pins both halves:
-    // the function is marked interpreter-only, and the interpreter produces the
-    // correct branch for every shape (including an actual native record).
+fn record_read_compiles_but_put_record_stays_interpreter_only() {
     let table = AtomTable::default();
     let bif = BifTable::new();
-    let (module, func) = branch_module(
+
+    // A record-READING function (`is_any_native_record`) now JIT-compiles: the
+    // equivalence harness asserts it is compiled (not interpreter-only) and that
+    // JIT == interp for a real record instance.
+    let (read_mod, read_fn) = branch_module(
         &table,
-        "rec_mod",
-        "rec_fn",
+        "recread_mod",
+        "recread_fn",
         1,
-        Term::int(1), // pass: taken iff the arg IS a native record
-        Term::int(0), // fail: taken for every non-record term
+        Term::int(1),
+        Term::int(0),
         |fail| Instruction::IsAnyNativeRecord {
             fail,
             src: Operand::Register(Register::X(0)),
         },
     );
-
-    // Build an actual native record instance to exercise the pass path.
-    let rmod = table.intern("rec_mod").expect("intern rec_mod");
-    let rname = table.intern("point").expect("intern point");
-    let fx = table.intern("x").expect("intern x");
-    let record = Term::native_record(dreamvm_term::NativeRecord {
-        module: rmod,
-        name: rname,
-        is_exported: false,
-        fields: vec![(fx, Term::int(42))],
-    });
-
-    let mut cache = JitCache::new();
-    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
-    for (arg, want) in [
-        (Term::int(7), Term::int(0)),
-        (Term::nil(), Term::int(0)),
-        (Term::tuple(vec![Term::int(1), Term::int(2)]), Term::int(0)),
-        (record, Term::int(1)),
-    ] {
-        let got = run_or_interpret(
-            &mut cache,
-            &mut compiler,
-            &module,
-            func.clone(),
-            1,
-            &[arg],
-            &bif,
-        )
-        .expect("run_or_interpret must produce a result");
-        assert_eq!(got, want, "is_any_native_record branch mismatch");
-    }
-
-    // The record-bearing function must be interpreter-only (JIT deopt), never
-    // compiled -- the JIT does not lower native-record opcodes.
-    assert!(
-        cache.is_interpreter_only(&module.name, &func, 1),
-        "a native-record-bearing function must be marked interpreter-only"
+    let record = record_term(
+        &table,
+        "recread_mod",
+        "point",
+        false,
+        &[("x", Term::int(42))],
     );
+    let r = assert_jit_matches_interp(&read_mod, read_fn, 1, std::slice::from_ref(&record), &bif);
+    assert_eq!(
+        r,
+        Term::int(1),
+        "is_any_native_record(record) -> pass (JIT-compiled)"
+    );
+
+    // A record-CONSTRUCTING function (`put_record`) allocates and MUST stay
+    // interpreter-only -- the JIT deopts it. Compile-only check (never executed;
+    // no record defs needed to prove the pre-scan rejects it).
+    let module_atom = table.intern("recput_mod").expect("intern module");
+    let func_atom = table.intern("recput_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 0,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::PutRecord {
+            fail: Label(0),
+            id: Operand::Literal(atom_term(&table, "point")),
+            src: Operand::Literal(Term::nil()),
+            dst: Register::X(0),
+            updates: vec![(
+                Operand::Literal(atom_term(&table, "x")),
+                Operand::Literal(Term::int(1)),
+            )],
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let put_module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 0,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let err = compiler.compile_function(&put_module, func_atom, 0);
     assert!(
-        cache.get_compiled(&module.name, &func, 1).is_none(),
-        "a native-record-bearing function must not be JIT-compiled"
+        err.is_err(),
+        "a put_record-bearing function must be rejected by the JIT (interpreter-only)"
     );
 }
 
@@ -2776,4 +2786,500 @@ fn tier2_y_operand_add_matches_interpreter_and_deopts_on_float() {
     // computes the float addition.
     let r = assert_jit_matches_interp(&module, func_atom, 1, &[Term::float(0.5)], &bif);
     assert_eq!(r, Term::float(1.5), "0.5 + 1 deopts and floats correctly");
+}
+
+// ---------------------------------------------------------------------------
+// Native-record READ / type-test opcodes (OTP 29 typed records).
+//
+// The interpreter ships real native records (`Term::native_record` /
+// `as_native_record` / `NativeRecord::field`). The JIT lowers the PURE
+// (non-allocating) record opcodes -- `is_any_native_record` (186),
+// `is_native_record` (187), `get_record_elements` (188),
+// `is_record_accessible` (190), `get_record_field` (191) -- to shims that read
+// the record instance via those SAME accessors, so JIT == interp is the oracle.
+// `put_record` (189) CONSTRUCTS a record (allocates) and stays on the DEOPT
+// path; a record-constructing function remains interpreter-only.
+//
+// Each test builds a real `NativeRecord` term and runs the constructed IR
+// through BOTH the interpreter and `run_or_interpret`. Under `--features
+// unsafe-jit` the second path executes native JIT'd code, so the assertion is a
+// genuine interp-vs-JIT differential over the record read/match lowering.
+// ---------------------------------------------------------------------------
+
+/// Build a real native-record term via the same `dreamvm-term` constructor the
+/// interpreter uses (`Term::native_record`). `fields` are `(field_name, value)`.
+fn record_term(
+    table: &AtomTable,
+    module: &str,
+    name: &str,
+    is_exported: bool,
+    fields: &[(&str, Term)],
+) -> Term {
+    let fields = fields
+        .iter()
+        .map(|(k, v)| (table.intern(k).expect("intern field"), v.clone()))
+        .collect();
+    Term::native_record(dreamvm_term::NativeRecord {
+        module: table.intern(module).expect("intern record module"),
+        name: table.intern(name).expect("intern record name"),
+        is_exported,
+        fields,
+    })
+}
+
+#[test]
+fn is_any_native_record_equivalence() {
+    // A guard: a native record takes the pass path; a tuple / non-record takes
+    // fail. JIT == interp (mirrors `op_is_any_native_record`).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let rec = record_term(&table, "m", "point", true, &[("x", Term::int(1))]);
+    assert_type_test(
+        &table,
+        &bif,
+        "ianr_mod",
+        "ianr_fn",
+        |fail| Instruction::IsAnyNativeRecord {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+        &[
+            (rec, true),
+            // A plain tuple shaped like a classic record is NOT a native record.
+            (
+                Term::tuple(vec![atom_term(&table, "point"), Term::int(1)]),
+                false,
+            ),
+            (Term::int(7), false),
+            (atom_term(&table, "point"), false),
+        ],
+    );
+}
+
+#[test]
+fn is_native_record_equivalence() {
+    // A guard: `rec` must be the native record `name` from `module`. A matching
+    // record passes; a record with a different name, a record from a different
+    // module, and a non-record all fail. JIT == interp
+    // (mirrors `op_is_native_record`). module/name are atom literals.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_lit = Operand::Literal(atom_term(&table, "m"));
+    let name_lit = Operand::Literal(atom_term(&table, "point"));
+    let (module, func) = branch_module(
+        &table,
+        "inr_mod",
+        "inr_fn",
+        1,
+        Term::int(1),
+        Term::int(0),
+        |fail| Instruction::IsNativeRecord {
+            fail,
+            rec: Operand::Register(Register::X(0)),
+            module: module_lit.clone(),
+            name: name_lit.clone(),
+        },
+    );
+
+    let good = record_term(&table, "m", "point", true, &[("x", Term::int(1))]);
+    let wrong_name = record_term(&table, "m", "circle", true, &[("r", Term::int(2))]);
+    let wrong_module = record_term(&table, "other", "point", true, &[("x", Term::int(1))]);
+    for (arg, want) in [
+        (good, 1),
+        (wrong_name, 0),
+        (wrong_module, 0),
+        (Term::int(7), 0),
+    ] {
+        let r =
+            assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&arg), &bif);
+        assert_eq!(r, Term::int(want), "is_native_record arg {arg:?}");
+    }
+}
+
+#[test]
+fn get_record_elements_equivalence() {
+    // ALL-OR-NOTHING multi-field read: fields a + b into X1 + X2, then return X1.
+    // A record with both fields present -> a's value. A record missing a field,
+    // and a non-record, both branch to fail -> 0. JIT == interp
+    // (mirrors `op_get_record_elements`).
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let field_a = Operand::Literal(atom_term(&table, "a"));
+    let field_b = Operand::Literal(atom_term(&table, "b"));
+    let module_atom = table.intern("gre_mod").expect("intern module");
+    let func_atom = table.intern("gre_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::GetRecordElements {
+            fail: Label(4),
+            rec: Operand::Register(Register::X(0)),
+            elements: vec![
+                (field_a.clone(), Register::X(1)),
+                (field_b.clone(), Register::X(2)),
+            ],
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 6);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    // Both fields present -> a's value (10).
+    let full = record_term(
+        &table,
+        "m",
+        "point",
+        true,
+        &[("a", Term::int(10)), ("b", Term::int(20))],
+    );
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        std::slice::from_ref(&full),
+        &bif,
+    );
+    assert_eq!(r, Term::int(10), "both fields present -> a's value");
+
+    // Missing field b -> fail -> 0.
+    let partial = record_term(&table, "m", "point", true, &[("a", Term::int(10))]);
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        std::slice::from_ref(&partial),
+        &bif,
+    );
+    assert_eq!(r, Term::int(0), "missing field -> fail");
+
+    // Non-record -> fail -> 0.
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom,
+        1,
+        std::slice::from_ref(&Term::int(7)),
+        &bif,
+    );
+    assert_eq!(r, Term::int(0), "non-record -> fail");
+}
+
+#[test]
+fn is_record_accessible_equivalence() {
+    // A visibility guard. scope == `external`: accessible iff exported. Wildcard
+    // scope (the executing module name): accessible iff exported OR defined in
+    // the current module. JIT == interp (mirrors `op_is_record_accessible`; the
+    // current-module name is read from ShimCtx, which is the module the harness
+    // runs, here "irac_mod").
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+
+    // external scope: exported record passes, non-exported fails.
+    let ext_scope = Operand::Literal(atom_term(&table, "external"));
+    let (m_ext, f_ext) = branch_module(
+        &table,
+        "irac_mod",
+        "irac_ext",
+        1,
+        Term::int(1),
+        Term::int(0),
+        |fail| Instruction::IsRecordAccessible {
+            fail,
+            rec: Operand::Register(Register::X(0)),
+            scope: ext_scope.clone(),
+        },
+    );
+    let exported = record_term(&table, "irac_mod", "point", true, &[("x", Term::int(1))]);
+    let hidden = record_term(&table, "irac_mod", "point", false, &[("x", Term::int(1))]);
+    let r = assert_jit_matches_interp(
+        &m_ext,
+        f_ext.clone(),
+        1,
+        std::slice::from_ref(&exported),
+        &bif,
+    );
+    assert_eq!(r, Term::int(1), "external + exported -> accessible");
+    let r = assert_jit_matches_interp(
+        &m_ext,
+        f_ext.clone(),
+        1,
+        std::slice::from_ref(&hidden),
+        &bif,
+    );
+    assert_eq!(r, Term::int(0), "external + non-exported -> not accessible");
+    let r = assert_jit_matches_interp(&m_ext, f_ext, 1, std::slice::from_ref(&Term::int(7)), &bif);
+    assert_eq!(r, Term::int(0), "external + non-record -> not accessible");
+
+    // Wildcard scope (the executing module name): a non-exported record DEFINED
+    // in the current module ("irac_mod") is accessible; one from another module
+    // is not.
+    let wild_scope = Operand::Literal(atom_term(&table, "irac_mod"));
+    let (m_wild, f_wild) = branch_module(
+        &table,
+        "irac_mod",
+        "irac_wild",
+        1,
+        Term::int(1),
+        Term::int(0),
+        |fail| Instruction::IsRecordAccessible {
+            fail,
+            rec: Operand::Register(Register::X(0)),
+            scope: wild_scope.clone(),
+        },
+    );
+    let same_mod = record_term(&table, "irac_mod", "point", false, &[("x", Term::int(1))]);
+    let foreign = record_term(&table, "other_mod", "point", false, &[("x", Term::int(1))]);
+    let r = assert_jit_matches_interp(
+        &m_wild,
+        f_wild.clone(),
+        1,
+        std::slice::from_ref(&same_mod),
+        &bif,
+    );
+    assert_eq!(
+        r,
+        Term::int(1),
+        "wildcard + same-module (non-exported) -> accessible"
+    );
+    let r = assert_jit_matches_interp(&m_wild, f_wild, 1, std::slice::from_ref(&foreign), &bif);
+    assert_eq!(
+        r,
+        Term::int(0),
+        "wildcard + foreign non-exported -> not accessible"
+    );
+}
+
+#[test]
+fn get_record_field_success_equivalence() {
+    // Single-field read (body context, `fail == NO_FAIL`): `X0 = rec.x` where the
+    // id is the local record-name atom. On clean success the JIT writes dst; the
+    // result must equal the interpreter's `op_get_record_field`.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, func) = data_read_module(
+        &table,
+        "grf_mod",
+        "grf_fn",
+        Instruction::GetRecordField {
+            fail: Label(0), // NO_FAIL: body context
+            rec: Operand::Register(Register::X(0)),
+            id: Operand::Literal(atom_term(&table, "point")),
+            field: Operand::Literal(atom_term(&table, "x")),
+            dst: Register::X(0),
+        },
+    );
+    let rec = record_term(
+        &table,
+        "grf_mod",
+        "point",
+        true,
+        &[("x", Term::int(42)), ("y", Term::int(7))],
+    );
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&rec), &bif);
+    assert_eq!(r, Term::int(42), "get_record_field reads point.x");
+}
+
+#[test]
+fn get_record_field_guard_fail_deopts_to_interp() {
+    // Guard context (real `fail` label): on an id/name mismatch the JIT shim
+    // returns the deopt sentinel; the whole function re-runs in the interpreter,
+    // which branches to `fail`. So JIT == interp on BOTH the match (returns the
+    // field) and the mismatch (branches to fail -> 0) paths.
+    //   L2 get_record_field{fail->L4, rec=X0, id=point, field=x, dst=X1}
+    //      Move X1 -> X0; Return
+    //   L4 Move 0 -> X0; Return
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let module_atom = table.intern("grfg_mod").expect("intern module");
+    let func_atom = table.intern("grfg_fn").expect("intern func");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::GetRecordField {
+            fail: Label(4),
+            rec: Operand::Register(Register::X(0)),
+            id: Operand::Literal(atom_term(&table, "point")),
+            field: Operand::Literal(atom_term(&table, "x")),
+            dst: Register::X(1),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 4 },
+        Instruction::Move {
+            src: Operand::Literal(Term::int(0)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(4), 6);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    // Matching record name -> reads x (42).
+    let good = record_term(&table, "grfg_mod", "point", true, &[("x", Term::int(42))]);
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        std::slice::from_ref(&good),
+        &bif,
+    );
+    assert_eq!(r, Term::int(42), "matching id -> reads point.x");
+
+    // Wrong record name -> id mismatch -> JIT deopts -> interp branches to fail -> 0.
+    let wrong = record_term(&table, "grfg_mod", "circle", true, &[("x", Term::int(42))]);
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom.clone(),
+        1,
+        std::slice::from_ref(&wrong),
+        &bif,
+    );
+    assert_eq!(r, Term::int(0), "id mismatch -> deopt -> branch to fail");
+
+    // Non-record -> deopt -> interp branches to fail -> 0.
+    let r = assert_jit_matches_interp(
+        &module,
+        func_atom,
+        1,
+        std::slice::from_ref(&Term::int(7)),
+        &bif,
+    );
+    assert_eq!(r, Term::int(0), "non-record -> deopt -> branch to fail");
+}
+
+// ---------------------------------------------------------------------------
+// `erlang:is_record/1,2` -- these are guard BIFs that read the record instance;
+// they already lower via the generic Bif1 / Bif2 dispatch (they dispatch the
+// real BIF through the BifTable, which reads native records). These tests pin
+// JIT == interp for record inputs so the claim is verified, not assumed.
+// `erlang:is_record/3` is a `Bif3`, which the Tier-1 JIT does not lower at all
+// (no `shim_bif3` / no codegen arm); it stays on the interpreter deopt path --
+// see the crate scope doc note. (In practice the compiler inlines is_record/3
+// guards to primitive tuple tests, so a surviving Bif3 call is rare.)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn is_record_bif1_equivalence() {
+    // `X0 = erlang:is_record(X0)` -- true iff X0 is a native record.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let is_record_1 = bif
+        .lookup("erlang", "is_record", 1)
+        .expect("erlang:is_record/1 is a registered BIF");
+    let (module, func) = data_read_module(
+        &table,
+        "isr1_mod",
+        "isr1_fn",
+        Instruction::Bif1 {
+            fail: Label(0),
+            bif: is_record_1,
+            a: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+        },
+    );
+    let rec = record_term(&table, "m", "point", true, &[("x", Term::int(1))]);
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&rec), &bif);
+    assert_eq!(r, atom_term(&table, "true"), "is_record(record) -> true");
+    let not_rec = Term::tuple(vec![atom_term(&table, "point"), Term::int(1)]);
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&not_rec), &bif);
+    assert_eq!(r, atom_term(&table, "false"), "is_record(tuple) -> false");
+}
+
+#[test]
+fn is_record_bif2_equivalence() {
+    // `X0 = erlang:is_record(X0, point)` -- true for a native record named
+    // `point`, OR a classic tuple record `{point, ...}`. A record with a
+    // different name -> false.
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let is_record_2 = bif
+        .lookup("erlang", "is_record", 2)
+        .expect("erlang:is_record/2 is a registered BIF");
+    let (module, func) = data_read_module(
+        &table,
+        "isr2_mod",
+        "isr2_fn",
+        Instruction::Bif2 {
+            fail: Label(0),
+            bif: is_record_2,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(atom_term(&table, "point")),
+            dst: Register::X(0),
+        },
+    );
+    let rec = record_term(&table, "m", "point", true, &[("x", Term::int(1))]);
+    let r = assert_jit_matches_interp(&module, func.clone(), 1, std::slice::from_ref(&rec), &bif);
+    assert_eq!(
+        r,
+        atom_term(&table, "true"),
+        "is_record(record, point) -> true"
+    );
+    // Classic tuple record {point, 1} also matches the /2 weak test.
+    let tuple_rec = Term::tuple(vec![atom_term(&table, "point"), Term::int(1)]);
+    let r = assert_jit_matches_interp(
+        &module,
+        func.clone(),
+        1,
+        std::slice::from_ref(&tuple_rec),
+        &bif,
+    );
+    assert_eq!(
+        r,
+        atom_term(&table, "true"),
+        "is_record({{point,1}}, point) -> true"
+    );
+    // A native record with a different name -> false.
+    let other = record_term(&table, "m", "circle", true, &[("r", Term::int(1))]);
+    let r = assert_jit_matches_interp(&module, func, 1, std::slice::from_ref(&other), &bif);
+    assert_eq!(
+        r,
+        atom_term(&table, "false"),
+        "is_record(circle, point) -> false"
+    );
 }

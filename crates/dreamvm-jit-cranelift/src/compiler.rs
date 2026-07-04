@@ -65,14 +65,15 @@ use dreamvm_term::{AtomIndex, Term};
 use crate::frame::{JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_UNWIND, JITFRAME_YIELD};
 use crate::shims::{
     shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
-    shim_get_map_elements, shim_get_tl, shim_get_tuple_element, shim_has_map_fields, shim_is_atom,
+    shim_get_map_elements, shim_get_record_elements, shim_get_record_field, shim_get_tl,
+    shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record, shim_is_atom,
     shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
     shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
-    shim_is_map, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port,
-    shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
-    shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc,
-    shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
-    shim_store_int, shim_test_arity,
+    shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
+    shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
+    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
+    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_tuple, shim_select_tuple_arity,
+    shim_select_val, shim_spill_frame, shim_store_int, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -324,6 +325,20 @@ impl JitCompiler {
         jit_builder.symbol("shim_get_list", shim_get_list as *const u8);
         jit_builder.symbol("shim_get_map_elements", shim_get_map_elements as *const u8);
         jit_builder.symbol("shim_has_map_fields", shim_has_map_fields as *const u8);
+        jit_builder.symbol(
+            "shim_is_any_native_record",
+            shim_is_any_native_record as *const u8,
+        );
+        jit_builder.symbol("shim_is_native_record", shim_is_native_record as *const u8);
+        jit_builder.symbol(
+            "shim_get_record_elements",
+            shim_get_record_elements as *const u8,
+        );
+        jit_builder.symbol(
+            "shim_is_record_accessible",
+            shim_is_record_accessible as *const u8,
+        );
+        jit_builder.symbol("shim_get_record_field", shim_get_record_field as *const u8);
         jit_builder.symbol("shim_put_list", shim_put_list as *const u8);
         jit_builder.symbol("shim_put_map_assoc", shim_put_map_assoc as *const u8);
         jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
@@ -780,6 +795,11 @@ fn emit_body(
         get_list: declare_shim(jit_module, "shim_get_list", &sig)?,
         get_map_elements: declare_shim(jit_module, "shim_get_map_elements", &sig)?,
         has_map_fields: declare_shim(jit_module, "shim_has_map_fields", &sig)?,
+        is_any_native_record: declare_shim(jit_module, "shim_is_any_native_record", &sig)?,
+        is_native_record: declare_shim(jit_module, "shim_is_native_record", &sig)?,
+        get_record_elements: declare_shim(jit_module, "shim_get_record_elements", &sig)?,
+        is_record_accessible: declare_shim(jit_module, "shim_is_record_accessible", &sig)?,
+        get_record_field: declare_shim(jit_module, "shim_get_record_field", &sig)?,
         put_list: declare_shim(jit_module, "shim_put_list", &sig)?,
         put_map_assoc: declare_shim(jit_module, "shim_put_map_assoc", &sig)?,
         put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
@@ -1874,6 +1894,200 @@ fn emit_instrs(
                 block_terminated = false;
             }
 
+            // --- Native-record READ / type-test opcodes (OTP 29 typed records).
+            // Each calls a shim that reads the record instance via the interp's own
+            // `dreamvm-term` accessors (mirrors `op_is_*` / `op_get_record_*`); all
+            // are view-only (a dst write only on clean success) -> no GC safepoint.
+            // `put_record` (opcode 189, construction) allocates and stays on the
+            // interpreter DEOPT path (`unsupported_name` -> "PutRecord-alloc").
+            //
+            // `is_any_native_record {fail, src}` -- guard: src is a native record.
+            Instruction::IsAnyNativeRecord { fail, src } => {
+                if block_terminated {
+                    continue;
+                }
+                let src_e = encode_cmp_operand(state, src);
+                let sv = builder.ins().iconst(I64, src_e as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_any_native_record,
+                    frame_ptr,
+                    ctx_ptr,
+                    sv,
+                    zero,
+                    zero
+                );
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                // ret==1: is a record (continue); ret==0: not a record -> fail.
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            // `is_native_record {fail, rec, module, name}` -- guard: rec is the
+            // native record `name` defined in `module`. module/name ride the
+            // literal-operand encoding (pinned atom `Term`s), decoded in the shim.
+            Instruction::IsNativeRecord {
+                fail,
+                rec,
+                module: rec_module,
+                name,
+            } => {
+                if block_terminated {
+                    continue;
+                }
+                let rec_e = encode_cmp_operand(state, rec);
+                let rv = builder.ins().iconst(I64, rec_e as i64);
+                let mod_e = encode_cmp_operand(state, rec_module);
+                let mv = builder.ins().iconst(I64, mod_e as i64);
+                let name_e = encode_cmp_operand(state, name);
+                let nv = builder.ins().iconst(I64, name_e as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_native_record,
+                    frame_ptr,
+                    ctx_ptr,
+                    rv,
+                    mv,
+                    nv
+                );
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            // `get_record_elements {fail, rec, [(field, dst)]}` -- ALL-OR-NOTHING
+            // multi-field read. field atoms + dst indices pinned FLAT
+            // (`[field_enc, dst_idx, ...]`); ret 0 -> all written (continue),
+            // ret 1 -> non-record / missing field -> branch to fail (no writes).
+            // Same shape as `get_map_elements`.
+            Instruction::GetRecordElements {
+                fail,
+                rec,
+                elements,
+            } => {
+                if block_terminated {
+                    continue;
+                }
+                let rec_e = encode_cmp_operand(state, rec);
+                let rv = builder.ins().iconst(I64, rec_e as i64);
+                let mut flat: Vec<u64> = Vec::with_capacity(elements.len() * 2);
+                for (field_op, dst) in elements {
+                    let fe = encode_cmp_operand(state, field_op);
+                    let di = match dst {
+                        Register::X(i) => *i as u64,
+                        Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                    };
+                    flat.push(fe);
+                    flat.push(di);
+                }
+                let count = elements.len() as u64;
+                let pptr = state.pin_encodings(flat);
+                let pv = builder.ins().iconst(I64, pptr as i64);
+                let cv = builder.ins().iconst(I64, count as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.get_record_elements,
+                    frame_ptr,
+                    ctx_ptr,
+                    rv,
+                    pv,
+                    cv
+                );
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                // ret==0: all fields found (continue); ret==1: miss/non-record -> fail.
+                builder.ins().brif(ret, fail_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            // `is_record_accessible {fail, rec, scope}` -- guard: rec's fields are
+            // accessible in `scope` (external -> exported; wildcard -> exported or
+            // same-module). scope is an atom literal; the shim reads the current
+            // module name from `ShimCtx.module`.
+            Instruction::IsRecordAccessible { fail, rec, scope } => {
+                if block_terminated {
+                    continue;
+                }
+                let rec_e = encode_cmp_operand(state, rec);
+                let rv = builder.ins().iconst(I64, rec_e as i64);
+                let scope_e = encode_cmp_operand(state, scope);
+                let scv = builder.ins().iconst(I64, scope_e as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.is_record_accessible,
+                    frame_ptr,
+                    ctx_ptr,
+                    rv,
+                    scv,
+                    zero
+                );
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
+            // `get_record_field {fail, rec, id, field, dst}` -- single-field read.
+            // id + field pinned FLAT as `[id_enc, field_enc]`; ret 0 -> dst written
+            // (continue), ret 1 -> non-record / id-mismatch / missing field ->
+            // DEOPT (the interpreter re-runs and raises badrecord/badfield or
+            // branches to `fail`). Pure up to the single success write, so the
+            // whole-region re-run is sound -- same deopt-on-failure discipline as
+            // `get_tuple_element`. `fail` is handled by the interpreter on re-run,
+            // so the codegen ignores it and deopts uniformly on any failure.
+            Instruction::GetRecordField {
+                fail: _,
+                rec,
+                id,
+                field,
+                dst,
+            } => {
+                if block_terminated {
+                    continue;
+                }
+                let di = match dst {
+                    Register::X(i) => *i,
+                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
+                };
+                let rec_e = encode_cmp_operand(state, rec);
+                let rv = builder.ins().iconst(I64, rec_e as i64);
+                let id_e = encode_cmp_operand(state, id);
+                let field_e = encode_cmp_operand(state, field);
+                let idf_ptr = state.pin_encodings(vec![id_e, field_e]);
+                let iv = builder.ins().iconst(I64, idf_ptr as i64);
+                let dv = builder.ins().iconst(I64, di as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.get_record_field,
+                    frame_ptr,
+                    ctx_ptr,
+                    rv,
+                    iv,
+                    dv
+                );
+                let cont = builder.create_block();
+                // ret==1: any failure -> deopt; ret==0: dst written -> continue.
+                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                builder.seal_block(cont);
+                builder.switch_to_block(cont);
+                block_terminated = false;
+            }
+
             // `put_list {head, tail, dst}` -- allocate `[head | tail]` into the
             // arena (S1b). SAFE without a stack map: DREAM's GC is slot-boundary
             // only, so this allocation is identical to the interpreter's -- it
@@ -1984,19 +2198,14 @@ fn emit_instrs(
                 block_terminated = false;
             }
 
-            // Native-record ops (OTP 29 typed records): the interpreter now
-            // implements real record semantics, so these are REJECTED by the
-            // `unsupported_name` pre-scan (a record-bearing function stays
-            // interpreter-only). This codegen arm is therefore unreachable for a
-            // compiled function; keep it as a defensive DEOPT (never the old
-            // always-jump-to-fail, which would miscompile now that a term can
-            // actually be a record) in case a future pre-scan change lets one
-            // through.
-            Instruction::IsAnyNativeRecord { .. }
-            | Instruction::IsNativeRecord { .. }
-            | Instruction::GetRecordElements { .. }
-            | Instruction::IsRecordAccessible { .. }
-            | Instruction::GetRecordField { .. } => {
+            // `put_record` (OTP 29 record construction) allocates and is REJECTED
+            // by the `unsupported_name` pre-scan (a record-CONSTRUCTING function
+            // stays interpreter-only). This codegen arm is therefore unreachable
+            // for a compiled function; keep it as a defensive DEOPT (never a
+            // silent skip, which would drop the record construction) in case a
+            // future pre-scan change lets one through. The record READ / type-test
+            // opcodes are lowered above.
+            Instruction::PutRecord { .. } => {
                 if block_terminated {
                     continue;
                 }
@@ -2906,6 +3115,11 @@ struct ShimIds {
     get_list: FuncId,
     get_map_elements: FuncId,
     has_map_fields: FuncId,
+    is_any_native_record: FuncId,
+    is_native_record: FuncId,
+    get_record_elements: FuncId,
+    is_record_accessible: FuncId,
+    get_record_field: FuncId,
     put_list: FuncId,
     put_map_assoc: FuncId,
     put_map_exact: FuncId,
@@ -3688,20 +3902,59 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
                 None
             }
         }
-        // Native-record ops (OTP 29 typed records): REJECTED -- the JIT does not
-        // yet lower record construction / access, and the interpreter now
-        // implements real native-record semantics (a term CAN be a record), so
-        // the old "always branch to fail" JIT lowering would MISCOMPILE a
-        // record-bearing function. Rejecting here keeps any function that
-        // touches a native record interpreter-only (correctness over speed, per
-        // the v0.7 native-record scope). `PutRecord` is rejected by the codegen
-        // catch-all already; listing it here keeps the pre-scan authoritative.
-        Instruction::IsAnyNativeRecord { .. }
-        | Instruction::IsNativeRecord { .. }
-        | Instruction::GetRecordElements { .. }
-        | Instruction::IsRecordAccessible { .. }
-        | Instruction::GetRecordField { .. }
-        | Instruction::PutRecord { .. } => Some("native-record"),
+        // Native-record READ / type-test opcodes (OTP 29 typed records):
+        // SUPPORTED. Each lowers to a shim that reads the record instance via the
+        // interpreter's own `dreamvm-term` accessors, so JIT == interp (the
+        // read-only oracle). Deopt only when a runtime term / dst operand is a
+        // Y-register (the shims read/write X-registers or pinned literals, never a
+        // Y slot); the atom-literal operands (module/name/scope/field/id) are
+        // compile-time literals and encode as pinned `Term`s, but a Y there is
+        // deopted defensively.
+        Instruction::IsAnyNativeRecord { src, .. } => {
+            if is_y_reg(src) {
+                Some("IsAnyNativeRecord-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::IsNativeRecord {
+            rec, module, name, ..
+        } => {
+            if is_y_reg(rec) || is_y_reg(module) || is_y_reg(name) {
+                Some("IsNativeRecord-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::GetRecordElements { rec, elements, .. } => {
+            if is_y_reg(rec) || elements.iter().any(|(f, d)| is_y_reg(f) || reg_is_y(*d)) {
+                Some("GetRecordElements-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::IsRecordAccessible { rec, scope, .. } => {
+            if is_y_reg(rec) || is_y_reg(scope) {
+                Some("IsRecordAccessible-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::GetRecordField {
+            rec, id, field, dst, ..
+        } => {
+            if is_y_reg(rec) || is_y_reg(id) || is_y_reg(field) || reg_is_y(*dst) {
+                Some("GetRecordField-YReg")
+            } else {
+                None
+            }
+        }
+        // `put_record` (opcode 189) CONSTRUCTS a record: it allocates and consults
+        // the module's record definitions (a GC-touching, trigger-gated step), so
+        // it stays on the interpreter DEOPT path. A record-CONSTRUCTING function
+        // remains interpreter-only; the read/type-test opcodes above let a
+        // function that only READS / MATCHES records stay JIT-compiled.
+        Instruction::PutRecord { .. } => Some("PutRecord-alloc"),
         Instruction::IsTaggedTuple { src, .. } => {
             if is_y_reg(src) {
                 Some("IsTaggedTuple-YReg")

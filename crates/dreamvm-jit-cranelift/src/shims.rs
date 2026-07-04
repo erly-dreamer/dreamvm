@@ -1284,6 +1284,195 @@ mod shims_impl {
     }
 
     // -----------------------------------------------------------------------
+    // Shim: native-record read / type-test opcodes (OTP 29 typed records)
+    //
+    // Each shim reads the record instance through the SAME `dreamvm-term`
+    // accessors the interpreter's `op_is_*` / `op_get_record_*` use
+    // (`Term::is_native_record` / `Term::as_native_record` / `NativeRecord::field`),
+    // so JIT == interp is the oracle -- no repr layout is reimplemented here.
+    // All are PURE / view-only: they read the record and write destination
+    // X-registers only on clean success (no allocation -> no GC safepoint).
+    // `put_record` (opcode 189) CONSTRUCTS a record (allocates) and is NOT
+    // lowered -- a function containing it stays on the interpreter deopt path.
+    // -----------------------------------------------------------------------
+
+    /// `is_any_native_record {fail, src}` (opcode 186) -- returns 1 if `src` is a
+    /// native record, else 0 (the codegen branches to fail). Mirrors
+    /// `op_is_any_native_record` (`Term::is_native_record`).
+    pub extern "C" fn shim_is_any_native_record(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let v = unsafe { decode_operand(frame, src_enc) };
+        u64::from(v.is_native_record())
+    }
+
+    /// `is_native_record {fail, rec, module, name}` (opcode 187) -- returns 1 if
+    /// `rec` is a native record whose defining module and name equal the
+    /// `module` / `name` atom literals, else 0 (branch to fail). Mirrors
+    /// `op_is_native_record`. The module/name operands are compile-time atom
+    /// literals; a non-atom there is malformed bytecode (the interpreter's
+    /// `operand_atom` would raise `badrecord`) and is treated as a non-match (0)
+    /// here -- unreachable for loader-validated bytecode, same convention as
+    /// `shim_is_function2`'s non-`Int` arity.
+    pub extern "C" fn shim_is_native_record(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        rec_enc: u64,
+        module_enc: u64,
+        name_enc: u64,
+    ) -> u64 {
+        let rec = unsafe { decode_operand(frame, rec_enc) };
+        let want_module = unsafe { decode_operand(frame, module_enc) };
+        let want_name = unsafe { decode_operand(frame, name_enc) };
+        let is_match = match (
+            rec.as_native_record(),
+            want_module.as_atom(),
+            want_name.as_atom(),
+        ) {
+            (Some(r), Some(m), Some(n)) => r.module == *m && r.name == *n,
+            _ => false,
+        };
+        u64::from(is_match)
+    }
+
+    /// `get_record_elements {fail, rec, [(field, dst)]}` (opcode 188) --
+    /// ALL-OR-NOTHING multi-field native-record read. If `rec` is a native
+    /// record and EVERY field is present, write each value to its dst X-register
+    /// and return 0 (continue); on a non-record or ANY missing field, write
+    /// nothing and return 1 (the codegen branches to fail). Mirrors
+    /// `op_get_record_elements` (`NativeRecord::field`), including the
+    /// resolve-all-before-writing all-or-nothing discipline. Pairs pinned FLAT:
+    /// `[field_enc, dst_idx, ...]`, two `u64` per pair, `count` pairs.
+    pub extern "C" fn shim_get_record_elements(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        rec_enc: u64,
+        pairs_ptr: u64,
+        count: u64,
+    ) -> u64 {
+        let count = count as usize;
+        let rec = unsafe { decode_operand(frame, rec_enc) };
+        let Some(record) = rec.as_native_record() else {
+            return 1; // not a record -> fail (no writes)
+        };
+        // SAFETY: pairs_ptr was produced by `state.pin_encodings`, which keeps the
+        // flat `Vec<u64>` alive in `CompiledFunction._pinned_encodings`.
+        let pairs: &[u64] =
+            unsafe { std::slice::from_raw_parts(pairs_ptr as *const u64, count * 2) };
+        // Resolve all fields first (all-or-nothing); no writes until all found.
+        let mut resolved: Vec<Term> = Vec::with_capacity(count);
+        for i in 0..count {
+            let field = unsafe { decode_operand(frame, pairs[2 * i]) };
+            match field.as_atom().and_then(|a| record.field(a)) {
+                Some(v) => resolved.push(v.clone()),
+                None => return 1, // missing field (or non-atom) -> fail (no writes)
+            }
+        }
+        for (i, val) in resolved.into_iter().enumerate() {
+            let dst_idx = pairs[2 * i + 1] as usize;
+            unsafe { x_write(frame, dst_idx, val) };
+        }
+        0
+    }
+
+    /// `is_record_accessible {fail, rec, scope}` (opcode 190) -- returns 1 if
+    /// `rec` is a native record accessible in the given `scope`, else 0 (branch
+    /// to fail). For `scope == external`, accessible iff the record is exported;
+    /// for a wildcard scope (any other atom -- the executing module name),
+    /// accessible iff exported OR defined in the current module. Mirrors
+    /// `op_is_record_accessible`; the current-module name comes from
+    /// `ShimCtx.module` (the live `DreamModule`), exactly the `module.name` the
+    /// interpreter reads.
+    pub extern "C" fn shim_is_record_accessible(
+        frame: *mut JitFrame,
+        ctx: u64,
+        rec_enc: u64,
+        scope_enc: u64,
+        _unused: u64,
+    ) -> u64 {
+        let rec = unsafe { decode_operand(frame, rec_enc) };
+        let scope = unsafe { decode_operand(frame, scope_enc) };
+        let Some(record) = rec.as_native_record() else {
+            return 0; // not a record -> fail
+        };
+        let external = scope
+            .as_atom()
+            .is_some_and(|a| a.atom().as_str() == "external");
+        let accessible = if external {
+            record.is_exported
+        } else {
+            // Wildcard (`auto_local`): accessible if exported OR defined in the
+            // executing module. Read the current module name from ShimCtx.
+            let ctx = ctx as *const ShimCtx;
+            // SAFETY: `ctx` is the `*const ShimCtx` `execute_jit` passed; its
+            // `module` points to the live `DreamModule` for the whole JIT call.
+            let module = unsafe { &*(*ctx).module };
+            record.is_exported || record.module == module.name
+        };
+        u64::from(accessible)
+    }
+
+    /// `get_record_field {fail, rec, id, field, dst}` (opcode 191) --
+    /// single-field native-record read. On CLEAN SUCCESS (rec is a native
+    /// record, the `id` identity matches, and the `field` is present) write the
+    /// value to `dst` and return 0 (continue). On ANY failure (non-record, id
+    /// mismatch, or missing field) return 1 to DEOPT: the interpreter re-runs
+    /// the function and reproduces the exact fail-branch-or-raise behaviour of
+    /// `op_get_record_field` (`error:{badrecord,_}` / `error:{badfield,_}`, or a
+    /// branch to `fail` in guard context). Pure up to the single success write,
+    /// so the whole-region re-run is sound -- the same deopt-on-failure
+    /// discipline as `shim_get_tuple_element`. `id`/`field` are pinned FLAT as
+    /// `[id_enc, field_enc]`; `dst` is the X-register index.
+    pub extern "C" fn shim_get_record_field(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        rec_enc: u64,
+        id_field_ptr: u64,
+        dst_idx: u64,
+    ) -> u64 {
+        let rec = unsafe { decode_operand(frame, rec_enc) };
+        let Some(record) = rec.as_native_record() else {
+            return 1; // not a record -> deopt (interp raises/branches)
+        };
+        // SAFETY: id_field_ptr is a pinned `[id_enc, field_enc]` slice kept alive
+        // in `CompiledFunction._pinned_encodings`.
+        let idf: &[u64] = unsafe { std::slice::from_raw_parts(id_field_ptr as *const u64, 2) };
+        let id_term = unsafe { decode_operand(frame, idf[0]) };
+        let field = unsafe { decode_operand(frame, idf[1]) };
+
+        // Identity check, mirroring `op_get_record_field`: a local atom id (name
+        // match or the `'_'` wildcard), or an external `{Module, Name}` id
+        // (module+name match AND the record exported).
+        let id_ok = match id_term.view() {
+            ReprView::Atom(a) => a.atom().as_str() == "_" || *a == record.name,
+            ReprView::NativeRecord(_) | ReprView::Nil => false,
+            _ => match id_term.as_tuple() {
+                Some(pair) if pair.len() == 2 => {
+                    let mod_ok = pair[0].as_atom().is_some_and(|m| *m == record.module);
+                    let name_ok = pair[1].as_atom().is_some_and(|n| *n == record.name);
+                    mod_ok && name_ok && record.is_exported
+                }
+                _ => false,
+            },
+        };
+        if !id_ok {
+            return 1; // id mismatch -> deopt (interp raises badrecord / branches)
+        }
+        match field.as_atom().and_then(|a| record.field(a)) {
+            Some(v) => {
+                let value = v.clone();
+                unsafe { x_write(frame, dst_idx as usize, value) };
+                0
+            }
+            None => 1, // missing field -> deopt (interp raises badfield / branches)
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Exception helpers
     // -----------------------------------------------------------------------
 
@@ -1323,9 +1512,12 @@ mod shims_impl {
     pub use shim_get_hd as shim_get_hd_impl;
     pub use shim_get_list as shim_get_list_impl;
     pub use shim_get_map_elements as shim_get_map_elements_impl;
+    pub use shim_get_record_elements as shim_get_record_elements_impl;
+    pub use shim_get_record_field as shim_get_record_field_impl;
     pub use shim_get_tl as shim_get_tl_impl;
     pub use shim_get_tuple_element as shim_get_tuple_element_impl;
     pub use shim_has_map_fields as shim_has_map_fields_impl;
+    pub use shim_is_any_native_record as shim_is_any_native_record_impl;
     pub use shim_is_atom as shim_is_atom_impl;
     pub use shim_is_binary as shim_is_binary_impl;
     pub use shim_is_bitstring as shim_is_bitstring_impl;
@@ -1339,11 +1531,13 @@ mod shims_impl {
     pub use shim_is_list as shim_is_list_impl;
     pub use shim_is_lt as shim_is_lt_impl;
     pub use shim_is_map as shim_is_map_impl;
+    pub use shim_is_native_record as shim_is_native_record_impl;
     pub use shim_is_nil as shim_is_nil_impl;
     pub use shim_is_nonempty_list as shim_is_nonempty_list_impl;
     pub use shim_is_number as shim_is_number_impl;
     pub use shim_is_pid as shim_is_pid_impl;
     pub use shim_is_port as shim_is_port_impl;
+    pub use shim_is_record_accessible as shim_is_record_accessible_impl;
     pub use shim_is_reference as shim_is_reference_impl;
     pub use shim_is_tagged_tuple as shim_is_tagged_tuple_impl;
     pub use shim_is_tuple as shim_is_tuple_impl;
@@ -1413,6 +1607,11 @@ mod shims_safe {
     safe_stub!(shim_get_list_impl);
     safe_stub!(shim_get_map_elements_impl);
     safe_stub!(shim_has_map_fields_impl);
+    safe_stub!(shim_is_any_native_record_impl);
+    safe_stub!(shim_is_native_record_impl);
+    safe_stub!(shim_get_record_elements_impl);
+    safe_stub!(shim_is_record_accessible_impl);
+    safe_stub!(shim_get_record_field_impl);
     safe_stub!(shim_put_list_impl);
     safe_stub!(shim_put_map_assoc_impl);
     safe_stub!(shim_put_map_exact_impl);
@@ -1454,23 +1653,28 @@ pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
-    shim_get_tl_impl as shim_get_tl, shim_get_tuple_element_impl as shim_get_tuple_element,
-    shim_has_map_fields_impl as shim_has_map_fields, shim_is_atom_impl as shim_is_atom,
+    shim_get_record_elements_impl as shim_get_record_elements,
+    shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
+    shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_has_map_fields_impl as shim_has_map_fields,
+    shim_is_any_native_record_impl as shim_is_any_native_record, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
     shim_is_function2_impl as shim_is_function2, shim_is_ge_impl as shim_is_ge,
     shim_is_integer_impl as shim_is_integer, shim_is_list_impl as shim_is_list,
     shim_is_lt_impl as shim_is_lt, shim_is_map_impl as shim_is_map,
-    shim_is_nil_impl as shim_is_nil, shim_is_nonempty_list_impl as shim_is_nonempty_list,
-    shim_is_number_impl as shim_is_number, shim_is_pid_impl as shim_is_pid,
-    shim_is_port_impl as shim_is_port, shim_is_reference_impl as shim_is_reference,
-    shim_is_tagged_tuple_impl as shim_is_tagged_tuple, shim_is_tuple_impl as shim_is_tuple,
-    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
-    shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
-    shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
-    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_is_native_record_impl as shim_is_native_record, shim_is_nil_impl as shim_is_nil,
+    shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,
+    shim_is_pid_impl as shim_is_pid, shim_is_port_impl as shim_is_port,
+    shim_is_record_accessible_impl as shim_is_record_accessible,
+    shim_is_reference_impl as shim_is_reference, shim_is_tagged_tuple_impl as shim_is_tagged_tuple,
+    shim_is_tuple_impl as shim_is_tuple, shim_move_lit_x_impl as shim_move_lit_x,
+    shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
+    shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
+    shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
+    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
+    shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
     take_frame_exception,
@@ -1481,23 +1685,28 @@ pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
-    shim_get_tl_impl as shim_get_tl, shim_get_tuple_element_impl as shim_get_tuple_element,
-    shim_has_map_fields_impl as shim_has_map_fields, shim_is_atom_impl as shim_is_atom,
+    shim_get_record_elements_impl as shim_get_record_elements,
+    shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
+    shim_get_tuple_element_impl as shim_get_tuple_element,
+    shim_has_map_fields_impl as shim_has_map_fields,
+    shim_is_any_native_record_impl as shim_is_any_native_record, shim_is_atom_impl as shim_is_atom,
     shim_is_binary_impl as shim_is_binary, shim_is_bitstring_impl as shim_is_bitstring,
     shim_is_boolean_impl as shim_is_boolean, shim_is_eq_exact_impl as shim_is_eq_exact,
     shim_is_float_impl as shim_is_float, shim_is_function_impl as shim_is_function,
     shim_is_function2_impl as shim_is_function2, shim_is_ge_impl as shim_is_ge,
     shim_is_integer_impl as shim_is_integer, shim_is_list_impl as shim_is_list,
     shim_is_lt_impl as shim_is_lt, shim_is_map_impl as shim_is_map,
-    shim_is_nil_impl as shim_is_nil, shim_is_nonempty_list_impl as shim_is_nonempty_list,
-    shim_is_number_impl as shim_is_number, shim_is_pid_impl as shim_is_pid,
-    shim_is_port_impl as shim_is_port, shim_is_reference_impl as shim_is_reference,
-    shim_is_tagged_tuple_impl as shim_is_tagged_tuple, shim_is_tuple_impl as shim_is_tuple,
-    shim_move_lit_x_impl as shim_move_lit_x, shim_move_lit_y_impl as shim_move_lit_y,
-    shim_move_x_x_impl as shim_move_x_x, shim_move_x_y_impl as shim_move_x_y,
-    shim_move_y_x_impl as shim_move_y_x, shim_put_list_impl as shim_put_list,
-    shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
-    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_is_native_record_impl as shim_is_native_record, shim_is_nil_impl as shim_is_nil,
+    shim_is_nonempty_list_impl as shim_is_nonempty_list, shim_is_number_impl as shim_is_number,
+    shim_is_pid_impl as shim_is_pid, shim_is_port_impl as shim_is_port,
+    shim_is_record_accessible_impl as shim_is_record_accessible,
+    shim_is_reference_impl as shim_is_reference, shim_is_tagged_tuple_impl as shim_is_tagged_tuple,
+    shim_is_tuple_impl as shim_is_tuple, shim_move_lit_x_impl as shim_move_lit_x,
+    shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
+    shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
+    shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
+    shim_put_map_exact_impl as shim_put_map_exact, shim_put_tuple_impl as shim_put_tuple,
+    shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
 };
