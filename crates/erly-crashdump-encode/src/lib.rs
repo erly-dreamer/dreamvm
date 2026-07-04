@@ -358,9 +358,17 @@ fn encode_port(out: &mut String, port: &PortEntry<'_>) {
         let _ = writeln!(out, "Port Data: {d}");
     }
     // Driver name: the reader extracts it from a `Port controls <desc>:`
-    // line. Emit one whenever a driver is set so it round-trips.
+    // line. The head must match a tag the real OTP
+    // `crashdump_viewer:get_portinfo/2` recognizes, else the viewer logs
+    // it `unexpected` and drops the name line. io.c `dump_port` emits
+    // `Port controls external process: <name>` for a spawn/OS port (the
+    // main kind DREAM populates); `linked-in driver` / `forker process`
+    // are the other erts tags. erly's `PortEntry` carries no port-kind
+    // discriminator, so we emit the `external process` tag. The reader
+    // keys off the generic `Port controls ` prefix, so the driver name
+    // still round-trips.
     if !port.driver.is_empty() {
-        let _ = writeln!(out, "Port controls driver: {}", port.driver);
+        let _ = writeln!(out, "Port controls external process: {}", port.driver);
     }
 }
 
