@@ -22526,6 +22526,13 @@ enum DrainOutcome {
     Convert {
         msg: Term,
         token: dreamvm_process::MsgToken,
+        /// EEP-76: `true` when the monitor/link that produced this DOWN/EXIT
+        /// carried the `[priority]` option. Instead of folding at the arrival
+        /// slot, the message is removed from its slot and inserted at the
+        /// priority prefix (ahead of ordinary mailbox traffic) -- OTP
+        /// `remove_nm_sig` + `insert_prepared_prio_msg`
+        /// (`erl_proc_sig_queue.c:4746`, `:5184`).
+        priority: bool,
     },
     /// A non-converting signal (monitor/link/unlink mutation, or a silenced /
     /// discarded exit/down): settle the vacated slot only.
@@ -22664,9 +22671,18 @@ fn drain_signals(
                 // (`erl_proc_sig_queue.c:4714`, `erts_link_tree_delete`).
                 // A direct `exit/2` (ERTS_SIG_Q_OP_EXIT) never consults the
                 // link set; it always applies.
+                // EEP-76: a `[priority]` link (`link(Peer, [priority])`) marks
+                // this process's own link half; the resulting `{'EXIT', ...}` to
+                // a trapping receiver is delivered ahead of ordinary mailbox
+                // traffic. OTP reads `lnk->flags & ERTS_ML_FLG_PRIO_ML` on the
+                // link found in the receiver's own link tree
+                // (`erl_proc_sig_queue.c:4709`). Removing the mark with the link
+                // keeps `priority_links` a strict subset of `links`.
+                let mut link_prio = false;
                 let ignored = if link_exit {
                     let unlinking = proc.links_unlinking.contains_key(from.inner());
                     let had_link = proc.links.remove(from.inner());
+                    link_prio = proc.priority_links.remove(from.inner());
                     if !had_link || unlinking {
                         // Stale or severed link: the signal has no effect. The
                         // peer is now dead, so no UnlinkAck will ever arrive;
@@ -22713,9 +22729,11 @@ fn drain_signals(
                         }
                         // trap_exit: fold `{'EXIT', From, Reason}` in at the
                         // signal's arrival slot, not the mailbox tail.
-                        ExitDelivery::Trapped { msg, token } => {
-                            DrainOutcome::Convert { msg, token }
-                        }
+                        ExitDelivery::Trapped { msg, token } => DrainOutcome::Convert {
+                            msg,
+                            token,
+                            priority: link_prio,
+                        },
                         // normal exit, no trap, no normal_kills: silently
                         // consumed -- no message, just settle the slot.
                         ExitDelivery::Absorbed => DrainOutcome::Discard,
@@ -22812,6 +22830,14 @@ fn drain_signals(
                             ctx.atom_table,
                         ),
                     };
+                    // EEP-76: a `[priority]` monitor (`monitor(process, T,
+                    // [priority])`) marks the observer's origin record; its DOWN
+                    // is delivered ahead of ordinary mailbox traffic. OTP decides
+                    // this from `mdp->origin.flags & ERTS_ML_FLG_PRIO_ML`
+                    // (`erl_proc_sig_queue.c:4874`) -- the observer's own half,
+                    // which is exactly what this drain (running on the observer)
+                    // reads. The mark clears with the one-shot monitor.
+                    let mut prio = false;
                     if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                         // Down is a one-shot; clear monitors_out (+ the name-target
                         // override) so a later demonitor on the same ref correctly
@@ -22819,6 +22845,7 @@ fn drain_signals(
                         // entry.
                         proc.monitors_out.remove(&ref_id);
                         proc.name_monitors_out.remove(&ref_id);
+                        prio = proc.priority_monitors_out.remove(&ref_id);
                     }
                     // Fold the DOWN message in at the signal's arrival slot, not the
                     // mailbox tail. A monitor DOWN PRESERVES the receiver's active
@@ -22837,6 +22864,7 @@ fn drain_signals(
                     DrainOutcome::Convert {
                         msg,
                         token: dreamvm_process::MsgToken::Undefined,
+                        priority: prio,
                     }
                 }
             }
@@ -22890,6 +22918,8 @@ fn drain_signals(
                     let initiator_unlinking_back = proc.links_unlinking.contains_key(&from_erl_pid);
                     if !initiator_unlinking_back {
                         proc.links.remove(&from_erl_pid);
+                        // Clear any EEP-76 priority-link mark with the link.
+                        proc.priority_links.remove(&from_erl_pid);
                     }
                 }
                 // Send the ack back to `from` (the original unlink initiator).
@@ -22956,6 +22986,8 @@ fn drain_signals(
                     if pending_id == Some(id) {
                         proc.links.remove(&from_erl_pid);
                         proc.links_unlinking.remove(&from_erl_pid);
+                        // Clear any EEP-76 priority-link mark with the link.
+                        proc.priority_links.remove(&from_erl_pid);
                     }
                     // Else: stale ack (id mismatch or no pending entry); discard.
                 }
@@ -23024,11 +23056,27 @@ fn drain_signals(
         // defensively a None-index Convert falls back to a tail push. Every
         // non-converting signal just settles the vacated slot.
         match outcome {
-            DrainOutcome::Convert { msg, token } => {
+            DrainOutcome::Convert {
+                msg,
+                token,
+                priority,
+            } => {
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    match index {
-                        Some(i) => proc.convert_signal_in_place_with_token(i, msg, token),
-                        None => proc.push_msg_token(msg, token),
+                    if priority {
+                        // EEP-76 priority DOWN/EXIT: vacate the arrival slot and
+                        // insert at the priority prefix, ahead of ordinary
+                        // mailbox traffic (OTP `remove_nm_sig` +
+                        // `insert_prepared_prio_msg`). Ordinary NORMAL FIFO is
+                        // untouched -- priority is a separate additive class.
+                        if let Some(i) = index {
+                            proc.discard_signal_slot(i);
+                        }
+                        proc.push_priority_msg_token(msg, token);
+                    } else {
+                        match index {
+                            Some(i) => proc.convert_signal_in_place_with_token(i, msg, token),
+                            None => proc.push_msg_token(msg, token),
+                        }
                     }
                 }
             }
@@ -33479,6 +33527,210 @@ mod tests {
             }
             other => panic!("expected {{'EXIT', Pid, 99}}; got {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // EEP-76 priority monitor/link exit conversion (w20)
+    //
+    // These drive `drain_signals` directly and inspect the resulting mailbox
+    // order via `Inbox::peek_all` (priority prefix first, then FIFO). A prior
+    // ORDINARY message sits in the mailbox before the signal is drained: a
+    // priority DOWN/EXIT must jump AHEAD of it (OTP `insert_prepared_prio_msg`),
+    // while an ordinary DOWN/EXIT folds in behind it at the arrival slot. The
+    // paired control tests pin that NORMAL FIFO is untouched.
+    // -----------------------------------------------------------------------
+
+    /// `monitor(process, T, [priority])`: when T dies, the `{'DOWN', ...}`
+    /// message is inserted ahead of an already-queued ordinary message. OTP
+    /// decides this from the observer's origin monitor flag
+    /// (`erl_proc_sig_queue.c:5178` -> `insert_prepared_prio_msg`).
+    #[test]
+    fn priority_monitor_down_jumps_ahead_of_prior_message() {
+        use dreamvm_process::{ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let target = make_signal_sender_pid();
+        let mref = make_monitor_ref();
+
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            // A prior ORDINARY message already in the mailbox.
+            proc.push_with_token(Term::from(1i64), None);
+            // Priority monitor: origin record + priority mark, then the DOWN.
+            proc.monitors_out
+                .insert(mref.clone(), target.inner().clone());
+            proc.priority_monitors_out.insert(mref.clone());
+            proc.push_signal(Signal::Down {
+                ref_id: mref.clone(),
+                pid: target.clone(),
+                reason: Term::from(42i64),
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        let msgs = process_table.get(&caller_erl_pid).unwrap().inbox.peek_all();
+        assert_eq!(msgs.len(), 2, "one DOWN + one ordinary message");
+        assert!(
+            matches!(msgs[0].view(), ReprView::Tuple(e) if e.len() == 5
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "DOWN")),
+            "priority DOWN must be first; got {:?}",
+            msgs[0]
+        );
+        assert_eq!(
+            msgs[1],
+            Term::from(1i64),
+            "ordinary message must sit behind the priority DOWN"
+        );
+    }
+
+    /// Control: an ORDINARY `monitor(process, T)` DOWN folds in BEHIND a prior
+    /// message (arrival-slot order) -- NORMAL FIFO is untouched by the priority
+    /// class.
+    #[test]
+    fn ordinary_monitor_down_stays_behind_prior_message() {
+        use dreamvm_process::{ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let target = make_signal_sender_pid();
+        let mref = make_monitor_ref();
+
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.push_with_token(Term::from(1i64), None);
+            proc.monitors_out
+                .insert(mref.clone(), target.inner().clone());
+            // No priority mark.
+            proc.push_signal(Signal::Down {
+                ref_id: mref.clone(),
+                pid: target.clone(),
+                reason: Term::from(42i64),
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        let msgs = process_table.get(&caller_erl_pid).unwrap().inbox.peek_all();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0],
+            Term::from(1i64),
+            "ordinary FIFO: prior message first"
+        );
+        assert!(
+            matches!(msgs[1].view(), ReprView::Tuple(e) if e.len() == 5),
+            "ordinary DOWN folds in behind; got {:?}",
+            msgs[1]
+        );
+    }
+
+    /// `link(Peer, [priority])` + `trap_exit`: when Peer dies, the
+    /// `{'EXIT', Peer, Reason}` message is inserted ahead of an already-queued
+    /// ordinary message. OTP reads the receiver's own link flag
+    /// (`erl_proc_sig_queue.c:4709` -> `insert_prepared_prio_msg` at `:4746`).
+    #[test]
+    fn priority_link_exit_jumps_ahead_of_prior_message() {
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SignalDispatch, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let peer = make_signal_sender_pid();
+
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            SignalDispatch::process_flag_trap_exit(proc, true);
+            proc.push_with_token(Term::from(1i64), None);
+            // Priority link: active link + priority mark, then the link-EXIT.
+            proc.links.insert(peer.inner().clone());
+            proc.priority_links.insert(peer.inner().clone());
+            proc.push_signal(Signal::Exit {
+                from: peer.clone(),
+                reason: ExitReason::Abnormal(Term::from(99i64)),
+                link_exit: true,
+                normal_kills: false,
+                trace_token: None,
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        let proc = process_table.get(&caller_erl_pid).unwrap();
+        let msgs = proc.inbox.peek_all();
+        assert_eq!(msgs.len(), 2, "one EXIT + one ordinary message");
+        assert!(
+            matches!(msgs[0].view(), ReprView::Tuple(e) if e.len() == 3
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT")),
+            "priority EXIT must be first; got {:?}",
+            msgs[0]
+        );
+        assert_eq!(
+            msgs[1],
+            Term::from(1i64),
+            "ordinary message must sit behind the priority EXIT"
+        );
+        // The priority mark is one-shot with the torn-down link.
+        assert!(
+            !proc.priority_links.contains(peer.inner()),
+            "priority-link mark must clear with the delivered link-EXIT"
+        );
+    }
+
+    /// Control: an ORDINARY `link(Peer)` EXIT folds in BEHIND a prior message.
+    #[test]
+    fn ordinary_link_exit_stays_behind_prior_message() {
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SignalDispatch, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let peer = make_signal_sender_pid();
+
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            SignalDispatch::process_flag_trap_exit(proc, true);
+            proc.push_with_token(Term::from(1i64), None);
+            proc.links.insert(peer.inner().clone());
+            // No priority mark.
+            proc.push_signal(Signal::Exit {
+                from: peer.clone(),
+                reason: ExitReason::Abnormal(Term::from(99i64)),
+                link_exit: true,
+                normal_kills: false,
+                trace_token: None,
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        let msgs = process_table.get(&caller_erl_pid).unwrap().inbox.peek_all();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0],
+            Term::from(1i64),
+            "ordinary FIFO: prior message first"
+        );
+        assert!(
+            matches!(msgs[1].view(), ReprView::Tuple(e) if e.len() == 3),
+            "ordinary EXIT folds in behind; got {:?}",
+            msgs[1]
+        );
     }
 
     /// A link-propagated exit (`link_exit = true`) drains with the link

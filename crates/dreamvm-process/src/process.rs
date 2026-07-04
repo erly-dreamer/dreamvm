@@ -1724,6 +1724,24 @@ pub struct Process {
     /// "Exit-propagation iteration order stability").
     pub links: BTreeSet<ErlPid>,
 
+    /// Peers this process linked to with the EEP-76 `[priority]` option
+    /// (`erlang:link(Peer, [priority])`, OTP 28+). Presence marks THIS
+    /// process's half of the link as priority: when `Peer` dies, the resulting
+    /// `{'EXIT', Peer, Reason}` message (for a `trap_exit` receiver) is inserted
+    /// ahead of ordinary mailbox traffic rather than at the tail.
+    ///
+    /// A pure additive overlay on `links`: an ordinary link is absent from this
+    /// set, so the common (empty-set) path leaves the message hot path
+    /// untouched. Cleared alongside the `links` entry on unlink and when the
+    /// link-EXIT is delivered.
+    ///
+    /// OTP keeps `ERTS_ML_FLG_PRIO_ML` on the receiver's own link
+    /// (`erts_link_opts`, `bif.c:680`); the receive-side gate reads
+    /// `lnk->flags & ERTS_ML_FLG_PRIO_ML` on the link found in the receiver's
+    /// own link tree (`erl_proc_sig_queue.c:4709`). This set is DREAM's
+    /// receiver-side equivalent.
+    pub priority_links: HashSet<ErlPid>,
+
     /// Pending unlink operations initiated by this process.
     ///
     /// When this process calls `erlang:unlink(Target)`, OTP's async unlink
@@ -1802,6 +1820,25 @@ pub struct Process {
     /// drain awaits transport) or silently leak (local cleanup running
     /// after dist cleanup loses the symmetry).
     pub monitors_out: HashMap<ErlRef, ErlPid>,
+
+    /// Monitor refs this process placed with the EEP-76 `[priority]` option
+    /// (`erlang:monitor(process, Target, [priority])`, OTP 28+). A subset of
+    /// `monitors_out`'s keys. Presence marks the monitor's DOWN as priority:
+    /// when `Target` dies, the resulting `{'DOWN', Ref, ...}` message is
+    /// inserted ahead of ordinary mailbox traffic rather than at the tail.
+    ///
+    /// A pure additive overlay on `monitors_out`: an ordinary monitor is absent
+    /// from this set, so the common (empty-set) path leaves the message hot path
+    /// untouched. Cleared alongside the `monitors_out` entry on demonitor and
+    /// when the DOWN is delivered (a monitor DOWN is one-shot).
+    ///
+    /// OTP keeps `ERTS_ML_FLG_PRIO_ML` on the ORIGIN (observer) half of the
+    /// monitor (`erts_monitor_opts`, `bif.c:709`); the DOWN's priority is
+    /// decided by `mdp->origin.flags & ERTS_ML_FLG_PRIO_ML`
+    /// (`erl_proc_sig_queue.c:4874`) / the origin monitor lookup on the
+    /// observer's own tree (`:5178`). This set is DREAM's observer-side
+    /// equivalent.
+    pub priority_monitors_out: HashSet<ErlRef>,
 
     /// Registered-name + node override for the DOWN `Object` of a *remote*
     /// `monitor(process, {Name, RemoteNode})` name-target monitor placed by
@@ -2388,9 +2425,11 @@ impl Process {
             heap,
             inbox: Inbox::new(),
             links: BTreeSet::new(),
+            priority_links: HashSet::new(),
             links_unlinking: HashMap::new(),
             unlink_id_counter: AtomicU64::new(1),
             monitors_out: HashMap::new(),
+            priority_monitors_out: HashSet::new(),
             name_monitors_out: HashMap::new(),
             monitors_in: HashMap::new(),
             name_monitors_in: HashMap::new(),

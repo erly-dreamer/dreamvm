@@ -309,6 +309,13 @@ impl SignalDispatch {
         let b_pid = b.canonical_pid().clone();
         a.links.remove(&b_pid);
         b.links.remove(&a_pid);
+        // Clear any EEP-76 priority-link marks alongside the link itself, on
+        // both halves. OTP `unlink_1` runs `unlink_clear_prio` on the caller's
+        // link flags (`bif.c:1231`); dropping the mark here keeps
+        // `priority_links` a strict subset of the live `links` set, so a stale
+        // mark can never survive a torn-down link.
+        a.priority_links.remove(&b_pid);
+        b.priority_links.remove(&a_pid);
     }
 
     // -----------------------------------------------------------------------
@@ -363,6 +370,11 @@ impl SignalDispatch {
             // Remove the corresponding monitors_in entry from target (keyed by ref).
             target.monitors_in.remove(monitor_ref);
         }
+        // Drop any EEP-76 priority-monitor mark for this ref (OTP `demonitor_2`
+        // runs `erts_proc_sig_prio_item_deleted` when clearing a PRIO monitor,
+        // `bif.c:1178`). Keeps `priority_monitors_out` a strict subset of the
+        // live `monitors_out` keys.
+        observer.priority_monitors_out.remove(monitor_ref);
 
         if flush {
             // Scrub any pending DOWN from both the mailbox (already converted
@@ -979,6 +991,45 @@ mod tests {
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
         // monitors_in is keyed by ref; verify the entry was removed.
         assert!(!target.monitors_in.contains_key(&r));
+    }
+
+    #[test]
+    fn demonitor_clears_priority_monitor_mark() {
+        // EEP-76: a `[priority]` monitor's mark is cleared alongside the
+        // monitor, keeping `priority_monitors_out` a strict subset of the live
+        // `monitors_out` keys.
+        let mut observer = make_process();
+        let mut target = make_process();
+        let r = make_ref(7);
+        let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
+        observer.priority_monitors_out.insert(r.clone());
+
+        SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
+
+        assert!(
+            !observer.priority_monitors_out.contains(&r),
+            "priority-monitor mark must clear with the monitor"
+        );
+    }
+
+    #[test]
+    fn unlink_clears_priority_link_mark() {
+        // EEP-76: a `[priority]` link's mark is cleared alongside the link on
+        // both halves.
+        let mut a = make_process();
+        let mut b = make_process();
+        let a_pid = a.canonical_pid().clone();
+        let b_pid = b.canonical_pid().clone();
+        SignalDispatch::link(&mut a, &mut b);
+        a.priority_links.insert(b_pid.clone());
+        b.priority_links.insert(a_pid.clone());
+
+        SignalDispatch::unlink(&mut a, &mut b);
+
+        assert!(
+            a.priority_links.is_empty() && b.priority_links.is_empty(),
+            "priority-link marks must clear with the unlink"
+        );
     }
 
     #[test]

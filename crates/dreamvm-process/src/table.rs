@@ -4195,6 +4195,40 @@ impl ProcessTable {
         true
     }
 
+    /// Mark `linker`'s half of its link to `peer` as an EEP-76 *priority* link
+    /// (`erlang:link(Peer, [priority])`). When `peer` later dies, the resulting
+    /// `{'EXIT', Peer, Reason}` message delivered to a `trap_exit` `linker` is
+    /// inserted ahead of ordinary mailbox traffic.
+    ///
+    /// Additive companion to [`ProcessTable::link`]: the caller establishes the
+    /// link first (which is bidirectional), then marks its own half priority.
+    /// Priority is one-sided in OTP -- `ERTS_ML_FLG_PRIO_ML` sits on the
+    /// receiver's own link (`bif.c::erts_link_opts`), and the receive-side gate
+    /// reads it from the receiver's own link tree
+    /// (`erl_proc_sig_queue.c:4709`). A no-op if `linker` is absent.
+    pub fn mark_link_priority(&mut self, linker: &ErlPid, peer: &ErlPid) {
+        if let Some(proc) = self.processes.get_mut(linker) {
+            proc.priority_links.insert(peer.clone());
+        }
+    }
+
+    /// Mark the monitor `mref` placed by `observer` as an EEP-76 *priority*
+    /// monitor (`erlang:monitor(process, Target, [priority])`). When the
+    /// monitored target dies, the resulting `{'DOWN', Ref, ...}` message is
+    /// inserted ahead of ordinary mailbox traffic.
+    ///
+    /// Additive companion to [`ProcessTable::monitor`]: the caller establishes
+    /// the monitor first (minting `mref`), then marks it priority. Priority
+    /// sits on the ORIGIN (observer) half in OTP
+    /// (`bif.c::erts_monitor_opts`); the DOWN's priority is decided from that
+    /// origin flag (`erl_proc_sig_queue.c:4874`). A no-op if `observer` is
+    /// absent.
+    pub fn mark_monitor_priority(&mut self, observer: &ErlPid, mref: &ErlRef) {
+        if let Some(proc) = self.processes.get_mut(observer) {
+            proc.priority_monitors_out.insert(mref.clone());
+        }
+    }
+
     /// Remove the bidirectional link between two processes.
     ///
     /// Idempotent: if the processes are not linked, this is a no-op.
@@ -4208,6 +4242,9 @@ impl ProcessTable {
             if let Some(proc_b) = self.processes.get_mut(&b_pid) {
                 proc_a.links.remove(&b_pid);
                 proc_b.links.remove(&a_pid);
+                // Clear EEP-76 priority-link marks with the link (both halves).
+                proc_a.priority_links.remove(&b_pid);
+                proc_b.priority_links.remove(&a_pid);
             }
             self.processes.insert(a_pid, proc_a);
         }
@@ -4457,6 +4494,8 @@ impl ProcessTable {
             // post-reply demonitor can leave a stale DOWN that surfaces as an
             // unexpected message on the observer's next `receive`.
             observer.monitors_out.remove(&mref.0);
+            // Clear any EEP-76 priority-monitor mark alongside the monitor.
+            observer.priority_monitors_out.remove(&mref.0);
             if flush {
                 Self::scrub_down(&mut observer, &mref.0);
             }
@@ -4939,7 +4978,16 @@ impl ProcessTable {
                     // demonitored), mirroring the interp B1 `still_subscribed`
                     // check the pid path applies at LoopRec.
                     if observer_proc.monitors_out.contains_key(monitor_ref) {
-                        observer_proc.push_with_token(down, None);
+                        // EEP-76: a `[priority]` name-target monitor inserts its
+                        // DOWN ahead of ordinary mailbox traffic. The name-target
+                        // DOWN is delivered directly (not via `Signal::Down`), so
+                        // the priority routing lives here rather than at the interp
+                        // conversion the pid-target path takes.
+                        if observer_proc.priority_monitors_out.remove(monitor_ref) {
+                            observer_proc.push_priority_msg_token(down, MsgToken::Undefined);
+                        } else {
+                            observer_proc.push_with_token(down, None);
+                        }
                         observer_proc.monitors_out.remove(monitor_ref);
                         if observer_proc.wake_eligible() {
                             observer_proc.status = ProcessStatus::Runnable;

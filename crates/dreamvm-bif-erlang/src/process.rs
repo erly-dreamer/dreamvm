@@ -2830,6 +2830,7 @@ fn bif_link_2(
     // each element must be the atom `am_priority`; anything else returns
     // the sentinel `(Uint32)~0` which the caller maps to `badarg | EXF_HAS_EXT_INFO`.
     let mut cur = &opts;
+    let mut priority = false;
     loop {
         match cur.view() {
             ReprView::Nil => break,
@@ -2843,15 +2844,24 @@ fn bif_link_2(
                     // path is deferred.
                     return Err(Exception::badarg_no_interner());
                 }
+                priority = true;
                 cur = cell_t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
 
-    // Delegate to the /1 body: link establishment is identical regardless of
-    // the `priority` flag (DREAM does not yet implement priority-ML on links).
-    bif_link_inner(caller, target, table)
+    // Establish the link (identical regardless of the priority flag), then
+    // EEP-76: mark it priority so a link EXIT delivers ahead of ordinary
+    // messages (receiver-side, OTP `ERTS_ML_FLG_PRIO_ML` on the linker's half).
+    let result = bif_link_inner(caller, target.clone(), table)?;
+    if priority {
+        if let ReprView::Pid(p) = target.view() {
+            let caller_erl = caller.inner().clone();
+            table.mark_link_priority(&caller_erl, p.inner());
+        }
+    }
+    Ok(result)
 }
 
 // ---------------------------------------------------------------------------
@@ -3837,6 +3847,18 @@ fn bif_monitor_3(
     // monitor / fires any immediate DOWN).
     let result = monitor_setup(caller, monitor_type, target, tag, table)?;
 
+    if options.priority {
+        // EEP-76: mark the freshly-wired monitor priority so its DOWN is
+        // delivered ahead of ordinary messages (receiver-side, per OTP's
+        // `ERTS_ML_FLG_PRIO_ML` on the observer's own monitor half). For a
+        // live target the DOWN fires later on exit and honours the mark; an
+        // immediate `noproc` DOWN (dead target) already fired inline above.
+        if let ReprView::Ref(r) = result.view() {
+            let caller_erl = caller.inner().clone();
+            table.mark_monitor_priority(&caller_erl, r.inner());
+        }
+    }
+
     if options.has_alias {
         // Register the returned ref as an alias pointing to the caller.
         // Sending to this ref (via erlang:send or !) will deliver to the
@@ -3859,6 +3881,9 @@ struct MonitorOpts {
     /// The `{tag, T}` custom DOWN tag, if given (OTP 24+). `None` -> default
     /// `'DOWN'`. Any term is accepted as the tag.
     tag: Option<Term>,
+    /// `true` if the `priority` bare-atom option was present (EEP-76). Marks the
+    /// monitor so its DOWN is delivered priority (ahead of ordinary messages).
+    priority: bool,
 }
 
 /// Parse the options list from `erlang:monitor/3`.
@@ -3887,6 +3912,7 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
     let mut result = MonitorOpts {
         has_alias: false,
         tag: None,
+        priority: false,
     };
     let mut cur = opts;
     loop {
@@ -3896,8 +3922,10 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
                 match cell_h.view() {
                     // Bare atom options.
                     ReprView::Atom(_) if is_atom_named(cell_h, "priority") => {
-                        // priority: accepted, silently ignored (no priority
-                        // monitor scheduling at v0.6).
+                        // EEP-76: mark the monitor so its DOWN delivers priority
+                        // (ahead of ordinary messages). OTP `ERTS_ML_FLG_PRIO_ML`
+                        // (`bif.c::erts_monitor_opts`).
+                        result.priority = true;
                     }
                     // Tuple options: {Key, Val}.
                     ReprView::Tuple(elems) if elems.len() == 2 => {
