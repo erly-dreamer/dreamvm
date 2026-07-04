@@ -205,8 +205,10 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   `docs/perf/experiments/jit-tier2.md`.
 - **S3b (loops + recursion) -- the coverage gap.** Increment 1 LANDED: SELF-TAIL
   recursion compiles as a native loop with a reduction-yield backedge (the head's
-  entry-label block is the loop header; the self `CallOnly` lowers to `load
-  frame.fcalls / sub iter_cost / store / brif <=0 -> yield`; `JITFRAME_YIELD` + a
+  entry-label block is the loop header; the loop body charges reductions PER BLOCK
+  -- CFG-exact, so a branchy body bills only its taken arm each iteration -- and
+  the self `CallOnly` lowers to `load frame.fcalls / brif <=0 -> yield` (a budget
+  CHECK; the per-block charge already decremented it); `JITFRAME_YIELD` + a
   `LeafJitOutcome::Yielded` seam arm returning `InterpError::Yielded`). ~28% faster
   than interp on a self-tail accumulator loop, fair on a single scheduler, Y-empty
   fenced. See `docs/perf/experiments/jit-s3b.md`. **General/mutual recursion NOW
@@ -405,11 +407,13 @@ constructed-IR / `call_function` harness has no `module_table`, so it cannot dri
 a real `code:load_binary` -- but it CAN drive the guard's deopt branch directly
 (`tests/callext_epoch_guard.rs`).
 
-### JIT reduction accounting -- EXACT (CFG-aware per-block) for acyclic regions (#207, K3)
+### JIT reduction accounting -- EXACT (CFG-aware per-block) for acyclic regions AND self-tail loops (#207, K3)
 
 **LANDED. The JIT charges reductions EXACTLY -- JIT reductions == interpreter
 reductions on the SAME executed path** for every acyclic region shape (leaf,
-branchy, S3a-inlined, S3d native-call, S3e native-tail, cross-module `CallExt`).
+branchy, S3a-inlined, S3d native-call, S3e native-tail, cross-module `CallExt`)
+AND the S3b self-tail LOOP -- including a BRANCHY loop body, where each iteration
+charges only its taken arm.
 The interpreter is the oracle: its main dispatch loop charges
 `StandardCost::cost(instr)` against `fcalls` for every instruction it dispatches,
 then yields when the budget is spent (`crates/dreamvm-interp/src/lib.rs`, the
@@ -437,32 +441,37 @@ How it is charged (`compiler.rs`, `emit_body` + `emit_instrs` +
   its own budget (no double-charge). A zero-cost guard/comparison op emits no
   reduction arithmetic (`charge_reductions` is a no-op at cost 0), so guard-heavy
   blocks stay clean.
+- **Self-tail loops (S3b) are CFG-exact too.** The loop BODY is charged per-block
+  exactly like an acyclic region (`charge` is on for a self-loop head), so each
+  iteration decrements `frame.fcalls` by the `StandardCost` of the instructions on
+  its TAKEN path -- the backedge `CallOnly` (cost 1) included. A branchy loop body
+  (an if/case with one longer arm) bills only the executed arm, matching the
+  interpreter per iteration; the divergence no longer compounds. The backedge no
+  longer charges the flat `iter_cost`; it only CHECKS the (already-decremented)
+  budget and yields or loops back to the header. Because the `CallOnly` always
+  costs >= 1, every iteration makes budget progress (never-starve holds).
 - **Never-starve preserved.** Every `StandardCost` is >= 0, so the per-block
-  charge still bounds the region -- a branch or inline cannot escape charging its
-  executed instructions.
+  charge still bounds the region -- a branch, inline, or loop iteration cannot
+  escape charging its executed instructions.
 
 Pinned by `tests/reduction_accounting.rs` (all under `unsafe-jit`): a straight-line
 leaf (size sweep), a BRANCHY function asserting JIT == interp on EACH arm (with
 the two arms deliberately different lengths, so the old static sum fails the
-per-branch equality), and an S3a-INLINED-callee head asserting the spliced body
-IS charged. The differential runs the SAME region through a real preemptible
-interpreter `Dispatcher` slot and `execute_jit` with the same seeded budget and
-diffs the consumed reductions.
+per-branch equality), an S3a-INLINED-callee head asserting the spliced body IS
+charged, and a BRANCHY self-tail LOOP asserting JIT == interp EXACTLY over N
+iterations (the counter sweeps both arms, with different per-iteration costs, so a
+flat `iter_cost * N` over-charge fails the equality). The differential runs the
+SAME region through a real preemptible interpreter `Dispatcher` slot and
+`execute_jit` with the same seeded budget and diffs the consumed reductions.
 
 **Still approximate by design (never-starve, not exact -- left untouched by
 #207):**
 
-- **S3b self-tail loop.** The backedge charges `iter_cost` per iteration -- the
-  `StandardCost` sum over the whole head slice. For a branchy loop body this
-  over-charges by the un-taken arm each iteration (>= 0, so it can only
-  over-charge, never starve). Making the loop body itself CFG-exact would need the
-  per-block charge threaded through the backedge, a further refinement.
 - **Recursion-mode burst.** A self/SCC member call charges `iter_cost` per native
-  call (same over-charging slice proxy). The burst driver keeps the scheduler fair
-  by construction.
-
-Both are GATED OFF from the per-block charge (via the `charge` flag in
-`emit_body`/`emit_instrs`) precisely so they are not double-counted.
+  call (the `StandardCost` sum over the member body -- an over-charging slice
+  proxy). The burst driver keeps the scheduler fair by construction. This is the
+  ONLY remaining consumer of `iter_cost`; it is GATED OFF from the per-block charge
+  (via the `charge` flag in `emit_body`/`emit_instrs`) so it is not double-counted.
 
 **Not yet done (workspace-wide K3 sub-project, not a JIT-local gap):** per-BIF
 size-proportional cost in the shims (`BifEntry::cost` / `BUMP_REDS`-equivalent) --

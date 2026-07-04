@@ -1118,22 +1118,22 @@ fn emit_body(
     let zero = builder.ins().iconst(I64, 0);
 
     // S3b self-tail loop descriptor: a `CallOnly` in the head (inst_id 0) whose
-    // target label + arity match THIS function is a native backedge. `iter_cost`
-    // reductions are charged per iteration at the backedge.
+    // target label + arity match THIS function is a native backedge. Reductions are
+    // charged per block through the loop body (see `iter_cost` + `charge` below).
     //
-    // Increment 2 (iter_cost parity): charge the SUM of the interpreter's
-    // per-instruction reduction cost (`StandardCost::cost`) over the body, not the
-    // raw instruction COUNT. The BEAM-faithful cost model charges 0 for guard
-    // tests (`is_lt`/`is_ge`/`is_eq_exact`/type tests), `LoopRec`, and
-    // `Deallocate`, and 1 for everything else -- so a guard-heavy loop's true
-    // per-iteration charge is far below its instruction count. Matching the
-    // interpreter keeps the JIT's reduction DENSITY at parity (it no longer
-    // over-yields, and the reduction-density perf metric stops diverging on hot
-    // loops). Every cost is >= 0, so the sum over the whole body is always >= the
-    // true per-iteration cost of the taken path (it can over-count a not-taken
-    // base-case branch -- exact CFG-aware costing is a further refinement) --
-    // hence it can only OVER-charge, never starve the scheduler. `.max(1)` keeps
-    // the loop making budget progress (the backedge `CallOnly` alone costs 1).
+    // `iter_cost`: the SUM of the interpreter's per-instruction reduction cost
+    // (`StandardCost::cost`) over this region's body. Used ONLY by RECURSION mode
+    // (`rec.is_some()`): a native self/SCC member-call charges `iter_cost` as a
+    // conservative per-call approximation of the callee body (it can over-charge a
+    // multi-call body -- the safe direction -- and `.max(1)` keeps every call
+    // charging >= 1, so it never starves). The self-tail LOOP (S3b) NO LONGER uses
+    // it: its body is now charged PER BLOCK (CFG-exact) exactly like an acyclic
+    // region, so a branchy loop body bills only its TAKEN arm each iteration (see
+    // the `charge` decision + the `CallOnly` backedge arm below), matching the
+    // interpreter's per-iteration charge exactly instead of over-charging the
+    // un-taken arm by the whole-body sum. The cost model charges 0 for guard tests
+    // (`is_lt`/`is_ge`/`is_eq_exact`/type tests), `LoopRec`, and `Deallocate`, and
+    // 1 for everything else.
     let iter_cost = instrs
         .iter()
         .map(|i| StandardCost::cost(i) as i32)
@@ -1169,21 +1169,24 @@ fn emit_body(
     // double-charge. Every `StandardCost` is >= 0, so the charge still bounds the
     // region (the never-starve property is preserved).
     //
-    // GATED OFF for the two shapes that already charge elsewhere (no double-count):
-    //   * a SELF-TAIL LOOP (S3b) charges `iter_cost` per backedge iteration;
-    //   * a RECURSION-mode region (`rec.is_some()`) charges per native self/SCC
-    //     call in its burst driver.
-    // A self-tail backedge is a top-level `CallOnly` to this function's own entry
-    // label/arity that is NOT a native-tail target (mirrors the emit-time
-    // detection in `emit_instrs`). `emit_instrs` inherits `charge` into inlined
-    // callees (which share this region's charging decision).
-    let has_self_backedge = instrs.iter().any(|i| {
-        matches!(i, Instruction::CallOnly { label, arity }
-            if label.0 == self_loop.label
-                && *arity == self_loop.arity
-                && !native_map.contains_key(&label.0))
-    });
-    let charge = rec.is_none() && !has_self_backedge;
+    // GATED OFF only for RECURSION mode (`rec.is_some()`), which charges per native
+    // self/SCC member-call in its burst driver (the `Call` member arm below), so a
+    // per-block charge would double-count.
+    //
+    // A SELF-TAIL LOOP (S3b) is now charged PER BLOCK through its body, exactly
+    // like an acyclic region: each iteration decrements `frame.fcalls` by the
+    // `StandardCost` of the instructions on its TAKEN path -- the backedge
+    // `CallOnly` (cost 1) included -- so a branchy loop body (an if/case where one
+    // arm is longer) charges only the executed arm, matching the interpreter's
+    // per-iteration charge EXACTLY. This replaces the former flat `iter_cost` per
+    // backedge, which billed the un-taken arm every iteration and made the JIT's
+    // reduction divergence from the interpreter COMPOUND per iteration on the hot
+    // loop path. The backedge no longer charges `iter_cost`; it only CHECKS the
+    // (already-decremented) budget and yields or loops (the `CallOnly` arm in
+    // `emit_instrs`). Every executed iteration still charges >= 1 (the backedge's
+    // own cost), so the budget bounds the loop (never-starve). `emit_instrs`
+    // inherits `charge` into inlined callees (which share this decision).
+    let charge = rec.is_none();
 
     // Emit the head region (inline instance 0, no continuation: a `Return` here
     // returns from the whole native region). `emit_instrs` recursively splices
@@ -1222,10 +1225,11 @@ fn emit_body(
     let dv = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
     builder.ins().return_(&[dv]);
 
-    // Yield block (S3b). The backedge already decremented + stored `frame.fcalls`
-    // (the spent budget) before branching here, so this just reports the yield.
-    // Unreachable for a function without a self-tail backedge (DCE'd), but always
-    // well-formed (sealed + terminated).
+    // Yield block (S3b). The per-block charge already decremented + stored
+    // `frame.fcalls` (the spent budget) for this iteration's taken path before the
+    // backedge branched here, so this just reports the yield. Unreachable for a
+    // function without a self-tail backedge (DCE'd), but always well-formed
+    // (sealed + terminated).
     builder.switch_to_block(yield_block);
     builder.seal_block(yield_block);
     let yv = builder.ins().iconst(I64, JITFRAME_YIELD as i64);
@@ -3047,20 +3051,22 @@ fn emit_instrs(
                     "emit_instrs reached a CallOnly that is neither a native tail \
                      target nor the admitted self-tail backedge"
                 );
-                // frame.fcalls -= iter_cost   (i32 at FCALLS_OFFSET).
+                // S3b self-tail backedge -- CFG-exact reduction accounting. The
+                // per-block charge at the top of this loop already decremented
+                // `frame.fcalls` for every instruction on THIS iteration's taken
+                // path, this `CallOnly` included (`StandardCost::cost(CallOnly) ==
+                // 1`), so the budget now reflects the iteration's exact cost (only
+                // the taken arm of a branchy body). Here we merely CHECK it: budget
+                // spent (`fcalls <= 0`) -> yield; else branch back to the loop
+                // header, which re-reads the updated X regs for the next iteration.
+                // The backedge's own cost is >= 1, so every iteration makes budget
+                // progress (never-starve). No `iter_cost` decrement -- that flat
+                // whole-body charge over-billed the un-taken arm each iteration.
                 let fc = builder
                     .ins()
                     .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
-                let cost = builder.ins().iconst(I32, i64::from(self_loop.iter_cost));
-                let fc2 = builder.ins().isub(fc, cost);
-                builder
-                    .ins()
-                    .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
-                // Budget spent (fcalls <= 0) -> yield; else loop back to the header.
                 let zero32 = builder.ins().iconst(I32, 0);
-                let spent = builder
-                    .ins()
-                    .icmp(IntCC::SignedLessThanOrEqual, fc2, zero32);
+                let spent = builder.ins().icmp(IntCC::SignedLessThanOrEqual, fc, zero32);
                 let header = state.label_blocks[&(0, self_loop.label)];
                 builder
                     .ins()

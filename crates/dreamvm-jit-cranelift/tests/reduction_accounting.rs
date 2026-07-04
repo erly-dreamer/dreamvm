@@ -17,7 +17,11 @@
 //!     deliberately different lengths, so the pre-CFG static both-arms sum would
 //!     fail the per-branch equality);
 //!   * an S3a-INLINED-callee head, where the spliced callee body IS charged (the
-//!     pre-CFG entry-sum summed only the head slice and under-charged).
+//!     pre-CFG entry-sum summed only the head slice and under-charged);
+//!   * a BRANCHY self-tail LOOP (S3b), where each iteration charges only its taken
+//!     arm -- not the flat whole-body `iter_cost` per backedge, which over-charged
+//!     the un-taken arm every iteration and compounded the divergence.
+//!
 //! Before the #207 CFG-aware fix the JIT charged the static entry-sum, which
 //! over-charged a branch by its un-taken arm and under-charged an inlined subtree
 //! by the un-summed callee body -- both of which these differentials pin.
@@ -398,6 +402,191 @@ fn inlined_callee_fn(
         offsets,
     );
     (module, head_atom)
+}
+
+/// Build a BRANCHY self-tail LOOP `redmod_loop:loop/2(counter, acc)`.
+///
+/// Each iteration branches on `counter < threshold`: the LONG arm (taken when
+/// `counter < threshold`) runs `long_incs` increments of `acc`, the SHORT arm
+/// (`counter >= threshold`) runs `short_incs`. Both arms then decrement `counter`
+/// and self-tail-call `loop/2`; the base case (`counter == 0`) returns `acc`.
+///
+/// The two arms have DIFFERENT lengths, so a flat per-backedge `iter_cost` (the
+/// whole-body `StandardCost` sum, both arms) over-charges the un-taken arm EVERY
+/// iteration -- a divergence that COMPOUNDS over the loop. The CFG-exact per-block
+/// charge bills only the taken arm each iteration, matching the interpreter.
+///
+/// `Jump` is JIT-unsupported, so the two arms cannot merge at a join label --
+/// each ends in its OWN self-tail `CallOnly` backedge (both admitted as S3b
+/// backedges to the same header, arity + Y-empty match).
+///
+/// Layout (X0 = counter, X1 = acc):
+///   L2 (header): is_eq_exact fail=L3 {counter, 0}    ; counter == 0?
+///                Move acc -> X0; Return                ; base case: return acc
+///   L3:          is_lt fail=L5 {counter, threshold}    ; counter < threshold?
+///                Bif2 + acc,1 -> acc   (x `long_incs`) ; LONG arm (fall-through)
+///                Bif2 - counter,1 -> counter
+///                CallOnly loop/2 (L2)                   ; backedge
+///   L5:          Bif2 + acc,1 -> acc   (x `short_incs`); SHORT arm (is_lt fail)
+///                Bif2 - counter,1 -> counter
+///                CallOnly loop/2 (L2)                   ; backedge
+fn branchy_loop_fn(
+    table: &AtomTable,
+    bif: &BifTable,
+    long_incs: usize,
+    short_incs: usize,
+    threshold: i64,
+) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let module_atom = table.intern("redmod_loop").expect("intern module");
+    let func_atom = table.intern("loop").expect("intern func");
+    let plus = bif.lookup("erlang", "+", 2).expect("erlang:+/2 registered");
+    let minus = bif.lookup("erlang", "-", 2).expect("erlang:-/2 registered");
+    // acc (X1) += 1, `count` times.
+    let inc_acc = |instrs: &mut Vec<Instruction>, count: usize| {
+        for _ in 0..count {
+            instrs.push(Instruction::Bif2 {
+                fail: Label(0),
+                bif: plus,
+                a: Operand::Register(Register::X(1)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(1),
+            });
+        }
+    };
+    // counter (X0) -= 1, then self-tail-call loop/2 (the S3b backedge to L2).
+    let dec_and_loop = |instrs: &mut Vec<Instruction>| {
+        instrs.push(Instruction::Bif2 {
+            fail: Label(0),
+            bif: minus,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Term::int(1)),
+            dst: Register::X(0),
+        });
+        instrs.push(Instruction::CallOnly {
+            label: Label(2),
+            arity: 2,
+        });
+    };
+
+    let mut instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atom.clone(),
+            arity: 2,
+        },
+        // L2: loop header. counter == 0 -> base case (fall-through); else L3.
+        Instruction::Label { n: 2 },
+        Instruction::IsEqExact {
+            fail: Label(3),
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Term::int(0)),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+        // L3: counter != 0. counter < threshold -> LONG arm (fall-through); else L5.
+        Instruction::Label { n: 3 },
+        Instruction::IsLt {
+            fail: Label(5),
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Term::int(threshold)),
+        },
+    ];
+    inc_acc(&mut instrs, long_incs);
+    dec_and_loop(&mut instrs);
+    instrs.push(Instruction::Label { n: 5 });
+    inc_acc(&mut instrs, short_incs);
+    dec_and_loop(&mut instrs);
+
+    let offsets = offsets_by_scan(&instrs);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: func_atom.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        offsets,
+    );
+    (module, func_atom)
+}
+
+/// The core of THIS lane: a JIT'd self-tail LOOP with a BRANCHY body charges each
+/// iteration's TAKEN arm ONLY, matching the interpreter EXACTLY over N iterations
+/// -- not the flat `iter_cost * N` that bills the un-taken arm every iteration.
+///
+/// The loop runs to completion within the budget (no yield -- both the interp and
+/// the JIT return a value), so the reductions CONSUMED equal the sum of every
+/// executed instruction on the actual per-iteration path. `counter` counts down
+/// from 6; with `threshold = 3` the counters {6,5,4,3} take the SHORT arm and
+/// {2,1} the LONG arm, so BOTH arms are exercised with DIFFERENT per-iteration
+/// costs -- exactly the case the old whole-body `iter_cost` over-charged.
+///
+/// Load-bearing: revert the per-block loop charge (restore the flat `iter_cost`
+/// backedge decrement) and this `assert_eq!(j_reds, i_reds)` FAILS -- the JIT then
+/// charges `iter_cost * iterations` (both arms every iteration), strictly more than
+/// the interpreter's taken-arm-only sum.
+#[test]
+fn jit_branchy_loop_body_charges_only_the_taken_arm_each_iteration() {
+    use dreamvm_interp::{CostModel, StandardCost};
+
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    // Large budget: the loop runs to completion (no yield), so the consumed
+    // reductions are the full per-iteration taken-path sum over all iterations.
+    let budget = 100_000;
+    let long_incs = 5;
+    let short_incs = 1;
+    let threshold = 3;
+    let (module, func) = branchy_loop_fn(&table, &bif, long_incs, short_incs, threshold);
+
+    // counter = 6 down to 0 (6 iterations, then the base case).
+    let args = [Term::int(6), Term::int(0)];
+    let (i_val, i_reds) = interp_reductions(&module, &func, &args, 2, &bif, budget);
+    let (j_val, j_reds) = jit_reductions(&module, &func, &args, 2, &bif, budget);
+
+    // Result: acc = (short-arm count)*short_incs + (long-arm count)*long_incs.
+    // counters {6,5,4,3} -> SHORT (>= threshold): 4 * 1 = 4;
+    // counters {2,1}     -> LONG  (<  threshold): 2 * 5 = 10; total 14.
+    assert_eq!(j_val, i_val, "loop: JIT result must equal interpreter");
+    assert_eq!(
+        j_val,
+        Term::int(14),
+        "acc = 4*short({short_incs}) + 2*long({long_incs}) = 14"
+    );
+
+    // THE load-bearing assertion: the JIT's per-iteration reduction charge equals
+    // the interpreter's EXACTLY, even for a branchy loop body. Under the old flat
+    // `iter_cost`-per-backedge this fails (it bills the un-taken arm each pass).
+    assert_eq!(
+        j_reds, i_reds,
+        "self-tail loop: JIT reductions ({j_reds}) must equal interpreter \
+         ({i_reds}) EXACTLY -- each iteration charges only its TAKEN arm, not the \
+         whole-body iter_cost sum"
+    );
+
+    // Prove the gap is real: the flat whole-body `iter_cost` (the sum over BOTH
+    // arms) times the iteration count is what the old backedge charged -- strictly
+    // MORE than the CFG-exact taken-arm-only charge. If they were equal the test
+    // would prove nothing.
+    let iter_cost: i32 = module
+        .instructions
+        .iter()
+        .map(|i| StandardCost::cost(i) as i32)
+        .sum::<i32>()
+        .max(1);
+    let iterations = 6;
+    assert!(
+        j_reds < iter_cost * iterations,
+        "CFG-exact loop charge ({j_reds}) must be strictly below the flat \
+         iter_cost*iterations over-charge ({iter_cost}*{iterations}={}) -- the \
+         un-taken arm was billed every iteration under the old model",
+        iter_cost * iterations
+    );
 }
 
 /// A JIT'd head that S3a-INLINES a local callee charges the spliced callee body's
