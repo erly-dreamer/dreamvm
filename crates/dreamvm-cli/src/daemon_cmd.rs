@@ -8158,11 +8158,13 @@ async fn run_until_signal(
 
         // 3b. BIF-initiated disconnects (erlang:disconnect_node/1).
         //     The BIF layer queues node names to disconnect; we drain and act
-        //     on each iteration. DreamNode::disconnect is a no-op for unknown
-        //     nodes, so this is safe to call unconditionally.
+        //     on each iteration. `disconnect_and_fanout` fires the local
+        //     `noconnection` link/monitor teardown + `{nodedown, Node}` that
+        //     OTP's `net_kernel:disconnect/1` delivers (a bare socket close
+        //     would leak them), and is a no-op for unknown nodes.
         for peer_name in dreamvm_bif_erlang::drain_disconnect_requests() {
             tracing::debug!(peer_name, "daemon: processing BIF disconnect_node request");
-            node.disconnect(&peer_name).await;
+            node.disconnect_and_fanout(&peer_name, &dist_inbox).await;
         }
 
         // 3c. Update the BIF-layer node pool snapshot so erlang:nodes/0,1,2
@@ -8658,9 +8660,11 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
         tracing::debug!("on-demand dist poll error: {e}");
     }
 
-    // BIF-initiated disconnects (erlang:disconnect_node/1).
+    // BIF-initiated disconnects (erlang:disconnect_node/1): fire the local
+    // `noconnection` link/monitor teardown + `{nodedown, Node}` OTP delivers,
+    // not a bare socket close.
     for peer_name in dreamvm_bif_erlang::drain_disconnect_requests() {
-        node.disconnect(&peer_name).await;
+        node.disconnect_and_fanout(&peer_name, &dist_inbox).await;
     }
 
     // Update the BIF-layer node pool snapshot for erlang:nodes/0,1,2.

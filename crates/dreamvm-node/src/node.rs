@@ -2553,11 +2553,65 @@ impl DreamNode {
     }
 
     /// Gracefully close the connection to the named peer and drop it from the
-    /// pool.
+    /// pool, WITHOUT the local link/monitor teardown.
     ///
     /// No-op if no connection to `peer_node` exists. Works regardless of the
     /// peer's [`PeerDirection`] -- the pool is unified.
+    ///
+    /// This is the bare socket-close used on orderly VM shutdown and by the
+    /// transient CLI query nodes (`dream cluster ...`), which host no local
+    /// BEAM processes and therefore have no links/monitors to release. The
+    /// BEAM-facing `erlang:disconnect_node/1` path uses
+    /// [`disconnect_and_fanout`](Self::disconnect_and_fanout) instead, which
+    /// fires the `noconnection` fan-out C BEAM delivers.
     pub async fn disconnect(&mut self, peer_node: &str) {
+        if let Some(peer) = self.pool.remove(peer_node) {
+            let _ = peer.conn.conn.close().await;
+        }
+    }
+
+    /// Force-disconnect `peer_node` the way `erlang:disconnect_node/1` does:
+    /// fire the local `erts_do_net_exits` teardown, then close + drop the
+    /// connection.
+    ///
+    /// OTP's `erlang:disconnect_node(Node)` delegates to `net_kernel:disconnect/1`,
+    /// which brings the distribution connection down. Bringing it down runs
+    /// `erts_do_net_exits`, so every local process linked to a pid on `Node`
+    /// receives `{'EXIT', Pid, noconnection}`, every local-origin monitor of
+    /// such a pid receives `{'DOWN', Ref, process, Pid, noconnection}`, and
+    /// every `monitor_nodes` subscriber receives `{nodedown, Node}`. The bare
+    /// [`disconnect`](Self::disconnect) closed the socket and dropped the pool
+    /// entry but skipped that fan-out, silently leaking the local links/monitors
+    /// and never notifying subscribers -- a divergence from C BEAM. This method
+    /// fires the same [`emit_nodedown_event`](Self::emit_nodedown_event) a lost
+    /// connection would.
+    ///
+    /// Unlike [`nodedown_fanout`](Self::nodedown_fanout), it does NOT
+    /// [`mark_dropped`](Self::mark_dropped) the node: an explicit disconnect is
+    /// a deliberate operator action, so the periodic reconnect sweep must not
+    /// immediately re-dial it (OTP reconnects a force-disconnected node only on
+    /// demand, never on a timer). A configured *seed* is still re-dialed by the
+    /// seed sweep, matching OTP's demand-style reconnect for a node you keep
+    /// sending to.
+    ///
+    /// No-op if `peer_node` is not connected. `inbox` is the same scheduler
+    /// distribution inbox [`poll_all`](Self::poll_all) drains.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/preloaded/src/erlang.erl` `disconnect_node/1` ->
+    /// `lib/kernel/src/net_kernel.erl` `disconnect/1`;
+    /// `erts/emulator/beam/dist.c::erts_do_net_exits` (the `am_noconnection`
+    /// link/monitor teardown).
+    pub async fn disconnect_and_fanout(&mut self, peer_node: &str, inbox: &DistInboxSender) {
+        if !self.pool.contains_key(peer_node) {
+            // Not connected: `disconnect_node/1` returns `false` and there is
+            // no connection to tear down.
+            return;
+        }
+        // Fan out BEFORE removing the peer -- `emit_nodedown_event` reads the
+        // connection's link/monitor tables from the pool entry.
+        self.emit_nodedown_event(peer_node, NodeDownCause::ConnectionClosed, inbox);
         if let Some(peer) = self.pool.remove(peer_node) {
             let _ = peer.conn.conn.close().await;
         }
@@ -3410,6 +3464,38 @@ impl DreamNode {
     /// each `monitor_nodes` subscriber, `nodedown_reason` = `connection_closed` /
     /// `net_tick_timeout`.
     fn nodedown_fanout(&mut self, node: &str, cause: NodeDownCause, inbox: &DistInboxSender) {
+        self.emit_nodedown_event(node, cause, inbox);
+
+        // Record the dropped node for the periodic reconnect sweep.
+        // `reconnect_dropped` redials any node here that is not currently in
+        // the pool and whose backoff window has elapsed, so both seed and
+        // non-seed peers reconnect automatically after `net_tick_timeout` or a
+        // lost connection -- without re-dialing a dead one every sweep.
+        //
+        // An EXPLICIT `disconnect_node/1` teardown deliberately does NOT come
+        // through here (see [`disconnect_and_fanout`](Self::disconnect_and_fanout)):
+        // re-dialing a node the user just forced off would fight the request.
+        self.mark_dropped(node.to_owned());
+    }
+
+    /// Push the `DistEvent::NodeDown` that drives the local `erts_do_net_exits`
+    /// teardown: a `noconnection` EXIT to every process linked to a pid on the
+    /// dead peer, a `noconnection` DOWN to every local-origin monitor of such a
+    /// pid, and `{nodedown, Node}` to `monitor_nodes` subscribers. Reads the
+    /// per-connection link/monitor tables from the pool entry, so it MUST run
+    /// before the peer is removed.
+    ///
+    /// Shared by [`nodedown_fanout`](Self::nodedown_fanout) (a lost connection,
+    /// which additionally marks the peer for the auto-reconnect sweep) and
+    /// [`disconnect_and_fanout`](Self::disconnect_and_fanout) (an explicit
+    /// `disconnect_node/1`, which does not).
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c::erts_do_net_exits`: walks the dying
+    /// connection's link set (`erts_proc_sig_send_link_exit_noconnection`) and
+    /// origin-monitor set (`erts_proc_sig_send_monitor_down(..., am_noconnection)`).
+    fn emit_nodedown_event(&self, node: &str, cause: NodeDownCause, inbox: &DistInboxSender) {
         // Pull the per-connection link/monitor data out of the (about-to-be
         // removed) peer so we can compose the DistEvent::NodeDown payload.
         let (link_pairs, local_monitors) = match self.pool.get(node) {
@@ -3476,13 +3562,6 @@ impl DreamNode {
                 })
                 .collect(),
         });
-
-        // Record the dropped node for the periodic reconnect sweep.
-        // `reconnect_dropped` redials any node here that is not currently in
-        // the pool and whose backoff window has elapsed, so both seed and
-        // non-seed peers reconnect automatically after `net_tick_timeout` or a
-        // clean disconnect -- without re-dialing a dead one every sweep.
-        self.mark_dropped(node.to_owned());
     }
 
     /// Record `node` as dropped so the reconnect sweep re-dials it.
@@ -3933,6 +4012,28 @@ mod tests {
         let mut node = dream_node(&at);
         node.disconnect("never_connected@host").await;
         assert_eq!(node.connection_count(), 0);
+    }
+
+    /// `disconnect_and_fanout` on a peer that is not in the pool is a no-op:
+    /// `disconnect_node/1` returns `false` for an unconnected node, so nothing
+    /// is torn down and no `DistEvent::NodeDown` is emitted onto the inbox.
+    /// (The full disconnect_node fan-out -- `noconnection` EXIT/DOWN to local
+    /// links/monitors + `{nodedown, Node}` -- needs a pooled peer with a live
+    /// connection, so it is proven by the gated 2-daemon differential
+    /// `dreamvm-acceptance/tests/dist_disconnect_node_diff.rs`.)
+    #[tokio::test]
+    async fn disconnect_and_fanout_unknown_peer_is_noop() {
+        use dreamvm_resources::DistInbox;
+        let at = atom_table();
+        let mut node = dream_node(&at);
+        let (tx, rx) = DistInbox::new();
+        node.disconnect_and_fanout("never_connected@host", &tx)
+            .await;
+        assert_eq!(node.connection_count(), 0);
+        assert!(
+            rx.is_empty(),
+            "an unconnected disconnect_node must not emit a NodeDown event"
+        );
     }
 
     // -----------------------------------------------------------------------
