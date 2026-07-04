@@ -71,4 +71,4 @@ mod streaming;
 mod supports;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable};
-pub use pki::decode_otp_certificate;
+pub use pki::{decode_otp_certificate, decode_otp_certificate_deep};

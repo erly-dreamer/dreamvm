@@ -753,6 +753,15 @@ fn build_verify_fun_driver(
     let Some((fun, init_state)) = parse_verify_fun(opts_term) else {
         return Ok(None);
     };
+    // OTP's `apply_fun/5` dispatches on the fun's arity: 4-arity gets the raw
+    // DER as arg 2, 3-arity does not. `opt_verify_fun/3` only accepts a fun of
+    // arity 3 or 4; anything else is an option error, so read the closure's
+    // arity here and reject a non-3/4 fun (as OTP's option validation would).
+    let arity = match fun.view() {
+        ReprView::Fun(closure) if closure.arity == 3 => crate::verify_fun::VerifyFunArity::Three,
+        ReprView::Fun(closure) if closure.arity == 4 => crate::verify_fun::VerifyFunArity::Four,
+        _ => return Err(()),
+    };
     // The blocking seam (block_in_place on the handle's one-shot) is valid only
     // on a multi-thread runtime; on a current-thread drive the trap runs inline
     // on the scheduler thread, where blocking would deadlock. Require both a
@@ -768,7 +777,7 @@ fn build_verify_fun_driver(
     let init_etf = dreamvm_etf::dream_to_etf_unindexed(&init_state).map_err(|_| ())?;
     let invoker = Arc::new(crate::verify_fun::HandleInvoker::new(handle, fun_etf));
     Ok(Some(Arc::new(crate::verify_fun::VerifyFunDriver::new(
-        invoker, init_etf,
+        invoker, init_etf, arity,
     ))))
 }
 

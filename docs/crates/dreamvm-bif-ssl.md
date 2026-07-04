@@ -485,10 +485,20 @@ inside the rustls callback it applies `F(OtpCert, Event, UserState)` on the VM
 per presented certificate over the real chain verdict, threading `UserState` and
 honouring the return: `{valid,_}`/`{valid_peer,_}` continue (or OVERRIDE a
 `{bad_cert,_}`), `{unknown,_}` continues on the `{bad_cert,_}` arm, `{fail,_}`
-aborts the handshake. The `OtpCert` is the decoded `#'OTPCertificate'{}` term
-(`dreamvm_bif_crypto::decode_otp_certificate`); `Event` is `valid` (CA) /
-`valid_peer` (peer) on a valid chain or `{bad_cert, Reason}` on a rejected one.
-The apply is driven from the SYNCHRONOUS verifier via a blocking seam
+aborts the handshake. BOTH fun arities are supported: the closure's arity is read
+on-slot and OTP's `apply_fun/5` dispatch is honoured -- `F(OtpCert, Event, UserState)`
+for the 3-arity form, `F(OtpCert, DerCert, Event, UserState)` for the 4-arity form
+(the raw presented DER is the 2nd argument, byte-for-byte). A fun of any other
+arity is rejected with the honest `{error, {options, verify_fun}}` (OTP's
+`opt_verify_fun/3` accepts only arity 3 or 4). The `OtpCert` is the DEEP
+`pkix_decode_cert(_, otp)` term OTP's path validation actually hands the fun
+(`dreamvm_bif_crypto::decode_otp_certificate_deep`): normalised `'SignatureAlgorithm'`
+tags, a deep `'OTPSubjectPublicKeyInfo'` SPKI with the deep-decoded key
+(`{'RSAPublicKey',N,E}` / `{'ECPoint',<<_>>}`), and deep-decoded `keyUsage` /
+`basicConstraints` / `extKeyUsage` extension values -- all byte-exact vs OTP 29.0.1
+(`dreamvm-bif-crypto` `deep_otp_certificate_matches_pkix_decode_cert`). `Event` is
+`valid` (CA) / `valid_peer` (peer) on a valid chain or `{bad_cert, Reason}` on a
+rejected one. The apply is driven from the SYNCHRONOUS verifier via a blocking seam
 (`block_in_place` on the native-callback one-shot; the scheduler thread fulfils
 it), so it needs a multi-thread runtime with a handle installed. Where the seam
 is UNAVAILABLE (no daemon / current-thread drive / un-encodable fun) DREAM keeps
@@ -501,20 +511,49 @@ abort proven end-to-end on a real `Scheduler` running an OTP-29-`erlc` fixture i
 `dreamvm-sched/tests/verify_fun_dynamic.rs`; the seam-unavailable degradation by
 `connect_with_verify_fun_without_seam_returns_options_error`.
 
-RESIDUALS (precise): (a) `{extension, #'Extension'{}}` events do not fire --
-rustls' verifier callback surfaces no unknown-extension event, only an
-accept/reject verdict; (b) on a rejected chain the `{bad_cert, Reason}` event is
-attributed to the PEER certificate (rustls gives one chain-level verdict, not
-per-cert), and an override does not re-run validation of the remaining certs;
-(c) the abort's TLS alert atom is rustls' mapping (`ApplicationVerificationFailure
+RESIDUALS (precise). Two are rustls-seam-bounded (unreachable without a rustls
+capability DREAM does not have); one is a bounded extension-decode surface.
+
+(a) `{extension, #'Extension'{}}` events do NOT fire. OTP fires this event once
+per certificate extension the ssl app does not itself recognise, letting the fun
+adjudicate it. rustls' `ServerCertVerifier`/`ClientCertVerifier` callback exposes
+ONLY a whole-chain accept/reject verdict -- it never surfaces an
+extension-by-extension callback, and it fully parses/acts on the extensions it
+cares about internally. There is no rustls seam from which to enumerate "extensions
+unknown to the verifier" mid-validation, so the event is genuinely unreachable on
+the current rustls verifier API. Firing it would require either a rustls API that
+yields per-extension callbacks during path building, or DREAM re-implementing
+path validation itself (parsing every cert's extensions and running the ssl app's
+known-extension set) instead of delegating to rustls -- a substantially larger,
+non-additive change. Documented as unreachable, not deferred.
+
+(b) On a rejected chain the `{bad_cert, Reason}` event is attributed to the PEER
+certificate (rustls gives ONE chain-level verdict, not a per-cert failure), and a
+`{valid,_}` override does not re-run validation of the remaining certs. Same
+rustls-seam limit: rustls does not expose which cert in the path failed.
+
+(c) The abort's TLS alert atom is rustls' mapping (`ApplicationVerificationFailure
 -> access_denied`), not OTP's per-`Reason` alert (`{fail,{bad_cert,_}}` ->
-bad_certificate / `{fail,Other}` -> handshake_failure) -- the same class of
-alert-atom residual as `sni_fun`/`StaplingVerifier`; (d) the `OtpCert` is the
-bare `der_decode('OTPCertificate',_)` shape, not the deep `pkix_decode_cert/2`
-shape (raw SPKI BIT STRING + raw `#'Extension'{}` open types); (e) only the
-3-arity `F(OtpCert, Event, UserState)` fun is wired (not the 4-arity
-`F(OtpCert, DerCert, Event, UserState)`). (`{partial_chain, _}`, `{crl_check, _}`,
-and `{customize_hostname_check, _}` remain accepted-and-ignored backlog notes.)
+bad_certificate / `{fail,Other}` -> handshake_failure). The load-bearing behaviour
+-- the handshake ABORTS on `{fail,_}` -- is faithful; only the alert-description
+atom the peer observes is DREAM's. rustls' verifier callback returns a
+`rustls::Error` whose alert mapping is fixed by rustls; surfacing OTP's exact
+per-Reason alert would require rustls to accept a caller-chosen `AlertDescription`
+from the verifier (it does not). Same alert-atom residual class as
+`sni_fun`/`StaplingVerifier`.
+
+(d) Extension deep-decode is bounded to `keyUsage` / `basicConstraints` /
+`extKeyUsage` (byte-exact vs OTP). OTP's `pkix_decode_cert(_, otp)` deep-decodes
+its FULL standard-extension set; DREAM keeps every OTHER extension
+(`subjectKeyIdentifier`, `authorityKeyIdentifier`, `subjectAltName`,
+`crlDistributionPoints`, `authorityInfoAccess`, certificate policies, name
+constraints, ...) as the raw `#'Extension'{extnValue = <<DER>>}` open type. A
+`verify_fun` that pattern-matches one of those deep values sees raw bytes. Unlike
+(a)-(c) this is NOT rustls-bounded -- it is a finite ASN.1-decode surface that can
+be closed incrementally (extend `deep_extension_value` in `dreamvm-bif-crypto`).
+
+(`{partial_chain, _}`, `{crl_check, _}`, and `{customize_hostname_check, _}`
+remain accepted-and-ignored backlog notes.)
 
 Mutual TLS (`{certfile, ...}` + `{keyfile, ...}` for client cert) deferred
 (see Deferred section).
@@ -1107,15 +1146,18 @@ OTP: `lib/ssl/src/ssl.erl:listen/2`, `lib/ssl/src/ssl_config.erl`
   otherwise-untrusted cert and reject a WebPki-valid one). DREAM wraps the
   resolved verifier in `VerifyFunServerVerifier` (client, server-cert) /
   `VerifyFunClientVerifier` (server, mTLS client-cert) and applies
-  `F(OtpCert, Event, UserState)` on the VM per presented certificate via the
-  native-callback handle (`crate::verify_fun`), threading `UserState` and
-  honouring `{valid,_}`/`{valid_peer,_}`/`{unknown,_}`/`{fail,_}`. See the
-  client-side "`{verify_fun, ...}` -- runs the fun on the VM per cert" note above
-  for the full contract, the blocking-seam gate, the seam-unavailable degradation
+  the fun on the VM per presented certificate via the native-callback handle
+  (`crate::verify_fun`) at the fun's own arity (3-arity
+  `F(OtpCert, Event, UserState)` or 4-arity `F(OtpCert, DerCert, Event, UserState)`),
+  threading `UserState` and honouring `{valid,_}`/`{valid_peer,_}`/`{unknown,_}`/`{fail,_}`.
+  See the client-side "`{verify_fun, ...}` -- runs the fun on the VM per cert" note
+  above for the full contract, the blocking-seam gate, the seam-unavailable degradation
   (both `ssl:connect` and `ssl:listen` keep the honest `{error, {options,
   verify_fun}}` when no daemon handle / current-thread drive), and the RESIDUALS
-  (no `{extension,_}` events; peer-attributed `{bad_cert,_}`; rustls alert atom;
-  bare `OTPCertificate` shape; 3-arity fun only). Server-side wiring additionally
+  (rustls-bounded: no `{extension,_}` events; peer-attributed `{bad_cert,_}`;
+  rustls alert atom -- plus a bounded extension-decode surface: only
+  `keyUsage`/`basicConstraints`/`extKeyUsage` deep-decoded in the otherwise-deep
+  `pkix_decode_cert(_, otp)` `OtpCert`). Server-side wiring additionally
   requires an underlying client-cert verifier (`verify_peer` + roots); a
   `verify_none` server keeps the honest option error. Proven end-to-end on a real
   `Scheduler` in `dreamvm-sched/tests/verify_fun_dynamic.rs`.

@@ -159,6 +159,23 @@ impl std::fmt::Display for VerifyFunReject {
     }
 }
 
+/// Whether the user's `verify_fun` is the 3-arity or 4-arity form.
+///
+/// OTP supports BOTH `fun(OtpCert, Event, UserState)` and
+/// `fun(OtpCert, DerCert, Event, UserState)`; `ssl_handshake:apply_fun/5`
+/// dispatches on `is_function(Fun, 4)` before `is_function(Fun, 3)`, passing the
+/// raw DER as the second argument to the 4-arity form. OTP source:
+/// `lib/ssl/src/ssl_handshake.erl` (`apply_fun/5`) and the option validation in
+/// `lib/ssl/src/ssl_config.erl` (`opt_verify_fun/3`, which accepts a fun of
+/// arity 3 or 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerifyFunArity {
+    /// `fun(OtpCert, Event, UserState)`.
+    Three,
+    /// `fun(OtpCert, DerCert, Event, UserState)` -- gets the raw DER as arg 2.
+    Four,
+}
+
 /// The seam over "apply the verify_fun on the VM and give me its result".
 ///
 /// The real impl ([`HandleInvoker`]) blocks the verifier worker on the
@@ -166,14 +183,11 @@ impl std::fmt::Display for VerifyFunReject {
 /// OTP-contract logic ([`VerifyFunDriver`]) is exercised without a live
 /// scheduler.
 pub(crate) trait VerifyFunInvoker: Send + Sync + std::fmt::Debug {
-    /// Apply `F(OtpCert, Event, UserState)`, returning the raw `catch` outcome
-    /// (the fun's value on a normal return, or `{'EXIT', Reason}` on a raise).
-    fn apply(
-        &self,
-        otp_cert: EtfTerm,
-        event: EtfTerm,
-        user_state: EtfTerm,
-    ) -> Result<EtfTerm, String>;
+    /// Apply the fun over `args` (`[OtpCert, Event, UserState]` for the 3-arity
+    /// form, `[OtpCert, DerCert, Event, UserState]` for the 4-arity form),
+    /// returning the raw `catch` outcome (the fun's value on a normal return, or
+    /// `{'EXIT', Reason}` on a raise).
+    fn apply(&self, args: Vec<EtfTerm>) -> Result<EtfTerm, String>;
 }
 
 /// The real invoker: blocks the (tokio worker) verifier thread on the handle's
@@ -197,15 +211,10 @@ impl std::fmt::Debug for HandleInvoker {
 }
 
 impl VerifyFunInvoker for HandleInvoker {
-    fn apply(
-        &self,
-        otp_cert: EtfTerm,
-        event: EtfTerm,
-        user_state: EtfTerm,
-    ) -> Result<EtfTerm, String> {
+    fn apply(&self, args: Vec<EtfTerm>) -> Result<EtfTerm, String> {
         let rx = self
             .handle
-            .request_fun(self.fun.clone(), vec![otp_cert, event, user_state])
+            .request_fun(self.fun.clone(), args)
             .map_err(|e| e.to_string())?;
         // Block THIS worker on the one-shot; the scheduler (a separate thread)
         // runs the transient applier and fulfils it. `block_in_place` is valid
@@ -222,13 +231,19 @@ impl VerifyFunInvoker for HandleInvoker {
 pub(crate) struct VerifyFunDriver {
     invoker: Arc<dyn VerifyFunInvoker>,
     init_state: EtfTerm,
+    arity: VerifyFunArity,
 }
 
 impl VerifyFunDriver {
-    pub(crate) fn new(invoker: Arc<dyn VerifyFunInvoker>, init_state: EtfTerm) -> Self {
+    pub(crate) fn new(
+        invoker: Arc<dyn VerifyFunInvoker>,
+        init_state: EtfTerm,
+        arity: VerifyFunArity,
+    ) -> Self {
         Self {
             invoker,
             init_state,
+            arity,
         }
     }
 
@@ -273,6 +288,10 @@ impl VerifyFunDriver {
 
     /// Apply the fun for one certificate/event, returning the threaded
     /// `UserState` to carry into the next call (or a rejection).
+    ///
+    /// The argument vector matches the fun's arity: the 4-arity form receives
+    /// the raw DER as its second argument (OTP's `DerCert`), exactly as
+    /// `ssl_handshake:apply_fun/5` passes it.
     fn event(
         &self,
         der: &[u8],
@@ -280,9 +299,20 @@ impl VerifyFunDriver {
         state: EtfTerm,
     ) -> Result<EtfTerm, VerifyFunReject> {
         let otp_cert = otp_cert_etf(der).map_err(VerifyFunReject::Decode)?;
+        let args = match self.arity {
+            VerifyFunArity::Three => vec![otp_cert, event.to_etf(), state],
+            VerifyFunArity::Four => {
+                vec![
+                    otp_cert,
+                    EtfTerm::Binary(der.to_vec()),
+                    event.to_etf(),
+                    state,
+                ]
+            }
+        };
         let outcome = self
             .invoker
-            .apply(otp_cert, event.to_etf(), state)
+            .apply(args)
             .map_err(VerifyFunReject::Transport)?;
         interpret_outcome(outcome, &event)
     }
@@ -311,16 +341,17 @@ fn interpret_outcome(outcome: EtfTerm, event: &VerifyEvent) -> Result<EtfTerm, V
     Err(VerifyFunReject::BadReturn(outcome))
 }
 
-/// Decode a DER certificate into the `#'OTPCertificate'{}` ETF term OTP passes
-/// the fun as its `OtpCert` argument.
+/// Decode a DER certificate into the deep `#'OTPCertificate'{}` ETF term OTP
+/// passes the fun as its `OtpCert` argument.
 ///
-/// Reuses `dreamvm-bif-crypto`'s DER walker (the same one backing
-/// `public_key:der_decode('OTPCertificate', _)`), then converts the VM term to
-/// the `Send`-safe ETF currency the native-callback handle carries. Safe on the
-/// verifier's tokio worker: term construction here is heap-independent, exactly
-/// as the handle's own `etf_to_dream` arg conversion is.
+/// Reuses `dreamvm-bif-crypto`'s deep cert decoder (the same one backing
+/// `public_key:pkix_decode_cert(_, otp)` -- deep SPKI + deep standard
+/// extensions), then converts the VM term to the `Send`-safe ETF currency the
+/// native-callback handle carries. Safe on the verifier's tokio worker: term
+/// construction here is heap-independent, exactly as the handle's own
+/// `etf_to_dream` arg conversion is.
 fn otp_cert_etf(der: &[u8]) -> Result<EtfTerm, String> {
-    let term = dreamvm_bif_crypto::decode_otp_certificate(der)
+    let term = dreamvm_bif_crypto::decode_otp_certificate_deep(der)
         .map_err(|_| "OTPCertificate decode failed".to_string())?;
     dream_to_etf_unindexed(&term).map_err(|e| format!("OTPCertificate ETF encode failed: {e}"))
 }
@@ -369,12 +400,18 @@ pub fn drive_verify_fun_over_chain(
     handle: &NativeCallbackHandle,
     fun: EtfTerm,
     init_state: EtfTerm,
+    arity_is_four: bool,
     peer_der: &[u8],
     intermediate_ders: &[&[u8]],
     chain_valid: Result<(), &'static str>,
 ) -> Result<(), String> {
+    let arity = if arity_is_four {
+        VerifyFunArity::Four
+    } else {
+        VerifyFunArity::Three
+    };
     let invoker = Arc::new(HandleInvoker::new(handle.clone(), fun));
-    let driver = VerifyFunDriver::new(invoker, init_state);
+    let driver = VerifyFunDriver::new(invoker, init_state, arity);
     driver
         .run(peer_der, intermediate_ders, chain_valid)
         .map_err(|rej| rej.to_string())
@@ -393,8 +430,8 @@ mod tests {
     struct RecordingInvoker {
         /// Programmed outcomes, one per expected call, consumed front-to-back.
         outcomes: Mutex<std::collections::VecDeque<EtfTerm>>,
-        /// Captured (event, user_state) per call, in order.
-        calls: Mutex<Vec<(EtfTerm, EtfTerm)>>,
+        /// Captured full argument vector per call, in order.
+        calls: Mutex<Vec<Vec<EtfTerm>>>,
     }
 
     impl RecordingInvoker {
@@ -404,19 +441,28 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
             })
         }
+        /// The captured `(event, user_state)` per call -- the last two args,
+        /// regardless of arity (the event is always second-to-last).
         fn calls(&self) -> Vec<(EtfTerm, EtfTerm)> {
+            self.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|args| {
+                    let n = args.len();
+                    (args[n - 2].clone(), args[n - 1].clone())
+                })
+                .collect()
+        }
+        /// The raw argument vectors, in call order.
+        fn arg_vecs(&self) -> Vec<Vec<EtfTerm>> {
             self.calls.lock().unwrap().clone()
         }
     }
 
     impl VerifyFunInvoker for RecordingInvoker {
-        fn apply(
-            &self,
-            _otp_cert: EtfTerm,
-            event: EtfTerm,
-            user_state: EtfTerm,
-        ) -> Result<EtfTerm, String> {
-            self.calls.lock().unwrap().push((event.clone(), user_state));
+        fn apply(&self, args: Vec<EtfTerm>) -> Result<EtfTerm, String> {
+            self.calls.lock().unwrap().push(args);
             self.outcomes
                 .lock()
                 .unwrap()
@@ -446,7 +492,7 @@ mod tests {
     fn valid_leaf_only_fires_valid_peer() {
         let peer = real_cert_der("leaf.test");
         let inv = RecordingInvoker::new(vec![ok_valid("s1")]);
-        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"));
+        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"), VerifyFunArity::Three);
 
         driver
             .run(&peer, &[], Ok(()))
@@ -458,6 +504,73 @@ mod tests {
         assert_eq!(calls[0].1, atom_t("init"), "initial user state threaded in");
     }
 
+    /// The 3-arity form passes exactly `[OtpCert, Event, UserState]`, and the
+    /// `OtpCert` is the DEEP `pkix_decode_cert(_, otp)` shape -- an
+    /// `'OTPCertificate'` whose SPKI is `'OTPSubjectPublicKeyInfo'` (the nested
+    /// field OTP deep-decodes). Proves the deep-shape residual is closed.
+    #[test]
+    fn three_arity_passes_deep_otp_cert() {
+        let peer = real_cert_der("leaf.test");
+        let inv = RecordingInvoker::new(vec![ok_valid("s1")]);
+        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"), VerifyFunArity::Three);
+        driver.run(&peer, &[], Ok(())).expect("accept");
+
+        let args = inv.arg_vecs();
+        assert_eq!(args[0].len(), 3, "3-arity: [OtpCert, Event, UserState]");
+        assert_otp_certificate_deep(&args[0][0]);
+    }
+
+    /// The 4-arity form passes `[OtpCert, DerCert, Event, UserState]`: the raw
+    /// presented DER is the SECOND argument (OTP's `DerCert`), the event and
+    /// state slide to args 3/4, and the `OtpCert` is still the deep shape.
+    #[test]
+    fn four_arity_passes_der_as_second_arg() {
+        let peer = real_cert_der("leaf.test");
+        let inv = RecordingInvoker::new(vec![ok_valid("s1")]);
+        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"), VerifyFunArity::Four);
+        driver.run(&peer, &[], Ok(())).expect("accept");
+
+        let args = inv.arg_vecs();
+        assert_eq!(
+            args[0].len(),
+            4,
+            "4-arity: [OtpCert, DerCert, Event, UserState]"
+        );
+        // Arg 2 is the raw DER, byte-for-byte the presented certificate.
+        assert_eq!(
+            args[0][1],
+            EtfTerm::Binary(peer.clone()),
+            "DerCert (arg 2) is the raw presented DER"
+        );
+        assert_otp_certificate_deep(&args[0][0]);
+        // Event and state occupy args 3 and 4.
+        assert_eq!(args[0][2], atom_t("valid_peer"), "event is arg 3");
+        assert_eq!(args[0][3], atom_t("init"), "user state is arg 4");
+    }
+
+    /// Assert an `OtpCert` ETF term is the deep `pkix_decode_cert(_, otp)` shape:
+    /// tag `'OTPCertificate'`, and the tbs SPKI (index 7) is the deep
+    /// `'OTPSubjectPublicKeyInfo'` record (not the bare `'SubjectPublicKeyInfo'`).
+    fn assert_otp_certificate_deep(otp_cert: &EtfTerm) {
+        let EtfTerm::Tuple(cert) = otp_cert else {
+            panic!("OtpCert is a tuple");
+        };
+        assert!(
+            matches!(&cert[0], EtfTerm::Atom(a) if a.as_str() == "OTPCertificate"),
+            "tag is 'OTPCertificate'"
+        );
+        let EtfTerm::Tuple(tbs) = &cert[1] else {
+            panic!("OTPTBSCertificate is a tuple");
+        };
+        let EtfTerm::Tuple(spki) = &tbs[7] else {
+            panic!("SPKI is a tuple");
+        };
+        assert!(
+            matches!(&spki[0], EtfTerm::Atom(a) if a.as_str() == "OTPSubjectPublicKeyInfo"),
+            "SPKI is the DEEP 'OTPSubjectPublicKeyInfo' (not bare 'SubjectPublicKeyInfo')"
+        );
+    }
+
     /// A valid chain with an intermediate fires `valid` for the CA (trust-anchor
     /// order: root-most first) then `valid_peer` for the peer, threading the
     /// user state returned by each call into the next.
@@ -467,7 +580,7 @@ mod tests {
         let ca = real_cert_der("ca.test");
         // ca is the sole intermediate (issuer-of-peer == root-most).
         let inv = RecordingInvoker::new(vec![ok_valid("after_ca"), ok_valid("after_peer")]);
-        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"));
+        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"), VerifyFunArity::Three);
 
         driver
             .run(&peer, &[ca.as_slice()], Ok(()))
@@ -491,7 +604,7 @@ mod tests {
         let peer = real_cert_der("leaf.test");
         let fail = EtfTerm::Tuple(vec![atom_t("fail"), atom_t("i_refuse")]);
         let inv = RecordingInvoker::new(vec![fail]);
-        let driver = VerifyFunDriver::new(inv, atom_t("init"));
+        let driver = VerifyFunDriver::new(inv, atom_t("init"), VerifyFunArity::Three);
 
         let rej = driver
             .run(&peer, &[], Ok(()))
@@ -510,7 +623,7 @@ mod tests {
     fn bad_cert_valid_override_accepts() {
         let peer = real_cert_der("leaf.test");
         let inv = RecordingInvoker::new(vec![ok_valid("overridden")]);
-        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"));
+        let driver = VerifyFunDriver::new(inv.clone(), atom_t("init"), VerifyFunArity::Three);
 
         driver
             .run(&peer, &[], Err("unknown_ca"))
@@ -531,7 +644,7 @@ mod tests {
         let peer = real_cert_der("leaf.test");
         let fail = EtfTerm::Tuple(vec![atom_t("fail"), atom_t("nope")]);
         let inv = RecordingInvoker::new(vec![fail]);
-        let driver = VerifyFunDriver::new(inv, atom_t("init"));
+        let driver = VerifyFunDriver::new(inv, atom_t("init"), VerifyFunArity::Three);
 
         let rej = driver
             .run(&peer, &[], Err("unknown_ca"))
@@ -545,7 +658,7 @@ mod tests {
         let peer = real_cert_der("leaf.test");
         let unknown = EtfTerm::Tuple(vec![atom_t("unknown"), atom_t("s")]);
         let inv = RecordingInvoker::new(vec![unknown]);
-        let driver = VerifyFunDriver::new(inv, atom_t("init"));
+        let driver = VerifyFunDriver::new(inv, atom_t("init"), VerifyFunArity::Three);
 
         driver
             .run(&peer, &[], Err("unknown_ca"))
@@ -559,7 +672,7 @@ mod tests {
         let peer = real_cert_der("leaf.test");
         let unknown = EtfTerm::Tuple(vec![atom_t("unknown"), atom_t("s")]);
         let inv = RecordingInvoker::new(vec![unknown]);
-        let driver = VerifyFunDriver::new(inv, atom_t("init"));
+        let driver = VerifyFunDriver::new(inv, atom_t("init"), VerifyFunArity::Three);
 
         let rej = driver
             .run(&peer, &[], Ok(()))
@@ -573,7 +686,7 @@ mod tests {
         let peer = real_cert_der("leaf.test");
         let exit = EtfTerm::Tuple(vec![atom_t("EXIT"), atom_t("badmatch")]);
         let inv = RecordingInvoker::new(vec![exit]);
-        let driver = VerifyFunDriver::new(inv, atom_t("init"));
+        let driver = VerifyFunDriver::new(inv, atom_t("init"), VerifyFunArity::Three);
 
         let rej = driver
             .run(&peer, &[], Ok(()))

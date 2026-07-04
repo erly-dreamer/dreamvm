@@ -293,9 +293,12 @@ blocking would deadlock) the option keeps its honest `{error, {options,
 verify_fun}}` -- the `sni_fun` no-handle precedent. The wrapped inner verifier
 still does the real chain/host/signature checks; its verdict becomes the OTP
 event sequence (`valid`/`valid_peer` on success, `{bad_cert, Reason}` on
-rejection, which the fun may override). RESIDUALS (no `{extension,_}` events;
-peer-attributed `{bad_cert,_}`; rustls alert atom; bare `OTPCertificate` shape;
-3-arity fun only) are enumerated in `docs/crates/dreamvm-bif-ssl.md`.
+rejection, which the fun may override). Both fun arities are honoured (3-arity
+`F(OtpCert, Event, UserState)` and 4-arity `F(OtpCert, DerCert, Event, UserState)`,
+raw DER as arg 2), and the `OtpCert` is the deep `pkix_decode_cert(_, otp)` shape.
+RESIDUALS (rustls-bounded: no `{extension,_}` events; peer-attributed
+`{bad_cert,_}`; rustls alert atom -- plus a bounded extension-decode surface) are
+enumerated in `docs/crates/dreamvm-bif-ssl.md`.
 
 ### Socket `select`/`nowait`
 

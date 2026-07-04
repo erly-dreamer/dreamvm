@@ -1853,8 +1853,14 @@ fn alg_id_term(tag: &'static str, seq_content: &[u8]) -> Result<Term, DerErr> {
 }
 
 /// Decode the `extensions` field (a SEQUENCE OF Extension) to the OTP list
-/// shape `[{'Extension', Oid, Critical, <<RawValue>>}]`.
-fn extensions_term(seq_body: &[u8]) -> Result<Term, DerErr> {
+/// shape `[{'Extension', Oid, Critical, Value}]`.
+///
+/// `deep` selects the `pkix_decode_cert(_, otp)` transform: the `keyUsage`,
+/// `basicConstraints`, and `extKeyUsage` `Value`s become their deep-decoded
+/// term (named-flag list / `#'BasicConstraints'{}` / OID list). Every other
+/// extension -- and the whole list under `!deep` -- keeps the raw
+/// `der_decode('OTPCertificate', _)` shape (`extnValue` as a `<<DER>>` binary).
+fn extensions_term(seq_body: &[u8], deep: bool) -> Result<Term, DerErr> {
     let mut exts: Vec<Term> = Vec::new();
     let mut pos = 0;
     while pos < seq_body.len() {
@@ -1878,18 +1884,147 @@ fn extensions_term(seq_body: &[u8]) -> Result<Term, DerErr> {
             // DEFAULT FALSE absent.
             (Term::atom(atom_false_a().clone()), epos)
         };
-        // extnValue OCTET STRING -- OTP returns its raw content as a binary.
+        // extnValue OCTET STRING -- its raw content is the DER of the concrete
+        // extension type. Bare keeps it a binary; deep decodes the known set.
         let (val, _) = der_oct_str(&ext.content[after_crit..])?;
+        let value_term = deep
+            .then(|| deep_extension_value(oid_bytes, val))
+            .flatten()
+            .unwrap_or_else(|| Term::binary(val.to_vec()));
         exts.push(record(
             "Extension",
-            vec![
-                oid_bytes_to_term(oid_bytes),
-                crit_term,
-                Term::binary(val.to_vec()),
-            ],
+            vec![oid_bytes_to_term(oid_bytes), crit_term, value_term],
         ));
     }
     Ok(t_list(exts))
+}
+
+/// Deep-decode the value of a standard extension the way
+/// `pkix_decode_cert(_, otp)` does, keyed by the extension OID's DER content
+/// bytes. Returns `None` for an extension outside the modelled set (caller
+/// keeps the raw `<<DER>>` binary) or on a malformed value.
+///
+/// Modelled (probed byte-exact against OTP 29.0.1):
+/// - `2.5.29.15` keyUsage -> named-flag list (`[digitalSignature, ...]`).
+/// - `2.5.29.19` basicConstraints -> `{'BasicConstraints', Bool, Int|asn1_NOVALUE}`.
+/// - `2.5.29.37` extKeyUsage -> `[Oid, ...]`.
+fn deep_extension_value(oid_content: &[u8], raw: &[u8]) -> Option<Term> {
+    match oid_content {
+        [0x55, 0x1d, 0x0f] => decode_key_usage(raw),
+        [0x55, 0x1d, 0x13] => decode_basic_constraints(raw),
+        [0x55, 0x1d, 0x25] => decode_ext_key_usage(raw),
+        _ => None,
+    }
+}
+
+/// keyUsage bit names, indexed by bit position (MSB-first), from OTP's
+/// `KeyUsage ::= BIT STRING { digitalSignature(0), ... decipherOnly(8) }`.
+/// Verified against `public_key:der_decode('KeyUsage', <<3,3,7,255,128>>)`
+/// (OTP 29.0.1) which lists all nine names in this order.
+const KEY_USAGE_NAMES: [&str; 9] = [
+    "digitalSignature",
+    "nonRepudiation",
+    "keyEncipherment",
+    "dataEncipherment",
+    "keyAgreement",
+    "keyCertSign",
+    "cRLSign",
+    "encipherOnly",
+    "decipherOnly",
+];
+
+/// `keyUsage` extnValue (a DER BIT STRING) -> the OTP named-flag list, in bit
+/// order. Unused-count byte first, then MSB-first bits map to `KEY_USAGE_NAMES`.
+fn decode_key_usage(raw: &[u8]) -> Option<Term> {
+    let tlv = der_tlv(raw).ok()?;
+    if tlv.tag != 0x03 || tlv.content.is_empty() {
+        return None;
+    }
+    let bits = &tlv.content[1..];
+    let mut names = Vec::new();
+    for (byte_idx, &b) in bits.iter().enumerate() {
+        for bit in 0..8u32 {
+            let idx = byte_idx * 8 + bit as usize;
+            if idx >= KEY_USAGE_NAMES.len() {
+                break;
+            }
+            if (b >> (7 - bit)) & 1 == 1 {
+                names.push(Term::atom(
+                    Atom::from_utf8(KEY_USAGE_NAMES[idx].as_bytes()).expect("ascii"),
+                ));
+            }
+        }
+    }
+    Some(t_list(names))
+}
+
+/// `basicConstraints` extnValue (`SEQUENCE { cA BOOLEAN DEFAULT FALSE,
+/// pathLenConstraint INTEGER OPTIONAL }`) -> `{'BasicConstraints', Bool,
+/// Int|asn1_NOVALUE}`. An absent `cA` renders `false` (OTP fills the DEFAULT).
+fn decode_basic_constraints(raw: &[u8]) -> Option<Term> {
+    let body = der_seq(raw).ok()?;
+    let mut ca = false;
+    let mut pathlen = Term::atom(atom_novalue().clone());
+    let mut pos = 0;
+    while pos < body.len() {
+        let tlv = der_tlv(&body[pos..]).ok()?;
+        match tlv.tag {
+            0x01 => ca = tlv.content.first().copied().unwrap_or(0) != 0,
+            0x02 => pathlen = signed_int_term(tlv.content),
+            _ => {}
+        }
+        pos += tlv.total;
+    }
+    let ca_atom = if ca {
+        atom_true().clone()
+    } else {
+        atom_false_a().clone()
+    };
+    Some(record(
+        "BasicConstraints",
+        vec![Term::atom(ca_atom), pathlen],
+    ))
+}
+
+/// `extKeyUsage` extnValue (`SEQUENCE OF KeyPurposeId`, each an OID) -> the OTP
+/// list of OID tuples.
+fn decode_ext_key_usage(raw: &[u8]) -> Option<Term> {
+    let body = der_seq(raw).ok()?;
+    let mut oids = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let tlv = der_tlv(&body[pos..]).ok()?;
+        if tlv.tag != 0x06 {
+            return None;
+        }
+        oids.push(oid_bytes_to_term(tlv.content));
+        pos += tlv.total;
+    }
+    Some(t_list(oids))
+}
+
+/// The deep SPKI term OTP's `pkix_decode_cert(_, otp)` produces:
+/// `{'OTPSubjectPublicKeyInfo', {'PublicKeyAlgorithm', Oid, Params}, KeyRecord}`
+/// where `KeyRecord` is `{'RSAPublicKey', N, E}` or `{'ECPoint', <<Point>>}`.
+/// `spki_der` is the full `SubjectPublicKeyInfo` SEQUENCE DER.
+///
+/// Returns `None` for a key algorithm the decoder does not model (DSA / ML-DSA /
+/// ...); the caller then keeps the bare `'SubjectPublicKeyInfo'` record.
+fn otp_spki_deep_term(spki_der: &[u8]) -> Option<Term> {
+    let (_, spki) = SubjectPublicKeyInfo::from_der(spki_der).ok()?;
+    let alg_oid = oid_term(&spki.algorithm.algorithm);
+    let params = spki_alg_params(&spki);
+    let alg = record("PublicKeyAlgorithm", vec![alg_oid, params]);
+    let key_data = spki.subject_public_key.data.as_ref();
+    let key = match spki.parsed().ok()? {
+        PublicKey::RSA(_) => decode_rsa_pub_key(key_data).ok()?,
+        PublicKey::EC(ec_point) => Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"ECPoint").expect("ascii")),
+            Term::binary(ec_point.data().to_vec()),
+        ]),
+        _ => return None,
+    };
+    Some(record("OTPSubjectPublicKeyInfo", vec![alg, key]))
 }
 
 /// `der_decode('EcpkParameters', Der)` -> the `ECParameters` CHOICE.
@@ -1983,9 +2118,21 @@ const OTP_CERT_TAGS: CertTags = CertTags {
     sig_alg: "OTPCertificate_signatureAlgorithm",
 };
 
+/// How deeply to decode a certificate.
+///
+/// `Bare` produces the `der_decode('Certificate'|'OTPCertificate', _)` ASN.1
+/// record (raw SPKI BIT STRING, raw extension open types). `Deep` produces the
+/// `pkix_decode_cert(Der, otp)` transform (deep SPKI + deep standard
+/// extensions); see [`decode_cert_deep`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodeDepth {
+    Bare,
+    Deep,
+}
+
 /// `der_decode('Certificate', Der)` -> the PLAIN `#'Certificate'{}` record.
 fn decode_cert_plain(der: &[u8]) -> Result<Term, Exception> {
-    decode_cert_with_tags(der, &PLAIN_CERT_TAGS)
+    decode_cert_with_tags(der, &PLAIN_CERT_TAGS, DecodeDepth::Bare)
 }
 
 /// `der_decode('OTPCertificate', Der)` -> the `#'OTPCertificate'{}` record.
@@ -1997,30 +2144,63 @@ fn decode_cert_plain(der: &[u8]) -> Result<Term, Exception> {
 /// BIT STRING -- probed against OTP 29.0.1, it differs from the plain
 /// `'Certificate'` decode only in the four outer record tags.
 fn decode_cert(der: &[u8]) -> Result<Term, Exception> {
-    decode_cert_with_tags(der, &OTP_CERT_TAGS)
+    decode_cert_with_tags(der, &OTP_CERT_TAGS, DecodeDepth::Bare)
+}
+
+/// `public_key:pkix_decode_cert(Der, otp)` -> the DEEP `#'OTPCertificate'{}`
+/// record OTP's certificate path validation hands `verify_fun`.
+///
+/// Differs from the bare [`decode_cert`] (`der_decode('OTPCertificate', _)`) in
+/// exactly the fields OTP's `OTP-PKIX` ASN.1 grammar + `dec_transform`
+/// deep-decode (probed against OTP 29.0.1):
+///
+/// - The `signature` and outer `signatureAlgorithm` records normalise their
+///   generated tags (`'OTPTBSCertificate_signature'` /
+///   `'OTPCertificate_signatureAlgorithm'`) to `'SignatureAlgorithm'`.
+/// - `subjectPublicKeyInfo` becomes `{'OTPSubjectPublicKeyInfo',
+///   {'PublicKeyAlgorithm', Oid, Params}, KeyRecord}` where `KeyRecord` is the
+///   deep-decoded key (`{'RSAPublicKey', N, E}` / `{'ECPoint', <<Point>>}`).
+/// - The `keyUsage` / `basicConstraints` / `extKeyUsage` extension values are
+///   deep-decoded (named-flag list / `#'BasicConstraints'{}` / OID list).
+///
+/// GRACEFUL DEGRADATION / RESIDUAL: an SPKI key algorithm the deep decoder does
+/// not model (DSA / ML-DSA / ML-KEM / ...) keeps the bare `'SubjectPublicKeyInfo'`
+/// record rather than raising -- never worse than [`decode_cert`]. Extensions
+/// OTHER than the three above stay as raw `#'Extension'{extnValue = <<DER>>}`
+/// open types; OTP deep-decodes its full standard-extension set, so a
+/// `verify_fun` that pattern-matches (say) `subjectAltName`'s deep value still
+/// sees raw bytes. That remaining extension-decode surface is a documented
+/// residual (see `docs/crates/dreamvm-bif-ssl.md`).
+fn decode_cert_deep(der: &[u8]) -> Result<Term, Exception> {
+    decode_cert_with_tags(der, &OTP_CERT_TAGS, DecodeDepth::Deep)
 }
 
 /// Decode a DER-encoded X.509 certificate into the `#'OTPCertificate'{}` VM
 /// term shape -- the exact term OTP's `public_key:der_decode('OTPCertificate',
 /// Der)` produces (the bare ASN.1 record, see [`decode_cert`]).
 ///
-/// This is the public entry the TLS `verify_fun` seam
-/// (`dreamvm-bif-ssl::tls`) reuses to build the `OtpCert` argument OTP passes
-/// its `fun(OtpCert, Event, UserState)`. Exposed so the verifier does not fork
-/// the DER walker; the ssl crate converts the returned VM `Term` to the
-/// `Send`-safe ETF currency (`dream_to_etf_unindexed`) the native-callback
-/// handle carries.
+/// This is the bare `der_decode('OTPCertificate', _)` entry. The TLS
+/// `verify_fun` seam uses the DEEP [`decode_otp_certificate_deep`] instead (the
+/// shape OTP's path validation hands the fun); this bare entry is retained as the
+/// public `der_decode('OTPCertificate', _)` leaf.
 ///
 /// FIDELITY NOTE: this is the bare `der_decode('OTPCertificate', _)` shape, NOT
-/// the deeply-transformed `pkix_decode_cert(Der, otp)` shape OTP's path
-/// validation actually hands `verify_fun` (which deep-decodes the SPKI + the
-/// known extensions). The outer record structure, serial, issuer/subject RDNs,
-/// validity, and signature match; the SPKI stays a raw BIT STRING and
-/// extensions stay as raw `#'Extension'{}` open types. A `verify_fun` that
-/// inspects those inner fields sees the bare shape. Documented in
-/// `docs/design/native-callback-into-beam.md`.
+/// the deeply-transformed `pkix_decode_cert(Der, otp)` shape (which deep-decodes
+/// the SPKI + the known extensions). The outer record structure, serial,
+/// issuer/subject RDNs, validity, and signature match; the SPKI stays a raw BIT
+/// STRING and extensions stay as raw `#'Extension'{}` open types.
 pub fn decode_otp_certificate(der: &[u8]) -> Result<Term, Exception> {
     decode_cert(der)
+}
+
+/// Decode a DER-encoded X.509 certificate into the DEEP `#'OTPCertificate'{}` VM
+/// term shape -- the exact term OTP's `public_key:pkix_decode_cert(Der, otp)`
+/// produces and hands `verify_fun` during path validation. See [`decode_cert_deep`]
+/// for the precise deep-vs-bare field differences and the extension-decode
+/// residual. This is the public entry the TLS `verify_fun` seam
+/// (`dreamvm-bif-ssl::verify_fun`) uses to build the `OtpCert` argument.
+pub fn decode_otp_certificate_deep(der: &[u8]) -> Result<Term, Exception> {
+    decode_cert_deep(der)
 }
 
 /// Walk a DER certificate into the OTP record shape selected by `tags`.
@@ -2029,8 +2209,13 @@ pub fn decode_otp_certificate(der: &[u8]) -> Result<Term, Exception> {
 /// field shapes. Walks the DER directly so the ASN.1 string types, original
 /// time strings, and open-type algorithm parameters are preserved
 /// byte-for-byte as OTP's generated decoder produces them.
-fn decode_cert_with_tags(der: &[u8], tags: &CertTags) -> Result<Term, Exception> {
+fn decode_cert_with_tags(
+    der: &[u8],
+    tags: &CertTags,
+    depth: DecodeDepth,
+) -> Result<Term, Exception> {
     let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+    let deep = depth == DecodeDepth::Deep;
 
     let cert_body = der_seq(der).map_err(|_| bad())?;
 
@@ -2068,10 +2253,18 @@ fn decode_cert_with_tags(der: &[u8], tags: &CertTags) -> Result<Term, Exception>
     pos += serial_tlv.total;
     let serial = signed_int_term(serial_tlv.content);
 
-    // signature AlgorithmIdentifier
+    // signature AlgorithmIdentifier. The deep `pkix_decode_cert(_, otp)`
+    // transform renders BOTH the tbs `signature` and the outer
+    // `signatureAlgorithm` as `'SignatureAlgorithm'` (OTP `dec_transform`);
+    // the bare `der_decode` keeps the distinct generated tags.
+    let tbs_sig_tag = if deep {
+        "SignatureAlgorithm"
+    } else {
+        tags.tbs_sig
+    };
     let sig_alg_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
     pos += sig_alg_tlv.total;
-    let tbs_sig = alg_id_term(tags.tbs_sig, sig_alg_tlv.content).map_err(|_| bad())?;
+    let tbs_sig = alg_id_term(tbs_sig_tag, sig_alg_tlv.content).map_err(|_| bad())?;
 
     // issuer Name
     let issuer_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
@@ -2095,15 +2288,27 @@ fn decode_cert_with_tags(der: &[u8], tags: &CertTags) -> Result<Term, Exception>
 
     // subjectPublicKeyInfo SEQUENCE { algorithm AlgorithmIdentifier,
     //                                 subjectPublicKey BIT STRING }
+    let spki_der = &tbs_body[pos..pos + der_tlv(&tbs_body[pos..]).map_err(|_| bad())?.total];
     let spki_tlv = der_tlv(&tbs_body[pos..]).map_err(|_| bad())?;
     pos += spki_tlv.total;
-    let spki_alg_tlv = der_tlv(spki_tlv.content).map_err(|_| bad())?;
-    let spki_alg = alg_id_term("AlgorithmIdentifier", spki_alg_tlv.content).map_err(|_| bad())?;
-    let (key_bits, _) = der_bit_str(&spki_tlv.content[spki_alg_tlv.total..]).map_err(|_| bad())?;
-    let spki = record(
-        "SubjectPublicKeyInfo",
-        vec![spki_alg, Term::binary(key_bits.to_vec())],
-    );
+    // Deep: `{'OTPSubjectPublicKeyInfo', {'PublicKeyAlgorithm', Oid, Params},
+    // KeyRecord}` (deep-decoded key). Falls back to the bare shape when the key
+    // algorithm is one the deep decoder does not model.
+    let spki = deep
+        .then(|| otp_spki_deep_term(spki_der))
+        .flatten()
+        .map(Ok)
+        .unwrap_or_else(|| {
+            let spki_alg_tlv = der_tlv(spki_tlv.content).map_err(|_| bad())?;
+            let spki_alg =
+                alg_id_term("AlgorithmIdentifier", spki_alg_tlv.content).map_err(|_| bad())?;
+            let (key_bits, _) =
+                der_bit_str(&spki_tlv.content[spki_alg_tlv.total..]).map_err(|_| bad())?;
+            Ok(record(
+                "SubjectPublicKeyInfo",
+                vec![spki_alg, Term::binary(key_bits.to_vec())],
+            ))
+        })?;
 
     // [1] issuerUniqueID OPT, [2] subjectUniqueID OPT, [3] extensions OPT.
     let mut issuer_uid = Term::atom(atom_novalue().clone());
@@ -2132,7 +2337,7 @@ fn decode_cert_with_tags(der: &[u8], tags: &CertTags) -> Result<Term, Exception>
             0xa3 => {
                 // [3] explicit -> inner SEQUENCE OF Extension.
                 let inner = der_tlv(tlv.content).map_err(|_| bad())?;
-                extensions = extensions_term(inner.content).map_err(|_| bad())?;
+                extensions = extensions_term(inner.content, deep).map_err(|_| bad())?;
             }
             _ => break,
         }
@@ -2155,10 +2360,16 @@ fn decode_cert_with_tags(der: &[u8], tags: &CertTags) -> Result<Term, Exception>
         ],
     );
 
-    // signatureAlgorithm AlgorithmIdentifier
+    // signatureAlgorithm AlgorithmIdentifier (deep normalises the tag; see the
+    // tbs `signature` note above).
+    let outer_sig_tag = if deep {
+        "SignatureAlgorithm"
+    } else {
+        tags.sig_alg
+    };
     let outer_sig_alg_tlv = der_tlv(&cert_body[after_tbs..]).map_err(|_| bad())?;
     after_tbs += outer_sig_alg_tlv.total;
-    let outer_sig_alg = alg_id_term(tags.sig_alg, outer_sig_alg_tlv.content).map_err(|_| bad())?;
+    let outer_sig_alg = alg_id_term(outer_sig_tag, outer_sig_alg_tlv.content).map_err(|_| bad())?;
 
     // signatureValue BIT STRING
     let (sig_bits, _) = der_bit_str(&cert_body[after_tbs..]).map_err(|_| bad())?;
@@ -2290,7 +2501,7 @@ fn decode_tbs_cert_list(tbs_body: &[u8]) -> Result<Term, DerErr> {
     let crl_exts = match der_tlv(&tbs_body[pos..]) {
         Ok(t) if t.tag == 0xa0 => {
             let inner = der_tlv(t.content)?;
-            extensions_term(inner.content)?
+            extensions_term(inner.content, false)?
         }
         _ => Term::atom(atom_novalue().clone()),
     };
@@ -2334,7 +2545,7 @@ fn decode_revoked_certificates(seq_body: &[u8]) -> Result<Term, DerErr> {
         let crl_entry_exts = if epos < body.len() {
             let ext_tlv = der_tlv(&body[epos..])?;
             if ext_tlv.tag == 0x30 {
-                extensions_term(ext_tlv.content)?
+                extensions_term(ext_tlv.content, false)?
             } else {
                 Term::atom(atom_novalue().clone())
             }
@@ -5126,6 +5337,115 @@ mod tests {
         )
         .unwrap();
         assert_eq!(format!("{raw_der}"), EC_SPKI_RAW_GOLDEN);
+    }
+
+    /// OTP 29.0.1 `~0p` golden for the EC P-256 fixture's deep SPKI, from
+    /// `element(7, TBS)` of `pkix_decode_cert(Der, otp)`.
+    const EC_CERT_DEEP_SPKI_GOLDEN: &str = "{'OTPSubjectPublicKeyInfo',{'PublicKeyAlgorithm',{1,2,840,10045,2,1},{namedCurve,{1,2,840,10045,3,1,7}}},{'ECPoint',<<4,155,51,5,236,151,89,246,245,81,111,83,216,241,138,73,105,234,230,193,215,210,9,56,49,220,138,9,106,234,105,96,248,193,26,102,200,71,173,3,222,147,88,201,158,245,22,94,196,44,228,255,81,104,71,141,143,83,61,194,179,115,89,161,91>>}}";
+
+    /// `decode_otp_certificate_deep` produces the `pkix_decode_cert(Der, otp)`
+    /// shape verify_fun receives: normalised `'SignatureAlgorithm'` tags, a deep
+    /// `'OTPSubjectPublicKeyInfo'` SPKI, and deep `keyUsage`/`basicConstraints`
+    /// extension values -- all byte-exact vs OTP 29.0.1. The `subjectAltName` /
+    /// key-identifier extensions intentionally stay raw (documented residual).
+    #[test]
+    fn deep_otp_certificate_matches_pkix_decode_cert() {
+        // -- EC P-256 fixture: deep SPKI (byte-exact) + basicConstraints deep --
+        let ec = hex_to_bytes(EC_CERT_ROUNDTRIP_HEX);
+        let deep = decode_otp_certificate_deep(&ec).unwrap();
+        let ReprView::Tuple(cert) = deep.view() else {
+            panic!("OTPCertificate tuple")
+        };
+        assert!(
+            matches!(cert[0].view(), ReprView::Atom(a) if a.atom().as_str() == "OTPCertificate")
+        );
+        // Outer signatureAlgorithm tag normalised to 'SignatureAlgorithm'.
+        assert!(sig_alg_tag_is(&cert[2], "SignatureAlgorithm"));
+        let ReprView::Tuple(tbs) = cert[1].view() else {
+            panic!("OTPTBSCertificate tuple")
+        };
+        // tbs.signature tag normalised too.
+        assert!(sig_alg_tag_is(&tbs[3], "SignatureAlgorithm"));
+        // SPKI (tbs field index 7) is the deep OTPSubjectPublicKeyInfo shape.
+        assert_eq!(format!("{}", tbs[7]), EC_CERT_DEEP_SPKI_GOLDEN);
+        // basicConstraints deep: {'BasicConstraints', false, asn1_NOVALUE}.
+        assert_eq!(
+            format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x13])),
+            "{'BasicConstraints',false,asn1_NOVALUE}"
+        );
+        // subjectAltName (2.5.29.17) stays a raw binary -- documented residual.
+        assert!(matches!(
+            ext_value(&tbs[10], &[0x55, 0x1d, 0x11]).view(),
+            ReprView::Binary(_)
+        ));
+
+        // -- RSA-2048 fixture: RSA deep SPKI + keyUsage deep + basicConstraints --
+        let rsa = hex_to_bytes(RSA_CERT_ROUNDTRIP_HEX);
+        let deep = decode_otp_certificate_deep(&rsa).unwrap();
+        let ReprView::Tuple(cert) = deep.view() else {
+            panic!("OTPCertificate tuple")
+        };
+        let ReprView::Tuple(tbs) = cert[1].view() else {
+            panic!("OTPTBSCertificate tuple")
+        };
+        // Deep RSA SPKI: {'OTPSubjectPublicKeyInfo',{'PublicKeyAlgorithm',rsaEncryption,'NULL'},{'RSAPublicKey',N,E}}.
+        let ReprView::Tuple(spki) = tbs[7].view() else {
+            panic!("OTPSubjectPublicKeyInfo tuple")
+        };
+        assert!(
+            matches!(spki[0].view(), ReprView::Atom(a) if a.atom().as_str() == "OTPSubjectPublicKeyInfo")
+        );
+        assert_eq!(
+            format!("{}", spki[1]),
+            "{'PublicKeyAlgorithm',{1,2,840,113549,1,1,1},'NULL'}"
+        );
+        let ReprView::Tuple(key) = spki[2].view() else {
+            panic!("RSAPublicKey tuple")
+        };
+        assert!(matches!(key[0].view(), ReprView::Atom(a) if a.atom().as_str() == "RSAPublicKey"));
+        assert!(matches!(key[2].view(), ReprView::Int(65537)));
+        // keyUsage deep: [digitalSignature, keyCertSign].
+        assert_eq!(
+            format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x0f])),
+            "[digitalSignature,keyCertSign]"
+        );
+        assert_eq!(
+            format!("{}", ext_value(&tbs[10], &[0x55, 0x1d, 0x13])),
+            "{'BasicConstraints',true,asn1_NOVALUE}"
+        );
+    }
+
+    /// A raw `extKeyUsage` SEQUENCE OF OID decodes to the OTP list of OID tuples.
+    /// Neither committed cert fixture carries extKeyUsage, so exercise the leaf
+    /// directly (golden from `public_key:pkix_decode_cert` on a probe cert).
+    #[test]
+    fn deep_ext_key_usage_matches_otp() {
+        // SEQUENCE { OID id-kp-serverAuth, OID id-kp-clientAuth }.
+        let der = hex_to_bytes("301406082b0601050507030106082b06010505070302");
+        let t = decode_ext_key_usage(&der).expect("extKeyUsage decodes");
+        assert_eq!(format!("{t}"), "[{1,3,6,1,5,5,7,3,1},{1,3,6,1,5,5,7,3,2}]");
+    }
+
+    /// Helper: the tag atom of a `{Tag, Oid, Params}` AlgorithmIdentifier term.
+    fn sig_alg_tag_is(t: &Term, want: &str) -> bool {
+        matches!(t.view(), ReprView::Tuple(f) if !f.is_empty()
+            && matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == want))
+    }
+
+    /// Helper: find the `Value` of the extension whose OID content bytes match
+    /// `oid`, in an `[{'Extension', Oid, Crit, Value}]` list.
+    fn ext_value(exts: &Term, oid: &[u8]) -> Term {
+        let mut cur = exts.clone();
+        while let ReprView::Cons(head, tail) = cur.view() {
+            if let ReprView::Tuple(e) = head.view()
+                && e.len() == 4
+                && oid_term_matches(&e[1], oid)
+            {
+                return e[3].clone();
+            }
+            cur = tail.clone();
+        }
+        panic!("extension OID {oid:?} not found");
     }
 
     /// `pem_entry_decode/1` and `/2` of a `'Certificate'` entry must also return

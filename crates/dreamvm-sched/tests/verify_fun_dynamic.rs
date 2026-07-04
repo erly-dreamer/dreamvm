@@ -50,7 +50,8 @@ use erly_symbols::Atom;
 ///   fun ran and its returned state is carried back.
 const PROBE_SRC: &str = "\
 -module(verify_probe).
--export([strict_accept_fun/0, reject_fun/0, record_state_fun/0]).
+-export([strict_accept_fun/0, reject_fun/0, record_state_fun/0,
+         deep_accept_fun/0, arity4_accept_fun/0]).
 strict_accept_fun() ->
     fun({'OTPCertificate', _Tbs, _SigAlg, _Sig}, valid_peer, S) -> {valid, S};
        (_Cert, Event, _S) -> {fail, {unexpected_event, Event}}
@@ -59,6 +60,30 @@ reject_fun() ->
     fun(_Cert, _Event, _S) -> {fail, denied} end.
 record_state_fun() ->
     fun(_Cert, _Event, N) -> {valid, N + 1} end.
+%% Accepts ONLY when the OtpCert is the DEEP pkix_decode_cert(_, otp) shape:
+%% its tbs subjectPublicKeyInfo (element 8) is the 'OTPSubjectPublicKeyInfo'
+%% record, not the bare 'SubjectPublicKeyInfo'. Proves the deep shape reached
+%% the VM.
+deep_accept_fun() ->
+    fun(OtpCert, valid_peer, S) ->
+            case element(1, element(8, element(2, OtpCert))) of
+                'OTPSubjectPublicKeyInfo' -> {valid, S};
+                Other -> {fail, {bad_spki, Other}}
+            end;
+       (_Cert, Event, _S) -> {fail, {unexpected_event, Event}}
+    end.
+%% 4-arity form: receives (OtpCert, DerCert, Event, UserState). Accepts only
+%% when DerCert is a non-empty binary (OTP's raw DER as arg 2) AND the OtpCert
+%% is the deep shape. Proves arity-4 dispatch + DER-as-arg-2 on the real VM.
+arity4_accept_fun() ->
+    fun(OtpCert, DerCert, valid_peer, S)
+          when is_binary(DerCert), byte_size(DerCert) > 0 ->
+            case element(1, element(8, element(2, OtpCert))) of
+                'OTPSubjectPublicKeyInfo' -> {valid, S};
+                Other -> {fail, {bad_spki, Other}}
+            end;
+       (_Cert, _Der, Event, _S) -> {fail, {unexpected_event, Event}}
+    end.
 ";
 
 fn erlc_path() -> Option<PathBuf> {
@@ -168,10 +193,12 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
     let mut sched = scheduler_with_probe(&dir, &erlc);
     let handle = sched.native_callback_handle();
 
-    // Fetch the three closures from the VM (an `.await`-driven apply).
+    // Fetch the closures from the VM (an `.await`-driven apply).
     let accept_fun = fetch_fun(&mut sched, &handle, "strict_accept_fun").await;
     let reject_fun = fetch_fun(&mut sched, &handle, "reject_fun").await;
     let record_fun = fetch_fun(&mut sched, &handle, "record_state_fun").await;
+    let deep_fun = fetch_fun(&mut sched, &handle, "deep_accept_fun").await;
+    let arity4_fun = fetch_fun(&mut sched, &handle, "arity4_accept_fun").await;
 
     // Move the scheduler into a background pump so the BLOCKING verify path (on
     // the test task's worker) can be fulfilled by the scheduler on another
@@ -200,7 +227,7 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
     let peer = cert_der("leaf.test");
     let h = handle.clone();
     let accept_res = tokio::spawn(async move {
-        drive_verify_fun_over_chain(&h, accept_fun, EtfTerm::Nil, &peer, &[], Ok(()))
+        drive_verify_fun_over_chain(&h, accept_fun, EtfTerm::Nil, false, &peer, &[], Ok(()))
     })
     .await
     .expect("join accept task");
@@ -213,7 +240,7 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
     let peer2 = cert_der("leaf.test");
     let h2 = handle.clone();
     let reject_res = tokio::spawn(async move {
-        drive_verify_fun_over_chain(&h2, reject_fun, EtfTerm::Nil, &peer2, &[], Ok(()))
+        drive_verify_fun_over_chain(&h2, reject_fun, EtfTerm::Nil, false, &peer2, &[], Ok(()))
     })
     .await
     .expect("join reject task");
@@ -235,6 +262,7 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
             &h3,
             record_fun,
             EtfTerm::SmallInteger(0),
+            false,
             &peer3,
             &[ca3.as_slice()],
             Ok(()),
@@ -245,6 +273,38 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
     assert!(
         count_res.is_ok(),
         "record_state_fun must ACCEPT across a 2-cert chain: {count_res:?}"
+    );
+
+    // 4) deep_accept_fun (3-arity): accepts ONLY if the OtpCert is the DEEP
+    //    pkix_decode_cert(_, otp) shape (tbs SPKI == 'OTPSubjectPublicKeyInfo').
+    //    Proves the deep-shape residual is closed on the real VM.
+    let peer4 = cert_der("leaf.test");
+    let h4 = handle.clone();
+    let deep_res = tokio::spawn(async move {
+        drive_verify_fun_over_chain(&h4, deep_fun, EtfTerm::Nil, false, &peer4, &[], Ok(()))
+    })
+    .await
+    .expect("join deep task");
+    assert!(
+        deep_res.is_ok(),
+        "deep_accept_fun must ACCEPT (proving the DEEP 'OTPSubjectPublicKeyInfo' \
+         SPKI reached the VM): {deep_res:?}"
+    );
+
+    // 5) arity4_accept_fun (4-arity): accepts ONLY when arg 2 is a non-empty
+    //    binary (OTP's DerCert) AND the OtpCert is the deep shape. Driven with
+    //    arity_is_four = true. Proves 4-arity dispatch + DER-as-arg-2 end-to-end.
+    let peer5 = cert_der("leaf.test");
+    let h5 = handle.clone();
+    let arity4_res = tokio::spawn(async move {
+        drive_verify_fun_over_chain(&h5, arity4_fun, EtfTerm::Nil, true, &peer5, &[], Ok(()))
+    })
+    .await
+    .expect("join arity4 task");
+    assert!(
+        arity4_res.is_ok(),
+        "arity4_accept_fun must ACCEPT (proving arg 2 is the raw DER binary + \
+         the deep OtpCert, on a 4-arity fun): {arity4_res:?}"
     );
 
     stop.store(true, Ordering::Relaxed);
