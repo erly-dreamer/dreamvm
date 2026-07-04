@@ -266,6 +266,39 @@ pub enum HostOp {
         /// The apply args, already DREAM-converted.
         args: Vec<DreamTerm>,
     },
+
+    /// Apply an Erlang CLOSURE (a fun VALUE, not an `M:F`) on the VM and hand the
+    /// outcome back to a NATIVE caller via a one-shot channel keyed on `token`.
+    ///
+    /// The fun sibling of [`HostOp::ApplyMfaNative`]. The convergent consumers
+    /// whose callback is a `fun`, not an MFA -- a TLS `sni_fun((ServerName)) ->
+    /// SslOpts`, a `verify_fun` per-certificate hook -- cannot express their
+    /// target as a module/function pair. They carry the closure itself.
+    ///
+    /// `fun` is a DREAM closure term (the handle decodes it from the ETF the
+    /// native currency speaks; a live closure encoded via `dream_to_etf` on the
+    /// consumer side round-trips to a wire-decoded `NEW_FUN_EXT` closure here).
+    /// The drain resolves that wire-decoded closure to its loaded lambda
+    /// (`resolve_wire_decoded_local_fun`, the same fixup the interpreter's own
+    /// `apply/2` / `apply_fun` paths use), then spawns the SAME transient applier
+    /// [`HostOp::ApplyMfaNative`] uses -- only the entry differs: it enters the
+    /// closure body (`fun_label`, args then captured env in the registers) rather
+    /// than an exported `M:F`. On the applier's exit the ETF-encoded outcome (the
+    /// return value, or `{'EXIT', Reason}` on a raise -- OTP `catch`) is sent down
+    /// the channel; `{'EXIT', undef}` when the closure cannot be resolved to
+    /// loaded code (defining module absent, or a stale/alien fun).
+    ///
+    /// As with [`HostOp::ApplyMfaNative`], the one-shot sender is handed off
+    /// out-of-band under `token` (a sender is neither `Clone` nor `Eq`).
+    ApplyFunNative {
+        /// Correlates to the `oneshot::Sender` the caller deposited in the
+        /// scheduler's native-apply registry.
+        token: u64,
+        /// The closure to apply (a DREAM fun term).
+        fun: DreamTerm,
+        /// The args to apply the closure to, already DREAM-converted.
+        args: Vec<DreamTerm>,
+    },
 }
 
 /// The target of a [`HostOp::Monitor`]: a pid or a local registered name.

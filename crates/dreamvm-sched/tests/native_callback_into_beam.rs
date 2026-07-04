@@ -53,10 +53,13 @@ fn unique_tmpdir(tag: &str) -> PathBuf {
 
 const PROBE_SRC: &str = "\
 -module(native_cb_probe).
--export([add/2, tag/1, boom/0]).
+-export([add/2, tag/1, boom/0, make_incr/0, make_adder/1, make_exiter/0]).
 add(A, B) -> A + B.
 tag(X) -> {ok, X}.
 boom() -> erlang:exit(byebye).
+make_incr() -> fun(X) -> X + 1 end.
+make_adder(N) -> fun(X) -> X + N end.
+make_exiter() -> fun() -> erlang:exit(kaboom) end.
 ";
 
 struct TableLowerer<'a>(&'a AtomTable);
@@ -92,14 +95,8 @@ fn atom(name: &str) -> Atom {
     name.parse::<Atom>().expect("valid atom")
 }
 
-/// Request `native_cb_probe:function(args)` through the native-callback handle,
-/// then pump the scheduler until the one-shot result arrives.
-fn native_apply(sched: &mut Scheduler, function: &str, args: Vec<EtfTerm>) -> EtfTerm {
-    let handle = sched.native_callback_handle();
-    let mut rx = handle
-        .request(atom("native_cb_probe"), atom(function), args)
-        .expect("request queued");
-
+/// Pump the scheduler until the native-callback one-shot `rx` yields a value.
+fn pump_until(sched: &mut Scheduler, mut rx: tokio::sync::oneshot::Receiver<EtfTerm>) -> EtfTerm {
     for _ in 0..10_000 {
         let _ = sched.run_one();
         match rx.try_recv() {
@@ -110,7 +107,25 @@ fn native_apply(sched: &mut Scheduler, function: &str, args: Vec<EtfTerm>) -> Et
             }
         }
     }
-    panic!("native callback for {function} did not resolve within the slot budget");
+    panic!("native callback did not resolve within the slot budget");
+}
+
+/// Request `native_cb_probe:function(args)` through the native-callback handle,
+/// then pump the scheduler until the one-shot result arrives.
+fn native_apply(sched: &mut Scheduler, function: &str, args: Vec<EtfTerm>) -> EtfTerm {
+    let handle = sched.native_callback_handle();
+    let rx = handle
+        .request(atom("native_cb_probe"), atom(function), args)
+        .expect("request queued");
+    pump_until(sched, rx)
+}
+
+/// Apply the CLOSURE `fun` (an ETF-encoded fun) to `args` through the
+/// native-callback handle's fun path, then pump until the result arrives.
+fn native_apply_fun(sched: &mut Scheduler, fun: EtfTerm, args: Vec<EtfTerm>) -> EtfTerm {
+    let handle = sched.native_callback_handle();
+    let rx = handle.request_fun(fun, args).expect("fun request queued");
+    pump_until(sched, rx)
 }
 
 fn as_int(t: &EtfTerm) -> i64 {
@@ -209,6 +224,101 @@ fn native_callback_unresolvable_target_yields_exit_undef() {
             assert_eq!(as_atom(&elems[1]), "undef");
         }
         other => panic!("expected {{'EXIT', undef}}, got {other:?}"),
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Fun (CLOSURE) form -- HostOp::ApplyFunNative. Proves the primitive can apply
+// a real fun VALUE (the `sni_fun` / `verify_fun` shape), not just an M:F.
+// ---------------------------------------------------------------------------
+
+/// The closure-apply spine: a native site obtains a REAL fun from the VM
+/// (`native_cb_probe:make_incr()` -> `fun(X) -> X + 1 end`), then hands that fun
+/// straight back through the handle's fun path (`apply Fun(41)`) and resumes
+/// with `42`. This is exactly the round-trip a `sni_fun` consumer makes: a live
+/// closure crosses the native boundary as ETF and is applied on the VM. Before
+/// `HostOp::ApplyFunNative` this surfaced as `{'EXIT', undef}` (the handle's
+/// wire-decoded fun was not resolved to callable code).
+#[test]
+fn native_callback_applies_a_real_closure_and_resumes_with_the_value() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("closure-value");
+    let mut sched = scheduler_with_probe(&dir, &erlc);
+
+    // Step 1: get `fun(X) -> X + 1 end` from the VM as an ETF fun term.
+    let incr_fun = native_apply(&mut sched, "make_incr", vec![]);
+    assert!(
+        matches!(incr_fun, EtfTerm::NewFun(_)),
+        "make_incr/0 must yield a NEW_FUN_EXT closure, got {incr_fun:?}"
+    );
+
+    // Step 2: apply that closure to 41 through the native fun path -> 42.
+    let result = native_apply_fun(&mut sched, incr_fun, vec![EtfTerm::SmallInteger(41)]);
+    assert_eq!(
+        as_int(&result),
+        42,
+        "applying fun(X)->X+1 end to 41 must return 42"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A closure that CAPTURES a free variable must apply with its environment
+/// intact: `make_adder(10)` yields `fun(X) -> X + N end` closing over `N = 10`,
+/// so applying it to `5` returns `15`. This pins the closure calling convention
+/// the fun applier relies on (args in `X[0..arity]`, captured env in
+/// `X[arity..]`).
+#[test]
+fn native_callback_applies_a_closure_with_captured_environment() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("closure-env");
+    let mut sched = scheduler_with_probe(&dir, &erlc);
+
+    // make_adder(10) -> fun(X) -> X + 10 end.
+    let adder = native_apply(&mut sched, "make_adder", vec![EtfTerm::SmallInteger(10)]);
+    assert!(
+        matches!(adder, EtfTerm::NewFun(_)),
+        "make_adder/1 must yield a NEW_FUN_EXT closure, got {adder:?}"
+    );
+
+    // Apply it to 5 -> 5 + 10 == 15 (captured N == 10).
+    let result = native_apply_fun(&mut sched, adder, vec![EtfTerm::SmallInteger(5)]);
+    assert_eq!(
+        as_int(&result),
+        15,
+        "applying fun(X)->X+N end (N=10) to 5 must return 15"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A raising closure delivers the OTP `catch` shape through the fun path:
+/// `catch (fun() -> erlang:exit(kaboom) end)()` == `{'EXIT', kaboom}`.
+#[test]
+fn native_callback_closure_delivers_exit_shape_on_a_raise() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("closure-raise");
+    let mut sched = scheduler_with_probe(&dir, &erlc);
+
+    let exiter = native_apply(&mut sched, "make_exiter", vec![]);
+    let result = native_apply_fun(&mut sched, exiter, vec![]);
+    match &result {
+        EtfTerm::Tuple(elems) if elems.len() == 2 => {
+            assert_eq!(as_atom(&elems[0]), "EXIT");
+            assert_eq!(as_atom(&elems[1]), "kaboom");
+        }
+        other => panic!("expected {{'EXIT', kaboom}}, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

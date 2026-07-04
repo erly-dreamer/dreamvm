@@ -161,4 +161,68 @@ impl NativeCallbackHandle {
         let rx = self.request(module, function, args)?;
         rx.await.map_err(|_| NativeCallbackError::Cancelled)
     }
+
+    /// Queue `catch Fun(args)` on the VM and return the receiver the outcome will
+    /// be sent down. Non-blocking; does no VM work itself.
+    ///
+    /// The fun sibling of [`Self::request`]: the target is a CLOSURE VALUE, not
+    /// an `M:F`. This is the path the fun-valued consumers need -- a TLS
+    /// `sni_fun` / `verify_fun` is `fun((...)) -> ...`, not a module/function
+    /// pair. `fun` and `args` are ETF terms (the `Send`-safe currency the native
+    /// sites speak; a consumer holding a live DREAM closure encodes it with
+    /// `dream_to_etf` first). They are converted to VM terms here; the fun
+    /// decodes to a wire-decoded `NEW_FUN_EXT` closure that the drain resolves to
+    /// its loaded lambda before entering it -- the same fixup the interpreter's
+    /// own `binary_to_term`-sourced `apply/2` uses.
+    pub fn request_fun(
+        &self,
+        fun: erly_etf::Term,
+        args: Vec<erly_etf::Term>,
+    ) -> Result<oneshot::Receiver<erly_etf::Term>, NativeCallbackError> {
+        let dream_fun =
+            etf_to_dream(&fun, &self.atom_table).map_err(NativeCallbackError::ArgConversion)?;
+        let dream_args = args
+            .iter()
+            .map(|a| etf_to_dream(a, &self.atom_table))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(NativeCallbackError::ArgConversion)?;
+
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let (reply_tx, reply_rx) = oneshot::channel();
+
+        // Deposit the sender BEFORE pushing the op (see [`Self::request`]).
+        self.pending
+            .lock()
+            .expect("native-apply registry poisoned")
+            .insert(token, reply_tx);
+
+        self.host_op_tx
+            .send(HostOp::ApplyFunNative {
+                token,
+                fun: dream_fun,
+                args: dream_args,
+            })
+            .map_err(|_| {
+                self.pending
+                    .lock()
+                    .expect("native-apply registry poisoned")
+                    .remove(&token);
+                NativeCallbackError::SchedulerGone
+            })?;
+
+        Ok(reply_rx)
+    }
+
+    /// Apply `catch Fun(args)` on the VM and await the outcome.
+    ///
+    /// The `async` convenience over [`Self::request_fun`]. Awaits off the
+    /// scheduler thread on the caller's own task.
+    pub async fn apply_fun(
+        &self,
+        fun: erly_etf::Term,
+        args: Vec<erly_etf::Term>,
+    ) -> Result<erly_etf::Term, NativeCallbackError> {
+        let rx = self.request_fun(fun, args)?;
+        rx.await.map_err(|_| NativeCallbackError::Cancelled)
+    }
 }

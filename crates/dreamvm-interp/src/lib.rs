@@ -8663,7 +8663,14 @@ enum Apply2Setup {
 ///   module-not-loaded error, distinct from this resolve bug);
 /// - the loaded module has no lambda with the fun's `(index, arity)` (a stale
 ///   or alien fun -- the downstream path raises `badfun`, matching OTP).
-fn resolve_wire_decoded_local_fun(
+///
+/// Exposed for the scheduler's native-callback-into-BEAM fun-apply path
+/// (`HostOp::ApplyFunNative`): a native site hands a wire-decoded closure (a TLS
+/// `sni_fun` / `verify_fun`, encoded to ETF then decoded by the handle) to the
+/// transient applier, which must recover the real `(function, fun_label)` before
+/// it can enter the closure body -- the exact same resolution the in-process
+/// `apply/2` and `apply_fun` paths do.
+pub fn resolve_wire_decoded_local_fun(
     closure: &FunClosure,
     home_module: Option<&Arc<DreamModule>>,
     module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<DreamModule>>>>,

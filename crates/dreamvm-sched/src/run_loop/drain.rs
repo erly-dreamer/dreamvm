@@ -2064,6 +2064,14 @@ impl Scheduler {
                 function,
                 args,
             } => self.apply_host_apply_mfa_native(token, module, function, args),
+
+            // Native-callback-into-BEAM, fun form (a TLS `sni_fun` / `verify_fun`
+            // -- a closure value, not an `M:F`): enter the closure body and hand
+            // the outcome back through a native one-shot channel. See
+            // `apply_host_apply_fun_native`.
+            HostOp::ApplyFunNative { token, fun, args } => {
+                self.apply_host_apply_fun_native(token, fun, args)
+            }
         }
     }
 
@@ -2132,6 +2140,83 @@ impl Scheduler {
             function,
             args,
             crate::io::ApplyResultRoute::Native { reply },
+        );
+    }
+
+    /// Spawn the transient applier for a [`HostOp::ApplyFunNative`], the fun form
+    /// of the native-callback-into-BEAM primitive.
+    ///
+    /// Unlike [`Self::apply_host_apply_mfa_native`] the target is a CLOSURE value,
+    /// not an `M:F`. `fun` arrives as a wire-decoded `NEW_FUN_EXT` closure (a
+    /// `sni_fun` / `verify_fun` the consumer encoded to ETF, decoded by the
+    /// handle): its `function` atom is a placeholder and its `fun_label` is the
+    /// `u32::MAX` sentinel. It is resolved to its loaded lambda's real
+    /// `(function, fun_label)` via the interpreter's own
+    /// [`resolve_wire_decoded_local_fun`](dreamvm_interp::resolve_wire_decoded_local_fun)
+    /// -- the exact fixup `apply/2` / `apply_fun` do for a `binary_to_term`-sourced
+    /// fun -- so entering the closure lands on the real lambda body.
+    ///
+    /// The lambda function DREAM lowers for `fun/N` with `M` free variables has
+    /// arity `N + M` and its entry label IS the closure's `fun_label`; the closure
+    /// calling convention lays the `N` args first, then the `M` captured env
+    /// values (`setup_closure_entry`). So entering the lambda function with args
+    /// = `[actual_args.., env..]` reuses [`Self::spawn_apply_trampoline`]
+    /// verbatim: the `(function, N + M)` resolution finds that lambda, the
+    /// autoload + `{'EXIT', undef}`-on-unresolvable guard applies unchanged, and
+    /// the applier's exit routes the outcome to the native sink. The arity-0
+    /// fun-spawn path (`decompose_spawn_target`) already relies on this same
+    /// `(lambda function, env)` entry, so no new closure-entry machinery is
+    /// introduced here.
+    fn apply_host_apply_fun_native(&mut self, token: u64, fun: Term, args: Vec<Term>) {
+        let reply = self.io.native_apply_pending.lock().unwrap().remove(&token);
+        let Some(reply) = reply else {
+            // No pending sender: the native caller dropped the receiver before
+            // the drain (or a duplicate token). Nothing to resume.
+            return;
+        };
+        let route = crate::io::ApplyResultRoute::Native { reply };
+
+        let ReprView::Fun(closure) = fun.view() else {
+            // Not a closure: the native consumer handed a non-fun through the fun
+            // path. Deliver `{'EXIT', undef}` (the unresolvable-target shape) so
+            // the caller stops rather than hanging.
+            let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
+            self.deliver_apply_outcome(route, undef);
+            return;
+        };
+        let closure = closure.clone();
+
+        // Autoload the defining module BEFORE resolving the wire-decoded fun:
+        // resolution needs the lambda's `MakeFun3` in the loaded module. Embedded
+        // mode keeps the no-autoload contract (caller pre-loads).
+        if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
+            && !self.env.modules.read().unwrap().contains(&closure.module)
+        {
+            let _ = self.ensure_module_loaded(&closure.module);
+        }
+
+        // Recover the real `(function, fun_label)` for a wire-decoded fun (no-op
+        // for a locally-minted closure that already carries a real label). The
+        // applier has no home module, so resolution consults the module table.
+        let module_table = self.module_table();
+        let closure =
+            dreamvm_interp::resolve_wire_decoded_local_fun(&closure, None, Some(&module_table));
+
+        // Enter the lambda function `[args.., env..]`: spawn_apply_trampoline
+        // resolves `(function, N + M)` to the lambda, spawns the transient
+        // applier at its entry (the closure body), and registers the native
+        // result route -- or delivers `{'EXIT', undef}` if the fun is stale /
+        // alien (the placeholder function survived resolution).
+        let mut combined = args;
+        combined.extend(closure.env.iter().cloned());
+        // `spawn_apply_trampoline` re-packs the bare atoms into `AtomIndex`
+        // (module/function pack bits 0); hand it the atoms the closure's indices
+        // wrap (ADR 0004).
+        self.spawn_apply_trampoline(
+            closure.module.atom().clone(),
+            closure.function.atom().clone(),
+            combined,
+            route,
         );
     }
 
