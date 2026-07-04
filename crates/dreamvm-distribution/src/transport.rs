@@ -53,6 +53,7 @@ use erly_erldist_tokio::{
     TrafficObserver,
 };
 
+use crate::dist_out_queue::DistOutQueueShared;
 use crate::error::DistError;
 
 /// A live distribution transport to one peer: plaintext or TLS.
@@ -188,7 +189,36 @@ impl DistTransport {
 /// only the per-message accounting *behaviour* is (a message moving the totals
 /// by its full wire size), and the handshake is a one-time cost that predates
 /// any delta a consumer measures.
-struct StatIoObserver;
+///
+/// # `busy_dist_port` accounting
+///
+/// When [`Self::out_queue`] is set (every live [`crate::PeerConnection`]), the
+/// observer also feeds each outbound *message* frame's wire byte count into the
+/// per-connection [`DistOutQueueShared`], driving the `+zdbbl` busy watermark
+/// (see [`crate::dist_out_queue`]). Ticks and inbound frames are byte-accounted
+/// but do not count toward the output-queue watermark: OTP's `dep->qsize`
+/// tracks queued *output* command data, and keepalive ticks ride a separate
+/// path that must never trip `busy_dist_port` on an idle link.
+struct StatIoObserver {
+    /// The per-connection output-queue watermark state, when attached. `None`
+    /// for the transport-only observer installed before a `PeerConnection`
+    /// exists (accounting-only; no back-pressure).
+    out_queue: Option<Arc<DistOutQueueShared>>,
+}
+
+impl StatIoObserver {
+    /// Accounting-only observer (no output-queue back-pressure).
+    fn accounting_only() -> Self {
+        Self { out_queue: None }
+    }
+
+    /// Observer that additionally drives a connection's `+zdbbl` busy watermark.
+    fn with_out_queue(out_queue: Arc<DistOutQueueShared>) -> Self {
+        Self {
+            out_queue: Some(out_queue),
+        }
+    }
+}
 
 impl TrafficObserver for StatIoObserver {
     fn on_inbound(&self, bytes: &[u8], _event: &DistEvent) {
@@ -197,6 +227,9 @@ impl TrafficObserver for StatIoObserver {
 
     fn on_outbound(&self, bytes: &[u8], _message: &DistMessage) {
         dreamvm_resources::socket_io_accounting::record_output(bytes.len());
+        if let Some(q) = self.out_queue.as_ref() {
+            q.observe_outbound(bytes.len() as u64);
+        }
     }
 
     fn on_outbound_tick(&self, bytes: &[u8]) {
@@ -204,16 +237,32 @@ impl TrafficObserver for StatIoObserver {
     }
 }
 
+impl DistTransport {
+    /// Attach a connection's `+zdbbl` output-queue watermark to the transport,
+    /// so every outbound message frame's wire bytes feed the busy accounting.
+    ///
+    /// Re-installs the traffic observer (replacing the accounting-only one the
+    /// `From` conversion installed) with one that also drives `out_queue`. Called
+    /// by [`crate::PeerConnection`] construction, which owns the queue.
+    pub fn attach_out_queue(&mut self, out_queue: Arc<DistOutQueueShared>) {
+        let observer = Arc::new(StatIoObserver::with_out_queue(out_queue));
+        match self {
+            DistTransport::Plain(c) => c.set_traffic_observer(observer),
+            DistTransport::Tls(c) => c.set_traffic_observer(observer),
+        }
+    }
+}
+
 impl From<DistConnection> for DistTransport {
     fn from(mut c: DistConnection) -> Self {
-        c.set_traffic_observer(Arc::new(StatIoObserver));
+        c.set_traffic_observer(Arc::new(StatIoObserver::accounting_only()));
         DistTransport::Plain(Box::new(c))
     }
 }
 
 impl From<TlsDistConnection> for DistTransport {
     fn from(mut c: TlsDistConnection) -> Self {
-        c.set_traffic_observer(Arc::new(StatIoObserver));
+        c.set_traffic_observer(Arc::new(StatIoObserver::accounting_only()));
         DistTransport::Tls(Box::new(c))
     }
 }

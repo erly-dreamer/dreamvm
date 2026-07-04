@@ -88,7 +88,6 @@ use erly_erldist_tokio::{
 use erly_symbols::NodeName;
 
 use crate::client::{PeerConnection, default_dflags, poll_peer};
-use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
 use crate::error::DistError;
 use crate::tls_config::DistTlsConfig;
 use crate::transport::{DistListenerHandle, DistTransport};
@@ -162,6 +161,11 @@ pub struct DistServer {
     /// TLS handshake (mutual-TLS node auth) before the dist acceptor handshake.
     /// Set via [`DistServer::with_tls`].
     tls: Option<DistTlsConfig>,
+    /// The `+zdbbl` distribution buffer busy limit (bytes) stamped onto every
+    /// accepted [`PeerConnection`]. Sourced from the runtime
+    /// `Environment::dist_buf_busy_limit`; default 1 MiB
+    /// (`DEFAULT_DIST_BUF_BUSY_LIMIT`).
+    dist_buf_busy_limit: u64,
 }
 
 impl DistServer {
@@ -250,7 +254,18 @@ impl DistServer {
             epmd_addr,
             accepted: std::collections::HashMap::new(),
             tls: None,
+            dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
         })
+    }
+
+    /// Set the `+zdbbl` distribution buffer busy limit (bytes) for accepted
+    /// connections. Also updates every already-accepted connection so a live
+    /// `erlang:system_flag(dist_buf_busy_limit, N)` takes effect immediately.
+    pub fn set_dist_buf_busy_limit(&mut self, limit: u64) {
+        self.dist_buf_busy_limit = limit;
+        for peer in self.accepted.values() {
+            peer.set_dist_buf_busy_limit(limit);
+        }
     }
 
     /// Enable TLS for the acceptor side (v0.5 C5).
@@ -467,19 +482,17 @@ impl DistServer {
 
         (
             node_str,
-            PeerConnection {
+            PeerConnection::assemble(
                 conn,
                 peer_creation,
                 local_creation,
                 // This node's own name -- the discriminator the inbound
                 // payload normalizer uses to identify a this-node pid/ref/port
                 // nested in a peer's message (see `PeerConnection::local_node`).
-                local_node: self.local_node_name().as_str().parse().ok(),
+                self.local_node_name().as_str().parse().ok(),
                 negotiated_flags,
-                dist_links: DistLinkTable::new(),
-                dist_monitors: DistMonitorTable::new(),
-                local_monitors: DistLocalMonitorTable::new(),
-            },
+                self.dist_buf_busy_limit,
+            ),
         )
     }
 

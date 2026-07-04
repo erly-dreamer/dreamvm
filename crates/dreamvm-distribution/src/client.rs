@@ -42,6 +42,7 @@ use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, NodeName, Pid as ErlPid, Ref as ErlRef};
 
 use crate::dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
+use crate::dist_out_queue::DistOutQueue;
 use crate::error::DistError;
 use crate::local_identity::LocalNodeIdentity;
 use crate::router::{
@@ -311,9 +312,77 @@ pub struct PeerConnection {
     /// [`PeerConnection::record_local_monitor`] when DREAM sends an outbound
     /// `MONITOR_P` (the dist `monitor/2` BIF surface drives this).
     pub local_monitors: DistLocalMonitorTable,
+    /// The `+zdbbl` distribution output-queue back-pressure state for this peer.
+    ///
+    /// Every outbound message frame's wire bytes feed [`DistOutQueue`]'s
+    /// watermark via the connection's traffic observer; a frame that crosses the
+    /// busy limit records a `busy_dist_port` suspend the scheduler drains via
+    /// [`Self::take_busy_dist_suspends`]. See [`crate::dist_out_queue`].
+    pub out_queue: DistOutQueue,
 }
 
 impl PeerConnection {
+    /// Assemble a `PeerConnection` from a freshly handshaked transport, wiring
+    /// the `+zdbbl` distribution output-queue back-pressure.
+    ///
+    /// Mints the distribution controller port (OTP `dep->cid`, reported as the
+    /// `Port` element of the `busy_dist_port` monitor message) from the local
+    /// node identity + the peer creation, builds the [`DistOutQueue`], and
+    /// attaches its watermark to the transport's outbound-traffic observer so
+    /// every message frame's wire bytes drive the busy accounting.
+    pub(crate) fn assemble(
+        mut conn: DistTransport,
+        peer_creation: u32,
+        local_creation: u32,
+        local_node: Option<Atom>,
+        negotiated_flags: DFlags,
+        busy_limit: u64,
+    ) -> Self {
+        // OTP's `cid` is the local node's distribution controller port. DREAM has
+        // no real dist port, so synthesise one on the local node with the peer
+        // creation as an opaque, per-connection id (stable for the connection's
+        // lifetime). `None` local node (bare pre-registration client) yields no
+        // dist port -- no `+zdbbl` monitor can meaningfully fire there.
+        let dist_port = local_node.as_ref().map(|node| {
+            dreamvm_term::Port::new(erly_symbols::Port::new(
+                node.clone(),
+                peer_creation as u64,
+                local_creation,
+            ))
+        });
+        let out_queue = DistOutQueue::new(busy_limit, dist_port);
+        conn.attach_out_queue(out_queue.shared());
+        PeerConnection {
+            conn,
+            peer_creation,
+            local_creation,
+            local_node,
+            negotiated_flags,
+            dist_links: DistLinkTable::new(),
+            dist_monitors: DistMonitorTable::new(),
+            local_monitors: DistLocalMonitorTable::new(),
+            out_queue,
+        }
+    }
+
+    /// Drain the `busy_dist_port` suspends recorded on this connection since the
+    /// last drain: `(SusPid, DistPort)` pairs for senders that crossed the
+    /// `+zdbbl` busy limit. Cleared by the drain.
+    ///
+    /// The scheduler-facing accessor mirroring
+    /// `dreamvm_port::PortTable::take_busy_suspends`: the daemon loop drains this
+    /// once per cycle and, when `system_monitor` has the `busy_dist_port` flag,
+    /// routes each as a [`dreamvm_resources::DistEvent::BusyDistPort`] the
+    /// scheduler applies into a `{monitor, SusPid, busy_dist_port, DistPort}`.
+    pub fn take_busy_dist_suspends(&mut self) -> Vec<(DreamPid, dreamvm_term::Port)> {
+        self.out_queue.take_suspends()
+    }
+
+    /// Set this connection's `+zdbbl` distribution buffer busy limit (bytes).
+    pub fn set_dist_buf_busy_limit(&self, limit: u64) {
+        self.out_queue.set_limit(limit);
+    }
+
     /// Poll this connection for incoming events and route them.
     ///
     /// The single-peer drive primitive that the node coordinator's unified
@@ -1215,7 +1284,14 @@ impl PeerConnection {
             }
         };
 
+        // `+zdbbl` back-pressure: capture the busy-crossing generation, send
+        // (the traffic observer feeds the frame's wire bytes into the queue),
+        // then attribute a busy_dist_port suspend to `from` if the frame crossed
+        // the limit. OTP: `erts_dsig_send` suspends the caller + fires
+        // `monitor_busy_dist_port` on the busy up-crossing (`dist.c:3746`).
+        let edges_before = self.out_queue.busy_edges();
         self.conn.send(dist_msg).await?;
+        self.out_queue.note_send(from, edges_before);
         Ok(())
     }
 
@@ -1277,6 +1353,10 @@ impl PeerConnection {
             None
         };
 
+        // `+zdbbl` back-pressure on the registered-name send path (same model as
+        // `send_term`): a `DOP_REG_SEND` frame that crosses the busy limit
+        // records a busy_dist_port suspend for `from`.
+        let edges_before = self.out_queue.busy_edges();
         self.conn
             .send(DistMessage::RegSend {
                 from: resolve_local_pid(from.inner().clone(), local_id),
@@ -1285,6 +1365,7 @@ impl PeerConnection {
                 trace_token: etf_token,
             })
             .await?;
+        self.out_queue.note_send(Some(from), edges_before);
         Ok(())
     }
 
@@ -1490,6 +1571,10 @@ impl PeerConnection {
         let etf_msg = resolve_local(dream_to_etf(msg, atom_table)?, local_id);
         let from_resolved = resolve_local_pid(from.inner().clone(), local_id);
 
+        // `+zdbbl` back-pressure on the alias send path (same model as
+        // `send_term`): a `DOP_ALIAS_SEND` frame that crosses the busy limit
+        // records a busy_dist_port suspend for `from`.
+        let edges_before = self.out_queue.busy_edges();
         self.conn
             .send(DistMessage::AliasSend {
                 from: from_resolved,
@@ -1498,6 +1583,7 @@ impl PeerConnection {
                 trace_token: None,
             })
             .await?;
+        self.out_queue.note_send(Some(from), edges_before);
         Ok(true)
     }
 }
@@ -1549,6 +1635,11 @@ pub struct DistClient {
     /// auth, the `-proto_dist inet_tls` equivalent. Set via
     /// [`DistClient::with_tls`].
     tls: Option<DistTlsConfig>,
+    /// The `+zdbbl` distribution buffer busy limit (bytes) stamped onto every
+    /// [`PeerConnection`] this client dials. Sourced from the runtime
+    /// `Environment::dist_buf_busy_limit`; default 1 MiB
+    /// ([`DEFAULT_DIST_BUF_BUSY_LIMIT`]).
+    dist_buf_busy_limit: u64,
 }
 
 impl DistClient {
@@ -1601,7 +1692,18 @@ impl DistClient {
             atom_table,
             epmd_addr,
             tls: None,
+            dist_buf_busy_limit: crate::dist_out_queue::DEFAULT_DIST_BUF_BUSY_LIMIT,
         })
+    }
+
+    /// Set the `+zdbbl` distribution buffer busy limit (bytes) for connections
+    /// this client dials. Also updates every already-open connection so a live
+    /// `erlang:system_flag(dist_buf_busy_limit, N)` takes effect immediately.
+    pub fn set_dist_buf_busy_limit(&mut self, limit: u64) {
+        self.dist_buf_busy_limit = limit;
+        for peer in self.connections.values() {
+            peer.set_dist_buf_busy_limit(limit);
+        }
     }
 
     /// Enable TLS for outbound dist connections (v0.5 C5).
@@ -1739,16 +1841,14 @@ impl DistClient {
         let negotiated_flags = conn.negotiated_flags();
         let local_creation = self.identity.creation();
 
-        Ok(PeerConnection {
+        Ok(PeerConnection::assemble(
             conn,
             peer_creation,
             local_creation,
-            local_node: self.identity.node_name.as_str().parse().ok(),
+            self.identity.node_name.as_str().parse().ok(),
             negotiated_flags,
-            dist_links: DistLinkTable::new(),
-            dist_monitors: DistMonitorTable::new(),
-            local_monitors: DistLocalMonitorTable::new(),
-        })
+            self.dist_buf_busy_limit,
+        ))
     }
 
     /// Dial a remote node by connecting directly to a known address, bypassing EPMD.
@@ -1817,16 +1917,14 @@ impl DistClient {
         let negotiated_flags = conn.negotiated_flags();
         let local_creation = self.identity.creation();
 
-        Ok(PeerConnection {
+        Ok(PeerConnection::assemble(
             conn,
             peer_creation,
             local_creation,
-            local_node: self.identity.node_name.as_str().parse().ok(),
+            self.identity.node_name.as_str().parse().ok(),
             negotiated_flags,
-            dist_links: DistLinkTable::new(),
-            dist_monitors: DistMonitorTable::new(),
-            local_monitors: DistLocalMonitorTable::new(),
-        })
+            self.dist_buf_busy_limit,
+        ))
     }
 
     /// Send a DREAM `Term` message to a remote pid.

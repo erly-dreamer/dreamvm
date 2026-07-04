@@ -49,12 +49,13 @@
 
 use std::sync::{Arc, Mutex};
 
-use dreamvm_term::{Pid, Ref, Term};
+use dreamvm_term::{Pid, Port, Ref, Term};
 
 // Type aliases for readability in signatures. These are the in-VM
 // wrappers (ADR 0004); callers outside this module use them the same way.
 type ErlPid = Pid;
 type ErlRef = Ref;
+type ErlPort = Port;
 
 /// The cause of a remote node going down, at layer-5 resolution.
 ///
@@ -475,6 +476,30 @@ pub enum DistEvent {
         /// `am_pending`) and the spawn_reply confirms/points it at the child;
         /// DREAM installs it on the confirming reply. Bit 1 per `dist.h:186`.
         monitor: bool,
+    },
+
+    /// A local process crossed a peer's `+zdbbl` distribution output-queue busy
+    /// limit and (in OTP) suspends until the queue drains.
+    ///
+    /// Pushed by the distribution coordinator when
+    /// `PeerConnection::take_busy_dist_suspends` reports a sender that drove the
+    /// peer's outbound queue over `erlang:system_info(dist_buf_busy_limit)`
+    /// (`+zdbbl`). The scheduler's `apply_dist_events` delivers `{monitor,
+    /// SusPid, busy_dist_port, DistPort}` to the `system_monitor` process when
+    /// the `busy_dist_port` flag is set -- mirroring the `busy_port` (local port)
+    /// drain that fires from `PortTable::take_busy_suspends`.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c:3746` / `:3771`
+    /// (`monitor_busy_dist_port(ctx->c_p, cid)` on the busy up-crossing), and
+    /// `erl_trace.c:1942-1948` (`monitor_generic(p, am_busy_dist_port, spec)` ->
+    /// `TUPLE4(am_monitor, p->common.id, am_busy_dist_port, cid)`), where `cid`
+    /// is the distribution controller port (`DistPort`).
+    BusyDistPort {
+        /// The local process that crossed the busy limit (`ctx->c_p`).
+        sus_pid: ErlPid,
+        /// The distribution controller port for the peer (`cid`), reported as
+        /// the `Port` element of the monitor tuple.
+        dist_port: ErlPort,
     },
 
     /// A remote node went down.

@@ -2175,6 +2175,13 @@ pub fn apply_events_to_table(
                     outcome.delivered += 1;
                 }
             }
+
+            // BusyDistPort is an OUTBOUND-origin back-pressure event (the local
+            // sender crossed a peer's +zdbbl limit); it is produced by
+            // `PeerConnection::take_busy_dist_suspends` on the send path and
+            // applied by the scheduler's `apply_dist_events`, never decoded from
+            // an inbound wire frame. It cannot reach this inbound-apply path.
+            DistEvent::BusyDistPort { .. } => {}
         }
     }
     outcome

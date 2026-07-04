@@ -1,0 +1,398 @@
+//! Distribution output-queue back-pressure: the `busy_dist_port` model.
+//!
+//! # What this is
+//!
+//! The distribution-send analogue of `dreamvm-port`'s local-port output-queue
+//! busy watermark (chunks 1-3). When a peer's outbound distribution queue
+//! exceeds the `+zdbbl` busy limit (`erlang:system_info(dist_buf_busy_limit)`),
+//! OTP marks the distribution entry busy, suspends the sending process, and --
+//! if `system_monitor` has the `busy_dist_port` flag -- fires a
+//! `{monitor, SusPid, busy_dist_port, DistPort}` message to the monitor. The
+//! entry un-busies (and suspended senders resume) once the queue drains below
+//! half the limit.
+//!
+//! [`DistOutQueueShared`] carries the atomic queue state, shared between the
+//! [`crate::PeerConnection`] and the connection's `TrafficObserver` (which sees
+//! every outbound wire frame and feeds its byte count into the queue). The
+//! non-shared [`DistOutQueue`] wrapper additionally records the `(SusPid,
+//! DistPort)` pairs the scheduler drains to fire the `busy_dist_port` monitor,
+//! mirroring `dreamvm_port::PortTable::busy_suspends` /
+//! `take_busy_suspends`.
+//!
+//! # Watermark semantics (matched to OTP source)
+//!
+//! - Busy when `qsize >= erts_dist_buf_busy_limit` after enqueuing the frame
+//!   (`erts/emulator/beam/dist.c:3649-3651`, `de_qflags_read_set(dep,
+//!   ERTS_DE_QFLG_BUSY)`).
+//! - Resume (un-busy) when the queue drains below `erts_dist_buf_busy_limit/2`
+//!   (`erts/emulator/beam/dist.c:4718`, `qsize < erts_dist_buf_busy_limit/2`).
+//!   So the hysteresis band is `[limit/2, limit)`, identical in shape to the
+//!   local-port `{busy_limits_port, {Low, High}}` band (`High`, `High/2`).
+//! - The default limit is `ERTS_DE_BUSY_LIMIT` = 1 MiB (`dist.h:213`).
+//! - `busy_dist_port` monitor message + suspend fire on the *entry into* busy
+//!   only (`if (!resume && erts_system_monitor_busy_dist_port_cnt)
+//!   monitor_busy_dist_port(...)`, `dist.c:3746`, `:3771`), so the queue
+//!   exposes a monotonic [`DistOutQueueShared::busy_edges`] generation counter:
+//!   the send path attributes exactly one suspend per false->true crossing.
+//!
+//! # DREAM architecture note (why the frame is enqueued *and* drained per send)
+//!
+//! C BEAM's distribution port has a genuinely asynchronous output buffer
+//! (`dep->qsize`): the scheduler keeps running the sender while the port drains
+//! bytes to the socket in the background, so the queue accumulates across
+//! messages. DREAM's dist send path (`PeerConnection::send_term` ->
+//! `erly-erldist-tokio`) flushes each frame to the socket synchronously within
+//! the `.await`, so there is no persistent buffer that lingers between frames.
+//! [`DistOutQueueShared::observe_outbound`] therefore enqueues the frame's wire
+//! bytes and immediately drains them: a single frame at or above `+zdbbl` trips
+//! the busy edge (OTP's "one oversized message" case), and the
+//! `enqueue`/`drain` primitives remain separable so a future accumulating path
+//! (batched pipelining, or a persistent per-peer counter fed at
+//! `pending_dist_sends` enqueue time) can reuse the exact watermark logic
+//! without change.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use tokio::sync::Notify;
+
+use dreamvm_term::{Pid as DreamPid, Port as DreamPort};
+
+/// OTP's default distribution buffer busy limit (`+zdbbl`), 1 MiB.
+///
+/// OTP: `ERTS_DE_BUSY_LIMIT (1024*1024)` (`erts/emulator/beam/dist.h:213`).
+pub const DEFAULT_DIST_BUF_BUSY_LIMIT: u64 = 1024 * 1024;
+
+/// The disabled sentinel: a limit the queue can never reach, so the connection
+/// is never busy (back-pressure off). Mirrors `dreamvm_port::BusyLimits::DISABLED`.
+const DISABLED_SENTINEL: u64 = u64::MAX;
+
+/// Atomic output-queue state for one peer connection, shared (via `Arc`) between
+/// the [`crate::PeerConnection`] and its outbound-traffic observer.
+#[derive(Debug)]
+pub struct DistOutQueueShared {
+    /// Live queued-but-not-yet-flushed byte count. OTP: `dep->qsize`.
+    bytes: AtomicU64,
+    /// Busy flag: set on the up-crossing of `limit`, cleared on the
+    /// down-crossing of `limit/2`. OTP: `ERTS_DE_QFLG_BUSY`.
+    busy: AtomicBool,
+    /// The `+zdbbl` high watermark (bytes). `low = limit/2`. `u64::MAX` (or `0`)
+    /// disables back-pressure. OTP: `erts_dist_buf_busy_limit`.
+    limit: AtomicU64,
+    /// Monotonic count of false->true busy crossings. The send path reads this
+    /// before/after a send to attribute exactly one `busy_dist_port` suspend to
+    /// the frame that crossed the watermark. OTP fires
+    /// `monitor_busy_dist_port` once per crossing (`dist.c:3746`).
+    busy_edges: AtomicU64,
+    /// Resume wakeup for any sender parked on this busy connection. Fired on the
+    /// busy->non-busy edge. OTP: `erts_resume_processes(get_suspended_on_de(...))`
+    /// (`dist.c:4720`). Present for the async-park path; under DREAM's
+    /// synchronous flush the busy edge opens and closes within one send.
+    notify: Notify,
+}
+
+impl DistOutQueueShared {
+    /// A fresh queue with the given `+zdbbl` limit (`0` or `u64::MAX` = disabled).
+    pub fn new(limit: u64) -> Self {
+        Self {
+            bytes: AtomicU64::new(0),
+            busy: AtomicBool::new(false),
+            limit: AtomicU64::new(limit),
+            busy_edges: AtomicU64::new(0),
+            notify: Notify::new(),
+        }
+    }
+
+    /// `true` when back-pressure is off (the queue can never reach the limit).
+    fn is_disabled(&self) -> bool {
+        let l = self.limit.load(Ordering::Relaxed);
+        l == 0 || l == DISABLED_SENTINEL
+    }
+
+    /// The current `+zdbbl` high watermark.
+    pub fn limit(&self) -> u64 {
+        self.limit.load(Ordering::Relaxed)
+    }
+
+    /// Set the `+zdbbl` high watermark (bytes).
+    pub fn set_limit(&self, limit: u64) {
+        self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// The live queued byte count (`erlang:system_info` observability parity;
+    /// OTP `dep->qsize`).
+    pub fn queue_size(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    /// `true` while the connection is busy (queue at or above `+zdbbl`).
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
+    }
+
+    /// The monotonic busy-crossing generation. The send path compares
+    /// before/after a frame to detect a crossing it must attribute.
+    pub fn busy_edges(&self) -> u64 {
+        self.busy_edges.load(Ordering::Acquire)
+    }
+
+    /// Enqueue `len` bytes. Returns `true` if this enqueue crossed the queue
+    /// into busy (false->true edge), which is exactly when OTP suspends the
+    /// sender and fires the `busy_dist_port` monitor.
+    ///
+    /// OTP: `if (!(qflgs & ERTS_DE_QFLG_BUSY) && qsize >= erts_dist_buf_busy_limit)`
+    /// -> set busy (`dist.c:3649-3651`).
+    pub fn enqueue(&self, len: u64) -> bool {
+        if self.is_disabled() {
+            return false;
+        }
+        let limit = self.limit.load(Ordering::Relaxed);
+        let after = self.bytes.fetch_add(len, Ordering::AcqRel) + len;
+        if after >= limit && !self.busy.swap(true, Ordering::AcqRel) {
+            self.busy_edges.fetch_add(1, Ordering::AcqRel);
+            return true;
+        }
+        false
+    }
+
+    /// Drain `len` bytes (a flushed frame). Returns `true` if this drain
+    /// resumed the connection (busy true->false), which wakes any parked sender.
+    ///
+    /// OTP: after `update_qsizes(... -obufsize ...)`, resume when
+    /// `qsize < erts_dist_buf_busy_limit/2` (`dist.c:4718-4720`).
+    pub fn drain(&self, len: u64) -> bool {
+        if self.is_disabled() {
+            return false;
+        }
+        let limit = self.limit.load(Ordering::Relaxed);
+        let remaining = self
+            .bytes
+            .fetch_sub(len, Ordering::AcqRel)
+            .saturating_sub(len);
+        if remaining < limit / 2 && self.busy.swap(false, Ordering::AcqRel) {
+            self.notify.notify_waiters();
+            return true;
+        }
+        false
+    }
+
+    /// Account one outbound wire frame under DREAM's synchronous-flush model:
+    /// enqueue the frame's bytes (recording the busy edge if it crosses `+zdbbl`)
+    /// and immediately drain them (the frame is already on the socket). Called
+    /// from the connection's `TrafficObserver` on every outbound message frame.
+    pub fn observe_outbound(&self, len: u64) {
+        if self.is_disabled() {
+            return;
+        }
+        self.enqueue(len);
+        self.drain(len);
+    }
+
+    /// Await a resume (the busy->non-busy edge). For an async-parked sender; not
+    /// used by the synchronous send path but part of the reusable model.
+    pub async fn resumed(&self) {
+        self.notify.notified().await;
+    }
+}
+
+/// Per-connection output-queue back-pressure state.
+///
+/// Owns the [`DistOutQueueShared`] (cloned into the traffic observer) plus the
+/// `busy_dist_port` suspend log the scheduler drains. Mirrors the
+/// `dreamvm_port` split: the `Port` carries the shared atomics; the `PortTable`
+/// carries the `busy_suspends` log.
+#[derive(Debug)]
+pub struct DistOutQueue {
+    shared: Arc<DistOutQueueShared>,
+    /// The distribution controller port term (OTP `dep->cid`) reported as the
+    /// `Port` element of the `{monitor, SusPid, busy_dist_port, DistPort}`
+    /// message. `None` for a connection with no registered local node identity
+    /// (e.g. a bare `DistClient` before EPMD registration), where no `+zdbbl`
+    /// monitor can meaningfully fire.
+    dist_port: Option<DreamPort>,
+    /// `(SusPid, DistPort)` pairs recorded on each busy crossing; drained by the
+    /// scheduler once per slot via [`crate::PeerConnection::take_busy_dist_suspends`].
+    suspends: Vec<(DreamPid, DreamPort)>,
+}
+
+impl DistOutQueue {
+    /// A queue with the given `+zdbbl` limit and distribution-port identity.
+    pub fn new(limit: u64, dist_port: Option<DreamPort>) -> Self {
+        Self {
+            shared: Arc::new(DistOutQueueShared::new(limit)),
+            dist_port,
+            suspends: Vec::new(),
+        }
+    }
+
+    /// The shared atomics, to hand to the connection's outbound-traffic observer.
+    pub fn shared(&self) -> Arc<DistOutQueueShared> {
+        Arc::clone(&self.shared)
+    }
+
+    /// The current busy-crossing generation (read before a send).
+    pub fn busy_edges(&self) -> u64 {
+        self.shared.busy_edges()
+    }
+
+    /// `true` while the connection is busy.
+    pub fn is_busy(&self) -> bool {
+        self.shared.is_busy()
+    }
+
+    /// The live queued byte count.
+    pub fn queue_size(&self) -> u64 {
+        self.shared.queue_size()
+    }
+
+    /// Update the `+zdbbl` limit (from a live `erlang:system_flag` /
+    /// `set_dist_buf_busy_limit`).
+    pub fn set_limit(&self, limit: u64) {
+        self.shared.set_limit(limit);
+    }
+
+    /// Attribute a busy crossing observed across a send to the sending process.
+    ///
+    /// `edges_before` is [`Self::busy_edges`] captured *before* the frame went
+    /// out. If the generation advanced, the frame crossed `+zdbbl`: record
+    /// `(from, DistPort)` so the scheduler fires the `busy_dist_port` monitor
+    /// and (once the process-suspend seam lands) suspends `from`. A crossing
+    /// with no `from` pid (system-originated send) or no registered dist port is
+    /// dropped -- OTP only suspends/monitors a real caller process.
+    pub fn note_send(&mut self, from: Option<&DreamPid>, edges_before: u64) {
+        if self.shared.busy_edges() <= edges_before {
+            return;
+        }
+        let (Some(from), Some(dist_port)) = (from, self.dist_port.as_ref()) else {
+            return;
+        };
+        self.suspends.push((from.clone(), dist_port.clone()));
+    }
+
+    /// Drain the recorded `(SusPid, DistPort)` busy crossings, clearing the log.
+    ///
+    /// Mirrors `dreamvm_port::PortTable::take_busy_suspends`: the scheduler
+    /// drains this once per slot and, when `system_monitor` has the
+    /// `busy_dist_port` flag, delivers `{monitor, SusPid, busy_dist_port,
+    /// DistPort}` to the monitor.
+    pub fn take_suspends(&mut self) -> Vec<(DreamPid, DreamPort)> {
+        std::mem::take(&mut self.suspends)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pid(n: u32) -> DreamPid {
+        let node = erly_symbols::Atom::from_utf8(b"a@host").expect("atom");
+        DreamPid::new(erly_symbols::Pid::new(node, n, 0, 0))
+    }
+
+    fn dist_port() -> DreamPort {
+        let node = erly_symbols::Atom::from_utf8(b"a@host").expect("atom");
+        DreamPort::new(erly_symbols::Port::new(node, 1, 0))
+    }
+
+    /// Below the limit the queue never goes busy; crossing `>= limit` trips it
+    /// exactly once (the busy-edge generation advances by one).
+    #[test]
+    fn enqueue_crosses_high_watermark_once() {
+        let q = DistOutQueueShared::new(1000);
+        assert!(!q.enqueue(600), "first frame under limit is not a crossing");
+        assert!(!q.is_busy());
+        // 600 + 500 = 1100 >= 1000 -> busy.
+        assert!(q.enqueue(500), "crossing the limit is a busy edge");
+        assert!(q.is_busy());
+        assert_eq!(q.busy_edges(), 1);
+        // A further enqueue while already busy is not a new edge.
+        assert!(!q.enqueue(100));
+        assert_eq!(q.busy_edges(), 1);
+    }
+
+    /// The queue stays busy through the hysteresis band `[limit/2, limit)` and
+    /// only resumes once it drains below `limit/2`.
+    #[test]
+    fn drain_resumes_below_half_limit() {
+        let q = DistOutQueueShared::new(1000);
+        q.enqueue(1200); // busy, qsize = 1200
+        assert!(q.is_busy());
+        // Drain to 700: still >= 500 (limit/2) -> stays busy, no resume.
+        assert!(!q.drain(500));
+        assert!(q.is_busy(), "queue stays busy inside the hysteresis band");
+        // Drain to 200: below 500 -> resume edge.
+        assert!(q.drain(500));
+        assert!(!q.is_busy());
+    }
+
+    /// The exact `>= limit` boundary is busy (OTP `qsize >= limit`).
+    #[test]
+    fn enqueue_at_exact_limit_is_busy() {
+        let q = DistOutQueueShared::new(1000);
+        assert!(q.enqueue(1000), "qsize == limit is busy per OTP `>=`");
+        assert!(q.is_busy());
+    }
+
+    /// A disabled limit never goes busy regardless of volume.
+    #[test]
+    fn disabled_limit_never_busy() {
+        let q = DistOutQueueShared::new(DISABLED_SENTINEL);
+        assert!(!q.enqueue(u64::MAX / 2));
+        assert!(!q.is_busy());
+        let z = DistOutQueueShared::new(0);
+        assert!(!z.enqueue(1_000_000));
+        assert!(!z.is_busy());
+    }
+
+    /// `observe_outbound` (synchronous flush) records the busy edge for an
+    /// oversized frame but leaves the queue drained (bytes back to 0).
+    #[test]
+    fn observe_outbound_records_edge_and_drains() {
+        let q = DistOutQueueShared::new(1000);
+        q.observe_outbound(1500);
+        assert_eq!(q.busy_edges(), 1, "an oversized frame is a busy crossing");
+        assert_eq!(
+            q.queue_size(),
+            0,
+            "synchronous flush leaves the queue empty"
+        );
+        assert!(!q.is_busy(), "the busy edge closes within the same send");
+    }
+
+    /// `note_send` records a `(SusPid, DistPort)` suspend iff the busy
+    /// generation advanced and a sender pid is present.
+    #[test]
+    fn note_send_records_suspend_on_edge() {
+        let mut q = DistOutQueue::new(1000, Some(dist_port()));
+        let before = q.busy_edges();
+        q.shared().observe_outbound(1500); // crosses the limit
+        let sender = pid(7);
+        q.note_send(Some(&sender), before);
+        let drained = q.take_suspends();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, sender);
+        // One-shot drain.
+        assert!(q.take_suspends().is_empty());
+    }
+
+    /// No busy crossing -> no suspend recorded.
+    #[test]
+    fn note_send_no_edge_records_nothing() {
+        let mut q = DistOutQueue::new(1000, Some(dist_port()));
+        let before = q.busy_edges();
+        q.shared().observe_outbound(100); // under the limit
+        q.note_send(Some(&pid(1)), before);
+        assert!(q.take_suspends().is_empty());
+    }
+
+    /// A busy crossing with no sender pid (system send) records nothing --
+    /// OTP suspends/monitors only a real caller process.
+    #[test]
+    fn note_send_without_sender_records_nothing() {
+        let mut q = DistOutQueue::new(1000, Some(dist_port()));
+        let before = q.busy_edges();
+        q.shared().observe_outbound(1500);
+        q.note_send(None, before);
+        assert!(q.take_suspends().is_empty());
+    }
+}

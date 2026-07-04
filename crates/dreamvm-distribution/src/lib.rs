@@ -78,6 +78,7 @@
 pub mod client;
 pub mod cn_san_verifier;
 pub mod dist_link_table;
+pub mod dist_out_queue;
 pub mod error;
 pub mod local_identity;
 pub mod router;
@@ -88,6 +89,7 @@ pub mod transport;
 
 pub use client::{DistClient, NodeDownCause, PeerConnection, PollOutcome};
 pub use dist_link_table::{DistLinkTable, DistLocalMonitorTable, DistMonitorTable};
+pub use dist_out_queue::{DEFAULT_DIST_BUF_BUSY_LIMIT, DistOutQueue, DistOutQueueShared};
 pub use error::DistError;
 pub use local_identity::LocalNodeIdentity;
 pub use router::{

@@ -21,8 +21,8 @@ use dreamvm_term::{AtomIndex, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
 
 use super::helpers::{
-    apply_nodedown_to_table, apply_nodeup_to_subscribers, collect_list_terms,
-    forward_node_event_to_net_kernel, term_to_exit_reason_sched,
+    apply_nodedown_to_table, apply_nodeup_to_subscribers, build_busy_port_monitor_msg,
+    collect_list_terms, forward_node_event_to_net_kernel, term_to_exit_reason_sched,
 };
 use crate::{NoprocReply, Priority, Scheduler, Task};
 
@@ -3300,6 +3300,51 @@ impl Scheduler {
 
                     if self.table.deliver_external(&key, msg) {
                         self.pool.wake(key);
+                    }
+                }
+
+                DistEvent::BusyDistPort { sus_pid, dist_port } => {
+                    // busy_dist_port system_monitor hook (busy_port chunk 4-5).
+                    // A local process that drove a peer's outbound distribution
+                    // queue over `+zdbbl` (recorded by
+                    // `PeerConnection::take_busy_dist_suspends`) gets a
+                    // `{monitor, SusPid, busy_dist_port, DistPort}` delivered to
+                    // the `system_monitor` process -- the distribution-send
+                    // analogue of the local-port `busy_port` drain in `run_one`.
+                    //
+                    // Gated on `system_monitor` actually having the
+                    // `busy_dist_port` flag (OTP's
+                    // `erts_system_monitor_busy_dist_port_cnt` guard); otherwise
+                    // the event is discarded. OTP: `dist.c:3746`
+                    // `monitor_busy_dist_port(ctx->c_p, cid)` ->
+                    // `erl_trace.c:1942` `monitor_generic(p, am_busy_dist_port,
+                    // spec)` -> `TUPLE4(am_monitor, p->id, am_busy_dist_port, cid)`.
+                    let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+                    if snap.busy_dist_port
+                        && let Some(mon_pid) = snap.pid.as_ref()
+                    {
+                        let mon_pid = mon_pid.clone();
+                        let port_term = Term::port(dist_port);
+                        let msg = build_busy_port_monitor_msg(
+                            sus_pid.inner(),
+                            port_term,
+                            true,
+                            &self.env.atom_table,
+                        );
+                        self.table.send(&mon_pid, msg);
+                        // Wake the monitor if it was parked on receive (the same
+                        // park/unpark contract as the busy_port drain).
+                        if self
+                            .table
+                            .get(&mon_pid)
+                            .map(|p| p.wake_eligible())
+                            .unwrap_or(false)
+                        {
+                            if let Some(proc) = self.table.get_mut(&mon_pid) {
+                                proc.status = ProcessStatus::Runnable;
+                            }
+                            self.pool.wake(mon_pid);
+                        }
                     }
                 }
             }
