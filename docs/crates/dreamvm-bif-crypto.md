@@ -657,13 +657,15 @@ keygen / encapsulate / decapsulate path).
   sha3_256, sha3_384, sha3_512, ripemd160, sm3, md5, md4, blake2b, blake2s. All
   backed (md4 KAT-pinned in the oracle; OTP-identical, RFC 1320).
 - `macs`: hmac, cmac, poly1305. All backed.
-- `ciphers`: the wired set -- AES-CBC/CTR/ECB (each in 128/192/256 plus the
-  key-length aliases), the standalone `chacha20` stream cipher, AES-GCM, and
-  ChaCha20-Poly1305 (18 atoms total). Every advertised atom is backed by a real
-  `crypto_one_time` / `crypto_one_time_aead` path -- no false claim. (DREAM
-  advertises *fewer* ciphers than OTP, which is the OTP-conservative convention;
-  CCM, CFB/OFB, blowfish, DES, RC2/RC4, SM4 are honest gaps -- absent, never
-  claimed-but-wrong.)
+- `ciphers`: the wired set -- AES-CBC/CTR/ECB/CFB8/CFB128/OFB (each in
+  128/192/256 plus the key-length aliases), the standalone `chacha20` stream
+  cipher, AES-GCM, AES-CCM, ChaCha20-Poly1305, and `des_ede3_cbc` (35 atoms
+  total). Every advertised atom is backed by a real `crypto_one_time` /
+  `crypto_one_time_aead` path -- no false claim, all OTP-differential KAT-pinned
+  (`tests/cipher_mode_kat.rs`). (DREAM still advertises *fewer* ciphers than OTP,
+  the OTP-conservative convention; the remaining legacy ciphers -- single-DES,
+  `des_ede3_cfb`, blowfish, RC2, RC4, SM4 -- are honest gaps, absent and never
+  claimed-but-wrong. See the deferred note for the engineering reason.)
 - `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) +
   eddsa (Ed25519, backed by `crypto:generate_key(eddsa, ed25519)` +
   `crypto:sign/verify(eddsa, none, ...)`) + ecdh (backed by
@@ -844,9 +846,15 @@ with the crate (ADR 0005).
   `{padding, none}` / `{padding, undefined}`. Engineering reason: no v0.6
   consumer relies on cipher padding; the OpenSSL-style block buffering is the
   forcing function for the full implementation. Promote when a consumer needs it.
-- **AES-CCM AEAD mode.** Advertised in old `supports` stub; removed from v0.6
-  `cipher_atoms()`. Engineering reason: OTP consumers that need CCM are niche
-  (IoT/DTLS); no acceptance test requires it. Add when a consumer appears.
+- **AES-CCM AEAD mode -- IMPLEMENTED.** `crypto_one_time_aead/{6,7}` for
+  `aes_128_ccm`/`aes_192_ccm`/`aes_256_ccm` (+ the `aes_ccm` key-length alias),
+  hand-rolled per NIST SP 800-38C (`cipher.rs::ccm_op`: CBC-MAC + CTR over the
+  `aes` block cipher, so no `ccm` crate dep is pulled). Variable tag length
+  (even 4..=16) and nonce length 7..=13 (L 2..=8, default L=3 for a 12-byte
+  nonce). Advertised in `crypto:supports(ciphers)`; a bad tag on decrypt returns
+  the atom `error` as a value (the AEAD convention). KAT-pinned byte-for-byte vs
+  OTP 29.0.1 in `tests/cipher_mode_kat.rs` (aes_128/256_ccm encrypt + tag,
+  8-byte-tag, decrypt round-trip, bad-tag rejection).
 - **ECDSA/ECDH over brainpool and binary (`sect*`/`c2*`) curves.**
   Engineering reason: `backend-impossible-in-pure-Rust`. The RustCrypto
   `bp256`/`bp384` brainpool crates ship `wip-arithmetic-do-not-use` field
