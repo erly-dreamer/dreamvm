@@ -233,6 +233,13 @@ static SIEVE_BEAM: &[u8] = include_bytes!("../fixtures/sieve.beam");
 static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
 /// Native records (OTP 29 typed records). Source: sources/native_records.erl.
 static NATIVE_RECORDS_BEAM: &[u8] = include_bytes!("../fixtures/native_records.beam");
+/// Coverage-instrumented module as produced by `cover:compile_beam/1` (OTP 27+
+/// native coverage: `executable_line` opcode markers). NOT a plain-erlc
+/// fixture -- regenerate via fixtures/cover_gen/gen_cover_fixtures.escript.
+static COVER_COMPILED_BEAM: &[u8] = include_bytes!("../fixtures/cover_compiled.beam");
+/// Same module compiled with `+beam_debug_info` (`debug_line` opcode markers
+/// for the line-level debugger). Companion to cover_compiled; same generator.
+static DEBUG_LINE_COMPILED_BEAM: &[u8] = include_bytes!("../fixtures/debug_line_compiled.beam");
 // JIT Shape-1 recursion-unwind validation fixtures (non-tail self-recursion).
 static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
 static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
@@ -1760,6 +1767,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
         "native_records" => NATIVE_RECORDS_BEAM,
+        // Coverage-instrumentation opcode fixtures (executable_line / debug_line).
+        "cover_compiled" => COVER_COMPILED_BEAM,
+        "debug_line_compiled" => DEBUG_LINE_COMPILED_BEAM,
         // JIT Shape-1 recursion-unwind validation fixtures.
         "rec_raise" => REC_RAISE_BEAM,
         "rec_hold" => REC_HOLD_BEAM,
@@ -2302,6 +2312,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "compiled_magic_ref_test",
         "cons_ops_test",
         "conv_bif_oracle",
+        "cover_compiled",
         "cprof_driver",
         "cross_module_ho_fun_callee",
         "cross_module_ho_fun_caller",
@@ -2311,6 +2322,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "ct_util_probe",
         "dbg_tpl_empty_ms",
         "dbg_trace_smoke",
+        "debug_line_compiled",
         "deep_SUITE",
         "dets_probe",
         "dreamvm_rolling_sentinel",

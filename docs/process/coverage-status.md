@@ -44,7 +44,26 @@ exports none). The per-module `## Stdlib BIFs` residuals track separately below.
 All opcodes a STANDARD OTP 29 `erlc` emits are covered. Remaining unsupported:
 
 - `set_tuple_element/3` -- pre-OTP-29 `.beam` only; zero impact on OTP-29 code.
-- `executable_line/2`, `debug_line/4` -- coverage-instrumentation only.
+
+`executable_line/2` (opcode 183) and `debug_line/4` (opcode 184) -- the
+coverage / line-debugger instrumentation markers -- now LOAD and RUN.
+`cover:compile_beam/1` (OTP 27+ native coverage) rewrites a module with one
+`executable_line` per executable source line; `+beam_debug_info` emits
+`debug_line`. DREAM lowers both to nothing, mirroring OTP's non-JIT emulator
+(`emu/ops.tab` deletes them at load time unless a coverage / line-breakpoint
+mode is active). The ordinary `line` markers are retained for stack traces, so
+dropping the instrumentation markers is behaviourally invisible: a
+cover-compiled module computes byte-identical results. Validated by
+`crates/dreamvm-interp/tests/cover_compiled.rs` against real
+`cover:compile_beam` / `+beam_debug_info` fixtures (OTP 29.0.1).
+
+Coverage COLLECTION is a separate, unimplemented substrate: the per-line
+counter bump that fires when a module is loaded in a coverage mode, plus the
+`code:get_coverage/2` / `code:set_coverage_mode/1` retrieval surface. DREAM
+runs the instrumented code but gathers no coverage numbers, so
+`cover:analyse/*` against a DREAM node would return empty/zero counts. That is
+a distinct gap (native-coverage runtime), tracked separately from the
+load+run parity closed here.
 
 **Native records (OTP 29 typed records, opcodes 186-191) -- IMPLEMENTED for the
 interpreter path.** `-record #name{...}` / `-export_record([...])` modules now

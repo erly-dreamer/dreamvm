@@ -549,6 +549,32 @@ fn lower_instruction_into(
         }
 
         // ------------------------------------------------------------------
+        // executable_line/2, debug_line/4 -- coverage / line-debugger markers.
+        //
+        // `cover:compile_beam/1` (OTP 27+ native coverage) instruments a module
+        // with one `executable_line Location Index` per executable source line;
+        // `+beam_debug_info` emits `debug_line Kind Location Index Live` for the
+        // line-level debugger. Both are pure instrumentation markers: OTP's
+        // non-JIT emulator DELETES them at load time (`emu/ops.tab`:
+        // `executable_line _Id _Line => _` and `debug_line ... => _`) unless a
+        // coverage / line-breakpoint mode is active. The interpreter still
+        // carries the ordinary `line` markers for stack traces, so dropping
+        // these changes nothing observable -- the instrumented module computes
+        // identical results.
+        //
+        // DREAM has no coverage-collection substrate (the per-line counter bump
+        // + `code:get_coverage/2` retrieval), so we mirror the un-instrumented
+        // emulator and delete the markers: the module LOADS and RUNS, coverage
+        // COLLECTION is a separate, unimplemented concern.
+        //
+        // OTP source: `lib/compiler/src/genop.tab` opcodes 183/184;
+        // `erts/emulator/beam/emu/ops.tab`.
+        // ------------------------------------------------------------------
+        "executable_line" | "debug_line" => {
+            // Emit nothing -- line-marker no-op (matches the emulator).
+        }
+
+        // ------------------------------------------------------------------
         // func_info/3
         // ------------------------------------------------------------------
         "func_info" => {

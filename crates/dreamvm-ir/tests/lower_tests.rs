@@ -902,11 +902,13 @@ fn unsupported_opcode_produces_unsupported_error() {
     let table = make_table();
     let lowerer = make_lowerer(&table);
 
-    // `executable_line` (opcode 183, arity 2) is a source-location hint that
-    // DREAM does not implement at v0.4 and has no reason to.  It reliably
-    // produces UnsupportedOpcode regardless of which A-chunk is in progress.
-    // (make_fun3 was previously used here but became a supported A1c opcode;
-    // bs_start_match4 was used next but became a supported A1d opcode.)
+    // `set_tuple_element` (opcode 67, arity 3) is a pre-OTP-29 destructive
+    // tuple mutation that DREAM does not implement (zero impact on OTP-29 code;
+    // see docs/process/coverage-status.md). It reliably produces
+    // UnsupportedOpcode regardless of which A-chunk is in progress.
+    // (make_fun3 / bs_start_match4 / executable_line were used here previously
+    // but each became a supported opcode -- executable_line now lowers to a
+    // line-marker no-op for cover-compiled modules.)
     let module = one_function_module(
         "m",
         "f",
@@ -924,8 +926,12 @@ fn unsupported_opcode_produces_unsupported_error() {
             ),
             instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
             instr(
-                opcode("executable_line", 183, 2),
-                vec![DisasmOperand::U(0), DisasmOperand::U(0)],
+                opcode("set_tuple_element", 67, 3),
+                vec![
+                    DisasmOperand::XReg(0),
+                    DisasmOperand::XReg(1),
+                    DisasmOperand::U(0),
+                ],
             ),
             instr(opcode("return", 19, 0), vec![]),
         ],
