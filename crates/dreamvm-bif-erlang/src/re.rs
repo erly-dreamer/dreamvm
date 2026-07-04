@@ -29,12 +29,21 @@
 //!   `\g{N}`, `\g{-N}` -> `fancy-regex`'s `\k<...>` / `\N`
 //!   (`translate_backrefs`); `\g<name>` subroutine calls and `(?P=name)`
 //!   already round-trip.
-//! - **PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_*`) are
-//!   accepted and discarded** because they have no `fancy-regex` equivalent.
-//!   A `tracing::warn!` fires once per option encounter. `dupnames` in
-//!   particular cannot be faithfully supported (`fancy-regex` stores named
-//!   groups in a map, so a duplicate name silently shadows); a pattern that
-//!   genuinely depends on a duplicate group name diverges from OTP.
+//! - **`\R` (any-newline) is native and matches OTP's default `bsr_unicode`**
+//!   set (CR, LF, CRLF, VT, FF, NEL, LS, PS) with no rewrite. `bsr_anycrlf`
+//!   restricts it to CR/LF/CRLF via a pattern rewrite to `(?>\r\n|[\r\n])`
+//!   (`translate_bsr_anycrlf`); `bsr_unicode` is the default.
+//! - **Bare `$` and `\Z` follow PCRE2's default end-anchor semantics** ("end of
+//!   subject, or immediately before a single trailing newline"). `fancy-regex`'s
+//!   non-multiline `$` is `\z` (absolute end) and it has no `\Z`, so DREAM
+//!   rewrites both to the zero-width lookahead `(?=\n?\z)`
+//!   (`translate_dollar_anchors`). `dollar_endonly` restricts `$` to the
+//!   absolute end (the rewrite is suppressed); `multiline` line-anchoring is
+//!   untouched.
+//! - **`dupnames` is PCRE2-only and accepted-and-discarded** (a `tracing::warn!`
+//!   fires): `fancy-regex` stores named groups in a map, so a duplicate name
+//!   silently shadows; a pattern that genuinely depends on a duplicate group
+//!   name diverges from OTP.
 //! - **PCRE character-class quirk `[` inside a class is translated.**
 //!   PCRE treats `[` as always literal inside a class; `fancy-regex`
 //!   (via the `regex` crate) reads `[[` as a nested set and rejects it.
@@ -54,9 +63,20 @@
 //!
 //! `fancy-regex` covers most PCRE constructs OTP code exercises (lookaround,
 //! backreferences, named groups, conditionals, atomic groups, possessive
-//! quantifiers, `\K`, POSIX classes, `\p{...}`, inline flags, comments -- all
-//! verified against OTP 29.0.1 in `tests/oracles/re_oracle.toml`). The two
-//! constructs it cannot do honestly:
+//! quantifiers, `\K`, `\R`, POSIX classes, `\p{...}`, inline flags, comments --
+//! all verified against OTP 29.0.1 in `tests/oracles/re_oracle.toml`). The
+//! constructs it cannot do honestly (raised loud, never a silent mismatch;
+//! tracked for the future feature-gated libpcre2 backend):
+//!
+//! - **`\X` (extended grapheme cluster)** -- needs the full UAX #29 segmentation
+//!   algorithm (base + combining marks, ZWJ emoji, regional indicators, Hangul),
+//!   which no pure-Rust regex engine expresses as a match construct. A partial
+//!   base+marks approximation would silently diverge on emoji/RI/Hangul, so `\X`
+//!   stays a `fancy-regex` parse error surfaced as `{error, _}` / `badarg`.
+//! - **`{newline, cr}` and `{newline, any}`** -- see the `{newline, Type}` note.
+//! - **PCRE2 recursion `(?R)`/`(?0)` and subroutine/DEFINE calls** -- below.
+//!
+//! The two whole-pattern constructs it cannot do honestly:
 //!
 //! - **Whole-pattern recursion `(?R)` / `(?0)` raises an HONEST compile
 //!   error** (`reject_unsupported_pcre`). `fancy-regex` PARSES `(?R)` but does
@@ -125,10 +145,12 @@
 //! | `{newline, cr}`       | HONEST `notsup` -- no CR-only mode in the engine     |
 //! | `{newline, any}`      | HONEST `notsup` -- no Unicode line-sep mode          |
 //! | `dupnames`            | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `dollar_endonly`      | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `bsr_anycrlf`         | PCRE2-only -- accepted, discarded, tracing warn      |
-//! | `bsr_unicode`         | PCRE2-only -- accepted, discarded, tracing warn      |
+//! | `dollar_endonly`      | suppress the default `$` before-final-newline rewrite|
+//! | `bsr_anycrlf`         | rewrite `\R` -> `(?>\r\n|[\r\n])` (CR/LF/CRLF only)  |
+//! | `bsr_unicode`         | default -- `\R` = full Unicode newline set (no-op)   |
 //! | `ucp`                 | widen `\w`/`\d`/`\s` to Unicode (else ASCII-only)    |
+//! | `\R` (in pattern)     | native `fancy-regex` any-newline; BSR-mode aware     |
+//! | `$` / `\Z`            | rewrite to `(?=\n?\z)` (end-or-before-final-newline) |
 //!
 //! ## `{newline, Type}` option
 //!
@@ -537,8 +559,9 @@ pub fn bif_re_compile_1(pattern: Term) -> Result<Term, Exception> {
 /// - `firstline` -- prepend `(?<![\s\S]*\n)` so the match must start before
 ///   the first newline (the matched text may continue past it).
 ///
-/// PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_anycrlf`,
-/// `bsr_unicode`, `ucp`) are accepted and discarded with a `tracing::warn!`.
+/// `bsr_anycrlf`/`bsr_unicode` (control `\R`), `dollar_endonly` (restrict `$`),
+/// and `ucp` (widen `\w`/`\d`/`\s`) are honoured. `dupnames` is the only
+/// accepted-and-discarded option (a `tracing::warn!` fires).
 ///
 /// Unrecognised options raise `error:badarg` (OTP's C BIF rejects them).
 #[dreamvm_bif_macro::bif(module = "re", name = "compile", arity = 2, cost = 10)]
@@ -608,6 +631,26 @@ impl NewlineConvention {
     }
 }
 
+/// `\R` (`BSR`) convention -- what the `\R` any-newline escape matches.
+///
+/// PCRE2 controls this independently of the `{newline, Type}` convention, via
+/// the `bsr_anycrlf` / `bsr_unicode` compile options (`erl_bif_re.c`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum BsrMode {
+    /// PCRE2 default (`BSR_UNICODE`): `\R` matches CR, LF, the CRLF pair, plus
+    /// VT, FF, NEL, and (in Unicode mode) LS/PS. This is exactly what
+    /// `fancy-regex`'s native `\R` (`Expr::GeneralNewline`) matches, so no
+    /// pattern rewrite is needed -- the escape passes through unchanged.
+    #[default]
+    Unicode,
+    /// `bsr_anycrlf`: `\R` is restricted to CR, LF, and the CRLF pair only
+    /// (VT/FF/NEL/LS/PS are excluded). The engine has no per-`\R` BSR flag, so
+    /// DREAM rewrites each `\R` to the atomic group `(?>\r\n|[\r\n])`
+    /// (`translate_bsr_anycrlf`) -- the CRLF-first ordering matches PCRE2's
+    /// atomic `\R` (a `\r\n` pair is never split into two matches).
+    AnyCrLf,
+}
+
 /// Flags derived from `re:compile/2` options.  Builder-level flags map
 /// directly onto `RegexBuilder` setters; pattern-prefix flags require a
 /// source rewrite before building.
@@ -634,6 +677,16 @@ struct CompileFlags {
     firstline: bool,       // prepend `(?<![\s\S]*\n)` (start before first \n)
     /// `{newline, Type}` convention. Default is `Lf` (the OTP default).
     newline: NewlineConvention,
+    /// `\R` (`BSR`) convention. Default is `Unicode` (the OTP default); set to
+    /// `AnyCrLf` by the `bsr_anycrlf` option.
+    bsr: BsrMode,
+    /// `dollar_endonly` -- restrict bare `$` to the absolute end of the subject
+    /// (no match before a trailing newline). Ignored under `multiline`, exactly
+    /// like PCRE2. DREAM's engine already anchors non-multiline `$` at the
+    /// absolute end (`\z`), so this flag is honoured by SUPPRESSING the default
+    /// `$` -> "end or before a final newline" rewrite (see
+    /// [`translate_dollar_anchors`]).
+    dollar_endonly: bool,
     /// `export` -- return an exportable `{re_exported_pattern, ...}` tuple
     /// instead of a plain `mp()` resource. Elixir's `Regex.__escape__/1`
     /// (`lib/elixir/lib/regex.ex`) calls `:re.compile(source, [:export | opts])`
@@ -647,11 +700,11 @@ struct CompileFlags {
 /// Returns `None` if an unrecognised option is encountered (caller raises
 /// `error:badarg`, matching OTP's C BIF).
 ///
-/// PCRE2-only options (`dupnames`, `dollar_endonly`, `bsr_anycrlf`,
-/// `bsr_unicode`, `ucp`) are accepted and silently discarded after a
-/// `tracing::warn!`.  They cannot be expressed in the `regex` crate and
-/// would change the compile result only in multi-tenant / unusual-newline
-/// scenarios that DREAM does not support at v0.6.
+/// `bsr_anycrlf` / `bsr_unicode` (control `\R`), `dollar_endonly` (restrict
+/// `$`), and `ucp` (widen `\w`/`\d`/`\s`) are honoured via pattern rewrites /
+/// builder flags. `dupnames` is the only accepted-and-discarded option (a
+/// `tracing::warn!` fires); it cannot be faithfully expressed because
+/// `fancy-regex` stores named groups in a map.
 ///
 /// OTP source: `erts/emulator/beam/erl_bif_re.c`, lines 446-532 (OTP 29).
 fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
@@ -673,29 +726,24 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
                         "anchored" => f.anchored = true,
                         "no_auto_capture" => f.no_auto_capture = true,
                         "firstline" => f.firstline = true,
-                        // PCRE2-only -- accepted, discarded.
+                        // `bsr_anycrlf` / `bsr_unicode` -- control what `\R`
+                        // matches. `bsr_unicode` is the default (and exactly
+                        // `fancy-regex`'s native `\R`); `bsr_anycrlf` restricts
+                        // `\R` to CR/LF/CRLF via a pattern rewrite. Honoured, not
+                        // discarded.
+                        "bsr_anycrlf" => f.bsr = BsrMode::AnyCrLf,
+                        "bsr_unicode" => f.bsr = BsrMode::Unicode,
+                        // `dollar_endonly` -- restrict `$` to the absolute end.
+                        // Honoured in `build_regex_with_flags` (suppresses the
+                        // default before-trailing-newline `$` rewrite).
+                        "dollar_endonly" => f.dollar_endonly = true,
+                        // PCRE2-only -- accepted, discarded. `dupnames` cannot be
+                        // faithfully expressed: `fancy-regex` stores named groups
+                        // in a map, so a duplicate name silently shadows.
                         "dupnames" => {
                             tracing::warn!(
                                 "re:compile option `dupnames` is PCRE2-only and \
                                  has no effect in DREAM (regex crate is RE2-style)"
-                            );
-                        }
-                        "dollar_endonly" => {
-                            tracing::warn!(
-                                "re:compile option `dollar_endonly` is PCRE2-only \
-                                 and has no effect in DREAM"
-                            );
-                        }
-                        "bsr_anycrlf" => {
-                            tracing::warn!(
-                                "re:compile option `bsr_anycrlf` is PCRE2-only \
-                                 and has no effect in DREAM"
-                            );
-                        }
-                        "bsr_unicode" => {
-                            tracing::warn!(
-                                "re:compile option `bsr_unicode` is PCRE2-only \
-                                 and has no effect in DREAM"
                             );
                         }
                         // `ucp` widens `\w`/`\d`/`\s` to Unicode-property
@@ -1383,6 +1431,144 @@ fn reject_unsupported_pcre(pat: &str) -> Result<(), RegexError> {
 /// OTP compiles a string pattern inside `re:run/replace/split` with the
 /// compile options present in the same options list (erl_bif_re.c run path),
 /// so the run-side Path B must honour them rather than compiling flag-free.
+/// Rewrite each `\R` (any-newline) escape to the `bsr_anycrlf`-restricted form
+/// `(?>\r\n|[\r\n])`: CR, LF, and the CRLF pair only (never VT/FF/NEL/LS/PS).
+///
+/// `fancy-regex`'s native `\R` matches the full Unicode newline set (PCRE2's
+/// default `BSR_UNICODE`), so this pass only runs when `bsr_anycrlf` was
+/// requested. The atomic group `(?>...)` with the CRLF alternative FIRST
+/// mirrors PCRE2's atomic `\R`: once `\r\n` is consumed it is never split into
+/// `\r` + `\n` on backtracking (probed OTP 29.0.1:
+/// `re:run("\r\n","\\R",[bsr_anycrlf,{capture,all,index}])` -> `{match,[{0,2}]}`).
+///
+/// `\R` outside a character class is the only valid PCRE placement; an interior
+/// `\R` (invalid in PCRE) is passed through untouched.
+fn translate_bsr_anycrlf(pat: &str) -> String {
+    let bytes = pat.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    let mut i = 0;
+    let mut in_class = false;
+    let copy_char = |i: usize, out: &mut String| -> usize {
+        let ch = pat[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        ch.len_utf8()
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'R' && !in_class {
+                out.push_str("(?>\\r\\n|[\\r\\n])");
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            i += copy_char(i, &mut out);
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        }
+        i += copy_char(i, &mut out);
+    }
+    out
+}
+
+/// Does the pattern contain an inline flag group that toggles multiline (`m`)?
+///
+/// Scans for an unescaped `(?` outside a character class followed by an
+/// option-letter run (`[imsxU-]`); a run containing `m` means the pattern
+/// self-toggles multiline, so the caller cannot know statically whether a given
+/// `$` is line-anchored. Used to conservatively suppress the default-`$`
+/// rewrite in that (rare) case, preserving the engine's behaviour rather than
+/// risking a wrong anchor.
+fn has_inline_multiline_toggle(pat: &str) -> bool {
+    let bytes = pat.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        } else if b == b'(' && !in_class && bytes.get(i + 1) == Some(&b'?') {
+            let mut j = i + 2;
+            while let Some(&c) = bytes.get(j) {
+                match c {
+                    b'm' => return true,
+                    b'i' | b's' | b'x' | b'U' | b'-' => j += 1,
+                    _ => break,
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Rewrite the end-anchors `$` and `\Z` to PCRE2's default "end of subject, or
+/// immediately before a single trailing newline" semantics, which `fancy-regex`
+/// does not provide (its non-multiline `$` is `\z`, the absolute end only; it
+/// has no `\Z` at all). The faithful form is the zero-width lookahead
+/// `(?=\n?\z)` (probed OTP 29.0.1: `re:run("a\n","a$")` -> `{match,[{0,1}]}`;
+/// `re:run("a\n\n","a$")` -> `nomatch`; `re:run("a","a$")` -> `{match,[{0,1}]}`).
+///
+/// - `rewrite_dollar` rewrites bare `$`. The caller sets it only for the `lf`
+///   convention with `multiline` off, `dollar_endonly` off, and no inline `m`
+///   toggle -- the cases where a non-multiline `$` is unambiguously the default
+///   end-anchor. With `dollar_endonly` the engine's `\z` is already correct, so
+///   `$` is left untouched.
+/// - `rewrite_bigz` rewrites `\Z` (independent of multiline in PCRE). Set for
+///   the `lf` convention; otherwise `\Z` stays a `fancy-regex` parse error (an
+///   honest bounded gap, never a silent mismatch).
+///
+/// `$`/`\Z` inside a character class or backslash-escaped (`\$`) are literal and
+/// left untouched.
+fn translate_dollar_anchors(pat: &str, rewrite_dollar: bool, rewrite_bigz: bool) -> String {
+    const END: &str = "(?=\\n?\\z)";
+    let bytes = pat.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8);
+    let mut i = 0;
+    let mut in_class = false;
+    let copy_char = |i: usize, out: &mut String| -> usize {
+        let ch = pat[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        ch.len_utf8()
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'Z' && rewrite_bigz && !in_class {
+                out.push_str(END);
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            i += 1;
+            i += copy_char(i, &mut out);
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        } else if b == b'$' && rewrite_dollar && !in_class {
+            out.push_str(END);
+            i += 1;
+            continue;
+        }
+        i += copy_char(i, &mut out);
+    }
+    out
+}
+
 fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Regex, RegexError> {
     // `\Q...\E` quotation blocks are expanded first so later passes never
     // misread the quoted literal text as metaconstructs. OTP/PCRE support
@@ -1450,7 +1636,26 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     if !flags.ucp {
         pat = translate_ascii_classes(&pat);
     }
-    let pat = translate_pcre_quirks(&pat);
+    let mut pat = translate_pcre_quirks(&pat);
+    // `\R` (any-newline): `fancy-regex`'s native `\R` is PCRE2's default
+    // `bsr_unicode` set exactly, so only `bsr_anycrlf` needs a rewrite.
+    if flags.bsr == BsrMode::AnyCrLf {
+        pat = translate_bsr_anycrlf(&pat);
+    }
+    // End-anchors `$` / `\Z`: give bare `$` PCRE2's default "end or before a
+    // final newline" meaning (the engine's non-multiline `$` is `\z`), and add
+    // `\Z` support (the engine has none). Only under the `lf` convention; the
+    // bare-`$` rewrite is suppressed under `multiline`, `dollar_endonly`, or an
+    // inline `m` toggle -- the cases where `\z` is already correct or the anchor
+    // is ambiguous. See [`translate_dollar_anchors`].
+    let newline_is_lf = flags.newline == NewlineConvention::Lf;
+    let rewrite_dollar = newline_is_lf
+        && !flags.multi_line
+        && !flags.dollar_endonly
+        && !has_inline_multiline_toggle(&pat);
+    if newline_is_lf {
+        pat = translate_dollar_anchors(&pat, rewrite_dollar, newline_is_lf);
+    }
     // Honest-error for unsupported newline conventions. `cr` and `any` have
     // no engine equivalent; using the `lf` default would silently diverge,
     // which is worse than an honest error. Return `Unsupported` so:
@@ -1514,6 +1719,9 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
                         "no_auto_capture" => f.no_auto_capture = true,
                         "firstline" => f.firstline = true,
                         "ucp" => f.ucp = true,
+                        "bsr_anycrlf" => f.bsr = BsrMode::AnyCrLf,
+                        "bsr_unicode" => f.bsr = BsrMode::Unicode,
+                        "dollar_endonly" => f.dollar_endonly = true,
                         _ => {}
                     },
                     ReprView::Tuple(elems) if elems.len() == 2 => {

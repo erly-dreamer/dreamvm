@@ -61,11 +61,26 @@
 //! `re:replace` REPLACEMENT (OTP crashes there; DREAM does not). They are
 //! asserted at their DREAM-defined values below with an OTP-evidence comment.
 //!
-//! Engine-limitation residue (filed in `docs/process/backlog.md`, NOT fixed):
-//! `{newline, cr|any}` (honest notsup; `lf`, `anycrlf`, `crlf`-approx are
-//! now implemented); and PCRE2 compile-error MESSAGE wording / exact byte
-//! positions (the `{error, {Charlist, Pos}}` SHAPE matches, but a non-PCRE2
-//! engine cannot reproduce PCRE2's exact strings).
+//! A pure-Rust closure sweep (w17) then closed more residue against OTP 29.0.1
+//! (each has a `#[test]` in the "Pure-Rust PCRE2-residue closures" block below):
+//!
+//! 12. `\R` (any-newline) is native in fancy-regex and matches OTP's default
+//!     `bsr_unicode` set exactly (the prior "notsup" label was stale).
+//! 13. `bsr_anycrlf`/`bsr_unicode` were discarded; now honoured (`bsr_anycrlf`
+//!     rewrites `\R` -> `(?>\r\n|[\r\n])`).
+//! 14. Default `$` and `\Z` were `\z` (absolute end) but OTP matches before a
+//!     single trailing newline too; rewritten to `(?=\n?\z)`. Closed a common
+//!     `Foo$` on `"Foo\n"` divergence.
+//! 15. `dollar_endonly` was discarded; now honoured (suppresses the #14 rewrite).
+//!
+//! Engine-limitation residue (filed in `docs/process/backlog.md` #95, NOT
+//! fixed -- the genuinely-C-only libpcre2 remainder): PCRE2 recursion `(?R)` /
+//! DEFINE / subroutine calls; `\X` grapheme clusters (honest `{error,_}`/badarg,
+//! never a silent mismatch); `{newline, cr|any}` (honest notsup; `lf`/`anycrlf`
+//! exact, `crlf`-approx); `dupnames` (accepted-and-discarded); and PCRE2
+//! compile-error MESSAGE wording / exact byte positions (the `{error, {Charlist,
+//! Pos}}` SHAPE matches, but a non-PCRE2 engine cannot reproduce PCRE2's exact
+//! strings).
 
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_error::NativeOutcome;
@@ -2261,4 +2276,294 @@ fn rehydrated_pattern_with_dropped_program_is_badarg() {
             panic!("rehydrated MP with a dropped program must raise badarg, got {term:?}")
         }
     }
+}
+
+// ===========================================================================
+// Pure-Rust PCRE2-residue closures (w17): `\R` BSR modes, default `$` /
+// `\Z` end-anchor semantics, and `dollar_endonly`. Every expected value below
+// was probed directly against OTP 29.0.1 (PCRE2) via `escript`. See the
+// `re.rs` module docs for the engine mapping and the honest-error boundary.
+// ===========================================================================
+
+/// `\R` (any-newline) under the DEFAULT `bsr_unicode`: matches CR, LF, the CRLF
+/// pair, and the extra Unicode line breaks (VT, FF, NEL, LS, PS). `fancy-regex`
+/// supports `\R` natively as exactly this set, so DREAM matches OTP without a
+/// rewrite (the pre-w17 "notsup" label was stale).
+///
+/// OTP 29.0.1:
+///   re:run("a\r\nb","\\R",[{capture,all,index}]) -> {match,[{1,2}]}
+///   re:run("a\rb","\\R",...)  -> {match,[{1,1}]}
+///   re:run("a\nb","\\R",...)  -> {match,[{1,1}]}
+///   re:run("a\vb","\\R",...)  -> {match,[{1,1}]}   (VT is in the unicode set)
+///   re:run("a\fb","\\R",...)  -> {match,[{1,1}]}   (FF is in the unicode set)
+///   re:run("\r\n","\\R",...)  -> {match,[{0,2}]}   (atomic: never split)
+#[test]
+fn backslash_r_default_bsr_unicode() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+    let go = |subj: &[u8]| run(&t, binb(subj), bin("\\R"), list(vec![cap.clone()]));
+
+    assert_spans(go(b"a\r\nb"), "R_crlf", &[(1, 2)]);
+    assert_spans(go(b"a\rb"), "R_cr", &[(1, 1)]);
+    assert_spans(go(b"a\nb"), "R_lf", &[(1, 1)]);
+    assert_spans(go(b"a\x0bb"), "R_vt", &[(1, 1)]);
+    assert_spans(go(b"a\x0cb"), "R_ff", &[(1, 1)]);
+    assert_spans(go(b"\r\n"), "R_atomic_pair", &[(0, 2)]);
+    // Explicit bsr_unicode agrees with the default.
+    assert_spans(
+        run(
+            &t,
+            binb(b"a\x0bb"),
+            bin("\\R"),
+            list(vec![atom("bsr_unicode"), cap.clone()]),
+        ),
+        "R_bsr_unicode_vt",
+        &[(1, 1)],
+    );
+}
+
+/// `bsr_anycrlf` restricts `\R` to CR, LF, and the CRLF pair ONLY. The extra
+/// Unicode line breaks (VT/FF/NEL/LS/PS) no longer match. DREAM rewrites `\R`
+/// to the atomic group `(?>\r\n|[\r\n])`.
+///
+/// OTP 29.0.1:
+///   re:run("a\vb","\\R",[bsr_anycrlf,...])   -> nomatch      (VT excluded)
+///   re:run("a\r\nb","\\R",[bsr_anycrlf,...]) -> {match,[{1,2}]}
+///   re:run("a\rb","\\R",[bsr_anycrlf,...])   -> {match,[{1,1}]}
+///   re:run("a\nb","\\R",[bsr_anycrlf,...])   -> {match,[{1,1}]}
+///   re:split("a\r\nb\nc\rd","\\R",[bsr_anycrlf,{return,binary}]) -> [a,b,c,d]
+///   re:split("a\vb","\\R",[bsr_anycrlf,{return,binary}])         -> [<<"a\vb">>]
+#[test]
+fn backslash_r_bsr_anycrlf_restricts() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+    let go = |subj: &[u8]| {
+        run(
+            &t,
+            binb(subj),
+            bin("\\R"),
+            list(vec![atom("bsr_anycrlf"), cap.clone()]),
+        )
+    };
+
+    assert_nomatch(go(b"a\x0bb"), "anycrlf_R_vt_nomatch");
+    assert_nomatch(go(b"a\x0cb"), "anycrlf_R_ff_nomatch");
+    assert_spans(go(b"a\r\nb"), "anycrlf_R_crlf", &[(1, 2)]);
+    assert_spans(go(b"a\rb"), "anycrlf_R_cr", &[(1, 1)]);
+    assert_spans(go(b"a\nb"), "anycrlf_R_lf", &[(1, 1)]);
+
+    // Compiled-MP path carries the bsr rewrite too.
+    let mp_res = compile(&t, bin("\\R"), list(vec![atom("bsr_anycrlf")]));
+    let mp = match mp_res.view() {
+        ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "ok") => es[1].clone(),
+        _ => panic!("expected {{ok, MP}}, got {mp_res:?}"),
+    };
+    assert_nomatch(
+        run(&t, binb(b"a\x0bb"), mp, list(vec![cap.clone()])),
+        "anycrlf_R_compiled_vt_nomatch",
+    );
+
+    // re:split on any-newline, restricted to CR/LF/CRLF.
+    assert_split(
+        t_split(
+            &t,
+            "a\r\nb\nc\rd",
+            "\\R",
+            vec![atom("bsr_anycrlf"), ret("binary")],
+        ),
+        "anycrlf_R_split",
+        &[b"a", b"b", b"c", b"d"],
+    );
+    // A VT is not a separator under bsr_anycrlf, so the subject is intact.
+    assert_split(
+        t_split(
+            &t,
+            "a\x0bb",
+            "\\R",
+            vec![atom("bsr_anycrlf"), ret("binary")],
+        ),
+        "anycrlf_R_split_vt_kept",
+        &[b"a\x0bb"],
+    );
+}
+
+/// DEFAULT bare `$` (no `multiline`, no `dollar_endonly`) matches at the end of
+/// the subject OR immediately before a SINGLE trailing newline -- PCRE2's
+/// default (== Perl `\Z`). `fancy-regex`'s non-multiline `$` is `\z` (absolute
+/// end only), so DREAM rewrites `$` to the zero-width lookahead `(?=\n?\z)`.
+/// This closes a common-case BEAM-compat gap (`Foo$` on `"Foo\n"`).
+///
+/// OTP 29.0.1:
+///   re:run("a","a$")        -> {match,[{0,1}]}
+///   re:run("a\n","a$")      -> {match,[{0,1}]}   (before the final \n)
+///   re:run("a\n\n","a$")    -> nomatch           (only ONE trailing \n)
+///   re:run("a\nb","a$")     -> nomatch           (\n not at the end)
+///   re:run("a\r\n","a$")    -> nomatch           (lf convention: final is \n,
+///                                                 preceded by \r, not at a$'s end)
+///   re:run("hello\n","^hello$")   -> {match,[{0,5}]}
+///   re:run("hello\n\n","^hello$") -> nomatch
+///   re:run("a\n","(?s)a.$")       -> {match,[{0,2}]}  (dotall . eats \n)
+///   re:run("foo\nbar","\\w+$",[global]) -> {match,[[{4,3}]]}  (only trailing word)
+#[test]
+fn dollar_default_matches_before_trailing_newline() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+    let go = |subj: &[u8], pat: &str| run(&t, binb(subj), bin(pat), list(vec![cap.clone()]));
+
+    assert_spans(go(b"a", "a$"), "dollar_end", &[(0, 1)]);
+    assert_spans(go(b"a\n", "a$"), "dollar_before_final_nl", &[(0, 1)]);
+    assert_nomatch(go(b"a\n\n", "a$"), "dollar_two_trailing_nl");
+    assert_nomatch(go(b"a\nb", "a$"), "dollar_nl_not_at_end");
+    assert_nomatch(go(b"a\r\n", "a$"), "dollar_trailing_crlf_lf_conv");
+    assert_spans(
+        go(b"hello\n", "^hello$"),
+        "caret_dollar_before_nl",
+        &[(0, 5)],
+    );
+    assert_nomatch(go(b"hello\n\n", "^hello$"), "caret_dollar_two_nl");
+    assert_spans(go(b"a\n", "(?s)a.$"), "dollar_dotall", &[(0, 2)]);
+
+    // global: `$` still anchors only at the real end / before a final newline.
+    assert_global_spans(
+        run(
+            &t,
+            bin("foo\nbar"),
+            bin("\\w+$"),
+            list(vec![atom("global"), cap.clone()]),
+        ),
+        "dollar_global_word",
+        &[vec![(4, 3)]],
+    );
+}
+
+/// `\Z` (end of subject, or before a final newline -- independent of
+/// `multiline`). `fancy-regex` has no `\Z`; DREAM rewrites it to `(?=\n?\z)`.
+///
+/// OTP 29.0.1:
+///   re:run("a","a\\Z")     -> {match,[{0,1}]}
+///   re:run("a\n","a\\Z")   -> {match,[{0,1}]}
+///   re:run("a\n\n","a\\Z") -> nomatch
+#[test]
+fn backslash_bigz_end_anchor() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+    let go = |subj: &[u8]| run(&t, binb(subj), bin("a\\Z"), list(vec![cap.clone()]));
+
+    assert_spans(go(b"a"), "bigz_end", &[(0, 1)]);
+    assert_spans(go(b"a\n"), "bigz_before_final_nl", &[(0, 1)]);
+    assert_nomatch(go(b"a\n\n"), "bigz_two_trailing_nl");
+}
+
+/// `dollar_endonly` restricts bare `$` to the ABSOLUTE end (no match before a
+/// trailing newline). DREAM's engine `$` is `\z`, so the option is honoured by
+/// SUPPRESSING the default before-trailing-newline rewrite. Ignored under
+/// `multiline` (exactly like PCRE2 -- `$` still anchors per-line there).
+///
+/// OTP 29.0.1:
+///   re:run("a\n","a$",[dollar_endonly]) -> nomatch
+///   re:run("a","a$",[dollar_endonly])   -> {match,[{0,1}]}
+///   re:run("a\nb","(?m)a$",[dollar_endonly]) -> {match,[{0,1}]} (multiline wins)
+#[test]
+fn dollar_endonly_restricts_to_absolute_end() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+
+    assert_nomatch(
+        run(
+            &t,
+            bin("a\n"),
+            bin("a$"),
+            list(vec![atom("dollar_endonly"), cap.clone()]),
+        ),
+        "dollar_endonly_trailing_nl",
+    );
+    assert_spans(
+        run(
+            &t,
+            bin("a"),
+            bin("a$"),
+            list(vec![atom("dollar_endonly"), cap.clone()]),
+        ),
+        "dollar_endonly_at_end",
+        &[(0, 1)],
+    );
+    // multiline overrides dollar_endonly: `$` anchors before the interior \n.
+    assert_spans(
+        run(
+            &t,
+            bin("a\nb"),
+            bin("(?m)a$"),
+            list(vec![atom("dollar_endonly"), cap.clone()]),
+        ),
+        "dollar_endonly_multiline_wins",
+        &[(0, 1)],
+    );
+}
+
+/// Regression guard: `multiline` `$` still anchors at every interior newline
+/// (the default-`$` rewrite is suppressed under `multiline`), and the inline
+/// `(?m)` form behaves identically.
+///
+/// OTP 29.0.1:
+///   re:run("a\nb","a$",[multiline]) -> {match,[{0,1}]}
+///   re:run("a\nb","(?m)a$")         -> {match,[{0,1}]}
+///   re:run("x\nfoo\ny","(?m)^foo$") -> {match,[{2,3}]}
+#[test]
+fn dollar_multiline_unaffected() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+
+    assert_spans(
+        run(
+            &t,
+            bin("a\nb"),
+            bin("a$"),
+            list(vec![atom("multiline"), cap.clone()]),
+        ),
+        "multiline_flag_dollar",
+        &[(0, 1)],
+    );
+    assert_spans(
+        run(&t, bin("a\nb"), bin("(?m)a$"), list(vec![cap.clone()])),
+        "inline_m_dollar",
+        &[(0, 1)],
+    );
+    assert_spans(
+        run(
+            &t,
+            bin("x\nfoo\ny"),
+            bin("(?m)^foo$"),
+            list(vec![cap.clone()]),
+        ),
+        "inline_m_caret_dollar",
+        &[(2, 3)],
+    );
+}
+
+/// `$` is literal inside a character class and when backslash-escaped, so the
+/// end-anchor rewrite must leave those untouched.
+///
+/// OTP 29.0.1:
+///   re:run("a$b","a[$]b")  -> {match,[{0,3}]}
+///   re:run("a$b","a\\$b")  -> {match,[{0,3}]}
+///   re:run("ab","a[$]b")   -> nomatch
+#[test]
+fn dollar_literal_in_class_and_escaped_untouched() {
+    let t = BifTable::new();
+    let cap = capture(atom("all"), "index");
+
+    assert_spans(
+        run(&t, bin("a$b"), bin("a[$]b"), list(vec![cap.clone()])),
+        "dollar_in_class",
+        &[(0, 3)],
+    );
+    assert_spans(
+        run(&t, bin("a$b"), bin("a\\$b"), list(vec![cap.clone()])),
+        "dollar_escaped",
+        &[(0, 3)],
+    );
+    assert_nomatch(
+        run(&t, bin("ab"), bin("a[$]b"), list(vec![cap.clone()])),
+        "dollar_in_class_nomatch",
+    );
 }

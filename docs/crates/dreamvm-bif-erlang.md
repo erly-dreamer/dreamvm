@@ -1146,9 +1146,12 @@ Options weighed:
   would need a per-crate Cargo feature gate (default off) with
   criterion evidence of a >=20% win on a realistic workload. There is
   no such win to claim here: the fidelity gap option (a) leaves open
-  (e.g. PCRE2 recursion / DEFINE subroutines, `\R`/`\X`, possessive
-  edge cases) is not exercised by OTP stdlib, Elixir, or Phoenix. The
+  (PCRE2 recursion / DEFINE subroutines, `\X` grapheme clusters, and the
+  `{newline, cr|any}` conventions -- see the pure-Rust closure sweep
+  below) is not exercised by OTP stdlib, Elixir, or Phoenix. The
   ADR 0009 cost is real; the fidelity benefit is theoretical. Declined.
+  The genuinely-C-only remainder is the trigger list for the future
+  feature-gated libpcre2 backend (backlog #95).
 - **(c) hand-rolled hybrid** (keep `regex`, fall back to a second
   engine on PCRE-only constructs) -- this is what `fancy-regex` already
   *is*, done by maintainers who specialise in it. Re-implementing the
@@ -1180,6 +1183,44 @@ than a silent mismatch:
 - **Subroutine calls** (`(?1)`, `(?+1)`, `(?-1)`, `(?&name)`,
   `(?P>name)`) fail to compile in `fancy-regex` already, surfacing as
   `{error, _}` -- an honest bounded gap, not a silent-mismatch risk.
+
+**Pure-Rust residue closure (w17, probed OTP 29.0.1).** A sweep of the
+remaining PCRE2 residue closed the parts fancy-regex can express
+faithfully; the genuinely-C-only remainder is enumerated for backlog
+#95 (the feature-gated libpcre2 backend). Differential tests live in
+`tests/re_differential_sweep.rs`.
+
+CLOSED in pure Rust:
+- **`\R` (any-newline)** -- fancy-regex supports it natively as exactly
+  PCRE2's default `bsr_unicode` set (CR, LF, CRLF, VT, FF, NEL, LS, PS).
+  The prior "notsup" label was stale; `\R` works, no rewrite.
+- **`bsr_anycrlf` / `bsr_unicode`** -- honoured (previously discarded).
+  `bsr_anycrlf` rewrites `\R` -> `(?>\r\n|[\r\n])`; `bsr_unicode` is the
+  default.
+- **Default `$` / `\Z`** -- fancy-regex's non-multiline `$` is `\z`
+  (absolute end); OTP's default `$` also matches before a single trailing
+  newline (== Perl `\Z`), and OTP has `\Z`. DREAM now rewrites both to
+  `(?=\n?\z)`. This closed a real common-case gap (`Foo$` on `"Foo\n"`).
+- **`dollar_endonly`** -- honoured (previously discarded): suppresses the
+  default `$` rewrite so `$` binds to the absolute end. `multiline`
+  line-anchoring is unaffected (the rewrite is gated off there).
+
+Left for libpcre2 (#95), all HONEST failures today (never silent):
+- **`{newline, cr}` / `{newline, any}`** -- the engine has only `\n`-only
+  and crlf ({`\r`,`\n`}) line-terminator models; faithful cr / any /
+  strict-crlf requires a flag-aware `.`/`^`/`$` rewrite whose silent-
+  divergence risk (inline `(?m)`/`(?s)` toggles, `.` at pair boundaries)
+  outweighs the value for conventions no BEAM consumer exercises. `cr` and
+  `any` stay honest `notsup`; `crlf` stays the documented anycrlf-flag
+  approximation.
+- **`\X` (extended grapheme cluster)** -- needs full UAX #29 segmentation;
+  no pure-Rust regex engine expresses it as a match construct, and a
+  base+marks approximation would silently diverge on emoji/RI/Hangul.
+  Honest `{error, _}` / `badarg` today.
+- **PCRE2 recursion `(?R)`/`(?0)` and subroutine/DEFINE calls** -- as
+  above; fancy-regex cannot recurse.
+- **`dupnames`** -- accepted-and-discarded; fancy-regex maps named groups,
+  so a duplicate name silently shadows.
 
 **Integration notes:**
 
