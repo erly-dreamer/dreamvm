@@ -101,6 +101,34 @@ impl Scheduler {
         *active_flag = false;
     }
 
+    /// True if `pid` is the currently-registered `system_profile` target.
+    ///
+    /// OTP's system-profile messages are enqueued to a global system-message
+    /// queue and delivered by the dedicated `sys_msg_dispatcher` thread, which
+    /// resolves the receiver at delivery (`receiver = erts_get_system_profile()`)
+    /// and DROPS any message whose `from` -- the profiled process
+    /// (`p->common.id`) -- equals that receiver
+    /// (`erts/emulator/beam/erl_trace.c:2769`, `goto drop_sys_msg`). The upshot:
+    /// a process that registered ITSELF as the profiler never receives
+    /// `runnable_procs` messages about its own runnable<->non-runnable
+    /// transitions. DREAM emits inline from the schedule boundary, so the
+    /// runnable_procs sites consult this to reproduce that drop and keep the
+    /// delivered message SET matching OTP (a self-message would otherwise loop
+    /// the profiler's own wakes back into its mailbox).
+    ///
+    /// Only reached on the profiler-attached path (`runnable_procs_active()`
+    /// gates first with a single relaxed atomic load), so the common no-profiler
+    /// hot path never pays this `RwLock` read. Free of `&self` so it composes
+    /// with the disjoint field borrows the schedule-in/out hooks rely on.
+    ///
+    /// Scheduler-activity messages are unaffected: OTP enqueues those with
+    /// `from = NIL` (`erl_trace.c:1990`), which never equals a pid receiver, so
+    /// they are never self-dropped.
+    fn is_system_profiler(pid: &ErlPid) -> bool {
+        dreamvm_bif_erlang::trace::system_profile_target()
+            .is_some_and(|(profiler, _)| &profiler == pid)
+    }
+
     /// Render `pid` as `<{pid:?}>` or `<{pid:?}:registered_name>` if the
     /// process holds a registered name. Used by env-gated traces
     /// (`dreamvm-exception`, `dreamvm-trap-resume`, ...) so a fresh agent
@@ -834,7 +862,16 @@ impl Scheduler {
         // borrowed; the `where` MFA is an owned Term so the emit (which borrows
         // `self.table`, disjoint from `self.pool`) is valid. Gated on a
         // registered `runnable_procs` profiler, so the hot path pays nothing.
-        if dreamvm_bif_erlang::system_profile::runnable_procs_active() && !task.profile_runnable {
+        // The self-drop (`is_system_profiler`) reproduces OTP's dispatcher-side
+        // `from == receiver` drop: a self-registered profiler observes every
+        // process EXCEPT itself. Its own transitions still arm `profile_runnable`
+        // (mirroring OTP, where the state is tracked and only the message is
+        // dropped at delivery), so the paired schedule-OUT `inactive` is likewise
+        // suppressed for the profiler and never leaks a self-message.
+        if dreamvm_bif_erlang::system_profile::runnable_procs_active()
+            && !task.profile_runnable
+            && !Self::is_system_profiler(&erl_pid)
+        {
             let module = task
                 .interp
                 .dispatch_module
@@ -1205,7 +1242,12 @@ impl Scheduler {
         // live here (exit_process and remove_task run later in the result
         // match), so reading the resume IP for the `where` MFA is valid even for
         // a process that finished its work this slot.
-        if dreamvm_bif_erlang::system_profile::runnable_procs_active() {
+        // Self-drop (OTP `from == receiver`): the registered profiler never
+        // receives an `inactive` about itself. The flag is still cleared so a
+        // later re-activation edge is detected cleanly, but no message is built.
+        if dreamvm_bif_erlang::system_profile::runnable_procs_active()
+            && !Self::is_system_profiler(&erl_pid)
+        {
             let stays_runnable = matches!(result, Err(InterpError::Yielded { .. }));
             if !stays_runnable
                 && let Some(task) = self.pool.get_task_mut(&erl_pid)

@@ -43,7 +43,7 @@ backlog entries suggested. Verified against the tree on
 | `erlang:system_monitor/2` `large_heap`    | PARTIAL (`#[ignore]`'d, blocked on the GC bug) |
 | `erlang:system_monitor/2` `long_message_queue` | LANDED (O3 -- edge-triggered watermark) |
 | `erlang:system_monitor/2` `busy_port`, `busy_dist_port` | OPTION + SHAPE LANDED (O3); no live trigger -- DREAM has no port back-pressure |
-| `erlang:system_profile/2`                 | LANDED (`runnable_procs` + `scheduler` emission at the slot schedule-in/out boundaries; `{profile, Pid, Activity, MFA\|0, Ts}` TUPLE5 + `{profile, scheduler, Id, Activity, Count, Ts}` TUPLE6, NOW/mono/strict-mono Ts -- O-obs). `exclusive` / `runnable_ports` OUT (no port scheduler) |
+| `erlang:system_profile/2`                 | LANDED (`runnable_procs` + `scheduler` emission at the slot schedule-in/out boundaries; `{profile, Pid, Activity, MFA\|0, Ts}` TUPLE5 + `{profile, scheduler, Id, Activity, Count, Ts}` TUPLE6, NOW/mono/strict-mono Ts; the `from == receiver` self-drop so a self-registered profiler never receives messages about its own transitions -- O-obs). `exclusive` / `runnable_ports` are a MODEL DIFFERENCE, not a stub -- see below |
 | `seq_trace` token propagation (set/get/print + serial/label threading through send -> mailbox -> receive) | LANDED (local AND cross-node -- O6) |
 | `seq_trace` cross-node token on the dist wire (`_TT` opcodes carry the token 5-tuple, encode + decode + re-establish) | LANDED (O6) |
 | `seq_trace` *event* emission (`{seq_trace, Label, {send\|receive\|print, ...}}` to a system seq tracer) | LANDED (system-seq-tracer registry + event builder; local AND cross-node) |
@@ -70,6 +70,76 @@ dispatch sites in `dreamvm-interp/src/lib.rs` +
 
 So v0.6 observability is **closing gaps in a working surface, not a
 greenfield build.** The roadmap (section 8) is sized accordingly.
+
+### `system_profile/2`: delivery semantics + the `runnable_ports` / `exclusive` model difference
+
+The `system_profile/2` option list parses all four OTP activities
+(`runnable_procs`, `runnable_ports`, `exclusive`, `scheduler`) and reads
+them back in OTP's fixed order (`canonicalize_system_profile_opts`,
+`erl_bif_trace.c::system_profile_2`), so registering any of them is
+accepted -- no `badarg` surprise. `runnable_procs` and `scheduler`
+*emit*; `runnable_ports` and `exclusive` do not, and that is a principled
+model difference, not a missing feature:
+
+- **`runnable_ports`.** OTP's `profile_runnable_port(pp, am_active |
+  am_inactive)` (`erl_trace.c:2330`) fires from the port-task machinery
+  (`erl_port_task.c:1115` / `:1563`) exactly when a *BEAM-scheduled port*
+  is enqueued to / dequeued from a **port run-queue** (`enqueue_port`,
+  `ERTS_PTS_FLG_IN_RUNQ`). Ports in C BEAM are first-class scheduled
+  entities: they carry a reduction budget, sit on a run-queue, and are
+  dispatched by a scheduler thread. DREAM has no such entity. Ports are
+  host-driven tokio tasks (`dreamvm-port`: a driver task per port, data
+  surfaced via `tokio::sync::Notify`); there is no port run-queue, no
+  `IN_RUNQ` transition, and nothing observable to profile as a port
+  "becoming runnable". So `runnable_ports` has genuinely no analogue.
+  This is observably indistinguishable from OTP for pure-BEAM code: an
+  OTP node with no active ports emits zero `runnable_ports` messages too
+  (empirically confirmed against OTP 29.0.1), and DREAM's `file` / `inet`
+  work is native BIFs that never were BEAM ports (the same layering the
+  `statistics(io)` row notes -- those BIFs bypass the port layer).
+
+- **`exclusive`.** A modifier on the port/proc `active` emit: OTP suppresses
+  the `active` message for a port whose scheduling flags carry
+  `ERTS_PTS_FLG_EXEC_IMM` (`erl_port_task.c:1562`) -- the
+  immediate-execution path. It is meaningful only inside the same
+  port-task + dirty-scheduler machinery that `runnable_ports` rides on, so
+  with no scheduled-port model it likewise has no analogue.
+
+**Delivery is async-shaped already; the load-bearing fix was the self-drop.**
+OTP builds each profile message and calls
+`enqueue_sys_msg_unlocked(SYS_MSG_TYPE_SYSPROF, from, NIL, msg, ...)`
+(`erl_trace.c:2405` / `:1990`), appending to one global system-message
+queue that the dedicated `sys_msg_dispatcher` thread drains FIFO. For a
+SYSPROF entry the dispatcher resolves the receiver at delivery
+(`receiver = erts_get_system_profile()`, `erl_trace.c:2766`) and then
+`erts_queue_message(profiler, ..., am_system)` onto the profiler's
+mailbox. DREAM emits inline from the schedule boundary via
+`ProcessTable::deliver_external`, which is precisely the dispatcher's
+final step: it *enqueues* onto the profiler's mailbox and marks it
+runnable, so the profiler consumes the message on its own next slot (not
+synchronously inside the emitting context). At N=1 the emit call order is
+the FIFO order, so the delivered message ordering already matches OTP;
+the only behaviour the separate dispatcher thread adds that is observable
+and deterministic is the **`from == receiver` drop** (`erl_trace.c:2769`):
+`from` for `runnable_procs` is the profiled pid, so a process that
+registered itself as the profiler must NOT receive profile messages about
+its own runnable transitions. DREAM previously delivered those
+self-messages (verified: a self-registered `[runnable_procs]` profiler
+saw 6 `{profile, Self, ...}` entries where OTP 29.0.1 delivers 0), which
+also fed the profiler's own wakes back into its mailbox. The schedule-in
+/ schedule-out hooks now consult `is_system_profiler` to reproduce the
+drop; scheduler-activity messages are enqueued by OTP with `from = NIL`
+and so are never self-dropped. Pinned by
+`runnable_procs_self_drop_oracle.rs`.
+
+A separate global sys-message queue + dispatcher thread (the rest of
+OTP's machinery) buys nothing observable at N=1 -- it exists in C BEAM
+because emit sites run under process main locks and cannot safely queue
+to an arbitrary mailbox inline, a constraint DREAM's scheduler-owns-table
+model does not have. A cross-scheduler serialization point is an R6
+(multi-scheduler) concern; it is not built here because no reachable test
+distinguishes it from the mailbox-enqueue path, and building it now would
+be a speculative costume (`simplicity.md`).
 
 ## 1. `erlang:trace/3` + `trace_pattern/3` -- the workhorse
 
