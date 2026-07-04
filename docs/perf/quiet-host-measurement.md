@@ -96,23 +96,24 @@ compute-microbench table in `status.md` next to `fib`/`sieve`.
 
 ## Part C -- R6 serving +S4 steal-on scale-out gate
 
-The one REMAINING gate before serving migration flips steal-ON. Correctness is
-already done (message + signal FIFO folded, socket-follow safe-by-construction,
-all loom-proven -- `experiments/serving-multisched-stall.md` "SEAM REPAIR" +
-"Re-enable checklist" (a)+(b)). What is env-blocked is the end-to-end throughput
-measurement (c)+(d): confirming the full reactor + serving path under REAL
-cross-scheduler migration on a quiet box.
+The gate before serving migration flips steal-ON. **EXECUTED 2026-07-04 and it
+FAILED on CORRECTNESS** -- steal-on serving still misroutes a `gen_server:call`
+reply (`experiments/serving-multisched-stall.md` "GATE EXECUTED"). The message +
+signal FIFO folds + socket-follow (loom-proven) were necessary but not sufficient;
+the alias cross-scheduler reply-ROUTING hop is a remaining correctness bug. So the
+flip is BLOCKED. Serving stays steal-OFF by default; `DREAM_SERVING_STEAL=on` opts
+in for the repro. The steps below remain the runbook for RE-running the gate once
+the reply-routing seam is fixed; a green run then flips
+`serving_steal_enabled()`'s default and un-`#[ignore]`s
+`crates/dreamvm-acceptance/tests/serving_saturation_steal_on.rs`.
 
-**The flip (worktree-local, NEVER commit until the gate is green):** the serve
-loop currently forces steal OFF at the shim->serve handoff via
-`ShimSiblings::disable_steal()` in `daemon_cmd.rs`
-(`drive_scheduler_until_signal`'s reuse branch). To measure steal-ON serving,
-drop that one call in a worktree build:
+**The flip (env opt-in, no rebuild):** serving is steal-OFF by default; set
+`DREAM_SERVING_STEAL=on` to opt the serve loop into steal-on-idle. (This replaces
+the old worktree-local "comment out `disable_steal()`" hack.) A migration-count
+wind-down line is emitted at teardown under this mode for gate (c).
 
 ```bash
-# In a worktree (not main): comment out the serve-loop disable_steal() call,
-# rebuild the release daemon, then measure. Do NOT land this until the gate passes.
-cargo build --release -p dreamvm-cli
+DREAM_SERVING_STEAL=on ... scripts/perf-phoenix-liveview-load.sh   # steal-ON serving
 ```
 
 **Run the saturation curve** (the rig that first exposed the stall):

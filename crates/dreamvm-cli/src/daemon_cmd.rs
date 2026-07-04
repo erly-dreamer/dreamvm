@@ -124,6 +124,31 @@ fn notes_quiet() -> bool {
         || QUIET_LAUNCHER.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the SERVING scheduler set runs steal-on-idle. DEFAULT: `false`
+/// (steal-OFF) -- serving stays on the carve-out, byte-identical to the pre-flip
+/// shipped behaviour, because the +S4 saturation gate on 2026-07-04 found the ADR
+/// 0022 migration-delivery seam STILL misroutes `gen_server:call` replies under
+/// steal-on serving (a `{[alias|Ref], _}` reply landing on the wrong process --
+/// the exact smoking gun; reproduced twice, once client-visible; steal-off is
+/// clean). The message + signal FIFO folds are repaired, but the alias
+/// cross-scheduler reply-ROUTING seam is not, so the flip is BLOCKED on that fix.
+///
+/// `DREAM_SERVING_STEAL=on` (or `1` / `true` / `yes`, case-insensitive) opts the
+/// serving path INTO steal-on-idle. This is the repro/measurement gate for the
+/// seam-repair follow-up (it reproduces the misroute + drives the +S serving
+/// scale-out, ~8.3k rt/s at +S4 vs the ~1.5k S1 floor) -- NOT a shipped knob. It
+/// replaces the doc's worktree-local `disable_steal` no-op hack with a
+/// default-safe, in-tree mechanism. See
+/// `docs/perf/experiments/serving-multisched-stall.md` "GATE EXECUTED".
+fn serving_steal_enabled() -> bool {
+    std::env::var("DREAM_SERVING_STEAL")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "on" || v == "1" || v == "true" || v == "yes"
+        })
+        .unwrap_or(false)
+}
+
 /// Operator-facing daemon progress line on stdout.
 ///
 /// Daemon mode: `println!` -- operators and the integration tests scrape
@@ -7254,17 +7279,26 @@ async fn drive_scheduler_until_signal(
         // already-wired primary; the sibling threads keep running (their handles
         // live in `shim_siblings`). No fresh siblings to drive from here.
         //
-        // PHASE-SCOPED serving-stall fix: the shim ran its compute phase with
-        // steal ON (escript / `-eval` parallel work). We are now entering the
-        // SERVING phase, where steal is unsafe (it migrates socket-pinned
-        // connection handlers and corrupts their delivery -- the +S>1 WebSocket
-        // stall). Flip the shared steal gate OFF for the whole reused set (primary
-        // + all sibling threads share one `Arc<AtomicBool>`) BEFORE serving starts.
-        // This restores serving correctness without sacrificing the compute-phase
-        // steal scaling. See `docs/perf/experiments/serving-multisched-stall.md`.
-        // (Re-enables to full N>1 serving scale-out when ADR 0022's decoupled
-        // per-process delivery makes migration FIFO-safe.)
-        shim_siblings.disable_steal();
+        // SERVING STEAL CARVE-OUT (still steal-OFF by default, 2026-07-04): the
+        // shim ran its compute phase with steal ON (escript / `-eval` parallel
+        // work); entering the SERVING phase we flip the shared steal gate OFF for
+        // the whole reused set (primary + siblings share one `Arc<AtomicBool>`)
+        // BEFORE serving starts. Steal-on serving was GATED on the +S4 saturation
+        // correctness run and it FAILED: the ADR 0022 alias cross-scheduler
+        // reply-ROUTING seam still misroutes `gen_server:call` replies (a
+        // `{[alias|Ref], _}` reply landing on the WRONG process -- reproduced twice
+        // at +S4, once client-visible; the message/signal FIFO folds are repaired
+        // but the alias reply-routing hop is not). So serving stays on the
+        // carve-out until that seam is fixed. See
+        // `docs/perf/experiments/serving-multisched-stall.md` "GATE EXECUTED".
+        //
+        // `DREAM_SERVING_STEAL=on` opts serving INTO steal-on-idle -- the
+        // repro/measurement gate for the seam-repair follow-up (reproduces the
+        // misroute + drives the +S serving scale-out). Default (unset) keeps the
+        // carve-out, byte-identical to the pre-2026-07-04 shipped behaviour.
+        if !serving_steal_enabled() {
+            shim_siblings.disable_steal();
+        }
         (scheduler, Vec::new())
     } else {
         let mut set_schedulers = SchedulerSet::build(scheduler, n).into_schedulers();
@@ -7299,18 +7333,20 @@ async fn drive_scheduler_until_signal(
         //     win WITHOUT it -- the safe lever stands alone.
         // Inert at N=1 (no siblings, no steal state installed).
         //
-        // SERVING CARVE-OUT (updated 2026-07-03): steal-on-idle is the COMPUTE
-        // default since the R6 decoupled-delivery merge (2026-07-01; the mnesia
-        // wedge bugs are fixed and compute scaling is validated). The SERVING
-        // path alone holds steal OFF: migrating a connection handler severs its
-        // scheduler-pinned socket I/O and misroutes its gen_call replies (the
-        // +S>1 serving stall, root-caused 2026-07-03 --
-        // docs/perf/experiments/serving-multisched-stall.md). This explicit
-        // `false` is the serving mitigation, matched by the shim->serve handoff
-        // flip in `run_erl_shim_flags_scaled`'s reuse path. Serving returns to
-        // steal-on when the migration-delivery seam is repaired (ADR 0022
-        // follow-through: FIFO-safe migration + socket-follow).
-        let steal_on = false;
+        // SERVING STEAL CARVE-OUT (still steal-OFF by default, 2026-07-04): this
+        // (fresh-build) branch is the distributed serving daemon's scheduler set.
+        // Steal-on-idle is the COMPUTE default, but the SERVING path holds it OFF:
+        // the +S4 saturation gate FAILED with steal-on serving -- the ADR 0022
+        // alias cross-scheduler reply-ROUTING seam still misroutes
+        // `gen_server:call` replies (a `{[alias|Ref], _}` reply to the WRONG
+        // process; the message/signal FIFO folds are repaired but the alias
+        // reply-routing hop is not). Matched by the shim->serve reuse-path
+        // carve-out above. `DREAM_SERVING_STEAL=on` opts INTO steal-on serving --
+        // the repro/measurement gate for the seam-repair follow-up. Default (unset)
+        // keeps `steal_on = false`, byte-identical to the pre-2026-07-04 shipped
+        // behaviour. See `docs/perf/experiments/serving-multisched-stall.md`
+        // "GATE EXECUTED".
+        let steal_on = serving_steal_enabled();
         for s in set_schedulers.iter_mut() {
             s.set_steal_enabled(steal_on);
         }
@@ -7457,6 +7493,23 @@ async fn drive_scheduler_until_signal(
                     let published = effective_ms.unwrap_or(u64::MAX - 1);
                     effective_timeout_ms_drive.store(published, Ordering::Release);
                     scheduler.begin_shutdown_drain();
+                    // Serving steal-ON gate observability: report the cross-scheduler
+                    // migration total since boot at wind-down. Emitted ONLY under the
+                    // `DREAM_SERVING_STEAL=on` measurement mode at N>1 -- the default
+                    // (steal-off) serving path keeps its shutdown output byte-identical
+                    // to the pre-flip shipped behaviour. This is the authoritative
+                    // gate-(c) signal for the +S serving saturation run: a nonzero
+                    // count proves work actually migrated off the boot scheduler (the
+                    // seam was exercised). Off the hot path (fires once, at teardown).
+                    // See `docs/perf/experiments/serving-multisched-stall.md`.
+                    if n > 1 && serving_steal_enabled() {
+                        daemon_note!(
+                            "dreamvm daemon: scheduler wind-down: {} schedulers, \
+                             {} cross-scheduler migrations since boot",
+                            n,
+                            scheduler.migration_count()
+                        );
+                    }
                     teardown_started = true;
                 }
                 // B1: drain pending `net_kernel:start` requests (usually empty --

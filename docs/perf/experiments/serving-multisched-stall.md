@@ -621,16 +621,15 @@ that needs re-binding:
 1. **Hot-path lookup fold**: the resident-signal + message sites pay a second
    `processes` lookup inside `ingest`; fold it into the existing lookup (a perf,
    not correctness, follow-up).
-2. **End-to-end serving validation on a quiet host is ENV-BLOCKED.** The
-   delivery-FIFO (message + signal) and socket-follow correctness are now
-   loom-proven / safe-by-construction, but re-enabling steal for serving (dropping
-   the serve-loop `disable_steal`) and confirming the full reactor + serving path
-   under real cross-scheduler migration -- plus the +S serving throughput scale-out
-   -- needs a serving-load rig on a quiet box (this box has neither the quiet
-   headroom nor freedom from concurrent agents). NO throughput number is claimed
-   and NO end-to-end steal-on serving run has been executed. Serving stays
-   steal-OFF by default; the flip is gated on that quiet-host run, NOT on any
-   remaining correctness work.
+2. **End-to-end serving validation -- EXECUTED 2026-07-04, and it FAILED on
+   CORRECTNESS.** See "## GATE EXECUTED" below. The loom-proven message/signal FIFO
+   folds + socket-follow are necessary but NOT sufficient: the steal-on +S4 serving
+   gate reproduced a MISROUTED `gen_server:call` reply (`{[alias|Ref], _}` to the
+   wrong process), so the earlier framing that "only the quiet-host MEASUREMENT
+   remains, NOT any correctness work" is FALSIFIED. There is a remaining CORRECTNESS
+   bug -- the alias cross-scheduler reply-ROUTING hop, distinct from the FIFO folds
+   -- and the flip is blocked on it. Serving stays steal-OFF by default;
+   `DREAM_SERVING_STEAL=on` opts in for the repro.
 
 **Quiet-host runbook for gate (c)+(d):** the exact flip procedure, the +S4
 saturation commands, and the four green criteria (nonzero rt/s above the S1
@@ -640,12 +639,75 @@ floor, 0 errors, siblings actually migrate, holds across a layout-shake) are in
 **Re-enable checklist (drop `disable_steal` for serving):** (a) signal + message
 sites folded + their FIFO regressions green -- DONE (loom `loom_decoupled_inbox.rs`
 #6); (b) socket-follow on migration -- DONE (safe by construction, loom
-`loom_socket_delivery.rs` scenario 3; see the analysis above); (c) the multi-daemon
-serving throughput gate green on a real quiet-host rig (+S4 saturation, 32 clients,
-nonzero rt/s, 0 errors, siblings actually migrate) -- the one REMAINING gate,
-env-blocked here; (d) the +S serving curve joins the scheduler-touching validation
-set. Correctness (a)+(b) is complete; only the quiet-host measurement (c)+(d)
-remains before the flip.
+`loom_socket_delivery.rs` scenario 3; see the analysis above); (c) the +S4 serving
+gate on a quiet host -- EXECUTED 2026-07-04, **FAILED**: nonzero rt/s ✓ (~8.3k, 5.5x
+the S1 floor), siblings migrate ✓ (2600+ migrations), but 0 errors ✗ (a misrouted
+gen_call reply, see below); (d) the +S serving curve joins the scheduler-touching
+validation set -- the test exists as an `#[ignore]`d repro
+(`serving_saturation_steal_on.rs`) that un-ignores when (c) passes. **(a)+(b) are
+complete but NOT sufficient; a NEW correctness gate (c') is now the blocker: the
+alias cross-scheduler reply-routing hop must stop misrouting.**
+
+## GATE EXECUTED (2026-07-04): steal-on serving STILL misroutes gen_call replies -- flip BLOCKED
+
+A quiet box came free (load ~0.1, 32 cores, acceptance fixtures present), so the
+env-blocked +S4 serving gate was RUN with steal-on (`DREAM_SERVING_STEAL=on`,
+`scripts/perf-phoenix-liveview-load.sh SCHEDULERS=4 MODE=saturation CLIENTS=32`).
+Verdict: **do NOT flip.** Steal-on serving DOES scale (correctness gates b/c/d
+strong) but STILL misroutes a `gen_server:call` reply -- the exact smoking gun this
+doc root-caused. The message + signal FIFO folds did NOT close the alias
+reply-ROUTING hop.
+
+**Evidence (two steal-on runs vs one steal-off baseline, same box/rig):**
+
+| serving steal | rt/s (+S4) | migrations | misrouted replies | `removed_failing_handler` | client errors |
+|---|---|---|---|---|---|
+| ON (run 1)  | 8484 | 2635 | 1 | 11 | 0 |
+| ON (run 2)  | 8247 | 2647 | 1 | 24 | **1** (`join-reply`) |
+| OFF (baseline) | 1552 | 0 | 0 | 0 | 0 |
+
+- The misroute log line is verbatim the documented defect:
+  `PingChannel <0.NNN.0> received unexpected message in handle_info/2:
+  {[alias|#Ref<...>], ok}` -- an OTP `gen_server:call` reply (the `[alias|Ref]`
+  reply tag) delivered to the WRONG process. It cascades into repeated
+  `Logger - error: {removed_failing_handler,default}` (a stray reply crashes the
+  default logger handler, which is then removed), and intermittently surfaces
+  client-visibly (run 2's single `join-reply` error).
+- **Steal-OFF is CLEAN** (0 migrations, 0 misroutes) and sits at the S1 dispatch
+  floor (~1552 rt/s), confirming (i) the bug is steal/migration-gated, exactly as
+  the phase-scoped carve-out predicts, and (ii) the default (shipped) serving path
+  is unaffected -- `channels.rs` parity green on the same binary.
+- Reproduced on the committed `#[ignore]`d test path too
+  (`serving_saturation_steal_on.rs` via the harness, `DREAM_SERVING_STEAL=on`):
+  49528 rt at 11784 rt/s, 1 `join-reply` error -- same signature.
+
+**What this narrows.** The "SEAM REPAIR" above closed the MESSAGE-class FIFO reorder
+(same-scheduler resident send vs staged producer, the co-residency flip). But a
+gen_call reply routes to an ALIAS, and the misroute is a wrong-DESTINATION error,
+not a reorder -- so the culprit is one of the still-un-isolated routing hops this
+doc's "candidate break points" listed, most likely the **alias / cross-scheduler
+reply-routing path**: `ProcessTable::resolve_alias` +
+`deliver_to_local_pid_routed`'s cross-sched arm (`try_route_cross_sched` ships a
+`CrossSchedSignal::Send` to the STATIC home `pid.id() % N`, which is stale for a
+STOLEN alias owner) + the receiving scheduler's `CrossSchedSignal::Send` drain
+(does it re-check live residency / the directory before pushing, or push to
+whatever pid the static home now holds?). The alias owner migrating between arming
+the alias and the reply arriving is the race window; at ~1 misroute per ~40k
+roundtrips / 2600 migrations it is a rare interleaving, but a hard BEAM-compat
+violation. The next session should instrument the alias reply delivery under this
+rig (or a loom model of `deliver_to_local_pid_routed` racing an alias-owner
+migration) to isolate the hop, fix it (FIFO-safe + correctly-routed alias reply
+across migration), then the `#[ignore]`d test passes and `serving_steal_enabled()`
+default flips to true.
+
+**Landed this session (do NOT re-derive):** serving stays steal-OFF by DEFAULT
+(byte-identical to shipped main); `DREAM_SERVING_STEAL=on` opts serving into
+steal-on-idle (both the reuse/dist-less and fresh-build/distributed serve paths in
+`daemon_cmd.rs`), the repro/measurement gate that replaces the doc's old
+worktree-local `disable_steal` no-op hack. A teardown-time wind-down line reports
+the cross-scheduler migration total (gate-(c) observability, emitted only under
+`DREAM_SERVING_STEAL=on` at N>1). The `#[ignore]`d saturation test is the
+executable gate for the fix.
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

@@ -371,6 +371,34 @@ impl DaemonGuard {
         }
     }
 
+    /// Orderly SIGTERM this daemon and wait for it to exit (up to ~5s), so its
+    /// teardown-time diagnostics (e.g. the scheduler wind-down migration-count
+    /// line) are flushed to the captured log before the caller reads it. Falls
+    /// back to SIGKILL if it lingers. Idempotent: a second call is a no-op.
+    #[cfg(unix)]
+    pub fn terminate_and_wait(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = Command::new("kill")
+                .arg("-TERM")
+                .arg(child.id().to_string())
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    _ => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /// `kill -9` this daemon (the crash-handling trigger: an abrupt SIGKILL, no
     /// orderly shutdown, so the surviving peers observe a dropped connection ->
     /// `{nodedown, Node}`). Idempotent: a second call is a no-op.
@@ -730,6 +758,130 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
         pki,
         _dir: dir,
         _epmd: epmd,
+    })
+}
+
+/// A single dist-less serving daemon booted at an explicit `+S N` scheduler
+/// count with `DREAM_SERVING_STEAL=on` (steal-on-idle serving), its stdout+stderr
+/// captured to a log file the caller can grep.
+///
+/// This is the shape the R6 serving steal-ON saturation gate needs: a multi-
+/// scheduler (`+S N`) serving daemon whose wind-down migration-count line
+/// (`daemon_cmd.rs`, emitted at teardown when `N > 1` under `DREAM_SERVING_STEAL=on`)
+/// is readable, so a test can assert that work actually migrated off the boot
+/// scheduler AND scan for the misrouted-reply signature. Identical to
+/// [`start_single_daemon_no_dist_with_acceptance_app`] except it (a) forces the
+/// scheduler count via `DREAM_SCHEDULERS`, (b) opts serving into steal-on-idle via
+/// `DREAM_SERVING_STEAL=on`, and (c) redirects the daemon's stdout/stderr into
+/// `<tempdir>/daemon.log` via a shell wrapper (the same proven redirect the perf
+/// rig uses -- a bare `Stdio::from(File)` under steal-on capture came up empty).
+pub struct CapturedDaemon {
+    pub single: SingleDaemon,
+    /// Path to the daemon's captured stdout+stderr (lives in the guard's temp
+    /// dir, so it survives as long as the returned `SingleDaemon`).
+    pub log_path: PathBuf,
+}
+
+/// Boot a dist-less steal-ON serving daemon at `+S schedulers` with captured
+/// output.
+///
+/// Returns `None` (a clean SKIP) when the acceptance ebins or the release
+/// binary are missing -- same contract as the other starters.
+pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDaemon> {
+    let ebins = match acceptance_ebins() {
+        Some(e) => e,
+        None => {
+            eprintln!(
+                "SKIP: acceptance ebins not built. Run `just acceptance-fixtures` to \
+                 provision OTP / Elixir / dream_acceptance ebin directories."
+            );
+            return None;
+        }
+    };
+    let bin = match dream_cli_bin() {
+        Some(b) => b,
+        None => {
+            eprintln!(
+                "SKIP: `dreamvm-cli` release binary not found. Run \
+                 `cargo build --release -p dreamvm-cli`."
+            );
+            return None;
+        }
+    };
+
+    let pki = ClusterPki::generate(NO_DIST_LABEL, 1);
+    let dir = TempDir::new(NO_DIST_LABEL);
+
+    let toml = write_no_dist_node_toml(dir.path(), &ebins, &["dream_acceptance"]);
+    let https_port = free_port();
+    let sys_config = write_sys_config(
+        dir.path(),
+        0,
+        https_port,
+        &pki.https.cert_pem,
+        &pki.https.key_pem,
+    );
+
+    // `DREAM_SCHEDULERS` sets the daemon's BEAM-scheduler thread count (release
+    // builds honour it directly; see `resolve_scheduler_count`). The saturation
+    // gate needs N>1 so the serve loop builds a real sibling set and steal-on-idle
+    // can migrate connection handlers off the boot scheduler.
+    let sched = schedulers.max(1).to_string();
+
+    let check = Command::new(&bin)
+        .arg("daemon")
+        .arg("--config")
+        .arg(&toml)
+        .arg("--sys-config")
+        .arg(&sys_config)
+        .arg("--check")
+        .env("DREAM_SCHEDULERS", &sched)
+        .env("DREAM_SERVING_STEAL", "on")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match check {
+        Ok(status) if status.success() => {}
+        other => {
+            eprintln!("SKIP: `dreamvm-cli daemon --check` did not exit 0: {other:?}");
+            return None;
+        }
+    }
+
+    // Launch through a shell wrapper so the daemon's stdout+stderr are captured
+    // by a `> log 2>&1` redirect (the exact mechanism the perf rig uses and which
+    // reliably captures the boot notes + the wind-down migration line + the
+    // misroute warning). `exec` replaces the shell so the recorded child PID *is*
+    // the VM -- SIGTERM to it reaps the node, same as a direct spawn.
+    let log_path = dir.path().join("daemon.log");
+    let child = Command::new("sh")
+        .arg("-c")
+        .arg(r#"exec "$1" daemon --config "$2" --sys-config "$3" > "$4" 2>&1"#)
+        .arg("sh") // $0
+        .arg(&bin) // $1
+        .arg(&toml) // $2
+        .arg(&sys_config) // $3
+        .arg(&log_path) // $4
+        .env("DREAM_SCHEDULERS", &sched)
+        .env("DREAM_SERVING_STEAL", "on")
+        .stdin(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let epmd = EpmdGuard::start()?;
+    Some(CapturedDaemon {
+        single: SingleDaemon {
+            daemon: DaemonGuard {
+                node: NO_DIST_LABEL.to_string(),
+                dist_port: 0,
+                endpoint_port: Some(https_port),
+                child: Some(child),
+            },
+            pki,
+            _dir: dir,
+            _epmd: epmd,
+        },
+        log_path,
     })
 }
 
