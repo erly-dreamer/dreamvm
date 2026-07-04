@@ -140,6 +140,178 @@ fn build_procs_binary(snapshots: &[dreamvm_process::ProcessSnapshot]) -> Vec<u8>
     buf
 }
 
+/// Format an atom name the way ERTS `erts_print("%T", ...)` renders it
+/// (`erl_printf_term.c::print_atom_name`) -- the format the crashdump-style
+/// text dumps (`loaded`, `dist`) use.
+///
+/// This is STRICTER than Erlang's `~p` / `io_lib` atom quoting (and than
+/// `dreamvm_term`'s `Display`): `%T` quotes unless the first char is a Latin-1
+/// lowercase letter AND every remaining char is Latin-1 alphanumeric or `_`.
+/// Notably `@` is NOT allowed unquoted here, so node names like
+/// `nonode@nohost` always render quoted (`'nonode@nohost'`) -- matching a live
+/// OTP 29 `erlang:system_info(dist)` probe (where `~p nonode@nohost` prints it
+/// UNquoted, but the dist dump prints `'nonode@nohost'`).
+///
+/// Latin-1 class ranges mirror `erl_printf_term.c`'s `IS_LOWER` / `IS_UPPER`
+/// macros (LATIN1 branch): lower = `a..=z` + `223..=255` (except `247`),
+/// upper = `A..=Z` + `192..=222` (except `215`).
+fn format_atom_ptt(name: &str) -> String {
+    fn is_lower(c: char) -> bool {
+        let c = c as u32;
+        (b'a' as u32..=b'z' as u32).contains(&c) || ((223..=255).contains(&c) && c != 247)
+    }
+    fn is_upper(c: char) -> bool {
+        let c = c as u32;
+        (b'A' as u32..=b'Z' as u32).contains(&c) || ((192..=222).contains(&c) && c != 215)
+    }
+    fn is_alnum(c: char) -> bool {
+        c.is_ascii_digit() || is_lower(c) || is_upper(c)
+    }
+
+    let need_quote = {
+        let mut chars = name.chars();
+        match chars.next() {
+            None => true, // the empty atom '' is always quoted
+            Some(first) => !is_lower(first) || chars.any(|c| !is_alnum(c) && c != '_'),
+        }
+    };
+    if !need_quote {
+        return name.to_owned();
+    }
+    let mut out = String::with_capacity(name.len() + 2);
+    out.push('\'');
+    for c in name.chars() {
+        match c {
+            '\'' => out.push_str("\\'"),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\x0C' => out.push_str("\\f"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            '\x08' => out.push_str("\\b"),
+            '\x0B' => out.push_str("\\v"),
+            c if (c as u32) < 32 || ((128..=159).contains(&(c as u32))) => {
+                // ASCII / extended-ASCII control char: `\<3-digit-octal>`.
+                out.push('\\');
+                out.push_str(&format!("{:03o}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build the OTP `system_info(loaded)` text binary from the code server's
+/// per-module snapshot.
+///
+/// OTP format (authority: `erts/emulator/beam/break.c::loaded`, the
+/// non-crash-dumping / interactive branch that `system_info(loaded)` hits):
+///
+/// ```text
+/// Current code: <sum of current code sizes>
+/// Old code: <sum of old code sizes>
+/// <Module> <CurrentSize>
+/// <Module> <CurrentSize> (<OldSize> old)   # only when an old generation exists
+/// ...
+/// ```
+///
+/// Only modules that carry code (a current or old generation) get a line -- OTP
+/// skips entries where both `curr.code_length` and `old.code_length` are 0.
+///
+/// DREAM's sizes are its OWN honest measurement of its OWN code representation
+/// (`ModuleSnapshot::current_size_bytes` = IR-instruction-count * word-size),
+/// exactly the same "report DREAM's real numbers in OTP's format" posture as
+/// `system_info(procs)` -- NOT a byte-match to OTP's in-memory `code_size` (a
+/// different VM's different layout). The module NAMES are exact; the sizes are
+/// DREAM's real, non-fabricated relative-size signal. Natively-dispatched
+/// preloaded modules that carry no loaded IR simply have no line (they have no
+/// DREAM code size to report -- omitting them is honest, and mirrors OTP's own
+/// "skip no-code modules" rule rather than faking a size). The `%T` module-name
+/// rendering matches ERTS via [`format_atom_ptt`].
+fn build_loaded_binary(snapshots: &[dreamvm_code_server::ModuleSnapshot]) -> Vec<u8> {
+    use std::io::Write;
+    let cur_total: u64 = snapshots
+        .iter()
+        .map(|s| s.current_size_bytes.unwrap_or(0))
+        .sum();
+    let old_total: u64 = snapshots
+        .iter()
+        .map(|s| s.old_size_bytes.unwrap_or(0))
+        .sum();
+
+    let mut buf: Vec<u8> = Vec::with_capacity(snapshots.len() * 32 + 32);
+    let _ = writeln!(buf, "Current code: {cur_total}");
+    let _ = writeln!(buf, "Old code: {old_total}");
+    for s in snapshots {
+        // OTP prints only modules that carry code (current or old generation).
+        if s.current_size_bytes.is_none() && s.old_size_bytes.is_none() {
+            continue;
+        }
+        let cur = s.current_size_bytes.unwrap_or(0);
+        let _ = write!(buf, "{} {cur}", format_atom_ptt(&s.name));
+        if let Some(old) = s.old_size_bytes {
+            let _ = write!(buf, " ({old} old)");
+        }
+        let _ = writeln!(buf);
+    }
+    buf
+}
+
+/// Build the OTP `system_info(dist)` text binary from DREAM's node / connected-
+/// peer state.
+///
+/// OTP format (authority: `erts/emulator/beam/dist.c::distribution_info` +
+/// `info_dist_entry`):
+///
+/// ```text
+/// =node:<ThisNode>
+/// =no_distribution                      # when sysname == nonode@nohost
+/// ```
+///
+/// or, for a distributed node, one block per connected peer:
+///
+/// ```text
+/// =node:<ThisNode>
+/// =visible_node:<Channel>
+/// Name: <PeerNode>
+/// =hidden_node:<Channel>
+/// Name: <PeerNode>
+/// ```
+///
+/// DREAM reads the connected-peer set from the daemon-pushed pool mirror in
+/// `dreamvm-bif-erlang` (`connected_peers_snapshot`) -- the SAME store
+/// `erlang:nodes/{0,1,2}` reads, so the dist dump and `nodes/0` never diverge.
+/// This is the exact data + posture the `d` break-menu renderer already ships
+/// (`dreamvm-sched::break_info::render_break_distribution`). OTP's per-entry
+/// `Controller` pid, the referred-node refc dump (`erts_print_node_info`), and
+/// the monitor / link lists have no DREAM pool-store analogue, so they are
+/// omitted rather than fabricated -- the same faithful-subset posture as
+/// `system_info(procs)` (which omits link lists / stack traces). OTP's channel
+/// number is an ERTS-internal atom-table index with no cross-VM meaning; DREAM
+/// emits its per-peer `connection_id` there instead (its own channel analogue).
+/// The `nonode@nohost` case is byte-exact-complete. Node / peer names render via
+/// [`format_atom_ptt`] so the `%T` single-quoting matches OTP.
+fn build_dist_binary(this_node: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut buf: Vec<u8> = Vec::with_capacity(64);
+    let _ = writeln!(buf, "=node:{}", format_atom_ptt(this_node));
+    if this_node == "nonode@nohost" {
+        let _ = writeln!(buf, "=no_distribution");
+        return buf;
+    }
+    let peers = dreamvm_bif_erlang::connected_peers_snapshot();
+    for (name, conn_id) in &peers.visible {
+        let _ = writeln!(buf, "=visible_node:{conn_id}");
+        let _ = writeln!(buf, "Name: {}", format_atom_ptt(name));
+    }
+    for (name, conn_id) in &peers.hidden {
+        let _ = writeln!(buf, "=hidden_node:{conn_id}");
+        let _ = writeln!(buf, "Name: {}", format_atom_ptt(name));
+    }
+    buf
+}
+
 /// The OTP-29 `alloc_util_allocators` set.
 ///
 /// These are the 10 ERTS allocators that implement the `alloc_util` interface
@@ -1350,25 +1522,50 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // stable box. OTP 29.0.1 probe: `unchanged`.
         "update_cpu_info" => Some(atom("unchanged")),
 
-        // Deliberately NOT handled (fall through to badarg): the large
-        // crashdump-style TEXT-dump keys `info`, `dist`, and `loaded`. Faking a
-        // dump is an explicit anti-pattern (no fabricated diagnostic surfaces),
-        // and the faithful generators are not reachable from this crate:
-        //   * `info`   -- OTP's ~1 MB `=memory` + per-allocator `alloc_util`
-        //     crashdump section (`erl_bif_info.c` -> `erts_get_alloc_util_..` /
-        //     `info_1` binary). DREAM has no ERTS alloc_util allocators, so the
-        //     numeric breakdown cannot be reproduced faithfully.
-        //   * `dist`   -- OTP's `=node`/`=visible_node`/`=no_distribution`
-        //     dist-table crashdump section (`erl_bif_info.c` -> `distribution_
-        //     info`/`erl_crash_dump.c`). DREAM does not expose the dist-entry
-        //     table to the BEAM layer here (it lives in `dreamvm-node`).
-        //   * `loaded` -- OTP's per-module `"<Module> <ByteSize>\n"` code dump
-        //     plus `Current code:`/`Old code:` totals (`erl_bif_info.c` ->
-        //     `erts_dump_loaded_..`). DREAM's code server has no faithful
-        //     per-module loaded-code byte accounting (including old code).
-        // These stay `badarg` (matching neither a stub nor a fabricated dump)
-        // until a real generator exists; OTP succeeds, DREAM raises -- a KNOWN,
-        // enumerated residual, not an oversight.
+        // `loaded` -- OTP's `system_info(loaded)` text binary: `Current code:` /
+        // `Old code:` totals then one `"<Module> <CurrentSize>[ (<OldSize> old)]"`
+        // line per module that carries code. OTP source: `erl_bif_info.c`
+        // `am_loaded` -> `break.c::loaded` (interactive, non-crash-dumping
+        // branch). DREAM renders its OWN per-module code sizes (the code server's
+        // `module_snapshot`, already the crashdump `=mod:` mechanism) in OTP's
+        // format -- the same "DREAM's real numbers in OTP's shape" posture as
+        // `procs`. See [`build_loaded_binary`].
+        "loaded" => {
+            let guard = ctx
+                .code_server
+                .as_deref()
+                .map(|mu| mu.lock().expect("code server lock poisoned"));
+            let snapshots = guard
+                .as_deref()
+                .map(|s| s.module_snapshot())
+                .unwrap_or_default();
+            Some(Term::binary(build_loaded_binary(&snapshots)))
+        }
+
+        // `dist` -- OTP's `system_info(dist)` text binary: the `=node:` header
+        // then `=no_distribution` (non-distributed) or one `=visible_node` /
+        // `=hidden_node` + `Name:` block per connected peer. OTP source:
+        // `erl_bif_info.c` `am_dist` -> `dist.c::distribution_info`. DREAM reads
+        // the node name + the daemon-pushed connected-peer mirror (`nodes/0`'s
+        // source), omitting the per-entry Controller / monitor / link detail with
+        // no pool-store analogue -- the same faithful-subset posture as `procs`
+        // and the `d` break-menu renderer. See [`build_dist_binary`].
+        "dist" => Some(Term::binary(build_dist_binary(
+            ctx.table.local_node().as_str(),
+        ))),
+
+        // Deliberately NOT handled (fall through to badarg): `info` -- OTP's
+        // ~1 MB `=memory` + per-allocator `alloc_util` / `alloc_util` crashdump
+        // section (`erl_bif_info.c` `am_info` -> `info` -> the allocator + memory
+        // breakdown binary). DREAM has NO ERTS `alloc_util` allocator framework
+        // (no `mbcs`/`sbcs` carriers, no per-allocator block/carrier accounting),
+        // so the numeric breakdown cannot be reproduced faithfully -- and faking
+        // a diagnostic dump is an explicit anti-pattern (a partial/wrong dump is
+        // worse than an honest badarg). Stays `badarg` (OTP succeeds, DREAM
+        // raises) until the allocator substrate exists -- a KNOWN, enumerated,
+        // CONTINGENT residual (see `docs/process/backlog.md`), not an oversight.
+        // Its sibling text dumps `loaded` and `dist` ARE landed above (their
+        // underlying data is reachable); `info`'s is not.
 
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
@@ -1602,18 +1799,69 @@ mod tests {
     }
 
     #[test]
-    fn info_dist_loaded_dumps_remain_badarg() {
-        // The large text-dump keys stay `badarg` (None here) -- a fabricated
-        // dump is an explicit anti-pattern and the faithful generators are not
-        // reachable from this crate. Enumerated in the match's fall-through
-        // comment. This test PINS that decision so a future "helpful" stub that
-        // fakes a dump trips a red test.
-        for key in ["info", "dist", "loaded"] {
-            assert!(
-                si(key).is_none(),
-                "{key} must fall through to badarg (no fabricated dump)"
-            );
-        }
+    fn info_dump_remains_badarg() {
+        // `info` stays `badarg` (None here): OTP's ~1 MB `=memory` + `alloc_util`
+        // crashdump section needs the ERTS allocator framework DREAM has no
+        // substrate for. Faking a diagnostic dump is an explicit anti-pattern
+        // (a partial/wrong dump is worse than an honest badarg). This test PINS
+        // that decision so a future "helpful" stub that fakes the memory dump
+        // trips a red test. Its siblings `loaded`/`dist` ARE landed (below).
+        assert!(
+            si("info").is_none(),
+            "info must fall through to badarg (no fabricated alloc_util dump)"
+        );
+    }
+
+    #[test]
+    fn loaded_dump_renders_otp_format() {
+        // `loaded` is a UTF-8 text binary in OTP's `break.c::loaded` format:
+        //   Current code: <N>\nOld code: <N>\n[<Module> <Size>[ (<Old> old)]\n]*
+        // The test ctx has no code server wired, so the module table is empty --
+        // OTP still emits the two total lines (both 0). The point is the SHAPE
+        // and that it is NOT badarg (OTP never badargs `loaded`).
+        let t = si("loaded").expect("loaded must be Some (OTP never badargs it)");
+        let ReprView::Binary(bytes) = t.view() else {
+            panic!("loaded must be a binary, got {t:?}");
+        };
+        let text = String::from_utf8(bytes.to_vec()).expect("loaded dump is UTF-8");
+        assert!(
+            text.starts_with("Current code: "),
+            "loaded must open with the `Current code:` total line:\n{text}"
+        );
+        assert!(
+            text.contains("\nOld code: "),
+            "loaded must carry the `Old code:` total line:\n{text}"
+        );
+    }
+
+    #[test]
+    fn dist_dump_renders_no_distribution_for_local_node() {
+        // `dist` is a UTF-8 text binary in OTP's `dist.c::distribution_info`
+        // format. The test ctx is a non-distributed node (`nonode@nohost`), so
+        // the dump is the byte-exact-complete two-line no-distribution form.
+        // OTP `%T` single-quotes the node atom (`@` forces quoting), verified
+        // against a live OTP 29.0.1 `erlang:system_info(dist)` probe.
+        let t = si("dist").expect("dist must be Some (OTP never badargs it)");
+        let ReprView::Binary(bytes) = t.view() else {
+            panic!("dist must be a binary, got {t:?}");
+        };
+        let text = String::from_utf8(bytes.to_vec()).expect("dist dump is UTF-8");
+        assert_eq!(
+            text, "=node:'nonode@nohost'\n=no_distribution\n",
+            "non-distributed node must render the byte-exact OTP no_distribution dump"
+        );
+    }
+
+    #[test]
+    fn format_atom_ptt_matches_erts_percent_t() {
+        // `%T` (erl_printf_term.c::print_atom_name) quoting is STRICTER than
+        // `~p`: unquoted only when the first char is Latin-1 lowercase and every
+        // other char is Latin-1 alnum or `_`. Verified against OTP 29.0.1.
+        assert_eq!(super::format_atom_ptt("lists"), "lists"); // plain lowercase
+        assert_eq!(super::format_atom_ptt("gen_server"), "gen_server"); // `_` ok
+        assert_eq!(super::format_atom_ptt("nonode@nohost"), "'nonode@nohost'"); // `@` quotes
+        assert_eq!(super::format_atom_ptt("Elixir.Foo"), "'Elixir.Foo'"); // upper start + `.`
+        assert_eq!(super::format_atom_ptt(""), "''"); // empty atom
     }
 
     #[test]

@@ -123,11 +123,16 @@ The w19 completeness census closed the `system_info/1` read-keys (`async_dist`,
 `cpu_quota`, `delayed_node_table_gc`, `halt_flush_timeout`, the two
 `multi_scheduling_blockers`, `trace_control_word`, `update_cpu_info`) and the
 `system_flag/2` setters (`max_heap_size`, `outstanding_system_requests_limit`,
-`trace_control_word`, `time_offset` finalize). SOLE remaining introspection
-residual: the `system_info(info|dist|loaded)` binary text dumps (need erts
-`alloc_util`/dist-table/per-module-code accounting DREAM lacks; honest-`badarg`,
-red-guard-tested) + `system_flag(scheduler_bind_type,_)` (needs CPU-topology +
-multi-scheduler binding substrate). See `backlog.md`.
+`trace_control_word`, `time_offset` finalize). The `system_info(loaded)` and
+`system_info(dist)` binary text dumps are now LANDED in OTP's
+`break.c::loaded` / `dist.c::distribution_info` format (DREAM's own real code
+sizes / node+peer state rendered in OTP's shape -- the same "DREAM's numbers in
+OTP's format" posture as `system_info(procs)`; `%T` atom quoting matched vs a
+live OTP 29.0.1 probe, `dist` nonode output byte-identical). SOLE remaining
+introspection residuals: `system_info(info)` (OTP's ~1 MB `=memory`/`alloc_util`
+crashdump -- needs the erts `alloc_util` allocator framework DREAM lacks;
+honest-`badarg`, red-guard-tested, CONTINGENT) + `system_flag(scheduler_bind_type,_)`
+(needs CPU-topology + multi-scheduler binding substrate). See `backlog.md`.
 DEFER-to-multi-scheduler keys (`run_queue_lengths`/`active_tasks_all`/
 `microstate_accounting`) + architectural non-fixes (`time_warp_mode`) are
 classified in `docs/design/beam-observability-surface.md` section 4.
