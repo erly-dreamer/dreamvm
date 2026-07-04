@@ -284,12 +284,17 @@ fn erts_internal_breakpoint_returns_ok() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `erts_internal:notify_breakpoint_hit/3` returns `ok` for any inputs.
+/// `erts_internal:notify_breakpoint_hit/3` returns `noproc` when no debugger
+/// is registered.
 ///
-/// Arguments are `(MFA, Line, ResumeAction)` per OTP spec. As a stub, DREAM
-/// accepts any terms and returns `ok`.
+/// Arguments are `(MFA, Line, ResumeAction)` per OTP spec. With debugger
+/// support present but no debugger registered, OTP's `erts_send_debugger_event`
+/// fails and the BIF returns `noproc` (`erl_debugger.c:446`). DREAM matches:
+/// this probe registers no debugger, so the delivery has no recipient. (The
+/// `ok` path -- event delivered to a live debugger -- is covered end-to-end by
+/// the `erl_debugger_attach` differential in `dreamvm-interp`.)
 #[test]
-fn erts_internal_notify_breakpoint_hit_returns_ok() {
+fn erts_internal_notify_breakpoint_hit_returns_noproc_without_debugger() {
     let Some(erlc) = erlc_path() else {
         eprintln!("skipping: mise OTP 29.0.1 not installed");
         return;
@@ -312,10 +317,10 @@ fn erts_internal_notify_breakpoint_hit_returns_ok() {
     match value.view() {
         ReprView::Atom(a) => assert_eq!(
             a.atom().as_str(),
-            "ok",
-            "notify_breakpoint_hit/3 must return ok"
+            "noproc",
+            "notify_breakpoint_hit/3 must return noproc with no debugger registered (erl_debugger.c:446)"
         ),
-        other => panic!("expected ok atom, got {other:?}"),
+        other => panic!("expected noproc atom, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);
