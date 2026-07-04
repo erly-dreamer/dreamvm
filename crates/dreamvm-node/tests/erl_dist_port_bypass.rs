@@ -22,13 +22,21 @@
 //! port, and routes an inbound `DOP_SEND` into a local mailbox. The other two
 //! tests drive the library `accept_one`, which the daemon never uses.
 //!
-//! # OTP citation
+//! # OTP note
 //!
-//! `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+): when
-//! `ERL_DIST_PORT` is set in the environment, `net_kernel` calls the dist
-//! module's `listen/2` without following up with `erl_epmd:register_node/2`,
-//! and `setup_connection/3` uses the pre-computed `{Ip, ErlDistPort}` pair
-//! rather than resolving the remote node's port via EPMD.
+//! `ERL_DIST_PORT` is an ADDITIVE DREAM extension, not an OTP env var (OTP 29
+//! has none; `grep ERL_DIST_PORT ~/github/erlang/otp` is empty). It is DREAM's
+//! fixed-port, no-EPMD container mode: bind a known port, dial peers directly.
+//!
+//! OTP's own sanctioned EPMD-less path is the pluggable `epmd_module`
+//! (`net_kernel:epmd_module/0`, `lib/kernel/src/net_kernel.erl:2509`; default
+//! `erl_epmd`, selected via `-epmd_module Mod` or `-kernel epmd_module Mod`). A
+//! custom module supplies `listen_port_please/2` + `register_node/3` (the
+//! listen path, `inet_tcp_dist.erl` `fam_listen`) and `address_please/3` +
+//! `port_please/2,3` (the setup path, `fam_setup`), so a node resolves ports
+//! from a convention with no `epmd` daemon. DREAM's `ERL_DIST_PORT` is the
+//! Rust-native equivalent of configuring such a module with a fixed listen port
+//! and a `port_please` that returns that same fixed port.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -231,8 +239,8 @@ async fn epmd_path_not_regressed_without_erl_dist_port() {
 /// OTP 29 env var (OTP 29.0 has no `ERL_DIST_PORT`). OTP's own EPMD-less path is
 /// the pluggable `-epmd_module Mod` (`net_kernel:epmd_module/0`,
 /// `lib/kernel/src/net_kernel.erl:2509`): a custom module supplies
-/// `register_node/3` / `port_please/3` so a node can resolve peer ports from a
-/// convention with no `epmd` daemon. Either way the on-the-wire dist handshake
+/// `register_node/3` / `port_please/2,3` so a node can resolve peer ports from
+/// a convention with no `epmd` daemon. Either way the on-the-wire dist handshake
 /// an inbound peer completes is byte-identical to the EPMD-registered path; only
 /// name/port resolution differs. This test uses `connect_at` (direct dial) as
 /// the independent-implementation initiator.

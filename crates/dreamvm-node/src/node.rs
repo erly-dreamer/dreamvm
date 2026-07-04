@@ -521,13 +521,15 @@ pub struct DreamNode {
     ///
     /// `None` (the default): EPMD-based registration and discovery.
     ///
-    /// # OTP citation
+    /// # OTP note
     ///
-    /// `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+): when
-    /// `ERL_DIST_PORT` is set in the environment, `net_kernel` calls the dist
-    /// module's `listen/2` without following up with `erl_epmd:register_node/2`,
-    /// and `setup_connection/3` uses the pre-computed `{Ip, ErlDistPort}` pair
-    /// rather than resolving via EPMD.
+    /// `ERL_DIST_PORT` is an ADDITIVE DREAM extension, not an OTP env var (OTP
+    /// 29 has none). OTP's own EPMD-less mechanism is the pluggable `epmd_module`
+    /// (`net_kernel:epmd_module/0`, `lib/kernel/src/net_kernel.erl:2509`; default
+    /// `erl_epmd`): a custom module's `listen_port_please/2` + `register_node/3`
+    /// (`inet_tcp_dist.erl` `fam_listen`) and `address_please/3` + `port_please/2,3`
+    /// (`fam_setup`) let a node resolve ports from a convention with no `epmd`
+    /// daemon. DREAM's fixed-port mode is the Rust-native equivalent.
     erl_dist_port: Option<u16>,
 
     /// Per-peer-node last-seen creation counter (cross-node creation history).
@@ -767,11 +769,14 @@ impl DreamNode {
     /// k8s headless services), not EPMD. This is the standard single-container
     /// k8s pattern.
     ///
-    /// # OTP citation
+    /// # OTP note
     ///
-    /// `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+):
-    /// when `ERL_DIST_PORT` is set the node skips `erl_epmd:register_node/2`
-    /// and uses the pre-computed `{Ip, Port}` in `setup_connection/3`.
+    /// `ERL_DIST_PORT` is a DREAM extension, not an OTP env var (OTP 29 has
+    /// none). OTP's sanctioned EPMD-less path is the pluggable `epmd_module`
+    /// (`net_kernel:epmd_module/0`, `lib/kernel/src/net_kernel.erl:2509`);
+    /// DREAM's fixed-port mode is the Rust-native equivalent -- a fixed listen
+    /// port plus direct dial in place of a custom module's `listen_port_please/2`
+    /// and `port_please/2,3`.
     pub fn with_erl_dist_port(mut self, port: Option<u16>) -> Self {
         self.erl_dist_port = port;
         self

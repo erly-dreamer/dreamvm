@@ -188,10 +188,11 @@ impl From<TlsDistConnection> for DistTransport {
 ///
 /// The `creation` accessor returns the EPMD-assigned creation for the
 /// EPMD-registered arms, and a fixed placeholder (`1`) for the no-EPMD arms
-/// (no external service assigns a creation in that mode; OTP's `ERL_DIST_PORT`
-/// path also uses creation `1` as the static value). The fixed creation is
+/// (no external service assigns a creation in that mode). The fixed creation is
 /// correct for a single-incarnation k8s container: creation distinguishes node
 /// restarts, and a fixed-port container is replaced, not restarted in place.
+/// (An OTP `epmd_module` whose `register_node/3` is a no-op behaves the same:
+/// nothing assigns a creation, so the module returns a static one.)
 pub enum DistListenerHandle {
     /// A plaintext TCP listener, EPMD-registered (C1/C2).
     Plain(Box<DistListener>),
@@ -225,10 +226,11 @@ impl DistListenerHandle {
     /// embeds in pids/ports/refs minted for this node.
     ///
     /// For no-EPMD listeners (ERL_DIST_PORT mode) there is no external service to
-    /// assign a creation; this returns the fixed placeholder `1`. OTP's own
-    /// `ERL_DIST_PORT` path uses creation `1` for the same reason: a
-    /// fixed-port container is typically replaced rather than restarted in place,
-    /// so a static creation is the correct single-incarnation value.
+    /// assign a creation; this returns the fixed placeholder `1`. A fixed-port
+    /// container is typically replaced rather than restarted in place, so a
+    /// static creation is the correct single-incarnation value. (An OTP
+    /// `epmd_module` with a no-op `register_node/3` is in the same position:
+    /// nothing hands back a creation, so the module supplies a static one.)
     ///
     /// # OTP citation
     ///
@@ -241,8 +243,8 @@ impl DistListenerHandle {
         match self {
             DistListenerHandle::Plain(l) => l.creation(),
             DistListenerHandle::Tls(l) => l.creation(),
-            // No EPMD to assign a creation; use the static placeholder that OTP
-            // uses for ERL_DIST_PORT nodes (creation=1, single incarnation).
+            // No EPMD to assign a creation; use a static placeholder for
+            // DREAM's fixed-port mode (creation=1, single incarnation).
             DistListenerHandle::PlainNoEpmd(_) | DistListenerHandle::TlsNoEpmd(_) => 1,
         }
     }

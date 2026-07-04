@@ -328,11 +328,14 @@ impl DistServer {
     /// `EpmdRegistration`), so dropping it closes only the bound socket; EPMD is
     /// not contacted.
     ///
-    /// # OTP citation
+    /// # OTP note
     ///
-    /// `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+):
-    /// when `ERL_DIST_PORT` is set the node calls `inet_tcp_dist:listen/2` without
-    /// following up with `erl_epmd:register_node/2`.
+    /// `ERL_DIST_PORT` is a DREAM extension, not an OTP env var (OTP 29 has
+    /// none). OTP's own EPMD-less listen path is a custom `epmd_module` whose
+    /// `listen_port_please/2` returns a fixed port and whose `register_node/3`
+    /// is a no-op (`inet_tcp_dist.erl` `fam_listen`, dispatched via
+    /// `net_kernel:epmd_module/0`, `lib/kernel/src/net_kernel.erl:2509`). This
+    /// no-EPMD bind is the Rust-native equivalent of that convention.
     pub async fn bind_without_epmd(
         &self,
         listen_addr: SocketAddr,

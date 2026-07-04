@@ -642,11 +642,13 @@ pub struct DistConfig {
     /// `--epmd-mode` CLI flag. Ignored in the `ERL_DIST_PORT` bypass path,
     /// which skips EPMD entirely.
     pub epmd_mode: EpmdMode,
-    /// Fixed distribution listen port from `ERL_DIST_PORT` (OTP 23+ container
-    /// pattern). When `Some`, the daemon binds this exact port and EPMD
-    /// registration is bypassed (peers that also know the port can connect
-    /// directly without EPMD lookup). Takes precedence over `port_range` and
-    /// `--listen-port`. `None` = use `port_range` / ephemeral + EPMD.
+    /// Fixed distribution listen port from `ERL_DIST_PORT`, an ADDITIVE DREAM
+    /// extension for the container pattern (NOT an OTP env var -- OTP 29 has
+    /// none; OTP's own EPMD-less mechanism is a pluggable `epmd_module`, see
+    /// [`DistConfig::epmd_module`]). When `Some`, the daemon binds this exact
+    /// port and EPMD registration is bypassed (peers that also know the port can
+    /// connect directly without EPMD lookup). Takes precedence over `port_range`
+    /// and `--listen-port`. `None` = use `port_range` / ephemeral + EPMD.
     pub erl_dist_port: Option<u16>,
 }
 
@@ -1657,10 +1659,12 @@ pub struct EnvOverrides {
     pub epmd_address: Option<String>,
     /// `ERL_DIST_PORT` -> bypass EPMD and use this port for distribution.
     ///
-    /// OTP 23+ container pattern: when set, the node binds the dist listener
-    /// on this exact port and does NOT register with EPMD (peers that also set
-    /// the var can find each other directly). The env var is the environment-
-    /// rung equivalent of `--listen-port`.
+    /// An ADDITIVE DREAM extension for the container pattern (NOT an OTP env var
+    /// -- OTP 29 has none; OTP's own EPMD-less mechanism is a pluggable
+    /// `epmd_module`). When set, the node binds the dist listener on this exact
+    /// port and does NOT register with EPMD (peers that also set the var can
+    /// find each other directly). The env var is the environment-rung
+    /// equivalent of `--listen-port`.
     pub erl_dist_port: Option<u16>,
     /// `RELEASE_DISTRIBUTION` -> distribution mode from a mix release.
     ///

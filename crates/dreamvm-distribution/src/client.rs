@@ -1758,11 +1758,16 @@ impl DistClient {
     /// where every node in the cluster listens on a fixed port: the caller
     /// constructs `peer_addr` as `peer_host:ERL_DIST_PORT` and dials directly.
     ///
-    /// # OTP citation
+    /// # OTP note
     ///
-    /// `lib/kernel/src/net_kernel.erl::setup_connection/3` (OTP 23+): when
-    /// `ERL_DIST_PORT` is set, `inet_tcp_dist:setup/5` is called with a
-    /// pre-computed `{Ip, Port}` pair rather than asking EPMD for the port.
+    /// `ERL_DIST_PORT` is a DREAM extension, not an OTP env var (OTP 29 has
+    /// none). OTP's own no-EPMD setup path runs a custom `epmd_module`: in
+    /// `inet_tcp_dist.erl` `fam_setup`, `address_please/3` (and, if it does not
+    /// short-circuit the port, `port_please/2,3`) resolve the peer address from
+    /// a convention instead of contacting `epmd`, the module chosen by
+    /// `net_kernel:epmd_module/0` (`lib/kernel/src/net_kernel.erl:2509`).
+    /// Dialing a precomputed `peer_host:port` directly is the Rust-native
+    /// equivalent.
     pub async fn connect_peer_at(
         &self,
         peer_node: &str,
