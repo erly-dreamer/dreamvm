@@ -1685,7 +1685,13 @@ fn chained_is_list_then_is_nonempty_list_equivalence() {
 /// codegen arm; IsAnyNativeRecord is the representative with the simplest
 /// operand shape.)
 #[test]
-fn is_any_native_record_always_fails_equivalence() {
+fn is_any_native_record_deopts_to_interpreter() {
+    // Native records (OTP 29 typed records) are now real: `is_any_native_record`
+    // succeeds for a record and fails for anything else. The JIT does not lower
+    // record opcodes, so a record-bearing function is REJECTED by the pre-scan
+    // and runs interpreter-only (the deopt path). This test pins both halves:
+    // the function is marked interpreter-only, and the interpreter produces the
+    // correct branch for every shape (including an actual native record).
     let table = AtomTable::default();
     let bif = BifTable::new();
     let (module, func) = branch_module(
@@ -1693,24 +1699,56 @@ fn is_any_native_record_always_fails_equivalence() {
         "rec_mod",
         "rec_fn",
         1,
-        Term::int(1), // pass: unreachable (no term is a native record)
-        Term::int(0), // fail: always taken
+        Term::int(1), // pass: taken iff the arg IS a native record
+        Term::int(0), // fail: taken for every non-record term
         |fail| Instruction::IsAnyNativeRecord {
             fail,
             src: Operand::Register(Register::X(0)),
         },
     );
 
-    // Every shape takes the fail path -> 0, matching the interp.
-    for arg in [
-        Term::int(7),
-        Term::nil(),
-        Term::tuple(vec![Term::int(1), Term::int(2)]),
-        Term::cons(Term::int(1), Term::nil()),
+    // Build an actual native record instance to exercise the pass path.
+    let rmod = table.intern("rec_mod").expect("intern rec_mod");
+    let rname = table.intern("point").expect("intern point");
+    let fx = table.intern("x").expect("intern x");
+    let record = Term::native_record(dreamvm_term::NativeRecord {
+        module: rmod,
+        name: rname,
+        is_exported: false,
+        fields: vec![(fx, Term::int(42))],
+    });
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    for (arg, want) in [
+        (Term::int(7), Term::int(0)),
+        (Term::nil(), Term::int(0)),
+        (Term::tuple(vec![Term::int(1), Term::int(2)]), Term::int(0)),
+        (record, Term::int(1)),
     ] {
-        let r = assert_jit_matches_interp(&module, func.clone(), 1, &[arg], &bif);
-        assert_eq!(r, Term::int(0), "no term satisfies a native-record guard");
+        let got = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            func.clone(),
+            1,
+            &[arg],
+            &bif,
+        )
+        .expect("run_or_interpret must produce a result");
+        assert_eq!(got, want, "is_any_native_record branch mismatch");
     }
+
+    // The record-bearing function must be interpreter-only (JIT deopt), never
+    // compiled -- the JIT does not lower native-record opcodes.
+    assert!(
+        cache.is_interpreter_only(&module.name, &func, 1),
+        "a native-record-bearing function must be marked interpreter-only"
+    );
+    assert!(
+        cache.get_compiled(&module.name, &func, 1).is_none(),
+        "a native-record-bearing function must not be JIT-compiled"
+    );
 }
 
 // ---------------------------------------------------------------------------

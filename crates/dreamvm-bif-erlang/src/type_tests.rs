@@ -320,15 +320,12 @@ fn compare_terms_for_range(a: &Term, b: &Term) -> std::cmp::Ordering {
 /// native-record extension; the moment DREAM adds native-record support,
 /// this BIF must be updated.
 ///
-/// OTP source: `erts/preloaded/src/erlang.erl` `is_record/1` (OTP 29.0).
+/// OTP source: `erts/emulator/beam/erl_bif_op.c` `is_record_1` (line 279).
 /// OTP spec: `is_record(Term) -> boolean() when Term :: term()`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 1, cost = 1)]
-pub fn bif_is_record_1(_term: Term) -> Result<Term, Exception> {
-    // Native records (OTP 29 records) are not yet represented in DREAM's
-    // runtime. Return false for all terms; pure-BEAM code compiled against
-    // pre-native-record OTP never calls this BIF, so the false return is
-    // only observable by OTP-29 native-record user code.
-    Ok(bool_term(false))
+pub fn bif_is_record_1(term: Term) -> Result<Term, Exception> {
+    // `true` iff `term` is a native record (OTP 29 typed records).
+    Ok(bool_term(term.is_native_record()))
 }
 
 // ---------------------------------------------------------------------------
@@ -354,10 +351,20 @@ pub fn bif_is_record_1(_term: Term) -> Result<Term, Exception> {
 ///   {}/foo -> false; foo/foo -> false; Tag=42 -> badarg.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "is_record", arity = 2, cost = 1)]
 pub fn bif_is_record_2(term: Term, tag: Term) -> Result<Term, Exception> {
+    use dreamvm_term::ReprView;
     if !tag.is_atom() {
         return Err(Exception::badarg_no_interner());
     }
-    Ok(bool_term(term.is_tuple_record(&tag)))
+    // Tuple record (arity >= 1, elem[0] == Tag), OR a native record whose
+    // definition name == Tag. OTP source: `erl_bif_op.c` `is_record_2`.
+    if term.is_tuple_record(&tag) {
+        return Ok(bool_term(true));
+    }
+    let native_match = match (term.as_native_record(), tag.view()) {
+        (Some(rec), ReprView::Atom(t)) => rec.name == *t,
+        _ => false,
+    };
+    Ok(bool_term(native_match))
 }
 
 // ---------------------------------------------------------------------------
@@ -389,9 +396,19 @@ pub fn bif_is_record_3(term: Term, tag: Term, size_or_module: Term) -> Result<Te
         return Err(Exception::badarg_no_interner());
     }
     match size_or_module.view() {
-        // Native-record arm: DREAM has no native records, so no term ever
-        // matches a (Module, Name) native-record definition.
-        ReprView::Atom(_) => Ok(bool_term(false)),
+        // Native-record arm (OTP 29): `Arg3` (here `size_or_module`) is the
+        // record NAME and `Arg2` (`tag`) is the MODULE. `true` iff `term` is a
+        // native record whose module and name match. OTP source:
+        // `erl_bif_op.c` `is_record_3` -> `erl_is_native_record(A1, A2, A3)`.
+        ReprView::Atom(want_name) => {
+            let is_match = match (term.as_native_record(), tag.view()) {
+                (Some(rec), ReprView::Atom(want_module)) => {
+                    rec.module == *want_module && rec.name == *want_name
+                }
+                _ => false,
+            };
+            Ok(bool_term(is_match))
+        }
         ReprView::Int(size) => Ok(bool_term(term.is_tuple_record_with_arity(&tag, size))),
         // OTP's `is_small` rejects bignums (and everything else) with badarg.
         _ => Err(Exception::badarg_no_interner()),

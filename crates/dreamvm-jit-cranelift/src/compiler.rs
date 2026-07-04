@@ -1984,22 +1984,23 @@ fn emit_instrs(
                 block_terminated = false;
             }
 
-            // Native-record ops: DREAM has no native-record representation, so
-            // the OTP-29 `is_native_record` / `get_record_*` guards ALWAYS branch
-            // to fail (the interp evals the operand then unconditionally fails).
-            // The operand eval is a pure register/literal read with no observable
-            // effect for valid operands, so we skip it and jump straight to fail.
-            // NO_FAIL -> deopt (the interp raises GuardFailedNoBranch). No shim.
-            Instruction::IsAnyNativeRecord { fail, .. }
-            | Instruction::IsNativeRecord { fail, .. }
-            | Instruction::GetRecordElements { fail, .. }
-            | Instruction::IsRecordAccessible { fail, .. }
-            | Instruction::GetRecordField { fail, .. } => {
+            // Native-record ops (OTP 29 typed records): the interpreter now
+            // implements real record semantics, so these are REJECTED by the
+            // `unsupported_name` pre-scan (a record-bearing function stays
+            // interpreter-only). This codegen arm is therefore unreachable for a
+            // compiled function; keep it as a defensive DEOPT (never the old
+            // always-jump-to-fail, which would miscompile now that a term can
+            // actually be a record) in case a future pre-scan change lets one
+            // through.
+            Instruction::IsAnyNativeRecord { .. }
+            | Instruction::IsNativeRecord { .. }
+            | Instruction::GetRecordElements { .. }
+            | Instruction::IsRecordAccessible { .. }
+            | Instruction::GetRecordField { .. } => {
                 if block_terminated {
                     continue;
                 }
-                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
-                builder.ins().jump(fail_block, &[]);
+                builder.ins().jump(deopt_block, &[]);
                 block_terminated = true;
             }
 
@@ -3687,16 +3688,20 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
                 None
             }
         }
-        // is_tagged_tuple: a guard; deopt only on a Y-reg src (the tag is a
-        // pinned literal, the arity a u32 field).
-        // Native-record guards: DREAM has no native records, so these always
-        // jump to fail without reading any operand -> always supported, no Y-reg
-        // concern (codegen skips the operand eval).
+        // Native-record ops (OTP 29 typed records): REJECTED -- the JIT does not
+        // yet lower record construction / access, and the interpreter now
+        // implements real native-record semantics (a term CAN be a record), so
+        // the old "always branch to fail" JIT lowering would MISCOMPILE a
+        // record-bearing function. Rejecting here keeps any function that
+        // touches a native record interpreter-only (correctness over speed, per
+        // the v0.7 native-record scope). `PutRecord` is rejected by the codegen
+        // catch-all already; listing it here keeps the pre-scan authoritative.
         Instruction::IsAnyNativeRecord { .. }
         | Instruction::IsNativeRecord { .. }
         | Instruction::GetRecordElements { .. }
         | Instruction::IsRecordAccessible { .. }
-        | Instruction::GetRecordField { .. } => None,
+        | Instruction::GetRecordField { .. }
+        | Instruction::PutRecord { .. } => Some("native-record"),
         Instruction::IsTaggedTuple { src, .. } => {
             if is_y_reg(src) {
                 Some("IsTaggedTuple-YReg")

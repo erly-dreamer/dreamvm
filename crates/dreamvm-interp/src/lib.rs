@@ -10762,23 +10762,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.op_is_any_native_record(fail, src, module)
             }
 
-            Instruction::IsNativeRecord { fail, rec, .. } => {
-                self.op_is_native_record(fail, rec, module)
+            Instruction::IsNativeRecord {
+                fail,
+                rec,
+                module: rec_module,
+                name,
+            } => self.op_is_native_record(fail, rec, rec_module, name, module),
+
+            Instruction::GetRecordElements {
+                fail,
+                rec,
+                elements,
+            } => self.op_get_record_elements(fail, rec, elements, module),
+
+            Instruction::IsRecordAccessible { fail, rec, scope } => {
+                self.op_is_record_accessible(fail, rec, scope, module)
             }
 
-            Instruction::GetRecordElements { fail, rec } => {
-                self.op_get_record_elements(fail, rec, module)
-            }
+            Instruction::GetRecordField {
+                fail,
+                rec,
+                id,
+                field,
+                dst,
+            } => self.op_get_record_field(fail, rec, id, field, dst, module),
 
-            Instruction::IsRecordAccessible { fail, rec, .. } => {
-                self.op_is_record_accessible(fail, rec, module)
-            }
-
-            Instruction::GetRecordField { fail, rec, .. } => {
-                self.op_get_record_field(fail, rec, module)
-            }
-
-            Instruction::PutRecord { id, src, .. } => self.op_put_record(id, src, module),
+            Instruction::PutRecord {
+                id,
+                src,
+                dst,
+                updates,
+                ..
+            } => self.op_put_record(id, src, dst, updates, module),
 
             Instruction::Swap { a, b } => self.op_swap(a, b, module),
 
@@ -18744,14 +18759,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// is_any_native_record {fail, src} -- OTP-29 native-record type test.
+    /// is_any_native_record {fail, src} -- OTP-29 native-record type test
+    /// (opcode 186). Branches to `fail` unless `src` is a native record.
     ///
-    /// DREAM has no native records; this always branches to `fail`. Evaluating
-    /// `src` is required for side-effect-free consistency (no exception, just
-    /// a guard branch).
-    ///
-    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_any_native_record`,
-    /// opcode 186. See [`dreamvm_ir::Instruction::IsAnyNativeRecord`].
+    /// OTP source: `erts/emulator/beam/emu/instrs.tab` `is_any_native_record`.
+    /// See [`dreamvm_ir::Instruction::IsAnyNativeRecord`].
     fn op_is_any_native_record(
         &mut self,
         fail: &Label,
@@ -18759,103 +18771,398 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // Evaluate src so any register-read errors surface faithfully.
-        let _ = eval_operand(src, self.process)?;
-        // DREAM has no native records: always branch to fail.
-        if *fail == Label::NO_FAIL {
-            return Err(InterpError::GuardFailedNoBranch);
+        let src_term = eval_operand(src, self.process)?;
+        if src_term.is_native_record() {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
         }
-        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-        Ok(DispatchStep::Continue)
+        self.record_guard_fail(fail)
     }
 
     /// is_native_record {fail, rec, module, name} -- OTP-29 named native-record
-    /// type-test guard (opcode 187).
+    /// type-test guard (opcode 187). Branches to `fail` unless `rec` is a native
+    /// record whose defining module and name equal the `module` / `name` atoms.
     ///
-    /// DREAM has no native-record representation; this always branches to
-    /// `fail`. The `module` and `name` operands are dropped; `rec` is evaluated
-    /// so any register-read errors surface faithfully.
-    ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 187.
-    /// See [`dreamvm_ir::Instruction::IsNativeRecord`].
+    /// OTP source: `erl_record.c` `erl_is_native_record`; genop opcode 187.
     fn op_is_native_record(
         &mut self,
         fail: &Label,
         rec: &Operand,
+        rec_module: &Operand,
+        name: &Operand,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let _ = eval_operand(rec, self.process)?;
-        if *fail == Label::NO_FAIL {
-            return Err(InterpError::GuardFailedNoBranch);
+        let rec_term = eval_operand(rec, self.process)?;
+        let want_module = self.operand_atom(rec_module)?;
+        let want_name = self.operand_atom(name)?;
+        let is_match = rec_term
+            .as_native_record()
+            .is_some_and(|r| r.module == want_module && r.name == want_name);
+        if is_match {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
         }
-        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-        Ok(DispatchStep::Continue)
+        self.record_guard_fail(fail)
     }
 
-    /// get_record_elements {fail, rec, elements} -- OTP-29 native-record field
-    /// extraction (opcode 188).
+    /// get_record_elements {fail, rec, [field, dst, ...]} -- OTP-29 native-record
+    /// multi-field extraction (opcode 188). Extracts each named field into its
+    /// destination register; branches to `fail` if any field is absent (or `rec`
+    /// is not a record), writing nothing in that case.
     ///
-    /// DREAM has no native-record representation; this always branches to
-    /// `fail`. In well-compiled OTP-29 code this is only reachable past a
-    /// successful `is_native_record` guard, which DREAM never passes.
-    ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 188.
-    /// See [`dreamvm_ir::Instruction::GetRecordElements`].
+    /// OTP source: `erl_record.c` `erl_get_record_elements`; genop opcode 188.
     fn op_get_record_elements(
         &mut self,
         fail: &Label,
         rec: &Operand,
+        elements: &[(Operand, Register)],
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let _ = eval_operand(rec, self.process)?;
-        if *fail == Label::NO_FAIL {
-            return Err(InterpError::GuardFailedNoBranch);
+        let rec_term = eval_operand(rec, self.process)?;
+        // Resolve every requested field up front so a missing field leaves all
+        // destinations untouched (OTP writes as it scans, but the fail path
+        // re-derives the values, so a check-then-write is observably identical
+        // and cleaner). `rec` is dominated by an is_native_record guard in
+        // well-compiled code, so a non-record here is a defensive fail.
+        let mut resolved: Vec<(Register, Term)> = Vec::with_capacity(elements.len());
+        {
+            let Some(record) = rec_term.as_native_record() else {
+                return self.record_guard_fail(fail);
+            };
+            for (field_op, dst) in elements {
+                let field_atom = self.operand_atom(field_op)?;
+                match record.field(&field_atom) {
+                    Some(v) => resolved.push((*dst, v.clone())),
+                    None => return self.record_guard_fail(fail),
+                }
+            }
         }
-        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        for (dst, value) in resolved {
+            store_register(dst, value, self.process)?;
+        }
+        self.process.ip += 1;
         Ok(DispatchStep::Continue)
     }
 
     /// is_record_accessible {fail, rec, scope} -- OTP-29 native-record
-    /// visibility guard (opcode 190).
+    /// visibility guard (opcode 190). For `scope == external`, branches to
+    /// `fail` unless `rec` is a native record that is exported; for a wildcard
+    /// scope (an atom other than `external`, the module name), also accepts a
+    /// same-module record.
     ///
-    /// DREAM has no native-record representation; this always branches to
-    /// `fail`. The `scope` operand is dropped.
-    ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 190.
-    /// See [`dreamvm_ir::Instruction::IsRecordAccessible`].
+    /// OTP source: `erl_record.c` `erl_is_record_accessible` /
+    /// `erl_is_wildcard_record_accessible`; genop opcode 190.
     fn op_is_record_accessible(
         &mut self,
         fail: &Label,
         rec: &Operand,
+        scope: &Operand,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        let _ = eval_operand(rec, self.process)?;
-        if *fail == Label::NO_FAIL {
-            return Err(InterpError::GuardFailedNoBranch);
+        let rec_term = eval_operand(rec, self.process)?;
+        let scope_atom = self.operand_atom(scope)?;
+        let external = scope_atom.atom().as_str() == "external";
+        let accessible = rec_term.as_native_record().is_some_and(|r| {
+            if external {
+                r.is_exported
+            } else {
+                // Wildcard (`auto_local`): the scope atom is the executing
+                // module; accessible if exported OR defined in this module.
+                r.is_exported || r.module == module.name
+            }
+        });
+        if accessible {
+            self.process.ip += 1;
+            return Ok(DispatchStep::Continue);
         }
-        self.process.ip = resolve_label(&self.cur_module, *fail)?;
-        Ok(DispatchStep::Continue)
+        self.record_guard_fail(fail)
     }
 
     /// get_record_field {fail, rec, id, field, dst} -- OTP-29 single-field
     /// native-record read (opcode 191).
     ///
-    /// DREAM has no native-record representation; this always branches to
-    /// `fail`. The `id`, `field`, and `dst` operands are not used.
+    /// `id` is a local record-name atom, a `{Module, Name}` tuple (external
+    /// access -- also requires the record be exported), or `'_'` (wildcard).
+    /// On a record/name mismatch: `error:{badrecord, Rec}`; on a missing field:
+    /// `error:{badfield, {{Module, Name}, Field}}`. When `fail` is not
+    /// `NO_FAIL` (a guard context) a failure branches instead of raising.
     ///
-    /// OTP source: `lib/compiler/src/genop.tab` opcode 191.
-    /// See [`dreamvm_ir::Instruction::GetRecordField`].
+    /// OTP source: `erl_record.c` `erl_get_local_record_field` /
+    /// `erl_get_record_field`; genop opcode 191.
     fn op_get_record_field(
         &mut self,
         fail: &Label,
         rec: &Operand,
+        id: &Operand,
+        field: &Operand,
+        dst: &Register,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let _ = eval_operand(rec, self.process)?;
+        let rec_term = eval_operand(rec, self.process)?;
+        let id_term = eval_operand(id, self.process)?;
+        let field_atom = self.operand_atom(field)?;
+
+        let Some(record) = rec_term.as_native_record() else {
+            return self.record_fail_or_raise(
+                fail,
+                dreamvm_error::Exception::badrecord_no_interner(rec_term.clone()),
+            );
+        };
+
+        // Identity check: local atom id (name match, no export check), external
+        // {Module, Name} id (module+name match AND exported), or `'_'` wildcard.
+        let id_ok = match id_term.view() {
+            ReprView::Atom(a) => a.atom().as_str() == "_" || *a == record.name,
+            ReprView::NativeRecord(_) | ReprView::Nil => false,
+            _ => match id_term.as_tuple() {
+                Some(pair) if pair.len() == 2 => {
+                    let mod_ok = pair[0].as_atom().is_some_and(|m| *m == record.module);
+                    let name_ok = pair[1].as_atom().is_some_and(|n| *n == record.name);
+                    mod_ok && name_ok && record.is_exported
+                }
+                _ => false,
+            },
+        };
+        if !id_ok {
+            return self.record_fail_or_raise(
+                fail,
+                dreamvm_error::Exception::badrecord_no_interner(rec_term.clone()),
+            );
+        }
+
+        match record.field(&field_atom) {
+            Some(v) => {
+                let value = v.clone();
+                store_register(*dst, value, self.process)?;
+                self.process.ip += 1;
+                Ok(DispatchStep::Continue)
+            }
+            None => {
+                let fvalue = self.record_field_fvalue(&record.module, &record.name, &field_atom);
+                self.record_fail_or_raise(
+                    fail,
+                    dreamvm_error::Exception::badfield_no_interner(fvalue),
+                )
+            }
+        }
+    }
+
+    /// put_record {lbl, id, src, dst, live, updates} -- OTP-29 native-record
+    /// construction (`src == nil`) or update (`src` is a register holding an
+    /// existing record) (opcode 189).
+    ///
+    /// Creation consults the record definition (this module for a local atom
+    /// id, or the id's module for an external `{Module, Name}` id) for the full
+    /// field set, defaults, export flag, and mandatory-field (`novalue`)
+    /// semantics. Update copies the self-describing source instance and applies
+    /// the field updates. Errors: `{badrecord, _}`, `{badfield, _}`,
+    /// `{novalue, _}` (badfield takes priority over novalue on creation).
+    ///
+    /// OTP source: `erl_record.c` `erl_create_local_native_record` /
+    /// `erl_create_native_record` / `erl_update_native_record`; genop opcode 189.
+    fn op_put_record(
+        &mut self,
+        id: &Operand,
+        src: &Operand,
+        dst: &Register,
+        updates: &[(Operand, Operand)],
+        module: &DreamModule,
+    ) -> Result<DispatchStep, InterpError> {
+        let src_term = eval_operand(src, self.process)?;
+        let result = if src_term.is_nil() {
+            self.put_record_create(id, updates, module)?
+        } else {
+            self.put_record_update(src_term, updates)?
+        };
+        store_register(*dst, result, self.process)?;
+        self.process.ip += 1;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// `put_record` creation path (`Src == nil`). Resolves the record
+    /// definition, fills each field from the update list or its default, and
+    /// builds the instance. See [`Dispatcher::op_put_record`].
+    fn put_record_create(
+        &mut self,
+        id: &Operand,
+        updates: &[(Operand, Operand)],
+        module: &DreamModule,
+    ) -> Result<Term, InterpError> {
+        let id_term = eval_operand(id, self.process)?;
+
+        // Resolve (record_module, record_name, &RecordDef). A local atom id
+        // names a record in the executing module; a `{Module, Name}` tuple id
+        // is external (must resolve AND be exported).
+        let (rec_module, rec_name, def_module_records, is_external) = match id_term.view() {
+            ReprView::Atom(name) => (module.name.clone(), name.clone(), &module.records, false),
+            _ => match id_term.as_tuple() {
+                Some(pair) if pair.len() == 2 => {
+                    let m = pair[0].as_atom().cloned();
+                    let n = pair[1].as_atom().cloned();
+                    match (m, n) {
+                        (Some(m), Some(n)) => {
+                            // Cross-module external records require the defining
+                            // module be resolvable. DREAM handles the common
+                            // same-module external id here; a genuinely foreign
+                            // module's records are not yet cross-referenced (see
+                            // the scope note in docs/crates/dreamvm-interp.md).
+                            if m == module.name {
+                                (m, n, &module.records, true)
+                            } else {
+                                return Err(InterpError::Exception(
+                                    dreamvm_error::Exception::badrecord_no_interner(
+                                        id_term.clone(),
+                                    ),
+                                ));
+                            }
+                        }
+                        _ => {
+                            return Err(InterpError::Exception(
+                                dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
+                    ));
+                }
+            },
+        };
+
+        let Some(def) = def_module_records.iter().find(|d| d.name == rec_name) else {
+            // Unknown record for this id. OTP raises badrecord with the id.
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
+            ));
+        };
+
+        // An external create requires the record be exported (OTP
+        // `erl_create_native_record`: entry found + is_exported, else badrecord).
+        if is_external && !def.is_exported {
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
+            ));
+        }
+
+        // Evaluate the update list into (field_atom, value) pairs.
+        let mut supplied: Vec<(AtomIndex, Term)> = Vec::with_capacity(updates.len());
+        for (field_op, val_op) in updates {
+            let field_atom = self.operand_atom(field_op)?;
+            let value = eval_operand(val_op, self.process)?;
+            supplied.push((field_atom, value));
+        }
+
+        // Build the instance in definition order. A supplied value wins; else
+        // the default; a mandatory field (no default) left unset is a delayed
+        // novalue. A supplied field NOT in the definition is a badfield, which
+        // takes priority over novalue (OTP `erl_create_local_native_record`).
+        let mut fields: Vec<(AtomIndex, Term)> = Vec::with_capacity(def.fields.len());
+        let mut novalue_field: Option<AtomIndex> = None;
+        for field_def in &def.fields {
+            if let Some((_, v)) = supplied.iter().find(|(k, _)| *k == field_def.name) {
+                fields.push((field_def.name.clone(), v.clone()));
+            } else if let Some(default) = &field_def.default {
+                fields.push((field_def.name.clone(), default.clone()));
+            } else {
+                // Mandatory field left unset; record the first, keep going so a
+                // later badfield can still take priority.
+                if novalue_field.is_none() {
+                    novalue_field = Some(field_def.name.clone());
+                }
+                // Fill nil as a placeholder (never observed -- we error below).
+                fields.push((field_def.name.clone(), Term::nil()));
+            }
+        }
+
+        // badfield: a supplied field name not present in the definition.
+        if let Some((bad, _)) = supplied
+            .iter()
+            .find(|(k, _)| !def.fields.iter().any(|d| d.name == *k))
+        {
+            let fvalue = self.record_field_fvalue(&rec_module, &rec_name, bad);
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badfield_no_interner(fvalue),
+            ));
+        }
+        // novalue: a mandatory field was left unset (lower priority than badfield).
+        if let Some(missing) = &novalue_field {
+            let fvalue = self.record_field_fvalue(&rec_module, &rec_name, missing);
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::novalue_no_interner(fvalue),
+            ));
+        }
+
+        Ok(Term::native_record(dreamvm_term::NativeRecord {
+            module: rec_module,
+            name: rec_name,
+            is_exported: def.is_exported,
+            fields,
+        }))
+    }
+
+    /// `put_record` update path (`Src` is a register holding a record). Copies
+    /// the self-describing source instance and applies the field updates. A
+    /// non-record source is `badrecord`; an update naming an absent field is
+    /// `badfield`. See [`Dispatcher::op_put_record`].
+    fn put_record_update(
+        &mut self,
+        src_term: Term,
+        updates: &[(Operand, Operand)],
+    ) -> Result<Term, InterpError> {
+        // Evaluate the updates first (they may read registers).
+        let mut supplied: Vec<(AtomIndex, Term)> = Vec::with_capacity(updates.len());
+        for (field_op, val_op) in updates {
+            let field_atom = self.operand_atom(field_op)?;
+            let value = eval_operand(val_op, self.process)?;
+            supplied.push((field_atom, value));
+        }
+
+        let Some(record) = src_term.as_native_record() else {
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badrecord_no_interner(src_term.clone()),
+            ));
+        };
+
+        // A supplied field not present in the instance is a badfield.
+        if let Some((bad, _)) = supplied
+            .iter()
+            .find(|(k, _)| !record.fields.iter().any(|(f, _)| f == k))
+        {
+            let fvalue = self.record_field_fvalue(&record.module, &record.name, bad);
+            return Err(InterpError::Exception(
+                dreamvm_error::Exception::badfield_no_interner(fvalue),
+            ));
+        }
+
+        let new_fields: Vec<(AtomIndex, Term)> = record
+            .fields
+            .iter()
+            .map(|(f, old)| match supplied.iter().find(|(k, _)| k == f) {
+                Some((_, v)) => (f.clone(), v.clone()),
+                None => (f.clone(), old.clone()),
+            })
+            .collect();
+        let (module_a, name_a, exported) = (
+            record.module.clone(),
+            record.name.clone(),
+            record.is_exported,
+        );
+        Ok(Term::native_record(dreamvm_term::NativeRecord {
+            module: module_a,
+            name: name_a,
+            is_exported: exported,
+            fields: new_fields,
+        }))
+    }
+
+    /// Branch to `fail` for a native-record guard/test that did not match.
+    /// A `NO_FAIL` label is a compiler invariant violation for these guards.
+    fn record_guard_fail(&mut self, fail: &Label) -> Result<DispatchStep, InterpError> {
         if *fail == Label::NO_FAIL {
             return Err(InterpError::GuardFailedNoBranch);
         }
@@ -18863,35 +19170,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Ok(DispatchStep::Continue)
     }
 
-    /// put_record {lbl, id, src, dst, live, updates} -- OTP-29 native-record
-    /// construction or update (opcode 189).
-    ///
-    /// DREAM has no native-record representation.  When executed this raises
-    /// `error:{badrecord, Id}` so that the failure is loud and explicit rather
-    /// than silent.  In well-compiled OTP-29 code every `put_record` is
-    /// dominated by an `is_native_record` guard, which DREAM always branches
-    /// away from, so this handler is unreachable in practice.
-    ///
-    /// `id` is evaluated so that register-read errors surface faithfully.
-    /// `src` is also evaluated (a live register holds the existing record for
-    /// update paths; nil for creation paths -- both are safe to eval).
-    ///
-    /// OTP source: `erts/emulator/beam/erl_record.c`
-    ///   `erl_create_local_native_record` / `erl_update_native_record`.
-    /// See [`dreamvm_ir::Instruction::PutRecord`].
-    fn op_put_record(
+    /// For a `get_record_field` failure: raise `exc` when `fail` is `NO_FAIL`
+    /// (the body form, `Lbl == 0`), else branch to `fail` (the guard form).
+    fn record_fail_or_raise(
         &mut self,
-        id: &Operand,
-        src: &Operand,
-        module: &DreamModule,
+        fail: &Label,
+        exc: dreamvm_error::Exception,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
-        let id_term = eval_operand(id, self.process)?;
-        // Evaluate src so that any register-read errors surface before we raise.
-        let _ = eval_operand(src, self.process)?;
-        // DREAM has no native-record representation: raise error:{badrecord, Id}.
-        let exc = dreamvm_error::Exception::badrecord_no_interner(id_term);
-        Err(InterpError::Exception(exc))
+        if *fail == Label::NO_FAIL {
+            return Err(InterpError::Exception(exc));
+        }
+        self.process.ip = resolve_label(&self.cur_module, *fail)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    /// Build the OTP `{{Module, Name}, Field}` fvalue term used as the payload
+    /// of a `badfield` / `novalue` native-record error.
+    fn record_field_fvalue(&self, module: &AtomIndex, name: &AtomIndex, field: &AtomIndex) -> Term {
+        let mod_name = Term::tuple(vec![
+            Term::atom_indexed(module.clone()),
+            Term::atom_indexed(name.clone()),
+        ]);
+        Term::tuple(vec![mod_name, Term::atom_indexed(field.clone())])
+    }
+
+    /// Evaluate an operand expected to be an atom and return its `AtomIndex`.
+    /// A non-atom is a malformed native-record opcode (loader-validated shape).
+    fn operand_atom(&mut self, op: &Operand) -> Result<AtomIndex, InterpError> {
+        let term = eval_operand(op, self.process)?;
+        term.as_atom().cloned().ok_or_else(|| {
+            InterpError::Exception(dreamvm_error::Exception::badrecord_no_interner(
+                term.clone(),
+            ))
+        })
     }
 
     /// swap {a, b} -- swap two registers
@@ -35396,6 +35707,7 @@ mod tests {
             attributes: None,
             compile_info: None,
             md5,
+            records: vec![],
         });
         (dm, repr)
     }
