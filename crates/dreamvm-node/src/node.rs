@@ -2815,11 +2815,17 @@ impl DreamNode {
             .map_err(Into::into)
     }
 
-    /// Send a DREAM `Term` to a remote process alias (`DOP_ALIAS_SEND`, op 33).
+    /// Send a DREAM `Term` to a remote process alias.
     ///
     /// Called by the daemon's `flush_pending_dist_sends` when it drains a
     /// `DistSendTarget::AliasRef` entry. Resolves the peer connection from
     /// `alias.node()` and delegates to [`PeerConnection::send_alias`].
+    ///
+    /// Emits `DOP_ALIAS_SEND` (op 33) for an ordinary alias send. When
+    /// `priority` is set (EEP-76 `[priority]` option) and the peer negotiated
+    /// `DFLAG_ALTACT_SIG`, emits `DOP_ALTACT_SIG_SEND` (op 37) with the PRIO
+    /// flag instead; without `DFLAG_ALTACT_SIG` the priority bit cannot be
+    /// carried and OTP falls back to the ordinary alias send.
     ///
     /// Returns `Ok(false)` without a wire send when the peer has not negotiated
     /// `DFLAG_ALIAS` (dead-letter the message, matching the silent-drop OTP
@@ -2830,15 +2836,15 @@ impl DreamNode {
     ///
     /// # OTP citation
     ///
-    /// `erts/emulator/beam/dist.c:1675-1681` (`erts_dsig_send_alias_msg`):
-    /// `{DOP_ALIAS_SEND, FromPid, AliasRef}` control tuple + ETF payload.
-    /// `dist.c:2555-2576` (receive handler): resolves `AliasRef` in the
-    /// receiving node's `alias_table`; silent drop when absent.
+    /// `erts/emulator/beam/dist.c:1642-1655` (`erts_dsig_send_msg`, the
+    /// `DFLAG_ALTACT_SIG` priority branch) + `dist.c:1675-1681`
+    /// (`erts_dsig_send_alias_msg`, the `DOP_ALIAS_SEND` fallback).
     pub async fn send_alias(
         &mut self,
         alias: ErlRef,
         msg: &Term,
         from: &DreamPid,
+        priority: bool,
     ) -> Result<bool, NodeCoordError> {
         let peer_name = alias.node().as_str().to_owned();
         let atom_table = Arc::clone(&self.atom_table);
@@ -2850,7 +2856,7 @@ impl DreamNode {
                 peer: peer_name.clone(),
             })?;
         peer.conn
-            .send_alias(alias, msg, from, local_id.as_ref(), &atom_table)
+            .send_alias(alias, msg, from, local_id.as_ref(), &atom_table, priority)
             .await
             .map_err(Into::into)
     }

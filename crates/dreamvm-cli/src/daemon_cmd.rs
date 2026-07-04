@@ -8835,9 +8835,11 @@ async fn drain_beam_connect_requests(node: &mut DreamNode, scheduler: &mut Sched
 /// - `DistSendTarget::RegName{name, node}` -> resolve the two
 ///   `AtomIndex`es into `&str` and call `DreamNode::send_reg(&node_name,
 ///   &reg_name, &msg, &from)`.
-/// - `DistSendTarget::AliasRef{alias}` -> `DreamNode::send_alias(&alias,
-///   &msg, &from)` (emits `DOP_ALIAS_SEND`, op 33; peer resolves alias in
-///   its local `alias_table`).
+/// - `DistSendTarget::AliasRef{alias, priority}` ->
+///   `DreamNode::send_alias(&alias, &msg, &from, priority)` (emits
+///   `DOP_ALIAS_SEND` op 33, or `DOP_ALTACT_SIG_SEND` op 37 with the PRIO
+///   flag for an EEP-76 `[priority]` send to a `DFLAG_ALTACT_SIG` peer; the
+///   peer resolves the alias in its local `alias_table`).
 ///
 /// Routing failures are silenced per BEAM `!`-on-unreachable-peer
 /// semantics: a closed link silently drops the message. Atom-resolution
@@ -8913,26 +8915,32 @@ async fn flush_pending_dist_sends(node: &mut DreamNode, scheduler: &mut Schedule
                     );
                 }
             }
-            // DOP_ALIAS_SEND (op 33): send a message to a remote process alias.
+            // Remote process alias send. The alias ref was minted on a remote
+            // node (alias.node() names the peer). The peer resolves it in its
+            // local alias_table; silent drop if the alias has been deregistered
+            // (OTP semantics for expired alias). We also drop silently on
+            // NoConnection (fire-and-forget, same as DOP_SEND on an unreachable
+            // peer) or if the peer did not negotiate the relevant DFLAG
+            // (send_alias returns Ok(false)).
             //
-            // The alias ref was minted on a remote node (alias.node() names the
-            // peer). The peer resolves it in its local alias_table; silent drop
-            // if the alias has been deregistered (OTP semantics for expired
-            // alias). We also drop silently on NoConnection (fire-and-forget,
-            // same as DOP_SEND on an unreachable peer) or if the peer did not
-            // negotiate DFLAG_ALIAS (send_alias returns Ok(false)).
+            // Ordinary send -> DOP_ALIAS_SEND (op 33). An EEP-76 `[priority]`
+            // send whose peer negotiated DFLAG_ALTACT_SIG -> DOP_ALTACT_SIG_SEND
+            // (op 37) with the PRIO flag; the priority bit falls back to an
+            // ordinary alias send when the peer lacks DFLAG_ALTACT_SIG.
             //
-            // OTP citation: dist.c:1675-1681 (emit), dist.c:2555-2576 (receive).
-            DistSendTarget::AliasRef { alias } => {
+            // OTP citation: dist.c:1642-1655 (altact/prio emit) + dist.c:1675-1681
+            // (alias-send emit), dist.c:2555-2576 / 2579+ (receive).
+            DistSendTarget::AliasRef { alias, priority } => {
                 let peer_name = alias.node().as_str().to_owned();
                 tracing::trace!(
                     target: "dreamvm_distribution::dist_send",
                     kind = "alias_ref",
                     peer = %peer_name,
                     from = from.inner().id(),
+                    priority,
                     "dist_send",
                 );
-                let res = node.send_alias(alias, &send.msg, &from).await;
+                let res = node.send_alias(alias, &send.msg, &from, priority).await;
                 match &res {
                     Ok(false) => tracing::trace!(
                         target: "dreamvm_distribution::dist_send",

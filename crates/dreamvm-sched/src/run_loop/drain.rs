@@ -2518,7 +2518,18 @@ impl Scheduler {
                 self.queue_host_dist_send(from, DistSendTarget::RegName { name, node }, msg);
             }
             SendDest::AliasRef { alias_ref, .. } => {
-                self.queue_host_dist_send(from, DistSendTarget::AliasRef { alias: alias_ref }, msg);
+                // Native-host alias sends carry no `[priority]` option (the
+                // `NodeSubstrate::send` boundary has no priority form), so this
+                // is always an ordinary DOP_ALIAS_SEND (EEP-76 priority is a
+                // BEAM `erlang:send/3 [priority]` concern).
+                self.queue_host_dist_send(
+                    from,
+                    DistSendTarget::AliasRef {
+                        alias: alias_ref,
+                        priority: false,
+                    },
+                    msg,
+                );
             }
         }
     }

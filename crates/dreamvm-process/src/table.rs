@@ -347,19 +347,32 @@ pub enum DistSendTarget {
         /// The remote node name.
         node: AtomIndex,
     },
-    /// A remote process alias ref: route via `DreamNode::send_alias`
-    /// (emits `DOP_ALIAS_SEND`, op 33).
+    /// A remote process alias ref: route via `DreamNode::send_alias`.
     ///
     /// Created by `deliver_send` when the `Repr::Ref` target's node differs
     /// from the local node -- the alias ref was minted by a process on a
     /// remote node and sent here for later reply. The daemon resolves
     /// `alias.node()` to the peer name at drain time.
     ///
-    /// OTP citation: `erts/emulator/beam/dist.c:1675-1681`
-    /// (`erts_dsig_send_alias_msg` emit path).
+    /// Emits `DOP_ALIAS_SEND` (op 33) for an ordinary alias send; when
+    /// `priority` is set and the peer negotiated `DFLAG_ALTACT_SIG`, emits
+    /// `DOP_ALTACT_SIG_SEND` (op 37) with `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
+    /// instead (EEP-76). Without `DFLAG_ALTACT_SIG` the priority bit cannot
+    /// be carried, so OTP falls back to the ordinary alias send.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c:1642-1655`
+    /// (`erts_dsig_send_msg`: `(prio || is_external_ref(remote)) &&
+    /// DFLAG_ALTACT_SIG` selects `DOP_ALTACT_SIG_SEND`, else the
+    /// `DOP_ALIAS_SEND` emit path at `dist.c:1675-1681`).
     AliasRef {
         /// The remote alias reference (owns its node name).
         alias: ErlRef,
+        /// Whether the `[priority]` send option (EEP-76) was passed. The
+        /// sending node cannot verify the remote alias is an active priority
+        /// alias (that state lives on the owning node), so this is the raw
+        /// option value; the receiving node downgrades it if the alias is
+        /// not actually a priority alias.
+        priority: bool,
     },
 }
 
@@ -2264,11 +2277,21 @@ impl ProcessTable {
                 let is_local_ref = inner.node() == self.local_node()
                     || inner.node().as_str() == LOCAL_REF_NODE_SENTINEL;
                 if !is_local_ref {
-                    // Remote alias: queue an outbound DOP_ALIAS_SEND.
-                    // seq_trace token is not propagated for alias sends (DOP_ALIAS_SEND_TT
-                    // exists but alias send is outside the SEND-path scope of this change).
+                    // Remote alias: queue an outbound alias send. The daemon
+                    // flush emits DOP_ALTACT_SIG_SEND with the PRIO flag when
+                    // `priority` is set and the peer negotiated
+                    // DFLAG_ALTACT_SIG (EEP-76), else DOP_ALIAS_SEND. `priority`
+                    // is the raw `[priority]` option: the remote alias's
+                    // priority-alias state lives on the OWNING node, so we
+                    // cannot (and per OTP must not) gate it locally on
+                    // `is_priority_alias` -- the receiver downgrades it.
+                    // seq_trace token is not propagated for alias sends
+                    // (DOP_ALIAS_SEND_TT exists but is outside this scope).
                     self.pending_dist_sends.push(PendingDistSend {
-                        target: DistSendTarget::AliasRef { alias: inner },
+                        target: DistSendTarget::AliasRef {
+                            alias: inner,
+                            priority,
+                        },
                         from: caller.clone(),
                         msg: detach_remote_msg(msg),
                         trace_token: None,
@@ -6492,15 +6515,54 @@ mod tests {
         );
         let entry = &pending[0];
         match &entry.target {
-            DistSendTarget::AliasRef { alias } => {
+            DistSendTarget::AliasRef { alias, priority } => {
                 assert_eq!(
                     alias, &remote_ref,
                     "queued alias ref must match the target ref"
                 );
+                assert!(!priority, "a `!`/send-2 remote alias send is not priority");
             }
             other => panic!("expected AliasRef, got {other:?}"),
         }
         assert_eq!(&entry.from, &caller, "from must be the caller pid");
+    }
+
+    /// `erlang:send(RemoteAlias, Msg, [priority])` threads the raw `[priority]`
+    /// option onto the queued `DistSendTarget::AliasRef` (EEP-76 encode side).
+    /// The remote alias's priority-alias state lives on the OWNING node, so the
+    /// sender does NOT gate the bit on `is_priority_alias` locally -- the raw
+    /// option rides the wire and the receiver downgrades it if the alias is not
+    /// actually a priority alias.
+    #[test]
+    fn deliver_send_prio_remote_alias_ref_carries_priority_bit() {
+        use dreamvm_term::Ref as DreamRef;
+
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let remote_node = "peer@host".parse::<Atom>().expect("valid atom");
+        let remote_ref = ErlRef::new(remote_node, 1, &[42, 0, 0]).expect("valid remote ref");
+        let to = Term::reference(DreamRef::new(remote_ref.clone()));
+
+        let result = t.deliver_send_prio(&caller, &to, Term::from(99i64), false, true);
+        assert!(result.is_ok(), "remote alias must not raise badarg");
+        assert_eq!(result.unwrap(), None, "remote alias: no local delivery");
+
+        let pending = t.take_pending_dist_sends();
+        assert_eq!(
+            pending.len(),
+            1,
+            "one DistSendTarget::AliasRef must be queued"
+        );
+        match &pending[0].target {
+            DistSendTarget::AliasRef { alias, priority } => {
+                assert_eq!(alias, &remote_ref);
+                assert!(
+                    priority,
+                    "the [priority] option must ride the queued remote alias send"
+                );
+            }
+            other => panic!("expected AliasRef, got {other:?}"),
+        }
     }
 
     /// A local alias ref (node == local "nonode@nohost") resolves via
@@ -6662,7 +6724,7 @@ mod tests {
         let pending = t.take_pending_dist_sends();
         assert_eq!(pending.len(), 1, "a concrete peer alias must route to dist");
         match &pending[0].target {
-            DistSendTarget::AliasRef { alias } => assert_eq!(alias, &remote_ref),
+            DistSendTarget::AliasRef { alias, .. } => assert_eq!(alias, &remote_ref),
             other => panic!("expected AliasRef, got {other:?}"),
         }
     }
