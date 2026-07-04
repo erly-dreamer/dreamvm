@@ -1478,20 +1478,21 @@ mod tests {
             ProcessStatus::Hibernated,
             "process must be Hibernated after hibernate call"
         );
-        // Hibernate full-sweeps then shrinks.  Young must be empty; old
-        // must hold exactly the 3 resume-arg terms (the 50 dead terms
-        // were collected).
+        // Hibernate full-sweeps then DISCARDS the old heap (OTP erl_gc.c
+        // major_collection): survivors compact into the YOUNG gen, old is
+        // discarded. The 3 resume-arg terms survive in young; the 50 dead
+        // terms were collected.
         assert_eq!(
             p.heap.young_len(),
-            0,
-            "young gen must be empty after hibernate GC"
+            3,
+            "young gen must hold exactly the 3 resume args after hibernate GC \
+             (young_len was {})",
+            p.heap.young_len()
         );
         assert_eq!(
             p.heap.old_len(),
-            3,
-            "old gen must hold exactly the 3 resume args after hibernate GC \
-             (old_len was {})",
-            p.heap.old_len()
+            0,
+            "old gen must be empty after hibernate (old heap discarded on fullsweep)"
         );
     }
 

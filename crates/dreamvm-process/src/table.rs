@@ -7981,12 +7981,13 @@ mod tests {
     // Three distinct resume-arg terms are passed; after hibernate the heap
     // must hold exactly those 3 terms (50 dead terms were collected).
     //
-    // C4 flip: asserts the SNAPSHOT-MODEL mechanism (`alloc` -> `young` Vec,
-    // `old_len()` counts it). Under the copying flip the counters read the cons
-    // `Region` and these immediate-int args are never heap cells, so `old_len()`
-    // is correctly 0. Gated to flip-OFF; hibernate-survival under the flip is
-    // covered by the integration boot differential. See the twin test
-    // `signals::tests::hibernate_resume_args_survive_gc`.
+    // C4 flip: asserts the SNAPSHOT-MODEL mechanism (`alloc` -> `young` Vec).
+    // Hibernate full-sweeps then DISCARDS the old heap like OTP (erl_gc.c
+    // major_collection), so survivors compact back into `young` and `old_len()`
+    // is 0. Under the copying flip the counters read the cons `Region` and these
+    // immediate-int args are never heap cells, so it is ignored. Gated to
+    // flip-OFF; hibernate-survival under the flip is covered by the integration
+    // boot differential. See the twin `signals::tests::hibernate_resume_args_survive_gc`.
     #[cfg_attr(feature = "unsafe-arena", ignore)]
     #[test]
     fn table_hibernate_resume_args_survive_gc() {
@@ -8013,14 +8014,15 @@ mod tests {
         );
         assert_eq!(
             proc.heap.young_len(),
-            0,
-            "young gen must be empty after hibernate"
+            3,
+            "young gen must hold the 3 resume-arg roots after hibernate \
+             (old heap discarded on fullsweep; got {})",
+            proc.heap.young_len()
         );
         assert_eq!(
             proc.heap.old_len(),
-            3,
-            "old gen must hold exactly the 3 resume-arg roots (got {})",
-            proc.heap.old_len()
+            0,
+            "old gen must be empty after hibernate (old heap discarded on fullsweep)"
         );
     }
 
