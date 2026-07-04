@@ -266,7 +266,6 @@ C-FFI ADR (ADR 0009); native-record `put_record` is an XL `Repr::NativeRecord`.
 
 Networking / distribution (OTP 29 esock is default-on; OTP ships ssh) -- `[Network]`:
 
-- **[SSH]** `:ssh` + `:ssh_sftp` (OTP ships them). Open residual: the ssh reader-starvation blocker (`probe/ssh-handshake-blockers`).
 - **[Network/TLS]** SNI server-side `{sni_fun, F}` callback -- the mutual-exclusion error shape is fixed; the dynamic callback stays an honest error, BLOCKED on the native-async-callback-into-BEAM substrate (pause at ClientHello via rustls `LazyConfigAcceptor` -> apply the Erlang fun -> resume). Unblocks when that substrate lands (a convergent primitive -- also socket `select`/`nowait`, `verify_fun`-across-trap, `erl_tracer`).
 - **[Dist]** Real OTP epmd-less parity: `-epmd_module Mod` + `net_kernel:epmd_module/0` (the module supplies `register_node/3` + `port_please/3` so ports resolve with no epmd daemon). DREAM's `ERL_DIST_PORT` is an ADDITIVE extension, not this. Plus a CLEANUP: sweep the fabricated OTP citations a prior task left (`start_protos_no_epmd/1` does not exist; OTP 29 has no `ERL_DIST_PORT` env) in `dreamvm-distribution`/`-node`/`-config`.
 

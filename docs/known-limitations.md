@@ -122,11 +122,23 @@ Workaround for the unverified surfaces: PostgreSQL + Ecto, or Redis
 via a client library.
 Backlog: distributed mnesia + cross-restart disc reload (v0.6-CONTINGENT).
 
-**MISSING: `:ssh` / `:ssh_sftp`.**
-Not implemented. Trigger: any operator who wants SSH-based
-introspection or any application using SSH.
-Workaround: use TLS + distribution for secure cluster comms.
-Backlog: `:ssh` (v0.6-CONTINGENT).
+**IMPLEMENTED: `:ssh` / `:ssh_sftp`.**
+DREAM runs OTP's own `ssh.beam` / `ssh_sftp.beam` (+ `ssh_transport`,
+`ssh_connection`, `ssh_auth`, `ssh_file`, `ssh_sftpd`, `ssh_xfer`)
+auto-loaded from the code path, on native `crypto` / `public_key` /
+`gen_tcp` BIFs. Differential-tested DREAM<->DREAM against OTP 29.0.1
+(the `dreamvm-cli` `dream_ssh_*` + `dream_sftp_differential` suites):
+kex `mlkem768x25519-sha256` (PQ-hybrid) + curve25519 fallback,
+rsa-sha2-512 host key, userauth password + publickey (ed25519, rsa,
+ecdsa-nistp256), the `exec` session channel, direct-tcpip forwarding
++ host-key verification, and the full SFTP file surface
+(open/read/write/close, dir listing, attrs, symlinks, multi-packet
+transfer).
+Residual (not a functionality gap): a DREAM ssh *client* against a
+*foreign* (OTP / OpenSSH) daemon can time out `ssh:connect` under
+load -- single-scheduler gen_tcp reader-starvation, tracked with the
+dispatch-cliff / sched-R6 perf work, NOT a crypto or framing fault.
+Loopback and DREAM-as-daemon paths are unaffected.
 
 **MISSING: `io` interactive path (IEx, group leader, `io:get_line`).**
 DREAM runs headless-only. `io:format/2` to the standard output
