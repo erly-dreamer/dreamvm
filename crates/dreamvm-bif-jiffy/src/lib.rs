@@ -37,13 +37,17 @@
 //!
 //! See `crate::options`. An unrecognised option raises `error:badarg`.
 //!
+//! ## Decode error taxonomy
+//!
+//! On malformed input DREAM returns jiffy's exact `{Pos, Atom}` decode fault
+//! (`invalid_literal` / `invalid_string` / `invalid_number` / `invalid_json` /
+//! `truncated_json` / `invalid_trailing_data`), byte-for-byte on both position
+//! and atom. serde_json parses the happy path; on a parse error the
+//! `decode_scan` locator re-walks the bytes with a port of jiffy's decoder state
+//! machine (see that module). Verified against the pinned jiffy 2.0.1 NIF.
+//!
 //! ## Residual divergences from real jiffy
 //!
-//! - **Decode error atoms.** jiffy distinguishes `invalid_literal` /
-//!   `invalid_string` / `invalid_number`; DREAM (serde_json-backed) determines
-//!   `truncated_json` (EOF) and `invalid_trailing_data`, and otherwise reports
-//!   `invalid_json`. The `{Pos, Atom}` shape matches; the position is
-//!   best-effort.
 //! - **Float formatting.** Floats go through serde_json (ryu); jiffy's own ryu
 //!   differs on some values (`1.0e10` vs `10000000000.0`). Both are valid JSON
 //!   for the same number.
@@ -59,6 +63,7 @@
 //! Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
 
 mod decode;
+mod decode_scan;
 mod encode;
 mod iodata;
 mod jiffy_error;
@@ -721,26 +726,18 @@ mod tests {
 
     #[test]
     fn decode_invalid_json_reason_is_invalid_json_tuple() {
-        // The reason is {Position, invalid_json}: a 2-tuple whose second
-        // element is the atom `invalid_json`. Position is serde_json's column
-        // and is not byte-identical to jiffy, so we pin only the shape.
-        let reason = error_reason(bif_decode_inner(binary(b"not json")));
-        match reason.into_repr_owned() {
-            ReprOwned::Tuple(elems) => {
-                assert_eq!(elems.len(), 2, "invalid_json reason is a 2-tuple");
-                assert!(
-                    matches!(elems[0].view(), ReprView::Int(_)),
-                    "position element should be an integer, got {:?}",
-                    elems[0]
-                );
-                assert_eq!(
-                    elems[1],
-                    atom("invalid_json"),
-                    "second element should be the atom invalid_json"
-                );
-            }
-            other => panic!("expected {{Pos, invalid_json}} tuple, got {other:?}"),
-        }
+        // A structural fault (a bare word that is not a t/f/n literal) is
+        // jiffy's `invalid_json`. The reason is the exact 2-tuple
+        // {Position, invalid_json}; jiffy:decode(<<"xyz">>) => {1, invalid_json}.
+        // (The full decode-fault taxonomy -- including the literal / string /
+        // number classes and their byte positions -- is pinned against the real
+        // jiffy 2.0.1 NIF in tests/decode_error_atoms.rs.)
+        let reason = error_reason(bif_decode_inner(binary(b"xyz")));
+        assert_eq!(
+            reason,
+            Term::tuple(vec![Term::from(1i64), atom("invalid_json")]),
+            "a bare non-literal word should raise error:{{1, invalid_json}}"
+        );
     }
 
     #[test]

@@ -169,9 +169,11 @@ pub fn decode_with(term: Term, opts: &DecodeOptions) -> Result<Term, Exception> 
     let mut stream = serde_json::Deserializer::from_slice(&bytes).into_iter::<JVal>();
     let jval = match stream.next() {
         Some(Ok(v)) => v,
-        Some(Err(e)) => return Err(map_parse_error(&e)),
-        // Empty or whitespace-only input yields no value.
-        None => return Err(jiffy_error::truncated_json(1)),
+        Some(Err(e)) => return Err(map_parse_error(&bytes, &e)),
+        // Empty or whitespace-only input yields no value: the locator recovers
+        // jiffy's exact `truncated_json` position (1 for empty, past the
+        // whitespace otherwise).
+        None => return Err(map_parse_error_no_serde(&bytes)),
     };
     let consumed = stream.byte_offset();
 
@@ -315,18 +317,28 @@ fn atom(name: &str) -> Term {
     Term::atom(a)
 }
 
-/// Map a serde_json parse error to a jiffy `{Pos, Atom}` reason.
+/// Map a serde_json parse failure to jiffy's exact `{Pos, Atom}` reason.
 ///
-/// serde does not expose jiffy's full atom taxonomy (`invalid_literal` /
-/// `invalid_string` / `invalid_number`), so this determines what it can --
-/// `truncated_json` on EOF -- and falls back to `invalid_json`. The position is
-/// serde's column, which equals jiffy's byte offset for single-line ASCII
-/// input.
-fn map_parse_error(e: &serde_json::Error) -> Exception {
-    let pos = e.column().max(1) as i64;
-    if e.is_eof() {
-        jiffy_error::truncated_json(pos)
-    } else {
-        jiffy_error::invalid_json(pos)
-    }
+/// serde_json's error does not carry jiffy's `invalid_literal` /
+/// `invalid_string` / `invalid_number` distinction, and its column does not
+/// line up with jiffy's byte offset, so [`crate::decode_scan::classify`]
+/// re-walks the raw bytes with jiffy's own decoder state machine to recover the
+/// byte-for-byte fault. On the rare input serde rejects but jiffy would accept
+/// (the locator finds no fault), fall back to serde's column-derived shape.
+fn map_parse_error(bytes: &[u8], e: &serde_json::Error) -> Exception {
+    crate::decode_scan::classify(bytes).unwrap_or_else(|| {
+        let pos = e.column().max(1) as i64;
+        if e.is_eof() {
+            jiffy_error::truncated_json(pos)
+        } else {
+            jiffy_error::invalid_json(pos)
+        }
+    })
+}
+
+/// Map an empty / whitespace-only decode input (serde yields no value at all)
+/// to jiffy's `truncated_json` position via the locator, falling back to
+/// position 1 if the locator somehow finds nothing.
+fn map_parse_error_no_serde(bytes: &[u8]) -> Exception {
+    crate::decode_scan::classify(bytes).unwrap_or_else(|| jiffy_error::truncated_json(1))
 }

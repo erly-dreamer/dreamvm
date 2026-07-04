@@ -16,12 +16,12 @@
 //! - Decode parse errors (`decoder.c` `dec_error`): `{error, {Pos, Atom}}`
 //!   where `Pos` is a 1-based byte offset and `Atom` is one of
 //!   `invalid_literal`, `invalid_string`, `invalid_number`, `invalid_json`,
-//!   `invalid_trailing_data`, `truncated_json`. DREAM is `serde_json`-backed
-//!   and cannot reproduce jiffy's full atom taxonomy (serde does not expose
-//!   the literal/string/number distinction); it maps the categories it can
-//!   determine (`truncated_json` on EOF, `invalid_trailing_data` on trailing
-//!   bytes) and falls back to `invalid_json`. The position is best-effort
-//!   (serde column, which equals the byte offset for single-line ASCII input).
+//!   `invalid_trailing_data`, `truncated_json`. serde_json does not expose
+//!   jiffy's literal/string/number distinction, so on a serde parse error the
+//!   [`crate::decode_scan`] locator re-walks the input with jiffy's own decoder
+//!   state machine to recover the exact `{Pos, Atom}` byte-for-byte (verified
+//!   against the pinned jiffy 2.0.1 NIF). The successful-parse trailing-data
+//!   path stays serde-driven (its position already matches jiffy).
 //! - Big-double range: `{range, Bin}` (`jiffy.erl` `finish_decode`).
 //! - Option-list faults and a non-iodata decode argument raise `badarg` /
 //!   `function_clause`, matching the jiffy wrapper's guard behaviour.
@@ -73,6 +73,38 @@ pub fn invalid_json(position: i64) -> Exception {
     Exception::error(Term::tuple(vec![
         Term::from(position),
         atom("invalid_json"),
+    ]))
+}
+
+/// `error({Position, invalid_literal})` -- a bare word beginning `t` / `f` / `n`
+/// that does not complete `true` / `false` / `null` (`decoder.c` `st_value`).
+pub fn invalid_literal(position: i64) -> Exception {
+    Exception::error(Term::tuple(vec![
+        Term::from(position),
+        atom("invalid_literal"),
+    ]))
+}
+
+/// `error({Position, invalid_string})` -- a malformed string literal on the
+/// *decode* path: an unterminated string, a control byte, a bad `\` escape, a
+/// bad `\u` sequence, or invalid UTF-8 (`decoder.c` `dec_string`).
+///
+/// Distinct from the encode-side [`invalid_string`] (`{invalid_string, Bin}`):
+/// the decode fault carries a byte position, not the offending binary.
+pub fn invalid_string_decode(position: i64) -> Exception {
+    Exception::error(Term::tuple(vec![
+        Term::from(position),
+        atom("invalid_string"),
+    ]))
+}
+
+/// `error({Position, invalid_number})` -- a malformed numeric token: a stray
+/// sign, a leading zero followed by a digit, or a missing fraction / exponent
+/// digit (`decoder.c` `dec_number` / the ffc number grammar).
+pub fn invalid_number(position: i64) -> Exception {
+    Exception::error(Term::tuple(vec![
+        Term::from(position),
+        atom("invalid_number"),
     ]))
 }
 

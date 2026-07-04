@@ -254,10 +254,6 @@ fn make_atom(s: &str) -> Term {
 enum ExpectedReason {
     /// The reason must equal this exact term.
     Exact(Term),
-    /// The reason must be a 2-tuple `{Integer, invalid_json}`. The position
-    /// integer is serde_json's column and is not byte-identical to jiffy, so
-    /// only the shape and the reason atom are pinned.
-    InvalidJsonShape,
 }
 
 /// Parse a jiffy reason-notation string into an [`ExpectedReason`].
@@ -272,11 +268,18 @@ enum ExpectedReason {
 ///   decimal byte values (for non-UTF-8 binaries that have no text form).
 /// - `"tuple_atom_int:ATOM=N"` -> `{ATOM, N}`.
 /// - `"tuple_atom_tuple_ints:ATOM=N1,N2,..."` -> `{ATOM, {N1, N2, ...}}`.
-/// - `"invalid_json_shape"` -> the `{Position, invalid_json}` shape check.
+/// - `"decode_fault:POS=ATOM"` -> `{POS, ATOM}` -- jiffy's decode `{Pos, Atom}`
+///   reason, position first (e.g. `decode_fault:1=invalid_literal`).
 fn parse_expected_reason(s: &str) -> ExpectedReason {
     let s = s.trim();
-    if s == "invalid_json_shape" {
-        return ExpectedReason::InvalidJsonShape;
+    if let Some(rest) = s.strip_prefix("decode_fault:") {
+        let (pos_str, atom_name) = rest
+            .split_once('=')
+            .unwrap_or_else(|| panic!("invalid decode_fault reason: {s}"));
+        let pos: i64 = pos_str
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid position in decode_fault: {s}"));
+        return ExpectedReason::Exact(Term::tuple(vec![Term::from(pos), make_atom(atom_name)]));
     }
     if let Some(name) = s.strip_prefix("atom:") {
         return ExpectedReason::Exact(make_atom(name));
@@ -349,15 +352,6 @@ fn assert_reason(name: &str, reason: &Term, expected: &ExpectedReason) {
                 "oracle entry {name:?}: expected exception reason {want:?}, got {reason:?}"
             );
         }
-        ExpectedReason::InvalidJsonShape => match reason.view() {
-            ReprView::Tuple(elems)
-                if elems.len() == 2
-                    && matches!(elems[0].view(), ReprView::Int(_))
-                    && elems[1] == make_atom("invalid_json") => {}
-            other => panic!(
-                "oracle entry {name:?}: expected {{Position, invalid_json}} reason, got {other:?}"
-            ),
-        },
     }
 }
 

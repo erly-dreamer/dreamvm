@@ -331,17 +331,19 @@ expected_value = "ejson_empty"
 # c_src/encoder.c + c_src/decoder.c.
 # ---------------------------------------------------------------------------
 
-# Divergent: DREAM raises {Pos, invalid_json}; jiffy raises {Pos, invalid_literal}
-# (and other parse-error atoms). The shape ({Int, atom}) matches; the atom does
-# not. The consuming test pins only the {Position, invalid_json} shape.
+# FAITHFUL: "not json" begins with `n`, so jiffy's decoder tries a `null`
+# literal, fails, and raises error:{1, invalid_literal} -- NOT invalid_json.
+# DREAM's decode_scan locator reproduces this byte-for-byte. Verified against the
+# jiffy 2.0.1 NIF. (The full decode-fault taxonomy is pinned in
+# tests/decode_error_atoms.rs.)
 [[entries]]
-name = "decode_invalid_json"
+name = "decode_invalid_literal"
 function = "decode"
 args = ["not json"]
 curated = true
-curated_reason = "value-only harness cannot represent a raise; ALSO divergent: DREAM raises error:{Pos, invalid_json}, real jiffy 2.0.1 raises error:{1, invalid_literal}. Shape pinned; atom diverges."
+curated_reason = "value-only harness cannot represent a raise; the reason term is pinned via expected_reason."
 expected_exception = "error"
-expected_reason = "invalid_json_shape"
+expected_reason = "decode_fault:1=invalid_literal"
 
 # FAITHFUL: a non-iodata (bare integer) argument raises error:function_clause,
 # matching real jiffy 2.0.1 (its decode/2 has no matching clause). Curated only
