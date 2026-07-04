@@ -597,8 +597,21 @@ RFC signature byte-for-byte; Ed25519 is deterministic). Tests in
 (EVP_PKEY_ED25519 sign/verify), `lib/crypto/src/crypto.erl:sign/4,verify/5`.
 
 **Deferred:** ed448 and Ed25519ph / Ed25519ctx (the prehash/context variants).
-No maintained workspace Rust backend; both raise `notsup` (loud). Promote when
-a consumer requires ed448 or a context-bearing Ed25519 mode.
+Both raise `notsup` (loud). OTP 29 *does* drive ed448 (probed:
+`crypto:sign/verify(eddsa, none, _, [_, ed448])` succeeds, 57-byte key / 114-byte
+sig, `ed448` in `crypto:supports(curves)`), so it is a genuine parity gap -- but
+there is no mature pure-Rust Ed448 *signature* crate to wire: `ed448-goldilocks`
+0.9 exposes only the raw Goldilocks curve/decaf/ristretto arithmetic (no
+`SigningKey`/`VerifyingKey`, no RFC 8032 SHAKE256 `SigEd448` scheme), and the
+`ed448` 0.5 crate is only the signature *type*. Implementing Ed448 verify would
+mean hand-rolling the full RFC 8032 scheme (SHAKE256 with the context prefix,
+point encode/decode, cofactored verification) over raw curve primitives -- a
+security-critical hand-roll that is worse than an honest `notsup` (the same
+posture as the brainpool curves). Promote when a maintained pure-Rust Ed448
+signature crate lands, or a consumer forces the hand-roll behind review.
+Ed25519ph/ctx: no consumer (rare in certs); `ed25519-dalek` could back the
+prehash variant, but OTP's `crypto` surface exposes only pure Ed25519, so there
+is no parity target to match.
 
 ### ML-KEM (FIPS 203 post-quantum KEM)
 
@@ -951,6 +964,31 @@ with the crate (ADR 0005).
   combined key+IV -- a distinct derive path from the PBES2 code here; no consumer
   provisions keys under it (modern openssl/PKCS#8 defaults to PBES2), and every
   PBES2 cipher OTP drives is now covered. Promote when a consumer requires PBES1.
+- **PKCS#12 (`.p12`/`.pfx`) cert-bundle loading -- no OTP surface to match.**
+  OTP 29's `public_key` module exposes **no** PKCS#12 function (probed:
+  `public_key:module_info(exports)` has zero `pkcs12`/`p12` entries; OTP has no
+  `pkcs12`-loading BIF -- `.p12` import is external tooling / `openssl pkcs12`
+  conversion). Under the no-surprises parity bar, adding a native
+  `public_key:pkcs12_*` BIF would be a DREAM-only surprise (a function OTP
+  lacks), exactly the `crypto:scrypt` situation above -- so **matching OTP's
+  absence IS the parity outcome**, and no PKCS#12 BIF is added. (If a `.p12`
+  import path ever becomes a DREAM-only value-add, it belongs in the v0.9
+  DREAM-beyond-BEAM bucket with its own ADR, not the v0.7 parity program.)
+- **`public_key:der_encode('Certificate'|'OTPCertificate', _)` re-encode
+  round-trip.** Still deferred. The decode side (`decode_cert`) renders the
+  validity times as the original ASN.1 time charlist and the extensions as raw
+  `extnValue` DER -- byte-faithful for *reading*, but the hand-coded raw-DER walk
+  does not retain enough structure to re-serialise a `#'Certificate'{}` /
+  `#'OTPCertificate'{}` record back to byte-exact DER, so `der_encode` of a
+  decoded cert raises `notsup` rather than emit bytes that might not round-trip.
+  A byte-exact round-trip needs a non-lossy cert decoder (preserve every TLV's
+  exact encoding, incl. the AlgorithmIdentifier open-type params and the DER
+  string sub-types) paired with a faithful encoder -- a substantial decoder
+  rewrite. Engineering reason: no acceptance consumer re-encodes a decoded cert
+  (cert *reading* / pinning / inspection is byte-exact today; cert *signing*
+  goes through `public_key:sign` over a caller-built TBS, not a decode->mutate->
+  re-encode cycle). Promote when a consumer needs the round-trip; the RSA/EC
+  key-record and raw-SPKI `der_encode` round-trips already hold.
 - **`public_key:der_decode/2` for PKCS#7/OCSP types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
   (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their
@@ -983,8 +1021,12 @@ with the crate (ADR 0005).
   sign/verify"). Remaining leaf gaps that would still break a non-standard
   chain: DSS / ed448 / Ed25519ph / ML-DSA leaf algorithms (DREAM's verify
   supports `rsa`/`ecdsa`/Ed25519). RSASSA-PSS certs with a distinct MGF1 md are
-  now handled (see "PSS option coverage"). The remaining gaps raise loud
-  (`notsup`), not a silent wrong answer; routed to the backlog.
+  now handled (see "PSS option coverage"). Each is `backend-impossible-in-pure-
+  Rust` today, not `no-consumer`: **ed448** has no mature pure-Rust *signature*
+  crate (`ed448-goldilocks` 0.9 is curve arithmetic only -- see the EdDSA
+  Deferred note); **DSS/DSA** is deprecated in OTP 27+ with no consumer;
+  **ML-DSA** (FIPS 204) has no production pure-Rust verifier wired. All raise
+  loud (`notsup`), not a silent wrong answer; routed to the backlog.
 
 ## Definition of done (v0.6 extended surface)
 
