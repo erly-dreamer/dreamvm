@@ -58,22 +58,35 @@ reference succeeds. Behavioral parity (the whole BIF / observability / distribut
 native-code work below was necessary-not-sufficient. (The earlier "release-ready"
 framing was premature.)
 
-**ACTIVE: the v0.7 OTP-parity GAP-CLOSURE BUILD program** (`# v0.7` in `backlog.md`
-+ TASK #24). Close every functional gap vs stock OTP 29, built natively +
-differential-tested against pinned OTP 29:
-- **Complete the NIF surface** (NIF audit; `docs/perf/experiments/nif-abi.md`):
-  socket/`net` native reimpl (esock default-on OTP29; C-ABI stays out per ADR 0025,
-  native like gen_tcp), the exotic-crypto/PKI tail (curves secp256k1/brainpool/sect,
-  PSS/MGF1, PKCS#8/#12, OCSP, cert-reencode, pkix, AES-CCM/SM3/ed448/x448/SRP/legacy),
-  `ssh`, native-records (`put_record`, XL `Repr::NativeRecord`), `zstd`
-  streaming/dict, `erl_tracer` custom tracer-module, scrypt wrapper, `jiffy` options,
-  `re` PCRE2 residue (libpcre2 C-FFI ADR decision), `mnesia_frag`, `runtime_tools`
-  profilers.
+**The v0.7 OTP-parity FUNCTIONAL gap-closure batch is SHIPPED** to origin/main
+`c80501d3..9a2ac67a` (2026-07-04): socket/`net` native esock host, `jiffy` arity-2,
+the full `zstd` streaming/dict surface, the crypto sweep (secp256k1, RSA-PSS
+distinct-MGF1, RC4, legacy block ciphers, PBES2 PKCS#8, AES unaligned-input, cert
+`der_encode` round-trip), TLS `sni_fun` fix + pure-Rust PQ-hybrid `x25519mlkem768`,
+native records (`put_record` interp path), observability (break-menu + system_profile),
+`{silent,true}` trace fix, `zlib`/`memsup` contracts, `ssh`/`ssh_sftp` (already
+delivered via OTP beam -- docs corrected), and `-epmd_module` config-layer parity +
+the fabricated-citation cleanup. NIF MFA surface is now at parity (see
+`docs/process/nif-gap-inventory.md`).
+
+**REMAINING for v0.7:**
+- **Perf-parity half (the co-equal v0.7 gate):** the dispatch cliff via the JIT +
+  R6 serving scale-out; the pre-tag JIT-path perf-meter re-run.
+- **Native-callback-into-BEAM substrate (TASK #33):** convergent primitive that
+  unblocks dynamic TLS `sni_fun`, socket `select`/`nowait`, `verify_fun`-across-trap,
+  `erl_tracer` custom tracer-module. Supervised, design-first.
+- **DANIEL'S DECISION (TASK #36):** the backend-limited exotic tail (brainpool/binary
+  EC curves, PQC sig algs, ed448/Ed25519ph, `re` PCRE2-exotic) -- add a C backend
+  (OpenSSL/libpcre2) vs documented honest-`notsup`. None hit by standard code.
+- **Bounded items:** `-epmd_module` custom-dispatch (config landed), `term_to_binary`
+  `[{compressed,zstd}]`, `mnesia_frag` multi-node, cover-compiled modules, records
+  residuals (cross-module/ETF/phash2/JIT), `runtime_tools` profilers (erly-owned),
+  `~p` wrap. See `# v0.7` in `backlog.md` + the task list.
 - **Real-world NIF-package acceptance tests:** bcrypt/argon2/JWT(joken-jose)/TLS
-  cert-chain/jiffy/postgrex+SCRAM/zlib+zstd. (cowboy is pure Erlang -- no NIF.)
-- **Perf-parity half:** the dispatch cliff via the JIT + R6 serving scale-out.
-Owed verifications: probe pinned-OTP-29 SCTP (gen_sctp parity); libpcre2 C-FFI ADR
-decision; whether the OTP tools (erl_call/heart/run_erl) join v0.7.
+  cert-chain/postgrex+SCRAM/zlib+zstd (run on a quiet host -- daemon-spawn flakes
+  under parallel load). cowboy is pure Erlang -- no NIF.
+Owed: gen_sctp SCTP probe (RESOLVED -- pinned OTP 29 also lacks it, parity); whether
+the OTP tools (erl_call/heart/run_erl) join v0.7.
 
 **SHIPPED so far (necessary, not sufficient):** native-code half (NIF track / ADR
 0025 + zstd; `unsafe-jit` DEFAULT-ON + native recursion + PGO), R6 compute half
