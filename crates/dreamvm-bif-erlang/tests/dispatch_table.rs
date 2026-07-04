@@ -311,6 +311,12 @@ fn registry_all_entries_are_erlang_io_or_counters_module() {
                     | "gen_tcp"
                     | "gen_udp"
                     | "inet"
+                    // v0.7 esock: the native prim_socket (socket:* host) and
+                    // prim_net (net:* host) modules in dreamvm-bif-inet. OTP's
+                    // prim_socket.erl / prim_net.erl are NIF modules; DREAM owns
+                    // the surface. See `dreamvm-bif-inet::{socket_nif,net_nif}`.
+                    | "prim_socket"
+                    | "prim_net"
                     | "inet_udp"
                     | "prim_inet"
                     // inet_db:register_socket/2 -- native shadow for the
