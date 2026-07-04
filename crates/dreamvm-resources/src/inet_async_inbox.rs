@@ -69,9 +69,25 @@
 //! `erts/preloaded/src/prim_inet.erl` `async_accept/2`.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use dreamvm_term::{Pid, Term};
+
+/// Soft-cap depth at which the inet-async inbox flags backlog on its
+/// `soft_cap_hits` counter (resilience metric, item #203).
+///
+/// A *depth metric threshold*, not a hard bound. A completion here is a fully
+/// formed `{inet_async, LSock, Ref, Result}` reply owed to a specific waiting
+/// acceptor: dropping it hangs that acceptor forever, so the inbox never drops.
+/// Blocking the producer is not an option either -- the producer is a tokio
+/// accept-worker task, and a blocking park there stalls the shared reactor (the
+/// `Handle::block_on`-in-a-worker anti-pattern). In practice the depth is
+/// naturally bounded by the number of outstanding `prim_inet:async_accept/2`
+/// calls, which user code controls, so an observed high-water gauge plus this
+/// overflow counter is the proportionate resilience surface: it makes a backlog
+/// visible without changing the accept protocol.
+pub const INET_ASYNC_SOFT_CAP: usize = 4096;
 
 /// One completed `async_accept` result pending delivery to the caller.
 #[derive(Debug, Clone)]
@@ -92,6 +108,11 @@ pub struct InetAsyncCompletion {
 #[derive(Default)]
 pub struct InetAsyncInbox {
     buf: Mutex<Vec<InetAsyncCompletion>>,
+    /// Highest queued depth ever observed (monotonic gauge, item #203).
+    high_water: AtomicUsize,
+    /// Count of pushes that landed while the inbox was at or over
+    /// [`INET_ASYNC_SOFT_CAP`] (monotonic).
+    soft_cap_hits: AtomicU64,
 }
 
 impl InetAsyncInbox {
@@ -104,11 +125,46 @@ impl InetAsyncInbox {
     ///
     /// Called from a tokio worker task after the accept future resolves.
     /// Never blocks beyond the time to acquire the mutex (no I/O, no `.await`).
+    ///
+    /// Records the resilience depth metrics (high-water gauge and the
+    /// [`INET_ASYNC_SOFT_CAP`] overflow counter). The completion is always
+    /// enqueued -- never dropped -- because it is a reply owed to a specific
+    /// waiting acceptor; see [`INET_ASYNC_SOFT_CAP`].
     pub fn push(&self, to: Pid, msg: Term) {
+        let depth = {
+            let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
+            buf.push(InetAsyncCompletion { to, msg });
+            buf.len()
+        };
+        self.high_water.fetch_max(depth, Ordering::Relaxed);
+        if depth >= INET_ASYNC_SOFT_CAP {
+            self.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Current number of undrained completions -- the live inbox depth
+    /// (resilience metric, item #203).
+    pub fn len(&self) -> usize {
+        self.buf.lock().expect("inet_async_inbox poisoned").len()
+    }
+
+    /// Whether the inbox currently holds no completions.
+    pub fn is_empty(&self) -> bool {
         self.buf
             .lock()
             .expect("inet_async_inbox poisoned")
-            .push(InetAsyncCompletion { to, msg });
+            .is_empty()
+    }
+
+    /// Highest depth ever observed on this inbox (monotonic gauge).
+    pub fn high_water(&self) -> usize {
+        self.high_water.load(Ordering::Relaxed)
+    }
+
+    /// Count of pushes that landed while the inbox was at or over
+    /// [`INET_ASYNC_SOFT_CAP`].
+    pub fn soft_cap_hits(&self) -> u64 {
+        self.soft_cap_hits.load(Ordering::Relaxed)
     }
 
     /// Drain all pending completions in one lock acquisition.
@@ -292,6 +348,42 @@ mod tests {
         assert!(
             matches!(drained_b[0].msg.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "beta"),
             "VM B sees only its own payload"
+        );
+    }
+
+    /// Flooding past the soft cap records the depth metrics without losing a
+    /// single completion: the high-water gauge tracks the peak, the soft-cap
+    /// counter fires, and a drain returns every acceptor reply (dropping one
+    /// would hang its acceptor). Returning from the push loop proves no block.
+    #[test]
+    fn flood_past_soft_cap_records_metrics_without_dropping() {
+        let inbox = InetAsyncInbox::new();
+        let n = INET_ASYNC_SOFT_CAP + 128;
+        for i in 0..n {
+            inbox.push(test_pid((i % 512) as u32 + 1), dummy_msg("done"));
+        }
+
+        assert_eq!(
+            inbox.len(),
+            n,
+            "every completion is retained (nothing dropped)"
+        );
+        assert!(
+            inbox.high_water() >= INET_ASYNC_SOFT_CAP,
+            "high-water reached at least the soft cap: {}",
+            inbox.high_water()
+        );
+        assert!(
+            inbox.soft_cap_hits() > 0,
+            "pushes past the soft cap are counted"
+        );
+
+        let drained = inbox.drain();
+        assert_eq!(drained.len(), n, "drain returns all flooded completions");
+        assert!(inbox.is_empty(), "inbox empty after drain");
+        assert!(
+            inbox.high_water() >= INET_ASYNC_SOFT_CAP,
+            "high-water is monotonic; drain does not reset it"
         );
     }
 

@@ -72,6 +72,7 @@
 #[cfg(not(loom))]
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 
 // Under `cfg(loom)` the Arc + Mutex are replaced by loom's model-checked
@@ -327,6 +328,14 @@ pub struct SocketDeliveryRegistry {
     /// wakeup seam). Empty until a scheduler installs one via
     /// [`Self::register_waker`]; the reader fans out via [`Self::waker`].
     wakers: Arc<Mutex<Vec<SocketDeliveryWakeFn>>>,
+    /// Total active-mode messages ever delivered across all sockets (monotonic,
+    /// resilience metric, item #203).
+    delivered_total: AtomicU64,
+    /// Largest number of messages pulled in a single [`Self::drain_where`] call
+    /// (monotonic gauge). For an `{active, true}` socket a drain pulls the whole
+    /// buffered backlog, so this gauge is the peak observed channel depth -- the
+    /// backpressure-free flood signal a per-socket bound would otherwise cap.
+    drain_burst_high_water: AtomicUsize,
 }
 
 struct RegistryInner {
@@ -343,7 +352,22 @@ impl SocketDeliveryRegistry {
                 sockets: HashMap::new(),
             }),
             wakers: Arc::new(Mutex::new(Vec::new())),
+            delivered_total: AtomicU64::new(0),
+            drain_burst_high_water: AtomicUsize::new(0),
         }
+    }
+
+    /// Total active-mode messages ever delivered across all sockets on this
+    /// registry (monotonic; resilience metric, item #203).
+    pub fn delivered_total(&self) -> u64 {
+        self.delivered_total.load(Ordering::Relaxed)
+    }
+
+    /// The largest single-drain burst ever seen -- the peak observed backlog
+    /// depth (monotonic gauge). A climbing value under load is the flood signal
+    /// for the per-socket delivery channels.
+    pub fn drain_burst_high_water(&self) -> usize {
+        self.drain_burst_high_water.load(Ordering::Relaxed)
     }
 
     /// Install a scheduler wakeup callback (the active-mode delivery wakeup
@@ -570,6 +594,18 @@ impl SocketDeliveryRegistry {
                     }
                 }
             }
+        }
+
+        // Record the resilience depth metrics (item #203). `out.len()` is the
+        // number of messages pulled off the per-socket channels this slot; for
+        // an `{active, true}` socket that is the whole buffered backlog, so the
+        // high-water gauge is the peak observed channel depth.
+        let burst = out.len();
+        if burst > 0 {
+            self.delivered_total
+                .fetch_add(burst as u64, Ordering::Relaxed);
+            self.drain_burst_high_water
+                .fetch_max(burst, Ordering::Relaxed);
         }
 
         out
@@ -952,6 +988,58 @@ mod tests {
         // Subsequent drains yield nothing (finished).
         let after = reg.drain();
         assert!(after.is_empty());
+    }
+
+    /// The delivery depth metrics (item #203) track a flood: a burst of buffered
+    /// messages on an `{active, true}` socket is pulled in one drain, so the
+    /// burst high-water equals the backlog and the delivered total accumulates.
+    /// The gauge is monotonic -- a later, smaller burst does not lower it.
+    #[test]
+    fn drain_burst_high_water_tracks_flood_depth() {
+        let reg = SocketDeliveryRegistry::new();
+        let (tx, rx) = channel();
+        let id = reg.register(test_pid(20), dummy_socket_term(), SocketKind::Tcp);
+        reg.arm(id, ActiveMode::True, test_pid(20), Some(rx));
+
+        // Flood the channel, then drain the whole backlog in one slot.
+        let flood = 2000;
+        for i in 0..flood {
+            tx.send(SocketMessage::Data(vec![i as u8])).unwrap();
+        }
+        let delivered = reg.drain();
+        assert_eq!(
+            delivered.len(),
+            flood,
+            "active:true drains the whole backlog"
+        );
+        assert_eq!(
+            reg.drain_burst_high_water(),
+            flood,
+            "burst high-water equals the flooded depth"
+        );
+        assert_eq!(
+            reg.delivered_total(),
+            flood as u64,
+            "delivered total accumulates the flood"
+        );
+
+        // A smaller later burst accumulates the total but does not lower the peak.
+        for i in 0..10 {
+            tx.send(SocketMessage::Data(vec![i as u8])).unwrap();
+        }
+        let more = reg.drain();
+        assert_eq!(more.len(), 10);
+        assert_eq!(
+            reg.drain_burst_high_water(),
+            flood,
+            "high-water is a monotonic peak gauge"
+        );
+        assert_eq!(
+            reg.delivered_total(),
+            (flood + 10) as u64,
+            "delivered total keeps accumulating"
+        );
+        reg.deregister(id);
     }
 
     #[test]
