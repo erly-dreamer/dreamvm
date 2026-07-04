@@ -7894,6 +7894,13 @@ async fn run_until_signal(
         //    Transport errors are logged, not fatal -- a single bad peer
         //    must not down the node.
         let dist_inbox = scheduler.dist_inbox_sender();
+        // 3a-post. Drain the `busy_dist_port` suspends the send flush just
+        //     recorded (a frame that crossed `+zdbbl`) onto the same inbox, so
+        //     the scheduler fires `{monitor, SusPid, busy_dist_port, DistPort}`
+        //     to `system_monitor`. Mirrors the noproc-reply drain; must run
+        //     after `flush_pending_dist_sends` (whose wire sends populate the
+        //     per-peer suspend logs) and before `poll_all`.
+        node.drain_busy_dist_suspends(&dist_inbox);
         match node.poll_all(&dist_inbox).await {
             Err(e) => {
                 let msg = e.to_string();
@@ -8406,6 +8413,9 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
 
     // Poll every peer once, pushing inbound dist events onto the scheduler inbox.
     let dist_inbox = scheduler.dist_inbox_sender();
+    // Drain `busy_dist_port` suspends the send flush recorded (mirrors
+    // run_until_signal; the B1 on-demand duplicate of that path).
+    node.drain_busy_dist_suspends(&dist_inbox);
     if let Err(e) = node.poll_all(&dist_inbox).await {
         tracing::debug!("on-demand dist poll error: {e}");
     }

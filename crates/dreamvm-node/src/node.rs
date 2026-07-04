@@ -3271,6 +3271,39 @@ impl DreamNode {
         Ok(total)
     }
 
+    /// Drain the `busy_dist_port` suspends recorded on every pooled peer since
+    /// the last drain, emitting one [`DistEvent::BusyDistPort`] per crossing onto
+    /// the scheduler `inbox`.
+    ///
+    /// The distribution-send analogue of the local-port `busy_port` drain, and
+    /// the outbound-back-pressure twin of the noproc-reply drain: where the send
+    /// path (`PeerConnection::send_term` / `send_reg`) records a
+    /// `(SusPid, DistPort)` on a peer's [`DistOutQueue`] whenever an outbound
+    /// frame crosses `+zdbbl` (`erlang:system_info(dist_buf_busy_limit)`), this
+    /// pushes each recorded crossing onto the inbox so the scheduler's
+    /// `apply_dist_events` delivers `{monitor, SusPid, busy_dist_port, DistPort}`
+    /// to the `system_monitor` process (gated on the `busy_dist_port` flag).
+    ///
+    /// The daemon serve loop calls this once per cycle, right after the
+    /// `flush_pending_dist_*` block whose wire sends populate the per-peer
+    /// suspend logs and before `poll_all` (both push onto the same inbox). It is
+    /// the live-daemon connection between the recorded crossings and the proven
+    /// scheduler consumer.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c:3746`: `monitor_busy_dist_port(ctx->c_p, cid)`
+    /// fires on the busy up-crossing when `erts_system_monitor_busy_dist_port_cnt`
+    /// is set. The suspend/monitor is attributed to the sending process
+    /// (`ctx->c_p`), which DREAM records as `SusPid` at send time.
+    pub fn drain_busy_dist_suspends(&mut self, inbox: &DistInboxSender) {
+        for peer in self.pool.values_mut() {
+            for (sus_pid, dist_port) in peer.conn.take_busy_dist_suspends() {
+                inbox.push(DistEvent::BusyDistPort { sus_pid, dist_port });
+            }
+        }
+    }
+
     /// Fan node-down signals out to every local process affected by a dropped
     /// peer, then deliver `{nodedown, Node}` to `monitor_nodes` subscribers.
     ///
