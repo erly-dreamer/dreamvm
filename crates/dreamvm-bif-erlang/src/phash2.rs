@@ -85,7 +85,7 @@
 //! `FUN_SUBTAG` arms (line ~1222 in OTP 29's `erl_term_hashing.c`).
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprOwned, ReprView, Term};
+use dreamvm_term::{AtomIndex, ReprOwned, ReprView, Term};
 use num_traits::Signed;
 
 // ---------------------------------------------------------------------------
@@ -114,6 +114,10 @@ const HCONST_14: u32 = 0xa708_a81e;
 const HCONST_15: u32 = 0x4540_21d7;
 const HCONST_16: u32 = 0xe377_9b90;
 const HCONST_19: u32 = 0xbe1e_08bb;
+/// `HCONST_23 = (HCONST * 23) mod 2^32`. Used by the native-record hash
+/// (`make_hash2_helper` `RECORD_SUBTAG`: `UINT32_HASH_2(field_count,
+/// def_hash_val, HCONST_23)`).
+const HCONST_23: u32 = HCONST.wrapping_mul(23);
 
 /// OTP's value for an empty-list (`NIL`) seed when the running hash is 0.
 /// OTP source: `make_hash2_helper`, `_TAG_IMMED2_NIL` arm: `hash = 3468870702UL`.
@@ -706,22 +710,53 @@ fn hash_one(h: &mut Hasher, hash_xor_pairs: &mut u32, stack: &mut Vec<Work>, ter
             h.uint32_hash((ptr >> 32) as u32, HCONST_14);
         }
         ReprOwned::NativeRecord(rec) => {
-            // Native records (OTP 29 typed records). OTP's `make_hash2`
-            // RECORD_DEF case folds in the record definition's `phash2` hash;
-            // DREAM does not yet compute that definition hash, so this is a
-            // DETERMINISTIC-but-not-OTP-wire-faithful hash over the module,
-            // name, field names, and field values. Consistent with `Term`'s
-            // `Hash`/`Eq` (same components), so a `HashMap` keyed on a record
-            // behaves correctly WITHIN DREAM; it just will not byte-match OTP's
-            // `phash2` for a native record. Documented in
-            // docs/crates/dreamvm-interp.md.
-            h.uint32_hash(atom_hash(rec.module.atom().as_bytes()), HCONST_3);
-            h.uint32_hash(atom_hash(rec.name.atom().as_bytes()), HCONST_9);
-            h.uint32_hash(rec.fields.len() as u32, HCONST_9);
+            // Native records (OTP 29 typed records). OTP-wire-faithful, matching
+            // `make_hash2_helper`'s `RECORD_SUBTAG` arm (erl_term_hashing.c:1082):
+            //
+            //   UINT32_HASH_2(field_count, def_hash_val, HCONST_23);
+            //   for i = arity-1 .. 0: hash instance->values[i]  (storage order)
+            //
+            // `def_hash_val` is the record DEFINITION's own `make_hash2`, folded
+            // in as a pre-computed word. OTP builds it (erl_record.c:729 +
+            // records_create_4:729) as `make_hash2` of a synthetic tuple laid out
+            // over the `ErtsRecordDefinition` struct starting at its `hash` slot
+            // (erl_record.h): `{module, name, is_exported, key0, .., key_{n-1}}`,
+            // arity `3 + field_count`, with the KEYS in DEFINITION order (the
+            // struct comment: "During calculation of the hash, the keys are in
+            // definition order"). DREAM stores `rec.fields` in definition order,
+            // so the key order here is already correct.
+            //
+            // The instance VALUES, by contrast, are hashed in OTP's internal
+            // storage order, which is atom-term-sorted key order (records_create
+            // stores `vs[i] = fields[i].value` after the `record_compare` qsort,
+            // erl_record.c:763). DREAM stores definition order, so the values are
+            // sorted by field-name atom for the value-hashing step. `is_exported`
+            // is folded as the atom `true` / `false`, matching OTP's `am_true` /
+            // `am_false` def-tuple element.
+            let field_count = rec.fields.len() as u32;
+
+            let mut def_elems: Vec<Term> = Vec::with_capacity(3 + rec.fields.len());
+            def_elems.push(Term::atom_indexed(rec.module.clone()));
+            def_elems.push(Term::atom_indexed(rec.name.clone()));
+            def_elems.push(Term::atom(erly_symbols::Atom::known(if rec.is_exported {
+                "true"
+            } else {
+                "false"
+            })));
             for (k, _) in &rec.fields {
-                h.uint32_hash(atom_hash(k.atom().as_bytes()), HCONST_3);
+                def_elems.push(Term::atom_indexed(k.clone()));
             }
-            for (_, v) in rec.fields.into_iter().rev() {
+            let def_hash_val = make_hash2(&Term::tuple(def_elems));
+
+            h.uint32_hash_2(field_count, def_hash_val, HCONST_23);
+            if field_count == 0 {
+                return;
+            }
+
+            // Values in atom-term-sorted key order (OTP instance storage order).
+            let mut sorted: Vec<(AtomIndex, Term)> = rec.fields;
+            sorted.sort_by(|(a, _), (b, _)| a.atom().as_bytes().cmp(b.atom().as_bytes()));
+            for (_, v) in sorted.into_iter().rev() {
                 stack.push(Work::Term(v));
             }
         }

@@ -30,7 +30,7 @@
 use std::str::FromStr;
 
 use dreamvm_bif_erlang::BIF_REGISTRY;
-use dreamvm_term::{ReprOwned, Term};
+use dreamvm_term::{AtomIndex, NativeRecord, ReprOwned, Term};
 use erly_symbols::{Atom, Pid, Port, Ref};
 use num_bigint::BigInt;
 
@@ -246,6 +246,102 @@ fn atoms() {
 fn nil_term() {
     // OTP seeds nil with the literal 3468870702 when the running hash is 0.
     assert_golden(&nil(), 113427502, 3468870702);
+}
+
+fn atom_index(name: &str) -> AtomIndex {
+    AtomIndex::pack(Atom::from_utf8(name.as_bytes()).expect("valid atom"), 0, 0)
+}
+
+/// Build a native-record `Term`. `fields` is `(field_name, value)` in
+/// record-definition order (the order DREAM stores and OTP emits).
+fn native_record(module: &str, name: &str, exported: bool, fields: Vec<(&str, Term)>) -> Term {
+    Term::native_record(NativeRecord {
+        module: atom_index(module),
+        name: atom_index(name),
+        is_exported: exported,
+        fields: fields
+            .into_iter()
+            .map(|(f, v)| (atom_index(f), v))
+            .collect(),
+    })
+}
+
+/// Native records (OTP 29 typed records) -- `phash2` golden values, PORTABLE
+/// shapes only.
+///
+/// OTP folds the record DEFINITION's own `make_hash2` (a synthetic
+/// `{module, name, is_exported, keys...}` tuple, keys in definition order)
+/// into the instance hash via `UINT32_HASH_2(field_count, def_hash, HCONST_23)`
+/// (`erl_term_hashing.c` `RECORD_SUBTAG`), then hashes the field VALUES in the
+/// instance's internal storage order.
+///
+/// CAVEAT (verified against OTP 29.0.1): for a record with TWO OR MORE fields,
+/// that storage order is atom-TABLE-INDEX order -- `erts_cmp_flatmap_keys`
+/// returns `key_a - key_b` for two atoms (`erl_utils.h`), i.e. the internal
+/// interning-order difference, NOT the portable atom name order. That order is
+/// NOT stable across VMs: `erlang:phash2(#r{a=1,m=2,z=3})` returns different
+/// values on two nodes whose atom tables were populated in different orders
+/// (reproduced directly: a 500-atom perturbation flips it). So a multi-field
+/// record's `phash2` is not a portable value even in OTP, and cannot be
+/// byte-matched deterministically. DREAM hashes multi-field values in a stable
+/// atom-NAME-sorted order (deterministic across DREAM runs, and coincident with
+/// OTP whenever a clean boot's index order equals name order); it is asserted
+/// for determinism only, below, never byte-matched.
+///
+/// The shapes asserted here are the PORTABLE ones: empty records (no values)
+/// and single-field records (no value-order ambiguity). Their values are stable
+/// across an atom-table perturbation and were captured from OTP 29.0.1:
+/// `erlang:phash2(Rec)` (masked) / `erlang:phash2(Rec, 1 bsl 32)` (full).
+#[test]
+fn native_records_portable() {
+    // #phrec:empty{}, NOT exported, zero fields -- pins module + name +
+    // is_exported=false def-hash fold; field_count == 0 short-circuits values.
+    assert_golden(
+        &native_record("phrec", "empty", false, vec![]),
+        125506975,
+        1736119711,
+    );
+    // #phrec:ex_empty{}, exported, zero fields -- same, is_exported=true.
+    assert_golden(
+        &native_record("phrec", "ex_empty", true, vec![]),
+        5928648,
+        2824500936,
+    );
+    // #phrec:one{only=42}, exported, one field -- pins the single-value fold
+    // (integer value).
+    assert_golden(
+        &native_record("phrec", "one", true, vec![("only", int(42))]),
+        77666555,
+        1285626107,
+    );
+    // #phrec:one{only=hello}, exported, one field -- single-value fold (atom).
+    assert_golden(
+        &native_record("phrec", "one", true, vec![("only", atom_term("hello"))]),
+        5440711,
+        1213400263,
+    );
+}
+
+/// A multi-field record's `phash2` is NOT a portable OTP value (see the caveat
+/// on [`native_records_portable`]). DREAM's value is DETERMINISTIC regardless:
+/// the same record hashes identically every time, and independently of the
+/// field-name interning that makes OTP's value drift. This guards DREAM's
+/// stability contract (a record used as a `HashMap` key must not move).
+#[test]
+fn native_record_multifield_hash_is_deterministic() {
+    let r = || {
+        native_record(
+            "phrec",
+            "scr",
+            false,
+            vec![("z", int(1)), ("a", int(2)), ("m", int(3))],
+        )
+    };
+    // The same record hashes identically every time, and (unlike OTP) does not
+    // depend on any process-global atom-interning state -- the value-hash order
+    // is DREAM's own stable atom-name sort.
+    assert_eq!(full_hash(&r()), full_hash(&r()));
+    assert_eq!(phash2_1(&r()), phash2_1(&r()));
 }
 
 // ---------------------------------------------------------------------------
