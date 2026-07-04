@@ -13147,6 +13147,70 @@ mod tests {
         );
     }
 
+    /// On-demand distribution: a timer armed while the node is `nonode@nohost`
+    /// (booted without `-sname`, before `net_kernel:start`) must still read and
+    /// cancel by its ORIGINAL ref AFTER distribution comes up. DREAM keeps
+    /// minting the `nonode@nohost` sentinel across the epoch -- the pid
+    /// generator's node atom is immutable; only its creation is adopted at
+    /// `setnode` -- so the pre-dist ref stays local and resolvable. This mirrors
+    /// OTP, whose internal timer refs survive `setnode`: the wheel is keyed on
+    /// the ref number words alone (`btm_rbt_lookup`, `erl_hl_timer.c:2106`),
+    /// gated only by `is_not_internal_ref` (`erl_hl_timer.c:2245`), and a ref
+    /// minted before `setnode` stays internal afterwards.
+    ///
+    /// This is the epoch-split regression guard: were the wheel restamped to the
+    /// live node name at bring-up (e.g. a stray `TimerWheel::set_node` wired into
+    /// the `net_kernel:start` path), post-dist mints would carry a node atom
+    /// `normalize_timer_ref_for_lookup` does not recognize (it accepts only
+    /// `pid_gen.node()` or the sentinel), and cancel/read would start missing.
+    #[test]
+    fn timer_armed_pre_dist_survives_on_demand_distribution() {
+        let mut pt = make_table(); // nonode@nohost: booted without a name
+        let caller = make_pid();
+
+        // Arm a long timer BEFORE distribution exists.
+        let r = bif_start_timer_3_inner(
+            &caller,
+            Term::from(3_600_000i64),
+            dest_pid_term(),
+            Term::from(99i64),
+            &mut pt,
+        )
+        .unwrap();
+
+        // `net_kernel:start` brings distribution up: creation + live node seeded
+        // on the VM registries (mirrors the daemon after `DreamNode::listen()`).
+        // The pid generator's node stays `nonode@nohost`, so the wheel keeps
+        // minting the sentinel and `local_node()` is unchanged.
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::lifecycle::seed_node_creation(&vm, 7);
+        crate::lifecycle::seed_live_node(&vm, "dream@host");
+        crate::vm_registries::set_current_vm(vm);
+
+        // read_timer/1 on the pre-dist ref must still see the timer.
+        let read = bif_read_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
+        assert!(
+            matches!(read.view(), ReprView::Int(_)),
+            "read_timer on a pre-dist ref must survive dist bring-up, got {read:?}"
+        );
+        assert_eq!(
+            pt.timers_mut().len(),
+            1,
+            "read_timer must be non-destructive"
+        );
+
+        // cancel_timer/1 on the same pre-dist ref must find and remove it.
+        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        assert!(
+            matches!(cancelled.view(), ReprView::Int(_)),
+            "cancel_timer on a pre-dist ref must survive dist bring-up, got {cancelled:?}"
+        );
+        assert!(
+            pt.timers_mut().is_empty(),
+            "the pre-dist timer must be gone after cancel"
+        );
+    }
+
     // -----------------------------------------------------------------------
     // ProcessBifTable
     // -----------------------------------------------------------------------

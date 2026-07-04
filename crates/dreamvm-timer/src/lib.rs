@@ -166,11 +166,14 @@ impl PartialOrd for HeapSlot {
 ///
 /// The `node_atom` field carries the node atom that is baked into every
 /// freshly-minted timer ref. On a non-distributed node this is `nonode@nohost`
-/// (the boot sentinel, preserved verbatim per OTP). On a distributed node the
-/// caller supplies the live node atom at construction time (or via
-/// [`TimerWheel::set_node`]) so that refs minted by `start_timer` /
-/// `send_after` carry the live name and compare correctly inside the VM
-/// (e.g. `ref_to_list` renders `0` for a local ref, not the node name string).
+/// (the boot sentinel, preserved verbatim per OTP). On a node that boots with a
+/// name the caller supplies the live node atom at construction time (via
+/// [`TimerWheel::with_node`], matching the pid generator's node) so that refs
+/// minted by `start_timer` / `send_after` carry the live name and compare
+/// correctly inside the VM (e.g. `ref_to_list` renders `0` for a local ref, not
+/// the node name string). On-demand `net_kernel:start` from `nonode@nohost` does
+/// NOT restamp the wheel -- see [`TimerWheel::set_node`] for why the sentinel is
+/// kept and pre-dist timers survive dist bring-up unchanged.
 /// The `dreamvm-distribution::local_identity::resolve` encode-time rewrite
 /// still fires for any ref that reaches the wire, so both the sentinel and the
 /// live-node shape are handled correctly on the outbound path.
@@ -237,11 +240,33 @@ impl TimerWheel {
         }
     }
 
-    /// Replace the node atom stamped onto future timer refs.
+    /// Replace the node atom stamped onto future timer refs. Already-armed
+    /// timers are untouched: the wheel keys each entry under the exact ref it
+    /// minted, so a pre-change ref still reads, cancels, and fires (pinned by
+    /// `ref_minted_before_set_node_still_resolves_after_the_epoch_change`).
     ///
-    /// Already-minted refs are unaffected. Called by `ProcessTable` when the
-    /// live node identity is known after construction (e.g. the daemon seeded
-    /// the node name post-boot).
+    /// # NOT the on-demand-distribution hook
+    ///
+    /// This must NOT be wired to adopt the live node name when `net_kernel:start`
+    /// brings distribution up on a node that booted as `nonode@nohost`. DREAM's
+    /// timer refs are already node-independent for local lookup, exactly as OTP's
+    /// internal timer refs are: OTP keys the wheel on the ref's number words alone
+    /// (`btm_rbt_lookup(srv->btm_tree, trefn)`, `erl_hl_timer.c:2106`), gated only
+    /// by `is_not_internal_ref` (`erl_hl_timer.c:2245`), and a ref minted before
+    /// `setnode` stays an internal ref afterwards -- so it survives the epoch.
+    ///
+    /// DREAM's equivalent: the wheel mints at `pid_gen.node()`, which stays
+    /// `nonode@nohost` across on-demand `net_kernel:start` (the pid generator's
+    /// node atom is immutable; only its creation is adopted at `setnode`), and the
+    /// BIF-layer `normalize_timer_ref_for_lookup` recognizes a local ref by that
+    /// same `pid_gen.node()` or the `nonode@nohost` sentinel. A pre-dist timer
+    /// therefore already survives distribution bring-up with no restamp. Calling
+    /// `set_node(live_name)` at that point would be actively harmful: post-dist
+    /// mints would carry `live_name`, which `normalize_timer_ref_for_lookup` does
+    /// NOT recognize (it never adopts the live name), so `read_timer` /
+    /// `cancel_timer` on a post-dist ref would miss. The one legitimate hook is
+    /// [`Self::with_node`] at construction, used by `ProcessTable` to match the
+    /// pid generator's node up front.
     pub fn set_node(&mut self, node: Atom) {
         self.node_atom = node;
     }
@@ -401,8 +426,8 @@ impl TimerWheel {
     ///
     /// The node atom is `self.node_atom`: `nonode@nohost` for a non-distributed VM
     /// (the boot sentinel, identical to OTP's `erts_this_node = am_Noname /
-    /// creation 0`), or the live node atom set at wheel construction / via
-    /// [`TimerWheel::set_node`] for a distributed node.
+    /// creation 0`), or the live node atom set at wheel construction
+    /// ([`TimerWheel::with_node`]) for a node that boots with a name.
     ///
     /// The encode-time rewrite in `dreamvm-distribution::local_identity::resolve`
     /// still fires for any ref that reaches the wire: `nonode@nohost`-sentinel
@@ -710,5 +735,62 @@ mod tests {
         let kinds: Vec<_> = fired.iter().map(|(_, _, _, k)| *k).collect();
         assert!(kinds.contains(&DeliveryKind::Wrapped));
         assert!(kinds.contains(&DeliveryKind::Bare));
+    }
+
+    // -----------------------------------------------------------------------
+    // Node-identity epoch transition (on-demand distribution bring-up)
+    //
+    // A node that mints timers as `nonode@nohost` and later brings distribution
+    // up (`net_kernel:start`) must not lose those timers. OTP keys the wheel on
+    // the ref's number words alone (`btm_rbt_lookup(srv->btm_tree, trefn)`,
+    // `erl_hl_timer.c:2106`), gated only by `is_not_internal_ref`
+    // (`erl_hl_timer.c:2245`); a ref minted before `setnode` stays an internal
+    // ref afterwards, so it survives the epoch. This pins the equivalent property
+    // at the wheel boundary: `set_node` restamps only FUTURE mints and must never
+    // re-key or drop an already-armed timer.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn ref_minted_before_set_node_still_resolves_after_the_epoch_change() {
+        // Pre-distribution epoch: timers mint with the `nonode@nohost` sentinel.
+        let mut w = TimerWheel::new();
+        let pre = start_wrapped(&mut w, 1_000, 500, pid(1), int_msg(7));
+        assert_eq!(
+            pre.node().as_str(),
+            "nonode@nohost",
+            "a pre-distribution ref carries the sentinel"
+        );
+
+        // Distribution comes up: the wheel adopts a live name for FUTURE mints.
+        let live: Atom = "dream@host".parse().expect("valid node atom");
+        w.set_node(live.clone());
+        assert_eq!(w.node_atom(), &live, "set_node restamps future mints");
+
+        // The pre-epoch ref is unchanged and still fully readable.
+        assert_eq!(
+            w.read(&pre, 1_000),
+            Some(500),
+            "a pre-epoch timer must still read after set_node"
+        );
+
+        // A ref minted after the epoch carries the live atom (set_node took).
+        let post = start_wrapped(&mut w, 1_000, 500, pid(2), int_msg(8));
+        assert_eq!(
+            post.node().as_str(),
+            "dream@host",
+            "a post-epoch ref carries the live node atom"
+        );
+
+        // Cancel the pre-epoch timer by its ORIGINAL ref: must hit and remove.
+        assert_eq!(
+            w.cancel(&pre, 1_200),
+            Some(300),
+            "a pre-epoch timer must still cancel by its original ref after set_node"
+        );
+
+        // The post-epoch timer is independent and still fires on schedule.
+        let fired = w.expire(1_500);
+        assert_eq!(fired.len(), 1, "the post-epoch timer fires independently");
+        assert_eq!(fired[0].2, post, "the fired timer is the post-epoch one");
     }
 }
