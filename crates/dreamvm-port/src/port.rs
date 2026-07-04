@@ -947,18 +947,31 @@ impl Port {
         let framed = frame_packet_output(self.packet, data)?;
         let queued_len = framed.len() as u64;
 
-        // Chunk 1 -- enqueue into the port output queue. The bytes are pending
-        // until the write future flushes them to the child's stdin / the `Out`
-        // stream, so they count toward `queue_size` and the busy watermark from
-        // the moment `port_command` accepts the command. OTP does the same:
-        // `erts_port_output` enqueues via `driver_enqv` before `outputv`
-        // (`io.c`), and the queue size feeds `set_busy_port`.
         let limits = self.busy_limits;
-        let q_after = self.out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
-        // Crossing the high watermark marks the port busy (`set_busy_port(1)`,
-        // `io.c:5199`). The edge is one-way here; the future clears it on drain.
-        if !limits.is_disabled() && q_after > limits.high {
-            self.busy.store(true, Ordering::Release);
+
+        // Chunk 1/2 -- port output-queue enqueue with busy-port back-pressure.
+        //
+        // OTP splits `erts_port_command` two ways (`erl_bif_port.c:205-235`):
+        //   (a) the port is NOT busy -> the command is accepted (enqueued) even
+        //       if enqueuing pushes the queue past the high watermark; the
+        //       SENDER is not suspended, but the port goes busy for the NEXT
+        //       sender (`ERTS_PORT_OP_DONE` / `set_busy_port(1)`).
+        //   (b) the port IS already busy -> `ERTS_PORT_OP_BUSY`: the sender
+        //       suspends (`erts_suspend` on the port) and retries the command
+        //       when the port drains (`ERTS_BIF_YIELD3`).
+        //
+        // Case (a) enqueues synchronously here so `queue_size` reflects the
+        // accepted command immediately and the busy edge is set before the next
+        // caller runs. Case (b) defers the enqueue into the future, which parks
+        // on `busy_notify` until the queue drains below the low watermark.
+        let already_busy = !limits.is_disabled() && self.busy.load(Ordering::Acquire);
+        if !already_busy {
+            let q_after = self.out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
+            // Crossing the high watermark marks the port busy (`set_busy_port(1)`,
+            // `io.c:5199`); the future clears it on drain.
+            if !limits.is_disabled() && q_after > limits.high {
+                self.busy.store(true, Ordering::Release);
+            }
         }
 
         let stdin_arc = Arc::clone(&self.stdin);
@@ -971,6 +984,31 @@ impl Port {
                 Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
             let error_atom =
                 Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"));
+
+            // Chunk 2 -- suspend the sender on a busy port. This is DREAM's
+            // analogue of OTP's `erts_suspend(BIF_P, .., prt)`: the process parks
+            // (as an async trap) until the port drains below the low watermark
+            // and `busy_notify` fires, then re-checks and enqueues its command.
+            // The `notified()` waiter is `enable()`d BEFORE the busy re-check so
+            // a drain landing in the gap between the check and the await is not
+            // lost (Tokio's documented race-free wait pattern).
+            if already_busy {
+                loop {
+                    let notified = busy_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if !busy.load(Ordering::Acquire) {
+                        break;
+                    }
+                    notified.await;
+                }
+                // Un-busied: enqueue the retried command now (case (b) tail).
+                let q_after = out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
+                if !limits.is_disabled() && q_after > limits.high {
+                    busy.store(true, Ordering::Release);
+                }
+            }
+
             let mut guard = stdin_arc.lock().await;
             let result = match guard.as_mut() {
                 None => {
@@ -2341,6 +2379,101 @@ mod tests {
         assert!(
             !port.is_busy(),
             "a disabled busy band must never mark the port busy"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Busy-port suspend / resume back-pressure (chunk 2)
+    // -----------------------------------------------------------------------
+
+    /// Build a busy write-only port over an infinite sink (writes always
+    /// succeed once the sender is un-busied), pre-marked busy to simulate a
+    /// full output queue from a prior sender.
+    fn busy_sink_port(id: u64) -> (tokio::runtime::Handle, Port) {
+        let handle = local_handle();
+        let cfg = PortConfig {
+            binary_mode: true,
+            busy_limits_port: BusyLimits { low: 1, high: 2 },
+            ..Default::default()
+        };
+        let notify = Arc::new(Notify::new());
+        let port = Port::open_fd_streams(
+            tokio::io::empty(),
+            Box::new(tokio::io::sink()),
+            &cfg,
+            make_port_id(id),
+            test_owner(),
+            &handle,
+            notify,
+        );
+        // Simulate a full output queue left behind by an earlier command.
+        port.out_queue_bytes.store(100, Ordering::Release);
+        port.busy.store(true, Ordering::Release);
+        (handle, port)
+    }
+
+    #[test]
+    fn busy_port_suspends_sender_until_drain() {
+        let (handle, mut port) = busy_sink_port(43);
+
+        // A new sender arriving while the port is busy must suspend (case (b)):
+        // its write future parks on the busy notify and does not resolve.
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        let trap = {
+            let _g = handle.enter();
+            port.write(b"hi")
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+        let NativeOutcome::Trap(fut) = trap.expect("on-slot write must trap") else {
+            panic!("expected a Trap future for the suspended sender");
+        };
+
+        let outcome = handle.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_millis(150), fut).await
+        });
+        assert!(
+            outcome.is_err(),
+            "a sender must stay suspended while the port is busy (never resolved)"
+        );
+        // The command was NOT enqueued while suspended (OTP defers the enqueue
+        // until the retry succeeds): the queue is unchanged at the pre-set 100.
+        assert_eq!(
+            port.queue_size(),
+            100,
+            "a suspended command must not enqueue"
+        );
+    }
+
+    #[test]
+    fn drained_port_resumes_suspended_sender() {
+        let (handle, mut port) = busy_sink_port(44);
+
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        let trap = {
+            let _g = handle.enter();
+            port.write(b"hi")
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+        let NativeOutcome::Trap(fut) = trap.expect("on-slot write must trap") else {
+            panic!("expected a Trap future for the suspended sender");
+        };
+
+        // Drain the port below the low watermark and fire the resume notify,
+        // exactly as a completing write does on the busy -> non-busy edge.
+        port.out_queue_bytes.store(0, Ordering::Release);
+        port.busy.store(false, Ordering::Release);
+        port.busy_notify.notify_waiters();
+
+        // The suspended sender wakes, enqueues its retried command, writes to
+        // the sink, and resolves `true`.
+        let term = handle
+            .block_on(async { tokio::time::timeout(std::time::Duration::from_secs(2), fut).await })
+            .expect("resumed sender must resolve, not time out")
+            .expect("resumed write must not raise");
+        assert_eq!(
+            term,
+            Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom")),
+            "a resumed port_command must resolve to true"
         );
     }
 }
