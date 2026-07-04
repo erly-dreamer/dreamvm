@@ -140,8 +140,9 @@ crashdump -- needs the erts `alloc_util` allocator framework DREAM lacks;
 honest-`badarg`, red-guard-tested, CONTINGENT) + `system_flag(scheduler_bind_type,_)`
 (needs CPU-topology + multi-scheduler binding substrate). See `backlog.md`.
 DEFER-to-multi-scheduler keys (`run_queue_lengths`/`active_tasks_all`/
-`microstate_accounting`) + architectural non-fixes (`time_warp_mode`) are
-classified in `docs/design/beam-observability-surface.md` section 4.
+`microstate_accounting`) are classified in
+`docs/design/beam-observability-surface.md` section 4. (`time_warp_mode` now
+honours the `+C no_time_warp`/`single_time_warp`/`multi_time_warp` selection.)
 
 **Per-surface re-verify on every OTP bump** (the `bif-gap-sweep` catches new MFAs
 but NOT new keys on existing BIFs): the checklist is in `otp-bump-procedure.md`.
