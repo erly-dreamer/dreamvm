@@ -1013,6 +1013,18 @@ impl Scheduler {
                     // (SchedulerId::FIRST == 1 at N=1) so it tracks the real
                     // per-scheduler identity.
                     scheduler_count,
+                    // The mutable online count `erlang:system_flag(
+                    // schedulers_online, N)` stores on `VmRegistries`.
+                    // Snapshotted per slot so a change on an earlier slot is
+                    // visible to `system_info(schedulers_online)` on this one.
+                    // Equals `scheduler_count` on a fully-online VM (boot
+                    // default). Clamped to the total defensively.
+                    online_count: self
+                        .env
+                        .vm_registries
+                        .online_schedulers
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .min(scheduler_count as usize) as u32,
                     scheduler_id: self.id.get(),
                     // `smp_support`: OTP-truth, ALWAYS true (multi-scheduler R6).
                     // OTP returns `am_true` UNCONDITIONALLY -- even at `+S 1` --

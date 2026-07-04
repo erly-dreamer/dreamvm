@@ -200,7 +200,29 @@ pub struct VmRegistries {
     /// OTP source: `erts/preloaded/src/erts_internal.erl`'s
     /// `gather_sched_wall_time_result/1` walks the per-scheduler records that
     /// `erl_process.c::erts_get_sched_wall_time` produced -- one per scheduler.
+    ///
+    /// This is also the mutable ONLINE count that
+    /// `erlang:system_flag(schedulers_online, N)` writes and
+    /// `erlang:system_info(schedulers_online)` reads back (bounded by
+    /// [`Self::total_schedulers`]). At boot online == total (OTP's default:
+    /// `schedulers_online` starts equal to `schedulers`); reducing it stores a
+    /// smaller value without stranding work -- see the `schedulers_online` arm
+    /// of `system_flag/2` for the observable-vs-real-parking posture.
     pub online_schedulers: AtomicUsize,
+
+    /// The total number of normal schedulers (`+S`, `system_info(schedulers)`),
+    /// `1` by default. Fixed at pool startup by
+    /// `SchedulerSet::set_scheduler_count`; never changes at runtime (OTP: the
+    /// online count is adjustable, the total is not).
+    ///
+    /// The validation upper bound for `erlang:system_flag(schedulers_online, N)`:
+    /// OTP's `erts_set_schedulers_online` rejects `N < 1` and
+    /// `N > erts_no_schedulers` with `ERTS_SCHDLR_SSPND_EINVAL` (-> badarg).
+    /// Kept alongside [`Self::online_schedulers`] on the per-VM registries so
+    /// the BIF (which only reaches `VmRegistries`, never the scheduler
+    /// `Environment`) can validate `1 <= N <= total` after the online count has
+    /// already been reduced below the total.
+    pub total_schedulers: AtomicUsize,
 
     // -----------------------------------------------------------------------
     // Trace fast-path counters (task #106 / session isolation)
@@ -385,6 +407,7 @@ impl VmRegistries {
             sched_wall_active_us: std::sync::Mutex::new(HashMap::new()),
             sched_wall_enabled_at: std::sync::Mutex::new(None),
             online_schedulers: AtomicUsize::new(1),
+            total_schedulers: AtomicUsize::new(1),
             sessions_with_patterns: AtomicU64::new(0),
             sessions_with_call_count: AtomicU64::new(0),
             sessions_with_call_time: AtomicU64::new(0),

@@ -1390,37 +1390,75 @@ pub fn bif_system_flag_2(
                 }
 
                 // ----------------------------------------------------------
-                // schedulers_online -- runtime online scheduler count.
+                // schedulers_online -- runtime-adjustable online scheduler count.
                 //
                 // OTP: `bif.c::system_flag_2` `am_schedulers_online` calls
-                // `erts_set_schedulers_online` which resizes the thread pool
-                // on the fly and returns the previous online count as a small
-                // integer.
+                // `erts_set_schedulers_online`, which validates the request,
+                // parks/unparks the delta of scheduler threads, and returns the
+                // PREVIOUS online count as a small integer.
                 //
-                // DREAM is single-scheduler: the count is always 1 and pool
-                // resize is not implemented. OTP validates the request against
-                // the scheduler count -- `erts_set_schedulers_online`
-                // (erl_process.c:8241-8246) returns ERTS_SCHDLR_SSPND_EINVAL
-                // (-> badarg) for `N < 1` and for `N > erts_no_schedulers`.
-                // For a single-scheduler VM that means `1` is the only valid
-                // value; we reject anything else with badarg and return the
-                // prior online count (always 1).
+                // Validation (verified live vs the mise-pinned OTP 29.0.1 at
+                // `+S 4`): `erts_set_schedulers_online` (erl_process.c:8241-8246)
+                // returns ERTS_SCHDLR_SSPND_EINVAL (-> badarg) for `N < 1` and
+                // for `N > erts_no_schedulers`. A non-integer / negative value is
+                // likewise badarg. `system_flag(schedulers_online, K)` returns
+                // the prior online count; `system_info(schedulers_online)` then
+                // reflects `K`; `system_info(schedulers)` (the total) is
+                // UNCHANGED. Probe at `+S 4`: set 2 -> prior 4, online now 2;
+                // set 1 -> prior 2, online now 1; 0 / -1 / 5 / foo -> badarg.
                 //
-                // OTP reference: erts/emulator/beam/bif.c::system_flag_2,
-                // line 5005-5026 (ERTS_SCHDLR_SSPND_DONE path);
-                // erl_process.c::erts_set_schedulers_online line 8241-8246
-                // (EINVAL bounds check).
+                // What DREAM lands here is the OBSERVABLE surface: validate
+                // against the fixed total, STORE the online count, RETURN the
+                // prior -- the read-back path is `system_info(schedulers_online)`
+                // (plumbed through `SchedulerInfo::online_count`). This is the
+                // faithful observable at DREAM's operating point and matches the
+                // `scheduler_bind_type` posture (store / return-prior / read-back
+                // without the underlying OS effect).
+                //
+                // What it does NOT do is genuinely PARK the excess scheduler
+                // threads (stop steal + serve on them, resume on unpark). Real
+                // parking is R6 scheduler substrate DREAM has not landed: it
+                // needs a per-scheduler park flag the run loop honours at slot
+                // entry AND run-queue migration so a parked scheduler's resident
+                // processes are re-homed rather than stranded. Half-parking (flag
+                // a thread as parked without migrating its queue) would strand
+                // work, so we deliberately do the observable store only until
+                // the R6 serving/migration path lands. At the shipped N=1 default
+                // there is nothing to park regardless (online == total == 1).
+                //
+                // Secondary divergence, scoped OUT of this lane: OTP also nudges
+                // `dirty_cpu_schedulers_online` proportionally on this call
+                // (erl_process.c:8321-8325, `dirty_no = dirty_online*onln_pct/100`).
+                // DREAM has no separate dirty-scheduler pool -- it reports the
+                // total scheduler count as a compat stand-in for the dirty keys --
+                // so replicating that rounding here would be a wrong-in-a-different-
+                // way approximation. The dirty reads stay stable; closing real
+                // dirty-scheduler accounting is its own gap.
+                //
+                // OTP reference: erts/emulator/beam/bif.c::system_flag_2
+                // (am_schedulers_online, ERTS_SCHDLR_SSPND_DONE path);
+                // erl_process.c::erts_set_schedulers_online (8241-8246 EINVAL,
+                // 8296-8301 prior-count return).
                 // ----------------------------------------------------------
                 "schedulers_online" => {
-                    // DREAM has exactly one scheduler.
-                    const SCHEDULER_COUNT: i64 = 1;
+                    // badarg on non-integer / negative before touching state.
                     let n = term_to_non_neg_integer(&value)?;
-                    if n < 1 || n > SCHEDULER_COUNT {
-                        return Err(Exception::badarg_no_interner());
+                    // Validate against the fixed total and swap the online cell
+                    // in a single borrow so validation and the store never race
+                    // a concurrent reader across the two atomics. Returns the
+                    // prior online count, or `None` when out of range (badarg).
+                    let prior = crate::vm_registries::with_current_or_fallback(|vm| {
+                        use std::sync::atomic::Ordering;
+                        let total = vm.total_schedulers.load(Ordering::Relaxed).max(1) as i64;
+                        if n < 1 || n > total {
+                            return None;
+                        }
+                        Some(vm.online_schedulers.swap(n as usize, Ordering::AcqRel) as i64)
+                    });
+                    match prior {
+                        Some(p) => Ok(Term::from(p)),
+                        None => Err(Exception::badarg_no_interner()),
                     }
-                    // The prior online count is always 1 on a single-scheduler
-                    // VM; nothing to resize.
-                    Ok(Term::from(SCHEDULER_COUNT))
                 }
 
                 // ----------------------------------------------------------
@@ -8546,6 +8584,71 @@ mod phase4_iter_tests {
             r.is_err(),
             "schedulers_online=64 must be badarg on a single-scheduler VM"
         );
+    }
+
+    #[test]
+    fn system_flag_schedulers_online_multi_scheduler_store_and_prior() {
+        // The N>1 online-count adjustment (#180/#144). Install a slot-scoped
+        // VmRegistries with total=4, online=4 (OTP boots online==total) so the
+        // BIF validates against the real total and swaps the online cell.
+        // `CURRENT_VM` is thread-local and libtest runs each test on its own
+        // thread, so this never contaminates the single-scheduler tests that
+        // fall through to the total=1 fallback registries.
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let int_of = |t: Term| match t.view() {
+            ReprView::Int(n) => n,
+            other => panic!("expected integer, got {other:?}"),
+        };
+
+        let vm = Arc::new(crate::vm_registries::VmRegistries::new());
+        vm.total_schedulers.store(4, Ordering::Relaxed);
+        vm.online_schedulers.store(4, Ordering::Relaxed);
+        crate::vm_registries::set_current_vm(Arc::clone(&vm));
+
+        // Live OTP 29.0.1 @ +S 4: set 2 -> prior 4; set 1 -> prior 2.
+        let prior = sysflag(atom("schedulers_online"), Term::int(2)).unwrap();
+        assert_eq!(int_of(prior), 4, "set 2 must return prior 4");
+        assert_eq!(
+            vm.online_schedulers.load(Ordering::Relaxed),
+            2,
+            "online cell must now read 2"
+        );
+
+        let prior = sysflag(atom("schedulers_online"), Term::int(1)).unwrap();
+        assert_eq!(int_of(prior), 2, "set 1 must return prior 2");
+
+        // Raise back up to the full total: valid (1..=total), prior was 1.
+        let prior = sysflag(atom("schedulers_online"), Term::int(4)).unwrap();
+        assert_eq!(int_of(prior), 1, "set 4 must return prior 1");
+        assert_eq!(vm.online_schedulers.load(Ordering::Relaxed), 4);
+
+        // Out of range against the real total -> badarg (no mutation).
+        assert!(
+            sysflag(atom("schedulers_online"), Term::int(5)).is_err(),
+            "N > total(4) must be badarg"
+        );
+        assert!(
+            sysflag(atom("schedulers_online"), Term::int(0)).is_err(),
+            "0 must be badarg"
+        );
+        assert!(
+            sysflag(atom("schedulers_online"), Term::int(-1)).is_err(),
+            "-1 must be badarg"
+        );
+        assert!(
+            sysflag(atom("schedulers_online"), atom("bad")).is_err(),
+            "non-integer must be badarg"
+        );
+        // A rejected request left the online cell untouched.
+        assert_eq!(
+            vm.online_schedulers.load(Ordering::Relaxed),
+            4,
+            "badarg must not mutate the online cell"
+        );
+
+        crate::vm_registries::clear_current_vm();
     }
 
     // -- cpu_topology --

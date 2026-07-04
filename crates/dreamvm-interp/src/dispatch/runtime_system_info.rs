@@ -531,10 +531,25 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // enforces it at spawn time. Reading the live value here means `+P` wiring
         // and `system_info` stay in sync automatically.
         "process_limit" => Some(Term::from(ctx.table.max_processes() as i64)),
-        "schedulers" | "schedulers_online" => {
+        // `schedulers` -- the fixed TOTAL normal-scheduler count (`+S`), never
+        // changed by `system_flag(schedulers_online, _)`.
+        "schedulers" => {
             let n = ctx
                 .scheduler_info
                 .map(|s| s.scheduler_count as i64)
+                .unwrap_or(1);
+            Some(Term::from(n))
+        }
+        // `schedulers_online` -- the mutable ONLINE count that
+        // `erlang:system_flag(schedulers_online, N)` writes (snapshotted into
+        // `SchedulerInfo::online_count` from `VmRegistries::online_schedulers`
+        // each slot). Equals `schedulers` on a fully-online VM; a prior
+        // `system_flag` reduction is reflected here. OTP source:
+        // `erl_bif_info.c::system_info_1` `am_schedulers_online`.
+        "schedulers_online" => {
+            let n = ctx
+                .scheduler_info
+                .map(|s| s.online_count as i64)
                 .unwrap_or(1);
             Some(Term::from(n))
         }
@@ -2763,6 +2778,37 @@ mod tests {
             n_online, n_total,
             "schedulers_online must equal schedulers on a fully-online VM"
         );
+    }
+
+    #[test]
+    fn schedulers_online_reflects_reduced_online_count() {
+        // The N>1 half of #180/#144: after `system_flag(schedulers_online, K)`
+        // reduces the online count below the total, `system_info(schedulers)`
+        // still reports the fixed total while `system_info(schedulers_online)`
+        // reports K. The run loop snapshots `VmRegistries::online_schedulers`
+        // into `SchedulerInfo::online_count` each slot; here we build a ctx
+        // carrying a reduced online_count directly to prove the two keys read
+        // distinct fields. OTP 29.0.1 @ +S 4 after set 2:
+        //   system_info(schedulers) => 4 ; system_info(schedulers_online) => 2.
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let _pid = process_table.spawn(SpawnOpts::default());
+        let process_bif_table = ProcessBifTable::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.scheduler_info = Some(crate::SchedulerInfo {
+            scheduler_count: 4,
+            online_count: 2,
+            ..Default::default()
+        });
+
+        let total = super::system_info_value("schedulers", &ctx).expect("schedulers");
+        let online = super::system_info_value("schedulers_online", &ctx).expect("online");
+        let (ReprView::Int(n_total), ReprView::Int(n_online)) = (total.view(), online.view())
+        else {
+            panic!("schedulers/schedulers_online must be integers: {total:?} {online:?}");
+        };
+        assert_eq!(n_total, 4, "schedulers = fixed total 4");
+        assert_eq!(n_online, 2, "schedulers_online = reduced online 2");
     }
 
     #[test]

@@ -859,8 +859,15 @@ pub struct ProcessBifCtx<'a> {
 /// Per-VM scheduler info for `erlang:system_info/1` (Chain S Phase 1).
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerInfo {
-    /// Total scheduler count (`schedulers` / `schedulers_online`). Currently 1.
+    /// Total scheduler count (`system_info(schedulers)`), fixed at pool startup.
+    /// Currently 1 at the shipped default.
     pub scheduler_count: u32,
+    /// Online scheduler count (`system_info(schedulers_online)`), the mutable
+    /// value `erlang:system_flag(schedulers_online, N)` sets. Snapshotted from
+    /// `VmRegistries::online_schedulers` each slot so a `system_flag` change on
+    /// one slot is visible on the next. Bounded by `scheduler_count`; equal to
+    /// it on a fully-online VM (the default).
+    pub online_count: u32,
     /// ID of the scheduler driving this slot (`scheduler_id`). Currently 1.
     pub scheduler_id: u32,
     /// Whether SMP is enabled (`smp_support`). Currently false.
@@ -877,6 +884,7 @@ impl Default for SchedulerInfo {
     fn default() -> Self {
         Self {
             scheduler_count: 1,
+            online_count: 1,
             scheduler_id: 1,
             smp_support: false,
             // OTP default: ERTS_DE_BUSY_LIMIT = 1024*1024 bytes.

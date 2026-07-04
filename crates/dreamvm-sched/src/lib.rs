@@ -1057,14 +1057,22 @@ impl Scheduler {
         self.env
             .scheduler_count
             .store(n, std::sync::atomic::Ordering::Relaxed);
-        // Mirror the online-scheduler count into the per-VM registries so
-        // `statistics(scheduler_wall_time)` can enumerate `1..=N` and report
-        // EVERY online scheduler (idle ones with Active=0), matching OTP's
-        // one-record-per-scheduler gather. Single writer (boot-time pool setup),
-        // Relaxed read in the BIF gather; never races a reader.
+        // Mirror the count into the per-VM registries. Both the ONLINE cell and
+        // the fixed TOTAL cell start at `n`: OTP boots with
+        // `schedulers_online == schedulers`, and `erlang:system_flag(
+        // schedulers_online, K)` later reduces/raises the online cell against
+        // the fixed total (see `system_flag/2`'s `schedulers_online` arm).
+        // `online_schedulers` also drives `statistics(scheduler_wall_time)`'s
+        // `1..=N` enumeration (one record per online scheduler, Active=0 for the
+        // idle ones -- OTP's one-record-per-scheduler gather). Single writer
+        // (boot-time pool setup), Relaxed reads in the BIFs; never races.
         self.env
             .vm_registries
             .online_schedulers
+            .store(n as usize, std::sync::atomic::Ordering::Relaxed);
+        self.env
+            .vm_registries
+            .total_schedulers
             .store(n as usize, std::sync::atomic::Ordering::Relaxed);
     }
 
