@@ -1189,6 +1189,7 @@ dependencies = [
  "aes",
  "aes-gcm",
  "blake2",
+ "blowfish",
  "chacha20",
  "chacha20poly1305",
  "cmac",
@@ -1219,6 +1220,7 @@ dependencies = [
  "pkcs8 0.10.2",
  "poly1305 0.9.0",
  "rand 0.8.6",
+ "rc2",
  "rcgen",
  "ring",
  "ripemd",
@@ -1229,6 +1231,7 @@ dependencies = [
  "sha2",
  "sha3 0.10.9",
  "sm3",
+ "sm4",
  "tiny-keccak",
  "toml 0.8.23",
  "x25519-dalek",
@@ -4095,6 +4098,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rc2"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "62c64daa8e9438b84aaae55010a93f396f8e60e3911590fcba770d04643fc1dd"
+dependencies = [
+ "cipher",
+]
+
+[[package]]
 name = "rcgen"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4570,6 +4582,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebb9a3b702d0a7e33bc4d85a14456633d2b165c2ad839c5fd9a8417c1ab15860"
 dependencies = [
  "digest 0.10.7",
+]
+
+[[package]]
+name = "sm4"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d7abf5135ffd68fb4b438e1fb246923b80d25eda386d8b798bb4ad3ed00f75f"
+dependencies = [
+ "cipher",
 ]
 
 [[package]]

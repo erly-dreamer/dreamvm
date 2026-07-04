@@ -144,55 +144,26 @@ fn hash_atoms() -> Vec<Term> {
 }
 
 fn cipher_atoms() -> Vec<Term> {
-    // Backed by dreamvm-bif-crypto cipher.rs:
+    // Every atom here is backed by a real `crypto_one_time` /
+    // `crypto_one_time_aead` path in cipher.rs -- no phantom capabilities.
     //   aes_{128,192,256}_{cbc,ctr,ecb,cfb8,cfb128,ofb}: block + stream modes
     //   chacha20: standalone ChaCha20 stream cipher
+    //   des_ede3_cbc: 3-key Triple-DES CBC (beam_lib debug_info)
+    //   rc4: ARC4 stream cipher
+    //   Legacy block ciphers (OTP 29 crypto:supports(ciphers)):
+    //     des_{cbc,ecb,cfb}, des_ede3_cfb, blowfish_{cbc,ecb,cfb64,ofb64},
+    //     rc2_cbc, sm4_{cbc,ecb,cfb,ofb,ctr}
     // AEAD (crypto_one_time_aead only):
     //   aes_{128,192,256}_gcm, aes_gcm, chacha20_poly1305: GCM
     //   aes_{128,192,256}_ccm, aes_ccm: CCM
     // Generic key-length aliases: aes_{cbc,ctr,ecb,cfb8,cfb128,ofb,gcm,ccm}
-    // des_ede3_cbc: 3-key Triple-DES CBC for beam_lib debug_info.
     // TLS-1.3 gate atom: `aes_gcm` (tls_record:sufficient_crypto_support).
-    // 35 wired ciphers. Every atom is backed by a real crypto_one_time /
-    // crypto_one_time_aead path -- no phantom capabilities.
-    static SLOTS: [OnceLock<Atom>; 35] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    let names: [&str; 36] = [
+    //
+    // This list is built directly (no per-atom OnceLock): `supports` is a cold
+    // path and `Atom::from_utf8` interns globally, so the atoms are canonical
+    // either way. (The earlier fixed-array form silently dropped its last name
+    // when the slot count fell out of sync with the name count.)
+    const NAMES: &[&str] = &[
         "aes_128_cbc",
         "aes_192_cbc",
         "aes_256_cbc",
@@ -229,11 +200,25 @@ fn cipher_atoms() -> Vec<Term> {
         "aes_ofb",
         "rc4",
         "des_ede3_cbc",
+        // Legacy block ciphers.
+        "des_cbc",
+        "des_ecb",
+        "des_cfb",
+        "des_ede3_cfb",
+        "blowfish_cbc",
+        "blowfish_ecb",
+        "blowfish_cfb64",
+        "blowfish_ofb64",
+        "rc2_cbc",
+        "sm4_cbc",
+        "sm4_ecb",
+        "sm4_cfb",
+        "sm4_ofb",
+        "sm4_ctr",
     ];
-    names
+    NAMES
         .iter()
-        .zip(SLOTS.iter())
-        .map(|(n, slot)| Term::atom(cached_atom(slot, n)))
+        .map(|n| Term::atom(Atom::from_utf8(n.as_bytes()).expect("ascii atom")))
         .collect()
 }
 

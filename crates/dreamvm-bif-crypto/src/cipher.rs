@@ -453,6 +453,283 @@ impl Rc4State {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Legacy block ciphers (single-DES, 3DES-CFB, Blowfish, RC2, SM4)
+// ---------------------------------------------------------------------------
+//
+// OTP 29 exposes these in `crypto:supports(ciphers)`, so they are a genuine
+// v0.7-parity residual (a standard OpenSSL-linked build succeeds at them). Each
+// mode is hand-rolled over the raw cipher-0.4 block function, the same posture
+// as the `des_ede3_cbc` / AES-CFB/OFB paths above: the `cbc`/`cfb`/`ofb`/`ctr`
+// mode crates jumped to cipher 0.5, incompatible with this crate's pinned
+// cipher-0.4 stack (aes 0.8 / ctr 0.9 / des 0.8 / blowfish 0.9 / sm4 0.5 /
+// rc2 0.8).
+//
+// The CBC/ECB block loops process only whole blocks and drop a trailing partial
+// block -- this matches OTP's `crypto_one_time`, which runs OpenSSL EVP with
+// padding disabled: a sub-block tail yields the block-aligned prefix (`<<>>` for
+// a partial-only input), never an error. Probed live against OTP 29.0.1
+// (`crypto:crypto_one_time(des_cbc, K8, IV8, <<"abc">>, true) =:= <<>>`).
+//
+// CFB is OpenSSL's cfb64 (8-byte block) / cfb128 (SM4, 16-byte block) segment,
+// implemented as the byte-stream OpenSSL exposes: an arbitrary-length input is
+// accepted, the feedback register fills byte-by-byte, and a fresh keystream
+// block is enciphered every `bs` bytes (`num` tracks the offset). For a
+// block-aligned input this coincides with full-block CFB. OFB and CTR are the
+// analogous byte-streams. Verified against OTP 29.0.1 for sub-block, block, and
+// multi-block inputs.
+
+#[derive(Clone, Copy)]
+enum LegacyBlockKind {
+    Des,
+    TripleDes,
+    Blowfish,
+    Rc2,
+    Sm4,
+}
+
+impl LegacyBlockKind {
+    fn block_size(self) -> usize {
+        match self {
+            Self::Sm4 => 16,
+            _ => 8,
+        }
+    }
+
+    /// Validate the key length against the block cipher's accepted range,
+    /// matching what OpenSSL/OTP accept (construction would otherwise error).
+    fn key_len_ok(self, len: usize) -> bool {
+        match self {
+            Self::Des => len == 8,
+            Self::TripleDes => len == 24,
+            Self::Sm4 => len == 16,
+            Self::Blowfish => (4..=56).contains(&len),
+            // RC2 effective key bits = len*8; the `rc2` crate expands into a
+            // 128-byte buffer, so cap at 128 bytes (OTP truncates a longer key
+            // to the same 128-byte schedule -- a benign >128-byte-key micro-edge
+            // documented in the scope doc). Empty key is rejected as in OTP.
+            Self::Rc2 => (1..=128).contains(&len),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum LegacyMode {
+    /// CBC chaining: `iv` carries the previous ciphertext block.
+    Cbc { iv: Vec<u8>, encrypt: bool },
+    /// ECB: independent blocks, no chaining, no IV.
+    Ecb { encrypt: bool },
+    /// CFB byte-stream (cfb64/cfb128). `reg` is the feedback register, `ks` the
+    /// current keystream block, `num` the offset consumed within it.
+    Cfb {
+        reg: Vec<u8>,
+        ks: Vec<u8>,
+        num: usize,
+        encrypt: bool,
+    },
+    /// OFB byte-stream. `reg` doubles as feedback and keystream (encrypted in
+    /// place each `bs` bytes); `num` is the offset.
+    Ofb { reg: Vec<u8>, num: usize },
+    /// CTR byte-stream. `ctr` is the counter block (big-endian increment), `ks`
+    /// the current keystream block, `num` the offset.
+    Ctr {
+        ctr: Vec<u8>,
+        ks: Vec<u8>,
+        num: usize,
+    },
+}
+
+/// A legacy block cipher + mode state. The concrete block cipher is stateless,
+/// so it is reconstructed from `key` on each `update` call (the chaining lives
+/// entirely in `mode`); this mirrors `Des3CbcState` and keeps the state cheap
+/// to `Clone` for the resource machinery.
+#[derive(Clone)]
+struct LegacyCipherState {
+    block: LegacyBlockKind,
+    key: Vec<u8>,
+    mode: LegacyMode,
+}
+
+impl LegacyCipherState {
+    fn update(&mut self, data: &[u8]) -> Result<Vec<u8>, Exception> {
+        let block = self.block;
+        match block {
+            LegacyBlockKind::Des => {
+                let c = des::Des::new_from_slice(&self.key).map_err(|_| legacy_badarg())?;
+                self.run_mode(&c, data)
+            }
+            LegacyBlockKind::TripleDes => {
+                let c = des::TdesEde3::new_from_slice(&self.key).map_err(|_| legacy_badarg())?;
+                self.run_mode(&c, data)
+            }
+            LegacyBlockKind::Blowfish => {
+                // Big-endian Blowfish (the `Blowfish` default) matches OpenSSL's
+                // EVP_bf_* byte order; the type must be named for inference.
+                let c: blowfish::Blowfish =
+                    blowfish::Blowfish::new_from_slice(&self.key).map_err(|_| legacy_badarg())?;
+                self.run_mode(&c, data)
+            }
+            LegacyBlockKind::Rc2 => {
+                // Effective key bits = key length * 8 (OTP sets
+                // EVP_CTRL_SET_RC2_KEY_BITS = key.size*8, verified against OTP
+                // source lib/crypto/c_src/api_ng.c).
+                let c = rc2::Rc2::new_with_eff_key_len(&self.key, self.key.len() * 8);
+                self.run_mode(&c, data)
+            }
+            LegacyBlockKind::Sm4 => {
+                let c = sm4::Sm4::new_from_slice(&self.key).map_err(|_| legacy_badarg())?;
+                self.run_mode(&c, data)
+            }
+        }
+    }
+
+    fn run_mode<C>(&mut self, cipher: &C, data: &[u8]) -> Result<Vec<u8>, Exception>
+    where
+        C: des::cipher::BlockEncrypt + des::cipher::BlockDecrypt,
+    {
+        let bs = self.block.block_size();
+        Ok(match &mut self.mode {
+            LegacyMode::Cbc { iv, encrypt } => blk_cbc(cipher, bs, iv, data, *encrypt),
+            LegacyMode::Ecb { encrypt } => blk_ecb(cipher, bs, data, *encrypt),
+            LegacyMode::Cfb {
+                reg,
+                ks,
+                num,
+                encrypt,
+            } => blk_cfb(cipher, reg, ks, num, data, *encrypt),
+            LegacyMode::Ofb { reg, num } => blk_ofb(cipher, reg, num, data),
+            LegacyMode::Ctr { ctr, ks, num } => blk_ctr(cipher, ctr, ks, num, data),
+        })
+    }
+}
+
+fn legacy_badarg() -> Exception {
+    Exception::error(Term::atom(atom_badarg().clone()))
+}
+
+/// CBC over a `bs`-byte block cipher. Whole blocks only; a trailing partial
+/// block is dropped (OTP no-padding EVP semantics).
+fn blk_cbc<C>(cipher: &C, bs: usize, iv: &mut [u8], data: &[u8], encrypt: bool) -> Vec<u8>
+where
+    C: des::cipher::BlockEncrypt + des::cipher::BlockDecrypt,
+{
+    use des::cipher::generic_array::GenericArray;
+    let mut out = Vec::with_capacity(data.len() / bs * bs);
+    let mut buf = vec![0u8; bs];
+    for block in data.chunks_exact(bs) {
+        if encrypt {
+            for i in 0..bs {
+                buf[i] = block[i] ^ iv[i];
+            }
+            cipher.encrypt_block(GenericArray::from_mut_slice(&mut buf));
+            iv.copy_from_slice(&buf);
+            out.extend_from_slice(&buf);
+        } else {
+            buf.copy_from_slice(block);
+            cipher.decrypt_block(GenericArray::from_mut_slice(&mut buf));
+            for i in 0..bs {
+                buf[i] ^= iv[i];
+            }
+            iv.copy_from_slice(block);
+            out.extend_from_slice(&buf);
+        }
+    }
+    out
+}
+
+/// ECB over a `bs`-byte block cipher. Whole blocks only (no padding).
+fn blk_ecb<C>(cipher: &C, bs: usize, data: &[u8], encrypt: bool) -> Vec<u8>
+where
+    C: des::cipher::BlockEncrypt + des::cipher::BlockDecrypt,
+{
+    use des::cipher::generic_array::GenericArray;
+    let mut out = Vec::with_capacity(data.len() / bs * bs);
+    let mut buf = vec![0u8; bs];
+    for block in data.chunks_exact(bs) {
+        buf.copy_from_slice(block);
+        if encrypt {
+            cipher.encrypt_block(GenericArray::from_mut_slice(&mut buf));
+        } else {
+            cipher.decrypt_block(GenericArray::from_mut_slice(&mut buf));
+        }
+        out.extend_from_slice(&buf);
+    }
+    out
+}
+
+/// CFB byte-stream (OpenSSL cfb64/cfb128 full-block feedback). Arbitrary length.
+fn blk_cfb<C>(
+    cipher: &C,
+    reg: &mut [u8],
+    ks: &mut [u8],
+    num: &mut usize,
+    data: &[u8],
+    encrypt: bool,
+) -> Vec<u8>
+where
+    C: des::cipher::BlockEncrypt,
+{
+    use des::cipher::generic_array::GenericArray;
+    let bs = reg.len();
+    let mut out = Vec::with_capacity(data.len());
+    for &inb in data {
+        if *num == 0 {
+            ks.copy_from_slice(reg);
+            cipher.encrypt_block(GenericArray::from_mut_slice(ks));
+        }
+        let cb = ks[*num] ^ inb;
+        reg[*num] = if encrypt { cb } else { inb };
+        out.push(cb);
+        *num = (*num + 1) % bs;
+    }
+    out
+}
+
+/// OFB byte-stream. `reg` is re-enciphered in place each `bs` bytes and doubles
+/// as the keystream (symmetric: no direction flag).
+fn blk_ofb<C>(cipher: &C, reg: &mut [u8], num: &mut usize, data: &[u8]) -> Vec<u8>
+where
+    C: des::cipher::BlockEncrypt,
+{
+    use des::cipher::generic_array::GenericArray;
+    let bs = reg.len();
+    let mut out = Vec::with_capacity(data.len());
+    for &inb in data {
+        if *num == 0 {
+            cipher.encrypt_block(GenericArray::from_mut_slice(reg));
+        }
+        out.push(reg[*num] ^ inb);
+        *num = (*num + 1) % bs;
+    }
+    out
+}
+
+/// CTR byte-stream (big-endian counter increment over the whole block).
+fn blk_ctr<C>(cipher: &C, ctr: &mut [u8], ks: &mut [u8], num: &mut usize, data: &[u8]) -> Vec<u8>
+where
+    C: des::cipher::BlockEncrypt,
+{
+    use des::cipher::generic_array::GenericArray;
+    let bs = ctr.len();
+    let mut out = Vec::with_capacity(data.len());
+    for &inb in data {
+        if *num == 0 {
+            ks.copy_from_slice(ctr);
+            cipher.encrypt_block(GenericArray::from_mut_slice(ks));
+            // Big-endian +1 over the full counter block (OpenSSL CTR).
+            for byte in ctr.iter_mut().rev() {
+                *byte = byte.wrapping_add(1);
+                if *byte != 0 {
+                    break;
+                }
+            }
+        }
+        out.push(ks[*num] ^ inb);
+        *num = (*num + 1) % bs;
+    }
+    out
+}
+
 // `CtrState` carries the full AES key schedule, so the enum is large. It lives
 // behind an `Arc<Mutex<>>` resource and is allocated once per cipher state;
 // boxing the variant would add indirection without a real win.
@@ -468,6 +745,7 @@ enum CipherStateInner {
     Cfb128(Cfb128State),
     Ofb(OfbState),
     Rc4(Rc4State),
+    Legacy(LegacyCipherState),
 }
 
 impl CipherStateInner {
@@ -482,6 +760,7 @@ impl CipherStateInner {
             Self::Cfb128(s) => s.update(data),
             Self::Ofb(s) => s.update(data),
             Self::Rc4(s) => Ok(s.update(data)),
+            Self::Legacy(s) => s.update(data),
         }
     }
 }
@@ -671,6 +950,19 @@ enum CipherKind {
     /// with `badarg`, matching OTP's `AEAD_CIPHER` guard. AEAD operations run
     /// through the dedicated `crypto_one_time_aead/{6,7}` BIFs.
     Aead,
+    /// Legacy block ciphers OTP 29 exposes: single-DES, 3DES-CFB, Blowfish, RC2,
+    /// SM4. Carries the block cipher + mode; the mode loop is hand-rolled over
+    /// the cipher-0.4 block function (see `LegacyCipherState`).
+    Legacy(LegacyBlockKind, LegacyModeKind),
+}
+
+#[derive(Clone, Copy)]
+enum LegacyModeKind {
+    Cbc,
+    Ecb,
+    Cfb,
+    Ofb,
+    Ctr,
 }
 
 fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
@@ -744,8 +1036,108 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
         // (OTP's `AEAD_CIPHER` guard). AEAD runs through `crypto_one_time_aead`.
         "aes_128_gcm" | "aes_192_gcm" | "aes_256_gcm" | "aes_gcm" | "aes_128_ccm"
         | "aes_192_ccm" | "aes_256_ccm" | "aes_ccm" | "chacha20_poly1305" => Ok(CipherKind::Aead),
+        // Legacy block ciphers (OTP 29 crypto:supports(ciphers)). Hand-rolled
+        // modes over the cipher-0.4 block function.
+        "des_cbc" => Ok(CipherKind::Legacy(LegacyBlockKind::Des, LegacyModeKind::Cbc)),
+        "des_ecb" => Ok(CipherKind::Legacy(LegacyBlockKind::Des, LegacyModeKind::Ecb)),
+        "des_cfb" => Ok(CipherKind::Legacy(LegacyBlockKind::Des, LegacyModeKind::Cfb)),
+        "des_ede3_cfb" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::TripleDes,
+            LegacyModeKind::Cfb,
+        )),
+        "blowfish_cbc" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Blowfish,
+            LegacyModeKind::Cbc,
+        )),
+        "blowfish_ecb" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Blowfish,
+            LegacyModeKind::Ecb,
+        )),
+        "blowfish_cfb64" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Blowfish,
+            LegacyModeKind::Cfb,
+        )),
+        "blowfish_ofb64" => Ok(CipherKind::Legacy(
+            LegacyBlockKind::Blowfish,
+            LegacyModeKind::Ofb,
+        )),
+        "rc2_cbc" => Ok(CipherKind::Legacy(LegacyBlockKind::Rc2, LegacyModeKind::Cbc)),
+        "sm4_cbc" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Cbc)),
+        "sm4_ecb" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Ecb)),
+        "sm4_cfb" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Cfb)),
+        "sm4_ofb" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Ofb)),
+        "sm4_ctr" => Ok(CipherKind::Legacy(LegacyBlockKind::Sm4, LegacyModeKind::Ctr)),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
+}
+
+/// Build a legacy block-cipher state. Validates key/IV lengths against what
+/// OpenSSL/OTP accept (a bad length is `badarg`, matching OTP).
+fn build_legacy_state(
+    block: LegacyBlockKind,
+    mode: LegacyModeKind,
+    key: &[u8],
+    iv: &[u8],
+    encrypt: bool,
+) -> Result<CipherStateInner, Exception> {
+    if !block.key_len_ok(key.len()) {
+        return Err(legacy_badarg());
+    }
+    let bs = block.block_size();
+    let mode = match mode {
+        LegacyModeKind::Ecb => {
+            // ECB has no IV; the /4 one-shot and streaming /3 paths pass an empty
+            // IV. Reject a non-empty IV defensively (as the AES-ECB path does).
+            if !iv.is_empty() {
+                return Err(legacy_badarg());
+            }
+            LegacyMode::Ecb { encrypt }
+        }
+        LegacyModeKind::Cbc => {
+            if iv.len() != bs {
+                return Err(legacy_badarg());
+            }
+            LegacyMode::Cbc {
+                iv: iv.to_vec(),
+                encrypt,
+            }
+        }
+        LegacyModeKind::Cfb => {
+            if iv.len() != bs {
+                return Err(legacy_badarg());
+            }
+            LegacyMode::Cfb {
+                reg: iv.to_vec(),
+                ks: vec![0u8; bs],
+                num: 0,
+                encrypt,
+            }
+        }
+        LegacyModeKind::Ofb => {
+            if iv.len() != bs {
+                return Err(legacy_badarg());
+            }
+            LegacyMode::Ofb {
+                reg: iv.to_vec(),
+                num: 0,
+            }
+        }
+        LegacyModeKind::Ctr => {
+            if iv.len() != bs {
+                return Err(legacy_badarg());
+            }
+            LegacyMode::Ctr {
+                ctr: iv.to_vec(),
+                ks: vec![0u8; bs],
+                num: 0,
+            }
+        }
+    };
+    Ok(CipherStateInner::Legacy(LegacyCipherState {
+        block,
+        key: key.to_vec(),
+        mode,
+    }))
 }
 
 fn build_cipher_state(
@@ -916,6 +1308,7 @@ fn build_cipher_state(
         // guard) before calling here, and AEAD operations run through
         // `crypto_one_time_aead/{6,7}`. Defensive arm keeps the match total.
         CipherKind::Aead => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+        CipherKind::Legacy(block, mode) => build_legacy_state(block, mode, key, iv, encrypt),
     }
 }
 

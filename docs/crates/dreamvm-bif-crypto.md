@@ -659,13 +659,18 @@ keygen / encapsulate / decapsulate path).
 - `macs`: hmac, cmac, poly1305. All backed.
 - `ciphers`: the wired set -- AES-CBC/CTR/ECB/CFB8/CFB128/OFB (each in
   128/192/256 plus the key-length aliases), the standalone `chacha20` stream
-  cipher, `rc4`, AES-GCM, AES-CCM, ChaCha20-Poly1305, and `des_ede3_cbc` (36
-  atoms total). Every advertised atom is backed by a real `crypto_one_time` /
+  cipher, `rc4`, AES-GCM, AES-CCM, ChaCha20-Poly1305, `des_ede3_cbc`, and the
+  legacy block ciphers (single-DES `des_{cbc,ecb,cfb}`, `des_ede3_cfb`,
+  `blowfish_{cbc,ecb,cfb64,ofb64}`, `rc2_cbc`, `sm4_{cbc,ecb,cfb,ofb,ctr}`) --
+  50 atoms. Every advertised atom is backed by a real `crypto_one_time` /
   `crypto_one_time_aead` path -- no false claim, all OTP-differential KAT-pinned
-  (`tests/cipher_mode_kat.rs`, `tests/rc4.rs`). (DREAM still advertises *fewer*
-  ciphers than OTP, the OTP-conservative convention; the remaining legacy ciphers
-  -- single-DES, `des_ede3_cfb`, blowfish, RC2, SM4 -- are honest gaps, absent
-  and never claimed-but-wrong. See the deferred note for the engineering reason.)
+  (`tests/cipher_mode_kat.rs`, `tests/rc4.rs`, `tests/legacy_ciphers.rs`). This
+  now equals OTP 29.0.1's `crypto:supports(ciphers)` set except for the two AEAD
+  SM4 modes `sm4_gcm` / `sm4_ccm` (honest `notsup`; see the deferred note).
+  (Fixed in passing: the `cipher_atoms()` builder zipped 36 names against 35
+  cached-atom slots, silently dropping `des_ede3_cbc` from the advertised list;
+  it is now a single flat list, so `des_ede3_cbc` -- backed since v0.6 -- is
+  advertised as intended.)
 - `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) +
   eddsa (Ed25519, backed by `crypto:generate_key(eddsa, ed25519)` +
   `crypto:sign/verify(eddsa, none, ...)`) + ecdh (backed by
@@ -871,18 +876,36 @@ with the crate (ADR 0005).
   `crypto:supports(ciphers)`; KAT-pinned vs OTP 29.0.1 in `tests/rc4.rs`
   (Wikipedia vectors + a 300-byte keystream past the S-box wrap + split
   streaming).
-- **Remaining legacy ciphers -- single-DES (`des_cbc`/`des_ecb`/`des_cfb`),
-  `des_ede3_cfb`, blowfish (`blowfish_*`), `rc2_cbc`, and the SM4 family
-  (`sm4_*`).** OTP 29 exposes these (they are in `crypto:supports(ciphers)`), so
-  they are a genuine v0.7-parity residual, NOT out-of-scope. Engineering reason:
-  each needs a cipher crate (`blowfish`/`sm4`/`rc2`, or the already-present `des`
-  crate for single-DES) plus a hand-rolled CBC/CFB/OFB mode loop and an OTP KAT,
-  and the newest crate versions (`blowfish` 0.10, `sm4` 0.6) jump to the cipher
-  0.5 trait ecosystem that is incompatible with this crate's pinned cipher-0.4
-  stack (`aes` 0.8 / `ctr` 0.9 / `des` 0.8), so each is bespoke wiring. They are
-  deeply obsolete with no DREAM consumer; promote per consumer or in a dedicated
-  legacy-cipher sweep. All currently return `notsup` (loud), never a silent wrong
-  answer.
+- **Legacy block ciphers -- IMPLEMENTED.** single-DES (`des_cbc`/`des_ecb`/
+  `des_cfb`), `des_ede3_cfb`, blowfish (`blowfish_cbc`/`blowfish_ecb`/
+  `blowfish_cfb64`/`blowfish_ofb64`), `rc2_cbc`, and the SM4 family
+  (`sm4_cbc`/`sm4_ecb`/`sm4_cfb`/`sm4_ofb`/`sm4_ctr`) are wired through
+  `crypto:crypto_one_time/{4,5}` + the streaming API. Each mode is hand-rolled
+  over the raw cipher-0.4 block function (`cipher.rs::LegacyCipherState` +
+  `blk_cbc`/`blk_ecb`/`blk_cfb`/`blk_ofb`/`blk_ctr`), the same posture as
+  `des_ede3_cbc` / AES-CFB/OFB: single-DES + 3DES-CFB ride the already-present
+  `des` 0.8 crate; blowfish/sm4/rc2 add `blowfish` 0.9 / `sm4` 0.5 / `rc2` 0.8
+  (all cipher-0.4-compatible, so no risky cipher-0.5 workspace bump). Details:
+  - **Byte order / key bits.** Blowfish is big-endian (`blowfish::Blowfish`
+    default = OpenSSL EVP_bf byte order). RC2 effective key bits = key length * 8
+    (matching OTP's `EVP_CTRL_SET_RC2_KEY_BITS`, verified against
+    `lib/crypto/c_src/api_ng.c`); a 5-byte and a 16-byte key give distinct
+    ciphertext. A >128-byte RC2 key is `badarg` (the `rc2` crate's 128-byte key
+    schedule; OTP truncates to the same schedule -- a benign micro-edge no real
+    caller hits).
+  - **Modes.** CBC/ECB process whole blocks only and drop a trailing partial
+    block, so an unaligned input yields the block-aligned prefix (`<<>>` for a
+    sub-block input), matching OTP's no-padding EVP behaviour (probed:
+    `crypto_one_time(des_cbc, K8, IV8, <<"abc">>, true) =:= <<>>`). CFB is the
+    OpenSSL cfb64 (8-byte block) / cfb128 (SM4, 16-byte block) byte-stream
+    (arbitrary length, feedback register fills byte-by-byte). OFB and CTR (SM4)
+    are the analogous byte-streams. All KAT-pinned byte-for-byte vs OTP 29.0.1
+    (encrypt + decrypt round-trip, multi-block, sub-block-stream, RC2 key-bits,
+    unaligned-prefix, streaming == one-shot) in `tests/legacy_ciphers.rs`.
+  - **Not wired: `sm4_gcm` / `sm4_ccm`.** OTP also advertises these two AEAD SM4
+    modes. They would need the AEAD wiring path (SM4 block through GCM/CCM), a
+    separate deliverable from the block/stream modes here; they stay `notsup`
+    (loud) until wired. All other SM4 modes are covered.
 - **`crypto:scrypt/6` -- NOT an OTP crypto BIF.** OTP 29's `crypto` module does
   NOT export `scrypt` (probed: `crypto:scrypt(...)` -> `{error, undef}`, and
   `scrypt` is absent from `crypto:module_info(exports)`). Adding a `crypto:scrypt`
@@ -1434,6 +1457,16 @@ Layer-6 crate per ADR 0002.
 - `chacha20poly1305` (workspace dep, `"0.10"`) -- ChaCha20-Poly1305 AEAD.
 - `aes` (workspace dep, `"0.8"`) -- AES block cipher (cipher 0.4 compatible).
 - `ctr` (workspace dep, `"0.9"`) -- AES-CTR stream cipher mode.
+- `des` (workspace dep, `"0.8"`) -- single-DES + 3DES block cipher (cipher 0.4);
+  backs `des_{cbc,ecb,cfb}`, `des_ede3_{cbc,cfb}`.
+- `blowfish` (crate dep, `"0.9"`) -- Blowfish block cipher (cipher 0.4, big-endian
+  = OpenSSL); backs `blowfish_{cbc,ecb,cfb64,ofb64}`.
+- `sm4` (crate dep, `"0.5"`) -- SM4 block cipher (cipher 0.4); backs
+  `sm4_{cbc,ecb,cfb,ofb,ctr}`.
+- `rc2` (crate dep, `"0.8"`) -- RC2 block cipher (cipher 0.4, effective key bits
+  = key length * 8); backs `rc2_cbc`. All three are direct (non-workspace) deps
+  to keep the cipher-0.4 pin local to this crate; the CBC/ECB/CFB/OFB/CTR mode
+  loops are hand-rolled in `cipher.rs` (the mode crates jumped to cipher 0.5).
 - `poly1305` (workspace dep, `"0.9"`) -- Poly1305 MAC.
 - `cmac` (workspace dep, `"0.7"`) -- AES-CMAC.
 - `rsa` (workspace dep, `"0.9"`) -- RSA PKCS1v1.5 + OAEP sign/verify/encrypt/decrypt.

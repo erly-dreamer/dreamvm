@@ -53,6 +53,16 @@ ctr = { workspace = true }
 # 3-key Triple-DES: backs crypto:crypto_one_time(des_ede3_cbc, ...), the cipher
 # beam_lib uses for encrypted debug_info (CBC chaining hand-rolled in cipher.rs).
 des = { workspace = true }
+# Legacy block ciphers OTP 29 exposes in crypto:supports(ciphers) -- single-DES
+# (des_cbc/ecb/cfb) and des_ede3_cfb ride the existing `des` crate; blowfish/sm4/rc2
+# add their block functions. All three are pinned at the cipher-0.4 trait ecosystem
+# (blowfish 0.9 / sm4 0.5 / rc2 0.8), matching aes 0.8 / ctr 0.9 / des 0.8, so the
+# CBC/ECB/CFB/OFB/CTR mode loops are hand-rolled over the raw block function in
+# cipher.rs (the cbc/cfb/ofb/ctr mode crates jumped to cipher 0.5). Direct deps
+# (not workspace) to keep the cipher-0.4 pin local to this crate.
+blowfish = "0.9"
+sm4 = "0.5"
+rc2 = "0.8"
 poly1305 = { workspace = true }
 cmac = { workspace = true }
 rsa = { workspace = true }
