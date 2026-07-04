@@ -59,6 +59,19 @@
 //!   literally) works. Runs first in the pipeline; recognises `\Q`
 //!   everywhere (PCRE quotes inside character classes too).
 //!
+//! ## The `c-pcre2` feature (default OFF) closes the C-only tail
+//!
+//! Everything in the honest-error boundary below is the DEFAULT (pure-Rust
+//! `fancy-regex`) behaviour. The opt-in `c-pcre2` Cargo feature routes the
+//! genuinely C-only tail -- `{newline, cr|any}`, strict `{newline, crlf}`, `\X`,
+//! `(?R)`/`(?0)` recursion, subroutine/`(?(DEFINE)...)` calls, and `dupnames` --
+//! to the SAME libpcre2 engine OTP's `re` is built on, matching OTP byte-for-byte
+//! (see `re_pcre2.rs` and [`compile_engine`]). Everything `fancy-regex` accepts
+//! (already oracle-verified identical to OTP) keeps the fast pure-Rust path even
+//! with the feature on. The feature is FFI behind a per-crate gate per ADR 0021;
+//! the default build is unchanged. The paragraphs below describe the default
+//! build's honest boundary.
+//!
 //! ## Honest-error boundary (PCRE2 features the engine cannot do)
 //!
 //! `fancy-regex` covers most PCRE constructs OTP code exercises (lookaround,
@@ -195,15 +208,75 @@ use dreamvm_error::Exception;
 use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
 use fancy_regex::{Captures, Match, Regex};
 
+/// Opt-in libpcre2 backend for the C-only `re` tail (`c-pcre2` feature, default
+/// OFF). See `re_pcre2.rs`. A submodule of `re` so it can reuse the private
+/// option/capture/segment types without widening their visibility.
+#[cfg(feature = "c-pcre2")]
+#[path = "re_pcre2.rs"]
+mod re_pcre2;
+
+/// The compiled engine backing an `re` MP.
+///
+/// The default -- and, without the `c-pcre2` feature, the only -- engine is the
+/// pure-Rust `fancy-regex` backtracker. With `c-pcre2` on, the genuinely C-only
+/// tail (see [`compile_engine`]) compiles to libpcre2 instead: the same engine
+/// OTP's `re` is built on, so those patterns match OTP byte-for-byte. Everything
+/// `fancy-regex` accepts (already oracle-verified identical to OTP) keeps the
+/// fast pure-Rust path.
+enum Engine {
+    Fancy(Regex),
+    #[cfg(feature = "c-pcre2")]
+    Pcre2(re_pcre2::Pcre2Program),
+}
+
+impl Engine {
+    /// The `mp()` `NumSubpatterns` field: capture-group count excluding group 0.
+    fn nsub(&self) -> i64 {
+        match self {
+            Engine::Fancy(r) => r.captures_len().saturating_sub(1) as i64,
+            #[cfg(feature = "c-pcre2")]
+            Engine::Pcre2(p) => p.nsub(),
+        }
+    }
+}
+
+/// Compile `pattern_str` under `flags`, choosing the engine.
+///
+/// Without the `c-pcre2` feature this is exactly the fancy-regex path. With it,
+/// the genuinely C-only tail is routed to libpcre2: options `fancy-regex` cannot
+/// express faithfully ([`re_pcre2::flags_need_pcre2`] -- `{newline, cr|any}`,
+/// strict `{newline, crlf}`, `dupnames`) go straight to PCRE2, and any pattern
+/// `fancy-regex` REJECTS (`\X`, `(?R)`/`(?0)`, subroutine/DEFINE calls, and the
+/// honest `Unsupported` rejections) falls back to PCRE2. Everything else keeps
+/// the fast pure-Rust path unchanged.
+fn compile_engine(pattern_str: &str, flags: &CompileFlags) -> Result<Engine, RegexError> {
+    #[cfg(feature = "c-pcre2")]
+    {
+        if re_pcre2::flags_need_pcre2(flags) {
+            return re_pcre2::compile(pattern_str, flags).map(Engine::Pcre2);
+        }
+        match build_regex_with_flags(pattern_str, flags) {
+            Ok(re) => Ok(Engine::Fancy(re)),
+            // fancy-regex could not build it faithfully (parse error or an honest
+            // `Unsupported` reject). Retry on libpcre2 -- the C-only tail.
+            Err(_) => re_pcre2::compile(pattern_str, flags).map(Engine::Pcre2),
+        }
+    }
+    #[cfg(not(feature = "c-pcre2"))]
+    {
+        build_regex_with_flags(pattern_str, flags).map(Engine::Fancy)
+    }
+}
+
 /// Compiled-regex program carried by the MAGIC reference at `element(5, MP)` of
 /// `re:compile/2`'s `{re_pattern, ...}` output.
 struct CompiledRegex {
-    regex: Regex,
+    engine: Engine,
 }
 
 impl CompiledRegex {
-    fn new(regex: Regex) -> Arc<Self> {
-        Arc::new(Self { regex })
+    fn new(engine: Engine) -> Arc<Self> {
+        Arc::new(Self { engine })
     }
 }
 
@@ -220,7 +293,7 @@ impl CompiledRegex {
 /// live magic binary to re-attach to.
 ///
 /// This table reproduces that contract exactly. `re:compile` registers a `Weak`
-/// handle keyed by the ref's id-words; [`with_regex`] upgrades it when it meets
+/// handle keyed by the ref's id-words; [`with_engine`] upgrades it when it meets
 /// a rehydrated ref. A live program upgrades -> match; a dropped program leaves
 /// a dead `Weak` -> `None` -> the caller raises `badarg`, as OTP does. The
 /// `Weak` keeps the table leak-free: an entry dies with the last magic ref (or
@@ -281,9 +354,9 @@ fn lookup_regex(r: &erly_symbols::Ref) -> Option<Arc<CompiledRegex>> {
 /// the fast path misses; it is re-attached to its still-live program through the
 /// node-local [`regex_registry`]. A dropped program yields `None`, which the
 /// caller turns into `badarg` -- matching OTP's live-magic-binary re-attach.
-fn with_regex<F, R>(term: &Term, f: F) -> Option<R>
+fn with_engine<F, R>(term: &Term, f: F) -> Option<R>
 where
-    F: FnOnce(&Regex) -> R,
+    F: FnOnce(&Engine) -> R,
 {
     let ReprView::Tuple(elems) = term.view() else {
         return None;
@@ -300,14 +373,14 @@ where
         .magic_payload()
         .and_then(|p| p.downcast_ref::<CompiledRegex>())
     {
-        return Some(f(&cr.regex));
+        return Some(f(&cr.engine));
     }
     // Rehydrated MP: re-attach the payload-less ref to its live program.
     let ReprView::Ref(r) = elems[4].view() else {
         return None;
     };
     let cr = lookup_regex(r.inner())?;
-    Some(f(&cr.regex))
+    Some(f(&cr.engine))
 }
 
 /// Flatten an `re:run`/`re:replace`/`re:split` SUBJECT term to its raw bytes.
@@ -680,6 +753,12 @@ struct CompileFlags {
     /// `\R` (`BSR`) convention. Default is `Unicode` (the OTP default); set to
     /// `AnyCrLf` by the `bsr_anycrlf` option.
     bsr: BsrMode,
+    /// `dupnames` -- allow duplicate named groups. PCRE2-only: `fancy-regex`
+    /// stores named groups in a map and silently shadows a duplicate, so the
+    /// default path accepts-and-discards it (a `tracing::warn!` fires). With the
+    /// `c-pcre2` feature this flag routes the pattern to libpcre2 instead
+    /// ([`compile_engine`]), where duplicate names are honoured exactly as OTP.
+    dupnames: bool,
     /// `dollar_endonly` -- restrict bare `$` to the absolute end of the subject
     /// (no match before a trailing newline). Ignored under `multiline`, exactly
     /// like PCRE2. DREAM's engine already anchors non-multiline `$` at the
@@ -737,13 +816,19 @@ fn parse_compile_options(options: &Term) -> Option<CompileFlags> {
                         // Honoured in `build_regex_with_flags` (suppresses the
                         // default before-trailing-newline `$` rewrite).
                         "dollar_endonly" => f.dollar_endonly = true,
-                        // PCRE2-only -- accepted, discarded. `dupnames` cannot be
-                        // faithfully expressed: `fancy-regex` stores named groups
-                        // in a map, so a duplicate name silently shadows.
+                        // `dupnames` (duplicate named groups) is PCRE2-only.
+                        // Without `c-pcre2` `fancy-regex` cannot express it (it
+                        // stores named groups in a map, so a duplicate silently
+                        // shadows) -- accepted-and-discarded with a warn. With
+                        // `c-pcre2` the flag routes the pattern to libpcre2
+                        // (`compile_engine`), where duplicate names are honoured.
                         "dupnames" => {
+                            f.dupnames = true;
+                            #[cfg(not(feature = "c-pcre2"))]
                             tracing::warn!(
                                 "re:compile option `dupnames` is PCRE2-only and \
-                                 has no effect in DREAM (regex crate is RE2-style)"
+                                 has no effect in DREAM (regex crate is RE2-style); \
+                                 build with the `c-pcre2` feature to honour it"
                             );
                         }
                         // `ucp` widens `\w`/`\d`/`\s` to Unicode-property
@@ -1363,6 +1448,12 @@ enum RegexError {
     Fancy(fancy_regex::Error),
     /// An unsupported PCRE2 construct: `(message, byte_offset_in_pattern)`.
     Unsupported(&'static str, usize),
+    /// A genuine libpcre2 compile error `(message, byte_offset_in_pattern)`
+    /// from the `c-pcre2` backend. Rendered as `{error, {Charlist, Position}}`
+    /// like a fancy compile error; on the run path it raises `badarg` (a real
+    /// bad pattern), NOT the honest `nomatch` degrade of `Unsupported`.
+    #[cfg(feature = "c-pcre2")]
+    Pcre2(String, usize),
 }
 
 impl From<fancy_regex::Error> for RegexError {
@@ -1691,6 +1782,9 @@ fn build_regex_with_flags(pattern_str: &str, flags: &CompileFlags) -> Result<Reg
     // `ignore_whitespace` flag diverges from PCRE), so it is NOT set here.
     // `unicode` is the default and a no-op (see `compile_inner`).
     let _ = flags.unicode;
+    // `dupnames` is handled by engine routing (`compile_engine`), never by the
+    // fancy builder; read it here so the field is not dead in a default build.
+    let _ = flags.dupnames;
     builder.build().map_err(RegexError::from)
 }
 
@@ -1722,6 +1816,7 @@ fn extract_compile_flags(options: &Term) -> CompileFlags {
                         "bsr_anycrlf" => f.bsr = BsrMode::AnyCrLf,
                         "bsr_unicode" => f.bsr = BsrMode::Unicode,
                         "dollar_endonly" => f.dollar_endonly = true,
+                        "dupnames" => f.dupnames = true,
                         _ => {}
                     },
                     ReprView::Tuple(elems) if elems.len() == 2 => {
@@ -1786,8 +1881,8 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
     // shared builder so an inline pattern compiled at run time matches a
     // pre-compiled MP. OTP erl_bif_re.c: anchored line 447, firstline 487,
     // ungreedy 503.
-    match build_regex_with_flags(&pattern_str, &flags) {
-        Ok(re) => {
+    match compile_engine(&pattern_str, &flags) {
+        Ok(engine) => {
             if flags.export {
                 // OTP returns an exportable 5-tuple
                 // `{re_exported_pattern, HeaderBin, SourceBin, OrigOpts,
@@ -1815,9 +1910,9 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
             // the 4th field is 0 in every probed case. The 5th element is a
             // MAGIC reference (`is_reference/1`-true) carrying the compiled
             // engine; OTP holds the PCRE2 magic binary there.
-            let nsub = re.captures_len().saturating_sub(1) as i64;
+            let nsub = engine.nsub();
             let unicode = i64::from(flags.unicode);
-            let program = CompiledRegex::new(re);
+            let program = CompiledRegex::new(engine);
             let magic = crate::magic_ref::mint_magic_ref(MagicPayload::new(Arc::clone(&program)));
             // Register the program so a `binary_to_term`-rehydrated MP can
             // re-attach to it while it stays alive (OTP-faithful; see
@@ -1854,6 +1949,8 @@ fn compile_error_reason(e: &RegexError) -> Term {
         }
         RegexError::Fancy(other) => (other.to_string(), 0),
         RegexError::Unsupported(msg, pos) => ((*msg).to_string(), *pos as i64),
+        #[cfg(feature = "c-pcre2")]
+        RegexError::Pcre2(msg, pos) => (msg.clone(), *pos as i64),
     };
     let msg_charlist = msg
         .chars()
@@ -2012,7 +2109,8 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // Path A: `re` is a compiled MP (the `{re_pattern, ...}` 5-tuple whose
     // element 5 is a magic ref). Use the regex by borrow -- no Arc/Regex clone
     // needed. This is the hot path (a pre-compiled MP invoked once per log call).
-    if let Some(result) = with_regex(re, |rgx| run_with_regex(rgx, &subj, &opts)) {
+    if let Some(result) = with_engine(re, |eng| run_with_engine(eng, &subject_bytes, &subj, &opts))
+    {
         return Ok(result);
     }
 
@@ -2044,14 +2142,30 @@ fn run_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Exceptio
     // OTP compiles the string pattern with the compile options present in the
     // run options list (`caseless`, `multiline`, ...), so honour them here.
     let flags = extract_compile_flags(options);
-    let regex = match build_regex_with_flags(&pattern_str, &flags) {
-        Ok(r) => r,
+    let engine = match compile_engine(&pattern_str, &flags) {
+        Ok(e) => e,
         // A real compile error -> `badarg` (OTP); an honest unsupported-PCRE
         // rejection -> `nomatch` (no wrong match) on the run path only.
         Err(RegexError::Unsupported(_, _)) => return Ok(atom_named("nomatch")),
         Err(RegexError::Fancy(_)) => return Err(Exception::badarg_no_interner()),
+        #[cfg(feature = "c-pcre2")]
+        Err(RegexError::Pcre2(_, _)) => return Err(Exception::badarg_no_interner()),
     };
-    Ok(run_with_regex(&regex, &subj, &opts))
+    Ok(run_with_engine(&engine, &subject_bytes, &subj, &opts))
+}
+
+/// Dispatch a `re:run` to the compiled engine. The `Fancy` arm is the unchanged
+/// pure-Rust path; the `Pcre2` arm (only with `c-pcre2`) runs libpcre2 on the
+/// raw subject bytes. `subject_bytes` is the full flattened subject (PCRE2
+/// applies `{offset, N}` itself); `subj` is the fancy path's decoded view.
+fn run_with_engine(eng: &Engine, subject_bytes: &[u8], subj: &Subject, opts: &RunOptions) -> Term {
+    #[cfg(not(feature = "c-pcre2"))]
+    let _ = subject_bytes;
+    match eng {
+        Engine::Fancy(r) => run_with_regex(r, subj, opts),
+        #[cfg(feature = "c-pcre2")]
+        Engine::Pcre2(p) => re_pcre2::run(p, subject_bytes, opts),
+    }
 }
 
 /// Sorted list of the regex's named-capture-group names (the order OTP's
@@ -2782,7 +2896,18 @@ fn replace_inner(
         }
     };
 
-    let segments: Option<ReplaceSegments> = if let Some(opt) = with_regex(re, do_replace) {
+    // Dispatch the replace to the compiled engine. The `Fancy` arm is the
+    // unchanged pure-Rust drive above; the `Pcre2` arm (only with `c-pcre2`)
+    // drives libpcre2 on the raw subject bytes.
+    let do_engine = |eng: &Engine| -> Option<ReplaceSegments> {
+        match eng {
+            Engine::Fancy(regex) => do_replace(regex),
+            #[cfg(feature = "c-pcre2")]
+            Engine::Pcre2(p) => re_pcre2::replace(p, &subject_bytes, &repl_bytes, &opts),
+        }
+    };
+
+    let segments: Option<ReplaceSegments> = if let Some(opt) = with_engine(re, do_engine) {
         opt
     } else {
         // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
@@ -2794,11 +2919,11 @@ fn replace_inner(
         // OTP compiles the string pattern with the compile options in the
         // options list (`caseless`, `multiline`, ...); honour them here.
         let flags = extract_compile_flags(options);
-        let regex = match build_regex_with_flags(&pattern_str, &flags) {
-            Ok(r) => r,
+        let engine = match compile_engine(&pattern_str, &flags) {
+            Ok(e) => e,
             Err(_) => return Err(Exception::badarg_no_interner()),
         };
-        do_replace(&regex)
+        do_engine(&engine)
     };
 
     Ok(match segments {
@@ -3134,7 +3259,18 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         parts
     };
 
-    let parts: Vec<SplitPart> = if let Some(p) = with_regex(re, do_split) {
+    // Dispatch the split to the compiled engine. The `Fancy` arm is the
+    // unchanged pure-Rust drive above; the `Pcre2` arm (only with `c-pcre2`)
+    // drives libpcre2 on the raw subject bytes.
+    let do_engine = |eng: &Engine| -> Vec<SplitPart> {
+        match eng {
+            Engine::Fancy(regex) => do_split(regex),
+            #[cfg(feature = "c-pcre2")]
+            Engine::Pcre2(p) => re_pcre2::split(p, &subject_bytes, &opts),
+        }
+    };
+
+    let parts: Vec<SplitPart> = if let Some(p) = with_engine(re, do_engine) {
         p
     } else {
         // Path B: raw pattern. OTP accepts an `iodata()` pattern (re.erl:283);
@@ -3146,11 +3282,11 @@ fn split_inner(subject: &Term, re: &Term, options: &Term) -> Result<Term, Except
         // OTP compiles the string pattern with the compile options in the
         // options list (`caseless`, `multiline`, ...); honour them here.
         let flags = extract_compile_flags(options);
-        let regex = match build_regex_with_flags(&pattern_str, &flags) {
-            Ok(r) => r,
+        let engine = match compile_engine(&pattern_str, &flags) {
+            Ok(e) => e,
             Err(_) => return Err(Exception::badarg_no_interner()),
         };
-        do_split(&regex)
+        do_engine(&engine)
     };
 
     // Assemble the result. `group` wraps each part (keep + its sub-captures)
@@ -3286,15 +3422,20 @@ pub fn bif_re_inspect_2(mp: Term, key: Term) -> Result<Term, Exception> {
         ReprView::Atom(a) => a.atom().as_str().to_owned(),
         _ => return Err(Exception::badarg_no_interner()),
     };
-    let result = with_regex(&mp, |rgx| {
+    let result = with_engine(&mp, |eng| {
         if key_str == "namelist" {
             // OTP/PCRE2 reports the namelist SORTED, not in declaration order
             // (PCRE2 stores named groups in a sorted name table). Probed OTP
             // 29.0.1: `re:compile("(?<foo>a)(?<bar>b)")` then
             // `re:inspect(MP, namelist)` -> `{namelist, [<<"bar">>,<<"foo">>]}`.
-            // `sorted_group_names` is the same sort `{capture, all_names}` uses,
+            // Both engines report the same sort `{capture, all_names}` uses,
             // keeping the two name-ordered surfaces consistent.
-            let names: Vec<Term> = sorted_group_names(rgx)
+            let sorted: Vec<String> = match eng {
+                Engine::Fancy(rgx) => sorted_group_names(rgx),
+                #[cfg(feature = "c-pcre2")]
+                Engine::Pcre2(p) => p.sorted_names().to_vec(),
+            };
+            let names: Vec<Term> = sorted
                 .into_iter()
                 .map(|n| Term::binary(n.into_bytes()))
                 .collect();
@@ -5464,6 +5605,11 @@ mod tests {
 
     /// `(?R)` recursion: `re:compile` returns `{error, {Reason, Pos}}` -- the
     /// OTP `re:compile` error shape (charlist message + integer position).
+    ///
+    /// Default-path (fancy-regex) behaviour only: the `c-pcre2` feature CLOSES
+    /// this gap (libpcre2 compiles and matches `(?R)` exactly like OTP), so the
+    /// honest-rejection assertion applies only when the feature is off.
+    #[cfg(not(feature = "c-pcre2"))]
     #[test]
     fn recursion_paren_r_is_honest_compile_error() {
         let r = bif_re_compile_1_inner(bin(r"\((?:[^()]|(?R))*\)")).unwrap();
@@ -5489,7 +5635,9 @@ mod tests {
         }
     }
 
-    /// The bare `(?R)` form is rejected too (offset 0).
+    /// The bare `(?R)` form is rejected too (offset 0). Default-path only; the
+    /// `c-pcre2` feature compiles it via libpcre2 (see the note above).
+    #[cfg(not(feature = "c-pcre2"))]
     #[test]
     fn recursion_bare_r_is_honest_compile_error() {
         let r = bif_re_compile_1_inner(bin(r"(?R)")).unwrap();
@@ -5503,6 +5651,11 @@ mod tests {
     /// On the run path a `(?R)` pattern degrades to `nomatch` (an honest
     /// non-match), NEVER a `{match, _}` with the wrong span. This is the
     /// security-relevant assertion: no silent wrong answer escapes.
+    ///
+    /// Default-path only: with `c-pcre2` the run yields the CORRECT
+    /// `{match, [{0,7}]}` (verified against OTP in the `re_c_pcre2_differential`
+    /// integration test), so the degrade-to-nomatch guard applies only off.
+    #[cfg(not(feature = "c-pcre2"))]
     #[test]
     fn recursion_run_is_nomatch_not_wrong_match() {
         let r = bif_re_run_2_inner(bin("(a(b)c)"), bin(r"\((?:[^()]|(?R))*\)")).unwrap();

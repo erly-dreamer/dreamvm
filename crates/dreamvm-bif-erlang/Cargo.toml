@@ -18,7 +18,21 @@ unsafe-arena = [
     "dreamvm-mailbox/unsafe-arena",
 ]
 
+# c-pcre2 (DEFAULT OFF): route the C-only `re` tail (patterns fancy-regex cannot
+# match faithfully -- {newline,cr|any}, strict {newline,crlf}, \X grapheme
+# clusters, (?R)/(?0) recursion, DEFINE/subroutine calls, dupnames) to the SAME
+# PCRE2 engine OTP's `re` is built on, for byte-exact OTP parity. Default builds
+# stay pure-Rust fancy-regex, behaviourally unchanged. The `pcre2` crate wraps
+# all FFI safely, so no `unsafe` enters this crate. Necessary-FFI per ADR 0021
+# (feature-gated, opt-in), NOT perf-unsafe (ADR 0009). See `src/re_pcre2.rs`.
+c-pcre2 = ["dep:pcre2"]
+
 [dependencies]
+# PCRE2 binding for the opt-in `c-pcre2` re backend (see the feature comment
+# above). Optional + gated so default builds never link it. `pcre2-sys` builds
+# the bundled PCRE2 C source via `cc`; the high-level `pcre2` crate exposes it
+# through a safe API (no `unsafe` in this crate). Necessary-FFI per ADR 0021.
+pcre2 = { version = "0.2", optional = true }
 aho-corasick = { workspace = true }
 chrono = { workspace = true }
 crc32fast = { workspace = true }

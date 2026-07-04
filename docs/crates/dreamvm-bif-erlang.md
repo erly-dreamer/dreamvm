@@ -1205,7 +1205,8 @@ CLOSED in pure Rust:
   default `$` rewrite so `$` binds to the absolute end. `multiline`
   line-anchoring is unaffected (the rewrite is gated off there).
 
-Left for libpcre2 (#95), all HONEST failures today (never silent):
+Honest failures on the DEFAULT (pure-Rust) build; all CLOSED by the opt-in
+`c-pcre2` feature (see *c-pcre2 backend* below). Never silent either way:
 - **`{newline, cr}` / `{newline, any}`** -- the engine has only `\n`-only
   and crlf ({`\r`,`\n`}) line-terminator models; faithful cr / any /
   strict-crlf requires a flag-aware `.`/`^`/`$` rewrite whose silent-
@@ -1221,6 +1222,33 @@ Left for libpcre2 (#95), all HONEST failures today (never silent):
   above; fancy-regex cannot recurse.
 - **`dupnames`** -- accepted-and-discarded; fancy-regex maps named groups,
   so a duplicate name silently shadows.
+
+**c-pcre2 backend (DECIDED per #36 -- pure-Rust where mature, then a
+feature-gated C backend for the rest).** The `c-pcre2` per-crate Cargo
+feature (DEFAULT OFF) routes exactly the C-only tail above to libpcre2 --
+the SAME engine OTP's `re` is built on -- so those patterns match OTP
+byte-for-byte. Everything `fancy-regex` accepts (the whole oracle-verified
+surface) keeps the fast pure-Rust path even with the feature on; only
+patterns fancy rejects, plus the options it cannot express faithfully
+(`{newline, cr|any}`, strict `{newline, crlf}`, `dupnames`), fall through
+to PCRE2. The DEFAULT build is unchanged (pure-Rust, no C dependency, no
+`unsafe`); the feature is opt-in FFI behind a per-crate gate per ADR 0021
+(the `pcre2` crate wraps all FFI safely, so no `unsafe` enters this crate).
+Design + option analysis in `src/re_pcre2.rs`; the routing seam is
+`compile_engine` (`src/re.rs`). Differential tests vs OTP 29.0.1 live in
+`tests/re_c_pcre2_differential.rs` (compiled only with `--features c-pcre2`):
+`{newline,cr|any}`, strict `crlf`, `\X`, `(?R)`/`(?0)`, subroutine +
+`(?(DEFINE)...)` calls, and `dupnames` all byte-match OTP. Chosen routing:
+**hybrid** (fancy for what it accepts, PCRE2 for the tail) over
+route-everything-through-PCRE2 -- fancy is already oracle-verified identical
+to OTP for its surface, so routing the proven common path through a second
+engine buys no fidelity and adds risk on the hot pre-compiled-MP path; the
+hybrid keeps the DEFAULT path byte-untouched and confines the new PCRE2 code
+to the tail. Bounded residuals on the PCRE2 tail: `firstline` /
+`dollar_endonly` combined with a C-only construct raise an honest
+`Unsupported` (the `pcre2` crate's builder exposes neither option and PCRE2
+has no in-pattern verb for them), and `anchored`+`global` keeps the same
+re-anchor-per-continuation gap as the fancy path.
 
 **Integration notes:**
 

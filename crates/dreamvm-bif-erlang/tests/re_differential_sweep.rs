@@ -2093,6 +2093,12 @@ fn newline_crlf_common_cases() {
 ///
 /// DREAM cannot match OTP here; the honest-error contract is documented
 /// as a bounded gap in `docs/process/backlog.md`.
+///
+/// Default-path (fancy-regex) behaviour only. The opt-in `c-pcre2` feature
+/// CLOSES this gap -- libpcre2 supports `{newline, cr|any}` natively and matches
+/// OTP byte-for-byte (verified in the `re_c_pcre2_differential` test) -- so this
+/// honest-rejection contract holds only when the feature is off.
+#[cfg(not(feature = "c-pcre2"))]
 #[test]
 fn newline_cr_and_any_are_notsup() {
     let t = BifTable::new();
