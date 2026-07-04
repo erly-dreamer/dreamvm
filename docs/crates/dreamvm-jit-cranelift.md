@@ -124,7 +124,8 @@ the region interpreter-only, which serves the pdict correctly. (`Bif0` for the
 zero-arg pdict forms and `Bif3` are already rejected; no pdict BIF is a `gcbif`.) Register-transparent: no shim changes (Y-registers
 are top-relative, so a callee's `Allocate`/`Deallocate` nest above the caller's
 frame). Deopt stays whole-region re-run-from-args (S3a keeps the region pure).
-`CallOnly` (tail) and `CallExt` (cross-module) remain deferred. S3a ALONE was a
+Same-module `CallOnly` (tail) now ALSO stays in JIT (see "S3e" below); `CallExt`
+(cross-module) remains deferred. S3a ALONE was a
 null vs the ADR-0009 20% gate (region time flat in K, but the head's per-entry
 seam re-entry dominated). The follow-on **per-entry scratch reuse** in
 `execute_jit` (a per-thread `JIT_SCRATCH_POOL` free-list recycling the
@@ -145,6 +146,38 @@ removable seam cost was the per-call alloc, already banked by scratch-reuse. The
 wall is Tier-1 SHIM EXECUTION (per-op `Term` work), which S3d cannot touch. So S3d is
 kept (gated, the native-call foundation for the recursion class -- also needs S3b)
 but is NOT a dispatch win; Tier-2 is the next lever.
+
+**S3e (same-module tail calls stay in JIT) LANDED (2026-07-04).** A local
+`CallOnly` (a `call_only` tail call) to a same-module, JIT-compilable target now
+lowers to a native JIT->JIT tail call over the SHARED frame -- a `call` to the
+target's native entry followed by an UNCONDITIONAL `return` of the callee status
+-- instead of deopting the whole caller to the interpreter. Reuses the S3d ABI
+(`declare_func_in_func` + shared `frame_ptr`/`ctx_ptr`, `native_map`); the emit
+arm distinguishes by opcode: a non-tail `Call` continues on OK, a tail `CallOnly`
+returns the callee status directly (a tail call has no continuation, and the
+callee has already written the tail result to X0). SUBSET admitted: the tail
+target must be pure + JIT-able + ACYCLIC over its whole transitive `Call`/
+`CallOnly` tree (`plan_tail_targets` -> `native_callable`, which now recurses
+tail edges via the `tailcall_recurse` mode of `region_inlinable`). The
+acyclicity guard is load-bearing: a tail-call CYCLE (mutual OR self-through-a-
+sibling tail recursion) would native-recurse unbounded and never charge/yield
+reductions, so it is REJECTED and stays on the deopt path. A self tail call
+(`call_only` to the head itself) remains the S3b native reduction-yielding LOOP
+backedge, not a native call; the two coexist in one body (self-tail loop + a
+general exit-clause tail call -- an equivalence test pins it). Reductions/GC:
+the acyclic tail tree is loop-free -> bounded steps -> the caller's interpreter
+reduction charge keeps the scheduler fair (same reasoning as leaves/S3a/S3d, no
+per-call `fcalls` charge), and the shared-frame X bank is the GC root across the
+call (slot-boundary-only GC, no new stack maps). Correctness: 6 interp-vs-JIT
+equivalence tests under `unsafe-jit` (`tests/equivalence.rs`) -- tail-to-leaf,
+the `f->g->h` tail chain, tail-call-with-base-case-return, heap-term-survives-
+the-chain (GC-root liveness), self-tail-loop-plus-general-tail-call, and
+mutual-tail-recursion-stays-on-deopt-but-matches (the negative pin). What STAYS
+on deopt (enumerated): `CallExt`/`CallExtOnly` (cross-module); mutual/cyclic tail
+recursion; a tail target whose tree reaches a non-tail recursion SCC, an
+unsupported/impure op, or a self-tail loop; ackermann (its `call_last` tail
+self-call mixes with non-tail self-recursion, which recursion mode rejects). Perf
+was NOT measured in this lane (deferred to a quiet single-lane pass).
 
 **`unsafe-jit` is now IN CI (2026-07-01, ADR 0009 s5).** The `.github/workflows/
 ci.yml` `unsafe-jit` job runs clippy + the interp-vs-JIT equivalence suite under
@@ -189,8 +222,11 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   (inline-when-it-fits via a pure pre-scan, native ONLY as the over-budget
   valve) shipped. The raised-`S3_INLINE_BUDGET` half was measured FLAT across a
   64x sweep on a multi-hot-function rig (`multihot.escript`) -- keep 256.
-- **`CallOnly` (tail) + `CallExt` (cross-module) inlining.** S3a covers non-tail
-  local `Call` only.
+- **Same-module `CallOnly` (tail) -- LANDED (2026-07-04, S3e above).** An acyclic
+  same-module tail call stays in JIT as a native JIT->JIT tail call. Deferred:
+  `CallExt`/`CallExtOnly` (cross-module tail/non-tail); tail-call cycles (mutual
+  tail recursion needs the recursion-mode reduction-yield machinery extended to
+  tail loops -- a separate, larger feature).
 
 ### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
 
@@ -505,7 +541,10 @@ keystone.** The detailed per-step ledger + the live A/B verdict live in
    without per-shim `fcalls` accounting. Becomes a real item only when step
    5 introduces looping / suspendable JIT bodies.
 5. **Inter-function calls (`Call`/`CallOnly`/`CallExt`/`CallExtOnly`) -- S3,
-   THE KEYSTONE, remaining.** The structural cliff. The live-path A/B
+   THE KEYSTONE. Same-module `Call` (S3a inline / S3d native) and same-module
+   `CallOnly` (S3e native tail call) now stay in JIT; recursion (self + mutual)
+   is native. REMAINING: cross-module `CallExt`/`CallExtOnly`, and tail-call
+   cycles (mutual tail recursion).** The structural cliff. The live-path A/B
    (step 6) proved that JIT'ing leaves one-call-at-a-time through the
    re-entrant seam is a NET LOSS (~2.4x slower; per-call re-entry overhead
    is the ceiling). The win requires compiling a hot function AND its leaf

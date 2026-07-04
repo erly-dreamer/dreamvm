@@ -433,6 +433,7 @@ impl JitCompiler {
                 &mut stack,
                 &mut budget,
                 &empty,
+                false,
                 self.bif_table.as_ref(),
             )
             .is_ok()
@@ -447,7 +448,24 @@ impl JitCompiler {
             )
             .map_err(|name| JitError::UnsupportedOpcode { name })?;
 
-            for label_n in &native_targets {
+            // Local tail calls (`CallOnly`) that stay in compiled code: same
+            // native JIT->JIT ABI as the non-tail S3d targets, so they share
+            // `native_map`. `emit_instrs` distinguishes by opcode (a `CallOnly`
+            // in the set returns the callee status directly; a `Call` continues).
+            let tail_targets = plan_tail_targets(
+                module,
+                &label_map,
+                instrs,
+                (&func_ir.name, func_ir.arity),
+                func_ir.entry.0,
+                self.bif_table.as_ref(),
+            );
+
+            // Union (a callee reached by BOTH a `Call` and a `CallOnly` in this
+            // body is compiled once). Compile each target into the shared module
+            // and own it so its pinned literals outlive the code that calls in.
+            let all_targets: HashSet<u32> = native_targets.union(&tail_targets).copied().collect();
+            for label_n in &all_targets {
                 let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
                     name: "Call-unresolved-callee",
                 })?;
@@ -973,6 +991,7 @@ fn compile_one(
         &mut inline_stack,
         &mut budget,
         &native,
+        false,
         bif_table,
     ) {
         return Err(JitError::UnsupportedOpcode { name });
@@ -2607,20 +2626,44 @@ fn emit_instrs(
                 }
             }
 
-            // S3b self-tail backedge. The pre-scan (`region_inlinable`) admits a
-            // `CallOnly` here ONLY when it is the head calling itself with a matching
-            // arity and an empty Y frame, so this instruction IS the loop backedge.
-            // The tail call has already written the next iteration's args into
-            // x[0..arity]; charge the per-iteration reduction cost, yield if the
-            // budget is spent, else branch back to the loop header (the head's
-            // entry-label block) which re-reads the updated X regs.
+            // A local tail call (`call_only`). Two lowerings:
+            //
+            // NATIVE TAIL CALL (target in `native_map`, planned by
+            // `plan_tail_targets`): emit a real Cranelift `call` to the target's
+            // native entry over the SAME shared `JitFrame` (args already staged in
+            // X, register-transparent) and RETURN its status directly. A tail call
+            // has no continuation, so every status flows straight to our caller:
+            // on OK the callee wrote the tail result to X0 (which IS our return
+            // value) and OK propagates; a non-OK status (a Tier-2 deopt, an
+            // unguarded raise) propagates to the OUTERMOST `execute_jit`, which
+            // re-runs the outermost function from its saved args in the
+            // interpreter -- sound because the whole tail tree is pure + acyclic
+            // (`plan_tail_targets` / `native_callable`). Same ABI as the non-tail
+            // S3d native call; the only difference is unconditional return.
+            //
+            // S3b SELF-TAIL BACKEDGE (otherwise): the pre-scan admits a `CallOnly`
+            // that is the head calling itself with a matching arity and an empty Y
+            // frame, so this instruction IS the loop backedge. The tail call has
+            // already written the next iteration's args into x[0..arity]; charge
+            // the per-iteration reduction cost, yield if the budget is spent, else
+            // branch back to the loop header (the head's entry-label block) which
+            // re-reads the updated X regs.
             Instruction::CallOnly { label, arity } => {
                 if block_terminated {
                     continue;
                 }
+                if let Some(&callee_fid) = native_map.get(&label.0) {
+                    let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
+                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                    let status = builder.inst_results(call)[0];
+                    builder.ins().return_(&[status]);
+                    block_terminated = true;
+                    continue;
+                }
                 debug_assert!(
                     inst_id == 0 && label.0 == self_loop.label && *arity == self_loop.arity,
-                    "emit_instrs reached a CallOnly that is not the admitted self-tail backedge"
+                    "emit_instrs reached a CallOnly that is neither a native tail \
+                     target nor the admitted self-tail backedge"
                 );
                 // frame.fcalls -= iter_cost   (i32 at FCALLS_OFFSET).
                 let fc = builder
@@ -2694,9 +2737,28 @@ fn emit_instrs(
 /// (cycle guard -- self/mutual recursion never inlines), and (c) keeps the
 /// running total inlined IR-instruction count under `budget`. Any failure
 /// rejects the WHOLE region (the head stays interpreter-only -- no partial
-/// regions in S3a). `CallOnly`/`CallExt` and every other unsupported op are
-/// rejected via `unsupported_name`, so tail and cross-module calls defer to a
-/// later sub-chunk. See `docs/perf/experiments/jit-s3-inter-function-inlining.md`.
+/// regions in S3a). `CallExt` and every other unsupported op are rejected via
+/// `unsupported_name`, so cross-module calls defer to a later sub-chunk.
+/// See `docs/perf/experiments/jit-s3-inter-function-inlining.md`.
+///
+/// `CallOnly` (a local tail call) handling has three cases, in order:
+///  1. The self-tail loop backedge (head calling itself, empty Y) -- accepted;
+///     `emit_instrs` lowers it as a native reduction-yielding loop (S3b).
+///  2. A `native`-set member -- the caller PLANNED this tail target as a native
+///     JIT->JIT tail call (`plan_tail_targets`), so `emit_instrs` lowers it to a
+///     native call whose status is returned directly. Accepted here without
+///     recursing (the target is compiled as its own function).
+///  3. `tailcall_recurse == true` (the `native_callable` transitive-validation
+///     context only) -- recurse into the tail target's body with the cycle guard
+///     to prove it is pure + JIT-able + ACYCLIC, exactly as a non-tail `Call` is
+///     validated. This is what lets a tail-call CHAIN (`f` tail-calls `g`, `g`
+///     tail-calls `h`) form: each link is validated transitively. The cycle
+///     guard rejects mutual/self tail recursion (would native-recurse unbounded
+///     and never yield), so those stay on the deopt path.
+///
+/// Otherwise the tail call is rejected (`Err("CallOnly")`) and the whole region
+/// stays interpreter-only.
+#[allow(clippy::too_many_arguments)]
 fn region_inlinable(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
@@ -2704,6 +2766,7 @@ fn region_inlinable(
     inline_stack: &mut Vec<(AtomIndex, u32)>,
     budget: &mut usize,
     native: &HashSet<u32>,
+    tailcall_recurse: bool,
     bif_table: &BifTable,
 ) -> Result<(), &'static str> {
     // Running Y-stack depth (Allocate/Deallocate balance) in THIS instance's
@@ -2743,6 +2806,7 @@ fn region_inlinable(
                 inline_stack,
                 budget,
                 native,
+                tailcall_recurse,
                 bif_table,
             );
             inline_stack.pop();
@@ -2773,10 +2837,49 @@ fn region_inlinable(
                     .get(&label.0)
                     .is_some_and(|c| c.name == inline_stack[0].0 && c.arity == inline_stack[0].1)
                 && y_open == 0;
-            if !is_self_tail {
+            if is_self_tail {
+                // The self-tail backedge; `emit_instrs` lowers it (S3b loop).
+            } else if native.contains(&label.0) {
+                // A PLANNED native tail-call target (`plan_tail_targets`): it is
+                // compiled as its own function; `emit_instrs` lowers this
+                // `CallOnly` to a native call whose status is returned directly.
+                // Do not recurse (the target's tree was validated at plan time).
+            } else if tailcall_recurse {
+                // `native_callable` transitive validation: prove the tail target
+                // is pure + JIT-able + acyclic by recursing, exactly like a
+                // non-tail `Call`. The cycle guard rejects mutual/self tail
+                // recursion (unbounded native recursion, no reduction yield).
+                let callee = label_map
+                    .get(&label.0)
+                    .copied()
+                    .ok_or("CallOnly-unresolved-callee")?;
+                if callee.arity != *arity {
+                    return Err("CallOnly-arity-mismatch");
+                }
+                if inline_stack
+                    .iter()
+                    .any(|(n, a)| *n == callee.name && *a == callee.arity)
+                {
+                    return Err("CallOnly-recursive-tail");
+                }
+                let (s, e) = function_instruction_range(module, callee);
+                let callee_slice = &module.instructions[s..e];
+                inline_stack.push((callee.name.clone(), callee.arity));
+                let res = region_inlinable(
+                    module,
+                    label_map,
+                    callee_slice,
+                    inline_stack,
+                    budget,
+                    native,
+                    tailcall_recurse,
+                    bif_table,
+                );
+                inline_stack.pop();
+                res?;
+            } else {
                 return Err("CallOnly");
             }
-            // else: the self-tail backedge; `emit_instrs` lowers it.
         } else if let Instruction::Allocate { stack_need, .. } = instr {
             y_open += *stack_need as usize;
         } else if let Instruction::Deallocate { n } = instr {
@@ -2833,6 +2936,66 @@ fn plan_native_targets(
     Ok(native)
 }
 
+/// The native TAIL-call plan for one function's compiled body: the set of local
+/// `CallOnly` target labels that lower to a native JIT->JIT tail call (a `call`
+/// to the target's native entry whose status is returned directly) rather than
+/// deopting the whole function to the interpreter.
+///
+/// A `CallOnly` target is admitted iff it is (a) a resolvable local function of
+/// matching arity, (b) NOT the function itself (a self tail call is the S3b loop
+/// backedge, lowered separately -- never a native tail call), and (c)
+/// native-callable: pure + JIT-able + ACYCLIC over the whole transitive
+/// `Call`/`CallOnly` tree (`native_callable`, which now recurses tail edges).
+/// Acyclicity is the load-bearing fairness/soundness guard: a tail-call cycle
+/// (mutual or self tail recursion) would native-recurse unbounded and never
+/// charge/yield reductions, so it is rejected and stays on the deopt path -- as
+/// does a target whose tree reaches an unsupported/impure op or a non-tail
+/// recursion SCC. A non-admitted `CallOnly` is simply left out of the set; the
+/// caller's `region_inlinable` pre-scan then rejects it, keeping the whole
+/// function interpreter-only (the correct fallback).
+///
+/// Soundness of the direct return: the whole transitive tree is pure, so a
+/// callee status other than OK (a Tier-2 deopt, an unguarded raise) propagates
+/// to the OUTERMOST `execute_jit`, which re-runs the outermost function from its
+/// saved args in the interpreter -- reproducing the exact result/exception. On
+/// OK the callee has already written the tail result to X0, which is exactly the
+/// caller's own return value, so returning the callee's OK status is correct.
+fn plan_tail_targets(
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    slice: &[Instruction],
+    self_mfa: (&AtomIndex, u32),
+    self_entry: u32,
+    bif_table: &BifTable,
+) -> HashSet<u32> {
+    // Budget-bump A/B baseline parity: when the lab forces max-inline, a general
+    // tail call has no continuation to inline into, so there is nothing to force
+    // -- but honour the knob by planning no native tail calls (the function then
+    // deopts, matching the pre-tail-call baseline).
+    if force_inline_only() {
+        return HashSet::new();
+    }
+    let mut tails: HashSet<u32> = HashSet::new();
+    for instr in slice {
+        if let Instruction::CallOnly { label, arity } = instr {
+            // Self tail call -> S3b loop backedge, handled by `is_self_tail`.
+            if label.0 == self_entry {
+                continue;
+            }
+            let Some(callee) = label_map.get(&label.0).copied() else {
+                continue;
+            };
+            if callee.arity != *arity {
+                continue;
+            }
+            if native_callable(module, label_map, callee, self_mfa, bif_table).is_ok() {
+                tails.insert(label.0);
+            }
+        }
+    }
+    tails
+}
+
 /// True (`Ok`) iff `callee` and its whole transitive callee tree are pure +
 /// JIT-able + acyclic -- the requirement for a native JIT->JIT call target. Uses
 /// [`region_inlinable`] with an UNBOUNDED budget (a native callee may be any
@@ -2855,6 +3018,9 @@ fn native_callable(
     ];
     let mut budget = usize::MAX;
     let empty = HashSet::new();
+    // `tailcall_recurse = true`: a native-call target's transitive tree may
+    // contain local tail calls (`CallOnly`); validate them by recursion with the
+    // cycle guard so a tail-call CHAIN is admissible and a tail cycle is rejected.
     region_inlinable(
         module,
         label_map,
@@ -2862,6 +3028,7 @@ fn native_callable(
         &mut stack,
         &mut budget,
         &empty,
+        true,
         bif_table,
     )
 }
@@ -5209,6 +5376,7 @@ mod tests {
             &mut stack,
             &mut budget,
             &no_native,
+            true,
             &BifTable::new(),
         );
         assert_eq!(
@@ -5244,6 +5412,7 @@ mod tests {
                 &mut stack2,
                 &mut budget2,
                 &no_native,
+                true,
                 &BifTable::new(),
             ),
             Ok(()),
@@ -5322,6 +5491,7 @@ mod tests {
                 &mut stack,
                 &mut budget,
                 &no_native,
+                true,
                 &bif_table,
             ),
             Err("Bif1-pdict"),
@@ -5410,6 +5580,7 @@ mod tests {
                 &mut stack,
                 &mut budget,
                 &no_native,
+                true,
                 &BifTable::new(),
             ),
             Err("Trim-y-renumber"),

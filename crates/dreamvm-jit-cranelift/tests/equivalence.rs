@@ -3565,3 +3565,424 @@ fn is_record_bif2_equivalence() {
         "is_record(circle, point) -> false"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Same-module inter-function TAIL calls (`CallOnly`) staying in compiled code
+// ---------------------------------------------------------------------------
+//
+// These pin the lane/jit-interfn-inline capability: a local tail call
+// (`call_only`) to a same-module, JIT-compilable target lowers to a native
+// JIT->JIT call over the shared frame (status returned directly) instead of
+// deopting the whole caller to the interpreter. The differential oracle is the
+// interpreter (JIT output == interp output); each positive test ALSO asserts the
+// caller actually compiled (not interpreter-only), so a regression that stops a
+// tail call from staying in JIT surfaces as a failed cache-state assertion, not
+// a silent fall-back to interp-vs-interp.
+//
+// What stays on DEOPT (asserted by the negative test): mutual/cyclic tail
+// recursion -- the acyclicity guard (`native_callable`) rejects a tail cycle,
+// which would native-recurse unbounded and never charge/yield reductions.
+
+/// Assemble a multi-function constructed-IR module. Function `i` gets info label
+/// `2i+1` and entry label `2i+2` (`entry(i)`), matching the BEAM convention
+/// (entry is the label AFTER `FuncInfo`). `bodies` receives the entry-label
+/// resolver so a body can tail-call / call a sibling by index.
+fn build_multi_module(
+    atoms: &AtomTable,
+    module_name: &str,
+    funcs: &[(&str, u32)],
+    bodies: impl Fn(&dyn Fn(usize) -> Label) -> Vec<Vec<Instruction>>,
+) -> (DreamModule, Vec<dreamvm_term::AtomIndex>) {
+    let module_atom = atoms.intern(module_name).expect("intern module");
+    let func_atoms: Vec<_> = funcs
+        .iter()
+        .map(|(n, _)| atoms.intern(n).expect("intern func"))
+        .collect();
+    let entry = |i: usize| Label((2 * i + 2) as u32);
+    let bodies_v = bodies(&entry);
+    assert_eq!(bodies_v.len(), funcs.len(), "one body per function");
+
+    let mut instrs: Vec<Instruction> = Vec::new();
+    let mut offsets = dreamvm_ir::LabelOffsets::new();
+    let mut func_irs: Vec<FunctionIr> = Vec::new();
+    for (i, ((_, arity), body)) in funcs.iter().zip(bodies_v.into_iter()).enumerate() {
+        let info_l = Label((2 * i + 1) as u32);
+        let entry_l = entry(i);
+        offsets.insert(info_l, instrs.len());
+        instrs.push(Instruction::Label { n: info_l.0 });
+        instrs.push(Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: func_atoms[i].clone(),
+            arity: *arity,
+        });
+        offsets.insert(entry_l, instrs.len());
+        instrs.push(Instruction::Label { n: entry_l.0 });
+        // Register every in-body label (e.g. intra-function branch targets) so the
+        // interpreter (the differential oracle) can resolve them; the JIT
+        // namespaces its own label blocks, but `call_function` needs the table.
+        for ins in body {
+            if let Instruction::Label { n } = ins {
+                offsets.insert(Label(n), instrs.len());
+            }
+            instrs.push(ins);
+        }
+        func_irs.push(FunctionIr {
+            name: func_atoms[i].clone(),
+            arity: *arity,
+            entry: entry_l,
+        });
+    }
+    let module = DreamModule::with_defaults(module_atom, func_irs, instrs, offsets);
+    (module, func_atoms)
+}
+
+/// Like `assert_jit_matches_interp`, but asserts the function stayed
+/// INTERPRETER-ONLY (the JIT correctly declined to compile it) while still
+/// producing the identical result. Used for the cases the tail-call lowering
+/// keeps on the deopt path (mutual/cyclic tail recursion).
+fn assert_interp_only_and_matches(
+    module: &DreamModule,
+    func: dreamvm_term::AtomIndex,
+    arity: u32,
+    args: &[Term],
+    bif_table: &BifTable,
+) -> Term {
+    let interp = dreamvm_interp::call_function(module, func.clone(), args, bif_table)
+        .expect("interpreter must produce a result");
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        module,
+        func.clone(),
+        arity,
+        args,
+        bif_table,
+    )
+    .expect("run_or_interpret must produce a result");
+    assert!(
+        cache.is_interpreter_only(&module.name, &func, arity),
+        "function must be marked interpreter-only (the unsound case stays on deopt)"
+    );
+    assert_eq!(
+        jit, interp,
+        "even on the deopt path, JIT output must equal interpreter output"
+    );
+    jit
+}
+
+fn plus(bif: &BifTable) -> dreamvm_term::BifRef {
+    bif.lookup("erlang", "+", 2).expect("erlang:+/2")
+}
+fn minus(bif: &BifTable) -> dreamvm_term::BifRef {
+    bif.lookup("erlang", "-", 2).expect("erlang:-/2")
+}
+fn times(bif: &BifTable) -> dreamvm_term::BifRef {
+    bif.lookup("erlang", "*", 2).expect("erlang:*/2")
+}
+
+/// A single body-recursive-free arithmetic op `X0 = X0 <bif> lit` (fixnum).
+fn arith_x0(bif: dreamvm_term::BifRef, lit: i64) -> Instruction {
+    Instruction::GcBif2 {
+        fail: Label(0),
+        live: 2,
+        bif,
+        a: Operand::Register(Register::X(0)),
+        b: Operand::Literal(Term::int(lit)),
+        dst: Register::X(0),
+    }
+}
+
+/// `f(X) -> g(X + 1)` where `g(X) -> X * 2` is a leaf. The tail call to `g`
+/// stays in compiled code (native JIT->JIT tail call over the shared frame);
+/// `f` must compile (not interpreter-only) and match the interpreter.
+#[test]
+fn tail_call_to_leaf_stays_in_jit() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, fns) = build_multi_module(&atoms, "tc_leaf", &[("f", 1), ("g", 1)], |entry| {
+        vec![
+            vec![
+                arith_x0(plus(&bif), 1),
+                Instruction::CallOnly {
+                    label: entry(1),
+                    arity: 1,
+                },
+            ],
+            vec![arith_x0(times(&bif), 2), Instruction::Return],
+        ]
+    });
+    // f(20) = (20 + 1) * 2 = 42.
+    let r = assert_jit_matches_interp(&module, fns[0].clone(), 1, &[Term::int(20)], &bif);
+    assert_eq!(r, Term::int(42), "f(20) = (20+1)*2");
+    let r = assert_jit_matches_interp(&module, fns[0].clone(), 1, &[Term::int(0)], &bif);
+    assert_eq!(r, Term::int(2), "f(0) = (0+1)*2");
+}
+
+/// `f(X) -> g(X + 1)`, `g(X) -> h(X * 2)`, `h(X) -> X - 3`. A tail-call CHAIN:
+/// `f` tail-calls `g` which itself tail-calls `h`. `native_callable`'s recursive
+/// tail-edge validation is what lets the whole acyclic chain stay in JIT.
+#[test]
+fn tail_call_chain_f_g_h_stays_in_jit() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, fns) = build_multi_module(
+        &atoms,
+        "tc_chain",
+        &[("f", 1), ("g", 1), ("h", 1)],
+        |entry| {
+            vec![
+                vec![
+                    arith_x0(plus(&bif), 1),
+                    Instruction::CallOnly {
+                        label: entry(1),
+                        arity: 1,
+                    },
+                ],
+                vec![
+                    arith_x0(times(&bif), 2),
+                    Instruction::CallOnly {
+                        label: entry(2),
+                        arity: 1,
+                    },
+                ],
+                vec![arith_x0(minus(&bif), 3), Instruction::Return],
+            ]
+        },
+    );
+    // f(20) = ((20+1)*2) - 3 = 39.
+    let r = assert_jit_matches_interp(&module, fns[0].clone(), 1, &[Term::int(20)], &bif);
+    assert_eq!(r, Term::int(39), "f(20) = ((20+1)*2)-3");
+    // g entered directly still matches (g(3) = (3*2)-3 = 3).
+    let r = assert_jit_matches_interp(&module, fns[1].clone(), 1, &[Term::int(3)], &bif);
+    assert_eq!(r, Term::int(3), "g(3) = (3*2)-3");
+}
+
+/// A function whose one clause RETURNS and whose other clause TAIL-CALLS a
+/// sibling: `f(0) -> 0; f(X) -> g(X)` with `g(X) -> X * 10`. Verifies a native
+/// tail call coexisting with a normal return in the same compiled body, on both
+/// the return path and the tail-call path.
+#[test]
+fn tail_call_with_base_case_return_stays_in_jit() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, fns) = build_multi_module(&atoms, "tc_branch", &[("f", 1), ("g", 1)], |entry| {
+        vec![
+            vec![
+                // is_eq_exact X0, 0 -> if NOT equal, jump to the tail-call label.
+                Instruction::IsEqExact {
+                    fail: Label(100),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(0)),
+                },
+                // X0 == 0: return 0.
+                Instruction::Move {
+                    src: Operand::Literal(Term::int(0)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+                // X0 != 0: tail-call g(X0).
+                Instruction::Label { n: 100 },
+                Instruction::CallOnly {
+                    label: entry(1),
+                    arity: 1,
+                },
+            ],
+            vec![arith_x0(times(&bif), 10), Instruction::Return],
+        ]
+    });
+    // Base-case return path.
+    let r = assert_jit_matches_interp(&module, fns[0].clone(), 1, &[Term::int(0)], &bif);
+    assert_eq!(r, Term::int(0), "f(0) returns 0 (no tail call taken)");
+    // Tail-call path.
+    let r = assert_jit_matches_interp(&module, fns[0].clone(), 1, &[Term::int(7)], &bif);
+    assert_eq!(r, Term::int(70), "f(7) = g(7) = 7*10");
+}
+
+/// A HEAP term (a nested tuple/list) carried as the sole argument through a
+/// tail-call chain `f(T) -> g(T)`, `g(T) -> h(T)`, `h(T) -> T` must come back
+/// bit-identical: the native tail calls run over the SHARED X-register frame, so
+/// the heap root stays live across each call boundary (the GC-root property --
+/// same slot-collected-arena model as the shipped S3d/S3a native calls). The
+/// JIT path must equal the interpreter path AND equal the original term.
+#[test]
+fn heap_term_survives_tail_call_chain() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, fns) = build_multi_module(
+        &atoms,
+        "tc_heap",
+        &[("f", 1), ("g", 1), ("h", 1)],
+        |entry| {
+            vec![
+                vec![Instruction::CallOnly {
+                    label: entry(1),
+                    arity: 1,
+                }],
+                vec![Instruction::CallOnly {
+                    label: entry(2),
+                    arity: 1,
+                }],
+                vec![Instruction::Return],
+            ]
+        },
+    );
+    let heap = Term::tuple(vec![
+        Term::atom_indexed(atoms.intern("held").expect("held")),
+        Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil())),
+    ]);
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        1,
+        std::slice::from_ref(&heap),
+        &bif,
+    );
+    assert_eq!(
+        r, heap,
+        "the heap term must survive the tail-call chain intact"
+    );
+}
+
+/// A SELF-tail loop combined with a general native tail call in the SAME
+/// function: `f(N, Acc) -> if N == 0 -> finish(Acc); else f(N-1, Acc+1)` with
+/// `finish(A) -> A * 2`. The self-`call_only` is the S3b native loop backedge;
+/// the exit-clause `call_only finish` is a native tail call. Both must coexist in
+/// one compiled body.
+#[test]
+fn self_tail_loop_with_general_tail_call_stays_in_jit() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, fns) =
+        build_multi_module(&atoms, "tc_mixed", &[("f", 2), ("finish", 1)], |entry| {
+            vec![
+                vec![
+                    // if N (X0) != 0, jump to the loop body.
+                    Instruction::IsEqExact {
+                        fail: Label(100),
+                        a: Operand::Register(Register::X(0)),
+                        b: Operand::Literal(Term::int(0)),
+                    },
+                    // N == 0: X0 = Acc (X1), then tail-call finish(Acc).
+                    Instruction::Move {
+                        src: Operand::Register(Register::X(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::CallOnly {
+                        label: entry(1),
+                        arity: 1,
+                    },
+                    // Loop body: N = N-1, Acc = Acc+1, self-tail-call f.
+                    Instruction::Label { n: 100 },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: minus(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: Operand::Literal(Term::int(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: plus(&bif),
+                        a: Operand::Register(Register::X(1)),
+                        b: Operand::Literal(Term::int(1)),
+                        dst: Register::X(1),
+                    },
+                    Instruction::CallOnly {
+                        label: entry(0),
+                        arity: 2,
+                    },
+                ],
+                vec![arith_x0(times(&bif), 2), Instruction::Return],
+            ]
+        });
+    // f(5, 0): loops to f(0, 5), then finish(5) = 10.
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(5), Term::int(0)],
+        &bif,
+    );
+    assert_eq!(r, Term::int(10), "f(5,0) loops to Acc=5 then finish(5)=10");
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(0), Term::int(9)],
+        &bif,
+    );
+    assert_eq!(
+        r,
+        Term::int(18),
+        "f(0,9) = finish(9) = 18 (no loop iterations)"
+    );
+}
+
+/// Terminating MUTUAL tail recursion `p(N,Acc) -> q(N-1,Acc+1)` /
+/// `q(N,Acc) -> p(N-1,Acc+1)` (base case `_(0,Acc) -> Acc`). The tail cycle would
+/// native-recurse unbounded and never yield reductions, so the acyclicity guard
+/// REJECTS it: `p` stays interpreter-only (deopt), yet the result still matches
+/// the interpreter. This is the load-bearing "unsound case stays on deopt" pin.
+#[test]
+fn mutual_tail_recursion_stays_on_deopt_but_matches() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let body = |other: &dyn Fn() -> Label| {
+        vec![
+            // if N (X0) != 0, jump to the recursive clause.
+            Instruction::IsEqExact {
+                fail: Label(100),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(0)),
+            },
+            // N == 0: return Acc (X1).
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            // else: N = N-1, Acc = Acc+1, tail-call the OTHER member.
+            Instruction::Label { n: 100 },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: minus(&bif),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: plus(&bif),
+                a: Operand::Register(Register::X(1)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(1),
+            },
+            Instruction::CallOnly {
+                label: other(),
+                arity: 2,
+            },
+        ]
+    };
+    let (module, fns) = build_multi_module(&atoms, "tc_mutual", &[("p", 2), ("q", 2)], |entry| {
+        vec![body(&|| entry(1)), body(&|| entry(0))]
+    });
+    // p(6, 0): 6 alternating steps, each +1 -> Acc = 6.
+    let r = assert_interp_only_and_matches(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(6), Term::int(0)],
+        &bif,
+    );
+    assert_eq!(
+        r,
+        Term::int(6),
+        "p(6,0) = 6 (mutual tail loop, via interpreter)"
+    );
+}
