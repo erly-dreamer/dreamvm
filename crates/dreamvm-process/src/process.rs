@@ -1696,6 +1696,82 @@ pub fn set_scheduler_bind_type(name: &str) -> Option<&'static str> {
     Some(scheduler_bind_order_name(prev))
 }
 
+/// True when a non-`unbound` scheduler bind type is in effect (i.e. `+stbt` /
+/// `+sbt` or `system_flag(scheduler_bind_type, _)` selected an actual spread).
+///
+/// The affinity layer (`dreamvm-sched`) gates real OS pinning on this: when it
+/// returns `false`, scheduler threads stay unpinned and
+/// `system_info(scheduler_bindings)` reads `{unbound, ...}`, byte-identical to a
+/// stock node with no bind type set.
+pub fn scheduler_bind_type_is_set() -> bool {
+    SCHEDULER_BIND_TYPE.load(std::sync::atomic::Ordering::Acquire) != SCHED_BIND_UNBOUND
+}
+
+// ---------------------------------------------------------------------------
+// Scheduler CPU bindings -- the REALIZED per-scheduler logical-CPU assignment
+// behind `erlang:system_info(scheduler_bindings)`.
+//
+// OTP keeps a `scheduler2cpu_map[]` indexed by scheduler number, each entry
+// carrying a `bound_id` (the logical CPU the scheduler thread is actually pinned
+// to, or -1 when unbound). `erts_get_schedulers_binds` walks it and returns a
+// tuple whose element `i` is `make_small(bound_id)` when bound, or the `unbound`
+// atom when not (erl_cpu_topology.c:930). DREAM mirrors that here: a
+// scheduler thread records its ACTUAL pin into slot `scheduler_no - 1` after
+// `core_affinity::set_for_current` succeeds, so the observable reflects real
+// pinning, never a mere intention (the plan/actual split is OTP's
+// `bind_id`/`bound_id`).
+//
+// The cell lives in `dreamvm-process` -- below both `dreamvm-sched` (the
+// writer, at thread start) and `dreamvm-interp` (the reader, in `system_info`)
+// -- so one canonical map backs both, exactly like `scheduler_bind_type` above.
+// Empty (the default) means no scheduler was pinned: the reader falls back to an
+// all-`unbound` tuple sized to the scheduler count, so a node with no bind type
+// set is byte-identical to stock OTP.
+// ---------------------------------------------------------------------------
+
+static SCHEDULER_BINDINGS: std::sync::Mutex<Vec<Option<u32>>> = std::sync::Mutex::new(Vec::new());
+
+/// Record that the scheduler numbered `scheduler_no` (1-based, matching OTP's
+/// scheduler ids) is pinned to logical CPU `core_id`. Grows the map as needed;
+/// slots never explicitly recorded read back as `unbound`.
+///
+/// Called by `dreamvm-sched`'s affinity layer only after the OS pin syscall
+/// (`core_affinity::set_for_current`) reports success, so the map only ever
+/// holds bindings that are genuinely live.
+pub fn record_scheduler_binding(scheduler_no: usize, core_id: u32) {
+    let Some(idx) = scheduler_no.checked_sub(1) else {
+        return;
+    };
+    let mut map = SCHEDULER_BINDINGS
+        .lock()
+        .expect("scheduler-bindings poisoned");
+    if map.len() <= idx {
+        map.resize(idx + 1, None);
+    }
+    map[idx] = Some(core_id);
+}
+
+/// Snapshot the realized scheduler->CPU bindings, indexed 0-based (scheduler 1
+/// at index 0). `Some(core)` = pinned to that logical CPU; `None` (or a slot
+/// past the end) = unbound. Empty means no scheduler was pinned.
+///
+/// The read side for `erlang:system_info(scheduler_bindings)`.
+pub fn scheduler_bindings() -> Vec<Option<u32>> {
+    SCHEDULER_BINDINGS
+        .lock()
+        .expect("scheduler-bindings poisoned")
+        .clone()
+}
+
+/// Clear the realized scheduler bindings (test hygiene: the map is VM-global, so
+/// a test that records pins must reset it to keep sibling tests isolated).
+pub fn clear_scheduler_bindings() {
+    SCHEDULER_BINDINGS
+        .lock()
+        .expect("scheduler-bindings poisoned")
+        .clear();
+}
+
 // ---------------------------------------------------------------------------
 // Time-warp mode -- the VM-global time-warp setting selected by the
 // `+C no_time_warp | single_time_warp | multi_time_warp` emulator flag at boot

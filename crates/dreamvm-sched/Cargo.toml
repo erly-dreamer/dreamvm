@@ -92,6 +92,10 @@ tokio = { workspace = true }
 # dead in production until chunk 5 wires trap_io. Already a workspace dep.
 futures-util = { workspace = true }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
+# #158 `+stbt` / `+sbt`: real OS affinity binding of scheduler threads to logical
+# CPUs (`affinity` module). Leaf external crate -- no layer edge. Safe wrapper
+# over sched_setaffinity / SetThreadAffinityMask; no `unsafe` in DREAM's use.
+core_affinity = "0.8.3"
 
 [dev-dependencies]
 dreamvm-loader = { path = "../dreamvm-loader" }

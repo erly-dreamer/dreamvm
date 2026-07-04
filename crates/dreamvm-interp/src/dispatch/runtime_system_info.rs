@@ -1406,15 +1406,28 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // OTP source: erl_bif_info.c `am_scheduler_bind_type`.
         "scheduler_bind_type" => Some(atom(dreamvm_process::scheduler_bind_type_atom_name())),
 
-        // `scheduler_bindings` -- a tuple with one binding atom per scheduler.
-        // DREAM binds no schedulers, so every entry is `unbound`. The tuple
-        // arity tracks the scheduler count (1 by default).
+        // `scheduler_bindings` -- a tuple with one entry per scheduler: the
+        // logical CPU the scheduler thread is pinned to (a small integer) when a
+        // bind type (`+stbt` / `+sbt`) put it there, or the `unbound` atom
+        // otherwise. Reads the VM-global map the scheduler threads publish as
+        // they pin themselves (`dreamvm-sched`'s affinity layer). The tuple arity
+        // tracks the scheduler count; a scheduler with no realized pin (the
+        // default, or a surplus scheduler past the core count) reads `unbound`.
+        // OTP source: erl_cpu_topology.c `erts_get_schedulers_binds`.
         "scheduler_bindings" => {
             let n = ctx
                 .scheduler_info
                 .map(|s| s.scheduler_count as usize)
-                .unwrap_or(1);
-            Some(tuple(vec![atom("unbound"); n.max(1)]))
+                .unwrap_or(1)
+                .max(1);
+            let bindings = dreamvm_process::scheduler_bindings();
+            let elems = (0..n)
+                .map(|i| match bindings.get(i).copied().flatten() {
+                    Some(core) => Term::from(core as i64),
+                    None => atom("unbound"),
+                })
+                .collect();
+            Some(tuple(elems))
         }
 
         // `compat_rel` -- the OTP compatibility release as an integer (the
@@ -2842,10 +2855,17 @@ mod tests {
         dreamvm_process::set_scheduler_bind_type("unbound");
     }
 
+    // The scheduler-bindings map is a VM-global cell (`dreamvm-process`) shared
+    // with every other test in this binary. The bound/unbound tests below mutate
+    // it, so they serialize on this guard and reset it on exit.
+    static SCHED_BINDINGS_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn scheduler_bindings_is_tuple_of_unbound() {
-        // OTP shape: a tuple with one `unbound` atom per scheduler. DREAM's
-        // test ctx defaults to 1 scheduler -> {unbound}.
+        let _guard = SCHED_BINDINGS_GUARD.lock().unwrap();
+        // OTP shape with no bind type set: a tuple with one `unbound` atom per
+        // scheduler. DREAM's test ctx defaults to 1 scheduler -> {unbound}.
+        dreamvm_process::clear_scheduler_bindings();
         let t = si("scheduler_bindings").expect("scheduler_bindings must be Some");
         let ReprView::Tuple(elems) = t.view() else {
             panic!("scheduler_bindings must be a tuple, got {t:?}");
@@ -2857,6 +2877,27 @@ mod tests {
             };
             assert_eq!(a.atom().as_str(), "unbound");
         }
+    }
+
+    #[test]
+    fn scheduler_bindings_reports_realized_core_ids() {
+        let _guard = SCHED_BINDINGS_GUARD.lock().unwrap();
+        // Once a scheduler thread pins itself (records its realized binding), the
+        // observable reports the logical CPU id as a small integer -- OTP's
+        // `make_small(bound_id)`, not `{unbound}`.
+        dreamvm_process::clear_scheduler_bindings();
+        dreamvm_process::record_scheduler_binding(1, 7);
+        let t = si("scheduler_bindings").expect("scheduler_bindings must be Some");
+        let ReprView::Tuple(elems) = t.view() else {
+            panic!("scheduler_bindings must be a tuple, got {t:?}");
+        };
+        assert_eq!(elems.len(), 1, "test ctx has one scheduler");
+        assert_eq!(
+            elems[0],
+            Term::from(7_i64),
+            "scheduler 1 must report its bound logical CPU id"
+        );
+        dreamvm_process::clear_scheduler_bindings();
     }
 
     #[test]

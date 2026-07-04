@@ -4404,6 +4404,10 @@ fn run_erl_shim_flags_scaled(
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
                 .spawn(move || {
                     let _guard = handle.enter();
+                    // #158: pin this scheduler thread to its assigned logical CPU
+                    // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
+                    // scheduler `i + 2` (the primary is 1). No-op when unbound.
+                    dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
                     loop {
                         if stop_sib.load(Ordering::Relaxed) {
                             return;
@@ -7452,6 +7456,10 @@ async fn drive_scheduler_until_signal(
         .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
         .spawn(move || {
             let _guard = handle.enter();
+            // #158: this thread drives the primary scheduler (scheduler 1). Pin
+            // it to its assigned logical CPU when a bind type (`+stbt` / `+sbt`)
+            // is set; no-op when unbound.
+            dreamvm_sched::affinity::bind_current_scheduler_thread(1);
             // Track whether we have already delivered teardown signals so we
             // call `begin_shutdown_drain` exactly once.
             let mut teardown_started = false;
@@ -7652,6 +7660,10 @@ async fn drive_scheduler_until_signal(
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
                 .spawn(move || {
                     let _guard = handle.enter();
+                    // #158: pin this scheduler thread to its assigned logical CPU
+                    // when a bind type (`+stbt` / `+sbt`) is set. Sibling `i` is
+                    // scheduler `i + 2` (the primary is 1). No-op when unbound.
+                    dreamvm_sched::affinity::bind_current_scheduler_thread(i + 2);
                     loop {
                         if stop_sib.load(Ordering::Relaxed) {
                             return;

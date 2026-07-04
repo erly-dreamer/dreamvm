@@ -42,6 +42,7 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-sched.md`.
 
+pub mod affinity;
 mod break_info;
 pub mod controllers;
 mod environment;
