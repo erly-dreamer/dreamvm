@@ -274,17 +274,63 @@ impl Scheduler {
     }
 
     /// `o` -- port info. A hidden break key (`do_break` accepts it but the menu
-    /// helpstring does not list it): OTP `break.c::port_info` dumps the port
-    /// table. DREAM renders the live port count from the scheduler's port table.
+    /// helpstring does not list it): OTP `break.c::port_info` walks the port
+    /// table and prints one `print_port_info` block per live port
+    /// (`io.c:5134`). DREAM renders the same `=port:` per-port blocks from the
+    /// scheduler's live `PortTable`.
     ///
-    /// DREAM-native: a minimal real dump (the count), not OTP's per-port
-    /// `=port:` blocks -- the port table exposes no per-port snapshot, and the
-    /// load-bearing faithful behaviour is that `o` is ACCEPTED and shows real
-    /// state, not that it is silently rejected as an invalid option. A full
-    /// per-port listing is a follow-up, consistent with the `k`/`d` residuals.
+    /// Faithful DREAM-native subset of OTP's `print_port_info` layout: the
+    /// fields DREAM's port table actually holds -- `=port:<id>`, `Connected`
+    /// (the owner pid), the driver / program name, `OS pid`, `Input` /
+    /// `Output` byte counts, and the opaque `Port Data` slot when set. OTP's
+    /// per-port state-flag dump, task flags, slot index, links/monitors,
+    /// suspended list, and output-queue size have no DREAM analogue (DREAM has
+    /// no ERTS port state-flag word, no `erl_ioq`, and the port table holds no
+    /// link/monitor sets -- those live on the owning process), so they are
+    /// omitted rather than fabricated, the same posture as the `D` (ETS) and
+    /// `d` (distribution) renderers.
+    ///
+    /// `ram_file` / IP-tracer ports (which live in separate backing maps with
+    /// no spawn-`Port` record) render just the `=port:` marker + any port data:
+    /// the port table exposes no owner/byte accessor for them, and emitting the
+    /// marker keeps the enumeration complete (every live port is listed).
     fn render_break_port_info(&self) -> String {
-        let count = self.io.port_table.len();
-        format!("Port count: {count}\n")
+        let table = &self.io.port_table;
+        let mut out = String::new();
+        for id in table.port_erl_ids() {
+            let _ = writeln!(out, "=port:{id}");
+            if let Some(port) = table.get(id.id()) {
+                let _ = writeln!(out, "Connected: {}", port.owner_pid);
+                if let Some(os_pid) = port.os_pid {
+                    let _ = writeln!(out, "OS pid: {os_pid}");
+                }
+                // OTP renders `Port controls external process: <name>` for a
+                // spawn port (`io.c:5178`). DREAM's spawn/fd ports carry the
+                // program / command string in `Port::name`.
+                if !port.name.is_empty() {
+                    let _ = writeln!(out, "Port controls external process: {}", port.name);
+                }
+                let _ = writeln!(
+                    out,
+                    "Input: {}",
+                    port.bytes_in.load(std::sync::atomic::Ordering::Relaxed)
+                );
+                let _ = writeln!(
+                    out,
+                    "Output: {}",
+                    port.bytes_out.load(std::sync::atomic::Ordering::Relaxed)
+                );
+            }
+            // The opaque `port_set_data/2` slot (`Port Data: %T`, `io.c:5192`).
+            // `get_port_data` returns `undefined` for a live port with no data
+            // set; OTP only prints the line when the data is not `undefined`.
+            if let Some(data) = table.get_port_data(id.id())
+                && !matches!(data.view(), dreamvm_term::ReprView::Atom(a) if a.atom().as_str() == "undefined")
+            {
+                let _ = writeln!(out, "Port Data: {data}");
+            }
+        }
+        out
     }
 }
 
@@ -387,15 +433,73 @@ mod tests {
         );
     }
 
-    /// `o` -- port info (hidden key). A fresh node has no ports, so the count is
-    /// 0; the renderer must still produce the real `Port count:` line (the key
-    /// is accepted and shows live state, never rejected as invalid).
+    /// `o` -- port info (hidden key). A fresh node has no ports, so the render
+    /// is empty (matching OTP `port_info`, which walks the table and prints
+    /// nothing when it is empty). The renderer must not panic and must emit no
+    /// stray section markers.
     #[test]
-    fn port_info_renders_live_port_count() {
+    fn port_info_empty_when_no_ports() {
         let out = scheduler().render_break_info(BreakInfoKind::PortInfo);
         assert!(
-            out.contains("Port count:"),
-            "port info must report a live count:\n{out}"
+            out.lines().all(|l| l.starts_with("=port:")
+                || l.starts_with("Connected:")
+                || l.starts_with("OS pid:")
+                || l.starts_with("Port controls")
+                || l.starts_with("Input:")
+                || l.starts_with("Output:")
+                || l.starts_with("Port Data:")),
+            "port info render has unexpected lines:\n{out}"
         );
+        // A fresh scheduler (no ports opened) renders nothing.
+        assert!(
+            out.is_empty(),
+            "a node with no open ports must render an empty port dump:\n{out}"
+        );
+    }
+
+    /// `o` -- port info with a live spawn port. Opening a real `{spawn_executable,
+    /// /bin/cat}` port must produce an OTP-layout `=port:` block carrying the
+    /// live fields DREAM's port table holds: the `Connected` owner pid, the
+    /// program name, and the `Input` / `Output` byte counters. This is the whole
+    /// point of the `o` key -- a faithful per-port dump, not a blank screen.
+    #[test]
+    fn port_info_renders_per_port_block_for_live_spawn_port() {
+        use dreamvm_port::PortConfig;
+
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let _guard = rt.enter();
+        let mut sched = scheduler();
+        // A fresh owner pid on the local node.
+        let owner = erly_symbols::Pid::new(sched.process_table().local_node().clone(), 7, 0, 0);
+        let config = PortConfig {
+            name: "/bin/cat".to_string(),
+            program: "/bin/cat".to_string(),
+            ..Default::default()
+        };
+        let port_id = sched
+            .port_table_mut()
+            .open_port(&config, owner, rt.handle())
+            .expect("open /bin/cat spawn port");
+
+        let out = sched.render_break_info(BreakInfoKind::PortInfo);
+        assert!(
+            out.contains(&format!("=port:{port_id}")),
+            "per-port block missing the =port: marker:\n{out}"
+        );
+        assert!(
+            out.contains("Connected:"),
+            "per-port block must name the connected owner pid:\n{out}"
+        );
+        assert!(
+            out.contains("Port controls external process: /bin/cat"),
+            "per-port block must name the program:\n{out}"
+        );
+        assert!(
+            out.contains("Input:") && out.contains("Output:"),
+            "per-port block must carry the Input/Output byte counters:\n{out}"
+        );
+
+        // Close the port so the reader task tears down cleanly.
+        let _ = sched.port_table_mut().remove_port(port_id.id());
     }
 }
