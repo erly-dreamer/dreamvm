@@ -1702,6 +1702,15 @@ static GSS_WORKER_NAMED_BEAM: &[u8] = include_bytes!("../fixtures/gss_worker_nam
 static GSS_SUP_BEAM: &[u8] = include_bytes!("../fixtures/gss_sup.beam");
 static GSS_COMPOSED_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gss_composed_driver.beam");
 
+// gss_fs2: the LEGACY format_status/2 (arity-2) get_status leg. A gen_server
+// that exports ONLY format_status/2 (not /1), exercising the {false, true}
+// branch of gen:format_status/4 -- Mod:format_status(Opt, [PDict, State]) is
+// invoked and its return spliced into sys:get_status's Misc as '$status'. The
+// callback scrubs a secret key to 'GONE'. gss_fs2_driver drives get_state /
+// replace_state / get_status and self-checks against OTP 29.0.1.
+static GSS_FS2_WORKER_BEAM: &[u8] = include_bytes!("../fixtures/gss_fs2_worker.beam");
+static GSS_FS2_DRIVER_BEAM: &[u8] = include_bytes!("../fixtures/gss_fs2_driver.beam");
+
 // ---------------------------------------------------------------------------
 // OTP behaviour modules from the pinned OTP installation.
 // Source: OTP 29.0.1, stdlib-8.0, kernel-11.0.1.
@@ -2077,6 +2086,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "gss_worker_named" => GSS_WORKER_NAMED_BEAM,
         "gss_sup" => GSS_SUP_BEAM,
         "gss_composed_driver" => GSS_COMPOSED_DRIVER_BEAM,
+        "gss_fs2_worker" => GSS_FS2_WORKER_BEAM,
+        "gss_fs2_driver" => GSS_FS2_DRIVER_BEAM,
         "select_arity_test" => SELECT_ARITY_TEST_BEAM,
         "trim_test" => TRIM_TEST_BEAM,
         "try_catch_test" => TRY_CATCH_TEST_BEAM,
