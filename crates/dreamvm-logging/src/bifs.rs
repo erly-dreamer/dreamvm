@@ -23,7 +23,8 @@
 //!   `dream_log_handler:log/2` to bridge events into `backend::emit`.
 //! - `error_logger:get_format_depth/0`: pure accessor; called by
 //!   `proc_lib:crash_report` in non-OTP-path contexts.
-//! - `error_logger:limit_term/1`: pure accessor; called by `proc_lib` alongside
+//! - `error_logger:limit_term/1`: depth-limits a report term to the configured
+//!   `error_logger_format_depth`; called by `proc_lib` alongside
 //!   `get_format_depth/0`.
 //! - `error_logger:*_report/{1,2}`, `*_msg/{1,2}`, `format/2`,
 //!   `add_report_handler/{1,2}`: legacy SASL shims; called by OTP behaviours
@@ -173,27 +174,336 @@ pub fn bif_dream_internal_emit_log_event_1(log_event: Term) -> Result<Term, Exce
     cost = 1
 )]
 pub fn bif_error_logger_get_format_depth_0() -> Result<Term, Exception> {
-    match crate::backend::format_depth() {
-        Some(depth) => {
-            // OTP clamp: max(10, Depth).
-            Ok(Term::int(depth.max(10)))
-        }
+    match effective_format_depth() {
+        Some(depth) => Ok(Term::int(depth)),
         None => Ok(Term::atom(
             Atom::from_utf8(b"unlimited").expect("static atom"),
         )),
     }
 }
 
-/// `error_logger:limit_term/1` -> `Term` (identity when depth is `unlimited`).
+/// The configured format depth after OTP's `max(10, Depth)` clamp, or `None`
+/// for `unlimited`.
 ///
-/// OTP source: `error_logger.erl:limit_term/1`. When `get_format_depth/0`
-/// returns `unlimited` (the default), this is identity; when an integer depth
-/// is configured, OTP would call `io_lib:limit_term/2`. DREAM returns identity
-/// in all cases: `limit_term` is only a display hint for crash reports and
-/// silently passing a deeper term is safe (reports may be longer, not wrong).
+/// Mirrors `error_logger.erl:get_format_depth/0` exactly:
+///
+/// ```erlang
+/// get_format_depth() ->
+///     case application:get_env(kernel, error_logger_format_depth, unlimited) of
+///         Depth when is_integer(Depth) -> max(10, Depth);
+///         unlimited -> unlimited
+///     end.
+/// ```
+///
+/// The env value is read from [`crate::backend::format_depth`], seeded at boot
+/// from `sys.config`.  See [`bif_error_logger_get_format_depth_0`] for why the
+/// BIF cannot reach `application:get_env` live (the `BifFn` calling convention
+/// carries no ETS / process handle; the live env lives in the `ac_tab` ETS
+/// table reached only from the interp/process layer).
+fn effective_format_depth() -> Option<i64> {
+    // OTP clamp: max(10, Depth). Absent / non-integer env -> unlimited (`None`).
+    crate::backend::format_depth().map(|d| d.max(10))
+}
+
+/// `error_logger:limit_term/1` -> `Term`.
+///
+/// Depth-limits `Term` to the configured `error_logger_format_depth`, replacing
+/// structure below the depth with the atom `'...'` exactly like OTP so a
+/// configured-depth crash report byte-matches C BEAM's truncated output.
+///
+/// OTP source: `error_logger.erl:limit_term/1`:
+///
+/// ```erlang
+/// limit_term(Term) ->
+///     case get_format_depth() of
+///         unlimited -> Term;
+///         D -> io_lib:limit_term(Term, D)
+///     end.
+/// ```
+///
+/// [`limit::limit_term`] is a faithful port of `io_lib:limit_term/2`
+/// (`lib/stdlib/src/io_lib.erl`): the `test_limit` fast-path (return the term
+/// unchanged when nothing needs truncating) plus the `limit` rewrite. When the
+/// depth is `unlimited` (the OTP default) this is identity.
 #[dreamvm_bif_macro::bif(module = "error_logger", name = "limit_term", arity = 1, cost = 1)]
 pub fn bif_error_logger_limit_term_1(term: Term) -> Result<Term, Exception> {
-    Ok(term)
+    match effective_format_depth() {
+        None => Ok(term),
+        Some(depth) => Ok(limit::limit_term(term, depth)),
+    }
+}
+
+/// A faithful port of `io_lib:limit_term/2` and its helpers
+/// (`lib/stdlib/src/io_lib.erl`, OTP 29).
+///
+/// The intent (quoting the OTP source) is "to mimic the depth limitation of
+/// `io_lib:write()` and `io_lib_pretty:print()`. The leaves (`'...'`) should
+/// never be seen when printed with the same depth. Bitstrings are never
+/// truncated."
+///
+/// `limit_term/2` first runs `test_limit` (a cheap walk that throws the moment
+/// truncation would be needed); if nothing needs limiting the original term is
+/// returned untouched, otherwise `limit` rewrites the term with `'...'` leaves.
+/// Porting both arms -- rather than always rewriting -- matters because `limit`
+/// and `test_limit` disagree about maps (`limit` applies one uniform depth to
+/// every association value while `test_limit` decrements per association), so
+/// only the two-phase form reproduces OTP's result for every input.
+mod limit {
+    use dreamvm_term::{ReprView, Term};
+    use erly_symbols::Atom;
+
+    /// The `'...'` truncation leaf.
+    fn dots() -> Term {
+        Term::atom(Atom::from_utf8(b"...").expect("static atom"))
+    }
+
+    /// `io_lib:limit_term(Term, Depth)`.
+    ///
+    /// ```erlang
+    /// limit_term(Term, Depth) when is_integer(Depth), Depth >= -1 ->
+    ///     try test_limit(Term, Depth) of
+    ///         ok -> Term
+    ///     catch
+    ///         throw:limit -> limit(Term, Depth)
+    ///     end.
+    /// ```
+    pub fn limit_term(term: Term, depth: i64) -> Term {
+        if test_limit(&term, depth) {
+            term
+        } else {
+            limit(&term, depth)
+        }
+    }
+
+    /// `limit(Term, D)`. Returns the depth-limited rewrite.
+    fn limit(term: &Term, d: i64) -> Term {
+        if d == 0 {
+            return dots();
+        }
+        match term.view() {
+            // limit([H|T]=L, D)
+            ReprView::Cons(head, tail) => {
+                if d == 1 {
+                    // ['...']
+                    Term::cons(dots(), Term::nil())
+                } else if printable_list(term) {
+                    term.clone()
+                } else {
+                    Term::cons(limit(head, d - 1), limit_tail(tail, d - 1))
+                }
+            }
+            // limit(Term, D) when is_map(Term)
+            ReprView::Map(_) | ReprView::HamtMap(_) => limit_map(term, d),
+            // limit({}=T, _D) -> T ; limit(T, D) when is_tuple(T)
+            ReprView::Tuple(elems) => {
+                if elems.is_empty() {
+                    term.clone()
+                } else if d == 1 {
+                    // {'...'}
+                    Term::tuple(vec![dots()])
+                } else {
+                    let mut out = Vec::with_capacity(elems.len());
+                    out.push(limit(&elems[0], d - 1));
+                    limit_tuple(elems, 1, d - 1, &mut out);
+                    Term::tuple(out)
+                }
+            }
+            // limit(<<_/bitstring>>=Term, D) -> keeps all bytes.
+            // limit(Term, _D) -> Term  (atoms, numbers, pids, nil, ...).
+            _ => term.clone(),
+        }
+    }
+
+    /// `limit_tail(T, D)`.
+    ///
+    /// ```erlang
+    /// limit_tail([], _D) -> [];
+    /// limit_tail(_, 1) -> ['...'];
+    /// limit_tail([H|T], D) -> [limit(H, D-1)|limit_tail(T, D-1)];
+    /// limit_tail(Other, D) -> limit(Other, D-1).
+    /// ```
+    fn limit_tail(tail: &Term, d: i64) -> Term {
+        match tail.view() {
+            ReprView::Nil => Term::nil(),
+            _ if d == 1 => Term::cons(dots(), Term::nil()),
+            ReprView::Cons(head, next) => Term::cons(limit(head, d - 1), limit_tail(next, d - 1)),
+            // Improper tail (non-list, non-nil).
+            _ => limit(tail, d - 1),
+        }
+    }
+
+    /// `limit_tuple(T, I, D)` -- the elements after the first, appended to `out`.
+    ///
+    /// ```erlang
+    /// limit_tuple(T, I, _D) when I > tuple_size(T) -> [];
+    /// limit_tuple(_, _I, 1) -> ['...'];
+    /// limit_tuple(T, I, D) -> [limit(element(I, T), D-1)|limit_tuple(T, I+1, D-1)].
+    /// ```
+    ///
+    /// `i` is the 0-based index of the next element to consider (OTP's 1-based
+    /// `I` starts at 2 for the second element).
+    fn limit_tuple(elems: &[Term], i: usize, d: i64, out: &mut Vec<Term>) {
+        if i >= elems.len() {
+            return;
+        }
+        if d == 1 {
+            out.push(dots());
+            return;
+        }
+        out.push(limit(&elems[i], d - 1));
+        limit_tuple(elems, i + 1, d - 1, out);
+    }
+
+    /// `limit_map(Map, D)`.
+    ///
+    /// ```erlang
+    /// limit_map(Map, D) -> limit_map_body(maps:iterator(Map), D + 1, D, []).
+    /// limit_map_body(_I, 0, _D0, Acc) -> maps:from_list(Acc);
+    /// limit_map_body(I, D, D0, Acc) ->
+    ///     case maps:next(I) of
+    ///         {K, V, NextI} -> limit_map_body(NextI, D-1, D0, [limit_map_assoc(K,V,D0)|Acc]);
+    ///         none -> maps:from_list(Acc)
+    ///     end.
+    /// limit_map_assoc(K, V, D) -> {K, limit(V, D - 1)}.  %% keys kept as-is
+    /// ```
+    ///
+    /// OTP keeps `D + 1` associations (one extra so the printed `,...` shows)
+    /// and applies the same depth `D - 1` to every kept value. `maps:iterator/1`
+    /// on a small (flat) map yields key-sorted order; DREAM's small map stores
+    /// pairs key-sorted (`SortedMap::as_slice`), so the kept prefix matches.
+    fn limit_map(term: &Term, d: i64) -> Term {
+        let pairs = sorted_pairs(term);
+        // D + 1 associations kept (d >= 1 here, so this is >= 2 and non-negative).
+        let keep = (d + 1) as usize;
+        let out: Vec<(Term, Term)> = pairs
+            .iter()
+            .take(keep)
+            .map(|(k, v)| (k.clone(), limit(v, d - 1)))
+            .collect();
+        Term::map_from_pairs(out)
+    }
+
+    /// Map associations in key-sorted order, mirroring `maps:iterator/1` on a
+    /// small (flat) map. Large (HAMT) maps have no ordering guarantee in OTP
+    /// either; sorting is the closest deterministic stand-in.
+    fn sorted_pairs(term: &Term) -> Vec<(Term, Term)> {
+        match term.view() {
+            ReprView::Map(sm) => sm.as_slice().to_vec(),
+            ReprView::HamtMap(hamt) => {
+                let mut v: Vec<(Term, Term)> =
+                    hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                v.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                v
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// `test_limit(Term, D)` -- returns `true` (OTP's `ok`) when the term fits
+    /// within `D` and needs no truncation, `false` (OTP's `throw:limit`) when it
+    /// does.
+    fn test_limit(term: &Term, d: i64) -> bool {
+        if d == 0 {
+            return false;
+        }
+        match term.view() {
+            ReprView::Cons(head, tail) => {
+                if d == 1 {
+                    printable_list(term)
+                } else if printable_list(term) {
+                    true
+                } else {
+                    test_limit(head, d - 1) && test_limit_tail(tail, d - 1)
+                }
+            }
+            ReprView::Map(_) | ReprView::HamtMap(_) => test_limit_map(term, d),
+            ReprView::Tuple(elems) => {
+                if elems.is_empty() {
+                    true
+                } else {
+                    test_limit_tuple(elems, 0, d)
+                }
+            }
+            _ => true,
+        }
+    }
+
+    /// `test_limit_tail(T, D)`.
+    fn test_limit_tail(tail: &Term, d: i64) -> bool {
+        match tail.view() {
+            ReprView::Nil => true,
+            _ if d == 1 => false,
+            ReprView::Cons(head, next) => test_limit(head, d - 1) && test_limit_tail(next, d - 1),
+            _ => test_limit(tail, d - 1),
+        }
+    }
+
+    /// `test_limit_tuple(T, I, Sz, D)`. `i` is 0-based.
+    fn test_limit_tuple(elems: &[Term], i: usize, d: i64) -> bool {
+        if i >= elems.len() {
+            return true;
+        }
+        if d == 1 {
+            return false;
+        }
+        test_limit(&elems[i], d - 1) && test_limit_tuple(elems, i + 1, d - 1)
+    }
+
+    /// `test_limit_map(Map, D)`.
+    ///
+    /// ```erlang
+    /// test_limit_map_body(_I, 0) -> throw(limit);
+    /// test_limit_map_body(I, D) ->
+    ///     case maps:next(I) of
+    ///         {K, V, NextI} -> test_limit_map_assoc(K, V, D), test_limit_map_body(NextI, D-1);
+    ///         none -> ok
+    ///     end.
+    /// test_limit_map_assoc(K, V, D) -> test_limit(K, D-1), test_limit(V, D-1).
+    /// ```
+    fn test_limit_map(term: &Term, d: i64) -> bool {
+        let pairs = sorted_pairs(term);
+        let mut d = d;
+        for (k, v) in &pairs {
+            if d == 0 {
+                return false;
+            }
+            if !test_limit(k, d - 1) || !test_limit(v, d - 1) {
+                return false;
+            }
+            d -= 1;
+        }
+        true
+    }
+
+    /// `printable_latin1_list/1` (the default `+pc latin1` range).
+    ///
+    /// A flat list of printable Latin-1 characters: each element an integer in
+    /// `0x20..=0x7E` or `0xA0..=0xFF`, or one of the escapes `\b \t \n \v \f \r
+    /// \e`. The empty list is printable; any improper tail or non-char element
+    /// makes it non-printable.
+    fn printable_list(term: &Term) -> bool {
+        let mut cur = term.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => return true,
+                ReprView::Cons(head, tail) => {
+                    let ReprView::Int(c) = head.view() else {
+                        return false;
+                    };
+                    if !is_printable_latin1(c) {
+                        return false;
+                    }
+                    cur = tail.clone();
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn is_printable_latin1(c: i64) -> bool {
+        matches!(c, 0x20..=0x7E | 0xA0..=0xFF)
+            || matches!(c, 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x1B)
+    }
 }
 
 /// The node-wide `error_logger` warning-map mode, set from the `+W` emulator
@@ -350,14 +660,16 @@ mod tests {
     }
 
     /// `error_logger:limit_term/1` is identity while the format depth is
-    /// `unlimited`.
+    /// `unlimited` (the OTP default).
     ///
-    /// OTP `error_logger.erl:964-968`: `limit_term/1` returns the term
-    /// unchanged when `get_format_depth/0` is `unlimited`, and only applies
-    /// `io_lib:limit_term/2` truncation when the depth is an integer. With
-    /// DREAM's depth fixed at `unlimited`, `limit_term/1` is always identity.
+    /// OTP `error_logger.erl:limit_term/1`: returns the term unchanged when
+    /// `get_format_depth/0` is `unlimited`, and only applies
+    /// `io_lib:limit_term/2` truncation when the depth is an integer.
     #[test]
     fn limit_term_is_identity_at_unlimited_depth() {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::backend::set_format_depth(None);
+
         // A small atom term: identity must return the same value.
         let input = Term::atom(Atom::from_utf8(b"some_report").expect("static atom"));
         let got = bif_error_logger_limit_term_1_inner(input.clone()).expect("infallible accessor");
@@ -377,6 +689,244 @@ mod tests {
             got_nested, nested,
             "nested term must pass through unchanged"
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // limit_term/1 truncation -- ported io_lib:limit_term/2, differential
+    // fixtures pinned to OTP 29 `mise exec -- erl` output.
+    // -----------------------------------------------------------------------
+
+    fn atom(s: &str) -> Term {
+        Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
+    }
+
+    /// Build a proper list from elements.
+    fn list(elems: Vec<Term>) -> Term {
+        elems
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |acc, e| Term::cons(e, acc))
+    }
+
+    /// Render a term the way OTP's `~p` would for the shapes these fixtures
+    /// exercise (atoms, small ints, tuples, proper lists, latin1 strings, maps
+    /// with atom/int keys). Enough to assert the truncated *structure* matches
+    /// the OTP oracle strings without pulling a full term printer into the test.
+    fn fmt(t: &Term) -> String {
+        match t.view() {
+            ReprView::Int(n) => n.to_string(),
+            ReprView::Atom(a) => {
+                let s = a.atom().as_str();
+                // Unquoted atoms start lowercase and are alnum/_; else quote.
+                let unquoted = s.chars().next().is_some_and(|c| c.is_ascii_lowercase())
+                    && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if unquoted {
+                    s.to_string()
+                } else {
+                    format!("'{s}'")
+                }
+            }
+            ReprView::Tuple(elems) => {
+                let inner: Vec<String> = elems.iter().map(fmt).collect();
+                format!("{{{}}}", inner.join(","))
+            }
+            ReprView::Nil => "[]".to_string(),
+            ReprView::Cons(_, _) => {
+                // Latin1 string? print as "...".
+                if let Some(s) = as_string(t) {
+                    return format!("\"{s}\"");
+                }
+                let (elems, tail) = collect_list(t);
+                let parts: Vec<String> = elems.iter().map(fmt).collect();
+                match tail {
+                    Some(rest) => format!("[{}|{}]", parts.join(","), fmt(&rest)),
+                    None => format!("[{}]", parts.join(",")),
+                }
+            }
+            ReprView::Map(sm) => {
+                let inner: Vec<String> = sm
+                    .as_slice()
+                    .iter()
+                    .map(|(k, v)| format!("{} => {}", fmt(k), fmt(v)))
+                    .collect();
+                format!("#{{{}}}", inner.join(","))
+            }
+            ReprView::HamtMap(hamt) => {
+                let mut pairs: Vec<(Term, Term)> =
+                    hamt.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                let inner: Vec<String> = pairs
+                    .iter()
+                    .map(|(k, v)| format!("{} => {}", fmt(k), fmt(v)))
+                    .collect();
+                format!("#{{{}}}", inner.join(","))
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn as_string(t: &Term) -> Option<String> {
+        let (elems, tail) = collect_list(t);
+        if tail.is_some() || elems.is_empty() {
+            return None;
+        }
+        let mut s = String::new();
+        for e in &elems {
+            match e.view() {
+                ReprView::Int(c @ 0x20..=0x7E) => s.push(c as u8 as char),
+                _ => return None,
+            }
+        }
+        Some(s)
+    }
+
+    fn collect_list(t: &Term) -> (Vec<Term>, Option<Term>) {
+        let mut elems = Vec::new();
+        let mut cur = t.clone();
+        loop {
+            match cur.view() {
+                ReprView::Nil => return (elems, None),
+                ReprView::Cons(h, tl) => {
+                    elems.push(h.clone());
+                    cur = tl.clone();
+                }
+                _ => return (elems, Some(cur.clone())),
+            }
+        }
+    }
+
+    fn limit_at(term: Term, depth: i64) -> Term {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        // effective_format_depth applies max(10, _); pass the depth pre-clamped
+        // so the fixture depth is exactly what limit_term uses.
+        crate::backend::set_format_depth(Some(depth.max(10)));
+        // ...but the fixtures below want the *raw* depth. Drive the ported
+        // routine directly for depths under the OTP floor.
+        super::limit::limit_term(term, depth)
+    }
+
+    /// Nested tuples/lists/maps truncate to `'...'` exactly like OTP 29.
+    ///
+    /// OTP 29 oracle (`io_lib:limit_term(T, 5)`):
+    /// ```text
+    /// {a,{b,{'...'}},[1,'...'],#{k1 => '...'}}
+    /// ```
+    #[test]
+    fn limit_term_truncates_nested_structure_like_otp() {
+        // {a, {b,{c,{d,{e,{f,g}}}}}, [1,2,[3,[4,[5,[6,[7]]]]]], #{k1=>#{k2=>#{k3=>#{k4=>deep}}}}}
+        let deep_tuple = atom("g");
+        let deep_tuple = Term::tuple(vec![atom("f"), deep_tuple]);
+        let deep_tuple = Term::tuple(vec![atom("e"), deep_tuple]);
+        let deep_tuple = Term::tuple(vec![atom("d"), deep_tuple]);
+        let deep_tuple = Term::tuple(vec![atom("c"), deep_tuple]);
+        let deep_tuple = Term::tuple(vec![atom("b"), deep_tuple]);
+
+        let deep_list = list(vec![Term::int(7)]);
+        let deep_list = list(vec![Term::int(6), deep_list]);
+        let deep_list = list(vec![Term::int(5), deep_list]);
+        let deep_list = list(vec![Term::int(4), deep_list]);
+        let deep_list = list(vec![Term::int(3), deep_list]);
+        let deep_list = list(vec![Term::int(1), Term::int(2), deep_list]);
+
+        let inner = Term::map_from_pairs(vec![(atom("k4"), atom("deep"))]);
+        let inner = Term::map_from_pairs(vec![(atom("k3"), inner)]);
+        let inner = Term::map_from_pairs(vec![(atom("k2"), inner)]);
+        let deep_map = Term::map_from_pairs(vec![(atom("k1"), inner)]);
+
+        let t = Term::tuple(vec![atom("a"), deep_tuple, deep_list, deep_map]);
+
+        let got = limit_at(t, 5);
+        assert_eq!(fmt(&got), "{a,{b,{'...'}},[1,'...'],#{k1 => '...'}}");
+    }
+
+    /// Depth 1 collapses a non-empty list to `['...']` and a tuple to `{'...'}`.
+    ///
+    /// OTP 29: `io_lib:limit_term([1,2,3,4], 1)` -> `['...']`;
+    /// `io_lib:limit_term({1,2,3}, 1)` -> `{'...'}`.
+    #[test]
+    fn limit_term_depth_one_collapses_containers() {
+        let got_list = limit_at(list(vec![Term::int(1), Term::int(2), Term::int(3)]), 1);
+        assert_eq!(fmt(&got_list), "['...']");
+
+        let got_tuple = limit_at(Term::tuple(vec![Term::int(1), Term::int(2)]), 1);
+        assert_eq!(fmt(&got_tuple), "{'...'}");
+    }
+
+    /// A printable latin1 string is never truncated by depth.
+    ///
+    /// OTP 29: `io_lib:limit_term("hello world printable", 3)` -> the string
+    /// unchanged.
+    #[test]
+    fn limit_term_keeps_printable_strings_whole() {
+        let s = "hello world printable";
+        let str_term = list(s.bytes().map(|b| Term::int(b as i64)).collect());
+        let got = limit_at(str_term, 3);
+        assert_eq!(fmt(&got), "\"hello world printable\"");
+    }
+
+    /// An improper list within the depth budget survives unchanged.
+    ///
+    /// OTP 29: `io_lib:limit_term([1,2|foo], 5)` -> `[1,2|foo]`.
+    #[test]
+    fn limit_term_preserves_improper_list_within_depth() {
+        let improper = Term::cons(Term::int(1), Term::cons(Term::int(2), atom("foo")));
+        let got = limit_at(improper, 5);
+        assert_eq!(fmt(&got), "[1,2|foo]");
+    }
+
+    /// A map wider than the depth keeps `D + 1` associations in key order.
+    ///
+    /// OTP 29: `io_lib:limit_term(#{1=>a,2=>b,3=>c,4=>d,5=>e,6=>f}, 3)` ->
+    /// `#{1 => a,2 => b,3 => c,4 => d}`.
+    #[test]
+    fn limit_term_truncates_wide_map_by_count() {
+        let m = Term::map_from_pairs(vec![
+            (Term::int(1), atom("a")),
+            (Term::int(2), atom("b")),
+            (Term::int(3), atom("c")),
+            (Term::int(4), atom("d")),
+            (Term::int(5), atom("e")),
+            (Term::int(6), atom("f")),
+        ]);
+        let got = limit_at(m, 3);
+        assert_eq!(fmt(&got), "#{1 => a,2 => b,3 => c,4 => d}");
+    }
+
+    /// `unlimited` depth (`None`) leaves even a deeply nested term untouched.
+    #[test]
+    fn limit_term_bif_identity_when_unlimited() {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::backend::set_format_depth(None);
+        let t = Term::tuple(vec![
+            atom("a"),
+            Term::tuple(vec![atom("b"), Term::tuple(vec![atom("c"), atom("d")])]),
+        ]);
+        let got = bif_error_logger_limit_term_1_inner(t.clone()).expect("infallible accessor");
+        assert_eq!(got, t, "unlimited depth must be identity");
+    }
+
+    /// The BIF applies OTP's `max(10, Depth)` clamp before truncating: a term
+    /// nested 12 deep is truncated at depth 10, not at the raw configured 5.
+    #[test]
+    fn limit_term_bif_applies_min_depth_clamp() {
+        let _g = DEPTH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        crate::backend::set_format_depth(Some(5)); // clamps to 10
+
+        // Build a right-nested tuple 12 levels deep: {x,{x,{x,...{x,leaf}}}}.
+        let mut t = atom("leaf");
+        for _ in 0..12 {
+            t = Term::tuple(vec![atom("x"), t]);
+        }
+        let got = bif_error_logger_limit_term_1_inner(t).expect("infallible accessor");
+        // At depth 10 the innermost levels collapse to {'...'}; a raw depth of 5
+        // would collapse much earlier. Assert truncation happened AND that it
+        // matches the depth-10 oracle rather than depth-5.
+        let s = fmt(&got);
+        assert!(s.contains("'...'"), "expected truncation, got {s}");
+        // OTP 29: io_lib:limit_term({x,{x,...12 deep...,leaf}}, 10) collapses at
+        // the 10th level (depth decrements by 2 per tuple: element slot + tail).
+        let expected = "{x,{x,{x,{x,{x,'...'}}}}}";
+        assert_eq!(s, expected);
     }
 
     fn warning_map_atom() -> String {
