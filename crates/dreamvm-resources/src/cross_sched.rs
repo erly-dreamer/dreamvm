@@ -356,6 +356,56 @@ pub enum CrossSchedSignal {
         module: Term,
     },
 
+    /// A `suspend_process` request routed to the owning scheduler of a
+    /// SIBLING-owned target (`erlang:suspend_process/1,2` /
+    /// `erts_internal:suspend_process/2` at N>1).
+    ///
+    /// The per-suspender suspend COUNT lives on the target's `Process` record
+    /// (`Process::suspenders`), which is only mutable under the target's owning
+    /// scheduler's `&mut`. A suspender on a different scheduler therefore cannot
+    /// apply the suspend itself; it routes this request to the owner, whose drain
+    /// applies `ProcessTable::suspend_target` (incrementing the count, flipping
+    /// the target to `Suspended`) and acks the boolean result back via the shared
+    /// [`Self::IntrospectReply`] reply leg (K-A 5f) so the trapped synchronous
+    /// caller resumes. The `unless_suspending` opt is resolved at the owner
+    /// because the count it consults is owner-side state.
+    ///
+    /// Reuses the introspection request/reply machinery -- the requester traps on
+    /// a `introspect_reply_waiters[req_ref]` slot, the owner routes an
+    /// `IntrospectReply { target: requester, req_ref, result }` home -- rather than
+    /// building a second request/reply primitive. Never enqueued at N=1 / for a
+    /// self-owned target (the BIF applies the suspend against its own table
+    /// directly there).
+    SuspendProcess {
+        /// The process to suspend (owning-scheduler-local).
+        target: Pid,
+        /// The suspender that gets the ack (the trapped caller).
+        requester: Pid,
+        /// Correlates the ack to the requester's trapped suspend BIF.
+        req_ref: Ref,
+        /// `suspend_process/2`'s `unless_suspending` opt: when set, the owner
+        /// acks `false` (no increment) if `requester` is already suspending the
+        /// target, matching OTP's caller-monitor `unless_suspending` check.
+        unless_suspending: bool,
+    },
+
+    /// A `resume_process` request routed to the owning scheduler of a
+    /// SIBLING-owned target (`erlang:resume_process/1` at N>1). The mirror of
+    /// [`Self::SuspendProcess`]: the owner applies `ProcessTable::resume_target`
+    /// (decrementing this suspender's count, re-enqueuing the target when the
+    /// total hits zero) and acks the result -- `true`, or `badarg` when the
+    /// requester holds no suspend on the target (OTP's "no previous suspend or
+    /// dead suspendee") -- back via the shared [`Self::IntrospectReply`] reply
+    /// leg. Never enqueued at N=1 / for a self-owned target.
+    ResumeProcess {
+        /// The process to resume (owning-scheduler-local).
+        target: Pid,
+        /// The resumer that gets the ack (the trapped caller).
+        requester: Pid,
+        /// Correlates the ack to the requester's trapped resume BIF.
+        req_ref: Ref,
+    },
+
     /// A migration *request* (multi-scheduler M1): the thief (idle scheduler)
     /// asks the victim (owning scheduler) to hand off the named process. The
     /// `requester_home` is the thief's `0`-based home index, so the victim knows
@@ -647,7 +697,9 @@ impl CrossSchedSignal {
             | CrossSchedSignal::Wake { target, .. }
             | CrossSchedSignal::IntrospectRequest { target, .. }
             | CrossSchedSignal::IntrospectReply { target, .. }
-            | CrossSchedSignal::CheckProcessCode { target, .. } => target,
+            | CrossSchedSignal::CheckProcessCode { target, .. }
+            | CrossSchedSignal::SuspendProcess { target, .. }
+            | CrossSchedSignal::ResumeProcess { target, .. } => target,
             CrossSchedSignal::MigrateRequest { pid, .. } => pid,
             CrossSchedSignal::Migrate(payload) => payload.0.target_pid(),
         }

@@ -399,10 +399,15 @@ impl BifTable {
         };
         // Verified trapping BIFs registered in the inventory. `dreamvm_dist`'s
         // `connect_node/1` enqueues a `ConnectReq` and traps until the daemon
-        // serve loop resolves the dial (`lifecycle.rs`).
+        // serve loop resolves the dial (`lifecycle.rs`). The `suspend_process` /
+        // `resume_process` BIFs trap on a sibling-owning scheduler's ack when the
+        // target is owned by another scheduler at N>1 (`process.rs`).
         matches!(
             (view.module, view.function, view.arity),
             ("dreamvm_dist", "connect_node", 1)
+                | ("erlang", "suspend_process", 1)
+                | ("erlang", "resume_process", 1)
+                | ("erts_internal", "suspend_process", 2)
         )
     }
 

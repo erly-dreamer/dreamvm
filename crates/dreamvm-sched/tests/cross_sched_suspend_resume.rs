@@ -1,0 +1,505 @@
+//! Cross-scheduler `erlang:suspend_process/1,2` + `resume_process/1` of a
+//! SIBLING-owned target (#218/#123, the K-A 5f request/reply RESUME leg).
+//!
+//! # The gap this guards
+//!
+//! At the N=CPU default a debugger / `dbg` / `int` process homed on scheduler A
+//! suspends a process homed on a SIBLING scheduler B. The per-suspender suspend
+//! COUNT lives on the target's `Process` record (`Process::suspenders`), which is
+//! only mutable under B's owning-scheduler `&mut`. Pre-fix, `suspend_process/1`
+//! looked the target up in A's own per-scheduler table, MISSED the sibling-owned
+//! record, and raised `badarg` (`is_alive` is false for a non-resident pid) --
+//! C BEAM returns `true` and actually suspends the process. A latent correctness
+//! bug in the N=CPU default.
+//!
+//! # The primitive
+//!
+//! Reuses the `process_info` cross-scheduler request/reply machinery (K-A 5f):
+//! the suspender registers a per-`req_ref` reply slot (`introspect_reply_waiters`)
+//! and routes a `CrossSchedSignal::SuspendProcess` / `ResumeProcess` to the
+//! target's home, then TRAPS; the owner applies the suspend / resume against its
+//! own table under its `&mut` (the SAME `ProcessTable::suspend_target` /
+//! `resume_target` the local path uses) and routes a `CrossSchedSignal::
+//! IntrospectReply` back; A's drain fills the slot and the trapped suspender
+//! resumes with the boolean. A dequeue-time skip of `Suspended` targets holds a
+//! suspended sibling off the CPU so it stops progressing until resumed.
+//!
+//! # Why the caller is one long-lived process
+//!
+//! OTP tracks the suspend COUNT per SUSPENDER (a resume only counts against the
+//! process that took the matching suspend). So the suspend and the matching
+//! resume must be issued by the SAME process. The `seq_probe` module is one
+//! process that suspends the sibling, parks in a `receive` checkpoint the test
+//! drives it through with a `go` message, then resumes -- exactly a debugger's
+//! suspend / inspect / resume loop.
+//!
+//! # Why these tests are deterministic
+//!
+//! Real `Scheduler`s built by `SchedulerSet::build_with_home_of_no_steal` over
+//! one shared `Environment`, with an explicit resolver pinning the caller A to
+//! scheduler 0 and the target B to a sibling (steal OFF -> neither migrates).
+//! Driving both schedulers a bounded number of slots settles the request ->
+//! apply -> ack -> resume round-trip with no thread races. The
+//! `cross_sched_process_info_resume.rs` harness shape.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{
+    DreamModule, ExtFunc, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
+};
+use dreamvm_process::{ProcessStatus, SpawnOpts};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet};
+use dreamvm_term::{AtomIndex, Pid as DreamPid, ReprView, Term};
+use erly_symbols::{Atom, Pid as ErlPid};
+
+const SCHED_A: usize = 0;
+const SCHED_B: usize = 1;
+
+/// A module whose 0-arity `spin/0` tail-calls itself forever: a live, RUNNABLE
+/// target that burns reductions every slot it is dispatched. Its
+/// `Process::reductions` climb while it is scheduled and FREEZE while it is
+/// suspended -- the runtime progress observable.
+fn spin_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("xsr_spin_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("spin").expect("intern spin");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::CallOnly {
+            arity: 0,
+            label: Label(1),
+        },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+/// A single-caller module `seq/1` that runs a SEQUENCE of `erlang:<bif>(B)` calls
+/// against the target B (in X0 at entry), parking in a `receive` (any message)
+/// BEFORE each call so the test can drive it one operation at a time and inspect
+/// B between operations. The last call is a tail call whose result (or raise)
+/// becomes the process's exit -- so the final BIF's `true` / `badarg` is
+/// observable as the exit.
+///
+/// Shape (B saved in Y0 across the calls):
+/// ```text
+///   allocate; move X0 -> Y0
+///   <for each op k:>
+///     recv(go)            % LoopRec/RemoveMessage, else Wait
+///     move Y0 -> X0
+///     call_ext[_only last] erlang:<op_k>/1
+/// ```
+fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, AtomIndex) {
+    assert!(!bifs.is_empty(), "seq_probe needs at least one op");
+    let mod_name = atoms
+        .intern(&format!("xsr_seq_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("seq").expect("intern seq");
+    let erlang = atoms.intern("erlang").expect("intern erlang");
+
+    // Label numbering: 1 = entry; per op k (0-based) uses recv-head 10+k*2 and
+    // wait 11+k*2.
+    let recv_head = |k: usize| Label((10 + k * 2) as u32);
+    let wait_lbl = |k: usize| Label((11 + k * 2) as u32);
+
+    let mut instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 1,
+        },
+        // Save B (X0) into Y0 -- it survives the non-tail calls.
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::Y(0),
+        },
+    ];
+
+    let last = bifs.len() - 1;
+    // Pass 1: the op blocks, contiguous. A non-tail `CallExt` falls through to the
+    // NEXT op's recv-head; the final `CallExtOnly` tail-calls out. The paired
+    // `Wait` blocks live at the end (pass 2) so the non-tail fall-through never
+    // re-parks on the same receive.
+    for (k, bif) in bifs.iter().enumerate() {
+        let bif_atom = atoms.intern(bif).expect("intern bif");
+        instructions.push(Instruction::Label { n: recv_head(k).0 });
+        instructions.push(Instruction::LoopRec {
+            fail: wait_lbl(k),
+            dst: Register::X(0),
+        });
+        instructions.push(Instruction::RemoveMessage);
+        // Restore B into X0 for the call.
+        instructions.push(Instruction::Move {
+            src: Operand::Register(Register::Y(0)),
+            dst: Register::X(0),
+        });
+        if k == last {
+            // Tail call: deallocate then call_ext_only; its result is the exit.
+            instructions.push(Instruction::Deallocate { n: 1 });
+            instructions.push(Instruction::CallExtOnly {
+                arity: 1,
+                dest: ExtFunc {
+                    module: erlang.clone(),
+                    function: bif_atom,
+                    arity: 1,
+                },
+            });
+        } else {
+            // Non-tail call: returns here, X0 = result (ignored); falls through to
+            // the next op's recv-head.
+            instructions.push(Instruction::CallExt {
+                arity: 1,
+                dest: ExtFunc {
+                    module: erlang.clone(),
+                    function: bif_atom,
+                    arity: 1,
+                },
+            });
+        }
+    }
+    // Pass 2: the receive Wait blocks, reached only via each `LoopRec`'s fail
+    // jump. A `Wait` parks the process; on a message it retries its recv-head.
+    for k in 0..bifs.len() {
+        instructions.push(Instruction::Label { n: wait_lbl(k).0 });
+        instructions.push(Instruction::Wait {
+            start: recv_head(k),
+        });
+    }
+
+    let mut label_offsets = LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 1,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+fn n_scheds(n: usize) -> (Vec<Scheduler>, Arc<Mutex<HashMap<ErlPid, usize>>>) {
+    let placement: Arc<Mutex<HashMap<ErlPid, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let resolver_placement = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of_no_steal(
+        primary,
+        n,
+        Arc::new(move |pid: &ErlPid| {
+            *resolver_placement
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&0)
+        }),
+    );
+    (set.into_schedulers(), placement)
+}
+
+/// Spawn the `spin/0` loop on scheduler `sched` and drive it a few slots so it is
+/// a live, running target with a non-zero reduction count.
+fn spawn_spin_on(
+    scheds: &mut [Scheduler],
+    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    sched: usize,
+    suffix: &str,
+) -> ErlPid {
+    let (module, func) = spin_module(scheds[sched].atom_table(), suffix);
+    let b = scheds[sched].spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    placement.lock().unwrap().insert(b.clone(), sched);
+    for _ in 0..3 {
+        let _ = scheds[sched].run_one();
+    }
+    b
+}
+
+/// Spawn the `seq/1` caller on scheduler 0 with target B and the op sequence.
+fn spawn_seq_probe(
+    scheds: &mut [Scheduler],
+    placement: &Arc<Mutex<HashMap<ErlPid, usize>>>,
+    suffix: &str,
+    target: &ErlPid,
+    bifs: &[&str],
+) -> ErlPid {
+    let (module, func) = seq_probe(scheds[SCHED_A].atom_table(), suffix, bifs);
+    let a = scheds[SCHED_A].spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![Term::pid(DreamPid::new(target.clone()))],
+        },
+        SpawnOpts::default(),
+    );
+    placement.lock().unwrap().insert(a.clone(), SCHED_A);
+    a
+}
+
+/// Outcome of driving the caller a step: it either exited (with the last BIF's
+/// value or a crash reason), or parked at the next `receive` checkpoint.
+#[derive(Debug)]
+enum Step {
+    Exited(Term),
+    Crashed,
+    Parked,
+}
+
+/// Drive both schedulers until caller A either exits or parks in `receive`.
+/// A generous bounded slot count settles any pending cross-scheduler round-trip.
+fn drive_step(scheds: &mut [Scheduler], a: &ErlPid) -> Step {
+    // Give the round-trip room, then require A to be observably parked
+    // (Waiting) or gone. Poll each slot; return the moment A exits.
+    for _ in 0..400 {
+        match scheds[SCHED_A].run_one() {
+            RunResult::Exited(pid, _, value) if &pid == a => return Step::Exited(value),
+            RunResult::Exception(pid, _) if &pid == a => return Step::Crashed,
+            _ => {}
+        }
+        for sched in scheds.iter_mut().skip(1) {
+            let _ = sched.run_one();
+        }
+        // Parked at a receive checkpoint: Waiting and no pending trap.
+        if let Some(p) = scheds[SCHED_A].process_table().get(a)
+            && p.status == ProcessStatus::Waiting
+        {
+            return Step::Parked;
+        }
+    }
+    panic!("caller A neither exited nor parked within 400 slots");
+}
+
+/// Wake caller A (send it a `go` message) so it advances past its current
+/// `receive` checkpoint.
+fn send_go(scheds: &mut [Scheduler], a: &ErlPid) {
+    let go = Term::atom(Atom::from_utf8(b"go").expect("ascii atom"));
+    scheds[SCHED_A].process_table_mut().deliver_external(a, go);
+}
+
+fn is_atom_named(t: &Term, name: &str) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+fn status_of(sched: &Scheduler, pid: &ErlPid) -> ProcessStatus {
+    sched
+        .process_table()
+        .get(pid)
+        .expect("target still resident")
+        .status
+        .clone()
+}
+
+fn reductions_of(sched: &Scheduler, pid: &ErlPid) -> u64 {
+    sched
+        .process_table()
+        .get(pid)
+        .expect("target still resident")
+        .reductions
+}
+
+/// Headline: A on scheduler 0 suspends B (a spinner) homed on scheduler 1; B
+/// stops progressing (reductions freeze, status Suspended); A resumes B (the SAME
+/// caller); B progresses again. Both BIF calls return `true`.
+#[test]
+fn suspend_then_resume_of_sibling_halts_and_releases() {
+    let (mut scheds, placement) = n_scheds(2);
+    let b = spawn_spin_on(&mut scheds, &placement, SCHED_B, "halt");
+    let a = spawn_seq_probe(
+        &mut scheds,
+        &placement,
+        "halt",
+        &b,
+        &["suspend_process", "resume_process"],
+    );
+
+    // Drive A to its first checkpoint (parked BEFORE the suspend). B is a live
+    // spinner with a non-zero reduction count.
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+    assert!(
+        reductions_of(&scheds[SCHED_B], &b) > 0,
+        "spinner must have run before the suspend"
+    );
+
+    // go #1: A suspends the sibling B, then parks at the next checkpoint.
+    send_go(&mut scheds, &a);
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+
+    // B is now Suspended in its owner's table -- the authoritative "halted"
+    // observable (pre-fix this raised badarg on A instead).
+    assert_eq!(
+        status_of(&scheds[SCHED_B], &b),
+        ProcessStatus::Suspended,
+        "sibling B must be Suspended in its owner's table after a cross-sched suspend"
+    );
+
+    // B does not progress: drive scheduler 1 hard; reductions stay frozen (a
+    // suspended target is skipped at dequeue, never dispatched).
+    let reds_frozen = reductions_of(&scheds[SCHED_B], &b);
+    for _ in 0..50 {
+        let _ = scheds[SCHED_B].run_one();
+    }
+    assert_eq!(
+        reductions_of(&scheds[SCHED_B], &b),
+        reds_frozen,
+        "suspended sibling must NOT progress: reductions advanced while suspended"
+    );
+
+    // go #2: the SAME caller A resumes B; A exits with the resume result `true`.
+    send_go(&mut scheds, &a);
+    match drive_step(&mut scheds, &a) {
+        Step::Exited(v) => assert!(
+            is_atom_named(&v, "true"),
+            "resume_process(SiblingPid) by the suspender must return true, got {v:?}"
+        ),
+        other => panic!("A must exit true after resuming, got {other:?}"),
+    }
+
+    // B is schedulable again and progresses.
+    assert_ne!(
+        status_of(&scheds[SCHED_B], &b),
+        ProcessStatus::Suspended,
+        "sibling B must no longer be Suspended after a cross-sched resume"
+    );
+    let reds_released = reductions_of(&scheds[SCHED_B], &b);
+    for _ in 0..5 {
+        let _ = scheds[SCHED_B].run_one();
+    }
+    assert!(
+        reductions_of(&scheds[SCHED_B], &b) > reds_released,
+        "resumed sibling must progress again: reductions did not advance after resume"
+    );
+}
+
+/// The suspend COUNT is nested: two suspends of a sibling need two resumes. After
+/// the FIRST resume the sibling stays Suspended; the SECOND releases it. All four
+/// ops are by the SAME caller.
+#[test]
+fn nested_sibling_suspend_needs_matching_resumes() {
+    let (mut scheds, placement) = n_scheds(2);
+    let b = spawn_spin_on(&mut scheds, &placement, SCHED_B, "nest");
+    let a = spawn_seq_probe(
+        &mut scheds,
+        &placement,
+        "nest",
+        &b,
+        &[
+            "suspend_process",
+            "suspend_process",
+            "resume_process",
+            "resume_process",
+        ],
+    );
+
+    // Park before op 0.
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+
+    // Two suspends (go #1, go #2) -> Suspended (count 2).
+    send_go(&mut scheds, &a);
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+    send_go(&mut scheds, &a);
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+    assert_eq!(
+        status_of(&scheds[SCHED_B], &b),
+        ProcessStatus::Suspended,
+        "two suspends -> Suspended"
+    );
+
+    // First resume (go #3): count 2 -> 1, still Suspended.
+    send_go(&mut scheds, &a);
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+    assert_eq!(
+        status_of(&scheds[SCHED_B], &b),
+        ProcessStatus::Suspended,
+        "one resume of a doubly-suspended sibling keeps it Suspended (count 2 -> 1)"
+    );
+
+    // Second resume (go #4): count 1 -> 0, released; A exits true.
+    send_go(&mut scheds, &a);
+    match drive_step(&mut scheds, &a) {
+        Step::Exited(v) => assert!(is_atom_named(&v, "true"), "final resume returns true"),
+        other => panic!("A must exit true after the second resume, got {other:?}"),
+    }
+    assert_ne!(
+        status_of(&scheds[SCHED_B], &b),
+        ProcessStatus::Suspended,
+        "second resume releases the sibling (count 1 -> 0)"
+    );
+}
+
+/// `resume_process/1` of a sibling the caller never suspended is `badarg` -- the
+/// owner's `resume_target` returns `None` ("no previous suspend"), acked back and
+/// raised on the caller. A single-op caller that never suspended B crashes.
+#[test]
+fn resume_of_never_suspended_sibling_is_badarg() {
+    let (mut scheds, placement) = n_scheds(2);
+    let b = spawn_spin_on(&mut scheds, &placement, SCHED_B, "nosusp");
+    let a = spawn_seq_probe(&mut scheds, &placement, "nosusp", &b, &["resume_process"]);
+
+    // Park before the resume.
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+    // go: resume a never-suspended sibling -> badarg -> A crashes.
+    send_go(&mut scheds, &a);
+    assert!(
+        matches!(drive_step(&mut scheds, &a), Step::Crashed),
+        "resume of a never-suspended sibling must raise badarg on the caller"
+    );
+    // B was untouched: still a live, schedulable spinner.
+    assert_ne!(
+        status_of(&scheds[SCHED_B], &b),
+        ProcessStatus::Suspended,
+        "a badarg resume must not have suspended B"
+    );
+}
+
+/// The primitive is N-agnostic: at N=4, with A on scheduler 0 and B on scheduler
+/// 3, the suspend routes to home index 3, applies there, and the ack routes back
+/// to 0. Proves the home-index routing is not hardwired to a two-scheduler pair.
+#[test]
+fn suspend_of_sibling_resolves_at_n4() {
+    let (mut scheds, placement) = n_scheds(4);
+    let b = spawn_spin_on(&mut scheds, &placement, 3, "n4");
+    let a = spawn_seq_probe(&mut scheds, &placement, "n4", &b, &["suspend_process"]);
+
+    // Park before the suspend, then fire it; A exits with the suspend result.
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+    send_go(&mut scheds, &a);
+    match drive_step(&mut scheds, &a) {
+        Step::Exited(v) => assert!(
+            is_atom_named(&v, "true"),
+            "N=4 suspend_process(SiblingPid on sched 3) must return true, got {v:?}"
+        ),
+        other => panic!("N=4: A must exit true after suspending, got {other:?}"),
+    }
+    assert_eq!(
+        status_of(&scheds[3], &b),
+        ProcessStatus::Suspended,
+        "N=4: B on scheduler 3 must be Suspended after the cross-sched suspend"
+    );
+}

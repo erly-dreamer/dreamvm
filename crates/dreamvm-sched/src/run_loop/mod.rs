@@ -690,6 +690,24 @@ impl Scheduler {
                     return RunResult::Drained;
                 }
             };
+            // Suspended (`erlang:suspend_process/1,2`): a process suspended AFTER
+            // it was enqueued -- by another process's BIF this or a prior slot,
+            // possibly on a sibling scheduler (the `SuspendProcess` drain applies
+            // `suspend_target` under our `&mut`) -- is popped here but must NOT
+            // run. `dequeue` already removed it from the run queue, so skipping it
+            // holds it off the CPU; `resume_process` re-enqueues it via
+            // `pending_wakeups` once every suspender's count reaches zero. Without
+            // this skip a runnable/spinning target would run its slot and the
+            // yield arm would reset it to `Runnable`, silently undoing the
+            // suspend. OTP holds a suspended process off the run queue via
+            // `ERTS_PSFLG_SUSPENDED`; this is the DREAM analogue at the dequeue
+            // point.
+            if matches!(
+                self.table.get(&candidate).map(|p| &p.status),
+                Some(ProcessStatus::Suspended)
+            ) {
+                continue;
+            }
             if self.pool.get_task_mut(&candidate).is_some() {
                 // Re-borrow now that the existence check passed: the
                 // earlier `if let Some(...)` is the right shape for the

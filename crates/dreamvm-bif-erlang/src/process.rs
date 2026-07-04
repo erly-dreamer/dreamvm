@@ -106,7 +106,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::HashMap;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::{Exception, NativeOutcome};
@@ -8127,6 +8127,97 @@ fn bif_erts_internal_spawn_request_4(
 }
 
 // ---------------------------------------------------------------------------
+// Cross-scheduler suspend / resume of a SIBLING-owned target (K-A 5f)
+// ---------------------------------------------------------------------------
+
+/// How the owner's ack atom maps to a suspend / resume BIF's return value.
+#[derive(Clone, Copy)]
+enum SiblingAckKind {
+    /// The native `erlang:suspend_process/1` / `resume_process/1` paths: `true`
+    /// resolves to the value, `badarg` raises `error:badarg`. (`false` never
+    /// occurs on the /1 paths -- there is no `unless_suspending`.)
+    NativeBoolOrBadarg,
+    /// The `erts_internal:suspend_process/2` path: the ack atom is passed through
+    /// verbatim (`true` / `false` / `badarg`); the OTP `erlang.erl` wrapper maps a
+    /// `badarg` atom to an `error`.
+    AtomPassthrough,
+}
+
+/// Map an owner-side ack atom to a suspend / resume BIF result per `kind`.
+fn map_sibling_ack(ack: &Term, kind: SiblingAckKind) -> Result<Term, Exception> {
+    match kind {
+        SiblingAckKind::AtomPassthrough => Ok(ack.clone()),
+        SiblingAckKind::NativeBoolOrBadarg => {
+            if is_atom_named(ack, "badarg") {
+                Err(Exception::badarg_no_interner())
+            } else {
+                Ok(ack.clone())
+            }
+        }
+    }
+}
+
+/// Route a cross-scheduler suspend / resume request to a sibling-owned target's
+/// owning scheduler and trap the caller on the owner's ack (the K-A 5f reply
+/// leg), reusing the introspection request/reply machinery rather than building a
+/// second primitive.
+///
+/// Registers a reply slot on the caller keyed by a fresh `req_ref` (the same
+/// `introspect_reply_waiters` registry the sibling `process_info` path uses),
+/// routes the signal `make_signal(req_ref)` produces, and returns a
+/// `NativeOutcome::Trap` whose future resolves once the owner's
+/// `CrossSchedSignal::IntrospectReply` fills that slot -- mapped through
+/// [`map_sibling_ack`]. Returns `None` (drop the slot, let the caller fall back
+/// to badarg) when the caller is not resident or routing fails.
+fn trap_on_sibling_suspend_ack(
+    caller: &Pid,
+    table: &mut ProcessTable,
+    kind: SiblingAckKind,
+    make_signal: impl FnOnce(Ref) -> CrossSchedSignal,
+) -> Option<NativeOutcome> {
+    let req_ref = Ref::new(fresh_ref());
+    let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+
+    // The caller is mid-dispatch, so it is resident on this scheduler; register
+    // the reply slot on it before routing.
+    match table.get_mut(caller.inner()) {
+        Some(proc) => {
+            proc.introspect_reply_waiters
+                .insert(req_ref.inner().clone(), Arc::clone(&slot));
+        }
+        None => return None,
+    }
+
+    if !table.try_route_cross_sched(make_signal(req_ref.clone())) {
+        // No outbox / raced away: drop the slot and fall back.
+        if let Some(proc) = table.get_mut(caller.inner()) {
+            proc.introspect_reply_waiters.remove(req_ref.inner());
+        }
+        return None;
+    }
+
+    // Poll the reply slot each `resume_completed_traps` pass (the owner's
+    // `IntrospectReply` drain fills it and wakes us). Same shape as the sibling
+    // `process_info` trap; only the ack-atom mapping differs.
+    let fut: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
+    > = Box::pin(async move {
+        std::future::poll_fn(move |_cx| {
+            match slot
+                .lock()
+                .expect("sibling suspend ack slot poisoned")
+                .take()
+            {
+                Some(ack) => std::task::Poll::Ready(map_sibling_ack(&ack, kind)),
+                None => std::task::Poll::Pending,
+            }
+        })
+        .await
+    });
+    Some(NativeOutcome::Trap(fut))
+}
+
+// ---------------------------------------------------------------------------
 // erlang:suspend_process/1 and erlang:resume_process/1
 // ---------------------------------------------------------------------------
 
@@ -8166,7 +8257,7 @@ fn bif_suspend_process_1(
     caller: &Pid,
     pid_term: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let target_erl = match pid_term.view() {
         ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
@@ -8176,14 +8267,42 @@ fn bif_suspend_process_1(
     if &target_erl == caller.inner() {
         return Err(Exception::badarg_no_interner());
     }
-    // Target must be alive.
+
+    // SIBLING-owned target (N>1): the suspend count lives on the target's owning
+    // scheduler, so route a `SuspendProcess` request there and trap on the ack.
+    // `suspend_process/1` is the synchronous default (OTP's Erlang wrapper waits
+    // on the reply ref), so we always trap. A routing failure / raced-away target
+    // surfaces as badarg (the sync default's noproc).
+    if !table.home_is_local(&target_erl) {
+        if !table.is_alive_observed(&target_erl) {
+            return Err(Exception::badarg_no_interner());
+        }
+        let requester = caller.clone();
+        let target = target_erl;
+        return match trap_on_sibling_suspend_ack(
+            caller,
+            table,
+            SiblingAckKind::NativeBoolOrBadarg,
+            move |req_ref| CrossSchedSignal::SuspendProcess {
+                target: Pid::new(target),
+                requester,
+                req_ref,
+                unless_suspending: false,
+            },
+        ) {
+            Some(outcome) => Ok(outcome),
+            None => Err(Exception::badarg_no_interner()),
+        };
+    }
+
+    // LOCAL target (N=1, or a co-homed sibling): apply against our own table.
     if !table.is_alive(&target_erl) {
         return Err(Exception::badarg_no_interner());
     }
     // Increment the caller's nested suspend count on the target; the table
     // transitions the target to `Suspended` on the 0 -> 1 edge.
     table.suspend_target(caller.inner(), &target_erl);
-    Ok(cached_atom!("true"))
+    Ok(NativeOutcome::Return(cached_atom!("true")))
 }
 
 /// `erlang:resume_process(Pid) -> true`
@@ -8215,7 +8334,7 @@ fn bif_resume_process_1(
     caller: &Pid,
     pid_term: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let target_erl = match pid_term.view() {
         ReprView::Pid(p) => p.inner().clone(),
         _ => return Err(Exception::badarg_no_interner()),
@@ -8224,12 +8343,36 @@ fn bif_resume_process_1(
     if &target_erl == caller.inner() {
         return Err(Exception::badarg_no_interner());
     }
-    // Decrement the caller's own count on the target. `None` means the caller
-    // is not currently suspending the target -- OTP's "no previous suspend or
-    // dead suspendee" badarg. This also covers a dead target (no entry) and a
-    // never-suspended live target.
+
+    // SIBLING-owned target (N>1): route a `ResumeProcess` to the owner (where the
+    // suspend count lives) and trap on the ack. No liveness pre-gate: the owner's
+    // `resume_target` returns `None` -- our `badarg` -- for both an absent target
+    // and a live-but-never-suspended one, exactly as the local arm does. A routing
+    // failure (target raced away) is likewise badarg.
+    if !table.home_is_local(&target_erl) {
+        let requester = caller.clone();
+        let target = target_erl;
+        return match trap_on_sibling_suspend_ack(
+            caller,
+            table,
+            SiblingAckKind::NativeBoolOrBadarg,
+            move |req_ref| CrossSchedSignal::ResumeProcess {
+                target: Pid::new(target),
+                requester,
+                req_ref,
+            },
+        ) {
+            Some(outcome) => Ok(outcome),
+            None => Err(Exception::badarg_no_interner()),
+        };
+    }
+
+    // LOCAL target: decrement the caller's own count on the target. `None` means
+    // the caller is not currently suspending the target -- OTP's "no previous
+    // suspend or dead suspendee" badarg. This also covers a dead target (no entry)
+    // and a never-suspended live target.
     match table.resume_target(caller.inner(), &target_erl) {
-        Some(_total) => Ok(cached_atom!("true")),
+        Some(_total) => Ok(NativeOutcome::Return(cached_atom!("true"))),
         None => Err(Exception::badarg_no_interner()),
     }
 }
@@ -9545,34 +9688,79 @@ fn bif_erts_internal_suspend_process_2(
     pid_term: Term,
     opts_term: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
+) -> Result<NativeOutcome, Exception> {
     let target_erl = match pid_term.view() {
         ReprView::Pid(p) => p.inner().clone(),
-        _ => return Ok(cached_atom!("badarg")),
+        _ => return Ok(NativeOutcome::Return(cached_atom!("badarg"))),
     };
 
     // OTP: self-suspend raises badarg (caller would block forever).
     if &target_erl == caller.inner() {
-        return Ok(cached_atom!("badarg"));
+        return Ok(NativeOutcome::Return(cached_atom!("badarg")));
     }
 
     let opts = match parse_suspend_process_opts(&opts_term) {
         Ok(o) => o,
         Err(reason) => {
-            return Ok(Term::atom(
+            return Ok(NativeOutcome::Return(Term::atom(
                 erly_symbols::Atom::from_utf8(reason.as_bytes()).expect("reason atom"),
-            ));
+            )));
         }
     };
 
-    // `asynchronous` is honoured: DREAM is synchronous within a scheduler slot,
-    // so the suspend takes effect immediately. The option only relaxes OTP's
-    // "must have taken effect before return" guarantee, which a synchronous
-    // apply satisfies trivially; no `not_supported` escalation.
+    // SIBLING-owned target (N>1): the suspend count lives on the owning
+    // scheduler, so the `unless_suspending` check and the increment both happen
+    // there.
+    //
+    // - `asynchronous`: route best-effort and return `true` immediately -- OTP's
+    //   async contract is "need not have taken effect before return", and OTP
+    //   returns `true` even for a since-dead target (its `noproc` leaves `res`
+    //   at `true`). The owner still honours `unless_suspending` for the actual
+    //   suspend; the ack it routes back finds no reply slot and drops harmlessly.
+    //   (Micro-divergence: `{asynchronous} ++ [unless_suspending]` on a target the
+    //   caller already suspends returns `true` here vs OTP's `false` -- OTP reads
+    //   its caller-local monitor, DREAM's count is owner-side. Debugger-only, and
+    //   the state stays correct because the owner still declines the double
+    //   increment.)
+    // - synchronous (default): trap on the owner's ack (`true` / `false` /
+    //   `badarg`), passed through to the `erlang.erl` wrapper.
+    if !table.home_is_local(&target_erl) {
+        let requester = caller.clone();
+        let target = target_erl;
+        let unless_suspending = opts.unless_suspending;
+        if opts.asynchronous {
+            let _ = table.try_route_cross_sched(CrossSchedSignal::SuspendProcess {
+                target: Pid::new(target),
+                requester,
+                req_ref: Ref::new(fresh_ref()),
+                unless_suspending,
+            });
+            return Ok(NativeOutcome::Return(cached_atom!("true")));
+        }
+        return match trap_on_sibling_suspend_ack(
+            caller,
+            table,
+            SiblingAckKind::AtomPassthrough,
+            move |req_ref| CrossSchedSignal::SuspendProcess {
+                target: Pid::new(target),
+                requester,
+                req_ref,
+                unless_suspending,
+            },
+        ) {
+            Some(outcome) => Ok(outcome),
+            // Routing failed / raced away: badarg atom (the wrapper maps it to an
+            // error), matching OTP's sync noproc.
+            None => Ok(NativeOutcome::Return(cached_atom!("badarg"))),
+        };
+    }
+
+    // LOCAL target: apply against our own table (byte-identical to the pre-N>1
+    // path). `asynchronous` is satisfied trivially by the synchronous apply.
     let _ = opts.asynchronous;
 
     if !table.is_alive(&target_erl) {
-        return Ok(cached_atom!("badarg"));
+        return Ok(NativeOutcome::Return(cached_atom!("badarg")));
     }
 
     // `unless_suspending` checks whether *this caller* is already suspending
@@ -9585,13 +9773,13 @@ fn bif_erts_internal_suspend_process_2(
             .unwrap_or(false)
     {
         // Already suspending: do not increment; return false.
-        return Ok(cached_atom!("false"));
+        return Ok(NativeOutcome::Return(cached_atom!("false")));
     }
 
     // Increment the caller's nested count on the target; the table transitions
     // the target to `Suspended` on the 0 -> 1 total edge.
     table.suspend_target(caller.inner(), &target_erl);
-    Ok(cached_atom!("true"))
+    Ok(NativeOutcome::Return(cached_atom!("true")))
 }
 
 // ---------------------------------------------------------------------------
@@ -9988,6 +10176,17 @@ mod tests {
     fn make_pid() -> Pid {
         let pid_gen = PidGenerator::local();
         Pid::new(pid_gen.next())
+    }
+
+    /// Unwrap a synchronously-returned `NativeOutcome::Return` value. The local
+    /// (self-owned target) suspend / resume paths never trap, so their inner-BIF
+    /// results are always `Return`; a `Trap` here is a bug in the test's setup
+    /// (an accidental sibling-owned target).
+    fn ret(outcome: NativeOutcome) -> Term {
+        match outcome {
+            NativeOutcome::Return(t) => t,
+            other => panic!("expected NativeOutcome::Return, got {other:?}"),
+        }
     }
 
     fn atom_term(table: &Arc<AtomTable>, s: &str) -> Term {
@@ -16123,13 +16322,13 @@ mod tests {
         let caller = Pid::new(caller_erl);
         let target_term = Term::pid(Pid::new(target_erl.clone()));
 
-        let result = bif_erts_internal_suspend_process_2_inner(
+        let result = ret(bif_erts_internal_suspend_process_2_inner(
             &caller,
             target_term,
             Term::nil(), // []
             &mut pt,
         )
-        .expect("must not raise");
+        .expect("must not raise"));
         assert_eq!(result, cached_atom!("true"), "must return true");
         assert_eq!(
             pt.get(&target_erl).unwrap().status,
@@ -16150,8 +16349,11 @@ mod tests {
         let opt_unless = cached_atom!("unless_suspending");
         let opts = Term::cons(opt_unless, Term::nil());
 
-        let result = bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
-            .expect("must not raise");
+        let result =
+            ret(
+                bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
+                    .expect("must not raise"),
+            );
         assert_eq!(result, cached_atom!("true"));
         assert_eq!(
             pt.get(&target_erl).unwrap().status,
@@ -16179,8 +16381,11 @@ mod tests {
         let opt_unless = cached_atom!("unless_suspending");
         let opts = Term::cons(opt_unless, Term::nil());
 
-        let result = bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
-            .expect("must not raise");
+        let result =
+            ret(
+                bif_erts_internal_suspend_process_2_inner(&caller, target_term, opts, &mut pt)
+                    .expect("must not raise"),
+            );
         assert_eq!(
             result,
             cached_atom!("false"),
@@ -16203,9 +16408,13 @@ mod tests {
         let caller = Pid::new(caller_erl.clone());
         let self_term = Term::pid(Pid::new(caller_erl));
 
-        let result =
-            bif_erts_internal_suspend_process_2_inner(&caller, self_term, Term::nil(), &mut pt)
-                .expect("must not raise");
+        let result = ret(bif_erts_internal_suspend_process_2_inner(
+            &caller,
+            self_term,
+            Term::nil(),
+            &mut pt,
+        )
+        .expect("must not raise"));
         assert!(
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "badarg"),
             "self-suspend must return badarg atom, got {result:?}"

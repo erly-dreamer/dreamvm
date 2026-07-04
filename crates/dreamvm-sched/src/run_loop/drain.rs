@@ -1321,6 +1321,71 @@ impl Scheduler {
                 }
             }
 
+            // Cross-scheduler `suspend_process` (K-A 5f): a suspender on another
+            // scheduler routed a suspend of `target`, which we own. The
+            // per-suspender suspend count lives on our `Process` record, so we
+            // apply it here under our `&mut` -- exactly the mutation the local
+            // suspend BIF does against its own table -- and ack the boolean result
+            // to the trapped requester via the shared `IntrospectReply` reply leg.
+            //
+            // `unless_suspending` is resolved HERE (the count it consults is our
+            // state): ack `false` without incrementing when the requester already
+            // suspends the target. A dead / raced-away target acks `badarg` (the
+            // sync default's noproc; an async caller has already returned `true`
+            // on its own scheduler, and its missing reply slot drops the ack
+            // harmlessly).
+            CrossSchedSignal::SuspendProcess {
+                target,
+                requester,
+                req_ref,
+                unless_suspending,
+            } => {
+                let atom =
+                    |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
+                let key = target.into_inner();
+                let result = if !self.table.is_alive(&key) {
+                    atom(b"badarg")
+                } else if unless_suspending
+                    && self
+                        .table
+                        .get(&key)
+                        .map(|p| p.is_suspended_by(requester.inner()))
+                        .unwrap_or(false)
+                {
+                    atom(b"false")
+                } else {
+                    // Increment the requester's nested count on the target; the
+                    // table flips it to `Suspended` on the 0 -> 1 total edge. The
+                    // origin half (`requester.suspending`) is a no-op here -- the
+                    // requester is not resident on this scheduler -- which is
+                    // correct: its home tracks the origin side.
+                    self.table.suspend_target(requester.inner(), &key);
+                    atom(b"true")
+                };
+                self.route_introspect_reply_back(&requester, &req_ref, result);
+            }
+
+            // Cross-scheduler `resume_process` (K-A 5f): the mirror of
+            // `SuspendProcess`. Decrement the requester's count on `target`
+            // (re-enqueuing it when the total hits zero); ack `true`, or `badarg`
+            // when the requester holds no suspend on it (OTP's "no previous suspend
+            // or dead suspendee" -- `resume_target` returns `None` for an absent
+            // target or a never-suspended one).
+            CrossSchedSignal::ResumeProcess {
+                target,
+                requester,
+                req_ref,
+            } => {
+                let atom =
+                    |s: &[u8]| Term::atom(erly_symbols::Atom::from_utf8(s).expect("ASCII atom"));
+                let key = target.into_inner();
+                let result = match self.table.resume_target(requester.inner(), &key) {
+                    Some(_) => atom(b"true"),
+                    None => atom(b"badarg"),
+                };
+                self.route_introspect_reply_back(&requester, &req_ref, result);
+            }
+
             // Multi-scheduler M1: a migration REQUEST. The thief asked this
             // (victim) scheduler to hand off `pid`. We are at a slot boundary
             // under our own `&mut`, so this is the lawful point to remove the
