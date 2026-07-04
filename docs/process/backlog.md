@@ -246,14 +246,16 @@ The OpenSSL-backed OTP 29 crypto/`public_key` surface -- COMMITTED v0.7 work, no
 fix-on-trigger. These are honest `notsup` today where a standard OTP 29 build
 SUCCEEDS. (Part of the NIF crypto surface -- see the `[NIF]` completeness item.)
 
-- **[Crypto/TLS]** OCSP stapling (single-tenant): `[tls] stapling=true` + `{stapling,...}` parse; requested -> warn-once + proceed. Impl path (rustls): custom `ResolvesServerCert` attaching cached `OcspResponse` DER per `CertifiedKey`, background AIA-fetch before `nextUpdate`, `with_cert_resolver`, client-side via custom `ServerCertVerifier`, wire `TlsConfig::stapling`.
-- **[Crypto]** Password-hashing strategy (Crypto cluster).
-- **[Crypto/PKI]** `public_key` `'Certificate'`/`'OTPCertificate'` re-encode: `der_encode`/`pem_encode`/`sign` land byte-exact for RSA/EC/SPKI; re-encode raises honest `notsup` (decode side lossily renders validity times + extension values -- needs a non-lossy cert decoder first).
-- **[Crypto/PKI]** `pkix_path_validation/3` leaf: covers RSA+ECDSA+Ed25519; residual loud `notsup` for DSS/ed448/Ed25519ph/ML-DSA leaf sig algs (need prehash/PQC backends) + RSASSA-PSS with distinct MGF1 md (`rsa` crate ties MGF1 to signing digest).
-- **[Crypto]** ECDSA exotic-curve backend gap (real backend gap, not class bug): P-256/384/521 correct; Koblitz/brainpool/binary families (secp256k1, brainpoolP*, sect*/c2*) raise honest `error:notsup`. `unwired_ecdsa_curve_error` already classifies; `k256` backs secp256k1.
-- **[Crypto/PKI]** PKCS#8 der_decode residuals: legacy PBES1/DES-EDE3/AES-192 honest-`notsup`; SPKI deep-decode covers RSA+EC, residual DSA/ML-DSA/ML-KEM/SLH-DSA raise `notsup`.
-- **[Crypto/PKI]** PKCS#12 (`.p12`/`.pfx`) cert-bundle loading (#75).
-- **[Crypto]** RSA-PSS gaps (`dreamvm-bif-crypto`): distinct `{rsa_mgf1_md,X}` where X != signing digest -> `notsup`; a true RFC-8017 MAX-salt (`-2`) verifier. Doc'd in the crypto scope doc.
+Landed: secp256k1 ECDSA/ECDH, RSA-PSS distinct-MGF1 + max-salt, RC4, the legacy
+block ciphers (DES/3DES-CFB/Blowfish/RC2/SM4), PBES2 AES-192/DES-EDE3 PKCS#8
+decrypt, AES-CBC/CFB/OFB unaligned-input parity. (scrypt + PKCS#12 =
+parity-by-absence: OTP 29's `crypto`/`public_key` export neither.) Residual:
+
+- **[Crypto/TLS]** OCSP stapling (single-tenant): `[tls] stapling=true` + `{stapling,...}` parse; requested -> warn-once + proceed. Impl path (rustls): custom `ResolvesServerCert` attaching cached `OcspResponse` DER per `CertifiedKey`, background AIA-fetch before `nextUpdate`, `with_cert_resolver`, client-side via custom `ServerCertVerifier`, wire `TlsConfig::stapling`. (Lives in `tls.rs`.)
+- **[Crypto/PKI]** `public_key` `'Certificate'`/`'OTPCertificate'` re-encode: `der_encode`/`pem_encode`/`sign` land byte-exact for RSA/EC/SPKI; re-encode raises honest `notsup` (decode side lossily renders validity times + extension values -- needs a non-lossy cert decoder first). Substantial; deliberate lane.
+- **[Crypto/PKI]** PKCS#8 der_decode residuals: legacy PBES1 honest-`notsup`; SPKI deep-decode residual DSA/ML-DSA/ML-KEM/SLH-DSA (PQC = backend-limited, below).
+- **[Crypto]** BACKEND-LIMITED exotic tail (only OpenSSL / an immature-or-security-risky pure-Rust crate closes these; NONE exercised by standard OTP/Elixir/Phoenix code -- the C-backend-vs-documented-residual call is an OPEN DECISION): brainpool + binary (sect*/c2*) EC curves, ed448/Ed25519ph, DSS, and the PQC sig algs (ML-DSA/ML-KEM/SLH-DSA) in `pkix_path_validation` leaves. secp256k1 is wired (`k256`).
+- **[Crypto]** `crypto_update` cross-call mid-block buffering (block modes): OpenSSL buffers a sub-block remainder across updates; DREAM drops it. `crypto_one_time` (dominant path) is exact. No consumer splits a cipher stream mid-block; documented.
 
 ## v0.7 other OTP-parity gaps reclaimed from CONTINGENT (no-surprises)
 
@@ -264,23 +266,22 @@ C-FFI ADR (ADR 0009); native-record `put_record` is an XL `Repr::NativeRecord`.
 
 Networking / distribution (OTP 29 esock is default-on; OTP ships ssh) -- `[Network]`:
 
-- **[Network/TLS]** `socket`/`prim_socket`/`net` NIF host: DREAM loads the real `socket.beam`/`prim_socket.beam` whose `nif_*` bodies hit `nif_error(notsup)` (degrading like an esock-disabled OTP build; `gen_tcp`/`gen_udp` with `{inet_backend, socket}` work via shadowing BIFs). Build a real `socket_nif` host for the `socket:*`/`net:*` API directly (`dream_socket_module_diff.rs`).
 - **[SSH]** `:ssh` + `:ssh_sftp` (OTP ships them). Open residual: the ssh reader-starvation blocker (`probe/ssh-handshake-blockers`).
-- **[Network/TLS]** SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen` with an honest error today; wire the tokio/rustls boundary into the Erlang fun.
+- **[Network/TLS]** SNI server-side `{sni_fun, F}` callback -- the mutual-exclusion error shape is fixed; the dynamic callback stays an honest error, BLOCKED on the native-async-callback-into-BEAM substrate (pause at ClientHello via rustls `LazyConfigAcceptor` -> apply the Erlang fun -> resume). Unblocks when that substrate lands (a convergent primitive -- also socket `select`/`nowait`, `verify_fun`-across-trap, `erl_tracer`).
+- **[Dist]** Real OTP epmd-less parity: `-epmd_module Mod` + `net_kernel:epmd_module/0` (the module supplies `register_node/3` + `port_please/3` so ports resolve with no epmd daemon). DREAM's `ERL_DIST_PORT` is an ADDITIVE extension, not this. Plus a CLEANUP: sweep the fabricated OTP citations a prior task left (`start_protos_no_epmd/1` does not exist; OTP 29 has no `ERL_DIST_PORT` env) in `dreamvm-distribution`/`-node`/`-config`.
 
-Native records (OTP 29 compiles native records; a module using them breaks in DREAM):
+Native records (interp path + all opcodes 186-191 + `is_record/1,2,3` landed; JIT deopts record fns):
 
-- **[Opcode]** `put_record/6` (opcode 189, OTP-29 native records): stub loads clean, stale call raises `error:{badrecord,Id}`. **Engineering-decision flag:** full impl is XL (`Repr::NativeRecord` + GC integration + per-VM `ErtsRecordEntry` table + module-load registration). `docs/process/coverage-status.md`.
-- **[Term]** Native-record "always false" site inventory: the stance is encoded in 4 sites that flip together with `put_record` -- `erlang:is_record/1,2,3` (`type_tests.rs`) + the `is_any_native_record`/`is_native_record`/`get_record_elements`/`is_record_accessible` opcode arms (`dreamvm-interp`).
+- **[Term]** Residuals only: cross-MODULE external records (a `{Module,Name}` id in a different loaded module raises `badrecord`; same-module `#?MODULE:Name{}` works), `term_to_binary` `RECORD_EXT` ETF encoding (honest `UnsupportedTermShape` today), OTP-wire-faithful `phash2` of a record, and JIT lowering of the record opcodes (perf follow-on).
 
 Stdlib / output fidelity (OTP succeeds; DREAM notsup/badarg or wrong output) -- `[Stdlib]`:
 
 - **[Stdlib]** `re:` exotic-PCRE2 residue (engine is `fancy-regex`): PCRE2 recursion / DEFINE subroutines, `\R`/`\X`, possessive-quantifier edge cases, and PCRE2-only compile options (`dupnames`/`dollar_endonly`/`bsr_*`/`ucp`, accepted-and-discarded). None exercised by OTP stdlib / Elixir / Phoenix. **Engineering-decision flag:** close with a fresh C-FFI/libpcre2 ADR (ADR 0009). See `dreamvm-bif-erlang.md`.
 - **[Stdlib]** `re` `{newline, cr|any}`: `lf`/`anycrlf`/`crlf` implemented; the `crlf` strictness residual (bare `\r`/`\n` still anchor, `.` excludes both) + `cr`/`any` are honest `notsup`. Needs a different engine or a full pattern-rewrite pass (same libpcre2 ADR).
-- **[jiffy]** DREAM has only `jiffy:encode/1`+`decode/1`; land the arity-2 option matrix (`return_maps`/`uescape`/`pretty`/`force_utf8`/`use_nil`/`dedupe_keys`/`copy_strings`/`escape_forward_slashes`/`return_trailer`) + the documented divergences (EJSON-tuple decode default, lenient integer-key/improper-list/bigint encode, `invalid_json` vs `invalid_literal`).
+- **[jiffy]** Residual only (arity-2 option matrix + EJSON surface landed, oracle-verified vs real jiffy 2.0.1): the malformed-JSON error-atom taxonomy is serde-bounded (`invalid_json` where jiffy splits `invalid_literal`/`invalid_string`/`invalid_number`; `{Pos, Atom}` shape + position already match). Close with a hand-written tokenizer only if a consumer pattern-matches the specific atom.
 - **[CLI]** `dream run` `~p` pretty-print wrap (NOT BEAM-compat): DREAM renders the `~p` grammar byte-for-byte but flat on one line where OTP's `io_lib_pretty` line-wraps past the print width -- values+grammar identical, print framing only. `dream run` stdout not byte-comparable to bare `erl` without whitespace canonicalisation (soak harnesses strip it). Wire `io_lib_pretty` line-wrapping. `crates/dreamvm-cli` run-path term printer.
 - **[BEAM-compat]** `+fnl`/`+fnu`/`+fna` warning-mode honoring end-to-end (suffix parse landed as `VmFlags::filename_warning_mode`): remaining is the wrongly-coded-name channel in `list_dir` rendering (DREAM renders undecodable names via per-byte latin-1 fallback). Spans `dreamvm-cli`+`dreamvm-bif-file`+erly `fs_ops`. (Unobservable on the UTF-8 target -- the carried config field is the handoff -- but committed for the non-UTF-8 target.)
-- **[mnesia]** Fragmented-table `mnesia_frag` deep API beyond basic frag access -- land the full frag-access API (the parallel-load flake is harness contention, not a gap). Surface + residuals in `docs/design/mnesia.md`. (The env-specific loopback-heal TEST blocker is split out to CONTINGENT -- it is a test-env issue, not a parity gap.)
+- **[mnesia]** Single-node `mnesia_frag` is DONE (create/write/read/delete/match_object/select/foldl/change_table_frag/add_frag/del_frag/frag_dist/frag_size/table_info + the phash2 hash contract, `dream_mnesia_frag_diff` green). Residual = MULTI-NODE fragment distribution (node_pool across real nodes) -- needs a live cluster, no current consumer; promote when a cluster consumer exercises it. (The env-specific loopback-heal TEST blocker stays in CONTINGENT.)
 - **[Code loading]** Cover-compiled module support -- load OTP cover-compiled modules.
 
 Debugger / coverage completeness:
