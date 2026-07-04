@@ -87,10 +87,91 @@ pub(crate) fn ok_atom() -> Term {
     term_atom(atom_ok())
 }
 
-/// `{ok, [Charlist, ...]}` for `list_dir`.
-pub(crate) fn ok_charlist_list(names: Vec<Vec<u8>>) -> Term {
-    let items: Vec<Term> = names.into_iter().map(|n| bytes_to_charlist(&n)).collect();
+/// How `list_dir` vs `list_dir_all` treat a directory entry whose bytes do not
+/// decode in the active filename encoding -- the OTP `SkipInvalid` flag threaded
+/// through `prim_file:list_dir_convert/3` (`prim_file.erl`).
+#[derive(Clone, Copy)]
+pub(crate) enum InvalidName {
+    /// `list_dir` (`SkipInvalid=true`): drop the entry. Mirrors the default
+    /// `+fnu`/`+fnuw` (warning-log then skip) and `+fnui` (silent skip)
+    /// behaviour. The `+fnue` variant, where the whole call fails with
+    /// `{error, {no_translation, RawName}}`, needs the warning-mode plumbed
+    /// into this crate; see `ok_dir_names` docs.
+    Skip,
+    /// `list_dir_all` (`SkipInvalid=false`): keep the raw bytes as a
+    /// `binary()`. Independent of the warning mode.
+    KeepAsBinary,
+}
+
+/// `{ok, [Charlist | Binary]}` for `list_dir` / `list_dir_all`, honouring the
+/// boot-installed filename encoding for entries that are not valid in it.
+///
+/// Mirrors ERTS `prim_file:internal_native2name/1` (`erl_unicode.c`) composed
+/// with `prim_file:list_dir_convert/3` (`prim_file.erl`):
+///
+/// - **latin1** (`+fnl`, or `+fna`/auto on a non-UTF-8 locale): every entry is
+///   a per-byte latin-1 charlist. All byte sequences decode, so `invalid` never
+///   fires -- matching ERTS `erts_bin_bytes_to_list`. A name that happens to be
+///   valid UTF-8 is still rendered byte-per-byte (ERTS does not collapse
+///   multi-byte sequences to a single code point under `+fnl`).
+/// - **utf8** (`+fnu`, or `+fna`/auto on a UTF-8 locale): a valid-UTF-8 entry
+///   is a code-point charlist; an undecodable one takes `invalid` -- skipped
+///   (`list_dir`) or returned as a raw `binary()` (`list_dir_all`) -- matching
+///   ERTS' `{error, _}` arm.
+///
+/// Differential-verified against OTP 29.0.1 (`+fnu`/`+fnl`/`+fna` over a dir
+/// holding a `0xFF`-byte name); see `tests/prim_file_list_dir_encoding.rs`.
+///
+/// Warning-mode gap: OTP's `+fnue` makes `list_dir` fail the whole call with
+/// `{error, {no_translation, RawName}}` instead of skipping. DREAM parses and
+/// carries `VmFlags::filename_warning_mode` but does not yet plumb it into this
+/// crate, so `Skip` always takes the default (`+fnuw`/`+fnui`) path. Closing
+/// that spans `dreamvm-cli` (install the mode) + this crate.
+pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
+    let encoding = crate::encoding::resolve_native_name_encoding();
+    let mut items: Vec<Term> = Vec::with_capacity(names.len());
+    for name in names {
+        match decode_native_name(&name, encoding) {
+            Some(charlist) => items.push(charlist),
+            None => match invalid {
+                InvalidName::Skip => {}
+                InvalidName::KeepAsBinary => items.push(Term::binary(name)),
+            },
+        }
+    }
     Term::tuple(vec![term_atom(atom_ok()), proper_list(items)])
+}
+
+/// Decode a raw filesystem name into a charlist `Term` per the active encoding,
+/// or `None` when the bytes are not valid in it.
+///
+/// - `Latin1`: never `None` -- each byte becomes one code point (`0..=255`),
+///   the ERTS `ERL_FILENAME_LATIN1` `erts_bin_bytes_to_list` path.
+/// - `Utf8`: `Some(code-point charlist)` for valid UTF-8, else `None` (the
+///   ERTS `{error, _}` arm `list_dir_convert/3` turns into a skip or a raw
+///   binary).
+fn decode_native_name(bytes: &[u8], encoding: crate::encoding::NativeNameEncoding) -> Option<Term> {
+    use crate::encoding::NativeNameEncoding;
+    match encoding {
+        NativeNameEncoding::Latin1 => Some(latin1_charlist(bytes)),
+        NativeNameEncoding::Utf8 => std::str::from_utf8(bytes)
+            .ok()
+            .map(|s| int_charlist(s.chars().map(|c| c as i64))),
+    }
+}
+
+/// Per-byte latin-1 charlist: each byte becomes one integer code point.
+fn latin1_charlist(bytes: &[u8]) -> Term {
+    int_charlist(bytes.iter().map(|b| *b as i64))
+}
+
+/// Build a proper list of integer `Term`s from an iterator of code points.
+fn int_charlist(codepoints: impl DoubleEndedIterator<Item = i64>) -> Term {
+    let mut acc = Term::nil();
+    for cp in codepoints.rev() {
+        acc = Term::cons(Term::from(cp), acc);
+    }
+    acc
 }
 
 /// `{ok, #file_info{}}` for `read_file_info`.
@@ -125,25 +206,19 @@ pub(crate) fn error_atom() -> Term {
 // Term construction helpers
 // ---------------------------------------------------------------------------
 
-/// Decode raw bytes (a filesystem name) into a charlist Term.
+/// Decode a single raw path (cwd / `read_link` target) into a charlist Term.
 ///
-/// UTF-8 path: each code point becomes an integer in the list (the OTP `+fnu`
-/// default). Non-UTF-8 bytes fall back to a latin-1 byte-per-char rendering
-/// so the boot path keeps working on filesystems that happen to mix
-/// encodings -- consistent with `erly-file-host-core`'s `list_dir`
-/// `SkipInvalid=true` strategy (it skips undecodable entries entirely; this
-/// path takes the per-byte fallback when the caller did not opt into the
-/// skip surface).
+/// UTF-8 bytes become a code-point charlist (the OTP `+fnu` default); non-UTF-8
+/// bytes fall back to a per-byte latin-1 rendering so the boot path keeps
+/// working on a path that happens to mix encodings. This is the single-name
+/// path (`get_cwd`, `read_link`); the directory-listing verbs go through
+/// [`ok_dir_names`], which is encoding-aware and applies the OTP skip / raw-
+/// binary treatment to undecodable entries.
 fn bytes_to_charlist(bytes: &[u8]) -> Term {
-    let codepoints: Vec<i64> = match std::str::from_utf8(bytes) {
-        Ok(s) => s.chars().map(|c| c as i64).collect(),
-        Err(_) => bytes.iter().map(|b| *b as i64).collect(),
-    };
-    let mut acc = Term::nil();
-    for cp in codepoints.into_iter().rev() {
-        acc = Term::cons(Term::from(cp), acc);
+    match std::str::from_utf8(bytes) {
+        Ok(s) => int_charlist(s.chars().map(|c| c as i64)),
+        Err(_) => latin1_charlist(bytes),
     }
-    acc
 }
 
 fn proper_list(items: Vec<Term>) -> Term {

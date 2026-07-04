@@ -56,8 +56,8 @@ use crate::handles;
 use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
-    error_atom, error_named_reason, error_posix, ok_atom, ok_binary, ok_charlist, ok_charlist_list,
-    ok_file_info,
+    InvalidName, error_atom, error_named_reason, error_posix, ok_atom, ok_binary, ok_charlist,
+    ok_dir_names, ok_file_info,
 };
 
 // Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
@@ -271,23 +271,20 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
 
 /// `prim_file:list_dir(Dirname) -> {ok, [Charlist]} | {error, Posix}`.
 ///
-/// OTP `prim_file.erl:609` `list_dir/1` -> `list_dir_1(Name, true)`
-/// (`SkipInvalid=true`): undecodable entries are normally dropped under the
-/// `+fnuw` default. `fs_ops::list_dir` returns the raw bytes of every entry and
-/// [`crate::reply::ok_charlist_list`] applies a per-byte latin-1 fallback to
-/// names that are not valid UTF-8 rather than skipping them. On a UTF-8
-/// filesystem (the supported target) the result is byte-identical to OTP; the
-/// undecodable-name skip semantics are a latent erly `fs_ops` gap (see
-/// `docs/crates/dreamvm-bif-file.md` Deferred) and the only observable
-/// difference is the rare raw-byte filename, which DREAM renders rather than
-/// drops.
+/// OTP `prim_file.erl` `list_dir/1` -> `list_dir_1(Name, true)`
+/// (`SkipInvalid=true`). `fs_ops::list_dir` returns the raw bytes of every
+/// entry; [`ok_dir_names`] renders each through the boot-installed filename
+/// encoding (`file:native_name_encoding/0`): under `+fnu` a valid-UTF-8 name is
+/// a code-point charlist and an undecodable name is dropped ([`InvalidName::Skip`],
+/// the `+fnuw`/`+fnui` default); under `+fnl` every name is a per-byte latin-1
+/// charlist. Differential-verified against OTP 29.0.1.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&dirname) else {
         return Ok(error_named_reason("badarg"));
     };
     match fs_ops::list_dir(&path) {
-        Ok(names) => Ok(ok_charlist_list(names)),
+        Ok(names) => Ok(ok_dir_names(names, InvalidName::Skip)),
         Err(p) => Ok(error_posix(p)),
     }
 }
@@ -298,23 +295,24 @@ pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
 
 /// `prim_file:list_dir_all(Dirname) -> {ok, [Charlist | Binary]} | {error, Posix}`.
 ///
-/// Like `list_dir/1` but `SkipInvalid=false`: OTP `prim_file.erl:610`
+/// Like `list_dir/1` but `SkipInvalid=false`: OTP `prim_file.erl`
 /// `list_dir_all/1` -> `list_dir_1(Name, false)` returns every entry, falling
 /// back to the raw `binary()` name for entries that cannot be decoded
-/// (`list_dir_convert/3`'s `SkipInvalid =:= false` clause, `prim_file.erl:632`).
+/// (`list_dir_convert/3`'s `SkipInvalid =:= false` clause).
 ///
-/// `fs_ops::list_dir` already returns the raw bytes of every entry without
-/// skipping, so this is the natural mapping for the all-names contract. DREAM
-/// renders each name through the same `ok_charlist_list` path as `list_dir/1`;
-/// on the supported UTF-8 target the two are byte-identical (probed against OTP
-/// 29.0.1: `list_dir` and `list_dir_all` returned the same list).
+/// [`ok_dir_names`] with [`InvalidName::KeepAsBinary`] renders each entry
+/// through the boot-installed filename encoding: a valid name is a charlist
+/// (code points under `+fnu`, per-byte under `+fnl`) and an undecodable name
+/// under `+fnu` comes back as a raw `binary()` -- byte-identical to `list_dir/1`
+/// on the UTF-8 common case, differing only on the rare undecodable name (raw
+/// binary here, dropped there). Differential-verified against OTP 29.0.1.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir_all", arity = 1, cost = 5)]
 pub fn bif_prim_file_list_dir_all_1(dirname: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&dirname) else {
         return Ok(error_named_reason("badarg"));
     };
     match fs_ops::list_dir(&path) {
-        Ok(names) => Ok(ok_charlist_list(names)),
+        Ok(names) => Ok(ok_dir_names(names, InvalidName::KeepAsBinary)),
         Err(p) => Ok(error_posix(p)),
     }
 }
