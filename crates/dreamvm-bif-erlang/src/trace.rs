@@ -387,6 +387,7 @@ fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
     let mut flags: u32 = 0;
     let mut tracer: Option<ErlPid> = None;
     let mut port_tracer: Option<erly_symbols::Port> = None;
+    let mut module_tracer: Option<(Atom, Term)> = None;
 
     let mut cur = flag_list.clone();
     loop {
@@ -422,6 +423,24 @@ fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
                             _ => return Err(Exception::badarg_no_interner()),
                         }
                     }
+                    // `{tracer, Module, State}` -- a custom `erl_tracer` MODULE
+                    // as the trace target. OTP accepts this 3-tuple in the flag
+                    // list (`erts_trace_flags` / `erts_get_tracer_from_state`,
+                    // `erl_bif_trace.c`): element 1 is the tracer module (an
+                    // atom implementing the `erl_tracer` behaviour), element 2
+                    // is the immutable `TracerState` passed to every callback.
+                    // Any other 3-tuple raises `badarg`.
+                    ReprView::Tuple(elems) if elems.len() == 3 => {
+                        let is_tracer = matches!(
+                            elems[0].view(),
+                            ReprView::Atom(a) if a.atom().as_str() == "tracer"
+                        );
+                        let module = match elems[1].view() {
+                            ReprView::Atom(a) if is_tracer => a.atom(),
+                            _ => return Err(Exception::badarg_no_interner()),
+                        };
+                        module_tracer = Some((module.clone(), elems[2].clone()));
+                    }
                     // Atom flag (includes the timestamp-type atoms, which
                     // `flag_from_atom` maps to the TRACE_TS_* bits). An atom
                     // outside OTP's accepted set raises `badarg`, atomically:
@@ -446,6 +465,7 @@ fn parse_flag_list(flag_list: &Term) -> Result<ParsedTraceFlags, Exception> {
         flags,
         tracer,
         port_tracer,
+        module_tracer,
     })
 }
 
@@ -464,6 +484,10 @@ struct ParsedTraceFlags {
     flags: u32,
     tracer: Option<ErlPid>,
     port_tracer: Option<erly_symbols::Port>,
+    /// A `{tracer, Module, State}` custom `erl_tracer` module target: the
+    /// behaviour module and its immutable `TracerState`. Mutually exclusive
+    /// with `tracer` / `port_tracer` in a well-formed flag list.
+    module_tracer: Option<(Atom, Term)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -516,6 +540,77 @@ pub fn port_tracer_for(tracee: &ErlPid) -> Option<erly_symbols::Port> {
 }
 
 // ---------------------------------------------------------------------------
+// Module-tracer association (custom erl_tracer module path)
+// ---------------------------------------------------------------------------
+
+/// Record (or clear) the custom `erl_tracer` MODULE association for a tracee.
+///
+/// `erlang:trace(Pid, true, [{tracer, Module, State}])` installs `Module` (an
+/// `erl_tracer`-behaviour module) as `Pid`'s tracer. The PCB `tracer` field is
+/// an `Option<Pid>`, so a module tracer cannot live there; the `Pid -> (Module,
+/// State)` association is recorded in the VM's `module_tracers` side map (the
+/// state detached off-heap so it outlives the installing process's arena, since
+/// the callbacks fire on later slots). `how == false` (untrace) removes it.
+///
+/// Like [`record_port_tracer`], only the single-pid spec form is recorded here:
+/// a concrete `Pid` target is the realistic custom-tracer attach. A `{tracer,
+/// Module, State}` paired with an `all` / `new` / `existing` spec (broadcasting
+/// a module tracer across many processes) is the scheduler-side broadcast
+/// integration, not this BIF-boundary record.
+fn record_module_tracer(spec: &Term, module: Atom, state: &Term, how: bool) {
+    let ReprView::Pid(p) = spec.view() else {
+        return;
+    };
+    let tracee = p.inner().clone();
+    let vm = trace_vm();
+    let mut map = vm.module_tracers.write().unwrap();
+    if how {
+        map.insert(
+            tracee,
+            crate::vm_registries::ModuleTracer {
+                module,
+                state: dreamvm_term::OffHeapTerm::detach(state),
+            },
+        );
+    } else {
+        map.remove(&tracee);
+    }
+}
+
+/// Read the custom `erl_tracer` module installed as `tracee`'s tracer, if any.
+///
+/// Returns `(Module, State)` -- the behaviour module and a copy of its
+/// off-heap `TracerState` term. The trace-emit path (`route_trace_event`)
+/// consults this: a `Some` means the built trace term must be decomposed into
+/// the `(Tag, TraceTerm, Opts)` shape and handed to the module's callbacks
+/// (via the native-callback-into-BEAM transient applier) rather than delivered
+/// to a process mailbox or IP-tracer port.
+pub fn module_tracer_for(tracee: &ErlPid) -> Option<(Atom, Term)> {
+    let vm = trace_vm();
+    let map = vm.module_tracers.read().unwrap();
+    map.get(tracee)
+        .map(|mt| (mt.module.clone(), mt.state.as_term().clone()))
+}
+
+/// Remove the custom `erl_tracer` module tracer from `tracee` and clear its
+/// trace flags. Honors the `remove` verdict returned by a module tracer's
+/// `enabled/3` callback (OTP: `am_remove` untraces the tracee).
+///
+/// Called scheduler-side when a `Module:enabled(Tag, State, Tracee)` applier
+/// returns `remove`. Clears the side-map association AND the PCB `trace_flags`
+/// / `tracer` so no further events fire for this tracee.
+pub fn remove_module_tracer(table: &mut ProcessTable, tracee: &ErlPid) {
+    {
+        let vm = trace_vm();
+        vm.module_tracers.write().unwrap().remove(tracee);
+    }
+    if let Some(proc) = table.get_mut(tracee) {
+        proc.flags.trace_flags = 0;
+        proc.flags.tracer = None;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // IP-tracer emit routing: the deliver-site fork (process tracer vs port tracer)
 // ---------------------------------------------------------------------------
 
@@ -552,12 +647,149 @@ thread_local! {
 /// OTP: `send_to_tracer_nif_raw` (`erl_trace.c`) dispatches on the tracer kind
 /// -- `is_internal_pid` -> message send, `is_internal_port` -> driver output.
 fn route_trace_event(table: &mut ProcessTable, tracee: &ErlPid, tracer: &ErlPid, msg: Term) {
+    // A custom `erl_tracer` MODULE wins over the mailbox / port paths: decompose
+    // the built process-tracer tuple into the `(Tag, TraceTerm, Opts)` callback
+    // shape and queue it for the scheduler's post-slot module-trace drain, which
+    // applies `Module:enabled/3` (+ `trace/5`) via the transient BEAM applier.
+    if let Some((module, state)) = module_tracer_for(tracee) {
+        if let Some(intent) = decompose_for_module_tracer(table, tracee, module, state, &msg) {
+            PENDING_MODULE_TRACE.with(|q| q.borrow_mut().push(intent));
+        }
+        return;
+    }
     if let Some(port) = port_tracer_for(tracee) {
         PENDING_IP_TRACE.with(|q| q.borrow_mut().push((port.id(), msg)));
     } else {
         // Use `deliver_external` so a Waiting tracer process is woken up.
         table.deliver_external(tracer, msg);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Module-tracer emit routing: decompose the process-tuple, queue for the drain
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Trace intents destined for a custom `erl_tracer` MODULE, queued by the
+    /// emit sites during a dispatch slot and drained by the scheduler at the
+    /// slot boundary (`drain_pending_module_traces`).
+    ///
+    /// The emit sites (L6) build the trace term and know the tracee + tracer
+    /// module + state, but running the module's `enabled/3` + `trace/5` callbacks
+    /// means applying loaded bytecode on a scheduled process -- which only the
+    /// scheduler (L8) can spawn (the native-callback-into-BEAM transient applier,
+    /// `docs/design/native-callback-into-beam.md`). This thread-local is the
+    /// seam, mirroring [`PENDING_IP_TRACE`]: the emit path pushes a decomposed
+    /// [`ModuleTraceIntent`] here, and the scheduler drains it post-slot and
+    /// spawns the appliers. Same-slot drain keeps the VM terms valid (no
+    /// off-heaping needed at the push site; the scheduler off-heaps the
+    /// cross-slot follow-on payload itself).
+    static PENDING_MODULE_TRACE: std::cell::RefCell<Vec<ModuleTraceIntent>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A decomposed trace event destined for a custom `erl_tracer` module.
+///
+/// Carries everything the scheduler needs to apply `Module:enabled(Tag, State,
+/// Tracee)` and, if that returns `trace`, `Module:trace(Tag, State, Tracee,
+/// TraceTerm, Opts)`. The terms are VM terms valid for the emitting slot only
+/// (the drain runs same-slot); the scheduler off-heaps / ETF-encodes the
+/// follow-on payload before the enabled applier resolves on a later slot.
+pub struct ModuleTraceIntent {
+    /// The tracer module implementing the `erl_tracer` behaviour.
+    pub module: Atom,
+    /// The immutable `TracerState` (`argv[1]` of every callback).
+    pub state: Term,
+    /// The traced process (`argv[2]` -- the callback `Tracee`).
+    pub tracee: ErlPid,
+    /// The trace tag atom (`argv[0]` -- e.g. `send`, `'receive'`, `call`).
+    pub tag: Term,
+    /// The `TraceTerm` (`argv[3]` of `trace/5`): the 4th element of the OTP
+    /// process-tracer tuple.
+    pub term: Term,
+    /// The `Opts` map (`argv[4]` of `trace/5`): `#{}`, or `#{extra => _}` /
+    /// `#{match_spec_result => _}` / `#{timestamp => _}` as the event carries.
+    pub opts: Term,
+}
+
+/// Decompose a built process-tracer tuple `{trace|trace_ts, Tracee, Tag, Term
+/// [, Extra] [, TS]}` into the `erl_tracer` module callback shape.
+///
+/// OTP `send_to_tracer_nif_raw` (`erl_trace.c:3181`) passes the module tracer
+/// `(Tag, State, Tracee, Msg, Opts)` where `Msg` is the 4th tuple element and
+/// the optional 5th element rides in `Opts` -- as `match_spec_result` for a
+/// `call` event (the PAM result) or `extra` for every other tag (send `To`,
+/// spawn/spawned `MFA`, return_from `RetVal`, exception_from `{Class,Value}`).
+/// A `trace_ts` head means a timestamp flag is set; OTP does NOT pass the
+/// timestamp value to the tracer -- it passes `Opts#{timestamp => Type}` (the
+/// requested type atom) and lets the tracer read the clock itself
+/// (`erl_trace.c:3220-3231`). Returns `None` for a malformed tuple (defensive;
+/// every emit helper builds a well-formed one).
+fn decompose_for_module_tracer(
+    table: &ProcessTable,
+    tracee: &ErlPid,
+    module: Atom,
+    state: Term,
+    msg: &Term,
+) -> Option<ModuleTraceIntent> {
+    let ReprView::Tuple(elems) = msg.view() else {
+        return None;
+    };
+    if elems.len() < 4 {
+        return None;
+    }
+    let is_ts = matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace_ts");
+    let tag = elems[2].clone();
+    let is_call = matches!(elems[2].view(), ReprView::Atom(a) if a.atom().as_str() == "call");
+
+    // Body = the elements after Tag, minus the trailing timestamp on `trace_ts`.
+    let body_end = if is_ts { elems.len() - 1 } else { elems.len() };
+    let body = &elems[3..body_end];
+    let term = body.first()?.clone();
+    let extra = body.get(1).cloned();
+
+    let mut opts_pairs: Vec<(Term, Term)> = Vec::new();
+    if let Some(extra) = extra {
+        // `call`'s 5th element is the match-spec (PAM) result, not `extra`.
+        let key = if is_call {
+            "match_spec_result"
+        } else {
+            "extra"
+        };
+        opts_pairs.push((atom_named(key), extra));
+    }
+    if is_ts {
+        opts_pairs.push((atom_named("timestamp"), ts_type_atom(table, tracee)));
+    }
+    let opts = Term::map_from_pairs(opts_pairs);
+
+    Some(ModuleTraceIntent {
+        module,
+        state,
+        tracee: tracee.clone(),
+        tag,
+        term,
+        opts,
+    })
+}
+
+/// The `timestamp` option value for a module tracer: the requested timestamp
+/// TYPE atom (`timestamp` / `strict_monotonic` / `monotonic`), NOT a clock
+/// reading. OTP `send_to_tracer_nif_raw` maps the tracee's ts-type flag to the
+/// atom the tracer receives (`erl_trace.c:3220-3231`).
+fn ts_type_atom(table: &ProcessTable, tracee: &ErlPid) -> Term {
+    match tracee_ts_type(table, tracee) {
+        x if x == trace_flags::TRACE_TS_STRICT_MONOTONIC => atom_named("strict_monotonic"),
+        x if x == trace_flags::TRACE_TS_MONOTONIC => atom_named("monotonic"),
+        // `TRACE_TS_NOW` (the `timestamp` flag) and the no-ts fallback.
+        _ => atom_named("timestamp"),
+    }
+}
+
+/// Drain the module-trace intents queued this slot (FIFO), for the scheduler's
+/// post-slot module-tracer applier spawn. Mirrors [`drain_pending_ip_traces`].
+pub fn drain_pending_module_traces() -> Vec<ModuleTraceIntent> {
+    PENDING_MODULE_TRACE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
 /// Drain the trace terms queued for IP-tracer ports this slot.
@@ -810,6 +1042,9 @@ pub fn bif_erts_internal_trace_3(
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
     }
+    if let Some((module, state)) = &parsed.module_tracer {
+        record_module_tracer(&pid_port_spec, module.clone(), state, how_bool);
+    }
     let count = apply_trace_spec(
         table,
         &pid_port_spec,
@@ -861,6 +1096,9 @@ pub fn bif_erts_internal_trace_4(
 
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
+    }
+    if let Some((module, state)) = &parsed.module_tracer {
+        record_module_tracer(&pid_port_spec, module.clone(), state, how_bool);
     }
     let count = apply_trace_spec(
         table,
@@ -1532,6 +1770,9 @@ pub fn bif_erlang_trace_3(
     let caller_pid = caller.inner().clone();
     if let Some(port) = &parsed.port_tracer {
         record_port_tracer(&pid_port_spec, port, how_bool);
+    }
+    if let Some((module, state)) = &parsed.module_tracer {
+        record_module_tracer(&pid_port_spec, module.clone(), state, how_bool);
     }
     let count = apply_trace_spec(
         table,

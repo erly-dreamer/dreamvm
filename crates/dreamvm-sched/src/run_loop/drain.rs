@@ -2196,6 +2196,118 @@ impl Scheduler {
         self.io.apply_result_routes.insert(applier_pid, route);
     }
 
+    /// Spawn the `enabled/3` stage of a custom `erl_tracer` module trace event.
+    ///
+    /// Applies `Module:enabled(Tag, State, Tracee)` on a transient BEAM process
+    /// (the native-callback-into-BEAM trampoline). The follow-on `trace/5`
+    /// payload -- `State`, `Tag`, `TraceTerm`, `Opts` -- is ETF-encoded into the
+    /// [`ApplyResultRoute::ModuleTraceEnabled`] route so it survives to the
+    /// applier's exit (a later slot), where [`Self::handle_module_trace_enabled`]
+    /// inspects the `enabled/3` verdict. If any payload term is unencodable the
+    /// event is dropped (a benign no-op: a tracer state that cannot cross the ETF
+    /// boundary cannot be handed to a callback anyway).
+    ///
+    /// OTP: `send_to_tracer_nif` calls `enabled` then, on `trace`, the trace
+    /// callback (`erl_trace.c` `call_enabled_tracer` + `send_to_tracer_nif_raw`).
+    fn spawn_module_trace_enabled(&mut self, intent: dreamvm_bif_erlang::trace::ModuleTraceIntent) {
+        let dreamvm_bif_erlang::trace::ModuleTraceIntent {
+            module,
+            state,
+            tracee,
+            tag,
+            term,
+            opts,
+        } = intent;
+
+        // ETF-encode the follow-on payload (the `trace/5` args) for cross-slot
+        // storage in the route. Encode BEFORE consuming the VM terms for the
+        // `enabled/3` args below.
+        let (Ok(state_etf), Ok(tag_etf), Ok(term_etf), Ok(opts_etf)) = (
+            dreamvm_etf::dream_to_etf_unindexed(&state),
+            dreamvm_etf::dream_to_etf_unindexed(&tag),
+            dreamvm_etf::dream_to_etf_unindexed(&term),
+            dreamvm_etf::dream_to_etf_unindexed(&opts),
+        ) else {
+            return;
+        };
+
+        let payload = Box::new(crate::io::ModuleTracePayload {
+            module: module.clone(),
+            tracee: tracee.clone(),
+            state: state_etf,
+            tag: tag_etf,
+            term: term_etf,
+            opts: opts_etf,
+        });
+
+        // `enabled(Tag, State, Tracee)` -- VM-term args, valid this slot.
+        let enabled_fn = erly_symbols::Atom::from_utf8(b"enabled").expect("static atom");
+        let args = vec![tag, state, Term::pid(DreamPid::new(tracee))];
+        self.spawn_apply_trampoline(
+            module,
+            enabled_fn,
+            args,
+            crate::io::ApplyResultRoute::ModuleTraceEnabled(payload),
+        );
+    }
+
+    /// Handle the `enabled/3` verdict of a custom `erl_tracer` module.
+    ///
+    /// - atom `trace`  -> spawn `Module:trace(Tag, State, Tracee, TraceTerm,
+    ///   Opts)` (outcome discarded; OTP ignores the `trace/5` return).
+    /// - atom `remove` -> untrace the tracee (`remove_module_tracer`).
+    /// - anything else (`discard`, an `{'EXIT', _}` raise, an unresolvable
+    ///   `enabled/3`) -> drop the event.
+    fn handle_module_trace_enabled(
+        &mut self,
+        payload: crate::io::ModuleTracePayload,
+        result: Term,
+    ) {
+        let verdict = match result.view() {
+            ReprView::Atom(a) => a.atom().as_str().to_string(),
+            _ => return,
+        };
+        match verdict.as_str() {
+            "trace" => {
+                let at = &self.env.atom_table;
+                let (Ok(tag), Ok(state), Ok(term), Ok(opts)) = (
+                    dreamvm_etf::etf_to_dream(&payload.tag, at),
+                    dreamvm_etf::etf_to_dream(&payload.state, at),
+                    dreamvm_etf::etf_to_dream(&payload.term, at),
+                    dreamvm_etf::etf_to_dream(&payload.opts, at),
+                ) else {
+                    return;
+                };
+                let trace_fn = erly_symbols::Atom::from_utf8(b"trace").expect("static atom");
+                let args = vec![
+                    tag,
+                    state,
+                    Term::pid(DreamPid::new(payload.tracee)),
+                    term,
+                    opts,
+                ];
+                self.spawn_apply_trampoline(
+                    payload.module,
+                    trace_fn,
+                    args,
+                    crate::io::ApplyResultRoute::Discard,
+                );
+            }
+            "remove" => {
+                // This runs in the scheduler epilogue (the enabled applier's
+                // exit arm), where the per-slot `CURRENT_VM` is cleared; install
+                // this scheduler's VM so `remove_module_tracer` clears the entry
+                // in the right `module_tracers` map, then restore the off-slot
+                // state.
+                dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+                dreamvm_bif_erlang::trace::remove_module_tracer(&mut self.table, &payload.tracee);
+                dreamvm_bif_erlang::clear_current_vm();
+            }
+            // `discard` and any other outcome: no trace generated.
+            _ => {}
+        }
+    }
+
     /// If `pid` is a registered transient applier (KA-3 file device or
     /// native-callback), deliver its captured `result` to the route's sink and
     /// consume the route. A no-op (single `is_empty` check) for every other
@@ -2236,6 +2348,13 @@ impl Scheduler {
                         // caller sees a `RecvError` rather than hanging.
                     }
                 }
+            }
+            crate::io::ApplyResultRoute::ModuleTraceEnabled(payload) => {
+                self.handle_module_trace_enabled(*payload, result);
+            }
+            crate::io::ApplyResultRoute::Discard => {
+                // The `erl_tracer` `trace/5` callback returns `ok`; OTP ignores
+                // it. Nothing to route.
             }
         }
     }
@@ -3319,6 +3438,20 @@ impl Scheduler {
         // its `dbg:trace_client` had not yet connected (the lazy accept happens
         // inside `flush_ip_tracers` -> `IpTracerPort::flush`).
         self.io.port_table.flush_ip_tracers();
+
+        // --- Custom `erl_tracer` module tracers ---
+        //
+        // The trace-emit sites queue a decomposed `ModuleTraceIntent` for every
+        // event on a tracee whose tracer is a MODULE (installed via
+        // `erlang:trace(Pid, true, [{tracer, Module, State}])`). Running the
+        // module's `enabled/3` + `trace/5` callbacks means applying loaded
+        // bytecode on a scheduled process -- the native-callback-into-BEAM
+        // transient applier (`docs/design/native-callback-into-beam.md`). Spawn
+        // the `enabled/3` stage here; its outcome (via the `ModuleTraceEnabled`
+        // route) spawns the follow-on `trace/5` stage or honors `remove`.
+        for intent in dreamvm_bif_erlang::trace::drain_pending_module_traces() {
+            self.spawn_module_trace_enabled(intent);
+        }
     }
 
     /// Resume processes whose blocking-I/O BIF trap (K1) has completed.

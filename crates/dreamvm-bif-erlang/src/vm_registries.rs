@@ -75,6 +75,19 @@ pub struct CookieStore {
     pub per_node: HashMap<String, String>,
 }
 
+/// A custom `erl_tracer` module installed as a tracee's tracer.
+///
+/// The pair recorded by `erlang:trace(Pid, true, [{tracer, Module, State}])`:
+/// the behaviour module implementing `enabled/3` + `trace/5`, plus the immutable
+/// `TracerState` passed to every callback. See [`VmRegistries::module_tracers`].
+pub struct ModuleTracer {
+    /// The tracer module implementing the `erl_tracer` behaviour.
+    pub module: erly_symbols::Atom,
+    /// The immutable `TracerState`, held off-heap so it survives across the
+    /// scheduler slots on which the callbacks run.
+    pub state: dreamvm_term::OffHeapTerm,
+}
+
 /// The per-VM states migrated from `lifecycle.rs` + `trace.rs` statics
 /// to per-Scheduler ownership.
 pub struct VmRegistries {
@@ -298,6 +311,22 @@ pub struct VmRegistries {
     /// the tracer-validation path).
     pub port_tracers: RwLock<HashMap<erly_symbols::Pid, erly_symbols::Port>>,
 
+    /// Maps a traced process's `Pid` to the custom `erl_tracer` MODULE installed
+    /// as its tracer via `erlang:trace(Pid, true, [{tracer, Module, State}])`.
+    ///
+    /// The PCB `tracer` field is an `Option<Pid>` (a process tracer); a module
+    /// tracer -- a `(Module, TracerState)` pair whose `enabled/3` + `trace/5`
+    /// callbacks receive each event -- cannot be stored there, so, exactly like
+    /// [`Self::port_tracers`], the association is recorded here and resolved by
+    /// the trace-emit path. `TracerState` is held off-heap because the callbacks
+    /// run on later scheduler slots (as transient BEAM appliers), after the
+    /// installing process's arena may have collected.
+    ///
+    /// OTP analog: an `ErtsTracer` for a module tracer is the `{Module, State}`
+    /// term itself (`erl_trace.h`); DREAM keeps the module case in this side map
+    /// so the PCB hot field stays a bare `Option<Pid>`.
+    pub module_tracers: RwLock<HashMap<erly_symbols::Pid, ModuleTracer>>,
+
     // -----------------------------------------------------------------------
     // Cumulative I/O byte counters -- `erlang:statistics(io)`
     // -----------------------------------------------------------------------
@@ -364,6 +393,7 @@ impl VmRegistries {
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
             port_tracers: RwLock::new(HashMap::new()),
+            module_tracers: RwLock::new(HashMap::new()),
             io_input_bytes: AtomicU64::new(0),
             io_output_bytes: AtomicU64::new(0),
         }

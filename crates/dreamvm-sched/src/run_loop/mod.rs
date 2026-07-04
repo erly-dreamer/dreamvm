@@ -244,7 +244,7 @@ impl Scheduler {
                         .intern("undef")
                         .expect("atom table cap exceeded"),
                 );
-                maybe_emit_exit_trace(&mut self.table, &erl_pid, undef_reason.clone());
+                self.emit_exit_trace(&erl_pid, undef_reason.clone());
                 self.table
                     .exit_process(&erl_pid, ExitReason::Abnormal(undef_reason));
                 return erl_pid;
@@ -315,6 +315,23 @@ impl Scheduler {
 
     /// Drive one process for one slot.
     ///
+    /// Emit the `{trace, Pid, exit, Reason}` event (if `Pid` is traced) with
+    /// this scheduler's per-VM registries installed.
+    ///
+    /// The exit-trace emit runs in the scheduler epilogue, AFTER the dispatch
+    /// slot cleared `CURRENT_VM`. A pid tracer delivers straight to a mailbox
+    /// (no VM needed), but a PORT or custom `erl_tracer` MODULE tracer is
+    /// resolved through the per-VM side maps (`port_tracers` / `module_tracers`)
+    /// via the thread-local -- which reads the fallback VM when nothing is
+    /// installed, missing the association. Install this scheduler's VM for the
+    /// emit so `route_trace_event` sees the right side maps, then restore the
+    /// off-slot `None`.
+    fn emit_exit_trace(&mut self, pid: &ErlPid, reason: Term) {
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+        maybe_emit_exit_trace(&mut self.table, pid, reason);
+        dreamvm_bif_erlang::clear_current_vm();
+    }
+
     /// Picks the highest-priority runnable process, runs it for one
     /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
     /// if no runnable processes remain.
@@ -741,7 +758,7 @@ impl Scheduler {
             self.cleanup_owned_ets_tables(&erl_pid);
             self.cleanup_owned_resources(&erl_pid);
             let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
-            maybe_emit_exit_trace(&mut self.table, &erl_pid, reason.clone());
+            self.emit_exit_trace(&erl_pid, reason.clone());
             self.table
                 .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
             if let Some(node_reason) = node_down {
@@ -1466,7 +1483,7 @@ impl Scheduler {
             self.cleanup_owned_ets_tables(&erl_pid);
             self.cleanup_owned_resources(&erl_pid);
             let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason);
-            maybe_emit_exit_trace(&mut self.table, &erl_pid, reason.clone());
+            self.emit_exit_trace(&erl_pid, reason.clone());
             self.table
                 .exit_process(&erl_pid, ExitReason::Abnormal(reason.clone()));
             if let Some(node_reason) = node_down {
@@ -2492,7 +2509,7 @@ impl Scheduler {
             self.cleanup_owned_ets_tables(&erl_pid);
             self.cleanup_owned_resources(&erl_pid);
             let node_down = self.apply_app_master_exit_policy(&erl_pid, &killed_atom);
-            maybe_emit_exit_trace(&mut self.table, &erl_pid, killed_atom.clone());
+            self.emit_exit_trace(&erl_pid, killed_atom.clone());
             self.table
                 .exit_process(&erl_pid, ExitReason::Abnormal(killed_atom.clone()));
             if let Some(reason) = node_down {
@@ -2532,7 +2549,7 @@ impl Scheduler {
                         .expect("atom table cap"),
                 );
                 let node_down = self.apply_app_master_exit_policy(&erl_pid, &normal_atom);
-                maybe_emit_exit_trace(&mut self.table, &erl_pid, normal_atom.clone());
+                self.emit_exit_trace(&erl_pid, normal_atom.clone());
                 self.table.exit_process(&erl_pid, ExitReason::Normal);
                 if let Some(reason) = node_down {
                     return RunResult::NodeTerminated(reason);
@@ -2888,7 +2905,7 @@ impl Scheduler {
                     // B1b: `exit(normal)` from a master only takes a permanent
                     // app's node down.
                     let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
-                    maybe_emit_exit_trace(&mut self.table, &erl_pid, reason_term.clone());
+                    self.emit_exit_trace(&erl_pid, reason_term.clone());
                     self.table.exit_process(&erl_pid, ExitReason::Normal);
                     if let Some(reason) = node_down {
                         return RunResult::NodeTerminated(reason);
@@ -2916,7 +2933,7 @@ impl Scheduler {
                     // B1b: an abnormal master exit takes the node down for
                     // permanent/transient apps (the start-type policy).
                     let node_down = self.apply_app_master_exit_policy(&erl_pid, &reason_term);
-                    maybe_emit_exit_trace(&mut self.table, &erl_pid, reason_term.clone());
+                    self.emit_exit_trace(&erl_pid, reason_term.clone());
                     self.table
                         .exit_process(&erl_pid, ExitReason::Abnormal(reason_term));
                     if let Some(reason) = node_down {

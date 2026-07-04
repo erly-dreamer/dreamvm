@@ -288,6 +288,36 @@ pub enum ApplyResultRoute {
         /// The one-shot sender the native caller awaits.
         reply: tokio::sync::oneshot::Sender<erly_etf::Term>,
     },
+    /// Custom `erl_tracer` module `enabled/3` stage: this route is the outcome
+    /// of a `Module:enabled(Tag, State, Tracee)` transient applier. When it
+    /// returns the atom `trace`, the scheduler spawns the follow-on
+    /// `Module:trace(Tag, State, Tracee, TraceTerm, Opts)` applier; `discard`
+    /// (or any non-atom / raised outcome) drops the event; `remove` untraces the
+    /// tracee. The follow-on payload rides as ETF (`Send`, heap-independent)
+    /// because the enabled applier resolves on a later slot.
+    ModuleTraceEnabled(Box<ModuleTracePayload>),
+    /// A transient applier whose outcome is intentionally ignored: the
+    /// `erl_tracer` `trace/5` callback returns `ok`, which OTP discards.
+    Discard,
+}
+
+/// The follow-on payload carried by [`ApplyResultRoute::ModuleTraceEnabled`]:
+/// everything needed to spawn `Module:trace/5` once `enabled/3` returns
+/// `trace`. Terms are ETF-encoded so the payload is `Send` and survives the
+/// slots between the enabled spawn and its resolution.
+pub struct ModuleTracePayload {
+    /// The tracer module (implements `enabled/3` + `trace/5`).
+    pub module: erly_symbols::Atom,
+    /// The traced process, needed to honor an `enabled/3` -> `remove` verdict.
+    pub tracee: ErlPid,
+    /// `TracerState` (`argv[1]`).
+    pub state: erly_etf::Term,
+    /// Trace tag (`argv[0]`).
+    pub tag: erly_etf::Term,
+    /// `TraceTerm` (`argv[3]` of `trace/5`).
+    pub term: erly_etf::Term,
+    /// `Opts` map (`argv[4]` of `trace/5`).
+    pub opts: erly_etf::Term,
 }
 
 /// An `init:stop`-requested halt draining toward quiescence.
