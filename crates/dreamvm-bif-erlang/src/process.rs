@@ -898,42 +898,17 @@ fn route_send(
     msg: Term,
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
-    if let ReprView::Pid(p) = to.view() {
-        let target = p.inner();
-        // A *local-node* pid that is not self-owned is a cross-scheduler send:
-        // enqueue a `CrossSchedSignal::Send` onto the home scheduler's inbox
-        // (R2). `try_route_cross_sched` returns `true` when it enqueued, in
-        // which case the message is NOT also delivered locally. A remote-*node*
-        // pid is excluded by `try_route_cross_sched`'s own node guard (the dist
-        // queue inside `deliver_send` handles it), so it takes the fall-through.
-        // At N=1 there is no outbox, so this is always `false`.
-        let is_local_node = target.node() == table.local_node();
-        if is_local_node && !table.home_is_local(target) {
-            // C4 copying-collector S1 seam: the message shipped to a sibling
-            // scheduler's inbox is a TRANSIENT owned copy, not yet in any
-            // process's arena (`c4-copying-collector.md` section 3.1). The
-            // receiver re-copies it into the target process's arena on delivery
-            // (via `push_with_token`). Under RAII `copy_into` is behaviourally
-            // `clone`; the seam pre-wires the transient-form copy for S3/S5.
-            let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
-                target: (*p).clone(),
-                // The transient must be HEAP-INDEPENDENT (off-heap `Box`-RAII):
-                // it is shipped to a sibling scheduler thread, so it must not
-                // share the sender's collectable `Region` cells (the sender GCs
-                // independently on its own thread -- a cross-thread arena ref
-                // would dangle, design section 3.1). The receiver re-copies it
-                // into the target process's arena on delivery (`push_with_token`).
-                msg: msg.copy_into(&mut Arena::off_heap()),
-                // A bare `Pid ! Msg` / `send/2` is never an EEP-76 priority
-                // message: priority requires an active priority alias (OTP).
-                priority: false,
-            });
-            if routed {
-                return Ok(msg);
-            }
-        }
-    }
     // The `!` operator / `send/2` never carry the EEP-76 `[priority]` option.
+    //
+    // Cross-scheduler routing (a local-node pid owned by a sibling) is handled
+    // INSIDE `deliver_send` -> `deliver_send_prio` -> `deliver_to_local_pid_routed`,
+    // which ships the message onto the home scheduler's inbox with the sender's
+    // full three-state seq_trace token (tokenless USER send -> RESET) AND emits
+    // the seq_trace SEND event. A prior bespoke fast-path here re-implemented the
+    // routing but dropped the token (delivering PRESERVE, the #96b residual) and
+    // skipped the SEND event; delegating to the single `deliver_send` seam closes
+    // both. At N=1 there is no outbox and the whole path is the direct local
+    // delivery it always was.
     deliver_send(caller, &to, msg.clone(), table, false)?;
     Ok(msg)
 }

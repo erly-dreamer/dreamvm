@@ -949,28 +949,31 @@ impl Scheduler {
             CrossSchedSignal::Send {
                 target,
                 msg,
+                token,
                 priority,
             } => {
                 let key = target.into_inner();
-                // Route through `send_msg_token_prio` (no token: the
-                // cross-scheduler transport does not carry the sender's seq_trace
-                // token; `MsgToken::from_opt(None)` == `am_undefined` PRESERVE,
-                // exactly what `send_with_token(_, None)` used), NOT the bare
-                // `send`. It runs the `{io_reply, Ref, _}` intercept that fills a
-                // pending `io_reply_waiters` trap slot and short-circuits the
-                // mailbox push. The bare `send` skips that intercept, so a
-                // cross-scheduler io_reply (a producer stolen onto a sibling, its
-                // `user` / `standard_error` io-server replying from the primary)
-                // would land in the mailbox and NEVER resolve the producer's
+                // Route through `send_msg_token_prio` (NOT the bare `send`): it runs
+                // the `{io_reply, Ref, _}` intercept that fills a pending
+                // `io_reply_waiters` trap slot and short-circuits the mailbox push.
+                // The bare `send` skips that intercept, so a cross-scheduler
+                // io_reply (a producer stolen onto a sibling, its `user` /
+                // `standard_error` io-server replying from the primary) would land
+                // in the mailbox and NEVER resolve the producer's
                 // `NativeOutcome::Trap` -- the producer hangs in `TrapWaiting` and
                 // the VM never reaches `halt` (the N>1 `-eval` io-reply hang).
-                // `priority` carries the EEP-76 flag (this per-scheduler-inbox arm
-                // is the no-directory fallback; the production N>1 Send rides the
-                // decoupled producer path in `try_route_cross_sched`). At N=1 this
-                // arm is never taken.
+                //
+                // `token` reconstructs the sender's three-state seq_trace token
+                // from the layer-4 transport shape, so a tokenless USER send RESETS
+                // (and an active one INSTALLS) the receiver's active token -- the
+                // prior tokenless PRESERVE (`MsgToken::from_opt(None)`) dropped the
+                // reset across the seam. `priority` carries the EEP-76 flag. This
+                // per-scheduler-inbox arm is the no-directory fallback; the
+                // production N>1 Send rides the decoupled producer path in
+                // `try_route_cross_sched`. At N=1 this arm is never taken.
                 if self
                     .table
-                    .send_msg_token_prio(&key, msg, MsgToken::from_opt(None), priority)
+                    .send_msg_token_prio(&key, msg, MsgToken::from_staged(token), priority)
                 {
                     self.table.pending_wakeups.push(key);
                 }
@@ -2656,12 +2659,15 @@ impl Scheduler {
                     msg,
                     trace_token,
                 } => {
-                    // `deliver_external_with_token` takes `&erly_symbols::Pid`.
-                    // `trace_token` is `Some` for `DOP_SEND_TT` / `DOP_SEND_SENDER_TT`;
-                    // it is decoded from the raw 5-tuple term and attached to the
-                    // message envelope so the receiver installs it on `remove_message`.
+                    // Inbound dist `DOP_SEND` (op 2) / `DOP_SEND_TT` (op 12) is a
+                    // USER message: a tokenless send carries `NIL` on the wire and
+                    // RESETS the receiver's active seq_trace token, a `_TT` send
+                    // INSTALLS the carried 5-tuple (`dist.c:2493` + `remove_message`).
+                    // `deliver_external_user` classifies by `trace_token`'s presence
+                    // (`None` -> RESET, `Some` -> INSTALL) -- never PRESERVE (the
+                    // #96a inbound-dist reset residual).
                     self.table
-                        .deliver_external_with_token(to.inner(), msg, trace_token);
+                        .deliver_external_user(to.inner(), msg, trace_token);
                 }
 
                 DistEvent::RegSend {
@@ -2681,13 +2687,11 @@ impl Scheduler {
                     };
                     // `target` from `RegName::Pid` is `erly_symbols::Pid`.
                     //
-                    // `trace_token` is the raw 5-tuple from `DOP_REG_SEND_TT`;
-                    // `deliver_external_with_token` decodes it and attaches it
-                    // to the message envelope, matching OTP's token-install path
-                    // for `DOP_REG_SEND_TT`.  `None` falls back to the tokenless
-                    // path for plain `DOP_REG_SEND` (op 6).
-                    self.table
-                        .deliver_external_with_token(&target, msg, trace_token);
+                    // Inbound dist `DOP_REG_SEND` (op 6) / `DOP_REG_SEND_TT` (op 16)
+                    // is a USER message: `deliver_external_user` INSTALLS the carried
+                    // `_TT` token and RESETS on the tokenless (`NIL`) plain send --
+                    // the receiver never PRESERVES for a user message (#96a).
+                    self.table.deliver_external_user(&target, msg, trace_token);
                 }
 
                 DistEvent::Exit {

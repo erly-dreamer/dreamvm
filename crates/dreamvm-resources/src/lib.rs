@@ -63,7 +63,7 @@ pub mod socket_io_accounting;
 
 pub use cancel::{CancelOnDrop, CancelToken};
 pub use cross_sched::{
-    Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, Receiver, Sender,
+    Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, Receiver, Sender, StagedToken,
 };
 pub use dist_inbox::{
     DistEvent, DistInbox, DistInboxNodeDownCause, DistInboxReceiver, DistInboxRouter,

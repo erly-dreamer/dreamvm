@@ -1255,6 +1255,50 @@ impl MsgToken {
             MsgToken::Undefined | MsgToken::Nil => None,
         }
     }
+
+    /// Project this three-state token onto the layer-4 cross-scheduler transport
+    /// shape ([`dreamvm_resources::StagedToken`]).
+    ///
+    /// The cross-scheduler [`dreamvm_resources::CrossSchedSignal::Send`] envelope
+    /// cannot name `MsgToken` (that would invert the layer DAG -- `dreamvm-process`
+    /// is layer-6, `dreamvm-resources` layer-5), so a routed send carries the
+    /// token in the layer-4 `StagedToken` form and this converts at the routing
+    /// site. `Undefined` -> `Preserve`, `Nil` -> `Reset`, and `Token` encodes to
+    /// its canonical 5-tuple wire term, off-heap-detached so it survives the
+    /// scheduler-thread hop independently of the sender's arena (the same
+    /// contract the `Send` `msg` term already honours). `fallback_owner` is the
+    /// `From` slot used only for a token that has not yet recorded a sender (a
+    /// post-send token always has one, so it is unused in practice).
+    pub fn into_staged(self, fallback_owner: &Pid) -> dreamvm_resources::StagedToken {
+        use dreamvm_resources::StagedToken;
+        match self {
+            MsgToken::Undefined => StagedToken::Preserve,
+            MsgToken::Nil => StagedToken::Reset,
+            MsgToken::Token(t) => {
+                let tuple = t
+                    .to_token_tuple(fallback_owner)
+                    .copy_into(&mut dreamvm_term::Arena::off_heap());
+                StagedToken::Install(tuple)
+            }
+        }
+    }
+
+    /// Reconstruct a [`MsgToken`] from the layer-4 cross-scheduler transport
+    /// shape at the drain site. The inverse of [`Self::into_staged`]:
+    /// `Preserve` -> `Undefined`, `Reset` -> `Nil`, `Install(term)` decodes the
+    /// 5-tuple via [`SeqTraceToken::try_from_dist_term`] and installs it (a
+    /// malformed tuple collapses to `Nil` -- a reset -- via [`Self::from_user_send`],
+    /// never a spurious preserve, since a routed user send never preserves).
+    pub fn from_staged(staged: dreamvm_resources::StagedToken) -> Self {
+        use dreamvm_resources::StagedToken;
+        match staged {
+            StagedToken::Preserve => MsgToken::Undefined,
+            StagedToken::Reset => MsgToken::Nil,
+            StagedToken::Install(term) => {
+                MsgToken::from_user_send(SeqTraceToken::try_from_dist_term(&term))
+            }
+        }
+    }
 }
 
 impl Default for ProcessFlags {

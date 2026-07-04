@@ -313,6 +313,7 @@ fn setup_msg_storm(n: usize) -> Vec<Scheduler> {
                     .try_route_cross_sched(CrossSchedSignal::Send {
                         target: dreamvm_term::Pid::new(target.clone()),
                         msg: Term::int(m as i64),
+                        token: dreamvm_sched::StagedToken::Preserve,
                         priority: false,
                     });
                 debug_assert!(routed, "a sibling-owned send must route through the inbox");

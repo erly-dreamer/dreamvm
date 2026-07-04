@@ -53,7 +53,7 @@ use crate::SchedulerId;
 // callers reach the whole routing surface through `dreamvm_sched::routing`.
 pub use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, IntrospectItems, IntrospectReply, MigratePayload, MigrationOverride,
-    MigrationPayload, Receiver, Sender,
+    MigrationPayload, Receiver, Sender, StagedToken,
 };
 
 /// Resolve a pid to the [`SchedulerId`] of the scheduler that owns it.

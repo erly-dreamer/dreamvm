@@ -157,6 +157,7 @@ fn reply_send_racing_ahead_of_migrate_handoff_is_not_stranded() {
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(p.clone()),
             msg: Term::from(42i64),
+            token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });
 
@@ -246,6 +247,7 @@ fn reply_send_buffered_across_passes_until_migrate_installs() {
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(p.clone()),
             msg: Term::from(7i64),
+            token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });
     let _ = scheds[THIEF].run_one();
@@ -322,6 +324,7 @@ fn send_to_dead_pid_homed_here_is_dropped_not_buffered() {
         .send(CrossSchedSignal::Send {
             target: DreamPid::new(ghost.clone()),
             msg: Term::from(99i64),
+            token: dreamvm_sched::StagedToken::Preserve,
             priority: false,
         });
     let _ = scheds[THIEF].run_one();

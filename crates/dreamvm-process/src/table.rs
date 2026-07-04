@@ -2353,6 +2353,11 @@ impl ProcessTable {
             if self.try_route_cross_sched(CrossSchedSignal::Send {
                 target: Pid::new(target.clone()),
                 msg: transient,
+                // Carry the sender's three-state token across the scheduler seam
+                // in the layer-4 transport shape, so a tokenless USER send RESETS
+                // (and an active one INSTALLS) the sibling receiver exactly as the
+                // resident branch below does -- not the prior tokenless PRESERVE.
+                token: token.clone().into_staged(&Pid::new(target.clone())),
                 priority,
             }) {
                 // The receiving scheduler wakes its own target on drain; nothing to
@@ -2383,12 +2388,11 @@ impl ProcessTable {
             let transient = msg.clone();
             // Preserve the EEP-76 priority flag across the steal seam: a
             // priority-alias send to a migrated-away target stages into the
-            // priority prefix, not the tail.
-            if priority {
-                producer.stage_priority_message(transient, token.into_installable_boxed());
-            } else {
-                producer.stage_message(transient, token.into_installable_boxed());
-            }
+            // priority prefix, not the tail. Carry the full three-state token
+            // (INSTALL / RESET / PRESERVE) so a tokenless USER send to a
+            // migrated-away target RESETS, matching the resident path -- the
+            // prior `into_installable_boxed()` collapsed `Nil` to PRESERVE.
+            producer.stage_message_token(transient, token, priority);
             if let Some(outbox) = &self.cross_sched {
                 outbox.senders[home].send(CrossSchedSignal::Wake {
                     target: Pid::new(target.clone()),
@@ -2782,16 +2786,20 @@ impl ProcessTable {
             return;
         };
         match signal {
-            CrossSchedSignal::Send { msg, priority, .. } => {
-                // EEP-76: a priority-alias send that resolved to this sibling
-                // stages into the receiver's priority prefix, not the tail, so it
-                // stays priority-first after the seam. Ordinary sends
-                // (`priority == false`) are byte-identical to before.
-                if priority {
-                    producer.stage_priority_message(msg, None)
-                } else {
-                    producer.stage_message(msg, None)
-                }
+            CrossSchedSignal::Send {
+                msg,
+                token,
+                priority,
+                ..
+            } => {
+                // Reconstruct the sender's three-state token from the layer-4
+                // transport shape and stage it verbatim, so a tokenless USER send
+                // RESETS (and an active one INSTALLS) the receiver's active token
+                // -- the prior tokenless `None` collapsed to PRESERVE, dropping the
+                // reset across the seam. EEP-76: a priority-alias send stages into
+                // the receiver's priority prefix (via the `priority` flag), not the
+                // tail; ordinary sends (`priority == false`) tail-append as before.
+                producer.stage_message_token(msg, MsgToken::from_staged(token), priority)
             }
             CrossSchedSignal::Exit {
                 from,
@@ -4080,11 +4088,29 @@ impl ProcessTable {
     /// the already-gated verdict. With `priority == false` this is
     /// byte-identical to [`Self::deliver_external`].
     pub fn deliver_external_prio(&mut self, target: &ErlPid, msg: Term, priority: bool) -> bool {
-        if !self.send_msg_token_prio(target, msg, MsgToken::from_opt(None), priority) {
+        // Inbound dist ALIAS_SEND (a gen_server reply / `Task.await` ref, or an
+        // EEP-76 priority-alias send) is a plain USER message and carries no wire
+        // seq_trace token, so OTP attaches `NIL` -- a token-holding receiver
+        // RESETS its active token to `[]` on receive (`dist.c` alias-send path ->
+        // `erts_queue_message` with a `NIL` token). Map the tokenless case through
+        // `from_user_send` (`None` -> `Nil`), matching the local user-send reset
+        // and `deliver_external_user` below; the prior `from_opt(None)`
+        // (`am_undefined` / PRESERVE) was the inbound-dist reset residual (#96a).
+        if !self.send_msg_token_prio(target, msg, MsgToken::from_user_send(None), priority) {
             return false;
         }
-        // Only generate a wakeup obligation when the receiver was actually
-        // parked -- identical to `deliver_external_with_token`.
+        self.wake_external_delivery(target);
+        true
+    }
+
+    /// Generate a wakeup obligation for `target` after an external delivery, but
+    /// only when the receiver was actually parked. A Runnable / Running process is
+    /// already scheduled (or about to be) and will pick up the message at its next
+    /// signal drain; pushing into `pending_wakeups` for it would just feed the
+    /// scheduler an entry whose `wake` is a no-op against the queue-membership
+    /// guard in `Pool::wake` (Pool dedup absorbs the hazard either way; this is the
+    /// cycle-saving half). Shared by every `deliver_external*` door.
+    fn wake_external_delivery(&mut self, target: &ErlPid) {
         let needs_wake = matches!(
             self.processes.get_mut(target),
             Some(proc) if proc.wake_eligible()
@@ -4095,7 +4121,6 @@ impl ProcessTable {
             }
             self.pending_wakeups.push(target.clone());
         }
-        true
     }
 
     /// Deliver `msg` to a local `target`'s mailbox carrying a `NIL` seq_trace
@@ -4143,24 +4168,51 @@ impl ProcessTable {
         if !self.send_with_token(target, msg, decoded_token) {
             return false;
         }
-        // Only generate a wakeup obligation when the receiver was actually
-        // parked. A Runnable / Running process is already scheduled (or
-        // about to be) and will pick up the message at its next signal
-        // drain; pushing into `pending_wakeups` here would just feed the
-        // scheduler an entry whose `wake` is a no-op against the
-        // queue-membership guard in `Pool::wake`. (Pool dedup absorbs the
-        // hazard either way; this is the cycle-saving half of the same
-        // fix.)
-        let needs_wake = matches!(
-            self.processes.get_mut(target),
-            Some(proc) if proc.wake_eligible()
-        );
-        if needs_wake {
-            if let Some(proc) = self.processes.get_mut(target) {
-                proc.status = ProcessStatus::Runnable;
-            }
-            self.pending_wakeups.push(target.clone());
+        self.wake_external_delivery(target);
+        true
+    }
+
+    /// Deliver an inbound-distribution USER message (`DOP_SEND` / `DOP_SEND_TT`,
+    /// `DOP_REG_SEND` / `DOP_REG_SEND_TT`, `DOP_SEND_SENDER`, `DOP_ALIAS_SEND`,
+    /// `DOP_ALTACT_SIG_SEND` message form) to a local `target`, classifying the
+    /// receiver's seq_trace-token action by the wire token's presence.
+    ///
+    /// Unlike [`Self::deliver_external`] (a SYSTEM delivery -- `am_undefined` /
+    /// PRESERVE, for spawn replies, `nodeup`/`nodedown`, tracer messages), a plain
+    /// inbound user message has NO PRESERVE state: OTP's `dist.c` queues it via
+    /// `erts_queue_dist_message` with the control message's token slot, which is
+    /// `NIL` for a non-`_TT` opcode (`dist.c:2493`, `token = NIL`) and the live
+    /// 5-tuple for a `_TT` opcode. The receiver therefore RESETS its active token
+    /// to `[]` on a tokenless inbound user send, and INSTALLS the carried token on
+    /// a `_TT` send (`msg_instrs.tab` `remove_message`) -- never preserves. This
+    /// is the intent-carrying inbound-dist counterpart of the local
+    /// [`Self::deliver_send`] user-send reset (the #96a residual: DREAM previously
+    /// routed every tokenless inbound user send through the PRESERVE door).
+    ///
+    /// `wire_token` is the raw ETF token term (a 5-tuple `{Flags, Label, Serial,
+    /// Sender, LastCnt}`) when the opcode was a `_TT` variant, else `None`:
+    /// - `None` (non-`_TT`) -> `MsgToken::Nil` (RESET).
+    /// - `Some(tuple)` that decodes -> `MsgToken::Token` (INSTALL).
+    /// - `Some(tuple)` that fails to decode (a malformed token a real OTP peer
+    ///   never emits) -> `MsgToken::Nil` (RESET), via [`MsgToken::from_user_send`]:
+    ///   a user message never preserves, so a reset is the faithful fallback, not
+    ///   a spurious PRESERVE.
+    ///
+    /// Returns `false` when the target pid is unknown (dead / already exited) --
+    /// the OTP silent drop for an inbound send to a gone process.
+    pub fn deliver_external_user(
+        &mut self,
+        target: &ErlPid,
+        msg: Term,
+        wire_token: Option<Term>,
+    ) -> bool {
+        let decoded = wire_token
+            .as_ref()
+            .and_then(SeqTraceToken::try_from_dist_term);
+        if !self.send_msg_token_prio(target, msg, MsgToken::from_user_send(decoded), false) {
+            return false;
         }
+        self.wake_external_delivery(target);
         true
     }
 
@@ -8433,6 +8485,7 @@ mod tests {
         let routed = t.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(pid),
             msg: Term::from(1i64),
+            token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
         });
         assert!(
@@ -8489,6 +8542,7 @@ mod tests {
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
             msg: msg.clone(),
+            token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
         });
         assert!(routed, "a sibling-homed send must route through the inbox");
@@ -8573,6 +8627,7 @@ mod tests {
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
             msg: msg.clone(),
+            token: dreamvm_resources::StagedToken::Preserve,
             priority: false,
         });
         assert!(routed, "a sibling-homed send must be handled");
@@ -8659,6 +8714,7 @@ mod tests {
         let routed = sched_a.try_route_cross_sched(CrossSchedSignal::Send {
             target: Pid::new(receiver.clone()),
             msg: prio_msg.clone(),
+            token: dreamvm_resources::StagedToken::Preserve,
             priority: true,
         });
         assert!(routed, "a sibling-homed priority send must be handled");

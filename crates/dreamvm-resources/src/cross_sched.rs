@@ -56,6 +56,42 @@ use loom::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+/// The seq_trace message-token a cross-scheduler [`CrossSchedSignal::Send`]
+/// carries, in the layer-4 transport shape.
+///
+/// OTP models a message's token (`ERL_MESSAGE_TOKEN`, `erl_message.h`) as one of
+/// three states -- `am_undefined` (PRESERVE the receiver's active token on
+/// receive), `NIL` (RESET it to `[]`), or a live 5-tuple (INSTALL it) -- and
+/// `remove_message` branches on that state. `dreamvm-process`'s `MsgToken` is the
+/// runtime (layer-6) form of exactly those three states.
+///
+/// This enum is the layer-4 TRANSPORT projection of that three-state token, so
+/// the cross-scheduler envelope can carry it without depending on the layer-6
+/// `MsgToken` (which would invert the layer DAG). It mirrors the established
+/// idiom where [`CrossSchedSignal::Exit`] carries a raw `Term` reason and the
+/// drain converts it to the layer-6 `ExitReason`: `dreamvm-process` converts
+/// `MsgToken` <-> `StagedToken` at the process boundary. The `Install` payload is
+/// the token's canonical 5-tuple wire term (the same form `DOP_SEND_TT` carries),
+/// off-heap-detached like every other cross-scheduler `Term`.
+///
+/// The prior envelope carried NO token at all, so a cross-scheduler user send
+/// dropped the sender's token entirely and the receiver PRESERVED -- diverging
+/// from the resident `N = 1` path, which RESETS a tokenless user send and
+/// INSTALLS an active one. This carrier closes that seam.
+#[derive(Debug, Clone)]
+pub enum StagedToken {
+    /// `am_undefined`: preserve the receiver's active token on receive. The
+    /// system-delivery default.
+    Preserve,
+    /// `NIL`: reset the receiver's active token to `[]` on receive. A tokenless
+    /// USER send (`!` / `erlang:send`) crossing the scheduler seam.
+    Reset,
+    /// A live 5-tuple wire token: install it (and emit the RECEIVE event) on
+    /// receive. Carried as its canonical `{Flags, Label, Serial, Sender, LastCnt}`
+    /// term, off-heap-detached for the thread hop.
+    Install(Term),
+}
+
 /// A signal destined for a process owned by a (possibly different) scheduler.
 ///
 /// At N=1 every target is self-owned, so no `CrossSchedSignal` is ever enqueued
@@ -88,6 +124,12 @@ pub enum CrossSchedSignal {
         target: Pid,
         /// The message term.
         msg: Term,
+        /// The three-state seq_trace message token (PRESERVE / RESET / INSTALL),
+        /// in the layer-4 transport shape. `dreamvm-process` converts the sender's
+        /// `MsgToken` into this at the routing site and back at the drain, so a
+        /// tokenless USER send RESETS (and an active one INSTALLS) across the
+        /// scheduler seam exactly as the resident `N = 1` path does.
+        token: StagedToken,
         /// EEP-76 priority flag: `true` when this is an
         /// `erlang:send(PrioAlias, Msg, [priority])` that resolved to a target
         /// owned by a sibling scheduler. The owning scheduler honours it by
@@ -904,6 +946,7 @@ mod tests {
         let sig = CrossSchedSignal::Send {
             target: p.clone(),
             msg: Term::atom(erly_symbols::Atom::from_utf8(b"hello").expect("valid")),
+            token: StagedToken::Reset,
             priority: false,
         };
         assert_eq!(sig.target(), &p);

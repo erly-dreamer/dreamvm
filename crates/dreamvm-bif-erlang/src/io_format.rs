@@ -62,8 +62,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_etf::dream_to_etf_for_format;
 use dreamvm_process::ProcessTable;
-use dreamvm_resources::cross_sched::CrossSchedSignal;
-use dreamvm_term::{Arena, AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
+use dreamvm_term::{AtomIndex, Pid, Ref as DreamRef, ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_io_lib::{PrintableRange, format_with_printable_range};
 use erly_symbols::Pid as ErlPid;
@@ -862,26 +861,15 @@ fn deliver_io_request_to_local_pid(
     msg: Term,
     table: &mut ProcessTable,
 ) -> bool {
-    if let ReprView::Pid(p) = io_pid_term.view() {
-        let target = p.inner();
-        let is_local_node = target.node() == table.local_node();
-        if is_local_node && !table.home_is_local(target) {
-            // Cross-scheduler: ship a heap-independent copy onto the home
-            // scheduler's inbox. `try_route_cross_sched` returns `true` when it
-            // enqueued (and pokes the home waker), in which case the request is
-            // NOT also delivered locally.
-            let routed = table.try_route_cross_sched(CrossSchedSignal::Send {
-                target: (*p).clone(),
-                msg: msg.copy_into(&mut Arena::off_heap()),
-                // An io-request forward is an ordinary send, never a priority
-                // message (priority requires an active priority alias).
-                priority: false,
-            });
-            if routed {
-                return true;
-            }
-        }
-    }
+    // Cross-scheduler routing (a local-node io-server owned by a sibling) is
+    // handled INSIDE `deliver_send` -> `deliver_send_prio` -> the
+    // `deliver_to_local_pid_routed` seam, which ships the request onto the home
+    // scheduler's inbox with the sender's three-state seq_trace token (a tokenless
+    // io_request -> RESET) and off-heap-detaches the transient for the thread hop.
+    // A prior bespoke fast-path here re-implemented that routing but dropped the
+    // token (the #96b residual on the io-request path); delegating to the single
+    // `deliver_send` seam closes it. At N=1 this is the direct local delivery it
+    // always was.
     table
         .deliver_send(caller.inner(), io_pid_term, msg, true)
         .ok()

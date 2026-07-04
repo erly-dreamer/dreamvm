@@ -193,13 +193,25 @@ impl InboxProducer {
     /// serialises them), which is the order [`Inbox::ingest`] folds them into the
     /// inner deque.
     fn stage_message_prio(&self, term: Term, token: Option<Box<SeqTraceToken>>, priority: bool) {
+        // The boxed-`Option` staging callers carry only the installable subset
+        // (`Some` -> INSTALL, `None` -> PRESERVE); project onto that two-state
+        // slice of [`MsgToken`]. Three-state callers (a tokenless cross-scheduler
+        // USER send that must RESET) go through [`Self::stage_message_token`].
+        self.stage_message_token(term, MsgToken::from_opt_boxed(token), priority)
+    }
+
+    /// Stage a message carrying the full three-state [`MsgToken`] (INSTALL /
+    /// RESET / PRESERVE) with an explicit EEP-76 priority intent.
+    ///
+    /// This is the token-faithful cross-scheduler staging door: unlike
+    /// [`Self::stage_message`] (whose `Option<Box<SeqTraceToken>>` collapses a
+    /// tokenless send to `am_undefined` / PRESERVE), it carries `MsgToken::Nil`
+    /// (RESET) intact, so a tokenless USER send routed to a sibling scheduler
+    /// resets the receiver's active token exactly as the resident `N = 1` path
+    /// does. Arrival order among concurrent producers is the lock-acquisition
+    /// order the `Mutex` serialises.
+    pub fn stage_message_token(&self, term: Term, token: MsgToken, priority: bool) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
-        // The cross-scheduler staging path only carries plain / dist / priority
-        // sends, which classify as `am_undefined` (PRESERVE) when tokenless --
-        // never a `Nil` reset (exit-signal and port-exit hops deliver in-slot,
-        // not via the staging buffer). Project the boxed `Option` onto that
-        // two-state subset of [`MsgToken`].
-        let token = MsgToken::from_opt_boxed(token);
         guard.push(StagedEntry::Message {
             term,
             token,

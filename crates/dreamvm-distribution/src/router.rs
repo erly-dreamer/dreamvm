@@ -1539,12 +1539,13 @@ pub fn apply_events_to_table(
                 // which legacy `route_message` reported as `Dropped` and did
                 // NOT count as routed.
                 //
-                // `trace_token` is the raw 5-tuple from `DOP_SEND_TT` /
-                // `DOP_SEND_SENDER_TT`; `deliver_external_with_token` decodes it
-                // via `SeqTraceToken::try_from_dist_term` and attaches it to the
-                // message envelope. `None` (non-TT opcode) falls back to the
-                // tokenless path, matching OTP `dist.c case DOP_SEND`.
-                if table.deliver_external_with_token(to.inner(), msg, trace_token) {
+                // Inbound `DOP_SEND` (op 2) / `DOP_SEND_TT` (op 12) is a USER
+                // message: `deliver_external_user` classifies the receiver's token
+                // action by `trace_token`. `Some` (a `_TT` 5-tuple) INSTALLs; `None`
+                // (non-`_TT`) RESETS -- OTP queues a tokenless inbound send with a
+                // `NIL` token (`dist.c:2493`), so a token-holding receiver resets to
+                // `[]` on receive, never PRESERVES (the #96a residual).
+                if table.deliver_external_user(to.inner(), msg, trace_token) {
                     outcome.delivered += 1;
                 }
             }
@@ -1565,12 +1566,11 @@ pub fn apply_events_to_table(
                 };
                 // `target` is `erly_symbols::Pid` (from `RegName::Pid`).
                 //
-                // `trace_token` is the raw 5-tuple from `DOP_REG_SEND_TT`;
-                // `deliver_external_with_token` decodes it via
-                // `SeqTraceToken::try_from_dist_term` and attaches it to the
-                // message envelope.  `None` (non-TT opcode) falls back to the
-                // tokenless path, matching OTP `dist.c case DOP_REG_SEND`.
-                if table.deliver_external_with_token(&target, msg, trace_token) {
+                // Inbound `DOP_REG_SEND` (op 6) / `DOP_REG_SEND_TT` (op 16) is a
+                // USER message: `deliver_external_user` INSTALLs the `_TT` token and
+                // RESETS on the tokenless (`NIL`) plain send -- the receiver never
+                // PRESERVES for a user message (#96a; OTP `dist.c case DOP_REG_SEND`).
+                if table.deliver_external_user(&target, msg, trace_token) {
                     outcome.delivered += 1;
                 }
             }
@@ -2721,15 +2721,17 @@ pub fn route_message(
                     // creation=0, so the lookup would miss without the strip.
                     // See `strip_creation` for the OTP analogue.
                     let target = strip_creation(to);
-                    // `deliver_external` enqueues, flips Waiting -> Runnable,
-                    // and queues the wakeup -- the shape every
-                    // outside-the-slot delivery path uses. Without the
-                    // status flip, the receiver's `receive` would never
-                    // re-schedule (the signal-wakeup drain only wakes
-                    // Runnable processes). OTP analogue: `erts_queue_message`
-                    // raises `ERTS_PROC_LOCKS_NEED_WRITE` so the scheduler
-                    // sees the wakeup atomically.
-                    if table.deliver_external(&target, dream_msg) {
+                    // `deliver_external_user` enqueues, flips Waiting -> Runnable,
+                    // and queues the wakeup -- the shape every outside-the-slot
+                    // delivery path uses. Without the status flip, the receiver's
+                    // `receive` would never re-schedule (the signal-wakeup drain
+                    // only wakes Runnable processes). OTP analogue:
+                    // `erts_queue_message` raises `ERTS_PROC_LOCKS_NEED_WRITE` so the
+                    // scheduler sees the wakeup atomically. Plain `DOP_SEND` (op 2)
+                    // is a tokenless USER message: it carries `NIL` and RESETS the
+                    // receiver's active seq_trace token (`None` -> RESET), never
+                    // PRESERVES (#96a).
+                    if table.deliver_external_user(&target, dream_msg, None) {
                         RouteOutcome::Delivered { to: target }
                     } else {
                         // Dead pid: silently drop per BEAM semantics.
@@ -2754,7 +2756,10 @@ pub fn route_message(
                 Ok(dream_msg) => {
                     // Strip EPMD creation before table lookup (same as SEND above).
                     let target = strip_creation(to);
-                    if table.deliver_external(&target, dream_msg) {
+                    // `DOP_SEND_SENDER` (op 22) is a tokenless USER message (the
+                    // sender pid is trace-only): RESET the receiver (`None`), never
+                    // PRESERVE (#96a; same queue path as `DOP_SEND`).
+                    if table.deliver_external_user(&target, dream_msg, None) {
                         RouteOutcome::Delivered { to: target }
                     } else {
                         RouteOutcome::Dropped
@@ -2809,7 +2814,10 @@ pub fn route_message(
                 .and_then(|t| etf_to_dream(t, atom_table).ok());
             match etf_to_dream(&message, atom_table) {
                 Ok(dream_msg) => {
-                    if table.deliver_external_with_token(&target, dream_msg, token_term) {
+                    // `DOP_REG_SEND` (op 6) / `DOP_REG_SEND_TT` (op 16) is a USER
+                    // message: INSTALL the `_TT` token, RESET on the tokenless plain
+                    // send (`None`), never PRESERVE (#96a).
+                    if table.deliver_external_user(&target, dream_msg, token_term) {
                         RouteOutcome::Delivered { to: target }
                     } else {
                         RouteOutcome::Dropped
@@ -3188,8 +3196,11 @@ pub fn route_message(
                     // `alias_table` keys on the creation-0 mint shape; the wire
                     // alias ref carries the EPMD creation -- strip before lookup.
                     let alias_key = strip_ref_creation(&alias);
+                    // `DOP_ALIAS_SEND` (op 33) is a tokenless USER message
+                    // (`erts_proc_sig_send_alias_msg`): RESET the receiver (`None`),
+                    // never PRESERVE (#96a).
                     if let Some(owner) = table.resolve_alias(&alias_key)
-                        && table.deliver_external(&owner, dream_msg)
+                        && table.deliver_external_user(&owner, dream_msg, None)
                     {
                         return RouteOutcome::Delivered { to: owner };
                     }
@@ -3234,7 +3245,10 @@ pub fn route_message(
                 (false, AltactTarget::Pid(pid)) => match etf_to_dream(&payload, atom_table) {
                     Ok(dream_msg) => {
                         let target = strip_creation(pid.clone());
-                        if table.deliver_external(&target, dream_msg) {
+                        // `DOP_ALTACT_SIG_SEND` (op 37) pid-message form is a
+                        // tokenless USER message: RESET the receiver (`None`), never
+                        // PRESERVE (#96a).
+                        if table.deliver_external_user(&target, dream_msg, None) {
                             RouteOutcome::Delivered { to: target }
                         } else {
                             RouteOutcome::Dropped
@@ -3253,7 +3267,10 @@ pub fn route_message(
                     };
                     match etf_to_dream(&payload, atom_table) {
                         Ok(dream_msg) => {
-                            if table.deliver_external(&target, dream_msg) {
+                            // `DOP_ALTACT_SIG_SEND` (op 37) name-message form is a
+                            // tokenless USER message: RESET the receiver (`None`),
+                            // never PRESERVE (#96a).
+                            if table.deliver_external_user(&target, dream_msg, None) {
                                 RouteOutcome::Delivered { to: target }
                             } else {
                                 RouteOutcome::Dropped
