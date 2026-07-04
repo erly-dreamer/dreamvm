@@ -1205,6 +1205,38 @@ impl MsgToken {
         }
     }
 
+    /// Classify a plain USER send's (`!` / `erlang:send`) optional token. OTP's
+    /// `erts_send_message` (`erl_message.c:706,869`) initialises the message
+    /// token to `NIL` and overwrites it with the sender's live token only when
+    /// the sender HAS one, so a tokenless `!` attaches `NIL` -- the receiver
+    /// RESETS its active token to `[]` on receive. This is the intent-carrying
+    /// counterpart of [`Self::from_opt`]: a user send RESETS when tokenless,
+    /// whereas a system delivery (`erts_queue_message`, `am_undefined`)
+    /// PRESERVES. The tri-state mapping happens to coincide with
+    /// [`Self::from_exit_token`] (both model "reset when tokenless"), but the two
+    /// name distinct OTP source functions so a reader tracing DREAM -> OTP lands
+    /// on the right one.
+    pub fn from_user_send(token: Option<SeqTraceToken>) -> Self {
+        match token {
+            Some(t) => MsgToken::Token(Box::new(t)),
+            None => MsgToken::Nil,
+        }
+    }
+
+    /// Consume the token, yielding the installable tuple as a boxed value (the
+    /// shape the cross-scheduler staging buffer holds) or `None` for the two
+    /// nullary states. The `Nil` (reset) state collapses to `None` here -- the
+    /// cross-scheduler staging path carries only the installable subset, so a
+    /// user-send reset staged to a sibling scheduler at `N > 1` is delivered as
+    /// PRESERVE rather than RESET (the pre-existing cross-scheduler token-fidelity
+    /// gap; the resident `N = 1` path is exact).
+    pub fn into_installable_boxed(self) -> Option<Box<SeqTraceToken>> {
+        match self {
+            MsgToken::Token(t) => Some(t),
+            MsgToken::Undefined | MsgToken::Nil => None,
+        }
+    }
+
     /// The installable token (the `Token` tuple), or `None` for the two nullary
     /// states. Projects the three-state token back onto the historical
     /// two-state shape for callers that only care about "is there a token to
@@ -2526,19 +2558,19 @@ impl Process {
         self.push_msg_token(msg, MsgToken::from_opt(token));
     }
 
-    /// Push a *priority message* (EEP-76) ahead of ordinary mailbox traffic.
+    /// Insert a *priority message* (EEP-76) ahead of ordinary mailbox traffic,
+    /// carrying an explicit three-state [`MsgToken`].
     ///
-    /// The counterpart of [`Self::push_with_token`] for a message sent via
+    /// The counterpart of [`Self::push_msg_token`] for a message sent via
     /// `erlang:send(PriorityAlias, Msg, [priority])`. It copies the term (and any
     /// token label) into this process's arena exactly as an ordinary push does,
     /// then inserts it at the tail of the priority prefix rather than the mailbox
-    /// tail (`Inbox::push_priority_message`). Ordinary FIFO is unaffected.
-    pub fn push_priority_with_token(
-        &mut self,
-        msg: dreamvm_term::Term,
-        token: Option<SeqTraceToken>,
-    ) {
-        let (msg, token) = self.copy_message_home(msg, MsgToken::from_opt(token));
+    /// tail (`Inbox::push_priority_message`). Ordinary FIFO is unaffected. A
+    /// tokenless priority USER send arrives as [`MsgToken::Nil`] (RESET) -- OTP's
+    /// `erts_proc_sig_send_altact_msg` (`erl_proc_sig_queue.c:2147`) attaches
+    /// `NIL` for a tokenless priority send exactly as the ordinary send path does.
+    pub fn push_priority_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
+        let (msg, token) = self.copy_message_home(msg, token);
         self.inbox.push_priority_message(msg, token);
     }
 

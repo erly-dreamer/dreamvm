@@ -93,7 +93,9 @@ use crate::alias_registry::SharedAliasRegistry;
 use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
-use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken, SpawnOpts};
+use crate::process::{
+    ExitStatusReason, MsgToken, Process, ProcessStatus, SeqTraceToken, SpawnOpts,
+};
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
 
@@ -2132,10 +2134,14 @@ impl ProcessTable {
                 if target.node() == self.local_node() {
                     // Route to the home scheduler when the target is sibling-owned
                     // (or mid-migration), else deliver locally -- the chunk-5d seam.
+                    // A plain USER `!` / `send` RESETS the receiver's active
+                    // seq_trace token when the sender is tokenless (OTP
+                    // `erts_send_message` attaches `NIL`), so map the sender's
+                    // `Option` token through `from_user_send` (`None` -> `Nil`).
                     Ok(self.deliver_to_local_pid_routed(
                         target,
                         msg,
-                        sender_token,
+                        MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
                         // A `[priority]` send to a *pid* is an ordinary message:
                         // priority requires an active priority alias (OTP).
@@ -2160,10 +2166,11 @@ impl ProcessTable {
                 // site maps to `badarg` for an atom target (the
                 // `erlang:send(mnesia_tm, _) -> badarg` +S4/+S8 crash).
                 if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx) {
+                    // USER send to a registered name -> reset on tokenless.
                     return Ok(self.deliver_to_local_pid_routed(
                         target_pid,
                         msg,
-                        sender_token,
+                        MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
                         false,
                     ));
@@ -2182,10 +2189,11 @@ impl ProcessTable {
                     // route to the home scheduler if the pid is sibling-owned (the
                     // same chunk-5d seam as the bare-atom arm above).
                     if let Some(RegName::Pid(target_pid)) = self.whereis_name(name_idx) {
+                        // USER send to a local `{Name, Node}` -> reset on tokenless.
                         return Ok(self.deliver_to_local_pid_routed(
                             target_pid,
                             msg,
-                            sender_token,
+                            MsgToken::from_user_send(sender_token),
                             wake_target_on_success,
                             false,
                         ));
@@ -2285,10 +2293,12 @@ impl ProcessTable {
                     // `[priority]` option was passed AND this ref is an active
                     // priority alias. Otherwise it is delivered as ordinary.
                     let is_prio = priority && self.is_priority_alias(&inner);
+                    // USER alias-ref send (gen_server reply / Task.await) ->
+                    // reset on tokenless (OTP `erts_proc_sig_send_altact_msg`).
                     return Ok(self.deliver_to_local_pid_routed(
                         owner_pid,
                         msg,
-                        sender_token,
+                        MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
                         is_prio,
                     ));
@@ -2324,7 +2334,7 @@ impl ProcessTable {
         &mut self,
         target: ErlPid,
         msg: Term,
-        token: Option<SeqTraceToken>,
+        token: MsgToken,
         wake_target_on_success: bool,
         priority: bool,
     ) -> Option<ErlPid> {
@@ -2370,7 +2380,7 @@ impl ProcessTable {
             let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
             #[cfg(not(feature = "unsafe-arena"))]
             let transient = msg.clone();
-            producer.stage_message(transient, token.map(Box::new));
+            producer.stage_message(transient, token.into_installable_boxed());
             if let Some(outbox) = &self.cross_sched {
                 outbox.senders[home].send(CrossSchedSignal::Wake {
                     target: Pid::new(target.clone()),
@@ -2416,7 +2426,7 @@ impl ProcessTable {
         // delivered as an ordinary message. That is the one enumerated EEP-76 gap;
         // at N=1 (the escript / single-scheduler differential path) every local
         // target is resident and takes this branch, so priority order is exact.
-        if self.send_with_token_prio(&target, msg, token, priority) {
+        if self.send_msg_token_prio(&target, msg, token, priority) {
             if wake_target_on_success {
                 self.pending_wakeups.push(target.clone());
             }
@@ -2881,14 +2891,16 @@ impl ProcessTable {
         for entry in staged {
             match entry {
                 InboxEntry::Message { term, token } => {
-                    // send_with_token runs the io_reply intercept and otherwise
-                    // pushes to the mailbox tail -- arrival order is preserved
-                    // because we route the taken buffer in its recorded order.
-                    // Staged entries are plain / dist sends, so their token is
-                    // `Undefined` or `Token` (never `Nil`); `into_installable`
-                    // round-trips that subset losslessly through the `Option`
-                    // surface (`Undefined` -> `None` -> `Undefined` again).
-                    self.send_with_token(pid, term, token.into_installable());
+                    // send_msg_token_prio runs the io_reply intercept and
+                    // otherwise pushes to the mailbox tail -- arrival order is
+                    // preserved because we route the taken buffer in its recorded
+                    // order. The staged three-state `MsgToken` is forwarded
+                    // verbatim (a cross-scheduler staging buffer only ever holds
+                    // the `Undefined` / `Token` subset -- the `Nil` reset state
+                    // collapsed to `None` at stage time via
+                    // `into_installable_boxed` -- so this preserves that subset
+                    // exactly).
+                    self.send_msg_token_prio(pid, term, token, false);
                 }
                 InboxEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut(pid) {
@@ -3857,20 +3869,28 @@ impl ProcessTable {
         msg: Term,
         token: Option<SeqTraceToken>,
     ) -> bool {
-        self.send_with_token_prio(target, msg, token, false)
+        // `Option<SeqTraceToken>` is the SYSTEM-delivery surface: a `None` token
+        // means `am_undefined` (PRESERVE), matching OTP's `erts_queue_message`.
+        // External callers (io replies, dist replies, drain fan-out) rely on
+        // this preserve-on-tokenless mapping. A USER send that must RESET on a
+        // tokenless sender goes through the three-state
+        // [`Self::send_msg_token_prio`] with [`MsgToken::from_user_send`].
+        self.send_msg_token_prio(target, msg, MsgToken::from_opt(token), false)
     }
 
-    /// Priority-aware form of [`Self::send_with_token`] (EEP-76). When `priority`
-    /// is true the message is inserted ahead of ordinary mailbox traffic
-    /// (`Process::push_priority_with_token`); otherwise this is byte-identical to
-    /// `send_with_token`. `priority` is set only by the `erlang:send/3 [priority]`
-    /// path once the destination has resolved to an active priority alias, so
-    /// every other caller keeps the ordinary tail-append behaviour.
-    pub fn send_with_token_prio(
+    /// Priority-aware, three-state form of [`Self::send_with_token`] (EEP-76).
+    /// The `token` is the full tri-state [`MsgToken`]: `Undefined` (PRESERVE,
+    /// system delivery), `Nil` (RESET, a tokenless USER send / signal), or
+    /// `Token` (INSTALL). When `priority` is true the message is inserted ahead
+    /// of ordinary mailbox traffic (`Process::push_priority_msg_token`);
+    /// otherwise it tail-appends. `priority` is set only by the `erlang:send/3
+    /// [priority]` path once the destination has resolved to an active priority
+    /// alias, so every other caller keeps the ordinary tail-append behaviour.
+    pub fn send_msg_token_prio(
         &mut self,
         target: &ErlPid,
         msg: Term,
-        token: Option<SeqTraceToken>,
+        token: MsgToken,
         priority: bool,
     ) -> bool {
         // Normalize a local-node target to the table key shape: a
@@ -3985,9 +4005,9 @@ impl ProcessTable {
                 }
             }
             if priority {
-                proc.push_priority_with_token(msg, token);
+                proc.push_priority_msg_token(msg, token);
             } else {
-                proc.push_with_token(msg, token);
+                proc.push_msg_token(msg, token);
             }
             true
         } else {
@@ -5481,8 +5501,11 @@ impl ProcessTable {
             // OTP's `erl_hl_timer.c` callback delivers via the normal message-send
             // path, which reaches the target on any scheduler.
             let target_for_wake = target.clone();
+            // A timer message is a SYSTEM delivery (OTP `erl_hl_timer.c` ->
+            // `erts_queue_message` with `am_undefined`): it PRESERVES the
+            // receiver's active seq_trace token, so `MsgToken::Undefined`.
             if self
-                .deliver_to_local_pid_routed(target, delivered, None, true, false)
+                .deliver_to_local_pid_routed(target, delivered, MsgToken::Undefined, true, false)
                 .is_some()
             {
                 // A timeout message just landed. If the (locally-owned) target is
@@ -8468,8 +8491,13 @@ mod tests {
 
         // A `!`-send from A to the migrated-away target: must NOT drop.
         let msg = Term::from(99i64);
-        let out =
-            sched_a.deliver_to_local_pid_routed(target.clone(), msg.clone(), None, true, false);
+        let out = sched_a.deliver_to_local_pid_routed(
+            target.clone(),
+            msg.clone(),
+            MsgToken::Undefined,
+            true,
+            false,
+        );
         assert_eq!(
             out,
             Some(target.clone()),
@@ -8495,7 +8523,13 @@ mod tests {
         // spurious reroute.
         let ghost = ErlPid::new(sched_a.local_node().clone(), 987_654, 0, 0);
         assert_eq!(
-            sched_a.deliver_to_local_pid_routed(ghost, Term::from(1i64), None, true, false),
+            sched_a.deliver_to_local_pid_routed(
+                ghost,
+                Term::from(1i64),
+                MsgToken::Undefined,
+                true,
+                false
+            ),
             None,
             "a truly-dead target (absent from the directory) stays an OTP no-op drop"
         );
@@ -8545,8 +8579,13 @@ mod tests {
         // Step 2 (the sender migrated here and is now co-resident): a
         // same-scheduler send of a SECOND message via the resident arm.
         let msg2 = Term::from(2i64);
-        let out =
-            sched_b.deliver_to_local_pid_routed(receiver.clone(), msg2.clone(), None, true, false);
+        let out = sched_b.deliver_to_local_pid_routed(
+            receiver.clone(),
+            msg2.clone(),
+            MsgToken::Undefined,
+            true,
+            false,
+        );
         assert_eq!(out, Some(receiver.clone()), "the resident send is accepted");
 
         // The receiver observes the sender's two messages IN SEND ORDER. The

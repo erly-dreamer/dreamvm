@@ -22773,9 +22773,19 @@ fn drain_signals(
                         proc.name_monitors_out.remove(&ref_id);
                     }
                     // Fold the DOWN message in at the signal's arrival slot, not the
-                    // mailbox tail. A monitor DOWN is a system delivery
-                    // (`erts_queue_message`, `am_undefined`): PRESERVE the
-                    // receiver's active seq_trace token.
+                    // mailbox tail. A monitor DOWN PRESERVES the receiver's active
+                    // seq_trace token (`am_undefined`) -- do NOT install the dying
+                    // process's token here. OTP fires a local monitor DOWN via
+                    // `erts_proc_sig_send_monitor_down` (`erl_proc_sig_queue.c:2887`)
+                    // with a hard-coded `NIL` *signal* token and no dying-process
+                    // token, and the receive-side converters (`convert_to_down_message`
+                    // / `convert_prepared_down_message`, `erl_proc_sig_queue.c:5046,4825`)
+                    // install `am_undefined` on the `{'DOWN', ...}` message. This is
+                    // the deliberate LINK/MONITOR asymmetry: a trapping *linked*
+                    // receiver INSTALLS the dying token (`send_gen_exit_signal` captures
+                    // the sender's token for EXIT / EXIT_LINKED), a monitoring receiver
+                    // does not. Pinned by the `dream_seq_trace_send_reset_diff`
+                    // differential (`down_preserve_label=88` vs `link_install_label=99`).
                     DrainOutcome::Convert {
                         msg,
                         token: dreamvm_process::MsgToken::Undefined,
