@@ -128,6 +128,24 @@ pub struct PortTable {
     /// wiring, reporting, and the `system_limit` cap share a single source of
     /// truth.
     max_ports: u32,
+    /// Busy-port suspend events pending delivery to `system_monitor`.
+    ///
+    /// Each entry is `(SusPid, Port)`: a process that called `port_command/2`
+    /// on an already-busy port and therefore suspended (chunk 2). The scheduler
+    /// drains this via [`Self::take_busy_suspends`] once per slot and, when
+    /// `system_monitor` has the `busy_port` flag set, delivers
+    /// `{monitor, SusPid, busy_port, Port}` to the monitor process (chunk 3).
+    ///
+    /// Recorded at the `port_command` chokepoint rather than inside the write
+    /// future so the suspending pid is the running process
+    /// (`async_bif::current_pid()` is valid on the scheduler thread, not on the
+    /// tokio reactor thread the future runs on).
+    ///
+    /// OTP: `erts_suspend` fires `monitor_busy_port(c_p, prt->common.id)` at the
+    /// suspend point (`erl_process.c:9396`); DREAM records the event here and
+    /// emits the monitor message from the scheduler where the monitor process
+    /// table lives.
+    busy_suspends: Vec<(ErlPid, ErlPort)>,
 }
 
 impl PortTable {
@@ -152,7 +170,21 @@ impl PortTable {
             id_gen: PortIdGenerator::local(),
             data_notify: Arc::new(Notify::new()),
             max_ports: Self::DEFAULT_MAX_PORTS,
+            busy_suspends: Vec::new(),
         }
+    }
+
+    /// Drain the pending busy-port suspend events (chunk 3).
+    ///
+    /// Returns `(SusPid, Port)` pairs -- one per `port_command/2` sender that
+    /// suspended on a busy port since the last drain -- and clears the queue.
+    /// The scheduler calls this once per slot and, when `system_monitor` has the
+    /// `busy_port` flag, delivers `{monitor, SusPid, busy_port, Port}` to the
+    /// monitor process.
+    ///
+    /// OTP: `monitor_busy_port` (`erl_process.c:9396`).
+    pub fn take_busy_suspends(&mut self) -> Vec<(ErlPid, ErlPort)> {
+        std::mem::take(&mut self.busy_suspends)
     }
 
     /// The configured port limit (reported by `system_info(port_limit)`).
@@ -391,7 +423,22 @@ impl PortTable {
         // pipe write resolves -- OTP counts the command bytes when accepted by
         // the port command queue, not on the OS write completion.
         crate::io_accounting::record_output(data.len());
-        port.write(data)
+
+        // Chunk 3 -- record a busy-port suspend event. A `port_command/2` sender
+        // that finds the port already busy will suspend (chunk 2); capture the
+        // running pid here (valid on the scheduler thread) so the scheduler can
+        // emit `{monitor, SusPid, busy_port, Port}` to `system_monitor`. The
+        // event is recorded before `Port::write` returns its (parking) trap.
+        //
+        // OTP: `erts_suspend` -> `monitor_busy_port(c_p, prt->common.id)`
+        // (`erl_process.c:9396`).
+        let suspending = port.is_busy();
+        let port_ident = port.id.clone();
+        let outcome = port.write(data);
+        if suspending && let Some(pid) = dreamvm_resources::async_bif::current_pid() {
+            self.busy_suspends.push((pid.0, port_ident));
+        }
+        outcome
     }
 
     /// Close a specific port by ID.
@@ -807,6 +854,72 @@ mod tests {
             table.port_erl_ids().count(),
             1,
             "after closing one port, one ID remains"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Busy-port suspend event recording for system_monitor (chunk 3)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn busy_port_command_records_suspend_event() {
+        use std::sync::atomic::Ordering;
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let owner = make_pid(7);
+        let port_id = table
+            .open_port(&cat_config(), owner, &handle)
+            .expect("open cat");
+
+        // Force the port busy (simulate a full output queue from a prior sender).
+        table
+            .get_mut(port_id.id())
+            .expect("port present")
+            .busy
+            .store(true, Ordering::Release);
+
+        // A `port_command` on the busy port records the suspending sender so the
+        // scheduler can emit `{monitor, SusPid, busy_port, Port}`.
+        let sender = make_pid(8);
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(sender.clone()));
+        let _ = {
+            let _g = handle.enter();
+            table.write(port_id.id(), b"x")
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        assert_eq!(
+            table.take_busy_suspends(),
+            vec![(sender, port_id)],
+            "a busy port_command must record (SusPid, Port)"
+        );
+        // The drain is one-shot.
+        assert!(
+            table.take_busy_suspends().is_empty(),
+            "take_busy_suspends must clear the queue"
+        );
+    }
+
+    #[test]
+    fn non_busy_port_command_records_no_suspend_event() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+        let owner = make_pid(9);
+        let port_id = table
+            .open_port(&cat_config(), owner, &handle)
+            .expect("open cat");
+
+        let sender = make_pid(10);
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(sender));
+        let _ = {
+            let _g = handle.enter();
+            table.write(port_id.id(), b"x")
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        assert!(
+            table.take_busy_suspends().is_empty(),
+            "a non-busy port_command must not record a suspend event"
         );
     }
 }

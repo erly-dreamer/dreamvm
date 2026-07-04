@@ -438,19 +438,15 @@ pub(super) fn check_long_msgq(
 /// Build `{monitor, SusPid, busy_port|busy_dist_port, Port}` for the busy-port
 /// back-pressure signals.
 ///
-/// **Not currently called from a live trigger site.** DREAM has no port
-/// output-queue back-pressure: ports neither carry a busy-queue high/low
-/// watermark nor suspend a sending process when their queue is full
-/// (`dreamvm-port` writes are async-trap or blocking, never busy-suspending).
-/// The OTP `busy_port` / `busy_dist_port` signals fire *precisely* when a
-/// process is suspended because a port's output queue crossed its busy
-/// watermark (`erl_port.c::set_busy_port` -> `erts_suspend` -> the suspended
-/// process's `monitor_busy_port`), so there is no condition in DREAM today that
-/// can fire them. This helper provides the OTP-faithful message shape so that a
-/// future port-back-pressure mechanism (when DREAM grows a busy-queue) wires the
-/// trigger by calling this and delivering the result -- no message-shape work is
-/// then owed. The option (`busy_port` / `busy_dist_port`) is parsed and
-/// round-tripped by `system_monitor/2` so a `.beam` that sets it does not
+/// The `busy_port` arm is wired live (chunk 3): `run_one` drains
+/// `PortTable::take_busy_suspends()` each slot and, when `system_monitor` has
+/// the `busy_port` flag, calls this helper to build the message for every
+/// sender that suspended on a busy port and delivers it to the monitor process
+/// -- matching OTP's `erts_suspend` -> `monitor_busy_port` trigger
+/// (`erl_process.c:9396`). The `busy_dist_port` arm (`dist = true`) is not yet
+/// wired: DREAM has no distribution-port output-queue back-pressure (chunks 4-5),
+/// so nothing fires it. The option (`busy_port` / `busy_dist_port`) is parsed
+/// and round-tripped by `system_monitor/2` so a `.beam` that sets it does not
 /// badarg; the snapshot flags (`busy_port` / `busy_dist_port`) gate this helper.
 ///
 /// `dist` selects the tag: `false` -> `busy_port`, `true` -> `busy_dist_port`.

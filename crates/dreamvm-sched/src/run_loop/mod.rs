@@ -25,8 +25,9 @@ use erly_symbols::Pid as ErlPid;
 
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
 use helpers::{
-    atom_undefined_from_table, build_long_schedule_msg, check_long_msgq, emit_gc_monitor_messages,
-    max_heap_size_do_kill, maybe_emit_exit_trace, mfa_term_at_ip, sched_trace_hook,
+    atom_undefined_from_table, build_busy_port_monitor_msg, build_long_schedule_msg,
+    check_long_msgq, emit_gc_monitor_messages, max_heap_size_do_kill, maybe_emit_exit_trace,
+    mfa_term_at_ip, sched_trace_hook,
 };
 
 /// Slot budget for an armed `init:stop` halt drain (see
@@ -1359,6 +1360,49 @@ impl Scheduler {
                         proc.status = ProcessStatus::Runnable;
                     }
                     self.pool.wake(mon_pid_clone);
+                }
+            }
+        }
+
+        // system_monitor([busy_port]) hook (chunk 3). A `port_command/2` sender
+        // that suspended on a busy port this slot (recorded by `PortTable::write`)
+        // gets a `{monitor, SusPid, busy_port, Port}` delivered to the monitor
+        // process, exactly at OTP's suspend point
+        // (`erts_suspend` -> `monitor_busy_port`, `erl_process.c:9396`). The
+        // drain is unconditional (a single `mem::take`), but the message is only
+        // built when `system_monitor` actually has the `busy_port` flag set --
+        // otherwise the events are discarded, matching OTP's
+        // `erts_system_monitor_busy_port_cnt` guard.
+        {
+            let suspends = self.io.port_table.take_busy_suspends();
+            if !suspends.is_empty() {
+                let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+                if snap.busy_port
+                    && let Some(mon_pid) = snap.pid.as_ref()
+                {
+                    let mon_pid = mon_pid.clone();
+                    for (sus_pid, port) in suspends {
+                        let port_term = dreamvm_term::Term::port(dreamvm_term::Port::new(port));
+                        let msg = build_busy_port_monitor_msg(
+                            &sus_pid,
+                            port_term,
+                            false,
+                            &self.env.atom_table,
+                        );
+                        self.table.send(&mon_pid, msg);
+                    }
+                    // Wake the monitor process if it was parked on receive.
+                    if self
+                        .table
+                        .get(&mon_pid)
+                        .map(|p| p.wake_eligible())
+                        .unwrap_or(false)
+                    {
+                        if let Some(proc) = self.table.get_mut(&mon_pid) {
+                            proc.status = ProcessStatus::Runnable;
+                        }
+                        self.pool.wake(mon_pid);
+                    }
                 }
             }
         }

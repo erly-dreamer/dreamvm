@@ -231,16 +231,19 @@ fn system_monitor_long_message_queue_edges_fire() {
 // sm-5: busy_port / busy_dist_port -- option round-trip + message shape
 // ---------------------------------------------------------------------------
 //
-// DREAM has no port output-queue back-pressure (no busy-queue watermark, no
-// send-suspension), so the busy_port / busy_dist_port *trigger* condition (a
-// process suspended on a busy port) cannot arise today -- there is no live
-// trigger site to drive from a real `.beam` fixture. What IS observable and
-// must match OTP is (a) the option surface (`system_monitor/2` accepting and
-// round-tripping the flags without badarg) and (b) the monitor message shape
-// the future port-back-pressure mechanism will emit. Both are pinned here with
-// constructed-input tests against the OTP-29.0.1-probed shapes. When DREAM
-// grows a busy-queue, the trigger wires `build_busy_port_monitor_msg` and a
-// real fixture replaces these.
+// The `busy_port` trigger is now LIVE (chunk 3): a `port_command/2` sender that
+// suspends on a busy local port (busy-queue watermark, chunks 1-2) is recorded
+// by `PortTable::write` and drained by `run_one`, which emits
+// `{monitor, SusPid, busy_port, Port}` when `system_monitor` has the `busy_port`
+// flag -- OTP's `erts_suspend` -> `monitor_busy_port` trigger. The
+// `busy_dist_port` trigger stays unwired (distribution-port back-pressure is
+// chunks 4-5). What is pinned here with constructed-input tests is (a) the
+// option surface (`system_monitor/2` round-tripping both flags without badarg)
+// and (b) the TUPLE4 message shape both arms emit, against the OTP-29.0.1-probed
+// shapes. The `busy_port` recording half is covered end-to-end by
+// `dreamvm-port`'s `busy_port_command_records_suspend_event`; a full non-draining
+// `.beam` differential (a child that fills the OS pipe so the port stays busy
+// across a real second sender) is the enumerated follow-on.
 
 #[test]
 fn busy_port_options_round_trip_without_badarg() {
