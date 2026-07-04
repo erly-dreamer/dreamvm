@@ -2149,3 +2149,116 @@ fn newline_cr_and_any_are_notsup() {
         "newline_any_run_nomatch",
     );
 }
+
+// ---------------------------------------------------------------------------
+// Compiled-pattern term_to_binary / binary_to_term round-trip
+//
+// OTP 29.0.1 (live oracle): `re:compile/1` returns a magic-ref MP
+// `{re_pattern,_,_,_,#Ref<...>}`; `term_to_binary` serialises only the ref
+// identity (~55 bytes, no compiled program), and `binary_to_term` re-attaches
+// the rehydrated ref to the still-live magic binary in the node. So an
+// in-session round-trip runs and matches the direct run:
+//
+//   P = re:compile("a.c"), P2 = binary_to_term(term_to_binary(P)),
+//   re:run("abc", P2) =:= re:run("abc", P)  ==>  {match,[{0,3}]}
+//
+// but a pattern whose program has been garbage-collected (or whose compiling
+// process has died) fails with `badarg` even in the same session -- there is no
+// live program to re-attach to. Both legs are pinned below.
+// ---------------------------------------------------------------------------
+
+/// Extract element `i` (0-based) of a tuple term.
+fn elem(t: &Term, i: usize) -> Term {
+    match t.view() {
+        ReprView::Tuple(es) => es[i].clone(),
+        _ => panic!("expected tuple, got {t:?}"),
+    }
+}
+
+/// `{ok, MP}` -> `MP` (compile via the BIF, then unwrap).
+fn compile_mp(t: &BifTable, pat: Term, opts: Term) -> Term {
+    let okp = compile(t, pat, opts);
+    assert!(
+        is_atom(&elem(&okp, 0), "ok"),
+        "compile_mp: expected {{ok, MP}}, got {okp:?}"
+    );
+    elem(&okp, 1)
+}
+
+// The `erlang:binary_to_term/1` BIF wants process context (atom-table interning
+// + reduction accounting) the plain dispatch harness cannot supply, so the
+// round-trip drives the ETF codec directly -- exactly what those BIFs delegate
+// to (`encode_term` -> `dreamvm_etf::term_to_binary_opts`; the `binary_to_term`
+// BIF -> `dreamvm_etf::binary_to_term`). The `re_pattern` atom already exists in
+// the global table from the compile step, so decode resolves it.
+fn roundtrip_etf(mp: &Term) -> Term {
+    let bytes = dreamvm_etf::term_to_binary(mp).expect("term_to_binary");
+    dreamvm_etf::binary_to_term(&bytes).expect("binary_to_term")
+}
+
+#[test]
+fn compiled_pattern_survives_term_to_binary_roundtrip() {
+    let t = BifTable::default();
+
+    // (pattern, options, subject) triples, incl. capture groups + compile opts.
+    let cases: &[(&str, Term, &str)] = &[
+        ("a.c", list(vec![]), "abc"),
+        ("(a)(b)c", list(vec![]), "abc"),
+        ("A.C", list(vec![atom("caseless")]), "abc"),
+        ("foo(?=bar)", list(vec![]), "foobar"),
+        ("\\d+", list(vec![]), "x123y"),
+    ];
+
+    for (pat, opts, subj) in cases {
+        let mp = compile_mp(&t, bin(pat), opts.clone());
+
+        // Direct run on the live MP.
+        let direct = term_of(run(&t, bin(subj), mp.clone(), list(vec![])), "direct");
+
+        // Round-trip the MP through the external term format, then run again.
+        let mp2 = roundtrip_etf(&mp);
+        // Shape parity: still a 5-tuple {re_pattern,...} with a ref at elem 5.
+        assert!(
+            matches!(mp2.view(), ReprView::Tuple(es) if es.len() == 5 && is_atom(&es[0], "re_pattern")),
+            "{pat}: rehydrated MP lost its {{re_pattern,...}} shape: {mp2:?}"
+        );
+        let roundtripped = term_of(run(&t, bin(subj), mp2, list(vec![])), "roundtripped");
+
+        // The rehydrated run must equal the direct run exactly (compare via the
+        // canonical external encoding, engine-repr-agnostic).
+        assert_eq!(
+            dreamvm_etf::term_to_binary(&direct).expect("encode direct"),
+            dreamvm_etf::term_to_binary(&roundtripped).expect("encode roundtripped"),
+            "{pat}: rehydrated re:run diverged from direct re:run \
+             (direct={direct:?}, roundtripped={roundtripped:?})"
+        );
+        // And it must actually match (not both-nomatch by accident).
+        assert!(
+            matches!(direct.view(), ReprView::Tuple(es) if es.len() == 2 && is_atom(&es[0], "match")),
+            "{pat}: expected a {{match, _}} for this fixture, got {direct:?}"
+        );
+    }
+}
+
+#[test]
+fn rehydrated_pattern_with_dropped_program_is_badarg() {
+    // OTP-faithful negative: once the compiled program is gone, a rehydrated ref
+    // is a program-less ref and re:run raises badarg (verified vs OTP 29.0.1:
+    // child-compiled / GC'd programs badarg even in-session).
+    let t = BifTable::default();
+
+    // Serialise the MP, then let every strong handle to the program drop.
+    let bytes = {
+        let mp = compile_mp(&t, bin("a.c"), list(vec![]));
+        dreamvm_etf::term_to_binary(&mp).expect("term_to_binary")
+        // `mp` (the sole strong Arc to the CompiledRegex) drops here.
+    };
+
+    let mp2 = dreamvm_etf::binary_to_term(&bytes).expect("binary_to_term");
+    match run(&t, bin("abc"), mp2, list(vec![])) {
+        Outcome::Badarg => {}
+        Outcome::Term(term) => {
+            panic!("rehydrated MP with a dropped program must raise badarg, got {term:?}")
+        }
+    }
+}

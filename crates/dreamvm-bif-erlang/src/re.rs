@@ -99,9 +99,12 @@
 //! `Elixir.Regex.safe_run/3`) sees the expected shape, and `is_reference(
 //! element(5, MP))` is true, as in OTP. The compiled engine has no faithful
 //! Erlang-term encoding, so a `term_to_binary`/`binary_to_term` round-trip
-//! demotes the magic ref to an ordinary (program-less) ref -- a documented
-//! residual (ADR 0013 section 3); the live, un-round-tripped MP drives every
-//! consumer.
+//! strips the magic ref's in-term program payload (the ETF codec encodes only
+//! the ref identity). OTP does the same, and re-attaches the rehydrated ref to
+//! the still-live magic binary in the node; DREAM mirrors that via a node-local
+//! `Weak`-keyed registry (see [`regex_registry`]): an in-session round-trip
+//! re-attaches and runs, while a pattern whose program has been GC'd (or whose
+//! compiling process has died) fails with `badarg`, exactly as OTP 29.0.1 does.
 //!
 //! ## Option coverage (OTP 29 / `erl_bif_re.c` lines 446-532)
 //!
@@ -163,7 +166,8 @@
 //! time). An already-compiled MP created via other means would not carry
 //! the convention in the resource, so these only fire on new compilations.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{MagicPayload, ReprOwned, ReprView, Term};
@@ -181,16 +185,80 @@ impl CompiledRegex {
     }
 }
 
+/// Node-local re-attach table for compiled regex programs.
+///
+/// A `term_to_binary`/`binary_to_term` round-trip strips a magic ref's in-term
+/// [`CompiledRegex`] payload: the ETF codec encodes only the ref identity (see
+/// the magic-ref doc in `dreamvm-term`), so a rehydrated MP carries a
+/// payload-less ref. OTP behaves the same way -- it serialises the magic ref
+/// alone and, on decode, re-attaches it to the still-live magic binary in the
+/// node. Verified against OTP 29.0.1: an in-session round-trip runs, but a
+/// pattern whose program has been garbage-collected (or whose compiling process
+/// has died) fails with `badarg` even in the same session, because there is no
+/// live magic binary to re-attach to.
+///
+/// This table reproduces that contract exactly. `re:compile` registers a `Weak`
+/// handle keyed by the ref's id-words; [`with_regex`] upgrades it when it meets
+/// a rehydrated ref. A live program upgrades -> match; a dropped program leaves
+/// a dead `Weak` -> `None` -> the caller raises `badarg`, as OTP does. The
+/// `Weak` keeps the table leak-free: an entry dies with the last magic ref (or
+/// rehydrated tuple) that keeps its program alive.
+fn regex_registry() -> &'static Mutex<HashMap<Vec<u32>, Weak<CompiledRegex>>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<Vec<u32>, Weak<CompiledRegex>>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The registry key for a magic ref: its id-words with trailing zeros trimmed.
+///
+/// [`crate::magic_ref::mint_magic_ref`] mints a 3-word id `[lo, hi, 0]`; a
+/// `term_to_binary`/`binary_to_term` round-trip preserves the significant words
+/// but may drop a trailing zero, so the register and lookup sides normalise
+/// identically. These refs always use the `nonode@nohost` sentinel node, so the
+/// id-words alone identify the program.
+fn regex_registry_key(r: &erly_symbols::Ref) -> Vec<u32> {
+    let mut ids = r.ids().to_vec();
+    while ids.len() > 1 && ids.last() == Some(&0) {
+        ids.pop();
+    }
+    ids
+}
+
+/// Register a freshly compiled program under its magic ref's identity, pruning
+/// any entries whose program has since been dropped (bounds the table to live
+/// patterns; `re:compile` is not a hot loop).
+fn register_regex(magic: &Term, program: &Arc<CompiledRegex>) {
+    let ReprView::Ref(r) = magic.view() else {
+        return;
+    };
+    let key = regex_registry_key(r.inner());
+    let mut table = regex_registry().lock().expect("regex registry poisoned");
+    table.retain(|_, w| w.strong_count() > 0);
+    table.insert(key, Arc::downgrade(program));
+}
+
+/// Re-attach a rehydrated magic ref to its live compiled program, or `None` if
+/// the program has been dropped -- the OTP-faithful `badarg` path.
+fn lookup_regex(r: &erly_symbols::Ref) -> Option<Arc<CompiledRegex>> {
+    let key = regex_registry_key(r);
+    let table = regex_registry().lock().expect("regex registry poisoned");
+    table.get(&key)?.upgrade()
+}
+
 /// Borrow the compiled regex inside an OTP `mp()` term -- the
 /// `{re_pattern, NSub, Unicode, _, MagicRef}` 5-tuple `re:compile/2` returns,
 /// whose `element(5)` is a MAGIC reference carrying a [`CompiledRegex`].
 ///
 /// Returns `None` if `term` is not such a tuple (e.g. a raw string/binary
-/// pattern, handled by the run-side compile-on-the-fly path). The borrow is
-/// tied to `term`'s lifetime; no `Arc` clone or Regex clone is needed -- the
-/// caller's stack frame keeps `term` alive for the duration of the helper
-/// call. Hot path: a `Logger.Formatter`-style pre-compiled MP invoked once per
-/// log call.
+/// pattern, handled by the run-side compile-on-the-fly path). The fast-path
+/// borrow (a live, un-round-tripped MP) is tied to `term`'s lifetime; no `Arc`
+/// clone or Regex clone is needed -- the caller's stack frame keeps `term` alive
+/// for the duration of the helper call. Hot path: a `Logger.Formatter`-style
+/// pre-compiled MP invoked once per log call.
+///
+/// A rehydrated MP (one produced by `binary_to_term`) has a payload-less ref, so
+/// the fast path misses; it is re-attached to its still-live program through the
+/// node-local [`regex_registry`]. A dropped program yields `None`, which the
+/// caller turns into `badarg` -- matching OTP's live-magic-binary re-attach.
 fn with_regex<F, R>(term: &Term, f: F) -> Option<R>
 where
     F: FnOnce(&Regex) -> R,
@@ -204,7 +272,19 @@ where
     if !matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "re_pattern") {
         return None;
     }
-    let cr = elems[4].magic_payload()?.downcast_ref::<CompiledRegex>()?;
+    // Fast path: a live MP carries its compiled engine in the ref's in-term
+    // payload.
+    if let Some(cr) = elems[4]
+        .magic_payload()
+        .and_then(|p| p.downcast_ref::<CompiledRegex>())
+    {
+        return Some(f(&cr.regex));
+    }
+    // Rehydrated MP: re-attach the payload-less ref to its live program.
+    let ReprView::Ref(r) = elems[4].view() else {
+        return None;
+    };
+    let cr = lookup_regex(r.inner())?;
     Some(f(&cr.regex))
 }
 
@@ -1529,7 +1609,12 @@ fn compile_inner(pattern: &Term, options: &Term) -> Result<Term, Exception> {
             // engine; OTP holds the PCRE2 magic binary there.
             let nsub = re.captures_len().saturating_sub(1) as i64;
             let unicode = i64::from(flags.unicode);
-            let magic = crate::magic_ref::mint_magic_ref(MagicPayload::new(CompiledRegex::new(re)));
+            let program = CompiledRegex::new(re);
+            let magic = crate::magic_ref::mint_magic_ref(MagicPayload::new(Arc::clone(&program)));
+            // Register the program so a `binary_to_term`-rehydrated MP can
+            // re-attach to it while it stays alive (OTP-faithful; see
+            // `regex_registry`).
+            register_regex(&magic, &program);
             let mp = Term::tuple(vec![
                 atom_named("re_pattern"),
                 Term::int(nsub),
