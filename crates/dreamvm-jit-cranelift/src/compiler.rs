@@ -909,8 +909,6 @@ struct SelfLoop {
     label: u32,
     /// The head's arity; the `CallOnly` must match it to be a valid self-tail.
     arity: u32,
-    /// Reductions charged against `frame.fcalls` per backedge iteration.
-    iter_cost: i32,
     /// The block that stores the spent budget and returns `JITFRAME_YIELD`.
     yield_block: Block,
 }
@@ -1119,30 +1117,13 @@ fn emit_body(
 
     // S3b self-tail loop descriptor: a `CallOnly` in the head (inst_id 0) whose
     // target label + arity match THIS function is a native backedge. Reductions are
-    // charged per block through the loop body (see `iter_cost` + `charge` below).
-    //
-    // `iter_cost`: the SUM of the interpreter's per-instruction reduction cost
-    // (`StandardCost::cost`) over this region's body. Used ONLY by RECURSION mode
-    // (`rec.is_some()`): a native self/SCC member-call charges `iter_cost` as a
-    // conservative per-call approximation of the callee body (it can over-charge a
-    // multi-call body -- the safe direction -- and `.max(1)` keeps every call
-    // charging >= 1, so it never starves). The self-tail LOOP (S3b) NO LONGER uses
-    // it: its body is now charged PER BLOCK (CFG-exact) exactly like an acyclic
-    // region, so a branchy loop body bills only its TAKEN arm each iteration (see
-    // the `charge` decision + the `CallOnly` backedge arm below), matching the
-    // interpreter's per-iteration charge exactly instead of over-charging the
-    // un-taken arm by the whole-body sum. The cost model charges 0 for guard tests
-    // (`is_lt`/`is_ge`/`is_eq_exact`/type tests), `LoopRec`, and `Deallocate`, and
-    // 1 for everything else.
-    let iter_cost = instrs
-        .iter()
-        .map(|i| StandardCost::cost(i) as i32)
-        .sum::<i32>()
-        .max(1);
+    // charged PER BLOCK through the loop body (CFG-exact, `charge` below), so a
+    // branchy loop body bills only its TAKEN arm each iteration, matching the
+    // interpreter's per-iteration charge exactly. The backedge merely CHECKS the
+    // already-decremented budget and yields or loops.
     let self_loop = SelfLoop {
         label: func_ir.entry.0,
         arity: func_ir.arity,
-        iter_cost,
         yield_block,
     };
 
@@ -1169,24 +1150,23 @@ fn emit_body(
     // double-charge. Every `StandardCost` is >= 0, so the charge still bounds the
     // region (the never-starve property is preserved).
     //
-    // GATED OFF only for RECURSION mode (`rec.is_some()`), which charges per native
-    // self/SCC member-call in its burst driver (the `Call` member arm below), so a
-    // per-block charge would double-count.
-    //
-    // A SELF-TAIL LOOP (S3b) is now charged PER BLOCK through its body, exactly
-    // like an acyclic region: each iteration decrements `frame.fcalls` by the
-    // `StandardCost` of the instructions on its TAKEN path -- the backedge
-    // `CallOnly` (cost 1) included -- so a branchy loop body (an if/case where one
-    // arm is longer) charges only the executed arm, matching the interpreter's
-    // per-iteration charge EXACTLY. This replaces the former flat `iter_cost` per
-    // backedge, which billed the un-taken arm every iteration and made the JIT's
-    // reduction divergence from the interpreter COMPOUND per iteration on the hot
-    // loop path. The backedge no longer charges `iter_cost`; it only CHECKS the
-    // (already-decremented) budget and yields or loops (the `CallOnly` arm in
-    // `emit_instrs`). Every executed iteration still charges >= 1 (the backedge's
-    // own cost), so the budget bounds the loop (never-starve). `emit_instrs`
-    // inherits `charge` into inlined callees (which share this decision).
-    let charge = rec.is_none();
+    // ON for EVERY mode, RECURSION INCLUDED. A SELF-TAIL LOOP (S3b) and a NON-TAIL
+    // RECURSION (Shape-1 / SCC) both charge PER BLOCK through their body exactly
+    // like an acyclic region: each activation / iteration decrements `frame.fcalls`
+    // by the `StandardCost` of the instructions on its TAKEN path -- the self/member
+    // `Call` (cost 1) or the backedge `CallOnly` (cost 1) included -- so a branchy
+    // or multi-call body bills only the executed arm, matching the interpreter's
+    // per-instruction charge EXACTLY. The former flat `iter_cost`-per-member-call
+    // charge (the recursion analogue of the discredited whole-body loop charge)
+    // over-billed a multi-call / branchy recursive body and made the JIT's reduction
+    // count diverge from the interpreter's -- a `process_info(reductions)` +
+    // scheduler-fairness divergence that COMPOUNDED per activation. The self/member
+    // `Call` arm and the `CallOnly` backedge arm now only CHECK the
+    // (already-decremented) budget and unwind/yield or continue/loop. Every
+    // activation charges >= 1 (the call's own cost), so the budget still bounds the
+    // native recursion depth (never-starve). `emit_instrs` inherits `charge` into
+    // inlined callees (which share this decision).
+    let charge = true;
 
     // Emit the head region (inline instance 0, no continuation: a `Return` here
     // returns from the whole native region). `emit_instrs` recursively splices
@@ -2889,10 +2869,11 @@ fn emit_instrs(
                 // RECURSION MODE member-call (Shape-1 / SCC). Admission
                 // guarantees every `Call` here targets an SCC member (the head
                 // itself for `|S|=1` self-recursion, or a partner for mutual
-                // recursion). Charge the per-call cost; if the budget is spent,
-                // UNWIND at this call (`resume_ip = call_ip`, so the interp
-                // re-executes the call, re-entering the JIT with a fresh burst or
-                // yielding). Otherwise native-call the member (shared frame --
+                // recursion). The body's per-block charge already billed this
+                // activation; if the budget is spent, UNWIND at this call
+                // (`resume_ip = call_ip`, so the interp re-executes the call,
+                // re-entering the JIT with a fresh burst or yielding). Otherwise
+                // native-call the member (shared frame --
                 // args are already staged in X); a non-OK callee status is a
                 // propagated unwind, so spill THIS activation's frame at
                 // `resume_ip = call_ip + 1` (continue past the call once the
@@ -2906,18 +2887,26 @@ fn emit_instrs(
                         *arity == member_arity,
                         "a member call's arity must match the member's arity"
                     );
-                    // Charge reductions against frame.fcalls. `self_loop.iter_cost`
-                    // is this member's body reduction-cost sum (over-charges a
-                    // multi-call body -- the safe direction), the same value
-                    // increment 1 charged at a self-call.
+                    // CFG-exact reduction accounting (mirrors the S3b backedge). The
+                    // per-block charge at the top of the loop already decremented
+                    // `frame.fcalls` for every instruction on THIS activation's taken
+                    // path -- this `Call` included (`StandardCost::cost(Call) == 1`) --
+                    // so the budget now reflects the activation's exact interpreter
+                    // cost. Here we merely CHECK it: budget spent (`fcalls <= 0`) ->
+                    // UNWIND at this call (`resume_ip = call_ip`, so the interpreter
+                    // re-executes the call, re-entering the JIT with a fresh burst or
+                    // yielding). The interpreter yields the SAME way -- it charges the
+                    // instruction then yields at `fcalls <= 0`, resuming at (and
+                    // re-charging) that instruction -- so the native run and the
+                    // interpreter consume identical reductions, boundary included.
+                    // The former flat `iter_cost`-per-call charge over-billed a
+                    // multi-call / branchy body, diverging the JIT's reduction count
+                    // from the interpreter's; every activation still charges >= 1 (the
+                    // call's own cost), so the budget bounds the recursion depth.
                     let fc = builder
                         .ins()
                         .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
-                    let fc2 = builder.ins().iadd_imm(fc, i64::from(-self_loop.iter_cost));
-                    builder
-                        .ins()
-                        .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
-                    let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc2, 0);
+                    let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
                     // Budget-spent unwind: spill at the call ip (re-execute it).
                     let spent_blk = builder.create_block();
                     let spent_ip = (rec.base_ip + idx) as i64;

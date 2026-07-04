@@ -31,9 +31,12 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
+};
 use dreamvm_jit_cranelift::{JitCompiler, execute_jit};
-use dreamvm_term::Term;
+use dreamvm_loader::parse_beam;
+use dreamvm_term::{AtomIndex, Term};
 
 /// The X-register slab the JIT frame requires (matches `frame::X_REG_COUNT`,
 /// which is crate-private). `execute_jit` debug-asserts `x_regs.len() >= 1024`.
@@ -618,6 +621,90 @@ fn jit_inlined_callee_charges_the_spliced_body() {
         assert!(
             j_reds >= m as i32 + 3,
             "m={m}: the charge must include the spliced callee body, got {j_reds}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #148 -- RECURSION-mode reduction accounting differential (EXACT, CFG-aware).
+//
+// Non-tail self/mutual recursion (`fib`, `factorial`) runs in the JIT's Shape-1
+// recursion mode. Before this fix that mode charged a flat `iter_cost` (the
+// whole-body `StandardCost` sum) at EVERY native member-call -- the exact
+// discredited whole-body charge the #207 CFG-aware fix removed from the S3b loop
+// path, still live for non-tail recursion. It over-billed a multi-call / branchy
+// recursive body, so a JIT'd recursion consumed MORE reductions than the
+// interpreter and the divergence COMPOUNDED per activation (measured: fib/facto
+// over-charged, the gap growing with N). That is a `process_info(reductions)` +
+// scheduler-fairness divergence -- a BEAM-compat break.
+//
+// The fix routes recursion mode through the SAME per-block CFG-exact charge as
+// every other JIT path: each activation decrements `frame.fcalls` by the
+// `StandardCost` of the instructions on its TAKEN path, the member-`Call` (cost 1)
+// included, and the call site merely CHECKS the budget for the unwind. Because the
+// interpreter charges the same per-instruction cost and yields the same way, a
+// recursion that completes natively in one burst (no yield boundary) consumes
+// EXACTLY the interpreter's reductions. This differential pins that: revert the
+// fix (restore the flat `iter_cost`-per-call charge) and `assert_eq!` FAILS.
+// ---------------------------------------------------------------------------
+
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("intern must succeed")
+    }
+}
+
+fn load_fixture(name: &str, atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+    let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).expect("parse_beam");
+    lower(&repr, &TableLowerer(atoms), bif).expect("lower")
+}
+
+/// A JIT'd NON-TAIL RECURSION charges EXACTLY the interpreter's reductions when it
+/// completes natively (one burst, no yield boundary). `fib` (doubly-recursive --
+/// the flat `iter_cost` over-charged it worst) and `factorial` (single-recursive,
+/// bignum-boxing tail) both admit recursion mode; a huge budget lets `execute_jit`
+/// run the whole recursion natively so the consumed reductions are the exact sum of
+/// every executed instruction -- which must equal the interpreter's on the same
+/// path. The depths stay under the native Y-slab bound (256) and in fixnum/i64
+/// range (no spec-miss unwind), so the run is a clean native completion.
+#[test]
+fn jit_recursion_charges_same_reductions_as_interpreter() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let budget = 100_000_000; // huge: complete natively in one burst, no yield
+
+    let fib_mod = load_fixture("fib", &atoms, &bif);
+    let fib = atoms.intern("fib").expect("fib");
+    let fact_mod = load_fixture("factorial", &atoms, &bif);
+    let fact = atoms.intern("fact").expect("fact");
+
+    // fib(N): N <= 25 keeps every intermediate in fixnum/i64 range (fib(25) =
+    // 75025) and depth <= 25 (< the 256 slab bound), so it completes natively.
+    for n in [0i64, 1, 5, 10, 18, 25] {
+        let args = [Term::int(n)];
+        let (iv, ir) = interp_reductions(&fib_mod, &fib, &args, 1, &bif, budget);
+        let (jv, jr) = jit_reductions(&fib_mod, &fib, &args, 1, &bif, budget);
+        assert_eq!(jv, iv, "fib({n}): JIT value must equal interpreter");
+        assert_eq!(
+            jr, ir,
+            "fib({n}): JIT reductions ({jr}) must equal interpreter ({ir}) EXACTLY \
+             -- recursion mode now charges CFG-exact per block, not a flat \
+             iter_cost per call (the #148 recursion-deopt reduction cliff)"
+        );
+    }
+
+    // factorial(N): N <= 20 stays under the i64 overflow (20! = 2.4e18 < i64::MAX),
+    // so the native Mul never spec-miss-unwinds; store_int boxes the bignum exactly
+    // as the interpreter does. Depth <= 20 < slab bound. Native completion.
+    for n in [0i64, 1, 5, 12, 20] {
+        let args = [Term::int(n)];
+        let (iv, ir) = interp_reductions(&fact_mod, &fact, &args, 1, &bif, budget);
+        let (jv, jr) = jit_reductions(&fact_mod, &fact, &args, 1, &bif, budget);
+        assert_eq!(jv, iv, "fact({n}): JIT value must equal interpreter");
+        assert_eq!(
+            jr, ir,
+            "fact({n}): JIT reductions ({jr}) must equal interpreter ({ir}) EXACTLY"
         );
     }
 }

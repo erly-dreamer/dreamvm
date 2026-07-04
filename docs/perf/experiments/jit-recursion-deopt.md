@@ -588,3 +588,50 @@ the spec scoped it.
 - `CallOnly` / `Trim` remain rejected inside recursion mode (inherited from
   increment 1), so a member mixing tail and non-tail recursion falls the whole
   SCC back to the interpreter.
+
+## FIXED (#148): the recursion-mode reduction-accounting cliff
+
+Increments 1/2 validated recursion mode on VALUE, exception, GC-survival, and
+fairness -- but NOT on reduction COUNT, and there it diverged from the
+interpreter. Recursion mode alone kept `charge = false` (per-block CFG-exact
+charging OFF) and instead charged a flat `iter_cost` (the whole-body
+`StandardCost` sum) at every native member-call -- the EXACT discredited
+whole-body charge the #207 CFG-aware fix had already removed from the S3b loop
+path, still live for non-tail recursion. Two failures fell out of that one
+choice:
+
+- a recursive activation OVER-charged (the flat body sum billed a multi-call /
+  branchy body's un-taken work), the divergence COMPOUNDING per activation;
+- a base-case activation (no member-call) charged ZERO reductions -- the flat
+  charge only fired at a call site, so a recursion dominated by base-case leaves
+  under-charged massively (measured: `fib(0)` = 0 JIT reductions vs 4 interp).
+
+Reductions are BEAM-observable (`process_info(P, reductions)`,
+`statistics(reductions)`, scheduler-fairness cadence), so a process routing
+identical code through the JIT vs the interpreter reported different reduction
+counts -- a BEAM-compat break, and the one dimension of recursion mode with no
+differential test.
+
+**Fix (byte-for-byte with the S3b loop path):** route recursion mode through the
+same per-block CFG-exact charge as every other JIT path (`charge = true`
+unconditionally). Each activation decrements `frame.fcalls` by the
+`StandardCost` of the instructions on its TAKEN path -- the self/member `Call`
+(cost 1) included -- and the member-call site merely CHECKS the
+already-decremented budget for the unwind (mirroring the `CallOnly` backedge).
+Because the interpreter charges the same per-instruction cost and yields the
+same way (`fcalls <= 0` at an instruction boundary, resuming at -- and
+re-charging -- that instruction), a recursion that completes natively in one
+burst consumes EXACTLY the interpreter's reductions. The dead flat `iter_cost`
+(`SelfLoop.iter_cost`) was deleted.
+
+**Proof:** `tests/reduction_accounting.rs::jit_recursion_charges_same_reductions_as_interpreter`
+runs `fib`/`factorial` fixtures through the interpreter `Dispatcher` and
+`execute_jit` at native-completing depths and asserts identical reductions +
+value. It FAILS before the fix (`fib(0)` 0 vs 4; `facto(15)` over-charged) and
+passes after; the equivalence-65 + `recursion_live` + `recursion_fairness`
+suites stay green (value / exception / GC-survival / yield behaviour unchanged).
+Across-yield totals now match to a bounded +/-1-per-yield boundary artifact
+(the JIT checks the budget only at call sites, the interpreter at every
+instruction), versus the old unbounded, N-growing over-charge. This closes the
+last recursion-mode JIT-vs-interpreter divergence, de-risking the `unsafe-jit`
+default-on decision on the correctness axis.
