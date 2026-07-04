@@ -27,7 +27,7 @@ use dreamvm_term::{Port, ReprOwned, ReprView, Term};
 use erly_symbols::Port as ErlPort;
 use erly_symbols::{Atom, Pid as ErlPid};
 
-use crate::port::{Direction, PacketMode, PortConfig};
+use crate::port::{BusyLimits, Direction, PacketMode, PortConfig};
 use crate::table::PortTable;
 
 // ---------------------------------------------------------------------------
@@ -538,6 +538,7 @@ fn parse_port_opts(
         env: acc.env,
         stderr_to_stdout: acc.stderr_to_stdout,
         direction,
+        busy_limits_port: acc.busy_limits_port,
     })
 }
 
@@ -565,6 +566,9 @@ struct OptAcc {
     read: bool,
     /// `out` direction option seen (`DO_WRITE`).
     write: bool,
+    /// The port output-queue busy watermarks (`{busy_limits_port, _}`), default
+    /// [`BusyLimits::default_band`] (OTP `high = 8192`, `low = 4096`).
+    busy_limits_port: BusyLimits,
 }
 
 impl Default for OptAcc {
@@ -582,6 +586,7 @@ impl Default for OptAcc {
             use_stdio: true,
             read: false,
             write: false,
+            busy_limits_port: BusyLimits::default_band(),
         }
     }
 }
@@ -686,21 +691,29 @@ fn parse_one_opt(
                     ReprView::Atom(a) if matches!(a.atom().as_str(), "true" | "false") => {}
                     _ => return Err(badarg()),
                 },
-                // `{busy_limits_port, disabled | {Low, High}}` and
-                // `{busy_limits_msgq, ...}`: port / message-queue busy
-                // watermarks for flow control. DREAM does not implement
-                // port-busy back-pressure (its `port_command` write parks the
-                // caller on the pipe directly), so the option is a validated
-                // no-op: the shape and integer ranges are checked exactly as OTP
-                // does, but no watermark is stored.
+                // `{busy_limits_port, disabled | {Low, High}}`: the port output-
+                // queue busy watermarks driving `port_command/2` back-pressure
+                // (chunk 1). The parsed band is stored on the port and honoured
+                // by the write path (`Port::write` sets/clears the busy flag).
                 //
-                // OTP: `erts/emulator/beam/erl_bif_port.c` lines 920-975. The
+                // OTP: `erts/emulator/beam/erl_bif_port.c` lines 920-947. The
                 // bounds are `[ERL_DRV_BUSY_MSGQ_LIM_MIN=1,
                 // ERL_DRV_BUSY_MSGQ_LIM_MAX]`; `disabled` is the sentinel; a
                 // `Low > High` pair is silently clamped (`low = high`), not an
                 // error.
-                "busy_limits_port" | "busy_limits_msgq" => {
-                    validate_busy_limits(&elems[1])?;
+                "busy_limits_port" => {
+                    acc.busy_limits_port = parse_busy_limits(&elems[1])?;
+                }
+                // `{busy_limits_msgq, disabled | {Low, High}}`: the port TASK
+                // message-queue watermarks (`ERTS_PTS_FLG_BUSY_PORT_Q`,
+                // `erl_port_task.c`), a distinct mechanism from the output queue.
+                // DREAM has no per-port task message queue (commands run inline
+                // through the write path), so this stays a validated no-op:
+                // shape/range are checked exactly as OTP, but nothing is stored.
+                //
+                // OTP: `erts/emulator/beam/erl_bif_port.c` lines 948-975.
+                "busy_limits_msgq" => {
+                    parse_busy_limits(&elems[1])?;
                 }
                 "env" => {
                     // `{env, [{Key, Val | false}]}` -- set or remove environment
@@ -806,29 +819,32 @@ fn parse_packet_mode(t: &Term) -> Result<PacketMode, Exception> {
     }
 }
 
-/// Validate a `{busy_limits_port | busy_limits_msgq, Value}` option value.
+/// Parse a `{busy_limits_port | busy_limits_msgq, Value}` option value into a
+/// [`BusyLimits`] band.
 ///
 /// `Value` is either the atom `disabled` or a `{Low, High}` 2-tuple of
 /// non-negative integers in `[ERL_DRV_BUSY_MSGQ_LIM_MIN, LIM_MAX]`. The bounds
 /// mirror OTP exactly: `MIN = 1`, `MAX = ~0 - 1` (one below the `disabled`
 /// sentinel), so `0` is out of range. A `Low > High` pair is *not* an error --
-/// OTP silently clamps `low = high` -- and DREAM does not store the watermark at
-/// all (no port-busy back-pressure in the single-scheduler model), so this is a
-/// pure shape/range validation.
+/// OTP silently clamps `low = high` (`erl_bif_port.c:942-943`), and DREAM
+/// applies the same clamp.
+///
+/// Returns [`BusyLimits::DISABLED`] for `disabled` (the `~0` sentinel band, so
+/// the port never goes busy) and `BusyLimits { low, high }` otherwise.
 ///
 /// OTP: `erts/emulator/beam/erl_bif_port.c` lines 920-975
 /// (`am_busy_limits_port` / `am_busy_limits_msgq`);
 /// `ERL_DRV_BUSY_MSGQ_*` in `erts/emulator/beam/erl_driver.h`.
-fn validate_busy_limits(value: &Term) -> Result<(), Exception> {
+fn parse_busy_limits(value: &Term) -> Result<BusyLimits, Exception> {
     // `LIM_MAX = ERL_DRV_BUSY_MSGQ_DISABLED - 1`, where the sentinel is the
     // all-ones machine word (`~0`). On any host that is `usize::MAX`.
     const LIM_MIN: u64 = 1;
     const LIM_MAX: u64 = u64::MAX - 1;
 
-    // `disabled` sentinel: accepted as-is.
+    // `disabled` sentinel: both watermarks at `~0`, so the port never busies.
     if let ReprView::Atom(a) = value.view() {
         if a.atom().as_str() == "disabled" {
-            return Ok(());
+            return Ok(BusyLimits::DISABLED);
         }
         return Err(badarg());
     }
@@ -840,7 +856,8 @@ fn validate_busy_limits(value: &Term) -> Result<(), Exception> {
     if pair.len() != 2 {
         return Err(badarg());
     }
-    for elem in pair.iter() {
+    let mut vals = [0u64; 2];
+    for (slot, elem) in vals.iter_mut().zip(pair.iter()) {
         let n = match elem.view() {
             // `term_to_Uint` rejects negatives (an Erlang integer must be a
             // non-negative bignum/small to convert to `Uint`).
@@ -850,10 +867,12 @@ fn validate_busy_limits(value: &Term) -> Result<(), Exception> {
         if !(LIM_MIN..=LIM_MAX).contains(&n) {
             return Err(badarg());
         }
+        *slot = n;
     }
-    // `Low > High` is intentionally accepted (OTP clamps it); DREAM stores
-    // nothing, so no clamp is needed.
-    Ok(())
+    // `{Low, High}` order; OTP clamps `low = high` when `low > high`.
+    let (low, high) = (vals[0], vals[1]);
+    let low = low.min(high);
+    Ok(BusyLimits { low, high })
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,10 +1207,12 @@ pub fn port_info_2(port_term: Term, item: Term, table: &PortTable) -> Result<Ter
             Term::from(base + name_bytes)
         }
 
-        // `queue_size` -- output queue size in bytes.
+        // `queue_size` -- output queue size in bytes: command payload enqueued
+        // by `port_command/2` but not yet flushed to the child. Real as of the
+        // busy-port substrate (chunk 1); reflects in-flight writes and the
+        // back-pressure watermark.
         // OTP: `erl_bif_info.c` line 3855: `erts_port_ioq_size(prt)`.
-        // DREAM does not track port output queue yet; stub as 0.
-        "queue_size" => Term::from(0i64),
+        "queue_size" => Term::from(port.queue_size() as i64),
 
         // `parallelism` -- whether parallelism scheduling hint is set.
         // OTP: `erl_bif_info.c` line 3884: `ERTS_PTS_FLG_PARALLELISM` flag.
@@ -3555,6 +3576,76 @@ mod tests {
                 "non-disabled atom -> badarg"
             );
         }
+    }
+
+    #[test]
+    fn parse_busy_limits_returns_clamped_band() {
+        let pair = |a: i64, b: i64| Term::tuple(vec![Term::from(a), Term::from(b)]);
+
+        // `disabled` -> the never-busy sentinel band.
+        assert_eq!(
+            parse_busy_limits(&atom_term("disabled")).unwrap(),
+            BusyLimits::DISABLED
+        );
+        // In-order `{Low, High}` is kept verbatim.
+        assert_eq!(
+            parse_busy_limits(&pair(1024, 4096)).unwrap(),
+            BusyLimits {
+                low: 1024,
+                high: 4096
+            }
+        );
+        // `Low > High` is clamped to `low = high` (OTP `erl_bif_port.c:942`).
+        assert_eq!(
+            parse_busy_limits(&pair(4096, 1024)).unwrap(),
+            BusyLimits {
+                low: 1024,
+                high: 1024
+            }
+        );
+        // 0 is below LIM_MIN; wrong arity; non-tuple non-`disabled` atom.
+        assert!(parse_busy_limits(&pair(0, 4096)).is_err());
+        assert!(parse_busy_limits(&Term::tuple(vec![Term::from(1024)])).is_err());
+        assert!(parse_busy_limits(&atom_term("foo")).is_err());
+    }
+
+    #[test]
+    fn busy_limits_port_option_stored_on_config() {
+        // The parsed `{busy_limits_port, {Low, High}}` band is threaded into the
+        // PortConfig (honoured, not discarded) -- and `busy_limits_msgq` is not
+        // (it is a validated no-op targeting the separate task message queue).
+        let cfg = parse_port_opts(
+            "/bin/cat".to_string(),
+            Vec::new(),
+            "/bin/cat".to_string(),
+            PortNameTag::Spawn,
+            Term::cons(
+                Term::tuple(vec![
+                    atom_term("busy_limits_port"),
+                    Term::tuple(vec![Term::from(100), Term::from(200)]),
+                ]),
+                Term::nil(),
+            ),
+        )
+        .expect("valid busy_limits_port option");
+        assert_eq!(
+            cfg.busy_limits_port,
+            BusyLimits {
+                low: 100,
+                high: 200
+            }
+        );
+
+        // A config without the option keeps the OTP default band.
+        let default_cfg = parse_port_opts(
+            "/bin/cat".to_string(),
+            Vec::new(),
+            "/bin/cat".to_string(),
+            PortNameTag::Spawn,
+            Term::nil(),
+        )
+        .expect("empty options");
+        assert_eq!(default_cfg.busy_limits_port, BusyLimits::default_band());
     }
 
     #[test]

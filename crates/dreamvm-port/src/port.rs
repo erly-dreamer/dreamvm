@@ -41,7 +41,7 @@
 
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ExitReason;
@@ -96,6 +96,72 @@ pub enum PacketMode {
     /// bytes and an `eol` flag, matching OTP's `{eol | noeol, Line}` line-buffer
     /// framing (`erts/emulator/beam/io.c` `read_linebuf`).
     Line(usize),
+}
+
+// ---------------------------------------------------------------------------
+// BusyLimits -- port output-queue busy watermarks
+// ---------------------------------------------------------------------------
+
+/// The high / low busy watermarks for a port's output queue (the
+/// `{busy_limits_port, disabled | {Low, High}}` open_port option).
+///
+/// When the port's queued-but-not-yet-written output crosses `high` the port
+/// is marked *busy* and further `port_command/2` senders suspend; when the
+/// queue drains back to `low` or below the port un-busies and suspended
+/// senders resume. This hysteresis band is exactly OTP's `set_busy_port`
+/// (`erts/emulator/beam/io.c:5199`) driven by the driver output-queue size
+/// (`erts_port_ioq_size`) against the `high_watermark` / `low_watermark`
+/// configured in `erts_open_driver` (`erl_bif_port.c:824` -- default
+/// `high = 8192`, `low = high / 2 = 4096`).
+///
+/// `disabled` is represented by [`Self::DISABLED`] (both watermarks at the
+/// `~0` sentinel, `ERL_DRV_BUSY_MSGQ_DISABLED` in `erl_driver.h:320`): a port
+/// whose output queue can never reach `u64::MAX` is thus never busy, so
+/// back-pressure is a no-op.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BusyLimits {
+    /// The low watermark: the port un-busies when the queue drains to `<= low`.
+    pub low: u64,
+    /// The high watermark: the port becomes busy when the queue exceeds `high`.
+    pub high: u64,
+}
+
+impl BusyLimits {
+    /// OTP's default port output-queue high watermark (`erl_bif_port.c:824`).
+    pub const DEFAULT_HIGH: u64 = 8192;
+    /// OTP's default port output-queue low watermark (`high / 2`,
+    /// `erl_bif_port.c:825`).
+    pub const DEFAULT_LOW: u64 = Self::DEFAULT_HIGH / 2;
+    /// The `ERL_DRV_BUSY_MSGQ_DISABLED` sentinel (`erl_driver.h:320`, `~0`).
+    pub const DISABLED_SENTINEL: u64 = u64::MAX;
+
+    /// `{busy_limits_port, disabled}`: a queue that can never reach `u64::MAX`
+    /// never goes busy.
+    pub const DISABLED: Self = Self {
+        low: Self::DISABLED_SENTINEL,
+        high: Self::DISABLED_SENTINEL,
+    };
+
+    /// The OTP default watermark band applied to every port that does not set
+    /// `busy_limits_port` (`high = 8192`, `low = 4096`).
+    pub const fn default_band() -> Self {
+        Self {
+            low: Self::DEFAULT_LOW,
+            high: Self::DEFAULT_HIGH,
+        }
+    }
+
+    /// `true` when back-pressure is disabled (the queue can never reach the
+    /// high watermark).
+    pub fn is_disabled(&self) -> bool {
+        self.high == Self::DISABLED_SENTINEL
+    }
+}
+
+impl Default for BusyLimits {
+    fn default() -> Self {
+        Self::default_band()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -198,6 +264,16 @@ pub struct PortConfig {
     /// `DO_READ`, `out` sets `DO_WRITE`, and the absence of any direction option
     /// defaults to `DO_READ | DO_WRITE`. Defaults to [`Direction::ReadWrite`].
     pub direction: Direction,
+
+    /// The port output-queue busy watermarks (`{busy_limits_port, _}` option).
+    ///
+    /// Defaults to [`BusyLimits::default_band`] (OTP's `high = 8192`,
+    /// `low = 4096`). `{busy_limits_port, disabled}` sets [`BusyLimits::DISABLED`]
+    /// so the port never applies back-pressure.
+    ///
+    /// OTP: `erts/emulator/beam/erl_bif_port.c:920-947` -- `am_busy_limits_port`
+    /// fills `opts.{low,high}_watermark`, applied by `erts_open_driver`.
+    pub busy_limits_port: BusyLimits,
 }
 
 /// The data direction of a port (`in` / `out` open_port options).
@@ -386,6 +462,46 @@ pub struct Port {
     /// the command payload length (`erts/emulator/beam/io.c` lines 1402 and
     /// 1514; read by `erl_bif_info.c` line 3794, the `am_output` arm).
     pub bytes_out: Arc<AtomicU64>,
+
+    /// The output-queue busy watermarks for this port (from
+    /// `{busy_limits_port, _}`; default `high = 8192`, `low = 4096`).
+    ///
+    /// OTP: `prt->..._watermark`, set in `erts_open_driver` from
+    /// `opts.{low,high}_watermark` (`erl_bif_port.c:824-825, 945-946`).
+    pub busy_limits: BusyLimits,
+
+    /// The port's live output-queue size in bytes: command payload framed and
+    /// enqueued by `port_command/2` but not yet flushed to the child's stdin /
+    /// the `Out` stream. Incremented at enqueue, decremented once the write
+    /// future flushes. Surfaced by `port_info(P, queue_size)`.
+    ///
+    /// Shared with the write future (which runs on a tokio reactor thread) via
+    /// `Arc` so the drain (decrement) is observable to the scheduler that reads
+    /// `queue_size` and to sibling writers gating on the busy watermark.
+    ///
+    /// OTP: `erts_port_ioq_size(prt)` -- the driver output-queue byte count
+    /// (`io.c:141`; read by `erl_bif_info.c:3855`, the `am_queue_size` arm).
+    pub out_queue_bytes: Arc<AtomicU64>,
+
+    /// The busy flag: `true` while the output queue is over the high watermark
+    /// and the port is refusing new senders (they suspend until it drains).
+    ///
+    /// Set when [`Self::write`] enqueues past `busy_limits.high`; cleared when
+    /// the write future drains the queue to `<= busy_limits.low`, which then
+    /// wakes every sender parked on [`Self::busy_notify`].
+    ///
+    /// OTP: `ERTS_PTS_FLG_BUSY_PORT` in `prt->sched.flags`
+    /// (`io.c::set_busy_port`, `erl_port_task.h:73`).
+    pub busy: Arc<AtomicBool>,
+
+    /// Wakeup for senders parked on this port because it was busy. Fired by the
+    /// write future when the queue drains below the low watermark and the busy
+    /// flag clears, so parked writers re-check and proceed.
+    ///
+    /// OTP: `erts_port_resume_procs(prt)` resumes the round-robin suspend list
+    /// (`io.c:5257`); DREAM parks the senders as async traps awaiting this
+    /// `Notify` rather than moving them through a per-port `ErtsProcList`.
+    pub busy_notify: Arc<Notify>,
 }
 
 impl Port {
@@ -527,6 +643,10 @@ impl Port {
         // incremented on the write path (`Port::write`).
         let bytes_in = Arc::new(AtomicU64::new(0));
         let bytes_out = Arc::new(AtomicU64::new(0));
+        let busy_limits = config.busy_limits_port;
+        let out_queue_bytes = Arc::new(AtomicU64::new(0));
+        let busy = Arc::new(AtomicBool::new(false));
+        let busy_notify = Arc::new(Notify::new());
 
         // `stderr_to_stdout`: drain stderr in raw mode and forward each chunk
         // as a `PortMessage::Data` through the same channel, matching OTP's
@@ -625,6 +745,10 @@ impl Port {
                 closed: false,
                 bytes_in,
                 bytes_out,
+                busy_limits,
+                out_queue_bytes,
+                busy,
+                busy_notify,
             });
         }
 
@@ -641,6 +765,10 @@ impl Port {
             closed: false,
             bytes_in,
             bytes_out,
+            busy_limits,
+            out_queue_bytes,
+            busy,
+            busy_notify,
         })
     }
 
@@ -719,6 +847,10 @@ impl Port {
             closed: false,
             bytes_in,
             bytes_out,
+            busy_limits: config.busy_limits_port,
+            out_queue_bytes: Arc::new(AtomicU64::new(0)),
+            busy: Arc::new(AtomicBool::new(false)),
+            busy_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -813,16 +945,34 @@ impl Port {
     pub fn write(&mut self, data: &[u8]) -> Result<NativeOutcome, Exception> {
         let payload_len = data.len();
         let framed = frame_packet_output(self.packet, data)?;
+        let queued_len = framed.len() as u64;
+
+        // Chunk 1 -- enqueue into the port output queue. The bytes are pending
+        // until the write future flushes them to the child's stdin / the `Out`
+        // stream, so they count toward `queue_size` and the busy watermark from
+        // the moment `port_command` accepts the command. OTP does the same:
+        // `erts_port_output` enqueues via `driver_enqv` before `outputv`
+        // (`io.c`), and the queue size feeds `set_busy_port`.
+        let limits = self.busy_limits;
+        let q_after = self.out_queue_bytes.fetch_add(queued_len, Ordering::AcqRel) + queued_len;
+        // Crossing the high watermark marks the port busy (`set_busy_port(1)`,
+        // `io.c:5199`). The edge is one-way here; the future clears it on drain.
+        if !limits.is_disabled() && q_after > limits.high {
+            self.busy.store(true, Ordering::Release);
+        }
 
         let stdin_arc = Arc::clone(&self.stdin);
         let bytes_out = Arc::clone(&self.bytes_out);
+        let out_queue_bytes = Arc::clone(&self.out_queue_bytes);
+        let busy = Arc::clone(&self.busy);
+        let busy_notify = Arc::clone(&self.busy_notify);
         let fut = async move {
             let true_atom =
                 Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
             let error_atom =
                 Term::atom(erly_symbols::Atom::from_utf8(b"error").expect("static atom"));
             let mut guard = stdin_arc.lock().await;
-            match guard.as_mut() {
+            let result = match guard.as_mut() {
                 None => {
                     // Stdin was already closed (port closed or prior write error).
                     // Return the error atom; the caller raises `badarg`.
@@ -860,9 +1010,42 @@ impl Port {
                         error_atom
                     }
                 },
+            };
+            // Chunk 1 -- drain the output queue once the write has flushed (or
+            // failed: OTP drops a failed command's bytes rather than leaving
+            // them queued). Draining to `<= low` clears the busy flag
+            // (`set_busy_port(0)` + `erts_port_resume_procs`, `io.c:5230-5252`)
+            // and wakes any sender parked on the busy port -- but only on the
+            // busy -> non-busy edge (`swap` returning the previous `true`), so
+            // the resume fires exactly once per drain, as OTP's flag test does.
+            let remaining = out_queue_bytes
+                .fetch_sub(queued_len, Ordering::AcqRel)
+                .saturating_sub(queued_len);
+            if !limits.is_disabled()
+                && remaining <= limits.low
+                && busy.swap(false, Ordering::AcqRel)
+            {
+                busy_notify.notify_waiters();
             }
+            result
         };
         dreamvm_bif_inet::trap_io(fut)
+    }
+
+    /// The port's live output-queue size in bytes (`port_info(P, queue_size)`).
+    ///
+    /// OTP: `erts_port_ioq_size(prt)` (`io.c:141`).
+    pub fn queue_size(&self) -> u64 {
+        self.out_queue_bytes.load(Ordering::Acquire)
+    }
+
+    /// `true` while the port is busy (output queue over the high watermark): a
+    /// `port_command/2` sender will suspend until the queue drains below the
+    /// low watermark.
+    ///
+    /// OTP: `ERTS_PTS_FLG_BUSY_PORT` (`io.c::set_busy_port`).
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Acquire)
     }
 
     /// Close the port: signal the child (if still running), close stdin, and
@@ -2001,5 +2184,163 @@ mod tests {
         );
 
         port.close(&handle);
+    }
+
+    // -----------------------------------------------------------------------
+    // Busy-port output queue + watermark (chunk 1)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn busy_limits_default_band_matches_otp() {
+        // OTP `erl_bif_port.c:824-825`: default high = 8192, low = high / 2.
+        let d = BusyLimits::default_band();
+        assert_eq!(d.high, 8192);
+        assert_eq!(d.low, 4096);
+        assert!(!d.is_disabled());
+        assert!(BusyLimits::DISABLED.is_disabled());
+    }
+
+    #[test]
+    fn small_write_never_busies_and_drains_to_zero() {
+        // A payload well under the default 8192 high watermark: the port must
+        // never go busy, and once the write has flushed (block_on drives the
+        // trap future to completion off-slot) the queue drains back to zero.
+        let handle = local_handle();
+        let cfg = raw_config("/bin/cat", vec![]);
+        let id = make_port_id(40);
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::spawn(&cfg, id, test_owner(), &handle, notify)
+            .expect("spawn /bin/cat must succeed");
+
+        let result = {
+            let _guard = handle.enter();
+            port.write(b"ping\n")
+        };
+        result.expect("write must succeed");
+
+        assert_eq!(
+            port.queue_size(),
+            0,
+            "queue must drain to zero after the write flushes"
+        );
+        assert!(
+            !port.is_busy(),
+            "a sub-watermark write must not busy the port"
+        );
+
+        port.close(&handle);
+    }
+
+    /// An `AsyncWrite` sink whose writes never complete: `poll_write` parks
+    /// forever. Lets a test hold the port's output queue full so the
+    /// high-watermark busy edge is observable without racing a real drain.
+    struct StalledWriter;
+
+    impl AsyncWrite for StalledWriter {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<Result<usize, std::io::Error>> {
+            std::task::Poll::Pending
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::io::Error>> {
+            std::task::Poll::Pending
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), std::io::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn high_watermark_sets_busy_flag() {
+        // Enqueue past the high watermark with a stalled sink so the write
+        // future parks (never drains): the enqueue accounting + busy edge run
+        // synchronously in `write`, so both are observable deterministically.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            binary_mode: true,
+            // Tiny band: high = 2, low = 1.
+            busy_limits_port: BusyLimits { low: 1, high: 2 },
+            ..Default::default()
+        };
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::open_fd_streams(
+            tokio::io::empty(),
+            Box::new(StalledWriter),
+            &cfg,
+            make_port_id(41),
+            test_owner(),
+            &handle,
+            notify,
+        );
+
+        // Force the on-slot trap path so `write` spawns the (stalled) future
+        // instead of `block_on`-ing it, which would hang the test thread.
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        let out = {
+            let _guard = handle.enter();
+            port.write(b"12345678")
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        assert!(
+            matches!(out, Ok(NativeOutcome::Trap(_))),
+            "on-slot write must return a Trap future"
+        );
+        assert_eq!(
+            port.queue_size(),
+            8,
+            "the stalled write leaves all 8 bytes queued"
+        );
+        assert!(
+            port.is_busy(),
+            "queueing 8 bytes past a high watermark of 2 must busy the port"
+        );
+    }
+
+    #[test]
+    fn disabled_limits_never_busy() {
+        // `{busy_limits_port, disabled}`: even a huge stalled enqueue must not
+        // busy the port.
+        let handle = local_handle();
+        let cfg = PortConfig {
+            binary_mode: true,
+            busy_limits_port: BusyLimits::DISABLED,
+            ..Default::default()
+        };
+        let notify = Arc::new(Notify::new());
+        let mut port = Port::open_fd_streams(
+            tokio::io::empty(),
+            Box::new(StalledWriter),
+            &cfg,
+            make_port_id(42),
+            test_owner(),
+            &handle,
+            notify,
+        );
+
+        dreamvm_resources::async_bif::set_current_pid(dreamvm_term::Pid(test_owner()));
+        let _ = {
+            let _guard = handle.enter();
+            port.write(&vec![0u8; 1_000_000])
+        };
+        dreamvm_resources::async_bif::clear_current_pid();
+
+        assert_eq!(
+            port.queue_size(),
+            1_000_000,
+            "queue tracks even when disabled"
+        );
+        assert!(
+            !port.is_busy(),
+            "a disabled busy band must never mark the port busy"
+        );
     }
 }
