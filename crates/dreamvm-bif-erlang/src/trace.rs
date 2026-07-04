@@ -3214,14 +3214,19 @@ pub fn emit_call_event_ms(
     )
 }
 
-/// `emit_call_event_ms` with an explicit `force_suppress` gate.
+/// `emit_call_event_ms` with an explicit pre-PAM `silent_before` gate.
 ///
-/// When `force_suppress` is `true` (the process is already in `F_TRACE_SILENT`
-/// mode), NO `call` message is delivered for any session, but each session's
-/// match spec still runs so that a `{silent, false}` action can clear silent
-/// mode for subsequent calls. The aggregated [`CallTraceDecision`] still
-/// carries the actions. OTP: `erl_trace.c:1289` re-reads `F_TRACE_SILENT`
-/// after the PAM run and returns 0 (no message) while it is set.
+/// `silent_before` is the process's `F_TRACE_SILENT` state read BEFORE the
+/// match spec runs. The CURRENT event's suppression, however, is decided by the
+/// POST-PAM silent state: OTP re-reads `tracee_flags = ref->flags` after
+/// `erts_match_set_run_trace` (`erl_trace.c:1281`) and `return 0` (no message)
+/// when `F_TRACE_SILENT` is set at that point (`erl_trace.c:1288`). So a
+/// `{silent, true}` action that fires during THIS call suppresses THIS call's
+/// message (not merely subsequent ones), and a `{silent, false}` action that
+/// clears an already-set flag lets THIS call's message through. Each session's
+/// match spec still runs regardless, so the silent toggles take effect. The
+/// aggregated [`CallTraceDecision`] carries the actions for the caller to apply
+/// to the PCB for subsequent calls.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_call_event_ms_silent(
     table: &mut ProcessTable,
@@ -3230,7 +3235,7 @@ pub fn emit_call_event_ms_silent(
     module: &str,
     function: &str,
     args_list: Term,
-    force_suppress: bool,
+    silent_before: bool,
     eval_ms: &dyn Fn(&Term, &Term) -> CallTraceDecision,
 ) -> CallTraceDecision {
     // The arity used for the per-MFA pattern lookup.
@@ -3365,6 +3370,18 @@ pub fn emit_call_event_ms_silent(
         aggregate.emit |= d.emit;
     }
 
+    // Post-PAM `F_TRACE_SILENT` re-read (`erl_trace.c:1281`). OTP decides the
+    // CURRENT event's suppression from the flag state AFTER the match spec ran,
+    // not before it: a `{silent, true}` firing on this call suppresses this
+    // call's message, and a `{silent, false}` clearing an already-set flag lets
+    // this call's message through. The PCB carries one silent flag, so the
+    // aggregate's `silent` (the union simplification, see below) is the
+    // post-PAM state; when no session touched silent, it stays `silent_before`.
+    let silent_now = match aggregate.silent {
+        Some(s) => s,
+        None => silent_before,
+    };
+
     // Timestamp form for this tracee, read once from the PCB flags (the union
     // of all sessions). OTP carries the TS type per-session, but DREAM's tracee
     // flags are a PCB union, so the union's TS bits decide the form for every
@@ -3378,7 +3395,7 @@ pub fn emit_call_event_ms_silent(
     // decision suppressed (emit == false), or a process in silent mode,
     // contributes only its actions -- no message is delivered.
     for (session_tracer, decision) in &emit_targets {
-        if !decision.emit || force_suppress {
+        if !decision.emit || silent_now {
             continue;
         }
         let mfa_tuple = Term::tuple(vec![

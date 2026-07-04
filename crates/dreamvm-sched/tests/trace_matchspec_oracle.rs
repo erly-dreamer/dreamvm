@@ -584,20 +584,14 @@ fn oracle_disable_trace_call_stops_after_first() {
 /// `erts_match_set_run_trace` (`erl_trace.c:1280`) and returns 0 (no message) when
 /// F_TRACE_SILENT is now set (`erl_trace.c:1288`).
 ///
-/// KNOWN DIVERGENCE -- IGNORED pending a fix outside this crate. DREAM reads
-/// `already_silent` from the tracee flags BEFORE running the match spec
-/// (`dreamvm-interp/src/lib.rs`, `emit_call_event_ms_silent`'s `already_silent`
-/// argument) and applies `decision.silent` only AFTER emitting the current
-/// event, so DREAM emits ONE message for the triggering classify(5) where OTP
-/// emits none. The fix belongs in the call-trace emission path
-/// (`dreamvm-bif-erlang::trace::emit_call_event_ms_silent` +
-/// `dreamvm-interp`'s post-PAM silent handling), not `dreamvm-sched`. Measured
-/// DREAM behaviour at the time of writing: `msgs.len() == 1`. Un-ignore once the
-/// emission path re-reads silent post-PAM.
+/// FIXED. `emit_call_event_ms_silent` now decides the current event from the
+/// POST-PAM silent state (`silent_before` -> `silent_now` re-read) rather than
+/// the pre-PAM `already_silent` flag, mirroring OTP's re-read of
+/// `tracee_flags = ref->flags` at `erl_trace.c:1281` followed by the
+/// `if (tracee_flags & F_TRACE_SILENT) return 0;` at `erl_trace.c:1288`. So a
+/// `{silent, true}` firing on this call suppresses this call's message, giving
+/// the OTP-observed `msgs.len() == 0`.
 #[test]
-#[ignore = "known divergence: {silent,true} must suppress the CURRENT event (OTP \
-            re-reads flags post-PAM, erl_trace.c:1280); fix lives in \
-            dreamvm-bif-erlang/dreamvm-interp call-trace emission, not dreamvm-sched"]
 fn oracle_silent_true_suppresses_current_event() {
     let msgs = run_scenario(ms_silent_true());
     assert_eq!(

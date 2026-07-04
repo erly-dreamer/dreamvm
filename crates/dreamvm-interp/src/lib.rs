@@ -158,10 +158,13 @@ fn maybe_emit_call_trace(
         return CallTraceDecision::suppress();
     }
     // F_TRACE_SILENT mutes all call/return trace messages for this process
-    // (OTP: `erl_trace.c:1289`). A previously-run `{silent, true}` action set
-    // it; while set, no message fires. The match spec still runs so a
-    // `{silent, false}` action can clear it again -- handled below after the
-    // (suppressed) emit, which delivers nothing while silent.
+    // (OTP: `erl_trace.c:1252`). This is the PRE-PAM baseline: a previously-run
+    // `{silent, true}` action left it set. It is passed as `silent_before` to
+    // `emit_call_event_ms_silent`, which decides the CURRENT event from the
+    // POST-PAM flag state (OTP re-reads `ref->flags` at `erl_trace.c:1281`) --
+    // so a `{silent, true}` firing on THIS call suppresses THIS call too, and a
+    // `{silent, false}` clearing the flag lets THIS call through. The match spec
+    // always runs so the toggle takes effect for subsequent calls regardless.
     let already_silent = trace_flags & dreamvm_trace::flags::TRACE_SILENT != 0;
     if !call_trace_active(trace_flags, module, function, arity) {
         return CallTraceDecision::suppress();
@@ -283,10 +286,12 @@ fn maybe_emit_call_trace(
     // The 2-arg self form targets the calling process; the 3-arg form targets
     // the resolved process spec. Like OTP, the mutation is applied AFTER the
     // PAM run; subsequent traced calls (and the return path) read the updated
-    // flags. The current call event was already shaped above -- matching DREAM's
-    // existing post-PAM `silent` application (flags that reshape the CURRENT
-    // event, i.e. arity/timestamp/silent, take effect from the NEXT event; see
-    // the residual note in `docs/design/observability-*`).
+    // flags. `{enable_trace, _}` / `{disable_trace, _}` take effect from the
+    // NEXT event -- the current call event was already shaped above. `silent`
+    // is the one asymmetry: OTP re-reads `F_TRACE_SILENT` post-PAM
+    // (`erl_trace.c:1281`) so it also gates the CURRENT event, which
+    // `emit_call_event_ms_silent` now honours via its `silent_before` ->
+    // post-PAM `silent_now` re-read.
     for op in &decision.flag_ops {
         let target_pid = match &op.target {
             None => Some(current_pid.clone()),
