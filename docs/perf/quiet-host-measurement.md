@@ -1,0 +1,176 @@
+# Quiet-host measurement runbook -- the v0.7 perf-parity batch
+
+The **turnkey** command list for the deferred v0.7 perf measurements. The dev
+box runs concurrent agents (load) and cannot produce trustworthy numbers; this
+doc exists so that when a quiet box is free the measurement is copy-paste, and
+the results land in one known place (`status.md`).
+
+**Golden rules:**
+
+1. **A quiet box, or it does not count.** No other agents, no builds in flight,
+   CPU governor at `performance`. A load-contended run is a SMOKE (proves the
+   harness runs), never a measurement.
+2. **Record numbers in `docs/perf/status.md`** -- the compute-microbench table
+   (`## Compute microbenches`) for the DREAM-vs-OTP ratios, and the JIT-vs-interp
+   deltas alongside. `status.md` is EVIDENCE only; the levers/analysis live in the
+   owner crate docs and `experiments/`.
+3. **Commit numbers in their own commit**, separate from harness code, so a
+   re-measure is a clean diff. The harness (this doc, the benches, the rig rows)
+   is committed WITHOUT numbers.
+
+The harness has three parts. A + B feed the compute-microbench table; C is the
+R6 serving scale-out gate.
+
+---
+
+## Part A -- JIT call-path A/B (criterion: JIT-on vs interpreter)
+
+Isolates the three v0.7 dispatch-cliff levers in one binary, each run through the
+pure interpreter and then the Cranelift leaf-JIT (see
+`crates/dreamvm/benches/jit_call_paths.rs` for the workload rationale):
+
+| group           | workload                          | lever                          |
+|-----------------|-----------------------------------|--------------------------------|
+| `jit_recursion` | `fib/1` self + `rec_mutual:ev/1`  | S3a inline + S3d native recursion |
+| `jit_tailchain` | `jit_tailchain:run/1`             | S3e general (non-self) tail-call |
+| `jit_callext`   | `jit_callext_a:run/2`             | S7 cross-module CallExt          |
+
+**The A/B needs `--features unsafe-jit`** -- a default build compiles the bench
+but the `/jit` legs re-run the interpreter (the factory-registration line is
+`#[cfg]`-compiled-out), so the ratio is ~1x and meaningless. Run:
+
+```bash
+# Build the quiet-box target once (isolated target-dir per worktree).
+cargo bench -p dreamvm --features unsafe-jit --bench jit_call_paths -- --save-baseline v07
+```
+
+Read the ratio per size directly from criterion's output: for each id the
+`/interp` and `/jit` groups are printed side by side, e.g.
+`jit_recursion/interp/fib/fib_n32` vs `jit_recursion/jit/fib/fib_n32`. The
+JIT/interp ratio is `jit_time / interp_time` (lower = bigger JIT win).
+
+Expected shape (from the landed increments -- CONFIRM on the quiet box, do not
+copy these as measurements):
+
+- `jit_recursion/fib` -- a real JIT win (Shape-1 native self-recursion;
+  `experiments/jit-recursion-deopt.md` reports ~2.5x on `fib(32)`).
+- `jit_recursion/mutual_ev` -- a real JIT win (SCC native recursion, increment 2).
+- `jit_tailchain` -- expect a win if S3e general tail-call compiles the chain; a
+  wash means the chain is still interpreter-only (record which).
+- `jit_callext` -- expect ~FLAT today: cross-module CallExt stays on DEOPT until
+  the code-reload invalidation substrate lands (`docs/crates/dreamvm-jit-cranelift.md`).
+  This row is the S7 baseline; it turns into a win when S7 lands, no bench change.
+
+Optional cross-check against the standalone JIT benches (per-op slope, live seam):
+`cargo bench -p dreamvm-jit-cranelift --features unsafe-jit`.
+
+---
+
+## Part B -- DREAM-vs-OTP compute ratios (`scripts/perf-throughput.sh`)
+
+The wall-clock oracle: same `.beam` fixture + same MFA on DREAM and the
+mise-pinned OTP 29.0.1 `erl`, startup-subtracted, ratio = DREAM / C-BEAM (lower
+is better). The v0.7 JIT levers now have rows here (`mutual` / `tailchain` /
+`callext`) alongside the existing `fib` / `sieve` / `gen_server` / `factorial` /
+`ring`.
+
+```bash
+# Measure the DEFAULT (unsafe-jit is default-ON in the shipped binary, ADR 0024).
+REPS=11 scripts/perf-throughput.sh
+
+# For the JIT-vs-no-JIT contribution, also measure the opt-out build:
+cargo build --release -p dreamvm-cli \
+  --no-default-features --features unsafe-arena,embedded-otp,embedded-elixir
+DREAM_BIN=<that-binary> REPS=11 scripts/perf-throughput.sh
+```
+
+The script prints a `ratio` column per workload and a correctness guard (DREAM
+result must equal `erl`'s -- a mismatch is a loud FAIL, more valuable than a perf
+number). Copy the `mutual` / `tailchain` / `callext` ratios into the
+compute-microbench table in `status.md` next to `fib`/`sieve`.
+
+**PGO variant (another ~11-22%, `experiments/pgo-release-build.md`):**
+`just release-pgo` then point `DREAM_BIN` at the PGO'd binary.
+
+---
+
+## Part C -- R6 serving +S4 steal-on scale-out gate
+
+The one REMAINING gate before serving migration flips steal-ON. Correctness is
+already done (message + signal FIFO folded, socket-follow safe-by-construction,
+all loom-proven -- `experiments/serving-multisched-stall.md` "SEAM REPAIR" +
+"Re-enable checklist" (a)+(b)). What is env-blocked is the end-to-end throughput
+measurement (c)+(d): confirming the full reactor + serving path under REAL
+cross-scheduler migration on a quiet box.
+
+**The flip (worktree-local, NEVER commit until the gate is green):** the serve
+loop currently forces steal OFF at the shim->serve handoff via
+`ShimSiblings::disable_steal()` in `daemon_cmd.rs`
+(`drive_scheduler_until_signal`'s reuse branch). To measure steal-ON serving,
+drop that one call in a worktree build:
+
+```bash
+# In a worktree (not main): comment out the serve-loop disable_steal() call,
+# rebuild the release daemon, then measure. Do NOT land this until the gate passes.
+cargo build --release -p dreamvm-cli
+```
+
+**Run the saturation curve** (the rig that first exposed the stall):
+
+```bash
+SCHEDULERS=4 MODE=saturation CLIENTS=32 DURATION_MS=5000 \
+  scripts/perf-phoenix-liveview-load.sh
+```
+
+**What GREEN looks like (all four required):**
+
+1. **Nonzero rt/s** at +S4 -- and ABOVE the S1 dispatch floor (~1750-1900 rt/s).
+   Steal-ON scale-out is only proven if +S4 > +S1; a flat curve at the floor
+   means migration is not helping (or is being avoided).
+2. **0 errors** -- the phase histogram (`connect:` / `join-send:` / `join-reply:`
+   / `pong-read:`) must be empty. Any `pong-read` stall = the delivery-misroute
+   regression is back.
+3. **Siblings actually migrate** -- while the load runs, the sibling scheduler
+   threads must show work migration (not idle `S`-state the whole run). Confirm a
+   handler actually moved schedulers; a run where nothing migrates proves nothing
+   about the seam.
+4. **Layout-shake** -- rebuild with a trivial perturbation (add a dummy function)
+   and re-run N>=4. The stall was near-deterministic PER BINARY but layout-modulated
+   between ~2% and ~100% per-client trip probability, so a single lucky binary can
+   masquerade as a fix. Green must hold across the shake.
+
+**Curve across schedulers** (the scale-out evidence, not just correctness):
+
+```bash
+for S in 1 4 8 16; do
+  SCHEDULERS=$S MODE=saturation CLIENTS=32 DURATION_MS=5000 \
+    scripts/perf-phoenix-liveview-load.sh
+done
+```
+
+Record the rt/s at each +S. The re-enable checklist item (c) passes when +S4
+saturation is nonzero rt/s, 0 errors, siblings migrate, and holds across the
+layout-shake. Then (d): the +S serving curve joins the scheduler-touching
+validation set, and the serve-loop `disable_steal()` can be dropped ON MAIN.
+
+**Arena-UAF completeness slice (run alongside, the periodic arc-A check):** the
+serving + ETS + monitor/profile ASan matrix -- see
+`experiments/serving-multisched-stall.md` "completeness" sections and
+`rigs/trace_config_uaf.escript`. The cross-node dist ASan slice remains
+cluster-gated.
+
+---
+
+## Where results land
+
+- **`status.md` `## Compute microbenches` table:** the Part B DREAM-vs-OTP
+  ratios (add `mutual` / `tailchain` / `callext` rows), plus a note on the Part A
+  JIT-vs-interp deltas per lever.
+- **`status.md` serving section + `experiments/serving-multisched-stall.md`:**
+  the Part C +S curve rt/s and the green/not-green verdict on the steal-ON flip.
+- **`runs/<name>-<date>.md`:** the full verbatim run artifact if a deeper
+  snapshot is warranted (the `runs/` convention, e.g. `app-latency-2026-06-30.md`).
+
+Nothing here is committed with numbers baked into the harness -- the harness is
+deterministic and re-runnable; the numbers are dated evidence in `status.md` /
+`runs/`.

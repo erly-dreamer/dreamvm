@@ -128,5 +128,13 @@ harness = false
 name = "cold_start"
 harness = false
 
+# JIT call-path A/B (recursion / general-tail / cross-module CallExt). Runs
+# interp-vs-JIT in one binary; the real A/B needs `--features unsafe-jit` (a
+# default build only compile-checks it). See benches/jit_call_paths.rs +
+# docs/perf/quiet-host-measurement.md.
+[[bench]]
+name = "jit_call_paths"
+harness = false
+
 [lints]
 workspace = true

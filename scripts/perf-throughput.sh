@@ -86,6 +86,13 @@
 #       both VMs so the OTP stack is on the code path. gen_server stack
 #       loaded lazily by DREAM's D1b ensure_module_loaded hook (same as
 #       daemon); no pre-loading, just --pa pointing at fixtures + otp dir.
+#     * mutual    -- rec_mutual:mf/1, fib-like MUTUAL (SCC) recursion (S3d).
+#     * tailchain -- jit_tailchain:run/1, general (non-self) tail-call chain (S3e).
+#     * callext   -- jit_callext_a:run/2, cross-module call_ext per iteration (S7).
+#       The last three are the v0.7 JIT call-path levers -- the OTP-ratio
+#       companions to the criterion JIT-vs-interp A/B in
+#       crates/dreamvm/benches/jit_call_paths.rs. See
+#       docs/perf/quiet-host-measurement.md for the full measurement runbook.
 #
 # USAGE
 #   scripts/perf-throughput.sh            # build (if needed) + measure
@@ -223,6 +230,11 @@ SIEVE_N=2000                   # O(N^2)-ish list sieve; DREAM-heavy
 FACT_BIG=50000                 # fact(50000): a long bignum-multiply chain
 FIB_N=35                       # fib(35)=9227465; fixnum, no bignum; clears DREAM's 4ms floor
 GENSERVER_N=1000               # 1000 ping-pong rounds; clears DREAM's ~4ms floor
+# v0.7 JIT call-path levers (companions to the criterion A/B in
+# crates/dreamvm/benches/jit_call_paths.rs; see docs/perf/quiet-host-measurement.md).
+MUTUAL_N=32                    # rec_mutual:mf(32)=2178309; fib-like MUTUAL (SCC) recursion (S3d)
+TAILCHAIN_N=5000000            # jit_tailchain:run/1; general (non-self) tail-call chain (S3e)
+CALLEXT_N=5000000              # jit_callext_a:run/2; cross-module call_ext per iteration (S7)
 
 dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
 erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
@@ -281,6 +293,45 @@ erl_genserver()   { mise exec -- erl -noshell \
                       -pa "$FIXTURES" -pa "$FIXTURES/otp" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = ping_pong_bench:run($GENSERVER_N),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
+
+# mutual recursion: rec_mutual:mf/1 -- a fib-like MUTUAL (SCC) non-tail
+# recursion (mf/mg call each other AND themselves). Exponential call volume,
+# bounded depth (~N), so mf(32) clears DREAM's ~4ms floor safely. Isolates the
+# S3d native mutual-recursion lever. Result is a plain fixnum (mf(32)=2178309).
+dream_mutual() { "$DREAM_BIN" run "$FIXTURES/rec_mutual.beam" 'rec_mutual:mf/1' "$MUTUAL_N"; }
+erl_mutual()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = rec_mutual:mf($MUTUAL_N),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
+
+# general tail-call chain: jit_tailchain:run/1 -- ping tail-calls pong tail-calls
+# ping, each a call_only to a DIFFERENT local function (S3e general tail-call,
+# distinct from the S3b self-tail loop). run(N)=N; a tight tail loop with zero
+# frame growth, so a large N is stack-safe and clears the floor.
+dream_tailchain() { "$DREAM_BIN" run "$FIXTURES/jit_tailchain.beam" 'jit_tailchain:run/1' "$TAILCHAIN_N"; }
+erl_tailchain()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = jit_tailchain:run($TAILCHAIN_N),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
+
+# cross-module CallExt loop: jit_callext_a:run/2 -- a self-tail loop whose body
+# makes ONE cross-module call_ext into jit_callext_b:add/2 per iteration (S7).
+# run(N,0)=sum(1..N); fixnum for N up to ~1.5e9. --pa lets DREAM lazy-load the
+# jit_callext_b callee. NOTE: the JIT keeps cross-module CallExt on DEOPT today
+# (see docs/crates/dreamvm-jit-cranelift.md), so this row measures the boundary
+# cost the S7 substrate will later close.
+dream_callext() { "$DREAM_BIN" run "$FIXTURES/jit_callext_a.beam" 'jit_callext_a:run/2' \
+                    "$CALLEXT_N" 0 --pa "$FIXTURES"; }
+erl_callext()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = jit_callext_a:run($CALLEXT_N, 0),
   T2 = erlang:monotonic_time(microsecond),
   io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
   halt()."; }
@@ -412,6 +463,7 @@ echo "  reps       : $REPS timed (median), $WARMUP warm-up; bar = ${BAR}x (on CO
 echo "  host       : $(uname -sm), $(nproc) CPUs"
 echo "  DREAM floor: $(ns_to_ms "$DREAM_FLOOR_NS") ms (subtracted from D-cmp); erl uses in-process timer (erl floor not subtracted)"
 echo "  sizes      : ring($RING_N,$RING_K)  sieve($SIEVE_N)  factorial($FACT_BIG)  fib($FIB_N)  gen_server($GENSERVER_N)"
+echo "             : mutual($MUTUAL_N)  tailchain($TAILCHAIN_N)  callext($CALLEXT_N)"
 echo
 
 run_workload "ring"       dream_ring      erl_ring
@@ -419,6 +471,9 @@ run_workload "sieve"      dream_sieve     erl_sieve
 run_workload "factorial"  dream_fact      erl_fact
 run_workload "fib"        dream_fib       erl_fib
 run_workload "gen_server" dream_genserver erl_genserver
+run_workload "mutual"     dream_mutual    erl_mutual
+run_workload "tailchain"  dream_tailchain erl_tailchain
+run_workload "callext"    dream_callext   erl_callext
 
 echo "workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-${BAR}x?"
 echo "------------+----------+----------+----------+----------+---------+----------------"

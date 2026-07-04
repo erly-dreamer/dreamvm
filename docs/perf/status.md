@@ -246,6 +246,12 @@ another ~11-22% on top -- `experiments/pgo-release-build.md`).
 | fib        | 1072     | 55.5     | **19.30x**     | **was ~70x** | pure recursion -- NOW JIT-NATIVE (Shape-1) |
 | ring       | 64.9     | 1.54     | **42.07x**     | was ~130x | spawn/scheduler + per-proc footprint |
 
+**Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
+names the exact commands -- the JIT call-path criterion A/B
+(`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7
+levers) and the DREAM-vs-OTP ratios (`scripts/perf-throughput.sh`, now with
+`mutual`/`tailchain`/`callext` rows) -- plus where each result lands in this table.
+
 **HEADLINE (2026-07-03): the recursion program shows up in the microbench floor.**
 `fib` -- the documented "structural interpreter floor, recursion is
 interpreter_only" for the whole arc -- is now **19.3x, down from ~70x** (D-cmp

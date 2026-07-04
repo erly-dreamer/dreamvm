@@ -632,6 +632,11 @@ that needs re-binding:
    steal-OFF by default; the flip is gated on that quiet-host run, NOT on any
    remaining correctness work.
 
+**Quiet-host runbook for gate (c)+(d):** the exact flip procedure, the +S4
+saturation commands, and the four green criteria (nonzero rt/s above the S1
+floor, 0 errors, siblings actually migrate, holds across a layout-shake) are in
+`docs/perf/quiet-host-measurement.md` Part C -- turnkey for when a quiet box is free.
+
 **Re-enable checklist (drop `disable_steal` for serving):** (a) signal + message
 sites folded + their FIFO regressions green -- DONE (loom `loom_decoupled_inbox.rs`
 #6); (b) socket-follow on migration -- DONE (safe by construction, loom

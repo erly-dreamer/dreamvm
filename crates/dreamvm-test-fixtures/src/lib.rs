@@ -250,6 +250,12 @@ static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
 static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
 // JIT increment-2 mutual-recursion (SCC) validation fixture.
 static REC_MUTUAL_BEAM: &[u8] = include_bytes!("../fixtures/rec_mutual.beam");
+// JIT call-path perf-harness fixtures (crates/dreamvm/benches/jit_call_paths.rs):
+// jit_tailchain -- general (non-self) tail-call chain (S3e); jit_callext_a/_b --
+// cross-module CallExt loop (S7). See each source for the workload rationale.
+static JIT_TAILCHAIN_BEAM: &[u8] = include_bytes!("../fixtures/jit_tailchain.beam");
+static JIT_CALLEXT_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_a.beam");
+static JIT_CALLEXT_B_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
@@ -1786,6 +1792,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "rec_raise" => REC_RAISE_BEAM,
         "rec_hold" => REC_HOLD_BEAM,
         "rec_mutual" => REC_MUTUAL_BEAM,
+        "jit_tailchain" => JIT_TAILCHAIN_BEAM,
+        "jit_callext_a" => JIT_CALLEXT_A_BEAM,
+        "jit_callext_b" => JIT_CALLEXT_B_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
