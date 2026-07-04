@@ -1,8 +1,9 @@
 # Native-callback-into-BEAM: a native op applies an Erlang MFA and resumes
 
-Status: PRIMITIVE LANDED 2026-07-04 (design + one consumer proven
-end-to-end; the real-consumer wiring is documented, not yet wired).
-Authority for the primitive shape and the per-consumer path below.
+Status: PRIMITIVE LANDED 2026-07-04. Consumers wired: custom `epmd_module`
+(MFA path), custom `erl_tracer`, and dynamic TLS `{sni_fun, F}` (closure path --
+Blocker A relocation + Blocker B `ApplyFunNative` both cleared). Authority for
+the primitive shape and the per-consumer path below.
 
 ## Problem: several v0.7 parity gaps converge on one primitive
 
@@ -170,7 +171,14 @@ substrate design.
   coordinator's construction (threading the handle in), which is why the
   primitive was proven separately first.
 
-### Dynamic TLS `sni_fun` (the harder consumer)
+### Dynamic TLS `sni_fun` (LANDED)
+
+Wired in `dreamvm-bif-ssl` (`tls::tls_listener_accept_sni`), proven end-to-end
+by `dreamvm-sched/tests/sni_fun_dynamic.rs`: a real `Scheduler` runs the user's
+`sni_fun` closure on the VM per ClientHello, and a real rustls client observes
+the fun-chosen cert actually served (SNI `sni-a.test` -> cert A; any other SNI
+-> the `undefined` default cert). The rest of this section records the route +
+how the two blockers below were closed.
 
 The genuine complication is NOT the primitive -- it is that rustls'
 `ResolvesServerCert::resolve(&self, ClientHello) -> Option<Arc<CertifiedKey>>`
@@ -201,7 +209,7 @@ this doc originally understated. Both were confirmed empirically against
 the shipped primitive (OTP 29 `erlc` fixtures on a real `Scheduler`);
 neither is solvable inside `dreamvm-bif-ssl`.**
 
-- **Blocker A -- the handle is not reachable from `dreamvm-bif-ssl`.**
+- **Blocker A (CLEARED) -- the handle is not reachable from `dreamvm-bif-ssl`.**
   `NativeCallbackHandle` lives in `dreamvm-sched` (layer 7), and
   `dreamvm-sched` (plus `dreamvm-interp` and `dreamvm-process`) depends
   on `dreamvm-bif-ssl` (also layer 7). A `dreamvm-bif-ssl -> dreamvm-sched`
@@ -216,7 +224,7 @@ neither is solvable inside `dreamvm-bif-ssl`.**
   is mechanical but touches the scheduler slot loop -- it belongs in a
   lane that owns `dreamvm-sched`, not a bif-ssl lane.
 
-- **Blocker B -- the MFA-only primitive cannot apply the `sni_fun`
+- **Blocker B (CLEARED) -- the MFA-only primitive cannot apply the `sni_fun`
   CLOSURE.** `sni_fun` is `fun((string()) -> ...)`, a closure value, not
   an `M:F`. `NativeCallbackHandle::apply` resolves `module:function(args)`
   and converts its `args` from `erly_etf::Term` via `etf_to_dream`.
@@ -238,16 +246,27 @@ neither is solvable inside `dreamvm-bif-ssl`.**
   own probe. Either option is a `dreamvm-sched`/`dreamvm-node-substrate`
   (or `dreamvm-etf`) change, not a bif-ssl change.
 
-Because a `sni_fun` that cannot actually run the fun would serve the
-wrong cert SILENTLY, `{sni_fun, F}` MUST stay the honest
-`{error, {options, sni_fun}}` until Blockers A and B are both cleared --
-flipping it early is a silent BEAM-compat divergence, strictly worse than
-the honest error. The sequencing the doc already recommends holds: land
-`epmd_module` first (it is an MFA -- Blocker B does not apply -- and its
-coordinator already threads scheduler handles), which shakes out Blocker
-A's relocation + install, THEN `sni_fun` inherits the reachable handle and
-only needs Blocker B's fun-apply path plus the `LazyConfigAcceptor` step-4
-plumbing.
+**How both were cleared (this lane).** Blocker A: `NativeCallbackHandle` +
+`NativeApplyPending` were relocated to `dreamvm-node-substrate` (tokio added
+there for the one-shot); `dreamvm-sched` re-exports them so
+`Scheduler::native_callback_handle` + the epmd / erl_tracer consumers are
+unchanged, and installs a per-slot clone into a `dreamvm-node-substrate`
+thread-local (`set_current_native_callback_handle`, bracketing the dispatch slot
+next to `async_bif::set_current_vm_state`). The per-scheduler token counter moved
+onto `SchedulerIo` so every handle a scheduler hands out shares one token space
+(the per-slot `sni_fun` handle cannot collide with the epmd handle in the shared
+pending map). Blocker B: `HostOp::ApplyFunNative` + `NativeCallbackHandle::apply_fun`
+apply the CLOSURE value (the drain resolves the wire-decoded `NEW_FUN_EXT` to its
+loaded lambda, the same fixup `binary_to_term`-sourced `apply/2` uses). At
+`ssl:listen/2` the fun is captured as ETF (`dream_to_etf`) into the listener;
+`transport_accept` grabs the handle from the thread-local on-slot and drives
+`tls_listener_accept_sni`. When no handle is installed (off-slot / daemon-less),
+`ssl:listen/2` keeps the honest `{error, {options, sni_fun}}` -- serving the
+wrong cert silently is still strictly worse than the honest error, so the
+degradation is preserved for the no-substrate case.
+
+`{sni_fun, F}` and `{sni_hosts, _}` remain mutually exclusive
+(`{error, {options, incompatible, [sni_fun, sni_hosts]}}`), unchanged.
 
 ### TLS `verify_fun`-across-trap
 

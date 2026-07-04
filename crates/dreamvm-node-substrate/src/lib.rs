@@ -35,6 +35,7 @@
 #![warn(missing_docs)]
 
 mod host_op;
+mod native_callback;
 mod query;
 
 use std::collections::HashMap;
@@ -52,6 +53,11 @@ use erly_node_substrate::{
 use erly_symbols::{Atom, MonitorTarget, Pid, Ref};
 
 pub use host_op::{HostOp, MonitorTarget as HostMonitorTarget, SendDest, SpawnReplyResponse};
+pub use native_callback::{
+    NativeApplyPending, NativeCallbackError, NativeCallbackHandle,
+    clear_current_native_callback_handle, current_native_callback_handle,
+    set_current_native_callback_handle,
+};
 pub use query::{BreakInfoKind, SubstrateQuery, query_break_info};
 
 /// The mailbox-sentinel message tag the scheduler forwards a dist node-UP event

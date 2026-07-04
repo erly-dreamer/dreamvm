@@ -24,6 +24,16 @@ dreamvm-process = { path = "../dreamvm-process" }
 # dreamvm-mailbox (layer 5) for RecvResult used in the mailbox flush.
 dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-resources = { path = "../dreamvm-resources" }
+# dreamvm-node-substrate (layer 7, same-layer DAG edge -- no reverse edge back
+# into bif-ssl) is the layer-legal home of the relocated NativeCallbackHandle
+# (Blocker A). The dynamic `sni_fun` accept path grabs the per-slot handle from
+# it to apply the user's fun on the VM.
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
+# dreamvm-etf (layer 5, downward) captures the `sni_fun` CLOSURE as ETF at
+# listen time (`dream_to_etf`), the Send-safe currency the handle's fun path
+# consumes. erly-etf is the ETF term the fun + its per-SNI opts ride as.
+dreamvm-etf = { path = "../dreamvm-etf" }
+erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 inventory = { workspace = true }
 tracing = { workspace = true }

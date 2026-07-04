@@ -990,6 +990,25 @@ impl Scheduler {
             let slot_start = std::time::Instant::now();
             async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
+            // Native-callback-into-BEAM (Blocker A): install this scheduler's
+            // handle so an on-slot BIF (`ssl:listen/2` capturing a `sni_fun`
+            // listener, `ssl:transport_accept/1` driving it) can grab a handle
+            // to apply an Erlang fun on the VM -- WITHOUT a layer edge from
+            // `dreamvm-bif-ssl` up to `dreamvm-sched`. Shares this scheduler's
+            // token counter + pending map (alloc-free clone); cleared after the
+            // slot so two schedulers sharing a thread never cross handles.
+            // Constructed inline from disjoint fields (`self.io` / `self.env`)
+            // rather than via `self.native_callback_handle()`: `task` holds a
+            // `&mut self.pool` borrow across this point, so a whole-`&self`
+            // method call would not borrow-check. Same wiring the method builds.
+            dreamvm_node_substrate::set_current_native_callback_handle(
+                dreamvm_node_substrate::NativeCallbackHandle::new(
+                    self.io.host_op_tx.clone(),
+                    Arc::clone(&self.io.native_apply_pending),
+                    Arc::clone(&self.env.atom_table),
+                    Arc::clone(&self.io.native_apply_token),
+                ),
+            );
             // Task #39: install this VM's lifecycle + trace registries for
             // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
             // *this* Scheduler's state rather than a process-wide global.
@@ -1032,6 +1051,7 @@ impl Scheduler {
             dreamvm_bif_erlang::clear_current_vm();
             async_bif::clear_current_vm_state();
             async_bif::clear_current_pid();
+            dreamvm_node_substrate::clear_current_native_callback_handle();
             // Store elapsed as Duration for sub-ms precision comparison.
             let slot_elapsed = slot_start.elapsed();
             let wakeups = proc_ctx.wakeups;

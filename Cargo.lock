@@ -1474,10 +1474,13 @@ dependencies = [
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
  "dreamvm-error",
+ "dreamvm-etf",
  "dreamvm-mailbox",
+ "dreamvm-node-substrate",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
+ "erly-etf",
  "erly-symbols",
  "inventory",
  "ml-kem",
@@ -1939,6 +1942,7 @@ dependencies = [
  "erly-node-substrate-conformance",
  "erly-symbols",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
@@ -2056,9 +2060,12 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "futures-util",
+ "rcgen",
+ "rustls",
  "serde",
  "thiserror",
  "tokio",
+ "tokio-rustls",
  "toml 0.8.23",
  "tracing",
 ]

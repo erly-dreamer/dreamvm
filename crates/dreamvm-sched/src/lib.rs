@@ -48,7 +48,6 @@ mod environment;
 mod io;
 pub mod migration;
 mod module_registry;
-mod native_callback;
 mod pool;
 pub mod queue;
 pub mod routing;
@@ -80,7 +79,12 @@ pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
-pub use native_callback::{NativeCallbackError, NativeCallbackHandle};
+// The native-callback-into-BEAM handle was RELOCATED to `dreamvm-node-substrate`
+// (Blocker A: `dreamvm-bif-ssl` cannot edge up to `dreamvm-sched`, but can reach
+// `dreamvm-node-substrate` same-layer). Re-exported here so
+// `Scheduler::native_callback_handle` and the epmd / erl_tracer consumers
+// (`dreamvm_sched::NativeCallbackHandle`) keep working unchanged.
+pub use dreamvm_node_substrate::{NativeCallbackError, NativeCallbackHandle};
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue, StealHandles};
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, home_scheduler};
@@ -1468,6 +1472,7 @@ impl Scheduler {
             self.io.host_op_tx.clone(),
             Arc::clone(&self.io.native_apply_pending),
             self.arc_atom_table(),
+            Arc::clone(&self.io.native_apply_token),
         )
     }
 

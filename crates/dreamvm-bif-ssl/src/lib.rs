@@ -85,6 +85,12 @@ mod resource;
 mod tls;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, SslHoBifTable};
+// Dynamic `{sni_fun, F}` accept surface: the LazyConfigAcceptor + per-ClientHello
+// VM-callback accept helper, and the listener-side state it needs. Exposed so an
+// end-to-end test (a real Scheduler running the fun on the VM + a real TLS
+// client) can drive the exact accept path `transport_accept` traps into.
+pub use resource::{SniFunState, TlsListenerCell};
+pub use tls::tls_listener_accept_sni;
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;

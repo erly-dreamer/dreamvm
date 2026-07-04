@@ -15,6 +15,10 @@ erly-node-substrate = { workspace = true }
 erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
 thiserror           = { workspace = true }
+# tokio::sync::oneshot is the native-callback result sink (the handle relocated
+# here from dreamvm-sched so dreamvm-bif-ssl can reach it same-layer -- Blocker A
+# of the dynamic sni_fun path). Only the `sync` feature is needed.
+tokio               = { workspace = true }
 
 [dev-dependencies]
 # ADR 0015 C5: run DreamSubstrateTx against erly's NodeSubstrate conformance

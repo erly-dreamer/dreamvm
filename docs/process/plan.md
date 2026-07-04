@@ -72,9 +72,12 @@ the fabricated-citation cleanup. NIF MFA surface is now at parity (see
 **REMAINING for v0.7:**
 - **Perf-parity half (the co-equal v0.7 gate):** the dispatch cliff via the JIT +
   R6 serving scale-out; the pre-tag JIT-path perf-meter re-run.
-- **Native-callback-into-BEAM substrate (TASK #33):** convergent primitive that
-  unblocks dynamic TLS `sni_fun`, socket `select`/`nowait`, `verify_fun`-across-trap,
-  `erl_tracer` custom tracer-module. Supervised, design-first.
+- **Native-callback-into-BEAM substrate (TASK #33):** primitive LANDED; consumers
+  wired: custom `epmd_module` (MFA), custom `erl_tracer`, dynamic TLS `{sni_fun, F}`
+  (closure -- handle relocated to `dreamvm-node-substrate` + `ApplyFunNative`;
+  fun runs on the VM per ClientHello, right cert served -- see
+  `dreamvm-sched/tests/sni_fun_dynamic.rs`). REMAINING consumers on the same
+  primitive: socket `select`/`nowait`, `verify_fun`-across-trap.
 - **DANIEL'S DECISION (TASK #36):** the backend-limited exotic tail (brainpool/binary
   EC curves, PQC sig algs, ed448/Ed25519ph, `re` PCRE2-exotic) -- add a C backend
   (OpenSSL/libpcre2) vs documented honest-`notsup`. None hit by standard code.

@@ -99,6 +99,13 @@ dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 serde = { workspace = true }
 toml = { workspace = true }
+# Dynamic sni_fun end-to-end proof (tests/sni_fun_dynamic.rs): a real TLS client
+# (rustls) drives a ClientHello with SNI against `tls_listener_accept_sni` on a
+# real Scheduler running the fun on the VM; rcgen mints the per-SNI + default
+# certs. dreamvm-bif-ssl is already a normal dependency (the accept helper).
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+rcgen = { workspace = true }
 
 [lints]
 workspace = true

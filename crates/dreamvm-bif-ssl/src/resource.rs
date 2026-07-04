@@ -58,6 +58,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use dreamvm_term::{Pid, Term};
+use erly_etf::Term as EtfTerm;
+use rustls::ServerConfig;
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex as TokioMutex;
@@ -227,7 +229,36 @@ pub(crate) fn socket_get_sndbuf(fd: &OwnedFd) -> usize {
 /// lock, and then await `accept()` on the cloned reference.
 ///
 /// Mirrors `dreamvm-bif-inet::resource::ListenerCell`.
-pub(crate) type TlsListenerCell = Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>;
+pub type TlsListenerCell = Arc<std::sync::Mutex<Option<Arc<TcpListener>>>>;
+
+/// Dynamic `{sni_fun, F}` state captured on a listener at `ssl:listen/2` time.
+///
+/// OTP calls `F(SNIHostname)` per ClientHello to pick per-connection server
+/// options (`ssl_gen_statem:update_ssl_options_from_sni/2`). DREAM cannot run
+/// that from inside rustls' synchronous `ResolvesServerCert::resolve`, so it
+/// drives the accept with a `LazyConfigAcceptor`: pause at the ClientHello,
+/// apply `F` on the VM through the native-callback handle, build the per-SNI
+/// `ServerConfig`, resume (see `tls::tls_listener_accept_sni`).
+///
+/// All fields are `Send + Sync + 'static`: the fun rides as ETF (not a
+/// non-`Send` DREAM heap term), the config + ALPN are owned/`Arc`. The listener
+/// grabs a native-callback handle fresh on each on-slot `transport_accept`, so
+/// the (non-`Sync`) handle is NOT stored here.
+#[derive(Clone)]
+pub struct SniFunState {
+    /// The `sni_fun` closure captured as ETF at `ssl:listen/2` time -- the
+    /// `Send`-safe currency the native-callback handle's fun path applies. The
+    /// live DREAM closure was encoded with `dream_to_etf` on the scheduler slot.
+    pub fun: EtfTerm,
+    /// The listener's DEFAULT `ServerConfig`, served when `F` returns
+    /// `undefined` OR the ClientHello carries no SNI (OTP: `sni_fun` is only
+    /// invoked when the client sends an SNI, and `undefined` falls back to the
+    /// `listen/2` default options).
+    pub default_config: Arc<ServerConfig>,
+    /// ALPN protocols the listener advertises, re-applied to any per-SNI
+    /// `ServerConfig` built from `F`'s returned option list.
+    pub alpn: Vec<Vec<u8>>,
+}
 
 /// Resource state for a bound-and-listening TLS socket.
 ///
@@ -264,6 +295,11 @@ pub struct TlsListenerState {
     /// configured mode -- OTP propagates the listen-socket options to the
     /// accepted connection. Default `false` (OTP's `list` default).
     binary_mode: bool,
+    /// Dynamic `{sni_fun, F}` state, when the listener was created with a
+    /// `sni_fun`. `None` for a static (single-cert / `sni_hosts`) listener;
+    /// `Some` routes `transport_accept` through the `LazyConfigAcceptor` +
+    /// per-ClientHello VM callback path (`tls::tls_listener_accept_sni`).
+    sni_fun: Option<SniFunState>,
 }
 
 impl TlsListenerState {
@@ -287,7 +323,22 @@ impl TlsListenerState {
             local_addr,
             owner,
             binary_mode,
+            sni_fun: None,
         }
+    }
+
+    /// Attach dynamic `{sni_fun, F}` state to this listener (builder form so the
+    /// static-listener `new` callers are unchanged). Routes `transport_accept`
+    /// through the per-ClientHello VM callback path.
+    pub fn with_sni_fun(mut self, sni_fun: SniFunState) -> Self {
+        self.sni_fun = Some(sni_fun);
+        self
+    }
+
+    /// The dynamic `{sni_fun, F}` state, if this listener carries one. Cloned
+    /// out on-slot at `transport_accept` and moved into the accept trap future.
+    pub fn sni_fun(&self) -> Option<SniFunState> {
+        self.sni_fun.clone()
     }
 
     /// Return the local address (bound address) of this listener.

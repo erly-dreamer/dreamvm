@@ -56,8 +56,13 @@ use dreamvm_resources::Resource;
 use dreamvm_term::{Pid, ReprView, Term};
 use rustls::ServerConfig;
 use tokio::net::TcpListener;
+use tokio_rustls::LazyConfigAcceptor;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::TlsConnector;
+use tokio_rustls::server::TlsStream as ServerTlsStream;
+
+use dreamvm_node_substrate::NativeCallbackHandle;
+use erly_etf::Term as EtfTerm;
 
 use crate::atoms::{
     atom_badarg, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
@@ -70,8 +75,8 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    ShutdownHow, SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner, TlsSocketState,
-    bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
+    ShutdownHow, SniFunState, SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner,
+    TlsSocketState, bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
     socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
     socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_accept, tls_listener_close,
     tls_socket_close, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
@@ -1597,6 +1602,211 @@ fn load_server_config(
     Ok(config)
 }
 
+// ---------------------------------------------------------------------------
+// Dynamic {sni_fun, F}: LazyConfigAcceptor + per-ClientHello VM callback
+// ---------------------------------------------------------------------------
+
+/// An `io::Error` for a rejected / malformed `sni_fun` handshake. Surfaces to
+/// the accept caller through `handshake_error_tuple` (a handshake failure).
+fn sni_io_err(msg: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, msg.to_string())
+}
+
+/// Build an Erlang `string()` (charlist) ETF term from a Rust `&str`.
+///
+/// OTP passes `sni_fun(SNIHostname)` a `string()` -- a list of Unicode
+/// codepoints. Hostnames are ASCII / IDNA-punycode, so codepoints are almost
+/// always `<= 255` (`SmallInteger`); a wider codepoint widens to `Integer`.
+fn etf_charlist(s: &str) -> EtfTerm {
+    let elements = s
+        .chars()
+        .map(|c| {
+            let cp = c as u32;
+            if cp <= 255 {
+                EtfTerm::SmallInteger(cp as u8)
+            } else {
+                EtfTerm::Integer(cp as i32)
+            }
+        })
+        .collect();
+    EtfTerm::List {
+        elements,
+        tail: Box::new(EtfTerm::Nil),
+    }
+}
+
+/// Extract a string value (charlist or binary) from an ETF term.
+///
+/// The `sni_fun`-returned `{certfile, Path}` / `{keyfile, Path}` values are
+/// Erlang strings (charlists) or binaries.
+fn etf_string_value(t: &EtfTerm) -> Option<String> {
+    match t {
+        EtfTerm::Binary(b) => String::from_utf8(b.clone()).ok(),
+        EtfTerm::Nil => Some(String::new()),
+        EtfTerm::List { elements, tail } => {
+            if !matches!(**tail, EtfTerm::Nil) {
+                return None;
+            }
+            let mut out = String::new();
+            for e in elements {
+                let cp = match e {
+                    EtfTerm::SmallInteger(n) => u32::from(*n),
+                    EtfTerm::Integer(n) if *n >= 0 => *n as u32,
+                    _ => return None,
+                };
+                out.push(char::from_u32(cp)?);
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Pull the string value for proplist key `key` out of an ETF option list.
+fn etf_opt_string(opts: &EtfTerm, key: &str) -> Option<String> {
+    let EtfTerm::List { elements, .. } = opts else {
+        return None;
+    };
+    for e in elements {
+        if let EtfTerm::Tuple(t) = e
+            && t.len() == 2
+            && let EtfTerm::Atom(a) = &t[0]
+            && a.as_str() == key
+        {
+            return etf_string_value(&t[1]);
+        }
+    }
+    None
+}
+
+/// Build a per-SNI `ServerConfig` from a cert/key path pair. `io::Error`-typed
+/// (never a DREAM term) so it is safe to call off-slot inside the accept trap
+/// future. Mirrors `load_server_config`'s cert/key loading with no client auth.
+fn build_sni_server_config(
+    cert_path: &str,
+    key_path: &str,
+    alpn: &[Vec<u8>],
+) -> Result<ServerConfig, std::io::Error> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let cert_file = std::fs::File::open(cert_path)?;
+    let mut cert_reader = BufReader::new(cert_file);
+    let mut certs: Vec<rustls::pki_types::CertificateDer<'static>> = Vec::new();
+    for entry in rustls_pemfile::certs(&mut cert_reader) {
+        certs.push(entry?);
+    }
+    if certs.is_empty() {
+        return Err(sni_io_err("sni_fun certfile contained no certificates"));
+    }
+
+    let key_file = std::fs::File::open(key_path)?;
+    let mut key_reader = BufReader::new(key_file);
+    let private_key = rustls_pemfile::private_key(&mut key_reader)?
+        .ok_or_else(|| sni_io_err("sni_fun keyfile contained no private key"))?;
+
+    let mut config = versioned_server_builder(&VersionFilter::Both)
+        .with_no_client_auth()
+        .with_single_cert(certs, private_key)
+        .map_err(|e| sni_io_err(&format!("sni_fun cert/key rejected: {e}")))?;
+    if !alpn.is_empty() {
+        config.alpn_protocols = alpn.to_vec();
+    }
+    Ok(config)
+}
+
+/// Map a `sni_fun` outcome term to the `ServerConfig` to complete the handshake
+/// with, or an `io::Error` that aborts the handshake.
+///
+/// OTP (`ssl_gen_statem:update_ssl_options_from_sni/2`):
+/// - `undefined`     -> the `listen/2` default options (default cert).
+/// - `unrecognized`  -> FATAL `unrecognized_name` alert; the connection closes.
+/// - `[SslOptions]`  -> override; the per-SNI cert is built from these options.
+/// - a crash / bad options -> FATAL `handshake_failure`.
+///
+/// FIDELITY NOTE: on `unrecognized` DREAM DROPS the connection (an aborted
+/// handshake -> `{error, ...}` to the accept caller) rather than emitting the
+/// exact `unrecognized_name` alert byte -- rustls' `LazyConfigAcceptor` gives no
+/// clean seam to send a chosen alert without a config. The observable
+/// difference is the alert description the CLIENT sees; the server-side decision
+/// (reject this SNI) is faithful. Documented in
+/// `docs/design/native-callback-into-beam.md`.
+fn resolve_sni_config(
+    outcome: &EtfTerm,
+    sni: &SniFunState,
+) -> Result<Arc<ServerConfig>, std::io::Error> {
+    match outcome {
+        EtfTerm::Atom(a) if a.as_str() == "undefined" => Ok(Arc::clone(&sni.default_config)),
+        EtfTerm::Atom(a) if a.as_str() == "unrecognized" => Err(sni_io_err(
+            "sni_fun returned unrecognized (unrecognized_name)",
+        )),
+        // `catch Fun(_)` raised: the handle delivers `{'EXIT', Reason}`. OTP maps
+        // a crashed sni_fun to a FATAL handshake_failure.
+        EtfTerm::Tuple(t)
+            if t.len() == 2 && matches!(&t[0], EtfTerm::Atom(a) if a.as_str() == "EXIT") =>
+        {
+            Err(sni_io_err("sni_fun crashed"))
+        }
+        // An options list (or `[]`): build the per-SNI cert from certfile/keyfile.
+        EtfTerm::List { .. } | EtfTerm::Nil => {
+            let cert = etf_opt_string(outcome, "certfile")
+                .ok_or_else(|| sni_io_err("sni_fun options missing certfile"))?;
+            let key = etf_opt_string(outcome, "keyfile")
+                .ok_or_else(|| sni_io_err("sni_fun options missing keyfile"))?;
+            let cfg = build_sni_server_config(&cert, &key, &sni.alpn)?;
+            Ok(Arc::new(cfg))
+        }
+        _ => Err(sni_io_err("sni_fun returned an unexpected term")),
+    }
+}
+
+/// Accept a TCP connection and drive the TLS handshake through a dynamic
+/// `{sni_fun, F}`: pause at the ClientHello, apply `F(SNIHostname)` on the VM
+/// via the native-callback `handle`, build the per-SNI `ServerConfig`, resume.
+///
+/// All awaits run on the accept trap's tokio task, OFF the scheduler thread:
+/// the `handle.apply_fun` await parks on a one-shot the scheduler fulfils when
+/// the transient applier (running `F` under `catch`) exits -- no scheduler
+/// thread blocks (ADR 0012 amendment / resilience discipline).
+///
+/// OTP: `ssl:transport_accept/1` + `ssl_gen_statem:update_ssl_options_from_sni/2`.
+pub async fn tls_listener_accept_sni(
+    cell: &TlsListenerCell,
+    sni: &SniFunState,
+    handle: &NativeCallbackHandle,
+) -> Result<(ServerTlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
+    // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
+    let listener_arc = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let listener = listener_arc.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotConnected, "listener is closed")
+    })?;
+
+    let (tcp_stream, peer_addr) = listener.accept().await?;
+
+    // Pause the handshake at the parsed ClientHello (a normal tokio await).
+    let lazy = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp_stream);
+    tokio::pin!(lazy);
+    let start = lazy.as_mut().await?;
+    let server_name: Option<String> = start.client_hello().server_name().map(|s| s.to_string());
+
+    let config: Arc<ServerConfig> = match server_name {
+        // No SNI in the ClientHello: OTP does not call sni_fun; use the default.
+        None => Arc::clone(&sni.default_config),
+        Some(name) => {
+            // Apply F(SNIHostname) on the VM and await the outcome off-slot.
+            let arg = etf_charlist(&name);
+            let outcome = handle
+                .apply_fun(sni.fun.clone(), vec![arg])
+                .await
+                .map_err(|e| sni_io_err(&format!("sni_fun apply failed: {e}")))?;
+            resolve_sni_config(&outcome, sni)?
+        }
+    };
+
+    // Resume: complete the TLS handshake with the chosen config.
+    let tls_stream = start.into_stream(config).await?;
+    Ok((tls_stream, peer_addr))
+}
+
 /// Build a `rustls::ServerConfig` with SNI-based certificate dispatch.
 ///
 /// Called by `bif_listen_2` when `{sni_hosts, [{HostName, HostOpts}]}` is
@@ -1770,8 +1980,29 @@ fn opt_key_present(opts: &Term, key: &str) -> bool {
     }
 }
 
-fn parse_sni_fun_present(opts: &Term) -> bool {
-    opt_key_present(opts, "sni_fun")
+/// Extract the `{sni_fun, F}` closure VALUE from an options proplist, if present.
+///
+/// Returns the fun term `F` so `bif_listen_2` can capture it (as ETF) into the
+/// listener for the dynamic per-ClientHello callback path. `None` when the
+/// option is absent.
+fn parse_sni_fun(opts: &Term) -> Option<Term> {
+    let mut current = opts;
+    loop {
+        match current.view() {
+            ReprView::Nil => return None,
+            ReprView::Cons(cell_h, cell_t) => {
+                if let ReprView::Tuple(elems) = cell_h.view()
+                    && elems.len() == 2
+                    && let ReprView::Atom(k) = elems[0].view()
+                    && k.atom().as_str() == "sni_fun"
+                {
+                    return Some(elems[1].clone());
+                }
+                current = cell_t;
+            }
+            _ => return None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1920,50 +2151,50 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         Err(err_term) => return Ok(err_term),
     };
 
-    // Reject `{sni_fun, F}`. OTP calls the fun at handshake time (inside
+    // `{sni_fun, F}`: OTP calls the fun at handshake time (inside
     // ssl_gen_statem:update_ssl_options_from_sni/2, `ssl_gen_statem.erl:1352`)
-    // to rebuild the server config per ClientHello. The route is known
-    // (rustls `LazyConfigAcceptor`: pause at the ClientHello, apply the fun on
-    // the VM, build a per-SNI ServerConfig, resume) and the native
-    // callback-into-BEAM primitive now EXISTS (`Scheduler::native_callback_handle`,
-    // `docs/design/native-callback-into-beam.md`). But two substrate blockers --
-    // both confirmed empirically -- keep this an honest error for now, and
-    // NEITHER is fixable inside this crate:
-    //   A) the handle lives in `dreamvm-sched`, which depends on this crate, so a
-    //      `dreamvm-bif-ssl -> dreamvm-sched` edge is a same-layer cycle -- the
-    //      handle must be relocated to a layer-legal shared crate + installed in a
-    //      per-slot thread-local before `bif_listen_2` can capture it; and
-    //   B) `sni_fun` is a CLOSURE, not an `M:F`, and the MFA-only handle cannot
-    //      apply a closure passed as data -- routing a fun through the handle's
-    //      `etf_to_dream` conversion yields a non-callable fun (`{'EXIT', undef}`),
-    //      unlike the interpreter's own `binary_to_term`. Applying the user fun
-    //      needs an `etf_to_dream` closure-fixup or an off-heap-fun apply variant.
-    // See the "Dynamic TLS `sni_fun`" section of
-    // docs/design/native-callback-into-beam.md for both blockers + the sequencing.
-    // Silently ignoring sni_fun -- or flipping to a "success" that never runs the
-    // fun -- would serve the wrong cert silently; an honest error is correct.
-    let sni_fun_present = parse_sni_fun_present(&opts_term);
-    if sni_fun_present {
-        if !sni_hosts.is_empty() {
-            // Both supplied: mutual-exclusion violation. OTP raises
-            // `option_incompatible([sni_fun, sni_hosts])` which throws
-            // `{options, incompatible, [sni_fun, sni_hosts]}`
-            // (`lib/ssl/src/ssl_config.erl:1072` + `option_incompatible/1` at
-            // `ssl_config.erl:1742`) -- a 3-tuple with a two-atom LIST tail,
-            // NOT `{options, {mutually_exclusive, ...}}`. Verified against the
-            // OTP 29.0.1 source.
-            return Ok(options_incompatible(vec![
-                Term::atom(atom_sni_fun()),
-                Term::atom(atom_sni_hosts()),
-            ]));
+    // to rebuild the server config per ClientHello. DREAM drives this with a
+    // rustls `LazyConfigAcceptor` (pause at the ClientHello, apply the fun on the
+    // VM via the native-callback handle, build a per-SNI ServerConfig, resume --
+    // see `tls_listener_accept_sni`). The two former substrate blockers are now
+    // cleared: (A) the `NativeCallbackHandle` was relocated to
+    // `dreamvm-node-substrate` (reachable same-layer) and is installed in a
+    // per-slot thread-local; (B) `HostOp::ApplyFunNative` applies the CLOSURE
+    // value. See `docs/design/native-callback-into-beam.md`.
+    let sni_fun_capture: Option<EtfTerm> = match parse_sni_fun(&opts_term) {
+        None => None,
+        Some(fun) => {
+            if !sni_hosts.is_empty() {
+                // Both supplied: mutual-exclusion violation. OTP raises
+                // `option_incompatible([sni_fun, sni_hosts])` which throws
+                // `{options, incompatible, [sni_fun, sni_hosts]}`
+                // (`lib/ssl/src/ssl_config.erl:1072` + `option_incompatible/1` at
+                // `ssl_config.erl:1742`) -- a 3-tuple with a two-atom LIST tail,
+                // NOT `{options, {mutually_exclusive, ...}}`. Verified against the
+                // OTP 29.0.1 source.
+                return Ok(options_incompatible(vec![
+                    Term::atom(atom_sni_fun()),
+                    Term::atom(atom_sni_hosts()),
+                ]));
+            }
+            // The native-callback handle is installed per scheduler slot.
+            // Off-slot (a unit test / no daemon) there is no way to run the fun
+            // on the VM; rather than silently serve the default cert (a silent
+            // wrong-cert divergence), keep the historical honest error there.
+            if dreamvm_node_substrate::current_native_callback_handle().is_none() {
+                return Ok(options_error(Term::atom(atom_sni_fun())));
+            }
+            // Encode the live closure as ETF (the Send-safe currency the
+            // handle's fun path applies). A non-fun `sni_fun` value that cannot
+            // encode is a bad option. The default cert built below (from the
+            // listener's certfile/keyfile) is the fun's `undefined` / no-SNI
+            // fallback; the SniFunState is attached at listener construction.
+            match dreamvm_etf::dream_to_etf_unindexed(&fun) {
+                Ok(etf) => Some(etf),
+                Err(_) => return Ok(options_error(Term::atom(atom_sni_fun()))),
+            }
         }
-        // sni_fun alone: OTP SUCCEEDS here (it applies the fun per-ClientHello
-        // to rebuild the server config). DREAM cannot -- see the honest-boundary
-        // rationale in the doc comment above -- so it returns
-        // `{error, {options, sni_fun}}` rather than silently serving the default
-        // cert (a silent wrong-cert divergence) or running a broken callback.
-        return Ok(options_error(Term::atom(atom_sni_fun())));
-    }
+    };
 
     // Reject a server-side `{verify_fun, _}`. OTP calls this fun per cert in the
     // client's chain to OVERRIDE the default chain-verification decision (e.g.
@@ -2073,7 +2304,11 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
         apply_server_ticketer(&mut server_config);
     }
 
-    let acceptor = TlsAcceptor::from(Arc::new(server_config));
+    // Share the config Arc: the `TlsAcceptor` drives the static (non-sni_fun)
+    // accept path, and a dynamic `sni_fun` listener reuses the SAME config as
+    // the `undefined` / no-SNI fallback (`SniFunState::default_config`).
+    let config_arc = Arc::new(server_config);
+    let acceptor = TlsAcceptor::from(Arc::clone(&config_arc));
 
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     // Sync bind via std + lift to tokio. `tokio::net::TcpListener::bind` is a
@@ -2099,12 +2334,18 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // Payload mode the accepted sockets inherit. OTP's default is `list`;
     // `binary` / `{mode, binary}` flips it. Phoenix/Bandit pass `binary`.
     let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
-    let state = Resource::new(TlsListenerState::new(
-        listener,
-        acceptor,
-        owner,
-        binary_mode,
-    ));
+    let listener_state = TlsListenerState::new(listener, acceptor, owner, binary_mode);
+    // Dynamic `{sni_fun, F}`: attach the captured fun + the shared default
+    // config so `transport_accept` drives the per-ClientHello VM callback path.
+    let listener_state = match sni_fun_capture {
+        Some(fun) => listener_state.with_sni_fun(SniFunState {
+            fun,
+            default_config: config_arc,
+            alpn: alpn_protocols.clone(),
+        }),
+        None => listener_state,
+    };
+    let state = Resource::new(listener_state);
     let (_key, rref) = register_tls_listener(state);
     Ok(ok_tuple(Term::resource(rref)))
 }
@@ -2417,23 +2658,34 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, listener_binary_mode) = listener_res
+    let (cell, acceptor, listener_binary_mode, sni_state) = listener_res
         .with_value(|ls| {
             let (cell, acceptor) = ls.clone_inner();
-            (cell, acceptor, ls.binary_mode())
+            (cell, acceptor, ls.binary_mode(), ls.sni_fun())
         })
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot before the trap task runs
     // on a tokio worker thread; it seeds the new socket's owner for the sweep.
     let owner = async_bif::owning_pid_attribution();
+    // Grab the native-callback handle on-slot (the per-slot thread-local) so the
+    // dynamic `sni_fun` accept path can apply the fun on the VM from the trap
+    // task. `None` off-slot -> the static accept path (a listener carrying a
+    // `sni_fun` is only ever created on-slot with a handle installed).
+    let native_handle = dreamvm_node_substrate::current_native_callback_handle();
 
     // K1: trap via NativeOutcome::Trap (the TCP accept + TLS handshake is the
     // multi-round-trip wait that would otherwise wedge the scheduler). The
     // driver task registers the new TLS socket + builds the result on
     // completion. Shares the inet trap helper.
     trap_io(async move {
-        match tls_listener_accept(&cell, &acceptor).await {
+        // Dynamic `{sni_fun, F}` -> LazyConfigAcceptor + per-ClientHello VM
+        // callback; otherwise the static single-config accept.
+        let accept_result = match (sni_state, native_handle) {
+            (Some(sni), Some(handle)) => tls_listener_accept_sni(&cell, &sni, &handle).await,
+            _ => tls_listener_accept(&cell, &acceptor).await,
+        };
+        match accept_result {
             Ok((tls_stream, peer_addr)) => {
                 // Extract the peer certificate DER bytes from the handshake state.
                 let peer_cert_der = tls_stream
@@ -2624,23 +2876,33 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, listener_binary_mode) = listener_res
+    let (cell, acceptor, listener_binary_mode, sni_state) = listener_res
         .with_value(|ls| {
             let (cell, acceptor) = ls.clone_inner();
-            (cell, acceptor, ls.binary_mode())
+            (cell, acceptor, ls.binary_mode(), ls.sni_fun())
         })
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see transport_accept/1).
     let owner = async_bif::owning_pid_attribution();
+    // Native-callback handle for the dynamic `sni_fun` path (see transport_accept/1).
+    let native_handle = dreamvm_node_substrate::current_native_callback_handle();
 
     // K1: trap via NativeOutcome::Trap (timeout applied inside the driver future).
     trap_io(async move {
+        // Static vs dynamic-sni_fun accept, chosen once and reused by both the
+        // bounded and unbounded branch.
+        let accept = || async {
+            match (&sni_state, &native_handle) {
+                (Some(sni), Some(handle)) => tls_listener_accept_sni(&cell, sni, handle).await,
+                _ => tls_listener_accept(&cell, &acceptor).await,
+            }
+        };
         let result = match timeout_ms {
-            None => tls_listener_accept(&cell, &acceptor).await,
+            None => accept().await,
             Some(ms) => {
                 let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, tls_listener_accept(&cell, &acceptor)).await {
+                match tokio::time::timeout(duration, accept()).await {
                     Ok(r) => r,
                     Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
                 }
@@ -11637,30 +11899,185 @@ mod tests {
         );
     }
 
-    /// `parse_sni_fun_present` finds `{sni_fun, _}` in a proplist.
+    /// `parse_sni_fun` extracts the `{sni_fun, F}` closure value from a proplist.
     #[test]
-    fn parse_sni_fun_present_finds_key() {
+    fn parse_sni_fun_finds_value() {
         let opts = list(vec![
             Term::tuple(vec![atom_term("certfile"), binary(b"/dev/null")]),
             Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
         ]);
         assert!(
-            parse_sni_fun_present(&opts),
-            "parse_sni_fun_present must find {{sni_fun, _}}"
+            matches!(parse_sni_fun(&opts), Some(f) if matches!(f.view(), ReprView::Atom(a) if a.atom().as_str() == "some_fun")),
+            "parse_sni_fun must return the {{sni_fun, F}} value F"
         );
     }
 
-    /// `parse_sni_fun_present` returns false when the key is absent.
+    /// `parse_sni_fun` returns `None` when the key is absent.
     #[test]
-    fn parse_sni_fun_present_absent_is_false() {
+    fn parse_sni_fun_absent_is_none() {
         let opts = list(vec![Term::tuple(vec![
             atom_term("certfile"),
             binary(b"/dev/null"),
         ])]);
         assert!(
-            !parse_sni_fun_present(&opts),
-            "parse_sni_fun_present must return false when sni_fun is absent"
+            parse_sni_fun(&opts).is_none(),
+            "parse_sni_fun must return None when sni_fun is absent"
         );
+    }
+
+    /// `etf_charlist` renders an ASCII hostname as an Erlang `string()` -- a
+    /// list of `SmallInteger` codepoints -- the shape OTP passes `sni_fun`.
+    #[test]
+    fn etf_charlist_builds_a_codepoint_list() {
+        let cl = etf_charlist("ab");
+        match cl {
+            EtfTerm::List { elements, tail } => {
+                assert!(matches!(*tail, EtfTerm::Nil), "proper list");
+                assert_eq!(elements.len(), 2);
+                assert!(matches!(elements[0], EtfTerm::SmallInteger(b'a')));
+                assert!(matches!(elements[1], EtfTerm::SmallInteger(b'b')));
+            }
+            other => panic!("expected a charlist, got {other:?}"),
+        }
+    }
+
+    /// `etf_opt_string` reads a `{certfile, "path"}` charlist value out of an
+    /// ETF option list (the shape a `sni_fun` returns).
+    #[test]
+    fn etf_opt_string_reads_charlist_and_binary_values() {
+        let opts = EtfTerm::List {
+            elements: vec![
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("certfile".parse().unwrap()),
+                    etf_charlist("/tmp/a.pem"),
+                ]),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("keyfile".parse().unwrap()),
+                    EtfTerm::Binary(b"/tmp/a.key".to_vec()),
+                ]),
+            ],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        assert_eq!(
+            etf_opt_string(&opts, "certfile").as_deref(),
+            Some("/tmp/a.pem")
+        );
+        assert_eq!(
+            etf_opt_string(&opts, "keyfile").as_deref(),
+            Some("/tmp/a.key")
+        );
+        assert_eq!(etf_opt_string(&opts, "cacertfile"), None);
+    }
+
+    /// `resolve_sni_config` maps the OTP `sni_fun` outcomes: `undefined` ->
+    /// the listener default; `unrecognized` / `{'EXIT', _}` -> a handshake
+    /// abort; an options list -> a per-SNI config built from certfile/keyfile.
+    #[test]
+    fn resolve_sni_config_covers_the_otp_outcomes() {
+        let _ = rt(); // installs the crypto provider
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("sni-default-cert", &cert_pem);
+        let key_path = write_temp_pem("sni-default-key", &key_pem);
+        let default_config = Arc::new(
+            load_server_config(&cert_path, &key_path, None, &[], &VersionFilter::Both)
+                .expect("default config"),
+        );
+        let sni = SniFunState {
+            fun: EtfTerm::Nil, // unused by resolve_sni_config
+            default_config: Arc::clone(&default_config),
+            alpn: vec![],
+        };
+
+        // undefined -> the default config (same Arc).
+        let out = resolve_sni_config(&EtfTerm::Atom("undefined".parse().unwrap()), &sni)
+            .expect("undefined -> default");
+        assert!(
+            Arc::ptr_eq(&out, &default_config),
+            "undefined must reuse default"
+        );
+
+        // unrecognized -> abort.
+        assert!(
+            resolve_sni_config(&EtfTerm::Atom("unrecognized".parse().unwrap()), &sni).is_err(),
+            "unrecognized must abort the handshake"
+        );
+
+        // {'EXIT', Reason} (a crashed fun) -> abort.
+        let exit = EtfTerm::Tuple(vec![
+            EtfTerm::Atom("EXIT".parse().unwrap()),
+            EtfTerm::Atom("boom".parse().unwrap()),
+        ]);
+        assert!(
+            resolve_sni_config(&exit, &sni).is_err(),
+            "a crashed sni_fun must abort the handshake"
+        );
+
+        // An options list with certfile/keyfile -> a fresh per-SNI config.
+        let opts = EtfTerm::List {
+            elements: vec![
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("certfile".parse().unwrap()),
+                    etf_charlist(&cert_path),
+                ]),
+                EtfTerm::Tuple(vec![
+                    EtfTerm::Atom("keyfile".parse().unwrap()),
+                    etf_charlist(&key_path),
+                ]),
+            ],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let out = resolve_sni_config(&opts, &sni).expect("opts -> per-SNI config");
+        assert!(
+            !Arc::ptr_eq(&out, &default_config),
+            "an options list must build a DISTINCT per-SNI config, not the default"
+        );
+
+        // An options list missing certfile -> abort (no cert to serve).
+        let bad = EtfTerm::List {
+            elements: vec![EtfTerm::Tuple(vec![
+                EtfTerm::Atom("keyfile".parse().unwrap()),
+                etf_charlist(&key_path),
+            ])],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        assert!(
+            resolve_sni_config(&bad, &sni).is_err(),
+            "sni_fun options missing certfile must abort"
+        );
+    }
+
+    /// `ssl:listen/2` with `{sni_fun, F}` and NO native-callback handle
+    /// installed (off-slot: a unit test, or a daemon-less embed) keeps the
+    /// honest `{error, {options, sni_fun}}` -- it must NOT silently succeed and
+    /// serve the default cert while never running the fun.
+    #[test]
+    fn listen_sni_fun_without_handle_is_honest_error() {
+        // No scheduler slot here, so `current_native_callback_handle()` is None.
+        assert!(
+            dreamvm_node_substrate::current_native_callback_handle().is_none(),
+            "precondition: no handle installed off-slot"
+        );
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("certfile"), binary(b"/dev/null")]),
+            Term::tuple(vec![atom_term("keyfile"), binary(b"/dev/null")]),
+            Term::tuple(vec![atom_term("sni_fun"), atom_term("some_fun")]),
+        ]);
+        let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        match result.view() {
+            ReprView::Tuple(e)
+                if e.len() == 2
+                    && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error") =>
+            {
+                // {error, {options, sni_fun}}
+                assert!(
+                    matches!(e[1].view(), ReprView::Tuple(inner) if inner.len() == 2
+                        && matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "options")
+                        && matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "sni_fun")),
+                    "must be {{error, {{options, sni_fun}}}}, got {result:?}"
+                );
+            }
+            other => panic!("expected an error tuple, got {other:?}"),
+        }
     }
 
     // -----------------------------------------------------------------------

@@ -457,9 +457,12 @@ Backlog: residual leaf-algorithm gaps under the `:public_key` surface.
 
 **PARTIAL: `ssl` (client mutual TLS).**
 Server-side TLS (Bandit listener, Phoenix HTTPS, distribution over
-TLS) is faithful. Client-side mutual TLS (`ssl:connect/3,4` with
-a client certificate) and SNI server-side `{sni_fun, F}` callbacks
-are not implemented.
+TLS) is faithful, including dynamic SNI server-side `{sni_fun, F}`
+callbacks (the fun runs on the VM per ClientHello and its chosen cert
+is served; one fidelity gap -- an `unrecognized` return drops the
+connection rather than emitting the exact `unrecognized_name` alert).
+Client-side mutual TLS (`ssl:connect/3,4` with a client certificate)
+is not implemented.
 Backlog: "Mutual TLS client cert on the client side" in Network / TLS.
 
 ---

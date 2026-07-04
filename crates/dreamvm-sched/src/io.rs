@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver as MpscReceiver, Sender as MpscSender};
 
-use dreamvm_node_substrate::{HostOp, SubstrateQuery};
+use dreamvm_node_substrate::{HostOp, NativeApplyPending, SubstrateQuery};
 use dreamvm_port::PortTable;
 use dreamvm_resources::cross_sched::{
     Channel, CrossSchedSignal, Receiver as CrossSchedReceiver, Sender as CrossSchedSender,
@@ -261,12 +261,15 @@ pub struct SchedulerIo {
     /// any tokio thread) and the scheduler thread both reach it. Empty for every
     /// scheduler with no native-callback consumer.
     pub native_apply_pending: NativeApplyPending,
-}
 
-/// The shared token -> one-shot-sender handoff registry backing
-/// [`HostOp::ApplyMfaNative`]. See [`SchedulerIo::native_apply_pending`].
-pub type NativeApplyPending =
-    Arc<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<erly_etf::Term>>>>;
+    /// Shared monotonic token counter for the native-callback handles this
+    /// scheduler hands out. Every `Scheduler::native_callback_handle` clone --
+    /// the epmd consumer, an `erl_tracer`, the per-slot `sni_fun` handle --
+    /// shares this one `Arc` so their tokens never collide in the single
+    /// [`SchedulerIo::native_apply_pending`] map. Threaded into
+    /// [`NativeCallbackHandle::new`](dreamvm_node_substrate::NativeCallbackHandle::new).
+    pub native_apply_token: Arc<std::sync::atomic::AtomicU64>,
+}
 
 /// A one-shot route recorded when a transient applier is spawned: on the
 /// applier's exit, its outcome (return value, or `{'EXIT', Reason}` on a raise)
@@ -355,6 +358,7 @@ impl SchedulerIo {
             rust_hosts: Vec::new(),
             apply_result_routes: HashMap::new(),
             native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
 }
