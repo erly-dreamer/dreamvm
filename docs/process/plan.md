@@ -51,39 +51,40 @@ as the first differentially-validated consumer -- all on main. Full record:
 *Last completed* + `docs/perf/experiments/nif-abi.md` + git log. (History is
 NOT re-listed here per the update protocol.)
 
-**v0.7 IS RELEASE-READY** (2026-07-04). The native-code half (NIF track + JIT
-default-on + PGO) shipped earlier; this batch closed the two remaining
-correctness blockers and CLEARED the differential-tail. The single at-a-glance
-release-readiness record is **`docs/perf/status.md` -> "v0.7 completion /
-release-readiness"** (SHIPPED / correctness-hardening / deferred-with-reason /
-retired-stale / remaining-before-cut). Summary:
+**v0.7 = FULL OTP PARITY, "NO SURPRISES" BAR** (Daniel, 2026-07-04): anything a
+standard OTP 29 build does, DREAM does too -- no `notsup`/`badarg`/stub where the
+reference succeeds. Behavioral parity (the whole BIF / observability / distribution
+/ NIF surface) AND performance parity. v0.7 is NOT release-ready; the correctness +
+native-code work below was necessary-not-sufficient. (The earlier "release-ready"
+framing was premature.)
 
-1. **Both v0.7 correctness blockers CLOSED (this batch).** The arc-A UAF class
-   third strike -- three trace-config statics (`system_flag` cpu_topology /
-   error_logger / system_logger) stored raw process-heap boxes -- is fixed
-   (off-heap detach) and ASan-validated (RED->clean), with a PERMANENT
-   monitor/profile/logger-enabled ASan-matrix slice (the slice that would have
-   caught all three). The R6 cross-scheduler FIFO seam (ADR 0022) is closed for
-   BOTH message and signal delivery (ingest-before-push, N>1-gated, +S1
-   byte-identical) with the ADR-0014 loom DoD green. So the shipped-default
-   config (moving collector + `unsafe-jit` + N=CPU multi-scheduler) is now
-   memory-safe + FIFO-correct.
-2. **Differential-tail CLEARED (verify-first).** Every remaining parity-tail
-   item is now classified: real-fix-landed (obs `code:coverage_*` -> OTP badarg;
-   stdlib `error_handler` module-not-found + `backtrace_depth=0` floor),
-   stale-retired (pg #6/#19, fprof #22, system_profile #23, Tracker #2,
-   seq_trace #48, reconnect #50 -- all already-satisfied on main), or
-   deferred-with-reason (below). The BEAM-shaped parity backlog (v0.6's gate)
-   stays EMPTY.
+**ACTIVE: the v0.7 OTP-parity GAP-CLOSURE BUILD program** (`# v0.7` in `backlog.md`
++ TASK #24). Close every functional gap vs stock OTP 29, built natively +
+differential-tested against pinned OTP 29:
+- **Complete the NIF surface** (NIF audit; `docs/perf/experiments/nif-abi.md`):
+  socket/`net` native reimpl (esock default-on OTP29; C-ABI stays out per ADR 0025,
+  native like gen_tcp), the exotic-crypto/PKI tail (curves secp256k1/brainpool/sect,
+  PSS/MGF1, PKCS#8/#12, OCSP, cert-reencode, pkix, AES-CCM/SM3/ed448/x448/SRP/legacy),
+  `ssh`, native-records (`put_record`, XL `Repr::NativeRecord`), `zstd`
+  streaming/dict, `erl_tracer` custom tracer-module, scrypt wrapper, `jiffy` options,
+  `re` PCRE2 residue (libpcre2 C-FFI ADR decision), `mnesia_frag`, `runtime_tools`
+  profilers.
+- **Real-world NIF-package acceptance tests:** bcrypt/argon2/JWT(joken-jose)/TLS
+  cert-chain/jiffy/postgrex+SCRAM/zlib+zstd. (cowboy is pure Erlang -- no NIF.)
+- **Perf-parity half:** the dispatch cliff via the JIT + R6 serving scale-out.
+Owed verifications: probe pinned-OTP-29 SCTP (gen_sctp parity); libpcre2 C-FFI ADR
+decision; whether the OTP tools (erl_call/heart/run_erl) join v0.7.
 
-**Deferred-with-reason (NOT v0.7 blockers; full list in the status.md report):**
-R6 serving THROUGHPUT scale-out (env-blocked -- needs a multi-daemon serving-load
-rig; serving stays steal-OFF at the correct S1 floor) + socket-follow-on-migration
-(separate strand); old-heap-discard-on-major GC divergence (VM-internal
-introspection value; a UAF-prone generational change deferred to its own post-cut
-pass -- failing-first repro committed live); EEP-76 priority messages (niche
-parity, all-or-nothing); io_uring/dist-RTT, ssh cliff (JIT arc), `+C` time-warp,
-native-record repr (trigger-gated); `docs/perf/investigate-later.md` levers.
+**SHIPPED so far (necessary, not sufficient):** native-code half (NIF track / ADR
+0025 + zstd; `unsafe-jit` DEFAULT-ON + native recursion + PGO), R6 compute half
+(steal-on-idle default ON), and the correctness completion batch (main ffa3b547):
+arc-A UAF third strike fixed + ASan-guarded; R6 cross-scheduler FIFO closed for
+message + signal delivery (ADR-0014 loom DoD) -- so the shipped-default (moving
+collector + `unsafe-jit` + N=CPU) is memory-safe + FIFO-correct. Backlog reframed
+version-organized + no-tombstones (main 285f9d4b + the OTP-parity re-bucket).
+Genuinely-deferred (NOT parity gaps): R6 serving THROUGHPUT scale-out (env-blocked
+rig), old-heap-discard-on-major GC (post-cut pass, repro committed live), the
+dormant perf levers in `docs/perf/investigate-later.md`.
 
 **v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
 mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast

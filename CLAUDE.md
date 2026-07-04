@@ -14,22 +14,25 @@ BEAM replacement with full OTP parity (no known incompatibilities),
 multi-node Phoenix LiveView with cross-node presence, and an empty
 BEAM-shaped parity backlog. Perf was a REPORT for v0.6, not a gate.
 
-**v0.7 is the current target: the performance + native-code release.**
-The goal is parity-or-better -- as fast as C BEAM, or as fast as safe
-Rust gets, with unsafe wins behind feature-gated variants (ADR 0023,
-dropping the v0.6 1.5x ceiling). The headline levers are the
-type-specializing JIT and the R6 scheduler-scaling work (co-equal),
-plus NIFs. **The v0.7 perf program lives in `docs/perf/`** (the goal,
-the meter, the experiment lab notebook, the deeper-investigation
-queue); perf branches are `perf/<lever>` and kept until merged. The
-feature arc past v0.7 is **v0.8** (Erlang<->Rust interop -- the ergonomic
-layer over v0.7's native-call boundary) then **v0.9** (extended
-functionality beyond the BEAM -- DREAM doing what BEAM cannot while staying
-BEAM-compatible, e.g. novel deployment targets). 1.0 is the API-stability
-gate that follows the v0.6 soak per ADR 0007, orthogonal to the feature
-arc. See `docs/design/02-roadmap.md` for the milestone arc; the
-version-organized `docs/process/backlog.md` buckets every item by milestone
-(v0.7 / v0.8 / v0.9 / CONTINGENT / NORTHSTAR / OUT).
+**v0.7 is the current target: full OTP parity.** The bar is NO SURPRISES
+-- anything a standard OTP 29 build does, DREAM does too: no
+`notsup`/`badarg`/stub where the reference succeeds. That spans (a)
+BEHAVIORAL parity across the whole BIF / observability / distribution / NIF
+surface -- complete NIF coverage, the exotic-crypto / socket-net / ssh /
+native-record / jiffy / re / mnesia_frag gaps closed, tested against
+real-world NIF-using packages -- AND (b) PERFORMANCE parity (parity-or-better:
+as fast as C BEAM, or as fast as safe Rust gets, unsafe wins behind
+feature-gated variants per ADR 0023, dropping the v0.6 1.5x ceiling), via the
+type-specializing JIT + the R6 scheduler-scaling work. **The v0.7 perf program
+lives in `docs/perf/`**; the full OTP-parity gap list is version-organized in
+`docs/process/backlog.md`. The feature arc past v0.7 is **v0.8** (Rust<->BEAM
+interop quality-of-life -- the ergonomic layer over v0.7's native-call
+boundary, plus the test-suite expansion it brings: test performance, fuzzing)
+then **v0.9** (DREAM-only high-value beyond the BEAM + pre-1.0 polish /
+refactoring / crate-splitting). 1.0 is the API-stability gate that follows the
+v0.6 soak per ADR 0007, orthogonal to the feature arc. See
+`docs/design/02-roadmap.md`; `docs/process/backlog.md` buckets every item by
+milestone (v0.7 / v0.8 / v0.9 / CONTINGENT / NORTHSTAR / OUT).
 
 This workspace is the implementation home and the authoritative
 source for all design + scope decisions. Workspace docs are self-

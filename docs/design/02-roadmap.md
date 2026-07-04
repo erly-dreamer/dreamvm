@@ -13,11 +13,16 @@ milestone: full OTP parity with no known incompatibilities,
 multi-node Phoenix LiveView with cross-node presence, and an empty
 BEAM-shaped parity backlog. Perf was a REPORT for v0.6, not a gate.
 
-**v0.7 is the current target: the performance + native-code
-release.** The goal is parity-or-better -- as fast as C BEAM, or as
-fast as safe Rust gets, unsafe wins behind feature gates (ADR 0023,
-dropping the v0.6 1.5x ceiling). The program lives in `docs/perf/`.
-1.0 follows v0.6 after the API soak per ADR 0007.
+**v0.7 is the current target: full OTP parity.** The bar is NO
+SURPRISES -- anything a standard OTP 29 build does, DREAM does too (no
+`notsup`/`badarg`/stub where the reference succeeds): BEHAVIORAL parity
+across the BIF / observability / distribution / NIF surface (complete NIF
+coverage + the exotic-crypto / socket / ssh / native-record gaps closed +
+real-world NIF-package tests) AND PERFORMANCE parity (parity-or-better --
+as fast as C BEAM, or as fast as safe Rust gets, unsafe wins behind feature
+gates, ADR 0023, dropping the v0.6 1.5x ceiling). The perf program lives in
+`docs/perf/`; the full parity gap list is version-organized in
+`docs/process/backlog.md`. 1.0 follows v0.6 after the API soak per ADR 0007.
 
 Out of scope, permanently: multi-tenant primitives, WASM,
 embedded microcontroller, DREAM-specific OpenTelemetry stack,
@@ -413,7 +418,12 @@ Per ADR 0020. Items may move between *future* releases as we learn; the
 invariant is the END STATE each milestone names -- by the time we reach
 v0.9, we are where v0.9 says.
 
-- **v0.7 -- the performance + native-code release.** The improved
+- **v0.7 -- full OTP parity (NO-SURPRISES bar).** Anything a standard OTP 29
+  build does, DREAM does too -- behavioral parity across the whole BIF / NIF /
+  observability / distribution surface (complete NIF coverage + every functional
+  gap vs stock OTP 29 closed: exotic crypto, socket/net, ssh, native-records,
+  jiffy options, re residue, mnesia_frag; + real-world NIF-package tests) AND
+  performance parity. On the perf side: the improved
   (type-specializing) JIT that keeps unboxed values in registers -- the
   real closer for the dispatch-bound ratios v0.6 carries as diagnostics;
   NIFs; larger perf refactorings (e.g. immediate atoms/pids -- the boxed

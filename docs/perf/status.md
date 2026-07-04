@@ -34,11 +34,24 @@ homes:
 > primary way to locate hot allocations/`from_iter`; the "portable in-VM counters"
 > note above is superseded for CPU attribution.
 
-## v0.7 completion / release-readiness (2026-07-04)
+## v0.7 status -- OTP-parity progress (2026-07-04)
 
-The single at-a-glance record for cutting v0.7 (the performance + native-code
-release, ADR 0023). Numbers referenced are the measured tables further down this
-doc; re-run the meter on the final cut binary before tagging.
+**SCOPE CORRECTION:** v0.7 = FULL OTP PARITY under a NO-SURPRISES bar -- anything a
+standard OTP 29 build does, DREAM does too (no `notsup`/`badarg`/stub where the
+reference succeeds). The "release-readiness" framing in the sections below was
+PREMATURE: they record what has SHIPPED (native-code + the correctness hardening +
+the perf half, in progress), but v0.7 is NOT done. The remaining work is the
+OTP-parity GAP-CLOSURE build program -- complete the NIF surface + close every
+functional gap vs stock OTP 29 (socket/net, exotic crypto, ssh, native-records,
+zstd-streaming, erl_tracer, scrypt, jiffy, re, mnesia_frag, runtime_tools) + the
+real-world NIF-package tests + the perf-parity dispatch cliff. Authoritative model +
+gap list: `docs/process/backlog.md` `# v0.7` + plan.md *Now* + the NIF audit. The
+"deferred-with-reason" list below mis-classifies several PARITY gaps as deferred --
+under no-surprises those are v0.7 build-work; only the env-blocked serving-throughput
+rig, the old-heap-discard GC pass, and the dormant perf levers are genuinely deferred.
+
+Numbers referenced are the measured tables further down this doc; re-run the meter on
+the final cut binary before tagging.
 
 ### SHIPPED -- the v0.7 headline (on main)
 - **NIF native-code track (ADR 0025):** BifReturn->NativeOutcome boundary, registry
