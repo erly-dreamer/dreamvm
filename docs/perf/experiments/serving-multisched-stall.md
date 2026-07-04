@@ -586,25 +586,61 @@ tests (`ingest_before_direct_signal_keeps_message_ahead_of_signal` + its negativ
 control + a kill-preemption guard), and a loom scenario
 (`coresidency_flip_mixed_message_then_signal_stays_ordered`).
 
+**Socket-follow analysis (2026-07-04): already correct by construction; the
+delivery-residency portion is now loom-proven.** The "reader registration + in-flight
+`ssl:send` trap must re-bind" concern was over-stated -- nothing is scheduler-bound
+that needs re-binding:
+
+- **Active-mode reader registration.** The reader future is `handle.spawn`ed onto
+  the ONE shared multi-thread tokio runtime (scheduler threads only
+  `Handle::enter()` it; no scheduler owns an I/O driver), and it pushes into the
+  per-VM `SocketDeliveryRegistry`. Delivery is drained per-scheduler filtered on
+  PHYSICAL residency -- `drain_where(|owner| table.contains(owner.inner()))`
+  (`run_loop/drain.rs`), NOT the `home_of` override. So a socket's data is drained
+  only by the scheduler whose table physically holds the owner: it FOLLOWS the
+  process across a re-home automatically, and the migration transit window (owner
+  removed from V, not yet installed on T -> present in NEITHER table) is safe by
+  construction -- neither scheduler drains, the data stays buffered in the channel
+  until T installs the owner and drains it next slot. No re-bind, no loss, no
+  mis-delivery. `holds_scheduler_bound_io` therefore pins on PORT ownership only
+  (`PortTable::any_owned_by`); the inet/UDP/TLS socket pins were correctly removed.
+  Now loom-proven: `dreamvm-resources/tests/loom_socket_delivery.rs` scenario 3
+  (`socket_delivery_follows_owner_across_migration_residency_flip`) models the
+  shared-registry drain racing an ordered V->T residency flip and asserts
+  exactly-once delivery over every interleaving (guards the "drain a socket you do
+  not own -> consume-and-drop -> lost forever" hazard the drain comment names).
+- **In-flight `ssl:send` / `recv` / `accept` trap.** A process mid-trap is
+  `TrapWaiting`, and `Process::is_migratable()` excludes `TrapWaiting` (ADR 0014
+  invariant #5), so a trapping handler is never a steal candidate -- the trap
+  future never crosses schedulers. Belt-and-suspenders: the trap future is a
+  `JoinHandle` on the shared tokio runtime stored in `Process.pending_trap` (moves
+  with the process record), so even if it did cross, any scheduler polls it to
+  completion. Nothing to re-bind.
+
 **Still owed before serving steal-ON:**
 1. **Hot-path lookup fold**: the resident-signal + message sites pay a second
    `processes` lookup inside `ingest`; fold it into the existing lookup (a perf,
    not correctness, follow-up).
-2. **Socket-follow on migration** (separate strand): the handler's active-mode
-   reader registration + in-flight `ssl:send` trap must re-bind to the new
-   scheduler. Not delivery-FIFO; see the socket-pin experiment.
-3. **Throughput verification is ENV-BLOCKED.** Re-enabling steal for serving
-   (dropping the serve-loop `disable_steal`) and measuring the +S serving scale-out
-   needs a serving-load rig on a quiet box -- this box has neither. NO throughput
-   number is claimed. Serving stays steal-OFF by default.
+2. **End-to-end serving validation on a quiet host is ENV-BLOCKED.** The
+   delivery-FIFO (message + signal) and socket-follow correctness are now
+   loom-proven / safe-by-construction, but re-enabling steal for serving (dropping
+   the serve-loop `disable_steal`) and confirming the full reactor + serving path
+   under real cross-scheduler migration -- plus the +S serving throughput scale-out
+   -- needs a serving-load rig on a quiet box (this box has neither the quiet
+   headroom nor freedom from concurrent agents). NO throughput number is claimed
+   and NO end-to-end steal-on serving run has been executed. Serving stays
+   steal-OFF by default; the flip is gated on that quiet-host run, NOT on any
+   remaining correctness work.
 
-**Re-enable checklist (drop `disable_steal` for serving):** (a) signal sites folded
-+ their FIFO regressions green; (b) socket-follow on migration (the handler's
-active-mode reader registration + in-flight `ssl:send` trap re-bind to the new
-scheduler -- a separate strand from delivery FIFO, see the socket-pin experiment);
-(c) the multi-daemon serving throughput gate green on a real rig (+S4 saturation,
-32 clients, nonzero rt/s, 0 errors, siblings actually migrate); (d) the +S serving
-curve joins the scheduler-touching validation set.
+**Re-enable checklist (drop `disable_steal` for serving):** (a) signal + message
+sites folded + their FIFO regressions green -- DONE (loom `loom_decoupled_inbox.rs`
+#6); (b) socket-follow on migration -- DONE (safe by construction, loom
+`loom_socket_delivery.rs` scenario 3; see the analysis above); (c) the multi-daemon
+serving throughput gate green on a real quiet-host rig (+S4 saturation, 32 clients,
+nonzero rt/s, 0 errors, siblings actually migrate) -- the one REMAINING gate,
+env-blocked here; (d) the +S serving curve joins the scheduler-touching validation
+set. Correctness (a)+(b) is complete; only the quiet-host measurement (c)+(d)
+remains before the flip.
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

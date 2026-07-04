@@ -28,6 +28,19 @@
 //! instances sharing an `Arc` across threads can have their `drain` and
 //! `register` calls interleaved without corrupting the `next_id` counter or
 //! delivering a message to the wrong registry.
+//!
+//! A third scenario (the R6 serving-migration socket-follow proof) models a
+//! socket whose controlling process *migrates* between two schedulers while a
+//! delivery is pending. The registry is per-VM (shared across the `N` scheduler
+//! threads); each scheduler drains only the sockets it currently owns, filtered
+//! on physical residency (`drain_where(|owner| table.contains(owner))`). When the
+//! owner migrates `V -> T`, `V`'s residency view for the owner goes false and
+//! `T`'s goes true, ordered by the migration inbox handoff (V removes the process
+//! before T installs it). This harness proves the shared-registry drain stays
+//! exactly-once across that ordered ownership flip: the pending socket message is
+//! delivered by exactly one scheduler and never lost in the transit window (where
+//! neither scheduler owns the process) -- the socket-follow correctness the
+//! serving-path steal re-enable depends on.
 
 #![cfg(loom)]
 
@@ -38,6 +51,7 @@ use dreamvm_resources::socket_delivery::{
 };
 use dreamvm_term::{Pid, Term};
 use loom::sync::Arc;
+use loom::sync::atomic::{AtomicBool, Ordering};
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -138,5 +152,93 @@ fn concurrent_register_yields_distinct_ids() {
         let id_b = h_b.join().expect("thread B panicked");
 
         assert_ne!(id_a, id_b, "concurrent register must yield distinct ids");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3: socket-follow across an owner migration (R6 serving migration)
+//
+// A socket's controlling process P is armed for active-mode delivery with one
+// message pending in its channel. P migrates from scheduler V to scheduler T.
+// Production models each scheduler's residency as its OWN process table
+// (`table.contains(P)`), read inside `drain_where`; the migration handoff moves
+// P out of V's table and into T's, ORDERED by the inbox FIFO (V removes before
+// T installs -- `loom_migration.rs` proves that handoff FIFO). We model that
+// ordered flip with two residency flags and let the two schedulers' drains race
+// the migration:
+//
+//   MIGRATE thread: v_owns := false; then t_owns := true  (V-remove -> T-install)
+//   V-DRAIN thread:  drain_where(|o| o == P && v_owns)
+//   T-DRAIN thread:  drain_where(|o| o == P && t_owns)
+//   main (settle):   drain_where(|o| o == P)  -- T's next slot after install
+//
+// Invariant: the message is delivered EXACTLY ONCE across all drains, over every
+// interleaving. Three failure modes this rules out:
+//   - LOSS: both schedulers skip during the transit window (both flags false)
+//     and the message is never redelivered -> the settle drain must still catch
+//     the buffered message.
+//   - DUPLICATION: V drains it (still owned) AND T drains it after install ->
+//     the destructive channel pull must consume it exactly once.
+//   - MIS-DELIVERY: V pulls it AFTER ownership moved to T -> V's residency
+//     predicate must reject it once v_owns is observed false.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn socket_delivery_follows_owner_across_migration_residency_flip() {
+    loom::model(|| {
+        let registry = Arc::new(SocketDeliveryRegistry::new());
+
+        // One message pending on P's armed active-mode channel.
+        let (tx, rx) = mpsc::channel::<SocketMessage>();
+        tx.send(SocketMessage::Data(b"ping".to_vec())).unwrap();
+        let id = registry.register(test_pid(1), dummy_socket_term(), SocketKind::Tcp);
+        registry.arm(id, ActiveMode::True, test_pid(1), Some(rx));
+
+        // Residency flags: P starts resident on V; the migration flips it to T.
+        // The ordered store (V-remove happens-before T-install) mirrors the
+        // migration inbox handoff's FIFO edge (loom_migration.rs #1).
+        let v_owns = Arc::new(AtomicBool::new(true));
+        let t_owns = Arc::new(AtomicBool::new(false));
+
+        // The migration thread touches only residency (the per-scheduler process
+        // tables in production), not the shared socket registry.
+        let v_mig = Arc::clone(&v_owns);
+        let t_mig = Arc::clone(&t_owns);
+        let h_mig = loom::thread::spawn(move || {
+            v_mig.store(false, Ordering::Release);
+            t_mig.store(true, Ordering::Release);
+        });
+
+        let reg_v = Arc::clone(&registry);
+        let v_v = Arc::clone(&v_owns);
+        let h_v = loom::thread::spawn(move || {
+            reg_v
+                .drain_where(|o| *o == test_pid(1) && v_v.load(Ordering::Acquire))
+                .len()
+        });
+
+        let reg_t = Arc::clone(&registry);
+        let t_t = Arc::clone(&t_owns);
+        let h_t = loom::thread::spawn(move || {
+            reg_t
+                .drain_where(|o| *o == test_pid(1) && t_t.load(Ordering::Acquire))
+                .len()
+        });
+
+        h_mig.join().expect("migration thread panicked");
+        let by_v = h_v.join().expect("V drain thread panicked");
+        let by_t = h_t.join().expect("T drain thread panicked");
+
+        // T's next slot after install: P is resident on T, so a plain settle
+        // drain catches any message that stayed buffered through the transit
+        // window (both schedulers skipped it).
+        let by_settle = registry.drain_where(|o| *o == test_pid(1)).len();
+
+        let total = by_v + by_t + by_settle;
+        assert_eq!(
+            total, 1,
+            "socket message must follow the owner across migration and be \
+             delivered exactly once; got V={by_v} T={by_t} settle={by_settle}",
+        );
     });
 }
