@@ -68,14 +68,16 @@
 //! and it is pinned by a multi-threaded stress test
 //! (`concurrent_wheels_mint_globally_unique_refs`).
 //!
-//! What this contract does **not** cover: a timer is armed into the *arming*
-//! scheduler's wheel, so a `cancel_timer` / `read_timer` issued from a process
-//! that has since migrated to a sibling scheduler consults the *sibling's* wheel
-//! and misses the ref. That is a cross-scheduler *routing* gap (semantic, not a
-//! data race), tracked separately; fire-time *delivery* is already routed
-//! cross-scheduler (`deliver_to_local_pid_routed`). Widening cancel/read to route
-//! (or sharing one wheel behind a lock) is a routing-design decision, not a
-//! thread-safety fix, and is deliberately out of this module's scope.
+//! Cross-scheduler cancel / read: a timer is armed into the *arming* scheduler's
+//! wheel, so a `cancel_timer` / `read_timer` issued from a process that has since
+//! migrated to a sibling scheduler cannot find the ref in the *sibling's* wheel.
+//! The wheel stamps the arming scheduler's home into every minted ref (the third
+//! id word, [`Self::set_arming_home`] / [`arming_home_of_ref`]) so the BIF layer
+//! recovers the arming scheduler from the ref alone and ROUTES the cancel / read
+//! to the wheel that holds the timer -- OTP's `esdp->no`-in-the-ref discipline
+//! (`erl_hl_timer.c` `access_bif_timer`). Fire-time *delivery* is likewise routed
+//! cross-scheduler (`deliver_to_local_pid_routed`). Neither shares one wheel
+//! behind a lock: each wheel stays single-owner and lock-free on the hot path.
 //!
 //! # OTP mapping
 //!
@@ -235,6 +237,21 @@ pub struct TimerWheel {
     /// `nonode@nohost` on a non-distributed VM (the boot sentinel).
     /// Set to the live node atom by the caller when distribution is up.
     node_atom: Atom,
+    /// The `0`-based home index of the scheduler that owns this wheel, or `None`
+    /// at N=1 (single scheduler -- no cross-scheduler routing).
+    ///
+    /// Stamped into the third id word of every freshly-minted timer ref
+    /// ([`Self::fresh_timer_ref`]) as a `1`-based scheduler number (`home + 1`),
+    /// so `cancel_timer` / `read_timer` issued from a process that has since
+    /// MIGRATED to a sibling scheduler can recover the arming scheduler from the
+    /// ref alone and route the access there ([`arming_home_of_ref`]). This is the
+    /// exact discipline OTP uses -- it encodes `esdp->no` in the timer ref numbers
+    /// and `access_bif_timer` extracts it with `erts_get_ref_numbers_thr_id`
+    /// (`erl_hl_timer.c:2255`) to schedule the access on the arming scheduler.
+    ///
+    /// `None` (N=1) mints the third word as `0` -- byte-identical to the pre-N>1
+    /// mint shape, and `arming_home_of_ref` reads `0` as "no home / local".
+    arming_home: Option<usize>,
 }
 
 impl Default for TimerWheel {
@@ -244,7 +261,25 @@ impl Default for TimerWheel {
             entries: HashMap::new(),
             seq: 0,
             node_atom: nonode_atom().clone(),
+            arming_home: None,
         }
+    }
+}
+
+/// Recover the `0`-based home index of the scheduler that armed a timer from its
+/// ref, or `None` when the ref carries no home stamp (a ref minted at N=1, or any
+/// non-timer ref -- `make_ref/0` / monitor refs mint the third word as `0`).
+///
+/// The arming home rides the third id word as a `1`-based scheduler number
+/// (`home + 1`); a third word of `0` -- or a ref with fewer than three id words --
+/// means "no home." This is DREAM's analogue of OTP's
+/// `erts_get_ref_numbers_thr_id` (`erl_hl_timer.c`), which reads the arming
+/// scheduler id back out of the ref numbers so a cross-scheduler `cancel_timer` /
+/// `read_timer` can route to the wheel that actually holds the timer.
+pub fn arming_home_of_ref(r: &ErlRef) -> Option<usize> {
+    match r.ids().get(2).copied() {
+        Some(word) if word != 0 => Some((word - 1) as usize),
+        _ => None,
     }
 }
 
@@ -319,6 +354,23 @@ impl TimerWheel {
     /// The node atom currently used for newly-minted timer refs.
     pub fn node_atom(&self) -> &Atom {
         &self.node_atom
+    }
+
+    /// Record the `0`-based home index of the scheduler that owns this wheel, so
+    /// freshly-minted timer refs carry it (see [`Self::arming_home`]).
+    ///
+    /// The `ProcessTable` calls this when its cross-scheduler outbox is installed
+    /// (N>1); at N=1 no outbox exists, `arming_home` stays `None`, and the mint
+    /// shape is byte-identical to the pre-N>1 wheel. Already-armed timers are
+    /// untouched -- each entry keeps the exact ref it was minted under.
+    pub fn set_arming_home(&mut self, home: usize) {
+        self.arming_home = Some(home);
+    }
+
+    /// The `0`-based home index stamped onto newly-minted timer refs, or `None`
+    /// at N=1.
+    pub fn arming_home(&self) -> Option<usize> {
+        self.arming_home
     }
 
     /// Number of live (not-yet-fired, not-cancelled) timers.
@@ -482,7 +534,14 @@ impl TimerWheel {
     fn fresh_timer_ref(&self) -> ErlRef {
         let counter = dreamvm_term::next_ref_counter();
         let (lo, hi) = dreamvm_term::ref_counter_words(counter);
-        ErlRef::new(self.node_atom.clone(), 0, &[lo, hi, 0])
+        // The third id word carries the arming scheduler's home as a 1-based
+        // scheduler number (`home + 1`), or `0` at N=1 (no cross-scheduler
+        // routing). `cancel_timer` / `read_timer` read it back via
+        // `arming_home_of_ref` to route the access to the wheel that holds the
+        // timer -- OTP's `esdp->no`-in-the-ref discipline. The (lo, hi) pair is
+        // already globally unique, so tagging the third word never collides.
+        let home_word = self.arming_home.map(|h| h as u32 + 1).unwrap_or(0);
+        ErlRef::new(self.node_atom.clone(), 0, &[lo, hi, home_word])
             .expect("fresh_timer_ref: ErlRef::new must succeed with valid inputs")
     }
 }
@@ -584,6 +643,45 @@ mod tests {
             OffHeapTerm::detach(&msg),
             DeliveryKind::Bare,
         )
+    }
+
+    #[test]
+    fn arming_home_round_trips_through_the_minted_ref() {
+        // Default (N=1) wheel: no home stamp -> the third id word is 0 and
+        // `arming_home_of_ref` reads "no home" (byte-identical mint shape).
+        let mut w = TimerWheel::new();
+        assert_eq!(w.arming_home(), None);
+        let r0 = start_wrapped(&mut w, 0, 100, pid(1), int_msg(9));
+        assert_eq!(
+            r0.ids().get(2).copied(),
+            Some(0),
+            "N=1 mint stamps word 3 = 0"
+        );
+        assert_eq!(arming_home_of_ref(&r0), None);
+
+        // N>1 wheel homed on scheduler 3: the mint stamps `home + 1` (1-based, per
+        // OTP's scheduler-id-in-the-ref), and `arming_home_of_ref` recovers 3.
+        let mut w3 = TimerWheel::new();
+        w3.set_arming_home(3);
+        let r3 = start_wrapped(&mut w3, 0, 100, pid(1), int_msg(9));
+        assert_eq!(
+            r3.ids().get(2).copied(),
+            Some(4),
+            "home 3 stamps word 3 = 4"
+        );
+        assert_eq!(arming_home_of_ref(&r3), Some(3));
+
+        // Home 0 must NOT collide with the "no home" sentinel: it stamps 1.
+        let mut w0 = TimerWheel::new();
+        w0.set_arming_home(0);
+        let r = start_wrapped(&mut w0, 0, 100, pid(1), int_msg(9));
+        assert_eq!(arming_home_of_ref(&r), Some(0));
+
+        // The wheel still finds its own homed timer by the exact minted ref (the
+        // local fast path keys on the same word-3-tagged ref).
+        assert_eq!(w3.read(&r3, 0), Some(100));
+        assert_eq!(w3.cancel(&r3, 0), Some(100));
+        assert!(w3.read(&r3, 0).is_none());
     }
 
     #[test]

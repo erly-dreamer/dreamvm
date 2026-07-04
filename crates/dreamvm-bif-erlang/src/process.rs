@@ -6126,6 +6126,17 @@ struct TimerInfoOpts {
     info: bool,
 }
 
+impl Default for TimerInfoOpts {
+    /// OTP defaults: `async = false`, `info = true`
+    /// (`erl_hl_timer.c` `parse_bif_timer_options`). The `/1` arities use these.
+    fn default() -> Self {
+        Self {
+            async_mode: false,
+            info: true,
+        }
+    }
+}
+
 /// Parse the option list for `cancel_timer/2` / `read_timer/2`.
 ///
 /// Accepts `{async, Bool}` and `{info, Bool}`; any other option, a non-bool
@@ -6133,10 +6144,7 @@ struct TimerInfoOpts {
 /// `parse_bif_timer_options` (`erl_hl_timer.c:2352`).
 fn parse_timer_info_opts(opts: &Term) -> Result<TimerInfoOpts, Exception> {
     let mut cur = opts;
-    let mut o = TimerInfoOpts {
-        async_mode: false,
-        info: true,
-    };
+    let mut o = TimerInfoOpts::default();
     loop {
         match cur.view() {
             ReprView::Nil => return Ok(o),
@@ -6232,12 +6240,107 @@ fn timer_access_result(
     cached_atom!("ok")
 }
 
+/// Shared cross-scheduler-aware core of `cancel_timer/1,2` and `read_timer/1,2`
+/// (#126).
+///
+/// LOCAL fast path -- the timer is in THIS scheduler's own wheel (N=1, the ref
+/// carries no arming home, or it names this scheduler): byte-identical to the
+/// pre-#126 path (normalize the ref, cancel/read the local wheel, apply the OTP
+/// result table in [`timer_access_result`]).
+///
+/// CROSS-SCHEDULER path -- the ref names a SIBLING arming scheduler (the caller's
+/// process migrated to us AFTER arming the timer on that sibling): the wheel that
+/// holds the timer is single-owner on the arming scheduler, so route the access
+/// there ([`ProcessTable::route_migration_to`] by the ref-encoded home) and let
+/// its drain consult its wheel + reply. SYNC (`!async`) traps on the owner's ack
+/// via [`trap_on_sibling_timer_ack`]; ASYNC returns `ok` immediately and the owner
+/// delivers the `{Tag, Ref, Result}` info message (unless `{info, false}`).
+///
+/// OTP `access_bif_timer` (`erl_hl_timer.c:2236`): `erts_get_ref_numbers_thr_id`
+/// picks the arming scheduler out of the ref; a match runs local, a mismatch
+/// schedules the access on that scheduler (`erts_schedule_misc_aux_work`).
+fn access_timer(
+    caller: &Pid,
+    timer_ref: Term,
+    o: TimerInfoOpts,
+    cancel: bool,
+    table: &mut ProcessTable,
+) -> Result<NativeOutcome, Exception> {
+    let ReprView::Ref(r) = timer_ref.view() else {
+        return Err(Exception::badarg_no_interner());
+    };
+    let now = dreamvm_timer::now_ms();
+    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
+    let tag = if cancel { "cancel_timer" } else { "read_timer" };
+
+    // Cross-scheduler: the ref names a SIBLING arming scheduler.
+    if let Some(lr) = &lookup_ref
+        && let Some(arming_home) = dreamvm_timer::arming_home_of_ref(lr)
+        && let Some(my_home) = table.cross_sched_home()
+        && arming_home != my_home
+    {
+        let signal_ref = Ref::new(lr.clone());
+        if o.async_mode {
+            // OTP `access_bif_timer` async arm: return `am_ok` immediately and
+            // schedule the remote access; the owner delivers the info message.
+            table.route_migration_to(
+                arming_home,
+                CrossSchedSignal::AccessTimer {
+                    arming_home,
+                    timer_ref: signal_ref,
+                    requester: caller.clone(),
+                    req_ref: Ref::new(fresh_ref()),
+                    cancel,
+                    async_mode: true,
+                    info: o.info,
+                },
+            );
+            return Ok(NativeOutcome::Return(cached_atom!("ok")));
+        }
+        // Sync: trap on the owner's ack (its reply carries the final result term).
+        let requester = caller.clone();
+        let info = o.info;
+        return match trap_on_sibling_timer_ack(caller, table, arming_home, move |req_ref| {
+            CrossSchedSignal::AccessTimer {
+                arming_home,
+                timer_ref: signal_ref,
+                requester,
+                req_ref,
+                cancel,
+                async_mode: false,
+                info,
+            }
+        }) {
+            Some(outcome) => Ok(outcome),
+            // Routing failed (no outbox -- unreachable here, `my_home` is `Some`):
+            // fall back to a local miss (OTP `no_timer_result`).
+            None => Ok(NativeOutcome::Return(timer_access_result(
+                caller, &timer_ref, None, &o, tag, table,
+            ))),
+        };
+    }
+
+    // LOCAL fast path (byte-identical to the pre-#126 path).
+    let remaining = lookup_ref.and_then(|lr| {
+        if cancel {
+            table.timers_mut().cancel(&lr, now)
+        } else {
+            table.timers_mut().read(&lr, now)
+        }
+    });
+    Ok(NativeOutcome::Return(timer_access_result(
+        caller, &timer_ref, remaining, &o, tag, table,
+    )))
+}
+
 /// `erlang:cancel_timer/2` -- cancel a timer started with `erlang:start_timer`.
 ///
 /// Returns the remaining milliseconds if the timer was still active, or
 /// `false` if it had already fired / been cancelled (synchronous, default
 /// options). The `{async, true}` / `{info, false}` options follow the OTP
-/// decision table in [`timer_access_result`].
+/// decision table in [`timer_access_result`]. A timer armed on a sibling
+/// scheduler (the caller's process migrated after arming) is routed there via
+/// [`access_timer`].
 ///
 /// OTP source: `erts/emulator/beam/erl_hl_timer.c:2649` `cancel_timer_2`;
 /// result table in `access_sched_local_btm` / `no_timer_result`.
@@ -6253,22 +6356,9 @@ fn bif_cancel_timer(
     timer_ref: Term,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    let ReprView::Ref(r) = timer_ref.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
+) -> Result<NativeOutcome, Exception> {
     let o = parse_timer_info_opts(&opts)?;
-    let now = dreamvm_timer::now_ms();
-    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
-    let remaining = lookup_ref.and_then(|lr| table.timers_mut().cancel(&lr, now));
-    Ok(timer_access_result(
-        caller,
-        &timer_ref,
-        remaining,
-        &o,
-        "cancel_timer",
-        table,
-    ))
+    access_timer(caller, timer_ref, o, true, table)
 }
 
 /// `erlang:cancel_timer/1` -- cancel with default options (synchronous,
@@ -6283,17 +6373,11 @@ fn bif_cancel_timer(
     wants_process = true
 )]
 fn bif_cancel_timer_1(
-    _caller: &Pid,
+    caller: &Pid,
     timer_ref: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    let ReprView::Ref(r) = timer_ref.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let now = dreamvm_timer::now_ms();
-    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
-    let remaining = lookup_ref.and_then(|lr| table.timers_mut().cancel(&lr, now));
-    Ok(timer_remaining_term(remaining))
+) -> Result<NativeOutcome, Exception> {
+    access_timer(caller, timer_ref, TimerInfoOpts::default(), true, table)
 }
 
 /// `erlang:read_timer/2` -- read the remaining time on a timer without
@@ -6312,22 +6396,9 @@ fn bif_read_timer(
     timer_ref: Term,
     opts: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    let ReprView::Ref(r) = timer_ref.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
+) -> Result<NativeOutcome, Exception> {
     let o = parse_timer_info_opts(&opts)?;
-    let now = dreamvm_timer::now_ms();
-    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
-    let remaining = lookup_ref.and_then(|lr| table.timers_mut().read(&lr, now));
-    Ok(timer_access_result(
-        caller,
-        &timer_ref,
-        remaining,
-        &o,
-        "read_timer",
-        table,
-    ))
+    access_timer(caller, timer_ref, o, false, table)
 }
 
 /// `erlang:read_timer/1` -- read remaining time with default options. Returns
@@ -6342,17 +6413,11 @@ fn bif_read_timer(
     wants_process = true
 )]
 fn bif_read_timer_1(
-    _caller: &Pid,
+    caller: &Pid,
     timer_ref: Term,
     table: &mut ProcessTable,
-) -> Result<Term, Exception> {
-    let ReprView::Ref(r) = timer_ref.view() else {
-        return Err(Exception::badarg_no_interner());
-    };
-    let now = dreamvm_timer::now_ms();
-    let lookup_ref = normalize_timer_ref_for_lookup(r.inner(), table);
-    let remaining = lookup_ref.and_then(|lr| table.timers_mut().read(&lr, now));
-    Ok(timer_remaining_term(remaining))
+) -> Result<NativeOutcome, Exception> {
+    access_timer(caller, timer_ref, TimerInfoOpts::default(), false, table)
 }
 
 /// Validate a timer `Dest` against OTP's `setup_bif_timer` arm-time guard.
@@ -8141,12 +8206,17 @@ enum SiblingAckKind {
     /// verbatim (`true` / `false` / `badarg`); the OTP `erlang.erl` wrapper maps a
     /// `badarg` atom to an `error`.
     AtomPassthrough,
+    /// The cross-scheduler `cancel_timer` / `read_timer` sync path: the owner has
+    /// already built the FINAL result term (an integer remaining-ms, the `false`
+    /// atom, or `ok` when `{info, false}`), so it is returned verbatim -- no atom
+    /// remapping, no exception.
+    Verbatim,
 }
 
-/// Map an owner-side ack atom to a suspend / resume BIF result per `kind`.
+/// Map an owner-side ack term to a suspend / resume / timer BIF result per `kind`.
 fn map_sibling_ack(ack: &Term, kind: SiblingAckKind) -> Result<Term, Exception> {
     match kind {
-        SiblingAckKind::AtomPassthrough => Ok(ack.clone()),
+        SiblingAckKind::AtomPassthrough | SiblingAckKind::Verbatim => Ok(ack.clone()),
         SiblingAckKind::NativeBoolOrBadarg => {
             if is_atom_named(ack, "badarg") {
                 Err(Exception::badarg_no_interner())
@@ -8175,46 +8245,75 @@ fn trap_on_sibling_suspend_ack(
     kind: SiblingAckKind,
     make_signal: impl FnOnce(Ref) -> CrossSchedSignal,
 ) -> Option<NativeOutcome> {
-    let req_ref = Ref::new(fresh_ref());
-    let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
-
-    // The caller is mid-dispatch, so it is resident on this scheduler; register
-    // the reply slot on it before routing.
-    match table.get_mut(caller.inner()) {
-        Some(proc) => {
-            proc.introspect_reply_waiters
-                .insert(req_ref.inner().clone(), Arc::clone(&slot));
-        }
-        None => return None,
-    }
-
+    let (req_ref, slot) = register_sibling_ack_slot(caller, table)?;
     if !table.try_route_cross_sched(make_signal(req_ref.clone())) {
-        // No outbox / raced away: drop the slot and fall back.
-        if let Some(proc) = table.get_mut(caller.inner()) {
-            proc.introspect_reply_waiters.remove(req_ref.inner());
-        }
+        deregister_sibling_ack_slot(caller, table, &req_ref);
         return None;
     }
+    Some(sibling_ack_trap(slot, kind))
+}
 
-    // Poll the reply slot each `resume_completed_traps` pass (the owner's
-    // `IntrospectReply` drain fills it and wakes us). Same shape as the sibling
-    // `process_info` trap; only the ack-atom mapping differs.
+/// Trap the caller on a cross-scheduler `cancel_timer` / `read_timer` ack (#126),
+/// routing the request BY HOME INDEX to the scheduler that armed the timer.
+///
+/// The reply machinery is identical to [`trap_on_sibling_suspend_ack`] -- the
+/// same per-`req_ref` `introspect_reply_waiters` slot the owner fills via a
+/// `CrossSchedSignal::IntrospectReply`. Only the OUTBOUND routing differs: a
+/// timer's owner is the scheduler that armed it (the `home` the ref encodes), not
+/// the home of any target pid, so the request rides
+/// [`ProcessTable::route_migration_to`] (the by-home-index router the migration
+/// handoff uses) rather than the by-target-pid `try_route_cross_sched`.
+fn trap_on_sibling_timer_ack(
+    caller: &Pid,
+    table: &mut ProcessTable,
+    home: usize,
+    make_signal: impl FnOnce(Ref) -> CrossSchedSignal,
+) -> Option<NativeOutcome> {
+    let (req_ref, slot) = register_sibling_ack_slot(caller, table)?;
+    if !table.route_migration_to(home, make_signal(req_ref.clone())) {
+        deregister_sibling_ack_slot(caller, table, &req_ref);
+        return None;
+    }
+    Some(sibling_ack_trap(slot, SiblingAckKind::Verbatim))
+}
+
+/// Mint a fresh `req_ref` and register a reply slot on the caller (resident,
+/// mid-dispatch). Returns `None` if the caller is not resident.
+fn register_sibling_ack_slot(
+    caller: &Pid,
+    table: &mut ProcessTable,
+) -> Option<(Ref, Arc<Mutex<Option<Term>>>)> {
+    let req_ref = Ref::new(fresh_ref());
+    let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+    let proc = table.get_mut(caller.inner())?;
+    proc.introspect_reply_waiters
+        .insert(req_ref.inner().clone(), Arc::clone(&slot));
+    Some((req_ref, slot))
+}
+
+/// Drop a reply slot after a routing failure so the caller can fall back.
+fn deregister_sibling_ack_slot(caller: &Pid, table: &mut ProcessTable, req_ref: &Ref) {
+    if let Some(proc) = table.get_mut(caller.inner()) {
+        proc.introspect_reply_waiters.remove(req_ref.inner());
+    }
+}
+
+/// Build the trap future that resolves when the owner's `IntrospectReply` fills
+/// `slot`. Polled each `resume_completed_traps` pass; the ack term is mapped
+/// through [`map_sibling_ack`] per `kind`.
+fn sibling_ack_trap(slot: Arc<Mutex<Option<Term>>>, kind: SiblingAckKind) -> NativeOutcome {
     let fut: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
     > = Box::pin(async move {
         std::future::poll_fn(move |_cx| {
-            match slot
-                .lock()
-                .expect("sibling suspend ack slot poisoned")
-                .take()
-            {
+            match slot.lock().expect("sibling ack slot poisoned").take() {
                 Some(ack) => std::task::Poll::Ready(map_sibling_ack(&ack, kind)),
                 None => std::task::Poll::Pending,
             }
         })
         .await
     });
-    Some(NativeOutcome::Trap(fut))
+    NativeOutcome::Trap(fut)
 }
 
 // ---------------------------------------------------------------------------
@@ -13013,7 +13112,7 @@ mod tests {
         let r = fresh_ref();
         let ref_term = Term::reference(Ref::new(r));
 
-        let result = bif_cancel_timer_inner(&caller, ref_term, Term::nil(), &mut pt).unwrap();
+        let result = ret(bif_cancel_timer_inner(&caller, ref_term, Term::nil(), &mut pt).unwrap());
         assert!(
             is_atom_named(&result, "false"),
             "cancel_timer must return false when no timer exists"
@@ -13049,7 +13148,7 @@ mod tests {
         let opt = Term::tuple(vec![async_atom, true_atom]);
         let opts = Term::cons(opt, Term::nil());
 
-        let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
+        let result = ret(bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap());
         // Expect `ok` (async path return) -- not `false` (sync path return).
         assert!(
             matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "ok"),
@@ -13070,7 +13169,7 @@ mod tests {
         let opt = Term::tuple(vec![async_atom, false_atom]);
         let opts = Term::cons(opt, Term::nil());
 
-        let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
+        let result = ret(bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap());
         assert!(
             is_atom_named(&result, "false"),
             "cancel_timer with {{async, false}} must return false (no timer set)"
@@ -13232,7 +13331,7 @@ mod tests {
         .unwrap();
 
         // read_timer/1: a non-negative integer remaining (close to the delay).
-        let remaining = bif_read_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
+        let remaining = ret(bif_read_timer_1_inner(&caller, r.clone(), &mut pt).unwrap());
         match remaining.view() {
             ReprView::Int(ms) => assert!(
                 ms > 3_000_000 && ms <= 3_600_000,
@@ -13242,14 +13341,14 @@ mod tests {
         }
 
         // cancel_timer/1: returns remaining ms and removes the timer.
-        let cancelled = bif_cancel_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
+        let cancelled = ret(bif_cancel_timer_1_inner(&caller, r.clone(), &mut pt).unwrap());
         assert!(
             matches!(cancelled.view(), ReprView::Int(_)),
             "cancel returns remaining ms"
         );
 
         // A second read after cancel: `false` (timer gone).
-        let after = bif_read_timer_1_inner(&caller, r, &mut pt).unwrap();
+        let after = ret(bif_read_timer_1_inner(&caller, r, &mut pt).unwrap());
         assert!(
             is_atom_named(&after, "false"),
             "read_timer on a cancelled timer must be false"
@@ -13273,7 +13372,7 @@ mod tests {
         let opt = Term::tuple(vec![async_atom, true_atom]);
         let opts = Term::cons(opt, Term::nil());
 
-        let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
+        let result = ret(bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap());
         assert!(
             is_atom_named(&result, "ok"),
             "async returns ok synchronously"
@@ -13319,7 +13418,7 @@ mod tests {
             Term::cons(mk("info", "false"), Term::nil()),
         );
 
-        let result = bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap();
+        let result = ret(bif_cancel_timer_inner(&caller, ref_term, opts, &mut pt).unwrap());
         assert!(is_atom_named(&result, "ok"));
         let proc = pt.get(&caller_pid).expect("caller live");
         assert_eq!(
@@ -13445,7 +13544,7 @@ mod tests {
         )
         .unwrap();
         // cancel_timer/1 must see the timer and return remaining ms.
-        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        let cancelled = ret(bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap());
         assert!(
             matches!(cancelled.view(), ReprView::Int(_)),
             "cancel after send_after must return remaining ms"
@@ -13522,7 +13621,7 @@ mod tests {
             other => panic!("start_timer must return a Ref, got {other:?}"),
         }
         // cancel_timer/1 must find and remove the timer.
-        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        let cancelled = ret(bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap());
         assert!(
             matches!(cancelled.view(), ReprView::Int(_)),
             "cancel_timer on a sentinel-wheel ref must return remaining ms, got {cancelled:?}"
@@ -13564,7 +13663,7 @@ mod tests {
             other => panic!("start_timer must return a Ref, got {other:?}"),
         }
         // cancel_timer/1 must find and remove the timer (was broken before fix).
-        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        let cancelled = ret(bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap());
         assert!(
             matches!(cancelled.view(), ReprView::Int(_)),
             "cancel_timer on a live-node-wheel ref must return remaining ms \
@@ -13640,7 +13739,7 @@ mod tests {
         .unwrap();
 
         let bounced = wire_round_trip_ref(&r, 3);
-        let cancelled = bif_cancel_timer_1_inner(&caller, bounced, &mut pt).unwrap();
+        let cancelled = ret(bif_cancel_timer_1_inner(&caller, bounced, &mut pt).unwrap());
         assert!(
             matches!(cancelled.view(), ReprView::Int(_)),
             "cancel_timer on a wire-round-tripped ref must return remaining ms \
@@ -13669,7 +13768,7 @@ mod tests {
         .unwrap();
 
         let bounced = wire_round_trip_ref(&r, 5);
-        let read = bif_read_timer_1_inner(&caller, bounced, &mut pt).unwrap();
+        let read = ret(bif_read_timer_1_inner(&caller, bounced, &mut pt).unwrap());
         assert!(
             matches!(read.view(), ReprView::Int(_)),
             "read_timer on a wire-round-tripped ref must return remaining ms \
@@ -13704,7 +13803,7 @@ mod tests {
 
         // Same node name + id words, but a creation from an older incarnation.
         let stale = wire_round_trip_ref(&r, 2);
-        let cancelled = bif_cancel_timer_1_inner(&caller, stale, &mut pt).unwrap();
+        let cancelled = ret(bif_cancel_timer_1_inner(&caller, stale, &mut pt).unwrap());
         assert!(
             is_atom_named(&cancelled, "false"),
             "cancel_timer on a stale-incarnation ref must return false, got {cancelled:?}"
@@ -13757,7 +13856,7 @@ mod tests {
         crate::vm_registries::set_current_vm(vm);
 
         // read_timer/1 on the pre-dist ref must still see the timer.
-        let read = bif_read_timer_1_inner(&caller, r.clone(), &mut pt).unwrap();
+        let read = ret(bif_read_timer_1_inner(&caller, r.clone(), &mut pt).unwrap());
         assert!(
             matches!(read.view(), ReprView::Int(_)),
             "read_timer on a pre-dist ref must survive dist bring-up, got {read:?}"
@@ -13769,7 +13868,7 @@ mod tests {
         );
 
         // cancel_timer/1 on the same pre-dist ref must find and remove it.
-        let cancelled = bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap();
+        let cancelled = ret(bif_cancel_timer_1_inner(&caller, r, &mut pt).unwrap());
         assert!(
             matches!(cancelled.view(), ReprView::Int(_)),
             "cancel_timer on a pre-dist ref must survive dist bring-up, got {cancelled:?}"

@@ -2647,6 +2647,13 @@ impl ProcessTable {
             home_of,
             wake_home: None,
         });
+        // Stamp this scheduler's home into every timer ref this wheel mints, so a
+        // cross-scheduler `cancel_timer` / `read_timer` (issued after the arming
+        // process migrated to a sibling) can recover the arming scheduler from the
+        // ref and route the access to the wheel that holds the timer. At N=1 no
+        // outbox is ever installed, so the wheel keeps `arming_home == None` and
+        // the mint shape stays byte-identical.
+        self.timers.set_arming_home(home);
     }
 
     /// Install the shared cross-scheduler inbox directory (decoupled-delivery,
@@ -3841,6 +3848,22 @@ impl ProcessTable {
         } else {
             false
         }
+    }
+
+    /// Deliver a tokenless system message to `target` WHEREVER it currently lives,
+    /// routing cross-scheduler when it is sibling-owned or has migrated away, and
+    /// waking it. The routed analogue of [`Self::send`] (which is local-only): this
+    /// is the same `deliver_to_local_pid_routed` seam the timer-fire path uses.
+    ///
+    /// Used by the cross-scheduler `cancel_timer` / `read_timer` async path (#126):
+    /// the arming scheduler owns the wheel but the caller may be on another
+    /// scheduler, so the `{cancel_timer | read_timer, Ref, Result}` info message
+    /// must route to the caller's home. Returns `false` only for a genuinely dead
+    /// target (BEAM's silent drop). At N=1 (no outbox) this is the byte-identical
+    /// local delivery.
+    pub fn deliver_routed(&mut self, target: &ErlPid, msg: Term) -> bool {
+        self.deliver_to_local_pid_routed(target.clone(), msg, MsgToken::Undefined, true, false)
+            .is_some()
     }
 
     /// Synchronous self-mailbox sweep with full `Keep`/`Remove`/`Forward`
@@ -5606,6 +5629,13 @@ impl ProcessTable {
     /// `&mut TimerWheel` so the BIF can `start` / `cancel` / `read` directly.
     pub fn timers_mut(&mut self) -> &mut TimerWheel {
         &mut self.timers
+    }
+
+    /// Shared borrow of the per-scheduler timer wheel (read-only inspection:
+    /// liveness, remaining time, count). The cross-scheduler cancel/read tests
+    /// assert on a sibling wheel's contents through here.
+    pub fn timers(&self) -> &TimerWheel {
+        &self.timers
     }
 
     /// Expire every timer due at `now`, delivering `{timeout, Ref, Msg}` to

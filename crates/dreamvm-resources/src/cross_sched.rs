@@ -406,6 +406,54 @@ pub enum CrossSchedSignal {
         req_ref: Ref,
     },
 
+    /// A cross-scheduler `erlang:cancel_timer/1,2` / `read_timer/1,2` routed to
+    /// the scheduler that ARMED the timer (#126).
+    ///
+    /// A timer lives in the wheel of the scheduler it was armed on; that wheel is
+    /// single-owner (`&mut ProcessTable`), so a caller on a different scheduler
+    /// (its process migrated after arming) cannot consult it. The timer ref
+    /// carries the arming scheduler's home (its third id word -- see
+    /// `dreamvm_timer::arming_home_of_ref`), so the BIF routes THIS request to
+    /// that home. The owner consults ITS wheel under its `&mut` (the SAME
+    /// `TimerWheel::cancel` / `read` the local path uses) and replies:
+    ///
+    /// - `cancel = true`: remove the timer, reply the remaining ms (or `false`).
+    /// - `cancel = false`: peek the remaining ms (or `false`) without removing.
+    ///
+    /// The reply leg mirrors [`Self::SuspendProcess`]: a SYNC request
+    /// (`async_mode = false`) traps the caller on its `introspect_reply_waiters`
+    /// slot, and the owner routes a [`Self::IntrospectReply`] back carrying the
+    /// result term (`ok` when `info = false`, else the remaining ms / `false`).
+    /// An ASYNC request (`async_mode = true`) has already returned `ok` on the
+    /// caller's scheduler; the owner instead delivers the `{cancel_timer | \
+    /// read_timer, Ref, Result}` info message to `requester` (unless
+    /// `info = false`), matching OTP `access_sched_local_btm`'s remote arm.
+    ///
+    /// This is a COORDINATION signal routed by HOME index (via
+    /// `ProcessTable::route_migration_to`), not by target pid: the arming
+    /// scheduler owns the wheel regardless of where `requester` currently lives.
+    /// It is never enqueued at N=1 / for a self-armed timer (the BIF consults its
+    /// own wheel directly there).
+    AccessTimer {
+        /// The `0`-based home index of the scheduler that armed the timer -- the
+        /// routing key (where the wheel lives).
+        arming_home: usize,
+        /// The timer ref in the wheel's key shape (creation-0 normalized).
+        timer_ref: Ref,
+        /// The caller that gets the ack / async info message.
+        requester: Pid,
+        /// Correlates the ack to the caller's trapped BIF (sync path only).
+        req_ref: Ref,
+        /// `true` = `cancel_timer` (remove); `false` = `read_timer` (peek).
+        cancel: bool,
+        /// `true` = async (owner delivers the info message); `false` = sync (owner
+        /// routes an `IntrospectReply` to the trapped caller).
+        async_mode: bool,
+        /// The `{info, Bool}` opt: when `false`, the sync reply is `ok` and the
+        /// async path delivers no info message.
+        info: bool,
+    },
+
     /// A migration *request* (multi-scheduler M1): the thief (idle scheduler)
     /// asks the victim (owning scheduler) to hand off the named process. The
     /// `requester_home` is the thief's `0`-based home index, so the victim knows
@@ -700,6 +748,11 @@ impl CrossSchedSignal {
             | CrossSchedSignal::CheckProcessCode { target, .. }
             | CrossSchedSignal::SuspendProcess { target, .. }
             | CrossSchedSignal::ResumeProcess { target, .. } => target,
+            // `AccessTimer` routes by `arming_home` (via `route_migration_to`),
+            // not by a target pid; `requester` is the reply destination. This arm
+            // exists only so the router can name a pid uniformly -- it is never
+            // consulted for `AccessTimer`'s outbound (home-index) routing.
+            CrossSchedSignal::AccessTimer { requester, .. } => requester,
             CrossSchedSignal::MigrateRequest { pid, .. } => pid,
             CrossSchedSignal::Migrate(payload) => payload.0.target_pid(),
         }
