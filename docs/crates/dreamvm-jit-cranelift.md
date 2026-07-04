@@ -225,10 +225,13 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
 - **Same-module `CallOnly` (tail) -- LANDED (2026-07-04, S3e above).** An acyclic
   same-module tail call stays in JIT as a native JIT->JIT tail call.
 - **Cross-module `CallExt`/`CallExtOnly` -- LANDED (2026-07-04, P1/P2 below).** A
-  pure-leaf head that makes a cross-module call native-lowers it (epoch-guarded,
-  hot-swap-correct). Still deferred: mixing a local same-module call with a
-  cross-module call in one head; tail-call cycles (mutual tail recursion needs the
-  recursion-mode reduction-yield machinery extended to tail loops).
+  head that makes a cross-module call native-lowers it (epoch-guarded,
+  hot-swap-correct). **MIXED heads (#110) LANDED (2026-07-04):** a head that MIXES
+  a local same-module `Call`/`CallOnly` (inline / native call / native tail call)
+  WITH a cross-module `CallExt`/`CallExtOnly` (epoch-guarded) now native-lowers
+  both legs over the shared frame (see the mixed-head note below). Still deferred:
+  tail-call cycles (mutual tail recursion needs the recursion-mode reduction-yield
+  machinery extended to tail loops).
 
 ### Cross-module `CallExt`/`CallExtOnly` -- NATIVE LOWERING LANDED (P1/P2, hot-swap-correct via the epoch guard)
 
@@ -286,12 +289,36 @@ and the two-module reload test (`crates/dreamvm/tests/jit_callext_reload.rs` --
 next call returns the NEW value; asserts the native path actually activated via
 `ext_caller_lowerings()`; runs default + unsafe-jit).
 
-**Still on deopt (perf follow-ups, not correctness):** a head that MIXES a local
-same-module `Call`/`CallOnly` with a cross-module call (v1 admits a pure leaf +
-cross-module calls only); a callee not co-resident in the caller's per-thread hook
-cache at caller-compile time (multi-scheduler / warmup ordering makes activation
-opportunistic). Both keep the caller on the shipped deopt path -- correct, just
-not accelerated.
+**MIXED heads (#110) -- NATIVE LOWERING LANDED (2026-07-04).** A head that MIXES a
+local same-module `Call`/`CallOnly` with a cross-module `CallExt`/`CallExtOnly`
+now native-lowers BOTH legs instead of deopting. Admission has two independent
+legs: `plan_ext_caller` validates the cross-module leg (every ext target
+already-compiled + `ext_callable` in the hook's `ExtView`), and
+`plan_local_natives` (with `ext_caller = true`) plans + compiles the local leg by
+its existing same-module lowering (inline / native call via `plan_native_targets`
+/ native tail call via `plan_tail_targets`). `region_inlinable` gained an
+`ext_caller` flag that tolerates a HEAD-LEVEL cross-module call as a leaf boundary
+(it lowers via `ext.fids`, not inline); deeper in an inlined callee's tree it
+still rejects, so a NESTED cross-module call stays on deopt. The union of {local
+native/inline targets, epoch-guarded ext targets} lowers over ONE shared frame,
+each site by its existing emitter -- the cross-module leg keeps its per-site epoch
+guard (hot-swap-correct), the local leg needs none (a same-module reload clears
+the whole region's cache generation together). `has_ext_calls` is set from the
+non-empty `ext.fids`, so a deopt (the ext guard firing, a local callee raising)
+reinterprets with the process `module_table` and re-resolves the cross-module
+target. Pinned by `mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload`
+(`tests/callext_epoch_guard.rs`, constructed-IR: native-lowers, combined value,
+epoch-bump deopt) and the `a_caller:mixed/0` leg in `jit_callext_reload.rs`
+(real-`.beam`, interp-vs-JIT + hot-swap under both configs).
+
+**Still on deopt (perf follow-ups, not correctness):** a NESTED (non-head-level)
+cross-module call inside an inlined local callee (no ext context for the nested
+target -- the mixed scope is head-level ext + ext-FREE local trees); a recursive /
+impure local leg (recursion-mode + `CallExt` cannot coexist); a callee not
+co-resident in the caller's per-thread hook cache at caller-compile time
+(multi-scheduler / warmup ordering makes activation opportunistic -- separate
+work). All keep the caller on the shipped deopt path -- correct, just not
+accelerated.
 
 The original blocking investigation is preserved below for the reasoning trail.
 

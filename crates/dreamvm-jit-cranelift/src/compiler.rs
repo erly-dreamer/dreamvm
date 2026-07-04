@@ -496,17 +496,29 @@ impl JitCompiler {
         let (start_ip, end_ip) = function_instruction_range(module, &func_ir);
         let instrs = &module.instructions[start_ip..end_ip];
 
-        // CROSS-MODULE CALLER (P1/P2). If the head makes a cross-module call, try
-        // the dedicated ext-caller path FIRST: admit iff every op is a supported
-        // leaf op or a `CallExt`/`CallExtOnly` whose target is already compiled +
-        // `ext_callable` in `ext_view`. Compile it with epoch-guarded native calls
-        // over the shared frame. `Defer` (a target not yet warm) returns a
-        // distinct error so the hook keeps asking (OTP late-binding) instead of
-        // foreclosing the caller as interpreter_only; `Reject` falls through -- the
-        // normal path's `unsupported_name` then rejects the `CallExt`, keeping the
-        // head interpreter_only (today's behaviour). No local same-module `Call`/
-        // `CallOnly` is admitted here (v1: a pure leaf + cross-module calls);
-        // mixing local inlining with cross-module calls is a perf follow-up.
+        // CROSS-MODULE CALLER (P1/P2, incl. MIXED heads #110). If the head makes a
+        // cross-module call, try the dedicated ext-caller path FIRST. Admission has
+        // two legs, validated independently:
+        //   - the EXT leg (`plan_ext_caller`): every `CallExt`/`CallExtOnly` target
+        //     must be already-compiled + `ext_callable` in `ext_view`; and
+        //   - the LOCAL leg (`plan_local_natives`, with `ext_caller = true`): any
+        //     same-module `Call`/`CallOnly` in the head lowers by its existing path
+        //     (inline / native call / native tail call), each callee tree ext-FREE.
+        // A head that MIXES a local same-module call with a cross-module call is now
+        // admitted -- the union of {local native/inline targets, epoch-guarded ext
+        // targets} lowers over the shared frame, each site by its existing emitter.
+        // `Defer` (an ext target not yet warm) returns a distinct error so the hook
+        // keeps asking (OTP late-binding); `Reject` (a permanent ext non-target)
+        // falls through to the normal path, which rejects the `CallExt`, keeping the
+        // head interpreter_only. If the LOCAL leg cannot be native-lowered
+        // (recursive / impure / a callee that itself makes a cross-module call), the
+        // planning error propagates -> the head stays interpreter_only (the correct
+        // deopt: a mixed head can never take the shipped recursion/leaf path, which
+        // rejects `CallExt` outright, so propagating is equivalent to falling
+        // through). STILL on deopt: unknown/uncompiled/recursive/impure ext or local
+        // targets, native-record opcodes (module-agnostic constraint), a nested
+        // (non-head-level) cross-module call, or a callee not co-resident in this
+        // thread's cache at compile time.
         let head_has_ext = instrs.iter().any(|i| {
             matches!(
                 i,
@@ -518,37 +530,30 @@ impl JitCompiler {
                 ExtPlan::Reject => {} // fall through to the normal (rejecting) path
                 ExtPlan::Defer => return Err(JitError::ExtCallerDeferred),
                 ExtPlan::Admitted(ext) => {
-                    EXT_CALLER_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let func_id = declare_main(&mut self.jit_module, &func_ir)?;
-                    let empty_native: HashMap<u32, FuncId> = HashMap::new();
-                    let state = emit_body(
+                    let label_map: HashMap<u32, &FunctionIr> =
+                        module.functions.iter().map(|f| (f.entry.0, f)).collect();
+                    // Plan + compile the head's LOCAL same-module native targets
+                    // (empty for a pure-leaf ext caller; non-empty for a mixed head).
+                    // `ext_caller = true` tolerates the head-level cross-module sites
+                    // in the inlinability pre-scan (they lower via `ext`, not inline).
+                    let (native_map, owned_callees) = self
+                        .plan_local_natives(module, &func_ir, instrs, &label_map, ext_view, true)?;
+                    let mut compiled = compile_one_ext(
                         &mut self.jit_module,
                         module,
                         &func_ir,
                         instrs,
-                        &empty_native,
+                        &native_map,
                         &ext,
-                        None,
-                        &[],
-                        func_id,
+                        true,
                         self.bif_table.as_ref(),
                     )?;
-                    self.jit_module.finalize_definitions()?;
-                    let code_ptr = self.jit_module.get_finalized_function(func_id);
-                    return Ok(CompiledFunction {
-                        code_ptr,
-                        func_id,
-                        name: func_ir.name.clone(),
-                        arity: func_ir.arity,
-                        _pinned_literals: state.pinned_literals,
-                        _pinned_cases: state.pinned_cases,
-                        _pinned_encodings: state.pinned_encodings,
-                        _native_callees: Vec::new(),
-                        recursive: false,
-                        scc_group: Vec::new(),
-                        has_ext_calls: true,
-                        ext_callable: false,
-                    });
+                    compiled._native_callees = owned_callees;
+                    // `compile_one_ext` set `has_ext_calls` from the non-empty ext
+                    // fids; `ext_callable` stays false (a function that itself makes
+                    // a cross-module call is never a cross-module TARGET).
+                    EXT_CALLER_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(compiled);
                 }
             }
             // Reject falls through: the normal path rejects the CallExt.
@@ -577,43 +582,73 @@ impl JitCompiler {
             return Ok(entry);
         }
 
-        // S3d compile-graph. Plan which local callees are reached by a native
-        // JIT->JIT call (v1: called >=2x in this slice + native-callable = pure
-        // and acyclic transitively). Compile each native callee FIRST -- into the
-        // SAME shared JITModule, so its `FuncId` is stable and referenceable --
-        // then compile THIS function emitting native calls to those FuncIds. The
-        // compiled callees are OWNED by this function's `CompiledFunction` so
-        // their pinned literals outlive the native code that calls into them
-        // (the executable code itself lives in the JITModule). A plan error
-        // (impure/recursive native target) rejects the whole region.
+        // S3d compile-graph. Plan + compile which local callees are reached by a
+        // native JIT->JIT call (a pure-local head has no cross-module leg, so
+        // `ext_caller = false`). Shared with the mixed-head ext path above.
         let label_map: HashMap<u32, &FunctionIr> =
             module.functions.iter().map(|f| (f.entry.0, f)).collect();
+        let (native_map, owned_callees) =
+            self.plan_local_natives(module, &func_ir, instrs, &label_map, ext_view, false)?;
 
+        let mut compiled = compile_one(
+            &mut self.jit_module,
+            module,
+            &func_ir,
+            instrs,
+            &native_map,
+            self.bif_table.as_ref(),
+        )?;
+        compiled._native_callees = owned_callees;
+        // Classify this function as a cross-module `CallExt` TARGET (P2): safe to
+        // native-call from another module's compiled body iff it is non-recursive,
+        // makes no cross-module call itself, and its whole transitive tree is
+        // module-agnostic (no native-record opcode, which reads `ShimCtx.module`).
+        compiled.ext_callable = !compiled.recursive
+            && !compiled.has_ext_calls
+            && region_module_agnostic(module, &func_ir);
+        Ok(compiled)
+    }
+
+    /// Plan + compile the head's LOCAL same-module native-call targets, returning
+    /// `(native_map, owned_callees)`. Shared by the pure-local path
+    /// (`ext_caller = false`) and the mixed cross-module-caller path
+    /// (`ext_caller = true`, which tolerates head-level `CallExt`/`CallExtOnly` in
+    /// the inlinability pre-scan -- those lower via the ext context, not inline).
+    ///
+    /// S3d policy v2 (the measured correction of the v1 ">=2 calls -> native-call"
+    /// rule): INLINE-when-it-fits, native calls ONLY as the over-budget safety
+    /// valve. A cheap pure pre-scan with an EMPTY native set decides: fits -> no
+    /// natives (max inline); otherwise plan the `>=2`-call callees (`Call`) +
+    /// native tail targets (`CallOnly`) as native, shrinking the inline pressure.
+    /// Each native target is compiled into the shared `JITModule` FIRST (so its
+    /// `FuncId` is stable + referenceable) and OWNED so its pinned literals outlive
+    /// the native code that calls in. A plan error (impure/recursive native target)
+    /// propagates -- the head then stays interpreter-only.
+    fn plan_local_natives(
+        &mut self,
+        module: &DreamModule,
+        func_ir: &FunctionIr,
+        instrs: &[Instruction],
+        label_map: &HashMap<u32, &FunctionIr>,
+        ext_view: &ExtView,
+        ext_caller: bool,
+    ) -> Result<(HashMap<u32, FuncId>, Vec<CompiledFunction>), JitError> {
         let mut native_map: HashMap<u32, FuncId> = HashMap::new();
         let mut owned_callees: Vec<CompiledFunction> = Vec::new();
-        // S3d policy v2 (the measured correction of the v1 ">=2 calls ->
-        // native-call" rule): INLINE-when-it-fits, native calls ONLY as the
-        // over-budget safety valve. The budget-bump A/B (see branches.md's
-        // merged perf/jit-tier2 row) measured inline ~10% faster than a native
-        // call at every realistic head size -- i-cache holds even large inlined
-        // bodies in a tight loop -- so a region that fully fits the inline
-        // budget should never pay the call seam. A cheap pure pre-scan with an
-        // EMPTY native set decides: fits -> no natives (max inline); otherwise
-        // fall back to the v1 plan (>=2-call callees become native, shrinking
-        // the inline pressure), exactly today's behaviour for over-budget
-        // regions.
+
         let fully_inlinable = {
             let mut stack = vec![(func_ir.name.clone(), func_ir.arity)];
             let mut budget = s3_inline_budget();
             let empty = HashSet::new();
             region_inlinable(
                 module,
-                &label_map,
+                label_map,
                 instrs,
                 &mut stack,
                 &mut budget,
                 &empty,
                 false,
+                ext_caller,
                 self.bif_table.as_ref(),
             )
             .is_ok()
@@ -621,7 +656,7 @@ impl JitCompiler {
         if !fully_inlinable {
             let native_targets = plan_native_targets(
                 module,
-                &label_map,
+                label_map,
                 instrs,
                 (&func_ir.name, func_ir.arity),
                 self.bif_table.as_ref(),
@@ -634,7 +669,7 @@ impl JitCompiler {
             // in the set returns the callee status directly; a `Call` continues).
             let tail_targets = plan_tail_targets(
                 module,
-                &label_map,
+                label_map,
                 instrs,
                 (&func_ir.name, func_ir.arity),
                 func_ir.entry.0,
@@ -659,24 +694,7 @@ impl JitCompiler {
                 owned_callees.push(compiled);
             }
         }
-
-        let mut compiled = compile_one(
-            &mut self.jit_module,
-            module,
-            &func_ir,
-            instrs,
-            &native_map,
-            self.bif_table.as_ref(),
-        )?;
-        compiled._native_callees = owned_callees;
-        // Classify this function as a cross-module `CallExt` TARGET (P2): safe to
-        // native-call from another module's compiled body iff it is non-recursive,
-        // makes no cross-module call itself, and its whole transitive tree is
-        // module-agnostic (no native-record opcode, which reads `ShimCtx.module`).
-        compiled.ext_callable = !compiled.recursive
-            && !compiled.has_ext_calls
-            && region_module_agnostic(module, &func_ir);
-        Ok(compiled)
+        Ok((native_map, owned_callees))
     }
 }
 
@@ -1198,6 +1216,32 @@ fn compile_one(
     native_map: &HashMap<u32, FuncId>,
     bif_table: &BifTable,
 ) -> Result<CompiledFunction, JitError> {
+    let ext = ExtCallCtx::default();
+    compile_one_ext(
+        jit_module, module, func_ir, instrs, native_map, &ext, false, bif_table,
+    )
+}
+
+/// Compile ONE non-recursion function, threading a cross-module `ext` context.
+///
+/// Generalises [`compile_one`]: `ext_caller = true` (a mixed / pure-leaf
+/// cross-module caller) tolerates head-level `CallExt`/`CallExtOnly` in the
+/// pre-scan and threads `ext` into `emit_body` so those sites lower to
+/// epoch-guarded native calls; `false` (the shipped same-module path) rejects
+/// every cross-module call. `has_ext_calls` is set from the non-empty `ext.fids`
+/// -- true iff this region actually native-lowered a cross-module call, which
+/// drives the deopt reinterpret (re-run with the process `module_table`).
+#[allow(clippy::too_many_arguments)]
+fn compile_one_ext(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    native_map: &HashMap<u32, FuncId>,
+    ext: &ExtCallCtx,
+    ext_caller: bool,
+    bif_table: &BifTable,
+) -> Result<CompiledFunction, JitError> {
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
     // The S3d native-call set for THIS function (labels the caller already
@@ -1208,7 +1252,8 @@ fn compile_one(
     // Region pre-scan BEFORE allocating Cranelift resources: `region_inlinable`
     // rejects any op the leaf / S3a path cannot lower (keeping the head
     // interpreter-only -- no partial regions). The leaf path carries no
-    // per-instruction Y-depth (unwind spilling is recursion-only).
+    // per-instruction Y-depth (unwind spilling is recursion-only). `ext_caller`
+    // tolerates head-level cross-module calls (lowered via `ext`).
     let mut inline_stack = vec![(func_ir.name.clone(), func_ir.arity)];
     let mut budget = s3_inline_budget();
     if let Err(name) = region_inlinable(
@@ -1219,20 +1264,20 @@ fn compile_one(
         &mut budget,
         &native,
         false,
+        ext_caller,
         bif_table,
     ) {
         return Err(JitError::UnsupportedOpcode { name });
     }
 
     let func_id = declare_main(jit_module, func_ir)?;
-    let ext = ExtCallCtx::default();
     let state = emit_body(
         jit_module,
         module,
         func_ir,
         instrs,
         native_map,
-        &ext,
+        ext,
         None,
         &[],
         func_id,
@@ -1252,7 +1297,7 @@ fn compile_one(
         _native_callees: Vec::new(),
         recursive: false,
         scc_group: Vec::new(),
-        has_ext_calls: false,
+        has_ext_calls: !ext.fids.is_empty(),
         ext_callable: false,
     })
 }
@@ -3099,6 +3144,7 @@ fn region_inlinable(
     budget: &mut usize,
     native: &HashSet<u32>,
     tailcall_recurse: bool,
+    ext_caller: bool,
     bif_table: &BifTable,
 ) -> Result<(), &'static str> {
     // Running Y-stack depth (Allocate/Deallocate balance) in THIS instance's
@@ -3139,6 +3185,7 @@ fn region_inlinable(
                 budget,
                 native,
                 tailcall_recurse,
+                ext_caller,
                 bif_table,
             );
             inline_stack.pop();
@@ -3205,12 +3252,31 @@ fn region_inlinable(
                     budget,
                     native,
                     tailcall_recurse,
+                    ext_caller,
                     bif_table,
                 );
                 inline_stack.pop();
                 res?;
             } else {
                 return Err("CallOnly");
+            }
+        } else if matches!(
+            instr,
+            Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+        ) {
+            // A cross-module call. In EXT-CALLER mode a HEAD-LEVEL cross-module
+            // `CallExt`/`CallExtOnly` is lowered via the epoch-guarded ext path
+            // (its target was validated by `plan_ext_caller` and lives in
+            // `ext.fids`), so here it is a leaf boundary: not inlined, not
+            // charged. This is what admits a head that MIXES a same-module
+            // `Call`/`CallOnly` with a cross-module call. Deeper in an inlined
+            // callee's tree (`inline_stack.len() > 1`) there is NO ext context for
+            // the nested target, so it rejects -- keeping the mixed scope to
+            // head-level ext + ext-FREE local trees (nested ext stays on deopt).
+            // Outside ext-caller mode every cross-module call rejects (today's
+            // behaviour), routed through `unsupported_name` for the exact name.
+            if !(ext_caller && inline_stack.len() == 1) {
+                return Err(unsupported_name(instr, bif_table).unwrap_or("CallExt"));
             }
         } else if let Instruction::Allocate { stack_need, .. } = instr {
             y_open += *stack_need as usize;
@@ -3353,6 +3419,10 @@ fn native_callable(
     // `tailcall_recurse = true`: a native-call target's transitive tree may
     // contain local tail calls (`CallOnly`); validate them by recursion with the
     // cycle guard so a tail-call CHAIN is admissible and a tail cycle is rejected.
+    // `ext_caller = false`: a native-call target's tree must be ext-FREE (a nested
+    // cross-module call has no ext context over a foreign frame), so a `CallExt`
+    // anywhere in the tree rejects it as a native target -- keeping the mixed
+    // admission scoped to head-level ext calls only.
     region_inlinable(
         module,
         label_map,
@@ -3361,6 +3431,7 @@ fn native_callable(
         &mut budget,
         &empty,
         true,
+        false,
         bif_table,
     )
 }
@@ -3393,24 +3464,30 @@ enum ExtPlan {
     /// Otherwise native-lowerable, but a callee is NOT YET compiled + ext_callable
     /// -- retry later (OTP late-binding; the callee may warm up).
     Defer,
-    /// Structurally impossible to native-lower (a local call mixed in, an
-    /// unsupported op, or a callee that is CACHED but NOT ext_callable, so it will
-    /// never become a valid target). Fall through to the shipped deopt path.
+    /// The EXT leg is structurally impossible to native-lower (an unsupported op
+    /// on the leaf surface, or a cross-module target that is CACHED but NOT
+    /// ext_callable, so it will never become a valid target). Fall through to the
+    /// shipped deopt path. (A local same-module call is NOT a reject: it is
+    /// handled by the mixed-head local-call planner.)
     Reject,
 }
 
 /// Admit a HEAD as a cross-module `CallExt` caller (P1/P2).
 ///
-/// [`ExtPlan::Admitted`] iff EVERY instruction is either (a) a supported leaf op
-/// (`unsupported_name == None`), or (b) a `CallExt`/`CallExtOnly` whose target
-/// resolves in `ext_view` to an ALREADY-COMPILED, `ext_callable` callee.
-/// [`ExtPlan::Reject`] on a local same-module `Call`/`CallOnly` (v1: a pure leaf +
-/// cross-module calls only -- mixing local inlining is a perf follow-up), an
-/// unsupported op, or a target that IS cached but NOT `ext_callable` (a permanent
-/// non-target). [`ExtPlan::Defer`] when the ONLY thing missing is a target not yet
-/// in the cache (transient). `epoch0` is snapshotted from the live
-/// `code_load_epoch` (the value the hook synced its cache to before this compile),
-/// so the emitted guard deopts on any code load after compile time.
+/// This validates only the CROSS-MODULE (ext) leg. A local same-module
+/// `Call`/`CallOnly` is IGNORED here (a mixed head is admitted -- the local leg
+/// is planned + native-lowered by the caller's `plan_local_natives`).
+///
+/// [`ExtPlan::Admitted`] iff every instruction is (a) a supported leaf op
+/// (`unsupported_name == None`), (b) a local same-module `Call`/`CallOnly`
+/// (handled by the local-call planner), or (c) a `CallExt`/`CallExtOnly` whose
+/// target resolves in `ext_view` to an ALREADY-COMPILED, `ext_callable` callee.
+/// [`ExtPlan::Reject`] on an unsupported leaf op, or a target that IS cached but
+/// NOT `ext_callable` (a permanent non-target). [`ExtPlan::Defer`] when the ONLY
+/// thing missing is a target not yet in the cache (transient). `epoch0` is
+/// snapshotted from the live `code_load_epoch` (the value the hook synced its
+/// cache to before this compile), so the emitted guard deopts on any code load
+/// after compile time.
 fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTable) -> ExtPlan {
     let mut fids: HashMap<CacheKey, FuncId> = HashMap::new();
     let mut deferred = false;
@@ -3428,8 +3505,16 @@ fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTa
                     None => deferred = true,
                 }
             }
-            // v1: no local same-module call mixed with cross-module calls.
-            Instruction::Call { .. } | Instruction::CallOnly { .. } => return ExtPlan::Reject,
+            // A local same-module `Call`/`CallOnly` is NOT rejected here: the
+            // mixed-head admission (the caller's `plan_local_natives`) handles it
+            // through the normal same-module lowering (inline / native call /
+            // native tail call over the shared frame). `plan_ext_caller` only
+            // validates the cross-module (ext) leg; the local leg is validated
+            // separately. A local call whose tree cannot be native-lowered
+            // (recursive / impure / a callee that itself makes a cross-module
+            // call) makes `plan_local_natives` fail, which keeps the head on the
+            // deopt path -- so ignoring it here is safe.
+            Instruction::Call { .. } | Instruction::CallOnly { .. } => {}
             other => {
                 if unsupported_name(other, bif_table).is_some() {
                     return ExtPlan::Reject;
@@ -6008,6 +6093,7 @@ mod tests {
             &mut budget,
             &no_native,
             true,
+            false,
             &BifTable::new(),
         );
         assert_eq!(
@@ -6044,6 +6130,7 @@ mod tests {
                 &mut budget2,
                 &no_native,
                 true,
+                false,
                 &BifTable::new(),
             ),
             Ok(()),
@@ -6123,6 +6210,7 @@ mod tests {
                 &mut budget,
                 &no_native,
                 true,
+                false,
                 &bif_table,
             ),
             Err("Bif1-pdict"),
@@ -6212,6 +6300,7 @@ mod tests {
                 &mut budget,
                 &no_native,
                 true,
+                false,
                 &BifTable::new(),
             ),
             Err("Trim-y-renumber"),

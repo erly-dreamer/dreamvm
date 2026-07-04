@@ -136,13 +136,14 @@ fn as_int(term: &Term) -> Option<i64> {
     }
 }
 
-fn as_pair(term: &Term) -> (i64, i64) {
+fn as_triple(term: &Term) -> (i64, i64, i64) {
     match term.view() {
-        ReprView::Tuple(es) if es.len() == 2 => (
-            as_int(&es[0]).expect("left is an int"),
-            as_int(&es[1]).expect("right is an int"),
+        ReprView::Tuple(es) if es.len() == 3 => (
+            as_int(&es[0]).expect("first is an int"),
+            as_int(&es[1]).expect("second is an int"),
+            as_int(&es[2]).expect("third is an int"),
         ),
-        other => panic!("expected a 2-tuple of ints, got {other:?}"),
+        other => panic!("expected a 3-tuple of ints, got {other:?}"),
     }
 }
 
@@ -174,15 +175,21 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
     let new_b_bin = std::fs::read(b_v2_dir.join("b_target.beam")).expect("read v2 .beam");
 
     // The cross-module caller: a tail call (`CallExtOnly`) and a non-tail call
-    // (`CallExt`, whose result feeds `+ 0`) into `b_target:val/0`.
+    // (`CallExt`, whose result feeds `+ 0`) into `b_target:val/0`, PLUS a MIXED
+    // head (#110): `mixed/0` combines a cross-module `CallExt` (`b_target:val()`)
+    // with a LOCAL same-module tail call (`local_inc/1`) in ONE body. The mixed
+    // head native-lowers BOTH legs and stays hot-swap-correct: after the reload it
+    // must return `local_inc(2) = 3`, not the stale `local_inc(1) = 2`.
     compile(
         &erlc,
         &a_dir,
         "a_caller",
         "-module(a_caller).\n\
-         -export([tail/0, nontail/0]).\n\
+         -export([tail/0, nontail/0, mixed/0, local_inc/1]).\n\
          tail() -> b_target:val().\n\
-         nontail() -> b_target:val() + 0.\n",
+         nontail() -> b_target:val() + 0.\n\
+         mixed() -> local_inc(b_target:val()).\n\
+         local_inc(X) -> X + 1.\n",
     );
 
     // The driver: warm the callee (so it caches as an ext_callable leaf), then
@@ -195,34 +202,37 @@ fn jit_cross_module_callext_reloads_to_new_callee() {
         run(NewBin) ->\n\
             warm_b(60),\n\
             warm_a(60),\n\
-            Before = {a_caller:tail(), a_caller:nontail()},\n\
+            Before = {a_caller:tail(), a_caller:nontail(), a_caller:mixed()},\n\
             {module, b_target} =\n\
                 code:load_binary(b_target, \"b_target.beam\", NewBin),\n\
-            After = {a_caller:tail(), a_caller:nontail()},\n\
+            After = {a_caller:tail(), a_caller:nontail(), a_caller:mixed()},\n\
             {Before, After}.\n\
         warm_b(0) -> ok;\n\
         warm_b(N) -> _ = b_target:val(), warm_b(N - 1).\n\
         warm_a(0) -> ok;\n\
-        warm_a(N) -> _ = a_caller:tail(), _ = a_caller:nontail(), warm_a(N - 1).\n";
+        warm_a(N) -> _ = a_caller:tail(), _ = a_caller:nontail(), \
+                     _ = a_caller:mixed(), warm_a(N - 1).\n";
     compile(&erlc, &driver_dir, "reload_driver", driver_src);
 
     let result = run_scenario(&driver_dir, &a_dir, &b_v1_dir, new_b_bin);
 
     match result.view() {
         ReprView::Tuple(es) if es.len() == 2 => {
-            let (tail_before, nontail_before) = as_pair(&es[0]);
-            let (tail_after, nontail_after) = as_pair(&es[1]);
+            let (tail_before, nontail_before, mixed_before) = as_triple(&es[0]);
+            let (tail_after, nontail_after, mixed_after) = as_triple(&es[1]);
             assert_eq!(
-                (tail_before, nontail_before),
-                (1, 1),
-                "before the reload, a_caller's cross-module calls must return 1"
+                (tail_before, nontail_before, mixed_before),
+                (1, 1, 2),
+                "before the reload, a_caller's cross-module calls must return 1 \
+                 (and the mixed head local_inc(1) = 2)"
             );
             assert_eq!(
-                (tail_after, nontail_after),
-                (2, 2),
+                (tail_after, nontail_after, mixed_after),
+                (2, 2, 3),
                 "AFTER code:load_binary, a_caller's cross-module calls MUST return 2 \
-                 (the new b_target) -- a stale native CallExt to the old code returning \
-                 1 is a BEAM-compat violation"
+                 (the new b_target) and the MIXED head must return local_inc(2) = 3 -- \
+                 a stale native CallExt to the old code (returning 1, or mixed 2) is a \
+                 BEAM-compat violation"
             );
         }
         other => panic!("expected a {{Before, After}} 2-tuple, got {other:?}"),
