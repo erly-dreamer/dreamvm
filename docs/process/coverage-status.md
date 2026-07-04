@@ -21,12 +21,23 @@ no `erlang:*` residual; the sole surviving gap is `wxe_util:queue_cmd/16`
 (out-of-domain wx GUI NIF -- `error:undef` on a headless OTP 29 build too, not an
 "OTP-succeeds" gap).
 
-NIF-absent surfaces stay honest-`notsup`-matching-a-NIF-absent-OTP-build (COVERED
-per the bar): `socket`/`prim_socket` (esock), `zstd`, exotic-curve / PQC crypto.
-The remaining promote-per-consumer clusters (each implemented or classified
-honest-`notsup` with an OTP-source citation): crypto/`public_key` exotic-curve +
-PQC, `jiffy` arity-2 + option matrix, `re` PCRE2 residue + `{newline, cr|any}`,
-and the per-module `## Stdlib BIFs` residuals.
+Implemented natively (no longer `notsup`): the `socket`/`prim_socket` + `net`
+modern esock surface (native `*_nif` host; `dream_socket_module_diff` /
+`dream_net_module_diff`), the `zstd` module's full streaming/context/dict surface
+(the real `zstd.beam` drives the native `-nifs` leaves), `jiffy` `encode/1,2` +
+`decode/1,2` with the full option matrix, and the mainline crypto surface incl.
+secp256k1 ECDSA/ECDH, RSA-PSS distinct-MGF1, RC4, the OTP-29 legacy block ciphers
+(DES/3DES-CFB/Blowfish/RC2/SM4), PBES2 PKCS#8 decrypt, and AES-CBC/CFB/OFB
+unaligned-input parity.
+
+The residual honest-`notsup` tail is now bounded to what only a C backend
+(OpenSSL / libpcre2) or an immature/security-risky pure-Rust crate would close --
+brainpool + binary (sect*/c2*) EC curves, the PQC signature algs
+(ML-DSA/ML-KEM/SLH-DSA), ed448/Ed25519ph, and the `re` PCRE2-exotic residue
+(recursion/DEFINE/`\R`/`\X`, `{newline, cr|any}`). None are exercised by standard
+OTP / Elixir / Phoenix code; the C-backend-vs-documented-residual call is an open
+decision (see the backlog). PKCS#12 is parity-by-absence (OTP 29's `public_key`
+exports none). The per-module `## Stdlib BIFs` residuals track separately below.
 
 ## Opcode coverage -- native records LANDED (interp path)
 
