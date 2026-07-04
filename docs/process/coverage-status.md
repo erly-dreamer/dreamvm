@@ -94,12 +94,18 @@ module + name + export flag + field values, GC-traced by the moving collector);
 the `"Recs"` beam chunk is decoded in `dreamvm-loader` into per-`DreamModule`
 `RecordDef`s (defaults off-heap-detached at lowering); the six opcode arms plus
 `erlang:is_record/1,2,3` live in `dreamvm-interp` / `dreamvm-bif-erlang`. The JIT
-deopts any record-bearing function to the interpreter. Validated against OTP
-29.0.1 by `crates/dreamvm-interp/tests/native_records.rs` (real fixture
-`native_records.beam`) in both GC configs. Deferred (documented, non-blocking):
-cross-MODULE external records (record defined in module A, used in module B --
-the same-module external `#?MODULE:Name{}` form works); `term_to_binary`
-`RECORD_EXT` ETF encoding; OTP-wire-faithful `phash2` of a record. See
+lowers the record opcodes (186-191) directly with deopt guards on failure
+(`dreamvm-jit-cranelift` `shim_put_record` / `shim_get_record_elements` /
+`shim_is_record_accessible` / `shim_get_record_field`); a record-bearing
+function is only excluded from cross-module `CallExt` native-call inlining
+(`is_native_record_op`), not from JIT lowering itself. Cross-MODULE external
+records (record defined in module A, used in module B) resolve the foreign
+module's `RecordDef` via `resolve_loaded_module` + the `is_exported` check,
+mirroring OTP `erts_record_find_entry`. `term_to_binary` `RECORD_EXT` ETF
+encoding (both directions, `dreamvm-etf` `conv.rs`) and OTP-wire-faithful
+`phash2` of a record (`dreamvm-bif-erlang` `phash2.rs`) both round-trip against
+OTP 29.0.1. Validated by `crates/dreamvm-interp/tests/native_records.rs` (real
+fixture `native_records.beam`) in both GC configs. See
 `docs/crates/dreamvm-interp.md`.
 
 ## Stdlib coverage
