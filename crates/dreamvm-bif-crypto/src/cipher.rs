@@ -762,44 +762,112 @@ impl CipherStateInner {
             Self::Legacy(s) => s.update(data),
         }
     }
+
+    /// Block size for the OpenSSL-style residual buffer, or `None` for stream
+    /// modes.
+    ///
+    /// Block modes (CBC/ECB, incl. 3DES-CBC and the legacy CBC/ECB families)
+    /// process only whole blocks; OpenSSL's `EVP_CipherUpdate` buffers a
+    /// sub-block remainder on the context and prepends it to the next update
+    /// (OTP `ng_crypto_update`, `lib/crypto/c_src/api_ng.c:409-497`). Returning
+    /// `Some(bs)` routes those modes through the residual buffer in
+    /// `CipherStateResource::update`. Stream modes (CTR/CFB/OFB/ChaCha20/RC4)
+    /// carry a byte offset internally and need no cross-update buffering, so
+    /// they return `None` and feed straight through.
+    fn residual_block_size(&self) -> Option<usize> {
+        match self {
+            Self::Cbc(_) => Some(16),
+            Self::Des3Cbc(_) => Some(8),
+            Self::Ecb(_) => Some(16),
+            Self::Legacy(s) => match s.mode {
+                LegacyMode::Cbc { .. } | LegacyMode::Ecb { .. } => Some(s.block.block_size()),
+                LegacyMode::Cfb { .. } | LegacyMode::Ofb { .. } | LegacyMode::Ctr { .. } => None,
+            },
+            Self::Ctr(_)
+            | Self::ChaCha20(_)
+            | Self::Cfb8(_)
+            | Self::Cfb128(_)
+            | Self::Ofb(_)
+            | Self::Rc4(_) => None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // CipherStateResource
 // ---------------------------------------------------------------------------
 
+/// Streaming cipher state plus the OpenSSL-style residual buffer.
+///
+/// `residual` holds the sub-block remainder carried across `crypto_update/2`
+/// calls for the block modes (CBC/ECB); it is always empty for stream modes,
+/// which buffer nothing. Kept in one struct under the resource mutex so a
+/// single lock covers both the cipher state and its pending bytes.
+struct StreamState {
+    inner: CipherStateInner,
+    residual: Vec<u8>,
+}
+
 /// Streaming cipher state stored as an opaque `Repr::Resource` term.
 ///
 /// Mutated in-place by `crypto_update/2` (OTP semantics).
 pub(crate) struct CipherStateResource {
-    state: Mutex<Option<CipherStateInner>>,
+    state: Mutex<Option<StreamState>>,
 }
 
 impl CipherStateResource {
     fn new(inner: CipherStateInner) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(Some(inner)),
+            state: Mutex::new(Some(StreamState {
+                inner,
+                residual: Vec::new(),
+            })),
         })
     }
 
     fn update(&self, data: &[u8]) -> Result<Vec<u8>, Exception> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         // The state is consumed only by `force_close` (resource cleanup); normal
-        // CBC/CTR finalization leaves it intact, matching OTP. A stale handle
-        // raises `badarg`, never a VM crash.
-        guard
+        // finalization leaves it intact, matching OTP. A stale handle raises
+        // `badarg`, never a VM crash.
+        let st = guard
             .as_mut()
-            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?
-            .update(data)
+            .ok_or_else(|| Exception::error(Term::atom(atom_badarg().clone())))?;
+
+        match st.inner.residual_block_size() {
+            // Stream modes carry a byte offset internally; feed straight through.
+            None => st.inner.update(data),
+            // Block modes: prepend the buffered remainder, process the whole
+            // blocks, and re-buffer the new sub-block tail -- byte-for-byte with
+            // OpenSSL's `EVP_CipherUpdate`, which emits only completed blocks and
+            // holds the partial block on the context for the next call.
+            Some(bs) => {
+                // Aligned input with nothing buffered: the common streaming case,
+                // handled with no copy (the block loop consumes it whole).
+                if st.residual.is_empty() && data.len().is_multiple_of(bs) {
+                    return st.inner.update(data);
+                }
+                let mut combined = std::mem::take(&mut st.residual);
+                combined.extend_from_slice(data);
+                let whole = combined.len() / bs * bs;
+                let out = st.inner.update(&combined[..whole])?;
+                st.residual = combined[whole..].to_vec();
+                Ok(out)
+            }
+        }
     }
 
     /// Finalize the cipher state.
     ///
-    /// Only non-AEAD (CBC/CTR) ciphers reach the streaming API. Finalization
-    /// returns `<<>>` (no-padding path) and leaves the state usable, matching
-    /// OTP -- a later `crypto_update/2` or `crypto_final/1` continues to work
-    /// (OTP source: `lib/crypto/c_src/api_ng.c`; a non-AEAD `crypto_final` does
-    /// not free the state). A stale handle (after `force_close`) raises `badarg`.
+    /// Only non-AEAD ciphers reach the streaming API. Finalization returns
+    /// `<<>>` (no-padding path) and leaves the state usable, matching OTP -- a
+    /// later `crypto_update/2` or `crypto_final/1` continues to work (OTP
+    /// source: `lib/crypto/c_src/api_ng.c`; a non-AEAD `crypto_final` does not
+    /// free the state). Any buffered sub-block `residual` is dropped, not
+    /// emitted: with padding disabled OpenSSL discards the dangling partial
+    /// block, and OTP's `crypto_final` on a mid-block state returns `<<>>`
+    /// (probed live vs OTP 29.0.1). A stale handle (after `force_close`) raises
+    /// `badarg`.
     fn finalize_term(&self) -> Result<Term, Exception> {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match guard.as_ref() {

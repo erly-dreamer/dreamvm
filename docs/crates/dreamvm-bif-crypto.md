@@ -247,6 +247,33 @@ Two BEAM-compat contracts that differ from the rest of the crypto surface:
     Backend: `chacha20` 0.9. KAT-pinned byte-for-byte against OTP 29.0.1,
     including a non-zero initial counter and a multi-block (>64 byte) keystream.
 
+### Streaming `crypto_update/2` partial-block buffering (block modes)
+
+The block modes (AES-CBC/ECB, 3DES-CBC, and the legacy DES/Blowfish/RC2/SM4
+CBC/ECB families) buffer a sub-block remainder **across** `crypto_update/2`
+calls, matching OpenSSL's `EVP_CipherUpdate` (which OTP's `ng_crypto_update`
+drives, `lib/crypto/c_src/api_ng.c:409-497`): a partial block is held on the
+cipher state and prepended to the next update, so each call emits only whole
+blocks and a stream split on non-block boundaries produces the same bytes as a
+single `crypto_one_time` over the concatenation. Probed live vs OTP 29.0.1
+(`crypto_update(CbcState, <<"abc">>)` = `<<>>`, then a 13-byte update emits the
+completed 16-byte block; chunked iolist byte-equals one-shot for every block
+mode, both encrypt and decrypt). Before this, DREAM's block-mode states dropped
+the cross-update partial block (a `chunks_exact` loop with no buffer), so a
+misaligned split diverged.
+
+The fix is one cross-cutting residual buffer on the streaming resource
+(`cipher.rs`: `StreamState { inner, residual }`; `CipherStateInner::
+residual_block_size()` returns `Some(bs)` for the block modes and `None` for the
+stream modes, which carry a byte offset and buffer nothing) -- not a per-cipher
+change. `crypto_final/1` on a state holding a dangling partial block drops it
+and returns `<<>>` (no-padding: OpenSSL discards the remainder). `crypto_one_time`
+is a single call and is unchanged -- it emits the block-aligned prefix and drops
+any sub-block tail. Pinned in `tests/crypto_update_buffer.rs`
+(chunked == one-shot across sub-block / aligned / multi-block-plus-tail /
+byte-at-a-time / empty-first splits, all block modes, both directions; plus a
+stream-mode guard that buffering does not intercept CTR/CFB/OFB/ChaCha20/RC4).
+
 ### AEAD one-shot
 
 - **`crypto:crypto_one_time_aead/6`** -- `(Cipher, Key, IV, InText, AAD, EncFlag)`.
@@ -870,24 +897,10 @@ with the crate (ADR 0005).
   the `{padding, _}` option (which would yield ciphertext OTP cannot
   round-trip), DREAM rejects the padding-bearing values with `error:notsup` and
   accepts only `{padding, none}` / `{padding, undefined}`. Engineering reason:
-  no consumer relies on cipher padding; the OpenSSL-style block buffering is the
-  forcing function for the full implementation. Promote when a consumer needs it.
-- **Streaming (`crypto_update/2`) partial-block buffering for the block modes.**
-  For a *single* `crypto_one_time` call DREAM matches OTP byte-for-byte on
-  unaligned input (block-aligned prefix; see the known-deviations note). For the
-  incremental streaming API, OpenSSL's EVP_CipherUpdate *buffers* a sub-block
-  remainder and emits it once a later `crypto_update` completes the block
-  (probed live: `crypto_update(CbcState, <<"abc">>)` = `<<>>`, then a 13-byte
-  update emits the completed 16-byte block). DREAM's block-mode states instead
-  drop a cross-update partial block, so a caller that deliberately splits a
-  stream on non-block boundaries diverges. This is a pre-existing gap shared with
-  the legacy block ciphers (`des_*`/`blowfish_*`/`rc2_cbc`/`sm4_*`), which use
-  the same no-buffer `chunks_exact` loop; the fix is one cross-cutting residual
-  buffer on the block-mode state, not a per-cipher change. Engineering reason: no
-  consumer splits a cipher stream mid-block, and `crypto_one_time` -- the
-  dominant path -- is already exact. Promote if a consumer streams misaligned
-  chunks. Stream modes (CFB/OFB/CTR) are unaffected: they carry a byte offset and
-  are already exact across arbitrary `crypto_update` splits.
+  no consumer relies on cipher padding. The OpenSSL-style cross-update block
+  buffering the padding path needs is now in place (see "Streaming
+  `crypto_update/2` partial-block buffering"), so what remains is the PKCS7/zero
+  pad-and-strip on `crypto_final/1`. Promote when a consumer needs it.
 - **AES-CCM AEAD mode -- IMPLEMENTED.** `crypto_one_time_aead/{6,7}` for
   `aes_128_ccm`/`aes_192_ccm`/`aes_256_ccm` (+ the `aes_ccm` key-length alias),
   hand-rolled per NIST SP 800-38C (`cipher.rs::ccm_op`: CBC-MAC + CTR over the
@@ -1465,17 +1478,22 @@ New dev-dep in `dreamvm-bif-crypto/Cargo.toml`:
   `crypto_final/1` returns `<<>>`, and a padding-bearing `{padding, _}` option
   raises `error:notsup` (fail loud rather than silently drop the option).
   Unaligned input is NOT an error -- it matches OpenSSL EVP with padding
-  disabled: block modes (CBC/ECB/3DES-CBC) return the block-aligned prefix and
-  drop a trailing partial block (`<<>>` for a sub-block input), and stream modes
-  (CFB8/CFB128/OFB/CTR) accept any length as a byte-stream, carrying the
+  disabled: block modes (CBC/ECB/3DES-CBC) emit whole blocks only, and stream
+  modes (CFB8/CFB128/OFB/CTR) accept any length as a byte-stream, carrying the
   keystream offset across `crypto_update/2` calls. Probed live against OTP
   29.0.1; pinned in `tests/aes_unaligned_oracle.rs`. (An earlier DREAM version
   raised `error:badarg` on any non-block-aligned input to CBC/ECB/3DES-CBC/
   CFB128/OFB -- a BEAM-compat divergence, since normal byte-granular CFB/OFB use
-  and OTP's no-padding block prefix both hit it; now fixed.) One known residual:
-  the streaming API drops a cross-`crypto_update` partial block for the block
-  modes rather than buffering it OpenSSL-style -- see the deferred section.
-  See the deferred section for the padding residual.
+  and OTP's no-padding block prefix both hit it; now fixed.) The block modes
+  buffer a sub-block remainder **across** `crypto_update/2` calls the OpenSSL
+  way: a partial block is held on the cipher state and prepended to the next
+  update, so a caller that splits a stream on non-block boundaries gets the same
+  bytes as one `crypto_one_time` over the concatenation (see
+  "Streaming `crypto_update/2` partial-block buffering" below). `crypto_final/1`
+  on a state with a dangling partial block drops it and returns `<<>>` (probed
+  live -- OpenSSL discards the remainder when padding is off).
+  `crypto_one_time` is a single call: it emits the block-aligned prefix and
+  drops any sub-block tail (`<<>>` for a sub-block-only input), unchanged.
 - **ChaCha20-Poly1305 nonce is 12 bytes.** OTP maps it the same way; any non-12-byte
   IV raises `error:badarg`.
 - **ECDSA signatures are DER-encoded.** OTP's `pkey_sign_nif` returns DER (the same
