@@ -105,6 +105,10 @@ pkcs8 = { workspace = true }
 # ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
 # crypto:encapsulate_key/2, crypto:decapsulate_key/3.
 ml-kem = { workspace = true }
+# ML-DSA (FIPS 204 post-quantum signature): crypto:sign/verify(mldsa44|65|87),
+# crypto:generate_key(mldsaNN, []). Stable RustCrypto release, signature sibling
+# of ml-kem. See the workspace-root maturity note. src/mldsa.rs.
+ml-dsa = { workspace = true }
 
 [dev-dependencies]
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }

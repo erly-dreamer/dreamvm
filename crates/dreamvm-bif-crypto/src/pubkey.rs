@@ -835,8 +835,21 @@ pub fn bif_sign_4(
         "rsa" => rsa_sign(&digest_type, &data, &key),
         "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
         "eddsa" => eddsa_sign(&data, &key),
+        "mldsa44" | "mldsa65" | "mldsa87" => {
+            crate::mldsa::dispatch_sign(&algo, &mldsa_message(&data)?, &key)
+        }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
+}
+
+/// Extract the message bytes for an ML-DSA sign/verify. Like `eddsa`, ML-DSA
+/// signs the whole message; the `{digest, H}` form is unwrapped to its inner
+/// bytes (OTP ignores the `DigestType` argument for ML-DSA -- probed against
+/// OTP 29.0.1). No prehash, no length check.
+fn mldsa_message(data: &Term) -> Result<Vec<u8>, Exception> {
+    Ok(match get_sign_input(data)? {
+        SignInput::Plaintext(m) | SignInput::Prehashed(m) => m,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -869,6 +882,9 @@ pub fn bif_verify_5(
         "rsa" => rsa_verify(&digest_type, &data, &signature, &key)?,
         "ecdsa" => ecdsa_verify(&digest_type, &data, &signature, &key)?,
         "eddsa" => eddsa_verify(&data, &signature, &key)?,
+        "mldsa44" | "mldsa65" | "mldsa87" => {
+            crate::mldsa::dispatch_verify(&algo, &mldsa_message(&data)?, &signature, &key)?
+        }
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };
     Ok(bool_atom(verified))
@@ -902,11 +918,15 @@ pub fn bif_sign_5(
     };
     match algo.as_str() {
         "rsa" => rsa_sign_with_options(&digest_type, &data, &key, &options),
-        "ecdsa" | "eddsa" => {
+        "ecdsa" | "eddsa" | "mldsa44" | "mldsa65" | "mldsa87" => {
+            // OTP: only RSA supports Options; a non-empty list is badarg
+            // ("Only RSA supports Options", pkey.c:417). An empty list makes
+            // sign/5 behave like sign/4.
             require_empty_options(&options)?;
             match algo.as_str() {
                 "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
-                _ => eddsa_sign(&data, &key),
+                "eddsa" => eddsa_sign(&data, &key),
+                _ => crate::mldsa::dispatch_sign(&algo, &mldsa_message(&data)?, &key),
             }
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
@@ -944,6 +964,10 @@ pub fn bif_verify_6(
         "eddsa" => {
             require_empty_options(&options)?;
             eddsa_verify(&data, &signature, &key)?
+        }
+        "mldsa44" | "mldsa65" | "mldsa87" => {
+            require_empty_options(&options)?;
+            crate::mldsa::dispatch_verify(&algo, &mldsa_message(&data)?, &signature, &key)?
         }
         _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
     };

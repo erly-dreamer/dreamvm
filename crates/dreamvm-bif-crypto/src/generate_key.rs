@@ -798,6 +798,10 @@ fn dispatch_generate_key(
         "mlkem512" | "mlkem768" | "mlkem1024" => {
             crate::mlkem::dispatch_generate(type_atom.as_str(), params)
         }
+        // ML-DSA (FIPS 204 post-quantum signature). Same `generate_key(Type, [],
+        // PrivKey)` clause as ML-KEM: `Params` is `[]`, keypair freshly
+        // generated (PrivKeyIn ignored). See `mldsa.rs`.
+        "mldsa44" | "mldsa65" | "mldsa87" => crate::mldsa::dispatch_generate(type_atom.as_str()),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }

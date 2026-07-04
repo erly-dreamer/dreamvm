@@ -259,15 +259,28 @@ fn public_key_atoms() -> Vec<Term> {
     // handshake and has no `crypto:generate_key(dh, ...)` or
     // `crypto:compute_key(dh, ...)` BIFs. Advertising an unbacked algorithm
     // is a lie; TLS 1.3 does not need it.
+    //
+    // `mldsa44`/`mldsa65`/`mldsa87` (FIPS 204 ML-DSA): genuinely backed by
+    // `crypto:generate_key(mldsaNN, [])` + `crypto:sign/verify(mldsaNN, ...)`
+    // (mldsa.rs, RustCrypto ml-dsa), OTP-cross-verified. The SLH-DSA
+    // (`slh_dsa_*`) and `dss` families remain honest-absent -- no crate clears
+    // the maturity bar (slh-dsa is RC-only, DSA is deferred), so advertising
+    // them would be a lie.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();
     static D: OnceLock<Atom> = OnceLock::new();
+    static E: OnceLock<Atom> = OnceLock::new();
+    static F: OnceLock<Atom> = OnceLock::new();
+    static G: OnceLock<Atom> = OnceLock::new();
     vec![
         Term::atom(cached_atom(&A, "ecdh")),
         Term::atom(cached_atom(&B, "ecdsa")),
         Term::atom(cached_atom(&C, "eddsa")),
         Term::atom(cached_atom(&D, "rsa")),
+        Term::atom(cached_atom(&E, "mldsa44")),
+        Term::atom(cached_atom(&F, "mldsa65")),
+        Term::atom(cached_atom(&G, "mldsa87")),
     ]
 }
 

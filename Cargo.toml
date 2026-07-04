@@ -336,6 +336,20 @@ md4 = "0.10"
 # encapsulation for the byte-exact KAT test. OTP source:
 # lib/crypto/c_src/evp.c (EVP_PKEY ML-KEM keygen/encap/decap path).
 ml-kem = { version = "0.3", features = ["getrandom"] }
+# ml-dsa 0.1: RustCrypto pure-Rust FIPS 204 ML-DSA (the post-quantum signature
+# scheme, formerly CRYSTALS-Dilithium) -- the signature sibling of the ml-kem
+# crate already adopted above. Backs crypto:sign/verify(mldsa44|mldsa65|mldsa87)
+# and crypto:generate_key(mldsaNN, []). MATURITY: 0.1.1 is a stable (non-RC,
+# non-pre-release) release on the stable `signature` 3.0 trait crate -- the same
+# maturity bar as the shipped ml-kem 0.3. Like every RustCrypto PQC crate it
+# carries the "not independently audited" note; ML-DSA is security-critical, so a
+# hand-rolled Dilithium would be far worse than this vetted implementation (and
+# worse than an honest notsup). SLH-DSA (slh-dsa: RC-only) and ed448/brainpool
+# (pre-release / WIP-arithmetic crates) stay honest notsup for the #95 C backend.
+# `encode()`/`decode()` emit the raw FIPS 204 key/signature byte encodings that
+# OTP/OpenSSL use on the wire (verified byte-size-exact + cross-verified against
+# OTP in mldsa.rs). OTP source: lib/crypto/c_src/evp.c (EVP_PKEY ML-DSA path).
+ml-dsa = { version = "0.1", features = ["getrandom", "rand_core"] }
 # v0.4 C2 TLS crates (dreamvm-bif-ssl).
 # rustls 0.23 + tokio-rustls 0.26 are the current stable pair.
 # rustls-pemfile 2.x is the companion PEM parser; API-stable with rustls 0.23.

@@ -402,8 +402,10 @@ pubkey_cert:verify_signature/4          (lib/public_key/src/pubkey_cert.erl)
 
 with, per `format_verify_key/1` and `extract_verify_data/2`:
 
-- `Algorithm` = `rsa` | `ecdsa` | `eddsa` (Ed25519; DSS/ed448/ML-DSA out of
-  scope -- see deferred).
+- `Algorithm` = `rsa` | `ecdsa` | `eddsa` (Ed25519) for standard X.509 certs.
+  (ML-DSA `sign`/`verify` is implemented in general -- see the ML-DSA section --
+  but OTP's cert tooling does not emit ML-DSA-signed certs on this path; DSS and
+  ed448 stay deferred.)
 - `DigestType` = the certificate signature digest atom from `pkix_sign_types/1`
   (`sha` | `sha256` | `sha384` | `sha512`).
 - `PlainText` = the encoded TBSCertificate **plaintext DER bytes** (the
@@ -692,6 +694,51 @@ primitives shipped here are its building block; offering and negotiating the
 hybrid kex in DREAM's ssh/ssl is a separate, larger lane (the combiner plus the
 handshake plumbing). OTP source: `lib/crypto/c_src/evp.c` (EVP_PKEY ML-KEM
 keygen / encapsulate / decapsulate path).
+
+### ML-DSA (FIPS 204 post-quantum signature)
+
+`crypto:generate_key(mldsaNN, [])`, `crypto:sign(mldsaNN, _Digest, Msg, Priv)`
+and `crypto:verify(mldsaNN, _Digest, Msg, Sig, Pub)` (arities 4/5 and the
+options forms 5/6) for `mldsa44` / `mldsa65` / `mldsa87`, backed by RustCrypto
+`ml-dsa` 0.1.1 -- the signature sibling of the `ml-kem` crate above. It is a
+stable release on the stable `signature` 3.0 stack: the same maturity bar as
+the shipped ML-KEM. `src/mldsa.rs`.
+
+- Keys/signatures are the raw FIPS 204 encodings OTP emits: the public key
+  `pk`, the **expanded** secret key `sk` (not the 32-byte seed -- OTP puts the
+  expanded form on the wire, as with ML-KEM; `to_expanded`/`from_expanded` are
+  `#[deprecated]` upstream, used deliberately for byte-interop), and the encoded
+  signature. Sizes (bytes), verified against OTP 29.0.1:
+  `mldsa44` 1312/2560/2420, `mldsa65` 1952/4032/3309, `mldsa87` 2592/4896/4627.
+- The `DigestType` argument is **ignored** (pure ML-DSA over the whole message,
+  empty context), matching OTP -- probed live, `none`/`sha256`/`sha512` all
+  produce a cross-verifying pure-ML-DSA signature. Like `eddsa`, a `{digest, H}`
+  Data form is unwrapped to its inner bytes and signed as the message.
+- Signing is the *deterministic* empty-context variant (RustCrypto's `SigningKey`
+  Signer), so it needs no RNG and is reproducible; OTP's signer is hedged.
+  Because ML-DSA signatures are therefore not byte-pinnable across the two
+  implementations, the differential anchor is **cross-verification**: DREAM
+  verifies OTP's real signatures, and DREAM signs under OTP's key and re-verifies
+  against OTP's public key (`tests/mldsa_kat.rs`, real OTP 29.0.1 fixtures).
+- Error semantics: a wrong-length key raises `badarg` (OTP "Couldn't get key");
+  a wrong-length / malformed signature verifies `false` (fail-closed, never a
+  spurious `true`); a non-empty `Options` list raises `badarg` ("Only RSA
+  supports Options"), like `ecdsa`/`eddsa`. `from_expanded` can panic on a
+  structurally-malformed (but correctly-sized) key, so the sign path contains it
+  and surfaces `badarg` rather than crashing the scheduler thread.
+- Advertised in `crypto:supports(public_keys)` (`mldsa44`/`mldsa65`/`mldsa87`).
+
+The rest of the exotic-signature tail stays honest `notsup` for the #95 C
+backend, because no pure-Rust crate clears the ML-DSA maturity bar: **SLH-DSA**
+(`slh-dsa` is RC-only / a pre-release `signature` dep), **ed448**
+(`ed448-goldilocks` is pre-release; `ed448-goldilocks-plus` is an unaudited
+single-maintainer fork), the **brainpool** curves (`bp256`/`bp384` are RC and on
+an incompatible elliptic-curve 0.14 stack, with no `bp512` crate at all), the
+**binary** `sect*`/`c2*` GF(2^m) curves (no mature pure-Rust arithmetic), and
+**DSS/DSA** (legacy; `dsa` 0.7 is stable but deferred). **Ed25519ph** is
+parity-by-absence -- OTP 29's crypto surface exposes no prehashed-EdDSA path
+(`ed25519ph`/`ed448ph` raise `function_clause`), so there is nothing to match.
+OTP source: `lib/crypto/c_src/evp.c` (EVP_PKEY ML-DSA path).
 
 ### Supports audit
 

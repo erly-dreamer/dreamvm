@@ -788,15 +788,14 @@ fn supports_kems_advertises_mlkem_variants() {
     }
 }
 
-/// ML-DSA (`mldsa44`, `mldsa65`, `mldsa87`) and SLH-DSA variants are in OTP
-/// 29.0.1's `public_keys` but are NOT wired in DREAM. DREAM must NOT advertise
-/// them (honest-absent). If they were advertised without an implementation, that
-/// would be a claimed-but-broken lie.
-///
-/// This test verifies the honest-absent contract: mldsa/slh_dsa atoms do NOT
-/// appear in DREAM's `supports(public_keys)`.
+/// ML-DSA (`mldsa44`, `mldsa65`, `mldsa87`) is now genuinely backed by
+/// mldsa.rs (RustCrypto ml-dsa, OTP-cross-verified), so DREAM MUST advertise it.
+/// The SLH-DSA (`slh_dsa_*`) family remains unwired (no crate clears the
+/// maturity bar -- slh-dsa is RC-only), so DREAM must NOT advertise it
+/// (honest-absent). Advertising an unimplemented alg would be a claimed-but-
+/// broken lie; failing to advertise an implemented one is a coverage surprise.
 #[test]
-fn supports_public_keys_does_not_lie_about_mldsa() {
+fn supports_public_keys_mldsa_backed_slhdsa_absent() {
     let tbl = BifTable::new();
     let supports1 = tbl.lookup("crypto", "supports", 1).unwrap();
     let result = unwrap_ok(
@@ -805,12 +804,18 @@ fn supports_public_keys_does_not_lie_about_mldsa() {
     );
     let advertised = collect_atoms(result);
 
+    // ML-DSA is wired: it must be advertised (backed by mldsa.rs).
+    for alg in ["mldsa44", "mldsa65", "mldsa87"] {
+        assert!(
+            advertised.contains(&alg.to_string()),
+            "supports(public_keys) must advertise {alg} \
+             (backed by mldsa.rs, OTP-cross-verified)"
+        );
+    }
+
     // These are present in OTP 29.0.1 but DREAM does not implement them.
     // Advertising without implementation is a lie; they must be absent.
     let absent = [
-        "mldsa44",
-        "mldsa65",
-        "mldsa87",
         "slh_dsa_sha2_128f",
         "slh_dsa_sha2_128s",
         "slh_dsa_sha2_192f",

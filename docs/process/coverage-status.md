@@ -30,14 +30,24 @@ secp256k1 ECDSA/ECDH, RSA-PSS distinct-MGF1, RC4, the OTP-29 legacy block cipher
 (DES/3DES-CFB/Blowfish/RC2/SM4), PBES2 PKCS#8 decrypt, and AES-CBC/CFB/OFB
 unaligned-input parity.
 
+The mainline crypto surface also covers the PQC signature scheme **ML-DSA**
+(FIPS 204: `mldsa44`/`mldsa65`/`mldsa87` via `crypto:generate_key`/`sign`/`verify`,
+backed by the RustCrypto `ml-dsa` crate -- the stable signature sibling of the
+shipped `ml-kem`, cross-verified against real OTP 29.0.1 signatures in
+`tests/mldsa_kat.rs`). ML-DSA is advertised in `crypto:supports(public_keys)`.
+
 The residual honest-`notsup` tail is now bounded to what only a C backend
 (OpenSSL / libpcre2) or an immature/security-risky pure-Rust crate would close --
-brainpool + binary (sect*/c2*) EC curves, the PQC signature algs
-(ML-DSA/ML-KEM/SLH-DSA), ed448/Ed25519ph, and the `re` PCRE2-exotic residue
-(recursion/DEFINE/`\R`/`\X`, `{newline, cr|any}`). None are exercised by standard
-OTP / Elixir / Phoenix code; the C-backend-vs-documented-residual call is an open
-decision (see the backlog). PKCS#12 is parity-by-absence (OTP 29's `public_key`
-exports none). The per-module `## Stdlib BIFs` residuals track separately below.
+brainpool + binary (sect*/c2*) EC curves, the remaining PQC signature alg
+**SLH-DSA** (`slh-dsa` is RC-only, below the stable-release maturity bar),
+ed448 (`ed448-goldilocks` is pre-release), DSS/DSA (legacy; deferred), and the
+`re` PCRE2-exotic residue (recursion/DEFINE/`\R`/`\X`, `{newline, cr|any}`).
+Ed25519ph is parity-by-absence -- OTP 29's crypto surface does not expose a
+prehashed-EdDSA path (`ed25519ph`/`ed448ph` raise `function_clause`). None of the
+residual algs are exercised by standard OTP / Elixir / Phoenix code; the
+C-backend-vs-documented-residual call is an open decision (see the backlog).
+PKCS#12 is parity-by-absence (OTP 29's `public_key` exports none). The per-module
+`## Stdlib BIFs` residuals track separately below.
 
 ## Opcode coverage -- native records LANDED (interp path)
 

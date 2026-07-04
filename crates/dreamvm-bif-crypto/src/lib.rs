@@ -61,6 +61,7 @@ mod hash;
 mod hash_equals;
 mod info;
 mod mac;
+mod mldsa;
 mod mlkem;
 pub mod ocsp;
 mod pbkdf2;
