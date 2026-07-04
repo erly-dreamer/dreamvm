@@ -71,7 +71,7 @@ mod shims_impl {
     use dreamvm_error::NativeOutcome;
     use dreamvm_term::{BifRef, ReprView, Term};
 
-    use crate::frame::{JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
+    use crate::frame::{JITFRAME_DEOPT, JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
     use crate::shims::ShimCtx;
 
     // -----------------------------------------------------------------------
@@ -477,14 +477,38 @@ mod shims_impl {
                 unsafe { x_write(frame, dst, result) };
                 0
             }
-            NativeOutcome::Trap(_) => {
-                // JIT shims cannot carry a TrapFuture through the C ABI.
-                // Trapping BIFs are not reachable through JIT-compiled code
-                // until a JITFRAME_TRAPPED status + future-ptr slot is added
-                // to JitFrame (deferred: no BIF emits Trap from JIT yet).
-                unreachable!(
-                    "shim_bif2: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
-                )
+            NativeOutcome::Trap(future) => {
+                // #208: a JIT'd BIF shim CANNOT carry a `TrapFuture` across the C
+                // ABI, so a trapping BIF must be served by the INTERPRETER, whose
+                // full suspend/resume machinery (`InterpError::Trapped`) parks the
+                // process and resumes it at the post-call IP. Deopt to it: set
+                // `JITFRAME_DEOPT` and return the failure sentinel, which (for a
+                // trapping BIF -- always UNGUARDED, never a guard test) routes to
+                // `deopt_block` and returns `JITFRAME_DEOPT`. `execute_jit`
+                // reinterprets from the saved args; the region is PURE up to this
+                // BIF (the transitive-purity pre-scan), and a `Trap` return means
+                // the BIF's effect has NOT happened yet (it is suspended), so the
+                // interp re-run re-dispatches it and suspends/resumes IDENTICALLY
+                // to a pure-interp run -- exactly the trap semantics #208 requires.
+                //
+                // This path is structurally UNREACHABLE through real `.beam`
+                // bytecode: trapping BIFs (recv/send/accept/pg/io) are emitted as
+                // `call_ext`, never as the `bif`/`gc_bif` opcodes these shims
+                // serve, and the JIT deopts a `call_ext` whose target is a BIF
+                // (not a compiled JIT function). The `compile`-time reject
+                // (`unsupported_name`, `bif_may_trap`) keeps any such op
+                // interpreter-only as the primary guard; this arm is
+                // defense-in-depth so a future misclassification DEGRADES to the
+                // interpreter instead of PANICKING the VM (resilience.md: a
+                // crashing VM is worse than a typed degrade). No effect is lost:
+                // dropping the un-polled future is sound because the interp re-run
+                // rebuilds it.
+                drop(future);
+                // SAFETY: frame is valid.
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("not an HO BIF -- ApplyFunCall is impossible here")
@@ -537,12 +561,19 @@ mod shims_impl {
                 unsafe { x_write(frame, dst, result) };
                 0
             }
-            NativeOutcome::Trap(_) => {
-                // See shim_bif2: JIT trap path not wired until JitFrame gains
-                // a JITFRAME_TRAPPED status + future-ptr slot.
-                unreachable!(
-                    "shim_bif1: BIF returned Trap -- JIT trap path not wired (no BIF uses it yet)"
-                )
+            NativeOutcome::Trap(future) => {
+                // #208: see `shim_bif2` -- a trapping BIF deopts to the
+                // interpreter, whose suspend/resume machinery handles the trap
+                // identically. Structurally unreachable (trap BIFs are `call_ext`,
+                // not `bif`/`gc_bif`), and gated at compile time by
+                // `bif_may_trap`; this is defense-in-depth converting a would-be
+                // panic into a safe degrade.
+                drop(future);
+                // SAFETY: frame is valid.
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
             }
             NativeOutcome::ApplyFunCall { .. } => {
                 unreachable!("not an HO BIF -- ApplyFunCall is impossible here")

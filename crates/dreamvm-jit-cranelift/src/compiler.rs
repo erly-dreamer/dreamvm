@@ -1120,6 +1120,51 @@ fn emit_body(
         yield_block,
     };
 
+    // #207: reduction accounting for a PLAIN ACYCLIC region. The interpreter
+    // charges `StandardCost::cost` against `fcalls` for every instruction it
+    // executes (main dispatch loop), then yields when the budget is spent. A
+    // JIT'd leaf / S3a-inline / S3d-native / S3e-tail region runs to completion
+    // natively and -- absent this charge -- decrements NOTHING, so a process that
+    // routes calls through the JIT under-charges reductions and yields at the
+    // wrong budget (a scheduler-fairness + `process_info(reductions)` divergence
+    // from the interpreter). Charge the region's static cost ONCE at entry: the
+    // entry block runs exactly once per native entry, and `execute_jit` threads
+    // `frame.fcalls` back to the process on the OK/YIELD path (a deopt discards it
+    // and the interp re-run charges its own budget, so no double-charge). Because
+    // `instrs` is the slice FROM the entry label onward (see
+    // `function_instruction_range`), this equals the interpreter's per-instruction
+    // charge EXACTLY for a straight-line region; a branchy region over-charges by
+    // its un-taken arm (>= 0 cost each) -- it can only OVER-charge, never starve,
+    // the same discipline as the S3b `iter_cost`.
+    //
+    // GATED OUT of two shapes that already charge, to avoid double-counting:
+    //   * a SELF-TAIL LOOP (S3b) charges `iter_cost` per backedge iteration;
+    //   * a RECURSION-mode region (`rec.is_some()`) charges per native self/SCC
+    //     call in its burst driver.
+    // A self-tail backedge is a top-level `CallOnly` to this function's own entry
+    // label/arity that is NOT a native-tail target (mirrors the emit-time
+    // detection in `emit_instrs`).
+    let has_self_backedge = instrs.iter().any(|i| {
+        matches!(i, Instruction::CallOnly { label, arity }
+            if label.0 == self_loop.label
+                && *arity == self_loop.arity
+                && !native_map.contains_key(&label.0))
+    });
+    if rec.is_none() && !has_self_backedge {
+        let region_cost: i32 = instrs.iter().map(|i| StandardCost::cost(i) as i32).sum();
+        if region_cost > 0 {
+            // frame.fcalls -= region_cost   (i32 at FCALLS_OFFSET), in the entry
+            // block, before `emit_instrs` terminates it with a jump to the head.
+            let fc = builder
+                .ins()
+                .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+            let fc2 = builder.ins().iadd_imm(fc, i64::from(-region_cost));
+            builder
+                .ins()
+                .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
+        }
+    }
+
     // Emit the head region (inline instance 0, no continuation: a `Return` here
     // returns from the whole native region). `emit_instrs` recursively splices
     // inlinable local callees. `next_inst_id` hands each splice a fresh instance
@@ -4524,6 +4569,11 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         Instruction::GcBif2 { bif, .. } | Instruction::Bif2 { bif, .. } => {
             if bif_table.is_pdict_bif(*bif) {
                 Some("Bif2-pdict")
+            } else if bif_table.bif_may_trap(*bif) {
+                // #208: a trapping BIF must stay interpreter-only -- a JIT shim
+                // cannot suspend/resume the process across the C ABI. Keeps the
+                // region on the interpreter, whose trap machinery handles it.
+                Some("Bif2-trap")
             } else {
                 None
             }
@@ -4531,6 +4581,8 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         Instruction::GcBif1 { bif, .. } | Instruction::Bif1 { bif, .. } => {
             if bif_table.is_pdict_bif(*bif) {
                 Some("Bif1-pdict")
+            } else if bif_table.bif_may_trap(*bif) {
+                Some("Bif1-trap")
             } else {
                 None
             }

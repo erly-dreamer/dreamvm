@@ -373,6 +373,39 @@ impl BifTable {
         self.pdict_bifs.contains(&bif)
     }
 
+    /// Return `true` if `bif` MAY return [`dreamvm_error::NativeOutcome::Trap`]
+    /// -- an async BIF that SUSPENDS the calling process (parking it until a
+    /// future resolves) rather than returning synchronously.
+    ///
+    /// Used by the JIT (`dreamvm-jit-cranelift`) to keep any `bif`/`gc_bif`
+    /// opcode whose BIF can trap INTERPRETER-ONLY (#208): a JIT shim cannot
+    /// carry a `TrapFuture` across the C ABI, and only the interpreter has the
+    /// suspend/resume machinery (`InterpError::Trapped`). Rejecting at compile
+    /// time keeps such a call on the interpreter, where a trap is handled
+    /// identically to any other trapping BIF -- the same discipline the JIT
+    /// applies to the pdict BIFs (`is_pdict_bif`).
+    ///
+    /// CONSERVATIVE by design, and NOT a correctness dependency: trapping BIFs
+    /// (recv/send/accept/pg/io/dist) are emitted by the compiler as `call_ext`,
+    /// never as the guard-context `bif`/`gc_bif` opcodes the JIT lowers, so this
+    /// predicate is a clarity/robustness layer rather than a reachable hazard.
+    /// The JIT's `shim_bif1`/`shim_bif2` additionally DEGRADE a `Trap` return to
+    /// a deopt-to-interpreter (never a panic), so an omission here is safe -- the
+    /// shim backstops it. The set therefore lists only MFAs verified from source
+    /// to trap; add to it freely, but completeness is not required.
+    pub fn bif_may_trap(&self, bif: BifRef) -> bool {
+        let Some(view) = self.entry_view(bif) else {
+            return false;
+        };
+        // Verified trapping BIFs registered in the inventory. `dreamvm_dist`'s
+        // `connect_node/1` enqueues a `ConnectReq` and traps until the daemon
+        // serve loop resolves the dial (`lifecycle.rs`).
+        matches!(
+            (view.module, view.function, view.arity),
+            ("dreamvm_dist", "connect_node", 1)
+        )
+    }
+
     /// Classify `bif` for the small-integer arithmetic / comparison fast path
     /// (A2), or `None` if it has no trivial `Int op Int` inline form.
     ///
@@ -1107,6 +1140,27 @@ mod tests {
         assert!(
             table.is_pdict_bif(bif_ref),
             "is_pdict_bif must return true for erlang:put/2"
+        );
+    }
+
+    #[test]
+    fn bif_may_trap_true_for_connect_node_false_for_arith() {
+        // #208: connect_node/1 traps (enqueues a dial + suspends); erlang:+/2
+        // never traps. The JIT keys its trapping-BIF reject on this predicate.
+        let table = BifTable::new();
+        let connect = table
+            .lookup("dreamvm_dist", "connect_node", 1)
+            .expect("dreamvm_dist:connect_node/1 must be registered");
+        assert!(
+            table.bif_may_trap(connect),
+            "bif_may_trap must be true for the trapping connect_node/1"
+        );
+        let plus = table
+            .lookup("erlang", "+", 2)
+            .expect("erlang:+/2 must be registered");
+        assert!(
+            !table.bif_may_trap(plus),
+            "bif_may_trap must be false for the non-trapping erlang:+/2"
         );
     }
 
