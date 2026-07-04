@@ -250,32 +250,38 @@ found:
    `LeafJitHook::try_call` seam (`dreamvm-interp`) likewise receives only the
    current `module`, `func`, `arity` -- so a compiled body has no runtime channel
    to resolve the callee module, let alone compare its generation.
-3. **Reload never invalidates the JIT cache.** The `LeafJitHook` trait has ONLY
-   `try_call`; the per-thread hook is a `thread_local!` built once from the
-   registered factory (`with_leaf_jit_hook`) and never reset; and the `JitCache`
+3. **Reload never invalidated the JIT cache -- CLOSED (P0 landed).** The `JitCache`
    is keyed by module NAME (`AtomIndex` `Eq`/`Hash` delegate to the atom name,
-   generation-insensitive BY DESIGN -- see the `cache_key` doc). Nothing on the
-   `code:load_binary` / `purge` / `delete` / `on_load` path touches the cache.
-   **This is a PRE-EXISTING latent staleness gap** already affecting (a) the
-   same-module leaf path and (b) the S7 cross-module-callee path
-   (`try_jit_ext_leaf` / `op_call_ext`): a reloaded module's hot leaf keeps
-   executing the stale compiled body. A cross-module native CALLER would be a
-   third, WORSE instance -- it bakes the callee's Cranelift `FuncId` into the
-   caller's machine code, so it cannot even be corrected by re-resolving the
-   module table.
+   generation-insensitive BY DESIGN -- see the `cache_key` doc), and nothing on the
+   `code:load_binary` / `purge` / `delete` / `on_load` path used to touch the cache,
+   so a reloaded module's hot leaf kept executing the STALE compiled body. This was
+   a PRE-EXISTING latent staleness gap affecting (a) the same-module leaf path and
+   (b) the S7 cross-module-callee path (`try_jit_ext_leaf` / `op_call_ext`). It is
+   now fixed by the `code_load_epoch` substrate (P0 below), with a RED-on-main
+   regression test (`crates/dreamvm/tests/jit_reload_invalidation.rs`: warm
+   `hot_reload_target:val/0` to a compiled leaf returning 1, `code:load_binary` a
+   new version returning 2, assert the next call returns 2). A cross-module native
+   CALLER (P1/P2) would still be a WORSE instance -- it bakes the callee's Cranelift
+   `FuncId` into the caller's machine code, so it needs the per-call generation
+   guard, not just cache invalidation.
 
-**What the substrate must provide (prerequisites, in dependency order):**
+**What the substrate provides (P0 landed; P1/P2 remain, in dependency order):**
 
-- **P0 -- close the existing cache-staleness gap first.** A global monotonic
-  `code_load_epoch` (an `AtomicU64`) bumped on EVERY module_table mutation
-  (load_binary / load_file / delete / purge-of-curr / on_load commit + rollback),
-  bumped at the SINGLE choke point the interpreter itself relies on to see new
-  code (`splice_module_table` in-slot AND the scheduler-side
-  `Scheduler::module_table` drain of `loaded_modules`/`deleted_modules` -- note
-  the scheduler side lives in the reserved `dreamvm-sched` crate). The hook clears
-  (or per-module invalidates) its `JitCache` when the epoch it compiled against is
-  stale. This alone is a real correctness fix for same-module + S7 and is the
-  hard, cross-crate, must-audit-every-mutation-site part.
+- **P0 -- cache-staleness gap CLOSED.** A global monotonic `code_load_epoch`
+  (`AtomicU64` in `dreamvm-interp`, `code_load_epoch()` / `bump_code_load_epoch()`)
+  is bumped RELEASE-ordered AFTER the new code is installed at every module_table
+  mutation choke point: the in-slot `splice_module_table` / `desplice_module_table`
+  in `dreamvm-interp` (covering every `code:load_binary` / `load_file` /
+  `ensure_loaded` / autoload / `code:delete` caller, which all funnel through those
+  two low-level helpers) AND the authoritative `ModuleRegistry::register` /
+  `::remove` in `dreamvm-sched` (the slot-end `loaded_modules` / `deleted_modules`
+  drain). The `CraneliftLeafJit` hook snapshots the epoch (`sync_epoch`, called
+  first in `try_call`) and CLEARS its whole `JitCache` -- plus the hotness / deopt
+  counters -- when the global epoch has moved, so a reloaded module recompiles the
+  NEW code on its next call. Whole-cache clear (not per-module) because the global
+  epoch does not name which module changed and code loads are rare. The Acquire/
+  Release pairing guarantees a hook that observes the new epoch also observes the
+  installed new code.
 - **P1 -- per-call generation guard for the native caller.** With a global
   `code_load_epoch` at a stable address, the caller snapshots the epoch at compile
   time and emits, at each `CallExt` site: `if code_load_epoch.load(Acquire) !=
@@ -294,10 +300,16 @@ found:
   (`declare_func_in_func` + shared `frame_ptr`/`ctx_ptr`); the guard is the only
   new codegen.
 
-Until P0 exists and is proven to bump on every code change, `CallExt`/
-`CallExtOnly` MUST stay on deopt. A two-module + reload equivalence/hot-swap test
-belongs in the `dreamvm` integration crate (the JIT crate's constructed-IR /
-`call_function` harness has no `module_table`, so it cannot resolve a `CallExt`).
+P0 has landed (the `code_load_epoch` substrate above, with the RED-on-main
+reload regression test), so cache staleness is closed for the same-module leaf
+and S7 cross-module-callee paths. `CallExt`/`CallExtOnly` LOWERING to a native
+JIT->JIT call MUST still stay on deopt until P1 (the per-`CallExt`-site epoch
+guard) and P2 (cross-module `FuncId` threading) are built -- a native caller
+bakes the callee `FuncId` into its machine code and needs the per-call guard,
+which the whole-cache-clear P0 does not provide. The reload hot-swap test lives
+in the `dreamvm` integration crate (`tests/jit_reload_invalidation.rs`): the JIT
+crate's constructed-IR / `call_function` harness has no `module_table`, so it
+cannot resolve a `CallExt` or drive a real `code:load_binary`.
 
 ### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
 

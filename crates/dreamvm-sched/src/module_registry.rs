@@ -121,6 +121,10 @@ impl ModuleRegistry {
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.dispatch_table).clone();
         map.insert(module.name.clone(), module);
         self.dispatch_table = Arc::new(map);
+        // Authoritative cross-module code change: invalidate any JIT-compiled
+        // leaf keyed by this module NAME (the leaf-JIT cache-reload substrate,
+        // P0). Release-ordered AFTER the `Arc` install above.
+        dreamvm_interp::bump_code_load_epoch();
     }
 
     /// Drop a module from the dispatch table (the mirror of [`Self::register`]).
@@ -157,5 +161,10 @@ impl ModuleRegistry {
         let mut map: HashMap<AtomIndex, Arc<DreamModule>> = (*self.dispatch_table).clone();
         map.remove(module);
         self.dispatch_table = Arc::new(map);
+        // Authoritative cross-module code removal (`code:delete` drain):
+        // invalidate any JIT-compiled leaf keyed by this module NAME (P0).
+        // Release-ordered AFTER the `Arc` install above. Only reached on the
+        // mutating path (the absent-module early return above needs no bump).
+        dreamvm_interp::bump_code_load_epoch();
     }
 }

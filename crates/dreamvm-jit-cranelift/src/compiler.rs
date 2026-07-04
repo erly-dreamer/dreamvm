@@ -246,6 +246,19 @@ impl JitCache {
         self.interpreter_only
             .contains_key(&cache_key(module, name, arity))
     }
+
+    /// Drop every compiled entry and interpreter-only mark.
+    ///
+    /// The leaf-JIT hook calls this when the global `code_load_epoch` has moved
+    /// (a hot code reload happened): the cache is keyed by module NAME, which is
+    /// generation-insensitive, so a stale compiled body would otherwise keep
+    /// running after a reload -- a BEAM-compat violation. Both buckets are wiped:
+    /// a function marked `interpreter_only` under the OLD code (it could not
+    /// compile then) is re-evaluated against the NEW code on its next call.
+    pub fn clear(&mut self) {
+        self.compiled.clear();
+        self.interpreter_only.clear();
+    }
 }
 
 impl Default for JitCache {
@@ -4409,6 +4422,12 @@ pub struct CraneliftLeafJit {
     /// paying the wasted native entry + guard + deopt on every call and just runs
     /// in the interpreter. Sound: the interpreter is always a correct executor.
     deopt_counts: std::cell::RefCell<HashMap<CacheKey, u32>>,
+    /// The global `dreamvm_interp::code_load_epoch` this cache is synced to. When
+    /// the global epoch has moved past it (a hot code reload), the whole cache is
+    /// STALE -- it is keyed by module NAME, which is generation-insensitive -- so
+    /// [`Self::sync_epoch`] drops it before serving a call. See
+    /// `docs/crates/dreamvm-jit-cranelift.md` (P0).
+    epoch: std::cell::Cell<u64>,
 }
 
 /// Calls before a leaf is JIT-compiled (the tiered "compile-on-Nth" threshold).
@@ -4487,7 +4506,36 @@ impl CraneliftLeafJit {
             compiler: std::cell::RefCell::new(compiler),
             call_counts: std::cell::RefCell::new(HashMap::new()),
             deopt_counts: std::cell::RefCell::new(HashMap::new()),
+            epoch: std::cell::Cell::new(dreamvm_interp::code_load_epoch()),
         })
+    }
+
+    /// Drop the whole compiled cache when a code load has landed since it was
+    /// last synced (P0 hot-reload invalidation). A reload REPLACES a module's
+    /// code, but this thread's `JitCache` is keyed by module NAME (the wrapped
+    /// `AtomIndex` `Eq`/`Hash` are generation-insensitive by design), so a stale
+    /// compiled body would keep running -- OTP guarantees the next call runs the
+    /// NEW code, so serving the old one is the BEAM-compat violation this closes.
+    ///
+    /// Whole-cache clear rather than per-module: the GLOBAL epoch does not name
+    /// WHICH module changed, and code loads are rare, so recompiling hot leaves
+    /// after one is cheap insurance against a wrong answer. The hotness / deopt
+    /// counters are reset too so a reloaded function re-warms cleanly and a leaf
+    /// that was `interpreter_only` under the old code is re-evaluated against the
+    /// new. Called at the top of [`Self::try_call`], before any cache borrow, so
+    /// there is no borrow conflict.
+    ///
+    /// The `code_load_epoch` read is Acquire and the bump is Release, so
+    /// observing the new epoch here means the new module_table code is also
+    /// visible: a recompile after the clear compiles the new code, never the old.
+    fn sync_epoch(&self) {
+        let global = dreamvm_interp::code_load_epoch();
+        if self.epoch.get() != global {
+            self.cache.borrow_mut().clear();
+            self.call_counts.borrow_mut().clear();
+            self.deopt_counts.borrow_mut().clear();
+            self.epoch.set(global);
+        }
     }
 }
 
@@ -4531,6 +4579,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         bif_table: &BifTable,
         fcalls: &mut i32,
     ) -> LeafJitOutcome {
+        // Hot-reload invalidation FIRST (before any cache borrow): if a code load
+        // has landed since this cache was synced, drop the whole stale cache so a
+        // reloaded module's next call recompiles the NEW code instead of running
+        // the stale compiled body. See `Self::sync_epoch` (P0).
+        self.sync_epoch();
+
         // Resolve to a compiled code pointer, or a non-`Ran` outcome that leaves
         // the callee to the interpreter. `InterpreterOnly` vs `NotCompiled` is
         // load-bearing: the interpreter caches the former so a hot never-JIT callee

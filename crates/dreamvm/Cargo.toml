@@ -23,10 +23,16 @@ default = ["unsafe-arena"]
 # Forwards to `dreamvm-sched/unsafe-arena` so a flip crate's whole differential
 # runs under the live copying collector.
 unsafe-arena = ["dreamvm-sched/unsafe-arena"]
-# NOTE: no `unsafe-jit` feature here. The VM library (layer 7) must NOT depend
-# on `dreamvm-jit-cranelift` (layer 8); the leaf-JIT factory is wired into the
-# interpreter's `LeafJitHook` seam at the composition root (`dreamvm-cli`, the
-# binary, layer 9) under its own `unsafe-jit` feature. See `dreamvm-cli`.
+# TEST-ONLY leaf-JIT wiring. The VM library (layer 7) must NOT depend on
+# `dreamvm-jit-cranelift` (layer 8) in its RUNTIME graph -- the production factory
+# is wired at the `dreamvm-cli` composition root (layer 9). But the JIT
+# cache-reload-invalidation regression test (`tests/jit_reload_invalidation.rs`)
+# needs both the real cross-module `module_table` (only the full Scheduler + interp
+# has it) AND the real Cranelift hook, so it turns on the JIT via this NON-DEFAULT
+# feature over the `dreamvm-jit-cranelift` DEV-dependency (check-layers exempts
+# dev-deps; the runtime graph is unchanged). Enabling it forwards to the interp
+# `unsafe-jit` seam transitively via the JIT crate's own feature.
+unsafe-jit = ["dreamvm-jit-cranelift/unsafe-jit"]
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
@@ -60,6 +66,12 @@ tokio = { workspace = true }
 [dev-dependencies]
 criterion = { workspace = true }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+# TEST-ONLY (see the `unsafe-jit` feature note above): the leaf-JIT crate, wired
+# into the interpreter seam by `tests/jit_reload_invalidation.rs` when the crate's
+# `unsafe-jit` feature is on. A dev-only edge -- check-layers exempts dev-deps, so
+# the production layer graph (dreamvm L7 must not reach dreamvm-jit-cranelift L8)
+# is unaffected.
+dreamvm-jit-cranelift = { path = "../dreamvm-jit-cranelift" }
 # dreamvm-code-server is now in [dependencies] (needed for Vm::configure_code_path
 # and the CodePath type in the public API). Tests use it via the [dependencies] entry.
 # Chain A #36 OTP-AC kernelProcess probe needs `RegName` from dreamvm-process

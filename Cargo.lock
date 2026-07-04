@@ -1103,6 +1103,7 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-interp",
  "dreamvm-ir",
+ "dreamvm-jit-cranelift",
  "dreamvm-loader",
  "dreamvm-logging",
  "dreamvm-mailbox",

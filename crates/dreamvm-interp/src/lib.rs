@@ -8505,6 +8505,42 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
+/// Global monotonic code-load epoch -- the leaf-JIT cache-invalidation substrate
+/// (P0, `docs/crates/dreamvm-jit-cranelift.md`).
+///
+/// Bumped -- RELEASE-ordered, AFTER the new code is installed -- at EVERY
+/// module_table mutation: the in-slot [`splice_module_table`] /
+/// [`desplice_module_table`] (a same-slot `code:load_binary` / `code:delete`
+/// reload) AND the scheduler-side `ModuleRegistry::register` / `::remove` drain
+/// of `loaded_modules` / `deleted_modules` (in the reserved `dreamvm-sched`
+/// crate, which calls [`bump_code_load_epoch`]).
+///
+/// The leaf-JIT hook snapshots this epoch and clears its `JitCache` when the
+/// global epoch has moved past the snapshot, so a hot leaf never keeps executing
+/// a STALE compiled body across a hot code reload -- OTP guarantees the next call
+/// runs the new code, and the JIT cache is keyed by module NAME (the wrapped
+/// `AtomIndex` `Eq`/`Hash` are generation-insensitive by design), so without this
+/// the stale body would keep running: a silent wrong-answer BEAM-compat forbids.
+///
+/// The Acquire/Release pairing is load-bearing: the bump is RELEASE-ordered and
+/// happens AFTER the module_table `Arc` swap, so a reader that observes the new
+/// epoch (Acquire) is guaranteed to also observe the installed new code -- an
+/// early bump could let a reader deopt-to-old.
+static CODE_LOAD_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read the current code-load epoch (Acquire). See [`CODE_LOAD_EPOCH`].
+pub fn code_load_epoch() -> u64 {
+    CODE_LOAD_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Bump the code-load epoch (Release). MUST be called AFTER the new code is
+/// installed into a module_table so a reader that observes the bumped epoch is
+/// guaranteed to also observe the new code. See [`CODE_LOAD_EPOCH`]. Called at
+/// every module_table mutation site, including the `dreamvm-sched` registry.
+pub fn bump_code_load_epoch() {
+    CODE_LOAD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 /// Splice a freshly-loaded module into a process/ctx `module_table` snapshot
 /// (D1b). The table is an `Arc<HashMap>` shared snapshot; we clone-on-write a
 /// new map with the module added and replace the `Arc`, so the next dispatch
@@ -8520,6 +8556,9 @@ fn splice_module_table(
     };
     map.insert(module.name.clone(), module);
     *table = Some(Arc::new(map));
+    // Code changed in this slot's view: invalidate any JIT-compiled leaf keyed
+    // by this module NAME. Release-ordered AFTER the `Arc` install above.
+    bump_code_load_epoch();
 }
 
 /// Remove `module` from a `ctx.module_table` snapshot (the mirror of
@@ -8538,6 +8577,11 @@ fn desplice_module_table(
     let mut map = (**existing).clone();
     map.remove(module);
     *table = Some(Arc::new(map));
+    // Code removed from this slot's view (`code:delete`): invalidate any
+    // JIT-compiled leaf keyed by this module NAME. Release-ordered AFTER the
+    // `Arc` install above. Only reached on the mutating path (the early returns
+    // above -- `None` table or module absent -- are no-ops that need no bump).
+    bump_code_load_epoch();
 }
 
 /// `code:delete/1` removed `module`'s current code generation: drop it from this
