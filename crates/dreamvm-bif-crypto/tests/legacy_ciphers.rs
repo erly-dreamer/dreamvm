@@ -99,21 +99,111 @@ fn one_time(table: &BifTable, cipher: &str, key: &[u8], iv: &[u8], data: &[u8], 
 /// `rc2_cbc_k5` uses the `rc2_cbc` cipher with a 5-byte key to pin the
 /// effective-key-bits behaviour distinctly from the 16-byte key.
 const VECTORS: &[(&str, &str, &str, &str, &str)] = &[
-    ("des_cbc", "0123456789abcdef", "fedcba9876543210", "54686520717569636b2062726f776e20666f78206a756d70", "20b73ff3c7621e1dd3f7ac8b55170a5cedb5b6487538784b"),
-    ("des_ecb", "0123456789abcdef", "", "54686520717569636b2062726f776e20666f78206a756d70", "a3c6e831ad654880167e47ec24f71d632c1a917234425365"),
-    ("des_cfb", "0123456789abcdef", "fedcba9876543210", "4c6f72656d20697073756d20646f6c6f72207369", "5ea954ca68ab2a4b86dc510a825c8dcee4fbbd1a"),
-    ("des_ede3_cfb", "000102030405060708090a0b0c0d0e0f1011121314151617", "fedcba9876543210", "4c6f72656d20697073756d20646f6c6f72207369", "06c158780b6d05312d9ac5adffc55dff1236327c"),
-    ("blowfish_cbc", "000102030405060708090a0b0c0d0e0f", "fedcba9876543210", "54686520717569636b2062726f776e20666f78206a756d70", "f7341ec7b9afb203698eade655d34156168a039f8a457e57"),
-    ("blowfish_ecb", "000102030405060708090a0b0c0d0e0f", "", "54686520717569636b2062726f776e20666f78206a756d70", "acf3f188c68cd2d4599b78c9ba105bef1e57ce931d441386"),
-    ("blowfish_cfb64", "000102030405060708090a0b0c0d0e0f", "fedcba9876543210", "4c6f72656d20697073756d20646f6c6f72207369", "0d9c3383929662448c82ada2d8b6fd8ec46b4101"),
-    ("blowfish_ofb64", "000102030405060708090a0b0c0d0e0f", "fedcba9876543210", "4c6f72656d20697073756d20646f6c6f72207369", "0d9c338392966244f3831d47515e3b483ba97a03"),
-    ("rc2_cbc", "000102030405060708090a0b0c0d0e0f", "fedcba9876543210", "54686520717569636b2062726f776e20666f78206a756d70", "a67d74772827f851584941ae5d941dfa694650ab238f345d"),
-    ("rc2_cbc_k5", "deadbeef01", "fedcba9876543210", "54686520717569636b2062726f776e20666f78206a756d70", "6783f295650b483ba11f5d903cb7fdfd7f5f47330c2a4c5b"),
-    ("sm4_cbc", "000102030405060708090a0b0c0d0e0f", "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0", "54686520717569636b2062726f776e20666f78206a756d707321203132333435", "fb348abece143a07518c77c40b76f1adc32cad4cd7a5d992273eda008f4d989b"),
-    ("sm4_ecb", "000102030405060708090a0b0c0d0e0f", "", "54686520717569636b2062726f776e20666f78206a756d707321203132333435", "1ea9b64752fdf73f8990f04b8784c34a621decd1c935b432549bb8c3a5de5ab1"),
-    ("sm4_ctr", "000102030405060708090a0b0c0d0e0f", "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0", "4c6f72656d20697073756d20646f6c6f72207369", "bc9f2b75f74d62ca0de99d1ab03b14270a11106e"),
-    ("sm4_cfb", "000102030405060708090a0b0c0d0e0f", "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0", "4c6f72656d20697073756d20646f6c6f72207369", "bc9f2b75f74d62ca0de99d1ab03b142739a427aa"),
-    ("sm4_ofb", "000102030405060708090a0b0c0d0e0f", "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0", "4c6f72656d20697073756d20646f6c6f72207369", "bc9f2b75f74d62ca0de99d1ab03b14278942a236"),
+    (
+        "des_cbc",
+        "0123456789abcdef",
+        "fedcba9876543210",
+        "54686520717569636b2062726f776e20666f78206a756d70",
+        "20b73ff3c7621e1dd3f7ac8b55170a5cedb5b6487538784b",
+    ),
+    (
+        "des_ecb",
+        "0123456789abcdef",
+        "",
+        "54686520717569636b2062726f776e20666f78206a756d70",
+        "a3c6e831ad654880167e47ec24f71d632c1a917234425365",
+    ),
+    (
+        "des_cfb",
+        "0123456789abcdef",
+        "fedcba9876543210",
+        "4c6f72656d20697073756d20646f6c6f72207369",
+        "5ea954ca68ab2a4b86dc510a825c8dcee4fbbd1a",
+    ),
+    (
+        "des_ede3_cfb",
+        "000102030405060708090a0b0c0d0e0f1011121314151617",
+        "fedcba9876543210",
+        "4c6f72656d20697073756d20646f6c6f72207369",
+        "06c158780b6d05312d9ac5adffc55dff1236327c",
+    ),
+    (
+        "blowfish_cbc",
+        "000102030405060708090a0b0c0d0e0f",
+        "fedcba9876543210",
+        "54686520717569636b2062726f776e20666f78206a756d70",
+        "f7341ec7b9afb203698eade655d34156168a039f8a457e57",
+    ),
+    (
+        "blowfish_ecb",
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "54686520717569636b2062726f776e20666f78206a756d70",
+        "acf3f188c68cd2d4599b78c9ba105bef1e57ce931d441386",
+    ),
+    (
+        "blowfish_cfb64",
+        "000102030405060708090a0b0c0d0e0f",
+        "fedcba9876543210",
+        "4c6f72656d20697073756d20646f6c6f72207369",
+        "0d9c3383929662448c82ada2d8b6fd8ec46b4101",
+    ),
+    (
+        "blowfish_ofb64",
+        "000102030405060708090a0b0c0d0e0f",
+        "fedcba9876543210",
+        "4c6f72656d20697073756d20646f6c6f72207369",
+        "0d9c338392966244f3831d47515e3b483ba97a03",
+    ),
+    (
+        "rc2_cbc",
+        "000102030405060708090a0b0c0d0e0f",
+        "fedcba9876543210",
+        "54686520717569636b2062726f776e20666f78206a756d70",
+        "a67d74772827f851584941ae5d941dfa694650ab238f345d",
+    ),
+    (
+        "rc2_cbc_k5",
+        "deadbeef01",
+        "fedcba9876543210",
+        "54686520717569636b2062726f776e20666f78206a756d70",
+        "6783f295650b483ba11f5d903cb7fdfd7f5f47330c2a4c5b",
+    ),
+    (
+        "sm4_cbc",
+        "000102030405060708090a0b0c0d0e0f",
+        "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0",
+        "54686520717569636b2062726f776e20666f78206a756d707321203132333435",
+        "fb348abece143a07518c77c40b76f1adc32cad4cd7a5d992273eda008f4d989b",
+    ),
+    (
+        "sm4_ecb",
+        "000102030405060708090a0b0c0d0e0f",
+        "",
+        "54686520717569636b2062726f776e20666f78206a756d707321203132333435",
+        "1ea9b64752fdf73f8990f04b8784c34a621decd1c935b432549bb8c3a5de5ab1",
+    ),
+    (
+        "sm4_ctr",
+        "000102030405060708090a0b0c0d0e0f",
+        "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0",
+        "4c6f72656d20697073756d20646f6c6f72207369",
+        "bc9f2b75f74d62ca0de99d1ab03b14270a11106e",
+    ),
+    (
+        "sm4_cfb",
+        "000102030405060708090a0b0c0d0e0f",
+        "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0",
+        "4c6f72656d20697073756d20646f6c6f72207369",
+        "bc9f2b75f74d62ca0de99d1ab03b142739a427aa",
+    ),
+    (
+        "sm4_ofb",
+        "000102030405060708090a0b0c0d0e0f",
+        "fffefdfcfbfaf9f8f7f6f5f4f3f2f1f0",
+        "4c6f72656d20697073756d20646f6c6f72207369",
+        "bc9f2b75f74d62ca0de99d1ab03b14278942a236",
+    ),
 ];
 
 /// Map a vector label back to the real OTP cipher atom (the `_k5` suffix is only
@@ -194,8 +284,7 @@ fn cbc_unaligned_input_yields_block_aligned_prefix() {
     let short = one_time(&table, "des_cbc", &key, &iv, b"abc", true);
     assert_eq!(term_bytes(&short), Vec::<u8>::new());
     // 12 bytes = one 8-byte block + 4 -> exactly the first ciphertext block.
-    let full_block =
-        one_time(&table, "des_cbc", &key, &iv, b"abcdefghABCD", true);
+    let full_block = one_time(&table, "des_cbc", &key, &iv, b"abcdefghABCD", true);
     let aligned = one_time(&table, "des_cbc", &key, &iv, b"abcdefgh", true);
     assert_eq!(term_bytes(&full_block), term_bytes(&aligned));
 }
@@ -251,7 +340,8 @@ fn legacy_cipher_streaming_matches_one_shot() {
         &[atom("sm4_cfb"), bin(&key), bin(&iv), atom("true")],
     )
     .expect("init");
-    let part1 = term_bytes(&call(&table, "crypto_update", &[state.clone(), bin(&pt[..5])]).unwrap());
+    let part1 =
+        term_bytes(&call(&table, "crypto_update", &[state.clone(), bin(&pt[..5])]).unwrap());
     let part2 = term_bytes(&call(&table, "crypto_update", &[state, bin(&pt[5..])]).unwrap());
     let mut streamed = part1;
     streamed.extend_from_slice(&part2);
