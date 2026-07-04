@@ -15,6 +15,13 @@
 //! daemon (like the `epmd_visible_node` tests) to prove the standard path still
 //! works.
 //!
+//! A third test (`daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port`)
+//! covers the *inbound* half through the exact primitive the live daemon serve
+//! loop drives -- `detach_acceptor` -> `InboundAcceptor::accept` ->
+//! `reattach_acceptor` -> `register_inbound_peer` -- on a caller-chosen FIXED
+//! port, and routes an inbound `DOP_SEND` into a local mailbox. The other two
+//! tests drive the library `accept_one`, which the daemon never uses.
+//!
 //! # OTP citation
 //!
 //! `lib/kernel/src/net_kernel.erl::start_protos_no_epmd/1` (OTP 23+): when
@@ -23,11 +30,20 @@
 //! and `setup_connection/3` uses the pre-computed `{Ip, ErlDistPort}` pair
 //! rather than resolving the remote node's port via EPMD.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
+use dreamvm_distribution::apply_events_to_table;
 use dreamvm_node::DreamNode;
+use dreamvm_process::{ProcessTable, SpawnOpts};
 use dreamvm_resources::DistInbox;
+use erly_erldist_tokio::{AsyncAdapter, ConnectOptions, DistMessage, connect_at};
+use erly_etf::Term as EtfTerm;
+use erly_symbols::NodeName;
+
+use dreamvm_test_epmd::initiator_identity;
 
 const COOKIE: &str = "erldistportbypass";
 
@@ -192,4 +208,142 @@ async fn epmd_path_not_regressed_without_erl_dist_port() {
 
     assert_eq!(node_a.connection_count(), 1);
     assert_eq!(node_b.connection_count(), 1);
+}
+
+/// The daemon serve-loop inbound path accepts an epmd-less handshake on a FIXED
+/// dist port and routes an inbound message end-to-end, with NO EPMD anywhere.
+///
+/// # Why this is distinct from `two_dream_nodes_connect_without_epmd`
+///
+/// That test drives the library `accept_one` on an OS-ephemeral port. The live
+/// daemon (`dreamvm-cli`'s `run_until_signal`) never calls `accept_one`; it
+/// drives the off-tick primitive -- `detach_acceptor` -> `InboundAcceptor::accept`
+/// -> `reattach_acceptor` -> `register_inbound_peer` -- so a slow (TLS)
+/// handshake completes off the per-tick budget. This test exercises exactly that
+/// primitive chain, on a caller-chosen FIXED port (the real `ERL_DIST_PORT`
+/// convention -- a container binds a known port, not an ephemeral one), and
+/// proves an inbound `DOP_SEND` reaches a local process's mailbox. No `EpmdGuard`
+/// is started: the whole flow must complete with no EPMD process in existence.
+///
+/// # OTP note
+///
+/// `ERL_DIST_PORT` is a DREAM fixed-port, no-EPMD container mode, not a native
+/// OTP 29 env var (OTP 29.0 has no `ERL_DIST_PORT`). OTP's own EPMD-less path is
+/// the pluggable `-epmd_module Mod` (`net_kernel:epmd_module/0`,
+/// `lib/kernel/src/net_kernel.erl:2509`): a custom module supplies
+/// `register_node/3` / `port_please/3` so a node can resolve peer ports from a
+/// convention with no `epmd` daemon. Either way the on-the-wire dist handshake
+/// an inbound peer completes is byte-identical to the EPMD-registered path; only
+/// name/port resolution differs. This test uses `connect_at` (direct dial) as
+/// the independent-implementation initiator.
+#[tokio::test]
+async fn daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port() {
+    // Reserve a concrete free port up front so we bind a FIXED port (not the
+    // OS-ephemeral read-back the sibling test uses).
+    let fixed_port = reserve_free_port();
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+    let local_target = proc_table.spawn(SpawnOpts::default());
+
+    // DREAM hub in ERL_DIST_PORT mode: bind the fixed port, no EPMD registration.
+    // The epmd_addr is a placeholder -- the no-EPMD path never contacts it.
+    let mut node = DreamNode::with_epmd(
+        "dream_hub@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        "127.0.0.1:4369".parse().unwrap(),
+    )
+    .expect("valid node name")
+    .with_visibility(true)
+    .with_erl_dist_port(Some(fixed_port));
+
+    let bound = node
+        .listen(SocketAddr::from(([127, 0, 0, 1], fixed_port)))
+        .await
+        .expect("hub must bind the fixed dist port without EPMD");
+    assert_eq!(
+        bound, fixed_port,
+        "hub must bind exactly the fixed ERL_DIST_PORT, not an ephemeral port"
+    );
+
+    // An erly initiator dials the hub DIRECTLY at the fixed port (connect_at
+    // bypasses EPMD entirely) and sends a message to the local target pid.
+    let target_pid = local_target.clone();
+    let initiator = tokio::spawn(async move {
+        let id = initiator_identity("peer@127.0.0.1");
+        let peer = NodeName::parse("dream_hub@127.0.0.1").unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], fixed_port));
+        let mut conn = connect_at(addr, &id, &peer, COOKIE, &ConnectOptions::default())
+            .await
+            .expect("initiator must handshake directly at the fixed port, no EPMD");
+        conn.send(DistMessage::Send {
+            to: target_pid,
+            message: EtfTerm::Integer(4242),
+            trace_token: None,
+        })
+        .await
+        .expect("initiator SEND must flush");
+        conn
+    });
+
+    // Drive the accept exactly as the daemon serve loop does: detach the
+    // acceptor + listener, run ONE accept on this task (off the tick budget),
+    // reattach, then fold the accepted peer into the pool.
+    let acceptor = node
+        .detach_acceptor()
+        .expect("node is listening, so the acceptor detaches");
+    let (acceptor, accepted) = acceptor.accept().await;
+    node.reattach_acceptor(acceptor);
+    let (peer_node, conn) =
+        accepted.expect("serve-loop accept must complete the epmd-less handshake");
+    assert_eq!(
+        peer_node, "peer@127.0.0.1",
+        "hub must accept exactly the peer"
+    );
+    node.register_inbound_peer(peer_node, conn)
+        .await
+        .expect("fold the accepted peer into the pool");
+    assert_eq!(node.connection_count(), 1, "hub must hold one inbound peer");
+
+    // Route the inbound SEND into the local target's mailbox.
+    let (tx, rx) = DistInbox::new();
+    let start = Instant::now();
+    let mut delivered = false;
+    while start.elapsed() < Duration::from_secs(5) {
+        node.poll_all(&tx).await.expect("poll_all must not error");
+        apply_events_to_table(rx.drain(), &mut proc_table, &atom_table);
+        if !proc_table
+            .get(&local_target)
+            .expect("local target alive")
+            .inbox
+            .message_is_empty()
+        {
+            delivered = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        delivered,
+        "the inbound epmd-less message must be delivered end-to-end via the serve-loop accept path"
+    );
+
+    let _ = initiator
+        .await
+        .expect("initiator task must not panic")
+        .close()
+        .await;
+    node.stop_listening();
+}
+
+/// Reserve an OS-assigned free TCP port, then release it so the caller can bind
+/// it as a fixed port. A tiny TOCTOU window (another process could grab it before
+/// the caller binds), acceptable for a slot-distinct integration test.
+fn reserve_free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .expect("bind ephemeral to reserve a free port")
+        .local_addr()
+        .expect("read reserved local addr")
+        .port()
 }

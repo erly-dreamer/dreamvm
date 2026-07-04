@@ -152,6 +152,35 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
   default); mTLS is the active gate. See "v0.5 C5: TLS distribution transport"
   below.
 
+- **`ERL_DIST_PORT` no-EPMD distribution (both directions) -- DONE.** The OTP
+  `-start_epmd false` + `ERL_DIST_PORT=<fixed port>` container mode
+  (`net_kernel::start_protos_no_epmd/1`, OTP 23+): the node binds a fixed dist
+  port and both dials and accepts peers with no EPMD registration or lookup.
+  OUTBOUND landed first (`DistClient::connect_peer_at` dials
+  `peer_host:ERL_DIST_PORT` directly). INBOUND is the acceptor half: `DistServer::
+  bind_without_epmd` binds the fixed port and returns a `DistListenerHandle::
+  PlainNoEpmd`/`TlsNoEpmd` (holds only the bound socket, never contacts EPMD);
+  `accept` / `accept_with_timeout` on those arms drive the same receiver
+  handshake as an EPMD-registered listener, so `router::route_message` and the
+  per-connection link/monitor tables are transport- and registration-blind. The
+  no-EPMD arms report the listen port via `listen_port()` and a fixed creation
+  `1` (OTP's static `ERL_DIST_PORT` creation -- a fixed-port container is
+  replaced, not restarted in place). The L9 lifecycle owner (`dreamvm-node`
+  `listen`) picks `bind_without_epmd` when `erl_dist_port.is_some()`; the daemon
+  boot path skips the embedded-EPMD bring-up entirely in that mode. Peer-port
+  resolution follows the `ERL_DIST_PORT` convention (every node on the same fixed
+  port, distinct hosts) rather than a `port_please`.
+  **OTP framing (accuracy):** `ERL_DIST_PORT` is a DREAM fixed-port container
+  mode, NOT a native OTP 29 env var -- OTP 29.0 has no `ERL_DIST_PORT` and no
+  `net_kernel::start_protos_no_epmd/1` (the pre-existing citations for both
+  across this crate, `dreamvm-node`, and `dreamvm-config` are wrong -- flagged
+  for a follow-up correction). OTP's sanctioned EPMD-less mechanism is the
+  pluggable `-epmd_module Mod` (`net_kernel:epmd_module/0`,
+  `lib/kernel/src/net_kernel.erl:2509`) supplying `register_node/3` /
+  `port_please/3` so ports resolve from a convention with no `epmd`. The wire
+  handshake is byte-identical either way; only name/port resolution differs, so
+  DREAM's fixed-port mode is an additive extension, not an OTP divergence.
+
 - **Node-side reverse-signal hook on local process exit.** When a local
   process that a remote peer linked to or monitored exits, the peer must be
   told via `DOP_EXIT` / `DOP_MONITOR_P_EXIT`. The connection-level state to

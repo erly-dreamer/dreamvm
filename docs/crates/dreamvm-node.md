@@ -498,6 +498,22 @@ protocol consists of non-reproducible nonces and port assignments.
       unregistered DREAM node leaves the `From` at `nonode@nohost` / 0. Self-skips
       without `epmd`. `dreamvm-process` is NOT touched (encode-time value rewrite;
       see "Added at v0.5 C4c").
+- [x] `ERL_DIST_PORT` no-EPMD mode, both directions: `with_erl_dist_port(Some(p))`
+      makes `listen` pick `DistServer::bind_without_epmd` (fixed-port bind, no EPMD
+      registration) and `connect` dial `peer_host:ERL_DIST_PORT` directly (no
+      `port_please`). The daemon boot path skips the embedded-EPMD bring-up in
+      this mode. Tested in `tests/erl_dist_port_bypass.rs`:
+      `two_dream_nodes_connect_without_epmd` (two nodes handshake with no EPMD
+      anywhere), `daemon_serve_loop_accepts_epmd_less_inbound_on_fixed_port`
+      (the daemon serve-loop accept primitive -- `detach_acceptor` ->
+      `InboundAcceptor::accept` -> `register_inbound_peer` -- accepts an
+      epmd-less inbound handshake on a caller-chosen FIXED port and routes an
+      inbound `DOP_SEND` into a local mailbox), and
+      `epmd_path_not_regressed_without_erl_dist_port` (the standard EPMD path is
+      unchanged). NB: `ERL_DIST_PORT` is a DREAM fixed-port container mode, not a
+      native OTP 29 env var; OTP's own EPMD-less path is the pluggable
+      `-epmd_module` (see `dreamvm-distribution.md`). The wire handshake is
+      identical to the EPMD path, so this is an additive extension.
 - [x] Scope doc at `Status: ready` with release-readiness checklist clean.
 - [x] All workspace gates green (fmt, clippy, build, test, check-layers).
 

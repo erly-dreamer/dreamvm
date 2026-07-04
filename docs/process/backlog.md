@@ -267,7 +267,6 @@ Networking / distribution (OTP 29 esock is default-on; OTP ships ssh) -- `[Netwo
 - **[Network/TLS]** `socket`/`prim_socket`/`net` NIF host: DREAM loads the real `socket.beam`/`prim_socket.beam` whose `nif_*` bodies hit `nif_error(notsup)` (degrading like an esock-disabled OTP build; `gen_tcp`/`gen_udp` with `{inet_backend, socket}` work via shadowing BIFs). Build a real `socket_nif` host for the `socket:*`/`net:*` API directly (`dream_socket_module_diff.rs`).
 - **[SSH]** `:ssh` + `:ssh_sftp` (OTP ships them). Open residual: the ssh reader-starvation blocker (`probe/ssh-handshake-blockers`).
 - **[Network/TLS]** SNI server-side `{sni_fun, F}` callback -- rejected at `ssl:listen` with an honest error today; wire the tokio/rustls boundary into the Erlang fun.
-- **[App/OTP]** `ERL_DIST_PORT` inbound EPMD bypass (`-start_epmd false`; the outbound bypass works) -- wire zero-EPMD inbound operation.
 
 Native records (OTP 29 compiles native records; a module using them breaks in DREAM):
 
