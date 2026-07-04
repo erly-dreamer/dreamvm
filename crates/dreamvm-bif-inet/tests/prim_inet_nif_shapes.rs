@@ -187,3 +187,38 @@ fn socket_module_functions_are_not_registered_intercept_is_prim_socket() {
         "prim_socket:recv/4 must be registered"
     );
 }
+
+/// The native `prim_net` host registers the public `prim_net` API that
+/// `net.erl` calls cross-module, and does NOT creep up to the `net` module
+/// (which stays real bytecode). Mirrors the `prim_socket` boundary test above.
+///
+/// OTP: `lib/kernel/src/net.erl` (Erlang) over `erts/preloaded/src/prim_net.erl`
+/// (the intercepted public API).
+#[test]
+fn prim_net_public_api_registered_intercept_is_prim_net() {
+    let t = BifTable::new();
+    for (func, arity) in [
+        ("gethostname", 0u32),
+        ("getaddrinfo", 2),
+        ("getifaddrs", 1),
+        ("getservbyname", 2),
+        ("getservbyport", 2),
+        ("if_name2index", 1),
+        ("if_index2name", 1),
+        ("if_names", 0),
+    ] {
+        assert!(
+            t.lookup("prim_net", func, arity).is_some(),
+            "prim_net:{func}/{arity} must be registered -- the native net host entry point"
+        );
+    }
+    // The `net` veneer stays real bytecode; the intercept is on prim_net.
+    assert!(
+        t.lookup("net", "getaddrinfo", 1).is_none(),
+        "net:getaddrinfo/1 must NOT be a BIF -- the native intercept is on prim_net"
+    );
+    assert!(
+        t.lookup("net", "gethostname", 0).is_none(),
+        "net:gethostname/0 must NOT be a BIF -- the native intercept is on prim_net"
+    );
+}

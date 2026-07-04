@@ -1,0 +1,1071 @@
+//! Native `prim_net` host -- the modern `net` API backend (ADR 0025).
+//!
+//! ## What this module is
+//!
+//! OTP's modern `net` module is a thin Erlang veneer (`net.erl`) over
+//! `prim_net.erl`, which calls into the `prim_net_nif.c` C NIF (part of
+//! `esock`). OTP 29 ships that NIF enabled by default, so `net:getaddrinfo/1,2`,
+//! `net:gethostname/0`, `net:getifaddrs/0,1`, `net:if_names/0`,
+//! `net:if_name2index/1`, `net:if_index2name/1`, and
+//! `net:getservbyname/1,2` / `net:getservbyport/1,2` must work in DREAM to meet
+//! the v0.7 no-surprises bar.
+//!
+//! Per ADR 0025 DREAM does **not** implement the C `erl_nif` ABI. Instead this
+//! module provides a native Rust host that drives the corresponding POSIX
+//! syscalls directly.
+//!
+//! ## Why intercept the `prim_net` *public* API, not `nif_*`
+//!
+//! `net.erl` calls the `prim_net` public functions (`prim_net:getaddrinfo/2`,
+//! `gethostname/0`, `getifaddrs/1`, ...) **cross-module** (`call_ext`), which is
+//! what DREAM's merged BIF table dispatches. Those public functions then call
+//! `nif_*` **locally** -- and a local call bypasses BIF dispatch. So the public
+//! functions are both what actually fires AND the point where we can substitute
+//! a native body, skipping the preloaded-NIF machinery entirely. This mirrors
+//! `socket_nif.rs` (the `prim_socket` host). One post-processing wrinkle:
+//! `prim_net:getaddrinfo/2` maps the raw NIF's integer `protocol` field to an
+//! atom via `prim_socket:p_get(protocols)`; intercepting the public function
+//! bypasses that, so this host emits the `protocol` atom directly.
+//!
+//! ## Async stance (resilience: no `block_on` on a scheduler thread)
+//!
+//! All of these are fast local syscalls **except** name resolution:
+//! `getaddrinfo(3)` performs DNS and can block for seconds. `getaddrinfo/2`
+//! therefore offloads onto a tokio blocking thread and traps via
+//! [`crate::trap::trap_io`] so a resolving process never occupies a scheduler
+//! slot (the same discipline `inet:gethostbyname` follows). The interface /
+//! service / hostname lookups touch only `/etc/services`, `/etc/hosts`, the
+//! kernel interface table and `uname(2)`-class data, so they run synchronously.
+//!
+//! ## Necessary FFI (ADR 0021)
+//!
+//! No safe Rust wrapper exposes `getaddrinfo`'s full per-socktype enumeration
+//! (`tokio::net::lookup_host` collapses it to one socktype), the `getifaddrs(3)`
+//! interface table with link-layer detail, `getservby*` `/etc/services`
+//! resolution, or the `if_name*` index mapping. This module is
+//! `#[allow(unsafe_code)]`-scoped (module-isolated, audited) for that FFI, the
+//! same pattern `getifaddrs.rs` and `raw_sockopt.rs` use.
+//!
+//! OTP sources: `lib/kernel/src/net.erl`, `erts/preloaded/src/prim_net.erl`,
+//! `erts/emulator/nifs/common/prim_net_nif.c`,
+//! `erts/emulator/nifs/common/socket_util.c` (the sockaddr encoders).
+#![allow(unsafe_code)]
+
+use std::ffi::CString;
+use std::sync::{Mutex, OnceLock};
+
+use dreamvm_error::{Exception, NativeOutcome};
+use dreamvm_term::{ReprView, Term};
+use erly_symbols::Atom;
+
+use crate::trap::trap_io;
+
+// ---------------------------------------------------------------------------
+// Term helpers
+// ---------------------------------------------------------------------------
+
+fn atom(s: &str) -> Term {
+    Term::atom(Atom::from_utf8(s.as_bytes()).expect("valid ASCII atom"))
+}
+
+fn int(n: i64) -> Term {
+    Term::from(n)
+}
+
+fn ok_tuple(inner: Term) -> Term {
+    Term::tuple(vec![atom("ok"), inner])
+}
+
+fn err_atom(reason: &str) -> Term {
+    Term::tuple(vec![atom("error"), atom(reason)])
+}
+
+/// Build an ASCII string as an Erlang char list (`string()`), the shape
+/// `prim_net` returns for hostnames / interface names / service names.
+fn charlist(s: &str) -> Term {
+    s.bytes()
+        .rev()
+        .fold(Term::nil(), |tail, b| Term::cons(int(b as i64), tail))
+}
+
+/// Build a proper Erlang list from a vector of terms.
+fn list_from(items: Vec<Term>) -> Term {
+    items
+        .into_iter()
+        .rev()
+        .fold(Term::nil(), |tail, head| Term::cons(head, tail))
+}
+
+/// Map a POSIX `errno` to the symbolic atom OTP's `esock_make_error_errno`
+/// produces (the lowercase symbolic name). Only the values these calls actually
+/// raise are mapped by name; anything else falls back to `einval`, which is the
+/// value `prim_net_nif.c` uses for its own unmapped-error defaults.
+fn errno_atom(errno: i32) -> Term {
+    let name = match errno {
+        libc::ENODEV => "enodev",
+        libc::ENXIO => "enxio",
+        libc::ENOMEM => "enomem",
+        libc::EAFNOSUPPORT => "eafnosupport",
+        libc::ENOENT => "enoent",
+        _ => "einval",
+    };
+    err_atom(name)
+}
+
+// ---------------------------------------------------------------------------
+// Charlist / argument extraction
+// ---------------------------------------------------------------------------
+
+/// A resolved `getaddrinfo` string argument: a C string, or `None` for the
+/// atom `undefined` (which maps to a NULL `getaddrinfo` argument). `Err(())`
+/// for a shape that is neither a `string()` nor `undefined`, or a string with
+/// an interior NUL -- both `{error, einval}`.
+fn parse_ai_arg(t: &Term) -> Result<Option<CString>, ()> {
+    match t.view() {
+        ReprView::Atom(a) if a.atom().as_str() == "undefined" => Ok(None),
+        ReprView::Nil | ReprView::Cons(_, _) => {
+            let bytes = crate::tcp::collect_list_bytes_pub(t).map_err(|_| ())?;
+            CString::new(bytes).map(Some).map_err(|_| ())
+        }
+        _ => Err(()),
+    }
+}
+
+/// Extract a `string()` argument as a `CString` (interface / service name).
+/// `None` for a non-string shape or an interior NUL.
+fn charlist_cstring(t: &Term) -> Option<CString> {
+    match t.view() {
+        ReprView::Nil | ReprView::Cons(_, _) => {
+            let bytes = crate::tcp::collect_list_bytes_pub(t).ok()?;
+            CString::new(bytes).ok()
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_net:gethostname/0
+// ---------------------------------------------------------------------------
+
+/// `prim_net:gethostname() -> {ok, string()} | {error, Reason}`
+///
+/// Returns the raw OS hostname (unshortened -- unlike `inet:gethostname/0`,
+/// which truncates at the first dot). OTP: `prim_net_nif.c enet_gethostname`
+/// (`gethostname(2)`).
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "gethostname", arity = 0, cost = 5)]
+pub fn bif_pn_gethostname_0() -> Result<Term, Exception> {
+    let mut buf = vec![0u8; 256];
+    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf` and
+    // NUL-terminates when there is room. The buffer outlives the call.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+    if rc != 0 {
+        // SAFETY: reading the thread-local errno is always sound.
+        return Ok(errno_atom(unsafe { *libc::__errno_location() }));
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..nul]).into_owned();
+    Ok(ok_tuple(charlist(&name)))
+}
+
+// ---------------------------------------------------------------------------
+// prim_net:getaddrinfo/2  (traps -- DNS may block)
+// ---------------------------------------------------------------------------
+
+/// One resolved `addrinfo` node, copied out of the C list so no raw pointer
+/// crosses an `await`.
+struct AddrInfoOwned {
+    family: i32,
+    socktype: i32,
+    protocol: i32,
+    addr: SockAddrOwned,
+}
+
+/// A copied-out socket address. `getaddrinfo` only ever yields inet / inet6.
+enum SockAddrOwned {
+    V4 {
+        port: u16,
+        octets: [u8; 4],
+    },
+    V6 {
+        port: u16,
+        segs: [u16; 8],
+        flowinfo: u32,
+        scope_id: u32,
+    },
+    Other,
+}
+
+/// `prim_net:getaddrinfo(Host, Service) -> {ok, [address_info()]} | {error, _}`
+///
+/// `Host` / `Service` are `string() | undefined` (at least one is a string --
+/// `net.erl`'s guard enforces it). Resolves via `getaddrinfo(3)` with NULL
+/// hints, exactly as `prim_net_nif.c enet_getaddrinfo` does, so the per-socktype
+/// enumeration (stream/tcp, dgram/udp, raw/ip, and the sctp entries when a
+/// service is given) matches OTP's output verbatim.
+///
+/// OTP: `prim_net.erl getaddrinfo/2` -> `nif_getaddrinfo/3`.
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "getaddrinfo", arity = 2, cost = 30)]
+pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, Exception> {
+    let host_arg = match parse_ai_arg(&host) {
+        Ok(v) => v,
+        Err(()) => return Ok(NativeOutcome::Return(err_atom("einval"))),
+    };
+    let service_arg = match parse_ai_arg(&service) {
+        Ok(v) => v,
+        Err(()) => return Ok(NativeOutcome::Return(err_atom("einval"))),
+    };
+    // `net.erl` forbids both `undefined`; guard defensively all the same.
+    if host_arg.is_none() && service_arg.is_none() {
+        return Ok(NativeOutcome::Return(err_atom("einval")));
+    }
+
+    match tokio::runtime::Handle::try_current() {
+        // No runtime (escript / synchronous no-runtime mode): resolve inline.
+        // There is no scheduler thread to starve, and returning `badarg` here
+        // would diverge from OTP, which always answers a value.
+        Err(_) => Ok(NativeOutcome::Return(encode_getaddrinfo(
+            getaddrinfo_blocking(host_arg, service_arg),
+        ))),
+        // A runtime is present: offload the blocking resolve onto tokio's
+        // blocking pool and trap so the calling process yields its slot.
+        Ok(_) => trap_io(async move {
+            match tokio::task::spawn_blocking(move || getaddrinfo_blocking(host_arg, service_arg))
+                .await
+            {
+                Ok(res) => encode_getaddrinfo(res),
+                Err(_) => err_atom("einval"),
+            }
+        }),
+    }
+}
+
+/// Drive `getaddrinfo(3)` and copy every node out into owned Rust values.
+/// Returns the raw `EAI_*` code on failure (mapped to an atom by the caller).
+fn getaddrinfo_blocking(
+    host: Option<CString>,
+    service: Option<CString>,
+) -> Result<Vec<AddrInfoOwned>, i32> {
+    let host_ptr = host.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let serv_ptr = service.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
+    let mut res: *mut libc::addrinfo = std::ptr::null_mut();
+    // SAFETY: `host_ptr`/`serv_ptr` are either NULL or valid NUL-terminated C
+    // strings that outlive the call. `getaddrinfo` allocates a list into `res`
+    // which we free with `freeaddrinfo` before returning; no pointer escapes.
+    let rc = unsafe { libc::getaddrinfo(host_ptr, serv_ptr, std::ptr::null(), &mut res) };
+    if rc != 0 {
+        return Err(rc);
+    }
+    let mut out = Vec::new();
+    let mut cur = res;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a non-null node in the list `getaddrinfo` returned,
+        // valid until `freeaddrinfo`. Field reads stay within the node and the
+        // sockaddr it points at (bounded by `ai_addrlen`).
+        let node = unsafe { &*cur };
+        let addr = if node.ai_addr.is_null() {
+            SockAddrOwned::Other
+        } else {
+            unsafe { read_sockaddr(node.ai_addr) }
+        };
+        out.push(AddrInfoOwned {
+            family: node.ai_family,
+            socktype: node.ai_socktype,
+            protocol: node.ai_protocol,
+            addr,
+        });
+        cur = node.ai_next;
+    }
+    // SAFETY: `res` is the head `getaddrinfo` returned and has not been freed.
+    unsafe { libc::freeaddrinfo(res) };
+    Ok(out)
+}
+
+/// Copy an inet / inet6 sockaddr out of a raw pointer. Any other family is
+/// `Other` (never produced by an inet/inet6 `getaddrinfo` query).
+///
+/// # Safety
+/// `sa` must be a valid, non-null sockaddr pointer at least wide enough for its
+/// family-specific struct.
+unsafe fn read_sockaddr(sa: *const libc::sockaddr) -> SockAddrOwned {
+    let family = unsafe { (*sa).sa_family } as i32;
+    match family {
+        libc::AF_INET => {
+            let s = sa as *const libc::sockaddr_in;
+            let sin = unsafe { &*s };
+            SockAddrOwned::V4 {
+                port: u16::from_be(sin.sin_port),
+                octets: sin.sin_addr.s_addr.to_ne_bytes(),
+            }
+        }
+        libc::AF_INET6 => {
+            let s = sa as *const libc::sockaddr_in6;
+            let sin6 = unsafe { &*s };
+            SockAddrOwned::V6 {
+                port: u16::from_be(sin6.sin6_port),
+                segs: segments(sin6.sin6_addr.s6_addr),
+                flowinfo: sin6.sin6_flowinfo,
+                scope_id: sin6.sin6_scope_id,
+            }
+        }
+        _ => SockAddrOwned::Other,
+    }
+}
+
+/// Combine the 16 network-order bytes of an IPv6 address into 8 host-order
+/// u16 segments (big-endian pairs), matching OTP's tuple form.
+fn segments(bytes: [u8; 16]) -> [u16; 8] {
+    let mut segs = [0u16; 8];
+    for (i, seg) in segs.iter_mut().enumerate() {
+        *seg = (u16::from(bytes[2 * i]) << 8) | u16::from(bytes[2 * i + 1]);
+    }
+    segs
+}
+
+/// `esock_encode_domain`: AF_INET -> inet, AF_INET6 -> inet6, else the integer.
+fn family_term(family: i32) -> Term {
+    match family {
+        libc::AF_INET => atom("inet"),
+        libc::AF_INET6 => atom("inet6"),
+        libc::AF_UNSPEC => atom("unspec"),
+        _ => int(family as i64),
+    }
+}
+
+/// `esock_encode_type` (+ the `0 -> any` special case): the getaddrinfo
+/// socktypes DREAM's queries surface, else the integer.
+fn socktype_term(socktype: i32) -> Term {
+    match socktype {
+        0 => atom("any"),
+        libc::SOCK_STREAM => atom("stream"),
+        libc::SOCK_DGRAM => atom("dgram"),
+        libc::SOCK_RAW => atom("raw"),
+        libc::SOCK_SEQPACKET => atom("seqpacket"),
+        libc::SOCK_RDM => atom("rdm"),
+        _ => int(socktype as i64),
+    }
+}
+
+/// `prim_net.erl`'s protocol-number-to-atom mapping (via
+/// `prim_socket:p_get(protocols)`). Only the four protocols an inet/inet6
+/// `getaddrinfo` enumeration yields are named; anything else keeps the integer,
+/// matching OTP's `#{} -> Addr` fallback.
+fn protocol_term(protocol: i32) -> Term {
+    match protocol {
+        0 => atom("ip"),
+        6 => atom("tcp"),
+        17 => atom("udp"),
+        132 => atom("sctp"),
+        _ => int(protocol as i64),
+    }
+}
+
+/// Encode a copied-out sockaddr as the OTP `socket:sockaddr()` map.
+fn encode_addr(addr: &SockAddrOwned) -> Term {
+    match addr {
+        SockAddrOwned::V4 { port, octets } => Term::map_from_pairs(vec![
+            (atom("family"), atom("inet")),
+            (atom("port"), int(*port as i64)),
+            (
+                atom("addr"),
+                Term::tuple(octets.iter().map(|&b| int(b as i64)).collect()),
+            ),
+        ]),
+        SockAddrOwned::V6 {
+            port,
+            segs,
+            flowinfo,
+            scope_id,
+        } => Term::map_from_pairs(vec![
+            (atom("family"), atom("inet6")),
+            (atom("port"), int(*port as i64)),
+            (
+                atom("addr"),
+                Term::tuple(segs.iter().map(|&s| int(s as i64)).collect()),
+            ),
+            (atom("flowinfo"), int(*flowinfo as i64)),
+            (atom("scope_id"), int(*scope_id as i64)),
+        ]),
+        SockAddrOwned::Other => atom("undefined"),
+    }
+}
+
+/// Build the final `{ok, [address_info()]}` / `{error, Reason}` term.
+fn encode_getaddrinfo(res: Result<Vec<AddrInfoOwned>, i32>) -> Term {
+    match res {
+        Ok(infos) => {
+            let entries: Vec<Term> = infos
+                .iter()
+                .map(|ai| {
+                    Term::map_from_pairs(vec![
+                        (atom("family"), family_term(ai.family)),
+                        (atom("socktype"), socktype_term(ai.socktype)),
+                        (atom("protocol"), protocol_term(ai.protocol)),
+                        (atom("addr"), encode_addr(&ai.addr)),
+                    ])
+                })
+                .collect();
+            ok_tuple(list_from(entries))
+        }
+        Err(code) => err_atom(eai_reason(code)),
+    }
+}
+
+/// Map an `EAI_*` return code to the atom `prim_net_nif.c enet_getaddrinfo`
+/// produces (`esock_make_error`).
+fn eai_reason(code: i32) -> &'static str {
+    match code {
+        libc::EAI_AGAIN => "eagain",
+        libc::EAI_BADFLAGS => "ebadflags",
+        libc::EAI_FAIL => "efail",
+        libc::EAI_FAMILY => "efamily",
+        libc::EAI_MEMORY => "emem",
+        libc::EAI_NODATA => "enodata",
+        libc::EAI_NONAME => "enoname",
+        libc::EAI_SERVICE => "eservice",
+        libc::EAI_SOCKTYPE => "esocktype",
+        libc::EAI_SYSTEM => "esystem",
+        _ => "einval",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// prim_net:getservbyname/2, getservbyport/2
+// ---------------------------------------------------------------------------
+
+/// `prim_net:getservbyname(Name, Protocol) -> {ok, PortNumber} | {error, einval}`
+///
+/// `Name` and `Protocol` are `string()`s (`net.erl` `atom_to_list`es the
+/// protocol before calling here); `Protocol == "any"` maps to a NULL protocol.
+/// A miss is `{error, einval}` (OTP's `srv == NULL` branch).
+///
+/// OTP: `prim_net_nif.c enet_getservbyname` (`getservbyname_r(3)`).
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "getservbyname", arity = 2, cost = 5)]
+pub fn bif_pn_getservbyname_2(name: Term, protocol: Term) -> Result<Term, Exception> {
+    let name = match charlist_cstring(&name) {
+        Some(c) => c,
+        None => return Ok(err_atom("einval")),
+    };
+    let proto = match charlist_cstring(&protocol) {
+        Some(c) => c,
+        None => return Ok(err_atom("einval")),
+    };
+    let proto_ptr = if proto.as_bytes() == b"any" {
+        std::ptr::null()
+    } else {
+        proto.as_ptr()
+    };
+    match getservbyname_lookup(name.as_ptr(), proto_ptr) {
+        Some(port) => Ok(ok_tuple(int(port as i64))),
+        None => Ok(err_atom("einval")),
+    }
+}
+
+/// `prim_net:getservbyport(PortNumber, Protocol) -> {ok, Name} | {error, einval}`
+///
+/// `PortNumber` is a host-order integer; the NIF `htons`es it before the
+/// `/etc/services` lookup. `Protocol == "any"` maps to NULL. A miss is
+/// `{error, einval}`.
+///
+/// OTP: `prim_net_nif.c enet_getservbyport` (`getservbyport_r(3)`).
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "getservbyport", arity = 2, cost = 5)]
+pub fn bif_pn_getservbyport_2(port: Term, protocol: Term) -> Result<Term, Exception> {
+    let port = match port.view() {
+        ReprView::Int(n) if (0..=0xFFFF).contains(&n) => n as u16,
+        // Out of u16 range: no service can match. OTP `htons` truncates to 16
+        // bits, but no `/etc/services` entry exists for a truncated port, so
+        // the observable result is the same `{error, einval}`.
+        ReprView::Int(_) => return Ok(err_atom("einval")),
+        _ => return Ok(err_atom("einval")),
+    };
+    let proto = match charlist_cstring(&protocol) {
+        Some(c) => c,
+        None => return Ok(err_atom("einval")),
+    };
+    let proto_ptr = if proto.as_bytes() == b"any" {
+        std::ptr::null()
+    } else {
+        proto.as_ptr()
+    };
+    match getservbyport_lookup(port.to_be() as libc::c_int, proto_ptr) {
+        Some(name) => Ok(ok_tuple(charlist(&name))),
+        None => Ok(err_atom("einval")),
+    }
+}
+
+/// Serializes the non-reentrant `getservbyname` / `getservbyport`, which share
+/// a static `servent` buffer. The lock is held across the read *and* the copy
+/// of the returned fields so a concurrent scheduler thread cannot overwrite the
+/// buffer mid-copy. (glibc ships `getservby*_r`, but the `libc` crate does not
+/// expose them, so the locked non-reentrant form is the safe portable path.)
+fn servent_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// `getservbyname(3)` wrapper: returns the host-order port on a hit.
+///
+/// # Safety
+/// `name`/`proto` are valid NUL-terminated C strings (or NULL for `proto`).
+fn getservbyname_lookup(name: *const libc::c_char, proto: *const libc::c_char) -> Option<u16> {
+    let _guard = servent_lock().lock().expect("servent lock");
+    // SAFETY: `name`/`proto` outlive the call; the lock serializes the shared
+    // static `servent` buffer across threads. `s_port` is read before the guard
+    // drops, so no other thread can clobber it first.
+    let srv = unsafe { libc::getservbyname(name, proto) };
+    if srv.is_null() {
+        return None;
+    }
+    // `s_port` is in network byte order.
+    let port = unsafe { (*srv).s_port };
+    Some(u16::from_be(port as u16))
+}
+
+/// `getservbyport(3)` wrapper: returns the service name on a hit.
+///
+/// # Safety
+/// `proto` is a valid NUL-terminated C string or NULL; `port` is in network
+/// byte order.
+fn getservbyport_lookup(port: libc::c_int, proto: *const libc::c_char) -> Option<String> {
+    let _guard = servent_lock().lock().expect("servent lock");
+    // SAFETY: `proto` outlives the call; the lock serializes the shared static
+    // `servent` buffer. The name is copied into an owned String before the
+    // guard drops, so the static buffer cannot be clobbered mid-copy.
+    let srv = unsafe { libc::getservbyport(port, proto) };
+    if srv.is_null() {
+        return None;
+    }
+    // SAFETY: on a hit `s_name` is a NUL-terminated C string in the static
+    // buffer, valid while the lock is held.
+    let name = unsafe { std::ffi::CStr::from_ptr((*srv).s_name) }
+        .to_string_lossy()
+        .into_owned();
+    Some(name)
+}
+
+// ---------------------------------------------------------------------------
+// prim_net:if_name2index/1, if_index2name/1, if_names/0
+// ---------------------------------------------------------------------------
+
+/// `prim_net:if_name2index(Name) -> {ok, Index} | {error, Reason}`
+///
+/// OTP: `prim_net_nif.c enet_if_name2index` (`if_nametoindex(3)`); a `0` return
+/// maps `errno` to an atom (an unknown interface is `enodev`).
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "if_name2index", arity = 1, cost = 5)]
+pub fn bif_pn_if_name2index_1(name: Term) -> Result<Term, Exception> {
+    let name = match charlist_cstring(&name) {
+        Some(c) => c,
+        None => return Ok(err_atom("einval")),
+    };
+    // SAFETY: `name` is a valid NUL-terminated C string that outlives the call.
+    let idx = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    if idx == 0 {
+        // SAFETY: reading the thread-local errno is always sound.
+        Ok(errno_atom(unsafe { *libc::__errno_location() }))
+    } else {
+        Ok(ok_tuple(int(idx as i64)))
+    }
+}
+
+/// `prim_net:if_index2name(Index) -> {ok, Name} | {error, enxio}`
+///
+/// OTP: `prim_net_nif.c enet_if_index2name` (`if_indextoname(3)`); a NULL
+/// return is `{error, enxio}`.
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "if_index2name", arity = 1, cost = 5)]
+pub fn bif_pn_if_index2name_1(index: Term) -> Result<Term, Exception> {
+    let idx = match index.view() {
+        ReprView::Int(n) if (0..=u32::MAX as i64).contains(&n) => n as u32,
+        _ => return Ok(err_atom("einval")),
+    };
+    let mut buf = vec![0u8; libc::IF_NAMESIZE + 1];
+    // SAFETY: `if_indextoname` writes at most IF_NAMESIZE bytes plus a NUL into
+    // `buf`, returning `buf.as_mut_ptr()` on success or NULL on failure.
+    let ret = unsafe { libc::if_indextoname(idx, buf.as_mut_ptr() as *mut libc::c_char) };
+    if ret.is_null() {
+        return Ok(err_atom("enxio"));
+    }
+    let nul = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = String::from_utf8_lossy(&buf[..nul]).into_owned();
+    Ok(ok_tuple(charlist(&name)))
+}
+
+/// `prim_net:if_names() -> {ok, [{Index, Name}]} | {error, Reason}`
+///
+/// OTP: `prim_net_nif.c enet_if_names` (`if_nameindex(3)`), iterated in list
+/// order until the `{0, NULL}` sentinel.
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "if_names", arity = 0, cost = 10)]
+pub fn bif_pn_if_names_0() -> Result<Term, Exception> {
+    // SAFETY: `if_nameindex` allocates a NUL-sentinel-terminated array which we
+    // free with `if_freenameindex` before returning; no pointer escapes.
+    let head = unsafe { libc::if_nameindex() };
+    if head.is_null() {
+        // SAFETY: reading the thread-local errno is always sound.
+        return Ok(errno_atom(unsafe { *libc::__errno_location() }));
+    }
+    let mut entries = Vec::new();
+    let mut i = 0isize;
+    loop {
+        // SAFETY: `head` points at an array terminated by an entry whose
+        // `if_index == 0` and `if_name == NULL`; we stop at that sentinel.
+        let e = unsafe { &*head.offset(i) };
+        if e.if_index == 0 && e.if_name.is_null() {
+            break;
+        }
+        // SAFETY: a non-sentinel entry's `if_name` is a NUL-terminated C string.
+        let name = unsafe { std::ffi::CStr::from_ptr(e.if_name) }
+            .to_string_lossy()
+            .into_owned();
+        entries.push(Term::tuple(vec![int(e.if_index as i64), charlist(&name)]));
+        i += 1;
+    }
+    // SAFETY: `head` is the array `if_nameindex` returned, not yet freed.
+    unsafe { libc::if_freenameindex(head) };
+    Ok(ok_tuple(list_from(entries)))
+}
+
+// ---------------------------------------------------------------------------
+// prim_net:getifaddrs/1
+// ---------------------------------------------------------------------------
+
+/// `prim_net:getifaddrs(Extra) -> {ok, [ifaddrs()]} | {error, Reason}`
+///
+/// `net.erl` calls this with a `#{}` filter map (the family/flags filtering
+/// runs in `net.erl`'s `do_getifaddrs`, over the raw list we return), so the
+/// `Extra` argument is ignored here (DREAM does not implement Linux network
+/// namespaces / `netns`). Each `getifaddrs(3)` node becomes one map entry --
+/// unlike `inet:getifaddrs/0`, entries are NOT grouped by interface name.
+///
+/// Entry shape (`prim_net_nif.c encode_ifaddrs` / `make_ifaddrs`):
+/// `#{name := string(), flags := [flag()], addr => sockaddr(),
+///    netmask => sockaddr(), broadaddr | dstaddr => sockaddr()}` -- `addr` /
+/// `netmask` / the broadcast-or-dest key are omitted when the kernel supplies
+/// no sockaddr. The sockaddr for an `AF_PACKET` node is the link-layer map
+/// (`family => packet`, `protocol`, `ifindex`, `hatype`, `pkttype`, `addr`).
+///
+/// OTP: `prim_net.erl getifaddrs/1` -> `nif_getifaddrs/1`.
+#[dreamvm_bif_macro::bif(module = "prim_net", name = "getifaddrs", arity = 1, cost = 30)]
+pub fn bif_pn_getifaddrs_1(_extra: Term) -> Result<Term, Exception> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` writes a heap-allocated linked list into `head` and
+    // returns 0 on success; freed via `freeifaddrs` before returning.
+    let rc = unsafe { libc::getifaddrs(&mut head) };
+    if rc != 0 {
+        // SAFETY: reading the thread-local errno is always sound.
+        return Ok(errno_atom(unsafe { *libc::__errno_location() }));
+    }
+
+    let mut entries = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a non-null node from the `getifaddrs` list, valid
+        // until `freeifaddrs`. Field reads stay within the node and the
+        // sockaddr structs it points at.
+        let entry = unsafe { &*cur };
+        entries.push(unsafe { encode_ifaddr_entry(entry) });
+        cur = entry.ifa_next;
+    }
+
+    // SAFETY: `head` is the list `getifaddrs` returned, not yet freed.
+    unsafe { libc::freeifaddrs(head) };
+    Ok(ok_tuple(list_from(entries)))
+}
+
+/// Encode one `getifaddrs(3)` node into the `prim_net` ifaddrs map.
+///
+/// # Safety
+/// `entry` must be a valid `ifaddrs` node whose pointers are live.
+unsafe fn encode_ifaddr_entry(entry: &libc::ifaddrs) -> Term {
+    let name = if entry.ifa_name.is_null() {
+        String::new()
+    } else {
+        // SAFETY: `ifa_name` is a NUL-terminated C string owned by the node.
+        unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    let mut pairs: Vec<(Term, Term)> = Vec::with_capacity(5);
+    pairs.push((atom("name"), charlist(&name)));
+    pairs.push((atom("flags"), encode_ifaddr_flags(entry.ifa_flags)));
+
+    if !entry.ifa_addr.is_null()
+        && let Some(addr) = unsafe { encode_if_sockaddr(entry.ifa_addr) }
+    {
+        pairs.push((atom("addr"), addr));
+    }
+    if !entry.ifa_netmask.is_null()
+        && let Some(mask) = unsafe { encode_if_sockaddr(entry.ifa_netmask) }
+    {
+        pairs.push((atom("netmask"), mask));
+    }
+    // `ifa_ifu` is a union: dstaddr for point-to-point, broadaddr for broadcast
+    // (mutually exclusive -- OTP `encode_ifaddrs` gates on the flag).
+    let flags = entry.ifa_flags as i32;
+    if !entry.ifa_ifu.is_null() {
+        if flags & libc::IFF_POINTOPOINT != 0 {
+            if let Some(dst) = unsafe { encode_if_sockaddr(entry.ifa_ifu) } {
+                pairs.push((atom("dstaddr"), dst));
+            }
+        } else if flags & libc::IFF_BROADCAST != 0
+            && let Some(brd) = unsafe { encode_if_sockaddr(entry.ifa_ifu) }
+        {
+            pairs.push((atom("broadaddr"), brd));
+        }
+    }
+
+    Term::map_from_pairs(pairs)
+}
+
+/// Decode `ifa_flags` into `prim_net`'s flag atom list, in OTP's
+/// `encode_ifaddrs_flags` order. Uses the *real* `IFF_RUNNING` (unlike
+/// `inet:getifaddrs`, which emulates it from `IFF_UP`).
+fn encode_ifaddr_flags(ifa_flags: libc::c_uint) -> Term {
+    let f = ifa_flags as libc::c_int;
+    let mut out = Vec::new();
+    let mut push = |bit: libc::c_int, name: &str| {
+        if f & bit != 0 {
+            out.push(atom(name));
+        }
+    };
+    push(libc::IFF_UP, "up");
+    push(libc::IFF_BROADCAST, "broadcast");
+    push(libc::IFF_DEBUG, "debug");
+    push(libc::IFF_LOOPBACK, "loopback");
+    push(libc::IFF_POINTOPOINT, "pointopoint");
+    push(libc::IFF_NOTRAILERS, "notrailers");
+    push(libc::IFF_RUNNING, "running");
+    push(libc::IFF_NOARP, "noarp");
+    push(libc::IFF_PROMISC, "promisc");
+    push(libc::IFF_MASTER, "master");
+    push(libc::IFF_SLAVE, "slave");
+    push(libc::IFF_MULTICAST, "multicast");
+    push(libc::IFF_PORTSEL, "portsel");
+    push(libc::IFF_AUTOMEDIA, "automedia");
+    push(libc::IFF_DYNAMIC, "dynamic");
+    list_from(out)
+}
+
+/// Encode an interface sockaddr (inet / inet6 / packet) as the `prim_net`
+/// sockaddr map. Returns `None` for a NULL pointer or an `AF_UNSPEC` /
+/// unhandled family (OTP omits the key -- `make_ifaddrs` drops `undefined`).
+///
+/// # Safety
+/// `sa` must be a valid, non-null sockaddr pointer.
+unsafe fn encode_if_sockaddr(sa: *const libc::sockaddr) -> Option<Term> {
+    let family = unsafe { (*sa).sa_family } as i32;
+    match family {
+        libc::AF_INET | libc::AF_INET6 => match unsafe { read_sockaddr(sa) } {
+            SockAddrOwned::Other => None,
+            owned => Some(encode_addr(&owned)),
+        },
+        libc::AF_PACKET => Some(unsafe { encode_packet_sockaddr(sa) }),
+        _ => None,
+    }
+}
+
+/// Encode an `AF_PACKET` (`sockaddr_ll`) link-layer address as OTP's
+/// packet-family sockaddr map (`socket_util.c esock_encode_sockaddr_ll`).
+///
+/// # Safety
+/// `sa` must point at a valid `sockaddr_ll`.
+unsafe fn encode_packet_sockaddr(sa: *const libc::sockaddr) -> Term {
+    let sll = sa as *const libc::sockaddr_ll;
+    let sll = unsafe { &*sll };
+    let halen = sll.sll_halen as usize;
+    let n = halen.min(sll.sll_addr.len());
+    let addr_bin = Term::binary(sll.sll_addr[..n].to_vec());
+    Term::map_from_pairs(vec![
+        (atom("family"), atom("packet")),
+        // `sll_protocol` is network byte order; OTP `ntohs`es it.
+        (atom("protocol"), int(u16::from_be(sll.sll_protocol) as i64)),
+        (atom("ifindex"), int(sll.sll_ifindex as i64)),
+        (atom("hatype"), hatype_term(sll.sll_hatype)),
+        (atom("pkttype"), pkttype_term(sll.sll_pkttype)),
+        (atom("addr"), addr_bin),
+    ])
+}
+
+/// `esock_encode_packet_hatype`: the ARP hardware types OTP names as atoms;
+/// anything else stays an integer.
+fn hatype_term(hatype: u16) -> Term {
+    let name = match hatype {
+        libc::ARPHRD_ETHER => "ether",
+        libc::ARPHRD_LOOPBACK => "loopback",
+        libc::ARPHRD_NETROM => "netrom",
+        libc::ARPHRD_IEEE802 => "ieee802",
+        libc::ARPHRD_DLCI => "dlci",
+        // NB: OTP names `ARPHRD_FRELAY`, which Linux does not define (it has
+        // `ARPHRD_FRAD` under a different name), so OTP leaves it as an integer
+        // on Linux -- we do the same via the fallback below.
+        libc::ARPHRD_IEEE1394 => "ieee1394",
+        libc::ARPHRD_NONE => "none",
+        libc::ARPHRD_VOID => "void",
+        _ => return int(hatype as i64),
+    };
+    atom(name)
+}
+
+/// `esock_encode_packet_pkttype`: the packet types OTP names as atoms; anything
+/// else stays an integer.
+fn pkttype_term(pkttype: u8) -> Term {
+    let name = match pkttype {
+        libc::PACKET_HOST => "host",
+        libc::PACKET_BROADCAST => "broadcast",
+        libc::PACKET_MULTICAST => "multicast",
+        libc::PACKET_OTHERHOST => "otherhost",
+        libc::PACKET_OUTGOING => "outgoing",
+        libc::PACKET_LOOPBACK => "loopback",
+        libc::PACKET_USER => "user",
+        libc::PACKET_KERNEL => "kernel",
+        _ => return int(pkttype as i64),
+    };
+    atom(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn charlist_of(t: &Term) -> Option<String> {
+        crate::tcp::collect_list_bytes_pub(t)
+            .ok()
+            .and_then(|b| String::from_utf8(b).ok())
+    }
+
+    /// `gethostname/0` returns `{ok, Name}` with the OS hostname as a charlist.
+    #[test]
+    fn gethostname_returns_ok_charlist() {
+        let t = bif_pn_gethostname_0_inner().expect("no exception");
+        match t.view() {
+            ReprView::Tuple(e) if e.len() == 2 => {
+                assert_eq!(atom_str(&e[0]).as_deref(), Some("ok"));
+                let name = charlist_of(&e[1]).expect("charlist name");
+                assert!(!name.is_empty(), "hostname should be non-empty");
+                assert!(!name.contains('\0'));
+            }
+            _ => panic!("expected {{ok, Name}}, got {t:?}"),
+        }
+    }
+
+    /// `if_names/0` enumerates interfaces; the loopback `lo` (index 1 on Linux)
+    /// is always present as a `{Index, Name}` pair.
+    #[test]
+    fn if_names_lists_loopback() {
+        let t = bif_pn_if_names_0_inner().expect("no exception");
+        let list = ok_inner(&t).expect("{ok, List}");
+        let pairs = list_pairs(&list);
+        assert!(
+            pairs.iter().any(|(_, n)| n == "lo"),
+            "expected loopback 'lo' in {pairs:?}"
+        );
+    }
+
+    /// `if_name2index` / `if_index2name` round-trip for the loopback interface,
+    /// and an unknown interface name reports `{error, enodev}`.
+    #[test]
+    fn if_name_index_roundtrip_and_unknown() {
+        let idx = bif_pn_if_name2index_1_inner(charlist("lo")).expect("no exception");
+        let i = match ok_inner(&idx).expect("{ok, Idx}").view() {
+            ReprView::Int(n) => n,
+            other => panic!("expected int index, got {other:?}"),
+        };
+        assert!(i >= 1);
+        let name = bif_pn_if_index2name_1_inner(int(i)).expect("no exception");
+        assert_eq!(
+            charlist_of(&ok_inner(&name).expect("{ok, Name}")).as_deref(),
+            Some("lo")
+        );
+
+        let bad = bif_pn_if_name2index_1_inner(charlist("nosuchif0")).expect("no exception");
+        assert!(is_error(&bad, "enodev"), "expected enodev, got {bad:?}");
+    }
+
+    /// `getservbyname` resolves a well-known service; `getservbyport` inverts
+    /// it. A bogus name / port is `{error, einval}`.
+    #[test]
+    fn getservby_name_and_port() {
+        let http =
+            bif_pn_getservbyname_2_inner(charlist("http"), charlist("tcp")).expect("no exception");
+        let http_port = ok_inner(&http).expect("{ok, Port}");
+        assert!(
+            matches!(http_port.view(), ReprView::Int(80)),
+            "http/tcp should be port 80, got {http:?}"
+        );
+
+        let name = bif_pn_getservbyport_2_inner(int(80), charlist("tcp")).expect("no exception");
+        assert_eq!(
+            charlist_of(&ok_inner(&name).expect("{ok, Name}")).as_deref(),
+            Some("http")
+        );
+
+        let bad = bif_pn_getservbyname_2_inner(charlist("nosuchsvc12345"), charlist("tcp"))
+            .expect("no exception");
+        assert!(is_error(&bad, "einval"));
+
+        let bad_port =
+            bif_pn_getservbyport_2_inner(int(64999), charlist("tcp")).expect("no exception");
+        assert!(is_error(&bad_port, "einval"));
+    }
+
+    /// `getifaddrs/1` returns `{ok, [Entry]}` with the loopback interface
+    /// present, carrying the `loopback` flag and an inet `127.0.0.1` addr.
+    #[test]
+    fn getifaddrs_has_loopback_inet() {
+        let t = bif_pn_getifaddrs_1_inner(Term::map_from_pairs(vec![])).expect("no exception");
+        let list = ok_inner(&t).expect("{ok, List}");
+        let entries = list_terms(&list);
+        assert!(!entries.is_empty());
+
+        // Find the inet 'lo' entry (family => inet, name => "lo").
+        let lo_inet = entries.iter().find(|m| {
+            map_get(m, "name").and_then(|n| charlist_of(&n)).as_deref() == Some("lo")
+                && map_get(m, "addr")
+                    .and_then(|a| map_get(&a, "family"))
+                    .and_then(|f| atom_str(&f))
+                    .as_deref()
+                    == Some("inet")
+        });
+        let lo = lo_inet.expect("inet loopback entry present");
+
+        // flags list contains 'loopback'.
+        let flags = map_get(lo, "flags").expect("flags");
+        let flag_atoms: Vec<String> = list_terms(&flags).iter().filter_map(atom_str).collect();
+        assert!(
+            flag_atoms.iter().any(|f| f == "loopback"),
+            "loopback flag expected, got {flag_atoms:?}"
+        );
+
+        // addr => #{family => inet, addr => {127,0,0,1}, ...}
+        let addr = map_get(lo, "addr").expect("addr");
+        let ip = map_get(&addr, "addr").expect("addr tuple");
+        match ip.view() {
+            ReprView::Tuple(o) => {
+                assert_eq!(o.len(), 4);
+                assert!(matches!(o[0].view(), ReprView::Int(127)));
+                assert!(matches!(o[3].view(), ReprView::Int(1)));
+            }
+            other => panic!("expected 4-tuple addr, got {other:?}"),
+        }
+    }
+
+    /// The `getaddrinfo` encode path builds the OTP `address_info()` map shape
+    /// for a synthetic inet stream/tcp result (exercised without a resolver).
+    #[test]
+    fn encode_getaddrinfo_inet_tcp_shape() {
+        let res = Ok(vec![AddrInfoOwned {
+            family: libc::AF_INET,
+            socktype: libc::SOCK_STREAM,
+            protocol: 6,
+            addr: SockAddrOwned::V4 {
+                port: 80,
+                octets: [127, 0, 0, 1],
+            },
+        }]);
+        let t = encode_getaddrinfo(res);
+        let list = ok_inner(&t).expect("{ok, List}");
+        let entries = list_terms(&list);
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert_eq!(
+            atom_str(&map_get(e, "family").unwrap()).as_deref(),
+            Some("inet")
+        );
+        assert_eq!(
+            atom_str(&map_get(e, "socktype").unwrap()).as_deref(),
+            Some("stream")
+        );
+        assert_eq!(
+            atom_str(&map_get(e, "protocol").unwrap()).as_deref(),
+            Some("tcp")
+        );
+        let addr = map_get(e, "addr").unwrap();
+        assert_eq!(
+            atom_str(&map_get(&addr, "family").unwrap()).as_deref(),
+            Some("inet")
+        );
+        assert!(matches!(
+            map_get(&addr, "port").unwrap().view(),
+            ReprView::Int(80)
+        ));
+    }
+
+    /// `getaddrinfo` EAI error codes map to the OTP atoms.
+    #[test]
+    fn getaddrinfo_error_atoms() {
+        assert!(is_error(
+            &encode_getaddrinfo(Err(libc::EAI_NONAME)),
+            "enoname"
+        ));
+        assert!(is_error(
+            &encode_getaddrinfo(Err(libc::EAI_AGAIN)),
+            "eagain"
+        ));
+    }
+
+    // --- test helpers ---
+
+    fn atom_str(t: &Term) -> Option<String> {
+        match t.view() {
+            ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
+            _ => None,
+        }
+    }
+
+    fn ok_inner(t: &Term) -> Option<Term> {
+        match t.view() {
+            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]).as_deref() == Some("ok") => {
+                Some(e[1].clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn is_error(t: &Term, reason: &str) -> bool {
+        match t.view() {
+            ReprView::Tuple(e) if e.len() == 2 && atom_str(&e[0]).as_deref() == Some("error") => {
+                atom_str(&e[1]).as_deref() == Some(reason)
+            }
+            _ => false,
+        }
+    }
+
+    fn map_get(m: &Term, key: &str) -> Option<Term> {
+        match m.view() {
+            ReprView::Map(sm) => sm
+                .iter()
+                .find_map(|(k, v)| (atom_str(k).as_deref() == Some(key)).then(|| v.clone())),
+            ReprView::HamtMap(hm) => hm
+                .iter()
+                .find_map(|(k, v)| (atom_str(k).as_deref() == Some(key)).then(|| v.clone())),
+            _ => None,
+        }
+    }
+
+    fn list_terms(list: &Term) -> Vec<Term> {
+        let mut out = Vec::new();
+        let mut cur = list.clone();
+        while let ReprView::Cons(h, tl) = cur.view() {
+            out.push(h.clone());
+            cur = tl.clone();
+        }
+        out
+    }
+
+    fn list_pairs(list: &Term) -> Vec<(i64, String)> {
+        list_terms(list)
+            .iter()
+            .filter_map(|t| match t.view() {
+                ReprView::Tuple(e) if e.len() == 2 => {
+                    let idx = match e[0].view() {
+                        ReprView::Int(n) => n,
+                        _ => return None,
+                    };
+                    let name = crate::tcp::collect_list_bytes_pub(&e[1])
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())?;
+                    Some((idx, name))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}

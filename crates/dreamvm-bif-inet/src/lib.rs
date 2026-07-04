@@ -76,6 +76,12 @@ mod dispatch;
 // `function_clause`s -- this shadows the Erlang path.
 mod getifaddrs;
 mod http_parser;
+// Native `prim_net` host: the modern `net` API backend (ADR 0025). Intercepts
+// the `prim_net` public API (called cross-module from `net.erl`) so
+// `net:getaddrinfo/gethostname/getifaddrs/if_*/getservby*` work natively over
+// POSIX syscalls, without the C `erl_nif` ABI. Module-scoped
+// `#[allow(unsafe_code)]` for the required FFI (ADR 0021).
+mod net_nif;
 // `{raw, Protocol, OptNum, ValBin}` setsockopt/getsockopt pass-through. The
 // single unsafe module in this crate; see its doc comment and Cargo.toml for
 // the rationale and the `#[allow(unsafe_code)]` scope.

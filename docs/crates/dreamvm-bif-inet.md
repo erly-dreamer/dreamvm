@@ -852,6 +852,91 @@ DREAM's `gen_tcp:*` / `gen_udp:*` BIFs shadow the whole module, so the
 inet path (byte-identical to OTP). OTP source: `lib/kernel/src/socket.erl`,
 `erts/preloaded/src/prim_socket.erl` (the public API + `nif_*` stubs).
 
+## The modern `net` module (`net` / `prim_net`) -- native host (v0.7)
+
+OTP 29's `esock` also ships the `net` module -- the protocol-independent
+name / interface / service resolution surface (distinct from `inet`'s
+`gethostbyname` path), a thin `net.erl` veneer over `prim_net.erl` and the
+`prim_net_nif.c` C NIF. Enabled by default, so `net:*` must work in DREAM to meet
+the v0.7 no-surprises bar. Per ADR 0025 DREAM does not implement the C `erl_nif`
+ABI; `net_nif.rs` provides a native Rust host over the corresponding POSIX
+syscalls, intercepting the `prim_net` **public** API (the cross-module
+`call_ext` targets from `net.erl`; the local `nif_*` calls bypass BIF dispatch --
+the same wrinkle as the `prim_socket` and `inet:gethostbyname_tm` intercepts).
+
+### Implemented surface (byte-verified against OTP 29.0.1)
+
+All entry points register `prim_net:*` BIFs; `net.erl` drives the veneer (arg
+normalisation, the `getifaddrs` filter, the Windows fallbacks). Verified with
+`dreamvm-cli/tests/dream_net_module_diff.rs`, which runs the whole surface on
+both DREAM and OTP 29.0.1 on the same host and byte-compares (see the map-order
+note below).
+
+- `net:gethostname/0` -> `{ok, string()}` -- the raw (unshortened) OS hostname
+  via `gethostname(2)`. (`inet:gethostname/0` truncates at the first dot; this
+  one does not, matching `prim_net`.)
+- `net:getaddrinfo/1,2` -> `{ok, [address_info()]} | {error, Reason}` --
+  `getaddrinfo(3)` with **NULL hints**, exactly as `enet_getaddrinfo`, so the
+  full per-socktype enumeration (`stream/tcp`, `dgram/udp`, `raw/ip`, and the
+  `sctp` `stream`/`seqpacket` entries when a service is supplied) matches OTP
+  verbatim, inet6-then-inet order and all. Each `address_info()` is
+  `#{family, socktype, protocol, addr}`; `protocol` is emitted as the atom
+  (`tcp`/`udp`/`sctp`/`ip`) directly -- `prim_net.erl` maps the NIF's integer via
+  `prim_socket:p_get(protocols)`, which intercepting the public function
+  bypasses. `EAI_*` codes map to OTP's error atoms (`enoname`, `eagain`,
+  `esystem`, ...; default `einval`). **Traps**: `getaddrinfo` performs DNS and
+  can block, so it offloads onto a tokio blocking thread via `trap_io`; a
+  no-runtime (escript) caller resolves inline (no scheduler to starve).
+- `net:getifaddrs/0,1` -> `{ok, [ifaddrs()]}` -- one map per `getifaddrs(3)`
+  node (NOT grouped by name, unlike `inet:getifaddrs/0`):
+  `#{name, flags, addr => sockaddr(), netmask => sockaddr(),
+     broadaddr | dstaddr => sockaddr()}`, keys omitted when the kernel supplies
+  no sockaddr (OTP `make_ifaddrs` drops `undefined`). `flags` uses the *real*
+  `IFF_RUNNING` (not the `IFF_UP` emulation `inet:getifaddrs` uses), in OTP's
+  `encode_ifaddrs_flags` order. An `AF_PACKET` node encodes the link-layer map
+  (`family => packet`, `protocol`, `ifindex`, `hatype`, `pkttype`, `addr` binary)
+  per `socket_util.c esock_encode_sockaddr_ll` (`hatype`/`pkttype` named for the
+  types OTP names on Linux, integer otherwise). The `net:getifaddrs/1` family /
+  flags filtering runs in `net.erl` over the raw list we return; `Extra`'s
+  `netns` is ignored (no Linux netns support -- no DREAM consumer needs it).
+- `net:if_names/0` -> `{ok, [{Index, Name}]}` via `if_nameindex(3)`;
+  `net:if_name2index/1` via `if_nametoindex(3)` (an unknown name is
+  `{error, enodev}` from `errno`); `net:if_index2name/1` via `if_indextoname(3)`
+  (a miss is `{error, enxio}`).
+- `net:getservbyname/1,2` / `net:getservbyport/1,2` -> `{ok, PortNumber}` /
+  `{ok, Name}` via `getservbyname(3)` / `getservbyport(3)` (`/etc/services`);
+  `Protocol == any` maps to a NULL protocol; a miss is `{error, einval}`. The
+  non-reentrant calls are serialised under a module `Mutex` (glibc ships the
+  `_r` forms but the `libc` crate does not expose them) so concurrent scheduler
+  threads cannot race the shared static `servent` buffer.
+
+The intercept stops at `prim_net`; the `net` module stays real bytecode
+(guarded by `prim_inet_nif_shapes.rs`).
+
+**Necessary FFI (ADR 0021).** `net_nif.rs` carries a module-scoped
+`#[allow(unsafe_code)]` for the `getaddrinfo` / `getifaddrs` / `getservby*` /
+`if_name*` / `gethostname` syscalls -- no safe Rust wrapper exposes their full
+result shape (`tokio::net::lookup_host` collapses the per-socktype enumeration;
+socket2 / rustix expose only typed socket options, not the interface / service
+tables). Same audited, module-isolated pattern as `getifaddrs.rs` and
+`raw_sockopt.rs`.
+
+**Map key print-order (orthogonal term-printer gap, NOT in this crate).** DREAM's
+`~p` prints small-map keys in term-sorted order; OTP prints them in its internal
+flatmap order (e.g. a `sockaddr` map is `#{port,addr,family}` in OTP but
+`#{addr,family,port}` in DREAM). The maps are semantically equal; the difference
+is a pre-existing, systemic divergence in the shared `dreamvm-term` / `io`
+printer, exposed for the first time by `net`'s map-returning surface. It is out
+of `dreamvm-bif-inet`'s scope to fix; the differential test normalises map key
+order (recursively) before comparing so it validates the `net` surface (keys,
+values, list order/content) without tripping over the printer. **Flagged for the
+term/io layer** -- any user who `~p`-prints a map whose OTP flatmap order is not
+term-sorted sees a (cosmetic) key-order surprise.
+
+OTP source: `lib/kernel/src/net.erl`, `erts/preloaded/src/prim_net.erl`,
+`erts/emulator/nifs/common/prim_net_nif.c`,
+`erts/emulator/nifs/common/socket_util.c`.
+
 ## Out of scope
 
 ### Out of domain
