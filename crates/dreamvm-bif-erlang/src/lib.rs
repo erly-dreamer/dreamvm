@@ -96,10 +96,11 @@ pub use dispatch::{BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBif
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;
 pub use lifecycle::{
-    ConnectReq, HaltAction, NetKernelStartReq, NodeFlagChange, clear_connect_pending,
-    drain_connect_requests, drain_disconnect_requests, drain_net_kernel_start_requests,
-    drain_node_flag_changes, get_default_cookie, parse_halt_options, parse_halt_status,
-    request_net_kernel_start, update_node_pool,
+    ConnectReq, ConnectedPeers, HaltAction, NetKernelStartReq, NodeFlagChange,
+    clear_connect_pending, connected_peers_snapshot, drain_connect_requests,
+    drain_disconnect_requests, drain_net_kernel_start_requests, drain_node_flag_changes,
+    get_default_cookie, parse_halt_options, parse_halt_status, request_net_kernel_start,
+    update_node_pool,
 };
 // The process-aware BIF registration types live in `dreamvm-process` (shared
 // with `dreamvm-bif-ssl`, which cannot depend on this crate). Re-exported here

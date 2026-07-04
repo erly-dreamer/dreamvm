@@ -206,22 +206,48 @@ impl Scheduler {
         out
     }
 
-    /// `d` -- distribution info. OTP `break.c`/`dist.c::distribution_info`:
-    /// prints `=node:<sysname>`, then `=no_distribution` when the node is not
-    /// alive (`nonode@nohost`), else one entry per connected dist node.
+    /// `d` -- distribution info. OTP `dist.c::distribution_info`: prints
+    /// `=node:<sysname>`, then `=no_distribution` when the node is not alive
+    /// (`nonode@nohost`), else one `info_dist_entry` block per connected dist
+    /// node -- `=visible_node:<chan>` / `=hidden_node:<chan>` followed by
+    /// `Name: <sysname>` (`dist.c:4871`).
     ///
-    /// DREAM-native limitation: the connected-node / dist-entry table is owned
-    /// by the node task in the daemon loop (`DreamNode`), not by the scheduler
-    /// this seam reaches, so the connected-node enumeration is not rendered
-    /// here. The load-bearing parts -- the local node's sysname and the
-    /// distributed-vs-not verdict -- are faithful, which is the common
-    /// interactive case (`dream erl` / `iex` run `nonode@nohost`).
+    /// DREAM reads the connected-peer set from the daemon-pushed pool mirror in
+    /// `dreamvm-bif-erlang` (`connected_peers_snapshot`) -- the SAME store
+    /// `erlang:nodes/{0,1,2}` read from, so the `d` dump and `nodes/0` never
+    /// diverge. The scheduler thread cannot reach the daemon-owned `DreamNode`
+    /// directly (`dreamvm-node` is a higher layer, ADR 0014), but the daemon
+    /// already mirrors its connected-node table into that layer-6 store after
+    /// every `poll_all`, and `dreamvm-sched` depends on layer 6 -- so the read
+    /// is layer-clean and needs no round-trip back to the daemon.
+    ///
+    /// DREAM-native numbers: OTP's channel number after `=visible_node:` is the
+    /// dist entry's internal atom-table index (`dist_entry_channel_no`,
+    /// `erl_node_container_utils.h:109`) -- an ERTS-internal id with no
+    /// cross-implementation meaning. DREAM emits the per-peer `connection_id`
+    /// there instead (its own channel analogue, and the more meaningful number).
+    /// OTP's `Controller` pid, the referred-node refc dump
+    /// (`erts_print_node_info`), and the per-entry monitor / link lists have no
+    /// DREAM pool-store analogue, so they are omitted rather than fabricated --
+    /// the same posture as the `D` (ETS) and `o` (port) renderers. DREAM's pool
+    /// tracks only established peers, so the `=pending` / `=not_connected`
+    /// transient dist-entry states OTP can show do not arise here.
     fn render_break_distribution(&self) -> String {
         let node = self.table.local_node();
         let mut out = String::new();
         let _ = writeln!(out, "=node:{node}");
         if node.as_str() == "nonode@nohost" {
             let _ = writeln!(out, "=no_distribution");
+            return out;
+        }
+        let peers = dreamvm_bif_erlang::connected_peers_snapshot();
+        for (name, conn_id) in &peers.visible {
+            let _ = writeln!(out, "=visible_node:{conn_id}");
+            let _ = writeln!(out, "Name: {name}");
+        }
+        for (name, conn_id) in &peers.hidden {
+            let _ = writeln!(out, "=hidden_node:{conn_id}");
+            let _ = writeln!(out, "Name: {name}");
         }
         out
     }
@@ -403,6 +429,55 @@ mod tests {
             out.contains("=no_distribution"),
             "non-distributed node must report =no_distribution:\n{out}"
         );
+    }
+
+    /// `d` -- distribution, connected peers. A distributed node (non-`nonode`
+    /// local name) with peers in the pool renders one `info_dist_entry`-shaped
+    /// block per peer: `=visible_node:<conn_id>` / `=hidden_node:<conn_id>`
+    /// followed by `Name: <peer>`, matching `dist.c::distribution_info`. The
+    /// peer set is read from the same `dreamvm-bif-erlang` pool store `nodes/0`
+    /// uses, so this proves the layer-clean read hatch is wired end to end.
+    #[test]
+    fn distribution_renders_connected_peer_entries() {
+        // Seed the daemon-pushed pool mirror: one visible peer, one hidden.
+        dreamvm_bif_erlang::update_node_pool(
+            vec![("visible@host".to_owned(), 7)],
+            vec![("hidden@host".to_owned(), 42)],
+        );
+        let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some("dream@host"));
+        let out = sched.render_break_info(BreakInfoKind::Distribution);
+
+        // Local node line, and NOT the non-distributed verdict.
+        assert!(
+            out.contains("=node:dream@host"),
+            "missing distributed local node line:\n{out}"
+        );
+        assert!(
+            !out.contains("=no_distribution"),
+            "a distributed node must not report =no_distribution:\n{out}"
+        );
+        // Visible peer block: OTP marker + connection_id (the DREAM channel
+        // analogue) + the Name line.
+        assert!(
+            out.contains("=visible_node:7"),
+            "missing visible-node block with connection_id:\n{out}"
+        );
+        assert!(
+            out.contains("Name: visible@host"),
+            "visible-node block must carry the peer Name:\n{out}"
+        );
+        // Hidden peer block.
+        assert!(
+            out.contains("=hidden_node:42"),
+            "missing hidden-node block with connection_id:\n{out}"
+        );
+        assert!(
+            out.contains("Name: hidden@host"),
+            "hidden-node block must carry the peer Name:\n{out}"
+        );
+
+        // Clean up the process-global pool so it does not leak into other tests.
+        dreamvm_bif_erlang::update_node_pool(vec![], vec![]);
     }
 
     /// `D` -- ETS tables. A fresh node may have boot tables; the renderer must

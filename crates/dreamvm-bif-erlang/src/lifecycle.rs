@@ -236,6 +236,40 @@ pub(crate) fn read_hidden_peers_with_ids_bif() -> Vec<(String, u64)> {
         .unwrap_or_default()
 }
 
+/// A connected-peer snapshot for the ERTS break-menu `d` (distribution) dump.
+///
+/// The visible / hidden peer split each host currently holds, with per-peer
+/// `connection_id`s, exactly as the daemon last pushed via [`update_node_pool`]
+/// -- the same store `erlang:nodes/{0,1,2}` read from, so the two never diverge.
+#[derive(Debug, Default, Clone)]
+pub struct ConnectedPeers {
+    /// Peers that negotiated `DFLAG_PUBLISHED` (the `nodes/0` set). Each entry
+    /// is `(node_name, connection_id)`.
+    pub visible: Vec<(String, u64)>,
+    /// Peers that did NOT negotiate `DFLAG_PUBLISHED` (hidden nodes). Each entry
+    /// is `(node_name, connection_id)`.
+    pub hidden: Vec<(String, u64)>,
+}
+
+/// Snapshot the connected-peer pool for the break-menu distribution render.
+///
+/// This is the layer-clean read hatch the scheduler's break-info renderer uses
+/// for the `d` key: the connected-node / dist-entry table is owned by the
+/// daemon-loop `DreamNode` (`dreamvm-node`, a higher layer the scheduler thread
+/// cannot depend on under ADR 0014 / the layer DAG), but the daemon already
+/// MIRRORS it into this process-global pool store after every `poll_all` cycle
+/// so `erlang:nodes/{0,1,2}` can answer BEAM-side. `dreamvm_sched` (layer 7)
+/// already depends on this crate (layer 6), so it reads the mirror here rather
+/// than routing a redundant query back to the daemon -- and it is single-sourced
+/// with `nodes/0` by construction. On a non-distributed / escript VM the pool is
+/// empty, so both vectors are empty.
+pub fn connected_peers_snapshot() -> ConnectedPeers {
+    ConnectedPeers {
+        visible: read_visible_peers_with_ids_bif(),
+        hidden: read_hidden_peers_with_ids_bif(),
+    }
+}
+
 /// Return the local node as a `Term::atom`.
 ///
 /// Returns the live node atom when one has been seeded (distributed node);
