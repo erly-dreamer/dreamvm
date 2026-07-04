@@ -22,6 +22,11 @@
 //!   - a fun returning `{valid, S}` for the `valid_peer` event -> ACCEPT;
 //!   - a fun returning `{fail, Reason}` -> REJECT (aborts the handshake).
 //!
+//! Also covers the OLD-STYLE bare arity-1 `{verify_fun, F}` OTP wraps via
+//! `ssl_config:convert_verify_fun/0` (`fun([{bad_cert, Reason}]) -> boolean()`):
+//!   - `true` -> override the rejection -> ACCEPT;
+//!   - `false` -> confirm the rejection -> REJECT.
+//!
 //! Skips when the pinned `erlc` is absent (matches the repo's erlc-gated tests).
 
 use std::path::{Path, PathBuf};
@@ -32,7 +37,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_bif_ssl::drive_verify_fun_over_chain;
+use dreamvm_bif_ssl::{drive_bare_verify_fun_over_chain, drive_verify_fun_over_chain};
 use dreamvm_ir::{AtomLowerer, DreamModule, lower};
 use dreamvm_sched::{RunResult, Scheduler};
 use erly_etf::Term as EtfTerm;
@@ -48,10 +53,16 @@ use erly_symbols::Atom;
 ///   aborts.
 /// - `record_state_fun/0`: threads a counter through `UserState`, proving the
 ///   fun ran and its returned state is carried back.
+/// - `old_accept_fun/0` / `old_reject_fun/0`: the OLD-STYLE bare arity-1
+///   `fun([Reason]) -> boolean()` OTP wraps via `convert_verify_fun/0`. They
+///   match `[{bad_cert, _}]` and return `true` (override -> accept) / `false`
+///   (confirm -> reject), proving the arity-1 arg shape + boolean return reach
+///   the VM on the `{bad_cert,_}` arm.
 const PROBE_SRC: &str = "\
 -module(verify_probe).
 -export([strict_accept_fun/0, reject_fun/0, record_state_fun/0,
-         deep_accept_fun/0, arity4_accept_fun/0]).
+         deep_accept_fun/0, arity4_accept_fun/0,
+         old_accept_fun/0, old_reject_fun/0]).
 strict_accept_fun() ->
     fun({'OTPCertificate', _Tbs, _SigAlg, _Sig}, valid_peer, S) -> {valid, S};
        (_Cert, Event, _S) -> {fail, {unexpected_event, Event}}
@@ -84,6 +95,13 @@ arity4_accept_fun() ->
             end;
        (_Cert, _Der, Event, _S) -> {fail, {unexpected_event, Event}}
     end.
+%% Old-style bare arity-1 verify_fun: OTP's convert_verify_fun/0 calls it as
+%% OldFun([{bad_cert, Reason}]) on a rejected cert and maps true -> accept
+%% (override), false -> {fail, Reason}. It is NOT called on a valid chain.
+old_accept_fun() ->
+    fun([{bad_cert, _Reason}]) -> true end.
+old_reject_fun() ->
+    fun([{bad_cert, _Reason}]) -> false end.
 ";
 
 fn erlc_path() -> Option<PathBuf> {
@@ -199,6 +217,8 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
     let record_fun = fetch_fun(&mut sched, &handle, "record_state_fun").await;
     let deep_fun = fetch_fun(&mut sched, &handle, "deep_accept_fun").await;
     let arity4_fun = fetch_fun(&mut sched, &handle, "arity4_accept_fun").await;
+    let old_accept_fun = fetch_fun(&mut sched, &handle, "old_accept_fun").await;
+    let old_reject_fun = fetch_fun(&mut sched, &handle, "old_reject_fun").await;
 
     // Move the scheduler into a background pump so the BLOCKING verify path (on
     // the test task's worker) can be fulfilled by the scheduler on another
@@ -305,6 +325,37 @@ async fn verify_fun_runs_on_the_vm_per_cert_and_fail_aborts() {
         arity4_res.is_ok(),
         "arity4_accept_fun must ACCEPT (proving arg 2 is the raw DER binary + \
          the deep OtpCert, on a 4-arity fun): {arity4_res:?}"
+    );
+
+    // 6) OLD-STYLE bare arity-1 fun over a REJECTED chain: OTP's
+    //    convert_verify_fun/0 calls it as OldFun([{bad_cert, Reason}]). A `true`
+    //    return OVERRIDES the rejection -> ACCEPT; a `false` return CONFIRMS it
+    //    -> REJECT. Proves the arity-1 arg shape (a `[{bad_cert,_}]` list) + the
+    //    boolean return reach the VM and control the verdict.
+    let peer6 = cert_der("leaf.test");
+    let h6 = handle.clone();
+    let old_accept_res = tokio::spawn(async move {
+        drive_bare_verify_fun_over_chain(&h6, old_accept_fun, &peer6, &[], Err("unknown_ca"))
+    })
+    .await
+    .expect("join old_accept task");
+    assert!(
+        old_accept_res.is_ok(),
+        "old_accept_fun (bare arity-1) returning `true` for [{{bad_cert,_}}] must \
+         OVERRIDE the rejection -> ACCEPT: {old_accept_res:?}"
+    );
+
+    let peer7 = cert_der("leaf.test");
+    let h7 = handle.clone();
+    let old_reject_res = tokio::spawn(async move {
+        drive_bare_verify_fun_over_chain(&h7, old_reject_fun, &peer7, &[], Err("unknown_ca"))
+    })
+    .await
+    .expect("join old_reject task");
+    assert!(
+        old_reject_res.is_err(),
+        "old_reject_fun (bare arity-1) returning `false` must CONFIRM the \
+         rejection -> ABORT the verify path"
     );
 
     stop.store(true, Ordering::Relaxed);

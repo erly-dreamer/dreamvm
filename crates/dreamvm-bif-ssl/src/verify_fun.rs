@@ -174,6 +174,19 @@ pub(crate) enum VerifyFunArity {
     Three,
     /// `fun(OtpCert, DerCert, Event, UserState)` -- gets the raw DER as arg 2.
     Four,
+    /// The old-style bare arity-1 `fun([Reason]) -> boolean()`. OTP accepts
+    /// `{verify_fun, F}` where `F` is `is_function(F, 1)` and wraps it via
+    /// `ssl_config:convert_verify_fun/0` with `F` as the initial user state:
+    /// on `valid`/`valid_peer` the wrap accepts WITHOUT calling `F`; on a
+    /// `{bad_cert, Reason}` event it calls `F([{bad_cert, Reason}])` and maps
+    /// `true -> {valid, _}` (accept/override), `false -> {fail, Reason}`
+    /// (abort). The user fun is the on-VM callback; no `OtpCert` is decoded
+    /// (OTP's clause ignores it) and no VM state is threaded.
+    ///
+    /// OTP source: `lib/ssl/src/ssl_config.erl` `opt_verify_fun/3`
+    /// (`{_, UserFun} when is_function(UserFun, 1) -> {convert_verify_fun(),
+    /// UserFun}`) and `convert_verify_fun/0`.
+    One,
 }
 
 /// The seam over "apply the verify_fun on the VM and give me its result".
@@ -298,6 +311,12 @@ impl VerifyFunDriver {
         event: VerifyEvent,
         state: EtfTerm,
     ) -> Result<EtfTerm, VerifyFunReject> {
+        // The bare arity-1 form has a distinct contract (OTP's
+        // convert_verify_fun/0): no OtpCert decode, no VM state threaded, the
+        // fun called only on the {bad_cert,_} arm with a boolean return.
+        if let VerifyFunArity::One = self.arity {
+            return self.event_convert_verify_fun(event, state);
+        }
         let otp_cert = otp_cert_etf(der).map_err(VerifyFunReject::Decode)?;
         let args = match self.arity {
             VerifyFunArity::Three => vec![otp_cert, event.to_etf(), state],
@@ -309,12 +328,79 @@ impl VerifyFunDriver {
                     state,
                 ]
             }
+            // Handled above; the branch is unreachable but keeps the match total.
+            VerifyFunArity::One => return self.event_convert_verify_fun(event, state),
         };
         let outcome = self
             .invoker
             .apply(args)
             .map_err(VerifyFunReject::Transport)?;
         interpret_outcome(outcome, &event)
+    }
+
+    /// Apply OTP's `convert_verify_fun/0` contract for a bare arity-1
+    /// `verify_fun` over one path-validation event.
+    ///
+    /// `ssl_config:convert_verify_fun/0` wraps the user's old-style arity-1 fun
+    /// so that:
+    ///
+    /// - `valid` / `valid_peer` -> `{valid, UserState}` WITHOUT calling the user
+    ///   fun (the wrap accepts the accepted certs itself);
+    /// - `{bad_cert, Reason}` -> `OldFun([{bad_cert, Reason}])`, mapping
+    ///   `true -> {valid, OldFun}` (accept / override the rejection) and
+    ///   `false -> {fail, {bad_cert, Reason}}` (abort).
+    ///
+    /// The user fun is the on-VM callback and is passed a one-element LIST
+    /// holding the full `{bad_cert, Reason}` tuple, exactly as OTP's
+    /// `OldFun([Reason])` does. No `OtpCert` is decoded (OTP's clauses ignore
+    /// it) and no VM state is threaded (the wrap's state is the user fun, held
+    /// in the invoker and constant across events).
+    ///
+    /// OTP source: `lib/ssl/src/ssl_config.erl` `convert_verify_fun/0`.
+    fn event_convert_verify_fun(
+        &self,
+        event: VerifyEvent,
+        state: EtfTerm,
+    ) -> Result<EtfTerm, VerifyFunReject> {
+        let reason = match event {
+            // valid | valid_peer: {valid, UserState}, no invocation.
+            VerifyEvent::Valid | VerifyEvent::ValidPeer => return Ok(state),
+            VerifyEvent::BadCert(reason) => reason,
+        };
+        let reason_tuple = VerifyEvent::BadCert(reason).to_etf();
+        // OldFun([{bad_cert, Reason}]) -- a proper one-element list.
+        let arg = EtfTerm::List {
+            elements: vec![reason_tuple.clone()],
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let outcome = self
+            .invoker
+            .apply(vec![arg])
+            .map_err(VerifyFunReject::Transport)?;
+        interpret_convert_outcome(outcome, reason_tuple, state)
+    }
+}
+
+/// Interpret the arity-1 user fun's boolean return under
+/// `ssl_config:convert_verify_fun/0`: `true -> {valid, _}` (accept, thread the
+/// state unchanged), `false -> {fail, Reason}` (abort). A raise
+/// (`{'EXIT', _}` from the `catch`) aborts; any other return is a `case_clause`
+/// in OTP -- which propagates to `ssl_handshake`'s catch and fails the
+/// handshake -- so DREAM aborts it as a bad return.
+fn interpret_convert_outcome(
+    outcome: EtfTerm,
+    reason_tuple: EtfTerm,
+    state: EtfTerm,
+) -> Result<EtfTerm, VerifyFunReject> {
+    match &outcome {
+        EtfTerm::Atom(a) if a.as_str() == "true" => Ok(state),
+        EtfTerm::Atom(a) if a.as_str() == "false" => Err(VerifyFunReject::Fail(reason_tuple)),
+        EtfTerm::Tuple(t)
+            if t.len() == 2 && matches!(&t[0], EtfTerm::Atom(a) if a.as_str() == "EXIT") =>
+        {
+            Err(VerifyFunReject::Crashed)
+        }
+        _ => Err(VerifyFunReject::BadReturn(outcome)),
     }
 }
 
@@ -412,6 +498,33 @@ pub fn drive_verify_fun_over_chain(
     };
     let invoker = Arc::new(HandleInvoker::new(handle.clone(), fun));
     let driver = VerifyFunDriver::new(invoker, init_state, arity);
+    driver
+        .run(peer_der, intermediate_ders, chain_valid)
+        .map_err(|rej| rej.to_string())
+}
+
+/// End-to-end proof seam for the OLD-STYLE bare arity-1 `{verify_fun, F}`:
+/// build a driver over the user's `fun([Reason]) -> boolean()` (ETF) and run it
+/// over a presented chain, applying OTP's `convert_verify_fun/0` wrap
+/// (`VerifyFunArity::One`). Returns `Ok(())` on accept or `Err(display)` on
+/// reject.
+///
+/// Same blocking native-callback seam and multi-thread-worker requirement as
+/// [`drive_verify_fun_over_chain`]; the difference is the arity-1 contract (the
+/// fun runs ONLY on a `{bad_cert, _}` event, gets `[{bad_cert, Reason}]`, and
+/// returns a boolean). Exposed (hidden) so an end-to-end test can drive the
+/// on-VM apply of a real bare-fun `.beam` fixture.
+#[doc(hidden)]
+pub fn drive_bare_verify_fun_over_chain(
+    handle: &NativeCallbackHandle,
+    fun: EtfTerm,
+    peer_der: &[u8],
+    intermediate_ders: &[&[u8]],
+    chain_valid: Result<(), &'static str>,
+) -> Result<(), String> {
+    let invoker = Arc::new(HandleInvoker::new(handle.clone(), fun));
+    // The wrap threads no VM state; init_state is unused for arity One.
+    let driver = VerifyFunDriver::new(invoker, EtfTerm::Nil, VerifyFunArity::One);
     driver
         .run(peer_der, intermediate_ders, chain_valid)
         .map_err(|rej| rej.to_string())
@@ -692,6 +805,123 @@ mod tests {
             .run(&peer, &[], Ok(()))
             .expect_err("a crashed fun aborts");
         assert!(matches!(rej, VerifyFunReject::Crashed));
+    }
+
+    // ---- Old-style bare arity-1 verify_fun (OTP convert_verify_fun/0) ----
+
+    fn bad_cert_list(reason: &str) -> EtfTerm {
+        // The single arg OTP's convert_verify_fun passes OldFun: [{bad_cert, R}].
+        EtfTerm::List {
+            elements: vec![EtfTerm::Tuple(vec![atom_t("bad_cert"), atom_t(reason)])],
+            tail: Box::new(EtfTerm::Nil),
+        }
+    }
+
+    /// A VALID chain (leaf-only) under the arity-1 wrap accepts WITHOUT ever
+    /// calling the user fun -- OTP's convert_verify_fun handles `valid_peer`
+    /// itself with `{valid, UserState}`.
+    #[test]
+    fn arity_one_valid_chain_accepts_without_invoking_fun() {
+        let peer = real_cert_der("leaf.test");
+        // Zero programmed outcomes: any invocation would be an "unexpected call".
+        let inv = RecordingInvoker::new(vec![]);
+        let driver = VerifyFunDriver::new(inv.clone(), EtfTerm::Nil, VerifyFunArity::One);
+
+        driver
+            .run(&peer, &[], Ok(()))
+            .expect("a valid chain accepts without calling the arity-1 fun");
+        assert!(
+            inv.arg_vecs().is_empty(),
+            "the arity-1 fun must NOT be called on a valid chain"
+        );
+    }
+
+    /// A VALID multi-cert chain likewise never calls the fun (each CA + the peer
+    /// is accepted by the wrap directly).
+    #[test]
+    fn arity_one_valid_multi_cert_chain_never_invokes_fun() {
+        let peer = real_cert_der("leaf.test");
+        let ca = real_cert_der("ca.test");
+        let inv = RecordingInvoker::new(vec![]);
+        let driver = VerifyFunDriver::new(inv.clone(), EtfTerm::Nil, VerifyFunArity::One);
+
+        driver
+            .run(&peer, &[ca.as_slice()], Ok(()))
+            .expect("a valid 2-cert chain accepts without invoking the fun");
+        assert!(inv.arg_vecs().is_empty(), "no invocation on a valid chain");
+    }
+
+    /// On a REJECTED chain the wrap calls `OldFun([{bad_cert, Reason}])`; a
+    /// `true` return OVERRIDES the rejection and accepts. Proves the arg shape
+    /// (a one-element list holding the bad_cert tuple) and the boolean mapping.
+    #[test]
+    fn arity_one_bad_cert_true_overrides_accepts() {
+        let peer = real_cert_der("leaf.test");
+        let inv = RecordingInvoker::new(vec![atom_t("true")]);
+        let driver = VerifyFunDriver::new(inv.clone(), EtfTerm::Nil, VerifyFunArity::One);
+
+        driver
+            .run(&peer, &[], Err("unknown_ca"))
+            .expect("a `true` return overrides the bad_cert rejection -> accept");
+
+        let args = inv.arg_vecs();
+        assert_eq!(args.len(), 1, "the fun is called once on the bad_cert arm");
+        assert_eq!(args[0].len(), 1, "the arity-1 fun gets a single argument");
+        assert_eq!(
+            args[0][0],
+            bad_cert_list("unknown_ca"),
+            "the argument is `[{{bad_cert, Reason}}]`"
+        );
+    }
+
+    /// A `false` return CONFIRMS the rejection: OTP maps it to
+    /// `{fail, {bad_cert, Reason}}`, which aborts the handshake.
+    #[test]
+    fn arity_one_bad_cert_false_aborts() {
+        let peer = real_cert_der("leaf.test");
+        let inv = RecordingInvoker::new(vec![atom_t("false")]);
+        let driver = VerifyFunDriver::new(inv, EtfTerm::Nil, VerifyFunArity::One);
+
+        let rej = driver
+            .run(&peer, &[], Err("unknown_ca"))
+            .expect_err("a `false` return must abort");
+        match rej {
+            VerifyFunReject::Fail(reason) => assert_eq!(
+                reason,
+                EtfTerm::Tuple(vec![atom_t("bad_cert"), atom_t("unknown_ca")]),
+                "the fail reason is the full {{bad_cert, Reason}} tuple"
+            ),
+            other => panic!("expected Fail, got {other:?}"),
+        }
+    }
+
+    /// A crashed bare fun (`catch` -> `{'EXIT', _}`) aborts.
+    #[test]
+    fn arity_one_crashed_fun_aborts() {
+        let peer = real_cert_der("leaf.test");
+        let exit = EtfTerm::Tuple(vec![atom_t("EXIT"), atom_t("badmatch")]);
+        let inv = RecordingInvoker::new(vec![exit]);
+        let driver = VerifyFunDriver::new(inv, EtfTerm::Nil, VerifyFunArity::One);
+
+        let rej = driver
+            .run(&peer, &[], Err("unknown_ca"))
+            .expect_err("a crashed bare fun aborts");
+        assert!(matches!(rej, VerifyFunReject::Crashed));
+    }
+
+    /// A non-boolean return is a `case_clause` in OTP's convert_verify_fun (it
+    /// only matches `true`/`false`), which fails the handshake -> DREAM treats
+    /// it as a bad return (abort).
+    #[test]
+    fn arity_one_non_boolean_return_is_bad_return() {
+        let peer = real_cert_der("leaf.test");
+        let inv = RecordingInvoker::new(vec![atom_t("maybe")]);
+        let driver = VerifyFunDriver::new(inv, EtfTerm::Nil, VerifyFunArity::One);
+
+        let rej = driver
+            .run(&peer, &[], Err("unknown_ca"))
+            .expect_err("a non-boolean return aborts");
+        assert!(matches!(rej, VerifyFunReject::BadReturn(_)));
     }
 
     /// The event term shapes match OTP exactly.

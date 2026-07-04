@@ -648,15 +648,43 @@ real rcgen CA->leaf chain: empty staple -> `bad_certificate` alert atom via
 `listen_with_stapling_opt_is_client_only_error`, and
 `parse_connect_opts_stapling_staple_sets_flag` (staple + map forms).
 
-**Deferred remainder (documented, not a silent gap):** full OCSP-response DER
-validation -- signature check, `good`/`revoked`/`unknown` cert-status
-interpretation, and `ocsp_nonce` match (OTP's `public_key:pkix_ocsp_validate/5`).
-DREAM enforces staple *presence* but currently *trusts a present staple's
-content*. Closing it needs an OCSP-response verification path (an ASN.1 OCSP
-parser + responder-cert trust check) DREAM does not yet carry; the `ocsp_nonce`
-map field is parsed-but-not-acted-on for the same reason. This narrows the parity
-gap to the case where a server returns a *present but revoked/invalid* staple --
-strictly rarer than the missing-staple case that is now enforced.
+**OCSP-response content validation (shipped):** a *present* staple is now fully
+validated, not merely trusted. `StaplingVerifier` runs
+`dreamvm_bif_crypto::ocsp::validate_staple` -- a Rust mirror of OTP's
+`public_key:pkix_ocsp_validate/5` -- over the stapled `OCSPResponse`:
+`BasicOCSPResponse` responder-signature check (responder = the issuer or a
+delegated `id-kp-OCSPSigning` cert), `producedAt`/`thisUpdate`/`nextUpdate`
+freshness, and the `good`/`revoked`/`unknown` cert-status. The verdict maps onto
+OTP's alerts: `good` -> accept, `revoked` -> `certificate_revoked` (`{bad_cert,
+{revoked, _}}`), everything else (unknown status, bad responder signature, stale,
+nonce mismatch, no matching single response, malformed) -> undetermined ->
+`bad_certificate` (`{bad_cert, {revocation_status_undetermined, _}}`). Covered by
+`dreamvm-bif-crypto/tests/ocsp_validate.rs` over real OCSP-response DER fixtures.
+
+**OCSP nonce -- unreachable via rustls (documented residual, not faked):** the
+`{stapling, #{ocsp_nonce => true}}` opt-in cannot be honoured on the client.
+rustls' `CertificateStatusRequest::build_ocsp()` (0.23, `src/msgs/handshake.rs`)
+hardcodes empty `responder_ids` and empty request `extensions`, and both that
+enum and `OcspCertificateStatusRequest` are `pub(crate)` -- there is NO public
+API to inject the RFC 8954 nonce request extension into the ClientHello
+`status_request`. Same unreachable-seam class as the verify_fun `{extension}`
+residual above.
+
+The residual is NARROW because OTP does not send a nonce by DEFAULT either:
+`?DEFAULT_OCSP_NONCE_OPT = false` (`ssl_internal.hrl`), so `{stapling, staple}`
+and `#{}` yield `tls_handshake:ocsp_nonce/1 = undefined` -- no nonce sent, none
+checked. DREAM passes `None` to `validate_staple`, taking exactly OTP's
+`pubkey_ocsp:verify_nonce/2` `{undefined, _} -> {ok, _}` arm (accept regardless
+of any response nonce). So `{stapling, staple}` / `#{}` are FULL PARITY. The
+nonce COMPARISON itself is complete and tested (all three `verify_nonce` arms:
+match / mismatch / requested-but-absent, `ocsp_validate.rs`); only the client
+SEND leg is missing. The sole behavioural divergence is under `#{ocsp_nonce =>
+true}` AND an OCSP-response-replay attack: OTP sends a fresh nonce and REJECTS a
+response echoing a stale/foreign nonce (`nonce_mismatch`); DREAM, unable to send
+the nonce, accepts it. DREAM ENABLES stapling (matching OTP's connect success in
+the normal case) rather than erroring on the map -- erroring would be the LARGER
+surprise (OTP connects fine where DREAM would refuse a valid option). Closing it
+requires a rustls API to set OCSP request extensions.
 
 ### ssl:setopts/2 and inet:setopts/2 -- real kernel socket options
 

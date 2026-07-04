@@ -447,8 +447,25 @@ impl rustls::client::danger::ServerCertVerifier for StaplingVerifier {
             },
         };
 
-        // rustls's client does not emit an OCSP nonce in the status_request, so
-        // there is no requested nonce to match (OTP's `{undefined, _} -> ok`).
+        // OCSP nonce: `None` (no requested nonce). rustls' client CANNOT carry
+        // one -- `CertificateStatusRequest::build_ocsp()` (rustls 0.23,
+        // `msgs/handshake.rs`) hardcodes empty `responder_ids` + empty request
+        // `extensions`, and both that type and `OcspCertificateStatusRequest`
+        // are `pub(crate)`: there is no public API to inject the RFC 8954
+        // OCSP-nonce request extension into the ClientHello `status_request`.
+        //
+        // This matches OTP's DEFAULT exactly. `?DEFAULT_OCSP_NONCE_OPT = false`
+        // (`ssl_internal.hrl`), so `{stapling, staple}` / `#{}` send NO nonce
+        // (`tls_handshake:ocsp_nonce/1 -> undefined`). With none sent, OTP's
+        // `pubkey_ocsp:verify_nonce/2` takes the `{undefined, _} -> {ok, _}`
+        // arm -- accept regardless of any response nonce -- which is precisely
+        // what `None` does here (the `(None, _)` arm of `validate_staple`'s
+        // nonce match). The one OTP path DREAM cannot reproduce is the explicit
+        // `{stapling, #{ocsp_nonce => true}}` opt-in (a fresh nonce +
+        // `nonce_mismatch` REJECT of a replayed response); it is unreachable via
+        // rustls. The nonce-COMPARISON itself is complete + tested
+        // (`dreamvm-bif-crypto/tests/ocsp_validate.rs`); only the SEND leg is
+        // missing. See the OCSP nonce residual in the crate scope doc.
         map_ocsp_verdict(dreamvm_bif_crypto::ocsp::validate_staple(
             ocsp_response,
             issuer_der,
@@ -711,37 +728,39 @@ fn wrap_verify_fun_server(
     }
 }
 
-/// Extract `{verify_fun, {Fun, InitState}}` from an options proplist, returning
-/// the `Fun` and `InitState` VM terms. `None` when the key is absent.
+/// Extract the raw `verify_fun` option VALUE from an options proplist -- the
+/// second element of the `{verify_fun, Value}` pair -- returning `None` when the
+/// key is absent. The caller ([`build_verify_fun_driver`]) applies OTP's
+/// `opt_verify_fun/3` dispatch over the value: the documented tuple form
+/// `{Fun, InitState}` (fun of arity 3 or 4) versus the old-style bare arity-1
+/// fun.
 ///
-/// OTP accepts both `{verify_fun, {Fun, InitState}}` (the documented shape) and
-/// a bare `{verify_fun, Fun}` (arity-3 fun, empty init state). DREAM handles the
-/// tuple form here; the bare form is uncommon and left to the option-error path.
-///
-/// OTP: `lib/ssl/src/ssl.erl` `verify_fun` option processing.
-fn parse_verify_fun(opts: &Term) -> Option<(Term, Term)> {
+/// OTP: `lib/ssl/src/ssl_config.erl` `opt_verify_fun/3`.
+fn verify_fun_option_value(opts: &Term) -> Option<Term> {
     let mut current = opts;
     while let ReprView::Cons(head, tail) = current.view() {
         if let ReprView::Tuple(elems) = head.view()
             && elems.len() == 2
             && let ReprView::Atom(k) = elems[0].view()
             && k.atom().as_str() == "verify_fun"
-            && let ReprView::Tuple(inner) = elems[1].view()
-            && inner.len() == 2
         {
-            return Some((inner[0].clone(), inner[1].clone()));
+            return Some(elems[1].clone());
         }
         current = tail;
     }
     None
 }
 
-/// Build a [`crate::verify_fun::VerifyFunDriver`] from an on-slot `{verify_fun,
-/// {Fun, InitState}}` option, capturing the native-callback handle so the fun
-/// runs on the VM during the handshake.
+/// Build a [`crate::verify_fun::VerifyFunDriver`] from an on-slot `verify_fun`
+/// option, capturing the native-callback handle so the fun runs on the VM during
+/// the handshake. Accepts BOTH OTP forms: the documented tuple
+/// `{verify_fun, {Fun, InitState}}` (fun of arity 3 or 4) and the old-style bare
+/// `{verify_fun, Fun}` (arity-1 fun, wrapped by OTP's `convert_verify_fun/0`).
 ///
-/// Returns `Ok(None)` when `{verify_fun, _}` is absent -- the standard verifier
-/// stays in force. Returns `Err(())` when the option is present but the seam is
+/// Returns `Ok(None)` when `verify_fun` is absent -- the standard verifier
+/// stays in force. Returns `Err(())` when the option is present but either the
+/// value fails OTP's `opt_verify_fun/3` validation (not a `{Fun3|4, State}`
+/// tuple and not a bare arity-1 fun -> OTP option error) OR the seam is
 /// unavailable (no native-callback handle installed, or not on a multi-thread
 /// runtime that can drive the blocking apply, or the fun/state cannot be
 /// ETF-encoded); the caller then keeps OTP's honest `{error, {options,
@@ -750,16 +769,38 @@ fn parse_verify_fun(opts: &Term) -> Option<(Term, Term)> {
 fn build_verify_fun_driver(
     opts_term: &Term,
 ) -> Result<Option<Arc<crate::verify_fun::VerifyFunDriver>>, ()> {
-    let Some((fun, init_state)) = parse_verify_fun(opts_term) else {
+    let Some(value) = verify_fun_option_value(opts_term) else {
         return Ok(None);
     };
-    // OTP's `apply_fun/5` dispatches on the fun's arity: 4-arity gets the raw
-    // DER as arg 2, 3-arity does not. `opt_verify_fun/3` only accepts a fun of
-    // arity 3 or 4; anything else is an option error, so read the closure's
-    // arity here and reject a non-3/4 fun (as OTP's option validation would).
-    let arity = match fun.view() {
-        ReprView::Fun(closure) if closure.arity == 3 => crate::verify_fun::VerifyFunArity::Three,
-        ReprView::Fun(closure) if closure.arity == 4 => crate::verify_fun::VerifyFunArity::Four,
+    // OTP's `opt_verify_fun/3` (`ssl_config.erl`) dispatch over the value:
+    //   {F, InitState} when is_function(F, 3); is_function(F, 4) -> tuple form;
+    //   UserFun        when is_function(UserFun, 1)              -> old-style
+    //       bare fun, wrapped by `convert_verify_fun/0` (arity One);
+    //   _                                                        -> option error.
+    // `apply_fun/5` then dispatches the tuple form on arity: the 4-arity fun
+    // gets the raw DER as arg 2, the 3-arity fun does not.
+    let (fun, init_state, arity) = match value.view() {
+        ReprView::Tuple(inner) if inner.len() == 2 => match inner[0].view() {
+            ReprView::Fun(closure) if closure.arity == 3 => (
+                inner[0].clone(),
+                inner[1].clone(),
+                crate::verify_fun::VerifyFunArity::Three,
+            ),
+            ReprView::Fun(closure) if closure.arity == 4 => (
+                inner[0].clone(),
+                inner[1].clone(),
+                crate::verify_fun::VerifyFunArity::Four,
+            ),
+            _ => return Err(()),
+        },
+        // Bare arity-1 fun: OTP wraps it as `{convert_verify_fun(), UserFun}`.
+        // The user fun IS the on-VM callback; the wrap threads no VM state, so
+        // the init state is unused (`Term::nil()` just satisfies ETF encoding).
+        ReprView::Fun(closure) if closure.arity == 1 => (
+            value.clone(),
+            Term::nil(),
+            crate::verify_fun::VerifyFunArity::One,
+        ),
         _ => return Err(()),
     };
     // The blocking seam (block_in_place on the handle's one-shot) is valid only
@@ -2254,10 +2295,15 @@ fn parse_sni_fun(opts: &Term) -> Option<Term> {
 /// - atom `no_staple` -> disabled (the default)
 ///
 /// Any other value (including the atoms `true` / `false`) is `option_error`:
-/// `{error, {options, {stapling, Value}}}`.  DREAM does not yet act on the
-/// `ocsp_nonce` field (it only affects full OCSP-response validation, which is
-/// deferred), so a map collapses to `Enabled` -- the request + staple-presence
-/// enforcement is nonce-independent.
+/// `{error, {options, {stapling, Value}}}`.  A map collapses to `Enabled`: the
+/// `ocsp_nonce` field is intentionally NOT read, because a client OCSP nonce is
+/// UNREACHABLE via rustls (`CertificateStatusRequest::build_ocsp()` sends empty
+/// request extensions with no public API to set them; see `StaplingVerifier`).
+/// OTP's default is `ocsp_nonce => false` -- no nonce sent -- so enabling
+/// stapling WITHOUT a nonce is full parity for `{stapling, staple}` and `#{}`;
+/// only the explicit `#{ocsp_nonce => true}` opt-in cannot be honoured, and
+/// enabling (rather than erroring) matches OTP's connect success in the normal
+/// case. See the OCSP nonce residual in the crate scope doc.
 #[derive(Debug, PartialEq, Eq)]
 enum StaplingVerdict {
     Enabled,
@@ -12274,6 +12320,53 @@ mod tests {
             options_error(atom_term("verify_fun")),
             "connect with verify_fun must return {{error, {{options, verify_fun}}}}, got: {result:?}"
         );
+    }
+
+    /// `verify_fun_option_value` extracts the raw `{verify_fun, Value}` value for
+    /// BOTH OTP shapes: the tuple form `{Fun, InitState}` and the old-style bare
+    /// fun. The tuple-vs-bare dispatch (and arity check) is `build_verify_fun_driver`'s
+    /// job; this helper only finds the value.
+    #[test]
+    fn verify_fun_option_value_finds_tuple_and_bare_forms() {
+        // Tuple form: value is the `{Fun, InitState}` 2-tuple.
+        let tuple_opts = list(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_peer")]),
+            Term::tuple(vec![
+                atom_term("verify_fun"),
+                Term::tuple(vec![atom_term("some_fun"), nil()]),
+            ]),
+        ]);
+        assert!(
+            matches!(
+                verify_fun_option_value(&tuple_opts),
+                Some(v) if matches!(v.view(), ReprView::Tuple(t) if t.len() == 2)
+            ),
+            "tuple form: value is the {{Fun, InitState}} 2-tuple"
+        );
+
+        // Bare form: value is the fun term itself (here an atom placeholder --
+        // only key-extraction is under test; arity classification is separate).
+        let bare_opts = list(vec![Term::tuple(vec![
+            atom_term("verify_fun"),
+            atom_term("bare_fun"),
+        ])]);
+        assert!(
+            matches!(
+                verify_fun_option_value(&bare_opts),
+                Some(v) if matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "bare_fun")
+            ),
+            "bare form: value is the fun term itself (not wrapped in a tuple)"
+        );
+    }
+
+    /// `verify_fun_option_value` returns `None` when the key is absent.
+    #[test]
+    fn verify_fun_option_value_absent_is_none() {
+        let opts = list(vec![Term::tuple(vec![
+            atom_term("verify"),
+            atom_term("verify_peer"),
+        ])]);
+        assert!(verify_fun_option_value(&opts).is_none());
     }
 
     /// `parse_sni_fun` extracts the `{sni_fun, F}` closure value from a proplist.

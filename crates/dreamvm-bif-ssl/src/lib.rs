@@ -99,6 +99,11 @@ pub use tls::tls_listener_accept_sni;
 // `dreamvm-sched/tests/verify_fun_dynamic.rs`.
 #[doc(hidden)]
 pub use verify_fun::drive_verify_fun_over_chain;
+// Same seam for the OLD-STYLE bare arity-1 `{verify_fun, F}`: OTP's
+// `convert_verify_fun/0` wrap (the fun runs only on a `{bad_cert,_}` event with
+// a `[Reason]` arg + boolean return). See `dreamvm-sched/tests/verify_fun_dynamic.rs`.
+#[doc(hidden)]
+pub use verify_fun::drive_bare_verify_fun_over_chain;
 // Owner-EOL cleanup: closes TLS sockets/listeners owned by an exiting process.
 // Called from the scheduler's process-exit path.
 pub use tls::close_owned_sockets_for_owner;
