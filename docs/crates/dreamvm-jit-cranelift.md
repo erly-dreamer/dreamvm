@@ -228,6 +228,77 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   tail recursion needs the recursion-mode reduction-yield machinery extended to
   tail loops -- a separate, larger feature).
 
+### Cross-module `CallExt`/`CallExtOnly` -- BLOCKED on a code-reload invalidation substrate (2026-07-04 investigation)
+
+A cross-module `CallExt` currently deopts the whole region to the interpreter
+(`unsupported_name` returns `Some("CallExt")` / `Some("CallExtOnly")`;
+`region_inlinable` rejects them). That is the ONLY correct behaviour today, and
+it must stay until the substrate below exists. **Lowering `CallExt` to a native
+JIT->JIT call is a MISCOMPILE without a hot-swap guard**, and the guard cannot be
+built from inside this crate. The investigation (a full trace of the reload path)
+found:
+
+1. **No module generation/version the JIT can read at runtime.** `DreamModule`
+   has no version field; the interpreter's cross-module resolution table
+   (`ProcessBifCtx::module_table`, `Arc<HashMap<AtomIndex, Arc<DreamModule>>>`,
+   `dreamvm-interp/src/lib.rs`) is single-generation (its own doc: "the
+   single-generation equivalent for v0.4"). A reload REPLACES the callee's
+   `Arc<DreamModule>` in a freshly spliced table (`splice_module_table`); module
+   identity across reloads is the `Arc` allocation, not a readable counter.
+2. **The JIT boundary cannot see other modules.** `ShimCtx` carries only the
+   CURRENT executing module + the BIF table -- not the `module_table`. The
+   `LeafJitHook::try_call` seam (`dreamvm-interp`) likewise receives only the
+   current `module`, `func`, `arity` -- so a compiled body has no runtime channel
+   to resolve the callee module, let alone compare its generation.
+3. **Reload never invalidates the JIT cache.** The `LeafJitHook` trait has ONLY
+   `try_call`; the per-thread hook is a `thread_local!` built once from the
+   registered factory (`with_leaf_jit_hook`) and never reset; and the `JitCache`
+   is keyed by module NAME (`AtomIndex` `Eq`/`Hash` delegate to the atom name,
+   generation-insensitive BY DESIGN -- see the `cache_key` doc). Nothing on the
+   `code:load_binary` / `purge` / `delete` / `on_load` path touches the cache.
+   **This is a PRE-EXISTING latent staleness gap** already affecting (a) the
+   same-module leaf path and (b) the S7 cross-module-callee path
+   (`try_jit_ext_leaf` / `op_call_ext`): a reloaded module's hot leaf keeps
+   executing the stale compiled body. A cross-module native CALLER would be a
+   third, WORSE instance -- it bakes the callee's Cranelift `FuncId` into the
+   caller's machine code, so it cannot even be corrected by re-resolving the
+   module table.
+
+**What the substrate must provide (prerequisites, in dependency order):**
+
+- **P0 -- close the existing cache-staleness gap first.** A global monotonic
+  `code_load_epoch` (an `AtomicU64`) bumped on EVERY module_table mutation
+  (load_binary / load_file / delete / purge-of-curr / on_load commit + rollback),
+  bumped at the SINGLE choke point the interpreter itself relies on to see new
+  code (`splice_module_table` in-slot AND the scheduler-side
+  `Scheduler::module_table` drain of `loaded_modules`/`deleted_modules` -- note
+  the scheduler side lives in the reserved `dreamvm-sched` crate). The hook clears
+  (or per-module invalidates) its `JitCache` when the epoch it compiled against is
+  stale. This alone is a real correctness fix for same-module + S7 and is the
+  hard, cross-crate, must-audit-every-mutation-site part.
+- **P1 -- per-call generation guard for the native caller.** With a global
+  `code_load_epoch` at a stable address, the caller snapshots the epoch at compile
+  time and emits, at each `CallExt` site: `if code_load_epoch.load(Acquire) !=
+  epoch0 { deopt }` else native-call the callee `FuncId`. Deopt re-resolves via
+  the interpreter's current `module_table` -- matching OTP late-binding. The
+  epoch bump must be release-ordered AFTER the new code is installed so a caller
+  that reads the old epoch is genuinely calling the code it compiled against.
+- **P2 -- thread cross-module compiled `FuncId`s into `compile_function`.** The
+  callee's compiled entry lives in the SAME shared `JITModule` (one per
+  per-thread hook) keyed by `(module, func, arity)` in the hook's `JitCache`, NOT
+  derivable from the current module's `label_map`. Pass a
+  `(callee_mfa) -> (FuncId, is_pure_leaf)` view of the cache into
+  `compile_function` so the `CallExt` lowering can reference an
+  ALREADY-COMPILED, pure-leaf callee (deopt otherwise: not-yet-compiled /
+  recursive / impure / unknown). This reuses the S3d ABI
+  (`declare_func_in_func` + shared `frame_ptr`/`ctx_ptr`); the guard is the only
+  new codegen.
+
+Until P0 exists and is proven to bump on every code change, `CallExt`/
+`CallExtOnly` MUST stay on deopt. A two-module + reload equivalence/hot-swap test
+belongs in the `dreamvm` integration crate (the JIT crate's constructed-IR /
+`call_function` harness has no `module_table`, so it cannot resolve a `CallExt`).
+
 ### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
 
 **PARTLY CLOSED by S3b increment 1 (2026-07-01):** a self-tail native LOOP now
