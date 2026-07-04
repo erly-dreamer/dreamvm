@@ -165,6 +165,29 @@ pub fn normalize_escript_module_names(s: &str) -> String {
     out
 }
 
+/// Keep only the `tag|value` result lines an escript battery emits, in order.
+///
+/// The escript runtime prints `%`-prefixed warnings and a script's own
+/// diagnostics to the group leader; a *result* line is exactly `<tag>|<value>`
+/// where `<tag>` is a non-empty token of ascii lowercase / digit / underscore.
+/// This is the same projection the `xmerl` / crypto-package differentials use
+/// so an OTP-vs-DREAM comparison sees only the load-bearing output, never the
+/// runtime's incidental chatter.
+pub fn result_lines(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter(|l| {
+            l.split_once('|').is_some_and(|(tag, _)| {
+                !tag.is_empty()
+                    && tag
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            })
+        })
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::normalize_escript_module_names;
