@@ -1352,9 +1352,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
 
         // `scheduler_bind_type` -- the atom describing how schedulers are bound
-        // to logical CPUs. DREAM does not bind schedulers, matching OTP's
-        // default `unbound`. OTP source: erl_bif_info.c `am_scheduler_bind_type`.
-        "scheduler_bind_type" => Some(atom("unbound")),
+        // to logical CPUs. Reads the VM-global bind order stored by
+        // `erlang:system_flag(scheduler_bind_type, _)` (the canonical cell in
+        // `dreamvm-process`, mirroring OTP's `erts_bound_schedulers_term`).
+        // Defaults to `unbound` (DREAM applies no `+stbt` scheduler binding).
+        // OTP source: erl_bif_info.c `am_scheduler_bind_type`.
+        "scheduler_bind_type" => Some(atom(dreamvm_process::scheduler_bind_type_atom_name())),
 
         // `scheduler_bindings` -- a tuple with one binding atom per scheduler.
         // DREAM binds no schedulers, so every entry is `unbound`. The tuple
@@ -2706,12 +2709,34 @@ mod tests {
     }
 
     #[test]
-    fn scheduler_bind_type_is_unbound() {
+    fn scheduler_bind_type_reads_shared_store() {
+        // The getter reads the SHARED node-global bind-type cell in
+        // `dreamvm_process::scheduler_bind_type_atom_name` -- the cross-crate
+        // seam the `system_flag(scheduler_bind_type, _)` lane wires to. Default
+        // is `unbound` (DREAM applies no `+stbt` binding); a set through the
+        // shared setter is observable here. Verified vs OTP 29.0.1 at +S1.
+        // Restore afterwards so we do not leak state into sibling tests.
+        let saved = dreamvm_process::set_scheduler_bind_type("unbound");
+        assert!(saved.is_some(), "unbound is a valid bind type");
+
         let t = si("scheduler_bind_type").expect("scheduler_bind_type must be Some");
         let ReprView::Atom(a) = t.view() else {
             panic!("scheduler_bind_type must be an atom, got {t:?}");
         };
-        assert_eq!(a.atom().as_str(), "unbound");
+        assert_eq!(a.atom().as_str(), "unbound", "default is unbound");
+
+        dreamvm_process::set_scheduler_bind_type("thread_spread");
+        let t = si("scheduler_bind_type").expect("scheduler_bind_type must be Some");
+        let ReprView::Atom(a) = t.view() else {
+            panic!("scheduler_bind_type must be an atom, got {t:?}");
+        };
+        assert_eq!(
+            a.atom().as_str(),
+            "thread_spread",
+            "getter observes the shared set"
+        );
+
+        dreamvm_process::set_scheduler_bind_type("unbound");
     }
 
     #[test]

@@ -1597,6 +1597,105 @@ pub fn set_trace_control_word(value: u32) -> u32 {
     TRACE_CONTROL_WORD.swap(value, std::sync::atomic::Ordering::Release)
 }
 
+// ---------------------------------------------------------------------------
+// Scheduler bind type -- the VM-global CPU-bind order behind
+// `erlang:system_flag(scheduler_bind_type, _)` (the write side, in
+// `dreamvm-bif-erlang`) and `erlang:system_info(scheduler_bind_type)` (the read
+// side, in `dreamvm-interp`).
+//
+// OTP stores it as a single `ErtsCpuBindOrder` (`erl_cpu_topology.c::
+// cpu_bind_order`) shared by the setter (`erts_bind_schedulers`) and the reader
+// (`erts_bound_schedulers_term`). It lives here in `dreamvm-process` -- below
+// both crates -- so one canonical cell backs every access, exactly like
+// `trace_control_word` above.
+//
+// DREAM is single-scheduler with no OS-affinity binding, so the bind order is a
+// stored configuration value with no observable CPU-placement effect at N=1:
+// OTP's own `system_info(scheduler_bindings)` reads `{unbound}` at N=1
+// regardless of the bind type (verified live vs the mise-pinned OTP 29.0.1).
+// What IS observable -- and what this cell reproduces exactly -- is the
+// store / return-prior / read-back of the bind-type atom.
+//
+// `default_bind` is normalised to `thread_no_node_processor_spread` on store:
+// OTP `#define`s `ERTS_CPU_BIND_DEFAULT_BIND` as a compile-time alias of
+// `ERTS_CPU_BIND_THREAD_NO_NODE_PROCESSOR_SPREAD` (erl_cpu_topology.c:82), NOT a
+// topology-derived value, so a `default_bind` set is indistinguishable from a
+// `thread_no_node_processor_spread` set both on read-back and on the next call's
+// returned prior value (verified live: setting `default_bind` reads back as
+// `thread_no_node_processor_spread`, and the subsequent call's prior is
+// `thread_no_node_processor_spread`).
+// ---------------------------------------------------------------------------
+
+static SCHEDULER_BIND_TYPE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(SCHED_BIND_UNBOUND);
+
+const SCHED_BIND_UNBOUND: u8 = 0;
+const SCHED_BIND_SPREAD: u8 = 1;
+const SCHED_BIND_PROCESSOR_SPREAD: u8 = 2;
+const SCHED_BIND_THREAD_SPREAD: u8 = 3;
+const SCHED_BIND_THREAD_NO_NODE_PROCESSOR_SPREAD: u8 = 4;
+const SCHED_BIND_NO_NODE_PROCESSOR_SPREAD: u8 = 5;
+const SCHED_BIND_NO_NODE_THREAD_SPREAD: u8 = 6;
+const SCHED_BIND_NO_SPREAD: u8 = 7;
+
+/// The OTP atom name for a stored bind order. `default_bind` never appears here
+/// -- it is normalised to `thread_no_node_processor_spread` on store, matching
+/// OTP's `bound_schedulers_term`, which has no `default_bind` case.
+fn scheduler_bind_order_name(order: u8) -> &'static str {
+    match order {
+        SCHED_BIND_SPREAD => "spread",
+        SCHED_BIND_PROCESSOR_SPREAD => "processor_spread",
+        SCHED_BIND_THREAD_SPREAD => "thread_spread",
+        SCHED_BIND_THREAD_NO_NODE_PROCESSOR_SPREAD => "thread_no_node_processor_spread",
+        SCHED_BIND_NO_NODE_PROCESSOR_SPREAD => "no_node_processor_spread",
+        SCHED_BIND_NO_NODE_THREAD_SPREAD => "no_node_thread_spread",
+        SCHED_BIND_NO_SPREAD => "no_spread",
+        // SCHED_BIND_UNBOUND and, defensively, any unexpected value.
+        _ => "unbound",
+    }
+}
+
+/// Parse an OTP bind-type atom name to its stored order, normalising
+/// `default_bind` to `thread_no_node_processor_spread` (OTP's compile-time
+/// alias). Returns `None` for unrecognised names, matching OTP's final `else`
+/// in `erts_bind_schedulers` (a `badarg`).
+fn scheduler_bind_order_from_name(name: &str) -> Option<u8> {
+    Some(match name {
+        "unbound" => SCHED_BIND_UNBOUND,
+        "spread" => SCHED_BIND_SPREAD,
+        "processor_spread" => SCHED_BIND_PROCESSOR_SPREAD,
+        "thread_spread" => SCHED_BIND_THREAD_SPREAD,
+        "thread_no_node_processor_spread" | "default_bind" => {
+            SCHED_BIND_THREAD_NO_NODE_PROCESSOR_SPREAD
+        }
+        "no_node_processor_spread" => SCHED_BIND_NO_NODE_PROCESSOR_SPREAD,
+        "no_node_thread_spread" => SCHED_BIND_NO_NODE_THREAD_SPREAD,
+        "no_spread" => SCHED_BIND_NO_SPREAD,
+        _ => return None,
+    })
+}
+
+/// Read the current scheduler bind type as its OTP atom name.
+///
+/// The read side for `erlang:system_info(scheduler_bind_type)`. Defaults to
+/// `unbound` (DREAM applies no `+stbt` scheduler binding).
+pub fn scheduler_bind_type_atom_name() -> &'static str {
+    scheduler_bind_order_name(SCHEDULER_BIND_TYPE.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Set the scheduler bind type from an OTP atom name, returning the PRIOR bind
+/// type's atom name.
+///
+/// The write side for `erlang:system_flag(scheduler_bind_type, _)`. Returns
+/// `None` if `name` is not a recognised bind-type atom, in which case the
+/// setter raises `badarg` and the stored value is left unchanged. `default_bind`
+/// is accepted and stored as `thread_no_node_processor_spread`.
+pub fn set_scheduler_bind_type(name: &str) -> Option<&'static str> {
+    let new = scheduler_bind_order_from_name(name)?;
+    let prev = SCHEDULER_BIND_TYPE.swap(new, std::sync::atomic::Ordering::Release);
+    Some(scheduler_bind_order_name(prev))
+}
+
 /// The entry intent recorded on a freshly-spawned process.
 ///
 /// Set by `bif_spawn_3` (in `dreamvm-bif-erlang`) immediately after calling

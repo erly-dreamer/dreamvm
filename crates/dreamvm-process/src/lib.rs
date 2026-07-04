@@ -75,7 +75,8 @@ pub use process::{
     CodePin, DebugFuture, ExitStatusReason, GcInfoSnapshot, MonitorNodesOpts, MsgToken,
     NodeTypeOpt, PendingApplyFun, PendingIntrospect, PendingPurgeScan, Process, ProcessFlags,
     ProcessPriority, ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnIntent,
-    SpawnOpts, TrapFuture, WaitSignal, set_trace_control_word, trace_control_word,
+    SpawnOpts, TrapFuture, WaitSignal, scheduler_bind_type_atom_name, set_scheduler_bind_type,
+    set_trace_control_word, trace_control_word,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use signal_queue::{Signal, SystemTaskKind};

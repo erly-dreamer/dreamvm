@@ -1453,37 +1453,44 @@ pub fn bif_system_flag_2(
                 }
 
                 // ----------------------------------------------------------
-                // scheduler_bind_type -- NOT SUPPORTED (badarg); needs real
-                // CPU-topology + scheduler-binding substrate DREAM lacks.
+                // scheduler_bind_type -- store the CPU-bind order, return the
+                // PRIOR order; the read side is
+                // `erlang:system_info(scheduler_bind_type)`.
                 //
                 // OTP: `bif.c::system_flag_2` "scheduler_bind_type" ->
-                // `erts_bind_schedulers` (erl_cpu_topology.c:713). The observable
-                // is genuinely bound to real substrate, not a fixed atom
-                // whitelist:
+                // `erts_bind_schedulers` (erl_cpu_topology.c:714). On a machine
+                // with CPU-binding support + a detected topology (this box and
+                // DREAM's Linux differential target), OTP accepts every valid
+                // bind-type atom, stores it, and returns the previous bind order.
                 //
-                //   1. `default_bind` is RESOLVED to a concrete bind order from
-                //      the machine's detected CPU topology. Verified live vs OTP
-                //      29.0.1: setting `default_bind` read back as
-                //      `thread_no_node_processor_spread` on this box -- a
-                //      machine-specific value. A naive store-and-echo would
-                //      return the wrong prior on the next call.
-                //   2. Accepting any non-`unbound` type at all requires a
-                //      non-empty CPU topology (`create_tmp_cpu_topology_copy`
-                //      != NULL); OTP raises badarg / notsup otherwise. The
-                //      accept/reject decision is topology-dependent.
-                //   3. The prior value returned is the previous *actual* bind
-                //      order, meaningful only once schedulers are really bound.
+                // The bind order is a stored configuration value with no
+                // observable CPU-placement effect at N=1: OTP's own
+                // `system_info(scheduler_bindings)` reads `{unbound}` at N=1
+                // regardless of the bind type (verified live vs OTP 29.0.1). So
+                // DREAM -- single-scheduler, no OS-affinity binding -- reproduces
+                // the full N=1 observable (store / return-prior / read-back)
+                // WITHOUT needing real affinity binding, which is not observable
+                // at N=1 anyway.
                 //
-                // DREAM is single-scheduler with no CPU-topology detection and
-                // no OS-affinity binding (the R6 / +stbt scheduler substrate).
-                // Storing the atom to echo a prior value would be a lie about a
-                // capability that does not exist and would diverge on
-                // `default_bind` resolution. Closing this needs: CPU-topology
-                // detection, the default_bind resolution algorithm, and multi-
-                // scheduler CPU binding -- tracked with R6 scheduler-scaling,
-                // not landable here without that substrate.
+                // `default_bind` is NOT topology-derived: OTP `#define`s
+                // `ERTS_CPU_BIND_DEFAULT_BIND` as a compile-time alias of
+                // `ERTS_CPU_BIND_THREAD_NO_NODE_PROCESSOR_SPREAD`
+                // (erl_cpu_topology.c:82). The canonical cell in `dreamvm-process`
+                // normalises `default_bind` to `thread_no_node_processor_spread`
+                // on store, matching OTP's read-back and next-call prior exactly.
+                //
+                // A non-atom value or an unrecognised bind-type atom is `badarg`
+                // (OTP's final `else` in `erts_bind_schedulers`).
                 // ----------------------------------------------------------
-                "scheduler_bind_type" => Err(Exception::badarg_no_interner()),
+                "scheduler_bind_type" => match value.view() {
+                    ReprView::Atom(a) => {
+                        match dreamvm_process::set_scheduler_bind_type(a.atom().as_str()) {
+                            Some(prior) => Ok(atom_named(prior)),
+                            None => Err(Exception::badarg_no_interner()),
+                        }
+                    }
+                    _ => Err(Exception::badarg_no_interner()),
+                },
 
                 // ----------------------------------------------------------
                 // microstate_accounting -- per-scheduler msacc counters.
@@ -8391,18 +8398,100 @@ mod phase4_iter_tests {
 
     // -- scheduler_bind_type --
     //
-    // Kept as badarg: it needs real CPU-topology + scheduler-binding substrate
-    // (default_bind resolves to a machine-specific concrete order; DREAM is
-    // single-scheduler with no binding). See the arm's enumeration.
+    // Live OTP 29.0.1 at +S1 (DREAM's operating point -- single-scheduler, no
+    // OS-affinity binding): every valid bind-type atom is accepted, stored, and
+    // the PRIOR order is returned; `system_info(scheduler_bind_type)` reflects
+    // the stored value; `default_bind` reads back as
+    // `thread_no_node_processor_spread` (OTP's compile-time alias); a non-atom
+    // value or an unrecognised atom is badarg. `scheduler_bindings` reads
+    // `{unbound}` regardless at N=1, so no real affinity placement is observable.
 
     #[test]
-    fn system_flag_scheduler_bind_type_is_badarg_pending_substrate() {
-        for v in ["unbound", "default_bind", "spread", "thread_spread"] {
-            assert!(
-                sysflag(atom("scheduler_bind_type"), atom(v)).is_err(),
-                "scheduler_bind_type({v}) must be badarg without binding substrate"
+    fn system_flag_scheduler_bind_type_stores_returns_prior_and_normalises_default_bind() {
+        // Shares the process-global bind-type cell with the interp read side;
+        // hold the BIF-wide test lock so parallel shared-global tests do not
+        // interleave, and restore `unbound` on the way out.
+        let _guard = crate::lifecycle::test_global_lock().lock().unwrap();
+        let a = atom("scheduler_bind_type");
+
+        // Ensure a known baseline: prior is whatever a preceding test left; set
+        // to unbound and start from there.
+        let _ = sysflag(a.clone(), atom("unbound")).unwrap();
+        assert_eq!(
+            dreamvm_process::scheduler_bind_type_atom_name(),
+            "unbound",
+            "read side must see the baseline unbound"
+        );
+
+        // Set `spread`; prior is the baseline `unbound`, read reflects `spread`.
+        let prior = sysflag(a.clone(), atom("spread")).unwrap();
+        assert_eq!(prior, atom("unbound"), "prior must be the baseline unbound");
+        assert_eq!(
+            dreamvm_process::scheduler_bind_type_atom_name(),
+            "spread",
+            "read side must see the stored spread"
+        );
+
+        // Set `no_spread`; prior must reflect the stored `spread`.
+        let prior2 = sysflag(a.clone(), atom("no_spread")).unwrap();
+        assert_eq!(prior2, atom("spread"), "prior must reflect stored spread");
+
+        // `default_bind` is accepted and normalised to
+        // `thread_no_node_processor_spread` (OTP's compile-time alias): the
+        // read-back and the NEXT call's prior both surface the concrete order,
+        // never `default_bind`.
+        let prior3 = sysflag(a.clone(), atom("default_bind")).unwrap();
+        assert_eq!(prior3, atom("no_spread"), "prior must reflect stored no_spread");
+        assert_eq!(
+            dreamvm_process::scheduler_bind_type_atom_name(),
+            "thread_no_node_processor_spread",
+            "default_bind must read back as thread_no_node_processor_spread"
+        );
+        let prior4 = sysflag(a.clone(), atom("unbound")).unwrap();
+        assert_eq!(
+            prior4,
+            atom("thread_no_node_processor_spread"),
+            "prior after default_bind must be the normalised concrete order"
+        );
+
+        // Every documented concrete type round-trips through store + read.
+        for v in [
+            "unbound",
+            "no_spread",
+            "thread_spread",
+            "processor_spread",
+            "spread",
+            "no_node_thread_spread",
+            "no_node_processor_spread",
+            "thread_no_node_processor_spread",
+        ] {
+            let _ = sysflag(a.clone(), atom(v)).unwrap();
+            assert_eq!(
+                dreamvm_process::scheduler_bind_type_atom_name(),
+                v,
+                "read side must reflect the stored {v}"
             );
         }
+
+        // An unrecognised atom and a non-atom value are both badarg, and the
+        // stored value is left unchanged.
+        let before = dreamvm_process::scheduler_bind_type_atom_name();
+        assert!(
+            sysflag(a.clone(), atom("bogus")).is_err(),
+            "unrecognised bind-type atom must be badarg"
+        );
+        assert!(
+            sysflag(a.clone(), Term::int(5)).is_err(),
+            "non-atom value must be badarg"
+        );
+        assert_eq!(
+            dreamvm_process::scheduler_bind_type_atom_name(),
+            before,
+            "a badarg call must not mutate the stored bind type"
+        );
+
+        // Restore the default for any later test in this binary.
+        let _ = sysflag(a, atom("unbound"));
     }
 
     // -- schedulers_online --
