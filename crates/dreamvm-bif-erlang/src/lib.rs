@@ -85,6 +85,7 @@ pub mod system_profile;
 mod term_to_binary;
 pub(crate) mod time_calendar;
 pub mod trace;
+pub mod trace_control_word;
 mod type_tests;
 mod unicode;
 pub mod vm_registries;

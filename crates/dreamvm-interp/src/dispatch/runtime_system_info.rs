@@ -1271,6 +1271,107 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(list)
         }
 
+        // `async_dist` -- the VM-WIDE DEFAULT `async_dist` spawn flag (the
+        // `+pad` boot flag), whether newly spawned processes default to
+        // asynchronous distributed sends. OTP reads
+        // `erts_default_spo_flags & SPO_ASYNC_DIST` and returns `true` / `false`
+        // (`erl_bif_info.c::system_info_1`, the `am_async_dist` arm). The OTP
+        // factory default is `false`; DREAM has no `+pad` / `system_flag(
+        // async_dist, _)` VM-wide toggle, so the default constant `false` is the
+        // faithful answer. OTP 29.0.1 probe: `false`.
+        "async_dist" => Some(atom("false")),
+
+        // `cpu_quota` -- the CPU quota the emulator sees, as a positive integer,
+        // or the atom `unknown`. OTP calls `erts_get_logical_processors(NULL,
+        // NULL, NULL, &no)` (its 4th out-param is the quota) and returns
+        // `make_small(no)` when `no > 0`, else `unknown`
+        // (`erl_bif_info.c::system_info_1`, the `cpu_quota` arm). On an
+        // unconstrained box the quota collapses to the online logical-processor
+        // count. DREAM reads the same value the `logical_processors_online` arm
+        // uses -- `std::thread::available_parallelism()`, which is cpuset/cgroup
+        // affinity-aware on Linux -- and maps an error to `unknown`, mirroring
+        // OTP's `no <= 0` fallback. OTP 29.0.1 probe on this 32-CPU box: `32`.
+        //
+        // Caveat: `available_parallelism` reflects the CPU affinity mask, not the
+        // CFS bandwidth quota (`cpu.cfs_quota_us`); under a pure CFS-quota
+        // constraint with no affinity narrowing this can diverge from OTP's
+        // cgroup-quota reading. Unconstrained and cpuset-constrained cases match.
+        "cpu_quota" => Some(
+            std::thread::available_parallelism()
+                .map(|p| Term::from(p.get() as i64))
+                .unwrap_or_else(|_| atom("unknown")),
+        ),
+
+        // `delayed_node_table_gc` -- the delay (in seconds) before an unused
+        // entry is removed from the node/dist tables, or the atom `infinity`.
+        // OTP reads `erts_delayed_node_table_gc()` and returns `am_infinity`
+        // when it equals `ERTS_NODE_TAB_DELAY_GC_INFINITY`, else the integer
+        // (`erl_bif_info.c::system_info_1`). The default is
+        // `ERTS_NODE_TAB_DELAY_GC_DEFAULT = 60` (`erl_node_tables.h`); it is set
+        // only by the `+zdntgc` boot flag, which DREAM does not wire, so the
+        // constant default `60` is faithful. OTP 29.0.1 probe: `60`.
+        "delayed_node_table_gc" => Some(Term::from(60_i64)),
+
+        // `halt_flush_timeout` -- the timeout (in ms) the emulator waits for
+        // async output to flush during `erlang:halt/1,2` with `flush`, or the
+        // atom `infinity`. OTP returns `am_infinity` when `erts_halt_flush_timeout
+        // < 0`, else the integer (`erl_bif_info.c::system_info_1`). The default
+        // is `-1` -> `infinity` (`erl_init.c`: `erts_halt_flush_timeout = -1`);
+        // it is set only by the `+zhft` boot flag, which DREAM does not wire, so
+        // `infinity` is faithful. OTP 29.0.1 probe: `infinity`.
+        "halt_flush_timeout" => Some(atom("infinity")),
+
+        // `multi_scheduling_blockers` / `normal_multi_scheduling_blockers` --
+        // the list of pids that currently hold a `erlang:system_flag(
+        // multi_scheduling, block[_normal])` block. OTP returns `NIL` outright
+        // when `erts_no_schedulers == 1`, else the live blocker pid list
+        // (`erl_bif_info.c::system_info_1` -> `erts_multi_scheduling_blockers`).
+        // DREAM has no multi-scheduling block API and no active blockers, so `[]`
+        // is faithful on every path. OTP 29.0.1 probe: `[]` for both.
+        "multi_scheduling_blockers" | "normal_multi_scheduling_blockers" => Some(Term::nil()),
+
+        // `trace_control_word` -- the node-global 32-bit trace control word
+        // (TCW), read from the SHARED store in
+        // `dreamvm_bif_erlang::trace_control_word`. OTP returns
+        // `db_get_trace_control_word(BIF_P)` (`erl_bif_info.c::system_info_1`,
+        // the `am_trace_control_word` arm); the default is `0`. The companion
+        // setter `erlang:system_flag(trace_control_word, V)` (in
+        // `dreamvm-bif-erlang`) writes the SAME cell via
+        // `trace_control_word::set`, so a set is observable here. OTP 29.0.1
+        // probe (default node): `0`.
+        "trace_control_word" => {
+            Some(Term::from(dreamvm_bif_erlang::trace_control_word::get() as i64))
+        }
+
+        // `update_cpu_info` -- OTP re-reads the OS CPU information and returns
+        // `changed` if the detected topology/affinity differs from the cached
+        // reading, else `unchanged` (`erl_bif_info.c::system_info_1` ->
+        // `erts_update_cpu_info()`). DREAM does not cache a CPU topology to
+        // re-read (`cpu_topology` returns `undefined`), so nothing ever changes
+        // and `unchanged` is the stable, faithful answer -- matching OTP on a
+        // stable box. OTP 29.0.1 probe: `unchanged`.
+        "update_cpu_info" => Some(atom("unchanged")),
+
+        // Deliberately NOT handled (fall through to badarg): the large
+        // crashdump-style TEXT-dump keys `info`, `dist`, and `loaded`. Faking a
+        // dump is an explicit anti-pattern (no fabricated diagnostic surfaces),
+        // and the faithful generators are not reachable from this crate:
+        //   * `info`   -- OTP's ~1 MB `=memory` + per-allocator `alloc_util`
+        //     crashdump section (`erl_bif_info.c` -> `erts_get_alloc_util_..` /
+        //     `info_1` binary). DREAM has no ERTS alloc_util allocators, so the
+        //     numeric breakdown cannot be reproduced faithfully.
+        //   * `dist`   -- OTP's `=node`/`=visible_node`/`=no_distribution`
+        //     dist-table crashdump section (`erl_bif_info.c` -> `distribution_
+        //     info`/`erl_crash_dump.c`). DREAM does not expose the dist-entry
+        //     table to the BEAM layer here (it lives in `dreamvm-node`).
+        //   * `loaded` -- OTP's per-module `"<Module> <ByteSize>\n"` code dump
+        //     plus `Current code:`/`Old code:` totals (`erl_bif_info.c` ->
+        //     `erts_dump_loaded_..`). DREAM's code server has no faithful
+        //     per-module loaded-code byte accounting (including old code).
+        // These stay `badarg` (matching neither a stub nor a fabricated dump)
+        // until a real generator exists; OTP succeeds, DREAM raises -- a KNOWN,
+        // enumerated residual, not an oversight.
+
         // Unrecognised key -> `None`, caller raises `badarg` (BEAM-compat:
         // OTP `system_info_1` ends with `BIF_ERROR(BIF_P, BADARG)`; the
         // empirical Phase 3 loop will surface specific keys to add.)
@@ -1407,6 +1508,111 @@ mod tests {
             panic!("break_ignored must be Atom");
         };
         assert_eq!(a.atom().as_str(), "false");
+    }
+
+    /// Pull an atom Term's string, or panic. Test-local helper for the
+    /// system-info-keys arms below.
+    fn atom_str(t: &Term) -> String {
+        let ReprView::Atom(a) = t.view() else {
+            panic!("expected atom, got {t:?}");
+        };
+        a.atom().as_str().to_string()
+    }
+
+    #[test]
+    fn async_dist_is_false() {
+        // VM-wide default async_dist spawn flag (`+pad`). OTP factory default is
+        // `false` (`erts_default_spo_flags & SPO_ASYNC_DIST` unset). Verified vs
+        // OTP 29.0.1. Previously unhandled (raised badarg).
+        let t = si("async_dist").expect("async_dist must be Some");
+        assert_eq!(atom_str(&t), "false");
+    }
+
+    #[test]
+    fn cpu_quota_is_positive_integer() {
+        // OTP returns the CPU quota (online logical processors when
+        // unconstrained). DREAM mirrors `available_parallelism`. On any real box
+        // this is >= 1; the exact value tracks the host, so we assert the SHAPE
+        // (positive integer) and non-`unknown`-ness rather than a fixed count.
+        // Verified vs OTP 29.0.1 (this 32-CPU box: both report 32).
+        let t = si("cpu_quota").expect("cpu_quota must be Some");
+        match t.view() {
+            ReprView::Int(n) => assert!(n >= 1, "cpu_quota must be >= 1, got {n}"),
+            other => panic!("cpu_quota must be a positive integer, got {other:?}"),
+        }
+        // It must equal `logical_processors_online` on an unconstrained box
+        // (OTP's derivation collapses to the online count).
+        let online = si("logical_processors_online").expect("logical_processors_online");
+        assert_eq!(t, online, "cpu_quota tracks logical_processors_online");
+    }
+
+    #[test]
+    fn delayed_node_table_gc_is_sixty() {
+        // OTP default `ERTS_NODE_TAB_DELAY_GC_DEFAULT = 60` (seconds); set only
+        // by `+zdntgc`, which DREAM does not wire. Verified vs OTP 29.0.1.
+        let t = si("delayed_node_table_gc").expect("delayed_node_table_gc must be Some");
+        assert_eq!(t, Term::from(60_i64));
+    }
+
+    #[test]
+    fn halt_flush_timeout_is_infinity() {
+        // OTP default `erts_halt_flush_timeout = -1` -> `infinity`; set only by
+        // `+zhft`, which DREAM does not wire. Verified vs OTP 29.0.1.
+        let t = si("halt_flush_timeout").expect("halt_flush_timeout must be Some");
+        assert_eq!(atom_str(&t), "infinity");
+    }
+
+    #[test]
+    fn multi_scheduling_blockers_are_empty() {
+        // No multi-scheduling block API and no active blockers -> `[]` on both
+        // keys. OTP returns `NIL` outright when there is one scheduler. Verified
+        // vs OTP 29.0.1 (both `[]`).
+        for key in ["multi_scheduling_blockers", "normal_multi_scheduling_blockers"] {
+            let t = si(key).expect("blocker key must be Some");
+            assert!(matches!(t.view(), ReprView::Nil), "{key} must be []");
+        }
+    }
+
+    #[test]
+    fn trace_control_word_reads_shared_store() {
+        // The getter reads the SHARED node-global TCW cell in
+        // `dreamvm_bif_erlang::trace_control_word`. Default is 0; a set through
+        // the shared setter is observable here (the cross-crate seam the
+        // `system_flag(trace_control_word, _)` lane wires to). Verified vs OTP
+        // 29.0.1 (default node: 0).
+        // Restore afterwards so we do not leak state into sibling tests.
+        let saved = dreamvm_bif_erlang::trace_control_word::set(0);
+        let t = si("trace_control_word").expect("trace_control_word must be Some");
+        assert_eq!(t, Term::from(0_i64), "default TCW is 0");
+
+        dreamvm_bif_erlang::trace_control_word::set(4242);
+        let t = si("trace_control_word").expect("trace_control_word must be Some");
+        assert_eq!(t, Term::from(4242_i64), "getter observes the shared set");
+
+        dreamvm_bif_erlang::trace_control_word::set(saved);
+    }
+
+    #[test]
+    fn update_cpu_info_is_unchanged() {
+        // DREAM caches no CPU topology to re-read, so nothing ever changes ->
+        // `unchanged` (stable-box answer). Verified vs OTP 29.0.1.
+        let t = si("update_cpu_info").expect("update_cpu_info must be Some");
+        assert_eq!(atom_str(&t), "unchanged");
+    }
+
+    #[test]
+    fn info_dist_loaded_dumps_remain_badarg() {
+        // The large text-dump keys stay `badarg` (None here) -- a fabricated
+        // dump is an explicit anti-pattern and the faithful generators are not
+        // reachable from this crate. Enumerated in the match's fall-through
+        // comment. This test PINS that decision so a future "helpful" stub that
+        // fakes a dump trips a red test.
+        for key in ["info", "dist", "loaded"] {
+            assert!(
+                si(key).is_none(),
+                "{key} must fall through to badarg (no fabricated dump)"
+            );
+        }
     }
 
     #[test]
