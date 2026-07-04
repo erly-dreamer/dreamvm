@@ -478,6 +478,32 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
     // kernel and AC without evaluating `.erlang` (appropriate for scripting use).
     // Invocations that already supply an explicit `-boot` (e.g. Gleam's escript
     // form: `-boot start_clean -run escript start`) are unaffected.
+    // .erlang: OTP's default `erl` boots `start.boot`, whose trailing
+    // `{apply,{c,erlangrc,[]}}` evaluates `$HOME/.erlang`. The basename-`erl`
+    // launcher stands in for that default boot, so it must evaluate `.erlang` too
+    // -- for BOTH the interactive REPL and `-noshell` scripting (`-noshell` only
+    // suppresses the shell; OTP still boots the default system and runs erlangrc).
+    // Mirror the `dream erl` subcommand's `!user_supplied_boot` decision, computed
+    // from the RAW user flags NOW -- before the `inject_scripted_boot` below, which
+    // prepends `-boot no_dot_erlang` as DREAM's AC-bootstrap for `-eval`/`-run`/`-s`
+    // and must NOT itself suppress erlangrc (run_inner evaluates `.erlang` via a
+    // SEPARATE `eval_erlangrc` step after that boot, matching OTP's start.boot =
+    // AC + erlangrc). Suppressed for:
+    //   - non-`erl` tools (erlc/escript/iex/elixir/mix/dialyzer/...): `-boot
+    //     no_dot_erlang` by design, they never evaluate `$HOME/.erlang`;
+    //   - an explicit user `-boot <value>`: that boot script owns its own erlangrc
+    //     decision;
+    //   - a custom `-user <Mod>`: OTP's `peer` self-spawn re-execs `erl` with
+    //     `-user peer` and must keep the historical no-erlangrc / unconditional-
+    //     `started` behaviour (a peer child must not run the operator's interactive
+    //     `.erlang`); other custom-user launchers are treated the same.
+    // When `eval_erlangrc && shell`, `run_inner` arms `INIT_STARTED_GATE` so the
+    // interactive first input line gates on erlangrc completion; a `-noshell` run
+    // (shell=false) skips the gate but still evaluates erlangrc, matching OTP's
+    // ordering. Pinned by `dream_dot_erlang_startup_diff` (erl-symlink cases).
+    let eval_erlangrc = tool == "erl"
+        && extract_boot_flag(&erl_flags).is_none()
+        && !erl_flags_have_custom_user(&erl_flags);
     let erl_flags = inject_scripted_boot(erl_flags, /* clap_boot_present = */ false);
     let boot = extract_boot_flag(&erl_flags).map(PathBuf::from);
     let boot_var = extract_boot_var_flags(&erl_flags);
@@ -501,9 +527,10 @@ pub fn run_as_erl_tool(tool: &'static str, erl_flags: Vec<String>) -> std::proce
         healthz_addr: None,
         check: false,
         shell: erl_shim_wants_shell(&erl_flags),
-        // OTP-tool launchers (iex/elixir/erlc/escript/...) are `-boot no_dot_erlang`
-        // by design; they do not evaluate `$HOME/.erlang`.
-        eval_erlangrc: false,
+        // `erl` symlink -> evaluate `$HOME/.erlang` like OTP's default boot (see the
+        // `eval_erlangrc` derivation above); every other launcher (erlc/escript/
+        // iex/elixir/... and the `peer` self-spawn) resolves to `false` there.
+        eval_erlangrc,
         crashdump_format: None,
         erl_flags,
     };
@@ -3679,6 +3706,20 @@ fn erl_flags_has_eval_or_run(tokens: &[String]) -> bool {
         .iter()
         .take_while(|t| t.as_str() != "-extra")
         .any(|t| matches!(t.as_str(), "-eval" | "-run" | "-s"))
+}
+
+/// True when the flag stream installs a custom `-user <Mod>` process (before
+/// `-extra`; post-`-extra` tokens are plain args, not flags). OTP's `peer`
+/// self-spawn re-execs the emulator with `-user peer`, and the Elixir family
+/// passes `-user elixir`; a custom user replaces DREAM's default headless
+/// `dreamvm_user_io`. Used by `run_as_erl_tool` to suppress `$HOME/.erlang`
+/// evaluation on those launchers -- peer children and custom-user launchers keep
+/// the historical no-erlangrc / unconditional-`started` behaviour.
+fn erl_flags_have_custom_user(tokens: &[String]) -> bool {
+    tokens
+        .iter()
+        .take_while(|t| t.as_str() != "-extra")
+        .any(|t| t.as_str() == "-user")
 }
 
 /// KA-5 / CB-Gleam: prepend `-boot no_dot_erlang` to a scripting-mode `erl`
@@ -10737,6 +10778,43 @@ mod tests {
         // parse_boot_args/1). A `-boot` there is a user argument.
         let flags = toks(&["-extra", "-boot", "not_a_real_boot"]);
         assert_eq!(extract_boot_flag(&flags), None);
+    }
+
+    // -- custom `-user` detection (erl-symlink erlangrc suppression) --
+
+    #[test]
+    fn custom_user_detected_for_peer_self_spawn() {
+        // OTP's `peer` re-execs `erl` with a trailing `-user peer` pair; the
+        // erl-symlink launcher must NOT evaluate `$HOME/.erlang` for it.
+        assert!(erl_flags_have_custom_user(&toks(&["-user", "peer"])));
+        assert!(erl_flags_have_custom_user(&toks(&[
+            "-sname", "peer42", "-user", "peer"
+        ])));
+        // The Elixir family passes `-user elixir` too.
+        assert!(erl_flags_have_custom_user(&toks(&[
+            "-noshell", "-user", "elixir", "+iex"
+        ])));
+    }
+
+    #[test]
+    fn no_custom_user_for_plain_and_noshell_erl() {
+        // A bare interactive `erl` and a `-noshell -eval` scripting run carry no
+        // `-user`, so both DO evaluate `$HOME/.erlang` (the default-boot path).
+        assert!(!erl_flags_have_custom_user(&toks(&[])));
+        assert!(!erl_flags_have_custom_user(&toks(&[
+            "-noshell",
+            "-eval",
+            "io:format(\"hi~n\")"
+        ])));
+    }
+
+    #[test]
+    fn custom_user_after_extra_is_a_plain_arg() {
+        // Post-`-extra` tokens are plain args, not flags: a `-user` there does
+        // not install a custom user process, so it must not suppress erlangrc.
+        assert!(!erl_flags_have_custom_user(&toks(&[
+            "-extra", "-user", "peer"
+        ])));
     }
 
     // -- -boot_var Var Dir extraction (init.erl::get_boot_vars/2) --
