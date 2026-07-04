@@ -333,6 +333,11 @@ static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static PARALLEL_POOL_APPLY_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/parallel_pool_apply_test.beam");
+// EEP-76 priority messages (OTP 28+): priority-alias sends land ahead of
+// ordinary mailbox traffic (FIFO within class). Drives alias([priority]) +
+// erlang:send(Alias, Msg, [priority]) and the two negative controls.
+static EEP76_PRIORITY_MSG_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/eep76_priority_msg_test.beam");
 // Dynamic-apply intercept-dispatch consolidation: direct vs apply differential
 // for the previously-diverging intercept families (erlang:hibernate/3,
 // code:soft_purge/1 + code:purge/1, maps:iterator/2 fun-comparator HO form).
@@ -1843,6 +1848,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
+        "eep76_priority_msg_test" => EEP76_PRIORITY_MSG_TEST_BEAM,
         "phx_channel_stress" => PHX_CHANNEL_STRESS_BEAM,
         "statem_call_timeout_async" => STATEM_CALL_TIMEOUT_ASYNC_BEAM,
         "statem_hibernate_slots" => STATEM_HIBERNATE_SLOTS_BEAM,
@@ -2338,6 +2344,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // including it would cause registry_iter_is_deterministic_and_complete in
         // dreamvm-loader to fail (two fixtures, one module name -> registry count < list
         // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
+        "eep76_priority_msg_test",
         "eprof_driver",
         "error_handler_flag",
         "ets_basic_test",

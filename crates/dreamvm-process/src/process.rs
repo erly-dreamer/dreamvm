@@ -2526,6 +2526,22 @@ impl Process {
         self.push_msg_token(msg, MsgToken::from_opt(token));
     }
 
+    /// Push a *priority message* (EEP-76) ahead of ordinary mailbox traffic.
+    ///
+    /// The counterpart of [`Self::push_with_token`] for a message sent via
+    /// `erlang:send(PriorityAlias, Msg, [priority])`. It copies the term (and any
+    /// token label) into this process's arena exactly as an ordinary push does,
+    /// then inserts it at the tail of the priority prefix rather than the mailbox
+    /// tail (`Inbox::push_priority_message`). Ordinary FIFO is unaffected.
+    pub fn push_priority_with_token(
+        &mut self,
+        msg: dreamvm_term::Term,
+        token: Option<SeqTraceToken>,
+    ) {
+        let (msg, token) = self.copy_message_home(msg, MsgToken::from_opt(token));
+        self.inbox.push_priority_message(msg, token);
+    }
+
     /// Enqueue a message carrying a `NIL` seq_trace token (reset semantics).
     ///
     /// On receive, the receiver's active token is reset to `[]` -- OTP's

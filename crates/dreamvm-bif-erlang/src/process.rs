@@ -930,7 +930,8 @@ fn route_send(
             }
         }
     }
-    deliver_send(caller, &to, msg.clone(), table)?;
+    // The `!` operator / `send/2` never carry the EEP-76 `[priority]` option.
+    deliver_send(caller, &to, msg.clone(), table, false)?;
     Ok(msg)
 }
 
@@ -944,9 +945,10 @@ fn deliver_send(
     to: &Term,
     msg: Term,
     table: &mut ProcessTable,
+    priority: bool,
 ) -> Result<(), Exception> {
     let delivered = table
-        .deliver_send(caller.inner(), to, msg.clone(), true)
+        .deliver_send_prio(caller.inner(), to, msg.clone(), true, priority)
         .map_err(|_| Exception::badarg_no_interner())?;
 
     // OTP `bif.c::do_send` returns `SEND_BADARG` (bif.c:2526) when the target
@@ -1019,9 +1021,9 @@ fn bif_send_3(
     table: &mut ProcessTable,
 ) -> Result<Term, Exception> {
     let _ = caller;
-    // Parse options list: [noconnect] and/or [nosuspend] are valid.
-    // Unknown options raise badarg per OTP semantics.
-    let (noconnect, _nosuspend) = parse_send_opts(&opts)?;
+    // Parse options list: [noconnect], [nosuspend], and/or [priority] (EEP-76)
+    // are valid. Unknown options raise badarg per OTP semantics.
+    let (noconnect, _nosuspend, priority) = parse_send_opts(&opts)?;
 
     // `noconnect`: when the destination is on a remote node that is NOT already
     // connected, OTP does not auto-connect -- it returns the atom `noconnect`
@@ -1052,8 +1054,10 @@ fn bif_send_3(
     }
 
     // Perform the send via the shared resolver (mirrors bif_send/2 logic,
-    // including remote-pid + {Name, Node} dist routing).
-    deliver_send(caller, &to, msg, table)?;
+    // including remote-pid + {Name, Node} dist routing). `priority` (EEP-76) is
+    // honoured only when `to` resolves to an active priority alias -- otherwise
+    // it delivers an ordinary message, matching OTP.
+    deliver_send(caller, &to, msg, table, priority)?;
 
     // At v0.3 (single node, no distribution), always return ok.
     Ok(cached_atom!("ok"))
@@ -1105,16 +1109,21 @@ fn send_target_connect_pending(to: &Term) -> bool {
     crate::lifecycle::is_connect_pending(node_atom.as_str())
 }
 
-/// Parse the `erlang:send/3` options list into `(noconnect, nosuspend)`.
+/// Parse the `erlang:send/3` options list into `(noconnect, nosuspend, priority)`.
 ///
-/// `[noconnect]` and/or `[nosuspend]` are the only valid options; any other
-/// element (or an improper list) raises `badarg` per OTP `send_3`
-/// (`bif.c:2687`). Exposed so the interpreter's port-routing intercept can
-/// validate `send(Port, Msg, Opts)` options before dispatching to the port,
-/// keeping a single source of truth for the parse.
-pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool), Exception> {
+/// `[noconnect]`, `[nosuspend]`, and `[priority]` (EEP-76 / OTP 28+) are the
+/// valid options; any other element (or an improper list) raises `badarg` per
+/// OTP `send_3` (`bif.c:2687`). Exposed so the interpreter's port-routing
+/// intercept can validate `send(Port, Msg, Opts)` options before dispatching to
+/// the port, keeping a single source of truth for the parse.
+///
+/// The `priority` option is only *honoured* when the destination is an active
+/// priority alias (see `bif_send_3`); passing it to any other destination is
+/// accepted (not a `badarg`) but delivers an ordinary message, matching OTP.
+pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool, bool), Exception> {
     let mut noconnect = false;
     let mut nosuspend = false;
+    let mut priority = false;
     let mut cur = opts;
     loop {
         match cur.view() {
@@ -1129,6 +1138,7 @@ pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool), Exception> {
                         // table allocation the old shape paid.
                         static NOCONNECT: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
                         static NOSUSPEND: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+                        static PRIORITY: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
                         let nc = NOCONNECT.get_or_init(|| {
                             let atom = erly_symbols::Atom::from_utf8(b"noconnect")
                                 .expect("noconnect is a valid atom");
@@ -1139,10 +1149,17 @@ pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool), Exception> {
                                 .expect("nosuspend is a valid atom");
                             dreamvm_term::AtomIndex::pack(atom, 0, 0)
                         });
+                        let pr = PRIORITY.get_or_init(|| {
+                            let atom = erly_symbols::Atom::from_utf8(b"priority")
+                                .expect("priority is a valid atom");
+                            dreamvm_term::AtomIndex::pack(atom, 0, 0)
+                        });
                         if a == nc {
                             noconnect = true;
                         } else if a == ns {
                             nosuspend = true;
+                        } else if a == pr {
+                            priority = true;
                         } else {
                             return Err(Exception::badarg_no_interner());
                         }
@@ -1154,7 +1171,7 @@ pub fn parse_send_opts(opts: &Term) -> Result<(bool, bool), Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    Ok((noconnect, nosuspend))
+    Ok((noconnect, nosuspend, priority))
 }
 
 // ---------------------------------------------------------------------------
@@ -7623,7 +7640,7 @@ fn bif_erts_internal_dist_spawn_request_4(
                 cached_atom!("noconnection"),
             ]);
             let caller_pid_term = Term::pid(caller.clone());
-            deliver_send(caller, &caller_pid_term, reply_msg, table)?;
+            deliver_send(caller, &caller_pid_term, reply_msg, table, false)?;
         }
         // The request resolved here: do NOT record reply state or queue a pending
         // request (nothing would ever drain it).
@@ -8061,7 +8078,7 @@ fn bif_erts_internal_spawn_request_4(
             cached_atom!("ok"),
             child_pid_term,
         ]);
-        deliver_send(caller, &caller_pid_term, reply_msg, table)?;
+        deliver_send(caller, &caller_pid_term, reply_msg, table, false)?;
     }
 
     Ok(ref_term)
@@ -8641,9 +8658,11 @@ fn bif_erts_internal_request_system_task_4(
 //    matched in a `receive` block. Auto-deactivation on receive is NOT yet
 //    wired in DREAM (see Deferrals in the module doc); the alias behaves like
 //    `explicit_unalias` until `unalias/1` is called.
-//  - `priority` (OTP 28+): creates a priority alias. Priority messaging is
-//    deferred in DREAM; the alias is created normally and delivers messages
-//    without priority semantics.
+//  - `priority` (OTP 28+ / EEP-76): creates a *priority alias*. A message sent
+//    to it via `erlang:send(Alias, Msg, [priority])` is inserted ahead of
+//    ordinary mailbox traffic (FIFO within the priority class). Registered as a
+//    priority alias via `ProcessTable::insert_priority_alias`; the delivery
+//    insertion is in `dreamvm-process` (`Inbox::push_priority_message`).
 //
 // `alias/0` is equivalent to `alias([explicit_unalias])` per OTP.
 //
@@ -8656,21 +8675,24 @@ pub const ALIAS_COST: u32 = 2;
 
 /// Parse the options list from `erlang:alias/1`.
 ///
-/// Returns `Ok(())` if all options are valid atoms from the set
-/// `{explicit_unalias, reply, priority}`. Returns `badarg` otherwise.
+/// Returns `Ok(priority)` if all options are valid atoms from the set
+/// `{explicit_unalias, reply, priority}`, where `priority` reports whether the
+/// `priority` option was present (EEP-76 / OTP 28+ -- a *priority alias*).
+/// Returns `badarg` otherwise.
 ///
 /// OTP: `erts/preloaded/src/erlang.erl` `alias/1` spec.
-fn parse_alias_opts(opts: &Term) -> Result<(), Exception> {
+fn parse_alias_opts(opts: &Term) -> Result<bool, Exception> {
+    let mut priority = false;
     let mut cur = opts;
     loop {
         match cur.view() {
             ReprView::Nil => break,
             ReprView::Cons(cell_h, cell_t) => {
                 let head = &cell_h;
-                let is_valid = is_atom_named(head, "explicit_unalias")
-                    || is_atom_named(head, "reply")
-                    || is_atom_named(head, "priority");
-                if !is_valid {
+                if is_atom_named(head, "priority") {
+                    priority = true;
+                } else if !is_atom_named(head, "explicit_unalias") && !is_atom_named(head, "reply")
+                {
                     return Err(Exception::badarg_no_interner());
                 }
                 cur = cell_t;
@@ -8678,17 +8700,24 @@ fn parse_alias_opts(opts: &Term) -> Result<(), Exception> {
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    Ok(())
+    Ok(priority)
 }
 
 /// Core alias-creation logic: mint a fresh ref and register it in
-/// `alias_table` mapping to the caller.
+/// `alias_table` mapping to the caller. When `priority` is set the alias is
+/// registered as an EEP-76 *priority alias*, so a later
+/// `erlang:send(Alias, Msg, [priority])` inserts the message ahead of ordinary
+/// mailbox traffic.
 ///
 /// Returns the alias as a `Repr::Ref` term.
-fn create_alias(caller: &Pid, table: &mut ProcessTable) -> Term {
+fn create_alias(caller: &Pid, table: &mut ProcessTable, priority: bool) -> Term {
     let erl_ref = fresh_ref();
     let alias_term = Term::reference(dreamvm_term::Ref::new(erl_ref.clone()));
-    table.insert_alias(erl_ref, caller.inner().clone());
+    if priority {
+        table.insert_priority_alias(erl_ref, caller.inner().clone());
+    } else {
+        table.insert_alias(erl_ref, caller.inner().clone());
+    }
     alias_term
 }
 
@@ -8701,7 +8730,7 @@ fn shim_alias_0(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Native
     #[allow(clippy::redundant_closure_call)]
     let __outcome: Result<NativeOutcome, Exception> = (|| {
         debug_assert_eq!(args.len(), 0);
-        Ok(NativeOutcome::Return(create_alias(caller, table)))
+        Ok(NativeOutcome::Return(create_alias(caller, table, false)))
     })();
     match __outcome {
         Ok(o) => o,
@@ -8720,8 +8749,8 @@ fn shim_alias_1(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Native
     #[allow(clippy::redundant_closure_call)]
     let __outcome: Result<NativeOutcome, Exception> = (|| {
         debug_assert_eq!(args.len(), 1);
-        parse_alias_opts(&args[0])?;
-        Ok(NativeOutcome::Return(create_alias(caller, table)))
+        let priority = parse_alias_opts(&args[0])?;
+        Ok(NativeOutcome::Return(create_alias(caller, table, priority)))
     })();
     match __outcome {
         Ok(o) => o,

@@ -2081,6 +2081,24 @@ impl ProcessTable {
         msg: Term,
         wake_target_on_success: bool,
     ) -> Result<Option<ErlPid>, SendError> {
+        self.deliver_send_prio(caller, to, msg, wake_target_on_success, false)
+    }
+
+    /// Priority-aware form of [`Self::deliver_send`] (EEP-76). `priority` carries
+    /// the `erlang:send/3 [priority]` option down to the resolver. It takes effect
+    /// only in the alias (`Repr::Ref`) arm, and only when the ref resolves to an
+    /// active *priority alias* -- matching OTP, where "both the priority alias and
+    /// the `priority` option need to be passed" for a message to be accepted as a
+    /// priority message (a `[priority]` send to a pid / plain alias is an ordinary
+    /// message). Every other arm ignores it.
+    pub fn deliver_send_prio(
+        &mut self,
+        caller: &ErlPid,
+        to: &Term,
+        msg: Term,
+        wake_target_on_success: bool,
+        priority: bool,
+    ) -> Result<Option<ErlPid>, SendError> {
         trace_send(caller, to, self.local_node());
 
         // Extract and update the sender's seq_trace token *before* delivering
@@ -2119,6 +2137,9 @@ impl ProcessTable {
                         msg,
                         sender_token,
                         wake_target_on_success,
+                        // A `[priority]` send to a *pid* is an ordinary message:
+                        // priority requires an active priority alias (OTP).
+                        false,
                     ))
                 } else {
                     self.pending_dist_sends.push(PendingDistSend {
@@ -2144,6 +2165,7 @@ impl ProcessTable {
                         msg,
                         sender_token,
                         wake_target_on_success,
+                        false,
                     ));
                 }
                 Ok(None)
@@ -2165,6 +2187,7 @@ impl ProcessTable {
                             msg,
                             sender_token,
                             wake_target_on_success,
+                            false,
                         ));
                     }
                 } else {
@@ -2258,11 +2281,16 @@ impl ProcessTable {
                 // At N=1 (no outbox) `deliver_to_local_pid_routed` is the bare
                 // `send_with_token` it was before -- byte-identical.
                 if let Some(owner_pid) = self.resolve_alias(&inner) {
+                    // EEP-76: the message is a priority message only when the
+                    // `[priority]` option was passed AND this ref is an active
+                    // priority alias. Otherwise it is delivered as ordinary.
+                    let is_prio = priority && self.is_priority_alias(&inner);
                     return Ok(self.deliver_to_local_pid_routed(
                         owner_pid,
                         msg,
                         sender_token,
                         wake_target_on_success,
+                        is_prio,
                     ));
                 }
                 Ok(None)
@@ -2298,6 +2326,7 @@ impl ProcessTable {
         msg: Term,
         token: Option<SeqTraceToken>,
         wake_target_on_success: bool,
+        priority: bool,
     ) -> Option<ErlPid> {
         // Sibling-owned (or mid-migration): route onto the home scheduler's inbox.
         // `try_route_cross_sched` re-checks residency + the home resolver and only
@@ -2379,7 +2408,15 @@ impl ProcessTable {
             self.ingest(&target);
         }
         // Self-owned (or N=1): deliver into the local mailbox / signal queue.
-        if self.send_with_token(&target, msg, token) {
+        // The `priority` flag reaches the mailbox only here, on the resident push
+        // -- the EEP-76 priority-message insertion. The cross-scheduler / stolen
+        // branches above ship a `CrossSchedSignal::Send` (defined in
+        // `dreamvm-resources`) which does not yet carry the priority bit, so a
+        // priority-alias send that resolves to a SIBLING scheduler (N>1) is
+        // delivered as an ordinary message. That is the one enumerated EEP-76 gap;
+        // at N=1 (the escript / single-scheduler differential path) every local
+        // target is resident and takes this branch, so priority order is exact.
+        if self.send_with_token_prio(&target, msg, token, priority) {
             if wake_target_on_success {
                 self.pending_wakeups.push(target.clone());
             }
@@ -3820,6 +3857,22 @@ impl ProcessTable {
         msg: Term,
         token: Option<SeqTraceToken>,
     ) -> bool {
+        self.send_with_token_prio(target, msg, token, false)
+    }
+
+    /// Priority-aware form of [`Self::send_with_token`] (EEP-76). When `priority`
+    /// is true the message is inserted ahead of ordinary mailbox traffic
+    /// (`Process::push_priority_with_token`); otherwise this is byte-identical to
+    /// `send_with_token`. `priority` is set only by the `erlang:send/3 [priority]`
+    /// path once the destination has resolved to an active priority alias, so
+    /// every other caller keeps the ordinary tail-append behaviour.
+    pub fn send_with_token_prio(
+        &mut self,
+        target: &ErlPid,
+        msg: Term,
+        token: Option<SeqTraceToken>,
+        priority: bool,
+    ) -> bool {
         // Normalize a local-node target to the table key shape: a
         // dist-round-tripped local pid carries the live EPMD creation while
         // our processes are keyed under the generator's creation. Without this
@@ -3931,7 +3984,11 @@ impl ProcessTable {
                     return true;
                 }
             }
-            proc.push_with_token(msg, token);
+            if priority {
+                proc.push_priority_with_token(msg, token);
+            } else {
+                proc.push_with_token(msg, token);
+            }
             true
         } else {
             false
@@ -5177,6 +5234,26 @@ impl ProcessTable {
             .insert(alias, owner);
     }
 
+    /// Record an alias `ErlRef` -> owner `ErlPid` AND mark it a *priority alias*
+    /// (EEP-76, `erlang:alias([priority])`). A `send(alias, Msg, [priority])`
+    /// to it inserts the message ahead of ordinary mailbox traffic.
+    pub fn insert_priority_alias(&mut self, alias: ErlRef, owner: ErlPid) {
+        self.alias_table
+            .write()
+            .expect("alias registry poisoned")
+            .insert_priority(alias, owner);
+    }
+
+    /// Whether `alias` is a live *priority alias* (EEP-76). Consulted on the
+    /// `erlang:send/3 [priority]` path: a message is delivered with priority only
+    /// when the option is set AND the destination is an active priority alias.
+    pub fn is_priority_alias(&self, alias: &ErlRef) -> bool {
+        self.alias_table
+            .read()
+            .expect("alias registry poisoned")
+            .is_priority(alias)
+    }
+
     /// Resolve an alias ref to its owner pid via the node-global alias table.
     pub fn resolve_alias(&self, alias: &ErlRef) -> Option<ErlPid> {
         self.alias_table
@@ -5405,7 +5482,7 @@ impl ProcessTable {
             // path, which reaches the target on any scheduler.
             let target_for_wake = target.clone();
             if self
-                .deliver_to_local_pid_routed(target, delivered, None, true)
+                .deliver_to_local_pid_routed(target, delivered, None, true, false)
                 .is_some()
             {
                 // A timeout message just landed. If the (locally-owned) target is
@@ -8391,7 +8468,8 @@ mod tests {
 
         // A `!`-send from A to the migrated-away target: must NOT drop.
         let msg = Term::from(99i64);
-        let out = sched_a.deliver_to_local_pid_routed(target.clone(), msg.clone(), None, true);
+        let out =
+            sched_a.deliver_to_local_pid_routed(target.clone(), msg.clone(), None, true, false);
         assert_eq!(
             out,
             Some(target.clone()),
@@ -8417,7 +8495,7 @@ mod tests {
         // spurious reroute.
         let ghost = ErlPid::new(sched_a.local_node().clone(), 987_654, 0, 0);
         assert_eq!(
-            sched_a.deliver_to_local_pid_routed(ghost, Term::from(1i64), None, true),
+            sched_a.deliver_to_local_pid_routed(ghost, Term::from(1i64), None, true, false),
             None,
             "a truly-dead target (absent from the directory) stays an OTP no-op drop"
         );
@@ -8467,7 +8545,8 @@ mod tests {
         // Step 2 (the sender migrated here and is now co-resident): a
         // same-scheduler send of a SECOND message via the resident arm.
         let msg2 = Term::from(2i64);
-        let out = sched_b.deliver_to_local_pid_routed(receiver.clone(), msg2.clone(), None, true);
+        let out =
+            sched_b.deliver_to_local_pid_routed(receiver.clone(), msg2.clone(), None, true, false);
         assert_eq!(out, Some(receiver.clone()), "the resident send is accepted");
 
         // The receiver observes the sender's two messages IN SEND ORDER. The

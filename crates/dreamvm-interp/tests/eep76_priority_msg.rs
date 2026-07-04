@@ -1,0 +1,86 @@
+//! EEP-76 priority messages (OTP 28+): differential parity vs OTP 29.0.1.
+//!
+//! A message sent with `erlang:send(Alias, Msg, [priority])` to an active
+//! *priority alias* (`erlang:alias([priority])`) is placed AHEAD of ordinary
+//! messages in the receiver's mailbox -- FIFO within the priority class and
+//! FIFO within the ordinary class. Both the priority alias AND the `[priority]`
+//! send option are required; missing either yields an ordinary message.
+//!
+//! Each fixture function returns the mailbox drain order as a list of atoms, so
+//! DREAM's result is byte-compared against the OTP 29.0.1 oracle (captured live
+//! with `erlc` + `erl -noshell` against the mise-pinned OTP):
+//!
+//!   interleave/0  -> [p1,p2,p3,n1,n2,n3]   (priority prefix, then ordinary)
+//!   plain_alias/0 -> [n1,p1,n2,p2]         (ordinary alias: no reorder)
+//!   no_option/0   -> [n1,p1,n2,p2]         (priority alias, `!` send: no reorder)
+//!   across/0      -> [p1,p2,p3,n1,n2,n3]   (cross-process, receiver owns alias)
+
+use dreamvm_term::Term;
+use dreamvm_test_harness::Harness;
+
+const FIXTURE: &str = "eep76_priority_msg_test";
+
+fn run(function: &str) -> Term {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("eep76_priority_msg_test fixture must load");
+    harness
+        .run_scheduled(FIXTURE, function, &[])
+        .result
+        .unwrap_or_else(|e| panic!("{function}() raised: {e}"))
+}
+
+fn atom(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+}
+
+/// Build an Erlang proper list of atoms from a slice of names.
+fn atom_list(names: &[&str]) -> Term {
+    let mut list = Term::nil();
+    for name in names.iter().rev() {
+        list = Term::cons(atom(name), list);
+    }
+    list
+}
+
+#[test]
+fn priority_messages_precede_ordinary_fifo_within_class() {
+    assert_eq!(
+        run("interleave"),
+        atom_list(&["p1", "p2", "p3", "n1", "n2", "n3"]),
+        "priority-alias sends with [priority] must be delivered ahead of ordinary \
+         messages, FIFO within each class (OTP 29.0.1: [p1,p2,p3,n1,n2,n3])"
+    );
+}
+
+#[test]
+fn ordinary_alias_ignores_priority_option() {
+    assert_eq!(
+        run("plain_alias"),
+        atom_list(&["n1", "p1", "n2", "p2"]),
+        "the [priority] option is honoured only for an active PRIORITY alias; on an \
+         ordinary alias the message is ordinary (OTP 29.0.1: [n1,p1,n2,p2])"
+    );
+}
+
+#[test]
+fn priority_alias_without_option_is_ordinary() {
+    assert_eq!(
+        run("no_option"),
+        atom_list(&["n1", "p1", "n2", "p2"]),
+        "a send to a priority alias WITHOUT the [priority] option (the `!` operator) \
+         is an ordinary message (OTP 29.0.1: [n1,p1,n2,p2])"
+    );
+}
+
+#[test]
+fn cross_process_priority_delivery_matches_otp() {
+    assert_eq!(
+        run("across"),
+        atom_list(&["p1", "p2", "p3", "n1", "n2", "n3"]),
+        "a sender delivering to another process's priority alias, while that \
+         receiver is parked in a selective receive, still lands the priority \
+         messages ahead of the ordinary ones (OTP 29.0.1: [p1,p2,p3,n1,n2,n3])"
+    );
+}

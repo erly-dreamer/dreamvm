@@ -218,6 +218,31 @@ pub struct Inbox {
     ///
     /// Invariant: `save_ptr <= entries.len()`.
     save_ptr: usize,
+    /// Length of the *priority-message prefix* (EEP-76). The first `prio_count`
+    /// entries of `entries` are priority messages (delivered via
+    /// `erlang:send(PrioAlias, Msg, [priority])`), held ahead of every ordinary
+    /// message in strict FIFO-within-the-priority-class order. A new priority
+    /// message inserts at physical index `prio_count`; ordinary messages and
+    /// signals still append at the tail, so the prefix is always contiguous at
+    /// the front and contains only messages (signals append behind it).
+    ///
+    /// WHY a positional prefix rather than a per-entry tag: priority messages are
+    /// rare by design (the OTP reference manual warns against volume), and this
+    /// keeps the message-dominated hot path's per-element footprint unchanged --
+    /// when `prio_count == 0` (the overwhelming common case) every method behaves
+    /// exactly as the pre-EEP-76 inbox and pays zero extra cost. It also matches
+    /// OTP `erl_proc_sig_queue.c`: a priority message is inserted "after the last
+    /// accepted priority message in the [message] queue" (`insert_prio_msg`),
+    /// while ordinary messages go "at the end of the message queue".
+    ///
+    /// Maintenance: a priority insert bumps it; removing any entry at a physical
+    /// index below the prefix boundary (a receive consuming a priority message, a
+    /// flush, a sweep) shrinks it by one. Signal drains never touch it (signals
+    /// live at index `>= prio_count`).
+    ///
+    /// Invariant: `prio_count <= message_count` and every entry in
+    /// `entries[..prio_count]` is an `InboxEntry::Message`.
+    prio_count: usize,
     /// Cached count of [`InboxEntry::Message`] entries in `entries`, so
     /// `message_len` / `message_is_empty` stay O(1) on the hot path.
     message_count: usize,
@@ -262,6 +287,7 @@ impl Inbox {
             entries: VecDeque::new(),
             high_prio: VecDeque::new(),
             save_ptr: 0,
+            prio_count: 0,
             message_count: 0,
             signal_count: 0,
             signal_floor: 0,
@@ -351,6 +377,83 @@ impl Inbox {
         self.message_count += 1;
     }
 
+    /// Insert a *priority message* (EEP-76) at the tail of the priority prefix,
+    /// ahead of every ordinary message and every queued signal.
+    ///
+    /// The insertion point is physical index `prio_count` -- "after the last
+    /// accepted priority message" (OTP `erl_proc_sig_queue.c` `insert_prio_msg`).
+    /// FIFO within the priority class is therefore preserved (each new priority
+    /// message lands after its predecessors), and the whole priority prefix sits
+    /// ahead of ordinary traffic, so a `receive` -- which always scans from the
+    /// front -- matches priority messages first.
+    ///
+    /// The insert shifts every following entry right by one; the two positional
+    /// bookkeeping cursors are corrected to keep addressing the same logical
+    /// slots:
+    ///
+    /// - `save_ptr` (selective-receive scan floor): if the insert lands strictly
+    ///   before it, the save pointer is reset back to the insertion index so the
+    ///   currently-suspended `receive` re-scans and can match the new priority
+    ///   message. This mirrors OTP's `FS_SET_SAVE_INFO_FIRST` handling
+    ///   (`erl_proc_sig_queue.c`: "We must set the save pointer otherwise we might
+    ///   miss to match out this prio message"). Messages between the reset point
+    ///   and the old save pointer were already rejected by this receive and
+    ///   re-reject identically -- match results are a pure function of the term --
+    ///   so the redundant rescan is harmless and never double-matches.
+    /// - `signal_floor` (signal-free-prefix lower bound): a message inserted
+    ///   strictly below it shifts the bound right by one; it stays a valid lower
+    ///   bound (the prefix remains signal-free).
+    pub fn push_priority_message(&mut self, term: Term, token: MsgToken) {
+        let i = self.prio_count;
+        self.entries.insert(i, InboxEntry::Message { term, token });
+        self.message_count += 1;
+        self.prio_count += 1;
+        if i < self.save_ptr {
+            self.save_ptr = i;
+        }
+        if i < self.signal_floor {
+            self.signal_floor += 1;
+        }
+        self.debug_assert_prio_prefix();
+    }
+
+    /// Debug reconciliation for the priority prefix: it must fit within the
+    /// message population and every entry inside it must be a message (signals
+    /// append behind the prefix). Mirrors [`Self::debug_assert_signal_floor`].
+    #[inline]
+    fn debug_assert_prio_prefix(&self) {
+        debug_assert!(
+            self.prio_count <= self.message_count,
+            "prio_count {} exceeds message_count {}",
+            self.prio_count,
+            self.message_count
+        );
+        debug_assert!(
+            self.entries
+                .iter()
+                .take(self.prio_count)
+                .all(|e| matches!(e, InboxEntry::Message { .. })),
+            "a Signal exists inside the priority prefix {}",
+            self.prio_count
+        );
+    }
+
+    /// Test-only: current length of the priority-message prefix.
+    #[cfg(test)]
+    pub(crate) fn prio_count(&self) -> usize {
+        self.prio_count
+    }
+
+    /// Decrement the priority prefix if the entry removed at physical index `i`
+    /// was inside it (a priority message consumed / flushed / swept). Signals
+    /// live at `i >= prio_count`, so a signal drain leaves the prefix untouched.
+    #[inline]
+    fn shrink_prio_prefix_on_remove(&mut self, i: usize) {
+        if i < self.prio_count {
+            self.prio_count -= 1;
+        }
+    }
+
     /// Number of queued messages (excludes signals).
     pub fn message_len(&self) -> usize {
         self.message_count
@@ -396,6 +499,7 @@ impl Inbox {
                 if i < self.signal_floor {
                     self.signal_floor -= 1;
                 }
+                self.shrink_prio_prefix_on_remove(i);
                 return RecvResult::Consumed(term);
             }
         }
@@ -449,6 +553,7 @@ impl Inbox {
         if i < self.signal_floor {
             self.signal_floor -= 1;
         }
+        self.shrink_prio_prefix_on_remove(i);
         Some(token)
     }
 
@@ -535,6 +640,7 @@ impl Inbox {
             if i < self.signal_floor {
                 self.signal_floor -= 1;
             }
+            self.shrink_prio_prefix_on_remove(i);
             true
         } else {
             false
@@ -559,6 +665,10 @@ impl Inbox {
         let mut removed = Vec::new();
         let mut kept = VecDeque::with_capacity(old.len());
         let mut msg_index = 0usize;
+        // The priority prefix is signal-free, so its messages are exactly the
+        // first `prio_count` messages by ordinal. A swept message whose ordinal
+        // falls in that range was a priority message and must shrink the prefix.
+        let prio_count = self.prio_count;
         for entry in old {
             match entry {
                 InboxEntry::Message { term, token } => match decide(&term) {
@@ -573,6 +683,9 @@ impl Inbox {
                             action,
                         });
                         self.message_count -= 1;
+                        if msg_index < prio_count {
+                            self.prio_count -= 1;
+                        }
                         msg_index += 1;
                     }
                 },
@@ -653,6 +766,10 @@ impl Inbox {
         if i < self.signal_floor {
             self.signal_floor -= 1;
         }
+        // Signals live at `i >= prio_count`, so this is a no-op for the signal
+        // removals `remove_entry` serves; kept for the general contract that any
+        // sub-prefix removal shrinks the priority region.
+        self.shrink_prio_prefix_on_remove(i);
         entry
     }
 
@@ -1003,6 +1120,72 @@ mod tests {
         let got = ib.consume_current_message().expect("a message");
         let got = got.into_installable().expect("a token");
         assert_eq!(got.label, int(42));
+    }
+
+    // -- EEP-76 priority messages -------------------------------------------
+
+    #[test]
+    fn priority_messages_form_a_fifo_prefix_ahead_of_ordinary() {
+        // Interleave ordinary + priority; drain order is all priority (FIFO)
+        // then all ordinary (FIFO) -- the OTP `insert_prio_msg` semantics.
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), MsgToken::Undefined); // n1
+        ib.push_priority_message(int(101), MsgToken::Undefined); // p1
+        ib.push_message(int(2), MsgToken::Undefined); // n2
+        ib.push_priority_message(int(102), MsgToken::Undefined); // p2
+        assert_eq!(ib.prio_count(), 2);
+        assert_eq!(ib.message_len(), 4);
+        assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(101)));
+        assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(102)));
+        assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(1)));
+        assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(2)));
+        assert_eq!(ib.prio_count(), 0, "consuming the prefix drains prio_count");
+    }
+
+    #[test]
+    fn priority_insert_resets_a_parked_save_pointer() {
+        // A selective receive rejects every ordinary message and parks the save
+        // pointer at the tail. A priority message then inserted at the FRONT must
+        // pull the save pointer back so the SAME suspended receive can match it --
+        // OTP's `FS_SET_SAVE_INFO_FIRST` ("must set the save pointer otherwise we
+        // might miss to match out this prio message").
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Undefined);
+        // Receive looking only for `42`: misses, parks save_ptr at the tail.
+        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::Suspend);
+        assert_eq!(ib.save_ptr(), 2, "miss parks save_ptr past both messages");
+        // A priority `42` lands at the front; the save pointer must reset to it.
+        ib.push_priority_message(int(42), MsgToken::Undefined);
+        assert_eq!(
+            ib.save_ptr(),
+            0,
+            "priority insert before the parked ptr resets it"
+        );
+        assert_eq!(
+            ib.try_receive(msg_match(42)),
+            RecvResult::Consumed(int(42)),
+            "the parked selective receive now matches the new priority message"
+        );
+    }
+
+    #[test]
+    fn signals_stay_behind_the_priority_prefix() {
+        // A signal that arrives before any priority message ends up BEHIND the
+        // priority prefix once a priority message is inserted (OTP: a converted
+        // signal is an ordinary message, placed after the priority prefix). The
+        // signal drain must still find it, and the prefix must be signal-free.
+        let mut ib = Inbox::new();
+        ib.push_signal(exit_sig(ExitReason::Normal, true)); // arrives first
+        ib.push_priority_message(int(7), MsgToken::Undefined); // jumps ahead
+        assert_eq!(ib.prio_count(), 1);
+        assert_eq!(
+            ib.entry_kinds(),
+            vec!['m', 's'],
+            "priority msg ahead of the signal"
+        );
+        assert!(ib.next_signal().is_some(), "the signal is still drainable");
+        assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(7)));
     }
 
     // -- signals: drain order, high-prio preempt ----------------------------

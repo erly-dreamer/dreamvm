@@ -33,7 +33,7 @@
 //! the `Arc<PidGenerator>`, `Arc<AtomTable>`, and the node-global name registry.
 //! At N=1 the single table keeps its own registry and behaviour is byte-identical.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use erly_symbols::{Pid as ErlPid, Ref as ErlRef};
@@ -55,6 +55,14 @@ pub fn new_shared() -> SharedAliasRegistry {
 #[derive(Debug, Default)]
 pub struct AliasRegistry {
     alias_to_owner: HashMap<ErlRef, ErlPid>,
+    /// The subset of live aliases created as *priority aliases*
+    /// (`erlang:alias([priority])`, OTP 28+ / EEP-76). A message sent to one of
+    /// these via `erlang:send(Alias, Msg, [priority])` is inserted at the head of
+    /// the receiver's mailbox (ahead of ordinary messages, FIFO within the
+    /// priority class) rather than at the tail. An ordinary alias is absent from
+    /// this set, so priority membership is a pure additive overlay on the
+    /// existing owner map -- an ordinary alias behaves byte-identically.
+    priority_aliases: HashSet<ErlRef>,
 }
 
 impl AliasRegistry {
@@ -65,20 +73,38 @@ impl AliasRegistry {
         self.alias_to_owner.insert(alias, owner);
     }
 
+    /// Record `alias` -> `owner` AND mark it a *priority alias* (EEP-76). Used by
+    /// `erlang:alias([priority])`. A subsequent `erlang:send(alias, Msg,
+    /// [priority])` inserts the message ahead of ordinary mailbox traffic.
+    pub fn insert_priority(&mut self, alias: ErlRef, owner: ErlPid) {
+        self.alias_to_owner.insert(alias.clone(), owner);
+        self.priority_aliases.insert(alias);
+    }
+
+    /// Whether `alias` is a live priority alias (created with `[priority]`).
+    pub fn is_priority(&self, alias: &ErlRef) -> bool {
+        self.priority_aliases.contains(alias)
+    }
+
     /// Resolve an alias ref to its owner pid, if live.
     pub fn get(&self, alias: &ErlRef) -> Option<ErlPid> {
         self.alias_to_owner.get(alias).cloned()
     }
 
     /// Remove a single alias (`erlang:unalias/1` or demonitor-with-flush).
-    /// Returns the owner it was bound to, if present.
+    /// Returns the owner it was bound to, if present. The priority-alias flag is
+    /// cleared with it (a deactivated alias is neither active nor priority).
     pub fn remove(&mut self, alias: &ErlRef) -> Option<ErlPid> {
+        self.priority_aliases.remove(alias);
         self.alias_to_owner.remove(alias)
     }
 
     /// Drop every alias owned by `owner` (process-exit / halt cleanup). Mirrors
-    /// the per-table `alias_table.retain(|_, o| o != pid)` sweep.
+    /// the per-table `alias_table.retain(|_, o| o != pid)` sweep, and clears the
+    /// priority-alias flag for every alias it drops.
     pub fn remove_owned_by(&mut self, owner: &ErlPid) {
+        self.priority_aliases
+            .retain(|alias| self.alias_to_owner.get(alias).is_some_and(|o| o != owner));
         self.alias_to_owner.retain(|_alias, o| o != owner);
     }
 
