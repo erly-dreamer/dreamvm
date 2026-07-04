@@ -1201,23 +1201,34 @@ fn run_inner(args: DaemonArgs) -> Result<u8, DaemonError> {
     let panic_dump_seconds = config.crashdump.dump_seconds;
     let panic_dump_format = config.crashdump.format;
     std::panic::set_hook(Box::new(move |info| {
-        // Restore the terminal to cooked mode first (our `sys_tty_reset`): a
-        // panic unwinds/aborts past `ShellState`'s Drop, so without this the
-        // PANIC message and the operator's shell are stranded in raw mode.
-        dreamvm_bif_erlang::prim_tty::force_restore_tty();
-        // Restore the default panic output so the operator still sees the message.
-        let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
         let payload = info
             .payload()
             .downcast_ref::<&str>()
             .copied()
             .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
             .unwrap_or("<non-string panic payload>");
-        eprintln!("dreamvm daemon: PANIC at {location}: {payload}");
+        // P6 gate: a panic about to be caught + isolated by a synchronous native
+        // dispatch catch_unwind (a `#[bif]` body or `RustProcessHost::drive`, which
+        // hold a `dreamvm_resources::CaughtDispatch` guard) must NOT overwrite the
+        // crash dump, reset the tty, or spam stderr with a PANIC banner meant for a
+        // genuine VM crash. `daemon_crash_reason` returns `None` for such a panic
+        // (and appends a P5 force-captured backtrace on the real-crash path). The
+        // hook runs on the panicking thread before the stack unwinds, so the guard
+        // reads live here. See docs/stewardship/resilience.md P6.
+        let Some(reason) = daemon_crash_reason(payload) else {
+            return;
+        };
+        // Restore the terminal to cooked mode first (our `sys_tty_reset`): a
+        // panic unwinds/aborts past `ShellState`'s Drop, so without this the
+        // PANIC message and the operator's shell are stranded in raw mode.
+        dreamvm_bif_erlang::prim_tty::force_restore_tty();
+        // Restore the default panic output so the operator still sees the message.
+        let location = info.location().map(|l| format!("{l}")).unwrap_or_default();
+        eprintln!("dreamvm daemon: PANIC at {location}: {reason}");
 
         // Write a crashdump (ring-buffer only; no scheduler/node access from hook).
         write_crashdump_now(
-            &format!("Rust panic: {payload}"),
+            &reason,
             None, // scheduler not safely accessible from panic hook
             None, // node not safely accessible from panic hook
             panic_dump_path.as_deref(),
@@ -9867,6 +9878,36 @@ fn oom_hook_fn(layout: std::alloc::Layout) {
 // Crashdump capture helper
 // ---------------------------------------------------------------------------
 
+/// The daemon panic hook's P6 / P5 gate, factored out so it is unit-testable.
+///
+/// Returns `None` when the panic is about to be caught + isolated by a
+/// synchronous native dispatch `catch_unwind` -- a `#[bif]` body or
+/// `RustProcessHost::drive`, which hold a `dreamvm_resources::CaughtDispatch`
+/// guard on the panicking thread. The hook then does nothing: no crash dump, no
+/// stderr banner, no tty reset. This is P6: a caught + isolated panic must not
+/// overwrite the crash dump or spam a PANIC banner meant for a genuine VM crash.
+///
+/// Returns `Some(reason)` for a genuine uncaught crash. On that real-crash path a
+/// backtrace is *force*-captured (P5, `dreamvm_logging::capture_crash_backtrace`
+/// gated on `!in_caught_dispatch()`, which is always `true` here) and appended to
+/// the reason, so the operator gets a stack trace in the dump and on stderr.
+///
+/// The production hook and its test both call this, so the test exercises the
+/// real gate rather than a copy.
+fn daemon_crash_reason(payload: &str) -> Option<String> {
+    // P6.
+    if dreamvm_resources::in_caught_dispatch() {
+        return None;
+    }
+    // P5: force a backtrace only on the genuine crash path.
+    let reason =
+        match dreamvm_logging::capture_crash_backtrace(!dreamvm_resources::in_caught_dispatch()) {
+            Some(backtrace) => format!("Rust panic: {payload}\n{backtrace}"),
+            None => format!("Rust panic: {payload}"),
+        };
+    Some(reason)
+}
+
 /// Write a crashdump to the path resolved from `ERL_CRASH_DUMP` / `dream.toml
 /// [crashdump] path` / the default `erl_crash.dump`.
 ///
@@ -10403,6 +10444,105 @@ pub fn sd_notify_stopping() {
 mod tests {
     use super::*;
     use dreamvm_distribution::PeerVerifyMode;
+
+    /// Serialises the process-global `std::panic::set_hook` swap so P6 hook tests
+    /// do not race each other (the hook is process-wide).
+    static PANIC_HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// P6 (the bar): the daemon panic hook must SKIP the crashdump path for a
+    /// panic that is caught + isolated by a synchronous native dispatch
+    /// catch_unwind (a `#[bif]` body / `RustProcessHost::drive` holding a
+    /// `CaughtDispatch` guard), and STILL write it for a genuine uncaught crash.
+    ///
+    /// This drives the REAL gate (`daemon_crash_reason`, which the production hook
+    /// calls) from a REAL `std::panic::set_hook`, triggering REAL panics through
+    /// `catch_unwind` -- once with a live `CaughtDispatch` guard (mirroring a
+    /// caught BIF-body panic) and once without. The hook records, per panic,
+    /// whether it would have written a crashdump; the caught panic must record
+    /// `false` (skipped) and the uncaught one `true` (dumped).
+    #[test]
+    fn daemon_panic_hook_skips_crashdump_for_caught_dispatch_and_dumps_for_real_crash() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::{Arc, Mutex};
+
+        let _serial = PANIC_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // `true` == the hook proceeded to write a crashdump; `false` == it skipped
+        // (P6 gate returned `None`). Only our two known panics are recorded.
+        let dumped: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let dumped_in_hook = Arc::clone(&dumped);
+
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let payload = info
+                .payload()
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or("<non-string panic payload>");
+            if payload == "p6-caught-bif-panic" || payload == "p6-real-uncaught-crash" {
+                // The exact gate the production hook uses. `is_some()` == would dump.
+                dumped_in_hook
+                    .lock()
+                    .unwrap()
+                    .push(daemon_crash_reason(payload).is_some());
+            }
+        }));
+
+        // (a) A panic caught + isolated: a `CaughtDispatch` guard is live and the
+        //     panic is swallowed by `catch_unwind`, mirroring a #[bif] body panic
+        //     the interp dispatch guard wraps. The hook runs on the panicking
+        //     thread WITH the guard live -> must skip the crashdump.
+        let caught = {
+            let _guard = dreamvm_resources::CaughtDispatch::new();
+            catch_unwind(AssertUnwindSafe(|| panic!("p6-caught-bif-panic")))
+        };
+        assert!(
+            caught.is_err(),
+            "the caught panic was isolated by catch_unwind"
+        );
+
+        // (b) A genuine uncaught panic: no guard live -> the hook must write the
+        //     crashdump (real-crash path preserved).
+        let real = catch_unwind(AssertUnwindSafe(|| panic!("p6-real-uncaught-crash")));
+        assert!(real.is_err());
+
+        std::panic::set_hook(prev);
+
+        let outcomes = dumped.lock().unwrap().clone();
+        assert_eq!(
+            outcomes,
+            vec![false, true],
+            "caught + isolated panic -> no crashdump (P6 gate skips); \
+             uncaught panic -> crashdump written"
+        );
+    }
+
+    /// P5 wiring: `daemon_crash_reason` appends a force-captured backtrace on the
+    /// real-crash path, and returns `None` (no dump, no backtrace cost) under a
+    /// `CaughtDispatch` guard.
+    #[test]
+    fn daemon_crash_reason_gates_on_the_caught_dispatch_guard() {
+        let _serial = PANIC_HOOK_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Real-crash path: Some(reason) carrying the payload + a backtrace.
+        let reason = daemon_crash_reason("boom").expect("real crash writes a reason");
+        assert!(reason.starts_with("Rust panic: boom"));
+        assert!(
+            reason.lines().count() > 1,
+            "a force-captured backtrace is appended on the real-crash path (P5)"
+        );
+
+        // Caught-dispatch path: None (skip entirely).
+        let _guard = dreamvm_resources::CaughtDispatch::new();
+        assert!(
+            daemon_crash_reason("boom").is_none(),
+            "a caught + isolated panic skips the crashdump reason (P6)"
+        );
+    }
 
     // GAP-13: a relative `-pa`/`-pz` wedged code_server boot because
     // `erl_prim_loader:get_loader_config/0` (`persistent_term:get(erl_prim_loader)`)

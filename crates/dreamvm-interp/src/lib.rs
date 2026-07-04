@@ -3618,6 +3618,31 @@ fn init_get_argument_answer(
     Some(atom("error"))
 }
 
+/// Run a `#[bif]` dispatch under the P6 [`dreamvm_resources::CaughtDispatch`]
+/// guard.
+///
+/// The `#[bif]` macro wraps every BIF body in `catch_unwind`; a panic there is
+/// caught and converted to an Erlang exception. Holding a thread-local
+/// `CaughtDispatch` across the dispatch tells the daemon panic hook -- which
+/// runs on the panicking thread *before* the stack unwinds into that
+/// `catch_unwind` -- that this panic is being isolated, so it stays quiet and
+/// does not overwrite the crash dump or spam stderr with a banner meant for a
+/// genuine VM crash (P6, `docs/stewardship/resilience.md`). The guard is a
+/// re-entrant depth counter, so it nests with the `RustProcessHost::drive`
+/// guard and with itself.
+///
+/// The interp cannot emit this into the `#[bif]` macro: eight `#[bif]` consumer
+/// crates do not depend on `dreamvm-resources`, so generated
+/// `::dreamvm_resources::CaughtDispatch` would not compile. `dreamvm-interp`
+/// does depend on it, so the guard lives on the interp dispatch path instead --
+/// scoped to the dispatch *call*, never the surrounding opcode work, so a
+/// genuine panic in interp-core code still reaches the real-crash path.
+#[inline]
+fn with_caught_dispatch<R>(f: impl FnOnce() -> R) -> R {
+    let _caught = dreamvm_resources::CaughtDispatch::new();
+    f()
+}
+
 /// Compute `init:get_arguments/0`'s answer -- the full list of
 /// command-line flag/value tuples, shape `[{atom(), [string()]}]`.
 ///
@@ -8120,7 +8145,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
             if let Some(bif_ref) = bif_table.lookup(&mod_name, &fun_name, closure.arity) {
-                return match bif_table.dispatch(bif_ref, args) {
+                // P6: the synchronous external-fun apply path dispatches directly
+                // (it can be reached outside the `dispatch_resolved_mfa` funnel via
+                // a native fun-apply callback), so guard the dispatch call.
+                return match with_caught_dispatch(|| bif_table.dispatch(bif_ref, args)) {
                     NativeOutcome::Return(t) => Ok(t),
                     NativeOutcome::Except(e) => Err(e),
                     NativeOutcome::Trap(_) => {
@@ -8172,7 +8200,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .process_bif_table
                     .lookup(&mod_name, &fun_name, closure.arity)
             {
-                return match c.process_bif_table.dispatch(idx, &self.pid, args, c.table) {
+                // P6: guard the synchronous external-fun process-BIF dispatch too.
+                return match with_caught_dispatch(|| {
+                    c.process_bif_table.dispatch(idx, &self.pid, args, c.table)
+                }) {
                     NativeOutcome::Return(t) => {
                         c.signal_wakeups.extend(c.table.take_pending_wakeups());
                         Ok(t)
@@ -11541,7 +11572,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // size-proportional BIF (K3 Gap B) charges via its `cost_fn`.
         let scaled_cost = self.bif_scaled_cost(bif, &args);
         self.process.charge_reductions(scaled_cost);
-        let dispatch_result = self.bif_table.dispatch(bif, &args);
+        // P6: the NifStartBifIntercept opcode dispatches directly (it bypasses the
+        // `dispatch_resolved_mfa` funnel), so guard the dispatch call.
+        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(bif, &args));
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -16791,6 +16824,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         site: DispatchSite,
     ) -> MfaDispatchOutcome {
+        // P6: this is THE MFA-resolution funnel (CallExt / CallExtOnly / apply /
+        // call_fun). Hold a `CaughtDispatch` guard across the whole body so every
+        // `#[bif]` dispatch it reaches -- the static / process / ETS / HO tables
+        // below AND the intercept helpers (file / code / os_mon / password / ...)
+        // that dispatch a BIF internally, plus any inline higher-order closure a
+        // legacy HO BIF runs inside its own `catch_unwind` -- is covered by one
+        // guard. A panic in any of those is about to be caught + isolated, so the
+        // daemon panic hook must stay quiet (`docs/stewardship/resilience.md` P6).
+        // The funnel resolves + dispatches calls (it never runs uncaught user
+        // bytecode inline: HO BIFs return an `ApplyFunCall` continuation the outer
+        // loop runs OUTSIDE this guard), so scoping the guard to the whole body
+        // does not mask a genuine interp-core crash. The GcBif / Bif opcode
+        // handlers and the synchronous `apply_fun_inner` path bypass this funnel
+        // and hold their own guards via `with_caught_dispatch`.
+        let _caught = dreamvm_resources::CaughtDispatch::new();
         let is_tail = site.is_tail();
         let dest_arity = arity;
         let arg_count = arity as usize;
@@ -18535,7 +18583,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `BUMP_REDS` runs whether the BIF succeeds or raises).
         let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
         self.process.charge_reductions(scaled_cost);
-        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
+        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
+        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
+        // guard, so a genuine panic there still reaches the real-crash path.
+        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -18628,7 +18680,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // succeeds or raises).
         let scaled_cost = self.bif_scaled_cost(*bif, &bif_args);
         self.process.charge_reductions(scaled_cost);
-        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
+        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
+        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
+        // guard, so a genuine panic there still reaches the real-crash path.
+        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -18692,7 +18748,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
         let bif_args = [av, bv, cv];
-        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
+        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
+        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
+        // guard, so a genuine panic there still reaches the real-crash path.
+        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -18799,7 +18859,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av, bv];
-        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
+        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
+        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
+        // guard, so a genuine panic there still reaches the real-crash path.
+        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -18868,7 +18932,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(DispatchStep::Continue);
         }
         let bif_args = [av];
-        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
+        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
+        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
+        // guard, so a genuine panic there still reaches the real-crash path.
+        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -18920,7 +18988,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bv = eval_operand(b, self.process)?;
         let cv = eval_operand(c, self.process)?;
         let bif_args = [av, bv, cv];
-        let dispatch_result = self.bif_table.dispatch(*bif, &bif_args);
+        // P6: the GcBif / Bif opcodes dispatch directly (they bypass the
+        // `dispatch_resolved_mfa` funnel), so guard the dispatch call itself. The
+        // hot inline fast paths above (int / atom / eval_operand) stay OUTSIDE the
+        // guard, so a genuine panic there still reaches the real-crash path.
+        let dispatch_result = with_caught_dispatch(|| self.bif_table.dispatch(*bif, &bif_args));
         self.charge_post_hoc_bif_reductions();
         match dispatch_result {
             NativeOutcome::Return(result) => {
@@ -19264,7 +19336,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Try pure BIF table first.
         if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, 0) {
             trace_dispatch("Bif0", module_name, func_name, 0, DispatchOutcome::Bif);
-            match self.bif_table.dispatch(bif_ref, &[]) {
+            // P6: Bif0 dispatches directly (bypasses the `dispatch_resolved_mfa`
+            // funnel), so guard the dispatch call.
+            match with_caught_dispatch(|| self.bif_table.dispatch(bif_ref, &[])) {
                 NativeOutcome::Return(result) => {
                     store_register(*dst, result, self.process)?;
                     self.process.ip += 1;
@@ -19295,10 +19369,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     DispatchOutcome::ProcessBif,
                 );
                 discard_pending_pdict_writes(self.process, ctx);
-                match ctx
-                    .process_bif_table
-                    .dispatch(idx, &self.process.pid, &[], ctx.table)
-                {
+                // P6: the process-BIF Bif0 fallback dispatches directly, so guard
+                // the dispatch call.
+                match with_caught_dispatch(|| {
+                    ctx.process_bif_table
+                        .dispatch(idx, &self.process.pid, &[], ctx.table)
+                }) {
                     NativeOutcome::Return(result) => {
                         drain_pending_pdict_writes(self.process, ctx);
                         store_register(*dst, result, self.process)?;
@@ -25514,6 +25590,68 @@ mod tests {
     use dreamvm_ir::{AtomLowerer, DreamModule, Instruction, Label, Operand, Register, lower};
     use dreamvm_loader::parse_beam;
     use dreamvm_term::{AtomIndex, FunClosure, ReprOwned, ReprView, Term};
+
+    // -----------------------------------------------------------------------
+    // P6 -- interp dispatch guard (`with_caught_dispatch`)
+    // -----------------------------------------------------------------------
+
+    /// The interp wraps every `#[bif]` dispatch that bypasses the
+    /// `dispatch_resolved_mfa` funnel in [`with_caught_dispatch`]. The guard must
+    /// be live for the DURATION of the wrapped dispatch call -- that is the window
+    /// in which the `#[bif]` body's `catch_unwind` runs, and the daemon panic hook
+    /// (which fires on the panicking thread before the stack unwinds) reads
+    /// `in_caught_dispatch()` there -- and released the instant the call returns.
+    #[test]
+    fn with_caught_dispatch_holds_the_guard_across_the_call() {
+        assert!(
+            !dreamvm_resources::in_caught_dispatch(),
+            "no guard active before the dispatch"
+        );
+        let inside = with_caught_dispatch(dreamvm_resources::in_caught_dispatch);
+        assert!(
+            inside,
+            "the guard is live for the duration of the dispatch call (P6)"
+        );
+        assert!(
+            !dreamvm_resources::in_caught_dispatch(),
+            "the guard is released once the dispatch returns"
+        );
+    }
+
+    /// The `#[bif]` macro catches a BIF-body panic and converts it to an Erlang
+    /// exception; the interp dispatch guard must self-heal (RAII `Drop`) even when
+    /// the wrapped call unwinds, so a later genuine crash on the same thread is not
+    /// masked. This mirrors what the daemon hook observes: `true` at panic time,
+    /// `false` afterwards.
+    #[test]
+    fn with_caught_dispatch_flag_is_set_at_panic_time_and_self_heals() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        assert!(!dreamvm_resources::in_caught_dispatch());
+        let observed_at_panic = AtomicUsize::new(0);
+        let result = with_caught_dispatch(|| {
+            catch_unwind(AssertUnwindSafe(|| {
+                // A real panic hook runs right here, before the stack unwinds into
+                // the `#[bif]` macro's `catch_unwind`, and must observe `true`.
+                observed_at_panic.store(
+                    usize::from(dreamvm_resources::in_caught_dispatch()),
+                    Ordering::SeqCst,
+                );
+                panic!("simulated #[bif] body panic");
+            }))
+        });
+        assert!(result.is_err(), "the panic was caught inside the dispatch");
+        assert_eq!(
+            observed_at_panic.load(Ordering::SeqCst),
+            1,
+            "in_caught_dispatch() reads `true` at panic time -- the daemon hook stays quiet (P6)"
+        );
+        assert!(
+            !dreamvm_resources::in_caught_dispatch(),
+            "the guard clears even though the wrapped call unwound (self-healing)"
+        );
+    }
 
     // -----------------------------------------------------------------------
     // Test helpers

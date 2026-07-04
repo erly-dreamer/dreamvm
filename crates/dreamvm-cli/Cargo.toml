@@ -26,6 +26,10 @@ dreamvm-config = { path = "../dreamvm-config" }
 # Logging configure seam (B3): the resolved VmConfig logging knobs are applied
 # at startup via dreamvm_logging::configure.
 dreamvm-logging = { path = "../dreamvm-logging" }
+# Native panic contract P6 (docs/stewardship/resilience.md): the daemon panic
+# hook reads `dreamvm_resources::in_caught_dispatch()` to stay quiet when a panic
+# is about to be caught + isolated by a synchronous native dispatch catch_unwind.
+dreamvm-resources = { path = "../dreamvm-resources" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 # S7 leaf JIT (ADR 0009): the composition root wires the concrete Cranelift
 # factory into the interpreter's `LeafJitHook` seam at startup. Optional +
