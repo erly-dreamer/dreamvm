@@ -8441,7 +8441,11 @@ mod phase4_iter_tests {
         // read-back and the NEXT call's prior both surface the concrete order,
         // never `default_bind`.
         let prior3 = sysflag(a.clone(), atom("default_bind")).unwrap();
-        assert_eq!(prior3, atom("no_spread"), "prior must reflect stored no_spread");
+        assert_eq!(
+            prior3,
+            atom("no_spread"),
+            "prior must reflect stored no_spread"
+        );
         assert_eq!(
             dreamvm_process::scheduler_bind_type_atom_name(),
             "thread_no_node_processor_spread",
