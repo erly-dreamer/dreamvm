@@ -68,10 +68,17 @@ async fn accept_one_initiator(
     peer_node: &str,
     epmd_addr: SocketAddr,
     atom_table: Arc<AtomTable>,
+    busy_limit: Option<u64>,
 ) -> (DreamNode, DistConnection) {
     let mut node = DreamNode::with_epmd(node_name, COOKIE, atom_table, epmd_addr)
         .expect("valid node name")
         .with_visibility(true);
+    // A configured `+zdbbl` limit (bytes) is stamped BEFORE `listen` so the
+    // acceptor -- and thus every accepted peer's `DistOutQueue` -- uses it
+    // rather than the 1 MiB default.
+    if let Some(limit) = busy_limit {
+        node = node.with_dist_buf_busy_limit(limit);
+    }
 
     node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -128,7 +135,7 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
     let node_name = "dream_bdd@127.0.0.1";
     let peer_node = "peer_bdd@127.0.0.1";
     let (mut node, initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table)).await;
+        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table), None).await;
 
     // The local process that drives the peer's queue over the limit (`ctx->c_p`,
     // reported as `SusPid`) and a pid on the peer to address the message to.
@@ -199,7 +206,7 @@ async fn sub_limit_dist_send_drains_no_event() {
     let node_name = "dream_bds@127.0.0.1";
     let peer_node = "peer_bds@127.0.0.1";
     let (mut node, initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table)).await;
+        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table), None).await;
 
     let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 88, 0, 0));
     let target = ErlPid::new(peer_node.parse().unwrap(), 101, 0, 0);
@@ -218,5 +225,78 @@ async fn sub_limit_dist_send_drains_no_event() {
     assert!(
         rx.drain().is_empty(),
         "a sub-limit send crosses no busy watermark, so the drain must emit nothing"
+    );
+}
+
+/// A node booted with a small `+zdbbl` limit trips busy on a send that stays
+/// UNDER the 1 MiB default -- proving the configured `+zdbbl` value flows into
+/// the per-peer [`DistOutQueue`] watermark rather than the hard-coded default
+/// (task #105).
+///
+/// This is the behavioural companion to the two default-limit cases above:
+/// they prove the default is 1 MiB (a 4 KiB send stays quiet, a 1.5 MiB send
+/// trips); this proves a *configured* `+zdbbl 128` (128 KiB) lowers the
+/// watermark so a mid-size 256 KiB send -- which the 1 MiB default would let
+/// through silently -- now crosses. Against the pre-#105 code (where the flag
+/// never reached the queue), the accepted peer used the 1 MiB default and this
+/// test fails: no `BusyDistPort` event drains.
+///
+/// OTP: `erl +zdbbl N` sets `erts_dist_buf_busy_limit = N * 1024`
+/// (`erl_init.c:2379`; the flag is in KiB).
+#[tokio::test]
+async fn configured_zdbbl_lowers_the_per_peer_busy_watermark() {
+    let daemon = EpmdGuard::start();
+
+    let atom_table = Arc::new(AtomTable::default());
+    let node_name = "dream_zdc@127.0.0.1";
+    let peer_node = "peer_zdc@127.0.0.1";
+
+    // +zdbbl 128 => a 128 KiB (128 * 1024 bytes) busy watermark, well under the
+    // 1 MiB default.
+    let busy_limit = 128 * 1024;
+    let (mut node, initiator) = accept_one_initiator(
+        node_name,
+        peer_node,
+        daemon.addr(),
+        Arc::clone(&atom_table),
+        Some(busy_limit),
+    )
+    .await;
+
+    let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 55, 0, 0));
+    let target = ErlPid::new(peer_node.parse().unwrap(), 200, 0, 0);
+
+    // 256 KiB of payload => a > 128 KiB wire frame: above the configured limit
+    // but comfortably BELOW the 1 MiB default. With the flag wired this crosses
+    // the busy watermark; without it (the default) it would not.
+    let mid = Term::binary(vec![0x5Au8; 256 * 1024]);
+
+    let reader = spawn_initiator_reader(initiator);
+    node.send(&target, &mid, Some(&sender), None)
+        .await
+        .expect("mid-size dist send must not error");
+    reader.abort();
+
+    let (tx, rx) = DistInbox::new();
+    node.drain_busy_dist_suspends(&tx);
+    let busy: Vec<_> = rx
+        .drain()
+        .into_iter()
+        .filter_map(|e| match e {
+            DistEvent::BusyDistPort { sus_pid, .. } => Some(sus_pid),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        busy.len(),
+        1,
+        "a 256 KiB send must cross the configured 128 KiB +zdbbl watermark and drain exactly one \
+         BusyDistPort event; got {busy:?} (a miss means +zdbbl did not flow into the per-peer \
+         DistOutQueue and the peer used the 1 MiB default)"
+    );
+    assert_eq!(
+        busy[0], sender,
+        "the BusyDistPort event must name the sending process as SusPid"
     );
 }

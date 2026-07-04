@@ -100,7 +100,8 @@ use dreamvm_sched::NativeCallbackHandle;
 
 use crate::epmd_dispatch::{self, AddressResolution, ListenPort, StartLinkOutcome};
 use dreamvm_distribution::{
-    DistError, DistListenerHandle, DistTlsConfig, LocalNodeIdentity, NodeDownCause, PeerConnection,
+    DEFAULT_DIST_BUF_BUSY_LIMIT, DistError, DistListenerHandle, DistTlsConfig, LocalNodeIdentity,
+    NodeDownCause, PeerConnection,
 };
 use dreamvm_host_runtime::{PgHostHandle, PgOutboundEvents};
 use dreamvm_process::signal_queue::Signal;
@@ -460,6 +461,19 @@ pub struct DreamNode {
     /// Runs the receiver-side handshake; `accept_peer` hands the established
     /// connection to the coordinator, which folds it into [`DreamNode::pool`].
     acceptor: Option<DistServer>,
+    /// The `+zdbbl` distribution buffer busy limit (bytes) stamped onto every
+    /// peer this node dials or accepts.
+    ///
+    /// Sourced from the runtime `Environment::dist_buf_busy_limit`
+    /// (`erlang:system_info(dist_buf_busy_limit)`), which the daemon resolves
+    /// from the `+zdbbl N` VM flag (`N * 1024` bytes; OTP `erl_init.c`
+    /// `erts_dist_buf_busy_limit = new_limit * 1024`). Default 1 MiB
+    /// ([`DEFAULT_DIST_BUF_BUSY_LIMIT`]) when `+zdbbl` is unset. Threaded onto
+    /// the `dialer` at construction and onto each `acceptor` at `listen`, so
+    /// every [`PeerConnection`]'s [`DistOutQueue`](dreamvm_distribution::DistOutQueue)
+    /// back-pressure watermark matches the configured limit rather than the
+    /// hard-coded default.
+    dist_buf_busy_limit: u64,
     /// The bound distribution listener, present once `listen` has been called.
     ///
     /// This *owns* the live EPMD registration (an `EpmdRegistration` held inside
@@ -726,6 +740,7 @@ impl DreamNode {
             pool: HashMap::new(),
             dialer,
             acceptor: None,
+            dist_buf_busy_limit: DEFAULT_DIST_BUF_BUSY_LIMIT,
             listener: None,
             registered_identity: None,
             tls: None,
@@ -780,8 +795,47 @@ impl DreamNode {
         .expect("local_name validated at DreamNode construction");
         dialer.set_visibility(self.published);
         self.dialer = dialer.with_tls(tls.clone());
+        // The rebuild reset the dialer to the default `+zdbbl` limit; re-apply
+        // the configured watermark so a TLS node still honours `+zdbbl`.
+        self.dialer.set_dist_buf_busy_limit(self.dist_buf_busy_limit);
         self.tls = Some(tls);
         self
+    }
+
+    /// Set the `+zdbbl` distribution buffer busy limit (bytes) for this node
+    /// (builder form).
+    ///
+    /// Threads the runtime `dist_buf_busy_limit`
+    /// (`erlang:system_info(dist_buf_busy_limit)`; resolved from `+zdbbl N` as
+    /// `N * 1024` bytes) onto the dialer and any already-bound acceptor so every
+    /// [`PeerConnection`]'s output-queue back-pressure watermark matches the
+    /// configured limit. Without this the per-peer
+    /// [`DistOutQueue`](dreamvm_distribution::DistOutQueue) always used the
+    /// hard-coded 1 MiB default regardless of `+zdbbl`.
+    ///
+    /// Builder-style; returns `self`. The daemon calls this at node
+    /// construction with the scheduler's resolved limit.
+    pub fn with_dist_buf_busy_limit(mut self, limit: u64) -> Self {
+        self.set_dist_buf_busy_limit(limit);
+        self
+    }
+
+    /// Set the `+zdbbl` distribution buffer busy limit (bytes), stamping the
+    /// dialer, any live acceptor, and every open pooled peer.
+    ///
+    /// The non-consuming companion to [`with_dist_buf_busy_limit`]: a live
+    /// `erlang:system_flag(dist_buf_busy_limit, N)` takes effect on open
+    /// connections immediately (OTP updates `erts_dist_buf_busy_limit` and every
+    /// distribution entry's watermark).
+    pub fn set_dist_buf_busy_limit(&mut self, limit: u64) {
+        self.dist_buf_busy_limit = limit;
+        self.dialer.set_dist_buf_busy_limit(limit);
+        if let Some(acceptor) = self.acceptor.as_mut() {
+            acceptor.set_dist_buf_busy_limit(limit);
+        }
+        for peer in self.pool.values() {
+            peer.conn.set_dist_buf_busy_limit(limit);
+        }
     }
 
     /// Set whether this node advertises as visible (`DFLAG_PUBLISHED`).
@@ -1098,6 +1152,9 @@ impl DreamNode {
         if let Some(tls) = &self.tls {
             server = server.with_tls(tls.clone());
         }
+        // Stamp the configured `+zdbbl` watermark so accepted peers assemble
+        // their `DistOutQueue` at the node's limit, not the 1 MiB default.
+        server.set_dist_buf_busy_limit(self.dist_buf_busy_limit);
 
         // ERL_DIST_PORT mode: bind on the fixed port without EPMD registration.
         // Standard EPMD mode: bind + register (ALIVE2_REQ).
@@ -1235,6 +1292,9 @@ impl DreamNode {
         if let Some(tls) = &self.tls {
             server = server.with_tls(tls.clone());
         }
+        // Stamp the configured `+zdbbl` watermark (custom-epmd_module listen
+        // path) so accepted peers use the node's limit, not the 1 MiB default.
+        server.set_dist_buf_busy_limit(self.dist_buf_busy_limit);
 
         // 3. Bind WITHOUT contacting epmd: the custom module owns discovery. The
         //    resolved port (0 = OS-ephemeral) is what register_node then records.

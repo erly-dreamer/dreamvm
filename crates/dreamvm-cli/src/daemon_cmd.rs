@@ -2871,7 +2871,13 @@ async fn run_node(
         // custom `epmd_module`'s callbacks (`register_node/3`, `port_please/2`,
         // ...) on the VM. Harmless on the default `erl_epmd` / `ERL_DIST_PORT`
         // paths (never consulted there).
-        .with_native_callback_handle(scheduler.native_callback_handle());
+        .with_native_callback_handle(scheduler.native_callback_handle())
+        // Thread the resolved `+zdbbl` distribution-buffer busy limit (the
+        // scheduler holds the default 1 MiB, or `N * 1024` when `+zdbbl N` was
+        // given) onto the dialer/acceptor so each peer's `DistOutQueue`
+        // back-pressure watermark honours `+zdbbl` instead of the hard-coded
+        // default (task #105).
+        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
 
     // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
     if let Some(tls_params) = &config.dist.tls {
@@ -8282,7 +8288,10 @@ async fn bring_up_on_demand_dist(
 
     let mut node = DreamNode::with_epmd(&node_name, &cookie, scheduler.arc_atom_table(), epmd_addr)
         .map_err(|e| format!("invalid node configuration: {e}"))?
-        .with_visibility(true);
+        .with_visibility(true)
+        // Honour the resolved `+zdbbl` limit on the on-demand distribution
+        // bring-up path too (task #105).
+        .with_dist_buf_busy_limit(scheduler.dist_buf_busy_limit());
 
     // Re-stamp the BIF-observable identity in the daemon's order: cookie +
     // alive + live-node BEFORE listen; creation AFTER (node_creation() is 0
