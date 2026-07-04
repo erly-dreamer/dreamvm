@@ -1332,16 +1332,14 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
 
         // `trace_control_word` -- the node-global 32-bit trace control word
         // (TCW), read from the SHARED store in
-        // `dreamvm_bif_erlang::trace_control_word`. OTP returns
+        // `dreamvm_process::trace_control_word`. OTP returns
         // `db_get_trace_control_word(BIF_P)` (`erl_bif_info.c::system_info_1`,
         // the `am_trace_control_word` arm); the default is `0`. The companion
         // setter `erlang:system_flag(trace_control_word, V)` (in
         // `dreamvm-bif-erlang`) writes the SAME cell via
         // `trace_control_word::set`, so a set is observable here. OTP 29.0.1
         // probe (default node): `0`.
-        "trace_control_word" => Some(Term::from(
-            dreamvm_bif_erlang::trace_control_word::get() as i64
-        )),
+        "trace_control_word" => Some(Term::from(dreamvm_process::trace_control_word() as i64)),
 
         // `update_cpu_info` -- OTP re-reads the OS CPU information and returns
         // `changed` if the detected topology/affinity differs from the cached
@@ -1579,20 +1577,20 @@ mod tests {
     #[test]
     fn trace_control_word_reads_shared_store() {
         // The getter reads the SHARED node-global TCW cell in
-        // `dreamvm_bif_erlang::trace_control_word`. Default is 0; a set through
+        // `dreamvm_process::trace_control_word`. Default is 0; a set through
         // the shared setter is observable here (the cross-crate seam the
         // `system_flag(trace_control_word, _)` lane wires to). Verified vs OTP
         // 29.0.1 (default node: 0).
         // Restore afterwards so we do not leak state into sibling tests.
-        let saved = dreamvm_bif_erlang::trace_control_word::set(0);
+        let saved = dreamvm_process::set_trace_control_word(0);
         let t = si("trace_control_word").expect("trace_control_word must be Some");
         assert_eq!(t, Term::from(0_i64), "default TCW is 0");
 
-        dreamvm_bif_erlang::trace_control_word::set(4242);
+        dreamvm_process::set_trace_control_word(4242);
         let t = si("trace_control_word").expect("trace_control_word must be Some");
         assert_eq!(t, Term::from(4242_i64), "getter observes the shared set");
 
-        dreamvm_bif_erlang::trace_control_word::set(saved);
+        dreamvm_process::set_trace_control_word(saved);
     }
 
     #[test]

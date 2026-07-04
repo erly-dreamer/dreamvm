@@ -1227,6 +1227,10 @@ pub fn bif_system_flag_2(
 
     static SYSTEM_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
     static ERROR_LOGGER: OnceLock<Mutex<Term>> = OnceLock::new();
+    // VM-global outstanding-system-request limit. Default 64 (OTP
+    // `erts_beam_bif_load_init` initial value). No cross-crate read side yet.
+    static OUTSTANDING_SYS_REQ_LIMIT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(64);
 
     match flag.view() {
         ReprView::Atom(a) => {
@@ -1284,6 +1288,50 @@ pub fn bif_system_flag_2(
                 }
 
                 // ----------------------------------------------------------
+                // max_heap_size -- VM-wide default max heap size for new spawns.
+                //
+                // OTP: `bif.c::system_flag_2` `am_max_heap_size` ->
+                // `erts_max_heap_size` (erl_gc.c:3793) parses an integer or the
+                // `#{size, kill, error_logger, include_shared_binaries}` map,
+                // then validates `size < H_MIN_SIZE && size != 0 -> badarg`.
+                // Stores the new default in `H_MAX_SIZE` / `H_MAX_FLAGS`
+                // (DREAM: SpawnDefaults, applied to subsequently spawned
+                // processes) and returns the PRIOR value as the 4-key map via
+                // `erts_max_heap_size_map` (erl_gc.c:3776).
+                //
+                // Verified live vs OTP 29.0.1: default prior
+                // `#{error_logger => true, include_shared_binaries => false,
+                //    kill => true, size => 0}`; `size` below the current
+                // min_heap_size floor (and nonzero) -> badarg; a map with no
+                // `size` key -> badarg.
+                // ----------------------------------------------------------
+                "max_heap_size" => {
+                    let (new_size, new_kill, new_log, new_incl) = parse_max_heap_size(&value)?;
+                    // H_MIN_SIZE floor: the current VM-wide min_heap_size default.
+                    let h_min = dreamvm_process::SpawnDefaults::get().min_heap_size;
+                    if new_size != 0 && new_size < h_min {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    let (prev_size, prev_kill, prev_log, prev_incl) =
+                        dreamvm_process::SpawnDefaults::with_mut(|d| {
+                            let prev = (
+                                d.max_heap_size,
+                                d.max_heap_size_kill,
+                                d.max_heap_size_error_logger,
+                                d.max_heap_size_include_shared_binaries,
+                            );
+                            d.max_heap_size = new_size;
+                            d.max_heap_size_kill = new_kill;
+                            d.max_heap_size_error_logger = new_log;
+                            d.max_heap_size_include_shared_binaries = new_incl;
+                            prev
+                        });
+                    Ok(build_max_heap_size_prior_map(
+                        prev_size, prev_kill, prev_log, prev_incl,
+                    ))
+                }
+
+                // ----------------------------------------------------------
                 // Scheduler-topology stubs: DREAM is single-scheduler.
                 // ----------------------------------------------------------
                 "multi_scheduling" => {
@@ -1307,6 +1355,38 @@ pub fn bif_system_flag_2(
                     // integer and return 0 (the current online count).
                     let _ = term_to_non_neg_integer(&value)?;
                     Ok(Term::from(0_i64))
+                }
+
+                // ----------------------------------------------------------
+                // outstanding_system_requests_limit -- max in-flight system
+                // requests (used by `erts_internal:request_system_task` back-
+                // pressure). Runtime-adjustable knob.
+                //
+                // OTP: `bif.c::system_flag_2`
+                // `am_outstanding_system_requests_limit` ->
+                // `erts_set_outstanding_system_requests_limit`
+                // (beam_bif_load.c:114): rejects `val < 1 || val >
+                // ERTS_MAX_PROCESSES` (returns 0 -> badarg), else stores it and
+                // returns the PRIOR limit as a small integer.
+                // ERTS_MAX_PROCESSES = (1 << 27) - 1 = 134_217_727 (erl_ptab.h);
+                // the default limit is 64.
+                //
+                // Verified live vs OTP 29.0.1: default prior = 64; 0 / -1 /
+                // 134_217_728 -> badarg; 134_217_727 accepted.
+                //
+                // Self-contained store: no read side exists yet
+                // (system_info(outstanding_system_requests_limit) is a separate
+                // unimplemented key -- SEAM for a future read lane).
+                // ----------------------------------------------------------
+                "outstanding_system_requests_limit" => {
+                    const ERTS_MAX_PROCESSES: i64 = (1 << 27) - 1;
+                    let n = term_to_non_neg_integer(&value)?;
+                    if !(1..=ERTS_MAX_PROCESSES).contains(&n) {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    let prev = OUTSTANDING_SYS_REQ_LIMIT
+                        .swap(n as usize, std::sync::atomic::Ordering::AcqRel);
+                    Ok(Term::from(prev as i64))
                 }
 
                 // ----------------------------------------------------------
@@ -1371,6 +1451,39 @@ pub fn bif_system_flag_2(
                     // STUB: stored for honest read-back; DREAM has no CPU binding.
                     Ok(prev)
                 }
+
+                // ----------------------------------------------------------
+                // scheduler_bind_type -- NOT SUPPORTED (badarg); needs real
+                // CPU-topology + scheduler-binding substrate DREAM lacks.
+                //
+                // OTP: `bif.c::system_flag_2` "scheduler_bind_type" ->
+                // `erts_bind_schedulers` (erl_cpu_topology.c:713). The observable
+                // is genuinely bound to real substrate, not a fixed atom
+                // whitelist:
+                //
+                //   1. `default_bind` is RESOLVED to a concrete bind order from
+                //      the machine's detected CPU topology. Verified live vs OTP
+                //      29.0.1: setting `default_bind` read back as
+                //      `thread_no_node_processor_spread` on this box -- a
+                //      machine-specific value. A naive store-and-echo would
+                //      return the wrong prior on the next call.
+                //   2. Accepting any non-`unbound` type at all requires a
+                //      non-empty CPU topology (`create_tmp_cpu_topology_copy`
+                //      != NULL); OTP raises badarg / notsup otherwise. The
+                //      accept/reject decision is topology-dependent.
+                //   3. The prior value returned is the previous *actual* bind
+                //      order, meaningful only once schedulers are really bound.
+                //
+                // DREAM is single-scheduler with no CPU-topology detection and
+                // no OS-affinity binding (the R6 / +stbt scheduler substrate).
+                // Storing the atom to echo a prior value would be a lie about a
+                // capability that does not exist and would diverge on
+                // `default_bind` resolution. Closing this needs: CPU-topology
+                // detection, the default_bind resolution algorithm, and multi-
+                // scheduler CPU binding -- tracked with R6 scheduler-scaling,
+                // not landable here without that substrate.
+                // ----------------------------------------------------------
+                "scheduler_bind_type" => Err(Exception::badarg_no_interner()),
 
                 // ----------------------------------------------------------
                 // microstate_accounting -- per-scheduler msacc counters.
@@ -1520,6 +1633,61 @@ pub fn bif_system_flag_2(
                 }
 
                 // ----------------------------------------------------------
+                // trace_control_word -- the VM-global 32-bit word behind the
+                // match-spec `set_tcw` / `get_tcw` PAM opcodes.
+                //
+                // OTP: `bif.c::system_flag_2` `am_trace_control_word` ->
+                // `db_set_trace_control_word` (erl_db_util.c:1091): parses the
+                // value as a Uint that must fit in 32 bits (`val != (Uint32)val`
+                // -> badarg), stores it with an atomic xchg, and returns the
+                // PRIOR 32-bit word as an integer. The store is the VM-global
+                // cell in `dreamvm-process`; the read side
+                // (`erlang:system_info(trace_control_word)` + the match-spec
+                // `get_tcw` opcode) reads the SAME cell via
+                // `dreamvm_process::trace_control_word()`. That read side is
+                // owned by the interp match-spec lane (SEAM).
+                //
+                // Verified live vs OTP 29.0.1: fresh prior = 0; after set(5),
+                // system_info(trace_control_word) = 5; 2^32 and negatives ->
+                // badarg; 2^32-1 accepted.
+                // ----------------------------------------------------------
+                "trace_control_word" => {
+                    let n = term_to_non_neg_integer(&value)?;
+                    if n > u32::MAX as i64 {
+                        return Err(Exception::badarg_no_interner());
+                    }
+                    let prev = dreamvm_process::set_trace_control_word(n as u32);
+                    Ok(Term::from(prev as i64))
+                }
+
+                // ----------------------------------------------------------
+                // time_offset -- `system_flag(time_offset, finalize)` finalizes
+                // the Erlang monotonic time offset (single-time-warp mode).
+                //
+                // OTP: `bif.c::system_flag_2` `am_time_offset` +
+                // `ERTS_IS_ATOM_STR("finalize", ...)` -> `erts_finalize_time_offset`
+                // (erl_time_sup.c:1358). The result is mode-dependent:
+                //   no_time_warp     -> final
+                //   single_time_warp -> preliminary (first finalize) | final
+                //   multi_time_warp  -> volatile (offset is always live; nothing
+                //                        to finalize)
+                // DREAM runs in `multi_time_warp` mode (see
+                // system_info(time_warp_mode)), so finalize reports `volatile`
+                // with no finalization substrate required. Verified live vs OTP
+                // 29.0.1 (multi_time_warp) = volatile.
+                //
+                // Only the `finalize` value is defined; any other value falls
+                // through to badarg (OTP's `else if` requires the atom
+                // `finalize`, otherwise the unknown-flag badarg fires).
+                // ----------------------------------------------------------
+                "time_offset" => match value.view() {
+                    ReprView::Atom(a) if a.atom().as_str() == "finalize" => {
+                        Ok(atom_named("volatile"))
+                    }
+                    _ => Err(Exception::badarg_no_interner()),
+                },
+
+                // ----------------------------------------------------------
                 // system_logger -- system-level log sink (iter 57).
                 // ----------------------------------------------------------
                 "system_logger" => {
@@ -1541,6 +1709,87 @@ pub fn bif_system_flag_2(
         }
         _ => Err(Exception::badarg_no_interner()),
     }
+}
+
+/// Parse the `erlang:system_flag(max_heap_size, V)` value: either a
+/// non-negative small integer or a `#{size, kill, error_logger,
+/// include_shared_binaries}` map. Returns
+/// `(size, kill, error_logger, include_shared_binaries)`.
+///
+/// Mirrors OTP `erl_gc.c::erts_max_heap_size` (erl_gc.c:3793): the integer form
+/// resets the flags to the VM defaults (`H_MAX_FLAGS`: kill + error_logger on,
+/// include-shared-binaries off); the map form requires a non-negative
+/// small-integer `size` key and validates each optional flag as exactly
+/// `true` / `false`. Any deviation is `badarg`. Unknown map keys are ignored
+/// (OTP probes only the four known keys via `erts_maps_get`).
+fn parse_max_heap_size(value: &Term) -> Result<(usize, bool, bool, bool), Exception> {
+    match value.view() {
+        ReprView::Int(n) if n >= 0 => Ok((n as usize, true, true, false)),
+        ReprView::Map(_) | ReprView::HamtMap(_) => {
+            // `size` is mandatory and must be a non-negative small integer.
+            let size = match max_heap_map_get(value, "size") {
+                Some(s) => match s.view() {
+                    ReprView::Int(n) if n >= 0 => n as usize,
+                    _ => return Err(Exception::badarg_no_interner()),
+                },
+                None => return Err(Exception::badarg_no_interner()),
+            };
+            let kill = max_heap_flag(value, "kill", true)?;
+            let log = max_heap_flag(value, "error_logger", true)?;
+            let incl = max_heap_flag(value, "include_shared_binaries", false)?;
+            Ok((size, kill, log, incl))
+        }
+        _ => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Look up a key (by atom name) in a `max_heap_size` map term, across both the
+/// flat-map and HAMT representations. Returns `None` when the key is absent.
+fn max_heap_map_get(map: &Term, key: &str) -> Option<Term> {
+    match map.view() {
+        ReprView::Map(sm) => {
+            for (k, v) in sm.iter() {
+                if is_atom_named_val(k, key) {
+                    return Some(v.clone());
+                }
+            }
+            None
+        }
+        ReprView::HamtMap(h) => {
+            for (k, v) in h.iter() {
+                if is_atom_named_val(k, key) {
+                    return Some(v.clone());
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Read a boolean flag key from a `max_heap_size` map: absent -> `default`,
+/// `true`/`false` -> the boolean, anything else -> `badarg` (OTP
+/// `erts_max_heap_size` rejects a non-boolean flag value).
+fn max_heap_flag(map: &Term, key: &str, default: bool) -> Result<bool, Exception> {
+    match max_heap_map_get(map, key) {
+        None => Ok(default),
+        Some(v) if is_atom_named_val(&v, "true") => Ok(true),
+        Some(v) if is_atom_named_val(&v, "false") => Ok(false),
+        Some(_) => Err(Exception::badarg_no_interner()),
+    }
+}
+
+/// Build the prior-value map returned by `system_flag(max_heap_size, _)`:
+/// the 4-key `#{size, kill, error_logger, include_shared_binaries}` shape OTP
+/// produces via `erts_max_heap_size_map` (erl_gc.c:3776). Map term equality is
+/// representation-independent, so key order is irrelevant.
+fn build_max_heap_size_prior_map(size: usize, kill: bool, log: bool, incl: bool) -> Term {
+    Term::map_from_pairs(vec![
+        (atom_named("size"), Term::from(size as i64)),
+        (atom_named("kill"), bool_term(kill)),
+        (atom_named("error_logger"), bool_term(log)),
+        (atom_named("include_shared_binaries"), bool_term(incl)),
+    ])
 }
 
 /// Extract a non-negative integer from a `Term`.
@@ -7801,6 +8050,7 @@ mod phase4_iter_tests {
     #[test]
     fn system_flag_fullsweep_after_returns_prior_and_clamps() {
         // Read the current default so we can restore it.
+        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().fullsweep_after;
 
         // Set a known value; prior must equal the original.
@@ -7840,6 +8090,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_min_heap_size_returns_prior() {
+        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().min_heap_size;
         let a = atom("min_heap_size");
 
@@ -7867,6 +8118,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_min_bin_vheap_size_returns_prior() {
+        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().min_bin_vheap_size;
         let a = atom("min_bin_vheap_size");
 
@@ -7894,6 +8146,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_backtrace_depth_returns_prior_and_caps_at_128() {
+        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().backtrace_depth;
         let a = atom("backtrace_depth");
 
@@ -7918,6 +8171,238 @@ mod phase4_iter_tests {
     fn system_flag_backtrace_depth_rejects_negative() {
         let r = sysflag(atom("backtrace_depth"), Term::int(-1));
         assert!(r.is_err(), "negative backtrace_depth must be badarg");
+    }
+
+    // -- max_heap_size --
+    //
+    // Differential contract captured live from OTP 29.0.1
+    // (`erlang:system_flag(max_heap_size, V)`):
+    //   default prior = #{error_logger => true, include_shared_binaries =>
+    //                     false, kill => true, size => 0}
+    //   integer form stores size + resets flags to kill=true,error_logger=true;
+    //   map form stores size + each present flag; `size` below the current
+    //   min_heap_size floor (nonzero) -> badarg; a map with no size -> badarg.
+
+    /// Build the OTP 4-key prior map for comparison.
+    fn mhs_map(size: i64, kill: bool, log: bool, incl: bool) -> Term {
+        let b = |v: bool| if v { atom("true") } else { atom("false") };
+        Term::map_from_pairs(vec![
+            (atom("size"), Term::int(size)),
+            (atom("kill"), b(kill)),
+            (atom("error_logger"), b(log)),
+            (atom("include_shared_binaries"), b(incl)),
+        ])
+    }
+
+    #[test]
+    fn system_flag_max_heap_size_stores_and_returns_prior_map() {
+        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
+        // Integer + map forms exercised sequentially in one test: they write the
+        // same process-global SpawnDefaults fields, so keeping them in a single
+        // test (as the other GC-defaults tests do per-field) avoids cross-test
+        // races on the shared global.
+        let orig = dreamvm_process::SpawnDefaults::get();
+        // Normalise to the OTP VM default so the first prior is deterministic
+        // regardless of ordering effects from other tests on the shared global.
+        dreamvm_process::SpawnDefaults::with_mut(|d| {
+            d.max_heap_size = 0;
+            d.max_heap_size_kill = true;
+            d.max_heap_size_error_logger = true;
+            d.max_heap_size_include_shared_binaries = false;
+        });
+        let a = atom("max_heap_size");
+
+        // Integer form: prior is the VM default map (size 0, kill+log on, incl
+        // off), byte-matching OTP 29.0.1's default prior value.
+        let prior = sysflag(a.clone(), Term::int(10_000)).unwrap();
+        assert_eq!(
+            prior,
+            mhs_map(0, true, true, false),
+            "default prior map must match OTP 29"
+        );
+
+        // The stored size is reflected on the next set (integer form resets
+        // kill/error_logger to true).
+        let prior2 = sysflag(a.clone(), Term::int(0)).unwrap();
+        assert_eq!(
+            prior2,
+            mhs_map(10_000, true, true, false),
+            "prior must reflect the stored size 10000"
+        );
+
+        // Map form with kill=false, error_logger=true stores size + flags.
+        let map_val = Term::map_from_pairs(vec![
+            (atom("size"), Term::int(20_000)),
+            (atom("kill"), atom("false")),
+            (atom("error_logger"), atom("true")),
+        ]);
+        let _ = sysflag(a.clone(), map_val).unwrap();
+        let prior3 = sysflag(a.clone(), Term::int(0)).unwrap();
+        assert_eq!(
+            prior3,
+            mhs_map(20_000, false, true, false),
+            "map form must store size + kill/error_logger flags"
+        );
+
+        // Restore the VM-global default.
+        dreamvm_process::SpawnDefaults::with_mut(|d| *d = orig);
+    }
+
+    #[test]
+    fn system_flag_max_heap_size_rejects_below_min_heap_floor() {
+        // size = 5 is nonzero and below the default min_heap_size (233) -> badarg,
+        // matching OTP's `size < H_MIN_SIZE && size != 0` check.
+        let r = sysflag(atom("max_heap_size"), Term::int(5));
+        assert!(
+            r.is_err(),
+            "max_heap_size below min_heap floor must be badarg"
+        );
+    }
+
+    #[test]
+    fn system_flag_max_heap_size_rejects_negative_and_missing_size() {
+        assert!(
+            sysflag(atom("max_heap_size"), Term::int(-1)).is_err(),
+            "negative max_heap_size must be badarg"
+        );
+        // Map without the mandatory `size` key -> badarg.
+        let no_size = Term::map_from_pairs(vec![(atom("kill"), atom("true"))]);
+        assert!(
+            sysflag(atom("max_heap_size"), no_size).is_err(),
+            "max_heap_size map without size must be badarg"
+        );
+        // A flag value that is neither true nor false -> badarg.
+        let bad_flag = Term::map_from_pairs(vec![
+            (atom("size"), Term::int(1000)),
+            (atom("kill"), atom("maybe")),
+        ]);
+        assert!(
+            sysflag(atom("max_heap_size"), bad_flag).is_err(),
+            "non-boolean flag value must be badarg"
+        );
+    }
+
+    // -- outstanding_system_requests_limit --
+    //
+    // Live OTP 29.0.1: default prior = 64; range 1..=134_217_727
+    // (ERTS_MAX_PROCESSES); 0 / -1 / 134_217_728 -> badarg.
+
+    #[test]
+    fn system_flag_outstanding_system_requests_limit() {
+        // Store/prior + bounds in one test: both share the process-global
+        // OUTSTANDING_SYS_REQ_LIMIT static, so serialising here avoids races.
+        let a = atom("outstanding_system_requests_limit");
+
+        // Bounds: 0 / -1 / ERTS_MAX_PROCESSES+1 -> badarg; the max is accepted.
+        assert!(
+            sysflag(a.clone(), Term::int(0)).is_err(),
+            "0 must be badarg"
+        );
+        assert!(
+            sysflag(a.clone(), Term::int(-1)).is_err(),
+            "-1 must be badarg"
+        );
+        assert!(
+            sysflag(a.clone(), Term::int(134_217_728)).is_err(),
+            "ERTS_MAX_PROCESSES+1 must be badarg"
+        );
+        assert!(
+            sysflag(a.clone(), Term::int(134_217_727)).is_ok(),
+            "ERTS_MAX_PROCESSES must be accepted"
+        );
+
+        // Store/prior: set 100, then a second set returns the stored 100.
+        let prior = sysflag(a.clone(), Term::int(100)).unwrap();
+        match prior.view() {
+            ReprView::Int(n) => assert!(n >= 1, "prior must be a positive integer"),
+            _ => panic!("prior must be an integer, got {:?}", prior),
+        }
+        let prior2 = sysflag(a.clone(), Term::int(64)).unwrap();
+        assert_eq!(prior2, Term::int(100), "prior must reflect stored 100");
+
+        // Restore the default.
+        let _ = sysflag(a, Term::int(64));
+    }
+
+    // -- trace_control_word --
+    //
+    // Live OTP 29.0.1: fresh prior = 0; stores + reflected via
+    // system_info(trace_control_word); 2^32 and negatives -> badarg;
+    // 2^32-1 accepted.
+
+    #[test]
+    fn system_flag_trace_control_word_stores_returns_prior_and_bounds() {
+        // Store/prior + bounds in one test: both share the process-global TCW
+        // cell, so serialising here avoids races.
+        let a = atom("trace_control_word");
+
+        // Set 5; the store is reachable via dreamvm_process::trace_control_word()
+        // (the read side the interp match-spec lane consumes).
+        let _prior = sysflag(a.clone(), Term::int(5)).unwrap();
+        assert_eq!(
+            dreamvm_process::trace_control_word(),
+            5,
+            "read side must see the stored TCW"
+        );
+        // Next set returns the stored 5 as prior and stores the new value.
+        let prior2 = sysflag(a.clone(), Term::int(0)).unwrap();
+        assert_eq!(prior2, Term::int(5), "prior must reflect stored 5");
+        assert_eq!(dreamvm_process::trace_control_word(), 0);
+
+        // Bounds: 2^32-1 accepted; 2^32 and negatives -> badarg.
+        assert!(
+            sysflag(a.clone(), Term::int(4_294_967_295)).is_ok(),
+            "2^32-1 must be accepted"
+        );
+        assert!(
+            sysflag(a.clone(), Term::int(4_294_967_296)).is_err(),
+            "2^32 must be badarg"
+        );
+        assert!(
+            sysflag(a.clone(), Term::int(-1)).is_err(),
+            "-1 must be badarg"
+        );
+        // Restore to 0.
+        let _ = sysflag(a, Term::int(0));
+    }
+
+    // -- time_offset finalize --
+    //
+    // DREAM runs in multi_time_warp mode -> finalize reports `volatile`
+    // (live OTP 29.0.1 in multi_time_warp = volatile).
+
+    #[test]
+    fn system_flag_time_offset_finalize_returns_volatile() {
+        let r = sysflag(atom("time_offset"), atom("finalize")).unwrap();
+        assert_eq!(
+            r,
+            atom("volatile"),
+            "multi_time_warp finalize must be volatile"
+        );
+    }
+
+    #[test]
+    fn system_flag_time_offset_non_finalize_is_badarg() {
+        assert!(
+            sysflag(atom("time_offset"), atom("garbage")).is_err(),
+            "time_offset with a non-finalize value must be badarg"
+        );
+    }
+
+    // -- scheduler_bind_type --
+    //
+    // Kept as badarg: it needs real CPU-topology + scheduler-binding substrate
+    // (default_bind resolves to a machine-specific concrete order; DREAM is
+    // single-scheduler with no binding). See the arm's enumeration.
+
+    #[test]
+    fn system_flag_scheduler_bind_type_is_badarg_pending_substrate() {
+        for v in ["unbound", "default_bind", "spread", "thread_spread"] {
+            assert!(
+                sysflag(atom("scheduler_bind_type"), atom(v)).is_err(),
+                "scheduler_bind_type({v}) must be badarg without binding substrate"
+            );
+        }
     }
 
     // -- schedulers_online --

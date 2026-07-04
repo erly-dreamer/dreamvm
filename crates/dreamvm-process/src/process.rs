@@ -1438,6 +1438,35 @@ pub struct SpawnDefaults {
     /// Corresponds to `erts_backtrace_depth` (OTP `error.h::DEFAULT_BACKTRACE_SIZE`).
     /// Default: 8.
     pub backtrace_depth: usize,
+
+    /// VM-wide default maximum heap size (in term slots) for newly spawned
+    /// processes. `0` means "no limit" (the OTP default).
+    ///
+    /// Corresponds to OTP `H_MAX_SIZE`, written by
+    /// `erlang:system_flag(max_heap_size, V)`. A per-spawn
+    /// `{max_heap_size, ...}` opt overrides this default.
+    /// OTP source: `bif.c::system_flag_2` `am_max_heap_size` -> `H_MAX_SIZE`.
+    pub max_heap_size: usize,
+
+    /// VM-wide default: kill a process that exceeds `max_heap_size`.
+    ///
+    /// Corresponds to the `MAX_HEAP_SIZE_KILL` bit of OTP `H_MAX_FLAGS`.
+    /// Default: `true`.
+    pub max_heap_size_kill: bool,
+
+    /// VM-wide default: emit an error-logger report when a process exceeds
+    /// `max_heap_size`.
+    ///
+    /// Corresponds to the `MAX_HEAP_SIZE_LOG` bit of OTP `H_MAX_FLAGS`.
+    /// Default: `true`.
+    pub max_heap_size_error_logger: bool,
+
+    /// VM-wide default: include shared/off-heap binaries in the heap-size
+    /// accounting used for the `max_heap_size` check.
+    ///
+    /// Corresponds to the `MAX_HEAP_SIZE_INCLUDE_OH_BINS` bit of OTP
+    /// `H_MAX_FLAGS`. Default: `false`.
+    pub max_heap_size_include_shared_binaries: bool,
 }
 
 impl Default for SpawnDefaults {
@@ -1447,6 +1476,15 @@ impl Default for SpawnDefaults {
             min_heap_size: dreamvm_gc::INITIAL_HEAP_SIZE,
             min_bin_vheap_size: 46_422,
             backtrace_depth: 8,
+            // OTP H_MAX_SIZE default is 0 (no limit); H_MAX_FLAGS defaults to
+            // MAX_HEAP_SIZE_KILL | MAX_HEAP_SIZE_LOG (kill + error_logger on),
+            // include-shared-binaries off. Matches the live OTP 29 prior value
+            // `#{error_logger => true, include_shared_binaries => false,
+            //    kill => true, size => 0}`.
+            max_heap_size: 0,
+            max_heap_size_kill: true,
+            max_heap_size_error_logger: true,
+            max_heap_size_include_shared_binaries: false,
         }
     }
 }
@@ -1480,6 +1518,39 @@ impl SpawnDefaults {
             .expect("SPAWN_DEFAULTS lock poisoned");
         f(&mut guard)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Trace control word -- the VM-global 32-bit word behind the match-spec
+// `set_tcw` / `get_tcw` PAM opcodes and `erlang:system_flag(trace_control_word,
+// _)` / `erlang:system_info(trace_control_word)`.
+//
+// OTP stores it as a single `Uint32` atomic (`erl_db_util.c::trace_control_word`)
+// shared by the setter (`db_set_trace_control_word`, called from
+// `bif.c::system_flag_2`) and the readers (`db_get_trace_control_word`, the
+// PAM VM, and `system_info`). It lives here in `dreamvm-process` -- below both
+// `dreamvm-bif-erlang` (the setter) and `dreamvm-interp` (the match-spec engine
+// and `system_info` read side) -- so a single canonical cell backs every access.
+// ---------------------------------------------------------------------------
+
+static TRACE_CONTROL_WORD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Read the current trace control word (OTP `db_get_trace_control_word`).
+///
+/// The read side for `erlang:system_info(trace_control_word)` and the
+/// match-spec `get_tcw` opcode.
+pub fn trace_control_word() -> u32 {
+    TRACE_CONTROL_WORD.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Set the trace control word, returning the previous value
+/// (OTP `db_set_trace_control_word`: `erts_atomic32_xchg_relb`).
+///
+/// The write side for `erlang:system_flag(trace_control_word, V)` and the
+/// match-spec `set_tcw` opcode. Callers are responsible for validating that
+/// `value` fits in 32 bits before calling (OTP raises `badarg` otherwise).
+pub fn set_trace_control_word(value: u32) -> u32 {
+    TRACE_CONTROL_WORD.swap(value, std::sync::atomic::Ordering::Release)
 }
 
 /// The entry intent recorded on a freshly-spawned process.
@@ -2331,13 +2402,23 @@ impl Process {
                     .unwrap_or(defaults.min_bin_vheap_size),
                 fullsweep_after: effective_fsa,
                 priority: opts.priority.unwrap_or(ProcessPriority::Normal),
-                // Per-spawn max_heap_size: defaults to None (disabled) unless set.
-                // OTP `spawn_opt` `{max_heap_size, N}` sets the limit; the
-                // kill/error_logger flags default to true when a limit is given
-                // (matching `process_flag(max_heap_size, N)` integer-form defaults).
-                max_heap_size: opts.max_heap_size,
-                max_heap_size_kill: opts.max_heap_size_kill.unwrap_or(true),
-                max_heap_size_error_logger: opts.max_heap_size_error_logger.unwrap_or(true),
+                // Per-spawn max_heap_size takes precedence; otherwise fall back
+                // to the VM-wide default written by
+                // `erlang:system_flag(max_heap_size, V)`. A `0` VM-wide default
+                // means "no limit" -> `None`, matching OTP's `H_MAX_SIZE`
+                // applied to newly spawned processes (`erl_process.c` spawn init).
+                max_heap_size: opts
+                    .max_heap_size
+                    .or_else(|| (defaults.max_heap_size != 0).then_some(defaults.max_heap_size)),
+                // kill/error_logger flags: per-spawn opt wins, else the VM-wide
+                // default (which itself defaults to true, so behaviour is
+                // unchanged unless system_flag(max_heap_size, #{...}) altered it).
+                max_heap_size_kill: opts
+                    .max_heap_size_kill
+                    .unwrap_or(defaults.max_heap_size_kill),
+                max_heap_size_error_logger: opts
+                    .max_heap_size_error_logger
+                    .unwrap_or(defaults.max_heap_size_error_logger),
                 // Per-spawn message_queue_data: off_heap if explicitly requested.
                 message_queue_data_off_heap: opts.message_queue_data_off_heap.unwrap_or(false),
                 ..Default::default()
