@@ -754,76 +754,103 @@ ever does fail. A real implementation would require the full port-driver host
 
 OTP source: `erts/preloaded/src/prim_inet.erl` `open/6:99-123`.
 
-## The modern `socket` module (`socket` / `prim_socket`) -- esock-disabled, not implemented
+## The modern `socket` module (`socket` / `prim_socket`) -- native host (v0.7)
 
-OTP's modern `socket` module (the NIF-based socket API, distinct from
-`gen_tcp`/`gen_udp`/`inet`) is backed by `prim_socket` + `socket_registry`
-(preloaded in ERTS) over the `socket_nif.c` C NIF (~30k lines). DREAM ships
-**no** `socket_nif`; the C NIF host is a distinct, multi-crate infrastructure
-piece, out of v0.6 scope (the same boundary as the `prim_inet:open`
-port-driver stub above). DREAM does not register any `socket`/`prim_socket`
-BIFs -- it loads the real `socket.beam`/`prim_socket.beam` bytecode from the
-OTP code path and lets every `prim_socket:nif_*` call fall back to its
-`erlang:nif_error(notsup)` body. This is *exactly* an "esock support disabled"
-OTP build, which OTP supports as a first-class degraded mode
-(`prim_socket.erl` `on_load/0`: "This will fail if the user has disabled esock
-support, making all NIFs fall back to their Erlang implementation which throws
-`notsup`").
+OTP 29 ships `esock` (the modern `socket` / `net` NIF surface, distinct from
+`gen_tcp`/`gen_udp`/`inet`) **enabled by default**, so `socket:open/bind/
+connect/listen/accept/send/recv/...` must work in DREAM to meet the v0.7
+no-surprises bar. OTP backs this with `prim_socket` + `socket_registry`
+(preloaded in ERTS) over the `prim_socket_nif.c` C NIF (~30k lines). Per ADR
+0025 DREAM does **not** implement the C `erl_nif` ABI; instead `socket_nif.rs`
+provides a **native Rust host** for the surface.
 
-**The boot init this requires.** In real ERTS `prim_socket` is *preloaded*, so
-`erl_init:start/2` runs the static-NIF block
-(`prim_socket:on_load/0`, `prim_net:on_load/0`) before the boot script, which
-populates the `persistent_term` tables (`{prim_socket, protocols}`,
-`{prim_socket, options}`, ...) the `socket` encoders consult and spawns the
-`socket_registry` process. DREAM ships its own `dreamvm_boot_driver` and
-lazy-loads `prim_socket`, so that block never ran: the tables stayed empty and
-`socket:open(inet, stream, tcp)` bottomed out in a raw `persistent_term:get/1`
-`badarg` (missing key), `socket:which_sockets/0` raised `badarg` (no registry),
-and `socket:info/0` returned a silent `load_nif_result => undefined`. None of
-those is what an esock-disabled OTP node does. Fix: `dreamvm_boot_driver:run/1`
-now runs the `erl_init` static-NIF analogue up front
-(`crates/dreamvm-sched/sources/dreamvm_boot_driver.erl` `init_static_nifs/0` ->
-`code:ensure_loaded` then `Mod:on_load()` for `prim_socket` + `prim_net`,
-best-effort: a missing module or raising `on_load` is swallowed so boot never
-aborts). With the tables populated the surface degrades like esock-disabled
-OTP:
+### Why intercept the `prim_socket` *public* API, not `nif_*`
 
-- `socket:open(inet, stream, tcp)` -> `{error, {invalid, {protocol, tcp}}}`
-  (the empty NIF-supports table cannot encode the named protocol;
-  `prim_socket:open/4` `throw`s `{invalid, {protocol, _}}` -> caught ->
-  `{error, ...}`). Same for `socket:open(inet, dgram, udp)`.
-- `socket:open(inet, stream, default)` -> raised `error:notsup` (the default
-  protocol skips the supports table and reaches `nif_open/4` directly).
-- `socket:which_sockets/0,1` -> `[]` (registry running, no NIF sockets).
-- `socket:info/0` -> `#{load_nif_result => {error, {load, not_supported}}}`
-  (honest "NIF not loaded").
-- `socket:supports/0` / `socket:is_supported/_` -> raised `error:notsup`
-  (`socket:supports/0` unconditionally appends `prim_socket:supports()` ->
-  `nif_supports()` -> `notsup`).
-- `socket:monitor/1` argument validation (pure `socket.erl` guard, no NIF) is
-  unaffected -- `socket:monitor(not_a_socket)` raises `badarg` as in OTP.
+`socket.erl` calls the `prim_socket` public functions (`prim_socket:open/4`,
+`bind/2`, `connect/3`, `accept/2`, `send/4`, `recv/4`, ...) **cross-module**
+(`call_ext`), which is exactly what DREAM's merged BIF table dispatches. Those
+public functions then locally call `nif_*` -- and a *local* call bypasses BIF
+dispatch (only a cross-module `call_ext` fires it, the same wrinkle the
+`inet:gethostbyname_tm` intercepts documented above). So intercepting the
+public functions is both what actually fires AND lets DREAM skip
+`prim_socket.erl`'s `persistent_term`-backed encode tables (`enc_protocol`,
+`enc_sockopt`, `enc_sockaddr`) entirely -- the native host parses the raw
+Erlang arguments directly. The `nif_*` bodies stay `nif_error(notsup)`; they
+are never reached on the intercepted path.
 
-A genuine `socket:*` round-trip (`open`/`bind`/`listen`/`accept`/`connect`/
-`send`/`recv`) is NOT supported and is a permanent gap until a `socket_nif`
-host exists; an app that uses `socket:*` directly gets the esock-disabled
-errors above, never a silent wrong answer.
+### Async stance (no `block_on` on a scheduler thread)
 
-**`gen_tcp` / `gen_udp` `{inet_backend, socket}` -- works.** The
-socket-backed `gen_tcp` path is unaffected by the missing NIF: DREAM's
-`gen_tcp:*` / `gen_udp:*` BIFs shadow the whole module, so the
-`{inet_backend, socket}` option is a no-op and the connect/accept/send/recv
-round-trip rides the same native inet path as the default `inet` backend
-(byte-identical to OTP -- verified).
+The wait-bearing ops -- `accept`, `connect`, `send`, `recv`, `sendto`,
+`recvfrom`, and `shutdown` (write-side) -- return `NativeOutcome::Trap(future)`
+via `trap_io`: the I/O future is driven on a tokio worker thread while the
+scheduler parks the caller and resumes it with the final result. This composes
+with `socket.erl` without DREAM delivering `{'$socket', _, select, _}`
+messages: `socket.erl`'s driver clauses (`accept_deadline`, `connect_deadline`,
+`recv_deadline`, `send_common_deadline_result`) accept a **direct**
+`ok` / `{ok, _}` / `{error, _}` from the first NIF call -- the `select` /
+`completion` async-message protocol is only entered when the NIF returns the
+bare `select` / `completion` atom, which the native host never does.
+Non-waiting ops (`open`, `bind`, `listen`, `close`, `setopt`, `getopt`,
+`sockname`, `peername`) stay synchronous.
 
-Guard: `dreamvm-cli`'s `dream_socket_module_diff.rs` -- one test asserts the
-esock-disabled contract above (drives the real bytecode dispatch path under
-`dream escript`; failing-first verified by reverting the boot-driver `.beam`),
-and one byte-compares the `gen_tcp {inet_backend, socket}` loopback round-trip
-against OTP 29.0.1. OTP source: `lib/kernel/src/socket.erl`,
-`erts/preloaded/src/prim_socket.erl` (`on_load/0`, `nif_*` stubs,
-`enc_protocol/1`, `p_get`/`p_put` over `persistent_term`),
-`erts/preloaded/src/socket_registry.erl`, `erts/preloaded/src/erl_init.erl`
-`start/2` (the static-NIF on_load block).
+### Socket handle + table
+
+`socket.erl` represents a socket as `{'$socket', SockRef}` and guards
+`is_reference(SockRef)`, so the handle must be a real `reference()` (not a
+`Resource` like the `gen_tcp` path). `open`/`accept` mint a fresh node-local
+reference (the same `dreamvm_term::next_ref_counter` global counter as
+`erlang:make_ref/0`) and key a process-global `HashMap` on the reference's id
+words. Each slot holds a `socket2::Socket` (fresh/bound), a
+`tokio::net::TcpListener` (after `listen`), split TCP read/write halves (after
+`accept`/`connect`, so a parked `recv` never blocks a concurrent `send`), or a
+`tokio::net::UdpSocket` (dgram, promoted at `bind`).
+
+### Implemented surface (byte-verified against OTP 29.0.1)
+
+- **TCP**: `open(inet|inet6, stream, tcp)`, `bind` (4-tuple addr + the `any` /
+  `loopback` / `broadcast` atoms), `listen`, `accept`, `connect`, `send`,
+  `recv` (`Length == 0` = "available", `Length > 0` = exactly-N), `close` +
+  `finalize_close`, `shutdown`, `sockname`, `peername`.
+- **UDP**: `open(inet, dgram, udp)`, `bind`, `sendto`, `recvfrom`, `close`,
+  `sockname`.
+- **Options**: `setopt({socket, reuseaddr}, _)` (applied to the raw socket
+  pre-bind); `getopt({otp, domain})` (used by `socket:bind` for the `any` /
+  `loopback` short forms), `getopt({socket, type | protocol})`. Other
+  recognised options are accepted leniently; truly-invalid option shapes
+  reject with `{error, {invalid, {socket_option, _}}}`.
+- `cancel/3` -> `ok` (nothing to cancel; the native host completes ops via
+  traps, never returning `select`).
+
+Guard: `dreamvm-cli`'s `dream_socket_module_diff.rs` byte-compares a loopback
+`socket:*` **TCP round-trip** (open/bind/listen/connect/accept/send/recv/close)
+and a **UDP round-trip** (open/bind/sendto/recvfrom) against OTP 29.0.1, plus
+the `gen_tcp {inet_backend, socket}` round-trip. Unit guards for the sockaddr
+map encode/decode and reference keying live in `socket_nif.rs`.
+
+### Remaining `notsup` (bounded gaps, honest degradation)
+
+- `socket:info/0,1`, `socket:supports/0,1`, `socket:is_supported/_` -- still
+  reach `nif_info` / `nif_supports` (local calls DREAM does not intercept), so
+  they raise `error:notsup` / report the honest un-loaded state. The native
+  host does not populate the `persistent_term` supports tables (it bypasses
+  them).
+- `socket:which_sockets/0,1` -- the native sockets are not registered with
+  `socket_registry` (the C NIF's callback), so they are not listed.
+- `socket:monitor/1` delivers no `{'DOWN', ...}` on native-socket close
+  (`socket.erl`'s pure-guard argument validation is unaffected).
+- `recvmsg`/`sendmsg`/`sendfile`/`ioctl`/`peeloff`/`sctp`, ancillary data,
+  `nowait` / `Handle` (`select`) async mode, per-op `Timeout` fidelity (a
+  trapped op blocks until completion, ignoring the BEAM-level deadline), and
+  IPv6/local-domain beyond the tested paths -- not yet implemented.
+- `net:*` (host/service name lookups via `prim_net`) -- not yet ported to a
+  native `prim_net` host; `inet:*` name resolution (see `resolve.rs`) covers
+  the equivalent lookups DREAM's consumers use today.
+
+**`gen_tcp` / `gen_udp` `{inet_backend, socket}` -- works** independently:
+DREAM's `gen_tcp:*` / `gen_udp:*` BIFs shadow the whole module, so the
+`{inet_backend, socket}` option is a no-op and the round-trip rides the native
+inet path (byte-identical to OTP). OTP source: `lib/kernel/src/socket.erl`,
+`erts/preloaded/src/prim_socket.erl` (the public API + `nif_*` stubs).
 
 ## Out of scope
 

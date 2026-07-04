@@ -82,6 +82,11 @@ mod http_parser;
 pub(crate) mod raw_sockopt;
 mod resolve;
 mod resource;
+// Native `prim_socket` host: the modern `socket`/`net` API backend (ADR 0025).
+// Intercepts the `prim_socket` public API (called cross-module from
+// `socket.erl`) so `socket:open/bind/connect/listen/accept/send/recv/...` works
+// natively, without the C `erl_nif` ABI.
+mod socket_nif;
 mod tcp;
 mod trap;
 pub(crate) mod udp;

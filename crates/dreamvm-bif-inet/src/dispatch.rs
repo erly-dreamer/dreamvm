@@ -24,6 +24,13 @@ use crate::resolve::{
     bif_gethostbyaddr_1_shim, bif_gethostbyaddr_2_shim, bif_gethostbyaddr_tm_2_shim,
     bif_gethostname_0_shim, bif_gethostname_1_shim,
 };
+use crate::socket_nif::{
+    bif_ps_accept_2_shim, bif_ps_bind_2_shim, bif_ps_cancel_3_shim, bif_ps_close_1_shim,
+    bif_ps_connect_1_shim, bif_ps_connect_3_shim, bif_ps_finalize_close_1_shim,
+    bif_ps_getopt_2_shim, bif_ps_listen_2_shim, bif_ps_open_4_shim, bif_ps_peername_1_shim,
+    bif_ps_recv_4_shim, bif_ps_recvfrom_4_shim, bif_ps_send_4_shim, bif_ps_sendto_5_shim,
+    bif_ps_setopt_3_shim, bif_ps_shutdown_2_shim, bif_ps_sockname_1_shim,
+};
 use crate::tcp::{
     bif_accept_1_shim, bif_accept_2_shim, bif_close_1_shim, bif_connect_3_shim, bif_connect_4_shim,
     bif_controlling_process_2_shim, bif_getopts_2_shim, bif_getstat_1_shim, bif_getstat_2_shim,
@@ -697,6 +704,140 @@ pub static BIF_REGISTRY: &[BifEntry] = &[
         arity: 2,
         cost: 30,
         func: bif_gethostbyaddr_tm_2_shim,
+    },
+    // ---- Native `prim_socket` host (modern `socket` / `net` API, ADR 0025) ----
+    //
+    // `socket.erl` calls these `prim_socket` public functions CROSS-MODULE
+    // (`call_ext`), which is what the merged BIF table dispatches; the public
+    // functions locally call `nif_*` (a local call bypasses BIF dispatch). So
+    // intercepting the public API is both what fires and what lets us skip
+    // `prim_socket.erl`'s `persistent_term` encode tables. Wait-bearing ops
+    // (accept/connect/send/recv/sendto/recvfrom) trap. See `socket_nif.rs`.
+    BifEntry {
+        module: "prim_socket",
+        function: "open",
+        arity: 4,
+        cost: 30,
+        func: bif_ps_open_4_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "bind",
+        arity: 2,
+        cost: 15,
+        func: bif_ps_bind_2_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "listen",
+        arity: 2,
+        cost: 15,
+        func: bif_ps_listen_2_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "accept",
+        arity: 2,
+        cost: 50,
+        func: bif_ps_accept_2_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "connect",
+        arity: 3,
+        cost: 30,
+        func: bif_ps_connect_3_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "connect",
+        arity: 1,
+        cost: 10,
+        func: bif_ps_connect_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "send",
+        arity: 4,
+        cost: 15,
+        func: bif_ps_send_4_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "recv",
+        arity: 4,
+        cost: 20,
+        func: bif_ps_recv_4_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "sendto",
+        arity: 5,
+        cost: 15,
+        func: bif_ps_sendto_5_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "recvfrom",
+        arity: 4,
+        cost: 20,
+        func: bif_ps_recvfrom_4_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "close",
+        arity: 1,
+        cost: 5,
+        func: bif_ps_close_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "finalize_close",
+        arity: 1,
+        cost: 2,
+        func: bif_ps_finalize_close_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "shutdown",
+        arity: 2,
+        cost: 5,
+        func: bif_ps_shutdown_2_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "setopt",
+        arity: 3,
+        cost: 5,
+        func: bif_ps_setopt_3_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "getopt",
+        arity: 2,
+        cost: 5,
+        func: bif_ps_getopt_2_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "sockname",
+        arity: 1,
+        cost: 3,
+        func: bif_ps_sockname_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "peername",
+        arity: 1,
+        cost: 3,
+        func: bif_ps_peername_1_shim,
+    },
+    BifEntry {
+        module: "prim_socket",
+        function: "cancel",
+        arity: 3,
+        cost: 3,
+        func: bif_ps_cancel_3_shim,
     },
 ];
 
