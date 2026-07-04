@@ -371,6 +371,13 @@ pub enum DistEvent {
         from: ErlPid,
         /// Raw exit reason term; the scheduler converts to `ExitReason`.
         reason: Term,
+        /// EEP-76 wire priority flag (`ERTS_DOP_ALTACT_SIG_FLG_PRIO`), carried
+        /// verbatim from the inbound `DOP_ALTACT_SIG_SEND` exit. The drain
+        /// honours it only when the resolved alias is itself an active priority
+        /// alias -- OTP's receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS` gate
+        /// (`erl_proc_sig_queue.c:4670`), the exit-signal analogue of the
+        /// [`DistEvent::AliasSend`] `priority` field.
+        priority: bool,
     },
 
     /// A `DOP_DEMONITOR_P` control message targeting a *registered name* on the

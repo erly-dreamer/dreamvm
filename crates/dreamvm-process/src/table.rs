@@ -770,6 +770,16 @@ pub struct PendingDistExit {
     pub to: DistExitTarget,
     /// The exit reason term (in-VM form; ETF-encoded at send time).
     pub reason: Term,
+    /// EEP-76 `[priority]` flag, carried verbatim onto the wire for an ALIAS
+    /// target: `DreamNode::send_exit2_alias` sets `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
+    /// when this is `true` and the peer negotiated `DFLAG_ALTACT_SIG`. The
+    /// sending node cannot verify the remote alias is an *active* priority alias
+    /// (that state lives on the owning node), so the bit is passed as-is and the
+    /// receiver downgrades it if not. Always `false` for a `Pid` target (a plain
+    /// remote `exit/2` is never delivered priority -- the receiver ignores the
+    /// prio bit for a bare EXIT signal). OTP: `erts_dsig_send_exit2`
+    /// (`dist.c:1815-1819`).
+    pub priority: bool,
 }
 
 impl PendingDistExit {
@@ -788,6 +798,7 @@ impl PendingDistExit {
             from: _from,
             to: _to,
             reason,
+            priority: _priority,
         } = self;
         std::iter::once(reason)
     }
@@ -2828,6 +2839,7 @@ impl ProcessTable {
                 from,
                 reason,
                 link_exit,
+                priority,
                 ..
             } => producer.stage_signal(Signal::Exit {
                 from,
@@ -2835,6 +2847,7 @@ impl ProcessTable {
                 link_exit,
                 normal_kills: false,
                 trace_token: None,
+                priority,
             }),
             CrossSchedSignal::Link { from, .. } => producer.stage_signal(Signal::Link { from }),
             CrossSchedSignal::Unlink { from, id, .. } => {
@@ -4870,6 +4883,10 @@ impl ProcessTable {
                 // semantics (a `normal` link-exit is inert against a
                 // non-trapping partner).
                 link_exit: true,
+                // Link-exit priority is re-derived at the receiver from its own
+                // `priority_links` half (EEP-76 `link(Peer, [priority])`); it is
+                // not carried on the envelope.
+                priority: false,
             }) {
                 continue;
             }
@@ -4937,6 +4954,9 @@ impl ProcessTable {
                     // robust cross-VM observable; the single-link case (the
                     // norm, and the `procexit_diff` rig) matches OTP exactly.
                     trace_token: exit_seq_token.clone(),
+                    // Link-exit priority is re-derived at the receiver from its
+                    // own `priority_links` half, not carried on the signal.
+                    priority: false,
                 });
                 // Only a Waiting (parked) process needs an explicit wakeup: it
                 // is not on the run queue, so without `pool.wake` it would never
@@ -5896,6 +5916,7 @@ mod tests {
                 link_exit,
                 normal_kills,
                 trace_token: _,
+                priority: _,
             }) => (from, reason, link_exit, normal_kills),
             other => panic!("expected a queued Exit signal, got {other:?}"),
         };
@@ -7800,6 +7821,7 @@ mod tests {
                 link_exit,
                 normal_kills,
                 trace_token: _,
+                priority: _,
             } => (from, reason, link_exit, normal_kills),
             _ => unreachable!(),
         };
@@ -9388,6 +9410,7 @@ mod tests {
             from: pid(3),
             to: DistExitTarget::Pid(pid(4)),
             reason: exit_reason.clone(),
+            priority: false,
         });
         t.pending_dist_link_exits.push(PendingDistLinkExit {
             pid: pid(5),

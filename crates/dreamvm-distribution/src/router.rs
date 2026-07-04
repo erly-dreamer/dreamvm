@@ -1427,6 +1427,7 @@ pub fn collect_dist_events(
                         alias: normalize_inbound_ref(alias.clone(), local_creation).into(),
                         from: from.clone().into(),
                         reason: reason_term,
+                        priority: *prio,
                     });
                     Ok(true)
                 }
@@ -1627,6 +1628,11 @@ pub fn apply_events_to_table(
                     link_exit,
                     normal_kills: false,
                     trace_token: decoded_token,
+                    // A plain dist EXIT/EXIT2 is never priority: OTP reads the
+                    // prio bit only for the alias-exit (AliasExit) and link-exit
+                    // branches, and a link-exit re-derives priority at the
+                    // receiver.
+                    priority: false,
                 };
                 // Already stripped at collect time; unwrap wrapper only.
                 let key = to.into_inner();
@@ -2146,6 +2152,9 @@ pub fn apply_events_to_table(
                     link_exit: false,
                     normal_kills: false,
                     trace_token: None,
+                    // RegExit (exit to a registered name) is a plain EXIT2; the
+                    // prio bit is not read for a name-targeted exit.
+                    priority: false,
                 };
                 if let Some(proc) = table.get_mut(&target) {
                     proc.push_signal(signal);
@@ -2161,11 +2170,19 @@ pub fn apply_events_to_table(
                 alias,
                 from,
                 reason: reason_term,
+                priority,
             } => {
                 let alias_inner = alias.into_inner();
                 let Some(owner) = table.resolve_alias(&alias_inner) else {
                     continue;
                 };
+                // EEP-76: honour the wire priority flag ONLY when the resolved
+                // alias is itself an active priority alias -- OTP's receiver-side
+                // `prio & ERTS_ML_FLG_PRIO_ALIAS` gate (`erl_proc_sig_queue.c:4670`),
+                // the exit-signal twin of the `AliasSend` priority gate above. A
+                // trapping owner then gets the `{'EXIT', ...}` message in its
+                // priority prefix; a non-trapping owner dies/absorbs as usual.
+                let is_prio = priority && table.is_priority_alias(&alias_inner);
                 let exit_reason = term_to_exit_reason(reason_term);
                 let signal = Signal::Exit {
                     from,
@@ -2173,6 +2190,7 @@ pub fn apply_events_to_table(
                     link_exit: false,
                     normal_kills: false,
                     trace_token: None,
+                    priority: is_prio,
                 };
                 if let Some(proc) = table.get_mut(&owner) {
                     proc.push_signal(signal);
@@ -2419,6 +2437,9 @@ fn deliver_nodedown(
             link_exit: true,
             normal_kills: false,
             trace_token: None,
+            // Link-exit priority is re-derived at the receiver from its own
+            // priority_links, not carried on a nodedown/link-teardown signal.
+            priority: false,
         };
         if let Some(proc) = table.get_mut(&key) {
             proc.push_signal(signal);
@@ -3636,6 +3657,9 @@ fn push_exit_signal(
         // live on different nodes), so the NORMAL_KILLS quirk never applies.
         normal_kills: false,
         trace_token: None,
+        // Plain dist EXIT/EXIT2 / link-exit: priority is either not read (plain
+        // EXIT) or re-derived at the receiver (link-exit).
+        priority: false,
     };
     push_signal_to(table, to, signal)
 }
@@ -5445,6 +5469,7 @@ mod tests {
                 alias,
                 from,
                 reason,
+                priority,
             } => {
                 assert_eq!(alias.inner(), &alias_ref, "alias ref preserved");
                 assert_eq!(from.inner(), &sender, "sender pid preserved");
@@ -5452,6 +5477,7 @@ mod tests {
                     matches!(reason.view(), ReprView::Atom(a) if a.atom().as_str() == "kill"),
                     "reason term preserved as the kill atom"
                 );
+                assert!(!priority, "prio:false wire flag maps to priority=false");
             }
             other => panic!("expected DistEvent::AliasExit; got {other:?}"),
         }

@@ -4108,6 +4108,7 @@ mod tests {
             alias: DreamRef::new(alias_ref),
             from: DreamPid::new(from),
             reason: reason_term,
+            priority: false,
         }]);
 
         let proc = sched.process_table_mut().get_mut(&owner).unwrap();
@@ -4143,6 +4144,7 @@ mod tests {
             alias: DreamRef::new(alias_ref),
             from: DreamPid::new(from),
             reason: reason_term,
+            priority: false,
         }]);
 
         assert!(

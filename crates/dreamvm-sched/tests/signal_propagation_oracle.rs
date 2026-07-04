@@ -855,6 +855,7 @@ fn self_exit_kill_at_tail_dies_killed_not_normal() {
             link_exit: false,
             normal_kills: true,
             trace_token: None,
+            priority: false,
         });
 
     let result = drive_to_exit(&mut sched, &pid, 20);

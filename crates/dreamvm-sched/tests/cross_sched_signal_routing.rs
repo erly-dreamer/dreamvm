@@ -208,6 +208,7 @@ fn exit_2_kill_reaches_sibling_scheduler_target() {
         &p_pid,
         &q,
         Term::atom_indexed(atom("kill")),
+        false,
         scheds[SCHED_P].process_table_mut(),
         &mut signal_wakeups,
     )

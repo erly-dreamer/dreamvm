@@ -222,6 +222,7 @@ fn signal_drain_exit_kills_non_trapping_waiting_process() {
             link_exit: false,
             normal_kills: false,
             trace_token: None,
+            priority: false,
         });
 
     // Re-enqueue the parked process as if the signal wakeup path fired.
@@ -325,6 +326,7 @@ fn signal_drain_exit_converts_to_message_when_trap_exit_true() {
             link_exit: false,
             normal_kills: false,
             trace_token: None,
+            priority: false,
         });
 
     // Re-enqueue via the signal wakeup path.
@@ -406,6 +408,7 @@ fn signal_drain_at_reduction_boundary_kills_non_receiving_loop() {
             link_exit: false,
             normal_kills: false,
             trace_token: None,
+            priority: false,
         });
     // The process is already Runnable (it yielded), so no wake is needed.
 
@@ -478,6 +481,7 @@ fn signal_drain_at_reduction_boundary_normal_exit_is_noop() {
             // (NORMAL_KILLS is only set for the exit(self(), normal) quirk).
             normal_kills: false,
             trace_token: None,
+            priority: false,
         });
 
     // The process must keep yielding, never dying.
@@ -777,6 +781,7 @@ fn signal_drain_kill_bypasses_trap_exit() {
             link_exit: false,
             normal_kills: false,
             trace_token: None,
+            priority: false,
         });
 
     sched.wake_for_signal(pid.clone());

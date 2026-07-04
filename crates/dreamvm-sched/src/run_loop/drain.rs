@@ -1108,6 +1108,7 @@ impl Scheduler {
                 from,
                 reason,
                 link_exit,
+                priority,
             } => {
                 // Convert the raw-`Term` reason to `ExitReason` at the drain
                 // site (the transport carries a cheap `Send` `Term`; the
@@ -1126,6 +1127,10 @@ impl Scheduler {
                         link_exit,
                         normal_kills: false,
                         trace_token: None,
+                        // Rides the cross-scheduler envelope: `true` only for a
+                        // `[priority]` exit through an active priority alias whose
+                        // owner is homed on a sibling scheduler.
+                        priority,
                     });
                     self.table.pending_wakeups.push(key);
                 }
@@ -2010,6 +2015,7 @@ impl Scheduler {
                         link_exit: false,
                         normal_kills: false,
                         trace_token: None,
+                        priority: false,
                     });
                     self.table.pending_wakeups.push(to);
                 }
@@ -2726,6 +2732,9 @@ impl Scheduler {
                         link_exit,
                         normal_kills: false,
                         trace_token: decoded_token,
+                        // Plain dist EXIT/EXIT2 is never priority; link-exit
+                        // priority is re-derived at the receiver.
+                        priority: false,
                     };
                     // Already stripped at collect time; unwrap wrapper only.
                     let key = to.into_inner();
@@ -2974,6 +2983,9 @@ impl Scheduler {
                         link_exit: false, // ALTACT exit is a direct exit/2
                         normal_kills: false,
                         trace_token: None,
+                        // RegExit (name-targeted exit) is a plain EXIT2; the prio
+                        // bit is not read for a name-targeted exit.
+                        priority: false,
                     };
                     if let Some(proc) = self.table.get_mut(&target) {
                         proc.push_signal(signal);
@@ -2993,11 +3005,18 @@ impl Scheduler {
                     alias,
                     from,
                     reason: reason_term,
+                    priority,
                 } => {
                     let alias_inner = alias.into_inner();
                     let Some(owner) = self.table.resolve_alias(&alias_inner) else {
                         continue; // alias deregistered / unaliased: no-op
                     };
+                    // EEP-76: honour the wire prio bit ONLY when the resolved
+                    // alias is an active priority alias (OTP's receiver-side
+                    // `prio & ERTS_ML_FLG_PRIO_ALIAS` gate,
+                    // `erl_proc_sig_queue.c:4670`) -- the exit-signal twin of the
+                    // AliasSend priority gate below.
+                    let is_prio = priority && self.table.is_priority_alias(&alias_inner);
                     let exit_reason = term_to_exit_reason_sched(reason_term);
                     let signal = Signal::Exit {
                         from,
@@ -3005,6 +3024,7 @@ impl Scheduler {
                         link_exit: false, // ALTACT exit is a direct exit/2
                         normal_kills: false,
                         trace_token: None,
+                        priority: is_prio,
                     };
                     if let Some(proc) = self.table.get_mut(&owner) {
                         proc.push_signal(signal);

@@ -255,6 +255,7 @@ impl Scheduler {
                     link_exit: false,
                     normal_kills: false,
                     trace_token: None,
+                    priority: false,
                 });
                 // Wake the (parked, in its main_loop receive) master so it
                 // drains the shutdown signal and tears its tree down.

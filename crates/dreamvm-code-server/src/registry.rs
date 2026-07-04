@@ -998,6 +998,7 @@ pub fn kill_pids_in_old(processes: &mut ProcessTable, pids_in_old: &[ErlPid]) {
             link_exit: false,
             normal_kills: false,
             trace_token: None,
+            priority: false,
         };
 
         if let Some(proc) = processes.get_mut(pid) {

@@ -721,6 +721,9 @@ pub(super) fn apply_nodedown_to_table(
             link_exit: true,
             normal_kills: false,
             trace_token: None,
+            // Link-exit priority is re-derived at the receiver from its own
+            // priority_links, not carried on the nodedown teardown signal.
+            priority: false,
         };
         if let Some(proc) = table.get_mut(&key) {
             proc.push_signal(signal);

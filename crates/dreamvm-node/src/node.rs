@@ -2449,12 +2449,20 @@ impl DreamNode {
         from: &ErlPid,
         alias: erly_symbols::Ref,
         reason: &Term,
+        priority: bool,
     ) -> Result<bool, NodeCoordError> {
         let local_id = self.local_identity();
         let atom_table = Arc::clone(&self.atom_table);
         if let Some(peer) = self.pool.get_mut(target_node) {
             peer.conn
-                .send_exit2_alias(from, alias, reason, local_id.as_ref(), &atom_table)
+                .send_exit2_alias(
+                    from,
+                    alias,
+                    reason,
+                    priority,
+                    local_id.as_ref(),
+                    &atom_table,
+                )
                 .await
                 .map_err(NodeCoordError::Transport)
         } else {
@@ -3776,6 +3784,7 @@ mod tests {
                 link_exit: false,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             },
             &mut pt,
         );

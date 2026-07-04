@@ -222,6 +222,17 @@ pub enum CrossSchedSignal {
         /// message tagging differs from a direct `exit/2`. `false` for `exit/2`,
         /// `true` for the `exit_process` link cascade.
         link_exit: bool,
+        /// EEP-76 priority delivery. `true` only for a `[priority]` exit routed
+        /// through an active *priority alias* (`exit(PrioAlias, R, [priority])`),
+        /// so the resulting `{'EXIT', ...}` message is folded into the receiver's
+        /// priority prefix ahead of ordinary mailbox traffic when the receiver
+        /// traps exits. `false` for every plain-pid `exit/2` and every link
+        /// cascade (a link-exit's priority is re-derived at the receiver from its
+        /// own `priority_links`, not carried on the envelope). OTP gates the
+        /// receiver read on `X_PRIO & ERTS_ML_FLG_PRIO_ALIAS`
+        /// (`erl_proc_sig_queue.c:4670`); the sender resolves the alias's
+        /// priority-ness locally, so the bit is authoritative here.
+        priority: bool,
     },
     /// A group-leader change (`erlang:group_leader/2`) targeting a process on
     /// another scheduler.

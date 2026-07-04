@@ -2696,6 +2696,9 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
                 link_exit: true,
                 normal_kills: false,
                 trace_token: None,
+                // Link-exit priority is re-derived at the receiver from its own
+                // priority_links; a synthesized noproc link-exit is never priority.
+                priority: false,
             });
             // Wake caller if it was Waiting so the signal drain fires.
             if caller_proc.status == ProcessStatus::Waiting {
@@ -3093,6 +3096,7 @@ pub fn do_exit_2(
     caller: &Pid,
     target: &ErlPid,
     reason_term: Term,
+    priority: bool,
     table: &mut ProcessTable,
     signal_wakeups: &mut Vec<ErlPid>,
 ) -> Result<Term, Exception> {
@@ -3120,6 +3124,11 @@ pub fn do_exit_2(
                 from: caller.inner().clone(),
                 to: dreamvm_process::DistExitTarget::Pid(target.clone()),
                 reason: reason_term,
+                // A plain remote-pid `exit/2` is never delivered priority (OTP
+                // reads the prio bit only for the alias-exit / link-exit
+                // branches); a priority alias exit takes the alias path in
+                // `route_exit_to_alias`, not this pid path.
+                priority: false,
             });
         return Ok(cached_atom!("true"));
     }
@@ -3189,6 +3198,11 @@ pub fn do_exit_2(
             reason: reason_term.copy_into(&mut Arena::off_heap()),
             // exit/2 is a direct exit signal, not link propagation.
             link_exit: false,
+            // EEP-76: carry the priority-alias flag to the sibling scheduler so
+            // an `exit(PrioAlias, R, [priority])` whose resolved owner is homed
+            // there still folds the EXIT into the trapping owner's priority
+            // prefix. `false` for every plain-pid `exit/2` (alias-only bar).
+            priority,
         })
     {
         return Ok(cached_atom!("true"));
@@ -3215,6 +3229,11 @@ pub fn do_exit_2(
             link_exit: false,
             normal_kills,
             trace_token: None,
+            // EEP-76: `true` only for `exit(PrioAlias, R, [priority])` reaching a
+            // local alias owner (threaded from `route_exit_to_alias` via
+            // `do_exit_signal_2`); a trapping owner then gets the EXIT message in
+            // its priority prefix. `false` for every plain-pid `exit/2`.
+            priority,
         });
         // Add to signal_wakeups so the scheduler wakes the target.
         signal_wakeups.push(target.clone());
@@ -3250,13 +3269,27 @@ pub fn do_exit_2(
 /// even when the alias resolves to the caller. The local delivery therefore uses
 /// the `exit_signal/2` shape (`do_exit_signal_2`, `normal_kills = false`).
 ///
+/// `priority` is the EEP-76 `exit/3 [priority]` option. OTP reads the prio bit
+/// only in the alias-exit receiver branch (gated on the alias being an active
+/// *priority alias*, `erl_proc_sig_queue.c:4670`):
+///
+/// - LOCAL alias: gate here on `is_priority_alias(alias)` -- the alias registry
+///   is shared, so the sender resolves the alias's priority-ness authoritatively.
+///   A priority-alias exit to a trapping owner then folds the `{'EXIT', ...}`
+///   message into the owner's priority prefix.
+/// - REMOTE alias: pass the raw `[priority]` bit verbatim onto the wire (the
+///   owning node downgrades it if the alias is not a priority alias) -- do NOT
+///   gate on `is_priority_alias` locally, the local node cannot see the remote
+///   alias's flags.
+///
 /// OTP source: `erts/emulator/beam/bif.c::send_exit_signal_bif`
 /// (`is_internal_pid(id) || is_internal_ref(id)` and `is_external_pid(id) ||
-/// is_external_ref(id)` arms).
+/// is_external_ref(id)` arms; `erts_dsig_send_exit2` carries `prio`).
 fn route_exit_to_alias(
     caller: &Pid,
     alias: &ErlRef,
     reason: Term,
+    priority: bool,
     table: &mut ProcessTable,
     signal_wakeups: &mut Vec<ErlPid>,
 ) -> Result<Term, Exception> {
@@ -3270,16 +3303,20 @@ fn route_exit_to_alias(
         // Local alias: resolve to the owning pid and deliver a (non-suicide)
         // exit signal. An inactive / expired alias resolves to `None` -> silent
         // no-op, still returns `true` (OTP drops a signal to a deactivated
-        // alias).
+        // alias). EEP-76: honour `[priority]` only when the alias is an active
+        // priority alias -- OTP's receiver-side `prio & ERTS_ML_FLG_PRIO_ALIAS`
+        // gate, resolvable locally because the alias registry is shared.
+        let is_prio = priority && table.is_priority_alias(alias);
         if let Some(target) = table.resolve_alias(alias) {
-            return do_exit_signal_2(caller, &target, reason, table, signal_wakeups);
+            return do_exit_signal_2(caller, &target, reason, is_prio, table, signal_wakeups);
         }
         return Ok(cached_atom!("true"));
     }
     // Remote alias: park a `DOP_ALTACT_SIG_SEND` exit routed via the alias ref;
     // the daemon drains it through `DreamNode::send_exit2_alias`. Like the
     // remote-pid `exit/2`, this creates no local bookkeeping and is best-effort
-    // (an unreachable peer drops the signal; `exit/2` still returns `true`).
+    // (an unreachable peer drops the signal; `exit/2` still returns `true`). The
+    // `[priority]` bit rides verbatim -- the remote owning node downgrades it.
     table
         .pending_dist_exits
         .push(dreamvm_process::PendingDistExit {
@@ -3287,6 +3324,7 @@ fn route_exit_to_alias(
             from: caller.inner().clone(),
             to: dreamvm_process::DistExitTarget::Alias(alias.clone()),
             reason,
+            priority,
         });
     Ok(cached_atom!("true"))
 }
@@ -8839,8 +8877,15 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeO
             // ALTACT_SIG exit). See `route_exit_to_alias`.
             ReprView::Ref(r) => {
                 let alias = r.inner().clone();
-                let result =
-                    route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+                // `exit/2` carries no options list, so no `[priority]`.
+                let result = route_exit_to_alias(
+                    caller,
+                    &alias,
+                    args[1].clone(),
+                    false,
+                    table,
+                    &mut local_wakeups,
+                );
                 table.pending_wakeups.extend(local_wakeups);
                 return result.map(NativeOutcome::Return);
             }
@@ -8850,6 +8895,7 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeO
             caller,
             &target_erl,
             args[1].clone(),
+            false,
             table,
             &mut local_wakeups,
         );
@@ -8902,11 +8948,19 @@ fn shim_exit_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeO
 /// `normal_kills = (caller == target)` evaluates to `false`. We pass a synthetic
 /// "noself" caller that can never equal the target.
 ///
+/// `priority` is the EEP-76 `[priority]` flag, already gated by the caller on
+/// the target alias being an active priority alias (`route_exit_to_alias`). It
+/// is `false` for every plain-pid target (a bare `exit_signal/2,3` to a pid, and
+/// the `exit_signal/2` self-exit); `true` only for a priority-alias exit routed
+/// through here after the alias resolved to a local owner. When set and the
+/// owner traps exits, the `{'EXIT', ...}` message folds into the priority prefix.
+///
 /// OTP: `erts/preloaded/src/erlang.erl` `exit_signal/2` (OTP 29.0).
 fn do_exit_signal_2(
     caller: &Pid,
     target: &ErlPid,
     reason: Term,
+    priority: bool,
     table: &mut ProcessTable,
     signal_wakeups: &mut Vec<ErlPid>,
 ) -> Result<Term, Exception> {
@@ -8935,13 +8989,16 @@ fn do_exit_signal_2(
                 link_exit: false,
                 normal_kills: false, // The key difference from exit/2.
                 trace_token: None,
+                // EEP-76: a self-targeted priority-alias exit still folds priority
+                // if the (self) owner traps exits.
+                priority,
             });
             signal_wakeups.push(target.clone());
         }
         Ok(cached_atom!("true"))
     } else {
         // Non-self: identical to exit/2. normal_kills = (caller != target) = false.
-        do_exit_2(caller, target, reason, table, signal_wakeups)
+        do_exit_2(caller, target, reason, priority, table, signal_wakeups)
     }
 }
 
@@ -8958,8 +9015,15 @@ fn shim_exit_signal_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> 
             // which never applies to an alias target, so the routing is identical.
             ReprView::Ref(r) => {
                 let alias = r.inner().clone();
-                let result =
-                    route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+                // `exit_signal/2` carries no options list, so no `[priority]`.
+                let result = route_exit_to_alias(
+                    caller,
+                    &alias,
+                    args[1].clone(),
+                    false,
+                    table,
+                    &mut local_wakeups,
+                );
                 table.pending_wakeups.extend(local_wakeups);
                 return result.map(NativeOutcome::Return);
             }
@@ -8969,6 +9033,7 @@ fn shim_exit_signal_2(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> 
             caller,
             &target_erl,
             args[1].clone(),
+            false,
             table,
             &mut local_wakeups,
         );
@@ -8985,30 +9050,38 @@ fn shim_exit_signal_3(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> 
     #[allow(clippy::redundant_closure_call)]
     let __outcome: Result<NativeOutcome, Exception> = (|| {
         debug_assert_eq!(args.len(), 3);
-        // args[2] is the options list -- accepted, not yet acted on.
-        // Priority option requires priority aliases (v0.6-deferred; see backlog).
-        // Validate: must be a list ([] or [priority]).
-        match args[2].view() {
-            ReprView::Nil | ReprView::Cons(_, _) => {}
-            _ => return Err(Exception::badarg_no_interner()),
-        }
+        // args[2] is the options list. OTP `send_exit_signal_bif` accepts only
+        // the bare atom `priority`; anything else -> badarg (fvalue=badopt).
+        // EEP-76: `priority` is honoured for a priority-alias target (see
+        // `route_exit_to_alias`); it is inert for a plain pid target (the
+        // receiver never reads the prio bit for a bare EXIT signal).
+        let priority = parse_exit_opts(&args[2])?;
         let mut local_wakeups = Vec::new();
         let target_erl: ErlPid = match args[0].view() {
             ReprView::Pid(p) => p.inner().clone(),
             // A process alias (ref) is a valid `exit_signal/3` target, same as /2.
             ReprView::Ref(r) => {
                 let alias = r.inner().clone();
-                let result =
-                    route_exit_to_alias(caller, &alias, args[1].clone(), table, &mut local_wakeups);
+                let result = route_exit_to_alias(
+                    caller,
+                    &alias,
+                    args[1].clone(),
+                    priority,
+                    table,
+                    &mut local_wakeups,
+                );
                 table.pending_wakeups.extend(local_wakeups);
                 return result.map(NativeOutcome::Return);
             }
             _ => return Err(Exception::badarg_no_interner()),
         };
+        // Plain pid target: `priority` is inert (OTP delivers ordinary), so pass
+        // `false` -- do NOT fabricate a priority exit for a bare pid.
         let result = do_exit_signal_2(
             caller,
             &target_erl,
             args[1].clone(),
+            false,
             table,
             &mut local_wakeups,
         );
@@ -9019,6 +9092,86 @@ fn shim_exit_signal_3(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> 
         Ok(o) => o,
         Err(e) => NativeOutcome::Except(e),
     }
+}
+
+/// `erlang:exit/3` -- `exit/2` with an options list. The self-exit suicide quirk
+/// (`exit(self(), normal)` kills a non-trapping process) DOES apply, unlike
+/// `exit_signal/3`. OTP `bif.c::exit_3` -> `send_exit_signal_bif(.., exit2=!0)`
+/// (`bif.c:1867`).
+///
+/// The only valid option is the bare atom `priority` (EEP-76); it is honoured
+/// only for a priority-alias target (`route_exit_to_alias`) and is inert for a
+/// plain pid target -- the receiver reads the prio bit only in the alias-exit
+/// and link-exit branches (`erl_proc_sig_queue.c:4670`/`:4711`), so a plain-pid
+/// `exit(Pid, R, [priority])` is delivered ordinary.
+fn shim_exit_3(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> NativeOutcome {
+    #[allow(clippy::redundant_closure_call)]
+    let __outcome: Result<NativeOutcome, Exception> = (|| {
+        debug_assert_eq!(args.len(), 3);
+        let priority = parse_exit_opts(&args[2])?;
+        let mut local_wakeups = Vec::new();
+        let target_erl: ErlPid = match args[0].view() {
+            ReprView::Pid(p) => p.inner().clone(),
+            // A process alias (ref) is a valid `exit/3` target (OTP
+            // `send_exit_signal_bif` `is_internal_ref` arm); route it, threading
+            // `[priority]`. The alias-suicide quirk never fires (a ref != a pid),
+            // so the routing matches `exit_signal/3`.
+            ReprView::Ref(r) => {
+                let alias = r.inner().clone();
+                let result = route_exit_to_alias(
+                    caller,
+                    &alias,
+                    args[1].clone(),
+                    priority,
+                    table,
+                    &mut local_wakeups,
+                );
+                table.pending_wakeups.extend(local_wakeups);
+                return result.map(NativeOutcome::Return);
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        // Plain pid target: keep the `exit/2` self-suicide quirk (`do_exit_2`),
+        // and deliver ordinary -- `priority` is inert for a bare pid.
+        let result = do_exit_2(
+            caller,
+            &target_erl,
+            args[1].clone(),
+            false,
+            table,
+            &mut local_wakeups,
+        );
+        table.pending_wakeups.extend(local_wakeups);
+        result.map(NativeOutcome::Return)
+    })();
+    match __outcome {
+        Ok(o) => o,
+        Err(e) => NativeOutcome::Except(e),
+    }
+}
+
+/// Parse the `exit/3` & `exit_signal/3` options list. OTP
+/// `send_exit_signal_bif` (`bif.c:1717-1734`): iterate the list; the only valid
+/// element is the bare atom `priority` (sets `prio`); a non-`priority` element
+/// or an improper-list tail is `badarg` (OTP sets `fvalue = am_badopt`; DREAM
+/// raises a plain `badarg`). Returns whether `[priority]` was present.
+fn parse_exit_opts(opts: &Term) -> Result<bool, Exception> {
+    let mut cur = opts;
+    let mut priority = false;
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(cell_h, cell_t) => {
+                if !is_atom_named(cell_h, "priority") {
+                    return Err(Exception::badarg_no_interner());
+                }
+                priority = true;
+                cur = cell_t;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+    Ok(priority)
 }
 
 /// Reduction cost for `exit_signal/{2,3}`.
@@ -9583,6 +9736,16 @@ inventory::submit! {
         arity: 2,
         cost: EXIT2_COST,
         func: shim_exit_2,
+        origin: module_path!(),
+    }
+}
+inventory::submit! {
+    ProcessBifRegistration {
+        module: "erlang",
+        function: "exit",
+        arity: 3,
+        cost: EXIT2_COST,
+        func: shim_exit_3,
         origin: module_path!(),
     }
 }
@@ -10680,7 +10843,7 @@ mod tests {
         let reason = cached_atom!("kill");
 
         let mut wakeups = Vec::new();
-        let result = do_exit_2(&a, &remote, reason, &mut pt, &mut wakeups).unwrap();
+        let result = do_exit_2(&a, &remote, reason, false, &mut pt, &mut wakeups).unwrap();
         assert!(is_atom_named(&result, "true"), "exit/2 returns true");
 
         // exit/2 is not link-propagated: no local bookkeeping.
@@ -10984,7 +11147,7 @@ mod tests {
         let reason = Term::from(42i64);
         let mut wakeups = Vec::new();
 
-        do_exit_2(&caller, &target_erl, reason, &mut pt, &mut wakeups).unwrap();
+        do_exit_2(&caller, &target_erl, reason, false, &mut pt, &mut wakeups).unwrap();
 
         let target = pt.get(&target_erl).unwrap();
         assert!(
@@ -11005,7 +11168,15 @@ mod tests {
         let kill_term = Term::atom_indexed(kill_idx);
         let mut wakeups = Vec::new();
 
-        do_exit_2(&caller, &target_erl, kill_term, &mut pt, &mut wakeups).unwrap();
+        do_exit_2(
+            &caller,
+            &target_erl,
+            kill_term,
+            false,
+            &mut pt,
+            &mut wakeups,
+        )
+        .unwrap();
 
         let target = pt.get_mut(&target_erl).unwrap();
         let sig = target.next_signal().expect("must have signal");
@@ -11018,6 +11189,188 @@ mod tests {
                 }
             ),
             "kill reason must produce ExitReason::Kill signal"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // erlang:exit/3 [priority]  (EEP-76 -- alias-only priority)
+    // -----------------------------------------------------------------------
+
+    /// `exit/3` option parsing mirrors OTP `send_exit_signal_bif`
+    /// (`bif.c:1717-1734`): `[]` -> no priority; `[priority]` -> priority; a
+    /// non-`priority` element or an improper tail -> badarg.
+    #[test]
+    fn parse_exit_opts_accepts_only_priority() {
+        let at = AtomTable::default();
+        let priority = Term::atom_indexed(at.intern("priority").unwrap());
+        let bogus = Term::atom_indexed(at.intern("noconnect").unwrap());
+
+        assert!(!parse_exit_opts(&Term::nil()).unwrap(), "[] -> no priority");
+        assert!(
+            parse_exit_opts(&Term::cons(priority.clone(), Term::nil())).unwrap(),
+            "[priority] -> priority"
+        );
+        // A non-priority option atom is badarg (OTP fvalue=badopt).
+        assert!(
+            parse_exit_opts(&Term::cons(bogus, Term::nil())).is_err(),
+            "[noconnect] must be badarg"
+        );
+        // An improper list tail is badarg.
+        assert!(
+            parse_exit_opts(&Term::cons(priority, Term::from(1i64))).is_err(),
+            "improper list must be badarg"
+        );
+    }
+
+    /// `exit(PriorityAlias, R, [priority])` -> the alias-targeted exit signal is
+    /// marked priority (the receiver folds the `{'EXIT', ...}` message ahead of
+    /// ordinary traffic when trapping). OTP gates the receiver read on
+    /// `X_PRIO & ERTS_ML_FLG_PRIO_ALIAS` (`erl_proc_sig_queue.c:4670`); the sender
+    /// resolves the alias's priority-ness locally from the shared registry.
+    #[test]
+    fn exit_3_to_priority_alias_marks_signal_priority() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let owner_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let at = AtomTable::default();
+
+        // A priority alias owned by `owner`.
+        let alias = fresh_ref();
+        pt.insert_priority_alias(alias.clone(), owner_erl.clone());
+        let alias_term = Term::reference(Ref::new(alias));
+        let priority_opts = Term::cons(
+            Term::atom_indexed(at.intern("priority").unwrap()),
+            Term::nil(),
+        );
+
+        let out = shim_exit_3(
+            &caller,
+            &[alias_term, Term::from(99i64), priority_opts],
+            &mut pt,
+        );
+        assert!(
+            matches!(out, NativeOutcome::Return(_)),
+            "exit/3 returns true"
+        );
+
+        let sig = pt
+            .get_mut(&owner_erl)
+            .unwrap()
+            .next_signal()
+            .expect("owner must have the queued alias exit");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    priority: true,
+                    link_exit: false,
+                    ..
+                }
+            ),
+            "a [priority] exit to a priority alias must mark the signal priority; got {sig:?}"
+        );
+    }
+
+    /// Control: `exit(OrdinaryAlias, R, [priority])` -> NOT priority. The alias is
+    /// not a priority alias, so OTP's receiver-side gate downgrades it.
+    #[test]
+    fn exit_3_to_ordinary_alias_stays_ordinary() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let owner_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let at = AtomTable::default();
+
+        let alias = fresh_ref();
+        pt.insert_alias(alias.clone(), owner_erl.clone()); // ordinary alias
+        let alias_term = Term::reference(Ref::new(alias));
+        let priority_opts = Term::cons(
+            Term::atom_indexed(at.intern("priority").unwrap()),
+            Term::nil(),
+        );
+
+        let _ = shim_exit_3(
+            &caller,
+            &[alias_term, Term::from(99i64), priority_opts],
+            &mut pt,
+        );
+
+        let sig = pt
+            .get_mut(&owner_erl)
+            .unwrap()
+            .next_signal()
+            .expect("owner must have the queued alias exit");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    priority: false,
+                    ..
+                }
+            ),
+            "a [priority] exit to an ORDINARY alias must stay ordinary; got {sig:?}"
+        );
+    }
+
+    /// Control: `exit(Pid, R, [priority])` to a bare pid -> NOT priority. OTP
+    /// reads the prio bit only in the alias-exit and link-exit branches; a plain
+    /// `ERTS_SIG_Q_OP_EXIT` never reads it, so the exit is delivered ordinary
+    /// (and still kills a non-trapping target -- the suicide quirk is unaffected).
+    #[test]
+    fn exit_3_to_plain_pid_stays_ordinary() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let at = AtomTable::default();
+
+        let target_term = Term::pid(Pid::new(target_erl.clone()));
+        let priority_opts = Term::cons(
+            Term::atom_indexed(at.intern("priority").unwrap()),
+            Term::nil(),
+        );
+
+        let _ = shim_exit_3(
+            &caller,
+            &[target_term, Term::from(99i64), priority_opts],
+            &mut pt,
+        );
+
+        let sig = pt
+            .get_mut(&target_erl)
+            .unwrap()
+            .next_signal()
+            .expect("target must have the queued exit");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    priority: false,
+                    link_exit: false,
+                    ..
+                }
+            ),
+            "a plain-pid [priority] exit must stay ordinary; got {sig:?}"
+        );
+    }
+
+    /// `exit/3` bad option -> badarg (the BIF returns an exception outcome).
+    #[test]
+    fn exit_3_rejects_bad_option() {
+        let mut pt = make_table();
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+        let at = AtomTable::default();
+
+        let target_term = Term::pid(Pid::new(target_erl));
+        let bad_opts = Term::cons(Term::atom_indexed(at.intern("bogus").unwrap()), Term::nil());
+
+        let out = shim_exit_3(&caller, &[target_term, Term::from(1i64), bad_opts], &mut pt);
+        assert!(
+            matches!(out, NativeOutcome::Except(_)),
+            "exit/3 with a bad option must raise badarg"
         );
     }
 
@@ -11071,7 +11424,7 @@ mod tests {
         let reason = Term::from(42i64);
         let mut wakeups = Vec::new();
 
-        let result = do_exit_2(&caller, &absent_erl, reason, &mut pt, &mut wakeups).unwrap();
+        let result = do_exit_2(&caller, &absent_erl, reason, false, &mut pt, &mut wakeups).unwrap();
 
         assert!(
             is_atom_named(&result, "true"),
@@ -11104,7 +11457,15 @@ mod tests {
         let mut wakeups = Vec::new();
 
         // Non-trap is the default; no flags to set.
-        do_exit_2(&caller, &target_erl, normal_term, &mut pt, &mut wakeups).unwrap();
+        do_exit_2(
+            &caller,
+            &target_erl,
+            normal_term,
+            false,
+            &mut pt,
+            &mut wakeups,
+        )
+        .unwrap();
 
         let target = pt.get_mut(&target_erl).unwrap();
         let sig = target.next_signal().expect("must have signal");
@@ -11147,7 +11508,15 @@ mod tests {
         let kill_term = Term::atom_indexed(at.intern("kill").unwrap());
         let mut wakeups = Vec::new();
 
-        do_exit_2(&caller, &target_erl, kill_term, &mut pt, &mut wakeups).unwrap();
+        do_exit_2(
+            &caller,
+            &target_erl,
+            kill_term,
+            false,
+            &mut pt,
+            &mut wakeups,
+        )
+        .unwrap();
 
         let target = pt.get_mut(&target_erl).unwrap();
         let sig = target.next_signal().expect("must have signal");
@@ -11974,7 +12343,7 @@ mod tests {
         let reason = Term::from(99i64);
         let mut wakeups = Vec::new();
 
-        do_exit_2(&caller, &target_erl, reason, &mut pt, &mut wakeups).unwrap();
+        do_exit_2(&caller, &target_erl, reason, false, &mut pt, &mut wakeups).unwrap();
 
         let target_proc = pt.get(&target_erl).unwrap();
         assert!(

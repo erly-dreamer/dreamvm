@@ -22591,6 +22591,7 @@ fn drain_signals(
                 link_exit,
                 normal_kills,
                 trace_token,
+                priority: alias_prio,
             } => {
                 // Capture the actual exit reason as a Term before
                 // `classify_exit_signal` consumes the `ExitReason`. OTP
@@ -22702,10 +22703,21 @@ fn drain_signals(
                         }
                         // trap_exit: fold `{'EXIT', From, Reason}` in at the
                         // signal's arrival slot, not the mailbox tail.
+                        // EEP-76 priority delivery has two independent sources
+                        // that both fold the EXIT message into the priority prefix:
+                        //   - `link_prio`: a `[priority]` LINK (`link(Peer,
+                        //     [priority])`), re-derived here from `priority_links`.
+                        //   - `alias_prio`: a `[priority]` exit routed through an
+                        //     active priority alias (`exit(PrioAlias, R,
+                        //     [priority])`), carried on the signal because the
+                        //     alias's priority-ness is resolved at the sender.
+                        // OTP reads the prio bit in both the link-exit and
+                        // alias-exit branches (`erl_proc_sig_queue.c:4670`/`:4711`);
+                        // a plain-pid exit carries neither, so it stays ordinary.
                         ExitDelivery::Trapped { msg, token } => DrainOutcome::Convert {
                             msg,
                             token,
-                            priority: link_prio,
+                            priority: link_prio || alias_prio,
                         },
                         // normal exit, no trap, no normal_kills: silently
                         // consumed -- no message, just settle the slot.
@@ -33073,6 +33085,7 @@ mod tests {
                 link_exit: false,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             });
         }
 
@@ -33142,6 +33155,7 @@ mod tests {
                 link_exit: false,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             });
         }
 
@@ -33458,6 +33472,7 @@ mod tests {
                 link_exit: false,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             });
         }
 
@@ -33635,6 +33650,7 @@ mod tests {
                 link_exit: true,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             });
         }
 
@@ -33662,6 +33678,104 @@ mod tests {
         );
     }
 
+    /// EEP-76 alias-exit priority: an `exit(PriorityAlias, R, [priority])`
+    /// arrives as a `Signal::Exit { link_exit: false, priority: true }` (the
+    /// alias's priority-ness was resolved at the sender). When the owner traps
+    /// exits, the `{'EXIT', ...}` message folds ahead of an already-queued
+    /// ordinary message -- OTP `insert_prepared_prio_msg` in the alias-exit
+    /// branch (`erl_proc_sig_queue.c:4670`/`:4746`). This is the exit-signal twin
+    /// of `priority_link_exit_jumps_ahead_of_prior_message`, using the signal's
+    /// own `priority` flag rather than the receiver's `priority_links`.
+    #[test]
+    fn priority_alias_exit_jumps_ahead_of_prior_message() {
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SignalDispatch, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let peer = make_signal_sender_pid();
+
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            SignalDispatch::process_flag_trap_exit(proc, true);
+            proc.push_with_token(Term::from(1i64), None);
+            // A DIRECT exit (not a link), marked priority at the sender because
+            // it targeted an active priority alias.
+            proc.push_signal(Signal::Exit {
+                from: peer.clone(),
+                reason: ExitReason::Abnormal(Term::from(99i64)),
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: true,
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        let proc = process_table.get(&caller_erl_pid).unwrap();
+        let msgs = proc.inbox.peek_all();
+        assert_eq!(msgs.len(), 2, "one EXIT + one ordinary message");
+        assert!(
+            matches!(msgs[0].view(), ReprView::Tuple(e) if e.len() == 3
+                && matches!(e[0].view(), ReprView::Atom(a) if a.atom().as_str() == "EXIT")),
+            "priority alias EXIT must be first; got {:?}",
+            msgs[0]
+        );
+        assert_eq!(
+            msgs[1],
+            Term::from(1i64),
+            "ordinary message must sit behind the priority alias EXIT"
+        );
+    }
+
+    /// Control: a DIRECT exit with `priority: false` (an ordinary
+    /// `exit(Alias, R)` or plain-pid `exit/2`) folds in BEHIND a prior message.
+    #[test]
+    fn ordinary_direct_exit_stays_behind_prior_message() {
+        use dreamvm_process::{ExitReason, ProcessTable, Signal, SignalDispatch, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let peer = make_signal_sender_pid();
+
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            SignalDispatch::process_flag_trap_exit(proc, true);
+            proc.push_with_token(Term::from(1i64), None);
+            proc.push_signal(Signal::Exit {
+                from: peer.clone(),
+                reason: ExitReason::Abnormal(Term::from(99i64)),
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        let msgs = process_table.get(&caller_erl_pid).unwrap().inbox.peek_all();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(
+            msgs[0],
+            Term::from(1i64),
+            "ordinary FIFO: prior message first"
+        );
+        assert!(
+            matches!(msgs[1].view(), ReprView::Tuple(e) if e.len() == 3),
+            "ordinary direct EXIT folds in behind; got {:?}",
+            msgs[1]
+        );
+    }
+
     /// Control: an ORDINARY `link(Peer)` EXIT folds in BEHIND a prior message.
     #[test]
     fn ordinary_link_exit_stays_behind_prior_message() {
@@ -33686,6 +33800,7 @@ mod tests {
                 link_exit: true,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             });
         }
 
@@ -33770,6 +33885,7 @@ mod tests {
                     link_exit,
                     normal_kills: false,
                     trace_token: None,
+                    priority: false,
                 });
             }
 
@@ -33848,6 +33964,7 @@ mod tests {
                 link_exit: true,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             });
         }
 
@@ -33936,6 +34053,7 @@ mod tests {
                 link_exit: true,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             });
         }
 
@@ -34194,6 +34312,7 @@ mod tests {
                     link_exit: *link_exit,
                     normal_kills: *normal_kills,
                     trace_token: None,
+                    priority: false,
                 });
             }
 

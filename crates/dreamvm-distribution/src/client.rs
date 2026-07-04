@@ -1089,11 +1089,24 @@ impl PeerConnection {
     /// The alias ref names the OWNING peer node and is preserved verbatim (it is
     /// foreign identity); only `from` and any local terms in `reason` are
     /// creation-stamped via `resolve_local`.
+    ///
+    /// # EEP-76 priority
+    ///
+    /// `priority` is the `exit/3 [priority]` option. When set, OTP tags the
+    /// `DOP_ALTACT_SIG_SEND` exit with `ERTS_DOP_ALTACT_SIG_FLG_PRIO`
+    /// (`erts_dsig_send_exit2`, `dist.c:1815-1819`) so the owning node delivers
+    /// the alias-targeted exit message ahead of ordinary mailbox traffic if the
+    /// alias is an active priority alias. The bit is carried verbatim -- the
+    /// sending node cannot verify the remote alias's priority-ness, so the
+    /// receiver downgrades it if not. Without `DFLAG_ALTACT_SIG` there is no wire
+    /// form for an exit-to-alias at all, so the signal is dropped (`Ok(false)`)
+    /// regardless of `priority`.
     pub async fn send_exit2_alias(
         &mut self,
         from: &ErlPid,
         alias: ErlRef,
         reason: &Term,
+        priority: bool,
         local_id: Option<&LocalNodeIdentity>,
         atom_table: &Arc<AtomTable>,
     ) -> Result<bool, DistError> {
@@ -1107,7 +1120,7 @@ impl PeerConnection {
                 from: wire_from,
                 to: AltactTarget::Alias(alias),
                 is_exit: true,
-                prio: false,
+                prio: priority,
                 payload: reason_etf,
                 trace_token: None,
             })
@@ -2670,6 +2683,76 @@ mod tests {
             } => {
                 assert!(*prio, "the PRIO wire flag (0x01) must survive the codec");
                 assert!(!*is_exit, "a priority alias SEND is not an exit signal");
+                assert_eq!(from.id(), from_pid.id(), "from pid id must survive codec");
+                match to {
+                    AltactTarget::Alias(r) => {
+                        assert_eq!(r.ids(), alias_ref.ids(), "alias ref ids must survive")
+                    }
+                    other => panic!("expected AltactTarget::Alias; got {other:?}"),
+                }
+            }
+            other => panic!("expected DistMessage::AltactSigSend; got {other:?}"),
+        }
+    }
+
+    /// EEP-76 `exit(RemotePriorityAlias, R, [priority])`: the frame
+    /// `PeerConnection::send_exit2_alias` emits for a `[priority]` remote
+    /// alias-exit is `DOP_ALTACT_SIG_SEND` (op 37) with
+    /// `FLG_EXIT | FLG_ALIAS | FLG_PRIO` and survives the codec with both
+    /// `is_exit` and `prio` set. The owning node downgrades the prio bit if the
+    /// alias is not an active priority alias (`erts_dsig_send_exit2`,
+    /// `dist.c:1815-1819`; receiver gate `erl_proc_sig_queue.c:4670`).
+    #[test]
+    fn priority_alias_exit_sets_wire_prio_and_exit_flags() {
+        use erly_erldist::{AltactTarget, Connection, DFlags, DistEvent, DistMessage};
+        use erly_symbols::{Atom, Pid, Ref};
+
+        let flags = DFlags::default();
+        assert!(
+            flags.contains(DFlag::AltactSig),
+            "DFlags::default() must negotiate DFLAG_ALTACT_SIG for op 37"
+        );
+
+        let mut sender = Connection::establish(flags, 1, 1);
+        let mut receiver = Connection::establish(flags, 1, 1);
+
+        let node = Atom::from_utf8(b"dream@host").unwrap();
+        let from_pid = Pid::new(node.clone(), 1, 0, 1);
+        let alias_ref = Ref::new(node.clone(), 1, &[9, 8, 7]).expect("valid ref");
+        // Exactly the frame `send_exit2_alias(.., priority = true)` builds.
+        let payload = erly_etf::Term::Atom(Atom::from_utf8(b"shutdown").unwrap());
+
+        let wire = sender
+            .send(DistMessage::AltactSigSend {
+                from: from_pid.clone(),
+                to: AltactTarget::Alias(alias_ref.clone()),
+                is_exit: true,
+                prio: true,
+                payload: payload.clone(),
+                trace_token: None,
+            })
+            .expect("AltactSigSend exit encode must succeed");
+
+        let messages: Vec<DistMessage> = receiver
+            .feed_bytes(&wire)
+            .into_iter()
+            .filter_map(|e| match e {
+                DistEvent::Message(m) => Some(*m),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(messages.len(), 1, "exactly one AltactSigSend exit expected");
+        match &messages[0] {
+            DistMessage::AltactSigSend {
+                from,
+                to,
+                is_exit,
+                prio,
+                ..
+            } => {
+                assert!(*is_exit, "the EXIT wire flag must survive the codec");
+                assert!(*prio, "the PRIO wire flag must survive the codec");
                 assert_eq!(from.id(), from_pid.id(), "from pid id must survive codec");
                 match to {
                     AltactTarget::Alias(r) => {

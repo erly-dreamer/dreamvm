@@ -9150,6 +9150,9 @@ async fn flush_pending_dist_links(node: &mut DreamNode, scheduler: &mut Schedule
                     link_exit: true,
                     normal_kills: false,
                     trace_token: None,
+                    // Link-exit priority is re-derived at the receiver from its
+                    // own priority_links, not carried on a nodedown teardown.
+                    priority: false,
                 });
                 if linker.status == ProcessStatus::Waiting {
                     table.pending_wakeups.push(entry.local.clone());
@@ -9180,8 +9183,14 @@ async fn flush_pending_dist_exits(node: &mut DreamNode, scheduler: &mut Schedule
                     .await
             }
             DistExitTarget::Alias(alias) => {
-                node.send_exit2_alias(&entry.target_node, &entry.from, alias, &entry.reason)
-                    .await
+                node.send_exit2_alias(
+                    &entry.target_node,
+                    &entry.from,
+                    alias,
+                    &entry.reason,
+                    entry.priority,
+                )
+                .await
             }
         };
         match result {

@@ -1136,6 +1136,7 @@ mod tests {
             link_exit,
             normal_kills: false,
             trace_token: None,
+            priority: false,
         }
     }
 

@@ -180,6 +180,23 @@ pub enum Signal {
         /// `push_with_token` -- matching OTP's `ERL_MESSAGE_TOKEN` mechanism for
         /// `DOP_EXIT_TT` (dist.c:2764-2802; erl_proc_sig_queue.c:4742-4754).
         trace_token: Option<SeqTraceToken>,
+        /// EEP-76 priority delivery flag. `true` only for a `[priority]` exit
+        /// routed through an active *priority alias*
+        /// (`exit(PrioAlias, R, [priority])` where `alias([priority])` minted the
+        /// ref). When the receiver traps exits, the resulting
+        /// `{'EXIT', From, Reason}` message is folded into the priority prefix
+        /// ahead of ordinary mailbox traffic instead of at the arrival slot.
+        ///
+        /// `false` for every ordinary exit source: a plain-pid `exit/2` (the
+        /// receiver never reads `X_PRIO` for a bare `ERTS_SIG_Q_OP_EXIT`), a
+        /// direct kill, and link propagation (a link-exit's priority is derived
+        /// at the receiver from its own `priority_links` -- see the
+        /// `link_exit` drain path -- not carried on the signal). OTP reads the
+        /// prio bit only in the alias-exit and link-exit branches
+        /// (`erl_proc_sig_queue.c:4670` / `:4711`); this field mirrors the
+        /// alias-exit leg, which the sender can resolve locally because the
+        /// alias's priority-ness lives in the shared alias registry.
+        priority: bool,
     },
 
     /// A monitor-down notification: the monitored process exited.
@@ -664,6 +681,7 @@ mod tests {
                 link_exit: false,
                 normal_kills: false,
                 trace_token: None,
+                priority: false,
             },
             Signal::Down {
                 ref_id: r.clone(),
@@ -704,6 +722,7 @@ mod tests {
             link_exit: false,
             normal_kills: false,
             trace_token: None,
+            priority: false,
         };
         assert!(matches!(
             sig,
