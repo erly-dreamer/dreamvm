@@ -510,6 +510,19 @@ fn ms_disable_call() -> Term {
     list(vec![tuple(vec![head, guard, body])])
 }
 
+fn ms_silent_true() -> Term {
+    // [{'_', [], [{silent, true}]}]
+    // The `{silent, true}` action sets F_TRACE_SILENT on the calling process.
+    // Unlike disable_trace(call), OTP RE-READS the tracee flags AFTER running the
+    // match spec (`erl_trace.c:1280`: `tracee_flags = ref->flags`) and then
+    // `if (tracee_flags & F_TRACE_SILENT) return 0;` -- so the freshly-set silent
+    // flag SUPPRESSES the CURRENT triggering call event, not just the next.
+    let head = atom("_");
+    let guard = Term::nil();
+    let body = list(vec![tuple(vec![atom("silent"), atom("true")])]);
+    list(vec![tuple(vec![head, guard, body])])
+}
+
 // ---------------------------------------------------------------------------
 // Oracle tests
 // ---------------------------------------------------------------------------
@@ -556,6 +569,43 @@ fn oracle_disable_trace_call_stops_after_first() {
         "expected only classify(5)'s call event (disable_trace(call)); got {msgs:?}"
     );
     assert_call(&msgs[0], 5, None);
+}
+
+/// `{silent, true}` (self form) SUPPRESSES the current triggering call event,
+/// not merely subsequent ones. This is the one match-spec action whose flag OTP
+/// re-reads post-PAM and applies to the current event -- distinct from
+/// disable_trace(call), which still emits the triggering call.
+///
+/// OTP 29.0.1 (probed live -- `erlang:trace_pattern(MFA, [{'_',[],[{silent,true}]}],
+/// [local])` over a 3-call workload): the tracer receives ZERO messages. Empty
+/// match spec -> 3 messages; disable_trace(call) -> 1 (current fires). OTP source:
+/// `matchSilent` (`erl_db_util.c:3004`) sets F_TRACE_SILENT on the session ref;
+/// `erts_call_trace` re-reads `tracee_flags = ref->flags` after
+/// `erts_match_set_run_trace` (`erl_trace.c:1280`) and returns 0 (no message) when
+/// F_TRACE_SILENT is now set (`erl_trace.c:1288`).
+///
+/// KNOWN DIVERGENCE -- IGNORED pending a fix outside this crate. DREAM reads
+/// `already_silent` from the tracee flags BEFORE running the match spec
+/// (`dreamvm-interp/src/lib.rs`, `emit_call_event_ms_silent`'s `already_silent`
+/// argument) and applies `decision.silent` only AFTER emitting the current
+/// event, so DREAM emits ONE message for the triggering classify(5) where OTP
+/// emits none. The fix belongs in the call-trace emission path
+/// (`dreamvm-bif-erlang::trace::emit_call_event_ms_silent` +
+/// `dreamvm-interp`'s post-PAM silent handling), not `dreamvm-sched`. Measured
+/// DREAM behaviour at the time of writing: `msgs.len() == 1`. Un-ignore once the
+/// emission path re-reads silent post-PAM.
+#[test]
+#[ignore = "known divergence: {silent,true} must suppress the CURRENT event (OTP \
+            re-reads flags post-PAM, erl_trace.c:1280); fix lives in \
+            dreamvm-bif-erlang/dreamvm-interp call-trace emission, not dreamvm-sched"]
+fn oracle_silent_true_suppresses_current_event() {
+    let msgs = run_scenario(ms_silent_true());
+    assert_eq!(
+        msgs.len(),
+        0,
+        "OTP suppresses the triggering call event when {{silent, true}} fires \
+         (post-PAM flag re-read); got {msgs:?}"
+    );
 }
 
 /// Cross-process `{enable_trace, P, Flag}` (3-arg form): the action sets the
