@@ -12,7 +12,7 @@ use erly_symbols::Atom;
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
     FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, MakeFun3Args, ModuleMetadata,
-    Operand, Register, term_nil,
+    Operand, RecordDef, RecordFieldDef, Register, term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -270,6 +270,13 @@ pub fn lower(
         md5: module.md5,
     };
 
+    // Native-record definitions ("Recs" chunk). Defaults are converted here
+    // under the `OffHeapScope` guard above, so each default `Term` is the
+    // immortal off-heap form -- safe to store in the module (VM-owned,
+    // process-independent) and to share into a process-heap record instance at
+    // creation without a process GC ever freeing it (arc-A discipline).
+    let records = lower_record_defs(&module.records, atom_table)?;
+
     Ok(DreamModule {
         name,
         functions,
@@ -281,7 +288,42 @@ pub fn lower(
         lambda_index: std::sync::OnceLock::new(),
         exported_function_index: std::sync::OnceLock::new(),
         jit_skip: std::sync::OnceLock::new(),
+        records,
     })
+}
+
+/// Lower the loader's raw `"Recs"` definitions into [`RecordDef`]s, interning
+/// atoms and converting each default literal to a `dreamvm_term::Term`.
+fn lower_record_defs(
+    raw: &[dreamvm_loader::RawRecordDef],
+    atom_table: &impl AtomLowerer,
+) -> Result<Vec<RecordDef>, IrError> {
+    let mut out = Vec::with_capacity(raw.len());
+    for def in raw {
+        let name = atom_table.try_lower_atom(&def.name)?;
+        let mut fields = Vec::with_capacity(def.fields.len());
+        for field in &def.fields {
+            let field_name = atom_table.try_lower_atom(&field.name)?;
+            let default = match &field.default {
+                Some(etf) => Some(convert_etf_to_term(
+                    LiteralContext::Chunk("Recs"),
+                    etf,
+                    atom_table,
+                )?),
+                None => None,
+            };
+            fields.push(RecordFieldDef {
+                name: field_name,
+                default,
+            });
+        }
+        out.push(RecordDef {
+            name,
+            is_exported: def.is_exported,
+            fields,
+        });
+    }
+    Ok(out)
 }
 
 /// Resolve a line-table file string to the value OTP names in a stacktrace
@@ -1054,18 +1096,47 @@ fn lower_instruction_into(
         // get_record_elements/3 -- OTP-29 native-record field extraction
         // (opcode 188).
         //
-        // Extracts named fields from a native record into registers.
-        // DREAM has no native records so this always branches to `fail`.
-        // Operands: Lbl Rec Elements=[FieldName, Register]
+        // Extracts named fields from a native record into registers. Jumps to
+        // `fail` if any field name is absent from the record.
+        // Operands: Lbl Rec {list, [FieldName, Register, ...]}
         // ------------------------------------------------------------------
         "get_record_elements" => {
             expect_arg_count(op, args, 3)?;
             let fail = require_label(op, args, 0, "fail")?;
             let rec = lower_operand(op, args, 1, "rec", atom_table)?;
-            // arg 2 is the field-name/register list; consume for shape
-            // validation but not stored (DREAM always branches to fail).
-            let _ = args.get(2);
-            out.push(Instruction::GetRecordElements { fail, rec });
+            // arg 2: {list, [field_atom, dst_reg, field_atom, dst_reg, ...]}.
+            let raw_list = get_arg(op, args, 2, "elements")?;
+            let items = match raw_list {
+                DisasmOperand::List(items) => items,
+                other => {
+                    return Err(mismatch(
+                        op,
+                        "elements",
+                        &format!(
+                            "expected List for get_record_elements, got {:?}",
+                            std::mem::discriminant(other)
+                        ),
+                    ));
+                }
+            };
+            if items.len() % 2 != 0 {
+                return Err(mismatch(
+                    op,
+                    "elements",
+                    "get_record_elements list must have an even number of elements",
+                ));
+            }
+            let mut elements = Vec::with_capacity(items.len() / 2);
+            for chunk in items.chunks_exact(2) {
+                let field = lower_operand_val(op, &chunk[0], "field", atom_table)?;
+                let dst = operand_to_register(op, &chunk[1], "dst")?;
+                elements.push((field, dst));
+            }
+            out.push(Instruction::GetRecordElements {
+                fail,
+                rec,
+                elements,
+            });
         }
 
         // ------------------------------------------------------------------
@@ -1088,20 +1159,26 @@ fn lower_instruction_into(
         // get_record_field/5 -- OTP-29 single-field native-record read
         // (opcode 191).
         //
-        // Gets a single named field from a native record.
-        // DREAM has no native records so this always branches to `fail`.
+        // Gets a single named field from a native record. `Id` is a local
+        // record-name atom, a `{Module, Name}` tuple literal (external), or the
+        // atom `'_'` (wildcard). When `Lbl` is 0 a failure raises an exception;
+        // otherwise it branches to `Lbl`.
         // Operands: Lbl Rec Id Field Dst
         // ------------------------------------------------------------------
         "get_record_field" => {
             expect_arg_count(op, args, 5)?;
             let fail = require_label(op, args, 0, "fail")?;
             let rec = lower_operand(op, args, 1, "rec", atom_table)?;
-            // args 2 (Id) and 3 (Field) are record-identity/field descriptors;
-            // consumed for shape validation only (DREAM always branches).
-            let _ = args.get(2);
-            let _ = args.get(3);
+            let id = lower_operand(op, args, 2, "id", atom_table)?;
+            let field = lower_operand(op, args, 3, "field", atom_table)?;
             let dst = require_dst_reg(op, args, 4, "dst")?;
-            out.push(Instruction::GetRecordField { fail, rec, dst });
+            out.push(Instruction::GetRecordField {
+                fail,
+                rec,
+                id,
+                field,
+                dst,
+            });
         }
 
         // ------------------------------------------------------------------

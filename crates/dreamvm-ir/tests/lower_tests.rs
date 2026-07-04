@@ -81,6 +81,7 @@ fn one_function_module(
         attributes: None,
         compile_info: None,
         md5: [0u8; 16],
+        records: vec![],
     }
 }
 
@@ -3035,7 +3036,7 @@ fn get_record_elements_lowers_as_always_branch_stub() {
         .iter()
         .find(|i| matches!(i, Instruction::GetRecordElements { .. }))
         .unwrap();
-    if let Instruction::GetRecordElements { fail, rec } = found {
+    if let Instruction::GetRecordElements { fail, rec, .. } = found {
         assert_eq!(*fail, Label(4));
         assert_eq!(*rec, Operand::Register(Register::X(0)));
     }
@@ -3133,7 +3134,7 @@ fn get_record_field_lowers_as_always_branch_stub() {
         .iter()
         .find(|i| matches!(i, Instruction::GetRecordField { .. }))
         .unwrap();
-    if let Instruction::GetRecordField { fail, rec, dst } = found {
+    if let Instruction::GetRecordField { fail, rec, dst, .. } = found {
         assert_eq!(*fail, Label(4));
         assert_eq!(*rec, Operand::Register(Register::X(0)));
         assert_eq!(*dst, Register::X(1));

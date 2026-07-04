@@ -761,10 +761,14 @@ pub enum Instruction {
     ///
     /// OTP source: `lib/compiler/src/genop.tab` opcode 188.
     GetRecordElements {
-        /// Branch target on failure (always taken in DREAM).
+        /// Branch target taken when any requested field is absent.
         fail: Label,
-        /// The native record term (evaluated but always fails the check).
+        /// The native record term to extract fields from.
         rec: Operand,
+        /// The `(field_name_atom, destination_register)` pairs to extract.
+        /// Every field name must be present in the record, else `fail` is taken
+        /// and no destination is written (OTP `erl_get_record_elements`).
+        elements: Vec<(Operand, Register)>,
     },
 
     /// `is_record_accessible {fail, rec, scope}` -- OTP-29 native-record
@@ -796,11 +800,18 @@ pub enum Instruction {
     ///
     /// OTP source: `lib/compiler/src/genop.tab` opcode 191.
     GetRecordField {
-        /// Branch target on failure (always taken in DREAM; may be NO_FAIL).
+        /// Branch target on extraction failure. When `NO_FAIL` (`0`), a
+        /// failure raises `error:{badrecord,_}` / `error:{badfield,_}` instead
+        /// of branching (OTP: "If Lbl is 0, raise an exception").
         fail: Label,
-        /// The native record term (evaluated but always fails the check).
+        /// The native record term to read a field from.
         rec: Operand,
-        /// The destination register (never written in DREAM).
+        /// Record identity: a local record-name atom, a `{Module, Name}` tuple
+        /// literal (external), or the atom `'_'` (wildcard -- any record).
+        id: Operand,
+        /// The field-name atom to read.
+        field: Operand,
+        /// The destination register for the extracted field value.
         dst: Register,
     },
 
@@ -2836,6 +2847,41 @@ pub struct DreamModule {
     /// field (no dependency on the JIT crate); a stale flag after code reload just
     /// denies the JIT to a function (behaviourally safe -- the interpreter runs it).
     jit_skip: std::sync::OnceLock<std::sync::Arc<[std::sync::atomic::AtomicBool]>>,
+    /// Native-record definitions this module declares (OTP 29 typed records,
+    /// the `"Recs"` chunk). Empty for the overwhelming majority of modules.
+    /// Consulted by `put_record` *creation* (the only op that needs the full
+    /// field set + defaults + export flag); field reads / updates / matches are
+    /// answered from the self-describing record instance. See [`RecordDef`].
+    pub records: Vec<RecordDef>,
+}
+
+/// A native-record definition (OTP 29 typed records), lowered from the
+/// `"Recs"` chunk. Owned by the defining [`DreamModule`]; the module name is
+/// implicit ([`DreamModule::name`]).
+#[derive(Debug, Clone)]
+pub struct RecordDef {
+    /// The record name.
+    pub name: AtomIndex,
+    /// Whether the record is exported (`-export_record`) -- accessible from
+    /// other modules and via the external `#Module:Name{}` form.
+    pub is_exported: bool,
+    /// Fields in the compiler-emitted (definition) order. Field reads are by
+    /// atom name (order-independent); creation fills unset fields from the
+    /// defaults here.
+    pub fields: Vec<RecordFieldDef>,
+}
+
+/// One field of a [`RecordDef`].
+#[derive(Debug, Clone)]
+pub struct RecordFieldDef {
+    /// The field name.
+    pub name: AtomIndex,
+    /// The field's default value, or `None` for a mandatory field (creating
+    /// the record without setting it raises `error:{novalue, _}`). The `Term`
+    /// is off-heap-detached at lowering time (module-owned, process-independent
+    /// -- the arc-A discipline), so it is safe to share into a process-heap
+    /// record instance at creation and is never freed by a process GC.
+    pub default: Option<Term>,
 }
 
 impl DreamModule {
@@ -2870,6 +2916,7 @@ impl DreamModule {
             lambda_index: std::sync::OnceLock::new(),
             exported_function_index: std::sync::OnceLock::new(),
             jit_skip: std::sync::OnceLock::new(),
+            records: Vec::new(),
         }
     }
 

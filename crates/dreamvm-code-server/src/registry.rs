@@ -1054,6 +1054,7 @@ mod tests {
             attributes: None,
             compile_info: None,
             md5: [0u8; 16],
+            records: vec![],
         });
         (dm, repr)
     }

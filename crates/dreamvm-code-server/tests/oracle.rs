@@ -94,6 +94,7 @@ fn make_module(name: &str) -> (Arc<DreamModule>, Arc<ModuleRepr>) {
         attributes: None,
         compile_info: None,
         md5: [0u8; 16],
+        records: vec![],
     });
     (dm, repr)
 }

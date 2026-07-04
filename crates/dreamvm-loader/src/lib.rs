@@ -29,6 +29,9 @@ mod registry;
 
 pub use registry::ModuleRegistry;
 
+mod records;
+pub use records::{RawRecordDef, RawRecordField, RecordChunkError};
+
 use std::path::Path;
 
 use erly_beam_disasm::{Disassembly, Function};
@@ -100,6 +103,11 @@ pub struct ModuleRepr {
     /// OTP's `beam_lib:md5_chunks/0` specifies. Matches what
     /// `code:module_md5/1` returns for the same file.
     pub md5: [u8; 16],
+    /// Native-record definitions from the `"Recs"` chunk (OTP 29 typed
+    /// records); empty when the module defines none. Defaults are carried as
+    /// raw `erly_etf::Term` literals; `dreamvm-ir` converts them to
+    /// `dreamvm_term::Term` and registers them per-VM at load time.
+    pub records: Vec<RawRecordDef>,
 }
 
 impl ModuleRepr {
@@ -149,6 +157,10 @@ pub enum LoaderError {
          no AtU8 chunk)"
     )]
     ObsoleteAtomTable,
+
+    /// The native-record `"Recs"` chunk (OTP 29 typed records) was malformed.
+    #[error("native-record chunk error: {0}")]
+    RecordChunk(#[from] RecordChunkError),
 }
 
 // ---------------------------------------------------------------------------
@@ -249,6 +261,14 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
     let disasm: Disassembly = erly_beam_disasm::disassemble(beam)?;
     let functions: Vec<Function> = disasm.functions;
 
+    // Native-record definitions ("Recs" chunk, OTP 29). Absent for any module
+    // that defines no native records -- the common case.
+    let records = match beam.chunk(b"Recs") {
+        Some(chunk) => records::decode_recs_chunk(chunk.data, &atoms, &literals)
+            .map_err(LoaderError::RecordChunk)?,
+        None => Vec::new(),
+    };
+
     Ok(ModuleRepr {
         name,
         atoms,
@@ -261,6 +281,7 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
         attributes,
         compile_info,
         md5,
+        records,
     })
 }
 

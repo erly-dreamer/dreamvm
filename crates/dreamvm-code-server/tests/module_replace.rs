@@ -72,6 +72,7 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
         attributes: None,
         compile_info: None,
         md5: [0u8; 16],
+        records: vec![],
     });
     (dm, repr)
 }
