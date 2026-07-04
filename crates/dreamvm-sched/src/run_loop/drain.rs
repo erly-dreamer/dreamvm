@@ -1391,6 +1391,20 @@ impl Scheduler {
                 self.route_introspect_reply_back(&requester, &req_ref, result);
             }
 
+            // Cross-scheduler on-exit suspend release (#138): a suspender that
+            // held a suspend on `target` (which we own) has EXITED on another
+            // scheduler; its exit path routed this fire-and-forget release. Drop
+            // the dead suspender's whole nested count on `target` under our `&mut`
+            // -- the SAME `release_suspend_of` the local exit path uses -- resuming
+            // `target` if its total thereby reaches zero. No ack (the suspender is
+            // gone); idempotent (a target that no longer carries the suspender is a
+            // no-op). This is OTP's suspend-monitor DOWN auto-resume for a target
+            // on a sibling scheduler.
+            CrossSchedSignal::ReleaseSuspend { target, suspender } => {
+                self.table
+                    .release_suspend_of(suspender.inner(), target.inner());
+            }
+
             // Cross-scheduler `cancel_timer` / `read_timer` (#126): the caller's
             // process migrated away from the scheduler that armed the timer, so it
             // routed the access to us (the arming home, resolved from the ref's

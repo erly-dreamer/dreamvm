@@ -8277,6 +8277,29 @@ fn trap_on_sibling_timer_ack(
     Some(sibling_ack_trap(slot, SiblingAckKind::Verbatim))
 }
 
+/// Record on the SUSPENDER side that it is now suspending a SIBLING-owned target
+/// (#138).
+///
+/// The per-suspender nested COUNT lives on the target's owning scheduler, so the
+/// symmetric origin bookkeeping [`ProcessTable::suspend_target`] does for a
+/// co-resident target (its `suspending` set) cannot fire for a cross-scheduler
+/// suspend. This records the target in the suspender's `suspending_remote` set
+/// instead -- the origin half the exit path drains
+/// ([`ProcessTable::release_remote_suspends_by`]) to release the suspend if the
+/// suspender dies while holding it (OTP's suspend-monitor DOWN auto-resume).
+///
+/// Recorded when the suspend is ROUTED (over-approximating: a `HashSet`, so it is
+/// idempotent, and it is NOT undone by a later cross-scheduler `resume_process` --
+/// the count is owner-side, so the suspender cannot tell when its own count on the
+/// target has reached zero). A stale entry costs only one idempotent
+/// [`CrossSchedSignal::ReleaseSuspend`] on exit, never an incorrect resume. See
+/// [`Process::suspending_remote`](dreamvm_process::Process::suspending_remote).
+fn record_sibling_suspend(caller: &Pid, table: &mut ProcessTable, target: &ErlPid) {
+    if let Some(proc) = table.get_mut(caller.inner()) {
+        proc.suspending_remote.insert(target.clone());
+    }
+}
+
 /// Mint a fresh `req_ref` and register a reply slot on the caller (resident,
 /// mid-dispatch). Returns `None` if the caller is not resident.
 fn register_sibling_ack_slot(
@@ -8376,6 +8399,9 @@ fn bif_suspend_process_1(
         if !table.is_alive_observed(&target_erl) {
             return Err(Exception::badarg_no_interner());
         }
+        // Origin half (#138): record that the caller now suspends this sibling so
+        // its exit releases the suspend (OTP's DOWN auto-resume).
+        record_sibling_suspend(caller, table, &target_erl);
         let requester = caller.clone();
         let target = target_erl;
         return match trap_on_sibling_suspend_ack(
@@ -9824,6 +9850,10 @@ fn bif_erts_internal_suspend_process_2(
     // - synchronous (default): trap on the owner's ack (`true` / `false` /
     //   `badarg`), passed through to the `erlang.erl` wrapper.
     if !table.home_is_local(&target_erl) {
+        // Origin half (#138): record that the caller now suspends this sibling so
+        // its exit releases the suspend (both the async and sync paths route a
+        // suspend that may take effect on the owner).
+        record_sibling_suspend(caller, table, &target_erl);
         let requester = caller.clone();
         let target = target_erl;
         let unless_suspending = opts.unless_suspending;

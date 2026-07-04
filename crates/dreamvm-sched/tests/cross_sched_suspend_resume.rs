@@ -478,6 +478,69 @@ fn resume_of_never_suspended_sibling_is_badarg() {
     );
 }
 
+/// #138: a suspender that DIES while holding a suspend on a SIBLING-owned target
+/// must release it -- a dead debugger cannot leave a worker frozen forever (OTP
+/// auto-resumes via the suspend-monitor DOWN). A on scheduler 0 suspends spinner B
+/// on scheduler 1, then A EXITS (its only op is the suspend, whose tail-call
+/// result becomes the exit). After A is gone, B must be RESUMED and progressing
+/// again -- the cross-scheduler exit-cleanup that `release_remote_suspends_by`
+/// routes as a fire-and-forget `ReleaseSuspend` to B's owner.
+#[test]
+fn sibling_suspend_released_when_suspender_exits() {
+    let (mut scheds, placement) = n_scheds(2);
+    let b = spawn_spin_on(&mut scheds, &placement, SCHED_B, "exit");
+    // A's ONLY op is the suspend: the tail call's `true` becomes A's exit value,
+    // so A dies immediately after suspending B while still holding the suspend.
+    let a = spawn_seq_probe(&mut scheds, &placement, "exit", &b, &["suspend_process"]);
+
+    // Park before the suspend; B is a live spinner with a non-zero reduction count.
+    assert!(matches!(drive_step(&mut scheds, &a), Step::Parked));
+    assert!(
+        reductions_of(&scheds[SCHED_B], &b) > 0,
+        "spinner must have run before the suspend"
+    );
+
+    // go: A suspends B and immediately EXITS with `true`.
+    send_go(&mut scheds, &a);
+    match drive_step(&mut scheds, &a) {
+        Step::Exited(v) => assert!(
+            is_atom_named(&v, "true"),
+            "A must exit true after suspending the sibling, got {v:?}"
+        ),
+        other => panic!("A must exit after suspending, got {other:?}"),
+    }
+
+    // A's exit routed a `ReleaseSuspend` to B's owner (scheduler 1). Drive both
+    // schedulers so scheduler 1 drains + applies it. B must be released.
+    for _ in 0..400 {
+        let _ = scheds[SCHED_A].run_one();
+        let _ = scheds[SCHED_B].run_one();
+        if scheds[SCHED_B]
+            .process_table()
+            .get(&b)
+            .map(|p| p.status != ProcessStatus::Suspended)
+            .unwrap_or(false)
+        {
+            break;
+        }
+    }
+    assert_ne!(
+        status_of(&scheds[SCHED_B], &b),
+        ProcessStatus::Suspended,
+        "sibling B must be RESUMED after its suspender A exits (dead suspender must not wedge it)"
+    );
+
+    // B is schedulable again and its reductions climb -- it is no longer frozen.
+    let reds_released = reductions_of(&scheds[SCHED_B], &b);
+    for _ in 0..5 {
+        let _ = scheds[SCHED_B].run_one();
+    }
+    assert!(
+        reductions_of(&scheds[SCHED_B], &b) > reds_released,
+        "released B must progress again: reductions did not advance after the suspender exited"
+    );
+}
+
 /// The primitive is N-agnostic: at N=4, with A on scheduler 0 and B on scheduler
 /// 3, the suspend routes to home index 3, applies there, and the ack routes back
 /// to 0. Proves the home-index routing is not hardwired to a two-scheduler pair.

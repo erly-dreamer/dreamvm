@@ -3665,16 +3665,74 @@ impl ProcessTable {
             None => return,
         };
         for target in targets {
-            if let Some(tproc) = self.processes.get_mut(&target) {
-                // Drop the whole nested count this suspender held.
-                if tproc.suspenders.remove(suspender).is_some()
-                    && tproc.suspenders.is_empty()
-                    && tproc.status == ProcessStatus::Suspended
-                {
-                    tproc.status = ProcessStatus::Runnable;
-                    self.pending_wakeups.push(target.clone());
-                }
+            self.release_suspend_of(suspender, &target);
+        }
+    }
+
+    /// Fully release a single suspend `suspender` held on `target`, resuming the
+    /// target if its total suspend count thereby reaches zero.
+    ///
+    /// Drops the WHOLE nested count `suspender` held on `target` (on-exit cleanup
+    /// semantics -- OTP's suspend-monitor DOWN releases the dead suspender's
+    /// entire count, not one level). When the target's `suspenders` map empties
+    /// and it was `Suspended`, it is transitioned back to `Runnable` and pushed
+    /// onto [`Self::pending_wakeups`] so the scheduler re-enqueues it. A no-op if
+    /// the target is gone or `suspender` held no suspend on it (idempotent).
+    ///
+    /// Shared by the local exit path ([`Self::release_suspends_by`]), the
+    /// co-resident arm of [`Self::release_remote_suspends_by`], and the
+    /// [`CrossSchedSignal::ReleaseSuspend`] drain arm on the target's owner.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_process.c`
+    /// `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
+    pub fn release_suspend_of(&mut self, suspender: &ErlPid, target: &ErlPid) {
+        if let Some(tproc) = self.processes.get_mut(target)
+            && tproc.suspenders.remove(suspender).is_some()
+            && tproc.suspenders.is_empty()
+            && tproc.status == ProcessStatus::Suspended
+        {
+            tproc.status = ProcessStatus::Runnable;
+            self.pending_wakeups.push(target.clone());
+        }
+    }
+
+    /// Release every suspend the exiting `suspender` held on a SIBLING-owned
+    /// target (#138), the cross-scheduler counterpart of
+    /// [`Self::release_suspends_by`].
+    ///
+    /// The origin [`crate::Process::suspending`] set only tracks co-resident
+    /// targets (its bookkeeping runs under the target's owning `&mut`); a
+    /// cross-scheduler suspend records the target in
+    /// [`crate::Process::suspending_remote`] instead, on the suspender side. On
+    /// exit this drains that set and, for each target, either releases it INLINE
+    /// (a target that has since migrated to be co-resident) or routes a
+    /// fire-and-forget [`CrossSchedSignal::ReleaseSuspend`] to its owner. A dead
+    /// suspender must not wedge a sibling off the run queue forever -- OTP's
+    /// suspend-monitor DOWN auto-resume, whose target may be on any scheduler.
+    ///
+    /// At N=1 (no outbox) `suspending_remote` is always empty -- no suspend ever
+    /// routes cross-scheduler -- so this drains nothing and the exit path stays
+    /// byte-identical.
+    pub fn release_remote_suspends_by(&mut self, suspender: &ErlPid) {
+        let targets: Vec<ErlPid> = match self.processes.get_mut(suspender) {
+            Some(proc) => proc.suspending_remote.drain().collect(),
+            None => return,
+        };
+        for target in targets {
+            // Migrated to be co-resident since the suspend was routed: release it
+            // against our own table (the sibling route no longer applies).
+            if self.home_is_local(&target) {
+                self.release_suspend_of(suspender, &target);
+                continue;
             }
+            // Still sibling-owned: route the release to the target's owning
+            // scheduler, which applies it under its `&mut` at its next slot. If
+            // routing fails (target raced away entirely) the target is already
+            // gone -- nothing to release.
+            self.try_route_cross_sched(CrossSchedSignal::ReleaseSuspend {
+                target: Pid::new(target),
+                suspender: Pid::new(suspender.clone()),
+            });
         }
     }
 
@@ -4788,6 +4846,11 @@ impl ProcessTable {
         //    origin entries so a later resume_process/exit does not iterate a
         //    dangling target. OTP demonitors the target half on exit.
         self.release_suspends_by(pid);
+        // Origin half, SIBLING-owned targets: release the suspends the dying
+        // process held on targets owned by other schedulers (the count lives on
+        // those owners' tables, unreachable from here -- route a fire-and-forget
+        // release to each). #138: OTP's DOWN auto-resume reaches any scheduler.
+        self.release_remote_suspends_by(pid);
         for suspender_pid in &suspended_by {
             if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
                 suspender_proc.suspending.remove(pid);
@@ -5275,6 +5338,9 @@ impl ProcessTable {
         // exit_process): each suspender's `suspending` set still names this
         // now-dead pid; drop those entries.
         self.release_suspends_by(pid);
+        // Origin half, SIBLING-owned targets (#138): route a release to each
+        // sibling target's owner, as in `exit_process`.
+        self.release_remote_suspends_by(pid);
         for suspender_pid in &suspended_by {
             if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
                 suspender_proc.suspending.remove(pid);

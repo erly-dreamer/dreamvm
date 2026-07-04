@@ -2158,6 +2158,36 @@ pub struct Process {
     /// (`ERTS_P_LT_MONITORS`); this set is DREAM's origin-half equivalent.
     pub suspending: HashSet<ErlPid>,
 
+    /// The set of SIBLING-owned processes this process is currently suspending
+    /// (the cross-scheduler origin half, #138).
+    ///
+    /// [`Self::suspending`] only records targets co-resident on this process's
+    /// scheduler: the origin bookkeeping in [`crate::ProcessTable::suspend_target`]
+    /// runs under the target's owning `&mut`, so it can only reach a suspender
+    /// that lives on that same scheduler. A cross-scheduler suspend
+    /// (`erlang:suspend_process` of a pid the count for which lives on a sibling
+    /// scheduler) therefore cannot record its origin half in `suspending`; it
+    /// records the target here instead, on the SUSPENDER side, at request-routing
+    /// time.
+    ///
+    /// On this process's exit the owning scheduler drains this set and routes a
+    /// fire-and-forget [`CrossSchedSignal::ReleaseSuspend`] to each target's owner
+    /// (see [`crate::ProcessTable::release_remote_suspends_by`]) so a dead
+    /// suspender cannot wedge a sibling off the run queue forever -- the DREAM
+    /// analogue of OTP auto-resuming a target when the suspender's suspend monitor
+    /// fires its DOWN, whose target may be on any scheduler.
+    ///
+    /// This is an OVER-approximation of the live cross-scheduler suspends: an
+    /// entry is added when a suspend is routed and is NOT removed on a matching
+    /// cross-scheduler `resume_process` (the per-suspender nested COUNT lives on
+    /// the target's owning scheduler, so the suspender cannot tell when its own
+    /// count on the target has reached zero). A stale entry only costs one
+    /// idempotent [`CrossSchedSignal::ReleaseSuspend`] on exit, which the owner
+    /// applies as a no-op when no suspend remains -- never an incorrect resume.
+    ///
+    /// [`CrossSchedSignal::ReleaseSuspend`]: dreamvm_resources::cross_sched::CrossSchedSignal::ReleaseSuspend
+    pub suspending_remote: HashSet<ErlPid>,
+
     /// Entry intent set by `bif_spawn_3`.
     ///
     /// `Some(intent)` after `bif_spawn_3` records the MFA to execute.
@@ -2689,6 +2719,7 @@ impl Process {
             status: ProcessStatus::Created,
             suspenders: HashMap::new(),
             suspending: HashSet::new(),
+            suspending_remote: HashSet::new(),
             spawn_intent: None,
             receive_timer: None,
             receive_timeout_ip: None,

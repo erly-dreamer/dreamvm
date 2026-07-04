@@ -406,6 +406,33 @@ pub enum CrossSchedSignal {
         req_ref: Ref,
     },
 
+    /// An on-exit release of a suspend a now-DEAD suspender held on a
+    /// SIBLING-owned target (#138), routed to the target's owning scheduler.
+    ///
+    /// The mirror of [`Self::SuspendProcess`] for the exit-cleanup path. When a
+    /// process exits, its owning scheduler releases the suspends it held. The
+    /// per-suspender count lives on each target's `Process` record, mutable only
+    /// under the target's owning `&mut`; for a co-resident target the exit path
+    /// releases it inline (`ProcessTable::release_suspends_by`), but for a
+    /// SIBLING-owned target it cannot -- so it routes this signal to the owner,
+    /// whose drain applies `ProcessTable::release_suspend_of` (dropping the dead
+    /// suspender's WHOLE nested count on the target and resuming the target if its
+    /// total thereby reaches zero).
+    ///
+    /// UNLIKE [`Self::SuspendProcess`] / [`Self::ResumeProcess`] this is
+    /// FIRE-AND-FORGET: the suspender is already dead, so there is no trapped
+    /// caller to ack and no reply leg. It is idempotent -- an entry the target no
+    /// longer carries (the suspender resumed it before dying, or it never took
+    /// effect) is a harmless no-op at the owner -- matching OTP's suspend-monitor
+    /// DOWN auto-resume, whose target may live on any scheduler. Never enqueued at
+    /// N=1 / for a co-resident target (the exit path releases those inline).
+    ReleaseSuspend {
+        /// The process to release from suspension (owning-scheduler-local).
+        target: Pid,
+        /// The now-dead suspender whose suspend on `target` is being released.
+        suspender: Pid,
+    },
+
     /// A cross-scheduler `erlang:cancel_timer/1,2` / `read_timer/1,2` routed to
     /// the scheduler that ARMED the timer (#126).
     ///
@@ -747,7 +774,8 @@ impl CrossSchedSignal {
             | CrossSchedSignal::IntrospectReply { target, .. }
             | CrossSchedSignal::CheckProcessCode { target, .. }
             | CrossSchedSignal::SuspendProcess { target, .. }
-            | CrossSchedSignal::ResumeProcess { target, .. } => target,
+            | CrossSchedSignal::ResumeProcess { target, .. }
+            | CrossSchedSignal::ReleaseSuspend { target, .. } => target,
             // `AccessTimer` routes by `arming_home` (via `route_migration_to`),
             // not by a target pid; `requester` is the reply destination. This arm
             // exists only so the router can name a pid uniformly -- it is never
