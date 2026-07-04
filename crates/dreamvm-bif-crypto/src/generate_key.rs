@@ -327,6 +327,69 @@ fn ecdh_p521_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exceptio
 }
 
 // ---------------------------------------------------------------------------
+// ECDH / EC keygen: secp256k1 (Koblitz)
+// ---------------------------------------------------------------------------
+
+/// Generate or re-derive a secp256k1 EC key pair. secp256k1 has a 32-byte field
+/// order (same width as P-256); the public key is the 65-byte uncompressed SEC1
+/// point. OTP uses `crypto:generate_key(ecdh, secp256k1)` for EC keygen
+/// regardless of whether the key is later used for ECDSA or ECDH.
+/// Backend: `k256` 0.13 (production-grade RustCrypto secp256k1).
+fn ecdh_k256_generate(priv_term: &Term) -> Result<Term, Exception> {
+    use k256::SecretKey;
+
+    let sk: SecretKey = if is_undefined(priv_term) {
+        use rand::rngs::OsRng;
+        SecretKey::random(&mut OsRng)
+    } else {
+        let bytes = match priv_term.view() {
+            ReprView::Binary(b) => pad_scalar_be(b, 32)?,
+            _ => pad_scalar_be(&key_integer_to_biguint(priv_term)?.to_bytes_be(), 32)?,
+        };
+        SecretKey::from_slice(&bytes)
+            .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?
+    };
+
+    // Public key: uncompressed SEC1 (04 || X || Y), 65 bytes. k256 defaults its
+    // `EncodedPoint::from` to the *compressed* form (0x02/0x03 || X, 33 bytes);
+    // OTP emits the uncompressed point, so force `false` (uncompressed) to match.
+    use k256::elliptic_curve::sec1::ToEncodedPoint;
+    let pub_key = sk.public_key();
+    let encoded = pub_key.to_encoded_point(false);
+    let pub_bytes = encoded.as_bytes().to_vec();
+
+    // Private key: scalar big-endian, zero-padded to 32 bytes.
+    let priv_scalar = BigUint::from_bytes_be(sk.to_bytes().as_slice());
+    let priv_term = biguint_to_fixed_term(&priv_scalar, 32);
+
+    Ok(make_tuple2(Term::binary(pub_bytes), priv_term))
+}
+
+/// Compute the secp256k1 ECDH shared secret: the raw 32-byte X-coordinate of the
+/// shared point, matching OTP `crypto:compute_key(ecdh, OthersPub, MyPriv,
+/// secp256k1)`.
+fn ecdh_k256_compute(others_pub: &Term, my_priv: &Term) -> Result<Term, Exception> {
+    use k256::ecdh::diffie_hellman;
+    use k256::{PublicKey, SecretKey};
+
+    let priv_bytes = match my_priv.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(my_priv)?.to_bytes_be(),
+    };
+    let pub_bytes = match others_pub.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+
+    let sk = SecretKey::from_slice(&pad_scalar_be(&priv_bytes, 32)?)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let pk = PublicKey::from_sec1_bytes(&pub_bytes)
+        .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+    let shared = diffie_hellman(sk.to_nonzero_scalar(), pk.as_affine());
+    Ok(Term::binary(shared.raw_secret_bytes().to_vec()))
+}
+
+// ---------------------------------------------------------------------------
 // ECDH: X25519 (Curve25519)
 // ---------------------------------------------------------------------------
 
@@ -696,6 +759,7 @@ fn dispatch_generate_key(
                 "secp256r1" | "prime256v1" => ecdh_p256_generate(priv_in),
                 "secp384r1" => ecdh_p384_generate(priv_in),
                 "secp521r1" => ecdh_p521_generate(priv_in),
+                "secp256k1" => ecdh_k256_generate(priv_in),
                 "x25519" => x25519_generate(priv_in),
                 // x448 deferred: no Rust X448 backend is a workspace dependency.
                 _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
@@ -804,6 +868,7 @@ pub fn bif_compute_key_4(
                 "secp256r1" | "prime256v1" => ecdh_p256_compute(&others_pub, &my_priv),
                 "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
                 "secp521r1" => ecdh_p521_compute(&others_pub, &my_priv),
+                "secp256k1" => ecdh_k256_compute(&others_pub, &my_priv),
                 _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
             }
         }

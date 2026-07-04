@@ -439,13 +439,18 @@ is the `notsup` for real curves DREAM does not back (a backend gap, not a class
 bug).
 
 **Wired ECDSA curves:** the NIST prime curves `secp256r1`/`prime256v1`
-(`p256`), `secp384r1` (`p384`), and `secp521r1` (`p521`) -- all RustCrypto
-0.13, all cross-verified against OTP 29.0.1 (`tests/ecdsa_secp521r1.rs` is the
-secp521r1 KAT: DREAM verifies OTP-produced sha512 *and* sha256 signatures, and
-an OTP node verifies a DREAM-produced signature). The Koblitz (`secp256k1`),
-brainpool, and binary (`sect*`/`c2*`) families have no Rust backend and stay an
-honest `notsup` -- promote per consumer (no internal consumer drives them today;
-RustCrypto's `k256` would back secp256k1 if one appears).
+(`p256`), `secp384r1` (`p384`), `secp521r1` (`p521`), and the Koblitz curve
+`secp256k1` (`k256`) -- all RustCrypto 0.13, all cross-verified against OTP
+29.0.1 (`tests/ecdsa_secp521r1.rs` is the secp521r1 KAT; `tests/ecdsa_secp256k1.rs`
+is the secp256k1 KAT: DREAM verifies an OTP-produced signature, re-derives OTP's
+public point via `generate_key`, and reproduces OTP's ECDH shared secret via
+`compute_key`). The brainpool and binary (`sect*`/`c2*`) families have no
+production pure-Rust backend and stay an honest `notsup`: the RustCrypto
+`bp256`/`bp384` brainpool crates carry `wip-arithmetic-do-not-use` field
+arithmetic (wiring ECDSA on top of it would be worse than a loud `notsup`), and
+`brainpoolP512r1` + the GF(2^m) binary curves have no crate at all. This is
+`backend-impossible-in-pure-Rust`, not `no-consumer` -- promote if a maintained
+brainpool/binary backend lands.
 
 **In scope here:** the `crypto:verify/{5,6}` leaf for RSA and ECDSA cert
 signatures (the common Phoenix / web-PKI cases). The pure-BEAM chain logic
@@ -670,11 +675,13 @@ keygen / encapsulate / decapsulate path).
   it would imply a finite-field-DH TLS capability DREAM does not drive.
   Advertising fewer algorithms than are backed is the OTP-conservative
   convention; the DH BIFs remain available to direct callers (SSH kex).
-- `curves`: secp256r1, secp384r1, secp521r1, x25519, ed25519 -- all backed by
-  `crypto:generate_key`/`compute_key` (p256/p384/p521 ECDH; x25519 via
-  `x25519-dalek`; ed25519 via `ed25519-dalek` + the eddsa sign/verify BIFs).
-  secp256r1/secp384r1/secp521r1 are additionally ECDSA-backed by
-  `crypto:sign`/`verify`.
+- `curves`: secp256r1, secp384r1, secp521r1, secp256k1, x25519, ed25519 -- all
+  backed by `crypto:generate_key`/`compute_key` (p256/p384/p521/k256 ECDH; x25519
+  via `x25519-dalek`; ed25519 via `ed25519-dalek` + the eddsa sign/verify BIFs).
+  secp256r1/secp384r1/secp521r1/secp256k1 are additionally ECDSA-backed by
+  `crypto:sign`/`verify`. The remaining OTP curves (brainpool, binary `sect*`/
+  `c2*`, other NIST/SEC primes) have no production pure-Rust backend and are not
+  advertised (honest gap -- absent, never claimed-but-wrong).
 - `rsa_opts`: rsa_pkcs1_padding + rsa_pkcs1_pss_padding -- both backed by
   `crypto:sign/5` + `crypto:verify/6` (PSS with the digest-length default salt
   and explicit `{rsa_pss_saltlen, N}`; cross-verified against OTP 29.0.1).
@@ -840,11 +847,15 @@ with the crate (ADR 0005).
 - **AES-CCM AEAD mode.** Advertised in old `supports` stub; removed from v0.6
   `cipher_atoms()`. Engineering reason: OTP consumers that need CCM are niche
   (IoT/DTLS); no acceptance test requires it. Add when a consumer appears.
-- **ECDSA with curves beyond secp256r1/secp384r1** (secp521r1, brainpool, etc.).
-  Engineering reason: the backing `p521`/`k256` curve crates are not yet a
-  workspace dependency; adding them is the forcing function. `generate_key/{2,3}`
-  and `sign/4` accept only the wired curves and return `notsup` otherwise,
-  matching OTP's `notsup` for an unbuilt curve.
+- **ECDSA/ECDH over brainpool and binary (`sect*`/`c2*`) curves.**
+  Engineering reason: `backend-impossible-in-pure-Rust`. The RustCrypto
+  `bp256`/`bp384` brainpool crates ship `wip-arithmetic-do-not-use` field
+  arithmetic (wiring a crypto backend on it would be worse than an honest
+  `notsup`); `brainpoolP512r1` and the GF(2^m) binary curves have no crate at
+  all. `sign/4`, `verify/5`, `generate_key/{2,3}`, and `compute_key/4` return
+  `notsup` for these (OTP would succeed -- a documented backend residual, never a
+  silent wrong answer). The NIST prime curves secp256r1/secp384r1/secp521r1 and
+  the Koblitz curve secp256k1 ARE wired (`p256`/`p384`/`p521`/`k256`).
 - **X448 / Ed448 key exchange** -- `crypto:generate_key(ecdh, x448, ...)` and
   friends. Engineering reason: no Rust X448/Ed448 backend is a workspace
   dependency yet (`x25519-dalek` covers X25519 only). Raises `notsup`, matching

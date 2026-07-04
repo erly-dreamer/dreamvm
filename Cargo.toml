@@ -309,6 +309,11 @@ p256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 p384 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 # p521 0.13: secp521r1 ECDSA + ECDH, same RustCrypto ecdsa/elliptic-curve 0.13 stack.
 p521 = { version = "0.13", features = ["ecdsa", "ecdh"] }
+# k256 0.13: secp256k1 (Koblitz) ECDSA + ECDH, same RustCrypto ecdsa/elliptic-curve
+# 0.13 stack as p256/p384/p521. Production-grade (unlike the brainpool bp256/bp384
+# crates, whose arithmetic is `wip-arithmetic-do-not-use`). Backs crypto:sign/verify
+# and generate_key/compute_key for secp256k1. OTP: lib/crypto/c_src/ec.c.
+k256 = { version = "0.13", features = ["ecdsa", "ecdh"] }
 crc32fast = "1"
 adler = "1"
 # rand 0.8: OsRng for RSA randomized encrypt/decrypt. The rsa crate requires rand 0.8.

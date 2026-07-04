@@ -287,20 +287,25 @@ fn public_key_atoms() -> Vec<Term> {
 
 fn curve_atoms() -> Vec<Term> {
     // P-256 is the TLS-1.3 gate atom (`secp256r1` is its NIST/SEC name).
-    // secp256r1 + secp384r1 + secp521r1 (p256/p384/p521) are crate-backed for
-    // both ECDH (`crypto:generate_key`/`compute_key`) and ECDSA
-    // (`crypto:sign`/`verify`); x25519 (x25519-dalek) is ECDH-backed; `ed25519`
-    // is backed by `crypto:generate_key(eddsa, ed25519)` + eddsa sign/verify.
-    // All five are OTP-cross-verified, so they belong here.
+    // secp256r1 + secp384r1 + secp521r1 (p256/p384/p521) and secp256k1 (k256,
+    // Koblitz) are crate-backed for both ECDH (`crypto:generate_key`/`compute_key`)
+    // and ECDSA (`crypto:sign`/`verify`); x25519 (x25519-dalek) is ECDH-backed;
+    // `ed25519` is backed by `crypto:generate_key(eddsa, ed25519)` + eddsa
+    // sign/verify. All are OTP-cross-verified, so they belong here. The remaining
+    // OTP curves (brainpool, binary sect*/c2*, other NIST/SEC primes) have no
+    // production pure-Rust backend and stay honest `notsup` (the brainpool
+    // RustCrypto crates are `wip-arithmetic-do-not-use`).
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();
     static D: OnceLock<Atom> = OnceLock::new();
     static E: OnceLock<Atom> = OnceLock::new();
+    static F: OnceLock<Atom> = OnceLock::new();
     vec![
         Term::atom(cached_atom(&A, "secp256r1")),
         Term::atom(cached_atom(&B, "secp384r1")),
         Term::atom(cached_atom(&E, "secp521r1")),
+        Term::atom(cached_atom(&F, "secp256k1")),
         Term::atom(cached_atom(&C, "x25519")),
         Term::atom(cached_atom(&D, "ed25519")),
     ]

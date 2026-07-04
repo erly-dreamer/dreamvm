@@ -36,12 +36,15 @@
 //!
 //! ## ECDSA curves
 //!
-//! NIST prime curves, wired via the RustCrypto `p256`/`p384`/`p521` crates:
+//! Curves wired via the RustCrypto 0.13 stack: the NIST prime curves
 //! `secp256r1` / `prime256v1` (`p256`), `secp384r1` (`p384`), and `secp521r1`
-//! (`p521`). The digest is independent of the curve (OTP pairs any built digest
-//! with any curve); the canonical pairings are sha256 / sha384 / sha512.
-//! The Koblitz (`secp256k1`), brainpool, and binary (`sect*`/`c2*`) families
-//! stay an honest `notsup` -- promote per consumer.
+//! (`p521`), plus the Koblitz curve `secp256k1` (`k256`). The digest is
+//! independent of the curve (OTP pairs any built digest with any curve); the
+//! canonical NIST pairings are sha256 / sha384 / sha512.
+//! The brainpool and binary (`sect*`/`c2*`) families stay an honest `notsup`:
+//! no production pure-Rust backend exists (the RustCrypto `bp256`/`bp384`
+//! brainpool crates are `wip-arithmetic-do-not-use`, and the GF(2^m) binary
+//! curves are unimplemented in pure Rust). Promote per consumer.
 
 use std::sync::OnceLock;
 
@@ -1690,9 +1693,9 @@ fn pad_prehash_to_field(prehash: &[u8], field_width: usize) -> Vec<u8> {
 /// point/scalar (probed: `bogus_curve`, `ed25519`, `x25519`, and even a real
 /// curve label with mismatched point bytes all raise this badarg).
 ///
-/// DREAM wires `secp256r1`/`prime256v1`, `secp384r1`, and `secp521r1` (the NIST
-/// prime curves); those never reach this helper. For every other curve atom we
-/// must pick a class:
+/// DREAM wires `secp256r1`/`prime256v1`, `secp384r1`, `secp521r1` (NIST prime,
+/// `p256`/`p384`/`p521`) and `secp256k1` (Koblitz, `k256`); those never reach
+/// this helper. For every other curve atom we must pick a class:
 /// - A name that is **not** a recognised EC curve (true garbage like
 ///   `bogus_curve`) -> `badarg`, matching OTP's "Couldn't get key" -- the curve
 ///   argument itself is bad.
@@ -1719,10 +1722,10 @@ fn unwired_ecdsa_curve_error(curve: &str) -> Exception {
         "secp192r1",
         "secp224k1",
         "secp224r1",
-        "secp256k1",
-        "secp256r1",
-        "secp384r1",
-        "secp521r1",
+        // NOTE: secp256k1 / secp256r1 / secp384r1 / secp521r1 ARE wired (p256 /
+        // p384 / p521 / k256) and handled by the match arms above, so they never
+        // reach this fallback; they are intentionally omitted from this list,
+        // which enumerates only the OTP ECDSA curves DREAM does NOT back.
         // X9.62 prime curves (prime256v1 is an alias of secp256r1)
         "prime192v1",
         "prime192v2",
@@ -1864,6 +1867,22 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             sig.to_der().as_bytes().to_vec()
         }
+        "secp256k1" => {
+            // secp256k1 (Koblitz) shares the 32-byte field width with P-256.
+            // k256 is production-grade RustCrypto (unlike the WIP brainpool crates).
+            use k256::ecdsa::signature::hazmat::PrehashSigner;
+            use k256::ecdsa::{Signature, SigningKey};
+            let priv_bytes = pad_scalar_be(&priv_bytes_raw, 32)?;
+            let sk = SigningKey::from_bytes(priv_bytes.as_slice().into())
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let sig: Signature = sk
+                .sign_prehash(&prehash)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            // k256 signatures are normalized to low-S by default (BIP-0062);
+            // OpenSSL/OTP does not enforce low-S. Emit the DER as-is: low-S is a
+            // valid ECDSA signature that OTP verifies (verified against OTP 29.0.1).
+            sig.to_der().as_bytes().to_vec()
+        }
         other => return Err(unwired_ecdsa_curve_error(other)),
     };
     Ok(Term::binary(der))
@@ -1940,6 +1959,20 @@ fn ecdsa_verify(
             let prehash = pad_prehash_to_field(&prehash, 66);
             let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let Ok(sig) = Signature::from_der(&sig_bytes) else {
+                return Ok(false);
+            };
+            Ok(vk.verify_prehash(&prehash, &sig).is_ok())
+        }
+        "secp256k1" => {
+            use k256::ecdsa::signature::hazmat::PrehashVerifier;
+            use k256::ecdsa::{Signature, VerifyingKey};
+            let vk = VerifyingKey::from_sec1_bytes(&point_bytes)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            // Accept both low-S and high-S DER signatures: OTP/OpenSSL does not
+            // enforce low-S, so an OTP-produced secp256k1 signature may carry a
+            // high-S value. `Signature::from_der` accepts either; verification is
+            // malleability-agnostic (verified against OTP 29.0.1).
             let Ok(sig) = Signature::from_der(&sig_bytes) else {
                 return Ok(false);
             };
