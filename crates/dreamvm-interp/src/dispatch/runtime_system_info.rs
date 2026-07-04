@@ -1339,9 +1339,9 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `dreamvm-bif-erlang`) writes the SAME cell via
         // `trace_control_word::set`, so a set is observable here. OTP 29.0.1
         // probe (default node): `0`.
-        "trace_control_word" => {
-            Some(Term::from(dreamvm_bif_erlang::trace_control_word::get() as i64))
-        }
+        "trace_control_word" => Some(Term::from(
+            dreamvm_bif_erlang::trace_control_word::get() as i64
+        )),
 
         // `update_cpu_info` -- OTP re-reads the OS CPU information and returns
         // `changed` if the detected topology/affinity differs from the cached
@@ -1567,7 +1567,10 @@ mod tests {
         // No multi-scheduling block API and no active blockers -> `[]` on both
         // keys. OTP returns `NIL` outright when there is one scheduler. Verified
         // vs OTP 29.0.1 (both `[]`).
-        for key in ["multi_scheduling_blockers", "normal_multi_scheduling_blockers"] {
+        for key in [
+            "multi_scheduling_blockers",
+            "normal_multi_scheduling_blockers",
+        ] {
             let t = si(key).expect("blocker key must be Some");
             assert!(matches!(t.view(), ReprView::Nil), "{key} must be []");
         }
