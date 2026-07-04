@@ -1,0 +1,136 @@
+//! Native panic contract primitives (P4 / P6).
+//!
+//! The native panic contract (`docs/stewardship/resilience.md`) turns a Rust
+//! `panic!` inside DREAM's native surface into a *contained, typed* fault rather
+//! than a VM crash. P1/P2 (loud host-task supervision) live in
+//! `dreamvm-host-runtime`; P3/P7 (poisoned-resource close + caught destructor)
+//! live in [`crate::resource`]; P5 (crash-path-only backtrace) lives with the
+//! crash writer in `dreamvm-logging`. This module is the shared low-tier home
+//! for the two pieces every synchronous native catch site AND the daemon panic
+//! hook must agree on -- so it sits below the BIF surface (layer 6), the
+//! native-process tier, and the CLI hook (all of which reach downward to it):
+//!
+//! - **P4** -- [`rust_panic_reason`]: a caught native-process panic surfaces to
+//!   BEAM as `{rust_panic, Msg}`, with `Msg` the panic message as a binary,
+//!   hard-capped at [`MAX_PANIC_MSG_BYTES`] so a runaway (bug- or
+//!   attacker-supplied) payload cannot bloat the exit signal that propagates to
+//!   every linked / monitoring process. The cap is a correctness bound, not a
+//!   hint.
+//!
+//! - **P6** -- [`CaughtDispatch`] / [`in_caught_dispatch`]: a thread-local guard
+//!   the *synchronous* native catch sites (the `RustProcessHost::drive`
+//!   catch_unwind, the `#[bif]` dispatch catch_unwind) hold across the guarded
+//!   region. The daemon's `std::panic::set_hook` runs on the panicking thread
+//!   *before* the stack unwinds into `catch_unwind`, so it can read this flag
+//!   and stay quiet: a panic that is about to be caught + isolated must not
+//!   overwrite the crash dump or spam stderr with a PANIC banner meant for a
+//!   genuine VM crash.
+//!
+//! ## Wiring
+//!
+//! `RustProcessHost::drive` (the native-process tier) holds a [`CaughtDispatch`]
+//! over its dispatch catch_unwind and builds its abnormal-exit reason with
+//! [`rust_panic_reason`]. The two remaining consumers each adopt this with one
+//! line: the `#[bif]` dispatch macro (`dreamvm-bif-macro`) wraps its catch with
+//! `let _g = CaughtDispatch::new();`, and the daemon panic hook (`dreamvm-cli`)
+//! opens with `if in_caught_dispatch() { return; }` and passes
+//! `!in_caught_dispatch()` to `dreamvm_logging::capture_crash_backtrace` (P5).
+
+use std::cell::Cell;
+
+use dreamvm_term::Term;
+use erly_symbols::Atom;
+
+/// Hard cap on the byte length of a `{rust_panic, Msg}` message (P4).
+///
+/// A panic message is diagnostic; bounding it keeps a runaway payload from
+/// bloating the exit signal that propagates to every linked / monitoring
+/// process. This is a correctness bound.
+pub const MAX_PANIC_MSG_BYTES: usize = 256;
+
+/// Truncate `msg` to at most [`MAX_PANIC_MSG_BYTES`] bytes, on a UTF-8 char
+/// boundary so the result is always valid text.
+///
+/// Returns `msg` unchanged when it already fits.
+pub fn truncate_panic_message(msg: &str) -> &str {
+    if msg.len() <= MAX_PANIC_MSG_BYTES {
+        return msg;
+    }
+    // Walk back from the cap to the nearest char boundary so we never split a
+    // multi-byte codepoint.
+    let mut end = MAX_PANIC_MSG_BYTES;
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    &msg[..end]
+}
+
+/// Build the P4 abnormal-exit reason `{rust_panic, Msg}` for a caught
+/// native-process panic, with `Msg` the (truncated) panic message as a binary.
+///
+/// Used by `RustProcessHost::drive` when a `RustProcess` body panics. The pure
+/// atom `rust_panic` remains the reason for the pure-BEAM BIF tier
+/// (`dreamvm-bif-erlang::dispatch::rust_panic_exception`); the tuple form here
+/// is the DREAM-native-process extension that carries the message.
+pub fn rust_panic_reason(msg: &str) -> Term {
+    Term::tuple(vec![
+        Term::atom(Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom")),
+        Term::binary(truncate_panic_message(msg).as_bytes().to_vec()),
+    ])
+}
+
+thread_local! {
+    /// Nesting depth of active [`CaughtDispatch`] guards on this thread. `> 0`
+    /// means a synchronous native catch_unwind is in progress, so a panic on
+    /// this thread is about to be isolated -- the daemon panic hook must stay
+    /// quiet and skip the crash dump.
+    static CAUGHT_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII marker: a synchronous native dispatch catch_unwind is in progress on the
+/// current thread.
+///
+/// Hold it across the `catch_unwind` (drop after it returns). While at least one
+/// is live on a thread, [`in_caught_dispatch`] returns `true`, telling the
+/// daemon panic hook that a panic on this thread is being isolated and must not
+/// trigger the real-crash path (P6). The counter is decremented in `Drop`, which
+/// runs even when the guarded region unwinds, so the flag is self-healing.
+#[derive(Debug)]
+pub struct CaughtDispatch {
+    // Private field forces construction through `new` (which increments the
+    // depth); a bare literal would decrement in `Drop` without a matching
+    // increment.
+    _private: (),
+}
+
+impl CaughtDispatch {
+    /// Enter a caught-dispatch region on the current thread.
+    pub fn new() -> Self {
+        CAUGHT_DEPTH.with(|d| d.set(d.get() + 1));
+        Self { _private: () }
+    }
+}
+
+impl Default for CaughtDispatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for CaughtDispatch {
+    fn drop(&mut self) {
+        // `saturating_sub` is defensive: the counter can never legitimately be
+        // 0 here (a live guard implies a prior increment), but underflow would
+        // be worse than a no-op if it somehow were.
+        CAUGHT_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// Is a synchronous native catch_unwind in progress on the current thread?
+///
+/// The daemon panic hook consults this to skip the crash-dump / stderr path for
+/// a panic that is about to be caught + isolated (P6); the crash-backtrace
+/// capture (P5, `dreamvm-logging`) skips when this is `true`.
+pub fn in_caught_dispatch() -> bool {
+    CAUGHT_DEPTH.with(|d| d.get() > 0)
+}

@@ -835,47 +835,79 @@ fn host_gone_after_shutdown() {
 // P2: a panicking supervised host task must die loudly, not silently.
 // ---------------------------------------------------------------------------
 
+// NOTE: both assertions (P2 "reported not silent" and P4 "payload bounded")
+// live in ONE test because `supervise::test_hook` is a process-global static;
+// two tests that each `install`/`clear` it would race under cargo's parallel
+// runner and clobber each other's hook. Driving both panics through a single
+// installed hook keeps the observation deterministic.
 #[test]
-fn supervised_host_task_panic_is_reported_not_silent() {
-    // Pre-fix, every host spawned its drive task with a bare `runtime.spawn`
+fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
+    // P2: pre-fix, every host spawned its drive task with a bare `runtime.spawn`
     // and dropped the JoinHandle, so a panicked task vanished -- peers saw only
     // a closed channel with no reason. `spawn_supervised` owns the handle and
     // surfaces the panic. Observe it via the test hook (a tracing subscriber
     // would not reach the watcher task on another worker thread).
-    use std::sync::Mutex;
+    //
+    // P4: the reported payload is capped at MAX_PANIC_MSG_BYTES, so a runaway
+    // panic message cannot bloat the surfacing log line.
     use std::time::Duration;
 
     use crate::supervise::{self, test_hook};
 
     let runtime = Runtime::new().expect("multi-thread runtime");
 
+    // A multi-capture hook (no `take()`): both supervised panics are forwarded.
     let (tx, rx) = std::sync::mpsc::channel::<(&'static str, String)>();
-    let tx = Mutex::new(Some(tx));
     test_hook::install(move |panic| {
-        if let Some(tx) = tx.lock().unwrap().take() {
-            let _ = tx.send((panic.service, panic.payload.clone()));
-        }
+        let _ = tx.send((panic.service, panic.payload.clone()));
     });
 
     runtime.block_on(async {
-        supervise::spawn_supervised(&tokio::runtime::Handle::current(), "test_service", async {
+        let handle = tokio::runtime::Handle::current();
+        supervise::spawn_supervised(&handle, "test_service", async {
             panic!("boom in the host task");
+        });
+        supervise::spawn_supervised(&handle, "flood", async {
+            // 10 KB panic message, far over the 256-byte cap.
+            panic!("{}", "x".repeat(10_000));
         });
     });
 
-    // The watcher awaits the JoinHandle on a runtime worker; give it a bounded
-    // window to observe the panic and fire the hook.
-    let (service, payload) = rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("a panicked supervised task must be reported within 5s (pre-fix: never)");
+    // The watchers await their JoinHandles on runtime workers; collect both
+    // reports within a bounded window.
+    let mut reports = Vec::new();
+    while reports.len() < 2 {
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(r) => reports.push(r),
+            Err(_) => break,
+        }
+    }
     test_hook::clear();
 
     assert_eq!(
-        service, "test_service",
-        "the report must carry the service label"
+        reports.len(),
+        2,
+        "both panicked supervised tasks must be reported (pre-fix: never); got {reports:?}"
     );
+
+    // P4: every reported payload is bounded, regardless of panic message size.
+    for (service, payload) in &reports {
+        assert!(
+            payload.len() <= dreamvm_resources::MAX_PANIC_MSG_BYTES,
+            "the reported payload for {service:?} must be bounded to {} bytes, got {}",
+            dreamvm_resources::MAX_PANIC_MSG_BYTES,
+            payload.len()
+        );
+    }
+
+    // P2: the short-message report carries the service label and the payload.
+    let short = reports
+        .iter()
+        .find(|(service, _)| *service == "test_service")
+        .expect("the test_service report must be present");
     assert!(
-        payload.contains("boom in the host task"),
-        "the report must carry the panic payload; got {payload:?}"
+        short.1.contains("boom in the host task"),
+        "the report must carry the panic payload; got {:?}",
+        short.1
     );
 }

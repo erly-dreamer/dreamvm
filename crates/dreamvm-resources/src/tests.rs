@@ -446,3 +446,190 @@ fn resource_error_type_mismatch_display() {
         "display should mention actual type: {s}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Native panic contract: P7 (caught panicking Drop), P4 (truncated
+// {rust_panic, Msg}), P6 (caught-dispatch guard)
+// ---------------------------------------------------------------------------
+
+/// A resource whose `Drop` panics. Models a native destructor (a NIF's release
+/// callback, a socket teardown) that blows up: it must never unwind into the GC
+/// collector or the explicit-close call site.
+struct PanicOnDrop {
+    /// Set to `true` the instant `Drop` begins, so the test can prove the
+    /// destructor actually ran (and was contained) rather than being skipped.
+    dropped: Arc<AtomicUsize>,
+}
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        self.dropped.fetch_add(1, Ordering::SeqCst);
+        panic!("PanicOnDrop::drop blew up");
+    }
+}
+
+/// P7: a panicking `T::drop` on the explicit-close path (`force_close`) is
+/// caught -- `close()` returns normally, the destructor ran once, and the VM
+/// survives (reaching the assertions below proves no unwind escaped).
+#[test]
+fn panicking_drop_is_caught_on_explicit_close() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let r = Resource::new(PanicOnDrop {
+        dropped: Arc::clone(&dropped),
+    });
+
+    // Pre-fix (no catch_unwind in drop_caught) this unwinds through `close`.
+    r.close();
+
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the panicking destructor must have run exactly once, contained"
+    );
+}
+
+/// P7: a panicking `T::drop` on the natural (last-`Arc`-gone) collection path is
+/// caught in `ResourceInner::drop` -- `drop(r)` returns normally.
+#[test]
+fn panicking_drop_is_caught_on_natural_drop() {
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let r = Resource::new(PanicOnDrop {
+        dropped: Arc::clone(&dropped),
+    });
+
+    // Dropping the last handle collects the inner; the panicking destructor
+    // must not unwind through `Arc`'s drop glue.
+    drop(r);
+
+    assert_eq!(
+        dropped.load(Ordering::SeqCst),
+        1,
+        "the panicking destructor runs exactly once on the natural drop path"
+    );
+}
+
+/// P4: `rust_panic_reason` builds `{rust_panic, Msg}` with `Msg` a binary, and a
+/// message longer than the cap is truncated to <= `MAX_PANIC_MSG_BYTES` bytes.
+#[test]
+fn rust_panic_reason_is_tuple_with_bounded_binary() {
+    use crate::{MAX_PANIC_MSG_BYTES, rust_panic_reason};
+    use dreamvm_term::ReprView;
+
+    let long = "boom ".repeat(200); // 1000 bytes, well over the 256-byte cap
+    let reason = rust_panic_reason(&long);
+
+    let elems = match reason.view() {
+        ReprView::Tuple(es) => es.to_vec(),
+        other => panic!("reason must be a 2-tuple; got {other:?}"),
+    };
+    assert_eq!(elems.len(), 2, "reason is {{rust_panic, Msg}}");
+    assert!(
+        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "rust_panic"),
+        "first element is the rust_panic atom, got {:?}",
+        elems[0]
+    );
+    match elems[1].view() {
+        ReprView::Binary(b) => {
+            assert!(
+                b.len() <= MAX_PANIC_MSG_BYTES,
+                "the message binary is hard-capped at {MAX_PANIC_MSG_BYTES} bytes, got {}",
+                b.len()
+            );
+            assert!(
+                long.as_bytes().starts_with(b),
+                "the truncated message is a prefix of the original"
+            );
+        }
+        other => panic!("Msg must be a binary; got {other:?}"),
+    }
+}
+
+/// P4: a message that already fits passes through unchanged, and truncation
+/// never splits a multi-byte UTF-8 codepoint.
+#[test]
+fn truncate_panic_message_fits_and_respects_char_boundaries() {
+    use crate::{MAX_PANIC_MSG_BYTES, truncate_panic_message};
+
+    assert_eq!(
+        truncate_panic_message("short"),
+        "short",
+        "a message under the cap is returned unchanged"
+    );
+
+    // A string of 3-byte codepoints ('あ' = 3 bytes). 100 * 3 = 300 bytes > cap;
+    // 256 is not a multiple of 3, so a naive byte cut would split a codepoint.
+    let wide = "あ".repeat(100);
+    let truncated = truncate_panic_message(&wide);
+    assert!(
+        truncated.len() <= MAX_PANIC_MSG_BYTES,
+        "truncated length is within the cap"
+    );
+    // If it split a codepoint this slice would not be valid UTF-8 and the call
+    // above would already have panicked; assert the boundary explicitly too.
+    assert!(
+        wide.is_char_boundary(truncated.len()),
+        "truncation lands on a char boundary"
+    );
+    assert!(
+        truncated.len().is_multiple_of(3),
+        "only whole 3-byte codepoints kept"
+    );
+}
+
+/// P6: the caught-dispatch guard is observable as `true` at the moment a panic
+/// is thrown inside a `catch_unwind` it wraps (this is exactly what the daemon
+/// panic hook reads, on the panicking thread, before the stack unwinds), and it
+/// self-heals to `false` after the guarded region unwinds.
+#[test]
+fn caught_dispatch_guard_is_set_at_panic_time_and_self_heals() {
+    use crate::{CaughtDispatch, in_caught_dispatch};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    assert!(!in_caught_dispatch(), "no guard active at the start");
+
+    let observed_at_panic = Arc::new(AtomicUsize::new(0));
+    let obs = Arc::clone(&observed_at_panic);
+
+    let result = {
+        // The guard is held across the catch_unwind, mirroring the drive site.
+        let _guard = CaughtDispatch::new();
+        assert!(in_caught_dispatch(), "guard sets the flag while held");
+        catch_unwind(AssertUnwindSafe(|| {
+            // Record what the panic hook would see, then panic. A real hook runs
+            // right here (before unwinding) and must observe `true`.
+            obs.store(usize::from(in_caught_dispatch()), Ordering::SeqCst);
+            panic!("isolated dispatch panic");
+        }))
+    };
+
+    assert!(result.is_err(), "the panic was caught, not propagated");
+    assert_eq!(
+        observed_at_panic.load(Ordering::SeqCst),
+        1,
+        "the flag reads `true` at panic time -- the hook would stay quiet (P6)"
+    );
+    assert!(
+        !in_caught_dispatch(),
+        "the guard clears the flag even though the region unwound (self-healing)"
+    );
+}
+
+/// P6: nested guards keep the flag set until the outermost drops (depth
+/// counting, not a bare bool).
+#[test]
+fn caught_dispatch_guards_nest() {
+    use crate::{CaughtDispatch, in_caught_dispatch};
+
+    let outer = CaughtDispatch::new();
+    {
+        let inner = CaughtDispatch::new();
+        assert!(in_caught_dispatch());
+        drop(inner);
+        assert!(in_caught_dispatch(), "outer guard still holds the flag");
+    }
+    drop(outer);
+    assert!(
+        !in_caught_dispatch(),
+        "flag clears only when the last guard drops"
+    );
+}

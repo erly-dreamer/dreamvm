@@ -131,6 +131,15 @@ becomes a priority.
   (`ResourceOwnerRegistry`, `OwnerDownHook`) that fires a dying process's
   resource hooks during the scheduler exit sweep -- the generic analog of
   `close_owned_sockets_for_owner`. Installed per-slot like `async_bif`. See below.
+- `native_panic` module (v0.7): the low-tier home for the native panic
+  contract's P4/P6 primitives (`docs/stewardship/resilience.md`).
+  `rust_panic_reason` builds the P4 `{rust_panic, Msg}` exit reason with `Msg`
+  hard-capped at `MAX_PANIC_MSG_BYTES` (256); `truncate_panic_message` is the
+  shared bound. `CaughtDispatch` / `in_caught_dispatch` is the P6 thread-local
+  guard the synchronous catch sites hold across `catch_unwind` so the daemon
+  panic hook stays quiet for an isolated panic. Lives here (layer 5) so the BIF
+  surface (6), the native-process tier, and the CLI hook all reach it without an
+  upward edge -- the same rationale as `connect_queue`. See below.
 
 ## `env_store` -- VM-owned environment table (v0.6)
 
@@ -343,6 +352,24 @@ NIF-3 layers the typed + lifecycle + observability surface on top of the generic
   explicit-close path (`force_close`) and the natural last-`Arc`-drop path
   (`ResourceInner::drop`), so a panicking destructor can never unwind into the
   GC collector / `Arc` machinery. The owner-down hook fire is likewise caught.
+
+- **P4 bounded `{rust_panic, Msg}`** (`native_panic` module). `rust_panic_reason`
+  builds the native-process-tier abnormal-exit reason as `{rust_panic, <<Msg>>}`,
+  the message truncated (on a UTF-8 char boundary) to `MAX_PANIC_MSG_BYTES`
+  (256) so a runaway payload cannot bloat the exit signal. Consumed by
+  `RustProcessHost::drive`; `dreamvm-host-runtime::supervise` applies the same
+  `truncate_panic_message` cap to its host-task panic log line.
+
+- **P6 caught-dispatch guard** (`native_panic` module). `CaughtDispatch` is a
+  thread-local RAII depth-counter the synchronous native catch sites hold across
+  their `catch_unwind`. The daemon panic hook runs on the panicking thread
+  *before* the stack unwinds, so `in_caught_dispatch()` reads `true` at panic
+  time and the hook skips the crash-dump / stderr path meant for a genuine
+  crash. Wired at `RustProcessHost::drive`; the `#[bif]` dispatch macro and the
+  CLI daemon hook are one-line adopters (`let _g = CaughtDispatch::new();` and
+  `if in_caught_dispatch() { return; }` + `capture_crash_backtrace` for P5). P5
+  itself (`dreamvm-logging::capture_crash_backtrace`) captures a backtrace only
+  when NOT in caught dispatch.
 
 Threading contract: `T::drop` may run on any thread (a message send moves the
 last handle across processes), so a `Drop` impl must not touch `Env`/scheduler

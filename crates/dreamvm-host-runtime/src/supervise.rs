@@ -28,7 +28,8 @@ pub(crate) struct HostTaskPanic {
     /// `"global_name_server"`, ...).
     pub service: &'static str,
     /// The panic payload rendered to a string (the `&str` / `String` a
-    /// `panic!` carried, or a placeholder for a non-string payload).
+    /// `panic!` carried, or a placeholder for a non-string payload), truncated
+    /// to `dreamvm_resources::MAX_PANIC_MSG_BYTES` (P4).
     pub payload: String,
 }
 
@@ -48,7 +49,13 @@ where
             Ok(()) => {}
             Err(join_err) if join_err.is_panic() => report(&HostTaskPanic {
                 service,
-                payload: payload_string(join_err.into_panic()),
+                // P4: bound the payload so a runaway panic message cannot bloat
+                // the log line (the same 256-byte cap the native-process tier's
+                // `{rust_panic, Msg}` exit reason applies).
+                payload: dreamvm_resources::truncate_panic_message(&payload_string(
+                    join_err.into_panic(),
+                ))
+                .to_owned(),
             }),
             // Cancelled: the task was aborted (runtime shutdown). Not a fault.
             Err(_cancelled) => {}

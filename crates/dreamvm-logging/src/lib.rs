@@ -73,6 +73,7 @@ pub mod dispatch;
 pub mod event;
 pub mod handler;
 pub mod level;
+pub mod native_panic;
 pub mod report;
 pub mod ring;
 pub mod rolling;
@@ -95,6 +96,8 @@ pub use crashdump::{
 pub use event::LogEvent;
 pub use handler::{LogHandler, add_handler, remove_handler};
 pub use level::{Level, Threshold};
+// P5: crash-path-only backtrace capture, consumed by the daemon panic hook.
+pub use native_panic::capture_crash_backtrace;
 
 pub mod subscriber;
 pub use subscriber::{FileTarget, Format, Rotation, init, init_with_target};

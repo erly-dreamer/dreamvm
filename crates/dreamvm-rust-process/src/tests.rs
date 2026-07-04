@@ -284,8 +284,9 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
     // P1: a panic inside a RustProcess body must NOT unwind into the driving
     // (scheduler) thread and take the VM down. The drive site catches it and
     // converts it to a BEAM-faithful abnormal process exit, so a monitoring
-    // process observes a DOWN carrying `rust_panic` -- the same reason atom the
-    // #[bif] macro's catch_unwind raises for a BIF-body panic.
+    // process observes a DOWN carrying `{rust_panic, Msg}` (P4) -- the
+    // native-process tier's message-carrying form of the `#[bif]` macro's bare
+    // `rust_panic` reason.
     let mut table = make_table();
 
     // A plain observer process monitors the native process.
@@ -315,7 +316,9 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
         "the panic-exit path must force-close the process resource"
     );
 
-    // The observer saw a DOWN carrying the `rust_panic` reason atom.
+    // The observer saw a DOWN carrying the `{rust_panic, Msg}` reason (P4): a
+    // 2-tuple of the `rust_panic` atom and the panic message as a binary,
+    // hard-capped at MAX_PANIC_MSG_BYTES.
     let obs_proc = table.get_mut(&observer).expect("observer is still live");
     let sig = obs_proc
         .next_signal()
@@ -323,13 +326,29 @@ fn drive_contains_a_handle_message_panic_as_abnormal_exit() {
     match sig {
         Signal::Down { reason, pid, .. } => {
             assert_eq!(pid.0, target, "DOWN must name the panicking process");
-            match reason.view() {
-                ReprView::Atom(idx) => assert_eq!(
-                    idx.atom().as_str(),
-                    "rust_panic",
-                    "the abnormal-exit reason must be the `rust_panic` atom"
-                ),
-                other => panic!("DOWN reason must be an atom; got {other:?}"),
+            let elems = match reason.view() {
+                ReprView::Tuple(es) => es.to_vec(),
+                other => panic!("DOWN reason must be a {{rust_panic, Msg}} tuple; got {other:?}"),
+            };
+            assert_eq!(elems.len(), 2, "reason is a 2-tuple {{rust_panic, Msg}}");
+            assert!(
+                matches!(elems[0].view(), ReprView::Atom(idx) if idx.atom().as_str() == "rust_panic"),
+                "first element is the rust_panic atom, got {:?}",
+                elems[0]
+            );
+            match elems[1].view() {
+                ReprView::Binary(b) => {
+                    assert!(
+                        b.len() <= dreamvm_resources::MAX_PANIC_MSG_BYTES,
+                        "the panic message is bounded to {} bytes",
+                        dreamvm_resources::MAX_PANIC_MSG_BYTES
+                    );
+                    assert_eq!(
+                        b, b"Panicker::handle_message blew up",
+                        "the message binary carries the panic payload"
+                    );
+                }
+                other => panic!("Msg must be a binary; got {other:?}"),
             }
         }
         other => panic!("pending signal must be Signal::Down; got {other:?}"),

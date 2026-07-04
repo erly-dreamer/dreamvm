@@ -15,8 +15,9 @@ dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-symbols = { workspace = true }
 # Structured logging for the drive-site panic-isolation line: a caught
-# `handle_message` panic exits the process with a bare `rust_panic` atom, so the
-# panic payload string is surfaced via `tracing::error!` rather than lost.
+# `handle_message` panic exits the process with a `{rust_panic, Msg}` reason
+# (P4), and the full (untruncated) panic payload is also surfaced via
+# `tracing::error!` rather than lost.
 tracing = { workspace = true }
 
 [lints]

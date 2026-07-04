@@ -7,7 +7,7 @@ use dreamvm_mailbox::RecvResult;
 use dreamvm_process::{ExitReason, ProcessTable};
 use dreamvm_resources::Resource;
 use dreamvm_term::{ResourceRef, Term};
-use erly_symbols::{Atom, Pid as ErlPid};
+use erly_symbols::Pid as ErlPid;
 
 use crate::trait_def::RustProcess;
 
@@ -197,10 +197,18 @@ impl<T: RustProcess> RustProcessHost<T> {
             // is sound because the panic path tears the process down (the
             // resource is force-closed below), so no observer ever sees `T` in
             // the torn state a panic left behind.
-            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                self.resource
-                    .with_value_mut(|impl_ref: &mut T| impl_ref.handle_message(msg))
-            }));
+            //
+            // P6: hold a `CaughtDispatch` guard across the catch. The daemon
+            // panic hook runs on this thread before the stack unwinds; the guard
+            // tells it this panic is being isolated, so it skips the crash dump /
+            // stderr banner meant for a genuine VM crash.
+            let outcome = {
+                let _caught = dreamvm_resources::CaughtDispatch::new();
+                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    self.resource
+                        .with_value_mut(|impl_ref: &mut T| impl_ref.handle_message(msg))
+                }))
+            };
 
             match outcome {
                 Ok(Ok(mut msg_replies)) => replies.append(&mut msg_replies),
@@ -223,18 +231,22 @@ impl<T: RustProcess> RustProcessHost<T> {
 
     /// Convert a caught `handle_message` panic into an abnormal process exit.
     ///
-    /// Propagates a `rust_panic` reason through the BEAM-faithful exit path
-    /// (`ProcessTable::exit_process`: link propagation + monitor DOWN delivery +
-    /// table removal), then force-closes the resource so `T::drop` runs now. The
-    /// panic payload is logged loudly so the fault is not lost behind the bare
-    /// `rust_panic` reason atom the observer receives.
+    /// Propagates a `{rust_panic, Msg}` reason through the BEAM-faithful exit
+    /// path (`ProcessTable::exit_process`: link propagation + monitor DOWN
+    /// delivery + table removal), then force-closes the resource so `T::drop`
+    /// runs now. P4: `Msg` is the panic message as a binary, truncated to
+    /// `dreamvm_resources::MAX_PANIC_MSG_BYTES` so a runaway payload cannot bloat
+    /// the exit signal every linked / monitoring process receives. The full
+    /// payload is also logged loudly.
     fn exit_on_panic(&mut self, table: &mut ProcessTable, payload: &(dyn Any + Send)) {
+        let payload_str = panic_payload_str(payload);
         tracing::error!(
             pid = ?self.pid,
-            payload = panic_payload_str(payload),
-            "RustProcess body panicked; isolating to an abnormal `rust_panic` exit"
+            payload = payload_str,
+            "RustProcess body panicked; isolating to an abnormal `{{rust_panic, Msg}}` exit"
         );
-        table.exit_process(&self.pid, ExitReason::Abnormal(rust_panic_reason()));
+        let reason = dreamvm_resources::rust_panic_reason(payload_str);
+        table.exit_process(&self.pid, ExitReason::Abnormal(reason));
         // Idempotent with the `Drop` safety-net close: `force_close` is a no-op
         // once the inner `Option<T>` is already `None`.
         self.resource.as_resource_ref().close();
@@ -290,15 +302,6 @@ impl<T: RustProcess> RustProcessHost<T> {
     pub fn as_resource_ref(&self) -> ResourceRef {
         self.resource.as_resource_ref()
     }
-}
-
-/// The abnormal-exit reason for a panicked `RustProcess` body: the bare
-/// `rust_panic` atom, matching the `#[bif]` macro's catch_unwind convention
-/// (`dreamvm-bif-erlang::dispatch::rust_panic_exception`). Message enrichment
-/// (attaching the panic string) is a separate, later delta -- the bare atom is
-/// the reason a linked / monitoring process observes.
-fn rust_panic_reason() -> Term {
-    Term::atom(Atom::from_utf8(b"rust_panic").expect("rust_panic is a valid ASCII atom"))
 }
 
 /// Render a caught panic payload to a `&str` for the isolation log line. Rust

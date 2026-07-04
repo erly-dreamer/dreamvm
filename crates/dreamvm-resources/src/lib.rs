@@ -53,6 +53,7 @@ pub mod env_store;
 mod erased;
 mod error;
 pub mod inet_async_inbox;
+pub mod native_panic;
 mod nif_resource;
 pub mod os_signal_inbox;
 mod resource;
@@ -71,6 +72,10 @@ pub use dist_inbox::{
 };
 pub use error::ResourceError;
 pub use inet_async_inbox::{InetAsyncCompletion, InetAsyncInbox};
+pub use native_panic::{
+    CaughtDispatch, MAX_PANIC_MSG_BYTES, in_caught_dispatch, rust_panic_reason,
+    truncate_panic_message,
+};
 #[doc(hidden)]
 pub use nif_resource::load_count;
 pub use nif_resource::{

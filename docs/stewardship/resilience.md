@@ -135,6 +135,48 @@ A crashing **VM** is a DREAM bug. The interpreter has no business
 panicking on valid bytecode. If it does, that is a P1 fix that
 ships before the next release.
 
+## The native panic contract (P1-P7)
+
+A Rust `panic!` inside DREAM's native surface (a BIF body, a native
+`RustProcess`, a resource destructor) must never take the VM down. The
+contract turns such a panic into a *contained, typed* fault. Its seven
+provisions:
+
+- **P1** -- the interpreter / scheduler never unwinds on a caught native
+  panic: the `#[bif]` dispatch and `RustProcessHost::drive` wrap the body
+  in `catch_unwind`, isolating a panic to a process-level exit.
+- **P2** -- a panicked *supervised host task* dies loudly, not silently:
+  `dreamvm-host-runtime::supervise::spawn_supervised` owns the task's
+  `JoinHandle` and surfaces the panic (`tracing::error!` + service label)
+  rather than letting it vanish into a dropped handle.
+- **P3** -- a **poisoned** `Resource<T>` (a holder panicked mid-mutation)
+  behaves as dead: `with_value` / `with_value_mut` return
+  `ResourceError::Poisoned` and `is_closed()` reports it closed, rather
+  than handing back torn state. `dreamvm-resources::resource`.
+- **P4** -- a caught native-process panic surfaces to BEAM as
+  `{rust_panic, Msg}`, with `Msg` the panic message as a binary
+  **hard-capped at `MAX_PANIC_MSG_BYTES` (256)** so a runaway payload
+  cannot bloat the exit signal every linked / monitoring process
+  receives. The cap is a correctness bound.
+  `dreamvm-resources::native_panic::rust_panic_reason`. (The pure-BEAM
+  BIF tier keeps the bare `error:rust_panic` reason;
+  `{rust_panic, Msg}` is the additive native-process-tier form.)
+- **P5** -- a backtrace is captured **only on the genuine crash path**,
+  never on a caught + recovered panic (which would pay stack-walk cost on
+  a hot recovery path and leave a misleading trace).
+  `dreamvm-logging::capture_crash_backtrace`.
+- **P6** -- the daemon panic hook (`std::panic::set_hook`) is **gated**:
+  a panic that is about to be caught + isolated must not overwrite the
+  crash dump or spam stderr with a PANIC banner meant for a genuine
+  crash. The synchronous catch sites hold a thread-local
+  `dreamvm-resources::CaughtDispatch` guard across their `catch_unwind`;
+  the hook (which runs on the panicking thread before the stack unwinds)
+  consults `in_caught_dispatch()` and stays quiet when it is set.
+- **P7** -- a panicking `T::drop` on a native resource is caught, never
+  unwound into the GC collector or the explicit-close call site: both the
+  `force_close` and the natural (`Arc`-drop) paths run the destructor
+  inside `catch_unwind`. `dreamvm-resources::resource::drop_caught`.
+
 ## Sync `Handle::block_on` in a BIF body is an anti-pattern
 
 A BIF body that calls `tokio::runtime::Handle::block_on(future)`
