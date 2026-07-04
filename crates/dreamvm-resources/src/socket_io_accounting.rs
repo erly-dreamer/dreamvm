@@ -116,6 +116,9 @@ mod tests {
         record_input(0);
         let (in1, out1) = totals();
         assert_eq!(in1, in0, "a zero-byte recv must not move the input total");
-        assert_eq!(out1, out0, "a zero-byte send must not move the output total");
+        assert_eq!(
+            out1, out0,
+            "a zero-byte send must not move the output total"
+        );
     }
 }

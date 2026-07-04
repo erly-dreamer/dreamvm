@@ -170,7 +170,10 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
             let (con_in, con_out) =
                 dreamvm_bif_erlang::vm_registries::current_or_fallback().io_byte_totals();
             let (sock_in, sock_out) = dreamvm_resources::socket_io_accounting::totals();
-            let input = tuple(vec![atom("input"), int((port_in + con_in + sock_in) as i64)]);
+            let input = tuple(vec![
+                atom("input"),
+                int((port_in + con_in + sock_in) as i64),
+            ]);
             let output = tuple(vec![
                 atom("output"),
                 int((port_out + con_out + sock_out) as i64),
