@@ -1771,6 +1771,7 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-logging",
  "dreamvm-mailbox",
  "dreamvm-persistent-term",
  "dreamvm-port",

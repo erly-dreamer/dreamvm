@@ -73,6 +73,14 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-persistent-term = { path = "../dreamvm-persistent-term" }
 dreamvm-port = { path = "../dreamvm-port" }
 dreamvm-loader = { path = "../dreamvm-loader" }
+# error_logger:get_format_depth/0 + limit_term/1 live-depth refresh: the logging
+# backend holds the `error_logger_format_depth` singleton those BIFs read, but
+# the BifFn calling convention carries no ETS handle. The interp (which CAN
+# reach `ac_tab`) mirrors the live kernel-env value into that singleton just
+# before either reader runs, so a post-boot `application:set_env(kernel,
+# error_logger_format_depth, N)` is reflected. Same layer (7); same-layer DAG
+# (dreamvm-logging does not depend on interp -- no cycle).
+dreamvm-logging = { path = "../dreamvm-logging" }
 # inet:controlling_process/2 flush leg: `ProcessBifCtx::flush_mailbox_matching`
 # drives `ProcessTable::sweep_self_mailbox`, whose decide closure returns
 # `dreamvm_mailbox::SweepAction`. Downward edge (L7 -> L5); mailbox does not

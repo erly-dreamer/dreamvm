@@ -13916,6 +13916,76 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         Some(self.finish_intercept_value(result, is_tail))
     }
 
+    /// Mirror the live `error_logger_format_depth` kernel-env value from
+    /// `ac_tab` into the `dreamvm-logging` backend singleton that
+    /// `error_logger:get_format_depth/0` and `error_logger:limit_term/1` read.
+    ///
+    /// OTP reads this env *live* on every crash report --
+    /// `error_logger:get_format_depth/0` (`lib/kernel/src/error_logger.erl`) is
+    ///
+    /// ```erlang
+    /// get_format_depth() ->
+    ///     case application:get_env(kernel, error_logger_format_depth, unlimited) of
+    ///         Depth when is_integer(Depth) -> max(10, Depth);
+    ///         unlimited -> unlimited
+    ///     end.
+    /// ```
+    ///
+    /// and `limit_term/1` calls it inline -- so a post-boot
+    /// `application:set_env(kernel, error_logger_format_depth, N)` takes effect
+    /// on the next report. DREAM serves both as native BIFs in `dreamvm-logging`
+    /// (they run even when `error_logger.beam` is not loaded), and the `BifFn`
+    /// calling convention carries no ETS handle, so the reader consults a
+    /// process-global singleton. The live env lives in the `ac_tab` ETS table,
+    /// reachable from this (interp) layer but not from `dreamvm-logging`. This
+    /// refresh -- run just before either reader dispatches -- pushes the current
+    /// `ac_tab` value into that singleton so the read reflects it.
+    ///
+    /// When `ac_tab` is absent (no application_controller booted; unit-test
+    /// paths) the singleton is left at its boot-seeded value: the CLI seeds it
+    /// from `sys.config` at boot, so the pre-AC / no-AC read is already correct.
+    ///
+    /// The clamp (`max(10, Depth)`) and the `unlimited` (`None`) mapping are
+    /// applied by the `dreamvm-logging` reader; this only stores the raw
+    /// integer env value (or `None` when the key is absent or non-integer).
+    fn refresh_error_logger_format_depth(&self) {
+        let Some(ctx) = self.proc_ctx.as_ref() else {
+            return;
+        };
+        let Some(ets) = ctx.ets_registry.as_ref() else {
+            return;
+        };
+        let atoms = ctx.atom_table;
+        let ets = ets.read().expect("ets registry lock poisoned");
+        // No live AC env -> keep the boot-seeded singleton (matches OTP's
+        // `application:get_env` default before the env is ever set).
+        if ets.get_by_name("ac_tab").is_none() {
+            return;
+        }
+        let tab = Term::atom_indexed(atoms.intern("ac_tab").expect("atom cap"));
+        // The env object shape is `{{env, kernel, error_logger_format_depth}, Val}`.
+        let key = Term::tuple(vec![
+            Term::atom_indexed(atoms.intern("env").expect("atom cap")),
+            Term::atom_indexed(atoms.intern("kernel").expect("atom cap")),
+            Term::atom_indexed(atoms.intern("error_logger_format_depth").expect("atom cap")),
+        ]);
+        let caller = self.process.pid.inner().clone();
+        // `ac_tab` is a `set`: `lookup` returns `[]` (key absent) or
+        // `[{Key, Val}]`. Extract the integer `Val`; anything else (absent key,
+        // the `unlimited` atom, a bignum) maps to `None` = unlimited.
+        let depth = ets
+            .lookup(&tab, &caller, key)
+            .ok()
+            .and_then(|list| match list.view() {
+                ReprView::Cons(obj, _) => match obj.view() {
+                    ReprView::Tuple(elems) if elems.len() == 2 => elems[1].as_int(),
+                    _ => None,
+                },
+                _ => None,
+            });
+        dreamvm_logging::backend::set_format_depth(depth);
+    }
+
     fn try_intercept_standard_error(
         &mut self,
         module_name: &str,
@@ -16473,6 +16543,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_unicode_encoding_trap(module_name, func_name, arity, is_tail)
         {
             return Handled(res);
+        }
+
+        // error_logger:get_format_depth/0 + limit_term/1 read the live kernel
+        // `error_logger_format_depth` env in OTP. DREAM serves them as native
+        // BIFs over a `dreamvm-logging` singleton; mirror the live `ac_tab`
+        // value into that singleton just before either dispatches so a
+        // post-boot `application:set_env(kernel, error_logger_format_depth, N)`
+        // is reflected in the next crash report's truncation. Near-free for the
+        // common case (a single module-name compare); the ETS read only fires
+        // for these two error_logger MFAs.
+        if module_name == "error_logger"
+            && matches!(
+                (func_name, arity),
+                ("get_format_depth", 0) | ("limit_term", 1)
+            )
+        {
+            self.refresh_error_logger_format_depth();
         }
 
         // --- Static BIF table ---
