@@ -947,27 +947,53 @@ approach). A `sni_fun` is an *opaque closure*: its domain (the set of hostnames
 it recognises) cannot be enumerated, so there is no set of certs to pre-resolve.
 The only way to honour it is to apply the fun at handshake time.
 
-**What the dynamic case needs (substrate not yet present).** DREAM completes
-the TLS handshake inside a `transport_accept` trap on a tokio worker thread,
-where the interpreter/scheduler is unreachable. A real callback would require:
+**What the dynamic case needs (primitive exists; two blockers remain).** DREAM
+completes the TLS handshake inside a `transport_accept` trap on a tokio worker
+thread, where the interpreter/scheduler is unreachable. A real callback
+requires:
 
 1. Pausing the handshake at the ClientHello -- rustls's `LazyConfigAcceptor`
    (tokio-rustls 0.26) supports exactly this: accept the TCP connection, read
    the ClientHello, extract SNI, and defer the `ServerConfig` choice.
-2. Re-entering the scheduler to apply the Erlang `sni_fun` (in some process
-   context) and build a `ServerConfig` from the returned options.
+2. Applying the Erlang `sni_fun` on the VM and building a `ServerConfig` from
+   the returned options (`undefined` -> default cert; `unrecognized` -> fatal
+   `unrecognized_name`; options list -> per-SNI config).
 3. Resuming the paused handshake with that config.
 
-Steps (2)-(3) are a *native-async callback-into-BEAM* primitive: a trapped
-native operation that pauses, requests the scheduler apply an Erlang fun and
-awaits the result, then resumes. DREAM's current `trap_io` is single-shot
-(trap -> run future -> resume with a value; the BIF is never re-entered to apply
-a fun mid-trap). The synchronous HO-BIF `apply_fun` path (`filter_cipher_suites`
-via `SslHoBifTable` / `pending_apply_fun`) applies funs only while the BIF runs
-ON the scheduler, not across a trap. The missing bridge is the same
-callback-into-BEAM capability the NIF/native-boundary track is building (the
-"C wiring" that is not yet landed). Until it lands, `sni_fun` stays an honest
-error. Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
+The native-async callback-into-BEAM primitive step (2) needs now EXISTS --
+`Scheduler::native_callback_handle` -> `HostOp::ApplyMfaNative` -> transient
+applier -> one-shot sink (`docs/design/native-callback-into-beam.md`). It
+awaits off the scheduler thread, so the `LazyConfigAcceptor` trap can drive it.
+But two blockers -- BOTH confirmed empirically against the shipped primitive
+(OTP 29 `erlc` fixtures on a real `Scheduler`), NEITHER fixable inside this
+crate -- keep `sni_fun` an honest error:
+
+- **Handle unreachable from `dreamvm-bif-ssl`.** `NativeCallbackHandle` lives in
+  `dreamvm-sched` (layer 7), which -- with `dreamvm-interp` and
+  `dreamvm-process` -- depends on `dreamvm-bif-ssl` (also layer 7). A
+  `dreamvm-bif-ssl -> dreamvm-sched` edge is a same-layer cycle `check-layers`
+  and `cargo` both reject. The handle must be relocated to a layer-legal shared
+  crate (e.g. `dreamvm-node-substrate`) and installed in a per-slot thread-local
+  (mirroring `async_bif::set_current_vm_state`) before `bif_listen_2` can capture
+  a clone into the listener `Resource`.
+- **The MFA-only handle cannot apply the `sni_fun` closure.** `sni_fun` is a
+  closure value, not an `M:F`. Passing the fun through the handle's
+  `etf_to_dream` arg conversion and applying `erlang:apply(Fun, [ServerName])`
+  yields `{'EXIT', undef}` -- `etf_to_dream` does not reconstruct a callable
+  closure (its module-lambda fixup is absent), unlike the interpreter's own
+  `binary_to_term`. Measured on the same fixture: a live closure applies fine
+  and `binary_to_term(term_to_binary(F))` in bytecode is callable; only the
+  handle path is dead. Applying the user fun needs an `etf_to_dream`
+  closure-fixup, or an `ApplyFunNative` variant carrying the fun as an off-heap
+  DREAM term (reattached in the applier) -- both outside this crate.
+
+The synchronous HO-BIF `apply_fun` path (`filter_cipher_suites` via
+`SslHoBifTable` / `pending_apply_fun`) applies funs only while the BIF runs ON
+the scheduler, not across a trap, so it does not help the accept-trap site.
+Until both blockers clear, `sni_fun` stays an honest error. Use
+`{sni_hosts, [...]}` with a static hostname-to-cert mapping instead. Sequencing:
+land `epmd_module` (an MFA -- Blocker B does not apply) first to shake out the
+handle relocation + install, then `sni_fun` inherits the reachable handle.
 
 ### ALPN -- server `{alpn_preferred_protocols, _}` + client `{alpn_advertised_protocols, _}`
 

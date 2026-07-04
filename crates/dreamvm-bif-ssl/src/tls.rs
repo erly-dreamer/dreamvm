@@ -1740,12 +1740,13 @@ fn parse_sni_hosts(opts: &Term) -> Result<Vec<(String, String, String)>, Term> {
 ///
 /// OTP accepts `{sni_fun, fun((string()) -> SslOpts | unrecognized | undefined)}`
 /// as a server option for per-ClientHello certificate/options selection
-/// (`lib/ssl/src/ssl.erl:1855`). DREAM does not support the dynamic callback --
-/// applying the fun at handshake time needs a native-async callback into the
-/// scheduler DREAM lacks; see the `bif_listen_2` doc comment and the "sni_fun"
-/// section of `docs/crates/dreamvm-bif-ssl.md` for the precise substrate.
-/// `bif_listen_2` rejects `{sni_fun, _}` with `{error, {options, sni_fun}}` so
-/// the caller gets an honest error rather than silent loss of SNI routing.
+/// (`lib/ssl/src/ssl.erl:1855`). DREAM does not yet support the dynamic
+/// callback: the native callback-into-BEAM primitive exists, but the handle is
+/// not reachable from this crate (layer cycle) and cannot apply the `sni_fun`
+/// closure (see the `bif_listen_2` doc comment and the "Dynamic TLS `sni_fun`"
+/// section of `docs/design/native-callback-into-beam.md`). `bif_listen_2`
+/// rejects `{sni_fun, _}` with `{error, {options, sni_fun}}` so the caller gets
+/// an honest error rather than silent loss of SNI routing.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:1855`, `lib/ssl/src/ssl_gen_statem.erl:1352`.
 /// Whether the options list carries a `{Key, _}` tuple for the given key.
@@ -1882,12 +1883,15 @@ fn validate_client_stapling(opts: &Term) -> Result<(), Term> {
 /// `fun(Host) -> proplists:get_value(Host, Hosts) end` (`ssl_config.erl:1076`) --
 /// so both paths converge on the same per-ClientHello callback. DREAM can honour
 /// the STATIC `sni_hosts` table (pre-resolved into a rustls
-/// `ResolvesServerCertUsingSni`) but cannot honour a raw closure: a fun is not
-/// enumerable up front (no way to pre-resolve its domain into a resolver), and
-/// applying it at handshake time needs a native-async callback into the
-/// scheduler that DREAM does not yet have. See the "sni_fun" section of
-/// `docs/crates/dreamvm-bif-ssl.md` for the precise substrate the dynamic case
-/// requires. Silently serving the default cert would be a silent wrong-cert
+/// `ResolvesServerCertUsingSni`) but not yet a raw closure. The
+/// native-callback-into-BEAM primitive the dynamic case needs now exists
+/// (`Scheduler::native_callback_handle`), but two substrate blockers keep this
+/// an honest error -- the handle is not reachable from this crate (a
+/// `dreamvm-bif-ssl -> dreamvm-sched` layer cycle), and the MFA-only handle
+/// cannot apply the `sni_fun` closure (a fun routed through `etf_to_dream` is
+/// not callable). See the "Dynamic TLS `sni_fun`" section of
+/// `docs/design/native-callback-into-beam.md` for both blockers and the
+/// sequencing. Silently serving the default cert would be a silent wrong-cert
 /// divergence; a broken callback would be worse -- hence the honest error.
 ///
 /// OTP specifies that `sni_fun` and `sni_hosts` are mutually exclusive
@@ -1918,16 +1922,26 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
 
     // Reject `{sni_fun, F}`. OTP calls the fun at handshake time (inside
     // ssl_gen_statem:update_ssl_options_from_sni/2, `ssl_gen_statem.erl:1352`)
-    // to rebuild the server config per ClientHello. DREAM's rustls integration
-    // completes the handshake inside a `transport_accept` trap on a tokio worker
-    // where the Erlang scheduler (and the interpreter needed to apply the fun)
-    // is not reachable. Applying the fun would require pausing the handshake at
-    // the ClientHello (rustls `LazyConfigAcceptor` can do this), re-entering the
-    // scheduler to apply the fun + build a ServerConfig, then resuming the
-    // handshake -- a native-async callback-into-BEAM primitive DREAM lacks (see
-    // the "sni_fun" section of docs/crates/dreamvm-bif-ssl.md). Silently ignoring
-    // sni_fun would leave the caller with no SNI routing despite having
-    // configured it; an honest error is the correct behaviour.
+    // to rebuild the server config per ClientHello. The route is known
+    // (rustls `LazyConfigAcceptor`: pause at the ClientHello, apply the fun on
+    // the VM, build a per-SNI ServerConfig, resume) and the native
+    // callback-into-BEAM primitive now EXISTS (`Scheduler::native_callback_handle`,
+    // `docs/design/native-callback-into-beam.md`). But two substrate blockers --
+    // both confirmed empirically -- keep this an honest error for now, and
+    // NEITHER is fixable inside this crate:
+    //   A) the handle lives in `dreamvm-sched`, which depends on this crate, so a
+    //      `dreamvm-bif-ssl -> dreamvm-sched` edge is a same-layer cycle -- the
+    //      handle must be relocated to a layer-legal shared crate + installed in a
+    //      per-slot thread-local before `bif_listen_2` can capture it; and
+    //   B) `sni_fun` is a CLOSURE, not an `M:F`, and the MFA-only handle cannot
+    //      apply a closure passed as data -- routing a fun through the handle's
+    //      `etf_to_dream` conversion yields a non-callable fun (`{'EXIT', undef}`),
+    //      unlike the interpreter's own `binary_to_term`. Applying the user fun
+    //      needs an `etf_to_dream` closure-fixup or an off-heap-fun apply variant.
+    // See the "Dynamic TLS `sni_fun`" section of
+    // docs/design/native-callback-into-beam.md for both blockers + the sequencing.
+    // Silently ignoring sni_fun -- or flipping to a "success" that never runs the
+    // fun -- would serve the wrong cert silently; an honest error is correct.
     let sni_fun_present = parse_sni_fun_present(&opts_term);
     if sni_fun_present {
         if !sni_hosts.is_empty() {

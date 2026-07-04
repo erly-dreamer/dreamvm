@@ -185,17 +185,69 @@ Instead of a `ResolvesServerCert` impl, drive the handshake with
 1. `await` the acceptor to the point it has parsed the ClientHello
    (async -- this is a normal tokio await, off the scheduler).
 2. Read the SNI `server_name()` from the accepted ClientHello.
-3. `handle.apply(sni_fun_mod, sni_fun_name, [ServerName]).await` to get
-   the per-connection SSL options (the Erlang `sni_fun` result).
+3. Apply the Erlang `sni_fun(ServerName)` on the VM via the handle to
+   get the per-connection SSL options (see the two corrections below).
 4. Build the `ServerConfig` from those options and
-   `acceptor.into_stream(config)` to finish the handshake.
+   `acceptor.into_stream(config)` to finish the handshake. `undefined`
+   -> keep the listener's default cert; `unrecognized` -> drop the
+   connection so the client sees a fatal `unrecognized_name`; an options
+   list -> build a per-SNI `ServerConfig`.
 
-All awaits are on the ssl handshake tokio task, off the scheduler. This
-is a real but bounded piece of ssl-handshake plumbing (the
-`LazyConfigAcceptor` path + option-to-`ServerConfig` translation); the
-substrate primitive it needs is the one landed here. Until that
-plumbing lands, `{sni_fun, F}` stays the honest `{error, {options,
-sni_fun}}` it is today.
+All awaits are on the ssl handshake tokio task, off the scheduler. Step 4
+(the `LazyConfigAcceptor` path + option-to-`ServerConfig` translation)
+is real but bounded ssl-handshake plumbing that lives in
+`dreamvm-bif-ssl`. **Steps 1-3, however, hit two substrate blockers that
+this doc originally understated. Both were confirmed empirically against
+the shipped primitive (OTP 29 `erlc` fixtures on a real `Scheduler`);
+neither is solvable inside `dreamvm-bif-ssl`.**
+
+- **Blocker A -- the handle is not reachable from `dreamvm-bif-ssl`.**
+  `NativeCallbackHandle` lives in `dreamvm-sched` (layer 7), and
+  `dreamvm-sched` (plus `dreamvm-interp` and `dreamvm-process`) depends
+  on `dreamvm-bif-ssl` (also layer 7). A `dreamvm-bif-ssl -> dreamvm-sched`
+  edge is therefore a same-layer cycle -- `check-layers` and `cargo`
+  both reject it. Threading a handle into the accept path needs the type
+  RELOCATED to a layer-legal shared home (e.g. `dreamvm-node-substrate`,
+  layer 7, no reverse edge from it into bif-ssl -- add `tokio` for the
+  one-shot), `dreamvm-sched` re-exporting it, and a per-slot thread-local
+  install (mirroring `async_bif::set_current_vm_state` in
+  `dreamvm-resources`) so the on-slot `bif_listen_2` can capture a clone
+  into the listener `Resource` and the accept trap can move it in. This
+  is mechanical but touches the scheduler slot loop -- it belongs in a
+  lane that owns `dreamvm-sched`, not a bif-ssl lane.
+
+- **Blocker B -- the MFA-only primitive cannot apply the `sni_fun`
+  CLOSURE.** `sni_fun` is `fun((string()) -> ...)`, a closure value, not
+  an `M:F`. `NativeCallbackHandle::apply` resolves `module:function(args)`
+  and converts its `args` from `erly_etf::Term` via `etf_to_dream`.
+  Passing the fun through as an ETF arg and applying
+  `erlang:apply(Fun, [ServerName])` yields `{'EXIT', undef}`: the
+  `etf_to_dream` decode path does NOT reconstruct a callable closure the
+  way the interpreter's own `binary_to_term` does (its module-lambda
+  fixup is missing). Measured, same fixture: a live closure applies fine
+  (`erlang:apply(fun(N)->pick(N)end, [Name])` == the picked value), and
+  `binary_to_term(term_to_binary(F))` inside bytecode is callable -- ONLY
+  the handle's standalone `etf_to_dream` fun is dead. So applying the
+  user's `sni_fun` needs one of: (i) an `etf_to_dream` closure-fixup so a
+  fun survives the handle (a `dreamvm-etf`/interp change, broadly useful
+  to any fun-valued native arg), or (ii) an `ApplyFunNative` primitive
+  variant that carries the fun as an off-heap DREAM term (captured
+  `OffHeapTerm::detach`-style at listen, reattached in the transient
+  applier, entered directly rather than via `erlang:apply/2`) -- the
+  off-heap fun reattach-callability is itself unverified and needs its
+  own probe. Either option is a `dreamvm-sched`/`dreamvm-node-substrate`
+  (or `dreamvm-etf`) change, not a bif-ssl change.
+
+Because a `sni_fun` that cannot actually run the fun would serve the
+wrong cert SILENTLY, `{sni_fun, F}` MUST stay the honest
+`{error, {options, sni_fun}}` until Blockers A and B are both cleared --
+flipping it early is a silent BEAM-compat divergence, strictly worse than
+the honest error. The sequencing the doc already recommends holds: land
+`epmd_module` first (it is an MFA -- Blocker B does not apply -- and its
+coordinator already threads scheduler handles), which shakes out Blocker
+A's relocation + install, THEN `sni_fun` inherits the reachable handle and
+only needs Blocker B's fun-apply path plus the `LazyConfigAcceptor` step-4
+plumbing.
 
 ### TLS `verify_fun`-across-trap
 
