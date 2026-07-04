@@ -40,8 +40,10 @@
 //!   form (RFC 8018; encode: AES-{128,256}-CBC + PBKDF2-HMAC-SHA{1,224,256,384,
 //!   512}, byte-exact EPKI DER with OTP, over a `'PrivateKeyInfo'` DER entity).
 //!   Decode-side PBES2 (`pem_entry_decode/2`) additionally covers AES-192-CBC
-//!   and DES-EDE3-CBC. The legacy PBES1 (PBKDF1) envelope is scoped out both
-//!   directions (obsolete; honest `notsup`).
+//!   and DES-EDE3-CBC. The legacy PBES1 (PKCS#5 v1.5, PBKDF1) envelope now
+//!   DECRYPTS on the decode side (`pbeWithMD5AndDES-CBC` / `-AndRC2-CBC` /
+//!   `pbeWithSHA1AndDES-CBC` / `-AndRC2-CBC`, cross-verified vs OTP 29); the
+//!   PBES1 ENCODE direction stays scoped out (honest `notsup`).
 //!   OTP reference: `lib/public_key/src/public_key.erl:der_encode/2`,
 //!   `pem_entry_encode/2,3`, `pem_encode/1`, `lib/public_key/src/pubkey_pem.erl`,
 //!   `lib/public_key/src/pubkey_pbe.erl`.
