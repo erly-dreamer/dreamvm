@@ -2611,7 +2611,15 @@ impl DreamNode {
         }
         // Fan out BEFORE removing the peer -- `emit_nodedown_event` reads the
         // connection's link/monitor tables from the pool entry.
-        self.emit_nodedown_event(peer_node, NodeDownCause::ConnectionClosed, inbox);
+        //
+        // Pass `Disconnect` (not `ConnectionClosed`): OTP's
+        // `erlang:disconnect_node/1` exits the connection controller with
+        // reason `disconnect` (net_kernel.erl `disconnect_ctrlr`), so
+        // `monitor_nodes` subscribers who asked for `nodedown_reason` see
+        // `disconnect`, distinct from the `connection_closed` a passive drop
+        // reports. The links/monitors still observe `noconnection` -- only the
+        // subscriber info-field differs.
+        self.emit_nodedown_event(peer_node, DistInboxNodeDownCause::Disconnect, inbox);
         if let Some(peer) = self.pool.remove(peer_node) {
             let _ = peer.conn.conn.close().await;
         }
@@ -3464,7 +3472,16 @@ impl DreamNode {
     /// each `monitor_nodes` subscriber, `nodedown_reason` = `connection_closed` /
     /// `net_tick_timeout`.
     fn nodedown_fanout(&mut self, node: &str, cause: NodeDownCause, inbox: &DistInboxSender) {
-        self.emit_nodedown_event(node, cause, inbox);
+        // Fold the layer-8 `NodeDownCause` to the layer-5 wire cause the
+        // scheduler applies. A lost connection never carries the forced
+        // `Disconnect` cause -- that comes only through `disconnect_and_fanout`.
+        let inbox_cause = match cause {
+            NodeDownCause::ConnectionClosed => DistInboxNodeDownCause::ConnectionClosed,
+            NodeDownCause::NetTickTimeout => DistInboxNodeDownCause::NetTickTimeout,
+            NodeDownCause::SendNetTickFailed => DistInboxNodeDownCause::SendNetTickFailed,
+            NodeDownCause::BadFrame => DistInboxNodeDownCause::BadFrame,
+        };
+        self.emit_nodedown_event(node, inbox_cause, inbox);
 
         // Record the dropped node for the periodic reconnect sweep.
         // `reconnect_dropped` redials any node here that is not currently in
@@ -3495,7 +3512,12 @@ impl DreamNode {
     /// `erts/emulator/beam/dist.c::erts_do_net_exits`: walks the dying
     /// connection's link set (`erts_proc_sig_send_link_exit_noconnection`) and
     /// origin-monitor set (`erts_proc_sig_send_monitor_down(..., am_noconnection)`).
-    fn emit_nodedown_event(&self, node: &str, cause: NodeDownCause, inbox: &DistInboxSender) {
+    fn emit_nodedown_event(
+        &self,
+        node: &str,
+        inbox_cause: DistInboxNodeDownCause,
+        inbox: &DistInboxSender,
+    ) {
         // Pull the per-connection link/monitor data out of the (about-to-be
         // removed) peer so we can compose the DistEvent::NodeDown payload.
         let (link_pairs, local_monitors) = match self.pool.get(node) {
@@ -3521,14 +3543,11 @@ impl DreamNode {
             })
             .unwrap_or(false);
 
-        // Convert NodeDownCause (layer 8) to DistInboxNodeDownCause (layer 5)
-        // so the scheduler can apply the exit/down reason without a layer-8 dep.
-        let inbox_cause = match cause {
-            NodeDownCause::ConnectionClosed => DistInboxNodeDownCause::ConnectionClosed,
-            NodeDownCause::NetTickTimeout => DistInboxNodeDownCause::NetTickTimeout,
-            NodeDownCause::SendNetTickFailed => DistInboxNodeDownCause::SendNetTickFailed,
-            NodeDownCause::BadFrame => DistInboxNodeDownCause::BadFrame,
-        };
+        // `inbox_cause` is the layer-5 cause the caller resolved: the passive
+        // paths ([`nodedown_fanout`]) fold their layer-8 `NodeDownCause`, while
+        // the explicit `disconnect_node/1` path ([`disconnect_and_fanout`])
+        // passes `DistInboxNodeDownCause::Disconnect` directly so the scheduler
+        // reports `nodedown_reason => disconnect` rather than `connection_closed`.
 
         // Push one DistEvent::NodeDown; the scheduler's apply_dist_events arm
         // synthesizes the EXIT signals (links), DOWN signals (local-origin

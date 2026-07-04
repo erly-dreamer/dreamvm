@@ -4997,6 +4997,114 @@ mod tests {
         }
     }
 
+    /// `monitor_nodes` `nodedown_reason` distinguishes a forced
+    /// `erlang:disconnect_node/1` (`disconnect`) from a passive drop
+    /// (`connection_closed`).
+    ///
+    /// OTP's `net_kernel.erl` (`m:net_kernel#nodedown_reasons`) reports
+    /// `disconnect` -- "the connection was disconnected (forced from the current
+    /// node)" -- when the local node calls `erlang:disconnect_node/1`, versus
+    /// `connection_closed` when the peer closes / the socket drops. The
+    /// `DreamNode::disconnect_and_fanout` path carries
+    /// `DistInboxNodeDownCause::Disconnect`; every other nodedown carries
+    /// `ConnectionClosed` / a tick cause. Both still deliver `noconnection` to
+    /// links/monitors -- this `nodedown_reason` info-field is the ONLY observable
+    /// that separates the two. This pins the mapping at the scheduler fan-out
+    /// (the real ProcessTable + real message synthesis, no VM mock).
+    ///
+    /// OTP source: `lib/kernel/src/net_kernel.erl` `disconnect_ctrlr`
+    /// (`exit(Ctrlr, disconnect)`) + `m:net_kernel#nodedown_reasons`.
+    #[test]
+    fn nodedown_reason_disconnect_vs_connection_closed() {
+        use dreamvm_process::{MonitorNodesOpts, NodeTypeOpt, SpawnOpts};
+
+        let atom_table = AtomTable::default();
+        let mut sched = make_scheduler_with_atom_table(atom_table);
+
+        // One subscriber with `#{node_type => all, nodedown_reason => true}` --
+        // the shape that opts into the `nodedown_reason` Info key.
+        let sub = sched.process_table_mut().spawn(SpawnOpts::default());
+        sched
+            .process_table_mut()
+            .get_mut(&sub)
+            .unwrap()
+            .flags
+            .monitor_nodes
+            .push(MonitorNodesOpts {
+                info_map: true,
+                conn_id: false,
+                node_type: NodeTypeOpt::All,
+                reason: true,
+            });
+        sched.process_table_mut().take_pending_wakeups();
+
+        // Fire a FORCED disconnect first, then a PASSIVE drop. A monitor_nodes
+        // subscriber sees every nodedown regardless of node, so the one mailbox
+        // ends with two messages we can contrast directly.
+        sched.apply_dist_events(vec![
+            DistEvent::NodeDown {
+                is_hidden: false,
+                node: "forced@host".to_string(),
+                cause: dreamvm_resources::DistInboxNodeDownCause::Disconnect,
+                link_pairs: vec![],
+                local_monitors: vec![],
+            },
+            DistEvent::NodeDown {
+                is_hidden: false,
+                node: "dropped@host".to_string(),
+                cause: dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed,
+                link_pairs: vec![],
+                local_monitors: vec![],
+            },
+        ]);
+
+        let nodedown_reason_idx = sched.env.atom_table().intern("nodedown_reason").unwrap();
+
+        // Pull the `nodedown_reason` value out of the nth `{nodedown, Node, Info}`
+        // message's flat-map Info.
+        let read_reason = |sched: &Scheduler, pid: &ErlPid, n: usize| -> Term {
+            let proc = sched.process_table().get(pid).unwrap();
+            assert_eq!(
+                proc.inbox.message_len(),
+                2,
+                "subscriber sees both nodedowns"
+            );
+            match proc.inbox.peek_all()[n].view() {
+                ReprView::Tuple(elems) if elems.len() == 3 => {
+                    let pairs: Vec<(Term, Term)> = match elems[2].view() {
+                        ReprView::Map(sm) => sm.iter().cloned().collect(),
+                        ReprView::HamtMap(hm) => {
+                            hm.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        }
+                        other => panic!("nodedown Info must be a MAP; got {other:?}"),
+                    };
+                    pairs
+                        .iter()
+                        .find(|(k, _)| {
+                            matches!(k.view(), ReprView::Atom(idx) if *idx == nodedown_reason_idx)
+                        })
+                        .map(|(_, v)| v.clone())
+                        .expect("Info map must carry the nodedown_reason key")
+                }
+                other => panic!("nodedown must be a 3-tuple; got {other:?}"),
+            }
+        };
+
+        let disconnect_idx = sched.env.atom_table().intern("disconnect").unwrap();
+        let connection_closed_idx = sched.env.atom_table().intern("connection_closed").unwrap();
+
+        let forced = read_reason(&sched, &sub, 0);
+        assert!(
+            matches!(forced.view(), ReprView::Atom(idx) if *idx == disconnect_idx),
+            "a forced erlang:disconnect_node/1 must report nodedown_reason => disconnect; got {forced:?}"
+        );
+        let passive = read_reason(&sched, &sub, 1);
+        assert!(
+            matches!(passive.view(), ReprView::Atom(idx) if *idx == connection_closed_idx),
+            "a passive connection drop must report nodedown_reason => connection_closed; got {passive:?}"
+        );
+    }
+
     /// A SINGLE process holding TWO DISTINCT `monitor_nodes` subscriptions must
     /// receive TWO distinct nodeup messages -- one per subscription -- on a
     /// single nodeup event. This is the case the prior aggregate-counter model

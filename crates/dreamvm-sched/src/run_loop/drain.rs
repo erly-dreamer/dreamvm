@@ -3266,18 +3266,7 @@ impl Scheduler {
                     // ADR 0015 C11: forward the nodedown into the net_kernel
                     // host's mailbox carrying the wire-level cause atom (the same
                     // `nodedown_reason` the emulator subscriber fan-out uses).
-                    let reason = match cause {
-                        dreamvm_resources::DistInboxNodeDownCause::NetTickTimeout => {
-                            "net_tick_timeout"
-                        }
-                        dreamvm_resources::DistInboxNodeDownCause::SendNetTickFailed => {
-                            "send_net_tick_failed"
-                        }
-                        dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed
-                        | dreamvm_resources::DistInboxNodeDownCause::BadFrame => {
-                            "connection_closed"
-                        }
-                    };
+                    let reason = cause.nodedown_reason_atom();
                     forward_node_event_to_net_kernel(
                         &node,
                         false,

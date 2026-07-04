@@ -99,28 +99,57 @@ type ErlPort = Port;
 /// The cause of a remote node going down, at layer-5 resolution.
 ///
 /// Mirrors `dreamvm_distribution::NodeDownCause` (layer 8) without
-/// depending on it. Each variant maps to the same OTP
-/// `nodedown_reason` and local exit-reason atom:
+/// depending on it. Two distinct atoms hang off each variant:
 ///
-/// - `ConnectionClosed` / `SendNetTickFailed` / `BadFrame` ->
-///   `noconnection`
-/// - `NetTickTimeout` -> `net_tick_timeout`
+/// - The **local link/monitor exit reason** ([`exit_reason_atom`]),
+///   delivered as `{'EXIT', Pid, Reason}` / `{'DOWN', ..., Reason}`
+///   to processes linked to / monitoring a pid on the dead peer.
+///   OTP `erts_do_net_exits` uses `net_tick_timeout` for a tick
+///   timeout and `noconnection` for *every other* cause -- including
+///   a forced `disconnect`. This atom does NOT distinguish an
+///   explicit disconnect from a passive drop.
+///
+/// - The **`monitor_nodes` `nodedown_reason` info-field**
+///   ([`nodedown_reason_atom`]), delivered inside `{nodedown, Node,
+///   Info}` to subscribers who asked for it. Here OTP DOES
+///   distinguish: `disconnect` for an operator-forced
+///   `erlang:disconnect_node/1`, `connection_closed` for a passive
+///   drop, `net_tick_timeout` / `send_net_tick_failed` for the tick
+///   causes.
+///
+/// | variant            | exit reason        | nodedown_reason      |
+/// |--------------------|--------------------|----------------------|
+/// | `Disconnect`       | `noconnection`     | `disconnect`         |
+/// | `ConnectionClosed` | `noconnection`     | `connection_closed`  |
+/// | `NetTickTimeout`   | `net_tick_timeout` | `net_tick_timeout`   |
+/// | `SendNetTickFailed`| `noconnection`     | `send_net_tick_failed`|
+/// | `BadFrame`         | `noconnection`     | `connection_closed`  |
 ///
 /// OTP citation: `lib/kernel/src/net_kernel.erl`
-/// `m:net_kernel#nodedown_reasons`; `erts/emulator/beam/dist.c`
-/// `erts_do_net_exits`.
+/// `m:net_kernel#nodedown_reasons` (`disconnect` = "forced from the
+/// current node", `connection_closed` = passive close) and
+/// `disconnect_ctrlr` (`exit(Ctrlr, disconnect)`);
+/// `erts/emulator/beam/dist.c` `erts_do_net_exits`.
+///
+/// [`exit_reason_atom`]: Self::exit_reason_atom
+/// [`nodedown_reason_atom`]: Self::nodedown_reason_atom
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DistInboxNodeDownCause {
+    /// Operator-forced `erlang:disconnect_node/1`. Local exit reason:
+    /// `noconnection`; `nodedown_reason`: `disconnect`.
+    Disconnect,
     /// Peer closed the connection (EOF / reset / undecodable frame).
-    /// Local exit reason: `noconnection`.
+    /// Local exit reason: `noconnection`; `nodedown_reason`:
+    /// `connection_closed`.
     ConnectionClosed,
-    /// No keepalive traffic within `net_ticktime`. Local exit reason:
-    /// `net_tick_timeout`.
+    /// No keepalive traffic within `net_ticktime`. Local exit reason
+    /// and `nodedown_reason`: `net_tick_timeout`.
     NetTickTimeout,
     /// Sending a keepalive tick failed. Local exit reason:
-    /// `noconnection`.
+    /// `noconnection`; `nodedown_reason`: `send_net_tick_failed`.
     SendNetTickFailed,
-    /// erly surfaced a fatal `BadFrame`. Folds to `noconnection`.
+    /// erly surfaced a fatal `BadFrame`. Folds to `noconnection` /
+    /// `connection_closed`.
     BadFrame,
 }
 
@@ -128,11 +157,34 @@ impl DistInboxNodeDownCause {
     /// The local link/monitor exit-reason atom name for this cause.
     ///
     /// Matches OTP `erts_do_net_exits`: `net_tick_timeout` for a tick
-    /// timeout; `noconnection` for every connection-loss cause.
+    /// timeout; `noconnection` for every connection-loss cause,
+    /// including a forced `disconnect` (the reason a linked/monitoring
+    /// process observes never distinguishes disconnect from a passive
+    /// drop -- only the `nodedown_reason` info-field does).
     pub fn exit_reason_atom(self) -> &'static str {
         match self {
             Self::NetTickTimeout => "net_tick_timeout",
-            Self::ConnectionClosed | Self::SendNetTickFailed | Self::BadFrame => "noconnection",
+            Self::Disconnect
+            | Self::ConnectionClosed
+            | Self::SendNetTickFailed
+            | Self::BadFrame => "noconnection",
+        }
+    }
+
+    /// The `monitor_nodes` `nodedown_reason` info-field atom name.
+    ///
+    /// Distinct from [`exit_reason_atom`]: OTP reports `disconnect`
+    /// for an explicit `erlang:disconnect_node/1` but `connection_closed`
+    /// for a passive drop, even though both deliver `noconnection` to
+    /// links/monitors. See `net_kernel.erl` `m:net_kernel#nodedown_reasons`.
+    ///
+    /// [`exit_reason_atom`]: Self::exit_reason_atom
+    pub fn nodedown_reason_atom(self) -> &'static str {
+        match self {
+            Self::Disconnect => "disconnect",
+            Self::NetTickTimeout => "net_tick_timeout",
+            Self::SendNetTickFailed => "send_net_tick_failed",
+            Self::ConnectionClosed | Self::BadFrame => "connection_closed",
         }
     }
 }
@@ -924,6 +976,39 @@ mod tests {
         assert_eq!(
             DistInboxNodeDownCause::BadFrame.exit_reason_atom(),
             "noconnection"
+        );
+        // A forced disconnect still delivers `noconnection` to links/monitors --
+        // the exit reason never distinguishes it from a passive drop.
+        assert_eq!(
+            DistInboxNodeDownCause::Disconnect.exit_reason_atom(),
+            "noconnection"
+        );
+    }
+
+    /// `nodedown_reason_atom` is the subscriber info-field atom, and it is the
+    /// ONLY place a forced `disconnect` splits from a passive `connection_closed`
+    /// (net_kernel.erl `m:net_kernel#nodedown_reasons`).
+    #[test]
+    fn node_down_cause_nodedown_reason_atoms() {
+        assert_eq!(
+            DistInboxNodeDownCause::Disconnect.nodedown_reason_atom(),
+            "disconnect"
+        );
+        assert_eq!(
+            DistInboxNodeDownCause::ConnectionClosed.nodedown_reason_atom(),
+            "connection_closed"
+        );
+        assert_eq!(
+            DistInboxNodeDownCause::BadFrame.nodedown_reason_atom(),
+            "connection_closed"
+        );
+        assert_eq!(
+            DistInboxNodeDownCause::NetTickTimeout.nodedown_reason_atom(),
+            "net_tick_timeout"
+        );
+        assert_eq!(
+            DistInboxNodeDownCause::SendNetTickFailed.nodedown_reason_atom(),
+            "send_net_tick_failed"
         );
     }
 }

@@ -840,16 +840,13 @@ pub(super) fn apply_nodedown_subscriber_messages(
     let Ok(undefined_atom_idx) = atom_table.intern("undefined") else {
         return;
     };
-    // OTP `nodedown_reason` atom: distinct per cause
-    // (net_kernel.erl:583; dist.c). The link/monitor EXIT reason is always
-    // `noconnection` regardless of cause -- only the subscriber-facing
-    // `nodedown_reason` carries the wire-level cause.
-    let reason_name = match cause {
-        dreamvm_resources::DistInboxNodeDownCause::NetTickTimeout => "net_tick_timeout",
-        dreamvm_resources::DistInboxNodeDownCause::SendNetTickFailed => "send_net_tick_failed",
-        dreamvm_resources::DistInboxNodeDownCause::ConnectionClosed
-        | dreamvm_resources::DistInboxNodeDownCause::BadFrame => "connection_closed",
-    };
+    // OTP `nodedown_reason` atom: distinct per cause (net_kernel.erl
+    // `m:net_kernel#nodedown_reasons`; dist.c). The link/monitor EXIT reason
+    // is always `noconnection` regardless of cause -- only this
+    // subscriber-facing `nodedown_reason` carries the wire-level cause, and
+    // it is the ONE place a forced `disconnect` (`erlang:disconnect_node/1`)
+    // is distinguished from a passive `connection_closed` drop.
+    let reason_name = cause.nodedown_reason_atom();
     let Ok(reason_atom_idx) = atom_table.intern(reason_name) else {
         return;
     };

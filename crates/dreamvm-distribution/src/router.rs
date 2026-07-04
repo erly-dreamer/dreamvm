@@ -2522,13 +2522,11 @@ fn deliver_nodedown_subscribers(
     else {
         return;
     };
-    let reason_name = match cause {
-        DistInboxNodeDownCause::NetTickTimeout => "net_tick_timeout",
-        DistInboxNodeDownCause::SendNetTickFailed => "send_net_tick_failed",
-        DistInboxNodeDownCause::ConnectionClosed | DistInboxNodeDownCause::BadFrame => {
-            "connection_closed"
-        }
-    };
+    // Subscriber-facing `nodedown_reason`: `disconnect` for a forced
+    // `erlang:disconnect_node/1`, `connection_closed` for a passive drop.
+    // Centralized on the cause so this router path and the scheduler apply
+    // path (dreamvm-sched helpers) stay in lockstep.
+    let reason_name = cause.nodedown_reason_atom();
     let Ok(reason_atom_idx) = atom_table.intern(reason_name) else {
         return;
     };
