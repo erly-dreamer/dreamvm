@@ -92,26 +92,31 @@ fn alloc_pressure_probe_builds_full_list() {
     );
 }
 
-/// A GC fires while the list is being built: `minor_gcs_after > minor_gcs_before`.
+/// GC cadence over the 20000-cell build byte-matches OTP 29.0.1: `{0, 0, 20000}`.
 ///
-/// Building a 20000-cell list spans many scheduler slots, each ending in a
-/// slot-boundary collection, so the per-process minor_gcs counter advances. This
-/// guards that GC runs (and accounts) during heavy allocation and that the
-/// counter stays coherent (monotone, modulo a major-GC reset to zero) through
-/// the alloc-pressure path. It is a composition guard, not the trigger proof
-/// (see the module docs and `dreamvm-gc/tests/alloc_pressure_trigger.rs`).
+/// Probed live (`erlc alloc_pressure_probe && erl -eval alloc_pressure_probe:run()`
+/// on the mise-pinned OTP 29.0.1): the accumulating all-live list escalates the
+/// young generation to a MAJOR collection (fullsweep), which resets the
+/// per-process `minor_gcs` counter, so OTP reports `minor_gcs_before = 0`,
+/// `minor_gcs_after = 0`. DREAM matches this exactly once the collector discards
+/// the old heap on fullsweep like OTP (`gc_major_discards_old_heap_like_otp`).
+/// The PRE-discard collector spuriously kept survivors in a fresh old gen and
+/// accumulated minors (`minor_gcs_after > 0`) -- a real GC-cadence divergence this
+/// oracle now guards against. The load-bearing young-soft-cap trigger proof lives
+/// in `dreamvm-gc/tests/alloc_pressure_trigger.rs`; the live-list-survival guard
+/// is `alloc_pressure_probe_builds_full_list`.
 #[test]
-fn alloc_pressure_fires_gc_during_build() {
-    let (before, after, _) = run_alloc_pressure_probe();
-    assert!(
-        after >= before,
-        "minor_gcs must not decrease across the build ({after} < {before}); \
-         the counter resets to 0 only on a major GC, never decrements otherwise"
+fn alloc_pressure_gc_cadence_matches_otp() {
+    let (before, after, len) = run_alloc_pressure_probe();
+    assert_eq!(
+        len, 20000,
+        "the full live list must survive the mid-build collections"
     );
-    assert!(
-        after > 0,
-        "building a 20000-cell list must drive at least one minor collection \
-         (minor_gcs_after = {after}); a zero count means GC never ran during \
-         heavy allocation"
+    assert_eq!(
+        (before, after),
+        (0, 0),
+        "OTP 29.0.1 reports {{0, 0, 20000}} for this build (a major GC resets \
+         minor_gcs); DREAM must match post old-heap-discard (was divergent: \
+         before={before}, after={after})"
     );
 }
