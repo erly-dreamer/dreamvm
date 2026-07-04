@@ -5240,11 +5240,7 @@ fn configure_vm_flags(
     // a locale probe (utf8 on a UTF-8 locale, else latin1). DREAM installs the
     // concrete value for `+fnl`/`+fnu` and leaves the override unset for `+fna`
     // and the no-flag case, so the BIF's locale probe runs -- byte-identical to
-    // OTP's `ERL_FILENAME_UNKNOWN` auto path. The `w|i|e` warning-mode suffix
-    // is now parsed and carried as `VmFlags::filename_warning_mode`
-    // (`dreamvm_config::FilenameWarningMode`); honoring it end-to-end (the
-    // wrongly-coded-name channel in `list_dir` rendering) is a deferred
-    // sub-chunk spanning this crate + `dreamvm-bif-file` + erly `fs_ops`.
+    // OTP's `ERL_FILENAME_UNKNOWN` auto path.
     match vm_flags.filename_encoding {
         Some(dreamvm_config::FilenameEncoding::Latin1) => {
             dreamvm_bif_file::set_native_name_encoding(Some(
@@ -5263,6 +5259,36 @@ fn configure_vm_flags(
             // locale probe, OTP's ERL_FILENAME_UNKNOWN auto resolution.
             dreamvm_bif_file::set_native_name_encoding(None);
             tracing::info!("+fna: filename encoding auto (locale-detected)");
+        }
+        None => {}
+    }
+
+    // The `w|i|e` warning-mode suffix on `+fnu`/`+fna` governs how a filename
+    // that cannot be decoded under the active encoding is surfaced by
+    // `file:list_dir/1`: `w`/`i` skip the entry (the OTP default), `e` fails the
+    // whole call with `{error, {no_translation, RawName}}`. OTP bakes it into an
+    // ERTS static at boot (`erl_init.c` `warning_type`); DREAM installs it into
+    // `dreamvm-bif-file`, where `list_dir` rendering reads it. `+fnl` and the
+    // no-flag case carry no mode (None) -> the warn-and-skip default is
+    // unchanged.
+    match vm_flags.filename_warning_mode {
+        Some(dreamvm_config::FilenameWarningMode::Warning) => {
+            dreamvm_bif_file::set_filename_warning_mode(Some(
+                dreamvm_bif_file::FilenameWarningMode::Warning,
+            ));
+            tracing::info!("+fn.w: filename warning mode set to warning (skip)");
+        }
+        Some(dreamvm_config::FilenameWarningMode::Ignore) => {
+            dreamvm_bif_file::set_filename_warning_mode(Some(
+                dreamvm_bif_file::FilenameWarningMode::Ignore,
+            ));
+            tracing::info!("+fn.i: filename warning mode set to ignore (silent skip)");
+        }
+        Some(dreamvm_config::FilenameWarningMode::Error) => {
+            dreamvm_bif_file::set_filename_warning_mode(Some(
+                dreamvm_bif_file::FilenameWarningMode::Error,
+            ));
+            tracing::info!("+fn.e: filename warning mode set to error (no_translation)");
         }
         None => {}
     }

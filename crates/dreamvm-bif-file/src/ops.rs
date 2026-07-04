@@ -56,8 +56,8 @@ use crate::handles;
 use crate::iolist::flatten_iolist;
 use crate::path::extract_path;
 use crate::reply::{
-    InvalidName, error_atom, error_named_reason, error_posix, ok_atom, ok_binary, ok_charlist,
-    ok_dir_names, ok_file_info,
+    InvalidName, error_atom, error_named_reason, error_posix, list_dir_invalid_name, ok_atom,
+    ok_binary, ok_charlist, ok_dir_names, ok_file_info,
 };
 
 // Reduction costs are inlined into the #[bif(..., cost = N)] attributes and
@@ -275,16 +275,19 @@ pub(crate) fn time_opt_from_opts(opts: &Term) -> Result<TimeOpt, Exception> {
 /// (`SkipInvalid=true`). `fs_ops::list_dir` returns the raw bytes of every
 /// entry; [`ok_dir_names`] renders each through the boot-installed filename
 /// encoding (`file:native_name_encoding/0`): under `+fnu` a valid-UTF-8 name is
-/// a code-point charlist and an undecodable name is dropped ([`InvalidName::Skip`],
-/// the `+fnuw`/`+fnui` default); under `+fnl` every name is a per-byte latin-1
-/// charlist. Differential-verified against OTP 29.0.1.
+/// a code-point charlist and an undecodable name is handled per the
+/// `+fn{u,a}{w,i,e}` warning mode -- dropped under `+fnuw`/`+fnui`/default
+/// ([`InvalidName::Skip`]) or the whole call failed with
+/// `{error, {no_translation, RawName}}` under `+fnue`
+/// ([`list_dir_invalid_name`] -> [`InvalidName::Error`]); under `+fnl` every
+/// name is a per-byte latin-1 charlist. Differential-verified against OTP 29.0.1.
 #[dreamvm_bif_macro::bif(module = "prim_file", name = "list_dir", arity = 1, cost = 5)]
 pub fn bif_prim_file_list_dir_1(dirname: Term) -> Result<Term, Exception> {
     let Ok(path) = extract_path(&dirname) else {
         return Ok(error_named_reason("badarg"));
     };
     match fs_ops::list_dir(&path) {
-        Ok(names) => Ok(ok_dir_names(names, InvalidName::Skip)),
+        Ok(names) => Ok(ok_dir_names(names, list_dir_invalid_name())),
         Err(p) => Ok(error_posix(p)),
     }
 }

@@ -98,7 +98,9 @@ mod sync_datasync;
 mod trap;
 
 pub use dispatch::{BIF_REGISTRY, BifEntry};
-pub use encoding::{NativeNameEncoding, set_native_name_encoding};
+pub use encoding::{
+    FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode, set_native_name_encoding,
+};
 
 /// Extract a signed file offset (i64) from a `Location`/`Offset` argument,
 /// accepting both the immediate small-int and the boxed-bignum representations.

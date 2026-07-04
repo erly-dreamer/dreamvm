@@ -52,6 +52,7 @@ atom_const!(atom_read, "read");
 atom_const!(atom_write, "write");
 atom_const!(atom_read_write, "read_write");
 atom_const!(atom_none, "none");
+atom_const!(atom_no_translation, "no_translation");
 
 #[inline]
 fn term_atom(a: Atom) -> Term {
@@ -92,15 +93,33 @@ pub(crate) fn ok_atom() -> Term {
 /// through `prim_file:list_dir_convert/3` (`prim_file.erl`).
 #[derive(Clone, Copy)]
 pub(crate) enum InvalidName {
-    /// `list_dir` (`SkipInvalid=true`): drop the entry. Mirrors the default
-    /// `+fnu`/`+fnuw` (warning-log then skip) and `+fnui` (silent skip)
-    /// behaviour. The `+fnue` variant, where the whole call fails with
-    /// `{error, {no_translation, RawName}}`, needs the warning-mode plumbed
-    /// into this crate; see `ok_dir_names` docs.
+    /// `list_dir` (`SkipInvalid=true`) under `+fnuw`/`+fnui` (or no flag): drop
+    /// the entry. Mirrors the default `+fnuw` (warning-log then skip) and
+    /// `+fnui` (silent skip) behaviour.
     Skip,
+    /// `list_dir` (`SkipInvalid=true`) under `+fnue`: fail the whole call with
+    /// `{error, {no_translation, RawName}}` (RawName = the raw bytes as a
+    /// `binary()`) on the first undecodable entry, matching the `{error, _}`
+    /// catch-all arm of `prim_file:list_dir_convert/3` (`prim_file.erl`).
+    Error,
     /// `list_dir_all` (`SkipInvalid=false`): keep the raw bytes as a
-    /// `binary()`. Independent of the warning mode.
+    /// `binary()`. Independent of the warning mode -- the `SkipInvalid =:=
+    /// false` clause matches before the warning-mode arms in OTP.
     KeepAsBinary,
+}
+
+/// Select the `list_dir` (`SkipInvalid=true`) undecodable-entry treatment from
+/// the boot-installed `+fn{u,a}{w,i,e}` warning mode.
+///
+/// `+fnue` -> [`InvalidName::Error`] (fail the call); `+fnuw`/`+fnui`/default
+/// -> [`InvalidName::Skip`]. `list_dir_all` never calls this -- it always keeps
+/// the raw binary regardless of the mode.
+pub(crate) fn list_dir_invalid_name() -> InvalidName {
+    match crate::encoding::resolve_filename_warning_mode() {
+        crate::encoding::FilenameWarningMode::Error => InvalidName::Error,
+        crate::encoding::FilenameWarningMode::Warning
+        | crate::encoding::FilenameWarningMode::Ignore => InvalidName::Skip,
+    }
 }
 
 /// `{ok, [Charlist | Binary]}` for `list_dir` / `list_dir_all`, honouring the
@@ -122,11 +141,13 @@ pub(crate) enum InvalidName {
 /// Differential-verified against OTP 29.0.1 (`+fnu`/`+fnl`/`+fna` over a dir
 /// holding a `0xFF`-byte name); see `tests/prim_file_list_dir_encoding.rs`.
 ///
-/// Warning-mode gap: OTP's `+fnue` makes `list_dir` fail the whole call with
-/// `{error, {no_translation, RawName}}` instead of skipping. DREAM parses and
-/// carries `VmFlags::filename_warning_mode` but does not yet plumb it into this
-/// crate, so `Skip` always takes the default (`+fnuw`/`+fnui`) path. Closing
-/// that spans `dreamvm-cli` (install the mode) + this crate.
+/// Warning mode: under `+fnue` ([`InvalidName::Error`]) the first undecodable
+/// entry aborts the whole listing with `{error, {no_translation, RawName}}`
+/// (the `{error, _}` catch-all of `list_dir_convert/3`); `+fnuw`/`+fnui`/no-flag
+/// ([`InvalidName::Skip`]) skip. `list_dir_all` ([`InvalidName::KeepAsBinary`])
+/// keeps the raw binary regardless of the mode. The boot path selects the
+/// `list_dir` variant via [`list_dir_invalid_name`] from
+/// `VmFlags::filename_warning_mode` installed by `dreamvm-cli`.
 pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
     let encoding = crate::encoding::resolve_native_name_encoding();
     let mut items: Vec<Term> = Vec::with_capacity(names.len());
@@ -136,10 +157,25 @@ pub(crate) fn ok_dir_names(names: Vec<Vec<u8>>, invalid: InvalidName) -> Term {
             None => match invalid {
                 InvalidName::Skip => {}
                 InvalidName::KeepAsBinary => items.push(Term::binary(name)),
+                // `+fnue`: fail the whole call on the first undecodable name.
+                InvalidName::Error => return error_no_translation(name),
             },
         }
     }
     Term::tuple(vec![term_atom(atom_ok()), proper_list(items)])
+}
+
+/// `{error, {no_translation, RawName}}` -- the `+fnue` `list_dir` failure for a
+/// filename that cannot be decoded in the active encoding. `RawName` is the raw
+/// filesystem bytes as a `binary()`, matching the `{error, _}` catch-all arm of
+/// `prim_file:list_dir_convert/3` (`prim_file.erl`), where `RawName` is the
+/// binary the `list_dir_nif` returned.
+fn error_no_translation(raw_name: Vec<u8>) -> Term {
+    let inner = Term::tuple(vec![
+        term_atom(atom_no_translation()),
+        Term::binary(raw_name),
+    ]);
+    Term::tuple(vec![term_atom(atom_error()), inner])
 }
 
 /// Decode a raw filesystem name into a charlist `Term` per the active encoding,

@@ -26,7 +26,10 @@
 
 use std::os::unix::ffi::OsStrExt;
 
-use dreamvm_bif_file::{BIF_REGISTRY, BifEntry, NativeNameEncoding, set_native_name_encoding};
+use dreamvm_bif_file::{
+    BIF_REGISTRY, BifEntry, FilenameWarningMode, NativeNameEncoding, set_filename_warning_mode,
+    set_native_name_encoding,
+};
 use dreamvm_error::NativeOutcome;
 use dreamvm_term::{ReprView, Term};
 use tempfile::TempDir;
@@ -104,6 +107,37 @@ fn chars(s: &str) -> Entry {
     Entry::Chars(s.chars().map(|c| c as i64).collect())
 }
 
+/// Drive `prim_file:list_dir/1` over `dir` expecting the `+fnue` failure
+/// `{error, {no_translation, RawName}}`; return `RawName`'s raw bytes.
+fn list_dir_no_translation(dir: &TempDir) -> Vec<u8> {
+    let arg = Term::binary(dir.path().as_os_str().as_bytes().to_vec());
+    let reply = expect_term((lookup("prim_file", "list_dir", 1).func)(&[arg]));
+
+    let ReprView::Tuple(outer) = reply.view() else {
+        panic!("list_dir: expected a 2-tuple, got {reply:?}");
+    };
+    assert_eq!(
+        outer[0],
+        Term::atom(erly_symbols::Atom::from_utf8(b"error").unwrap()),
+        "+fnue list_dir must return an {{error, _}} tuple",
+    );
+    let ReprView::Tuple(inner) = outer[1].view() else {
+        panic!(
+            "+fnue list_dir: reason must be a 2-tuple, got {:?}",
+            outer[1]
+        );
+    };
+    assert_eq!(
+        inner[0],
+        Term::atom(erly_symbols::Atom::from_utf8(b"no_translation").unwrap()),
+        "+fnue reason tag must be no_translation",
+    );
+    let ReprView::Binary(bytes) = inner[1].view() else {
+        panic!("+fnue RawName must be a binary(), got {:?}", inner[1]);
+    };
+    bytes.to_vec()
+}
+
 /// Stage a directory holding three entries: an ASCII name, a valid-UTF-8 name
 /// (`utf8_é`, bytes `0xC3 0xA9`), and an invalid-UTF-8 name carrying a lone
 /// `0xFF` byte.
@@ -171,6 +205,34 @@ fn list_dir_honours_the_filename_encoding_for_undecodable_names() {
         "+fnl list_dir_all matches list_dir (all per-byte charlists)",
     );
 
-    // Restore the process-global default for any sibling test ordering.
+    // ---- warning mode (+fn{u}{w,i,e}) under utf8 -----------------------
+    // The +fnue error path only fires where a name is undecodable, so it is a
+    // utf8-encoding concern (latin-1 decodes every byte). Back to utf8.
+    set_native_name_encoding(Some(NativeNameEncoding::Utf8));
+
+    // +fnue: the 0xFF name is undecodable, so list_dir fails the WHOLE call with
+    // {error, {no_translation, <<"bad_\xff_name">>}} instead of skipping. OTP
+    // 29.0.1 `prim_file:list_dir_convert/3` `{error, _}` catch-all arm.
+    set_filename_warning_mode(Some(FilenameWarningMode::Error));
+    assert_eq!(
+        list_dir_no_translation(&dir),
+        b"bad_\xff_name".to_vec(),
+        "+fnue list_dir must fail with {{error, {{no_translation, RawName}}}}",
+    );
+
+    // +fnuw (warning) and +fnui (ignore) keep the default skip RETURN -- the bad
+    // name is dropped, the valid names decode. Identical to the no-flag default
+    // asserted above, proving w/i are unchanged by this work.
+    for mode in [FilenameWarningMode::Warning, FilenameWarningMode::Ignore] {
+        set_filename_warning_mode(Some(mode));
+        assert_eq!(
+            list_entries("list_dir", &dir),
+            vec![chars("ascii.txt"), chars("utf8_é")],
+            "+fn{mode:?} list_dir must skip the 0xFF name (default behaviour)",
+        );
+    }
+
+    // Restore the process-global defaults for any sibling test ordering.
+    set_filename_warning_mode(None);
     set_native_name_encoding(None);
 }
