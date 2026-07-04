@@ -937,11 +937,20 @@ with the crate (ADR 0005).
   cannot produce for NIF resources. Documented as a known deviation.
 - **OpenSSL backend.** `ring` + RustCrypto covers the v0.6 target.
 - **`public_key:pem_entry_decode/2` for legacy-cipher encrypted PEM.** The
-  PBES2 AES-128-CBC and AES-256-CBC paths are now implemented and
-  differential-tested against OTP 29.0.1. Still deferred (honest `notsup`):
-  AES-192-CBC, PBES1, and DES-EDE3-CBC. Engineering reason: no v0.6 consumer
-  provisions keys under the legacy ciphers; modern openssl/PKCS#8 defaults to
-  AES-256-CBC, AES-128-CBC is the other common choice, and both are covered.
+  PBES2 **AES-128-CBC, AES-192-CBC, AES-256-CBC, and DES-EDE3-CBC** paths are
+  implemented and differential-tested against OTP 29.0.1 (`enc_oid_to_cipher`
+  resolves all four; `pbes2_decrypt_from_params` dispatches AES-CBC (16-byte
+  block, `cbc_decrypt`) vs DES-EDE3-CBC (8-byte block,
+  `cipher::des_ede3_cbc_decrypt`) on the encryption-scheme OID). AES-192 rides
+  the existing 24-byte-key AES-CBC path; DES-EDE3-CBC recovers the byte-identical
+  inner key OTP recovers (`tests/legacy_pkcs8_decrypt.rs`, differential anchor =
+  a single RSA modulus both schemes and OTP 29.0.1 agree on). **Still deferred
+  (honest `notsup`): legacy PBES1** (`pbeWithMD5AndDES-CBC` /
+  `pbeWithSHA1AndRC2-CBC`, RFC 8018 §6.1). Engineering reason: PBES1 uses the
+  obsolete PBKDF1 (not PBKDF2) 8-byte-salt KDF over MD5/SHA-1 producing a
+  combined key+IV -- a distinct derive path from the PBES2 code here; no consumer
+  provisions keys under it (modern openssl/PKCS#8 defaults to PBES2), and every
+  PBES2 cipher OTP drives is now covered. Promote when a consumer requires PBES1.
 - **`public_key:der_decode/2` for PKCS#7/OCSP types.** Engineering reason:
   no acceptance consumer; TLS cert chain validation runs in rustls.
   (`PrivateKeyInfo`/PKCS#8 is now implemented: RSA and EC unwrap to their
@@ -1266,11 +1275,11 @@ Shapes match OTP's ASN.1-generated records:
   Deferred). The earlier wording implied DREAM diverged from OTP on plain
   `der_decode`; it does not.
 - **Encrypted PEM entries.** PBES2-encrypted PKCS#8 entries are implemented for
-  AES-128-CBC and AES-256-CBC (PBKDF2-HMAC). `pem_entry_decode/2` with the
-  correct password decrypts to the inner RSA/EC key record, byte-for-byte
-  matching OTP 29.0.1; a wrong password fails the PKCS#7 unpad and errors (no
-  silent garbage). AES-192-CBC and legacy PBES1/DES-EDE3 raise honest `notsup`
-  until a consumer drives them.
+  AES-128-CBC, AES-192-CBC, AES-256-CBC, and DES-EDE3-CBC (PBKDF2-HMAC).
+  `pem_entry_decode/2` with the correct password decrypts to the inner RSA/EC
+  key record, byte-for-byte matching OTP 29.0.1; a wrong password fails the
+  PKCS#7 unpad and errors (no silent garbage). Only legacy **PBES1** (PBKDF1)
+  raises honest `notsup` until a consumer drives it.
 - **PKCS#7 / OCSP / CRL.** Not in v0.6 scope. Engineering reason: no acceptance
   test consumer; TLS cert verification runs in rustls.
   (PKCS#8 `PrivateKeyInfo` is now implemented; RSA and EC keys unwrap to their

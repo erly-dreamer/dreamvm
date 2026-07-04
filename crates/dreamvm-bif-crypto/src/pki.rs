@@ -37,10 +37,11 @@
 //!   two encrypted-PEM forms: the legacy OpenSSL "DEK-Info" form
 //!   (`Proc-Type: 4,ENCRYPTED` / `DEK-Info: AES-{128,256}-CBC,<HexSalt>`,
 //!   EVP_BytesToKey/MD5 KDF), and the PBES2 PKCS#8 `EncryptedPrivateKeyInfo`
-//!   form (RFC 8018; AES-{128,256}-CBC + PBKDF2-HMAC-SHA{1,224,256,384,512},
-//!   byte-exact EPKI DER with OTP, over a `'PrivateKeyInfo'` DER entity). The
-//!   legacy PBES1 envelope-build form is scoped out on the encode side (RC2/DES,
-//!   obsolete). Decode-side PBES2 is supported via `pem_entry_decode/2`.
+//!   form (RFC 8018; encode: AES-{128,256}-CBC + PBKDF2-HMAC-SHA{1,224,256,384,
+//!   512}, byte-exact EPKI DER with OTP, over a `'PrivateKeyInfo'` DER entity).
+//!   Decode-side PBES2 (`pem_entry_decode/2`) additionally covers AES-192-CBC
+//!   and DES-EDE3-CBC. The legacy PBES1 (PBKDF1) envelope is scoped out both
+//!   directions (obsolete; honest `notsup`).
 //!   OTP reference: `lib/public_key/src/public_key.erl:der_encode/2`,
 //!   `pem_entry_encode/2,3`, `pem_encode/1`, `lib/public_key/src/pubkey_pem.erl`,
 //!   `lib/public_key/src/pubkey_pbe.erl`.
@@ -968,10 +969,10 @@ fn prf_oid_to_algo(oid: &[u8]) -> Option<String> {
 
 /// Map an encryption-scheme OID to `(cipher_name_str, key_len_bytes)`.
 ///
-/// Implemented: AES-128-CBC, AES-256-CBC.
-/// Honest-error for DES-EDE3-CBC and AES-192-CBC (not implemented).
-/// The cipher name string matches OTP's `lib/public_key/src/pubkey_pbe.erl`
-/// (see `decode/4` match arms).
+/// Implemented: AES-128-CBC, AES-192-CBC, AES-256-CBC, DES-EDE3-CBC. The cipher
+/// name string matches OTP's `lib/public_key/src/pubkey_pbe.erl` (see `decode/4`
+/// match arms). The caller (`pbes2_decrypt_from_params`) dispatches the actual
+/// block cipher on the OID -- AES (16-byte IV/block) vs DES-EDE3 (8-byte).
 ///
 /// OTP cipher OID table:
 ///   id-aes128-CBC = 2.16.840.1.101.3.4.1.2  -> bytes 0x60 0x86 0x48 0x01 0x65 0x03 0x04 0x01 0x02
@@ -984,24 +985,25 @@ fn enc_oid_to_cipher(oid: &[u8]) -> Result<(&'static str, usize), ()> {
     if oid.starts_with(aes_prefix) && oid.len() == aes_prefix.len() + 1 {
         return match oid[aes_prefix.len()] {
             0x02 => Ok(("AES-128-CBC", 16)),
-            0x16 => {
-                // AES-192-CBC is not implemented.  An honest notsup is better
-                // than silently producing garbage plaintext.
-                // Follow-up: add AES-192-CBC support (straightforward; just
-                // needs a 24-byte key path through cbc_decrypt).
-                Err(())
-            }
+            0x16 => Ok(("AES-192-CBC", 24)),
             0x2a => Ok(("AES-256-CBC", 32)),
             _ => Err(()),
         };
     }
-    // DES-EDE3-CBC: 1.2.840.113549.3.7 = 0x2a 0x86 0x48 0x86 0xf7 0x0d 0x03 0x07
-    // Not implemented in this release (requires DES crate; not a web-PKI
-    // priority).  Honest notsup.
+    // DES-EDE3-CBC: 1.2.840.113549.3.7 = 0x2a 0x86 0x48 0x86 0xf7 0x0d 0x03 0x07.
+    // 24-byte 3-key derived key, 8-byte IV/block (dispatched in
+    // pbes2_decrypt_from_params). `openssl pkcs8 -v2 des-ede3-cbc` and OTP 29's
+    // pem_entry_decode both drive this legacy scheme.
     if oid == [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07] {
-        return Err(());
+        return Ok(("DES-EDE3-CBC", 24));
     }
     Err(())
+}
+
+/// True if the encryption-scheme OID is DES-EDE3-CBC (8-byte IV/block), as
+/// opposed to an AES-CBC scheme (16-byte).
+fn enc_oid_is_des_ede3(oid: &[u8]) -> bool {
+    oid == [0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x03, 0x07]
 }
 
 // ---------------------------------------------------------------------------
@@ -1038,18 +1040,28 @@ fn pbes2_decrypt_from_params(
         enc_params.key_len,
     )?;
 
-    // Decrypt with AES-CBC (block-aligned; remove PKCS#7 padding after).
-    // OTP: lib/public_key/src/pubkey_pbe.erl:decode/4 AES-256-CBC arm.
-    if enc_params.iv.len() != 16 {
+    // Decrypt with the encryption scheme's block cipher (block-aligned; remove
+    // PKCS#7 padding after). DES-EDE3-CBC is an 8-byte block/IV; the AES-CBC
+    // schemes are 16-byte. OTP: lib/public_key/src/pubkey_pbe.erl:decode/4.
+    let block = if enc_oid_is_des_ede3(&enc_params.enc_oid) {
+        8
+    } else {
+        16
+    };
+    if enc_params.iv.len() != block {
         return Err(bad());
     }
-    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(16) {
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(block) {
         return Err(bad());
     }
-    let mut iv_arr = [0u8; 16];
-    iv_arr.copy_from_slice(&enc_params.iv);
-
-    let mut decrypted = crate::cipher::cbc_decrypt(&key, &mut iv_arr, ciphertext)?;
+    let mut decrypted = if block == 8 {
+        // DES-EDE3-CBC: 24-byte 3-key, 8-byte IV.
+        crate::cipher::des_ede3_cbc_decrypt(&key, &enc_params.iv, ciphertext)?
+    } else {
+        let mut iv_arr = [0u8; 16];
+        iv_arr.copy_from_slice(&enc_params.iv);
+        crate::cipher::cbc_decrypt(&key, &mut iv_arr, ciphertext)?
+    };
 
     // Remove PKCS#7 padding.
     // OTP: lib/public_key/src/pubkey_pbe.erl:pbe_unpad/1 (implicit in

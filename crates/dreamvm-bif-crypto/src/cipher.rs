@@ -2292,6 +2292,25 @@ pub(crate) fn cbc_decrypt(
     Ok(out)
 }
 
+/// DES-EDE3-CBC decrypt (24-byte 3-key, 8-byte IV, 8-byte block, no padding).
+///
+/// Backs the PBES2 `des-EDE3-CBC` PKCS#8 encryption scheme
+/// (`pki.rs::pbes2_decrypt_from_params`): `openssl pkcs8 -v2 des-ede3-cbc` and
+/// OTP 29's `pem_entry_decode` both drive it. Reuses the generic 8-byte CBC loop.
+pub(crate) fn des_ede3_cbc_decrypt(
+    key: &[u8],
+    iv: &[u8],
+    data: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    use des::cipher::KeyInit;
+    if key.len() != 24 || iv.len() != 8 {
+        return Err(legacy_badarg());
+    }
+    let cipher = des::TdesEde3::new_from_slice(key).map_err(|_| legacy_badarg())?;
+    let mut iv_vec = iv.to_vec();
+    Ok(blk_cbc(&cipher, 8, &mut iv_vec, data, false))
+}
+
 fn cbc_dec_with<C: BlockDecrypt + KeyInit>(
     key: &[u8],
     iv: &mut [u8; 16],
