@@ -505,18 +505,51 @@ over speed). Pinned by `dreamvm-jit-cranelift/tests/equivalence.rs`
 GC-survival case), in BOTH the default and `unsafe-arena` (moving-collector) GC
 configs.
 
-**Deferred (documented, non-blocking; the fixture does not exercise these):**
+**Cross-MODULE external records (v0.7, LANDED).** An external `{Module, Name}`
+id whose `Module` is a DIFFERENT loaded module now resolves against that
+module's `RecordDef`s via the loaded-module table (`Dispatcher::resolve_loaded_module`,
+reading `process.module_table` / the on-slot `ProcessBifCtx`). `put_record`
+creation fills the foreign definition's defaults (e.g. a `z=100` field unset by
+the caller), requires the record be exported (else `{badrecord, {M, N}}`), and
+raises `{badfield, {{M, N}, F}}` against the foreign field set -- mirroring OTP
+`erl_create_native_record` -> `erts_record_find_entry` (the global (module, name)
+record registry keyed by the active code index; a module absent from the table
+is `badrecord`, exactly OTP's NULL-entry path). Field reads / matches / updates
+already worked cross-module (the instance is self-describing). Validated by
+`crates/dreamvm-interp/tests/native_records_cross_module.rs` over a real
+2-module fixture (`xrec_defs` defines + exports; `xrec_user` uses via
+`#xrec_defs:vec{}`), byte-matching OTP 29.0.1.
 
-- **Cross-MODULE external records.** An external `{Module, Name}` id whose
-  `Module` is NOT the executing module is not yet resolved against the other
-  module's `RecordDef`s (a code-server cross-reference). The common same-module
-  external form (`#?MODULE:Name{}`, the compiler's shape for an exported record)
-  works. A foreign-module external create raises `badrecord`.
-- **`term_to_binary` (`RECORD_EXT`).** OTP encodes native records with the
-  `RECORD_EXT` tag; DREAM's ETF encoder returns an honest `UnsupportedTermShape`
-  rather than wrong bytes (`dreamvm-etf`).
-- **`phash2` of a record** is deterministic and `Hash`/`Eq`-consistent within
-  DREAM but not OTP-wire-faithful (OTP folds in the definition's `phash2`).
+**`term_to_binary` / `binary_to_term` (`RECORD_EXT`, tag 67; v0.7, LANDED).**
+A native record now encodes to the OTP `RECORD_EXT` wire form and decodes back,
+via `dreamvm-etf` (`conv.rs`: `ReprView::NativeRecord` -> `EtfTerm::NativeRecord`
+and the reverse). `erly-etf`'s `write_native_record` / `decode_native_record`
+carry the wire layout: tag, `u32` field count, `is_exported` byte, module atom,
+name atom, field-name atoms in DEFINITION order, then the values in the same
+order (`external.c` `enc_term` RECORD_DEF arm; the decode is self-describing and
+needs no loaded definition -- `external.c:5236`). Byte-for-byte pinned against
+OTP 29.0.1 in `native_records_cross_module.rs` (`to_bin` -> exact 38-byte
+`RECORD_EXT`) plus a `dreamvm-etf` conv round-trip unit test. NOTE: `binary_to_term/1`
+is a process BIF, so the cross-module fixture drives the decode through the
+scheduler path (`run_scheduled`), not the single-process `Vm::call`.
+
+**`phash2` of a record (v0.7, LANDED to the portable limit).** DREAM now folds
+the record DEFINITION's `make_hash2` (`make_hash2` of the synthetic
+`{module, name, is_exported, keys...}` tuple, keys in definition order) into the
+instance hash via `UINT32_HASH_2(field_count, def_hash, HCONST_23)`, then hashes
+the field values -- matching `erl_term_hashing.c`'s `RECORD_SUBTAG` arm. This is
+OTP-wire-faithful for the PORTABLE record shapes: empty records and single-field
+records byte-match OTP 29.0.1 (pinned in
+`dreamvm-bif-erlang/tests/phash2_oracle.rs`). CAVEAT, verified against OTP
+source: a record with TWO OR MORE fields is NOT a portable `phash2` value even
+in OTP -- the instance stores its values in atom-TABLE-INDEX order
+(`erts_cmp_flatmap_keys` returns `key_a - key_b` for two atoms, `erl_utils.h`),
+which depends on runtime atom-interning order and drifts between VMs (reproduced
+directly: a 500-atom perturbation flips `phash2(#r{a,m,z})`). DREAM instead
+hashes multi-field values in a stable atom-NAME-sorted order, so DREAM's record
+`phash2` is DETERMINISTIC where OTP's is not, and coincides with OTP whenever a
+clean boot's index order equals name order. (A candidate upstream OTP issue: a
+"portable" hash whose value depends on atom-table history.)
 
 ## v0.6 -- dynamic-apply interp intercepts
 

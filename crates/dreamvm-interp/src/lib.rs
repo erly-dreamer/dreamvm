@@ -18998,32 +18998,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<Term, InterpError> {
         let id_term = eval_operand(id, self.process)?;
 
-        // Resolve (record_module, record_name, &RecordDef). A local atom id
+        // Resolve (record_module, record_name, is_external). A local atom id
         // names a record in the executing module; a `{Module, Name}` tuple id
         // is external (must resolve AND be exported).
-        let (rec_module, rec_name, def_module_records, is_external) = match id_term.view() {
-            ReprView::Atom(name) => (module.name.clone(), name.clone(), &module.records, false),
+        let (rec_module, rec_name, is_external) = match id_term.view() {
+            ReprView::Atom(name) => (module.name.clone(), name.clone(), false),
             _ => match id_term.as_tuple() {
                 Some(pair) if pair.len() == 2 => {
-                    let m = pair[0].as_atom().cloned();
-                    let n = pair[1].as_atom().cloned();
-                    match (m, n) {
-                        (Some(m), Some(n)) => {
-                            // Cross-module external records require the defining
-                            // module be resolvable. DREAM handles the common
-                            // same-module external id here; a genuinely foreign
-                            // module's records are not yet cross-referenced (see
-                            // the scope note in docs/crates/dreamvm-interp.md).
-                            if m == module.name {
-                                (m, n, &module.records, true)
-                            } else {
-                                return Err(InterpError::Exception(
-                                    dreamvm_error::Exception::badrecord_no_interner(
-                                        id_term.clone(),
-                                    ),
-                                ));
-                            }
-                        }
+                    match (pair[0].as_atom().cloned(), pair[1].as_atom().cloned()) {
+                        (Some(m), Some(n)) => (m, n, true),
                         _ => {
                             return Err(InterpError::Exception(
                                 dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
@@ -19037,6 +19020,33 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ));
                 }
             },
+        };
+
+        // Resolve the defining module's record set. The executing module owns a
+        // local id or a same-module external id; a genuinely foreign external id
+        // (`{Module, Name}` whose `Module` is a DIFFERENT loaded module) is
+        // resolved against that module's loaded `RecordDef`s -- the cross-module
+        // code-server reference. OTP resolves the definition from the global
+        // (module, name) record registry keyed by the active code index
+        // (`erl_record.c` `erl_create_native_record` -> `erts_record_find_entry`);
+        // a module that is not loaded yields NULL there, which surfaces as
+        // `badrecord`. DREAM mirrors that: a foreign module absent from the
+        // loaded-module table is `badrecord` with the id.
+        let foreign_module = if is_external && rec_module != module.name {
+            match self.resolve_loaded_module(&rec_module) {
+                Some(m) => Some(m),
+                None => {
+                    return Err(InterpError::Exception(
+                        dreamvm_error::Exception::badrecord_no_interner(id_term.clone()),
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+        let def_module_records = match &foreign_module {
+            Some(m) => m.records.as_slice(),
+            None => module.records.as_slice(),
         };
 
         let Some(def) = def_module_records.iter().find(|d| d.name == rec_name) else {
@@ -19187,6 +19197,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         self.process.ip = resolve_label(&self.cur_module, *fail)?;
         Ok(DispatchStep::Continue)
+    }
+
+    /// Resolve a loaded module by name for a cross-module native-record
+    /// definition lookup (external `#Module:Name{}` create in a foreign module).
+    ///
+    /// Checks the process's `module_table` snapshot (the `Vm::call` path seeds
+    /// it directly) and the on-slot `ProcessBifCtx` snapshot (the scheduler
+    /// path). Returns `None` if the module is not loaded -- OTP's
+    /// `erts_record_find_entry` returns NULL for an unloaded module, which the
+    /// caller maps to `badrecord`. Returns a refcount-bumped `Arc` so the caller
+    /// can borrow the module's `RecordDef`s past this call.
+    fn resolve_loaded_module(&self, name: &AtomIndex) -> Option<Arc<DreamModule>> {
+        if let Some(mt) = self.process.module_table.as_ref()
+            && let Some(m) = mt.get(name)
+        {
+            return Some(Arc::clone(m));
+        }
+        if let Some(ctx) = self.proc_ctx.as_ref()
+            && let Some(mt) = ctx.module_table.as_ref()
+            && let Some(m) = mt.get(name)
+        {
+            return Some(Arc::clone(m));
+        }
+        None
     }
 
     /// Build the OTP `{{Module, Name}, Field}` fvalue term used as the payload

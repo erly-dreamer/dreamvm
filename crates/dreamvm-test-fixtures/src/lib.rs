@@ -240,6 +240,11 @@ static COVER_COMPILED_BEAM: &[u8] = include_bytes!("../fixtures/cover_compiled.b
 /// Same module compiled with `+beam_debug_info` (`debug_line` opcode markers
 /// for the line-level debugger). Companion to cover_compiled; same generator.
 static DEBUG_LINE_COMPILED_BEAM: &[u8] = include_bytes!("../fixtures/debug_line_compiled.beam");
+/// Cross-module native records (OTP 29). `xrec_defs` DEFINES + exports a
+/// record; `xrec_user` constructs / reads / serialises it via the external
+/// `#xrec_defs:vec{}` form. Sources: sources/xrec_defs.erl, sources/xrec_user.erl.
+static XREC_DEFS_BEAM: &[u8] = include_bytes!("../fixtures/xrec_defs.beam");
+static XREC_USER_BEAM: &[u8] = include_bytes!("../fixtures/xrec_user.beam");
 // JIT Shape-1 recursion-unwind validation fixtures (non-tail self-recursion).
 static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
 static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
@@ -1770,6 +1775,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Coverage-instrumentation opcode fixtures (executable_line / debug_line).
         "cover_compiled" => COVER_COMPILED_BEAM,
         "debug_line_compiled" => DEBUG_LINE_COMPILED_BEAM,
+        "xrec_defs" => XREC_DEFS_BEAM,
+        "xrec_user" => XREC_USER_BEAM,
         // JIT Shape-1 recursion-unwind validation fixtures.
         "rec_raise" => REC_RAISE_BEAM,
         "rec_hold" => REC_HOLD_BEAM,
@@ -2564,6 +2571,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "uri_string_differential",
         "wait_timeout_test",
         "writable_binary",
+        "xrec_defs",
+        "xrec_user",
     ]
 }
 
