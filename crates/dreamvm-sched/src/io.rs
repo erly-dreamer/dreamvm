@@ -235,31 +235,59 @@ pub struct SchedulerIo {
     /// vector by `run_one`.
     pub rust_hosts: Vec<Box<dyn DriveRustProcess>>,
 
-    /// Pending file-device `get_until` apply-result routes (KA-3 VM-apply
-    /// trampoline), keyed on the transient applier pid.
+    /// Pending apply-result routes (the VM-apply trampoline), keyed on the
+    /// transient applier pid.
     ///
-    /// `HostOp::ApplyMfa`'s drain spawns a transient process to evaluate one
-    /// `catch module:function(args)` tokenizer step and records a route here. The
-    /// transient is pure (`io_lib:get_until` / `erl_scan:tokens` neither send nor
-    /// receive), so it runs to completion in one slice; when `run_one` retires it
-    /// (normally or via a raise) it consumes the matching route, builds
-    /// `{'$file_io_apply_result', token, Result}` from the captured outcome, and
-    /// delivers it into the device pid's mailbox -- where the `FileDeviceDriver`
-    /// picks it up next slot and resumes the device loop. Empty for every
-    /// scheduler that never serves a native file device, so the per-exit lookup
-    /// is a single `is_empty` short-circuit and behaviour is byte-identical.
+    /// `HostOp::ApplyMfa` (KA-3 file device) and `HostOp::ApplyMfaNative` (the
+    /// native-callback-into-BEAM primitive) both spawn a transient process to
+    /// evaluate one `catch module:function(args)` and record a route here. When
+    /// `run_one` retires the transient (normally or via a raise) it consumes the
+    /// matching route and delivers the captured outcome (the return value, or
+    /// `{'EXIT', Reason}` on a raise -- OTP `catch`) to the route's sink: a
+    /// device pid's mailbox (file device), or a native caller's one-shot channel
+    /// (native callback). Empty for every scheduler that serves neither, so the
+    /// per-exit lookup is a single `is_empty` short-circuit and behaviour is
+    /// byte-identical.
     pub apply_result_routes: HashMap<ErlPid, ApplyResultRoute>,
+
+    /// One-shot senders a native caller deposited while awaiting a
+    /// `HostOp::ApplyMfaNative`, keyed on the request `token`.
+    ///
+    /// The [`NativeCallbackHandle`](crate::NativeCallbackHandle) inserts a
+    /// sender here BEFORE pushing the `ApplyMfaNative` op; the drain pops it back
+    /// out (a one-shot sender cannot ride the `Clone + Eq` `HostOp` wire enum, so
+    /// `token` is the indirection) and moves it into an
+    /// [`ApplyResultRoute::Native`]. Shared `Arc` so the handle (which may run on
+    /// any tokio thread) and the scheduler thread both reach it. Empty for every
+    /// scheduler with no native-callback consumer.
+    pub native_apply_pending: NativeApplyPending,
 }
 
-/// A one-shot route for a file-device `get_until` apply (KA-3): when the
-/// transient applier exits, its outcome is delivered to `device_pid` as
-/// `{'$file_io_apply_result', token, Result}`.
-#[derive(Debug, Clone)]
-pub struct ApplyResultRoute {
-    /// The device pid awaiting the apply-result.
-    pub device_pid: ErlPid,
-    /// The `get_until` token correlating the result to the suspended request.
-    pub token: u64,
+/// The shared token -> one-shot-sender handoff registry backing
+/// [`HostOp::ApplyMfaNative`]. See [`SchedulerIo::native_apply_pending`].
+pub type NativeApplyPending =
+    Arc<std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<erly_etf::Term>>>>;
+
+/// A one-shot route recorded when a transient applier is spawned: on the
+/// applier's exit, its outcome (return value, or `{'EXIT', Reason}` on a raise)
+/// is delivered to the route's sink.
+pub enum ApplyResultRoute {
+    /// KA-3 file-device `get_until`: deliver `{'$file_io_apply_result', token,
+    /// Result}` into `device_pid`'s mailbox; the `FileDeviceDriver` picks it up
+    /// next slot and resumes the suspended device loop.
+    Device {
+        /// The device pid awaiting the apply-result.
+        device_pid: ErlPid,
+        /// The `get_until` token correlating the result to the suspended request.
+        token: u64,
+    },
+    /// Native-callback-into-BEAM: ETF-encode the outcome and send it down the
+    /// native caller's one-shot channel. The caller `await`s the receiver off
+    /// the scheduler thread.
+    Native {
+        /// The one-shot sender the native caller awaits.
+        reply: tokio::sync::oneshot::Sender<erly_etf::Term>,
+    },
 }
 
 /// An `init:stop`-requested halt draining toward quiescence.
@@ -296,6 +324,7 @@ impl SchedulerIo {
             halt_drain: None,
             rust_hosts: Vec::new(),
             apply_result_routes: HashMap::new(),
+            native_apply_pending: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 }

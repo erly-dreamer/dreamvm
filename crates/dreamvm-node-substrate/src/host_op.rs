@@ -231,6 +231,41 @@ pub enum HostOp {
         /// The apply args (`[S, Data1, Enc, Xtra]`), already DREAM-converted.
         args: Vec<DreamTerm>,
     },
+
+    /// Evaluate `catch module:function(args)` on the VM and hand the outcome
+    /// back to a NATIVE caller (a rustls TLS hook, the dist coordinator, a
+    /// socket op) via a one-shot channel keyed on `token`, rather than into a
+    /// device pid's mailbox (contrast [`HostOp::ApplyMfa`], the KA-3
+    /// file-device path).
+    ///
+    /// This is the native-callback-into-BEAM primitive. A Rust native operation
+    /// mid-flight needs the result of applying an Erlang fun/MFA (e.g. a custom
+    /// `epmd_module:register_node/3`, a TLS `sni_fun`, a socket `select`
+    /// resolver). That apply is arbitrary loaded bytecode -- it cannot be
+    /// special-cased in Rust -- so the native site yields it here. The caller
+    /// deposits a `oneshot::Sender` under `token` in the scheduler's
+    /// native-apply registry BEFORE pushing this op; the drain spawns the same
+    /// transient applier `HostOp::ApplyMfa` uses, records a native result route,
+    /// and on the applier's exit sends the ETF-encoded outcome (the return
+    /// value, or `{'EXIT', Reason}` on a raise -- OTP `catch` semantics) down
+    /// the channel. The native caller `await`s the receiver OFF the scheduler
+    /// thread, so no scheduler thread ever blocks (ADR 0012 amendment,
+    /// `docs/stewardship/resilience.md`).
+    ///
+    /// The one-shot sender is NOT carried in the wire enum: `HostOp` is
+    /// `Clone + Eq` and a one-shot sender is neither, so `token` is the
+    /// indirection to the deposited sender.
+    ApplyMfaNative {
+        /// Correlates to the `oneshot::Sender` the caller deposited in the
+        /// scheduler's native-apply registry.
+        token: u64,
+        /// The module to apply.
+        module: Atom,
+        /// The function to apply.
+        function: Atom,
+        /// The apply args, already DREAM-converted.
+        args: Vec<DreamTerm>,
+    },
 }
 
 /// The target of a [`HostOp::Monitor`]: a pid or a local registered name.

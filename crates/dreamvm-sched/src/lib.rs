@@ -48,6 +48,7 @@ mod environment;
 mod io;
 pub mod migration;
 mod module_registry;
+mod native_callback;
 mod pool;
 pub mod queue;
 pub mod routing;
@@ -79,6 +80,7 @@ pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
+pub use native_callback::{NativeCallbackError, NativeCallbackHandle};
 pub use pool::Pool;
 pub use queue::{Priority, PriorityQueue, StealHandles};
 pub use routing::{Channel, CrossSchedSignal, Receiver, Sender, home_scheduler};
@@ -1449,6 +1451,24 @@ impl Scheduler {
     /// channel serialises them onto the single scheduler consumer.
     pub fn host_op_sender(&self) -> std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
         self.io.host_op_tx.clone()
+    }
+
+    /// A [`NativeCallbackHandle`] for the native-callback-into-BEAM primitive: a
+    /// native Rust operation (a rustls TLS hook, the dist coordinator, a socket
+    /// op) applies an Erlang fun/MFA on the VM and awaits the result.
+    ///
+    /// The native-facing counterpart to [`Self::host_op_sender`]: it queues a
+    /// `HostOp::ApplyMfaNative` on the same channel but carries a one-shot result
+    /// sink so a native caller with no device mailbox can receive the outcome.
+    /// A consumer clones this at wiring time (as it clones `host_op_sender`) and
+    /// hands it to the native op site. See `dreamvm-sched`'s `native_callback`
+    /// module and `docs/design/native-callback-into-beam.md`.
+    pub fn native_callback_handle(&self) -> NativeCallbackHandle {
+        NativeCallbackHandle::new(
+            self.io.host_op_tx.clone(),
+            Arc::clone(&self.io.native_apply_pending),
+            self.arc_atom_table(),
+        )
     }
 
     /// Install a supervised erly host so the scheduler drives its mailbox each

@@ -47,6 +47,14 @@ Status: in progress (ADR 0015). C1-C8 + C10 + C11 landed: the push-only
   `reply_spawn_request` is the 3-arg form (erly `reply_spawn_request(requester)`
   merge), the C2 drain routes to the real requester (sentinel deleted), and
   `dreamvm-host-runtime::SupervisedErpcHost` drives erly's `ErpcHost`.
+  **v0.7 native-callback-into-BEAM:** `HostOp::ApplyMfaNative { token, module,
+  function, args }` -- the native sibling of the KA-3 `HostOp::ApplyMfa`. A
+  native Rust op (rustls TLS hook, dist coordinator's custom `epmd_module`
+  dispatch, socket resolver) applies an Erlang fun/MFA on the VM and resumes
+  with the ETF outcome via a one-shot channel (the scheduler-side sink +
+  `NativeCallbackHandle` live in `dreamvm-sched`). It carries a `token`, not a
+  device pid, because a one-shot sender cannot ride this `Clone + Eq` wire enum.
+  See `docs/design/native-callback-into-beam.md`.
 Milestone: v0.6 (the Rust-native application-controller convergence; ADR
   0011 north star)
 Layer: 7 (finalized against the `layer_map`). It is the process-substrate

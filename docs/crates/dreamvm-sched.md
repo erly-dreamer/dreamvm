@@ -796,6 +796,24 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   `drain_host_ops` doc-comment as the single place the multi-scheduler
   series widens.
 
+- **Native-callback-into-BEAM (`docs/design/native-callback-into-beam.md`).**
+  A native Rust op (a rustls TLS hook, the dist coordinator's custom
+  `epmd_module` dispatch, a socket resolver) applies an Erlang fun/MFA on the
+  VM and resumes with the result. A thin native-facing layer over the KA-3
+  VM-apply trampoline: `HostOp::ApplyMfaNative { token, module, function, args }`
+  reuses the same transient applier the file device's `HostOp::ApplyMfa` uses,
+  but routes the outcome to a NATIVE sink -- a `tokio::sync::oneshot` channel
+  the caller awaits off the scheduler thread -- instead of a device mailbox.
+  `ApplyResultRoute` is now an enum (`Device` mailbox / `Native` one-shot);
+  `SchedulerIo::native_apply_pending` is the token->sender handoff (a one-shot
+  sender cannot ride the `Clone + Eq` `HostOp` wire). `Scheduler::native_callback_handle()`
+  hands out a cloneable `NativeCallbackHandle` (`native_callback.rs`);
+  `handle.request/apply(module, function, args)` queues `catch
+  module:function(args)` and returns/awaits the ETF outcome (value, `{'EXIT',
+  Reason}` on a raise, `{'EXIT', undef}` for an unresolvable target -- OTP
+  `catch`). No `block_on`; no change to the KA-3 file-device path's observable
+  behaviour. Proven end-to-end in `tests/native_callback_into_beam.rs`.
+
 - **Microstate accounting (msacc) slot-state instrumentation (observability).**
   `Scheduler::run_one` accumulates per-scheduler per-state nanoseconds into a
   `dreamvm_bif_erlang::msacc::SlotAccumulator` field (`msacc_acc`) buffered

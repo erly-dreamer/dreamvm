@@ -2054,6 +2054,16 @@ impl Scheduler {
                 function,
                 args,
             } => self.apply_host_apply_mfa(device_pid, token, module, function, args),
+
+            // Native-callback-into-BEAM (dist coordinator / TLS hook / socket
+            // op): evaluate `catch module:function(args)` and hand the outcome
+            // back through a native one-shot channel. See `apply_host_apply_mfa_native`.
+            HostOp::ApplyMfaNative {
+                token,
+                module,
+                function,
+                args,
+            } => self.apply_host_apply_mfa_native(token, module, function, args),
         }
     }
 
@@ -2086,11 +2096,63 @@ impl Scheduler {
         function: erly_symbols::Atom,
         args: Vec<Term>,
     ) {
+        self.spawn_apply_trampoline(
+            module,
+            function,
+            args,
+            crate::io::ApplyResultRoute::Device { device_pid, token },
+        );
+    }
+
+    /// Spawn the transient applier for a [`HostOp::ApplyMfaNative`], the
+    /// native-callback-into-BEAM primitive.
+    ///
+    /// Pops the one-shot sender the [`NativeCallbackHandle`](crate::NativeCallbackHandle)
+    /// deposited under `token` (a sender cannot ride the `Clone + Eq` `HostOp`
+    /// wire, so it is handed off via the shared registry), then drives the exact
+    /// same `catch module:function(args)` trampoline the KA-3 file device uses --
+    /// only the result SINK differs (a native one-shot channel vs a device
+    /// mailbox). If the receiver was already dropped (the native caller cancelled
+    /// before the drain) there is nothing to resume, so the op is discarded.
+    fn apply_host_apply_mfa_native(
+        &mut self,
+        token: u64,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<Term>,
+    ) {
+        let reply = self.io.native_apply_pending.lock().unwrap().remove(&token);
+        let Some(reply) = reply else {
+            // No pending sender: the native caller dropped the receiver before
+            // the drain (or a duplicate token). Nothing to resume.
+            return;
+        };
+        self.spawn_apply_trampoline(
+            module,
+            function,
+            args,
+            crate::io::ApplyResultRoute::Native { reply },
+        );
+    }
+
+    /// Shared core of the VM-apply trampoline (KA-3 file device +
+    /// native-callback-into-BEAM): resolve `module:function/arity`, and either
+    /// spawn a transient BEAM process to evaluate `catch module:function(args)`
+    /// (recording `route` so `run_one`'s exit arm delivers the outcome to the
+    /// route's sink) or -- if the target is unresolvable -- deliver `{'EXIT',
+    /// undef}` directly so the caller stops rather than hanging.
+    fn spawn_apply_trampoline(
+        &mut self,
+        module: erly_symbols::Atom,
+        function: erly_symbols::Atom,
+        args: Vec<Term>,
+        route: crate::io::ApplyResultRoute,
+    ) {
         let arity = args.len() as u32;
         let module_idx = AtomIndex::pack(module, 0, 0);
         let function_idx = AtomIndex::pack(function, 0, 0);
 
-        // Autoload the tokenizer module if absent (mirrors `drain_spawn_intents`:
+        // Autoload the target module if absent (mirrors `drain_spawn_intents`:
         // OTP's spawn path triggers `code:ensure_loaded` for an unloaded target).
         // Embedded mode keeps the no-autoload semantics (caller pre-loads).
         if self.env.boot_mode.get() != dreamvm_config::BootMode::Embedded
@@ -2100,8 +2162,8 @@ impl Scheduler {
         }
 
         // Resolve the module + confirm the function exists. If either is missing
-        // the apply is `undef`: deliver `{'EXIT', undef}` so the device stops
-        // with `{error, Func}` rather than hanging (see the fn doc).
+        // the apply is `undef`: deliver `{'EXIT', undef}` so the caller stops
+        // rather than hanging (see the fn doc).
         let module_arc = self
             .env
             .modules
@@ -2116,7 +2178,7 @@ impl Scheduler {
         });
         let Some(module_arc) = module_arc.filter(|_| resolvable) else {
             let undef = Term::tuple(vec![self.intern_atom("EXIT"), self.intern_atom("undef")]);
-            self.deliver_apply_result(device_pid, token, undef);
+            self.deliver_apply_outcome(route, undef);
             return;
         };
 
@@ -2131,14 +2193,11 @@ impl Scheduler {
             },
             SpawnOpts::default(),
         );
-        self.io.apply_result_routes.insert(
-            applier_pid,
-            crate::io::ApplyResultRoute { device_pid, token },
-        );
+        self.io.apply_result_routes.insert(applier_pid, route);
     }
 
-    /// If `pid` is a registered get_until applier (KA-3), deliver its captured
-    /// `result` to the device as `{'$file_io_apply_result', token, Result}` and
+    /// If `pid` is a registered transient applier (KA-3 file device or
+    /// native-callback), deliver its captured `result` to the route's sink and
     /// consume the route. A no-op (single `is_empty` check) for every other
     /// process, so the per-exit cost on the hot path is negligible.
     ///
@@ -2149,7 +2208,35 @@ impl Scheduler {
             return;
         }
         if let Some(route) = self.io.apply_result_routes.remove(pid) {
-            self.deliver_apply_result(route.device_pid, route.token, result);
+            self.deliver_apply_outcome(route, result);
+        }
+    }
+
+    /// Deliver a transient applier's outcome to its route sink.
+    ///
+    /// - [`ApplyResultRoute::Device`]: `{'$file_io_apply_result', token,
+    ///   Result}` into the device mailbox (the file device resumes next slot).
+    /// - [`ApplyResultRoute::Native`]: ETF-encode `result` (heap-independent,
+    ///   `Send`) and send it down the native caller's one-shot channel. A dropped
+    ///   receiver (caller cancelled) or an unencodable term (a NIF resource the
+    ///   ETF codec rejects) is a benign no-op -- the native caller observes the
+    ///   channel error and surfaces it as a failed callback.
+    fn deliver_apply_outcome(&mut self, route: crate::io::ApplyResultRoute, result: Term) {
+        match route {
+            crate::io::ApplyResultRoute::Device { device_pid, token } => {
+                self.deliver_apply_result(device_pid, token, result);
+            }
+            crate::io::ApplyResultRoute::Native { reply } => {
+                match dreamvm_etf::dream_to_etf_unindexed(&result) {
+                    Ok(etf) => {
+                        let _ = reply.send(etf);
+                    }
+                    Err(_) => {
+                        // Unencodable outcome: drop the sender so the native
+                        // caller sees a `RecvError` rather than hanging.
+                    }
+                }
+            }
         }
     }
 
