@@ -1261,8 +1261,8 @@ fn read_escript_fixtures(fixtures_dir: &Path) -> Result<Vec<(String, PathBuf)>, 
         Ok(t) => t,
         Err(_) => return Ok(Vec::new()), // no escript fixtures here
     };
-    let table: toml::Value = toml::from_str(&text)
-        .map_err(|e| format!("parsing {}: {e}", manifest_path.display()))?;
+    let table: toml::Value =
+        toml::from_str(&text).map_err(|e| format!("parsing {}: {e}", manifest_path.display()))?;
     let recipes = match table.get("recipes").and_then(|v| v.as_table()) {
         Some(t) => t,
         None => {
@@ -2039,15 +2039,24 @@ arith     = \"cafebabe\"\n\
         assert_eq!(h1, h2, "same inputs must hash identically");
 
         // Edit one input -> hash must change (drift detected).
-        std::fs::write(recipe.join("cover_target.erl"), b"-module(cover_target). %% edit\n")
-            .expect("re-write erl");
+        std::fs::write(
+            recipe.join("cover_target.erl"),
+            b"-module(cover_target). %% edit\n",
+        )
+        .expect("re-write erl");
         let h3 = escript_recipe_hash(&recipe).expect("hash 3");
-        assert_ne!(h1, h3, "editing a recipe input must change the combined hash");
+        assert_ne!(
+            h1, h3,
+            "editing a recipe input must change the combined hash"
+        );
 
         // Adding a new input file must also change the hash.
         std::fs::write(recipe.join("extra.erl"), b"-module(extra).\n").expect("write extra");
         let h4 = escript_recipe_hash(&recipe).expect("hash 4");
-        assert_ne!(h3, h4, "adding a recipe input must change the combined hash");
+        assert_ne!(
+            h3, h4,
+            "adding a recipe input must change the combined hash"
+        );
     }
 
     /// An empty recipe directory is an error (nothing to anchor provenance to).
@@ -2097,8 +2106,11 @@ arith     = \"cafebabe\"\n\
     fn read_escript_fixtures_malformed_is_error() {
         let dir = tempfile::tempdir().expect("tempdir");
         let fixtures = dir.path();
-        std::fs::write(fixtures.join(ESCRIPT_FIXTURES_MANIFEST), "this is not ][[ toml")
-            .expect("write");
+        std::fs::write(
+            fixtures.join(ESCRIPT_FIXTURES_MANIFEST),
+            "this is not ][[ toml",
+        )
+        .expect("write");
         assert!(
             read_escript_fixtures(fixtures).is_err(),
             "malformed manifest must error, not be silently skipped"
