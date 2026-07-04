@@ -3333,6 +3333,41 @@ impl ProcessTable {
             }
         }
 
+        // Inherit the parent's active seq_trace token at spawn.
+        //
+        // OTP `erl_create_process` (erl_process.c ~12790): when the parent holds
+        // an active token (`have_seqtrace(SEQ_TRACE_TOKEN(parent))`) it bumps the
+        // PARENT's serial (`seq_trace_update_serial(parent)`) and copies the
+        // parent's now-bumped token into the child (`SEQ_TRACE_TOKEN(child) =
+        // copy_struct(token)`). The child therefore runs under an inherited token
+        // whose `From` is the parent and whose serial reflects the spawn; a
+        // tokenless parent leaves the child tokenless. This is what lets a
+        // spawn_link child's later exit carry a token the trapping parent can
+        // install (see `exit_process`) -- without it the child is tokenless and a
+        // trapping parent that installs the child's exit token would see `[]`.
+        //
+        // The child's copy detaches its label off-heap: the label lives in the
+        // PARENT's arena, so a bare clone would dangle once the parent GCs (the
+        // same C4 escape a sent token's label takes in `copy_message_home`).
+        if let Some(ref p_pid) = parent {
+            let parent_dream_pid = Pid::new(p_pid.clone());
+            let inherited_token: Option<SeqTraceToken> = self
+                .processes
+                .get_mut(p_pid)
+                .and_then(|p| p.flags.seq_trace_token.as_mut())
+                .map(|tok| {
+                    tok.update_serial_for_send(&parent_dream_pid);
+                    let mut child_tok = tok.clone();
+                    child_tok.detach_label_off_heap();
+                    child_tok
+                });
+            if let Some(tok) = inherited_token
+                && let Some(child_proc) = self.processes.get_mut(&erl_pid)
+            {
+                child_proc.flags.seq_trace_token = Some(tok);
+            }
+        }
+
         // Link the parent to the child (back-link).
         // v0.2 invariant: ProcessTable mutation is single-threaded; the
         // two-step link establishment (child.links first, then parent.links)
@@ -4359,12 +4394,33 @@ impl ProcessTable {
             suspended_by,
             exit_pid_term,
             is_normal,
+            exit_seq_token,
         ) = {
             let proc = match self.processes.get_mut(pid) {
                 Some(p) => p,
                 None => return, // already gone
             };
             proc.status = ProcessStatus::Exiting(reason.as_exit_status());
+            // Capture the dying process's active seq_trace token for its exit
+            // signal, with the serial bump OTP's `send_gen_exit_signal` applies
+            // (`erl_proc_sig_queue.c:1700-1703`: `seq_trace = c_p &&
+            // have_seqtrace(token); if (seq_trace) seq_trace_update_serial(c_p)`).
+            // A trapping linked receiver installs this token on receiving the
+            // `{'EXIT', From, Reason}` message (its `From` field is the dying
+            // process). A tokenless dying process leaves this `None`, and the
+            // link-exit signal carries `MsgToken::Nil` (RESET) unchanged.
+            //
+            // The label is detached off-heap: the dying process's arena is freed
+            // before a linked receiver drains the queued signal, so a bare clone
+            // would dangle.
+            let dying_dream_pid = Pid::new(pid.clone());
+            let exit_seq_token: Option<SeqTraceToken> =
+                proc.flags.seq_trace_token.as_mut().map(|t| {
+                    t.update_serial_for_send(&dying_dream_pid);
+                    let mut captured = t.clone();
+                    captured.detach_label_off_heap();
+                    captured
+                });
             let links: Vec<ErlPid> = proc.links.iter().cloned().collect();
             // monitors_in is keyed by ref (value = observer PID).
             let monitors_in: Vec<(ErlRef, ErlPid)> = proc
@@ -4409,6 +4465,7 @@ impl ProcessTable {
                 suspended_by,
                 exit_pid_term,
                 is_normal,
+                exit_seq_token,
             )
         };
 
@@ -4619,7 +4676,21 @@ impl ProcessTable {
                     // from a dying linked process is inert against a
                     // non-trapping partner (`erl_proc_sig_queue.c:4758`).
                     normal_kills: false,
-                    trace_token: None,
+                    // The dying process's captured token (serial-bumped, label
+                    // detached off-heap). A trapping receiver installs it; a
+                    // tokenless dying process leaves this `None` -> the exit hop
+                    // carries `MsgToken::Nil` (RESET) via `from_exit_token`.
+                    //
+                    // Residual: OTP calls `send_gen_exit_signal` -- and thus
+                    // `seq_trace_update_serial` -- once PER recipient, so with
+                    // multiple linked trappers each installs a monotonically
+                    // higher serial. We bump once and share the captured token
+                    // across every local link, so multiple trappers see the same
+                    // serial. The absolute serial is implementation-fragile
+                    // (it reflects each VM's internal send count) and is not a
+                    // robust cross-VM observable; the single-link case (the
+                    // norm, and the `procexit_diff` rig) matches OTP exactly.
+                    trace_token: exit_seq_token.clone(),
                 });
                 // Only a Waiting (parked) process needs an explicit wakeup: it
                 // is not on the run queue, so without `pool.wake` it would never
@@ -5749,6 +5820,133 @@ mod tests {
             Some(&endpoint),
             "child must inherit the parent's GL field, not the parent's pid"
         );
+    }
+
+    #[test]
+    fn spawn_inherits_parents_active_seq_trace_token() {
+        // OTP `erl_create_process` copies the parent's active seq_trace token
+        // into the child at spawn (bumping the parent's serial first). A child
+        // of a token-carrying parent therefore runs under an inherited token
+        // (same label); a child of a tokenless parent stays tokenless.
+        let mut t = table();
+        let parent = t.spawn(SpawnOpts::default());
+        // Give the parent an active token with a distinctive label + serial.
+        t.get_mut(&parent).unwrap().flags.seq_trace_token = Some(SeqTraceToken {
+            label: Term::int(42),
+            serial_curr: 5,
+            serial_prev: 5,
+            send: true,
+            ..SeqTraceToken::default()
+        });
+
+        let child = t.spawn_link(&parent, SpawnOpts::default()).unwrap();
+
+        let child_tok = t
+            .get(&child)
+            .unwrap()
+            .flags
+            .seq_trace_token
+            .as_ref()
+            .expect("child must inherit the parent's active token");
+        assert_eq!(child_tok.label, Term::int(42), "inherited label");
+        assert!(child_tok.send, "inherited send flag");
+        // The spawn bumps the parent's serial (`seq_trace_update_serial(parent)`)
+        // and the child inherits the bumped value with the parent as sender.
+        assert_eq!(child_tok.serial_curr, 6, "serial bumped at spawn");
+        assert_eq!(
+            child_tok.sender,
+            Some(Pid::new(parent.clone())),
+            "inherited token's From is the parent"
+        );
+
+        // The parent's own token also advanced (OTP mutates the parent).
+        let parent_tok = t
+            .get(&parent)
+            .unwrap()
+            .flags
+            .seq_trace_token
+            .as_ref()
+            .unwrap();
+        assert_eq!(parent_tok.serial_curr, 6, "parent serial advanced at spawn");
+    }
+
+    #[test]
+    fn tokenless_parent_spawns_tokenless_child() {
+        let mut t = table();
+        let parent = t.spawn(SpawnOpts::default());
+        let child = t.spawn_link(&parent, SpawnOpts::default()).unwrap();
+        assert!(
+            t.get(&child).unwrap().flags.seq_trace_token.is_none(),
+            "a tokenless parent must leave the child tokenless"
+        );
+    }
+
+    #[test]
+    fn exit_signal_captures_dying_process_seq_trace_token() {
+        // OTP `send_gen_exit_signal` -> `seq_trace_update_serial(c_p)`: a dying
+        // process under an active token stamps that token (serial bumped, From =
+        // itself) into its link-exit signal, so a trapping linked receiver
+        // installs it. A tokenless dying process carries no token (`None` ->
+        // MsgToken::Nil RESET on the receiver).
+        let mut t = table();
+        let parent = t.spawn(SpawnOpts::default());
+        let child = t.spawn_link(&parent, SpawnOpts::default()).unwrap();
+        // Arm the child with an active token.
+        t.get_mut(&child).unwrap().flags.seq_trace_token = Some(SeqTraceToken {
+            label: Term::int(77),
+            serial_curr: 9,
+            serial_prev: 9,
+            send: true,
+            ..SeqTraceToken::default()
+        });
+
+        t.exit_process(
+            &child,
+            ExitReason::from(Term::atom_indexed(t.atom_table.intern("boom").unwrap())),
+        );
+
+        // The parent's queued link-exit signal must carry the child's token,
+        // serial-bumped, with the child recorded as sender.
+        let sig = t.get_mut(&parent).and_then(|p| p.next_signal());
+        let tok = match sig {
+            Some(Signal::Exit {
+                trace_token,
+                link_exit: true,
+                ..
+            }) => trace_token.expect("link-exit must carry the dying child's token"),
+            other => panic!("expected a link Exit signal, got {other:?}"),
+        };
+        assert_eq!(tok.label, Term::int(77), "captured label");
+        assert_eq!(tok.serial_curr, 10, "serial bumped at exit");
+        assert_eq!(
+            tok.sender,
+            Some(Pid::new(child.clone())),
+            "captured token's From is the dying child"
+        );
+    }
+
+    #[test]
+    fn tokenless_exit_carries_no_trace_token() {
+        let mut t = table();
+        let parent = t.spawn(SpawnOpts::default());
+        let child = t.spawn_link(&parent, SpawnOpts::default()).unwrap();
+        // Child has no token.
+        t.exit_process(
+            &child,
+            ExitReason::from(Term::atom_indexed(t.atom_table.intern("boom").unwrap())),
+        );
+        let sig = t.get_mut(&parent).and_then(|p| p.next_signal());
+        match sig {
+            Some(Signal::Exit {
+                trace_token,
+                link_exit: true,
+                ..
+            }) => assert!(
+                trace_token.is_none(),
+                "a tokenless dying process must not attach a trace token"
+            ),
+            other => panic!("expected a link Exit signal, got {other:?}"),
+        }
     }
 
     #[test]

@@ -990,6 +990,26 @@ impl SeqTraceToken {
         self.sender = Some(sender.clone());
     }
 
+    /// Detach this token's `label` term off-heap so the token survives
+    /// independently of the process arena it was captured from.
+    ///
+    /// The `label` is an arbitrary term (OTP 21+) that may be heap-resident in
+    /// a source process's arena. When a token is captured OUT of a process that
+    /// then GCs or dies -- the spawn-inheritance copy into a child
+    /// ([`ProcessTable::spawn_impl`]) and the exit-signal capture out of a dying
+    /// process ([`ProcessTable::exit_process`]) -- a bare `clone` word-copies the
+    /// source-heap label cells, which dangle once that arena is freed. This is
+    /// the same C4 escape a *sent* token's label takes in
+    /// [`Process::copy_message_home`]; here the destination is the heap-
+    /// independent off-heap arena because the captured token outlives its source.
+    /// Serial / flag / sender fields are immediates and need no copy.
+    ///
+    /// Under flip-OFF `copy_into` is behaviourally `clone`, so the shipped
+    /// default build is byte-identical.
+    pub fn detach_label_off_heap(&mut self) {
+        self.label = self.label.copy_into(&mut dreamvm_term::Arena::off_heap());
+    }
+
     /// Encode the token as the BEAM `{Flags, Label, Serial, Sender, LastCnt}`
     /// 5-tuple -- the single canonical term form OTP stores in
     /// `SEQ_TRACE_TOKEN(p)`.
