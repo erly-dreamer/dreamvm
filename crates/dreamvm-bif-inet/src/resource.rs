@@ -528,6 +528,14 @@ impl SocketStats {
         if n == 0 {
             return;
         }
+        // Node-wide `statistics(io)` input aggregate. In C BEAM a `gen_tcp` /
+        // `gen_udp` socket is an `inet_drv` port, so the driver bumps the global
+        // `bytes_in` at the same read-accounting point it bumps this per-socket
+        // `recv_oct`. This mirror keeps DREAM's `statistics(io)` in step. Every
+        // TCP recv path (passive, framed, http, active-mode reader) funnels
+        // through here, so this single site covers them all. Process-global and
+        // reachable off the scheduler slot (async trap futures poll off-slot).
+        dreamvm_resources::socket_io_accounting::record_input(n);
         use std::sync::atomic::Ordering::Relaxed;
         let n = n as u64;
         self.recv_oct.fetch_add(n, Relaxed);
@@ -540,6 +548,9 @@ impl SocketStats {
         if n == 0 {
             return;
         }
+        // Node-wide `statistics(io)` output aggregate -- sibling to `send_oct`,
+        // bumped at the same point C BEAM's `inet_drv` bumps global `bytes_out`.
+        dreamvm_resources::socket_io_accounting::record_output(n);
         use std::sync::atomic::Ordering::Relaxed;
         let n = n as u64;
         self.send_oct.fetch_add(n, Relaxed);

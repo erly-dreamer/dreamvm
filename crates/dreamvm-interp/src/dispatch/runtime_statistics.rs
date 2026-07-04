@@ -137,8 +137,8 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         //
         // OTP: `erl_bif_info.c::statistics_1` (`am_io` arm) sums the global
         // `bytes_in` / `bytes_out` aggregates -- every byte that crossed the
-        // port I/O layer. DREAM splits that flow across two chokepoints, both
-        // counted here:
+        // port I/O layer. DREAM splits that flow across three chokepoints, all
+        // summed here:
         //
         //   1. `dreamvm_port::io_accounting::totals()` -- bytes through the
         //      port driver layer: `port_command/2` output and port-message
@@ -149,17 +149,32 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         //      bypasses the port driver), plus `prim_tty:read_nif` stdin input.
         //      Without this term a `-noshell` `io:format` -- the common case --
         //      left the output counter frozen at 0.
+        //   3. `dreamvm_resources::socket_io_accounting::totals()` -- bytes
+        //      through the `gen_tcp` / `gen_udp` sockets. In C BEAM these are
+        //      `inet_drv` ports, so their wire bytes count toward
+        //      `statistics(io)` (verified against a live OTP 29 oracle: a
+        //      `gen_tcp:send` of N advances the output total by N). DREAM's
+        //      native tokio sockets bypass the port layer, so `dreamvm-bif-inet`
+        //      feeds this process-global counter instead (the send/recv
+        //      completions run off the scheduler slot, so a per-VM counter would
+        //      miss them -- see the module docs).
         //
-        // The two sources are disjoint (a given byte takes exactly one path),
-        // so summing does not double-count. File and socket I/O via the
-        // `file`/`inet` BIFs still bypass both chokepoints and remain out of
-        // scope (see the `io_accounting` module docs).
+        // The three sources are disjoint (a given byte takes exactly one path),
+        // so summing does not double-count. Deliberately still NOT counted,
+        // matching live OTP oracles: file I/O via the `file` BIFs (a 100 MB
+        // `file:write` moves `statistics(io)` by 0 -- the `efile` NIF does not
+        // touch the aggregates) and the modern `socket` NIF module
+        // (`prim_socket`, which does not flow through `inet_drv`).
         "io" => {
             let (port_in, port_out) = dreamvm_port::io_accounting::totals();
             let (con_in, con_out) =
                 dreamvm_bif_erlang::vm_registries::current_or_fallback().io_byte_totals();
-            let input = tuple(vec![atom("input"), int((port_in + con_in) as i64)]);
-            let output = tuple(vec![atom("output"), int((port_out + con_out) as i64)]);
+            let (sock_in, sock_out) = dreamvm_resources::socket_io_accounting::totals();
+            let input = tuple(vec![atom("input"), int((port_in + con_in + sock_in) as i64)]);
+            let output = tuple(vec![
+                atom("output"),
+                int((port_out + con_out + sock_out) as i64),
+            ]);
             Some(tuple(vec![input, output]))
         }
         // `RunQueueLength` -- number of processes waiting in the scheduler run

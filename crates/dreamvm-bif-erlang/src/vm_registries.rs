@@ -309,16 +309,21 @@ pub struct VmRegistries {
     // returned by `statistics(io)` as `{{input, In}, {output, Out}}`.
     // The counters are monotonic for the life of the node and never reset.
     //
-    // DREAM tracks the console (standard_io / standard_error) byte flow:
-    // the OUTPUT counter advances at every raw host-fd write performed by the
-    // `io:format` / `io:put_chars` path (`io_format.rs`), and the INPUT
-    // counter advances at every host-stdin `read(2)` performed by the
-    // `prim_tty:read_nif` reader (`prim_tty.rs`). File and socket port bytes
-    // are NOT yet counted -- DREAM's file/socket I/O does not flow through a
-    // single shared port-write chokepoint, so a clean placement does not
-    // exist without contorting those paths. Console I/O is the v0.6 floor and
-    // moves the counter off the historical frozen `0` (see the doc on
-    // `add_io_output` / `add_io_input`).
+    // This counter is the CONSOLE source only (standard_io / standard_error /
+    // host stdin): the OUTPUT counter advances at every raw host-fd write
+    // performed by the `io:format` / `io:put_chars` path (`io_format.rs`), and
+    // the INPUT counter advances at every host-stdin `read(2)` performed by the
+    // `prim_tty:read_nif` reader (`prim_tty.rs`). It is one of three disjoint
+    // sources the `statistics(io)` reader sums (see
+    // `dreamvm-interp::dispatch::runtime_statistics`, the `io` arm):
+    //   - port-driver bytes -- `dreamvm_port::io_accounting`;
+    //   - console bytes -- HERE;
+    //   - `gen_tcp` / `gen_udp` socket bytes -- `dreamvm_resources::
+    //     socket_io_accounting` (a process-global counter, because the socket
+    //     send/recv completions run off the scheduler slot where this per-VM
+    //     registry is not installed).
+    // File I/O is deliberately NOT counted by any source -- a live OTP oracle
+    // shows a 100 MB `file:write` does not move `statistics(io)` at all.
     //
     // The ABSOLUTE value is VM-internal (boot I/O differs from C BEAM) and is
     // NOT byte-matchable to C BEAM, exactly like GC counts; callers that

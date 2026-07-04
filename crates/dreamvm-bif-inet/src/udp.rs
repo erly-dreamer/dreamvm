@@ -650,6 +650,9 @@ fn spawn_udp_reader(
             };
             match recv_result {
                 Ok((n, peer)) => {
+                    // Node-wide `statistics(io)` input aggregate for an
+                    // active-mode `gen_udp` datagram (mirrors the passive path).
+                    dreamvm_resources::socket_io_accounting::record_input(n);
                     // Read the live `{mode, _}` flag so a `setopts({mode, _})`
                     // mid-stream is honoured on the next datagram.
                     let list_mode = !inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
@@ -1155,7 +1158,15 @@ async fn udp_send_resolved(
 async fn udp_send(inner: &UdpInner, dest: SocketAddr, data: Vec<u8>) -> Result<(), std::io::Error> {
     let guard = inner.socket.lock().await;
     match &*guard {
-        Some(sock) => sock.send_to(&data, dest).await.map(|_| ()),
+        Some(sock) => {
+            let n = sock.send_to(&data, dest).await?;
+            // Node-wide `statistics(io)` output aggregate: a `gen_udp` socket is
+            // an `inet_drv` port in C BEAM, so its wire bytes count. UDP has no
+            // per-socket octet stats to mirror (unlike TCP's `record_send`), so
+            // the bump lives here at the send completion.
+            dreamvm_resources::socket_io_accounting::record_output(n);
+            Ok(())
+        }
         None => Err(std::io::Error::new(
             std::io::ErrorKind::NotConnected,
             "udp socket closed",
@@ -1325,6 +1336,9 @@ async fn udp_recv(
             // does not share the lock with passive recv).
             let (n, peer) = sock.recv_from(&mut buf).await?;
             buf.truncate(n);
+            // Node-wide `statistics(io)` input aggregate for the passive
+            // `gen_udp:recv` datagram (the active-mode reader has its own bump).
+            dreamvm_resources::socket_io_accounting::record_input(n);
             Ok((peer, buf))
         }
         None => Err(std::io::Error::new(

@@ -59,6 +59,7 @@ mod resource;
 mod resource_ref;
 pub mod resource_registry;
 pub mod socket_delivery;
+pub mod socket_io_accounting;
 
 pub use cancel::{CancelOnDrop, CancelToken};
 pub use cross_sched::{

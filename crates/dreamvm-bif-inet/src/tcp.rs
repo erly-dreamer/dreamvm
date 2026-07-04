@@ -7011,6 +7011,87 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // statistics(io): gen_tcp send/recv feed the node-wide io byte counter
+    // -----------------------------------------------------------------------
+
+    /// A `gen_tcp` send/recv moves `dreamvm_resources::socket_io_accounting`,
+    /// the process-global counter the `statistics(io)` reader sums for socket
+    /// bytes. In C BEAM a `gen_tcp` socket is an `inet_drv` port, so its wire
+    /// bytes count toward `statistics(io)` (verified against a live OTP 29
+    /// oracle). DREAM's native sockets bypass the port layer, so this is where
+    /// those bytes land.
+    ///
+    /// Drives the resource-level `socket_send` / `socket_recv` futures directly
+    /// (like `send_proceeds_while_recv_is_blocked`) so the whole exchange runs
+    /// on one runtime. DELTA-based with `>=`: the counter is process-global, so
+    /// sibling socket tests in the same binary may bump it concurrently -- the
+    /// bytes THIS test moves must still show up on top of whatever else ran.
+    #[test]
+    fn gen_tcp_send_recv_advances_statistics_io_counter() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen = bif_listen_2_inner(int(0), nil()).expect("listen");
+        let lref = rref_term(&listen);
+        let port = expect_ok_int(bif_port_1_inner(lref.clone()).expect("port")) as u16;
+
+        let client = raw_connect_and_register(port);
+        let server = rref_term(&t_accept_1(lref).expect("accept"));
+
+        let client_inner = {
+            let r = match client.view() {
+                ReprView::Resource(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            lookup_socket(&r)
+                .unwrap()
+                .with_value(|ss| ss.clone_inner())
+                .unwrap()
+        };
+        let server_inner = {
+            let r = match server.view() {
+                ReprView::Resource(r) => r.clone(),
+                _ => unreachable!(),
+            };
+            lookup_socket(&r)
+                .unwrap()
+                .with_value(|ss| ss.clone_inner())
+                .unwrap()
+        };
+
+        // A distinctive, non-trivial payload so the delta is unambiguous.
+        let payload = vec![0xABu8; 4096];
+        let n = payload.len() as u64;
+
+        let (in0, out0) = dreamvm_resources::socket_io_accounting::totals();
+
+        rt.block_on(async {
+            socket_send(&client_inner, payload.clone())
+                .await
+                .expect("client send must succeed");
+            let got = socket_recv(&server_inner, payload.len())
+                .await
+                .expect("server recv must succeed");
+            assert_eq!(got, payload, "server must receive the exact payload");
+        });
+
+        let (in1, out1) = dreamvm_resources::socket_io_accounting::totals();
+
+        assert!(
+            out1 - out0 >= n,
+            "statistics(io) socket OUTPUT must advance by >= {n} after a {n}-byte \
+             gen_tcp send (advanced by {})",
+            out1 - out0
+        );
+        assert!(
+            in1 - in0 >= n,
+            "statistics(io) socket INPUT must advance by >= {n} after a {n}-byte \
+             gen_tcp recv (advanced by {})",
+            in1 - in0
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // drop hook: dropping the resource closes the underlying socket
     // -----------------------------------------------------------------------
 
