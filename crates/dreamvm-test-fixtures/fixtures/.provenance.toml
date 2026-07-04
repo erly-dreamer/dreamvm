@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-04T03:21:31Z"
-git_commit       = "345569a30b6e0912e3059f721776d5ebac4ad6fb"
+generated_at     = "2026-07-04T05:36:47Z"
+git_commit       = "b29c85f3dcb9c3f30572a53278f15867ecabe601"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -49,6 +49,7 @@ compare = "af05f3ccf4222eefe1279f9201c7bd0797a762da5c7f84f75987ed57e44c4ada"
 compiled_magic_ref_test = "7ebed4e90534f9b14de5dbadfece71adaed81ddf1db6262e96ea1c7e4b96b2f0"
 cons_ops_test = "adf4f6247abd68212ed0c739949838dfe87557ad924e00740c1398cffe97ec7c"
 conv_bif_oracle = "91a2faa94386f526b4ba41d1353743565b49a330e2984f346e2a76c7d94b31f8"
+cover_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"
 cprof_driver = "284c16c53da72871f40ed07c0d000de70779e5a89c6c965a296d28128d657d13"
 cross_module_ho_fun_callee = "144ef10a27230d5beca8e41c570bd8f424aedea77a021acfd92395853aba54a4"
 cross_module_ho_fun_caller = "34cac73b50a648dd75a3eaee94dea643e235235914529d22d9a8385fa1429fa2"
@@ -58,6 +59,7 @@ ct_hooks_cth = "1e8a81444df89486116ab1cb894cebcfe95e49b9894f76e0196403a1c6bb8f5e
 ct_util_probe = "3eff3dab3a47e5651dad31e21e12855b27ac65746e2dcb7e47b1537f16b97032"
 dbg_tpl_empty_ms = "4271b31358d6a912bfee3dc9d20363c1596dbfbb39eb842420fbd0e7dc383428"
 dbg_trace_smoke = "790c13aeab15b0d85643daf6147194c204f6c7fc5784ea7dff11c8e9ca417b43"
+debug_line_compiled = "a5d63377d4a4492bfb8125794f939c74aa8ee8ec49250bcdcb2057c5630521b2"
 deep_SUITE = "c31c2a35ae16e6d8974bf6e2e0292177927ae9205e368e1c724830fe4075b67e"
 dets_probe = "0961c5e8f8cd9bd358bbdbc0c9e933df9ee7acc588338f643e0d2ee4a5894f57"
 discovery_SUITE = "8a7439c130ea347ff96c7119e3cf1ffe20f14dda8a45c7f9c14a6a3b9b7636ca"

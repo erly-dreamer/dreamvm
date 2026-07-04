@@ -1,0 +1,27 @@
+# Escript-generated fixtures.
+#
+# Some .beam fixtures are NOT plain `erlc` output: their bytes carry opcodes
+# that only a multi-step toolchain path emits (e.g. `cover:compile_beam/1`'s
+# `executable_line` markers, `erlc +beam_debug_info`'s `debug_line` markers).
+# A committed `.escript` recipe produces them; the recipe + its input `.erl`
+# modules live in the named recipe directory under `fixtures/`.
+#
+# These fixtures are modeled on the `.S` category (hand-crafted BEAM assembly):
+# the `.beam` is committed pre-built, and `cargo xtask gen-fixtures` does NOT
+# recompile it (running plain `erlc` would erase the special opcodes). Instead,
+# provenance records the SHA-256 of the recipe's generating inputs so an edit to
+# the `.escript` or any base `.erl` is detected by `check-fixture-provenance`
+# without re-running the OTP toolchain -- exactly the drift guard the `.S`
+# fixtures get. The runtime byte-match tests (e.g. dreamvm-interp
+# tests/cover_compiled.rs) remain the behavioural guard against a stale `.beam`.
+#
+# Regenerate an escript-backed fixture manually (needs the mise-pinned OTP):
+#   cd fixtures/<recipe_dir> && mise exec -- escript <the .escript>
+#   cp *_compiled.beam ../ && git add -f ../<stem>.beam
+#   cargo xtask refresh-fixture-provenance   # re-hash the recipe inputs
+#
+# [recipes] maps a recipe directory (relative to this fixtures/ dir) to the
+# output `.beam` stems it produces. Every listed stem's provenance hash is the
+# combined SHA-256 of ALL files in that recipe directory.
+[recipes]
+cover_gen = ["cover_compiled", "debug_line_compiled"]

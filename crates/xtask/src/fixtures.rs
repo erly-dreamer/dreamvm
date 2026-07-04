@@ -230,6 +230,25 @@ fn gen_one_location(
         let sha256_hex = sha256_of_file(source)?;
         source_hashes.push((stem, sha256_hex));
     }
+
+    // Escript-generated fixtures (committed pre-built .beam, NOT recompiled
+    // here -- see read_escript_fixtures): record the combined hash of each
+    // recipe's inputs so an edit to the .escript or a base .erl is caught, and
+    // so the provenance rewrite below carries the entries forward rather than
+    // dropping them (which would re-trip "MISSING PROVENANCE"). gen-fixtures
+    // never runs erlc on these, so the special opcodes in the .beam survive.
+    for (stem, recipe_dir) in read_escript_fixtures(&loc.fixtures_dir)? {
+        let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
+        if !beam_path.exists() {
+            eprintln!(
+                "gen-fixtures [{label}]: skipping escript fixture {stem} (no matching .beam)",
+                label = loc.label
+            );
+            continue;
+        }
+        source_hashes.push((stem, escript_recipe_hash(&recipe_dir)?));
+    }
+
     source_hashes.sort_by(|a, b| a.0.cmp(&b.0));
 
     let provenance_path = loc.fixtures_dir.join(".provenance.toml");
@@ -890,6 +909,20 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
         // Walk all .beam files in the fixture dir, skipping the otp/ subdir.
         let beam_files = collect_beam_files(&loc.fixtures_dir);
 
+        // Escript-generated fixtures: stem -> recipe dir. These have no
+        // `{stem}.erl`/`{stem}.S`; their provenance hash is the combined hash
+        // of the recipe's inputs (see read_escript_fixtures). A malformed
+        // manifest is fatal so the declared fixtures cannot silently fall back
+        // to MISSING PROVENANCE / MISSING SOURCE.
+        let escript_stems: HashMap<String, PathBuf> = match read_escript_fixtures(&loc.fixtures_dir)
+        {
+            Ok(pairs) => pairs.into_iter().collect(),
+            Err(e) => {
+                errors.push(e);
+                HashMap::new()
+            }
+        };
+
         // The recorded compile-pipeline fingerprint must match the current
         // pipeline. This catches a stale committed `.beam` whose SOURCE is
         // unchanged (so the per-source hash check below passes) but whose bytes
@@ -949,6 +982,29 @@ pub fn cmd_check_fixture_provenance() -> Result<(), String> {
                     continue;
                 }
             };
+
+            // Escript-generated fixture: verify against the combined hash of
+            // its recipe inputs instead of a single `{stem}.erl`/`{stem}.S`.
+            if let Some(recipe_dir) = escript_stems.get(&stem) {
+                let actual = escript_recipe_hash(recipe_dir)?;
+                if actual == recorded_hash {
+                    eprintln!(
+                        "check-fixture-provenance [{label}]: ok  {stem} (escript recipe)",
+                        label = loc.label
+                    );
+                    ok_count += 1;
+                } else {
+                    errors.push(format!(
+                        "STALE [{label}]: {stem} escript-recipe hash mismatch\n  \
+                         provenance: {recorded_hash}\n  actual:     {actual}\n  \
+                         (a recipe input in {recipe} was edited without re-running the \
+                         escript and `cargo xtask refresh-fixture-provenance`)",
+                        label = loc.label,
+                        recipe = recipe_dir.display()
+                    ));
+                }
+                continue;
+            }
 
             // Locate the source: prefer .erl, fall back to .S (hand-crafted
             // assembly fixtures that no current OTP compiler emits directly).
@@ -1099,6 +1155,20 @@ fn refresh_one_location(loc: &FixtureLocation, workspace_root: &Path) -> Result<
         }
     }
 
+    // Escript-generated fixtures: hash-only, like the .S/.erl entries above and
+    // exactly as check-fixture-provenance verifies them. No OTP needed.
+    for (stem, recipe_dir) in read_escript_fixtures(&loc.fixtures_dir)? {
+        let beam_path = loc.fixtures_dir.join(format!("{stem}.beam"));
+        if !beam_path.exists() {
+            eprintln!(
+                "refresh-fixture-provenance [{label}]: skipping escript fixture {stem} (no matching .beam)",
+                label = loc.label
+            );
+            continue;
+        }
+        source_hashes.push((stem, escript_recipe_hash(&recipe_dir)?));
+    }
+
     source_hashes.sort_by(|a, b| a.0.cmp(&b.0));
 
     let git_commit = current_git_commit(workspace_root).unwrap_or_else(|_| "unknown".to_string());
@@ -1161,6 +1231,118 @@ fn resolve_fixture_source(sources_dir: &Path, stem: &str) -> Option<(PathBuf, &'
         return Some((asm_path, "S"));
     }
     None
+}
+
+/// Name of the per-location manifest declaring escript-generated fixtures.
+///
+/// Lives beside `.provenance.toml` in each `fixtures/` directory. Absent in
+/// locations that have no escript-backed fixtures.
+const ESCRIPT_FIXTURES_MANIFEST: &str = ".escript-fixtures.toml";
+
+/// Read the escript-generated-fixture manifest for a fixtures directory.
+///
+/// Returns a list of `(output_stem, recipe_dir)` pairs where `recipe_dir` is
+/// the absolute path to the directory holding the `.escript` recipe and its
+/// input `.erl` modules. Returns an empty list when the manifest is absent (a
+/// location with no escript-backed fixtures).
+///
+/// Escript-generated fixtures are the second "committed pre-built `.beam`"
+/// category alongside `.S` assembly fixtures: `gen-fixtures` never recompiles
+/// them (plain `erlc` would erase their special opcodes -- `executable_line`
+/// from `cover:compile_beam`, `debug_line` from `+beam_debug_info`), so the
+/// `.beam` is committed and drift is caught by hashing the generating inputs
+/// via [`escript_recipe_hash`]. See `fixtures/.escript-fixtures.toml`.
+///
+/// A malformed manifest is a hard error: silently ignoring it would let the
+/// declared fixtures fall back to "MISSING PROVENANCE", defeating the check.
+fn read_escript_fixtures(fixtures_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> {
+    let manifest_path = fixtures_dir.join(ESCRIPT_FIXTURES_MANIFEST);
+    let text = match std::fs::read_to_string(&manifest_path) {
+        Ok(t) => t,
+        Err(_) => return Ok(Vec::new()), // no escript fixtures here
+    };
+    let table: toml::Value = toml::from_str(&text)
+        .map_err(|e| format!("parsing {}: {e}", manifest_path.display()))?;
+    let recipes = match table.get("recipes").and_then(|v| v.as_table()) {
+        Some(t) => t,
+        None => {
+            return Err(format!(
+                "{}: missing or malformed [recipes] table",
+                manifest_path.display()
+            ));
+        }
+    };
+
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for (recipe_dir_name, stems) in recipes {
+        let recipe_dir = fixtures_dir.join(recipe_dir_name);
+        let stems = stems.as_array().ok_or_else(|| {
+            format!(
+                "{}: recipes.{recipe_dir_name} must be an array of output stems",
+                manifest_path.display()
+            )
+        })?;
+        for stem in stems {
+            let stem = stem.as_str().ok_or_else(|| {
+                format!(
+                    "{}: recipes.{recipe_dir_name} entries must be strings",
+                    manifest_path.display()
+                )
+            })?;
+            out.push((stem.to_string(), recipe_dir.clone()));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+/// Combined SHA-256 over every file in an escript recipe directory.
+///
+/// Feeds each file's name and bytes (in sorted filename order) into a single
+/// hash so that editing the `.escript` OR any input `.erl`, adding a file, or
+/// renaming one all change the digest -- the same drift-detection guarantee a
+/// single `.S` source gives its `.beam`, extended across the recipe's inputs.
+///
+/// Only regular files directly in the directory are hashed; subdirectories are
+/// ignored (the recipe directories are flat). Any stray `.beam` the escript
+/// leaves in its own directory is gitignored and never copied here, so it does
+/// not perturb the committed inputs -- but if one is present it is hashed like
+/// any other file, which is harmless (it only ever over-detects, forcing a
+/// regen, never masks a real input edit).
+fn escript_recipe_hash(recipe_dir: &Path) -> Result<String, String> {
+    let entries = std::fs::read_dir(recipe_dir)
+        .map_err(|e| format!("reading escript recipe dir {}: {e}", recipe_dir.display()))?;
+
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("reading recipe dir entry: {e}"))?;
+        let path = entry.path();
+        if path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+
+    if files.is_empty() {
+        return Err(format!(
+            "escript recipe dir {} has no input files to hash",
+            recipe_dir.display()
+        ));
+    }
+
+    let mut hasher = Sha256::new();
+    for file in &files {
+        let name = file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("recipe file has no UTF-8 name: {}", file.display()))?;
+        let bytes =
+            std::fs::read(file).map_err(|e| format!("reading {} for hash: {e}", file.display()))?;
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&bytes);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 /// Collect all `.beam` files in `fixtures_dir`, skipping the `otp/` subdirectory.
@@ -1833,6 +2015,93 @@ arith     = \"cafebabe\"\n\
         assert_ne!(
             &actual_hash, recorded_hash,
             "modified source must produce a different hash than recorded provenance"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // escript-generated fixtures -- recipe hashing + manifest parsing
+    // -----------------------------------------------------------------------
+
+    /// The recipe hash is deterministic and flips when ANY input changes --
+    /// the drift guard for an escript-produced `.beam` (edit the `.escript` or
+    /// a base `.erl` and `check-fixture-provenance` reports STALE).
+    #[test]
+    fn escript_recipe_hash_is_deterministic_and_input_sensitive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recipe = dir.path().join("cover_gen");
+        std::fs::create_dir(&recipe).expect("mkdir recipe");
+        std::fs::write(recipe.join("gen.escript"), b"main(_) -> ok.\n").expect("write escript");
+        std::fs::write(recipe.join("cover_target.erl"), b"-module(cover_target).\n")
+            .expect("write erl");
+
+        let h1 = escript_recipe_hash(&recipe).expect("hash 1");
+        let h2 = escript_recipe_hash(&recipe).expect("hash 2");
+        assert_eq!(h1, h2, "same inputs must hash identically");
+
+        // Edit one input -> hash must change (drift detected).
+        std::fs::write(recipe.join("cover_target.erl"), b"-module(cover_target). %% edit\n")
+            .expect("re-write erl");
+        let h3 = escript_recipe_hash(&recipe).expect("hash 3");
+        assert_ne!(h1, h3, "editing a recipe input must change the combined hash");
+
+        // Adding a new input file must also change the hash.
+        std::fs::write(recipe.join("extra.erl"), b"-module(extra).\n").expect("write extra");
+        let h4 = escript_recipe_hash(&recipe).expect("hash 4");
+        assert_ne!(h3, h4, "adding a recipe input must change the combined hash");
+    }
+
+    /// An empty recipe directory is an error (nothing to anchor provenance to).
+    #[test]
+    fn escript_recipe_hash_empty_dir_is_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recipe = dir.path().join("empty_gen");
+        std::fs::create_dir(&recipe).expect("mkdir");
+        assert!(
+            escript_recipe_hash(&recipe).is_err(),
+            "an empty recipe dir must be an error, not a silent all-zero hash"
+        );
+    }
+
+    /// A fixtures dir with no manifest yields no escript fixtures (the common
+    /// case for locations like dreamvm-sched / dreamvm-logging).
+    #[test]
+    fn read_escript_fixtures_absent_returns_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pairs = read_escript_fixtures(dir.path()).expect("absent manifest is ok");
+        assert!(pairs.is_empty(), "no manifest -> no escript fixtures");
+    }
+
+    /// A well-formed manifest maps each output stem to its recipe directory.
+    #[test]
+    fn read_escript_fixtures_parses_recipes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixtures = dir.path();
+        std::fs::write(
+            fixtures.join(ESCRIPT_FIXTURES_MANIFEST),
+            "[recipes]\ncover_gen = [\"cover_compiled\", \"debug_line_compiled\"]\n",
+        )
+        .expect("write manifest");
+
+        let pairs = read_escript_fixtures(fixtures).expect("parse");
+        // Sorted by stem.
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].0, "cover_compiled");
+        assert_eq!(pairs[0].1, fixtures.join("cover_gen"));
+        assert_eq!(pairs[1].0, "debug_line_compiled");
+        assert_eq!(pairs[1].1, fixtures.join("cover_gen"));
+    }
+
+    /// A malformed manifest is a hard error -- silently ignoring it would let
+    /// the declared fixtures fall back to MISSING PROVENANCE.
+    #[test]
+    fn read_escript_fixtures_malformed_is_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fixtures = dir.path();
+        std::fs::write(fixtures.join(ESCRIPT_FIXTURES_MANIFEST), "this is not ][[ toml")
+            .expect("write");
+        assert!(
+            read_escript_fixtures(fixtures).is_err(),
+            "malformed manifest must error, not be silently skipped"
         );
     }
 }
