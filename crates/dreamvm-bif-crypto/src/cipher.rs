@@ -406,6 +406,53 @@ impl OfbState {
     }
 }
 
+/// RC4 (ARC4) stream-cipher state (Rivest 1987). A no-IV, key-only stream
+/// cipher: `crypto_one_time(rc4, Key, Data, _)` (the /4 form) and the streaming
+/// API drive it. Keystream is a function of position, so the S-box + (i, j)
+/// carry across `crypto_update/2` calls. Encryption and decryption are the same
+/// XOR operation, so the encrypt flag is irrelevant.
+///
+/// Implemented inline (the KSA + PRGA are ~15 lines and unencumbered) rather
+/// than pulling an `rc4` crate: it sidesteps the cipher-0.4-vs-0.5 ecosystem
+/// split and RC4 has no block/mode/padding machinery to share.
+#[derive(Clone)]
+struct Rc4State {
+    s: [u8; 256],
+    i: u8,
+    j: u8,
+}
+
+impl Rc4State {
+    /// KSA: key-scheduling algorithm. `key` must be non-empty (guarded upstream);
+    /// any length is accepted (the classic `key[i % key_len]` schedule, matching
+    /// OpenSSL/OTP, which use the full key with no 256-byte cap).
+    fn new(key: &[u8]) -> Self {
+        let mut s = [0u8; 256];
+        for (idx, b) in s.iter_mut().enumerate() {
+            *b = idx as u8;
+        }
+        let mut j = 0u8;
+        for i in 0..256 {
+            j = j.wrapping_add(s[i]).wrapping_add(key[i % key.len()]);
+            s.swap(i, j as usize);
+        }
+        Self { s, i: 0, j: 0 }
+    }
+
+    /// PRGA: XOR each input byte with the next keystream byte.
+    fn update(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        for &byte in data {
+            self.i = self.i.wrapping_add(1);
+            self.j = self.j.wrapping_add(self.s[self.i as usize]);
+            self.s.swap(self.i as usize, self.j as usize);
+            let k = self.s[self.s[self.i as usize].wrapping_add(self.s[self.j as usize]) as usize];
+            out.push(byte ^ k);
+        }
+        out
+    }
+}
+
 // `CtrState` carries the full AES key schedule, so the enum is large. It lives
 // behind an `Arc<Mutex<>>` resource and is allocated once per cipher state;
 // boxing the variant would add indirection without a real win.
@@ -420,6 +467,7 @@ enum CipherStateInner {
     Cfb8(Cfb8State),
     Cfb128(Cfb128State),
     Ofb(OfbState),
+    Rc4(Rc4State),
 }
 
 impl CipherStateInner {
@@ -433,6 +481,7 @@ impl CipherStateInner {
             Self::Cfb8(s) => s.update(data),
             Self::Cfb128(s) => s.update(data),
             Self::Ofb(s) => s.update(data),
+            Self::Rc4(s) => Ok(s.update(data)),
         }
     }
 }
@@ -614,6 +663,9 @@ enum CipherKind {
     Aes128Ofb,
     Aes192Ofb,
     Aes256Ofb,
+    /// RC4 (ARC4) stream cipher. No IV, any non-empty key length. The /4
+    /// (no-IV) one-shot form and the streaming API drive it.
+    Rc4,
     /// AEAD ciphers (GCM / CCM / ChaCha20-Poly1305). Recognised only so the streaming
     /// (`crypto_init`) and one-shot (`crypto_one_time`) paths can reject them
     /// with `badarg`, matching OTP's `AEAD_CIPHER` guard. AEAD operations run
@@ -651,6 +703,8 @@ fn resolve_cipher(name: &str, key_len: usize) -> Result<CipherKind, Exception> {
             _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
         },
         "chacha20" => Ok(CipherKind::ChaCha20),
+        // RC4 (ARC4): no-IV stream cipher, any non-empty key length.
+        "rc4" => Ok(CipherKind::Rc4),
         // 3-key Triple-DES CBC. The `des3_cbc` alias is OTP's `alias/2`
         // shorthand (`lib/crypto/src/crypto.erl`); both resolve to the same
         // 24-byte-key 3DES-CBC primitive `beam_lib` uses.
@@ -791,6 +845,18 @@ fn build_cipher_state(
                 nonce,
                 init_counter,
             )))
+        }
+        // RC4: key only (no IV). OpenSSL/OTP accept any key length via the
+        // classic `key[i % len]` KSA; an empty key would divide by zero in the
+        // schedule (and OpenSSL's empty-key path reads out of bounds -- UB), so
+        // DREAM requires a non-empty key. A non-empty IV is rejected (the /4
+        // one-shot and streaming /3 paths pass an empty IV). The encrypt flag is
+        // irrelevant (stream XOR), so it is not consulted.
+        CipherKind::Rc4 => {
+            if key.is_empty() || !iv.is_empty() {
+                return Err(Exception::error(Term::atom(atom_badarg().clone())));
+            }
+            Ok(CipherStateInner::Rc4(Rc4State::new(key)))
         }
         // CFB8: key (16/24/32 bytes), IV = 16 bytes, 1-byte segment.
         CipherKind::Aes128Cfb8 | CipherKind::Aes192Cfb8 | CipherKind::Aes256Cfb8 => {

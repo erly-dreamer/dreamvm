@@ -1730,7 +1730,11 @@ fn emsa_pss_verify(
         Some(v) => v,
         None => return Ok(false),
     };
-    let mut db: Vec<u8> = masked_db.iter().zip(db_mask.iter()).map(|(a, b)| a ^ b).collect();
+    let mut db: Vec<u8> = masked_db
+        .iter()
+        .zip(db_mask.iter())
+        .map(|(a, b)| a ^ b)
+        .collect();
     if top_bits > 0 {
         db[0] &= 0xFFu8 >> top_bits;
     }

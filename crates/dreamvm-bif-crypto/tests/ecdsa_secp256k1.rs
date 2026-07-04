@@ -135,7 +135,10 @@ fn dream_sign_verify_round_trip() {
         Term::binary(sig),
         list2(Term::binary(unhex(PUB_HEX)), atom_term("secp256k1")),
     );
-    assert!(ok, "DREAM sign -> DREAM verify must round-trip for secp256k1");
+    assert!(
+        ok,
+        "DREAM sign -> DREAM verify must round-trip for secp256k1"
+    );
 }
 
 // generate_key/3 re-derives the OTP public point from the private scalar.

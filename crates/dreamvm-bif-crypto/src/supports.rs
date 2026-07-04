@@ -44,7 +44,7 @@
 //! |                | blake2b, blake2s, shake128, shake256                                       |
 //! | `ciphers`      | aes_{128,192,256}_{cbc,ctr,ecb,cfb8,cfb128,ofb},                          |
 //! |                | aes_{128,192,256}_{gcm,ccm}, aes_{gcm,ccm,cbc,ctr,ecb,cfb8,cfb128,ofb},  |
-//! |                | chacha20, chacha20_poly1305, des_ede3_cbc (35 total)                        |
+//! |                | chacha20, chacha20_poly1305, rc4, des_ede3_cbc (36 total)                   |
 //! | `macs`         | hmac                                                                       |
 //! | `public_keys`  | ecdh, ecdsa, eddsa, rsa                                                    |
 //! | `curves`       | secp256r1, secp384r1, secp521r1, x25519, ed25519                           |
@@ -192,7 +192,7 @@ fn cipher_atoms() -> Vec<Term> {
         OnceLock::new(),
         OnceLock::new(),
     ];
-    let names: [&str; 35] = [
+    let names: [&str; 36] = [
         "aes_128_cbc",
         "aes_192_cbc",
         "aes_256_cbc",
@@ -227,6 +227,7 @@ fn cipher_atoms() -> Vec<Term> {
         "aes_cfb8",
         "aes_cfb128",
         "aes_ofb",
+        "rc4",
         "des_ede3_cbc",
     ];
     names

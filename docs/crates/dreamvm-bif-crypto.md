@@ -659,13 +659,13 @@ keygen / encapsulate / decapsulate path).
 - `macs`: hmac, cmac, poly1305. All backed.
 - `ciphers`: the wired set -- AES-CBC/CTR/ECB/CFB8/CFB128/OFB (each in
   128/192/256 plus the key-length aliases), the standalone `chacha20` stream
-  cipher, AES-GCM, AES-CCM, ChaCha20-Poly1305, and `des_ede3_cbc` (35 atoms
-  total). Every advertised atom is backed by a real `crypto_one_time` /
+  cipher, `rc4`, AES-GCM, AES-CCM, ChaCha20-Poly1305, and `des_ede3_cbc` (36
+  atoms total). Every advertised atom is backed by a real `crypto_one_time` /
   `crypto_one_time_aead` path -- no false claim, all OTP-differential KAT-pinned
-  (`tests/cipher_mode_kat.rs`). (DREAM still advertises *fewer* ciphers than OTP,
-  the OTP-conservative convention; the remaining legacy ciphers -- single-DES,
-  `des_ede3_cfb`, blowfish, RC2, RC4, SM4 -- are honest gaps, absent and never
-  claimed-but-wrong. See the deferred note for the engineering reason.)
+  (`tests/cipher_mode_kat.rs`, `tests/rc4.rs`). (DREAM still advertises *fewer*
+  ciphers than OTP, the OTP-conservative convention; the remaining legacy ciphers
+  -- single-DES, `des_ede3_cfb`, blowfish, RC2, SM4 -- are honest gaps, absent
+  and never claimed-but-wrong. See the deferred note for the engineering reason.)
 - `public_keys`: ecdsa, rsa (backed by sign/verify/encrypt/decrypt BIFs) +
   eddsa (Ed25519, backed by `crypto:generate_key(eddsa, ed25519)` +
   `crypto:sign/verify(eddsa, none, ...)`) + ecdh (backed by
@@ -861,6 +861,35 @@ with the crate (ADR 0005).
   the atom `error` as a value (the AEAD convention). KAT-pinned byte-for-byte vs
   OTP 29.0.1 in `tests/cipher_mode_kat.rs` (aes_128/256_ccm encrypt + tag,
   8-byte-tag, decrypt round-trip, bad-tag rejection).
+- **RC4 (ARC4) -- IMPLEMENTED.** `crypto_one_time(rc4, Key, Data, _)` (the /4
+  no-IV form) and the streaming API. Implemented inline (`cipher.rs::Rc4State`:
+  the KSA + PRGA are ~15 unencumbered lines, so no `rc4` crate is pulled and the
+  cipher-0.4-vs-0.5 ecosystem split is sidestepped). Any non-empty key length;
+  an empty key is `badarg` (a documented micro-divergence -- OpenSSL/OTP "accept"
+  an empty RC4 key via an out-of-bounds read in the key schedule, which DREAM
+  will not fabricate; no real caller uses one). Advertised in
+  `crypto:supports(ciphers)`; KAT-pinned vs OTP 29.0.1 in `tests/rc4.rs`
+  (Wikipedia vectors + a 300-byte keystream past the S-box wrap + split
+  streaming).
+- **Remaining legacy ciphers -- single-DES (`des_cbc`/`des_ecb`/`des_cfb`),
+  `des_ede3_cfb`, blowfish (`blowfish_*`), `rc2_cbc`, and the SM4 family
+  (`sm4_*`).** OTP 29 exposes these (they are in `crypto:supports(ciphers)`), so
+  they are a genuine v0.7-parity residual, NOT out-of-scope. Engineering reason:
+  each needs a cipher crate (`blowfish`/`sm4`/`rc2`, or the already-present `des`
+  crate for single-DES) plus a hand-rolled CBC/CFB/OFB mode loop and an OTP KAT,
+  and the newest crate versions (`blowfish` 0.10, `sm4` 0.6) jump to the cipher
+  0.5 trait ecosystem that is incompatible with this crate's pinned cipher-0.4
+  stack (`aes` 0.8 / `ctr` 0.9 / `des` 0.8), so each is bespoke wiring. They are
+  deeply obsolete with no DREAM consumer; promote per consumer or in a dedicated
+  legacy-cipher sweep. All currently return `notsup` (loud), never a silent wrong
+  answer.
+- **`crypto:scrypt/6` -- NOT an OTP crypto BIF.** OTP 29's `crypto` module does
+  NOT export `scrypt` (probed: `crypto:scrypt(...)` -> `{error, undef}`, and
+  `scrypt` is absent from `crypto:module_info(exports)`). Adding a `crypto:scrypt`
+  BIF would be a DREAM-only surprise (a function OTP lacks), violating the
+  no-surprises parity bar, so it is intentionally NOT added -- matching OTP's
+  absence IS the parity outcome. (scrypt-as-password-hash is a separate concern
+  and already ships in `dreamvm-bif-password` via the `scrypt` crate.)
 - **ECDSA/ECDH over brainpool and binary (`sect*`/`c2*`) curves.**
   Engineering reason: `backend-impossible-in-pure-Rust`. The RustCrypto
   `bp256`/`bp384` brainpool crates ship `wip-arithmetic-do-not-use` field
