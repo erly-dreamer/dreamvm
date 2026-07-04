@@ -440,6 +440,27 @@ pub struct Scheduler {
     /// NOT a wall clock, just a slot tick, so the cooldown is deterministic.
     slot_clock: u64,
 
+    /// Whether this scheduler thread currently counts as *active* for
+    /// `system_profile(_, [scheduler])` -- i.e. it has emitted an unmatched
+    /// `active` edge and not yet its paired `inactive`.
+    ///
+    /// OTP fires `profile_scheduler(no, active|inactive)` when a scheduler THREAD
+    /// resumes from / goes to the idle wait (`sched_active` / `sched_waiting`,
+    /// `erl_process.c:2946`/`2941`), NOT per process slot. DREAM tracks that same
+    /// thread-level edge here: the flag flips false->true the first time
+    /// [`Self::run_one`] dispatches a process after being idle (the busy edge,
+    /// emitting `active`) and true->false when `run_one` finds the run queue
+    /// drained and is about to park (the idle edge, emitting `inactive`). A
+    /// scheduler that runs many back-to-back slots stays `active` and emits
+    /// nothing between the wake and the next park -- matching OTP.
+    ///
+    /// Paired with the VM-global [`Environment::active_scheduler_count`]: the busy
+    /// edge increments it (and reports the new value), the idle edge decrements
+    /// it. Gating the decrement on this flag alone (not on the profiler being
+    /// attached) keeps the counter consistent across an enable/disable cycle. A
+    /// plain `bool` (mutated only on this scheduler's own thread).
+    sched_profile_active: bool,
+
     /// Debug-only count of wedge-sentinel detections on THIS scheduler (a
     /// process found `Runnable` but absent from the run queue at the slot
     /// boundary). A correct slot leaves it unchanged; the wakeup-loss-wedge
@@ -722,6 +743,7 @@ impl Scheduler {
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
             id: SchedulerId::FIRST,
             slot_clock: 0,
+            sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             // No siblings at construction; SchedulerSet installs the steal state
@@ -813,6 +835,7 @@ impl Scheduler {
             io: SchedulerIo::new(),
             id,
             slot_clock: 0,
+            sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
             // SchedulerSet installs the steal state after building all siblings

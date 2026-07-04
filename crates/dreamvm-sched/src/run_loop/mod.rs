@@ -38,6 +38,68 @@ use helpers::{
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 
 impl Scheduler {
+    /// `system_profile(_, [scheduler])` busy edge: this scheduler thread is
+    /// about to dispatch a process after being idle. Emit a
+    /// `{profile, scheduler, Id, active, NoScheds, Ts}` message and count this
+    /// scheduler as active -- but only on the idle->busy TRANSITION, so a
+    /// scheduler that runs many back-to-back slots emits `active` exactly once
+    /// (OTP `sched_active`, `erl_process.c:2946`), not per slot.
+    ///
+    /// Free of `&self` so it can be called from `run_one` with disjoint field
+    /// borrows while a `&mut Task` from `self.pool` is live. Gated on an attached
+    /// profiler so the no-profiler common case pays one relaxed atomic-bool load.
+    fn profile_scheduler_busy_edge(
+        table: &mut dreamvm_process::ProcessTable,
+        env: &crate::Environment,
+        scheduler_id: u32,
+        active_flag: &mut bool,
+    ) {
+        if *active_flag || !dreamvm_bif_erlang::trace::system_profile_is_active() {
+            return;
+        }
+        let no_scheds = env
+            .active_scheduler_count
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        dreamvm_bif_erlang::system_profile::emit_scheduler(
+            table,
+            scheduler_id,
+            "active",
+            no_scheds,
+        );
+        *active_flag = true;
+    }
+
+    /// `system_profile(_, [scheduler])` idle edge: this scheduler thread found
+    /// its run queue drained and is about to park. Emit
+    /// `{profile, scheduler, Id, inactive, NoScheds, Ts}` and drop this scheduler
+    /// from the active count -- the busy->idle TRANSITION (OTP `sched_waiting`,
+    /// `erl_process.c:2941`). Gated on the per-scheduler flag alone (not the
+    /// profiler), so an enable/disable cycle mid-active cannot strand a phantom
+    /// count: the decrement always pairs with the earlier increment. When no
+    /// profiler is attached `emit_scheduler` self-suppresses the message.
+    fn profile_scheduler_idle_edge(
+        table: &mut dreamvm_process::ProcessTable,
+        env: &crate::Environment,
+        scheduler_id: u32,
+        active_flag: &mut bool,
+    ) {
+        if !*active_flag {
+            return;
+        }
+        let no_scheds = env
+            .active_scheduler_count
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_sub(1);
+        dreamvm_bif_erlang::system_profile::emit_scheduler(
+            table,
+            scheduler_id,
+            "inactive",
+            no_scheds,
+        );
+        *active_flag = false;
+    }
+
     /// Render `pid` as `<{pid:?}>` or `<{pid:?}:registered_name>` if the
     /// process holds a registered name. Used by env-gated traces
     /// (`dreamvm-exception`, `dreamvm-trap-resume`, ...) so a fresh agent
@@ -556,6 +618,19 @@ impl Scheduler {
                     // while a sibling has backlog).
                     self.try_steal_on_idle();
 
+                    // system_profile(_, [scheduler]) idle edge: the run queue is
+                    // drained and this scheduler thread is about to park. Emit the
+                    // busy->idle `inactive` transition here -- the scheduler-thread
+                    // sleep point (OTP `sched_waiting`) -- rather than per process
+                    // slot. Covers both the Drained park and the halt-drain return
+                    // below (a halting scheduler is going permanently idle).
+                    Self::profile_scheduler_idle_edge(
+                        &mut self.table,
+                        &self.env,
+                        self.id.get(),
+                        &mut self.sched_profile_active,
+                    );
+
                     // Quiescence is where an armed init:stop halt surfaces:
                     // every wakeup / timer / async-io / trap-resume drain
                     // already ran this call, so an empty run queue means the
@@ -756,16 +831,16 @@ impl Scheduler {
             );
             task.profile_runnable = true;
         }
-        // NOTE: the per-slot scheduler active/inactive emit below is a known
-        // approximation -- OTP fires `profile_scheduler` when a scheduler THREAD
-        // sleeps on an empty run queue / wakes (`erl_process.c:7863`/`8102`),
-        // not per process slot. Correcting it needs the daemon park/wake seam +
-        // an N=CPU active-scheduler count; tracked separately. Left as-is here.
-        dreamvm_bif_erlang::system_profile::emit_scheduler(
+        // system_profile(_, [scheduler]) busy edge: this scheduler thread is
+        // dispatching a process. Emit `active` only on the idle->busy TRANSITION
+        // (OTP `sched_active`, `erl_process.c:2946`) -- a scheduler running many
+        // back-to-back slots stays active and emits nothing until it next parks.
+        // The paired `inactive` fires at the Drained park above.
+        Self::profile_scheduler_busy_edge(
             &mut self.table,
+            &self.env,
             self.id.get(),
-            "active",
-            1,
+            &mut self.sched_profile_active,
         );
 
         // C4 copying-collector S3a -- context-IN: install the running process's
@@ -1113,15 +1188,11 @@ impl Scheduler {
                 );
             }
         }
-        // NOTE: per-slot scheduler `inactive` -- same approximation as the
-        // schedule-IN `active` above; left as-is pending the daemon park/wake
-        // seam.
-        dreamvm_bif_erlang::system_profile::emit_scheduler(
-            &mut self.table,
-            self.id.get(),
-            "inactive",
-            0,
-        );
+        // The scheduler `inactive` edge is NOT emitted here (per process slot):
+        // it fires only when the run queue drains and this scheduler thread parks
+        // (the Drained arm above, OTP `sched_waiting`). A process scheduled out
+        // that leaves other runnable work does not idle the scheduler, so no
+        // `inactive` is due -- the scheduler stays active for the next slot.
 
         // Scheduler wall-time accumulation (`scheduler_wall_time`).
         //

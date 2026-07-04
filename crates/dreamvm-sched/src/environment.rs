@@ -518,6 +518,29 @@ pub struct Environment {
     ///
     /// Stays `0` at N=1 (nothing migrates) -- byte-identical.
     pub migration_count: AtomicU64,
+
+    /// Number of scheduler threads currently *active* (running work rather than
+    /// parked idle) -- the VM-global mirror of OTP's `active_sched`
+    /// (`erl_trace.c:1953`, maintained by `profile_scheduler`).
+    ///
+    /// Reported as the `NoOfActiveSchedulers` element of the
+    /// `{profile, scheduler, Id, Activity, NoScheds, Ts}` message emitted by
+    /// `system_profile(_, [scheduler])`. Each scheduler flips its own
+    /// `Scheduler::sched_profile_active` edge flag exactly once per idle->busy
+    /// (increment) and busy->idle (decrement) transition, so this counter equals
+    /// the number of schedulers with that flag set -- OTP's active-scheduler
+    /// count. Shared via the `Arc<Environment>` (like the scheduler count and the
+    /// halt cell) because N sibling threads maintain it; `Relaxed` suffices (a
+    /// monotone-per-edge counter with no happens-before obligation on other
+    /// state, and the reported value is a profiling observable, not a
+    /// synchronisation point).
+    ///
+    /// Only touched when a profiler is attached (`system_profile_is_active()`
+    /// gates the increment); the busy->idle decrement is gated on the per-
+    /// scheduler flag alone so an enable/disable cycle mid-active cannot strand a
+    /// phantom count. Stays `0` whenever no profiler is attached -- the common
+    /// case pays nothing.
+    pub active_scheduler_count: AtomicU32,
 }
 
 impl Environment {
@@ -589,6 +612,9 @@ impl Environment {
             migration_override: Arc::new(MigrationOverride::new()),
             // M2: 0 until the first steal-on-idle migration installs.
             migration_count: AtomicU64::new(0),
+            // No scheduler is active until one picks up work under an attached
+            // profiler; stays 0 whenever no profiler is attached.
+            active_scheduler_count: AtomicU32::new(0),
         }
     }
 }
