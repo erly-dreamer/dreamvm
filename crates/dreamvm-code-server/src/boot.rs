@@ -47,12 +47,17 @@
 //!
 //! Through v0.4 the `path` instruction was informational only. Per ADR 0010,
 //! D1 turns it into a real source for the runtime code path: callers harvest
-//! the `Path` directives' directories (via [`BootScript::path_dirs`]) and feed
-//! them into [`crate::code_path::CodePathSources::boot_paths`]. OTP's
+//! the `Path` directives' directories -- with `$ROOT` / `$<Var>` placeholders
+//! expanded via [`BootScript::resolved_path_dirs`] -- and feed them into
+//! [`crate::code_path::CodePathSources::boot_paths`]. OTP's
 //! `init.erl::eval_script` applies the `{path, Path}` arm to
 //! `erl_prim_loader:set_path/1` (line 1323) unless a `-path` flag overrides
 //! it (the `#es{path=false}` guard).
 
+use std::path::PathBuf;
+
+pub use erly_boot_script::ResolveError;
+use erly_boot_script::resolve_path;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
 use thiserror::Error;
@@ -194,15 +199,10 @@ pub struct BootScript {
 impl BootScript {
     /// All directories named by `{path, [Dir]}` directives, in script order.
     ///
-    /// These feed `CodePathSources::boot_paths` so the code path resolves
-    /// modules from the dirs the boot script declares (ADR 0010). The
-    /// strings may contain `$ROOT` / `$<Var>` placeholders OTP resolves at
-    /// boot. `erly_boot_script::resolve_paths(lookup)` performs that
-    /// substitution (OTP `init.erl::fix_path` parity); wire it in at the
-    /// site that populates `CodePathSources::boot_paths` once the daemon
-    /// feeds non-empty boot paths (today `boot_paths` is empty -- the code
-    /// path comes from `-pa`/`-pz` and the lib-dir scan, so the raw strings
-    /// are never resolved against a live root yet).
+    /// The dirs are *raw*: they may carry `$ROOT` / `$<Var>` placeholders
+    /// that OTP expands at boot. Use [`resolved_path_dirs`](Self::resolved_path_dirs)
+    /// to feed `CodePathSources::boot_paths` -- it expands those placeholders
+    /// via erly's `resolve_path`.
     pub fn path_dirs(&self) -> Vec<String> {
         self.instructions
             .iter()
@@ -211,6 +211,34 @@ impl BootScript {
                 _ => None,
             })
             .flatten()
+            .collect()
+    }
+
+    /// Every `{path, [Dir]}` directory with its `$ROOT` / `$<Var>`
+    /// placeholders expanded, ready to feed
+    /// [`CodePathSources::boot_paths`](crate::CodePathSources::boot_paths).
+    ///
+    /// OTP's boot scripts store path entries with a leading substitution
+    /// placeholder (`"$ROOT/lib/kernel-9.2/ebin"`, `"$RELEASE_LIB/myapp/ebin"`).
+    /// The running emulator expands them against the boot-var map -- `$ROOT`
+    /// is `code:root_dir()`, the rest come from `-boot_var Key Value` -- in
+    /// `init.erl::fix_path/2` -> `add_var/2`. This delegates that expansion to
+    /// [`erly_boot_script::resolve_path`] (byte-for-byte add_var parity: leading
+    /// `$` only, name up to the first `/`, `Value ++ "/" ++ Rest`), so DREAM
+    /// does not fork the substitution.
+    ///
+    /// `lookup` maps a variable name (no leading `$`) to its binding; supply at
+    /// minimum a `ROOT` binding. The first unbound placeholder stops resolution
+    /// with [`ResolveError`], mirroring OTP's boot-time
+    /// `exit(cannot expand $Var in bootfile)`. Entries without a placeholder
+    /// pass through unchanged.
+    pub fn resolved_path_dirs<'a, F>(&self, lookup: F) -> Result<Vec<PathBuf>, ResolveError>
+    where
+        F: Fn(&str) -> Option<&'a str>,
+    {
+        self.path_dirs()
+            .iter()
+            .map(|dir| resolve_path(dir, &lookup).map(PathBuf::from))
             .collect()
     }
 }
@@ -541,6 +569,68 @@ mod tests {
         let bytes = encode_boot(vec![instr]);
         let script = parse_boot_script(&bytes).expect("must parse");
         assert_eq!(script.path_dirs(), vec!["/opt/lib/foo/ebin".to_string()]);
+    }
+
+    /// The story a real OTP `start.boot` tells: a `{path, [...]}` list whose
+    /// entries are `$ROOT/lib/<app>-<vsn>/ebin`. `resolved_path_dirs` must
+    /// expand `$ROOT` to the live install root (`code:root_dir()`) so the
+    /// entries name real ebin dirs the code path can load from -- matching
+    /// what OTP's `init.erl::fix_path/2` produces at boot.
+    #[test]
+    fn resolved_path_dirs_expands_root_and_boot_vars_to_real_dirs() {
+        let root_dir_term = |dir: &str| EtfTerm::List {
+            elements: dir.bytes().map(EtfTerm::SmallInteger).collect(),
+            tail: Box::new(EtfTerm::Nil),
+        };
+        // A path list shaped like a real start.script: $ROOT for the OTP
+        // libs, a $RELEASE_LIB -boot_var for a release app, and an absolute
+        // path that must survive untouched.
+        let instr = EtfTerm::Tuple(vec![
+            atom_term("path"),
+            list(vec![
+                root_dir_term("$ROOT/lib/kernel-9.2/ebin"),
+                root_dir_term("$ROOT/lib/stdlib-6.2/ebin"),
+                root_dir_term("$RELEASE_LIB/myapp-1.0/ebin"),
+                root_dir_term("/absolute/override/ebin"),
+            ]),
+        ]);
+        let bytes = encode_boot(vec![instr]);
+        let script = parse_boot_script(&bytes).expect("must parse");
+
+        let lookup = |v: &str| match v {
+            "ROOT" => Some("/usr/lib/erlang"),
+            "RELEASE_LIB" => Some("/srv/rel/lib"),
+            _ => None,
+        };
+        let resolved = script.resolved_path_dirs(lookup).expect("all vars bound");
+        assert_eq!(
+            resolved,
+            vec![
+                PathBuf::from("/usr/lib/erlang/lib/kernel-9.2/ebin"),
+                PathBuf::from("/usr/lib/erlang/lib/stdlib-6.2/ebin"),
+                PathBuf::from("/srv/rel/lib/myapp-1.0/ebin"),
+                PathBuf::from("/absolute/override/ebin"),
+            ]
+        );
+    }
+
+    /// An unbound placeholder stops resolution with a value error, mirroring
+    /// OTP's boot-time `exit(cannot expand $Var in bootfile)` -- the daemon
+    /// degrades gracefully rather than the VM crashing.
+    #[test]
+    fn resolved_path_dirs_surfaces_unbound_variable() {
+        let dir_term = |dir: &str| EtfTerm::List {
+            elements: dir.bytes().map(EtfTerm::SmallInteger).collect(),
+            tail: Box::new(EtfTerm::Nil),
+        };
+        let instr = EtfTerm::Tuple(vec![atom_term("path"), list(vec![dir_term("$NOPE/ebin")])]);
+        let bytes = encode_boot(vec![instr]);
+        let script = parse_boot_script(&bytes).expect("must parse");
+
+        let err = script
+            .resolved_path_dirs(|v| (v == "ROOT").then_some("/usr/lib/erlang"))
+            .expect_err("unbound $NOPE must error");
+        assert_eq!(err, ResolveError::UnboundVariable { var: "NOPE".into() });
     }
 
     #[test]

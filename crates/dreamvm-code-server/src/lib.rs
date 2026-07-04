@@ -89,7 +89,7 @@ pub use artifacts::{
 pub use async_loader::{AsyncLoaderError, load_beam_file};
 pub use boot::{
     ApplyEntry, BootContext, BootInstruction, BootScript, BootScriptError, KernelProcessEntry,
-    interpret_boot_script, parse_boot_script,
+    ResolveError, interpret_boot_script, parse_boot_script,
 };
 pub use code_path::{CodePath, CodePathSources, OBJFILE_EXTENSION};
 pub use embedded::{EMBEDDED_ELIXIR_ROOT, EMBEDDED_OTP_ROOT, EmbeddedOtp};

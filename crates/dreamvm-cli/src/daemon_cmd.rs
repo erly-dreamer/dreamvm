@@ -3205,6 +3205,10 @@ fn configure_code_path(
         pz,
         erl_libs: std::env::var("ERL_LIBS").ok(),
         dream_toml_paths: config.code_paths.clone(),
+        // Boot-script `{path,...}` dirs are applied at boot by
+        // `BootExecutor::apply_path_directives` (which expands `$ROOT`/`$<Var>`
+        // via erly's `resolve_path`), matching OTP's `init.erl::eval_script`
+        // ordering; they are not pre-seeded here.
         boot_paths: Vec::new(),
     };
     let path = CodePath::from_sources(&sources);
