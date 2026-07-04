@@ -87,6 +87,12 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
     let fib = atoms.intern("fib").expect("fib");
     let hold_mod = load("rec_hold", &atoms, &bif);
     let hold = atoms.intern("hold").expect("hold");
+    // The SELF-TAIL loop (S3b) -- the other unbounded JIT shape. `gc_stress:run/2`
+    // is a self-tail accumulator loop; under the live hook it JIT-compiles to a
+    // native loop whose backedge yields (`LeafJitOutcome::Yielded`) when the slot
+    // budget is spent, and the seam translates that to `InterpError::Yielded`.
+    let loop_mod = load("gc_stress", &atoms, &bif);
+    let looper = atoms.intern("run").expect("run");
     // Increment 2: mutual recursion (deep linear ev/od + heap-holding hev/hod).
     let mut_mod = load("rec_mutual", &atoms, &bif);
     let ev = atoms.intern("ev").expect("ev");
@@ -111,6 +117,11 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
         .expect("interp fib(26)");
     let hold_ref = dreamvm_interp::call_function(&hold_mod, hold.clone(), &hold_args, &bif)
         .expect("interp hold");
+    // Self-tail-loop reference (many thousand iterations), pre-hook.
+    let loop_n: i64 = 5_000;
+    let loop_args = [Term::int(loop_n), Term::int(0)];
+    let loop_ref = dreamvm_interp::call_function(&loop_mod, looper.clone(), &loop_args, &bif)
+        .expect("interp gc_stress:run/2");
     let ev_ref = dreamvm_interp::call_function(&mut_mod, ev.clone(), &[Term::int(300)], &bif)
         .expect("interp ev(300)");
     let hev_ref =
@@ -130,6 +141,25 @@ fn shape1_recursion_yields_and_resumes_to_the_correct_result() {
         fib_yields > 20,
         "a deep recursion on a tiny budget must yield across many slots, not run to \
          completion in one (got {fib_yields} yields) -- the fairness property"
+    );
+
+    // SELF-TAIL LOOP fairness (S3b): the self-tail loop is the other unbounded JIT
+    // shape. On a tiny per-slot budget the JIT'd native loop must yield at its
+    // backedge across MANY slots (the seam turns each `LeafJitOutcome::Yielded`
+    // into an `InterpError::Yielded`, re-dispatching from the live x_regs) and
+    // resume to the exact interpreter result -- a self-tail loop never monopolises
+    // a slot. If the backedge reduction-yield were absent the loop would run to
+    // completion in one slot (`loop_yields == 0`), failing the fairness assertion.
+    let (loop_got, loop_yields) = drive_preemptible(&loop_mod, &looper, &loop_args, &bif, 200);
+    assert_eq!(
+        loop_got, loop_ref,
+        "preemptible self-tail loop must resume to the interpreter result"
+    );
+    assert!(
+        loop_yields > 20,
+        "a long self-tail loop on a tiny budget must yield across many slots, not \
+         monopolise one (got {loop_yields} yields) -- the S3b mid-run-preemption \
+         fairness property"
     );
 
     // Heap-holding recursion under the same tiny budget: the tuple held in Y must

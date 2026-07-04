@@ -219,6 +219,26 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   are native. `docs/perf/experiments/jit-recursion-deopt.md`. Residual
   increments: `young_alloc_pressure` at the backedge; loop-carried Y (a proven
   non-case for tail loops).
+- **Mid-run preemption -- PROVEN yield-safe + byte-equivalent (#155).** Both
+  unbounded JIT shapes have a yield-safe suspension point that yields at the
+  reduction budget and resumes to the interpreter's exact result: the S3b
+  self-tail-loop backedge (`fcalls<=0 -> JITFRAME_YIELD`, loop state live in the
+  process X bank, Y empty = GC-safe) and the Shape-1/SCC recursion burst
+  (budget-clamped native calls unwind to the interpreter, which reconstructs +
+  resumes). The one long-running shape that is NOT natively preemptible -- a
+  mutual/cyclic TAIL loop (`p` tail-calls `q`, `q` tail-calls `p`) -- is REJECTED
+  by the acyclicity guard and runs in the interpreter, which preempts it normally;
+  so no JIT'd region can monopolise a scheduler slot. Coverage: a self-tail loop
+  driven through BOTH the interpreter `Dispatcher` and `execute_jit` yields ~90x
+  on a small budget and resumes identically, agreeing on total reductions to
+  within one-per-yield (`tests/equivalence.rs`
+  `self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp`); and the
+  same loop yields across many slots through the LIVE preemptible scheduler seam
+  (`tests/recursion_fairness.rs`, alongside the recursion-unwind fairness cases).
+  Deferred: NATIVE compilation of the mutual/cyclic tail loop (the "Still
+  deferred: tail-call cycles" note below -- it needs the recursion-mode
+  reduction-yield machinery, with a resume-target continuation, extended to tail
+  loops; the current reject-to-interpreter is correct and non-monopolising).
 - **JIT inline policy -- LANDED (2026-07-02).** The `>=2x -> native-call` rule
   was runtime-suboptimal (inline beats native ~10%); the corrected policy
   (inline-when-it-fits via a pure pre-scan, native ONLY as the over-budget

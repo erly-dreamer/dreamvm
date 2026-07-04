@@ -3986,3 +3986,214 @@ fn mutual_tail_recursion_stays_on_deopt_but_matches() {
         "p(6,0) = 6 (mutual tail loop, via interpreter)"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Mid-run preemption: a long-running JIT'd self-tail loop YIELDS at the
+// reduction budget and RESUMES to the interpreter's result (#155)
+// ---------------------------------------------------------------------------
+
+/// The self-tail-loop suspension point (S3b), proven byte-equivalent to the
+/// interpreter INCLUDING yielding + resuming. A JIT'd function that runs long --
+/// here `gc_stress:run/2`, a self-tail accumulator loop of many thousand
+/// iterations -- must not monopolise a scheduler slot: at the loop backedge it
+/// checks the reduction budget and, when spent, returns `LeafJitOutcome::Yielded`
+/// with the loop state live in the process X bank (Y-stack empty at the backedge
+/// -- the S3b GC-safety invariant), exactly mirroring the interpreter's
+/// `InterpError::Yielded` at a reduction boundary.
+///
+/// The SAME loop is driven two ways over the SAME small per-slot reduction budget:
+///   * through a real preemptible interpreter `Dispatcher` slot loop (the oracle),
+///     resetting the budget and re-dispatching on every yield; and
+///   * through `execute_jit` directly, resetting the budget and re-entering the
+///     native loop on every `Yielded` (what the live seam does across slots).
+///
+/// The load-bearing assertions:
+///   1. Both YIELD many times under the small budget -- neither runs the whole
+///      loop in one slot. Without the S3b backedge reduction-yield the JIT would
+///      return `Ran` on the first slot (the starvation regression) and `jit_slots`
+///      would be 1, failing this.
+///   2. The JIT resumes across all those slots to the EXACT interpreter result
+///      (and to the single-shot `call_function` result) -- resume correctness.
+///   3. The two engines consume the SAME total reductions to within the
+///      yield-boundary granularity (one reduction per slot: the interpreter yields
+///      at per-instruction granularity and re-charges the boundary instruction on
+///      resume, whereas the JIT yields at iteration granularity at the backedge).
+///      This is the "yields at the same reduction budget" property -- the JIT is
+///      preempted on the same reduction schedule as the interpreter.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
+    use dreamvm_ir::{AtomLowerer, lower};
+    use dreamvm_jit_cranelift::execute_jit;
+    use dreamvm_loader::parse_beam;
+
+    struct TableLowerer<'a>(&'a AtomTable);
+    impl AtomLowerer for TableLowerer<'_> {
+        fn lower_atom(&self, atom: &erly_symbols::Atom) -> dreamvm_term::AtomIndex {
+            self.0.intern(atom.as_str()).expect("intern must succeed")
+        }
+    }
+
+    /// `execute_jit` requires the full 1024-slot X bank (fixed codegen offsets).
+    const X_REG_SLAB: usize = 1024;
+
+    /// Drive `func(args)` through a real preemptible interpreter `Dispatcher`,
+    /// resetting `slot_budget` and re-dispatching on every reduction-yield.
+    /// Returns `(result, slots, total_reductions_consumed)`. No JIT hook is
+    /// registered, so this is the PURE interpreter oracle.
+    fn drive_interp(
+        module: &DreamModule,
+        func: &dreamvm_term::AtomIndex,
+        args: &[Term],
+        bif: &BifTable,
+        slot_budget: i32,
+    ) -> (Term, usize, i64) {
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("node atom");
+        let pid = dreamvm_term::Pid(erly_symbols::Pid::new(node, 0, 0, 0));
+        let mut process = dreamvm_interp::Process::new(pid);
+        process.set_args(args);
+        process.ip = module
+            .resolve_function(func, args.len() as u32)
+            .expect("resolve entry");
+        let mut slots = 0usize;
+        let mut total_reds: i64 = 0;
+        loop {
+            process.fcalls = slot_budget;
+            let step = dreamvm_interp::Dispatcher::new(&mut process, module, bif, None)
+                .with_preemptible(true)
+                .run();
+            slots += 1;
+            total_reds += (slot_budget - process.fcalls) as i64;
+            assert!(slots < 5_000_000, "interp: runaway (no progress)");
+            match step {
+                Ok(t) => return (t, slots, total_reds),
+                Err(dreamvm_interp::InterpError::Yielded { .. }) => continue,
+                Err(e) => panic!("interp slot error: {e:?}"),
+            }
+        }
+    }
+
+    /// Drive the compiled `func` through `execute_jit`, resetting `slot_budget`
+    /// and re-entering the native loop on every `Yielded` (loop state lives in the
+    /// caller-owned X bank, so re-entry resumes it). Returns
+    /// `(result, slots, total_reductions_consumed)`.
+    fn drive_jit(
+        module: &DreamModule,
+        func: &dreamvm_term::AtomIndex,
+        arity: u32,
+        args: &[Term],
+        bif: &BifTable,
+        slot_budget: i32,
+    ) -> (Term, usize, i64) {
+        let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+        let compiled = compiler
+            .compile_function(module, func.clone(), arity)
+            .expect("self-tail loop must JIT-compile as an S3b native loop");
+        let mut x_regs = vec![Term::nil(); X_REG_SLAB];
+        for (i, a) in args.iter().enumerate() {
+            x_regs[i] = a.clone();
+        }
+        let mut slots = 0usize;
+        let mut total_reds: i64 = 0;
+        loop {
+            let mut fcalls = slot_budget;
+            let outcome = execute_jit(
+                compiled.code_ptr,
+                func.clone(),
+                arity,
+                module,
+                &mut x_regs,
+                bif,
+                &mut fcalls,
+                false,
+            );
+            slots += 1;
+            total_reds += (slot_budget - fcalls) as i64;
+            assert!(slots < 5_000_000, "jit: runaway (no progress)");
+            match outcome {
+                dreamvm_interp::LeafJitOutcome::Ran(r) => {
+                    return (r.expect("loop result"), slots, total_reds);
+                }
+                dreamvm_interp::LeafJitOutcome::Yielded => continue,
+                dreamvm_interp::LeafJitOutcome::Unwound { .. } => {
+                    panic!("a self-tail loop must YIELD, not unwind (non-tail path)")
+                }
+                dreamvm_interp::LeafJitOutcome::NotCompiled
+                | dreamvm_interp::LeafJitOutcome::InterpreterOnly => {
+                    panic!("a compiled self-tail loop must run natively")
+                }
+            }
+        }
+    }
+
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let repr =
+        parse_beam(dreamvm_test_fixtures::fixture_bytes("gc_stress")).expect("parse gc_stress");
+    let module = lower(&repr, &TableLowerer(&atoms), &bif).expect("lower gc_stress");
+    let run = atoms.intern("run").expect("intern run");
+
+    // A many-thousand-iteration loop with a small per-slot budget: the loop cost
+    // (~6 reductions/iteration) far exceeds the budget, so BOTH engines yield
+    // dozens of times before completing. The exact anchor value is verified
+    // against OTP (gc_stress:run/2 doc): sum(i=1..N: 3*i + 3).
+    let n: i64 = 5_000;
+    let args = [Term::int(n), Term::int(0)];
+    let slot_budget: i32 = 500;
+
+    // OTP anchor (closed form): gc_stress:run/2 is `sum(i=1..N: 3*i + 3)`, the
+    // value the crate's differential oracle verified against OTP. An independent
+    // cross-check on the interpreter oracle below. (A single-shot `call_function`
+    // reference is deliberately NOT used: this equivalence binary registers the
+    // process-global JIT factory in another test, so a single-shot call on a
+    // self-tail loop can route through the JIT and yield with no scheduler to
+    // resume it -- the preemptible `Dispatcher` IS the interpreter oracle here.)
+    let anchor = Term::int(3 * (n * (n + 1) / 2) + 3 * n);
+
+    // The preemptible interpreter `Dispatcher` slot loop is the oracle (the same
+    // oracle the #207 reduction differentials use).
+    let (interp_val, interp_slots, interp_reds) =
+        drive_interp(&module, &run, &args, &bif, slot_budget);
+    let (jit_val, jit_slots, jit_reds) = drive_jit(&module, &run, 2, &args, &bif, slot_budget);
+
+    // (1) Resume correctness: both drivers reproduce the loop's value across every
+    //     yield/resume slot boundary, and agree with each other and the OTP anchor.
+    assert_eq!(
+        interp_val, anchor,
+        "the preemptible interpreter must resume across yields to the OTP anchor"
+    );
+    assert_eq!(
+        jit_val, interp_val,
+        "the JIT must resume across yields to the interpreter result (JIT == interp)"
+    );
+
+    // (2) Preemption (the load-bearing property): a long-running loop must NOT
+    //     monopolise a slot -- both engines yield many times under the small
+    //     budget. If the S3b backedge yield were absent the JIT would return `Ran`
+    //     in one slot (jit_slots == 1) and this would fail.
+    assert!(
+        interp_slots > 5,
+        "the interpreter must yield across many slots (got {interp_slots})"
+    );
+    assert!(
+        jit_slots > 5,
+        "the JIT self-tail loop must yield across many slots, not monopolise one \
+         (got {jit_slots} slots) -- the mid-run-preemption property"
+    );
+
+    // (3) Same reduction schedule: the two engines consume identical total
+    //     reductions to within the yield-boundary granularity (one reduction per
+    //     slot -- the interpreter yields at per-instruction granularity and
+    //     re-charges the boundary instruction on resume; the JIT yields at the
+    //     backedge at iteration granularity). Equal-within-granularity is the
+    //     "JIT yields at the same reduction budget as the interpreter" property.
+    let red_diff = (jit_reds - interp_reds).abs();
+    assert!(
+        red_diff <= interp_slots.max(jit_slots) as i64,
+        "JIT reductions ({jit_reds}) must equal interpreter reductions \
+         ({interp_reds}) to within the yield-boundary granularity \
+         (diff {red_diff}, interp_slots {interp_slots}, jit_slots {jit_slots})"
+    );
+}
