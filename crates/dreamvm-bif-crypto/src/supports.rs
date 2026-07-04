@@ -262,10 +262,21 @@ fn public_key_atoms() -> Vec<Term> {
     //
     // `mldsa44`/`mldsa65`/`mldsa87` (FIPS 204 ML-DSA): genuinely backed by
     // `crypto:generate_key(mldsaNN, [])` + `crypto:sign/verify(mldsaNN, ...)`
-    // (mldsa.rs, RustCrypto ml-dsa), OTP-cross-verified. The SLH-DSA
-    // (`slh_dsa_*`) and `dss` families remain honest-absent -- no crate clears
-    // the maturity bar (slh-dsa is RC-only, DSA is deferred), so advertising
-    // them would be a lie.
+    // (mldsa.rs, RustCrypto ml-dsa), OTP-cross-verified. `dss` is added to this
+    // list under the `c-openssl` feature (below).
+    //
+    // The SLH-DSA family (FIPS 205: `slh_dsa_sha2_*` / `slh_dsa_shake_*`, 12
+    // parameter sets in OTP 29's `supports(public_keys)`) is the one exotic
+    // public-key surface DREAM does NOT back on ANY build, so it is never
+    // advertised. Neither path reaches it: the pure-Rust `slh-dsa` crate is still
+    // pre-release (0.2.0-rc.5 as of 2026-07, exactly where `ml-dsa` sat before its
+    // stable 0.1.1 -- and ML-DSA shipped pure-Rust only once stable), and the
+    // `openssl` 0.10 crate exposes no SLH-DSA binding (OpenSSL 3.5+ surfaces it
+    // only via the name-based EVP provider API). Binding it today means
+    // hand-written raw `openssl-sys` EVP FFI -- unsafe that this crate's
+    // `unsafe_code = "forbid"` deliberately refuses for an algorithm no standard
+    // OTP/Elixir/Phoenix code exercises. Deferred to the `slh-dsa` stable release;
+    // see ADR 0026 and docs/process/backlog.md.
     static A: OnceLock<Atom> = OnceLock::new();
     static B: OnceLock<Atom> = OnceLock::new();
     static C: OnceLock<Atom> = OnceLock::new();

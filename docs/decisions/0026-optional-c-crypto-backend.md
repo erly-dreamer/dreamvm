@@ -140,21 +140,32 @@ pure-Rust ecosystem.
   `c-openssl` feature. Default builds and the CI default gate are byte-identical
   to before. The feature build is validated separately (build + clippy + the
   differential test suite) so the C path cannot rot silently.
-- Newly reachable under `c-openssl`: ECDSA + ECDH over brainpool
-  (`brainpoolP256/320/384/512 r1|t1`) and binary (`sect*`/`c2*`) curves; Ed448
-  sign/verify/generate; DSS/DSA sign/verify/generate. Advertised in
+- Newly reachable under `c-openssl`: ECDSA + ECDH over the full brainpool set
+  (`brainpoolP160/192/224/256/320/384/512 r1|t1`) and the binary (`sect*`/`c2*`)
+  curves; Ed448 sign/verify/generate; DSS/DSA sign/verify/generate. Advertised in
   `supports(curves)` / `supports(public_keys)` (`+ ec_gf2m`, `+ dss`) only in
-  that build.
-- **Still `notsup` even with `c-openssl`: SLH-DSA.** The `openssl` crate
-  (0.10.x) exposes no safe SLH-DSA binding; OpenSSL 3.5+ implements it only via
-  the name-based EVP_PKEY provider API, which the Rust wrapper does not surface.
-  Closing it would require hand-written raw `openssl-sys` EVP FFI -- a
-  non-trivial unsafe surface that this curated backend deliberately does not
-  open. This is parity-by-absence-of-binding, documented, not silent: a future
-  ADR (or an `openssl`-crate release adding the binding) can close it. Likewise
-  the six brainpool sizes the crate's `Nid` table omits (`P160/192/224`) stay
-  `notsup` under `c-openssl` -- OpenSSL supports them but the Rust wrapper
-  exposes no typed `Nid` for them.
+  that build. (The `P160/192/224` sizes were closed after this ADR's initial
+  draft -- see the correction below.)
+- **Brainpool `P160/192/224` ARE backed** (corrects this ADR's original draft,
+  which listed them as `notsup`). The `openssl` crate omits typed `Nid` constants
+  for them, but `Nid::from_raw` -- a safe `const fn` -- fed the stable OpenSSL
+  numeric NIDs (obj_mac.h `921..926`) reaches `EC_GROUP_new_by_curve_name` with
+  no `unsafe` and no new crate surface. The missing typed `Nid` was never a hard
+  blocker; only SLH-DSA truly needs a binding the ecosystem does not yet provide.
+- **Still `notsup` even with `c-openssl`: SLH-DSA** (FIPS 205, the 12
+  `slh_dsa_sha2_*` / `slh_dsa_shake_*` parameter sets OTP 29 advertises). Neither
+  path reaches it. The `openssl` 0.10 crate exposes no safe SLH-DSA binding
+  (OpenSSL 3.5+ implements it only via the name-based EVP_PKEY provider API, which
+  the Rust wrapper does not surface); closing it there would require hand-written
+  raw `openssl-sys` EVP FFI, a non-trivial unsafe surface this curated backend
+  deliberately does not open. The pure-Rust `slh-dsa` crate is still pre-release
+  (`0.2.0-rc.5` as of 2026-07) -- exactly the maturity gate `ml-dsa` had to clear
+  (stable `0.1.1`) before it shipped pure-Rust, so it is deferred by the same
+  pure-Rust-first rule (Decision point 3), NOT routed to the C backend. This is
+  parity-by-absence-of-binding: documented, not silent, and closed the moment the
+  `slh-dsa` crate reaches a stable release (default build) -- an `openssl`-crate
+  binding would be a fallback, but the stable pure-Rust crate is the expected
+  path. No standard OTP/Elixir/Phoenix code exercises SLH-DSA.
 - The precedent is set for a *second* curated C backend under the same posture:
   the `re` PCRE2-exotic residue behind a `c-pcre2` (libpcre2) feature references
   this ADR as its governing decision.

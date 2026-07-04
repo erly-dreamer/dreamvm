@@ -41,10 +41,13 @@
 //! (`p521`), plus the Koblitz curve `secp256k1` (`k256`). The digest is
 //! independent of the curve (OTP pairs any built digest with any curve); the
 //! canonical NIST pairings are sha256 / sha384 / sha512.
-//! The brainpool and binary (`sect*`/`c2*`) families stay an honest `notsup`:
-//! no production pure-Rust backend exists (the RustCrypto `bp256`/`bp384`
-//! brainpool crates are `wip-arithmetic-do-not-use`, and the GF(2^m) binary
-//! curves are unimplemented in pure Rust). Promote per consumer.
+//! In the DEFAULT (pure-Rust) build the brainpool and binary (`sect*`/`c2*`)
+//! families stay an honest `notsup`: no production pure-Rust backend exists (the
+//! RustCrypto `bp256`/`bp384` brainpool crates are `wip-arithmetic-do-not-use`,
+//! and the GF(2^m) binary curves are unimplemented in pure Rust). The optional
+//! `c-openssl` backend (ADR 0026, `src/backend.rs`) closes the full brainpool set
+//! (P160..P512 r1|t1) and the binary curves; these arms below route to it and
+//! keep the honest `notsup`/`badarg` classification when it is off.
 
 use std::sync::OnceLock;
 

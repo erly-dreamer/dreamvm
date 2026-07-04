@@ -33,8 +33,15 @@
 //! ## What it does NOT back (documented in ADR 0026)
 //!
 //! - SLH-DSA: the `openssl` crate exposes no safe SLH-DSA binding (OpenSSL 3.5+
-//!   surfaces it only via the name-based EVP provider API). Stays `notsup`.
-//! - brainpool `P160/192/224`: the crate's `Nid` table omits them. Stays `notsup`.
+//!   surfaces it only via the name-based EVP provider API). Stays `notsup`; the
+//!   pure-Rust `slh-dsa` crate is still RC (see ADR 0026). This is the one exotic
+//!   OTP-29 public-key surface neither path reaches.
+//!
+//! The brainpool `P160/192/224` sizes ARE backed here: the `openssl` crate omits
+//! typed `Nid` constants for them, but `Nid::from_raw` (a safe const fn) plus the
+//! stable OpenSSL numeric NIDs reaches `EC_GROUP_new_by_curve_name` with no
+//! `unsafe` -- see `curve_nid`. (ADR 0026 assumed the missing typed `Nid` was a
+//! hard blocker; it is not.)
 
 #[cfg(feature = "c-openssl")]
 use crate::hash::atom_badarg;
@@ -306,11 +313,18 @@ mod imp {
     }
 
     /// EC curve atoms the backend can operate over. Aligned with `curve_nid`
-    /// (asserted by `tests::curve_table_alignment`). Brainpool `P160/192/224`
-    /// are absent because the `openssl` crate's `Nid` table omits them; SLH-DSA
-    /// is absent because the crate exposes no binding. See ADR 0026.
+    /// (asserted by `tests::curve_table_alignment`). Covers every brainpool and
+    /// binary curve OTP 29 advertises. SLH-DSA is absent because neither the
+    /// `openssl` crate nor a stable pure-Rust crate binds it. See ADR 0026.
     pub(super) const BACKED_EC_CURVES: &[&str] = &[
-        // Brainpool (only the sizes the crate exposes a typed Nid for).
+        // Brainpool. P160/192/224 have no typed `Nid` in the crate; `curve_nid`
+        // reaches them via `Nid::from_raw` (safe const fn) + the OpenSSL NIDs.
+        "brainpoolP160r1",
+        "brainpoolP160t1",
+        "brainpoolP192r1",
+        "brainpoolP192t1",
+        "brainpoolP224r1",
+        "brainpoolP224t1",
         "brainpoolP256r1",
         "brainpoolP256t1",
         "brainpoolP320r1",
@@ -358,6 +372,18 @@ mod imp {
 
     fn curve_nid(curve: &str) -> Option<Nid> {
         Some(match curve {
+            // Brainpool P160/192/224 -- the `openssl` crate ships no typed `Nid`
+            // for these, so we build them from the stable OpenSSL numeric NIDs
+            // (obj_mac.h: NID_brainpoolP160r1 = 921 .. NID_brainpoolP224t1 = 926).
+            // `Nid::from_raw` is a safe `const fn`; `EcGroup::from_curve_name`
+            // errors cleanly if the linked OpenSSL lacks the curve, so no `unsafe`
+            // and no fabricated capability. See ADR 0026.
+            "brainpoolP160r1" => Nid::from_raw(921),
+            "brainpoolP160t1" => Nid::from_raw(922),
+            "brainpoolP192r1" => Nid::from_raw(923),
+            "brainpoolP192t1" => Nid::from_raw(924),
+            "brainpoolP224r1" => Nid::from_raw(925),
+            "brainpoolP224t1" => Nid::from_raw(926),
             "brainpoolP256r1" => Nid::BRAINPOOL_P256R1,
             "brainpoolP256t1" => Nid::BRAINPOOL_P256T1,
             "brainpoolP320r1" => Nid::BRAINPOOL_P320R1,
