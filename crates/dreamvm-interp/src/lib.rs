@@ -14500,11 +14500,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `io.c` `terminate_port`). A TRAPPING owner receives `{'EXIT', Port,
         // normal}`; a non-trapping owner is unaffected -- OTP's exit-signal
         // path silently absorbs a `normal` link-exit
-        // (`erl_proc_sig_queue.c` `classify`/`handle_exit_signal`). Reusing the
-        // existing `deliver_send` message path keeps this interp-local (no
-        // `dreamvm-process` / `dreamvm-sched` change), mirroring how
-        // `dispatch_port_bang_op` delivers the `{Port, closed}` / `{Port,
-        // connected}` acks.
+        // (`erl_proc_sig_queue.c` `classify`/`handle_exit_signal`).
+        //
+        // The port-exit hop hard-codes the seq_trace token to `NIL`
+        // (`send_gen_exit_signal` is reached with `c_p == NULL`, `io.c:3806`),
+        // so a token-owning owner RESETS its active token to `[]` on receiving
+        // this message, and no seq_trace event is emitted. `deliver_exit_reset`
+        // carries that `NIL` token; the earlier `deliver_send` path instead
+        // re-installed the OWNER's own token (owner-as-sender), which wrongly
+        // preserved/bumped the token instead of resetting it.
         if let Some((closed_port, owner)) = port_close_link_exit {
             let trapping = ctx
                 .table
@@ -14513,8 +14517,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .unwrap_or(false);
             if trapping {
                 let msg = dreamvm_port::ops::port_exit_message(&closed_port, "normal");
-                let owner_term = Term::pid(dreamvm_term::Pid::new(owner.clone()));
-                if let Ok(Some(target)) = ctx.table.deliver_send(&owner, &owner_term, msg, false) {
+                if let Some(target) = ctx.table.deliver_exit_reset(&owner, msg) {
                     ctx.wakeups.push(target);
                 }
             }
@@ -19809,25 +19812,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // Consume the matched message AND its token in lockstep: a
                 // selective receive that skips K messages leaves the save
                 // pointer at K, so the matched message is `mailbox[K]` and its
-                // token is `mailbox_tokens[K]`. `consume_current_message_token`
-                // removes both at the save-pointer index, then installs the
-                // token below. Reading the FRONT token (the old, buggy
-                // `pop_mailbox_token`) would install message 0's token instead
-                // of the matched message K's -- a seq_trace desync for K >= 1.
+                // token is `mailbox_tokens[K]`. `consume_current_msg_token`
+                // removes both at the save-pointer index; the three-state
+                // token then drives OTP's `remove_message` branch. Reading the
+                // FRONT token (the old, buggy `pop_mailbox_token`) would act on
+                // message 0's token instead of the matched message K's -- a
+                // seq_trace desync for K >= 1.
                 //
-                // OTP `emu/msg_instrs.tab:179`:
-                //   `SEQ_TRACE_TOKEN(c_p) = ERL_MESSAGE_TOKEN(msgp);`
-                // where `msgp = erts_msgq_peek_msg(c_p)` is the message AT THE
-                // SAVE POINTER (`erl_proc_sig_queue.h:2302-2306`,
-                // `*c_p->sig_qs.save`), not the queue head. Followed by the
-                // `seq_trace_clock` / `seq_trace_lastcnt` update (lines 195-198),
-                // mirrored via `Process::apply_inbound_seq_trace_token`.
-                let inbound_token = proc.consume_current_message_token();
-                let arrived = inbound_token.clone();
-                if let Some(token) = inbound_token {
-                    proc.apply_inbound_seq_trace_token(token);
+                // OTP `emu/msg_instrs.tab` `remove_message` branches on the
+                // message's `ERL_MESSAGE_TOKEN` (the message AT THE SAVE POINTER,
+                // `msgp = erts_msgq_peek_msg(c_p)`, `erl_proc_sig_queue.h:2302`):
+                //   - `NIL`        -> `SEQ_TRACE_TOKEN(c_p) = NIL`  (RESET, no event)
+                //   - `am_undefined` -> (fall through)             (PRESERVE)
+                //   - tuple        -> `SEQ_TRACE_TOKEN(c_p) = token` (INSTALL,
+                //                     then the clock/lastcnt update lines 195-198
+                //                     and the seq_trace RECEIVE event).
+                match proc.consume_current_msg_token() {
+                    // `am_undefined`: leave the receiver's active token untouched.
+                    dreamvm_process::MsgToken::Undefined => None,
+                    // `NIL`: reset the receiver's active token to `[]`. No
+                    // seq_trace RECEIVE event is emitted for a reset.
+                    dreamvm_process::MsgToken::Nil => {
+                        proc.reset_seq_trace_token();
+                        None
+                    }
+                    // A live token tuple: install it (advancing serial/lastcnt
+                    // via `apply_inbound_seq_trace_token`) and report it so the
+                    // RECEIVE event below emits with the AS-ARRIVED fields.
+                    dreamvm_process::MsgToken::Token(token) => {
+                        let arrived = (*token).clone();
+                        proc.apply_inbound_seq_trace_token(*token);
+                        Some(arrived)
+                    }
                 }
-                arrived
             } else {
                 None
             };
@@ -22373,7 +22390,7 @@ enum DrainOutcome {
     /// Fold a converted Exit/Down message into the signal's arrival slot.
     Convert {
         msg: Term,
-        token: Option<dreamvm_process::SeqTraceToken>,
+        token: dreamvm_process::MsgToken,
     },
     /// A non-converting signal (monitor/link/unlink mutation, or a silenced /
     /// discarded exit/down): settle the vacated slot only.
@@ -22669,8 +22686,13 @@ fn drain_signals(
                         proc.name_monitors_out.remove(&ref_id);
                     }
                     // Fold the DOWN message in at the signal's arrival slot, not the
-                    // mailbox tail.
-                    DrainOutcome::Convert { msg, token: None }
+                    // mailbox tail. A monitor DOWN is a system delivery
+                    // (`erts_queue_message`, `am_undefined`): PRESERVE the
+                    // receiver's active seq_trace token.
+                    DrainOutcome::Convert {
+                        msg,
+                        token: dreamvm_process::MsgToken::Undefined,
+                    }
                 }
             }
             Signal::Monitor { ref_id, by } => {
@@ -22861,7 +22883,7 @@ fn drain_signals(
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     match index {
                         Some(i) => proc.convert_signal_in_place_with_token(i, msg, token),
-                        None => proc.push_with_token(msg, token),
+                        None => proc.push_msg_token(msg, token),
                     }
                 }
             }

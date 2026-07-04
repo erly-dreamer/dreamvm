@@ -54,7 +54,7 @@ use dreamvm_term::Term;
 
 use dreamvm_mailbox::{RecvResult, SweepAction, SweepRemoval};
 
-use crate::process::SeqTraceToken;
+use crate::process::{MsgToken, SeqTraceToken};
 use crate::signal_queue::{
     Signal, has_pending_observable_exit_over, is_high_priority, pending_fatal_exit_over,
 };
@@ -79,8 +79,9 @@ pub enum InboxEntry {
     Message {
         /// The message term (arrival order; what `receive` scans).
         term: Term,
-        /// The seq_trace token snapshot attached at send time, if any.
-        token: Option<Box<SeqTraceToken>>,
+        /// The three-state seq_trace token attached at send time
+        /// (`am_undefined` / `NIL` / tuple -- see [`MsgToken`]).
+        token: MsgToken,
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
@@ -142,6 +143,12 @@ impl InboxProducer {
     /// which is the order [`Inbox::ingest`] folds them into the inner deque.
     pub fn stage_message(&self, term: Term, token: Option<Box<SeqTraceToken>>) {
         let mut guard = self.staged.lock().expect("inbox producer poisoned");
+        // The cross-scheduler staging path only carries plain / dist sends,
+        // which classify as `am_undefined` (PRESERVE) when tokenless -- never a
+        // `Nil` reset (exit-signal and port-exit hops deliver in-slot, not via
+        // the staging buffer). Project the boxed `Option` onto that two-state
+        // subset of [`MsgToken`].
+        let token = MsgToken::from_opt_boxed(token);
         guard.push(InboxEntry::Message { term, token });
         // Published under the lock so a lock-free `take_staged` reader that
         // observes a non-zero count is guaranteed to see the entry once it
@@ -339,7 +346,7 @@ impl Inbox {
 
     /// Append a message (with optional boxed token) at the tail, in arrival
     /// order relative to any signals already queued.
-    pub fn push_message(&mut self, term: Term, token: Option<Box<SeqTraceToken>>) {
+    pub fn push_message(&mut self, term: Term, token: MsgToken) {
         self.entries.push_back(InboxEntry::Message { term, token });
         self.message_count += 1;
     }
@@ -427,12 +434,12 @@ impl Inbox {
     /// save pointer) and return its boxed token, resetting the save pointer to
     /// the head.
     ///
-    /// Returns `Some(token)` (with `token` possibly `None`) when a message was
+    /// Returns `Some(token)` (a three-state [`MsgToken`]) when a message was
     /// removed, or `None` when there was no current message. This is the
     /// token-aware counterpart of `loop_rec`'s `remove_message`; the message
     /// and its token are excised together, so no positional-lockstep companion
     /// queue can desync.
-    pub fn consume_current_message(&mut self) -> Option<Option<Box<SeqTraceToken>>> {
+    pub fn consume_current_message(&mut self) -> Option<MsgToken> {
         let i = self.first_message_index_from(self.save_ptr)?;
         let InboxEntry::Message { token, .. } = self.entries.remove(i).expect("in-bounds") else {
             unreachable!("first_message_index_from yields a Message")
@@ -586,11 +593,11 @@ impl Inbox {
     pub fn message_token(&self, n: usize) -> Option<Option<&SeqTraceToken>> {
         self.message_iter_entries()
             .nth(n)
-            .map(|token| token.as_deref())
+            .map(|token| token.installable())
     }
 
     /// Iterate the per-message token slots in arrival order (signals skipped).
-    fn message_iter_entries(&self) -> impl Iterator<Item = &Option<Box<SeqTraceToken>>> {
+    fn message_iter_entries(&self) -> impl Iterator<Item = &MsgToken> {
         self.entries.iter().filter_map(|e| match e {
             InboxEntry::Message { token, .. } => Some(token),
             InboxEntry::Signal(_) => None,
@@ -602,7 +609,10 @@ impl Inbox {
     pub fn clear_message_tokens(&mut self) {
         for entry in self.entries.iter_mut() {
             if let InboxEntry::Message { token, .. } = entry {
-                *token = None;
+                // OTP clears a queued message's token to `am_undefined` (PRESERVE),
+                // not `NIL`: `erts_proc_sig_clear_seq_trace_tokens` ->
+                // `ERTS_CLEAR_SEQ_TOKEN_VALUE` (`erl_proc_sig_queue.c:82`).
+                *token = MsgToken::Undefined;
             }
         }
     }
@@ -770,12 +780,7 @@ impl Inbox {
     /// addresses the same physical slot. The converted message therefore lands
     /// AHEAD of every message that arrived after the signal and BEHIND every
     /// message that arrived before it -- arrival order, not the tail.
-    pub fn convert_signal_in_place(
-        &mut self,
-        index: usize,
-        term: Term,
-        token: Option<Box<SeqTraceToken>>,
-    ) {
+    pub fn convert_signal_in_place(&mut self, index: usize, term: Term, token: MsgToken) {
         self.entries
             .insert(index, InboxEntry::Message { term, token });
         self.message_count += 1;
@@ -935,9 +940,9 @@ mod tests {
     #[test]
     fn messages_consume_in_fifo_order() {
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
-        ib.push_message(int(2), None);
-        ib.push_message(int(3), None);
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Undefined);
+        ib.push_message(int(3), MsgToken::Undefined);
         assert_eq!(ib.message_len(), 3);
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(1)));
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(2)));
@@ -949,9 +954,9 @@ mod tests {
     #[test]
     fn selective_receive_skips_non_matching() {
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
-        ib.push_message(int(2), None);
-        ib.push_message(int(3), None);
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Undefined);
+        ib.push_message(int(3), MsgToken::Undefined);
         assert_eq!(ib.try_receive(msg_match(2)), RecvResult::Consumed(int(2)));
         assert_eq!(ib.message_len(), 2);
         // 1 and 3 remain, in order.
@@ -962,11 +967,11 @@ mod tests {
     #[test]
     fn save_ptr_advances_on_miss_and_resets_on_consume() {
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
-        ib.push_message(int(2), None);
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Undefined);
         ib.try_receive(|_| false);
         assert_eq!(ib.save_ptr(), 2, "miss parks save_ptr at the tail");
-        ib.push_message(int(3), None);
+        ib.push_message(int(3), MsgToken::Undefined);
         assert_eq!(ib.try_receive(msg_match(3)), RecvResult::Consumed(int(3)));
         assert_eq!(ib.save_ptr(), 0, "consume resets save_ptr");
     }
@@ -974,14 +979,15 @@ mod tests {
     #[test]
     fn loop_rec_peek_advance_consume_cycle() {
         let mut ib = Inbox::new();
-        ib.push_message(int(10), None);
-        ib.push_message(int(20), None);
+        ib.push_message(int(10), MsgToken::Undefined);
+        ib.push_message(int(20), MsgToken::Undefined);
         // peek head, reject, advance.
         assert_eq!(ib.peek_current(), Some(&int(10)));
         ib.advance_save();
         assert_eq!(ib.peek_current(), Some(&int(20)));
-        // consume the second message, returns its (absent) token.
-        assert_eq!(ib.consume_current_message(), Some(None));
+        // consume the second message, returns its (absent) token as the
+        // `am_undefined` / PRESERVE state.
+        assert_eq!(ib.consume_current_message(), Some(MsgToken::Undefined));
         assert_eq!(ib.message_len(), 1);
         assert_eq!(ib.peek_current(), Some(&int(10)));
     }
@@ -993,9 +999,9 @@ mod tests {
             label: int(42),
             ..SeqTraceToken::default()
         });
-        ib.push_message(int(1), Some(tok));
+        ib.push_message(int(1), MsgToken::Token(tok));
         let got = ib.consume_current_message().expect("a message");
-        let got = got.expect("a token");
+        let got = got.into_installable().expect("a token");
         assert_eq!(got.label, int(42));
     }
 
@@ -1006,7 +1012,7 @@ mod tests {
         let mut ib = Inbox::new();
         // arrival: normal-exit signal, then a message, then a direct kill.
         ib.push_signal(exit_sig(ExitReason::Normal, false));
-        ib.push_message(int(1), None);
+        ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Kill, false)); // direct kill -> high prio
         assert_eq!(ib.signal_len(), 2);
         // kill drains first (preempt), then the normal-exit signal.
@@ -1033,9 +1039,9 @@ mod tests {
     #[test]
     fn next_signal_removes_from_middle_preserving_message_order() {
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
+        ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Normal, true)); // link-prop, not high prio
-        ib.push_message(int(2), None);
+        ib.push_message(int(2), MsgToken::Undefined);
         // drain the single signal; messages 1,2 keep order.
         assert!(ib.next_signal().is_some());
         assert!(ib.next_signal().is_none());
@@ -1048,7 +1054,7 @@ mod tests {
         // A native process may scan messages with a signal still queued.
         let mut ib = Inbox::new();
         ib.push_signal(exit_sig(ExitReason::Normal, true));
-        ib.push_message(int(7), None);
+        ib.push_message(int(7), MsgToken::Undefined);
         // The matcher must never see the signal; it matches the message.
         assert_eq!(ib.try_receive(msg_match(7)), RecvResult::Consumed(int(7)));
         // The signal is still queued (try_receive does not drain signals).
@@ -1079,7 +1085,7 @@ mod tests {
             "draining a signal before the save pointer pulls it back"
         );
         // The converted message now arrives; it MUST be found.
-        ib.push_message(int(42), None);
+        ib.push_message(int(42), MsgToken::Undefined);
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(42)));
     }
 
@@ -1090,7 +1096,7 @@ mod tests {
         // shift to still sit AFTER the rejected message, so a later message is
         // found while the rejected one stays correctly unscanned.
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
+        ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Normal, true));
         assert_eq!(ib.try_receive(msg_match(99)), RecvResult::Suspend);
         assert_eq!(ib.save_ptr(), 2, "scanned msg(1) + skipped signal -> ptr=2");
@@ -1100,7 +1106,7 @@ mod tests {
             1,
             "signal removed before ptr -> ptr decremented"
         );
-        ib.push_message(int(2), None);
+        ib.push_message(int(2), MsgToken::Undefined);
         assert_eq!(ib.try_receive(msg_match(2)), RecvResult::Consumed(int(2)));
     }
 
@@ -1148,10 +1154,10 @@ mod tests {
 
         // Interleave messages, normal (FIFO) signals, a direct kill
         // (high-priority queue), and a Down.
-        ib.push_message(int(1), None);
+        ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Abnormal(int(9)), true)); // normal, in deque
         check(&ib, 1);
-        ib.push_message(int(2), None);
+        ib.push_message(int(2), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Kill, false)); // high-priority
         check(&ib, 2);
         ib.push_signal(Signal::Down {
@@ -1196,7 +1202,7 @@ mod tests {
     fn push_message_and_push_signal_share_arrival_order() {
         let mut ib = Inbox::new();
         ib.push_signal(exit_sig(ExitReason::Abnormal(int(9)), true));
-        ib.push_message(int(100), None);
+        ib.push_message(int(100), MsgToken::Undefined);
         // The signal entry precedes the message entry in the deque: chunk 2
         // will exploit this to fold in-place. Here we just assert the signal is
         // physically ahead by draining it and confirming the message remains.
@@ -1213,13 +1219,13 @@ mod tests {
         // [1, 99, 2], not the tail. This is the chunk-2 in-place fold (OTP
         // `convert_to_msg`'s `*next_sig = msg`).
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
+        ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Abnormal(int(7)), true));
-        ib.push_message(int(2), None);
+        ib.push_message(int(2), MsgToken::Undefined);
         let (i, sig) = ib.take_next_queued_signal().expect("a queued signal");
         assert_eq!(i, 1, "signal sits at its arrival slot");
         assert!(matches!(sig, Signal::Exit { .. }));
-        ib.convert_signal_in_place(i, int(99), None);
+        ib.convert_signal_in_place(i, int(99), MsgToken::Undefined);
         assert_eq!(ib.message_len(), 3);
         let order: Vec<Term> = ib.drain_messages().collect();
         assert_eq!(
@@ -1236,7 +1242,7 @@ mod tests {
         // to 1 so a later message is still found -- parity with the
         // `next_signal` / `remove_entry` path the non-converting drain replaces.
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
+        ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Normal, true));
         assert_eq!(ib.try_receive(msg_match(99)), RecvResult::Suspend);
         assert_eq!(ib.save_ptr(), 2, "scanned msg(1) + skipped signal -> ptr=2");
@@ -1248,7 +1254,7 @@ mod tests {
             1,
             "discarding a signal before the pointer pulls it back"
         );
-        ib.push_message(int(2), None);
+        ib.push_message(int(2), MsgToken::Undefined);
         assert_eq!(ib.try_receive(msg_match(2)), RecvResult::Consumed(int(2)));
     }
 
@@ -1284,10 +1290,10 @@ mod tests {
     #[test]
     fn sweep_removes_messages_and_keeps_signals_in_place() {
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
+        ib.push_message(int(1), MsgToken::Undefined);
         ib.push_signal(exit_sig(ExitReason::Normal, true));
-        ib.push_message(int(2), None);
-        ib.push_message(int(3), None);
+        ib.push_message(int(2), MsgToken::Undefined);
+        ib.push_message(int(3), MsgToken::Undefined);
         // Remove even messages.
         let removed: Vec<SweepRemoval<u32>> = ib.sweep(|t| match t.view() {
             ReprView::Int(n) if n % 2 == 0 => SweepAction::Remove,
@@ -1302,8 +1308,8 @@ mod tests {
     #[test]
     fn flush_first_matching_message_removes_only_first() {
         let mut ib = Inbox::new();
-        ib.push_message(int(5), None);
-        ib.push_message(int(5), None);
+        ib.push_message(int(5), MsgToken::Undefined);
+        ib.push_message(int(5), MsgToken::Undefined);
         assert!(ib.flush_first_matching_message(msg_match(5)));
         assert_eq!(ib.message_len(), 1);
         assert!(ib.flush_first_matching_message(msg_match(5)));
@@ -1336,7 +1342,7 @@ mod tests {
     #[test]
     fn ingest_empty_is_a_noop() {
         let mut ib = Inbox::new();
-        ib.push_message(int(7), None);
+        ib.push_message(int(7), MsgToken::Undefined);
         ib.ingest(); // nothing staged
         assert_eq!(ib.message_len(), 1);
         assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(7)));
@@ -1358,7 +1364,7 @@ mod tests {
         let (i, sig) = ib.take_next_queued_signal().expect("the staged signal");
         assert_eq!(i, 1, "signal folded in at its arrival slot");
         assert!(matches!(sig, Signal::Exit { .. }));
-        ib.convert_signal_in_place(i, int(99), None);
+        ib.convert_signal_in_place(i, int(99), MsgToken::Undefined);
         let order: Vec<Term> = ib.drain_messages().collect();
         assert_eq!(order, vec![int(1), int(99), int(2)]);
     }
@@ -1398,8 +1404,8 @@ mod tests {
         // point and must be found on the next scan (and the already-rejected
         // ones stay unscanned). Appending at the tail never disturbs save_ptr.
         let mut ib = Inbox::new();
-        ib.push_message(int(1), None);
-        ib.push_message(int(2), None);
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Undefined);
         assert_eq!(ib.try_receive(|_| false), RecvResult::Suspend);
         assert_eq!(ib.save_ptr(), 2, "miss parks save_ptr at the tail");
         // A new message arrives cross-scheduler (staged) and is ingested.
@@ -1455,17 +1461,17 @@ mod tests {
         let msg = |n: i64| Term::from(n);
         let sig = || exit_sig(ExitReason::Normal, true);
         // interleave: msg, sig, msg, sig, sig, msg
-        inbox.push_message(msg(1), None);
+        inbox.push_message(msg(1), MsgToken::Undefined);
         inbox.push_signal(sig());
-        inbox.push_message(msg(2), None);
+        inbox.push_message(msg(2), MsgToken::Undefined);
         inbox.push_signal(sig());
         inbox.push_signal(sig());
-        inbox.push_message(msg(3), None);
+        inbox.push_message(msg(3), MsgToken::Undefined);
 
         // Take + convert the first signal in place (the hot delivery path):
         // the floor marches past the converted message.
         let (i, _s) = inbox.take_next_queued_signal().expect("first signal");
-        inbox.convert_signal_in_place(i, msg(100), None);
+        inbox.convert_signal_in_place(i, msg(100), MsgToken::Undefined);
 
         // Selective receive removes a message BELOW the floor: the floor shifts
         // down and stays valid (the scanners' debug oracle checks on each call).
@@ -1473,13 +1479,13 @@ mod tests {
         assert!(matches!(r, RecvResult::Consumed(_)));
 
         // Flush a message below the floor via the predicate path.
-        inbox.push_message(msg(4), None);
+        inbox.push_message(msg(4), MsgToken::Undefined);
         assert!(inbox.flush_first_matching_message(|t| *t == msg(2)));
 
         // Take the remaining two signals; each scan starts at the floor and
         // must still find them in arrival order.
         let (i2, _s2) = inbox.take_next_queued_signal().expect("second signal");
-        inbox.convert_signal_in_place(i2, msg(101), None);
+        inbox.convert_signal_in_place(i2, msg(101), MsgToken::Undefined);
         let (_i3, _s3) = inbox.take_next_queued_signal().expect("third signal");
         assert!(inbox.take_next_queued_signal().is_none(), "deque drained");
 

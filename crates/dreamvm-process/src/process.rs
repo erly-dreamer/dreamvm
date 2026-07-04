@@ -1117,6 +1117,94 @@ impl SeqTraceToken {
     }
 }
 
+/// Three-state seq_trace token carried on an inbox message, mirroring OTP's
+/// tri-state `ERL_MESSAGE_TOKEN` (`erl_message.h`): a message's token is one of
+/// `am_undefined`, `NIL`, or a live 5-tuple. On receive, `remove_message`
+/// (`emu/msg_instrs.tab`) branches on that state:
+///
+/// - [`MsgToken::Undefined`] (`am_undefined`): PRESERVE the receiver's active
+///   token. This is the state of system-generated deliveries (monitor `DOWN`,
+///   `nodeup`/`nodedown`, io replies) via `erts_queue_message`.
+/// - [`MsgToken::Nil`] (`NIL`): RESET the receiver's active token to `[]`
+///   (`SEQ_TRACE_TOKEN(c_p) = NIL`). This is the state of an exit signal whose
+///   sender carried no token (a tokenless `exit/2`, and the port-exit hop whose
+///   token is hard-coded `NIL` with `c_p == NULL`, `io.c` `erts_deliver_port_exit`
+///   -> `send_gen_exit_signal`). No seq_trace RECEIVE event is emitted for a
+///   reset.
+/// - [`MsgToken::Token`] (a 5-tuple): INSTALL the token on the receiver and emit
+///   the seq_trace RECEIVE event. This is a send (or an exit signal) under an
+///   active sender token.
+///
+/// DREAM previously collapsed `am_undefined` and `NIL` into a single
+/// `Option::None`, so the interp receive path only ever preserved or installed
+/// and never performed OTP's reset branch. This enum restores the third state.
+///
+/// The `Token` payload is boxed so the two nullary variants stay a bare tag: an
+/// inbox dominated by tokenless messages keeps a thin per-entry footprint (the
+/// same reason the prior `Option<Box<SeqTraceToken>>` boxed its payload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MsgToken {
+    /// `am_undefined`: preserve the receiver's active token on receive.
+    Undefined,
+    /// `NIL`: reset the receiver's active token to `[]` on receive.
+    Nil,
+    /// A live token tuple: install it (and emit the RECEIVE event) on receive.
+    Token(Box<SeqTraceToken>),
+}
+
+impl MsgToken {
+    /// Classify a plain / system message's optional token. A tokenless such
+    /// message carries `am_undefined` (PRESERVE) -- the receiver's active token
+    /// is untouched. This is the mapping the historical two-state
+    /// `push_with_token(_, None)` callers keep.
+    pub fn from_opt(token: Option<SeqTraceToken>) -> Self {
+        match token {
+            Some(t) => MsgToken::Token(Box::new(t)),
+            None => MsgToken::Undefined,
+        }
+    }
+
+    /// Boxed-input variant of [`Self::from_opt`], for the cross-scheduler
+    /// staging buffer which already boxes its token.
+    pub fn from_opt_boxed(token: Option<Box<SeqTraceToken>>) -> Self {
+        match token {
+            Some(t) => MsgToken::Token(t),
+            None => MsgToken::Undefined,
+        }
+    }
+
+    /// Classify an EXIT signal's optional token. Unlike a plain send, an exit
+    /// signal never carries `am_undefined`: OTP's `send_gen_exit_signal` sets the
+    /// message token to the sender's token, which is either a live tuple
+    /// (INSTALL) or `NIL` (RESET) -- there is no PRESERVE state for an exit hop.
+    /// A tokenless exit (a tokenless `exit/2`, a port exit) therefore RESETS.
+    pub fn from_exit_token(token: Option<SeqTraceToken>) -> Self {
+        match token {
+            Some(t) => MsgToken::Token(Box::new(t)),
+            None => MsgToken::Nil,
+        }
+    }
+
+    /// The installable token (the `Token` tuple), or `None` for the two nullary
+    /// states. Projects the three-state token back onto the historical
+    /// two-state shape for callers that only care about "is there a token to
+    /// install" (`process_info`, the system-tracer RECEIVE path).
+    pub fn installable(&self) -> Option<&SeqTraceToken> {
+        match self {
+            MsgToken::Token(t) => Some(t),
+            MsgToken::Undefined | MsgToken::Nil => None,
+        }
+    }
+
+    /// Consume the token, yielding the installable tuple (owned) or `None`.
+    pub fn into_installable(self) -> Option<SeqTraceToken> {
+        match self {
+            MsgToken::Token(t) => Some(*t),
+            MsgToken::Undefined | MsgToken::Nil => None,
+        }
+    }
+}
+
 impl Default for ProcessFlags {
     fn default() -> Self {
         Self {
@@ -2415,6 +2503,24 @@ impl Process {
     /// the `ErlMessage` struct (`erl_message.c:802`); DREAM uses a parallel
     /// `VecDeque` for the same purpose.
     pub fn push_with_token(&mut self, msg: dreamvm_term::Term, token: Option<SeqTraceToken>) {
+        self.push_msg_token(msg, MsgToken::from_opt(token));
+    }
+
+    /// Enqueue a message carrying a `NIL` seq_trace token (reset semantics).
+    ///
+    /// On receive, the receiver's active token is reset to `[]` -- OTP's
+    /// `remove_message` `NIL` branch (`SEQ_TRACE_TOKEN(c_p) = NIL`). Used for the
+    /// exit-signal / port-exit hops whose OTP token is hard-coded `NIL`. No
+    /// seq_trace RECEIVE event is emitted for the reset.
+    pub fn push_with_nil_token(&mut self, msg: dreamvm_term::Term) {
+        self.push_msg_token(msg, MsgToken::Nil);
+    }
+
+    /// Core message enqueue: copy the message (and any token label) into this
+    /// process's arena, then append it to the inbox tail with its three-state
+    /// [`MsgToken`]. The public [`Self::push_with_token`] /
+    /// [`Self::push_with_nil_token`] wrappers classify the token state.
+    pub fn push_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
         let (msg, token) = self.copy_message_home(msg, token);
         self.inbox.push_message(msg, token);
     }
@@ -2455,8 +2561,8 @@ impl Process {
     fn copy_message_home(
         &mut self,
         msg: dreamvm_term::Term,
-        token: Option<SeqTraceToken>,
-    ) -> (dreamvm_term::Term, Option<Box<SeqTraceToken>>) {
+        token: MsgToken,
+    ) -> (dreamvm_term::Term, MsgToken) {
         #[cfg(feature = "unsafe-arena")]
         let mut dest = if self.flags.message_queue_data_off_heap {
             dreamvm_term::Arena::off_heap()
@@ -2466,21 +2572,21 @@ impl Process {
         #[cfg(not(feature = "unsafe-arena"))]
         let mut dest = dreamvm_term::Arena::current();
         let msg = msg.copy_into(&mut dest);
-        // The seq_trace token's `label` is an arbitrary term (OTP 21+); when it
-        // is a heap term it lives in the SENDER's arena, so it must be copied
-        // into the same `dest` as the message or it would dangle once the sender
-        // GCs (the C4 escape every other cross-process term takes). The serial /
-        // flag / sender fields are immediates and need no copy. Under flip-OFF
-        // `copy_into` is `clone`, so this is inert there.
-        let token = token.map(|mut t| {
-            t.label = t.label.copy_into(&mut dest);
-            t
-        });
-        // Box the token so the (overwhelmingly common) `None` slot is a single
-        // null pointer rather than a full 64-byte inline `SeqTraceToken`. The
-        // token rides the `InboxEntry::Message`, so message and token are
-        // pushed (and later removed) together -- no positional-lockstep queue.
-        (msg, token.map(Box::new))
+        // Only a live token tuple carries a heap term: its `label` is an
+        // arbitrary term (OTP 21+); when it is a heap term it lives in the
+        // SENDER's arena, so it must be copied into the same `dest` as the
+        // message or it would dangle once the sender GCs (the C4 escape every
+        // other cross-process term takes). The serial / flag / sender fields are
+        // immediates and need no copy. The `Undefined` / `Nil` states carry no
+        // term. Under flip-OFF `copy_into` is `clone`, so this is inert there.
+        let token = match token {
+            MsgToken::Token(mut t) => {
+                t.label = t.label.copy_into(&mut dest);
+                MsgToken::Token(t)
+            }
+            nullary @ (MsgToken::Undefined | MsgToken::Nil) => nullary,
+        };
+        (msg, token)
     }
 
     /// Fold a drained signal's converted Exit/Down message into the inbox at
@@ -2497,7 +2603,7 @@ impl Process {
         &mut self,
         index: usize,
         msg: dreamvm_term::Term,
-        token: Option<SeqTraceToken>,
+        token: MsgToken,
     ) {
         let (msg, token) = self.copy_message_home(msg, token);
         self.inbox.convert_signal_in_place(index, msg, token);
@@ -2552,15 +2658,30 @@ impl Process {
     ///
     /// Returns `None` when there is no current message.
     pub fn consume_current_message_token(&mut self) -> Option<SeqTraceToken> {
-        // Remove the current candidate message and recover its token in one
-        // step: the token rides the `InboxEntry::Message`, so there is no
-        // parallel queue to keep in lockstep. The outer `Option` is "was there a
-        // current message"; the inner is "did it carry a token". Both absences
-        // mean "no token for this message". Unbox to an owned value.
+        // Projection of the three-state token onto the historical two-state
+        // shape: only an installable token tuple yields `Some`; the `Undefined`
+        // and `Nil` states both project to `None` (as the pre-three-state
+        // `Option::None` did). Callers that must distinguish `Nil` (reset) from
+        // `Undefined` (preserve) use [`Self::consume_current_msg_token`].
+        self.consume_current_msg_token().into_installable()
+    }
+
+    /// Three-state counterpart of [`Self::consume_current_message_token`]: remove
+    /// the current candidate message and return its full [`MsgToken`] state so
+    /// the receive path can PRESERVE (`Undefined`), RESET (`Nil`), or INSTALL
+    /// (`Token`) the receiver's active token per OTP `remove_message`. Returns
+    /// `Undefined` (a no-op preserve) when there is no current message.
+    pub fn consume_current_msg_token(&mut self) -> MsgToken {
         self.inbox
             .consume_current_message()
-            .flatten()
-            .map(|boxed| *boxed)
+            .unwrap_or(MsgToken::Undefined)
+    }
+
+    /// Reset this process's active seq_trace token to `[]` (OTP
+    /// `SEQ_TRACE_TOKEN(c_p) = NIL`). DREAM represents the empty token as
+    /// `None`. Applied by the receive path on a [`MsgToken::Nil`] message.
+    pub fn reset_seq_trace_token(&mut self) {
+        self.flags.seq_trace_token = None;
     }
 
     /// Apply a received seq_trace token to this process's own token state.

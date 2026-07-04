@@ -2847,7 +2847,11 @@ impl ProcessTable {
                     // send_with_token runs the io_reply intercept and otherwise
                     // pushes to the mailbox tail -- arrival order is preserved
                     // because we route the taken buffer in its recorded order.
-                    self.send_with_token(pid, term, token.map(|boxed| *boxed));
+                    // Staged entries are plain / dist sends, so their token is
+                    // `Undefined` or `Token` (never `Nil`); `into_installable`
+                    // round-trips that subset losslessly through the `Option`
+                    // surface (`Undefined` -> `None` -> `Undefined` again).
+                    self.send_with_token(pid, term, token.into_installable());
                 }
                 InboxEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut(pid) {
@@ -3927,6 +3931,28 @@ impl ProcessTable {
         self.deliver_external_with_token(target, msg, None)
     }
 
+    /// Deliver `msg` to a local `target`'s mailbox carrying a `NIL` seq_trace
+    /// token (RESET semantics), returning the delivered-to pid for a wakeup
+    /// obligation (`None` if the target is gone).
+    ///
+    /// The port-exit hop. OTP's `erts_deliver_port_exit` -> `send_gen_exit_signal`
+    /// is reached with `c_p == NULL`, so the exit signal's token is hard-coded
+    /// `NIL` and no seq_trace event fires (`io.c:3806`; `seq_trace == false`). On
+    /// receiving the `{'EXIT', Port, Reason}` message, a token-owning port owner
+    /// therefore RESETS its active token to `[]` (OTP `remove_message` `NIL`
+    /// branch). Distinct from [`Self::send`] (which delivers `am_undefined` /
+    /// PRESERVE) and from [`Self::send_with_token`] (a plain / dist send).
+    ///
+    /// Status flips + run-queue re-enqueue are the caller's responsibility (the
+    /// interp `port_close` intercept pushes the returned pid onto `ctx.wakeups`),
+    /// mirroring the `deliver_send(_, wake_target_on_success = false)` contract.
+    pub fn deliver_exit_reset(&mut self, target: &ErlPid, msg: Term) -> Option<ErlPid> {
+        let target = self.localize_pid_for_lookup(target).into_owned();
+        let proc = self.processes.get_mut(&target)?;
+        proc.push_with_nil_token(msg);
+        Some(target)
+    }
+
     /// Token-carrying variant of [`Self::deliver_external`] for inbound
     /// distribution messages that carry a seq_trace token (`DOP_SEND_TT` /
     /// `DOP_SEND_SENDER_TT`).
@@ -4164,7 +4190,11 @@ impl ProcessTable {
             let port_term = Term::port(dreamvm_term::Port::new(port.clone()));
             let msg = Term::tuple(vec![exit_atom, port_term, badsig_atom]);
             if let Some(owner_proc) = self.processes.get_mut(owner) {
-                owner_proc.push_with_token(msg, None);
+                // Port-exit hop: OTP hard-codes the seq_trace token to `NIL`
+                // (`c_p == NULL` in `send_gen_exit_signal`), so a token-owning
+                // owner RESETS its active token to `[]` on receiving this
+                // `{'EXIT', Port, badsig}` -- and no seq_trace event is emitted.
+                owner_proc.push_with_nil_token(msg);
                 if owner_proc.wake_eligible() {
                     owner_proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(owner.clone());

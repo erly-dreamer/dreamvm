@@ -51,7 +51,7 @@ use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_term::{AtomIndex, Pid, Ref, ReprView, Term};
 use erly_symbols::Ref as ErlRef;
 
-use crate::process::{ExitStatusReason, Process, ProcessStatus, SeqTraceToken};
+use crate::process::{ExitStatusReason, MsgToken, Process, ProcessStatus, SeqTraceToken};
 
 // ---------------------------------------------------------------------------
 // ExitReason
@@ -242,9 +242,13 @@ pub enum ExitDelivery {
     Trapped {
         /// The `{'EXIT', From, Reason}` message envelope.
         msg: Term,
-        /// The seq_trace token to ride the message (`Some` only for a
-        /// `DOP_EXIT_TT` / `DOP_EXIT2_TT` cross-node exit).
-        token: Option<SeqTraceToken>,
+        /// The three-state seq_trace token to ride the message. An exit signal
+        /// never carries `am_undefined`: a live sender token INSTALLS
+        /// ([`MsgToken::Token`], e.g. a `DOP_EXIT_TT` / `DOP_EXIT2_TT` cross-node
+        /// exit, or a token-carrying linked child), and a tokenless exit RESETS
+        /// ([`MsgToken::Nil`], e.g. a tokenless `exit/2` or a port exit). See
+        /// [`MsgToken::from_exit_token`].
+        token: MsgToken,
     },
     /// The signal was silently consumed (a `normal` exit reaching a non-trapping
     /// target without `normal_kills`): the target stays alive, no message.
@@ -491,7 +495,7 @@ impl SignalDispatch {
         ) {
             ExitDelivery::Died => true,
             ExitDelivery::Trapped { msg, token } => {
-                target.push_with_token(msg, token);
+                target.push_msg_token(msg, token);
                 false
             }
             ExitDelivery::Absorbed => false,
@@ -559,7 +563,7 @@ impl SignalDispatch {
                 }
                 return ExitDelivery::Trapped {
                     msg,
-                    token: trace_token,
+                    token: MsgToken::from_exit_token(trace_token),
                 };
             }
             if normal_kills {
@@ -595,7 +599,7 @@ impl SignalDispatch {
             }
             ExitDelivery::Trapped {
                 msg,
-                token: trace_token,
+                token: MsgToken::from_exit_token(trace_token),
             }
         } else {
             // Non-trapping process dies. A link-propagated kill records an

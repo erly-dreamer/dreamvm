@@ -30,6 +30,7 @@ use std::hint::black_box;
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
 use dreamvm_mailbox::RecvResult;
 use dreamvm_process::Inbox;
+use dreamvm_process::MsgToken;
 use dreamvm_term::{ReprView, Term};
 
 const QUEUE_SIZES: &[usize] = &[10, 100, 1000];
@@ -43,16 +44,16 @@ fn int_term(n: i64) -> Term {
 fn build_back_match(size: usize) -> Inbox {
     let mut inbox = Inbox::new();
     for i in 0..(size as i64 - 1) {
-        inbox.push_message(int_term(i), None);
+        inbox.push_message(int_term(i), MsgToken::Undefined);
     }
-    inbox.push_message(int_term(-1), None);
+    inbox.push_message(int_term(-1), MsgToken::Undefined);
     inbox
 }
 
 /// A single matching message at the front.
 fn build_front_match() -> Inbox {
     let mut inbox = Inbox::new();
-    inbox.push_message(int_term(1), None);
+    inbox.push_message(int_term(1), MsgToken::Undefined);
     inbox
 }
 
@@ -61,9 +62,9 @@ fn build_interleaved() -> Inbox {
     let mut inbox = Inbox::new();
     for round in 0..10_i64 {
         for j in 0..5_i64 {
-            inbox.push_message(int_term(round * 100 + j), None);
+            inbox.push_message(int_term(round * 100 + j), MsgToken::Undefined);
         }
-        inbox.push_message(int_term(-(round + 1)), None);
+        inbox.push_message(int_term(-(round + 1)), MsgToken::Undefined);
     }
     inbox
 }

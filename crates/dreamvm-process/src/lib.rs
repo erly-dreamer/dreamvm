@@ -72,10 +72,10 @@ pub use live_set::{LiveSet, SharedLiveSet};
 pub use name_registry::{NameRegistry, SharedNameRegistry};
 pub use pid_gen::PidGenerator;
 pub use process::{
-    CodePin, DebugFuture, ExitStatusReason, GcInfoSnapshot, MonitorNodesOpts, NodeTypeOpt,
-    PendingApplyFun, PendingIntrospect, PendingPurgeScan, Process, ProcessFlags, ProcessPriority,
-    ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnIntent, SpawnOpts,
-    TrapFuture, WaitSignal,
+    CodePin, DebugFuture, ExitStatusReason, GcInfoSnapshot, MonitorNodesOpts, MsgToken,
+    NodeTypeOpt, PendingApplyFun, PendingIntrospect, PendingPurgeScan, Process, ProcessFlags,
+    ProcessPriority, ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnIntent,
+    SpawnOpts, TrapFuture, WaitSignal,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use signal_queue::{Signal, SystemTaskKind};
