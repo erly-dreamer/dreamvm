@@ -32,6 +32,51 @@
 //! `docs/crates/dreamvm-timer.md` for why scheduler-polled (option A) is the
 //! shipped mechanism.
 //!
+//! # Thread-safety contract
+//!
+//! [`TimerWheel`] carries **no internal synchronization** and is **not** `Sync`.
+//! Every mutating method takes `&mut self`, so the borrow checker forbids two
+//! references from touching one wheel at once. The contract is:
+//!
+//! > **One wheel is owned exclusively by exactly one thread. Never share a
+//! > single `TimerWheel` instance across threads.**
+//!
+//! The wheel **is** `Send` (see the compile-time assertion below), which is the
+//! *movable* half of the contract: a wheel is constructed and then handed to the
+//! one scheduler thread that owns it for the rest of its life.
+//!
+//! This is how DREAM actually runs under the N=CPU multi-scheduler default. The
+//! wheel is **per-scheduler-sharded, not node-shared**: each `Scheduler` owns
+//! its own `ProcessTable`, and each `ProcessTable` owns its own `TimerWheel`
+//! (`Scheduler::new_sibling` builds a *fresh* wheel per sibling, unlike the
+//! node-global `name_registry` / `alias_registry` / `live_set` handles, which
+//! are `Arc`-shared). A given wheel is armed, read, cancelled, and expired only
+//! by the scheduler thread that owns it -- `erlang:start_timer` / `send_after` /
+//! `cancel_timer` / `read_timer` reach it through `&mut ProcessTable`, and the
+//! wheel tick (`expire` / `next_deadline`) runs on that same thread's slot loop.
+//! So a single wheel is **never** touched concurrently: the "race-free" property
+//! holds by construction (exclusive ownership + `&mut self`), with no `Mutex` on
+//! the hot arm/tick path.
+//!
+//! The one piece of process-global state the wheel reaches into is the shared
+//! reference counter that [`TimerWheel::start`] / `start_abs` mint from
+//! ([`dreamvm_term::next_ref_counter`], an `AtomicU64` `fetch_add`), plus the two
+//! `OnceLock` clock/atom statics ([`mono_epoch`], [`nonode_atom`]). All three are
+//! thread-safe, so N wheels minting refs on N scheduler threads at once still
+//! produce **globally-unique** timer refs -- no two wheels can collide on a ref.
+//! That global uniqueness is the load-bearing cross-thread invariant under N=CPU,
+//! and it is pinned by a multi-threaded stress test
+//! (`concurrent_wheels_mint_globally_unique_refs`).
+//!
+//! What this contract does **not** cover: a timer is armed into the *arming*
+//! scheduler's wheel, so a `cancel_timer` / `read_timer` issued from a process
+//! that has since migrated to a sibling scheduler consults the *sibling's* wheel
+//! and misses the ref. That is a cross-scheduler *routing* gap (semantic, not a
+//! data race), tracked separately; fire-time *delivery* is already routed
+//! cross-scheduler (`deliver_to_local_pid_routed`). Widening cancel/read to route
+//! (or sharing one wheel behind a lock) is a routing-design decision, not a
+//! thread-safety fix, and is deliberately out of this module's scope.
+//!
 //! # OTP mapping
 //!
 //! OTP's real implementation is a hierarchical timing wheel plus a red-black
@@ -442,6 +487,16 @@ impl TimerWheel {
     }
 }
 
+/// Compile-time enforcement of the thread-safety contract (see the module doc):
+/// a `TimerWheel` must be `Send` so it can be moved onto the one scheduler thread
+/// that owns it. It is deliberately **not** asserted `Sync` -- sharing a single
+/// wheel across threads by shared reference is a contract violation, and the type
+/// system should refuse it rather than have callers reach for a lock.
+const _: fn() = || {
+    fn assert_send<T: Send>() {}
+    assert_send::<TimerWheel>();
+};
+
 /// The single node-wide monotonic epoch instant.
 ///
 /// Both the millisecond timer clock ([`now_ms`]) and the nanosecond clock that
@@ -792,5 +847,219 @@ mod tests {
         let fired = w.expire(1_500);
         assert_eq!(fired.len(), 1, "the post-epoch timer fires independently");
         assert_eq!(fired[0].2, post, "the fired timer is the post-epoch one");
+    }
+
+    // -----------------------------------------------------------------------
+    // Thread-safety contract (v0.7 #200: harden the wheel under N=CPU)
+    //
+    // The wheel is single-owner per scheduler thread (see the module doc). Two
+    // properties back that contract:
+    //
+    //   1. Single-wheel operational soundness: an arbitrary interleaving of
+    //      arm / cancel / read / expire never loses a cancel, never double-fires,
+    //      and never lies about the remaining time -- the data structure stays
+    //      internally consistent under heavy churn. This is the exclusive-owner
+    //      path a scheduler thread actually drives.
+    //
+    //   2. Cross-thread ref uniqueness: N wheels minting refs on N real threads
+    //      at once still produce globally-unique timer refs, because the mint
+    //      draws from one shared `AtomicU64`. A non-atomic counter (or a
+    //      per-wheel counter, the pre-unification shape) would collide here.
+    //
+    // Together they are the "already race-free by construction, here's the proof"
+    // outcome: (1) proves the owning thread's access pattern is sound, (2) proves
+    // the one genuinely-shared cross-thread datum is safe.
+    // -----------------------------------------------------------------------
+
+    /// Tiny deterministic LCG so the stress interleaving is reproducible (no
+    /// dev-dependency, no flakiness). Numerical Recipes constants.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    #[test]
+    fn interleaved_arm_cancel_read_expire_preserves_invariants() {
+        // Drive a long, mixed workload against one wheel and check it against a
+        // shadow model: the set of live (ref -> deadline) timers we expect. Any
+        // lost cancel (a cancelled timer that later fires), double-fire (a ref in
+        // two expire batches), or read that disagrees with the model is caught.
+        let mut w = TimerWheel::new();
+        let mut rng = Lcg(0xDEADBEEF);
+        let mut live: HashMap<ErlRef, u64> = HashMap::new();
+        let mut ever_fired: std::collections::HashSet<ErlRef> = std::collections::HashSet::new();
+        let mut now: u64 = 0;
+
+        for _ in 0..20_000 {
+            match rng.below(4) {
+                // Arm a fresh timer somewhere in [now, now+500).
+                0 => {
+                    let deadline = now + rng.below(500);
+                    let r = w.start_abs(
+                        deadline,
+                        OffHeapTerm::detach(&pid(1)),
+                        OffHeapTerm::detach(&int_msg(0)),
+                        DeliveryKind::Bare,
+                    );
+                    assert!(
+                        !ever_fired.contains(&r),
+                        "a freshly-minted ref must never collide with an already-fired ref"
+                    );
+                    assert!(
+                        live.insert(r, deadline).is_none(),
+                        "minted ref must be unique"
+                    );
+                }
+                // Cancel a live (or already-dead) timer and check the return.
+                1 => {
+                    if let Some(r) = live.keys().next().cloned() {
+                        let expect = live[&r].saturating_sub(now);
+                        assert_eq!(
+                            w.cancel(&r, now),
+                            Some(expect),
+                            "cancel of a live timer returns its remaining ms"
+                        );
+                        live.remove(&r);
+                        // Second cancel of the same ref is a no-op.
+                        assert_eq!(w.cancel(&r, now), None, "double-cancel returns None");
+                    }
+                }
+                // Read a live timer; the wheel must not lie about remaining time.
+                2 => {
+                    if let Some((r, deadline)) = live.iter().next() {
+                        assert_eq!(
+                            w.read(r, now),
+                            Some(deadline.saturating_sub(now)),
+                            "read must report the true remaining ms and not mutate"
+                        );
+                    }
+                }
+                // Advance the clock and expire everything now due.
+                _ => {
+                    now += rng.below(120);
+                    let fired = w.expire(now);
+                    for (_dest, _msg, r, _kind) in fired {
+                        // Fired timers must have been live and actually due.
+                        let deadline = live
+                            .remove(&r)
+                            .expect("expire must only fire refs we believe are live (no lost cancel / phantom fire)");
+                        assert!(
+                            deadline <= now,
+                            "a fired timer must be at or past its deadline"
+                        );
+                        assert!(
+                            ever_fired.insert(r),
+                            "a timer must never fire twice (no double-fire)"
+                        );
+                    }
+                }
+            }
+
+            // Structural invariant every step: the wheel's live count equals the
+            // shadow model's. A leaked tombstone that resurrected, or a dropped
+            // live entry, would break this.
+            assert_eq!(
+                w.len(),
+                live.len(),
+                "wheel live-count must track the shadow model exactly"
+            );
+        }
+
+        // Drain the tail: everything still live fires exactly once, nothing else.
+        let drained = w.expire(u64::MAX);
+        assert_eq!(
+            drained.len(),
+            live.len(),
+            "the final drain fires every remaining live timer"
+        );
+        for (_d, _m, r, _k) in drained {
+            assert!(live.remove(&r).is_some(), "drained ref was live");
+            assert!(ever_fired.insert(r), "no double-fire in the final drain");
+        }
+        assert!(live.is_empty(), "no live timer left unaccounted for");
+        assert!(w.is_empty(), "wheel is fully drained");
+    }
+
+    #[test]
+    fn concurrent_wheels_mint_globally_unique_refs() {
+        // Mirror the real N=CPU architecture: N threads, each owning its OWN
+        // wheel (never shared), all arming + cancelling + reading + expiring at
+        // once. Because every wheel mints from the one shared `AtomicU64` ref
+        // counter, the union of refs minted across ALL wheels must be globally
+        // unique. A per-wheel or non-atomic counter would collide here -- and a
+        // collision means two distinct timers with the same ref, which would let
+        // one process's cancel_timer nuke another's timer once cross-scheduler
+        // routing lands. This is the one genuinely-shared cross-thread datum the
+        // wheel touches, so this is where the data race would live.
+        const THREADS: usize = 8;
+        const PER_THREAD: usize = 4_000;
+
+        let handles: Vec<_> = (0..THREADS)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    let mut w = TimerWheel::new();
+                    let mut rng = Lcg(0x1000 + t as u64);
+                    let mut minted: Vec<ErlRef> = Vec::with_capacity(PER_THREAD);
+                    let mut now: u64 = 0;
+                    for _ in 0..PER_THREAD {
+                        let r = w.start_abs(
+                            now + rng.below(200),
+                            OffHeapTerm::detach(&pid(t as u32)),
+                            OffHeapTerm::detach(&int_msg(t as i64)),
+                            DeliveryKind::Bare,
+                        );
+                        minted.push(r.clone());
+                        // Exercise the rest of the surface so the wheel churns
+                        // under real thread scheduling, not just the mint path.
+                        match rng.below(3) {
+                            0 => {
+                                let _ = w.cancel(&r, now);
+                            }
+                            1 => {
+                                let _ = w.read(&r, now);
+                            }
+                            _ => {
+                                now += rng.below(40);
+                                let _ = w.expire(now);
+                            }
+                        }
+                    }
+                    minted
+                })
+            })
+            .collect();
+
+        let mut all: std::collections::HashSet<ErlRef> = std::collections::HashSet::new();
+        let mut total = 0usize;
+        for h in handles {
+            let refs = h.join().expect("stress thread must not panic");
+            total += refs.len();
+            for r in refs {
+                assert!(
+                    all.insert(r),
+                    "two concurrently-minted timer refs collided -- the shared ref \
+                     counter is not race-free"
+                );
+            }
+        }
+        assert_eq!(
+            total,
+            THREADS * PER_THREAD,
+            "every thread minted its full quota"
+        );
+        assert_eq!(
+            all.len(),
+            THREADS * PER_THREAD,
+            "all timer refs across all wheels are globally unique"
+        );
     }
 }

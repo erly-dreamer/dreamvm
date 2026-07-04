@@ -1485,8 +1485,14 @@ pub struct ProcessTable {
     /// `pending_wakeups`.
     ///
     /// OTP: the C BEAM keeps a per-scheduler timer wheel + BIF-timer red-black
-    /// tree (`erts/emulator/beam/erl_hl_timer.c`). DREAM is single-scheduler at
-    /// v0.4, so one wheel per node suffices.
+    /// tree (`erts/emulator/beam/erl_hl_timer.c`). DREAM matches that sharding:
+    /// under the N=CPU multi-scheduler default each `Scheduler` owns its own
+    /// `ProcessTable` and therefore its own `TimerWheel` (`new_sibling` builds a
+    /// fresh wheel per sibling -- it is NOT `Arc`-shared like `name_registry` /
+    /// `alias_registry` / `live_set`). The wheel is single-owner per scheduler
+    /// thread and takes `&mut self` throughout, so it is race-free by
+    /// construction with no lock on the arm/tick path; see the thread-safety
+    /// contract in `dreamvm_timer`'s module doc.
     timers: TimerWheel,
 
     /// Per-Scheduler loaded-module export registry.
