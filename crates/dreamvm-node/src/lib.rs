@@ -103,6 +103,7 @@
 //!
 //! See `docs/crates/dreamvm-node.md` for the canonical scope doc.
 
+pub mod epmd_dispatch;
 pub mod error;
 pub mod node;
 

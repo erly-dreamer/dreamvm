@@ -18,9 +18,17 @@ dreamvm-resources = { path = "../dreamvm-resources" }
 # host (peer_connected -> discover; nodedown -> remote-view removal). Optional:
 # a node with no pg host leaves the handle `None`. Downward dep (9 -> 8).
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+# v0.7 epmd_module dispatch: the coordinator applies a custom epmd_module's
+# BEAM callbacks (register_node/3, port_please/2, ...) via the
+# native-callback-into-BEAM primitive. NativeCallbackHandle lives in
+# dreamvm-sched (L7); dreamvm-node is L9, so this is a downward dep.
+dreamvm-sched = { path = "../dreamvm-sched" }
 erly-node-tokio = { workspace = true }
 erly-erldist-tokio = { workspace = true }
 erly-symbols = { workspace = true }
+# ETF terms carry the epmd_module callback args + results across the
+# native-callback boundary.
+erly-etf = { workspace = true }
 tokio = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -37,13 +45,16 @@ dreamvm-test-epmd = { path = "../dreamvm-test-epmd" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 # EPMD client for the visible-node round-trip test (port_please assertions).
 erly-epmd-tokio = { workspace = true }
-# ETF terms for the multi-peer pool test: the erly initiators dialing DREAM
-# construct inbound SEND payloads as `erly_etf::Term`.
-erly-etf = { workspace = true }
 # v0.5 C7 pg host <-> node wiring test: the host-side BIF dispatch + the
 # supervised host process driven through the scheduler's RustProcessHost.
 dreamvm-bif-pg = { path = "../dreamvm-bif-pg" }
 dreamvm-rust-process = { path = "../dreamvm-rust-process" }
+# v0.7 custom-epmd_module differential test: build a real Scheduler, load a
+# real my_epmd.beam compiled by the pinned OTP, and drive listen/connect while
+# pumping the scheduler so the epmd callbacks resolve on the VM.
+dreamvm-ir = { path = "../dreamvm-ir" }
+dreamvm-loader = { path = "../dreamvm-loader" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]

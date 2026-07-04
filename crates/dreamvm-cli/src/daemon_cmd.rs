@@ -2863,9 +2863,15 @@ async fn run_node(
         .with_erl_dist_port(config.dist.erl_dist_port)
         // Single source of truth for register / port_please routing: the
         // resolved `epmd_module` (`net_kernel:epmd_module/0`; default
-        // `erl_epmd`). A custom module makes `listen` / `connect` fail loud
-        // (see `DreamNode`) instead of silently contacting `epmd`.
-        .with_epmd_module(Some(config.dist.effective_epmd_module()));
+        // `erl_epmd`). A custom module routes `listen` / `connect` through its
+        // BEAM callbacks via the native-callback handle below, instead of
+        // silently contacting `epmd`.
+        .with_epmd_module(Some(config.dist.effective_epmd_module()))
+        // The native-callback-into-BEAM handle the coordinator uses to apply a
+        // custom `epmd_module`'s callbacks (`register_node/3`, `port_please/2`,
+        // ...) on the VM. Harmless on the default `erl_epmd` / `ERL_DIST_PORT`
+        // paths (never consulted there).
+        .with_native_callback_handle(scheduler.native_callback_handle());
 
     // C5: enable TLS distribution when dream.toml [dist] carried TLS material.
     if let Some(tls_params) = &config.dist.tls {
@@ -2885,10 +2891,19 @@ async fn run_node(
         .or(config.dist.port_range.map(|(lo, _hi)| lo))
         .unwrap_or(0);
     let listen_addr = SocketAddr::from(([0, 0, 0, 0], port));
-    let bound = node
-        .listen(listen_addr)
-        .await
-        .map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))?;
+    // A custom `epmd_module` drives its listen registration through BEAM
+    // callbacks (`start_link/0`, `register_node/3`) applied on the VM via the
+    // native-callback handle. Those applies only complete while the scheduler is
+    // pumped, but this boot point runs before the serve loop, so pump the
+    // scheduler AROUND the listen future for the custom-module path. The default
+    // `erl_epmd` / `ERL_DIST_PORT` registration is pure Rust I/O and needs no
+    // pump, so it takes the unchanged direct-await path (zero behaviour change).
+    let listen_result = if node.uses_custom_epmd_module() && config.dist.erl_dist_port.is_none() {
+        pump_scheduler_until(&mut scheduler, node.listen(listen_addr)).await
+    } else {
+        node.listen(listen_addr).await
+    };
+    let bound = listen_result.map_err(|e| DaemonError::load(format!("dist listen failed: {e}")))?;
     // Record the creation so `erlang:system_info(creation)` and
     // `erts_internal:get_creation/0` return the live value (task #95).
     // Must happen after `listen()` -- before that, `node_creation()` returns 0.
@@ -6717,6 +6732,42 @@ fn extract_format_depth_config(
 /// (OTP 27, lines 96-158).  The poll interval is not specified by OTP
 /// (it uses a `receive ... after Timeout` pattern that blocks until the
 /// next nodeup signal); DREAM polls on a 250 ms cadence.
+/// Drive `fut` to completion while pumping the scheduler, for a boot-path
+/// coordinator operation that awaits a native-callback-into-BEAM result (a
+/// custom `epmd_module`'s `register_node/3` etc., applied on the VM).
+///
+/// The applied MFA is a real BEAM process: its result one-shot only fires when
+/// `scheduler.run_one()` routes the transient applier's exit. This boot point
+/// runs BEFORE the serve loop, so nothing else pumps the scheduler. This helper
+/// interleaves bounded `run_one` bursts -- wrapped in `block_in_place` so the
+/// tokio reactor keeps advancing the future's own network I/O and the one-shot
+/// send lands -- with polls of `fut` until it resolves. It never blocks a
+/// scheduler thread (`run_one` is the cooperative slot driver; the await is off
+/// the scheduler), honouring the resilience discipline.
+///
+/// Only the custom-`epmd_module` path uses this; the default registration is
+/// pure Rust I/O and awaits directly.
+async fn pump_scheduler_until<F>(scheduler: &mut Scheduler, fut: F) -> F::Output
+where
+    F: std::future::Future,
+{
+    tokio::pin!(fut);
+    loop {
+        tokio::task::block_in_place(|| {
+            for _ in 0..256 {
+                if matches!(scheduler.run_one(), dreamvm_sched::RunResult::Drained) {
+                    break;
+                }
+            }
+        });
+        tokio::select! {
+            biased;
+            out = &mut fut => return out,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(1)) => {}
+        }
+    }
+}
+
 async fn wait_sync_nodes(node: &mut DreamNode, sync: &SyncNodesConfig) -> Result<(), DaemonError> {
     use std::time::{Duration, Instant};
 

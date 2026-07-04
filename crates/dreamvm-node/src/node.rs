@@ -87,7 +87,7 @@
 //!   `erts_proc_sig_send_dist_monitor_down`.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -96,6 +96,9 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::client::DistClient;
 use dreamvm_distribution::server::DistServer;
 use dreamvm_distribution::term_conv::{dream_to_etf, etf_to_dream};
+use dreamvm_sched::NativeCallbackHandle;
+
+use crate::epmd_dispatch::{self, AddressResolution, ListenPort, StartLinkOutcome};
 use dreamvm_distribution::{
     DistError, DistListenerHandle, DistTlsConfig, LocalNodeIdentity, NodeDownCause, PeerConnection,
 };
@@ -284,6 +287,27 @@ fn normalise_epmd_module(module: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|m| !m.is_empty() && *m != "erl_epmd")
         .map(str::to_owned)
+}
+
+/// Resolve a host string to an [`IpAddr`], the `erl_epmd:address_please/3`
+/// default (`inet:getaddr(Host, Family)`) used when a custom `epmd_module` does
+/// not export `address_please/3`. An IP literal resolves directly; a name goes
+/// through the OS resolver. Returns a rendered reason on failure.
+///
+/// This is a blocking name lookup, but it runs on the connect path (not a
+/// scheduler thread) exactly where OTP's `inet:getaddr` blocks too.
+fn resolve_host_ip(host: &str) -> Result<IpAddr, String> {
+    use std::net::ToSocketAddrs;
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(ip);
+    }
+    // Port 0 is a placeholder: we only need the resolved address.
+    (host, 0u16)
+        .to_socket_addrs()
+        .map_err(|e| format!("host resolution failed for {host:?}: {e}"))?
+        .next()
+        .map(|sa| sa.ip())
+        .ok_or_else(|| format!("host {host:?} resolved to no addresses"))
 }
 
 /// One peer in the unified cluster pool: its live connection + how it joined.
@@ -568,6 +592,29 @@ pub struct DreamNode {
     /// `register_node/3` / `port_please/2` callbacks.
     epmd_module: Option<String>,
 
+    /// The native-callback-into-BEAM handle the coordinator uses to apply a
+    /// custom `epmd_module`'s BEAM callbacks (`start_link/0`, `register_node/3`,
+    /// `address_please/3`, `port_please/2`) on the VM. `None` when no custom
+    /// module is configured, or for an embedding with no VM (a custom module then
+    /// fails loud at `listen`/`connect` -- see
+    /// [`NodeCoordError::CustomEpmdModuleUnsupported`]).
+    ///
+    /// Threaded from the daemon boot alongside the scheduler it already reaches
+    /// (`Scheduler::native_callback_handle`). The default `erl_epmd` path and the
+    /// `ERL_DIST_PORT` bypass never consult it.
+    native_callback: Option<NativeCallbackHandle>,
+
+    /// The creation a custom `epmd_module`'s `register_node/3` assigned this
+    /// incarnation, adopted at `listen`. `None` on the default `erl_epmd` /
+    /// `ERL_DIST_PORT` paths (those source the creation from the listener).
+    ///
+    /// When `Some`, it is the authoritative creation DREAM reports for this node
+    /// (`node_creation`) and stamps onto locally-minted pids/refs via
+    /// `registered_identity` + the dialer -- mirroring OTP's
+    /// `net_kernel:set_node(Node, Creation)` adopting the `register_node/3`
+    /// creation.
+    epmd_module_creation: Option<u32>,
+
     /// Per-peer-node last-seen creation counter (cross-node creation history).
     ///
     /// Records the `peer_creation` observed in the most recent successful
@@ -688,6 +735,8 @@ impl DreamNode {
             dropped_peers: HashMap::new(),
             erl_dist_port: None,
             epmd_module: None,
+            native_callback: None,
+            epmd_module_creation: None,
             peer_creations: HashMap::new(),
             pending_restart_fanouts: std::collections::VecDeque::new(),
         })
@@ -858,6 +907,24 @@ impl DreamNode {
         self.epmd_module.is_some()
     }
 
+    /// Give the coordinator a [`NativeCallbackHandle`] so it can apply a custom
+    /// `epmd_module`'s BEAM callbacks on the VM.
+    ///
+    /// The daemon boot path threads this alongside the scheduler it already
+    /// reaches (`Scheduler::native_callback_handle()`), exactly as it threads the
+    /// resolved [`with_epmd_module`](Self::with_epmd_module) name. Without it, a
+    /// node configured with a custom `epmd_module` fails loud at `listen` /
+    /// `connect` ([`NodeCoordError::CustomEpmdModuleUnsupported`]) rather than
+    /// silently contacting `epmd`. Builder-style; returns `self`.
+    ///
+    /// Only the custom-`epmd_module` path consults the handle: the default
+    /// `erl_epmd` registration and the `ERL_DIST_PORT` bypass are unaffected, so
+    /// passing a handle on those paths is harmless (it is never invoked).
+    pub fn with_native_callback_handle(mut self, handle: NativeCallbackHandle) -> Self {
+        self.native_callback = Some(handle);
+        self
+    }
+
     /// Attach a supervised pg host so the coordinator drives its cross-node
     /// peer lifecycle and outbound protocol re-emission (v0.5 C7 / ERLY-4).
     ///
@@ -980,18 +1047,16 @@ impl DreamNode {
     /// EPMD registration: `lib/kernel/src/erl_epmd.erl:438` (`?EPMD_ALIVE2_REQ`).
     /// Acceptor loop shape: `lib/kernel/src/inet_tcp_dist.erl`.
     pub async fn listen(&mut self, listen_addr: SocketAddr) -> Result<u16, NodeCoordError> {
-        // Custom epmd_module: OTP's `inet_tcp_dist` `fam_listen` registers via
+        // Custom epmd_module: OTP's `inet_tcp_dist` `fam_listen` picks the listen
+        // port via `EpmdMod:listen_port_please/2`, binds, then registers via
         // `EpmdMod:register_node(Name, Port, Family)` instead of contacting
-        // `epmd`. DREAM's Rust-native registration does not yet invoke that BEAM
-        // callback, so fail loud here rather than silently contacting `epmd` --
-        // the exact surprise a custom module was named to avoid. `ERL_DIST_PORT`
-        // is DREAM's own EPMD-less bypass and takes precedence (it never
-        // contacts `epmd`, so no epmd_module callback applies).
+        // `epmd`. DREAM applies those BEAM callbacks through the native-callback
+        // primitive rather than silently contacting `epmd` -- the exact surprise
+        // a custom module was named to avoid. `ERL_DIST_PORT` is DREAM's own
+        // EPMD-less bypass and takes precedence (it never contacts `epmd`, so no
+        // epmd_module callback applies).
         if self.uses_custom_epmd_module() && self.erl_dist_port.is_none() {
-            return Err(NodeCoordError::CustomEpmdModuleUnsupported {
-                module: self.effective_epmd_module().to_owned(),
-                callback: "register_node/3",
-            });
+            return self.listen_via_epmd_module(listen_addr).await;
         }
 
         // Tear down any prior listener + its EPMD registration before binding the
@@ -1037,6 +1102,271 @@ impl DreamNode {
         Ok(port)
     }
 
+    /// Apply one `epmd_module` BEAM callback across the native-callback boundary,
+    /// mapping a dispatch/transport failure to a coordinator error. The applied
+    /// MFA runs on the VM under `catch`, so a raise comes back as `{'EXIT', _}`
+    /// (decoded per-callback by [`crate::epmd_dispatch`]) rather than an error
+    /// here; this only surfaces the "could not dispatch at all" case (arg
+    /// conversion, scheduler gone).
+    async fn apply_epmd_callback(
+        handle: &NativeCallbackHandle,
+        module: &str,
+        callback: &'static str,
+        function: &str,
+        args: Vec<erly_etf::Term>,
+    ) -> Result<erly_etf::Term, NodeCoordError> {
+        let module_atom = module.parse::<erly_symbols::Atom>().map_err(|e| {
+            NodeCoordError::EpmdModuleCallbackFailed {
+                module: module.to_owned(),
+                callback,
+                reason: format!("invalid module name: {e}"),
+            }
+        })?;
+        let function_atom = function.parse::<erly_symbols::Atom>().map_err(|e| {
+            NodeCoordError::EpmdModuleCallbackFailed {
+                module: module.to_owned(),
+                callback,
+                reason: format!("invalid function name: {e}"),
+            }
+        })?;
+        handle
+            .apply(module_atom, function_atom, args)
+            .await
+            .map_err(|e| NodeCoordError::EpmdModuleCallbackFailed {
+                module: module.to_owned(),
+                callback,
+                reason: e.to_string(),
+            })
+    }
+
+    /// The custom-`epmd_module` listen path: apply the module's BEAM callbacks to
+    /// choose the port, bind without contacting `epmd`, and register.
+    ///
+    /// Mirrors `inet_tcp_dist:fam_listen/4` (verified against
+    /// `lib/kernel/src/inet_tcp_dist.erl`): start the module as the `net_sup`
+    /// child (`start_link/0`), pick the port (`listen_port_please/2`, OPTIONAL),
+    /// bind, then `register_node/3` (REQUIRED) for the creation.
+    ///
+    /// The caller must supply a [`NativeCallbackHandle`]
+    /// ([`with_native_callback_handle`](Self::with_native_callback_handle)); the
+    /// daemon threads one at boot. This runs to completion only while something
+    /// drives the scheduler (the applied MFAs are real BEAM processes); the
+    /// daemon pumps the scheduler around this call.
+    async fn listen_via_epmd_module(
+        &mut self,
+        listen_addr: SocketAddr,
+    ) -> Result<u16, NodeCoordError> {
+        let module = self.effective_epmd_module().to_owned();
+        let handle = self.native_callback.clone().ok_or_else(|| {
+            NodeCoordError::CustomEpmdModuleUnsupported {
+                module: module.clone(),
+                callback: "register_node/3",
+            }
+        })?;
+        let name = self.local_name.name().to_owned();
+        let host = self.local_name.host().to_owned();
+
+        // 1. start_link/0: the module is OTP's `net_sup` child
+        //    (`erl_distribution.erl` `#{start => {EpmdMod, start_link, []}}`).
+        //    Accept `{ok, _Pid}` | `ignore` | `{error, {already_started, _}}`.
+        let started =
+            Self::apply_epmd_callback(&handle, &module, "start_link/0", "start_link", Vec::new())
+                .await?;
+        if let StartLinkOutcome::Failed(reason) = epmd_dispatch::decode_start_link(&started) {
+            return Err(NodeCoordError::EpmdModuleCallbackFailed {
+                module,
+                callback: "start_link/0",
+                reason,
+            });
+        }
+
+        // 2. listen_port_please/2 (OPTIONAL): a fixed port, or ephemeral (`{ok,
+        //    0}` / callback missing -> the erl_epmd default).
+        let lpp = Self::apply_epmd_callback(
+            &handle,
+            &module,
+            "listen_port_please/2",
+            "listen_port_please",
+            epmd_dispatch::listen_port_please_args(&name, &host),
+        )
+        .await?;
+        let bind_port = match epmd_dispatch::decode_listen_port(&lpp).map_err(|reason| {
+            NodeCoordError::EpmdModuleCallbackFailed {
+                module: module.clone(),
+                callback: "listen_port_please/2",
+                reason,
+            }
+        })? {
+            ListenPort::Fixed(p) => p,
+            ListenPort::Ephemeral => 0,
+        };
+
+        // Tear down any prior listener before binding the new one.
+        self.stop_listening();
+
+        let mut server = DistServer::with_epmd(
+            self.local_name.as_str(),
+            &self.cookie,
+            Arc::clone(&self.atom_table),
+            self.published,
+            self.epmd_addr,
+        )?;
+        if let Some(tls) = &self.tls {
+            server = server.with_tls(tls.clone());
+        }
+
+        // 3. Bind WITHOUT contacting epmd: the custom module owns discovery. The
+        //    resolved port (0 = OS-ephemeral) is what register_node then records.
+        let bind_addr = SocketAddr::new(listen_addr.ip(), bind_port);
+        let listener = server.bind_without_epmd(bind_addr).await?;
+        let port = listener.epmd_registered_port();
+
+        // 4. register_node(Name, Port, Family) (REQUIRED): {ok, Creation}. A
+        //    non-conforming result aborts the listen (OTP's `maybe` chain does
+        //    the same).
+        let reg = Self::apply_epmd_callback(
+            &handle,
+            &module,
+            "register_node/3",
+            "register_node",
+            epmd_dispatch::register_node_args(&name, port),
+        )
+        .await?;
+        let creation = epmd_dispatch::decode_register_node(&reg).map_err(|reason| {
+            NodeCoordError::EpmdModuleCallbackFailed {
+                module: module.clone(),
+                callback: "register_node/3",
+                reason,
+            }
+        })?;
+
+        // Adopt the module-assigned creation as this incarnation's own -- OTP's
+        // `net_kernel:set_node(Node, Creation)`. This is the DREAM-side surface
+        // (`node_creation`, local-pid encode via `registered_identity`, the
+        // dialer's outbound `local_creation`). The erly acceptor's inbound-
+        // handshake-advertised creation stays at the bind-time placeholder
+        // (updating it needs an erly listener `set_creation` seam -- see the
+        // crate scope doc); pure-BEAM round-trips are unaffected.
+        self.epmd_module_creation = Some(creation);
+        self.registered_identity = LocalNodeIdentity::new(self.local_name.as_str(), creation);
+        self.dialer.set_creation(creation);
+        self.acceptor = Some(server);
+        self.listener = Some(listener);
+        Ok(port)
+    }
+
+    /// The custom-`epmd_module` connect path: apply the module's BEAM callbacks
+    /// to resolve the peer's address + port, then dial it directly.
+    ///
+    /// Mirrors `inet_tcp_dist:fam_setup/4`: `address_please/3` (OPTIONAL; may
+    /// also return the port) then `port_please/2` (REQUIRED when only an IP came
+    /// back), with the `erl_epmd` default (resolve `Host` via the OS resolver)
+    /// when `address_please/3` is not exported.
+    async fn connect_via_epmd_module(&mut self, peer_node: &str) -> Result<(), NodeCoordError> {
+        let module = self.effective_epmd_module().to_owned();
+        let handle = self.native_callback.clone().ok_or_else(|| {
+            NodeCoordError::CustomEpmdModuleUnsupported {
+                module: module.clone(),
+                callback: "port_please/2",
+            }
+        })?;
+        let peer_name = NodeName::parse(peer_node).map_err(|e| NodeCoordError::ConnectFailed {
+            peer: peer_node.to_owned(),
+            reason: e.to_string(),
+        })?;
+        let name = peer_name.name().to_owned();
+        let host = peer_name.host().to_owned();
+
+        // address_please/3 (OPTIONAL): Ip, or the optimised {Ip, Port}.
+        let ap = Self::apply_epmd_callback(
+            &handle,
+            &module,
+            "address_please/3",
+            "address_please",
+            epmd_dispatch::address_please_args(&name, &host),
+        )
+        .await?;
+        let resolution = epmd_dispatch::decode_address_please(&ap).map_err(|reason| {
+            NodeCoordError::EpmdModuleCallbackFailed {
+                module: module.clone(),
+                callback: "address_please/3",
+                reason,
+            }
+        })?;
+
+        let (ip, port) = match resolution {
+            AddressResolution::Full(ip, port) => (ip, port),
+            AddressResolution::IpOnly(ip) => {
+                let port = Self::epmd_module_port_please(&handle, &module, &name, ip).await?;
+                (ip, port)
+            }
+            AddressResolution::Fallback => {
+                // erl_epmd default: resolve Host with the OS resolver.
+                let ip = resolve_host_ip(&host).map_err(|reason| {
+                    NodeCoordError::EpmdModuleCallbackFailed {
+                        module: module.clone(),
+                        callback: "address_please/3",
+                        reason,
+                    }
+                })?;
+                let port = Self::epmd_module_port_please(&handle, &module, &name, ip).await?;
+                (ip, port)
+            }
+        };
+
+        let peer_addr = SocketAddr::new(ip, port);
+        let conn = self
+            .dialer
+            .connect_peer_at(peer_node, peer_addr)
+            .await
+            .map_err(|e| NodeCoordError::ConnectFailed {
+                peer: peer_node.to_owned(),
+                reason: e.to_string(),
+            })?;
+
+        if self.fold_peer(peer_node.to_owned(), conn, PeerDirection::Outbound) {
+            self.notify_pg_peer_connected(peer_node);
+        }
+        self.flush_pg_outbound().await?;
+        Ok(())
+    }
+
+    /// Apply `Mod:port_please(Name, Ip)` and decode it, mapping `noport` to a
+    /// clean connect failure (OTP's `?shutdown(Node)`).
+    ///
+    /// An associated function (not `&self`): holding a shared `&DreamNode` across
+    /// the callback `await` would force the connect future to be `Sync` (the
+    /// coordinator's `mpsc::Receiver` field is not), which would make
+    /// `connect(...)` unusable from `tokio::spawn`.
+    async fn epmd_module_port_please(
+        handle: &NativeCallbackHandle,
+        module: &str,
+        name: &str,
+        ip: IpAddr,
+    ) -> Result<u16, NodeCoordError> {
+        let pp = Self::apply_epmd_callback(
+            handle,
+            module,
+            "port_please/2",
+            "port_please",
+            epmd_dispatch::port_please_args(name, ip),
+        )
+        .await?;
+        match epmd_dispatch::decode_port_please(&pp).map_err(|reason| {
+            NodeCoordError::EpmdModuleCallbackFailed {
+                module: module.to_owned(),
+                callback: "port_please/2",
+                reason,
+            }
+        })? {
+            Some(port) => Ok(port),
+            None => Err(NodeCoordError::ConnectFailed {
+                peer: name.to_owned(),
+                reason: format!("epmd_module '{module}' port_please returned noport"),
+            }),
+        }
+    }
+
     /// The port registered with EPMD, if the node is listening.
     pub fn listen_port(&self) -> Option<u16> {
         self.listener.as_ref().map(|l| l.epmd_registered_port())
@@ -1071,6 +1401,13 @@ impl DreamNode {
     /// creation as the node's own; a node with no distribution reports creation
     /// `0` (`erts/emulator/beam/erl_node_tables.c` `erts_this_node` init).
     pub fn node_creation(&self) -> u32 {
+        // A custom `epmd_module`'s `register_node/3` assigns the creation (adopted
+        // at `listen`, OTP `net_kernel:set_node/2`); it is authoritative over the
+        // listener's bind-time placeholder. The default `erl_epmd` / `ERL_DIST_PORT`
+        // paths leave `epmd_module_creation` `None` and read the listener.
+        if let Some(creation) = self.epmd_module_creation {
+            return creation;
+        }
         self.listener.as_ref().map_or(0, |l| l.creation())
     }
 
@@ -1213,6 +1550,11 @@ impl DreamNode {
         self.listener = None;
         self.acceptor = None;
         self.registered_identity = None;
+        // A re-listen re-runs the custom epmd_module's register_node/3, which
+        // re-assigns the creation; drop the stale adopted value so a node between
+        // listens reports creation 0 (a non-distributed node), matching the
+        // registered_identity reset above.
+        self.epmd_module_creation = None;
     }
 
     /// Close the dist listener for drain: stop accepting new inbound
@@ -1526,16 +1868,13 @@ impl DreamNode {
     /// side of the dist handshake.
     pub async fn connect(&mut self, peer_node: &str) -> Result<(), NodeCoordError> {
         // Custom epmd_module: OTP's `inet_tcp_dist` `fam_setup` resolves the
-        // peer's port via `EpmdMod:port_please(Name, Ip)` instead of contacting
-        // `epmd`. DREAM's Rust-native dialer does not yet invoke that BEAM
-        // callback, so fail loud rather than silently doing an `epmd`
-        // `port_please`. `ERL_DIST_PORT` bypasses `epmd` entirely and takes
-        // precedence.
+        // peer's address + port via `EpmdMod:address_please/3` + `port_please/2`
+        // instead of contacting `epmd`. DREAM applies those BEAM callbacks
+        // through the native-callback primitive rather than silently doing an
+        // `epmd` `port_please`. `ERL_DIST_PORT` bypasses `epmd` entirely and
+        // takes precedence.
         if self.uses_custom_epmd_module() && self.erl_dist_port.is_none() {
-            return Err(NodeCoordError::CustomEpmdModuleUnsupported {
-                module: self.effective_epmd_module().to_owned(),
-                callback: "port_please/2",
-            });
+            return self.connect_via_epmd_module(peer_node).await;
         }
 
         // ERL_DIST_PORT mode: skip EPMD and connect directly to peer_host:port.
