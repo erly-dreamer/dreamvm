@@ -169,7 +169,8 @@ fn serving_saturation_steal_on_no_stall_and_migrates() {
     // waiter never needed), so the log is the authoritative correctness signal.
     let misroutes = log.matches(MISROUTE_SIGNATURE).count();
     assert_eq!(
-        misroutes, 0,
+        misroutes,
+        0,
         "gate (a) NO misroute: the daemon log shows {misroutes} misrouted gen_call \
          reply(ies) (`{MISROUTE_SIGNATURE} ...`) -- the ADR 0022 alias reply-routing \
          seam is corrupting delivery under steal-on serving. This is the flip blocker. \
