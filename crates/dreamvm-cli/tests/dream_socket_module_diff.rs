@@ -1,39 +1,26 @@
-//! Differential probe for the modern `socket` module (the NIF-based socket
+//! Differential probe for the modern `socket` module (the native-host socket
 //! API, distinct from `gen_tcp`/`inet`) and the `gen_tcp {inet_backend, socket}`
 //! option, against OTP 29.0.1.
 //!
 //! ## What this guards
 //!
-//! DREAM does not ship the `socket_nif` C NIF (`socket_nif.c` is a ~30k-line
-//! driver outside the v0.6 scope). The Erlang-level `socket.beam` /
-//! `prim_socket.beam` modules load fine from the OTP code path, but every
-//! `prim_socket:nif_*` call falls back to its `erlang:nif_error(notsup)` body
-//! -- exactly an "esock support disabled" OTP build.
+//! OTP 29 ships `esock` (the modern `socket`/`net` NIF surface) enabled by
+//! default, so `socket:open/bind/connect/listen/accept/send/recv/...` must work
+//! in DREAM to meet the v0.7 no-surprises bar. DREAM does NOT implement the C
+//! `erl_nif` ABI (ADR 0025); instead it provides a native Rust host for the
+//! `prim_socket` public API in `dreamvm-bif-inet::socket_nif`.
 //!
-//! The bug this fixes: in real ERTS `prim_socket` is *preloaded*, so
-//! `erl_init:start/2`'s `if_loaded(prim_socket, fun prim_socket:on_load/0 ...)`
-//! always fires and populates the `persistent_term` tables
-//! (`{prim_socket, protocols}`, ...) that the `socket` encoders consult. DREAM
-//! ships its own `dreamvm_boot_driver` and lazy-loads `prim_socket`, so that
-//! block never ran: the tables stayed empty and `socket:open(inet, stream,
-//! tcp)` bottomed out in a raw `persistent_term:get/1` `badarg` (missing key)
-//! instead of the OTP-faithful esock-disabled value. The boot driver now runs
-//! `prim_socket:on_load/0` + `prim_net:on_load/0` up front (the `erl_init`
-//! analogue), so the surface degrades like esock-disabled OTP.
+//! `socket.erl` calls the `prim_socket` public functions cross-module
+//! (`call_ext`), which the merged BIF table dispatches; those functions locally
+//! call `nif_*` (a local call bypasses BIF dispatch). So DREAM intercepts the
+//! public API and the raw Erlang `socket.beam`/`prim_socket.beam` bytecode drives
+//! the rest. Wait-bearing ops (accept/connect/send/recv/sendto/recvfrom) trap so
+//! they never block the scheduler thread.
 //!
-//! ## Why not a naive byte-compare of the whole surface
-//!
-//! OTP 29.0.1 ships with esock ENABLED, so `socket:open` succeeds there and
-//! returns a live `#Ref`. DREAM (no NIF) returns an esock-disabled error. Those
-//! cannot match byte-for-byte. So this test asserts two things:
-//!
-//!   1. DREAM's `socket:*` surface produces the OTP-faithful *esock-disabled*
-//!      contract (an honest typed error / `notsup`, never a raw `badarg` from a
-//!      missing persistent_term key, never a silent `undefined`).
-//!   2. The headline `gen_tcp` round-trip with `{inet_backend, socket}` works
-//!      and is byte-identical on DREAM and OTP -- DREAM's `gen_tcp` BIFs shadow
-//!      the module wholesale, so the backend option is a no-op and the
-//!      connect/accept/send/recv round-trip succeeds either way.
+//! These tests byte-compare a real `socket:*` round-trip on DREAM against OTP
+//! 29.0.1 -- both must agree on the bytes delivered. A third test byte-compares
+//! the `gen_tcp {inet_backend, socket}` round-trip (DREAM's `gen_tcp` BIFs shadow
+//! the module wholesale, so the backend option is a no-op).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -55,22 +42,49 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// The esock-disabled contract probe: each `socket:*` entry point that creates
-/// or interrogates the NIF must produce an honest typed error / value, not a
-/// raw `badarg` from an uninitialised persistent_term table.
-const ESOCK_PROBE: &str = r#"#!/usr/bin/env escript
+/// A loopback `socket:*` TCP round-trip: open/bind/listen/connect/accept/send/
+/// recv/close. The kernel completes the handshake into the listen backlog, so
+/// `connect` succeeds before `accept` is called (single-process is fine).
+const TCP_PROBE: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 main(_) ->
-    p("open_tcp", fun() -> socket:open(inet, stream, tcp) end),
-    p("open_default", fun() -> socket:open(inet, stream, default) end),
-    p("open_udp", fun() -> socket:open(inet, dgram, udp) end),
-    p("which_sockets", fun() -> socket:which_sockets() end),
-    p("info_nif_result", fun() -> maps:get(load_nif_result, socket:info()) end),
-    p("monitor_badarg", fun() -> socket:monitor(not_a_socket) end),
+    R = try
+        {ok, L} = socket:open(inet, stream, tcp),
+        ok = socket:bind(L, #{family => inet, addr => {127,0,0,1}, port => 0}),
+        ok = socket:listen(L),
+        {ok, #{port := Port}} = socket:sockname(L),
+        {ok, C} = socket:open(inet, stream, tcp),
+        ok = socket:connect(C, #{family => inet, addr => {127,0,0,1}, port => Port}),
+        {ok, A} = socket:accept(L),
+        ok = socket:send(C, <<"hello-esock">>),
+        {ok, Bin} = socket:recv(A, 0),
+        ok = socket:close(A), ok = socket:close(C), ok = socket:close(L),
+        Bin
+    catch Cl:E -> {caught, Cl, E} end,
+    io:format("tcp_roundtrip=~p~n", [R]),
     halt(0).
-p(Label, F) ->
-    R = try F() catch C:E -> {caught, C, E} end,
-    io:format("~s=~p~n", [Label, R]).
+"#;
+
+/// A loopback `socket:*` UDP round-trip: open/bind two dgram sockets,
+/// `sendto`/`recvfrom` a datagram, verify the payload and that the source
+/// address is reported.
+const UDP_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    R = try
+        {ok, S1} = socket:open(inet, dgram, udp),
+        ok = socket:bind(S1, #{family => inet, addr => {127,0,0,1}, port => 0}),
+        {ok, S2} = socket:open(inet, dgram, udp),
+        ok = socket:bind(S2, #{family => inet, addr => {127,0,0,1}, port => 0}),
+        {ok, #{port := P1}} = socket:sockname(S1),
+        ok = socket:sendto(S2, <<"ping-esock">>,
+                           #{family => inet, addr => {127,0,0,1}, port => P1}),
+        {ok, {#{addr := Addr}, Data}} = socket:recvfrom(S1, 0),
+        ok = socket:close(S1), ok = socket:close(S2),
+        {Addr, Data}
+    catch Cl:E -> {caught, Cl, E} end,
+    io:format("udp_roundtrip=~p~n", [R]),
+    halt(0).
 "#;
 
 /// The `gen_tcp {inet_backend, socket}` round-trip: a loopback
@@ -116,66 +130,73 @@ fn line_starting<'a>(stdout: &'a str, prefix: &str) -> Option<&'a str> {
     stdout.lines().find(|l| l.starts_with(prefix))
 }
 
-/// DREAM's `socket:*` surface must degrade like an esock-disabled OTP build:
-/// honest typed errors / values, never a raw `badarg` from a missing
-/// persistent_term key and never a silent `undefined` `load_nif_result`.
-#[test]
-fn dream_socket_module_esock_disabled_contract() {
-    let script = write_probe("dream-socket-esock", ESOCK_PROBE);
-
-    let dream_out = Command::new(dream_bin())
+fn dream_line(script: &Path, prefix: &str) -> Option<String> {
+    let out = Command::new(dream_bin())
         .arg("escript")
-        .arg(&script)
+        .arg(script)
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dream escript");
+    let s = String::from_utf8_lossy(&out.stdout);
+    line_starting(&s, prefix).map(str::to_string)
+}
+
+fn otp_line(otp_root: &Path, script: &Path, prefix: &str) -> Option<String> {
+    let out = Command::new(otp_bin(otp_root, "escript"))
+        .arg(script)
+        .output()
+        .expect("spawn OTP escript");
+    let s = String::from_utf8_lossy(&out.stdout);
+    line_starting(&s, prefix).map(str::to_string)
+}
+
+/// The native `socket:*` TCP round-trip must deliver the sent bytes and be
+/// byte-identical on DREAM and OTP 29.0.1.
+#[test]
+fn dream_socket_module_tcp_roundtrip_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-tcp", TCP_PROBE);
+    let otp = otp_line(&otp_root, &script, "tcp_roundtrip=");
+    let dream = dream_line(&script, "tcp_roundtrip=");
     let _ = std::fs::remove_file(&script);
 
-    let stdout = String::from_utf8_lossy(&dream_out.stdout);
+    assert_eq!(
+        otp.as_deref(),
+        Some("tcp_roundtrip=<<\"hello-esock\">>"),
+        "sanity: OTP 29.0.1 socket:* TCP round-trip baseline changed"
+    );
+    assert_eq!(
+        dream, otp,
+        "DREAM socket:* TCP round-trip diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
+    );
+}
 
-    // A named protocol that the empty NIF-supports table cannot encode degrades
-    // to the OTP `prim_socket:open/4` `throw({invalid, {protocol, _}})` ->
-    // `{error, {invalid, ...}}` value -- NOT a raw badarg.
+/// The native `socket:*` UDP round-trip (`sendto`/`recvfrom`) must deliver the
+/// datagram and report the source address identically on DREAM and OTP 29.0.1.
+#[test]
+fn dream_socket_module_udp_roundtrip_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("dream-socket-udp", UDP_PROBE);
+    let otp = otp_line(&otp_root, &script, "udp_roundtrip=");
+    let dream = dream_line(&script, "udp_roundtrip=");
+    let _ = std::fs::remove_file(&script);
+
     assert_eq!(
-        line_starting(&stdout, "open_tcp="),
-        Some("open_tcp={error,{invalid,{protocol,tcp}}}"),
-        "socket:open(inet,stream,tcp) must surface the esock-disabled \
-         {{error,{{invalid,...}}}} value, not a raw badarg.\nfull stdout:\n{stdout}"
+        otp.as_deref(),
+        Some("udp_roundtrip={{127,0,0,1},<<\"ping-esock\">>}"),
+        "sanity: OTP 29.0.1 socket:* UDP round-trip baseline changed"
     );
     assert_eq!(
-        line_starting(&stdout, "open_udp="),
-        Some("open_udp={error,{invalid,{protocol,udp}}}"),
-        "socket:open(inet,dgram,udp) esock-disabled contract drifted.\n{stdout}"
-    );
-    // The default protocol skips the supports table and reaches nif_open/4
-    // directly, whose stub raises error:notsup.
-    assert_eq!(
-        line_starting(&stdout, "open_default="),
-        Some("open_default={caught,error,notsup}"),
-        "socket:open(inet,stream,default) must raise error:notsup (the \
-         unloaded nif_open stub), not a badarg.\n{stdout}"
-    );
-    // The socket_registry process is running (prim_socket:on_load spawned it),
-    // so which_sockets returns an empty list, not a badarg.
-    assert_eq!(
-        line_starting(&stdout, "which_sockets="),
-        Some("which_sockets=[]"),
-        "socket:which_sockets() must return [] (registry running), not badarg.\n{stdout}"
-    );
-    // socket:info/0 must report an honest "NIF not loaded" rather than the
-    // silent `undefined` that an un-run on_load produced.
-    assert_eq!(
-        line_starting(&stdout, "info_nif_result="),
-        Some("info_nif_result={error,{load,not_supported}}"),
-        "socket:info() load_nif_result must be the honest {{error,{{load,\
-         not_supported}}}}, not undefined.\n{stdout}"
-    );
-    // Pure argument validation in socket.erl (no NIF) is unaffected: a non-socket
-    // arg to monitor/1 raises badarg, same as OTP.
-    assert_eq!(
-        line_starting(&stdout, "monitor_badarg="),
-        Some("monitor_badarg={caught,error,badarg}"),
-        "socket:monitor(not_a_socket) must raise badarg (pure guard).\n{stdout}"
+        dream, otp,
+        "DREAM socket:* UDP round-trip diverged from OTP 29.0.1:\n  \
+         dream={dream:?}\n  otp={otp:?}"
     );
 }
 
@@ -190,37 +211,18 @@ fn dream_gen_tcp_inet_backend_socket_roundtrip_matches_otp() {
         return;
     };
     let script = write_probe("dream-socket-backend", BACKEND_PROBE);
-
-    let otp_out = Command::new(otp_bin(&otp_root, "escript"))
-        .arg(&script)
-        .output()
-        .expect("spawn OTP escript");
-    let otp_line = {
-        let s = String::from_utf8_lossy(&otp_out.stdout);
-        line_starting(&s, "backend_roundtrip=").map(str::to_string)
-    };
-
-    let dream_out = Command::new(dream_bin())
-        .arg("escript")
-        .arg(&script)
-        .env("RUST_LOG", "off")
-        .output()
-        .expect("spawn dream escript");
-    let dream_line = {
-        let s = String::from_utf8_lossy(&dream_out.stdout);
-        line_starting(&s, "backend_roundtrip=").map(str::to_string)
-    };
-
+    let otp = otp_line(&otp_root, &script, "backend_roundtrip=");
+    let dream = dream_line(&script, "backend_roundtrip=");
     let _ = std::fs::remove_file(&script);
 
     assert_eq!(
-        otp_line.as_deref(),
+        otp.as_deref(),
         Some("backend_roundtrip=<<\"hello-sock\">>"),
         "sanity: OTP 29.0.1 {{inet_backend, socket}} round-trip baseline changed"
     );
     assert_eq!(
-        dream_line, otp_line,
+        dream, otp,
         "DREAM gen_tcp {{inet_backend, socket}} round-trip diverged from OTP 29.0.1:\n  \
-         dream={dream_line:?}\n  otp={otp_line:?}"
+         dream={dream:?}\n  otp={otp:?}"
     );
 }

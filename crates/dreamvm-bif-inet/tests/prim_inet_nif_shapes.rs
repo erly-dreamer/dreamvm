@@ -141,34 +141,49 @@ fn prim_inet_entry_points_are_registered() {
     }
 }
 
-/// The `socket` module's NIF (`prim_socket`) is out of v0.6 scope -- DREAM
-/// does not register `socket:open/2,3`, `socket:bind/2`, etc. Callers
-/// attempting to use the low-level socket API will get `undef`, not a
-/// crash or a silently wrong return. This test pins that `socket:open/2`
-/// is NOT in the BIF table so any future accidental registration is caught.
+/// The modern `socket` API is native (v0.7, ADR 0025) but the intercept lives
+/// on the `prim_socket` *public* functions, NOT the `socket` module: `socket.erl`
+/// is real Erlang bytecode that DREAM loads and runs, and it calls
+/// `prim_socket:open/4` etc. cross-module (which the BIF table dispatches). So
+/// `socket:open/2,3`, `socket:bind/2`, ... must NOT be BIFs -- registering them
+/// would shadow the `socket.erl` driver logic (timeouts, the `?socket(_)` handle
+/// wrapping, argument validation). This test pins that the intercept boundary
+/// stays at `prim_socket` and never creeps up to the `socket` module.
 ///
-/// OTP: `erts/emulator/nifs/common/socket_nif.c` (the `esock_*` NIF set).
+/// OTP: `lib/kernel/src/socket.erl` (Erlang) over
+/// `erts/preloaded/src/prim_socket.erl` (the intercepted public API).
 #[test]
-fn socket_open_is_not_registered_v06_out_of_scope() {
+fn socket_module_functions_are_not_registered_intercept_is_prim_socket() {
     let t = BifTable::new();
     assert!(
         t.lookup("socket", "open", 2).is_none(),
-        "socket:open/2 must NOT be registered -- the :socket NIF is out of v0.6 scope"
+        "socket:open/2 must NOT be a BIF -- the native intercept is on prim_socket, \
+         socket.erl stays real bytecode"
     );
     assert!(
         t.lookup("socket", "open", 3).is_none(),
-        "socket:open/3 must NOT be registered -- the :socket NIF is out of v0.6 scope"
+        "socket:open/3 must NOT be a BIF -- the native intercept is on prim_socket"
     );
     assert!(
         t.lookup("socket", "bind", 2).is_none(),
-        "socket:bind/2 must NOT be registered"
+        "socket:bind/2 must NOT be a BIF"
     );
     assert!(
         t.lookup("socket", "close", 1).is_none(),
-        "socket:close/1 must NOT be registered"
+        "socket:close/1 must NOT be a BIF"
     );
     assert!(
         t.lookup("socket", "info", 0).is_none(),
-        "socket:info/0 must NOT be registered"
+        "socket:info/0 must NOT be a BIF"
+    );
+    // The native host DOES register the prim_socket public API (cross-module
+    // call targets from socket.erl).
+    assert!(
+        t.lookup("prim_socket", "open", 4).is_some(),
+        "prim_socket:open/4 must be registered -- the native socket host entry point"
+    );
+    assert!(
+        t.lookup("prim_socket", "recv", 4).is_some(),
+        "prim_socket:recv/4 must be registered"
     );
 }
