@@ -1585,6 +1585,22 @@ mod tests {
                 "a non-binary port must not carry BINARY_IO"
             );
 
+            // #143: the driver line must carry a tag the real OTP
+            // crashdump_viewer:get_portinfo/2 recognizes ("external process"
+            // / "linked-in driver" / "forker process" / ...), else the viewer
+            // logs it `unexpected` and drops the driver name. erly's reader
+            // keys off the generic `Port controls ` prefix, so the round-trip
+            // asserts above cannot catch a mis-tagged head; guard the raw
+            // emitted text directly.
+            assert!(
+                text.contains("Port controls external process: /bin/cat"),
+                "port driver line must use a get_portinfo-recognized tag; got:\n{text}"
+            );
+            assert!(
+                !text.contains("Port controls driver:"),
+                "the unrecognized `Port controls driver:` tag must not be emitted"
+            );
+
             // Memory: the keys DREAM reports round-trip; the untracked keys are
             // absent (not fabricated as zero).
             let src_mem = dump.memory.as_ref().unwrap();
