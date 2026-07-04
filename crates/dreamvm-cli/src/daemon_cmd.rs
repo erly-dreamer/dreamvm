@@ -789,7 +789,7 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
     let support = match tok {
         // VM/runtime flags DREAM applies or deliberately accepts today.
         "+P" | "+Q" | "+S" | "+t" | "+A" | "+e" | "+zdbbl" | "+Bd" | "+Bi" | "+Bc" | "+B"
-        | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" => Supported,
+        | "+W" | "+K" | "+stbt" | "+sbt" | "+pc" | "+C" => Supported,
         t if is_supported_glued_scheduler_bind_type(t) => Supported,
         t if is_supported_glued_numeric_vm_flag(t) => Supported,
         t if is_supported_filename_encoding_flag(t) => Supported,
@@ -797,8 +797,8 @@ fn compat_flag_support(tok: &str) -> Option<CompatFlagSupport> {
         // OTP/erlexec `+` flags recognised by the launcher but not implemented
         // by DREAM's VM flag parser. Leave unknown `+ZZ...` pass-through so
         // typo handling stays on the existing warn/strict path.
-        "+a" | "+C" | "+i" | "+n" | "+T" | "+R" | "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp"
-        | "+IOs" | "+J" | "+SP" | "+SDcpu" | "+SDPcpu" | "+SDio" => RaiseNotYet,
+        "+a" | "+i" | "+n" | "+T" | "+R" | "+Di" | "+IOt" | "+IOp" | "+IOPt" | "+IOPp" | "+IOs"
+        | "+J" | "+SP" | "+SDcpu" | "+SDPcpu" | "+SDio" => RaiseNotYet,
         t if is_unsupported_glued_plus_flag(t) => RaiseNotYet,
 
         // Init / boot flags that are either applied by the daemon or made
@@ -5201,6 +5201,20 @@ fn configure_vm_flags(
             tracing::info!("+pc latin1: printable range set to latin1");
         }
         None => {}
+    }
+
+    // +C no_time_warp|single_time_warp|multi_time_warp: install the node's
+    // time-warp mode so `erlang:system_info(time_warp_mode)` reports it and the
+    // coupled `time_offset` / `tolerant_timeofday` reads follow (derived in
+    // dreamvm-interp). Absent (None) leaves the OTP 29 default in place
+    // (multi_time_warp). OTP source: `erl_init.c::early_init` parses `+C` into
+    // the time-offset mode; there is no runtime `system_flag` counterpart.
+    if let Some(mode) = vm_flags.time_warp_mode {
+        // The name is already validated by parse_vm_flags (a bad `+C` value went
+        // to the unknown list), so the setter always accepts it here.
+        let name = mode.as_atom_name();
+        dreamvm_process::set_time_warp_mode(name);
+        tracing::info!(time_warp_mode = name, "+C: time-warp mode set");
     }
 
     // standard_io / standard_error default encoding: OTP 29 defaults the device
@@ -12596,6 +12610,63 @@ mod tests {
             before,
             "+P absent must not change the process table limit"
         );
+    }
+
+    /// `+C <mode>` via inline erl_flags installs the node's time-warp mode into
+    /// the shared `dreamvm_process` cell that `system_info(time_warp_mode)` reads.
+    ///
+    /// OTP source: `erl_init.c::early_init` parses `+C` into the time-offset mode
+    /// (default `multi_time_warp`). This single test owns the process-global cell
+    /// and restores the default, so it does not leak into sibling tests.
+    #[test]
+    fn configure_vm_flags_plus_c_sets_time_warp_mode() {
+        for (flag, expected) in [
+            ("no_time_warp", "no_time_warp"),
+            ("single_time_warp", "single_time_warp"),
+            ("multi_time_warp", "multi_time_warp"),
+        ] {
+            let mut args = bare_daemon_args();
+            args.erl_flags = vec!["+C".to_string(), flag.to_string()];
+            let mut sched = test_scheduler();
+
+            configure_vm_flags(&mut sched, &args, None)
+                .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+
+            assert_eq!(
+                dreamvm_process::time_warp_mode_atom_name(),
+                expected,
+                "+C {flag} must install the time-warp mode"
+            );
+        }
+
+        // Absent leaves the stored mode unchanged (the last value set above).
+        let args = bare_daemon_args();
+        let mut sched = test_scheduler();
+        configure_vm_flags(&mut sched, &args, None)
+            .unwrap_or_else(|e| panic!("configure_vm_flags failed: {}", e.message));
+        assert_eq!(
+            dreamvm_process::time_warp_mode_atom_name(),
+            "multi_time_warp",
+            "+C absent must not change the stored mode"
+        );
+
+        // Restore the OTP default so we do not leak into sibling tests.
+        dreamvm_process::set_time_warp_mode("multi_time_warp");
+    }
+
+    /// `+C` is classified `Supported`, not `RaiseNotYet` -- a real OTP release's
+    /// `+C <mode>` must not be rejected at the compat gate.
+    #[test]
+    fn compat_flag_support_plus_c_is_supported() {
+        assert_eq!(
+            compat_flag_support("+C"),
+            Some(CompatFlagSupport::Supported),
+            "+C must be Supported so `erl +C <mode>` boots"
+        );
+        // And the mode token is consumed as its value (arity 1), so the classifier
+        // does not treat `multi_time_warp` as a stray flag.
+        check_compat_flag_support("erl", &["+C".to_string(), "multi_time_warp".to_string()])
+            .expect("`+C multi_time_warp` must pass the compat gate");
     }
 
     /// `+P` with a value larger than `u32::MAX` is clamped to `u32::MAX`.

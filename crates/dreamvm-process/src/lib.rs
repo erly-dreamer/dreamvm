@@ -76,7 +76,7 @@ pub use process::{
     NodeTypeOpt, PendingApplyFun, PendingIntrospect, PendingPurgeScan, Process, ProcessFlags,
     ProcessPriority, ProcessStatus, PurgeReturnShape, SeqTraceToken, SpawnDefaults, SpawnIntent,
     SpawnOpts, TrapFuture, WaitSignal, scheduler_bind_type_atom_name, set_scheduler_bind_type,
-    set_trace_control_word, trace_control_word,
+    set_time_warp_mode, set_trace_control_word, time_warp_mode_atom_name, trace_control_word,
 };
 pub use process_bif::{ProcessBifFn, ProcessBifRegistration};
 pub use signal_queue::{Signal, SystemTaskKind};

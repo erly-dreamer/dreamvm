@@ -1053,6 +1053,17 @@ pub struct VmFlags {
     /// the resolved range so `io:printable_range/0` reports it and `~tp`/`~tP`
     /// honour it. See [`PrintableRange`].
     pub printable_range: Option<PrintableRange>,
+
+    /// `+C no_time_warp | single_time_warp | multi_time_warp` -- the node's
+    /// time-warp mode, read back by `erlang:system_info(time_warp_mode)`.
+    ///
+    /// `None` (no flag) means OTP 29's default, `multi_time_warp` (verified
+    /// live vs the mise-pinned OTP 29.0.1; `erl_init.c::set_default_time_adj`
+    /// sets `ERTS_MULTI_TIME_WARP_MODE`). The daemon installs the resolved mode
+    /// via `dreamvm_process::set_time_warp_mode` so `system_info` reports it and
+    /// the coupled `time_offset` / `tolerant_timeofday` reads follow. See
+    /// [`TimeWarpMode`].
+    pub time_warp_mode: Option<TimeWarpMode>,
 }
 
 /// The Ctrl-C / break-handler mode (`+Bd` / `+Bi` / `+Bc`).
@@ -1094,6 +1105,42 @@ pub enum PrintableRange {
     Latin1,
     /// `+pc unicode` -- the full Unicode printable set is printable.
     Unicode,
+}
+
+/// Time-warp mode (`+C no_time_warp | single_time_warp | multi_time_warp`).
+///
+/// Selects the mode `erlang:system_info(time_warp_mode)` reports and tightens
+/// the monotonic-time / time-offset guarantees. OTP 29's default (no `+C`) is
+/// `multi_time_warp` (`erts/emulator/beam/erl_init.c::set_default_time_adj` ->
+/// `ERTS_MULTI_TIME_WARP_MODE`; verified live vs OTP 29.0.1). DREAM's offset is
+/// stable at boot, which every mode permits, so DREAM honours the selected
+/// label and derives the coupled `time_offset` / `tolerant_timeofday` states
+/// from it in `dreamvm-interp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeWarpMode {
+    /// `+C no_time_warp` -- the offset is fixed for the node's lifetime
+    /// (`time_offset` -> `final`, `tolerant_timeofday` -> `enabled`).
+    NoTimeWarp,
+    /// `+C single_time_warp` -- one offset adjustment permitted at boot
+    /// finalisation (`time_offset` -> `preliminary`,
+    /// `tolerant_timeofday` -> `disabled`).
+    SingleTimeWarp,
+    /// `+C multi_time_warp` (the OTP 29 default) -- the offset may change at any
+    /// time (`time_offset` -> `volatile`, `tolerant_timeofday` -> `disabled`).
+    MultiTimeWarp,
+}
+
+impl TimeWarpMode {
+    /// The OTP atom name for this mode, as accepted by `+C` and reported by
+    /// `erlang:system_info(time_warp_mode)`.
+    #[must_use]
+    pub fn as_atom_name(self) -> &'static str {
+        match self {
+            TimeWarpMode::NoTimeWarp => "no_time_warp",
+            TimeWarpMode::SingleTimeWarp => "single_time_warp",
+            TimeWarpMode::MultiTimeWarp => "multi_time_warp",
+        }
+    }
 }
 
 /// Filename-encoding request (`+fnl` / `+fnu[wie]` / `+fna[wie]`).

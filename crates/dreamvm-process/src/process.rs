@@ -1696,6 +1696,87 @@ pub fn set_scheduler_bind_type(name: &str) -> Option<&'static str> {
     Some(scheduler_bind_order_name(prev))
 }
 
+// ---------------------------------------------------------------------------
+// Time-warp mode -- the VM-global time-warp setting selected by the
+// `+C no_time_warp | single_time_warp | multi_time_warp` emulator flag at boot
+// and read back by `erlang:system_info(time_warp_mode)` (the read side, in
+// `dreamvm-interp`). Written once from `dreamvm-cli::configure_vm_flags` when
+// `+C` is present.
+//
+// OTP has no runtime setter: `+C` is a boot-only flag
+// (`erl_init.c::early_init` parses it into the time-offset mode; there is no
+// `erlang:system_flag(time_warp_mode, _)` counterpart). The cell therefore has
+// a write side used only at boot and a read side used by `system_info`. It
+// lives here in `dreamvm-process` -- below both `dreamvm-interp` and
+// `dreamvm-cli` -- so one canonical cell backs both, exactly like
+// `scheduler_bind_type` above.
+//
+// OTP 29's DEFAULT (no `+C`) is `multi_time_warp`, NOT `no_time_warp`:
+// `erl_init.c::set_default_time_adj` sets
+// `*time_warp_mode_p = ERTS_MULTI_TIME_WARP_MODE` on every platform where
+// `erts_check_time_adj_support` passes (Linux/macOS do). Verified live vs the
+// mise-pinned OTP 29.0.1: `erl` with no `+C` reports `multi_time_warp`. The
+// cell defaults to `multi_time_warp` to match a stock node.
+//
+// DREAM's actual time substrate is a stable-offset node (monotonic via
+// `std::time::Instant`, offset fixed at boot). Every mode PERMITS a stable
+// offset -- none REQUIRES the offset to jump -- so DREAM honestly honours
+// whichever label `+C` selects; the coupled `time_offset` state and
+// `tolerant_timeofday` reads (derived in `dreamvm-interp`) follow the mode.
+// ---------------------------------------------------------------------------
+
+static TIME_WARP_MODE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(TIME_WARP_MULTI);
+
+const TIME_WARP_NO: u8 = 0;
+const TIME_WARP_SINGLE: u8 = 1;
+const TIME_WARP_MULTI: u8 = 2;
+
+/// The OTP atom name for a stored time-warp mode. Any unexpected value maps to
+/// the OTP default (`multi_time_warp`), defensively.
+fn time_warp_mode_name(mode: u8) -> &'static str {
+    match mode {
+        TIME_WARP_NO => "no_time_warp",
+        TIME_WARP_SINGLE => "single_time_warp",
+        _ => "multi_time_warp",
+    }
+}
+
+/// Parse an OTP time-warp mode atom name to its stored code. Returns `None`
+/// for an unrecognised name (the caller leaves the stored value unchanged),
+/// matching OTP's `erl_init.c` "Invalid time warp mode" rejection.
+fn time_warp_mode_from_name(name: &str) -> Option<u8> {
+    Some(match name {
+        "no_time_warp" => TIME_WARP_NO,
+        "single_time_warp" => TIME_WARP_SINGLE,
+        "multi_time_warp" => TIME_WARP_MULTI,
+        _ => return None,
+    })
+}
+
+/// Read the node's time-warp mode as its OTP atom name.
+///
+/// The read side for `erlang:system_info(time_warp_mode)`. Defaults to
+/// `multi_time_warp` (OTP 29's mode when `+C` is absent).
+pub fn time_warp_mode_atom_name() -> &'static str {
+    time_warp_mode_name(TIME_WARP_MODE.load(std::sync::atomic::Ordering::Acquire))
+}
+
+/// Set the node's time-warp mode from an OTP atom name (the `+C` boot flag).
+///
+/// Returns `false` for an unrecognised name, leaving the stored value
+/// unchanged. Called once from the daemon boot path; OTP has no runtime
+/// `system_flag` counterpart, so there is no return-prior semantics to mirror.
+pub fn set_time_warp_mode(name: &str) -> bool {
+    match time_warp_mode_from_name(name) {
+        Some(mode) => {
+            TIME_WARP_MODE.store(mode, std::sync::atomic::Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
 /// The entry intent recorded on a freshly-spawned process.
 ///
 /// Set by `bif_spawn_3` (in `dreamvm-bif-erlang`) immediately after calling

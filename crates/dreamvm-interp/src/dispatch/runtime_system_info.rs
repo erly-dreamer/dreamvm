@@ -437,6 +437,35 @@ pub(crate) fn allocator_tuple_info(name: &str) -> Option<Term> {
         .then(|| Term::atom(erly_symbols::Atom::from_utf8(b"false").expect("atom")))
 }
 
+/// The node's time-warp mode plus the `time_offset` and `tolerant_timeofday`
+/// states it couples to, all keyed off the `+C`-selected mode (read from the
+/// VM-global cell `dreamvm_process::time_warp_mode_atom_name`, default
+/// `multi_time_warp`).
+///
+/// Returns `(time_warp_mode, time_offset, tolerant_timeofday)` atom names. The
+/// per-mode states are verified live vs the mise-pinned OTP 29.0.1:
+///
+/// | mode             | time_offset | tolerant_timeofday |
+/// |------------------|-------------|--------------------|
+/// | no_time_warp     | final       | enabled            |
+/// | single_time_warp | preliminary | disabled           |
+/// | multi_time_warp  | volatile    | disabled           |
+///
+/// OTP source: `erl_bif_info.c::system_info_1` `am_time_warp_mode` /
+/// `am_time_offset`; `tolerant_timeofday = time_correction && offset == FINAL`
+/// (time_correction is on for DREAM's Linux/macOS target, so `final` is the
+/// sole `enabled` case).
+fn time_warp_coupled_states() -> (&'static str, &'static str, &'static str) {
+    let mode = dreamvm_process::time_warp_mode_atom_name();
+    let (offset, tolerant) = match mode {
+        "no_time_warp" => ("final", "enabled"),
+        "single_time_warp" => ("preliminary", "disabled"),
+        // multi_time_warp (the OTP default) and, defensively, any other value.
+        _ => ("volatile", "disabled"),
+    };
+    (mode, offset, tolerant)
+}
+
 /// Return the value for a recognised `erlang:system_info/1` key. Returns
 /// `None` for an unrecognised key so the dispatch loop falls through to the
 /// bif_table (which raises `undef`).
@@ -944,26 +973,28 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         }
 
         // `time_warp_mode` -- OTP supports `no_time_warp`, `single_time_warp`,
-        // `multi_time_warp`.
+        // `multi_time_warp`, selected by the `+C` emulator flag at boot.
         //
-        // OTP 29's DEFAULT is `multi_time_warp`, NOT `no_time_warp`:
+        // OTP 29's DEFAULT (no `+C`) is `multi_time_warp`, NOT `no_time_warp`:
         // `erl_init.c::set_default_time_adj` sets
         // `*time_warp_mode_p = ERTS_MULTI_TIME_WARP_MODE` on every platform
-        // where `erts_check_time_adj_support` passes (Linux/macOS do). A plain
-        // `erl` with no `+C` flag therefore reports `multi_time_warp`, so a
-        // drop-in must match.
+        // where `erts_check_time_adj_support` passes (Linux/macOS do). Verified
+        // live vs the mise-pinned OTP 29.0.1: a plain `erl` reports
+        // `multi_time_warp`; `erl +C <mode>` reports the selected mode.
         //
+        // DREAM reads the boot-selected mode from the VM-global cell
+        // `dreamvm_process::time_warp_mode_atom_name` (written by
+        // `dreamvm-cli::configure_vm_flags` from `+C`, default `multi_time_warp`).
         // DREAM uses `std::time::Instant` (CLOCK_MONOTONIC) for monotonic time
-        // and a system-clock-derived offset -- exactly the substrate OTP runs
-        // `multi_time_warp` on. The offset is fixed at boot in practice, but
-        // `multi_time_warp` only PERMITS the offset to change; it does not
-        // require it, so reporting `multi_time_warp` is honest. The coupled
-        // keys follow: `time_offset` -> `volatile`, `tolerant_timeofday` ->
-        // `disabled` (both gated on the mode below).
+        // and a system-clock-derived offset that is fixed at boot; every mode
+        // PERMITS a stable offset (none REQUIRES a jump), so DREAM honestly
+        // honours whichever label `+C` selected. The coupled `time_offset` and
+        // `tolerant_timeofday` reads follow the mode -- see
+        // `time_warp_coupled_states` below.
         //
         // OTP source: `erl_bif_info.c::system_info_1` `am_time_warp_mode`;
-        // `erl_init.c::set_default_time_adj` (the default).
-        "time_warp_mode" => Some(atom("multi_time_warp")),
+        // `erl_init.c::set_default_time_adj` (the default) + `early_init` (`+C`).
+        "time_warp_mode" => Some(atom(time_warp_coupled_states().0)),
 
         // `time_correction` -- boolean atom: whether the ERTS time-correction
         // algorithm adjusts for OS clock drift.
@@ -985,12 +1016,12 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         // `time_offset` -- state of the time-offset (monotonic-to-system delta).
         // OTP source: `erl_bif_info.c::system_info_1` `am_time_offset`
         //   -> returns `preliminary` | `final` | `volatile` based on
-        //   `erts_time_offset_state()`.
-        // In `multi_time_warp` mode (DREAM's reported mode, matching OTP's
-        // default), the offset state is `ERTS_TIME_OFFSET_VOLATILE`: the offset
-        // MAY change over the node's lifetime. OTP 29 returns `volatile` here
-        // for a default-booted node. Note: this is an ATOM, not an integer.
-        "time_offset" => Some(atom("volatile")),
+        //   `erts_time_offset_state()`, which is keyed off the time-warp mode.
+        // Derived from the boot-selected mode (verified live vs OTP 29.0.1):
+        // no_time_warp -> `final`, single_time_warp -> `preliminary`,
+        // multi_time_warp (the default) -> `volatile`. Note: an ATOM, not an
+        // integer. See `time_warp_coupled_states`.
+        "time_offset" => Some(atom(time_warp_coupled_states().1)),
 
         // `tolerant_timeofday` -- whether the time-of-day is "tolerant", i.e.
         // time correction is on AND the time offset is in its FINAL state.
@@ -1000,12 +1031,13 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
         //        && erts_time_offset_state() == ERTS_TIME_OFFSET_FINAL)`
         //        -> `enabled`, else `disabled`.
         //
-        // DREAM reports `multi_time_warp`, so the offset state is `volatile`
-        // (NOT `final`) -- the FINAL condition fails -> `disabled`. This matches
-        // OTP 29's default-booted node (`multi_time_warp` => offset volatile =>
-        // tolerant_timeofday disabled). Was previously unhandled (raised
-        // `badarg`); OTP always answers this key.
-        "tolerant_timeofday" => Some(atom("disabled")),
+        // Only `no_time_warp` leaves the offset in the FINAL state (with
+        // time_correction on, DREAM's Linux/macOS target), so that is the only
+        // mode reporting `enabled`; `single_time_warp` (preliminary) and
+        // `multi_time_warp` (volatile) report `disabled`. Verified live vs OTP
+        // 29.0.1. Was previously unhandled (raised `badarg`); OTP always answers
+        // this key. See `time_warp_coupled_states`.
+        "tolerant_timeofday" => Some(atom(time_warp_coupled_states().2)),
 
         // `message_queue_data` -- the VM-WIDE DEFAULT mailbox storage policy
         // for newly spawned processes (`on_heap` | `off_heap`), as set by
@@ -1643,44 +1675,69 @@ mod tests {
     }
 
     #[test]
-    fn time_warp_mode_is_multi_time_warp_atom() {
-        // OTP 29's DEFAULT is multi_time_warp (erl_init.c::set_default_time_adj
-        // sets ERTS_MULTI_TIME_WARP_MODE on Linux/macOS). A drop-in must match:
-        // a plain `erl` reports `multi_time_warp`. Verified vs OTP 29.0.1.
-        let t = si("time_warp_mode").expect("time_warp_mode must be Some");
-        let ReprView::Atom(a) = t.view() else {
-            panic!("time_warp_mode must be Atom");
+    fn time_warp_mode_and_coupled_keys_track_the_shared_store() {
+        // `time_warp_mode`, `time_offset`, and `tolerant_timeofday` all key off
+        // the `+C`-selected mode in the SHARED node-global cell
+        // `dreamvm_process::time_warp_mode_atom_name` (written by
+        // `dreamvm-cli::configure_vm_flags`). The cell is process-global, so one
+        // sequential test owns it (mirrors `scheduler_bind_type_reads_shared_store`)
+        // and restores the default afterwards. The per-mode expectations below are
+        // verified live vs OTP 29.0.1:
+        //   default / multi_time_warp -> volatile    / disabled
+        //   no_time_warp              -> final        / enabled
+        //   single_time_warp          -> preliminary  / disabled
+        let atom_of = |key: &str| {
+            let t = si(key).unwrap_or_else(|| panic!("{key} must be Some"));
+            let ReprView::Atom(a) = t.view() else {
+                panic!("{key} must be an Atom, got {t:?}");
+            };
+            a.atom().as_str().to_owned()
         };
-        assert_eq!(a.atom().as_str(), "multi_time_warp");
-    }
+        let assert_mode = |mode: &str, offset: &str, tolerant: &str| {
+            assert!(
+                dreamvm_process::set_time_warp_mode(mode),
+                "{mode} is a valid time-warp mode"
+            );
+            assert_eq!(
+                atom_of("time_warp_mode"),
+                mode,
+                "time_warp_mode reports {mode}"
+            );
+            assert_eq!(
+                atom_of("time_offset"),
+                offset,
+                "time_offset in {mode} (ATOM, not integer -- was broken before the offset fix)"
+            );
+            assert_eq!(
+                atom_of("tolerant_timeofday"),
+                tolerant,
+                "tolerant_timeofday in {mode}"
+            );
+        };
 
-    #[test]
-    fn time_offset_is_atom_volatile() {
-        // In multi_time_warp mode the offset state is ERTS_TIME_OFFSET_VOLATILE,
-        // so `time_offset` reports `volatile`. OTP erl_bif_info.c am_time_offset.
-        // Verified vs OTP 29.0.1 (default-booted node).
-        let t = si("time_offset").expect("time_offset must be Some");
-        let ReprView::Atom(a) = t.view() else {
-            panic!("time_offset must be Atom, not integer (was broken before this fix)");
-        };
-        assert_eq!(
-            a.atom().as_str(),
-            "volatile",
-            "time_offset must be 'volatile' in multi_time_warp mode"
+        // OTP 29's DEFAULT (no `+C`) is multi_time_warp
+        // (erl_init.c::set_default_time_adj -> ERTS_MULTI_TIME_WARP_MODE).
+        assert_mode("multi_time_warp", "volatile", "disabled");
+        // no_time_warp leaves the offset FINAL, the only mode that is tolerant.
+        assert_mode("no_time_warp", "final", "enabled");
+        // single_time_warp: offset preliminary until boot-finalisation.
+        assert_mode("single_time_warp", "preliminary", "disabled");
+
+        // A `+C bogus` typo is rejected by the setter (parse_vm_flags routes it
+        // to the unknown list; the setter is the last line of defence), leaving
+        // the stored value -- single_time_warp here -- unchanged.
+        assert!(
+            !dreamvm_process::set_time_warp_mode("bogus"),
+            "an unrecognised mode name must be rejected"
         );
-    }
+        assert_eq!(
+            atom_of("time_warp_mode"),
+            "single_time_warp",
+            "a rejected set must leave the stored mode unchanged"
+        );
 
-    #[test]
-    fn tolerant_timeofday_is_disabled() {
-        // OTP returns `enabled` only when time_correction AND offset==FINAL.
-        // DREAM runs multi_time_warp (offset volatile, not FINAL) => `disabled`.
-        // Verified vs OTP 29.0.1 (default-booted node returns `disabled`).
-        // Previously unhandled (raised badarg).
-        let t = si("tolerant_timeofday").expect("tolerant_timeofday must be Some");
-        let ReprView::Atom(a) = t.view() else {
-            panic!("tolerant_timeofday must be Atom");
-        };
-        assert_eq!(a.atom().as_str(), "disabled");
+        // Restore the default so we do not leak state into sibling tests.
+        dreamvm_process::set_time_warp_mode("multi_time_warp");
     }
 
     #[test]

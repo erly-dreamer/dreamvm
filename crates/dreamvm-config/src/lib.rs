@@ -111,8 +111,8 @@ pub use vm_config::{
     CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig, DistTable, DistTlsParams,
     DistTlsVerify, DreamToml, EnvOverrides, EpmdMode, FilenameEncoding, FilenameWarningMode,
     HealthConfig, HealthTable, LoggingConfig, LoggingTable, PrintableRange, SchedulerBindType,
-    SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable, SyncNodesConfig, VmConfig,
-    VmFlags, WarningMap, resolve, substitute_env_vars,
+    SchedulerConfig, SchedulerTable, SecurityConfig, SecurityTable, SyncNodesConfig, TimeWarpMode,
+    VmConfig, VmFlags, WarningMap, resolve, substitute_env_vars,
 };
 
 #[cfg(test)]

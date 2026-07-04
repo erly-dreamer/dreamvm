@@ -23,7 +23,7 @@ use erly_config::VmArgs;
 
 use crate::{
     BootMode, BreakMode, CliOverrides, ConfigError, FilenameEncoding, PrintableRange,
-    SchedulerBindType, VmFlags, WarningMap, substitute_env_vars,
+    SchedulerBindType, TimeWarpMode, VmFlags, WarningMap, substitute_env_vars,
 };
 
 // ---------------------------------------------------------------------------
@@ -65,6 +65,7 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+fnu",   // filename_encoding = Utf8 (also +fnuw / +fnui / +fnue)
     "+fna",   // filename_encoding = Auto (also +fnaw / +fnai / +fnae)
     "+pc",    // printable_range (latin1 | unicode)
+    "+C",     // time_warp_mode (no_time_warp | single_time_warp | multi_time_warp)
 ];
 
 impl CliOverrides {
@@ -317,6 +318,20 @@ pub fn parse_vm_flags(args: &VmArgs) -> (VmFlags, Vec<String>) {
             "+pc" => match flag.args.first().map(String::as_str) {
                 Some("latin1") => flags.printable_range = Some(PrintableRange::Latin1),
                 Some("unicode") => flags.printable_range = Some(PrintableRange::Unicode),
+                _ => unknown.push(flag.name.clone()),
+            },
+            // `+C no_time_warp|single_time_warp|multi_time_warp` -- the node's
+            // time-warp mode. OTP takes the mode word as a separate arg
+            // (`erl_init.c` reads the next argv). An unrecognised word falls
+            // through to the unknown list (a `+C bogus` typo becomes the
+            // standard unrecognised-flag warning, or a hard error under
+            // `DREAM_STRICT_VM_FLAGS`, consistent with every other valued flag).
+            "+C" => match flag.args.first().map(String::as_str) {
+                Some("no_time_warp") => flags.time_warp_mode = Some(TimeWarpMode::NoTimeWarp),
+                Some("single_time_warp") => {
+                    flags.time_warp_mode = Some(TimeWarpMode::SingleTimeWarp);
+                }
+                Some("multi_time_warp") => flags.time_warp_mode = Some(TimeWarpMode::MultiTimeWarp),
                 _ => unknown.push(flag.name.clone()),
             },
             // Other `+` flags that OTP passes through to the emulator
@@ -893,6 +908,7 @@ mod tests {
             +fnu\n\
             +fna\n\
             +pc unicode\n\
+            +C multi_time_warp\n\
         ";
         let args = parse(sample);
         let (_flags, unknown) = parse_vm_flags(&args);
@@ -1057,6 +1073,44 @@ mod tests {
             let (flags, unknown) = parse_vm_flags(&args);
             assert_eq!(flags.printable_range, None, "input {input:?}");
             assert!(unknown.contains(&"+pc".to_string()), "input {input:?}");
+        }
+    }
+
+    // -- +C no_time_warp|single_time_warp|multi_time_warp (time_warp_mode) -----
+
+    #[test]
+    fn plus_c_absent_time_warp_mode_is_none() {
+        // Absent means the daemon leaves OTP 29's default (multi_time_warp) in
+        // place; parse_vm_flags reports None, not the default.
+        let args = parse("-name n@h\n");
+        let (flags, _) = parse_vm_flags(&args);
+        assert_eq!(flags.time_warp_mode, None);
+    }
+
+    #[test]
+    fn plus_c_each_mode_wires_through() {
+        for (input, expected) in [
+            ("+C no_time_warp\n", TimeWarpMode::NoTimeWarp),
+            ("+C single_time_warp\n", TimeWarpMode::SingleTimeWarp),
+            ("+C multi_time_warp\n", TimeWarpMode::MultiTimeWarp),
+        ] {
+            let args = parse(input);
+            let (flags, unknown) = parse_vm_flags(&args);
+            assert_eq!(flags.time_warp_mode, Some(expected), "input {input:?}");
+            assert!(unknown.is_empty(), "input {input:?}");
+        }
+    }
+
+    #[test]
+    fn plus_c_bad_or_missing_value_pushes_to_unknown() {
+        // A `+C bogus` typo (or no value) is rejected -- OTP aborts with
+        // "Invalid time warp mode"; DREAM downgrades to the unknown-flag warning
+        // (a hard error under DREAM_STRICT_VM_FLAGS), consistent with +pc / +W.
+        for input in ["+C bogus\n", "+C\n"] {
+            let args = parse(input);
+            let (flags, unknown) = parse_vm_flags(&args);
+            assert_eq!(flags.time_warp_mode, None, "input {input:?}");
+            assert!(unknown.contains(&"+C".to_string()), "input {input:?}");
         }
     }
 
