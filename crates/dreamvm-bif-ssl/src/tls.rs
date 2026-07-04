@@ -75,11 +75,12 @@ use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
 use crate::resource::{
-    ShutdownHow, SniFunState, SocketCounters, TlsListenerCell, TlsListenerState, TlsSocketInner,
-    TlsSocketState, bytes_to_charlist, socket_get_keepalive, socket_get_nodelay, socket_get_recbuf,
-    socket_get_sndbuf, socket_set_keepalive, socket_set_nodelay, socket_set_recbuf,
-    socket_set_sndbuf, spawn_tls_socket_reader, tls_listener_accept, tls_listener_close,
-    tls_socket_close, tls_socket_recv, tls_socket_send, tls_socket_shutdown,
+    CountedTcp, CountingStream, ShutdownHow, SniFunState, SocketCounters, TlsListenerCell,
+    TlsListenerState, TlsSocketInner, TlsSocketState, bytes_to_charlist, socket_get_keepalive,
+    socket_get_nodelay, socket_get_recbuf, socket_get_sndbuf, socket_set_keepalive,
+    socket_set_nodelay, socket_set_recbuf, socket_set_sndbuf, spawn_tls_socket_reader,
+    tls_listener_accept, tls_listener_close, tls_socket_close, tls_socket_recv, tls_socket_send,
+    tls_socket_shutdown,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
 use dreamvm_bif_inet::trap_io;
@@ -1995,7 +1996,7 @@ pub async fn tls_listener_accept_sni(
     cell: &TlsListenerCell,
     sni: &SniFunState,
     handle: &NativeCallbackHandle,
-) -> Result<(ServerTlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
+) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc = cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let listener = listener_arc.ok_or_else(|| {
@@ -2004,8 +2005,13 @@ pub async fn tls_listener_accept_sni(
 
     let (tcp_stream, peer_addr) = listener.accept().await?;
 
-    // Pause the handshake at the parsed ClientHello (a normal tokio await).
-    let lazy = LazyConfigAcceptor::new(rustls::server::Acceptor::default(), tcp_stream);
+    // Pause the handshake at the parsed ClientHello (a normal tokio await). Wrap
+    // the raw TCP stream so every encrypted wire byte feeds the node-wide
+    // `statistics(io)` aggregate, matching C BEAM's `inet_drv` count.
+    let lazy = LazyConfigAcceptor::new(
+        rustls::server::Acceptor::default(),
+        CountingStream::new(tcp_stream),
+    );
     tokio::pin!(lazy);
     let start = lazy.as_mut().await?;
     let server_name: Option<String> = start.client_hello().server_name().map(|s| s.to_string());
@@ -3887,7 +3893,13 @@ fn bif_connect_inner(
                 return error_tuple(Term::atom(reason));
             }
         };
-        let tls_stream = match connector.connect(server_name, tcp_stream).await {
+        // Wrap the raw TCP stream so every encrypted wire byte (handshake +
+        // records) feeds the node-wide `statistics(io)` aggregate, matching
+        // C BEAM's `inet_drv` count.
+        let tls_stream = match connector
+            .connect(server_name, CountingStream::new(tcp_stream))
+            .await
+        {
             Ok(s) => s,
             Err(e) => {
                 // A TLS alert (e.g. bad_certificate from verify_peer, or
@@ -9412,6 +9424,87 @@ mod tests {
         let got = expect_ok_binary(t_recv_2(server.clone(), int(4)).expect("recv"));
         assert_eq!(got, b"data");
 
+        let _ = t_close_1(server);
+        let _ = t_close_1(listener);
+    }
+
+    // -----------------------------------------------------------------------
+    // statistics(io): TLS encrypted wire bytes feed socket_io_accounting
+    // -----------------------------------------------------------------------
+
+    /// A TLS `send`/`recv` over a real loopback pair must advance the node-wide
+    /// `statistics(io)` aggregate (`dreamvm_resources::socket_io_accounting`) by
+    /// the ENCRYPTED wire byte count -- payload plus TLS record framing --
+    /// exactly as C BEAM counts the underlying `gen_tcp` socket's `inet_drv`
+    /// bytes.
+    ///
+    /// A live OTP 29 oracle: `ssl:send` of 1000 plaintext bytes moves the
+    /// `{output, _}` total by ~1050 (payload + framing), NOT 1000. DREAM counts
+    /// the ciphertext *below* the TLS layer via `resource::CountingStream`, so
+    /// the delta likewise meets-or-exceeds the plaintext payload rather than
+    /// bypassing the counter (the pre-fix behaviour: TLS rides its own tokio
+    /// stream, not inet's `SocketInner`, so its bytes were invisible).
+    ///
+    /// The counter is process-global, so this asserts a monotone lower bound
+    /// (`>= payload`), robust to sibling tests: concurrent traffic only inflates
+    /// the delta, never breaks the `>=`. Both directions move on the same node
+    /// (client send -> output, server recv -> input).
+    #[test]
+    fn tls_send_recv_feeds_statistics_io_encrypted_bytes() {
+        let rt = rt();
+        let _enter = rt.enter();
+
+        let opts = list(vec![
+            Term::tuple(vec![atom_term("verify"), atom_term("verify_none")]),
+            atom_term("binary"),
+        ]);
+        let (listener, server, client) = dream_loopback_pair(opts);
+
+        let inner_of = |sock: &Term| {
+            let r = match sock.view() {
+                ReprView::Resource(r) => r.clone(),
+                _ => unreachable!("socket must be a resource"),
+            };
+            lookup_tls_socket(&r)
+                .expect("socket registered")
+                .with_value(|ss| ss.clone_inner())
+                .expect("resource open")
+        };
+        let client_inner = inner_of(&client);
+        let server_inner = inner_of(&server);
+
+        let payload = vec![b'z'; 1000];
+        let (in0, out0) = dreamvm_resources::socket_io_accounting::totals();
+
+        rt.block_on(async {
+            let (send_res, recv_res) = tokio::join!(
+                tls_socket_send(&client_inner, payload.clone()),
+                tls_socket_recv(&server_inner, payload.len()),
+            );
+            send_res.expect("client TLS send must succeed");
+            let got = recv_res.expect("server TLS recv must succeed");
+            assert_eq!(got.len(), payload.len(), "server received the full payload");
+        });
+
+        let (in1, out1) = dreamvm_resources::socket_io_accounting::totals();
+        let out_delta = out1 - out0;
+        let in_delta = in1 - in0;
+
+        assert!(
+            out_delta >= payload.len() as u64,
+            "client TLS send must advance statistics(io) output by at least the \
+             payload (encrypted wire >= plaintext); got {out_delta} for a {}-byte \
+             payload",
+            payload.len()
+        );
+        assert!(
+            in_delta >= payload.len() as u64,
+            "server TLS recv must advance statistics(io) input by at least the \
+             payload; got {in_delta} for a {}-byte payload",
+            payload.len()
+        );
+
+        let _ = t_close_1(client);
         let _ = t_close_1(server);
         let _ = t_close_1(listener);
     }

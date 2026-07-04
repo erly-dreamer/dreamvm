@@ -376,7 +376,7 @@ impl TlsListenerState {
 pub async fn tls_listener_accept(
     cell: &TlsListenerCell,
     acceptor: &TlsAcceptor,
-) -> Result<(ServerTlsStream<tokio::net::TcpStream>, SocketAddr), std::io::Error> {
+) -> Result<(ServerTlsStream<CountedTcp>, SocketAddr), std::io::Error> {
     // Briefly lock to clone the Arc<TcpListener>; drop the guard before any await.
     let listener_arc: Option<Arc<TcpListener>> =
         cell.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -398,8 +398,10 @@ pub async fn tls_listener_accept(
         "tls_accept_tcp_ok",
     );
 
-    // Drive the TLS handshake outside the listener lock.
-    let tls_result = acceptor.accept(tcp_stream).await;
+    // Drive the TLS handshake outside the listener lock. Wrap the raw TCP
+    // stream so every encrypted wire byte (handshake + records) feeds the
+    // node-wide `statistics(io)` aggregate, matching C BEAM's `inet_drv` count.
+    let tls_result = acceptor.accept(CountingStream::new(tcp_stream)).await;
     match &tls_result {
         Ok(_) => tracing::trace!(
             target: "dreamvm_bif_ssl::tls_accept",
@@ -429,6 +431,126 @@ pub fn tls_listener_close(cell: &TlsListenerCell) {
 }
 
 // ---------------------------------------------------------------------------
+// CountingStream: node-wide encrypted-wire byte accounting under the TLS layer
+// ---------------------------------------------------------------------------
+
+/// An `AsyncRead + AsyncWrite` shim over the raw TCP stream that feeds the TLS
+/// layer, counting every *encrypted* wire byte into the node-wide
+/// `statistics(io)` aggregate (`dreamvm_resources::socket_io_accounting`).
+///
+/// In C BEAM a TLS socket is a `gen_tcp` socket underneath the `ssl` app, so the
+/// encrypted bytes flow through `inet_drv` and count toward `statistics(io)`. A
+/// live OTP 29 oracle confirms it: a `ssl:send` of 1000 plaintext bytes advances
+/// the `{output, _}` total by ~1050 -- the payload plus TLS record framing, not
+/// the plaintext the application handed `ssl:send`. DREAM's TLS runs
+/// `tokio-rustls` over a native tokio `TcpStream` that never touches inet's
+/// `SocketInner`, so without this shim the encrypted bytes are invisible to
+/// `statistics(io)`. Wrapping the `TcpStream` *below* the TLS layer counts
+/// exactly what OTP counts: the ciphertext on the wire, framing included.
+///
+/// This is orthogonal to the per-socket plaintext byte counters for
+/// `ssl:getstat/1,2` (`SocketCounters`, bumped at the send/recv chokepoints on
+/// the plaintext payload): that counter is per-socket and observes plaintext;
+/// this shim is the node-wide encrypted-wire counter. They never overlap, so
+/// there is no double count.
+pub struct CountingStream<S> {
+    inner: S,
+}
+
+impl<S> CountingStream<S> {
+    /// Wrap a raw stream so its wire bytes feed `socket_io_accounting`.
+    pub(crate) fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+impl CountingStream<tokio::net::TcpStream> {
+    /// The bound local address of the wrapped TCP socket.
+    ///
+    /// Delegated so `ServerTlsStream::get_ref().0.local_addr()` (and the
+    /// client-side sibling) keep working unchanged after the wrap.
+    pub(crate) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    /// The remote peer address of the wrapped TCP socket. Delegated for the
+    /// same reason as [`Self::local_addr`].
+    pub(crate) fn peer_addr(&self) -> std::io::Result<SocketAddr> {
+        self.inner.peer_addr()
+    }
+}
+
+impl<S: std::os::unix::io::AsFd> std::os::unix::io::AsFd for CountingStream<S> {
+    fn as_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {
+        self.inner.as_fd()
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let r = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &r {
+            let n = buf.filled().len() - before;
+            dreamvm_resources::socket_io_accounting::record_input(n);
+        }
+        r
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_write(cx, data);
+        if let std::task::Poll::Ready(Ok(n)) = &r {
+            dreamvm_resources::socket_io_accounting::record_output(*n);
+        }
+        r
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let r = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        if let std::task::Poll::Ready(Ok(n)) = &r {
+            dreamvm_resources::socket_io_accounting::record_output(*n);
+        }
+        r
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The TLS layer's underlying transport in DREAM: a tokio `TcpStream` whose
+/// encrypted wire bytes feed the node-wide `statistics(io)` aggregate.
+pub type CountedTcp = CountingStream<tokio::net::TcpStream>;
+
+// ---------------------------------------------------------------------------
 // TlsStreamWrapper: unified server + client stream
 // ---------------------------------------------------------------------------
 
@@ -439,8 +561,8 @@ pub fn tls_listener_close(cell: &TlsListenerCell) {
 /// type that covers both directions. It is consumed at socket construction time;
 /// no enum allocation persists after the constructor returns.
 pub(crate) enum TlsStreamWrapper {
-    Server(ServerTlsStream<tokio::net::TcpStream>),
-    Client(ClientTlsStream<tokio::net::TcpStream>),
+    Server(ServerTlsStream<CountedTcp>),
+    Client(ClientTlsStream<CountedTcp>),
 }
 
 impl tokio::io::AsyncRead for TlsStreamWrapper {
@@ -668,7 +790,7 @@ impl TlsSocketState {
     /// `owner` is captured from the scheduler slot. `None` for off-slot
     /// construction (unit tests).
     pub fn new(
-        stream: ServerTlsStream<tokio::net::TcpStream>,
+        stream: ServerTlsStream<CountedTcp>,
         peer_addr: SocketAddr,
         peer_cert_der: Option<Vec<u8>>,
         owner: Option<Pid>,
@@ -731,7 +853,7 @@ impl TlsSocketState {
     /// override). This is the value OTP would return for the `sni_hostname`
     /// `connection_information` key. `None` when SNI was disabled.
     pub fn new_client(
-        stream: ClientTlsStream<tokio::net::TcpStream>,
+        stream: ClientTlsStream<CountedTcp>,
         peer_addr: SocketAddr,
         owner: Option<Pid>,
         sni_hostname: Option<String>,

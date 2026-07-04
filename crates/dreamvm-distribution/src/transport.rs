@@ -44,11 +44,13 @@
 //! frame path over their respective sockets. `DistTransport` is the Rust
 //! analogue of that per-connection transport selection.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use erly_erldist_tls_tokio::{TlsDistConnection, TlsDistListener, TlsDistListenerNoEpmd};
 use erly_erldist_tokio::{
     AsyncAdapter, DFlags, DistConnection, DistEvent, DistListener, DistListenerNoEpmd, DistMessage,
+    TrafficObserver,
 };
 
 use crate::error::DistError;
@@ -160,14 +162,58 @@ impl DistTransport {
     }
 }
 
+/// Feeds every distribution wire frame into the node-wide `statistics(io)`
+/// aggregate (`dreamvm_resources::socket_io_accounting`).
+///
+/// In C BEAM a distribution connection is an `inet_drv` socket (plain `inet_tcp`
+/// or TLS-wrapped `inet_tls`), so every byte the dist controller reads or writes
+/// flows through the port I/O layer and counts toward `statistics(io)`. A live
+/// OTP 29 oracle confirms it: routing a message carrying a 1000-byte binary to a
+/// peer advances the `{output, _}` total by ~1273 -- the ETF-encoded term plus
+/// the distribution-header framing and the 4-byte length prefix, i.e. the full
+/// wire frame, not the raw payload.
+///
+/// DREAM's dist wire I/O lives inside erly (`erly-erldist-tokio` /
+/// `erly-erldist-tls-tokio`), not inet's `SocketInner`, so those bytes would be
+/// invisible to `statistics(io)` without this hook. erly's [`TrafficObserver`]
+/// delivers the complete length-prefixed frame for every decoded/encoded frame,
+/// in wire order -- exactly what `inet_drv` counts. Installed on every
+/// connection (plaintext and TLS, initiator and acceptor) as it becomes a
+/// [`DistTransport`].
+///
+/// The observer only sees post-handshake frames (the handshake bytes are
+/// written directly by erly before a `Connection` exists), so DREAM's absolute
+/// total omits the small fixed handshake overhead. That is consistent with the
+/// counter's VM-internal contract: the absolute is not byte-matchable to C BEAM,
+/// only the per-message accounting *behaviour* is (a message moving the totals
+/// by its full wire size), and the handshake is a one-time cost that predates
+/// any delta a consumer measures.
+struct StatIoObserver;
+
+impl TrafficObserver for StatIoObserver {
+    fn on_inbound(&self, bytes: &[u8], _event: &DistEvent) {
+        dreamvm_resources::socket_io_accounting::record_input(bytes.len());
+    }
+
+    fn on_outbound(&self, bytes: &[u8], _message: &DistMessage) {
+        dreamvm_resources::socket_io_accounting::record_output(bytes.len());
+    }
+
+    fn on_outbound_tick(&self, bytes: &[u8]) {
+        dreamvm_resources::socket_io_accounting::record_output(bytes.len());
+    }
+}
+
 impl From<DistConnection> for DistTransport {
-    fn from(c: DistConnection) -> Self {
+    fn from(mut c: DistConnection) -> Self {
+        c.set_traffic_observer(Arc::new(StatIoObserver));
         DistTransport::Plain(Box::new(c))
     }
 }
 
 impl From<TlsDistConnection> for DistTransport {
-    fn from(c: TlsDistConnection) -> Self {
+    fn from(mut c: TlsDistConnection) -> Self {
+        c.set_traffic_observer(Arc::new(StatIoObserver));
         DistTransport::Tls(Box::new(c))
     }
 }
