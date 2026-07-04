@@ -39,4 +39,4 @@ pub use ops::{BangOpResult, dispatch_bang_op, port_connected_message};
 pub use port::{PacketMode, Port, PortConfig, PortMessage};
 pub use port_id::PortIdGenerator;
 pub use ram_file::{RamFilePort, RamReply};
-pub use table::PortTable;
+pub use table::{PortSnapshot, PortTable};

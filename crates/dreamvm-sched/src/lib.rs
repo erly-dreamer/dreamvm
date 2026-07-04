@@ -2097,6 +2097,68 @@ impl Scheduler {
                 words: None,
             })
             .collect();
+
+        // Port snapshot (`=port:<Id>`). The scheduler is the sole owner of the
+        // `PortTable`; `port_snapshot` is a read-only pass over its in-memory
+        // maps. Covers the OS spawn / fd ports (full byte counters) and the
+        // in-VM ram_file driver ports; ownerless IP-tracer sinks are omitted
+        // (see `PortTable::port_snapshot`).
+        //
+        // OTP: `erl_crash_dump.c` walks the port table emitting `=port:<Id>`
+        // blocks via `io.c::dump_port` (Slot / Connected / driver name /
+        // Input / Output / Queue).
+        dump.ports = self
+            .io
+            .port_table
+            .port_snapshot()
+            .into_iter()
+            .map(|s| dreamvm_logging::crashdump::PortInfo {
+                id: s.id,
+                slot: Some(s.slot),
+                connected_pid: Some(s.connected_pid),
+                name: Some(s.name),
+                binary_mode: s.binary_mode,
+                input_bytes: s.input_bytes,
+                output_bytes: s.output_bytes,
+                queue_bytes: s.queue_bytes,
+            })
+            .collect();
+
+        // Memory totals (`=memory`). DREAM has no `alloc_util` carrier
+        // accounting, so it reports only the keys it can compose from real
+        // state; every other key stays `None` and the encoder omits its line
+        // (honest absence, matching the `system_info` badarg posture -- no
+        // fabricated breakdown).
+        //
+        // - `processes`: sum of per-process stack+heap words x 8 (the same
+        //   heap lens the `=proc` sections report). A real aggregate of real
+        //   per-process memory.
+        // - `code`: sum of loaded-module current code sizes (the same figure
+        //   the `=loaded_modules` total reports).
+        //
+        // `total` is left `None` rather than emit a partial sum that silently
+        // omits the untracked carriers (system / binary / atom / ets).
+        //
+        // OTP: `erl_alloc.c` writes the `=memory` key/value lines
+        // (`total`, `processes`, `system`, `atom`, `binary`, `code`, `ets`).
+        {
+            let processes_bytes: u64 = dump
+                .processes
+                .iter()
+                .filter_map(|p| p.stack_heap_words)
+                .map(|w| w.saturating_mul(8))
+                .sum();
+            let code_bytes: u64 = dump
+                .modules
+                .iter()
+                .filter_map(|m| m.current_size_bytes)
+                .sum();
+            dump.memory = Some(dreamvm_logging::crashdump::MemoryStats {
+                processes: Some(processes_bytes),
+                code: Some(code_bytes),
+                ..dreamvm_logging::crashdump::MemoryStats::default()
+            });
+        }
     }
 
     /// Sync a task's scheduler-side priority from the process's current

@@ -42,9 +42,10 @@ use std::str::FromStr;
 
 use erly_crashdump::{
     CrashDumpHeader, DistributionSummary, EtsTableEntry, LoadedModuleEntry, LoadedModulesSummary,
-    MfaArgs, MfaArgsKind, ProcessEntry, ProcessState, SchedulerInfo as ErlySchedulerInfo,
+    MemoryInfo, MfaArgs, MfaArgsKind, PortEntry, PortFlag, PortState, ProcessEntry, ProcessState,
+    SchedulerInfo as ErlySchedulerInfo,
 };
-use erly_symbols::{Atom, NodeName, Pid};
+use erly_symbols::{Atom, NodeName, Pid, Port};
 use serde::{Deserialize, Serialize};
 
 use crate::event::LogEvent;
@@ -167,6 +168,19 @@ pub struct CrashDump {
     /// registry grows a snapshot accessor reachable from the capture site.
     #[serde(default)]
     pub ets_tables: Vec<EtsTableInfo>,
+    /// Per-port snapshot.
+    ///
+    /// OTP `=port:<Id>` blocks (`erts/emulator/beam/io.c::dump_port`). Empty
+    /// until the scheduler (sole owner of the `PortTable`) grows a snapshot
+    /// accessor reachable from the capture site.
+    #[serde(default)]
+    pub ports: Vec<PortInfo>,
+    /// VM memory totals.
+    ///
+    /// OTP `=memory` section (`erts/emulator/beam/erl_alloc.c`). `None` until
+    /// the capture site fills the totals DREAM can report; a populated value
+    /// carries only the keys DREAM tracks faithfully (see [`MemoryStats`]).
+    pub memory: Option<MemoryStats>,
     /// The tail of the in-memory log ring buffer.
     ///
     /// This is the one section reachable from `dreamvm-logging` today, via
@@ -202,6 +216,8 @@ impl CrashDump {
             processes: Vec::new(),
             modules: Vec::new(),
             ets_tables: Vec::new(),
+            ports: Vec::new(),
+            memory: None,
             recent_log: Vec::new(),
         }
     }
@@ -323,6 +339,78 @@ pub struct EtsTableInfo {
     pub words: Option<u64>,
 }
 
+/// Per-port snapshot.
+///
+/// OTP "Port Information" (`erts/emulator/beam/io.c::dump_port`, the
+/// `=port:<Id>` block): the port id, its state flags, the connected (owner)
+/// pid, the driver/program name the port controls, the table slot, and the
+/// I/O byte counters. DREAM's ports are host-driven (spawn / fd / in-VM
+/// linked-in drivers); the fields DREAM does not track for a port -- links,
+/// monitors, suspended lists, task flags, an OTP-style registered name, and
+/// the opaque port-data term -- are left absent rather than fabricated (they
+/// map to empty/`None` in the erly `PortEntry`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PortInfo {
+    /// The port identifier, as its `erly_symbols::Port` display form
+    /// `#Port<node.id>` (OTP `=port:<Id>` heading).
+    pub id: String,
+    /// The port's table slot (OTP "Slot"). DREAM has no port-table array index
+    /// distinct from the port's numeric id, so this carries the numeric port
+    /// id -- DREAM's analogue of OTP's `internal_port_index`.
+    pub slot: Option<u64>,
+    /// The connected (owning) process, as a pid display string (OTP
+    /// "Connected"). Every live DREAM port has an owner, so the erly
+    /// `CONNECTED` state flag is set whenever this is present.
+    pub connected_pid: Option<String>,
+    /// The driver / program name the port controls (OTP
+    /// "Port controls <desc>: <name>"): the command for a spawn port, the
+    /// linked-in driver name for an in-VM driver port.
+    pub name: Option<String>,
+    /// Whether the port delivers binary payloads (erly `BINARY_IO` state flag).
+    pub binary_mode: bool,
+    /// Bytes the port has delivered up to Erlang (OTP "Input", `prt->bytes_in`).
+    pub input_bytes: Option<u64>,
+    /// Bytes Erlang has written to the port (OTP "Output", `prt->bytes_out`).
+    pub output_bytes: Option<u64>,
+    /// Bytes queued but not yet flushed (OTP "Queue", `erts_ioq_size`).
+    pub queue_bytes: Option<u64>,
+}
+
+/// VM memory totals for the `=memory` section.
+///
+/// OTP `=memory` (`erts/emulator/beam/erl_alloc.c`, the same key set as
+/// `erlang:memory/0`): `total`, `processes`, `processes_used`, `system`,
+/// `atom`, `atom_used`, `binary`, `code`, `ets` -- all in bytes.
+///
+/// DREAM has no `alloc_util` carrier accounting, so it cannot report the full
+/// OTP breakdown. Only the totals DREAM can compose from real state are
+/// populated; every other key stays `None` and the encoder omits its line
+/// (honest absence, not a fabricated zero). Today the capture site fills:
+/// `processes` (sum of per-process stack+heap words x 8) and `code` (sum of
+/// loaded-module current code sizes). `total` is deliberately left `None`
+/// rather than emit a partial sum that omits the untracked carriers.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct MemoryStats {
+    /// Total memory in bytes (OTP `total`).
+    pub total: Option<u64>,
+    /// Memory attributed to processes in bytes (OTP `processes`).
+    pub processes: Option<u64>,
+    /// Memory actually used by processes in bytes (OTP `processes_used`).
+    pub processes_used: Option<u64>,
+    /// System memory in bytes (OTP `system`).
+    pub system: Option<u64>,
+    /// Memory attributed to atoms in bytes (OTP `atom`).
+    pub atom: Option<u64>,
+    /// Memory actually used by atoms in bytes (OTP `atom_used`).
+    pub atom_used: Option<u64>,
+    /// Memory attributed to the binary heap in bytes (OTP `binary`).
+    pub binary: Option<u64>,
+    /// Memory attributed to loaded code in bytes (OTP `code`).
+    pub code: Option<u64>,
+    /// Memory attributed to ETS tables in bytes (OTP `ets`).
+    pub ets: Option<u64>,
+}
+
 /// A single captured log line from the ring buffer.
 ///
 /// Flattens a [`LogEvent`] into a serde-friendly shape: the OTP level name,
@@ -400,11 +488,16 @@ pub fn write_crashdump<W: Write>(dump: &CrashDump, w: W) -> Result<(), String> {
 /// - [`CrashDump::processes`] -> [`ProcessEntry`] (`.processes`).
 /// - [`CrashDump::modules`] -> [`LoadedModulesSummary`] (`.loaded_modules`).
 /// - [`CrashDump::ets_tables`] -> [`EtsTableEntry`] (`.ets_tables`).
+/// - [`CrashDump::ports`] -> [`PortEntry`] (`.ports`, the `=port:<Id>` blocks).
+/// - [`CrashDump::memory`] -> [`MemoryInfo`] (`.memory`, the `=memory` totals
+///   DREAM can report; untracked keys are omitted, not zeroed).
 /// - [`CrashDump::schedulers`] -> [`ErlySchedulerInfo`] (`.schedulers`).
-/// - [`CrashDump::node`] -> [`DistributionSummary`] (`.distribution`);
-///   absent node maps to `=no_distribution`.
+/// - [`CrashDump::node`] -> [`DistributionSummary`] (`.distribution`) and the
+///   builder's `.local_node(...)`; absent node maps to `=no_distribution`.
 /// - [`CrashDump::atom_count`] -> `header.atom_count` (DREAM holds the count,
 ///   not the atom-name list, so the `=atoms` body stays empty).
+/// - `.truncated(false)`: DREAM's producer builds the whole dump before
+///   writing, so it always emits a complete (`=end`-terminated) dump.
 ///
 /// Identity fields DREAM stores as strings (pids, registered names, node
 /// names) are parsed back into the typed `erly_symbols` forms; an entry whose
@@ -544,12 +637,98 @@ fn render_otp_text(dump: &CrashDump) -> String {
 
     let distribution = map_distribution(dump.node.as_ref());
 
+    // Port sections. The `driver` field of `PortEntry` borrows `&'a str`, so
+    // back it with an owned `Vec<String>` that outlives the encode (same scope
+    // as `ets_types`). A port whose id string does not parse is dropped rather
+    // than emitted as a malformed `=port:` heading; filtering to the parseable
+    // ports first keeps the driver backing index-aligned with the entries.
+    let emittable_ports: Vec<(Port, &PortInfo)> = dump
+        .ports
+        .iter()
+        .filter_map(|p| Port::from_str(&p.id).ok().map(|port| (port, p)))
+        .collect();
+    let port_drivers: Vec<String> = emittable_ports
+        .iter()
+        .map(|(_, p)| p.name.clone().unwrap_or_default())
+        .collect();
+    let ports: Vec<PortEntry<'_>> = emittable_ports
+        .iter()
+        .zip(port_drivers.iter())
+        .map(|((port, p), driver)| {
+            let connected_pid = p
+                .connected_pid
+                .as_deref()
+                .and_then(|s| Pid::from_str(s).ok());
+            // OTP sets CONNECTED whenever the port has an owner process; every
+            // live DREAM port does. BINARY_IO mirrors the port's binary mode.
+            let mut flags = std::collections::BTreeSet::new();
+            if connected_pid.is_some() {
+                flags.insert(PortFlag::Connected);
+            }
+            if p.binary_mode {
+                flags.insert(PortFlag::BinaryIo);
+            }
+            PortEntry {
+                port: port.clone(),
+                state: PortState { flags, raw: None },
+                connected_pid,
+                driver: driver.as_str(),
+                // DREAM does not track these per-port in the crash dump; absent,
+                // not fabricated.
+                links: Vec::new(),
+                task_flags: None,
+                slot: p.slot,
+                monitors: Vec::new(),
+                suspended: Vec::new(),
+                registered_name: None,
+                input_bytes: p.input_bytes,
+                output_bytes: p.output_bytes,
+                queue_bytes: p.queue_bytes,
+                port_data: None,
+            }
+        })
+        .collect();
+
+    // Memory totals. Only the keys DREAM tracks are `Some`; the encoder omits
+    // a `None` key's line (honest absence, not a fabricated zero).
+    let memory = dump
+        .memory
+        .as_ref()
+        .map(|m| MemoryInfo {
+            total: m.total,
+            processes: m.processes,
+            processes_used: m.processes_used,
+            system: m.system,
+            atom: m.atom,
+            atom_used: m.atom_used,
+            binary: m.binary,
+            code: m.code,
+            ets: m.ets,
+            other: Vec::new(),
+        })
+        .unwrap_or_default();
+
+    // The local-node atom is informational for the built value (the encoder
+    // prints the local node as id 0 regardless). Carry the real node name when
+    // the node was distributed, else the `nonode@nohost` default.
+    let local_node = dump
+        .node
+        .as_ref()
+        .and_then(|n| Atom::from_str(&n.name).ok())
+        .unwrap_or_else(|| Atom::from_str("nonode@nohost").expect("nonode@nohost is a valid atom"));
+
     let built = erly_crashdump::CrashDump::builder(header)
         .processes(processes)
         .loaded_modules(loaded_modules)
         .ets_tables(ets_tables)
+        .ports(ports)
+        .memory(memory)
         .schedulers(schedulers)
         .distribution(distribution)
+        .local_node(local_node)
+        // DREAM's producer builds the whole dump in memory before writing, so
+        // it never emits a truncated dump; `false` keeps the `=end` marker.
+        .truncated(false)
         .build();
 
     erly_crashdump_encode::encode(&built)
@@ -748,6 +927,34 @@ mod tests {
             object_count: Some(7),
             words: Some(512),
         }];
+        dump.ports = vec![
+            PortInfo {
+                id: "#Port<dream@host.3>".to_string(),
+                slot: Some(3),
+                connected_pid: Some("<0.42.0>".to_string()),
+                name: Some("/bin/cat".to_string()),
+                binary_mode: true,
+                input_bytes: Some(128),
+                output_bytes: Some(64),
+                queue_bytes: Some(0),
+            },
+            // A ram_file driver port: owner + driver name, no byte counters.
+            PortInfo {
+                id: "#Port<dream@host.4>".to_string(),
+                slot: Some(4),
+                connected_pid: Some("<0.42.0>".to_string()),
+                name: Some("ram_file_drv".to_string()),
+                binary_mode: false,
+                input_bytes: None,
+                output_bytes: None,
+                queue_bytes: None,
+            },
+        ];
+        dump.memory = Some(MemoryStats {
+            processes: Some(2_584 * 8),
+            code: Some(4_096),
+            ..MemoryStats::default()
+        });
         dump.recent_log = vec![
             LogEntry {
                 level: "error".to_string(),
@@ -1332,6 +1539,144 @@ mod tests {
                     .iter()
                     .any(|n| n.as_str() == node.peers[0].name),
                 "visible peer must round-trip"
+            );
+
+            // Ports: both `=port:<Id>` blocks parse, and the load-bearing
+            // fields DREAM populated (connected pid, driver name, slot, I/O
+            // counters, binary flag) survive the round-trip.
+            assert_eq!(
+                cd.ports.ports.len(),
+                dump.ports.len(),
+                "every port block must parse; got {}",
+                cd.ports.ports.len()
+            );
+            let spawn = &cd.ports.ports[0];
+            let src_spawn = &dump.ports[0];
+            assert_eq!(spawn.port.id(), 3, "port id must round-trip");
+            assert_eq!(
+                spawn.connected_pid.as_ref().map(fmt_pid_for_test),
+                src_spawn.connected_pid.clone(),
+                "connected pid must round-trip"
+            );
+            assert_eq!(spawn.driver, "/bin/cat", "driver name must round-trip");
+            assert_eq!(spawn.slot, src_spawn.slot, "slot must round-trip");
+            assert_eq!(
+                spawn.input_bytes, src_spawn.input_bytes,
+                "input bytes must round-trip"
+            );
+            assert_eq!(
+                spawn.output_bytes, src_spawn.output_bytes,
+                "output bytes must round-trip"
+            );
+            assert!(
+                spawn.state.flags.contains(&PortFlag::Connected),
+                "an owned port carries CONNECTED; got {:?}",
+                spawn.state.flags
+            );
+            assert!(
+                spawn.state.flags.contains(&PortFlag::BinaryIo),
+                "a binary-mode port carries BINARY_IO; got {:?}",
+                spawn.state.flags
+            );
+            let ram = &cd.ports.ports[1];
+            assert_eq!(ram.driver, "ram_file_drv", "ram_file driver round-trips");
+            assert!(
+                !ram.state.flags.contains(&PortFlag::BinaryIo),
+                "a non-binary port must not carry BINARY_IO"
+            );
+
+            // Memory: the keys DREAM reports round-trip; the untracked keys are
+            // absent (not fabricated as zero).
+            let src_mem = dump.memory.as_ref().unwrap();
+            assert_eq!(
+                cd.memory.processes, src_mem.processes,
+                "processes memory must round-trip"
+            );
+            assert_eq!(cd.memory.code, src_mem.code, "code memory must round-trip");
+            assert_eq!(
+                cd.memory.total, None,
+                "total is honestly absent (DREAM has no full allocator accounting)"
+            );
+            assert_eq!(cd.memory.system, None, "system memory is honestly absent");
+            assert_eq!(cd.memory.binary, None, "binary memory is honestly absent");
+            assert_eq!(cd.memory.atom, None, "atom memory is honestly absent");
+        }
+
+        /// The erly reader formats a parsed pid back to DREAM's `<0.id.serial>`
+        /// display shape so `connected_pid` can be compared to the source
+        /// string.
+        fn fmt_pid_for_test(pid: &erly_symbols::Pid) -> String {
+            format!("<0.{}.{}>", pid.id(), pid.serial())
+        }
+
+        /// A `=memory` section with only the keys DREAM tracks still parses,
+        /// and the encoder omits the untracked keys entirely (no `total: 0`).
+        #[test]
+        fn memory_section_omits_untracked_keys() {
+            let mut dump = CrashDump::new("x", "now", "DREAM test");
+            dump.memory = Some(MemoryStats {
+                processes: Some(8_192),
+                code: Some(1_024),
+                ..MemoryStats::default()
+            });
+            let text = crashdump_to_text(&dump);
+
+            // The `=memory` section is present with exactly the reported keys.
+            assert!(text.contains("=memory\n"), "memory section must render");
+            assert!(text.contains("processes: 8192"), "processes line renders");
+            assert!(text.contains("code: 1024"), "code line renders");
+            assert!(
+                !text.contains("total:"),
+                "an untracked key must not render as a fabricated zero:\n{text}"
+            );
+            assert!(!text.contains("system:"), "system must not render");
+
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("memory section must parse");
+            assert_eq!(cd.memory.processes, Some(8_192));
+            assert_eq!(cd.memory.code, Some(1_024));
+            assert_eq!(cd.memory.total, None);
+        }
+
+        /// A port whose id string is malformed is dropped rather than emitted as
+        /// a broken `=port:` heading (no fabrication), and the remaining ports
+        /// keep their driver backing aligned.
+        #[test]
+        fn unparseable_port_id_is_dropped() {
+            let mut dump = CrashDump::new("x", "now", "DREAM test");
+            dump.ports = vec![
+                PortInfo {
+                    id: "not-a-port".to_string(),
+                    slot: Some(1),
+                    connected_pid: Some("<0.1.0>".to_string()),
+                    name: Some("dropped".to_string()),
+                    binary_mode: false,
+                    input_bytes: None,
+                    output_bytes: None,
+                    queue_bytes: None,
+                },
+                PortInfo {
+                    id: "#Port<dream@host.2>".to_string(),
+                    slot: Some(2),
+                    connected_pid: Some("<0.1.0>".to_string()),
+                    name: Some("kept".to_string()),
+                    binary_mode: false,
+                    input_bytes: None,
+                    output_bytes: None,
+                    queue_bytes: None,
+                },
+            ];
+            let text = crashdump_to_text(&dump);
+            let cd =
+                erly_crashdump::from_bytes(text.as_bytes()).expect("emit_text output must parse");
+            assert_eq!(
+                cd.ports.ports.len(),
+                1,
+                "the port with an unparseable id must be dropped"
+            );
+            assert_eq!(
+                cd.ports.ports[0].driver, "kept",
+                "the surviving port keeps its own driver name (backing stays aligned)"
             );
         }
 

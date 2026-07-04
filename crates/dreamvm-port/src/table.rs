@@ -148,6 +148,37 @@ pub struct PortTable {
     busy_suspends: Vec<(ErlPid, ErlPort)>,
 }
 
+/// A plain-data snapshot of one open port for the crash dump.
+///
+/// Mirrors the fields OTP's `dump_port` (`erts/emulator/beam/io.c`) writes to a
+/// `=port:<Id>` block that DREAM can report: the port id, its table slot, the
+/// connected (owner) pid, the driver / program name it controls, its binary
+/// mode, and the I/O byte counters. Identity fields are pre-formatted to their
+/// display strings so the consumer (`dreamvm-logging`) need not depend on the
+/// port term types.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortSnapshot {
+    /// The port id, as `erly_symbols::Port` display form `#Port<node.id>`.
+    pub id: String,
+    /// The port's numeric id (DREAM's port-table key; the analogue of OTP's
+    /// `internal_port_index` "Slot").
+    pub slot: u64,
+    /// The owning process pid, display form `<n.n.n>` (OTP "Connected").
+    pub connected_pid: String,
+    /// The driver / program name the port controls (OTP
+    /// "Port controls <desc>: <name>").
+    pub name: String,
+    /// Whether the port delivers binary payloads (erly `BINARY_IO`).
+    pub binary_mode: bool,
+    /// Bytes delivered up to Erlang (OTP "Input"); `None` for driver ports that
+    /// keep no byte counter.
+    pub input_bytes: Option<u64>,
+    /// Bytes written to the port (OTP "Output"); `None` for counter-less ports.
+    pub output_bytes: Option<u64>,
+    /// Bytes queued but not yet flushed (OTP "Queue"); `None` when not tracked.
+    pub queue_bytes: Option<u64>,
+}
+
 impl PortTable {
     /// The default port limit: matches OTP's `sys_max_files()` baseline on
     /// Linux with `ulimit -n = 524288`.
@@ -190,6 +221,62 @@ impl PortTable {
     /// The configured port limit (reported by `system_info(port_limit)`).
     pub fn max_ports(&self) -> u32 {
         self.max_ports
+    }
+
+    /// Snapshot every occupied port slot for the crash dump (`=port:<Id>`).
+    ///
+    /// Covers the two port kinds that carry a recorded owner pid:
+    /// - OS spawn / `fd` ports (`self.ports`): full fidelity -- owner, program
+    ///   name, binary mode, and the live `Input`/`Output`/`Queue` byte
+    ///   counters.
+    /// - In-VM `ram_file_drv` ports (`self.ram_files`): id + owner + the
+    ///   `ram_file_drv` driver name. These hold an in-memory buffer, not a
+    ///   host stream, so they keep no `Input`/`Output`/`Queue` byte counters;
+    ///   those fields are `None` rather than a fabricated zero.
+    ///
+    /// IP-tracer ports (`self.ip_tracers`) are intentionally omitted: they are
+    /// ownerless trace-event sinks (the map records no owner pid), so emitting
+    /// one would fabricate a `Connected:` pid. OTP holds them in the same port
+    /// table; DREAM reports only the ports whose owner it can name faithfully.
+    ///
+    /// Read-only over the in-memory maps; safe to call from the fault path.
+    pub fn port_snapshot(&self) -> Vec<PortSnapshot> {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let mut out = Vec::with_capacity(self.ports.len() + self.ram_files.len());
+
+        for (slot, port) in &self.ports {
+            out.push(PortSnapshot {
+                id: port.id.to_string(),
+                slot: *slot,
+                connected_pid: port.owner_pid.to_string(),
+                name: port.name.clone(),
+                binary_mode: port.binary_mode,
+                input_bytes: Some(port.bytes_in.load(Relaxed)),
+                output_bytes: Some(port.bytes_out.load(Relaxed)),
+                queue_bytes: Some(port.out_queue_bytes.load(Relaxed)),
+            });
+        }
+
+        for (slot, (_ram, id, owner)) in &self.ram_files {
+            out.push(PortSnapshot {
+                id: id.to_string(),
+                slot: *slot,
+                connected_pid: owner.to_string(),
+                // OTP: `ram_file_drv` is a linked-in driver; the port controls
+                // that driver, not an external process.
+                name: "ram_file_drv".to_string(),
+                // ram_file replies are byte lists or binaries per the caller's
+                // open mode; the port itself has no fixed binary flag, so it is
+                // reported as a non-binary linked-in driver port.
+                binary_mode: false,
+                input_bytes: None,
+                output_bytes: None,
+                queue_bytes: None,
+            });
+        }
+
+        out
     }
 
     /// Set the maximum port count (from `+Q` / `configure_vm_flags`).
@@ -753,6 +840,53 @@ mod tests {
         let mut table = PortTable::new();
         let result = table.close_port(9999, &handle);
         assert!(result.is_none());
+    }
+
+    /// `port_snapshot` captures the crash-dump fields for a real spawn port and
+    /// an in-VM ram_file port, and omits the ownerless IP tracers.
+    #[test]
+    fn port_snapshot_captures_spawn_and_ram_file() {
+        let handle = local_handle();
+        let mut table = PortTable::new();
+
+        let spawn_owner = make_pid(1);
+        let spawn_id = table
+            .open_port(&cat_config(), spawn_owner.clone(), &handle)
+            .expect("open spawn port");
+
+        let ram_owner = make_pid(2);
+        let ram_id = table.register_ram_file(false, ram_owner.clone());
+
+        let snap = table.port_snapshot();
+        assert_eq!(snap.len(), 2, "both owned ports must be snapshotted");
+
+        let spawn = snap
+            .iter()
+            .find(|s| s.id == spawn_id.to_string())
+            .expect("spawn port in snapshot");
+        assert_eq!(spawn.slot, spawn_id.id());
+        assert_eq!(spawn.connected_pid, spawn_owner.to_string());
+        assert_eq!(spawn.name, "/bin/cat", "spawn port name is the program");
+        assert!(spawn.binary_mode, "cat_config opens in binary mode");
+        // The byte counters are present (Some) even at zero: a live host-driven
+        // port always tracks them.
+        assert!(spawn.input_bytes.is_some(), "spawn port tracks Input");
+        assert!(spawn.output_bytes.is_some(), "spawn port tracks Output");
+        assert!(spawn.queue_bytes.is_some(), "spawn port tracks Queue");
+
+        let ram = snap
+            .iter()
+            .find(|s| s.id == ram_id.to_string())
+            .expect("ram_file port in snapshot");
+        assert_eq!(ram.connected_pid, ram_owner.to_string());
+        assert_eq!(ram.name, "ram_file_drv", "ram_file driver name");
+        // A ram_file port keeps an in-memory buffer, not a host byte stream, so
+        // it reports no Input/Output/Queue counters (honest absence).
+        assert_eq!(ram.input_bytes, None);
+        assert_eq!(ram.output_bytes, None);
+        assert_eq!(ram.queue_bytes, None);
+
+        table.close_port(spawn_id.id(), &handle);
     }
 
     #[test]

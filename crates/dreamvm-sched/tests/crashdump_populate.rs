@@ -155,6 +155,39 @@ fn fill_crashdump_populates_modules_and_process_fields() {
         "atom_count must be Some(>0)"
     );
 
+    // --- Memory section: DREAM reports the totals it can compose from real
+    // state (`=memory`). `code` is the sum of loaded-module current sizes and
+    // must be > 0 (factorial.beam is loaded); `processes` is the sum of live
+    // process heap+stack bytes. The untracked keys stay None (no fabricated
+    // allocator breakdown). OTP: `erl_alloc.c` `=memory`.
+    let memory = dump
+        .memory
+        .as_ref()
+        .expect("memory section must be populated");
+    let expected_code: u64 = dump
+        .modules
+        .iter()
+        .filter_map(|m| m.current_size_bytes)
+        .sum();
+    assert_eq!(
+        memory.code,
+        Some(expected_code),
+        "code memory must equal the sum of loaded-module sizes"
+    );
+    assert!(
+        memory.code.is_some_and(|n| n > 0),
+        "code memory must be > 0 after loading factorial.beam, got {:?}",
+        memory.code
+    );
+    assert!(
+        memory.processes.is_some(),
+        "processes memory must be reported (sum of live process heaps)"
+    );
+    assert_eq!(
+        memory.total, None,
+        "total is honestly absent -- DREAM has no full allocator accounting"
+    );
+
     // --- CBOR round-trip: the dump must survive write -> read without loss. ---
     // This is the same invariant the `dreamvm-logging` unit tests check, but
     // exercised here with a *live-VM-generated* dump (not a hand-crafted one).
@@ -171,6 +204,14 @@ fn fill_crashdump_populates_modules_and_process_fields() {
     assert!(
         back.modules.iter().any(|m| m.name == "factorial"),
         "factorial must survive CBOR round-trip"
+    );
+    assert_eq!(
+        back.memory, dump.memory,
+        "memory section must survive CBOR round-trip"
+    );
+    assert_eq!(
+        back.ports, dump.ports,
+        "ports section must survive CBOR round-trip"
     );
 }
 
@@ -293,6 +334,23 @@ fn emit_text_from_live_scheduler_produces_valid_otp_format() {
             "text dump must contain =proc: when processes are present;\ngot:\n{text}"
         );
     }
+
+    // --- Required: the =memory section renders with the keys DREAM reports ---
+    // `erl_alloc.c` writes `=memory` with per-key byte lines. DREAM reports at
+    // least `code` (loaded-module sizes); the untracked keys are omitted, not
+    // zeroed.
+    assert!(
+        text.contains("=memory\n"),
+        "text dump must contain the =memory section;\ngot:\n{text}"
+    );
+    assert!(
+        text.contains("code:"),
+        "the =memory section must carry the code line;\ngot:\n{text}"
+    );
+    assert!(
+        !text.contains("total:"),
+        "an untracked memory key must not render as a fabricated zero;\ngot:\n{text}"
+    );
 
     // Slogan and system version must appear in the header block.
     assert!(text.contains("Slogan: test text emit"), "{text}");
