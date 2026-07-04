@@ -2592,33 +2592,6 @@ fn with_dynamic_apply_top_frame(
     )
 }
 
-/// Build the clear load-failure error for an UNRECOGNISED password-NIF MFA.
-///
-/// Shape: `error:{password_nif_not_loaded, {Module, Function, Arity},
-/// {supported, [<intercepted MFAs as binaries>]}}`. The error names the
-/// supported set so the failure is actionable (a library-version drift or an
-/// unbacked password NIF), instead of the bare `not_loaded` the wrapper stub
-/// would raise. See `try_intercept_password_nif`.
-fn password_nif_unsupported_error(module: &str, function: &str, arity: u32) -> Exception {
-    let atom =
-        |s: &str| Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("ascii atom"));
-    let mfa = Term::tuple(vec![atom(module), atom(function), Term::int(arity as i64)]);
-    // Name every intercepted MFA as a "Mod:Fun/Arity" binary so the message is
-    // self-documenting in a crash report / logger line.
-    let supported = dreamvm_bif_password::BIF_REGISTRY
-        .iter()
-        .rev()
-        .fold(Term::nil(), |acc, e| {
-            let label = format!("{}:{}/{}", e.module, e.function, e.arity);
-            Term::cons(Term::binary(label.into_bytes()), acc)
-        });
-    Exception::error(Term::tuple(vec![
-        atom("password_nif_not_loaded"),
-        mfa,
-        Term::tuple(vec![atom("supported"), supported]),
-    ]))
-}
-
 /// OTP's `MAX_ARG`: the maximum number of arguments a function may take, and
 /// the cap `hibernate/3` enforces on its `Args` list before raising
 /// `system_limit` (`erts/emulator/beam/erl_vm.h` `MAX_ARG`,
@@ -13416,15 +13389,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
 
-        // Recognised module, unrecognised function: fail loud with an
-        // actionable message naming the supported set -- option (b) as the
-        // residual path, not a silent `undef`.
-        trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
-        Some(Err(InterpError::Exception(password_nif_unsupported_error(
-            module_name,
-            func_name,
-            dest_arity,
-        ))))
+        // Recognised module, unrecognised function: fall through to the normal
+        // bytecode path (return `None`), mirroring `try_intercept_os_mon`.
+        //
+        // These wrapper modules are NOT pure NIF-stub modules: `Bcrypt.Base`,
+        // `Argon2.Base`, and (all-bytecode) `Pbkdf2.Base` also carry ordinary
+        // Elixir helper functions -- `gen_salt/2`, `hash_password/2`, `hash/3`,
+        // the whole `Pbkdf2.Base` surface -- that Comeonin calls by an EXTERNAL
+        // `call_ext` into the same module. An earlier fail-loud branch here
+        // intercepted those wrappers too and raised `password_nif_not_loaded`,
+        // so the real `:bcrypt_elixir` / `:argon2_elixir` / `:pbkdf2_elixir`
+        // packages could not run at all (proven end-to-end: `Bcrypt.hash_pwd_salt`
+        // -> `Bcrypt.Base.gen_salt/2` blew up before ever reaching a NIF stub).
+        //
+        // Falling through lets the wrapper bytecode run unchanged -- the design's
+        // stated intent. Its LOCAL call to the actual NIF stub (`gensalt_nif/3`
+        // etc.) is served natively by the IR lower pass: the Elixir stub body
+        // opens with a `nif_start` opcode, and the lowerer rewrites it to a
+        // `NifStartBifIntercept` whenever the MFA resolves to a registered BIF
+        // (which every password kernel does). A genuinely-unbacked NIF stub with
+        // no registered BIF keeps its `erlang:nif_error(not_loaded)` body and
+        // raises `not_loaded` exactly as C BEAM does when a NIF fails to load.
+        None
     }
 
     /// Intercept the OTP os_mon public-API MFAs (`cpu_sup:*` / `memsup:*`) and

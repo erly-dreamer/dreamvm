@@ -173,15 +173,20 @@ impl BifResolver for BifTable {
     }
 }
 
-/// The full set of community password-NIF stub modules DREAM recognises, used
-/// by the dispatch-level intercept to distinguish "a password NIF we replace"
-/// from "an unrecognised password NIF" (the latter gets a clear load-failure
-/// error naming the supported set, rather than a silent `undef`).
+/// The community password-wrapper modules the dispatch-level intercept scopes
+/// itself to. The interp's `try_intercept_password_nif` uses this set as a fast
+/// gate: a call into one of these modules whose MFA is a registered kernel
+/// (`BIF_REGISTRY`) routes to the native BIF; any OTHER function in the module
+/// (the wrappers' ordinary Elixir helpers -- `gen_salt/2`, `hash_password/2`,
+/// `hash/3`, the whole all-bytecode `Pbkdf2.Base` surface) falls through to run
+/// as normal bytecode. The wrappers' LOCAL calls into the actual NIF stubs are
+/// served natively by the IR lower pass (`nif_start` -> `NifStartBifIntercept`
+/// for any MFA with a registered BIF), so the real `:bcrypt_elixir` /
+/// `:argon2_elixir` / `:pbkdf2_elixir` packages run end-to-end.
 ///
-/// `Elixir.Pbkdf2.Base` is listed because `:pbkdf2_elixir` is pure Elixir over
-/// `:crypto` -- it needs no NIF and works unchanged -- but a stale or unusual
-/// build that reaches a `pbkdf2_nif` stub should get the same honest message
-/// rather than a bare `undef`.
+/// `Elixir.Pbkdf2.Base` is pure Elixir over `:crypto` (no NIF); it is listed so
+/// the gate documents the full recognised-wrapper set, though for it every MFA
+/// simply falls through.
 pub const PASSWORD_NIF_MODULES: &[&str] = &[
     "Elixir.Bcrypt.Base",
     "Elixir.Argon2.Base",

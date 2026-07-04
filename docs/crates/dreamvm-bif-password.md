@@ -196,14 +196,24 @@ tail-call dispatch chains, ahead of the generic BIF-table path:
 
 1. A **recognised** MFA (`PASSWORD_NIF_MODULES` x a registered function) is
    routed to the native kernel via the aggregate `BifTable` -- synchronous,
-   never a trap (password hashing is pure CPU compute). The wrapper bytecode
-   above the NIF stub runs unchanged.
-2. A **recognised module, unrecognised function** (a library-version drift or
-   a password NIF DREAM does not yet back) raises a clear, actionable
-   load-failure error naming the supported set:
-   `error:{password_nif_not_loaded, {Module, Function, Arity}, {supported,
-   [<"Mod:Fun/Arity">, ...]}}` -- option (b) as the *residual* path, not a
-   silent `undef`.
+   never a trap (password hashing is pure CPU compute). This serves an
+   EXTERNAL / `apply` call landing directly on a NIF stub.
+2. A **recognised module, unrecognised function** falls through to the normal
+   bytecode path (`None`), mirroring `try_intercept_os_mon`. These wrapper
+   modules are not pure NIF-stub modules: `Bcrypt.Base` / `Argon2.Base` /
+   `Pbkdf2.Base` also carry ordinary Elixir helpers (`gen_salt/2`,
+   `hash_password/2`, `hash/3`, all of `Pbkdf2.Base`) that Comeonin reaches by
+   an external `call_ext` into the same module. Those must run as bytecode --
+   an earlier fail-loud branch here raised `password_nif_not_loaded` for them,
+   which broke the real `:bcrypt_elixir` / `:argon2_elixir` / `:pbkdf2_elixir`
+   packages outright (`Bcrypt.hash_pwd_salt` -> `Bcrypt.Base.gen_salt/2` blew up
+   before any NIF stub was reached). The wrapper's own LOCAL call into the NIF
+   stub (`gensalt_nif/3` etc.) is served natively by the IR lower pass: the
+   Elixir stub body opens with a `nif_start` opcode, which the lowerer rewrites
+   to `NifStartBifIntercept` whenever the MFA resolves to a registered BIF. A
+   genuinely-unbacked stub (no registered BIF) keeps its
+   `erlang:nif_error(not_loaded)` body and raises `not_loaded`, exactly as C
+   BEAM does when a NIF fails to load.
 
 ### `load_nif/2` returns `ok` for these NIF libraries
 
