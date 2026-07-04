@@ -1958,7 +1958,18 @@ fn cmd_run(
     // 4. Resolve the target to a concrete .beam file: an explicit path if it
     //    exists, otherwise a module name looked up on the code search path
     //    (`-pa` / `-pz` / `ERL_LIBS`), the way `erl` resolves modules.
-    let code_path = build_code_path(pa, pz, vm_config.code_paths.clone());
+    let mut code_path = build_code_path(pa, pz, vm_config.code_paths.clone());
+
+    // Auto-discover the OTP stdlib/kernel `ebin` dirs and append them to the
+    // default code path so a pure-Erlang stdlib call (`lists:foldl/3`,
+    // `lists:duplicate/2`, ...) resolves through the scheduler's auto-load hook
+    // WITHOUT an explicit `--pa <otp>/lib/stdlib/ebin`. The daemon / `erl`
+    // paths already do this in `configure_code_path`; `run` reuses the same
+    // `DREAM_OTP_ROOT` / embedded-OTP resolution rather than forking it. Native
+    // higher-order BIFs (`lists:sort/2` &c.) already dispatched without a
+    // `.beam`; the rest of stdlib needs its `.beam` on the path.
+    daemon_cmd::augment_run_code_path_with_otp_libs(&mut code_path);
+
     let resolved = match resolve_run_target(&beam_file, &code_path) {
         Some(p) => p,
         None => {

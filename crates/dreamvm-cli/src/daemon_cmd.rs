@@ -3457,8 +3457,16 @@ enum OtpSource {
 /// ([`discover_otp_root_auto`]); an unset root with the `embedded-otp` feature
 /// uses the embedded set; an unset root without the feature is a hard error.
 fn resolve_otp_source(args: &DaemonArgs) -> Result<OtpSource, DaemonError> {
+    resolve_otp_source_opt(args.otp_root.as_deref())
+}
+
+/// [`resolve_otp_source`] over a bare `--otp-root` value rather than the whole
+/// `DaemonArgs`, so the `run` subcommand -- which has no `--otp-root` flag but
+/// must honour `DREAM_OTP_ROOT` + the embedded set the same way -- can reuse the
+/// identical precedence instead of forking a second copy.
+fn resolve_otp_source_opt(otp_root: Option<&str>) -> Result<OtpSource, DaemonError> {
     // 1. Explicit `--otp-root`.
-    if let Some(raw) = &args.otp_root {
+    if let Some(raw) = otp_root {
         if raw == "auto" {
             return discover_otp_root_auto()
                 .map(OtpSource::OnDisk)
@@ -3520,6 +3528,54 @@ fn otp_lib_ebins_on_disk(root: &Path) -> Option<Vec<PathBuf>> {
     }
     ebins.sort();
     Some(ebins)
+}
+
+/// Append the OTP lib `ebin` dirs (kernel, stdlib, and the rest of the set) to
+/// `code_path` for the `run` subcommand's default code path, honouring the
+/// `DREAM_OTP_ROOT` / embedded-OTP precedence -- the same OTP resolution the
+/// daemon / `erl` paths use (minus the `--otp-root` flag, which `run` does not
+/// have).
+///
+/// This is what lets `dream run` resolve a pure-Erlang stdlib call
+/// (`lists:foldl/3`, `lists:duplicate/2`, ...) through the scheduler's auto-load
+/// hook without an explicit `--pa <otp>/lib/stdlib/ebin`. The native higher-order
+/// BIFs (`lists:sort/2`, `usort/2`, `merge/3`, `filtermap/2`, ...) already
+/// dispatch without a `.beam`; every other stdlib function needs its `.beam`
+/// on the path.
+///
+/// Discovered ebins are appended AFTER any user-supplied `-pa` / `ERL_LIBS` /
+/// `dream.toml` dirs (OTP's "`-pa` prepends to the standard path" order) and
+/// de-duplicated by `add_paths`, so an explicit `--pa <stdlib>/ebin` still wins.
+/// If the code path already carries an OTP tree (a user-supplied `kernel` ebin),
+/// or this build has neither an embedded OTP nor a `DREAM_OTP_ROOT`, the path is
+/// left untouched (the prior behaviour).
+pub(crate) fn augment_run_code_path_with_otp_libs(code_path: &mut dreamvm_code_server::CodePath) {
+    // A user-supplied OTP tree (`--pa .../kernel/ebin`) already satisfies the
+    // stdlib lookup; do not double-add. Mirrors the daemon's `is_app_ebin`
+    // "kernel" guard in `configure_code_path`.
+    if code_path
+        .get_path()
+        .iter()
+        .any(|p| is_app_ebin(p, "kernel"))
+    {
+        return;
+    }
+    match resolve_otp_source_opt(None) {
+        Ok(OtpSource::OnDisk(root)) => {
+            if let Some(ebins) = otp_lib_ebins_on_disk(&root) {
+                code_path.add_paths(ebins);
+            }
+        }
+        Ok(OtpSource::Embedded(embedded)) => {
+            code_path.add_paths(embedded.lib_ebin_dirs());
+            // Register the blob so the virtual `<EMBEDDED_OTP_ROOT>/lib/...`
+            // entries resolve their bytes from memory (as the daemon does).
+            code_path.set_embedded_otp(embedded);
+        }
+        // No embedded OTP and no `DREAM_OTP_ROOT`: run with only the user path,
+        // exactly as `run` behaved before this discovery was wired in.
+        Err(_) => {}
+    }
 }
 
 /// The legacy mise/system OTP discovery: ask the `erl` on PATH for
