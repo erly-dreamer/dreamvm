@@ -405,60 +405,70 @@ constructed-IR / `call_function` harness has no `module_table`, so it cannot dri
 a real `code:load_binary` -- but it CAN drive the guard's deopt branch directly
 (`tests/callext_epoch_guard.rs`).
 
-### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
+### JIT reduction accounting -- EXACT (CFG-aware per-block) for acyclic regions (#207, K3)
 
-**PARTLY CLOSED by S3b increment 1 (2026-07-01):** a self-tail native LOOP now
-decrements `frame.fcalls` per iteration at its backedge and YIELDS at zero (the
-backward-branch case -- the one that would actually starve the scheduler -- is
-handled; see `docs/perf/experiments/jit-s3b.md`). What remains deferred is the
-FINE-GRAINED charging below (per-op in a straight-line region, per-BIF in the
-shims): a loop-free leaf still under-charges, and the loop's per-iteration
-`iter_cost` is a slice-length proxy rather than the exact executed op count.
+**LANDED. The JIT charges reductions EXACTLY -- JIT reductions == interpreter
+reductions on the SAME executed path** for every acyclic region shape (leaf,
+branchy, S3a-inlined, S3d native-call, S3e native-tail, cross-module `CallExt`).
+The interpreter is the oracle: its main dispatch loop charges
+`StandardCost::cost(instr)` against `fcalls` for every instruction it dispatches,
+then yields when the budget is spent (`crates/dreamvm-interp/src/lib.rs`, the
+`fcalls = fcalls.saturating_sub(cost)` before `dispatch_instr`). The JIT now
+matches that per-dispatch charge on the taken path.
 
-The JIT does not decrement a reduction budget for straight-line compiled code,
-and the BIF dispatch shims do not charge per-BIF cost. This is deliberate and
-deferred -- it is the JIT slice of the workspace-wide reduction-accounting
-sub-project (the same sub-project that defers reduction-cost wiring across the
-interpreter and BIF tiers), not a standalone JIT bug. It is recorded here so
-the design is on the record and so the deferral is not mistaken for an
-oversight.
+How it is charged (`compiler.rs`, `emit_body` + `emit_instrs` +
+`charge_reductions`):
 
-What is deferred, concretely:
+- **Per basic block, on the executed path.** Each emitted instruction decrements
+  `frame.fcalls` by its `StandardCost` into the Cranelift block that will execute
+  it. A `Label`'s charge lands in its OWN block (control has just branched there);
+  every other instruction charges into the current block before its code. A
+  conditional branch therefore pays ONLY the taken arm -- the un-taken arm's
+  charge lives in a block that never runs -- so a branchy region is EXACT, not the
+  earlier static both-arms over-charge.
+- **Inlined + called bodies are charged.** An S3a-inlined callee is charged
+  because the inline recursion emits AND charges its spliced body (fixing the
+  earlier entry-sum under-charge, which summed only the head slice). A native
+  (S3d/S3e) or cross-module callee charges its OWN body over the shared frame; the
+  caller charges only the call instruction itself (== the interpreter's
+  one-reduction call dispatch), so the total is exact without double-counting.
+- **Threaded back.** `execute_jit` writes `frame.fcalls` back to the process on
+  the OK/YIELD path; a deopt/exception discards it and the interp re-run charges
+  its own budget (no double-charge). A zero-cost guard/comparison op emits no
+  reduction arithmetic (`charge_reductions` is a no-op at cost 0), so guard-heavy
+  blocks stay clean.
+- **Never-starve preserved.** Every `StandardCost` is >= 0, so the per-block
+  charge still bounds the region -- a branch or inline cannot escape charging its
+  executed instructions.
 
-- No `fcalls` decrement in the JIT instruction loop (`compiler.rs`). In C BEAM
-  every dispatch decrements the reduction counter (`erts/emulator/beam/emu/
-  macros.tab:160-161`: the `DISPATCH` macro does `FCALLS--` before
-  `Goto(dis_next)`, with the budget `CONTEXT_REDS = 4000` at
-  `erts/emulator/beam/erl_vm.h:53`).
-- No `fcalls` decrement and no per-BIF cost in the BIF dispatch shims
-  (`shims.rs`). C BEAM's `call_light_bif` checks the budget then stores
-  `c_p->fcalls = FCALLS - 1` (`erts/emulator/beam/emu/bif_instrs.tab`),
-  with expensive BIFs charging extra via `BUMP_REDS`. `BifEntry::cost` exists
-  but is not yet charged by the shims.
-- No backward-branch pre-scan in the compiler pre-pass: a JIT'd function with
-  a backward conditional branch could spin without ever yielding, because the
-  loop does not decrement reductions (same root cause -- no per-dispatch
-  `FCALLS--`).
-- `JitFrame::fcalls` is initialized but never read back by `execute_jit`
-  (`compiler.rs`): the caller cannot learn how many reductions a JIT'd call
-  consumed. C BEAM computes this as `reds_used = REDS_IN(c_p) - FCALLS`
-  (`erts/emulator/beam/emu/beam_emu.c:491`).
-- `BifTable::dispatch` (`crates/dreamvm-bif-erlang/src/dispatch.rs`) has no
-  process/`fcalls` access and no cost-returning variant, so a shim cannot charge
-  reductions without a process pointer. Wiring a `cost`-returning dispatch path
-  is part of the same sub-project.
+Pinned by `tests/reduction_accounting.rs` (all under `unsafe-jit`): a straight-line
+leaf (size sweep), a BRANCHY function asserting JIT == interp on EACH arm (with
+the two arms deliberately different lengths, so the old static sum fails the
+per-branch equality), and an S3a-INLINED-callee head asserting the spliced body
+IS charged. The differential runs the SAME region through a real preemptible
+interpreter `Dispatcher` slot and `execute_jit` with the same seeded budget and
+diffs the consumed reductions.
 
-Classification (v0.7, with the JIT): **not owed by the CURRENT JIT.** `Jump` is
-an unsupported opcode, so every JIT-compiled function is loop-free BY
-CONSTRUCTION -- it has no backward branch, terminates in bounded steps, and the
-caller's interpreter reduction charge keeps the scheduler fair. The
-backward-branch spin (a JIT'd loop body running without yielding) therefore
-CANNOT occur today; it becomes a real **correctness** item only when S3
-introduces non-leaf / looping / suspendable JIT bodies -- at which point any
-function with a loop body must decrement and check the reduction budget. This
-wiring lands as part of the K3 reduction-accounting sub-project, sequenced so the
-interpreter, BIF, and JIT
-tiers charge reductions consistently.
+**Still approximate by design (never-starve, not exact -- left untouched by
+#207):**
+
+- **S3b self-tail loop.** The backedge charges `iter_cost` per iteration -- the
+  `StandardCost` sum over the whole head slice. For a branchy loop body this
+  over-charges by the un-taken arm each iteration (>= 0, so it can only
+  over-charge, never starve). Making the loop body itself CFG-exact would need the
+  per-block charge threaded through the backedge, a further refinement.
+- **Recursion-mode burst.** A self/SCC member call charges `iter_cost` per native
+  call (same over-charging slice proxy). The burst driver keeps the scheduler fair
+  by construction.
+
+Both are GATED OFF from the per-block charge (via the `charge` flag in
+`emit_body`/`emit_instrs`) precisely so they are not double-counted.
+
+**Not yet done (workspace-wide K3 sub-project, not a JIT-local gap):** per-BIF
+size-proportional cost in the shims (`BifEntry::cost` / `BUMP_REDS`-equivalent) --
+the shims charge the flat `StandardCost` of the `Bif1`/`Bif2` op (1) but not a
+size-proportional body cost the interpreter's `charge_post_hoc_bif_reductions`
+adds for large-input BIFs. That wiring is shared with the interpreter/BIF tiers.
 
 ## Out of scope
 
@@ -712,11 +722,15 @@ keystone.** The detailed per-step ledger + the live A/B verdict live in
    DREAM's GC is slot-boundary only, never mid-instruction. Stack maps only
    become relevant for step 5 (non-leaf / suspendable JIT bodies that are
    live across a collection).
-4. **Reduction accounting -- NOT OWED (for leaves).** `Jump` is unsupported,
-   so every JIT-compiled leaf is loop-free by construction -> bounded steps
-   -> the caller's interpreter reduction charge keeps the scheduler fair
-   without per-shim `fcalls` accounting. Becomes a real item only when step
-   5 introduces looping / suspendable JIT bodies.
+4. **Reduction accounting -- EXACT (CFG-aware per-block, #207).** Superseded the
+   original "NOT OWED for leaves" framing: once S3 introduced non-leaf / looping /
+   suspendable JIT bodies, the JIT owes a real reduction charge. It now charges
+   PER BASIC BLOCK on the taken path so JIT reductions == interpreter reductions
+   exactly for every acyclic region (leaf / branchy / S3a-inlined / S3d-native /
+   S3e-tail / cross-module). The self-tail loop (S3b) yield-backedge and the
+   recursion burst driver charge their own (over-charging, never-starve)
+   per-iteration `iter_cost`. See the "JIT reduction accounting -- EXACT" section
+   above.
 5. **Inter-function calls (`Call`/`CallOnly`/`CallExt`/`CallExtOnly`) -- S3,
    THE KEYSTONE. Same-module `Call` (S3a inline / S3d native) and same-module
    `CallOnly` (S3e native tail call) now stay in JIT; recursion (self + mutual)

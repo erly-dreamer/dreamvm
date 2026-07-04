@@ -960,6 +960,32 @@ struct ExtCallCtx {
 /// is ever reordered.
 const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) as i32;
 
+/// Emit `frame.fcalls -= cost` into the CURRENT Cranelift block -- the #207
+/// CFG-aware per-block reduction charge. Called once per emitted instruction
+/// (into the block that executes it) so the total charged over any executed path
+/// equals the interpreter's per-dispatch `StandardCost` charge on that same path.
+/// A `cost == 0` op (guard / comparison / `Deallocate` / `LoopRec`) emits NO
+/// arithmetic, so a guard-heavy block stays free of reduction bookkeeping. The
+/// load/store is an `i32` at `FCALLS_OFFSET` (the same access the S3b backedge and
+/// the former entry-charge used); `MemFlags::trusted()` because the frame pointer
+/// is always valid for the native call's duration.
+fn charge_reductions(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    cost: i32,
+) {
+    if cost == 0 {
+        return;
+    }
+    let fc = builder
+        .ins()
+        .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+    let fc2 = builder.ins().iadd_imm(fc, i64::from(-cost));
+    builder
+        .ins()
+        .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
+}
+
 /// Byte offset of `JitFrame.x_regs` (the `*mut Term` X-register slab base), for
 /// the Tier-2 fixnum fast path to load an operand's tagged word inline (no shim).
 /// `#[repr(C)]` on the frame + `#[repr(transparent)]` on `Term` make the resulting
@@ -1120,50 +1146,44 @@ fn emit_body(
         yield_block,
     };
 
-    // #207: reduction accounting for a PLAIN ACYCLIC region. The interpreter
-    // charges `StandardCost::cost` against `fcalls` for every instruction it
-    // executes (main dispatch loop), then yields when the budget is spent. A
-    // JIT'd leaf / S3a-inline / S3d-native / S3e-tail region runs to completion
-    // natively and -- absent this charge -- decrements NOTHING, so a process that
-    // routes calls through the JIT under-charges reductions and yields at the
-    // wrong budget (a scheduler-fairness + `process_info(reductions)` divergence
-    // from the interpreter). Charge the region's static cost ONCE at entry: the
-    // entry block runs exactly once per native entry, and `execute_jit` threads
-    // `frame.fcalls` back to the process on the OK/YIELD path (a deopt discards it
-    // and the interp re-run charges its own budget, so no double-charge). Because
-    // `instrs` is the slice FROM the entry label onward (see
-    // `function_instruction_range`), this equals the interpreter's per-instruction
-    // charge EXACTLY for a straight-line region; a branchy region over-charges by
-    // its un-taken arm (>= 0 cost each) -- it can only OVER-charge, never starve,
-    // the same discipline as the S3b `iter_cost`.
+    // #207 EXACT (CFG-aware, K3): the interpreter charges `StandardCost::cost`
+    // against `fcalls` for every instruction it DISPATCHES (main dispatch loop),
+    // then yields when the budget is spent. A JIT'd leaf / S3a-inline / S3d-native
+    // / S3e-tail region runs natively and must consume the SAME reductions on the
+    // SAME executed path, or a process routing through the JIT diverges from the
+    // interpreter (scheduler fairness + `process_info(reductions)`).
     //
-    // GATED OUT of two shapes that already charge, to avoid double-counting:
+    // The charge is emitted PER BASIC BLOCK inside `emit_instrs`: each instruction
+    // decrements `frame.fcalls` by its `StandardCost` into the block that executes
+    // it (`charge_reductions`). A conditional branch therefore pays ONLY the taken
+    // arm -- the un-taken arm's charge lives in a block that never runs -- and an
+    // S3a-inlined callee pays its spliced body, because the inline recursion emits
+    // AND charges the callee's instructions. This is EXACT against the
+    // interpreter, unlike the earlier static entry-sum, which over-charged a
+    // branchy region by its un-taken arm and under-charged an inlined subtree by
+    // the un-summed callee body. A native (S3d/S3e) or cross-module callee charges
+    // its OWN body over the shared frame; the caller charges only the call
+    // instruction itself (matching the interpreter's one-reduction call dispatch).
+    // `execute_jit` threads `frame.fcalls` back on the OK/YIELD path; a deopt
+    // discards it and the interp re-run charges its own budget, so no
+    // double-charge. Every `StandardCost` is >= 0, so the charge still bounds the
+    // region (the never-starve property is preserved).
+    //
+    // GATED OFF for the two shapes that already charge elsewhere (no double-count):
     //   * a SELF-TAIL LOOP (S3b) charges `iter_cost` per backedge iteration;
     //   * a RECURSION-mode region (`rec.is_some()`) charges per native self/SCC
     //     call in its burst driver.
     // A self-tail backedge is a top-level `CallOnly` to this function's own entry
     // label/arity that is NOT a native-tail target (mirrors the emit-time
-    // detection in `emit_instrs`).
+    // detection in `emit_instrs`). `emit_instrs` inherits `charge` into inlined
+    // callees (which share this region's charging decision).
     let has_self_backedge = instrs.iter().any(|i| {
         matches!(i, Instruction::CallOnly { label, arity }
             if label.0 == self_loop.label
                 && *arity == self_loop.arity
                 && !native_map.contains_key(&label.0))
     });
-    if rec.is_none() && !has_self_backedge {
-        let region_cost: i32 = instrs.iter().map(|i| StandardCost::cost(i) as i32).sum();
-        if region_cost > 0 {
-            // frame.fcalls -= region_cost   (i32 at FCALLS_OFFSET), in the entry
-            // block, before `emit_instrs` terminates it with a jump to the head.
-            let fc = builder
-                .ins()
-                .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
-            let fc2 = builder.ins().iadd_imm(fc, i64::from(-region_cost));
-            builder
-                .ins()
-                .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
-        }
-    }
+    let charge = rec.is_none() && !has_self_backedge;
 
     // Emit the head region (inline instance 0, no continuation: a `Return` here
     // returns from the whole native region). `emit_instrs` recursively splices
@@ -1193,6 +1213,7 @@ fn emit_body(
         rec,
         y_depth,
         bif_table,
+        charge,
     )?;
 
     // Deopt block.
@@ -1468,6 +1489,11 @@ fn emit_instrs(
     rec: Option<RecursionCtx>,
     y_depth: &[usize],
     bif_table: &BifTable,
+    // #207 EXACT: when true, emit a per-block `frame.fcalls` decrement for each
+    // instruction's `StandardCost` (CFG-aware reduction accounting). Off for S3b
+    // self-tail loop bodies + recursion-mode regions (they charge via their
+    // backedge / burst driver); inherited into inlined callees. See `emit_body`.
+    charge: bool,
 ) -> Result<(), JitError> {
     // Recursion-mode unwind blocks to fill after the main emission: each spills
     // the live activation frame (`shim_spill_frame` with a compile-time
@@ -1517,6 +1543,20 @@ fn emit_instrs(
         } else {
             deopt_block
         };
+        // #207 EXACT (CFG-aware): charge this instruction's `StandardCost` into the
+        // block that will execute it, matching the interpreter's per-dispatch
+        // charge on the taken path. A `Label` first switches to its OWN block, so
+        // its charge is emitted inside the `Label` arm (into the label block, where
+        // control lands); every OTHER instruction charges here, into the current
+        // block, before its code -- and before any branch it emits, because the
+        // interpreter charges the instruction whether or not its guard/branch is
+        // taken (a deopt discards `frame.fcalls` entirely, so charging ahead of a
+        // deopt branch is sound). Skipped for dead code after a terminator
+        // (`block_terminated`) and when `charge` is off (S3b / recursion). The
+        // decrement is a no-op for a zero-cost guard/comparison op.
+        if charge && !block_terminated && !matches!(instr, Instruction::Label { .. }) {
+            charge_reductions(builder, frame_ptr, StandardCost::cost(instr) as i32);
+        }
         match instr {
             // No-ops. (`Trim` is NOT here: it renumbers Y registers in the
             // interpreter, which no shim models -- `unsupported_name` rejects
@@ -1533,6 +1573,15 @@ fn emit_instrs(
                 // second predecessor later); `seal_all_blocks` seals it at the end.
                 if loop_header_key != Some((inst_id, *n)) {
                     builder.seal_block(new_block);
+                }
+                // #207 EXACT: charge the label's own dispatch cost into ITS block
+                // (control has just landed here), so a label reached on only one arm
+                // is charged only on that arm and a merge label is charged once per
+                // run -- exactly as the interpreter charges the label when it reaches
+                // it. Unconditional: a reached label always executes (a dead label
+                // block is DCE'd along with its charge). Off in S3b / recursion.
+                if charge {
+                    charge_reductions(builder, frame_ptr, StandardCost::cost(instr) as i32);
                 }
                 block_terminated = false;
             }
@@ -2940,6 +2989,12 @@ fn emit_instrs(
                                 None,
                                 &[],
                                 bif_table,
+                                // Inherit the region's charging decision: the
+                                // spliced callee body is charged per-block iff the
+                                // head is (an acyclic region). A self-loop head that
+                                // inlines a callee keeps S3b's per-iteration
+                                // `iter_cost` (charge off), untouched by #207.
+                                charge,
                             )?;
                             builder.switch_to_block(cont_block);
                             builder.seal_block(cont_block);
