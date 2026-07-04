@@ -64,16 +64,17 @@ use dreamvm_term::{AtomIndex, Term};
 
 use crate::frame::{JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_UNWIND, JITFRAME_YIELD};
 use crate::shims::{
-    shim_allocate, shim_bif1, shim_bif2, shim_deallocate, shim_get_hd, shim_get_list,
-    shim_get_map_elements, shim_get_record_elements, shim_get_record_field, shim_get_tl,
-    shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record, shim_is_atom,
-    shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
-    shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
-    shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
-    shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
-    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
-    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_record, shim_put_tuple,
-    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_int, shim_test_arity,
+    shim_allocate, shim_bif1, shim_bif2, shim_code_load_epoch, shim_deallocate, shim_get_hd,
+    shim_get_list, shim_get_map_elements, shim_get_record_elements, shim_get_record_field,
+    shim_get_tl, shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record,
+    shim_is_atom, shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact,
+    shim_is_float, shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list,
+    shim_is_lt, shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list,
+    shim_is_number, shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference,
+    shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
+    shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc, shim_put_map_exact,
+    shim_put_record, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
+    shim_store_int, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -108,6 +109,15 @@ pub enum JitError {
         /// Function arity.
         arity: u32,
     },
+
+    /// A cross-module `CallExt` caller (P1/P2) is otherwise native-lowerable, but
+    /// a callee target is NOT YET compiled + `ext_callable` in the ext view. This
+    /// is TRANSIENT (OTP late-binding): the callee may warm up on a later call, at
+    /// which point the caller native-lowers. The hook treats this distinctly from
+    /// `UnsupportedOpcode` -- it does NOT mark the caller interpreter_only (which
+    /// would foreclose the optimisation forever), it keeps asking (bounded).
+    #[error("cross-module CallExt target not yet compiled")]
+    ExtCallerDeferred,
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +166,25 @@ pub struct CompiledFunction {
     /// member must never native-call a demoted member's stale code. See
     /// `docs/perf/experiments/jit-recursion-deopt.md` (increment 2).
     pub scc_group: Vec<(AtomIndex, u32)>,
+    /// True when THIS function natively lowered one or more cross-module
+    /// `CallExt`/`CallExtOnly` sites (the P1/P2 cross-module caller path). A
+    /// caller of `execute_jit` sets `reinterpret_on_deopt` from this: a deopt
+    /// (the epoch guard fired, a Tier-2 spec-miss, or a propagated callee status)
+    /// must RE-RUN in the interpreter with the process's live `module_table` so
+    /// the `CallExt` re-resolves the current callee -- the context-free
+    /// `call_function` re-run cannot resolve a cross-module target. `false` for a
+    /// pure leaf / same-module region (the shipped deopt-re-run model applies).
+    pub has_ext_calls: bool,
+    /// True when this function is a safe target for a native cross-module
+    /// `CallExt` from ANOTHER module's compiled body (P2). Requires: NOT recursive
+    /// (recursion-mode functions unwind, not return a value); makes NO cross-module
+    /// call itself (`!has_ext_calls`, bounding foreign-`ShimCtx` reasoning); and
+    /// its whole transitive same-module tree is MODULE-AGNOSTIC -- no native-record
+    /// opcode, because those shims read `ShimCtx.module` (the CALLER's module when
+    /// invoked over the caller's shared frame), which would resolve records against
+    /// the wrong module. A module-agnostic leaf runs correctly over any caller's
+    /// frame (its literals are pinned raw pointers, its BIF table is process-global).
+    pub ext_callable: bool,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -202,12 +231,51 @@ fn cache_key(module: &AtomIndex, name: &AtomIndex, arity: u32) -> CacheKey {
     (module.clone(), name.clone(), arity)
 }
 
+/// Cross-module `CallExt` target view (P2): a callee `(module, func, arity)` ->
+/// `(its already-compiled Cranelift `FuncId`, whether it is `ext_callable`)`.
+///
+/// Built by the leaf-JIT hook from its `JitCache` and threaded into
+/// [`JitCompiler::compile_function_with_ext`]: a `CallExt`/`CallExtOnly` whose
+/// target is present AND `ext_callable` lowers to an epoch-guarded native call to
+/// that `FuncId`; every other `CallExt` stays on the deopt path. The `FuncId`
+/// lives in the SAME shared `JITModule` as the caller (one per per-thread hook),
+/// so `declare_func_in_func` can reference it.
+pub type ExtView = HashMap<CacheKey, (FuncId, bool)>;
+
+/// Count of functions that took the cross-module `CallExt` native-lowering path
+/// (P1/P2), across every thread's compiler. Observability for tests + the perf
+/// lab: a nonzero count proves the ext-caller path activated (vs. a silent
+/// deopt-to-interpreter fallback). Monotonic, process-global, `Relaxed` (a
+/// diagnostic counter with no ordering obligations).
+static EXT_CALLER_LOWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read [`EXT_CALLER_LOWERINGS`]: how many functions have native-lowered a
+/// cross-module `CallExt`/`CallExtOnly` this process.
+pub fn ext_caller_lowerings() -> u64 {
+    EXT_CALLER_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Cache mapping `{module, function, arity}` to compiled or interpreter entries.
 pub struct JitCache {
     /// Functions successfully JIT-compiled.
     pub compiled: HashMap<CacheKey, CompiledFunction>,
     /// Functions where compilation failed (interpreter-only fallback).
     pub interpreter_only: HashMap<CacheKey, ()>,
+    /// Graveyard of DEMOTED (evicted) compiled functions, kept alive until the
+    /// next `code_load_epoch` clear (P1/P2 cross-module UAF guard).
+    ///
+    /// A cross-module `CallExt` caller BAKES a callee's `FuncId` + its pinned
+    /// literals' addresses into its machine code. The callee is a SHARED cache
+    /// entry (owned here, not in the caller's `_native_callees`), so the deopt
+    /// backstop dropping it (a thrashing leaf, or a demoted recursion set) while a
+    /// caller still references it would free its literals under live native code.
+    /// Eviction does NOT bump the epoch, so the whole-cache `sync_epoch` clear
+    /// cannot cover it. Instead, an evicted entry is RETAINED here (its executable
+    /// code already lives forever in the `JITModule`; only its literals matter),
+    /// so every baked reference stays valid for the current epoch. Cleared with
+    /// the rest of the cache on an epoch bump, when every caller is dropped too --
+    /// so no baked reference can outlive the graveyard.
+    retired: Vec<CompiledFunction>,
 }
 
 impl JitCache {
@@ -216,6 +284,17 @@ impl JitCache {
         Self {
             compiled: HashMap::new(),
             interpreter_only: HashMap::new(),
+            retired: Vec::new(),
+        }
+    }
+
+    /// Evict a compiled entry but KEEP IT ALIVE in the graveyard so any baked
+    /// cross-module reference to its `FuncId` / literals stays valid until the
+    /// next epoch clear. Used by the deopt backstop instead of a bare
+    /// `compiled.remove(..)` drop. A no-op if the key is not compiled.
+    pub fn retire(&mut self, key: &CacheKey) {
+        if let Some(c) = self.compiled.remove(key) {
+            self.retired.push(c);
         }
     }
 
@@ -258,6 +337,10 @@ impl JitCache {
     pub fn clear(&mut self) {
         self.compiled.clear();
         self.interpreter_only.clear();
+        // Safe to drop the graveyard here: an epoch bump drops every caller too
+        // (whole-cache clear), so no baked cross-module reference to a retired
+        // entry's literals can outlive this point.
+        self.retired.clear();
     }
 }
 
@@ -359,6 +442,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
         jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
         jit_builder.symbol("shim_spill_frame", shim_spill_frame as *const u8);
+        jit_builder.symbol("shim_code_load_epoch", shim_code_load_epoch as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
         Ok(Self {
@@ -367,12 +451,37 @@ impl JitCompiler {
         })
     }
 
-    /// Compile one function by name from `module`.
+    /// Compile one function by name from `module` (no cross-module context).
+    ///
+    /// The public entry keeps its stable signature; cross-module `CallExt`
+    /// lowering (P1/P2) is only reachable via [`Self::compile_function_with_ext`]
+    /// with an ext view from the hook's cache. With an EMPTY view, a `CallExt`
+    /// stays unsupported (interpreter_only) -- exactly the pre-P1 behaviour, which
+    /// is what every standalone / test caller wants.
     pub fn compile_function(
         &mut self,
         module: &DreamModule,
         name: AtomIndex,
         arity: u32,
+    ) -> Result<CompiledFunction, JitError> {
+        self.compile_function_with_ext(module, name, arity, &ExtView::new())
+    }
+
+    /// Compile one function, threading a cross-module `CallExt` target view.
+    ///
+    /// `ext_view` maps a callee `(module, func, arity)` to its
+    /// `(already-compiled FuncId, is_ext_callable)`; the hook builds it from its
+    /// `JitCache` before every compile. A head containing a cross-module
+    /// `CallExt`/`CallExtOnly` whose targets are all present + `ext_callable`
+    /// compiles via the dedicated ext-caller path (epoch-guarded native calls,
+    /// P1/P2); anything else takes the shipped recursion / inline / native / leaf
+    /// path (which still rejects `CallExt`, keeping it interpreter_only).
+    pub fn compile_function_with_ext(
+        &mut self,
+        module: &DreamModule,
+        name: AtomIndex,
+        arity: u32,
+        ext_view: &ExtView,
     ) -> Result<CompiledFunction, JitError> {
         let func_ir = module
             .functions
@@ -386,6 +495,64 @@ impl JitCompiler {
 
         let (start_ip, end_ip) = function_instruction_range(module, &func_ir);
         let instrs = &module.instructions[start_ip..end_ip];
+
+        // CROSS-MODULE CALLER (P1/P2). If the head makes a cross-module call, try
+        // the dedicated ext-caller path FIRST: admit iff every op is a supported
+        // leaf op or a `CallExt`/`CallExtOnly` whose target is already compiled +
+        // `ext_callable` in `ext_view`. Compile it with epoch-guarded native calls
+        // over the shared frame. `Defer` (a target not yet warm) returns a
+        // distinct error so the hook keeps asking (OTP late-binding) instead of
+        // foreclosing the caller as interpreter_only; `Reject` falls through -- the
+        // normal path's `unsupported_name` then rejects the `CallExt`, keeping the
+        // head interpreter_only (today's behaviour). No local same-module `Call`/
+        // `CallOnly` is admitted here (v1: a pure leaf + cross-module calls);
+        // mixing local inlining with cross-module calls is a perf follow-up.
+        let head_has_ext = instrs.iter().any(|i| {
+            matches!(
+                i,
+                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+            )
+        });
+        if head_has_ext {
+            match plan_ext_caller(instrs, ext_view, self.bif_table.as_ref()) {
+                ExtPlan::Reject => {} // fall through to the normal (rejecting) path
+                ExtPlan::Defer => return Err(JitError::ExtCallerDeferred),
+                ExtPlan::Admitted(ext) => {
+                    EXT_CALLER_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let func_id = declare_main(&mut self.jit_module, &func_ir)?;
+                    let empty_native: HashMap<u32, FuncId> = HashMap::new();
+                    let state = emit_body(
+                        &mut self.jit_module,
+                        module,
+                        &func_ir,
+                        instrs,
+                        &empty_native,
+                        &ext,
+                        None,
+                        &[],
+                        func_id,
+                        self.bif_table.as_ref(),
+                    )?;
+                    self.jit_module.finalize_definitions()?;
+                    let code_ptr = self.jit_module.get_finalized_function(func_id);
+                    return Ok(CompiledFunction {
+                        code_ptr,
+                        func_id,
+                        name: func_ir.name.clone(),
+                        arity: func_ir.arity,
+                        _pinned_literals: state.pinned_literals,
+                        _pinned_cases: state.pinned_cases,
+                        _pinned_encodings: state.pinned_encodings,
+                        _native_callees: Vec::new(),
+                        recursive: false,
+                        scc_group: Vec::new(),
+                        has_ext_calls: true,
+                        ext_callable: false,
+                    });
+                }
+            }
+            // Reject falls through: the normal path rejects the CallExt.
+        }
 
         // RECURSION MODE (Shape-1 non-tail recursion, self OR mutual). If the head
         // participates in a closed local recursion SCC, batch-compile the whole
@@ -482,7 +649,12 @@ impl JitCompiler {
                 let callee = *label_map.get(label_n).ok_or(JitError::UnsupportedOpcode {
                     name: "Call-unresolved-callee",
                 })?;
-                let compiled = self.compile_function(module, callee.name.clone(), callee.arity)?;
+                let compiled = self.compile_function_with_ext(
+                    module,
+                    callee.name.clone(),
+                    callee.arity,
+                    ext_view,
+                )?;
                 native_map.insert(*label_n, compiled.func_id);
                 owned_callees.push(compiled);
             }
@@ -497,6 +669,13 @@ impl JitCompiler {
             self.bif_table.as_ref(),
         )?;
         compiled._native_callees = owned_callees;
+        // Classify this function as a cross-module `CallExt` TARGET (P2): safe to
+        // native-call from another module's compiled body iff it is non-recursive,
+        // makes no cross-module call itself, and its whole transitive tree is
+        // module-agnostic (no native-record opcode, which reads `ShimCtx.module`).
+        compiled.ext_callable = !compiled.recursive
+            && !compiled.has_ext_calls
+            && region_module_agnostic(module, &func_ir);
         Ok(compiled)
     }
 }
@@ -741,6 +920,22 @@ struct RecursionCtx {
     base_ip: usize,
 }
 
+/// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
+///
+/// Threaded through `emit_body` -> `emit_instrs` so the `CallExt`/`CallExtOnly`
+/// arms can lower a cross-module call to a native JIT->JIT call over the shared
+/// frame, guarded by the code-load epoch. `fids` maps a callee `(module, func,
+/// arity)` to its already-compiled Cranelift `FuncId` in THIS thread's shared
+/// `JITModule` (built by the caller from the hook's `JitCache`); `epoch0` is the
+/// code-load epoch snapshotted at compile time. Empty (`Default`) for every
+/// non-cross-module region: a leaf / S3a-inline / S3d-native / recursion body
+/// contains no `CallExt`, so the arms never fire.
+#[derive(Default)]
+struct ExtCallCtx {
+    fids: HashMap<CacheKey, FuncId>,
+    epoch0: u64,
+}
+
 /// Byte offset of `JitFrame.fcalls`, for the S3b backedge reduction check to
 /// load/store it directly from generated code (no per-iteration shim call).
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
@@ -774,6 +969,7 @@ fn emit_body(
     func_ir: &FunctionIr,
     instrs: &[Instruction],
     native_map: &HashMap<u32, FuncId>,
+    ext: &ExtCallCtx,
     rec: Option<RecursionCtx>,
     y_depth: &[usize],
     func_id: FuncId,
@@ -839,6 +1035,7 @@ fn emit_body(
         put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
         store_int: declare_shim(jit_module, "shim_store_int", &sig)?,
         spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
+        code_load_epoch: declare_shim(jit_module, "shim_code_load_epoch", &sig)?,
     };
 
     // Rebuild the (deterministic) main signature for this Context. The function
@@ -919,6 +1116,7 @@ fn emit_body(
         module,
         &label_map,
         native_map,
+        ext,
         frame_ptr,
         ctx_ptr,
         zero,
@@ -962,11 +1160,27 @@ fn emit_body(
     Ok(state)
 }
 
-/// Declare a JIT function's (deterministic) `fn(*mut JitFrame, *const ShimCtx)
-/// -> i64` entry and return its `FuncId`. Split from `emit_body` so a batch can
-/// declare every member BEFORE any body is defined (cross-member calls resolve).
+/// Process-global monotonic suffix for JIT function names. The `JITModule`
+/// interns declared functions by NAME for the compiler's whole lifetime, so a
+/// fixed `jit_<name>_<arity>` collides (`DuplicateDefinition`) the SECOND time a
+/// function is compiled -- which happens on every RE-compile after a hot code
+/// reload clears the `JitCache` (P0). A monotonic suffix makes each declaration
+/// unique, so a reloaded module (or a demoted-then-rewarmed function) re-JITs
+/// cleanly instead of erroring out to the interpreter. The `FuncId` (not the
+/// name) is what call sites reference, so the name only needs to be unique.
+static JIT_FUNC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Declare a JIT function's `fn(*mut JitFrame, *const ShimCtx) -> i64` entry and
+/// return its `FuncId`. Split from `emit_body` so a batch can declare every
+/// member BEFORE any body is defined (cross-member calls resolve). The name
+/// carries a unique suffix so a recompile (post-reload) never collides.
 fn declare_main(jit_module: &mut JITModule, func_ir: &FunctionIr) -> Result<FuncId, JitError> {
-    let func_name_str = format!("jit_{}_{}", func_ir.name.atom().as_str(), func_ir.arity);
+    let seq = JIT_FUNC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let func_name_str = format!(
+        "jit_{}_{}_{seq}",
+        func_ir.name.atom().as_str(),
+        func_ir.arity
+    );
     let mut main_sig = jit_module.make_signature();
     main_sig.params.push(AbiParam::new(I64)); // frame_ptr
     main_sig.params.push(AbiParam::new(I64)); // ctx_ptr
@@ -1011,12 +1225,14 @@ fn compile_one(
     }
 
     let func_id = declare_main(jit_module, func_ir)?;
+    let ext = ExtCallCtx::default();
     let state = emit_body(
         jit_module,
         module,
         func_ir,
         instrs,
         native_map,
+        &ext,
         None,
         &[],
         func_id,
@@ -1036,6 +1252,8 @@ fn compile_one(
         _native_callees: Vec::new(),
         recursive: false,
         scc_group: Vec::new(),
+        has_ext_calls: false,
+        ext_callable: false,
     })
 }
 
@@ -1067,6 +1285,7 @@ fn compile_scc(
     }
     let member_map = Arc::new(member_map);
     let empty_native: HashMap<u32, FuncId> = HashMap::new();
+    let empty_ext = ExtCallCtx::default();
 
     // The whole SCC's identity, for set-wide demotion (entry first).
     let scc_group: Vec<(AtomIndex, u32)> = members
@@ -1089,6 +1308,7 @@ fn compile_scc(
             &m.func_ir,
             instrs,
             &empty_native,
+            &empty_ext,
             Some(rec),
             &m.y_depth,
             fid,
@@ -1114,6 +1334,8 @@ fn compile_scc(
             _native_callees: Vec::new(),
             recursive: true,
             scc_group: scc_group.clone(),
+            has_ext_calls: false,
+            ext_callable: false,
         });
     }
     Ok(compiled)
@@ -1142,6 +1364,7 @@ fn emit_instrs(
     module: &DreamModule,
     label_map: &HashMap<u32, &FunctionIr>,
     native_map: &HashMap<u32, FuncId>,
+    ext: &ExtCallCtx,
     frame_ptr: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
@@ -2611,6 +2834,7 @@ fn emit_instrs(
                                 module,
                                 label_map,
                                 native_map,
+                                ext,
                                 frame_ptr,
                                 ctx_ptr,
                                 zero,
@@ -2696,6 +2920,101 @@ fn emit_instrs(
                 builder
                     .ins()
                     .brif(spent, self_loop.yield_block, &[], header, &[]);
+                block_terminated = true;
+            }
+
+            // `call_ext {arity, dest}` -- a non-tail CROSS-MODULE call (P1/P2).
+            //
+            // Admitted ONLY when `dest` resolves in `ext.fids` to an
+            // already-compiled, `ext_callable` callee in THIS thread's shared
+            // `JITModule` (built by the caller from the hook's `JitCache`). Two
+            // stages of codegen:
+            //
+            //   1. EPOCH GUARD (P1): a native caller BAKES the callee's `FuncId`
+            //      into its machine code, so a hot code reload between compile and
+            //      call would make it STALE. Load the global `code_load_epoch`
+            //      (Acquire, via `shim_code_load_epoch`) and compare to the
+            //      compile-time snapshot `ext.epoch0`; if it MOVED, DEOPT -- the
+            //      interpreter re-run re-resolves `dest` through the live
+            //      `module_table` (OTP late-binding), so a reload is NEVER served the
+            //      stale native entry. The Acquire load pairs with the reload's
+            //      Release bump: observing the new epoch implies the new code is
+            //      visible. This closes the concurrent mid-flight reload window the
+            //      whole-cache P0 clear cannot (P0 only fires at the next hook entry).
+            //
+            //   2. NATIVE CALL (P2): reuse the S3d ABI -- a Cranelift `call` to the
+            //      callee's native entry over the SHARED `frame_ptr`/`ctx_ptr` (args
+            //      already staged in x[0..arity], register-transparent). A non-OK
+            //      status PROPAGATES up (`return_(status)`) to the outermost
+            //      `execute_jit`, which -- because this function has ext calls --
+            //      RE-RUNS the whole region in the interpreter WITH the process's
+            //      `module_table` (the `has_ext_calls` reinterpret path), sound
+            //      because the region is pure.
+            Instruction::CallExt { arity: _, dest } => {
+                if block_terminated {
+                    continue;
+                }
+                let key = cache_key(&dest.module, &dest.function, dest.arity);
+                let Some(&callee_fid) = ext.fids.get(&key) else {
+                    // Admission guarantees membership; the `None` arm is defensive.
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                    continue;
+                };
+                emit_ext_epoch_guard(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    ext.epoch0,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    deopt_block,
+                );
+                let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
+                let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                let status = builder.inst_results(call)[0];
+                let fail = builder.create_block();
+                let cont_block = builder.create_block();
+                builder.ins().brif(status, fail, &[], cont_block, &[]);
+                builder.switch_to_block(fail);
+                builder.seal_block(fail);
+                builder.ins().return_(&[status]);
+                builder.switch_to_block(cont_block);
+                builder.seal_block(cont_block);
+                block_terminated = false;
+            }
+
+            // `call_ext_only {arity, dest}` -- a CROSS-MODULE TAIL call (P1/P2).
+            // Same epoch guard + shared-frame native call as `CallExt`, but a tail
+            // call has no continuation: the callee has already written the tail
+            // result to X0 (== our return value), so its status is returned
+            // DIRECTLY (OK propagates the result; a non-OK deopt/exception
+            // propagates to the outermost interpreter re-run).
+            Instruction::CallExtOnly { arity: _, dest } => {
+                if block_terminated {
+                    continue;
+                }
+                let key = cache_key(&dest.module, &dest.function, dest.arity);
+                let Some(&callee_fid) = ext.fids.get(&key) else {
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                    continue;
+                };
+                emit_ext_epoch_guard(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    ext.epoch0,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    deopt_block,
+                );
+                let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
+                let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                let status = builder.inst_results(call)[0];
+                builder.ins().return_(&[status]);
                 block_terminated = true;
             }
 
@@ -3047,6 +3366,140 @@ fn native_callable(
 }
 
 // ---------------------------------------------------------------------------
+// Cross-module CallExt caller admission (P1/P2)
+// ---------------------------------------------------------------------------
+
+/// True iff `instr` is a native-record opcode whose shim reads
+/// `ShimCtx.module` (or, conservatively, any native-record op). Such an op is
+/// module-dependent, so a function containing one is NOT safe to native-call
+/// over a foreign caller's shared frame (the record would resolve against the
+/// CALLER's module). Excludes the whole family for robustness.
+fn is_native_record_op(instr: &Instruction) -> bool {
+    matches!(
+        instr,
+        Instruction::IsAnyNativeRecord { .. }
+            | Instruction::IsNativeRecord { .. }
+            | Instruction::GetRecordElements { .. }
+            | Instruction::IsRecordAccessible { .. }
+            | Instruction::GetRecordField { .. }
+            | Instruction::PutRecord { .. }
+    )
+}
+
+/// The outcome of admitting a HEAD as a cross-module `CallExt` caller (P1/P2).
+enum ExtPlan {
+    /// Native-lowerable now: the epoch-guarded native-call context.
+    Admitted(ExtCallCtx),
+    /// Otherwise native-lowerable, but a callee is NOT YET compiled + ext_callable
+    /// -- retry later (OTP late-binding; the callee may warm up).
+    Defer,
+    /// Structurally impossible to native-lower (a local call mixed in, an
+    /// unsupported op, or a callee that is CACHED but NOT ext_callable, so it will
+    /// never become a valid target). Fall through to the shipped deopt path.
+    Reject,
+}
+
+/// Admit a HEAD as a cross-module `CallExt` caller (P1/P2).
+///
+/// [`ExtPlan::Admitted`] iff EVERY instruction is either (a) a supported leaf op
+/// (`unsupported_name == None`), or (b) a `CallExt`/`CallExtOnly` whose target
+/// resolves in `ext_view` to an ALREADY-COMPILED, `ext_callable` callee.
+/// [`ExtPlan::Reject`] on a local same-module `Call`/`CallOnly` (v1: a pure leaf +
+/// cross-module calls only -- mixing local inlining is a perf follow-up), an
+/// unsupported op, or a target that IS cached but NOT `ext_callable` (a permanent
+/// non-target). [`ExtPlan::Defer`] when the ONLY thing missing is a target not yet
+/// in the cache (transient). `epoch0` is snapshotted from the live
+/// `code_load_epoch` (the value the hook synced its cache to before this compile),
+/// so the emitted guard deopts on any code load after compile time.
+fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTable) -> ExtPlan {
+    let mut fids: HashMap<CacheKey, FuncId> = HashMap::new();
+    let mut deferred = false;
+    for instr in instrs {
+        match instr {
+            Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
+                let key = cache_key(&dest.module, &dest.function, dest.arity);
+                match ext_view.get(&key) {
+                    Some(&(fid, true)) => {
+                        fids.insert(key, fid);
+                    }
+                    // Cached but not ext_callable -> a permanent non-target.
+                    Some(&(_, false)) => return ExtPlan::Reject,
+                    // Not in the cache yet -> transient; may warm up later.
+                    None => deferred = true,
+                }
+            }
+            // v1: no local same-module call mixed with cross-module calls.
+            Instruction::Call { .. } | Instruction::CallOnly { .. } => return ExtPlan::Reject,
+            other => {
+                if unsupported_name(other, bif_table).is_some() {
+                    return ExtPlan::Reject;
+                }
+            }
+        }
+    }
+    if deferred {
+        return ExtPlan::Defer;
+    }
+    ExtPlan::Admitted(ExtCallCtx {
+        fids,
+        epoch0: dreamvm_interp::code_load_epoch(),
+    })
+}
+
+/// True iff `func_ir` and its whole transitive SAME-MODULE `Call`/`CallOnly`
+/// tree are MODULE-AGNOSTIC: no native-record opcode (which reads
+/// `ShimCtx.module`) and no cross-module `CallExt`/`CallExtOnly`. A
+/// module-agnostic function runs correctly over ANY caller's shared frame -- the
+/// P2 requirement for being a native cross-module `CallExt` target (combined with
+/// non-recursive + no ext calls, checked by the caller). A cycle in the tree
+/// short-circuits to `true` for that edge: a recursive function is never
+/// `ext_callable` anyway (its `recursive` flag gates it), so the walk only needs
+/// to terminate.
+fn region_module_agnostic(module: &DreamModule, func_ir: &FunctionIr) -> bool {
+    let label_map: HashMap<u32, &FunctionIr> =
+        module.functions.iter().map(|f| (f.entry.0, f)).collect();
+    let mut stack: Vec<(AtomIndex, u32)> = Vec::new();
+    module_agnostic_walk(module, &label_map, func_ir, &mut stack)
+}
+
+fn module_agnostic_walk(
+    module: &DreamModule,
+    label_map: &HashMap<u32, &FunctionIr>,
+    func_ir: &FunctionIr,
+    stack: &mut Vec<(AtomIndex, u32)>,
+) -> bool {
+    if stack
+        .iter()
+        .any(|(n, a)| *n == func_ir.name && *a == func_ir.arity)
+    {
+        return true; // cycle edge: terminate (recursive => not ext_callable regardless)
+    }
+    stack.push((func_ir.name.clone(), func_ir.arity));
+    let (s, e) = function_instruction_range(module, func_ir);
+    let mut ok = true;
+    for instr in &module.instructions[s..e] {
+        if is_native_record_op(instr)
+            || matches!(
+                instr,
+                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+            )
+        {
+            ok = false;
+            break;
+        }
+        if let Instruction::Call { label, .. } | Instruction::CallOnly { label, .. } = instr
+            && let Some(callee) = label_map.get(&label.0).copied()
+            && !module_agnostic_walk(module, label_map, callee, stack)
+        {
+            ok = false;
+            break;
+        }
+    }
+    stack.pop();
+    ok
+}
+
+// ---------------------------------------------------------------------------
 // Recursion mode (Shape-1 non-tail self-recursion) admission
 // ---------------------------------------------------------------------------
 
@@ -3354,6 +3807,10 @@ struct ShimIds {
     put_tuple: FuncId,
     store_int: FuncId,
     spill_frame: FuncId,
+    /// The cross-module `CallExt` hot-swap epoch guard (P1). Reads
+    /// `dreamvm_interp::code_load_epoch()` (Acquire); the emitted guard compares
+    /// it to the compile-time snapshot and deopts on a reload.
+    code_load_epoch: FuncId,
 }
 
 // ---------------------------------------------------------------------------
@@ -3369,6 +3826,44 @@ macro_rules! call_shim {
     }};
 }
 use call_shim;
+
+/// Emit the cross-module `CallExt` hot-swap epoch guard (P1), leaving the builder
+/// positioned on a fresh, sealed "epoch unchanged" block.
+///
+/// Calls `shim_code_load_epoch` (a genuine Rust Acquire load of the global
+/// `code_load_epoch`, opaque to Cranelift so it cannot be reordered across it),
+/// compares to the compile-time snapshot `epoch0`, and branches to `deopt_block`
+/// when they differ -- so a hot code reload since compile time re-runs the region
+/// in the interpreter (which re-resolves the callee through the live
+/// `module_table`) rather than calling the baked, now-stale native entry.
+#[allow(clippy::too_many_arguments)]
+fn emit_ext_epoch_guard(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    shim_ids: &ShimIds,
+    epoch0: u64,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+) {
+    let cur = call_shim!(
+        builder,
+        jit_module,
+        shim_ids.code_load_epoch,
+        frame_ptr,
+        ctx_ptr,
+        zero,
+        zero,
+        zero
+    );
+    let e0 = builder.ins().iconst(I64, epoch0 as i64);
+    let changed = builder.ins().icmp(IntCC::NotEqual, cur, e0);
+    let guard_ok = builder.create_block();
+    builder.ins().brif(changed, deopt_block, &[], guard_ok, &[]);
+    builder.switch_to_block(guard_ok);
+    builder.seal_block(guard_ok);
+}
 
 fn emit_move(
     builder: &mut FunctionBuilder<'_>,
@@ -4382,6 +4877,9 @@ pub fn run_or_interpret(
                     &mut x_regs,
                     bif_table,
                     &mut fcalls,
+                    // Standalone path: `compile_function` uses an empty ext view,
+                    // so a cross-module caller never compiles here -- no reinterpret.
+                    false,
                 ) {
                     LeafJitOutcome::Ran(r) => return r,
                     LeafJitOutcome::Yielded => continue,
@@ -4442,6 +4940,15 @@ const JIT_HOTNESS_THRESHOLD: u32 = 8;
 /// (wasted native entry every call) and is better off interpreted.
 #[cfg(feature = "unsafe-jit")]
 const JIT_DEOPT_DEMOTE_THRESHOLD: u32 = 16;
+
+/// Extra calls (past the hotness threshold) a cross-module `CallExt` caller may
+/// stay deferred, re-attempting compilation, while its callee warms up. Each
+/// deferred attempt is a cheap admission scan (no Cranelift compile); once the
+/// callee compiles the caller native-lowers and caches. If the callee never warms
+/// within this window, the caller settles to the interpreter so a permanently
+/// non-JIT callee does not cost a per-call re-scan forever.
+#[cfg(feature = "unsafe-jit")]
+const JIT_EXT_DEFER_LIMIT: u32 = 256;
 
 /// Default reductions a recursion-mode region may run natively before it MUST
 /// unwind (Shape-1 burst clamp). Bounds the native machine-stack depth (each
@@ -4555,11 +5062,11 @@ fn demote_recursion_set(
     scc_group: &[(AtomIndex, u32)],
 ) {
     if scc_group.is_empty() {
-        cache.compiled.remove(&cache_key(module, func, arity));
+        cache.retire(&cache_key(module, func, arity));
         cache.mark_interpreter_only(module, func, arity);
     } else {
         for (n, a) in scc_group {
-            cache.compiled.remove(&cache_key(module, n, *a));
+            cache.retire(&cache_key(module, n, *a));
             cache.mark_interpreter_only(module, n, *a);
         }
     }
@@ -4594,7 +5101,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // there; only a leaf that actually compiled runs here. The cache / compiler
         // borrows are released before `execute_jit` so a deopt's re-entrant
         // `call_function` cannot double-borrow.
-        let (code_ptr, recursive, scc_group) = {
+        let (code_ptr, recursive, scc_group, has_ext_calls) = {
             let mut cache = self.cache.borrow_mut();
             if cache.is_interpreter_only(&module.name, func, arity) {
                 return LeafJitOutcome::InterpreterOnly;
@@ -4614,8 +5121,19 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 if !hot {
                     return LeafJitOutcome::NotCompiled;
                 }
+                // Cross-module `CallExt` target view (P2): every ALREADY-COMPILED
+                // callee -> `(FuncId, is_ext_callable)`. `compile_function_with_ext`
+                // native-lowers a `CallExt` whose target is present + ext_callable
+                // (epoch-guarded), and defers otherwise. The epoch was just synced
+                // (`sync_epoch` at the top), so `code_load_epoch` snapshotted inside
+                // the compile matches these FuncIds' generation.
+                let ext_view: ExtView = cache
+                    .compiled
+                    .iter()
+                    .map(|(k, c)| (k.clone(), (c.func_id, c.ext_callable)))
+                    .collect();
                 let mut compiler = self.compiler.borrow_mut();
-                match compiler.compile_function(module, func.clone(), arity) {
+                match compiler.compile_function_with_ext(module, func.clone(), arity, &ext_view) {
                     Ok(compiled) => {
                         // A mutual-recursion compile also registers the SCC
                         // siblings under their own keys (each owns its literals),
@@ -4627,6 +5145,25 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                             arity,
                             compiled,
                         );
+                    }
+                    Err(JitError::ExtCallerDeferred) => {
+                        // A cross-module `CallExt` caller whose callee is not yet
+                        // compiled + ext_callable. Do NOT foreclose it as
+                        // interpreter_only -- keep asking so it native-lowers once
+                        // the callee warms up (OTP late-binding). Bound the retries:
+                        // once the hotness count passes the defer limit the callee is
+                        // effectively never going to warm here, so settle to the
+                        // interpreter. `*c` was just incremented in the hotness gate.
+                        let over_limit = self
+                            .call_counts
+                            .borrow()
+                            .get(&key)
+                            .is_some_and(|c| *c >= JIT_HOTNESS_THRESHOLD + JIT_EXT_DEFER_LIMIT);
+                        if over_limit {
+                            cache.mark_interpreter_only(&module.name, func, arity);
+                            return LeafJitOutcome::InterpreterOnly;
+                        }
+                        return LeafJitOutcome::NotCompiled;
                     }
                     Err(_) => {
                         // Not a JIT-able leaf (recursion / unsupported/looping op)
@@ -4641,7 +5178,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 // A recursive member also carries its SCC's `scc_group` (empty for
                 // a leaf or `|S|=1` self-recursion) so the burst branch can key the
                 // deopt backstop on the entry and demote the whole set together.
-                Some(c) => (c.code_ptr, c.recursive, c.scc_group.clone()),
+                Some(c) => (
+                    c.code_ptr,
+                    c.recursive,
+                    c.scc_group.clone(),
+                    c.has_ext_calls,
+                ),
                 // Should not happen (just inserted), but be safe: retry next call.
                 None => return LeafJitOutcome::NotCompiled,
             }
@@ -4689,6 +5231,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 x_regs,
                 bif_table,
                 &mut burst_fcalls,
+                // Recursion-mode regions make no cross-module call; they unwind
+                // to the interpreter, never take the reinterpret path.
+                false,
             );
             let consumed = burst - burst_fcalls; // >= 0
             *fcalls = real - consumed;
@@ -4750,6 +5295,11 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             x_regs,
             bif_table,
             fcalls,
+            // A cross-module `CallExt` caller (P1/P2) must RE-RUN in the
+            // interpreter on deopt (epoch guard / spec-miss) so the `CallExt`
+            // re-resolves via the live `module_table`; the context-free
+            // `call_function` re-run cannot. Restores args + returns `NotCompiled`.
+            has_ext_calls,
         );
         // Deopt backstop: if this run re-ran in the interpreter (a specialization
         // miss the compiled leaf can never satisfy), count it; once a leaf has
@@ -4768,7 +5318,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             };
             if demote {
                 let mut cache = self.cache.borrow_mut();
-                cache.compiled.remove(&key);
+                cache.retire(&key);
                 cache.mark_interpreter_only(&module.name, func, arity);
             }
         }
@@ -4842,6 +5392,11 @@ thread_local! {
 /// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
 #[cfg(feature = "unsafe-jit")]
 #[allow(unsafe_code)]
+// `code_ptr` is a raw JIT code pointer; its validity is the caller's contract
+// (documented in the `# Safety` section) and it is only ever produced by
+// `JitCompiler` + invoked behind the `unsafe-jit` gate. Making the fn `unsafe`
+// would churn every internal caller for no added safety over the doc contract.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn execute_jit(
     code_ptr: *const u8,
     name: AtomIndex,
@@ -4850,6 +5405,7 @@ pub fn execute_jit(
     x_regs: &mut [Term],
     bif_table: &BifTable,
     fcalls: &mut i32,
+    reinterpret_on_deopt: bool,
 ) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
     // register file (`x_regs`), which already holds the args at `[0..arity]` and
@@ -4989,11 +5545,32 @@ pub fn execute_jit(
                     let _ = take_frame_exception(&mut frame);
                 }
             }
-            // The native run did NOT complete -- it re-ran in the interpreter.
+            // The native run did NOT complete -- it will re-run in the interpreter.
             // Signal the deopt backstop (the live hook counts these and demotes a
-            // persistently-deopting leaf to interpreter_only).
+            // persistently-deopting function to interpreter_only).
             LAST_RUN_DEOPTED.with(|d| d.set(true));
-            LeafJitOutcome::Ran(call_function(module, name, &saved_args, bif_table))
+            if reinterpret_on_deopt {
+                // CROSS-MODULE CALLER (P1/P2): the context-free `call_function`
+                // re-run seeds NO `module_table`, so a `CallExt` in the re-run
+                // would raise `undef`. Instead, RESTORE the original args into
+                // `x_regs[0..arity]` (the native run clobbered them) and return
+                // `NotCompiled`, so the interpreter's own `op_call`/`op_call_ext`
+                // fallback re-runs this function IN CONTEXT (with the live
+                // `module_table`) and the `CallExt` re-resolves the current callee
+                // -- OTP late-binding. Sound because the region is pure: the
+                // partial native run had no observable effect (the epoch guard
+                // deopts BEFORE the cross-module call; a Tier-2 spec-miss / raise
+                // deopts before its own effect). Do NOT charge `*fcalls`: the
+                // interpreter re-run charges its own reductions.
+                for (i, a) in saved_args.iter().enumerate() {
+                    x_regs[i] = a.clone();
+                }
+                LeafJitOutcome::NotCompiled
+            } else {
+                // Same-module leaf / region: re-run from the saved args in the
+                // context-free interpreter (sound -- self-contained, no CallExt).
+                LeafJitOutcome::Ran(call_function(module, name, &saved_args, bif_table))
+            }
         }
     };
 

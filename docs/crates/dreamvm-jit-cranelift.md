@@ -223,20 +223,84 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   valve) shipped. The raised-`S3_INLINE_BUDGET` half was measured FLAT across a
   64x sweep on a multi-hot-function rig (`multihot.escript`) -- keep 256.
 - **Same-module `CallOnly` (tail) -- LANDED (2026-07-04, S3e above).** An acyclic
-  same-module tail call stays in JIT as a native JIT->JIT tail call. Deferred:
-  `CallExt`/`CallExtOnly` (cross-module tail/non-tail); tail-call cycles (mutual
-  tail recursion needs the recursion-mode reduction-yield machinery extended to
-  tail loops -- a separate, larger feature).
+  same-module tail call stays in JIT as a native JIT->JIT tail call.
+- **Cross-module `CallExt`/`CallExtOnly` -- LANDED (2026-07-04, P1/P2 below).** A
+  pure-leaf head that makes a cross-module call native-lowers it (epoch-guarded,
+  hot-swap-correct). Still deferred: mixing a local same-module call with a
+  cross-module call in one head; tail-call cycles (mutual tail recursion needs the
+  recursion-mode reduction-yield machinery extended to tail loops).
 
-### Cross-module `CallExt`/`CallExtOnly` -- BLOCKED on a code-reload invalidation substrate (2026-07-04 investigation)
+### Cross-module `CallExt`/`CallExtOnly` -- NATIVE LOWERING LANDED (P1/P2, hot-swap-correct via the epoch guard)
 
-A cross-module `CallExt` currently deopts the whole region to the interpreter
+A cross-module `CallExt`/`CallExtOnly` from a HEAD that is otherwise a pure leaf
+now lowers to a native JIT->JIT call over the shared frame, GUARDED by the
+code-load epoch (P1) and resolving the callee's compiled `FuncId` from a view of
+the hook's cache (P2). What lands:
+
+- **P1 epoch guard (`emit_ext_epoch_guard`).** At each `CallExt` site the codegen
+  calls `shim_code_load_epoch` (a genuine Rust Acquire load of the global
+  `code_load_epoch`, opaque to Cranelift so it cannot be reordered across the
+  call) and compares to `epoch0`, the epoch snapshotted at compile time. If it
+  MOVED, the region DEOPTS; else it takes the native path. This closes the
+  CONCURRENT mid-flight reload window the whole-cache P0 clear cannot cover (P0
+  only fires at the next hook entry; a native caller already mid-region on another
+  thread would otherwise call the stale baked `FuncId`). Per-site (not
+  whole-function-entry) because the entry check would let a bump land between entry
+  and the call; per-site is where the `FuncId` is baked.
+- **P2 cross-module target view (`ExtView` / `plan_ext_caller`).** The hook builds
+  a `(module, func, arity) -> (FuncId, ext_callable)` view of its `JitCache` and
+  threads it into `compile_function_with_ext`. A `CallExt` whose target is present
+  + `ext_callable` native-lowers to that `FuncId` (same shared `JITModule`, reusing
+  the S3d ABI: `declare_func_in_func` + shared `frame_ptr`/`ctx_ptr`).
+- **`ext_callable` (P2 target admission).** A function is a safe cross-module
+  target iff non-recursive, makes no cross-module call itself, and its whole
+  transitive same-module tree is MODULE-AGNOSTIC (no native-record opcode -- those
+  shims read `ShimCtx.module`, which is the CALLER's module over the shared frame).
+  `region_module_agnostic` computes this at compile time; stored on
+  `CompiledFunction`.
+- **Deopt is a REINTERPRET for a cross-module caller (`has_ext_calls`).** The
+  epoch-guard deopt (and any Tier-2 spec-miss / raise) must re-run in the
+  interpreter WITH the process `module_table` so the `CallExt` re-resolves the
+  current callee (OTP late-binding); the context-free `call_function` re-run
+  cannot. So `execute_jit` restores the saved args and returns `NotCompiled`, and
+  the interpreter's own `op_call`/`op_call_ext` fallback re-runs the caller in
+  context. Sound because the region is pure (the guard deopts BEFORE the call).
+- **UAF guard (`JitCache::retire`).** A shared cache callee that the deopt backstop
+  would evict is instead RETIRED (kept alive in a graveyard) until the next epoch
+  clear, so a caller's baked reference to its literals never dangles.
+- **Late-binding retry (`ExtCallerDeferred` / `JIT_EXT_DEFER_LIMIT`).** If a callee
+  is not yet compiled when the caller first compiles, the caller DEFERS (stays
+  eligible, retries) instead of foreclosing as interpreter_only -- so it
+  native-lowers once the callee warms up.
+- **`declare_main` unique names.** JIT function names carry a monotonic suffix so a
+  RE-compile after a cache clear (every reload) does not collide
+  (`DuplicateDefinition`) in the persistent `JITModule` -- a pre-existing latent
+  bug that silently forced reloaded modules back to the interpreter; fixing it is
+  what lets the callee re-JIT after an autoload epoch-bump.
+
+Correctness is pinned by two tests: the isolated codegen guard test
+(`crates/dreamvm-jit-cranelift/tests/callext_epoch_guard.rs` -- native call
+returns the callee value, then an epoch bump makes the guard DEOPT, deterministic)
+and the two-module reload test (`crates/dreamvm/tests/jit_callext_reload.rs` --
+`a_caller` native-calls `b_target:val/0`, `code:load_binary` a new `b_target`, the
+next call returns the NEW value; asserts the native path actually activated via
+`ext_caller_lowerings()`; runs default + unsafe-jit).
+
+**Still on deopt (perf follow-ups, not correctness):** a head that MIXES a local
+same-module `Call`/`CallOnly` with a cross-module call (v1 admits a pure leaf +
+cross-module calls only); a callee not co-resident in the caller's per-thread hook
+cache at caller-compile time (multi-scheduler / warmup ordering makes activation
+opportunistic). Both keep the caller on the shipped deopt path -- correct, just
+not accelerated.
+
+The original blocking investigation is preserved below for the reasoning trail.
+
+A cross-module `CallExt` USED TO deopt the whole region to the interpreter
 (`unsupported_name` returns `Some("CallExt")` / `Some("CallExtOnly")`;
-`region_inlinable` rejects them). That is the ONLY correct behaviour today, and
-it must stay until the substrate below exists. **Lowering `CallExt` to a native
-JIT->JIT call is a MISCOMPILE without a hot-swap guard**, and the guard cannot be
-built from inside this crate. The investigation (a full trace of the reload path)
-found:
+`region_inlinable` rejects them). That was the ONLY correct behaviour until the
+substrate below existed. **Lowering `CallExt` to a native JIT->JIT call is a
+MISCOMPILE without a hot-swap guard.** The investigation (a full trace of the
+reload path) found:
 
 1. **No module generation/version the JIT can read at runtime.** `DreamModule`
    has no version field; the interpreter's cross-module resolution table
@@ -300,16 +364,19 @@ found:
   (`declare_func_in_func` + shared `frame_ptr`/`ctx_ptr`); the guard is the only
   new codegen.
 
-P0 has landed (the `code_load_epoch` substrate above, with the RED-on-main
-reload regression test), so cache staleness is closed for the same-module leaf
-and S7 cross-module-callee paths. `CallExt`/`CallExtOnly` LOWERING to a native
-JIT->JIT call MUST still stay on deopt until P1 (the per-`CallExt`-site epoch
-guard) and P2 (cross-module `FuncId` threading) are built -- a native caller
-bakes the callee `FuncId` into its machine code and needs the per-call guard,
-which the whole-cache-clear P0 does not provide. The reload hot-swap test lives
-in the `dreamvm` integration crate (`tests/jit_reload_invalidation.rs`): the JIT
-crate's constructed-IR / `call_function` harness has no `module_table`, so it
-cannot resolve a `CallExt` or drive a real `code:load_binary`.
+P0 landed first (the `code_load_epoch` substrate above, with the RED-on-main
+`tests/jit_reload_invalidation.rs`), closing cache staleness for the same-module
+leaf and S7 cross-module-callee paths. **P1 (the per-`CallExt`-site epoch guard)
+and P2 (the cross-module `FuncId` view) have now ALSO landed** -- see the
+"NATIVE LOWERING LANDED" section above; a native cross-module caller bakes the
+callee `FuncId` into its machine code and the per-site guard deopts on any code
+load, which the whole-cache-clear P0 alone does not provide for a mid-flight
+concurrent reload. The reload hot-swap tests live in the `dreamvm` integration
+crate (`tests/jit_reload_invalidation.rs` for the leaf path,
+`tests/jit_callext_reload.rs` for the cross-module caller): the JIT crate's
+constructed-IR / `call_function` harness has no `module_table`, so it cannot drive
+a real `code:load_binary` -- but it CAN drive the guard's deopt branch directly
+(`tests/callext_epoch_guard.rs`).
 
 ### Deferred: JIT reduction accounting (v0.7 -- correctness gap for backward-branch loops)
 

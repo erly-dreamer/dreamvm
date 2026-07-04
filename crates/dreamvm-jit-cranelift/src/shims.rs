@@ -211,6 +211,32 @@ mod shims_impl {
         0
     }
 
+    /// Read the global code-load epoch (Acquire) for the cross-module `CallExt`
+    /// hot-swap guard (P1).
+    ///
+    /// A native cross-module `CallExt` bakes the callee's Cranelift `FuncId` into
+    /// the caller's machine code at compile time. If a hot code reload lands
+    /// between compile and the call, that baked entry is STALE -- OTP guarantees
+    /// the next call runs the NEW code. The compiler snapshots
+    /// `dreamvm_interp::code_load_epoch()` (call it `epoch0`) at compile time and
+    /// emits, at each `CallExt` site, a call to THIS shim + a compare to `epoch0`:
+    /// if the epoch has moved, the region DEOPTS to the interpreter, which
+    /// re-resolves the callee through the live `module_table` (OTP late-binding);
+    /// otherwise it takes the native path. Returning through a shim (rather than an
+    /// inline Cranelift load) gives a genuine Rust Acquire load that Cranelift
+    /// cannot reorder across the opaque call, so the Acquire/Release pairing with
+    /// the reload's Release bump holds: observing the new epoch here means the new
+    /// module_table code is also visible. `frame`/`ctx`/args are unused.
+    pub extern "C" fn shim_code_load_epoch(
+        _frame: *mut JitFrame,
+        _ctx: u64,
+        _a0: u64,
+        _a1: u64,
+        _a2: u64,
+    ) -> u64 {
+        dreamvm_interp::code_load_epoch()
+    }
+
     /// Move X[src] -> X[dst].
     pub extern "C" fn shim_move_x_x(
         frame: *mut JitFrame,
@@ -1616,6 +1642,7 @@ mod shims_impl {
     pub use shim_allocate as shim_allocate_impl;
     pub use shim_bif1 as shim_bif1_impl;
     pub use shim_bif2 as shim_bif2_impl;
+    pub use shim_code_load_epoch as shim_code_load_epoch_impl;
     pub use shim_deallocate as shim_deallocate_impl;
     pub use shim_get_hd as shim_get_hd_impl;
     pub use shim_get_list as shim_get_list_impl;
@@ -1752,6 +1779,7 @@ mod shims_safe {
     safe_stub!(shim_select_val_impl);
     safe_stub!(shim_spill_frame_impl);
     safe_stub!(shim_store_int_impl);
+    safe_stub!(shim_code_load_epoch_impl);
 }
 
 // ---------------------------------------------------------------------------
@@ -1761,8 +1789,9 @@ mod shims_safe {
 #[cfg(feature = "unsafe-jit")]
 pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
-    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
-    shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
+    shim_code_load_epoch_impl as shim_code_load_epoch, shim_deallocate_impl as shim_deallocate,
+    shim_get_hd_impl as shim_get_hd, shim_get_list_impl as shim_get_list,
+    shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
@@ -1793,8 +1822,9 @@ pub use shims_impl::{
 #[cfg(not(feature = "unsafe-jit"))]
 pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
-    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
-    shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
+    shim_code_load_epoch_impl as shim_code_load_epoch, shim_deallocate_impl as shim_deallocate,
+    shim_get_hd_impl as shim_get_hd, shim_get_list_impl as shim_get_list,
+    shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
