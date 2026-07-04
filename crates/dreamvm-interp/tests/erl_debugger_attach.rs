@@ -1,0 +1,55 @@
+//! `erl_debugger` attach / breakpoint-hit / suspend / resume differential test
+//! (OTP 28+ process debugger, gaps #272-273).
+//!
+//! A debugger process registers itself, a worker hits a breakpoint (by calling
+//! `erts_internal:breakpoint/4` -- exactly what a compiler-instrumented
+//! executable line emits), the worker SUSPENDS in the pure-Erlang
+//! `breakpoint/4` resume-receive while the debugger is notified via
+//! `erts_internal:notify_breakpoint_hit/3`, and the debugger resumes it by
+//! firing the `Resume()` closure. The worker then completes.
+//!
+//! OTP 29.0.1 oracle (verified live, `erlc` + `erl +D -noshell`):
+//!   erl_debugger_attach_test:run/0 ->
+//!     {true, {erl_debugger_attach_test, target, 1}, 42, suspended, completed}
+//!
+//! The `+D` flag (debugger support) is required on OTP for
+//! `erl_debugger:register/1`; DREAM models the debugger as always available.
+
+use dreamvm_term::Term;
+use dreamvm_test_harness::Harness;
+
+const FIXTURE: &str = "erl_debugger_attach_test";
+
+fn atom(name: &str) -> Term {
+    Term::atom(erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap())
+}
+
+#[test]
+fn debugger_attach_hit_suspend_resume() {
+    let mut harness = Harness::new();
+    harness
+        .load_fixture(FIXTURE)
+        .expect("erl_debugger_attach_test fixture must load");
+
+    let result = harness
+        .run_scheduled(FIXTURE, "run", &[])
+        .result
+        .unwrap_or_else(|e| panic!("run/0 raised: {e}"));
+
+    // {true, {erl_debugger_attach_test, target, 1}, 42, suspended, completed}
+    let mfa = Term::tuple(vec![atom(FIXTURE), atom("target"), Term::int(1)]);
+    let expected = Term::tuple(vec![
+        atom("true"),
+        mfa,
+        Term::int(42),
+        atom("suspended"),
+        atom("completed"),
+    ]);
+
+    assert_eq!(
+        result, expected,
+        "debugger must observe the {{breakpoint, Pid, {{M,F,A}}, Line, Resume}} \
+         event, the worker must suspend until Resume() fires, then complete \
+         (differential vs OTP 29.0.1 +D)"
+    );
+}

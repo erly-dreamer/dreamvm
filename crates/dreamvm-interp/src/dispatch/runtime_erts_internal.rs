@@ -236,6 +236,59 @@ pub(crate) fn dispatch_erts_internal_bif(
             Some(result)
         }
 
+        // erts_internal:notify_breakpoint_hit(MFA, Line, ResumeAction) ->
+        //     ok | noproc | abort
+        //
+        // The NIF the pure-Erlang `erts_internal:breakpoint/4` body calls when a
+        // process hits a line breakpoint. It routes the debugger event to the
+        // registered debugger and tells the caller whether to suspend:
+        //
+        //   - caller IS the debugger        -> `abort` (never let the debugger
+        //     deadlock on its own breakpoint; `breakpoint/4` then runs on
+        //     without suspending)
+        //   - no debugger registered        -> `noproc` (same: run on)
+        //   - delivered to the debugger      -> `ok` (the caller then blocks in
+        //     `receive ResumeRef`, i.e. suspends until the debugger fires the
+        //     resume closure)
+        //
+        // Lives here rather than as a `#[bif]` because it must reach the process
+        // table to deliver `{debugger_event, Session, {breakpoint, Pid, MFA,
+        // Line, ResumeAction}}` into the debugger's mailbox and wake it.
+        //
+        // OTP source: `erts/emulator/beam/erl_debugger.c`
+        //   `erts_internal_notify_breakpoint_hit_3` + `erts_send_debugger_event`;
+        //   `erts/preloaded/src/erts_internal.erl` `breakpoint/4` (the caller).
+        ("notify_breakpoint_hit", 3) => {
+            match dreamvm_bif_erlang::debugger::registered() {
+                Some((debugger_pid, _)) if &debugger_pid == caller_pid => {
+                    // The debugger hit its own breakpoint: abort, do not suspend.
+                    Some(Ok(atom("abort")))
+                }
+                Some((debugger_pid, session)) => {
+                    let event = Term::tuple(vec![
+                        atom("breakpoint"),
+                        Term::pid(dreamvm_term::Pid::new(caller_pid.clone())),
+                        args[0].clone(), // {Module, Function, Arity}
+                        args[1].clone(), // Line
+                        args[2].clone(), // ResumeAction closure
+                    ]);
+                    let envelope = Term::tuple(vec![
+                        atom("debugger_event"),
+                        Term::int(session as i64),
+                        event,
+                    ]);
+                    if ctx.table.send(&debugger_pid, envelope) {
+                        ctx.wakeups.push(debugger_pid);
+                        Some(Ok(atom("ok")))
+                    } else {
+                        // Debugger vanished between lookup and delivery.
+                        Some(Ok(atom("noproc")))
+                    }
+                }
+                None => Some(Ok(atom("noproc"))),
+            }
+        }
+
         _ => None,
     }
 }

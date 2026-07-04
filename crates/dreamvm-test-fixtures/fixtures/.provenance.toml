@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-04T13:33:33Z"
-git_commit       = "5c974a4bdd9cea4d690ea5789e639a8f78460a7b"
+generated_at     = "2026-07-04T17:11:49Z"
+git_commit       = "5cb2db90d29f9d980890145c93814ec3dbcbc77a"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -68,6 +68,7 @@ dreamvm_rolling_sentinel = "74b9f531f9d1fb897aae5b672ac8f5b22fdbc6837136d7097659
 dreamvm_rolling_sentinel_v2 = "5a40321eb75976942bf7c0ade32c5975121928007ad56c9cfa8f7b56169f46c7"
 eep76_priority_msg_test = "3ffae50d359fcd0a69bdb467f421513f2cf9a0b873a2ae705f8c000fc9bf8d81"
 eprof_driver = "3ac54b311d65440551eea4a5e98649900d8baa222edd8da02a371bfceeb35e0e"
+erl_debugger_attach_test = "8b43d18f000146009386ea7d39c82fb8b5d2ecac6fc112892f7cd74dcaa5ce50"
 error_handler_flag = "227db90a67a6945796f537182b812f4f50bb363cdb356081014f0512e813ff3e"
 ets_basic_test = "a7e6b619ccad8dcfca5e10ce3403c85daec8ffb00f8e40787377966f2dfb0bc4"
 ets_foldl_deep_acc_test = "892992593f3fb20a56d6a1e200eb20e2c483f1f68fc217216cacdc785bbf45e2"

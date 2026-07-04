@@ -240,6 +240,10 @@ static COVER_COMPILED_BEAM: &[u8] = include_bytes!("../fixtures/cover_compiled.b
 /// Same module compiled with `+beam_debug_info` (`debug_line` opcode markers
 /// for the line-level debugger). Companion to cover_compiled; same generator.
 static DEBUG_LINE_COMPILED_BEAM: &[u8] = include_bytes!("../fixtures/debug_line_compiled.beam");
+/// `erl_debugger` attach / breakpoint-hit / suspend / resume differential
+/// fixture (OTP 28+ process debugger). Source: sources/erl_debugger_attach_test.erl.
+static ERL_DEBUGGER_ATTACH_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/erl_debugger_attach_test.beam");
 /// Cross-module native records (OTP 29). `xrec_defs` DEFINES + exports a
 /// record; `xrec_user` constructs / reads / serialises it via the external
 /// `#xrec_defs:vec{}` form. Sources: sources/xrec_defs.erl, sources/xrec_user.erl.
@@ -1786,6 +1790,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Coverage-instrumentation opcode fixtures (executable_line / debug_line).
         "cover_compiled" => COVER_COMPILED_BEAM,
         "debug_line_compiled" => DEBUG_LINE_COMPILED_BEAM,
+        "erl_debugger_attach_test" => ERL_DEBUGGER_ATTACH_TEST_BEAM,
         "xrec_defs" => XREC_DEFS_BEAM,
         "xrec_user" => XREC_USER_BEAM,
         // JIT Shape-1 recursion-unwind validation fixtures.
@@ -2355,6 +2360,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         // count). Access v2 bytes via fixture_bytes("dreamvm_rolling_sentinel_v2").
         "eep76_priority_msg_test",
         "eprof_driver",
+        "erl_debugger_attach_test",
         "error_handler_flag",
         "ets_basic_test",
         "ets_foldl_deep_acc_test",

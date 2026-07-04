@@ -16220,6 +16220,86 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Handle an `erts_internal:breakpoint/4` hit while a debugger is attached:
+    /// deliver the debugger event and park the calling process until resumed.
+    ///
+    /// Replicates the observable of OTP's pure-Erlang `erts_internal:breakpoint/4`
+    /// (`notify_breakpoint_hit` -> `receive ResumeRef`) which DREAM cannot run
+    /// natively (no `erts_internal.beam` execution + no native closures). Builds
+    /// a `Resume` marker closure carrying the caller's pid, delivers
+    /// `{debugger_event, Session, {breakpoint, Pid, {M,F,A}, Line, Resume}}` to
+    /// the registered debugger, sets the call's return value to `ok` (seen by
+    /// the caller on resume), and parks the caller with `DispatchStep::Wait`
+    /// resuming at the instruction after the call. Applying the `Resume` marker
+    /// (`dispatch_call_fun_term`) wakes the parked caller.
+    ///
+    /// Returns `None` (fall through to the ok-returning `#[bif]`, no suspend)
+    /// when no debugger is registered, when the caller IS the debugger (OTP's
+    /// `abort` self-breakpoint guard), or when the event cannot be delivered.
+    /// The caller has gated this on
+    /// [`dreamvm_bif_erlang::debugger::attached`] + a non-tail call site.
+    ///
+    /// OTP source: `erts/emulator/beam/erl_debugger.c`
+    /// `erts_internal_notify_breakpoint_hit_3` + `erts_send_debugger_event`;
+    /// `erts/preloaded/src/erts_internal.erl` `breakpoint/4`.
+    fn try_debugger_breakpoint_hit(&mut self) -> Option<Result<DispatchStep, InterpError>> {
+        let (debugger_pid, session) = dreamvm_bif_erlang::debugger::registered()?;
+        let worker = self.process.pid.inner().clone();
+        if worker == debugger_pid {
+            // The debugger hit its own breakpoint: OTP returns `abort` and the
+            // pure-Erlang body runs on without suspending. Fall through.
+            return None;
+        }
+
+        // Call args: x0 = Module, x1 = Function, x2 = Arity, x3 = Line.
+        let mfa = Term::tuple(vec![
+            self.process.x_regs[0].clone(),
+            self.process.x_regs[1].clone(),
+            self.process.x_regs[2].clone(),
+        ]);
+        let line = self.process.x_regs[3].clone();
+
+        let worker_pid_term = Term::pid(dreamvm_term::Pid::new(worker.clone()));
+        let resume = Term::fun(FunClosure {
+            module: bp_resume_marker_module(),
+            function: bp_resume_marker_func(),
+            arity: 0,
+            fun_label: u32::MAX,
+            env: vec![worker_pid_term.clone()],
+            index: 0,
+            old_uniq: 0,
+            new_uniq: None,
+            kind: dreamvm_term::FunKind::External,
+            creator: Some(dreamvm_term::Pid::new(worker.clone())),
+        });
+        let event = Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(b"breakpoint").expect("static atom")),
+            worker_pid_term,
+            mfa,
+            line,
+            resume,
+        ]);
+        let envelope = Term::tuple(vec![
+            Term::atom(erly_symbols::Atom::from_utf8(b"debugger_event").expect("static atom")),
+            Term::int(session as i64),
+            event,
+        ]);
+
+        let ctx = self.proc_ctx.as_mut()?;
+        if !ctx.table.send(&debugger_pid, envelope) {
+            // Debugger vanished between the gate and delivery: fall through.
+            return None;
+        }
+        ctx.wakeups.push(debugger_pid);
+
+        // breakpoint/4 returns `ok`; the caller reads x0 when it resumes.
+        self.process.x_regs[0] =
+            Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom"));
+        // Park: resume at the instruction after this (non-tail) call.
+        let resume_ip = self.process.ip + 1;
+        Some(Ok(DispatchStep::Wait { resume_ip }))
+    }
+
     /// Reroute a call into an interpreted module to
     /// `error_handler:breakpoint(Mod, Func, Args)` -- the OTP `int`/`debugger`
     /// interpret path.
@@ -16457,6 +16537,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.try_intercept_erts_debug_breakpoint(module_name, func_name, arity, is_tail)
         {
             return Handled(res);
+        }
+
+        // --- erl_debugger breakpoint/4 hit: native notify + suspend ---
+        // OTP's `erts_internal:breakpoint/4` is pure Erlang that notifies the
+        // debugger then blocks in `receive ResumeRef`. DREAM cannot run that
+        // body (erts_internal.beam is not executable + no native closures), so
+        // when a debugger is attached the hit is driven here: deliver the
+        // `{debugger_event, Session, {breakpoint, Pid, MFA, Line, Resume}}`
+        // event and PARK the caller until the debugger fires `Resume()`. Gated
+        // on a single relaxed atomic load so the no-debugger case is free. Only
+        // the non-tail call forms park; a tail-position call falls through to
+        // the ok-returning `#[bif]` (OTP inserts breakpoints at line starts,
+        // never in tail position). See `dreamvm_bif_erlang::debugger`.
+        if dreamvm_bif_erlang::debugger::attached()
+            && !is_tail
+            && module_name == "erts_internal"
+            && func_name == "breakpoint"
+            && arity == 4
+            && let Some(step) = self.try_debugger_breakpoint_hit()
+        {
+            return Handled(step);
         }
 
         // --- Ordered intercept chain (shared with the direct CallExt path) ---
@@ -20995,6 +21096,36 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let exc = dreamvm_error::Exception::badarity_no_interner(fun_term, args_list);
             return Err(InterpError::Exception(exc));
         }
+        // erl_debugger breakpoint-resume marker: a synthetic 0-arity closure
+        // minted at a breakpoint hit (see `try_debugger_breakpoint_hit`)
+        // carrying the parked worker's pid in env[0]. The debugger applies it as
+        // `Resume()`; that wakes the worker, which parked in `DispatchStep::Wait`
+        // at the breakpoint call. DREAM cannot build OTP's real
+        // `fun() -> Me ! ResumeRef end` closure natively (no native-closure
+        // substrate), so this marker fun is the additive equivalent -- the only
+        // observable a debugger relies on is that calling `Resume()` resumes the
+        // process. Returns `ok` (OTP's `ResumeAction` returns `ok`).
+        if closure.arity == 0
+            && closure.module.atom().as_str() == "erl_debugger"
+            && closure.function.atom().as_str() == BP_RESUME_MARKER
+        {
+            if let Some(worker) = closure.env.first().and_then(|t| match t.view() {
+                ReprView::Pid(p) => Some(p.inner().clone()),
+                _ => None,
+            }) && let Some(ctx) = self.proc_ctx.as_mut()
+            {
+                ctx.wakeups.push(worker);
+            }
+            self.process.x_regs[0] =
+                Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom"));
+            return match dealloc {
+                None => {
+                    self.process.ip += 1;
+                    Ok(DispatchStep::Continue)
+                }
+                Some(_) => self.tail_return_step(),
+            };
+        }
         // Sentinel fun_label = u32::MAX means external fun (from make_fun/3:
         // `fun M:F/A`). Dispatch via BIF table first (BEAM-faithful
         // precedence, Phase 0 task #71) so a `fun lists:member/2` resolves
@@ -23477,6 +23608,35 @@ fn breakpoint_func_atom_index() -> dreamvm_term::AtomIndex {
     static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
     IDX.get_or_init(|| {
         let atom = erly_symbols::Atom::from_utf8(b"breakpoint").expect("static atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
+    })
+    .clone()
+}
+
+/// The synthetic function name of the `erl_debugger` breakpoint-resume marker
+/// closure. A `FunClosure { module: "erl_debugger", function: this, arity: 0,
+/// env: [WorkerPid] }` is minted at a breakpoint hit and handed to the debugger
+/// as the `Resume` fun; applying it (`dispatch_call_fun_term`) wakes the parked
+/// worker. The `$` prefix keeps it out of any real module's function namespace.
+const BP_RESUME_MARKER: &str = "$erl_debugger_bp_resume";
+
+/// AtomIndex for the resume-marker's synthetic module (`erl_debugger`).
+fn bp_resume_marker_module() -> dreamvm_term::AtomIndex {
+    use std::sync::OnceLock;
+    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let atom = erly_symbols::Atom::from_utf8(b"erl_debugger").expect("static atom");
+        dreamvm_term::AtomIndex::pack(atom, 0, 0)
+    })
+    .clone()
+}
+
+/// AtomIndex for the resume-marker's synthetic function name.
+fn bp_resume_marker_func() -> dreamvm_term::AtomIndex {
+    use std::sync::OnceLock;
+    static IDX: OnceLock<dreamvm_term::AtomIndex> = OnceLock::new();
+    IDX.get_or_init(|| {
+        let atom = erly_symbols::Atom::from_utf8(BP_RESUME_MARKER.as_bytes()).expect("static atom");
         dreamvm_term::AtomIndex::pack(atom, 0, 0)
     })
     .clone()
