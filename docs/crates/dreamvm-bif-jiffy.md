@@ -19,12 +19,23 @@ shapes below), matching the inner reason terms jiffy's wrapper raises -- never a
 
 ## Scope
 
-### BIF list (v0.3)
+### BIF list
 
 - `jiffy:encode/1` -- encode an Erlang term to a JSON binary (`cost = 10`).
   Returns a `Binary` containing UTF-8 JSON bytes.
-- `jiffy:decode/1` -- decode a JSON binary to an Erlang term (`cost = 10`).
-  Input must be a `Binary` containing valid UTF-8 JSON. Returns an Erlang term.
+- `jiffy:encode/2` -- as `encode/1`, under an option proplist (`cost = 10`):
+  `uescape`, `pretty`, `force_utf8`, `use_nil`, `escape_forward_slashes`,
+  `{bytes_per_red, N}`, `{bytes_per_iter, N}`. Unknown option -> `error:badarg`.
+- `jiffy:decode/1` -- decode a JSON `iolist() | binary()` to an Erlang term
+  (`cost = 10`). A JSON object decodes to the EJSON tuple `{[{K, V}, ...]}` by
+  default (document order + duplicate keys preserved), matching jiffy.
+- `jiffy:decode/2` -- as `decode/1`, under an option proplist (`cost = 10`):
+  `return_maps`, `use_nil`, `{null_term, T}`, `return_trailer`, `dedupe_keys`,
+  `copy_strings`, `{bytes_per_red, N}`, `{bytes_per_iter, N}`. Unknown option ->
+  `error:badarg`.
+
+The arity-2 option semantics and every divergence below are verified against
+the pinned jiffy 2.0.1 NIF (built from source and driven via escript).
 
 ### Term-JSON mapping
 
@@ -41,29 +52,22 @@ shapes below), matching the inner reason terms jiffy's wrapper raises -- never a
 | `[]` (nil)                      | JSON array `[]`                   |
 | `map` (Binary or Atom keys)     | JSON object                       |
 
-Note on atom -> JSON string asymmetry: `decode/1` of a JSON string always
-returns `Binary`, never `Atom`. Round-trips that include atoms will get Binary
-back for the key. For example, `#{foo => 1}` encodes to `{"foo":1}` and
-decodes to `#{<<"foo">> => 1}`. The *key type* (`Binary`, not `Atom`) matches
-jiffy's default (no `atom_keys` option). The *container type* does not: real
-jiffy decodes a JSON object to the EJSON tuple `{[{K,V}]}` by default, while
-DREAM decodes to an Erlang map. That container divergence is documented in the
-known-divergences list below and is deferred with the option matrix (jiffy's
-`return_maps` option produces a map; DREAM's map default anticipates it).
+Note on atom -> JSON string asymmetry: decoding a JSON string always returns
+`Binary`, never `Atom`. Round-trips that include atom keys get Binary back. For
+example, `#{foo => 1}` encodes to `{"foo":1}` and decodes (with `return_maps`)
+to `#{<<"foo">> => 1}`. The key type (`Binary`, not `Atom`) matches jiffy's
+default (jiffy 2.0.1 has no atom-keys option). The container type matches too:
+by default a JSON object decodes to the EJSON tuple `{[{K, V}, ...]}` (as
+jiffy), and `return_maps` produces a map.
 
-### Deferred from v0.3 scope
+### Landed: the arity-2 option matrix + EJSON surface (v0.7)
 
-- **`jiffy:encode/2` and `jiffy:decode/2` (option-bearing variants).** jiffy's option
-  matrix is large: `encode/2` accepts `[pretty, force_utf8, use_nil, ...]`; `decode/2`
-  accepts `[return_maps, dedupe_keys, ...]`. The v0.3 acceptance demonstration does not
-  require any of these options. Engineering reason: adding option parsing before the option
-  matrix is fully specced invites half-baked option handling that needs a rewrite when the
-  full set lands. Options land in a follow-up sub-chunk once the v0.3 NIF-compat layer is
-  more settled.
-
-- **Proplist `[{K, V}, ...]` -> JSON object encoding.** Proplist detection requires
-  inspecting each list element as a 2-tuple; it adds complexity and the v0.3 headline
-  does not require it. Deferred to a follow-up sub-chunk.
+`jiffy:encode/2` and `jiffy:decode/2` and the full EJSON surface landed as the
+v0.7 jiffy gap-closure. The implementation walks the term directly for encode
+(a bespoke writer in `encode.rs`) and parses into an order/duplicate-preserving
+AST for decode (`decode.rs`), so it reproduces jiffy's EJSON object form,
+lenient encode, and byte-exact `pretty` / `uescape` / `escape_forward_slashes`
+output. See the divergence closures below.
 
 - **JSON integers beyond i64 range (bignum).** RESOLVED at v0.4 P2
   (post-mortem #C cross-ref). Out-of-i64-range integer JSON tokens now decode to
@@ -85,24 +89,36 @@ davisp/jiffy `c_src/encoder.c` and `c_src/decoder.c`):
 
 | Failure                                   | DREAM reason term                |
 |-------------------------------------------|----------------------------------|
-| encode non-UTF-8 binary (value or key)    | `{invalid_string, Bin}`          |
-| encode non-string-like map key            | `{invalid_object_member_key, Key}` |
-| encode tuple / fun / pid / ref / port / resource / bignum / improper-list tail / NaN / Inf | `{invalid_ejson, Term}` |
-| decode non-binary argument                | `invalid_argument`               |
-| decode malformed or non-UTF-8 JSON        | `{Position, invalid_json}`       |
+| encode non-UTF-8 binary (value or key), no `force_utf8` | `{invalid_string, Bin}` |
+| encode EJSON object member not a tuple    | `{invalid_object_member, Item}`  |
+| encode EJSON object member wrong arity     | `{invalid_object_member_arity, Item}` |
+| encode non-stringifiable object key       | `{invalid_object_member_key, Key}` |
+| encode arbitrary tuple / fun / pid / ref / port / resource | `{invalid_ejson, Term}` |
+| decode non-iodata argument                | `function_clause`                |
+| decode unrecognised option                | `badarg`                         |
+| decode big-double overflow (`1e400`)      | `{range, Bin}`                   |
+| decode empty / truncated input            | `{Position, truncated_json}`     |
+| decode trailing data (no `return_trailer`) | `{Position, invalid_trailing_data}` |
+| decode other malformed JSON               | `{Position, invalid_json}`       |
 
-Position note: DREAM is `serde_json`-backed, so the decode `Position` integer is
-serde_json's column, not jiffy's exact byte offset. The reason atom and the
-`{Position, invalid_json}` shape are the stable contract a `try/catch` matches
-on; the position value is best-effort and the oracle pins only the shape.
+Bignums, integer/float object keys, and improper lists are handled leniently on
+encode (decimal digits, stringified keys, truncation) -- matching jiffy -- not
+raised.
 
-- **Non-UTF-8 binaries.** jiffy can force-encode non-UTF-8 bytes with `force_utf8`; that
-  option is deferred with the option matrix above. Without it, a non-UTF-8 binary raises
-  `error:{invalid_string, Bin}` (see the error-reasons table above).
+Residual best-effort notes: DREAM is `serde_json`-backed, so the decode
+`Position` is serde's column (equals jiffy's byte offset for single-line ASCII),
+and DREAM cannot reproduce jiffy's full malformed-JSON atom taxonomy
+(`invalid_literal` / `invalid_string` / `invalid_number`) -- it determines
+`truncated_json` and `invalid_trailing_data` and otherwise reports
+`invalid_json`. The `{Position, Atom}` shape is the stable `try/catch` contract.
 
-- **Improper and cyclic lists.** BEAM terms can be improper (non-Nil tail) or cyclic (via
-  `ets` or driver tricks). An improper list raises `error:{invalid_ejson, Tail}`. Cyclic
-  terms are not detectable without a visited-set; out of scope.
+- **Non-UTF-8 binaries.** Without `force_utf8` a non-UTF-8 binary raises
+  `error:{invalid_string, Bin}`; with `force_utf8` the broken bytes are repaired
+  via lossy U+FFFD replacement (`String::from_utf8_lossy`).
+
+- **Improper and cyclic lists.** An improper list is truncated at the improper
+  tail on encode (jiffy behaviour). Cyclic terms are not detectable without a
+  visited-set; out of scope.
 
 ## Out of scope
 
@@ -119,12 +135,17 @@ on; the position value is best-effort and the oracle pins only the shape.
 ## Test strategy
 
 - **Unit tests** (in `src/lib.rs`): mapping-rule tests (integer, float, true/false/null,
-  atom-as-string, binary-as-string, list, nil, map encode/decode) for both encode and
-  decode; round-trip tests for symmetric cases; BigInt decode-boundary tests. Error-path
-  tests assert the structured reason term (`{invalid_string, _}`,
-  `{invalid_object_member_key, _}`, `{invalid_ejson, _}`, `{Pos, invalid_json}`,
-  `invalid_argument`) -- not merely that an error was raised -- so a regression back to
-  `badarg` or a wrong reason atom is caught. Non-ASCII / Unicode tests added in the
+  atom-as-string, binary-as-string, list, nil, EJSON object encode/decode) for both encode
+  and decode; round-trip tests for symmetric cases; BigInt decode-boundary tests; and the
+  full arity-2 option matrix (`return_maps`, `use_nil` / `{null_term, T}`, `return_trailer`,
+  `dedupe_keys`, `copy_strings`, `pretty`, `uescape`, `force_utf8`,
+  `escape_forward_slashes`, `{bytes_per_*, N}`, unknown-option `badarg`) with every
+  expected value oracle-verified against jiffy 2.0.1. Error-path tests assert the
+  structured reason term (`{invalid_string, _}`, `{invalid_object_member_key, _}`,
+  `{invalid_object_member[_arity], _}`, `{invalid_ejson, _}`, `function_clause`,
+  `{Pos, truncated_json}`, `{Pos, invalid_trailing_data}`, `{range, _}`) -- not merely
+  that an error was raised -- so a regression back to `badarg` or a wrong reason atom is
+  caught. Non-ASCII / Unicode tests added in the
   jiffy+OTP-json coverage pass: `decode_non_ascii_utf8_string`,
   `decode_unicode_escape_sequence`, `decode_emoji_utf8`, `encode_non_ascii_binary_as_string`,
   `round_trip_non_ascii_binary` -- these pin that serde_json passes UTF-8 bytes through
@@ -141,39 +162,30 @@ on; the position value is best-effort and the oracle pins only the shape.
   for decode expected-value entries where the binary contains non-ASCII bytes.
 - **Oracle spot-check**: `gen-jiffy-oracle` xtask in `crates/xtask/src/oracle/jiffy.rs`
   builds jiffy from source (git clone + cc, depth-1 from davisp/jiffy) and spot-checks
-  the encode/decode entries that DREAM implements correctly. The xtask also cross-checks
-  four of the documented divergences against live jiffy (object-decode shape incl.
-  the empty-object case, non-binary-arg class, integer-key stringify, improper-list
-  truncate) to confirm jiffy still behaves as documented. The remaining divergences
-  (encode EJSON tuple, iolist input, parse-error atoms, BigInt iodata, `{json, _}`
-  splice) are documented but not yet spot-checked. Skips gracefully when git or cc
-  is unavailable.
-- **Known divergences from real jiffy.** This list is the durable record for the
-  jiffy option-matrix / EJSON-surface sub-chunk (which is `grow`-scoped for v0.6,
-  per the roadmap). Every divergence below is *loud* -- DREAM raises a structured
-  error or returns an additive shape; none is a silent wrong answer. They are
-  deferred together because piecemeal option/EJSON handling ahead of the full
-  matrix invites a rewrite (see the Deferred-from-scope note above):
-  1. JSON object decode: real jiffy -> `{[{K,V}]}` (EJSON); DREAM -> Erlang map
-     (DREAM's map default anticipates jiffy's `return_maps` option).
-  2. JSON object / proplist encode: real jiffy accepts the EJSON tuple
-     `{[{K,V}]}`; DREAM accepts only maps and raises `{invalid_ejson, _}` for the
-     tuple form (the symmetric counterpart of #1; proplist-encode is deferred).
-  3. Non-binary decode arg: real jiffy -> `error:function_clause`; DREAM ->
-     `error:invalid_argument`.
-  4. Decode input type: real jiffy accepts `iolist() | binary()` (normalised via
-     `iolist_to_binary/1`); DREAM accepts only `Binary`.
-  5. Parse-error atoms: real jiffy distinguishes `invalid_literal`,
-     `invalid_string`, and `{range, Value}` (huge exponents); DREAM collapses all
-     malformed-JSON faults to `{Pos, invalid_json}`.
-  6. Integer/float map key encode: real jiffy stringifies the key; DREAM raises
-     `{invalid_object_member_key, Key}`.
-  7. Improper list encode: real jiffy truncates at the improper tail; DREAM raises
-     `{invalid_ejson, Tail}`.
-  8. BigInt encode: real jiffy -> `[<<"N">>]` (decimal iodata); DREAM raises
-     `{invalid_ejson, BigInt}`.
-  9. Pre-encoded `{json, IoData}` splice: real jiffy splices the bytes through;
-     DREAM raises `{invalid_ejson, _}` (no option surface yet).
+  the encode/decode entries. Skips gracefully when git or cc is unavailable.
+- **Closed divergences (v0.7 arity-2 landing).** The v0.7 gap-closure implemented
+  the arity-2 option matrix and the EJSON surface, closing the divergences that
+  were previously documented here. All are verified against the pinned jiffy
+  2.0.1 NIF (built from source, driven via escript):
+  1. JSON object decode -> `{[{K, V}, ...]}` (EJSON, document order + duplicate
+     keys) by default; `return_maps` produces a map. CLOSED.
+  2. EJSON object encode: `{[{K, V}, ...]}` (and `{[]}` -> `{}`) accepted. CLOSED.
+  3. Non-iodata decode arg -> `error:function_clause`. CLOSED.
+  4. Decode input accepts `iolist() | binary()` (via `iolist_to_binary/1`). CLOSED.
+  6. Integer / float object keys stringify on encode. CLOSED.
+  7. Improper list encode truncates at the improper tail. CLOSED.
+  8. Bignum encode -> decimal digits. CLOSED.
+  9. Pre-encoded `{json, IoData}` splice -> bytes spliced verbatim. CLOSED.
+- **Residual divergences (best-effort, documented).**
+  5. Malformed-JSON atom taxonomy: DREAM (serde_json-backed) determines
+     `truncated_json` (EOF) and `invalid_trailing_data`, and otherwise reports
+     `invalid_json`; it does not reproduce jiffy's `invalid_literal` /
+     `invalid_string` / `invalid_number` split, which would require replacing
+     serde's parser. The `{Pos, Atom}` shape matches; position and the `{range,
+     Bin}` source bytes are best-effort (serde normalises, e.g. `1e+400`).
+  10. Float formatting goes through serde_json (ryu); jiffy's own ryu differs on
+     some values (`1.0e10` vs `10000000000.0`, `-0.0` vs `0.0`). Both are valid
+     JSON for the same number.
 - All oracle entries are verified in `tests/oracle.rs`.
 
 ## Performance budget
@@ -201,7 +213,10 @@ Sans-io. Pure function calls; no I/O, no async, no `tokio`. Per ADR 0002.
 - `dreamvm-error` (workspace dep). `Exception`.
 - `dreamvm-bif-macro` (workspace dep). `#[bif]` attribute.
 - `dreamvm-bif-traits` (workspace dep). `SchedulingPolicy`, `BifProcess`.
-- `serde_json` (workspace dep). JSON encode/decode backend.
+- `serde_json` (workspace dep). JSON parser (`arbitrary_precision` for exact
+  bignum tokens). Encode uses a bespoke term-walking writer, not `serde_json`.
+- `serde` (workspace dep). The order/duplicate-preserving decode AST (`JVal`)
+  implements `serde::de::Deserialize` by hand.
 
 Does not depend on `dreamvm-interp`; the dependency flows the other way. Layer 6;
 same-layer DAGs are allowed (per ADR 0001).
