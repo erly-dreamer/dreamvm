@@ -168,6 +168,11 @@ fn memsup_get_system_memory_data_proplist_invariants() {
     }
 }
 
+/// The BARE BifTable-dispatch path (no process table) yields
+/// `Worst = undefined` -- the direct-dispatch fallback. On the real interp
+/// path the scheduler's process table is available and the `Worst` element is
+/// the `{WorstPid, Bytes}` tuple from the live worst-process scan (covered by
+/// the daemon-path fixture test in `crates/dreamvm/tests/`).
 #[test]
 fn memsup_get_memory_data_triple_invariants() {
     let table = BifTable::new();
@@ -178,7 +183,7 @@ fn memsup_get_memory_data_triple_invariants() {
             let alloc = as_int(&elems[1]);
             match elems[2].view() {
                 ReprView::Atom(a) => assert_eq!(a.atom().as_str(), "undefined"),
-                o => panic!("Worst must be `undefined`, got {o:?}"),
+                o => panic!("bare-path Worst must be `undefined`, got {o:?}"),
             }
             if cfg!(target_os = "linux") {
                 assert!(total > 0, "Total must be positive");

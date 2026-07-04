@@ -57,6 +57,7 @@ pub use disksup::{
     usage_from_statvfs,
 };
 pub use dispatch::{BIF_REGISTRY, BifEntry, BifFn, BifTable, OS_MON_MODULES};
+pub use nif::memsup_memory_data_tuple;
 pub use proc::{
     CpuStat, LoadAvg, MemInfo, parse_loadavg, parse_meminfo, parse_proc_stat, read_loadavg,
     read_meminfo, read_proc_stat, sunify,

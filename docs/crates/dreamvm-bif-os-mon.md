@@ -116,10 +116,17 @@ Landed (O-2..O-5):
   sizes in bytes (kB * 1024; `memsup.c::send` uses `pagesize = 1024`).
 - `memsup:get_memory_data/0` -> `{Total, Allocated, Worst}` where
   `Total = MemTotal*1024`, `Allocated = (MemTotal - MemAvailable)*1024`
-  (or `- MemFree` fallback; `memsup.c::get_basic_mem`), and `Worst =
-  undefined` (DREAM serves the `memsup_system_only` shape -- the
-  largest-process scan is not wired; the dashboard memory page does not
-  use `Worst`).
+  (or `- MemFree` fallback; `memsup.c::get_basic_mem`). `Worst` is the
+  `{WorstPid, Bytes}` pair for the live process holding the most memory,
+  matching OTP's `memsup.erl::get_worst_memory_user/0` ->
+  `process_info(Pid, memory)`. That scan needs the scheduler's process
+  table, which a layer-6 `#[bif]` body cannot reach, so it runs in the
+  interp intercept (`try_intercept_os_mon`): it walks the process table
+  via `Process::memory_bytes` (the same approximation
+  `process_info(Pid, memory)` uses) and hands the worst tuple to this
+  crate's `memsup_memory_data_tuple` shape builder. The bare BIF-table
+  path (no process table -- unit tests / non-daemon callers) yields
+  `Worst = undefined`.
 - `memsup:get_os_wordsize/0` -> `64` on x86_64/aarch64
   (`memsup.erl::get_os_wordsize_with_uname/0`).
 - `memsup:get_check_interval/0` -> `60_000` (the `memory_check_interval
@@ -246,12 +253,6 @@ anti-pattern). Two tiers:
 
 ## Known deviations from OTP
 
-- **`memsup:get_memory_data/0` `Worst` is always `undefined`.** OTP
-  scans all processes for the largest by `process_info(Pid, memory)`
-  unless `memsup_system_only=true`. DREAM serves the system-only shape;
-  the LiveDashboard / PromEx memory path uses `Total`/`Allocated`, not
-  `Worst`. Wiring the process scan is a deferred refinement, not a
-  dashboard blocker.
 - **`cpu_sup:util` previous-sample state is globally keyed, not
   per-caller.** OTP's `cpu_sup` keeps the previous `/proc/stat`
   snapshot per calling pid (an `erlang:monitor`'d table). A `#[bif]`

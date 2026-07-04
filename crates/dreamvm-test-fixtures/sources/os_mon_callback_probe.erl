@@ -93,15 +93,19 @@ run() ->
     %% public surface; they go through the SAME dispatch intercept and must
     %% return OTP-faithful shapes (verified against the live OTP 29.0.1 oracle).
 
-    %% memsup:get_memory_data/0 -> {Total, Allocated, Worst}. DREAM serves the
-    %% `memsup_system_only` shape, so Worst is the atom `undefined` (a
-    %% documented, tested deviation: the largest-process scan needs the process
-    %% table, which a layer-6 #[bif] body cannot reach -- see the crate's
-    %% "Known deviations"). OTP under the default config returns {Pid, Bytes}.
-    %% We pin DREAM's contract loudly here so it can never regress silently.
-    {MemTotal, MemAlloc, undefined} = memsup:get_memory_data(),
+    %% memsup:get_memory_data/0 -> {Total, Allocated, {WorstPid, Bytes}}. On the
+    %% real interp path DREAM runs the scheduler's process-table scan for the
+    %% largest-memory process (matching OTP's memsup.erl get_worst_memory_user/0
+    %% -> process_info(Pid, memory)), so Worst is the {Pid, Bytes} pair -- the
+    %% same shape OTP's default config returns. (The bare BifTable-dispatch path,
+    %% which has no process table, still yields the atom `undefined`; that
+    %% fallback is pinned by the os_mon_dispatch unit test.) Exact WorstPid/Bytes
+    %% are nondeterministic, so we pin SHAPE + invariant ranges.
+    {MemTotal, MemAlloc, {WorstPid, WorstBytes}} = memsup:get_memory_data(),
     true = (is_integer(MemTotal) andalso MemTotal > 0),
     true = (is_integer(MemAlloc) andalso MemAlloc >= 0 andalso MemAlloc =< MemTotal),
+    true = is_pid(WorstPid),
+    true = (is_integer(WorstBytes) andalso WorstBytes >= 0),
 
     %% memsup:get_os_wordsize/0 -> 32 | 64 (64 on this host).
     Wordsize = memsup:get_os_wordsize(),

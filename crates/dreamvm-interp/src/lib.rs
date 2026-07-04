@@ -13441,6 +13441,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .map(|i| self.process.x_regs[i].clone())
             .collect();
         trace_call_ext_intercept(is_tail, module_name, func_name, dest_arity);
+
+        // `memsup:get_memory_data/0`'s `Worst` element is the live process
+        // holding the most memory (`{WorstPid, Bytes}`) -- a process-table scan
+        // the bare BIF cannot perform. When we have a process table (the daemon
+        // path), run the scan here and hand the worst tuple to the os_mon
+        // backend, which owns the `{Total, Alloc, Worst}` shape. Without a table
+        // (direct-dispatch tests) fall through: the bare BIF yields `undefined`.
+        // OTP source: `memsup.erl::get_worst_memory_user/0`.
+        if module_name == "memsup"
+            && func_name == "get_memory_data"
+            && dest_arity == 0
+            && let Some(worst) = self.memsup_worst_process_term()
+        {
+            let result = dreamvm_bif_os_mon::memsup_memory_data_tuple(worst);
+            return Some(self.finish_intercept_value(result, is_tail));
+        }
+
         Some(match bif_table.dispatch(bif_ref, &args) {
             NativeOutcome::Return(v) => self.finish_intercept_value(v, is_tail),
             NativeOutcome::Trap(_) => {
@@ -13451,6 +13468,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             NativeOutcome::Except(exc) => Err(InterpError::Exception(exc)),
         })
+    }
+
+    /// The `{WorstPid, Bytes}` tuple for `memsup:get_memory_data/0` -- the live
+    /// process holding the most memory across the scheduler's process table, per
+    /// `memsup.erl::get_worst_memory_user/0`. `None` when no process table is
+    /// reachable (off the daemon path) or the table is empty. Memory per process
+    /// uses the same `Process::memory_bytes` approximation as
+    /// `process_info(Pid, memory)`.
+    fn memsup_worst_process_term(&self) -> Option<Term> {
+        let ctx = self.proc_ctx.as_ref()?;
+        let pids: Vec<_> = ctx.table.iter_pids().collect();
+        let mut worst: Option<(erly_symbols::Pid, usize)> = None;
+        for pid in pids {
+            if let Some(proc) = ctx.table.get(&pid) {
+                let mem = proc.memory_bytes();
+                if worst.as_ref().is_none_or(|(_, m)| mem > *m) {
+                    worst = Some((pid, mem));
+                }
+            }
+        }
+        let (pid, mem) = worst?;
+        Some(Term::tuple(vec![
+            Term::from(dreamvm_term::Pid::new(pid)),
+            Term::int(mem as i64),
+        ]))
     }
 
     fn try_intercept_file(

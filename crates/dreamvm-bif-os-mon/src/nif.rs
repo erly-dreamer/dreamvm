@@ -202,18 +202,12 @@ pub fn bif_memsup_get_system_memory_data_0() -> Result<Term, Exception> {
     Ok(list_of(pairs))
 }
 
-/// `memsup:get_memory_data() -> {Total, Allocated, Worst}`
+/// The `{Total, Allocated}` byte pair from `/proc/meminfo`
 /// (`memsup.c::get_basic_mem`): `Total = MemTotal*1024`,
 /// `Allocated = (MemTotal - MemAvailable)*1024` (or `- MemFree` fallback).
-/// `Worst` is `undefined` here -- DREAM serves the `memsup_system_only` shape;
-/// the largest-process scan is not wired (see the scope doc's known deviation).
-/// On a read failure returns `{0, 0, undefined}`.
-#[dreamvm_bif_macro::bif(module = "memsup", name = "get_memory_data", arity = 0, cost = 10)]
-pub fn bif_memsup_get_memory_data_0() -> Result<Term, Exception> {
-    let undefined = atom("undefined");
-    let Some(mi) = read_meminfo_opt() else {
-        return Ok(Term::tuple(vec![Term::int(0), Term::int(0), undefined]));
-    };
+/// `None` when `/proc/meminfo` cannot be read.
+fn memory_total_alloc_bytes() -> Option<(i64, i64)> {
+    let mi = read_meminfo_opt()?;
     let total_kb = mi.total.unwrap_or(0);
     // get_basic_mem: used = total - available, falling back to total - free.
     let used_kb = match (mi.available, mi.free) {
@@ -221,11 +215,37 @@ pub fn bif_memsup_get_memory_data_0() -> Result<Term, Exception> {
         (None, Some(free)) => total_kb.saturating_sub(free),
         (None, None) => 0,
     };
-    Ok(Term::tuple(vec![
-        Term::int(kb_to_bytes(total_kb)),
-        Term::int(kb_to_bytes(used_kb)),
-        undefined,
-    ]))
+    Some((kb_to_bytes(total_kb), kb_to_bytes(used_kb)))
+}
+
+/// Build the `memsup:get_memory_data/0` result `{Total, Allocated, Worst}` with
+/// a caller-supplied `Worst` element (`memsup.c::get_basic_mem` totals; the
+/// `Worst` scan lives outside this crate -- see [`bif_memsup_get_memory_data_0`]
+/// and the interp intercept). On a `/proc` read failure returns
+/// `{0, 0, undefined}` regardless of `worst`.
+///
+/// OTP's `Worst` is `{WorstPid, Bytes}` -- the live process holding the most
+/// memory -- unless `memsup_system_only=true`, when it is the atom `undefined`.
+/// DREAM has no `memsup_system_only` config path; the interp supplies the real
+/// worst process from the scheduler's process table.
+pub fn memsup_memory_data_tuple(worst: Term) -> Term {
+    match memory_total_alloc_bytes() {
+        Some((total, alloc)) => Term::tuple(vec![Term::int(total), Term::int(alloc), worst]),
+        None => Term::tuple(vec![Term::int(0), Term::int(0), atom("undefined")]),
+    }
+}
+
+/// `memsup:get_memory_data() -> {Total, Allocated, Worst}`.
+///
+/// The bare BIF-table entry point yields `Worst = undefined`: it has no access
+/// to the scheduler's process table, so it cannot run the largest-process scan.
+/// On the real execution path the interp's `try_intercept_os_mon` runs the scan
+/// and calls [`memsup_memory_data_tuple`] with the `{WorstPid, Bytes}` tuple;
+/// this bare form is the fallback for the direct-dispatch path (unit tests /
+/// non-daemon callers).
+#[dreamvm_bif_macro::bif(module = "memsup", name = "get_memory_data", arity = 0, cost = 10)]
+pub fn bif_memsup_get_memory_data_0() -> Result<Term, Exception> {
+    Ok(memsup_memory_data_tuple(atom("undefined")))
 }
 
 /// `memsup:get_os_wordsize() -> 32 | 64`

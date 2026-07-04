@@ -2051,6 +2051,22 @@ pub struct CodePin {
 }
 
 impl Process {
+    /// Approximate total bytes this process holds -- the heap arenas plus the
+    /// message queue -- matching `process_info(Pid, memory)`
+    /// (`erl_bif_info.c` `ERTS_PI_IX_MEMORY` -> `erts_process_memory`).
+    ///
+    /// DREAM's approximation: `(young_limit + old_limit)` heap words plus the
+    /// message-queue length, each at the OTP 64-bit slot size (8 bytes). The
+    /// value is opaque observability metadata (`process_info`, `observer_cli`,
+    /// `memsup:get_memory_data/0`'s worst-process scan); no caller uses it as a
+    /// hard control-flow signal. Single source of truth for the two consumers.
+    pub fn memory_bytes(&self) -> usize {
+        const WORD_BYTES: usize = 8;
+        let heap_bytes = (self.heap.young_limit() + self.heap.old_limit()) * WORD_BYTES;
+        let mailbox_bytes = self.inbox.message_len() * WORD_BYTES;
+        heap_bytes + mailbox_bytes
+    }
+
     /// Whether this process is eligible for cross-table migration
     /// (multi-scheduler M1, the victim's grant predicate).
     ///

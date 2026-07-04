@@ -5205,17 +5205,12 @@ fn bif_process_info(
         //
         // DREAM approximation: `(young_limit + old_limit) * 8` bytes for
         // the heap arenas, plus mailbox message count * estimated word size.
-        // Each Term in DREAM is a Rust enum; we use 8 bytes as the
-        // word size (the OTP slot size on 64-bit).  The value is opaque
-        // metadata for observer_cli / crash reports; no caller uses it as
-        // a hard control-flow signal.
+        // Centralised in `Process::memory_bytes` so this and
+        // `memsup:get_memory_data/0`'s worst-process scan share one formula.
         //
         // OTP source: `erl_bif_info.c` `ERTS_PI_IX_MEMORY` calls
         // `erts_process_memory(rp, 0)`.
-        const WORD_BYTES: usize = 8;
-        let heap_bytes = (proc.heap.young_limit() + proc.heap.old_limit()) * WORD_BYTES;
-        let mailbox_bytes = proc.inbox.message_len() * WORD_BYTES;
-        let total_bytes = (heap_bytes + mailbox_bytes) as i64;
+        let total_bytes = proc.memory_bytes() as i64;
         Ok(Term::tuple(vec![key, Term::int(total_bytes)]))
     } else if is_atom_named(&key, "garbage_collection") {
         // OTP: `{garbage_collection, [{max_heap_size, Z}, {min_bin_vheap_size, Y},
