@@ -450,6 +450,44 @@ pub(crate) struct SocketInner {
     /// (`erts/emulator/drivers/common/inet_drv.c`: `recv_oct`, `recv_cnt`,
     /// `recv_max`, `send_oct`, `send_cnt`, `send_max`).
     pub(crate) stats: Arc<SocketStats>,
+    /// Remaining active-mode framing budget for the reader task: how many more
+    /// packets it may frame-and-deliver before it must hold the rest of the
+    /// stream *raw* in `recv_buf`.
+    ///
+    /// `-1` == unlimited (`{active, true}`); `0` == passive/exhausted (buffer
+    /// raw, deliver nothing); `N > 0` == `N` packets left (`{active, once}` == 1,
+    /// `{active, N}` == N). Set on every arm (from the [`ActiveMode`]) by
+    /// `setopts`/`connect`; decremented by [`drain_active_frames`] per delivered
+    /// packet.
+    ///
+    /// # Why the reader must be budget-aware (OTP parity)
+    ///
+    /// OTP's inet driver frames *lazily* at delivery: `{active, once}` frames
+    /// exactly one packet, delivers it, reverts to passive, and holds the
+    /// remaining bytes RAW in its accumulation buffer -- so a later
+    /// `setopts({packet, _} | {mode, _})` re-frames that remainder under the
+    /// *then-current* options (`inet_drv.c` `tcp_deliver`). DREAM's reader
+    /// instead frames eagerly on read; without this budget it would greedily
+    /// extract *every* complete frame the read buffer happens to contain and
+    /// queue them pre-framed, so a mid-stream option change could never re-frame
+    /// them. That mis-frames the ssh handshake: the client coalesces its version
+    /// line and its first (binary) KEXINIT into one TCP segment; the server reads
+    /// the version line under `{packet, line}` list mode, and the KEXINIT bytes
+    /// -- which contain a `\n` -- were being chopped into a bogus list "line"
+    /// instead of being held raw and re-framed as a binary packet after the
+    /// `setopts({packet,0},{mode,binary})` that follows the version exchange
+    /// (`ssh_connection_handler.erl:660`). Budget-gating holds that remainder raw.
+    pub(crate) active_budget: Arc<std::sync::atomic::AtomicI64>,
+    /// Poked by an active-mode arm (`setopts`/`connect`) so the reader re-drains
+    /// the raw remainder already sitting in `recv_buf` under the *current* packet
+    /// / mode options, without waiting for fresh socket bytes.
+    ///
+    /// Required because, after `{active, once}` holds a remainder raw and the
+    /// owner re-arms with changed options, no new bytes may arrive (the ssh
+    /// server has the client's KEXINIT buffered and the client is now waiting on
+    /// the server) -- so the re-frame must be triggered proactively. The reader
+    /// races this against its `read()` in the same `select!` as `shutdown`.
+    pub(crate) rearm: Arc<tokio::sync::Notify>,
 }
 
 /// Per-socket byte / packet counters backing `inet:getstat/1,2`.
@@ -841,6 +879,10 @@ impl SocketState {
                 // Default '\n', mirroring SoftOpts::default().line_delimiter.
                 line_delimiter: Arc::new(std::sync::atomic::AtomicU8::new(b'\n')),
                 stats: Arc::new(SocketStats::default()),
+                // Passive until the first active arm sets the budget from the
+                // requested ActiveMode.
+                active_budget: Arc::new(std::sync::atomic::AtomicI64::new(0)),
+                rearm: Arc::new(tokio::sync::Notify::new()),
             },
             owner: std::sync::Mutex::new(owner),
             delivery_id: std::sync::Mutex::new(None),
@@ -1060,6 +1102,32 @@ impl SocketState {
 /// OTP analogue: the inet driver's `tcp_inet_input` read callback that, in
 /// active mode, posts `{tcp, S, Data}` / `{tcp_closed, S}` to the owner
 /// (`erts/emulator/drivers/common/inet_drv.c`).
+/// Translate an [`ActiveMode`] into the reader's framing-budget sentinel:
+/// `Passive` -> `0` (buffer raw), `Once` -> `1`, `Multi(n)` -> `n`, `True` ->
+/// `-1` (unlimited). See [`SocketInner::active_budget`].
+pub(crate) fn active_budget_for(mode: dreamvm_resources::socket_delivery::ActiveMode) -> i64 {
+    use dreamvm_resources::socket_delivery::ActiveMode;
+    match mode {
+        ActiveMode::Passive => 0,
+        ActiveMode::Once => 1,
+        ActiveMode::Multi(n) => i64::from(n),
+        ActiveMode::True => -1,
+    }
+}
+
+impl SocketInner {
+    /// Set the reader's framing budget from `mode` and poke the reader to
+    /// re-frame any raw remainder already buffered in `recv_buf` under the
+    /// now-current packet/mode options. Called on every active-mode arm
+    /// (`setopts`/`connect`). See [`SocketInner::active_budget`] and
+    /// [`SocketInner::rearm`].
+    pub(crate) fn arm_budget(&self, mode: dreamvm_resources::socket_delivery::ActiveMode) {
+        self.active_budget
+            .store(active_budget_for(mode), std::sync::atomic::Ordering::SeqCst);
+        self.rearm.notify_one();
+    }
+}
+
 pub fn spawn_socket_reader(
     inner: SocketInner,
     tx: std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
@@ -1081,13 +1149,30 @@ pub fn spawn_socket_reader(
             }
         };
 
+        let rearm = Arc::clone(&inner.rearm);
         let mut buf = vec![0u8; 4096];
         loop {
-            // Race one read against the shutdown notify. Neither branch holds
-            // a mutex: the read half is owned directly by this task.
+            // Race one read against the shutdown notify and the re-arm poke.
+            // Neither branch holds a mutex: the read half is owned directly by
+            // this task. A re-arm (an owner `setopts({active, _})` that may also
+            // have changed the packet/mode options) re-drains the raw remainder
+            // already in `recv_buf` under the now-current options without waiting
+            // for fresh bytes -- essential for the ssh handshake, where the
+            // client's KEXINIT is already buffered and no new bytes arrive until
+            // the server responds.
             let read_result = tokio::select! {
                 biased;
                 _ = shutdown.notified() => break,
+                _ = rearm.notified() => {
+                    let outcome = drain_active_frames(&inner, &[], &tx);
+                    if !outcome.alive {
+                        break; // receiver dropped: socket deregistered.
+                    }
+                    if outcome.delivered {
+                        waker.wake();
+                    }
+                    continue;
+                }
                 r = read_half.read(&mut buf) => r,
             };
             match read_result {
@@ -1129,8 +1214,10 @@ pub fn spawn_socket_reader(
                     // does, so the active-mode message payload is byte-identical
                     // to the passive result. The current packet mode is read
                     // live (a mid-stream `setopts({packet, _})` takes effect on
-                    // the next frame).
-                    if !drain_active_frames(&inner, &buf[..n], &tx) {
+                    // the next frame), and framing stops at the active-mode
+                    // budget so any remainder is held raw for a later re-frame.
+                    let outcome = drain_active_frames(&inner, &buf[..n], &tx);
+                    if !outcome.alive {
                         break; // receiver dropped: socket deregistered.
                     }
                     // Wake a parked scheduler so it drains the freshly-framed
@@ -1141,8 +1228,11 @@ pub fn spawn_socket_reader(
                     // a buffered read landing on the reactor thread while the
                     // scheduler is parked idle (`park_for_io`) waits out the
                     // bounded re-poll, stalling timing-sensitive `{active, once}`
-                    // protocols (ssh handshakes).
-                    waker.wake();
+                    // protocols (ssh handshakes). Skip the wake when the budget
+                    // was exhausted and nothing was delivered (bytes held raw).
+                    if outcome.delivered {
+                        waker.wake();
+                    }
                 }
                 Err(e) => {
                     let reason = io_error_reason(&e);
@@ -1156,19 +1246,30 @@ pub fn spawn_socket_reader(
     });
 }
 
-/// Frame `new_bytes` (just read by the active-mode reader) under the socket's
-/// *current* packet mode and push one [`SocketMessage`] per complete frame.
-///
-/// Returns `false` if a `tx.send` failed (the delivery channel was dropped,
-/// i.e. the socket was deregistered), telling the reader loop to exit; `true`
-/// otherwise.
+/// The result of one [`drain_active_frames`] pass.
+struct DrainOutcome {
+    /// `false` once a `tx.send` failed (the delivery channel was dropped, i.e.
+    /// the socket was deregistered): the reader loop must exit.
+    alive: bool,
+    /// `true` if at least one message was pushed to the channel this pass, so the
+    /// reader should wake a parked scheduler. `false` when the pass only buffered
+    /// bytes raw (budget exhausted) -- no wake needed.
+    delivered: bool,
+}
+
+/// Frame the socket's buffered stream (any `recv_buf` remainder plus
+/// `new_bytes`) under its *current* packet / mode options, pushing one
+/// [`SocketMessage`] per complete frame -- but only up to the current
+/// active-mode framing budget ([`SocketInner::active_budget`]). Any bytes past
+/// the budget stay RAW in `recv_buf` for a later re-frame under whatever options
+/// are then current.
 ///
 /// The framing mirrors the passive `recv` path exactly:
 ///
-/// - **raw** (`{packet, 0 | raw}`): the bytes pass through as a single
-///   `Data(bytes)` -- byte-identical to the pre-framing reader (and to a raw
-///   passive `recv(S, 0)`). The shared `recv_buf` is bypassed for raw so a
-///   never-framed socket pays nothing.
+/// - **raw** (`{packet, 0 | raw}`): the buffered bytes pass through as a single
+///   `Data(bytes)` -- byte-identical to a raw passive `recv(S, 0)`. Routes
+///   through `recv_buf` so a remainder held raw by a *prior* framing mode (e.g.
+///   ssh's `{packet, line}` version exchange) is flushed on the switch to raw.
 /// - **length / line** (`1`/`2`/`4`/`line`/`sunrm`/`tpkt`/`asn1`/`cdr`/`fcgi`):
 ///   accumulate into the shared `recv_buf` and emit each complete frame as a
 ///   `Framed { payload: <<bin>>, http: false }` -- `message_term` wraps it as
@@ -1178,9 +1279,15 @@ pub fn spawn_socket_reader(
 ///   emit `Framed { payload: <tuple>, http: true }` -- delivered as
 ///   `{http, S, <tuple>}` (OTP `http_request_inetdrv`, `inet_drv.c:2925`).
 ///
-/// The leftover bytes (partial trailing frame) stay in `recv_buf`, so the next
-/// read continues the same frame -- and a switch to/from passive `recv` sees the
-/// identical buffer (both paths share `SocketInner::recv_buf`).
+/// # Budget gating (OTP parity)
+///
+/// OTP's inet driver frames lazily: `{active, once}` delivers exactly one packet
+/// then holds the rest RAW; a later `setopts` re-frames the remainder under the
+/// then-current options (`tcp_deliver`, `inet_drv.c`). This reader frames
+/// eagerly on read, so it must stop at the budget to avoid pre-framing bytes
+/// that a subsequent option change should have re-framed -- the ssh handshake
+/// depends on it (see [`SocketInner::active_budget`]). A budget of `0` (passive
+/// / exhausted) buffers `new_bytes` raw and delivers nothing.
 ///
 /// OTP: `tcp_deliver` frames each complete packet out of the driver's
 /// accumulation buffer in active mode exactly as the passive path does
@@ -1189,8 +1296,9 @@ fn drain_active_frames(
     inner: &SocketInner,
     new_bytes: &[u8],
     tx: &std::sync::mpsc::Sender<dreamvm_resources::socket_delivery::SocketMessage>,
-) -> bool {
+) -> DrainOutcome {
     use dreamvm_resources::socket_delivery::SocketMessage;
+    use std::sync::atomic::Ordering;
 
     let packet = inner
         .packet_mode
@@ -1203,67 +1311,105 @@ fn drain_active_frames(
     // OTP `ssh` reads its `{packet, line}` hello banner this way and matches
     // `"SSH-" ++ _` (`ssh_connection_handler.erl:1154`). Read live so a
     // mid-stream `setopts({mode, _})` takes effect on the next frame.
-    let binary_mode = inner.binary_mode.load(std::sync::atomic::Ordering::Relaxed);
+    let binary_mode = inner.binary_mode.load(Ordering::Relaxed);
     // `{header, N}` splits the leading N bytes of a binary-mode payload into a
     // list prefix (a no-op in list mode and when N == 0). Read live so a
     // mid-stream `setopts({header, _})` takes effect on the next frame.
-    let header = inner.header.load(std::sync::atomic::Ordering::Relaxed);
+    let header = inner.header.load(Ordering::Relaxed);
 
-    // Raw / unframed: deliver the bytes as-is, one message (the historical
-    // reader behaviour). Bypass recv_buf so a raw socket carries no leftover. In
-    // list mode wrap the bytes as a charlist payload; in binary mode honour
-    // `{header, N}` (a plain binary when N == 0).
+    // Current active-mode framing budget: -1 unlimited, 0 passive (hold raw),
+    // N>0 = N packets left. Read once per pass.
+    let budget = inner.active_budget.load(Ordering::SeqCst);
+    let unlimited = budget < 0;
+
+    // The reader owns the read half exclusively in active mode, so no passive
+    // `recv` (the only other `recv_buf` user) runs concurrently; `try_lock`
+    // therefore always succeeds. It returns immediately (no `.await`), and we
+    // hold the guard only across synchronous `Vec` work, so the reactor thread
+    // never blocks.
+    let mut leftover = match inner.recv_buf.try_lock() {
+        Ok(g) => g,
+        Err(_) => {
+            // Unreachable in practice (reader-exclusive in active mode). Never
+            // block the reactor: if we hold delivery budget, ship the raw bytes
+            // so data is not lost; otherwise drop into the caller as no-op.
+            if budget == 0 {
+                return DrainOutcome {
+                    alive: true,
+                    delivered: false,
+                };
+            }
+            return DrainOutcome {
+                alive: tx.send(SocketMessage::Data(new_bytes.to_vec())).is_ok(),
+                delivered: true,
+            };
+        }
+    };
+    leftover.extend_from_slice(new_bytes);
+
+    // Passive / exhausted: hold everything raw for a later re-frame (OTP buffers
+    // raw in the driver while the socket is passive).
+    if budget == 0 {
+        return DrainOutcome {
+            alive: true,
+            delivered: false,
+        };
+    }
+
+    // Frames left to deliver this pass; `i64::MAX` stands in for unlimited.
+    let mut remaining: i64 = if unlimited { i64::MAX } else { budget };
+    let mut delivered = false;
+    let mut alive = true;
+
+    // Raw / unframed: deliver the whole buffered remainder as one message and
+    // spend one credit. `recv_buf` is normally empty for a raw socket, so this
+    // is byte-identical to the historical `Data(new_bytes)` shape; when a prior
+    // framing mode left a raw remainder, this flushes it under the new options.
     let Some(mode) = frame_mode else {
+        let data: Vec<u8> = std::mem::take(&mut leftover);
+        if data.is_empty() {
+            // A re-arm with nothing buffered: nothing to deliver.
+            return DrainOutcome {
+                alive: true,
+                delivered: false,
+            };
+        }
         let msg = if binary_mode {
             if header == 0 {
-                // Plain binary: keep the historical `Data` shape (byte-identical
-                // to a raw passive `recv`); `message_term` wraps it as `<<bin>>`.
-                SocketMessage::Data(new_bytes.to_vec())
+                SocketMessage::Data(data)
             } else {
-                // `{header, N}` splits the leading N bytes into a list prefix; the
-                // payload term is built here and delivered via `Framed`.
                 SocketMessage::Framed {
-                    payload: binary_payload_with_header(new_bytes, header),
+                    payload: binary_payload_with_header(&data, header),
                     http: false,
                 }
             }
         } else {
             SocketMessage::Framed {
-                payload: bytes_to_charlist(new_bytes),
+                payload: bytes_to_charlist(&data),
                 http: false,
             }
         };
-        return tx.send(msg).is_ok();
-    };
-
-    // Framed: accumulate into the shared leftover buffer, then emit every
-    // complete frame. In active mode the reader owns the read half exclusively,
-    // so no passive `recv` (the only other `recv_buf` user) runs concurrently;
-    // `try_lock` therefore always succeeds. It returns immediately (no `.await`),
-    // and we hold the guard only across synchronous `Vec` work, so the reactor
-    // thread never blocks.
-    let mut leftover = match inner.recv_buf.try_lock() {
-        Ok(g) => g,
-        Err(_) => {
-            // Should not happen (reader-exclusive in active mode), but never
-            // block the reactor: fall back to delivering the raw bytes so data
-            // is not lost. This path is unreachable in practice.
-            return tx.send(SocketMessage::Data(new_bytes.to_vec())).is_ok();
+        alive = tx.send(msg).is_ok();
+        if !unlimited {
+            inner.active_budget.store(budget - 1, Ordering::SeqCst);
         }
+        return DrainOutcome {
+            alive,
+            delivered: true,
+        };
     };
-    leftover.extend_from_slice(new_bytes);
 
     // Read the current line delimiter live (a mid-stream setopts may have
     // changed it). HTTP always uses '\n'; line-mode uses the socket's delimiter.
-    let line_delim = inner
-        .line_delimiter
-        .load(std::sync::atomic::Ordering::Relaxed);
+    let line_delim = inner.line_delimiter.load(Ordering::Relaxed);
 
     match mode {
         FrameMode::Http { binary } => {
             use crate::http_parser::{HttpState, parse_line};
-            use std::sync::atomic::Ordering;
-            while let Some(line) = try_extract_line(&mut leftover, b'\n') {
+            while remaining > 0 {
+                let Some(line) = try_extract_line(&mut leftover, b'\n') else {
+                    break;
+                };
                 let state = match inner.http_state.load(Ordering::Relaxed) {
                     0 => HttpState::StartLine,
                     _ => HttpState::Header,
@@ -1284,13 +1430,18 @@ fn drain_active_frames(
                     })
                     .is_err()
                 {
-                    return false;
+                    alive = false;
+                    break;
                 }
+                delivered = true;
+                remaining -= 1;
             }
-            true
         }
         other => {
-            while let Some(frame) = try_extract_frame(&mut leftover, &other, line_delim) {
+            while remaining > 0 {
+                let Some(frame) = try_extract_frame(&mut leftover, &other, line_delim) else {
+                    break;
+                };
                 let payload = if binary_mode {
                     binary_payload_with_header(&frame, header)
                 } else {
@@ -1303,12 +1454,23 @@ fn drain_active_frames(
                     })
                     .is_err()
                 {
-                    return false;
+                    alive = false;
+                    break;
                 }
+                delivered = true;
+                remaining -= 1;
             }
-            true
         }
     }
+
+    // Persist the spent budget so the next read/re-arm resumes from here. The
+    // un-extracted bytes stay in `leftover` (held raw), to be re-framed under
+    // whatever options are current at the next pass. `unlimited` never stores.
+    if !unlimited {
+        inner.active_budget.store(remaining, Ordering::SeqCst);
+    }
+
+    DrainOutcome { alive, delivered }
 }
 
 /// Build an Erlang string term (proper list of byte integers) from raw bytes,
@@ -2216,6 +2378,9 @@ mod tests {
         // fan-out waker -- exactly the `inet:setopts({active, once})` wiring.
         let state = SocketState::new(server, None);
         let inner = state.clone_inner();
+        // Seed the {active, once} framing budget the real arm path sets, so the
+        // reader delivers (rather than holding raw) the first packet.
+        inner.arm_budget(dreamvm_resources::socket_delivery::ActiveMode::Once);
         let (tx, _rx) = std::sync::mpsc::channel();
         let handle = tokio::runtime::Handle::current();
         spawn_socket_reader(inner, tx, registry.waker(), &handle);

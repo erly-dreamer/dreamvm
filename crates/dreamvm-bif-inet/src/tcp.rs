@@ -670,6 +670,7 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
     if let Some(id) = existing_id {
         if let Some(owner) = owner {
             socket_delivery::arm(id, mode, owner, None);
+            inner.arm_budget(mode);
             return true;
         }
         return false;
@@ -683,6 +684,8 @@ pub fn arm_pending_connect_active(socket_term: &Term) -> bool {
     let (tx, rx) = std::sync::mpsc::channel();
     let id = socket_delivery::register(owner.clone(), socket_term.clone(), SocketKind::Tcp);
     socket_delivery::arm(id, mode, owner, Some(rx));
+    // Seed the reader's framing budget before it starts reading.
+    inner.arm_budget(mode);
     spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
     let _ = res.with_value(|ss| ss.set_delivery_id(id));
     true
@@ -3386,6 +3389,10 @@ fn apply_active_mode(
     if let Some(id) = existing_id {
         if let Some(owner) = owner {
             socket_delivery::arm(id, mode, owner, None);
+            // Set the reader's framing budget and poke it to re-frame any raw
+            // remainder held from the previous mode under the now-current
+            // packet/mode options (the ssh version-exchange -> KEXINIT switch).
+            inner.arm_budget(mode);
         }
         return Ok(());
     }
@@ -3397,6 +3404,8 @@ fn apply_active_mode(
             let (tx, rx) = std::sync::mpsc::channel();
             let id = socket_delivery::register(owner.clone(), socket_term.clone(), kind);
             socket_delivery::arm(id, mode, owner, Some(rx));
+            // Seed the reader's framing budget before it starts reading.
+            inner.arm_budget(mode);
             spawn_socket_reader(inner, tx, socket_delivery::waker(), &handle);
             res.with_value(|ss| ss.set_delivery_id(id))
                 .map_err(|_| badarg())?;
