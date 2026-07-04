@@ -729,3 +729,195 @@ fn two_node_mnesia_add_table_copy_set_master_partition_matching_otp() {
     drop(lab);
     let _ = std::fs::remove_dir_all(&scratch);
 }
+
+// A fifth/sixth node pair for the multi-node fragmented-table probe (distinct
+// names + its own embedded EPMD so it never collides with the pairs above).
+const N5: &str = "mfdn1@127.0.0.1";
+const N6: &str = "mfdn2@127.0.0.1";
+
+/// Multi-node `mnesia_frag`: a fragmented table whose `node_pool` spans BOTH
+/// nodes, so its physical fragments distribute across the live 2-node DREAM
+/// cluster -- and a frag read/write from EITHER node routes to the fragment
+/// wherever it physically lives.
+///
+/// This is the distributed complement to the single-node `dream_mnesia_frag_diff`
+/// battery: single-node frag proves the key -> fragment hashing + cross-fragment
+/// access on one VM; this proves the SAME frag runtime spreads its fragments
+/// across a real node_pool and routes cross-node. `mnesia_frag` runs as real OTP
+/// stdlib bytecode; the multi-node distribution rides entirely on DREAM's dist /
+/// `add_table_copy` / replicated-ETS substrate (the same substrate
+/// `two_node_mnesia_replicates_matching_otp` exercises), never a DREAM
+/// reimplementation of mnesia.
+///
+/// # What this proves (when green)
+///
+/// * `create_table` with `{frag_properties, [{n_fragments, 4}, {node_pool,
+///   [N5, N6]}, {n_ram_copies, 1}]}` distributes the 4 fragments across the two
+///   nodes: `frag_dist` reports BOTH nodes hold copies (`frag_node_count == 2`)
+///   and the distribution is balanced (`frag_counts == [2, 2]`).
+/// * A frag read from the PEER node reaches every fragment wherever it lives
+///   (`frag_sum` from N6 == 2100 -- the sum of the 20 values written on N5).
+/// * The key -> fragment hash placement holds from EITHER node even though the
+///   fragment tables live on different nodes (`frag_placement` == `{match, _}`
+///   from both N5 and N6; the `dirty_read` reaches the remote fragment copy).
+/// * A frag write from the peer routes cross-node into the correct fragment
+///   (`frag_write_one(99, 990)` on N6, then `frag_read_one(99)` on N5 == `{ok, 990}`).
+///
+/// # Oracle
+///
+/// Recorded from the identical `mnesia_dist_driver` frag sequence run on two real
+/// OTP 29.0.1 `peer` nodes (`frag_node_count -> 2`, `frag_counts -> [2, 2]`,
+/// cross-node `frag_sum -> 2100`, `frag_placement -> {match, _}`, cross-node
+/// `frag_read_one(99) -> {ok, 990}`). The assertions are node-name-PORTABLE
+/// (counts + cross-node scalars, not embedded node atoms), so they encode the
+/// documented `node_pool` distribution semantics rather than an incidental
+/// name-to-fragment mapping.
+///
+/// Self-skips green like the other two when the toolchain / binary is absent or
+/// the cluster never forms in a sandboxed-loopback environment.
+#[test]
+#[ignore = "2-node cluster daemon-spawn; flakes under parallel cargo load; run via `cargo test -- --ignored` or `just acceptance`"]
+fn two_node_mnesia_frag_distributes_matching_otp() {
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/mnesia_dist/mnesia_dist_driver.erl");
+    let scratch = std::env::temp_dir().join(format!("mnesia-dist-frag-{}", std::process::id()));
+    let ebin = scratch.join("ebin");
+    let schema_base = scratch.join("schema");
+    std::fs::create_dir_all(&schema_base).expect("create schema base");
+
+    let Some(driver_ebin) = cluster_lab::compile_fixture(&src, &ebin) else {
+        return;
+    };
+
+    let base_str = schema_base.to_string_lossy().to_string();
+    let spec = |name: &str| {
+        NodeSpec::dream(name)
+            .extra_ebins([driver_ebin.clone()])
+            .env("MNESIA_DIST_BASE", base_str.clone())
+    };
+
+    // Plain auto-EPMD for both (the first daemon binds the shared ephemeral
+    // EPMD, the second registers against it) -- the same shape as
+    // `two_node_mnesia_replicates_matching_otp`. No embedded-EPMD pinning is
+    // needed here because this probe never kill9s a node (no partition), so the
+    // name registry never has to survive an owner going down.
+    let Some(lab) = ClusterLab::boot(&[spec(N5), spec(N6)]) else {
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    };
+
+    let (n5_up, n6_up) = await_both_up(&lab, N5, N6, Duration::from_secs(120));
+    if !n5_up && !n6_up {
+        eprintln!(
+            "SKIP mnesia_dist (frag): neither daemon answered `cluster ping` \
+             (cluster did not form -- likely a sandboxed-loopback environment)."
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        return;
+    }
+    assert!(n5_up, "n5 must answer `cluster ping` with pong");
+    assert!(n6_up, "n6 must answer `cluster ping` with pong");
+    assert!(
+        await_mesh(&lab, N5, N6, Duration::from_secs(60)),
+        "the dist mesh must form (each daemon's erlang:nodes() lists the other) \
+         before driving mnesia"
+    );
+
+    // --- form the mnesia cluster ----------------------------------------------
+
+    assert!(
+        drive(&lab, N5, "start", &[]).contains("ok"),
+        "mnesia:start n5"
+    );
+    assert!(
+        drive(&lab, N6, "start", &[]).contains("ok"),
+        "mnesia:start n6"
+    );
+    let join = drive(&lab, N5, "join", &[N6]);
+    assert!(
+        join.contains("ok") && join.contains(N6),
+        "change_config(extra_db_nodes, [N6]) -- OTP: {{ok, ['{N6}']}}. got {join:?}"
+    );
+
+    // --- fragmented table, node_pool over both nodes --------------------------
+
+    // OTP: create_table with frag_properties {n_fragments,4},{node_pool,[N5,N6]},
+    // {n_ram_copies,1} -> {atomic, ok} -> "ok".
+    let mk = drive(&lab, N5, "make_frag", &[N5, N6]);
+    assert!(
+        mk.contains("ok") && !mk.contains("aborted"),
+        "make_frag(N5, N6) fragmented table over node_pool [N5, N6] -- OTP: ok. got {mk:?}"
+    );
+
+    // Distribution: BOTH nodes hold fragment copies, balanced 2-per-node. The
+    // driver folds the `frag_dist` {Node, Count} list into a clean atom so the
+    // harness matches an atom (not a Debug-rendered integer), same convention as
+    // the `ok` / `ram_copies` matches above. OTP: balanced_across_2.
+    let dist = drive(&lab, N5, "frag_distribution", &[]);
+    assert!(
+        dist.contains("balanced_across_2"),
+        "the 4 fragments must spread evenly across BOTH nodes in the node_pool \
+         (frag_dist: 2 nodes, 2 fragments each) -- OTP: balanced_across_2. got {dist:?}"
+    );
+
+    // --- cross-node frag access -----------------------------------------------
+
+    // Write 1..20 through the frag router on N5 (routes each key to its
+    // fragment, wherever that fragment physically lives). OTP: ok.
+    assert!(
+        drive(&lab, N5, "frag_write", &[]).contains("ok"),
+        "frag_write 1..20 through the router on n5"
+    );
+
+    // A frag read FROM THE PEER reaches every fragment. The transactional frag
+    // write above committed synchronously to each fragment's replica, so the
+    // cross-node read is single-shot (no async_dirty race). OTP: frag_sum -> 2100.
+    let sum = drive(&lab, N6, "frag_sum", &[]);
+    assert!(
+        sum.contains("2100"),
+        "a cross-node frag read from n6 must reach every fragment (sum of 20 \
+         values written on n5) -- OTP: 2100. got {sum:?}"
+    );
+
+    // Hash placement holds from BOTH nodes: the key -> fragment hash is
+    // node-independent bytecode, and the dirty_read reaches the remote fragment
+    // copy. OTP: {match, _} from n5 AND n6.
+    let p_n5 = drive(&lab, N5, "frag_placement", &["7"]);
+    assert!(
+        p_n5.contains("match") && !p_n5.contains("mismatch"),
+        "key 7 must physically sit in its hash-predicted fragment, read from n5 -- \
+         OTP: {{match, 3}}. got {p_n5:?}"
+    );
+    let p_n6 = drive(&lab, N6, "frag_placement", &["7"]);
+    assert!(
+        p_n6.contains("match") && !p_n6.contains("mismatch"),
+        "key 7 placement must hold from the PEER node too (dirty_read reaches the \
+         remote fragment copy) -- OTP: {{match, 3}}. got {p_n6:?}"
+    );
+
+    // A frag WRITE from the peer routes cross-node into the correct fragment.
+    // Write 99 on N6, read it back on N5. OTP: write -> ok, read -> {ok, 990}.
+    assert!(
+        drive(&lab, N6, "frag_write_one", &["99", "990"]).contains("ok"),
+        "frag_write_one(99, 990) through the router on n6"
+    );
+    let r99 = drive(&lab, N5, "frag_read_one", &["99"]);
+    assert!(
+        r99.contains("ok") && r99.contains("990"),
+        "a frag write on n6 must be readable through the router on n5 -- \
+         OTP: {{ok, 990}}. got {r99:?}"
+    );
+    let p99 = drive(&lab, N5, "frag_placement", &["99"]);
+    assert!(
+        p99.contains("match") && !p99.contains("mismatch"),
+        "the peer-written key 99 must land in its hash-predicted fragment -- \
+         OTP: {{match, 3}}. got {p99:?}"
+    );
+
+    println!(
+        "mnesia_dist: mnesia_frag node_pool distributes across the 2-node DREAM \
+         cluster + cross-node frag read/write matching OTP 29.0.1"
+    );
+    drop(lab);
+    let _ = std::fs::remove_dir_all(&scratch);
+}

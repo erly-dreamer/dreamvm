@@ -97,6 +97,17 @@ distribution and asserts each probe against the OTP 29.0.1 oracle:
   `running_db_nodes`; the survivor keeps serving its replica), healed via
   `restart` + `change_config(extra_db_nodes, [N])` (membership reconverges, the
   table re-replicates onto the returned node, a post-heal write flows across).
+- `mnesia_frag` MULTI-NODE `node_pool` distribution: a fragmented table
+  (`{frag_properties, [{n_fragments, 4}, {node_pool, [N1, N2]}, {n_ram_copies,
+  1}]}`) whose 4 physical fragments spread balanced across BOTH nodes
+  (`frag_dist` -> 2 nodes, 2 fragments each), a frag read from the PEER reaches
+  every fragment (`foldl` sum over the table matches), the key -> fragment hash
+  placement holds from EITHER node (the `dirty_read` reaches the remote fragment
+  copy), and a frag write from one node routes cross-node into the correct
+  fragment and reads back on the other. This is the distributed complement to
+  the single-node `dream_mnesia_frag_diff` battery; the multi-node distribution
+  rides entirely on the dist / `add_table_copy` / replicated-ETS substrate the
+  bullets above prove, never a DREAM reimplementation of `mnesia_frag`.
 
 **Partition-mechanism note:** a bare `erlang:disconnect_node/1` between two
 ClusterLab daemons does NOT yield an observable sustained partition -- the
@@ -134,13 +145,16 @@ its supervisor tree, run identically on `dream escript` and OTP 29.0.1
 Two-node, live-daemon (`#[ignore]`, run via `just acceptance` /
 `cargo test -- --ignored`; self-skip green in a loopback-constrained sandbox):
 
-- `dreamvm-acceptance/tests/mnesia_dist.rs` -- the distributed battery above,
-  oracle = the `mnesia_dist_driver.erl` fixture run on two `erl` peer nodes.
+- `dreamvm-acceptance/tests/mnesia_dist.rs` -- the distributed battery above
+  (cluster form + replication; `add_table_copy` + master-nodes + partition/heal;
+  `mnesia_frag` `node_pool` multi-node distribution), oracle = the
+  `mnesia_dist_driver.erl` fixture run on two `erl` peer nodes.
 
 ## Residuals / fix-on-trigger
 
-- The fragmented-table `mnesia_frag` **deep** API beyond basic frag access is
-  fix-on-trigger (no current consumer exercises it).
+- The fragmented-table `mnesia_frag` **deep** API beyond basic frag access and
+  the verified `node_pool` multi-node distribution is fix-on-trigger (no current
+  consumer exercises it).
 - The `mnesia_frag` parallel-load flake observed in the harness is a test
   contention artifact, NOT a behaviour gap.
 

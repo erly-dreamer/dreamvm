@@ -38,7 +38,11 @@
     %% online schema-change replication + master-nodes + partition/heal
     make_local/0, add_copy/2, c_ram_nodes/0, cwrite/2, cread/1,
     set_master_all/2, set_master_tab/1, clear_master/0,
-    disconnect/1, heal/1
+    disconnect/1, heal/1,
+    %% multi-node fragmented table (mnesia_frag node_pool distribution)
+    make_frag/2, frag_distribution/0, frag_write/0,
+    frag_read_all/0, frag_sum/0, frag_write_one/2, frag_read_one/1,
+    frag_placement/1
 ]).
 
 -record(t, {k, v}).
@@ -263,3 +267,92 @@ table_storage(Tab, Node) ->
     end.
 
 stop() -> mnesia:stop().
+
+%% --- multi-node fragmented table (mnesia_frag node_pool distribution) --------
+%%
+%% mnesia_frag spreads a fragmented table's N physical fragments across a
+%% `node_pool` of real nodes. With `n_fragments = 4`, `node_pool = [N1, N2]` and
+%% `n_ram_copies = 1`, each fragment's single ram copy is placed round-robin
+%% across the pool, so the 4 fragments distribute 2-per-node. Every probe below
+%% runs the real `mnesia_frag` activity-access-module over the (now 2-node) DREAM
+%% substrate; a divergence routes into the dist / add_table_copy / replicated-ETS
+%% layer, never `mnesia_frag.beam`. Results are node-name-PORTABLE (counts +
+%% cross-node values, not embedded node atoms) so the recorded OTP oracle holds
+%% regardless of the concrete node names.
+
+%% Run a fun through the mnesia_frag activity-access-module (the frag router).
+fragtx(F) -> mnesia:activity(transaction, F, [], mnesia_frag).
+
+%% Create `ftab` fragmented across the node_pool [N1, N2], 1 ram copy per
+%% fragment. OTP: {atomic, ok} -> ok; idempotent re-create -> already_exists.
+make_frag(N1, N2) when is_atom(N1), is_atom(N2) ->
+    case mnesia:create_table(ftab, [{attributes, [k, v]},
+            {frag_properties, [{n_fragments, 4}, {node_pool, [N1, N2]},
+                               {n_ram_copies, 1}]}]) of
+        {atomic, ok} -> ok;
+        {aborted, {already_exists, ftab}} -> already_exists;
+        Other -> Other
+    end.
+
+%% The per-node fragment-replica distribution (inside a frag activity). Returns
+%% the sorted {Node, Count} list, filtered to nodes that actually hold a copy.
+frag_dist() ->
+    D = fragtx(fun() -> mnesia:table_info(ftab, frag_dist) end),
+    lists:sort([{N, C} || {N, C} <- D, is_atom(N), C > 0]).
+
+%% Summarise the multi-node distribution as a clean ATOM so the harness
+%% substring-matches an atom (not a Debug-rendered integer). `balanced_across_2`
+%% iff BOTH pool nodes hold a fragment copy AND the 4 fragments split evenly
+%% (2 per node). Any other shape returns a diagnostic tuple that fails the match.
+%% OTP with node_pool [N1, N2], n_fragments 4, n_ram_copies 1: balanced_across_2.
+frag_distribution() ->
+    Dist = frag_dist(),
+    Counts = lists:sort([C || {_N, C} <- Dist]),
+    case {length(Dist), Counts} of
+        {2, [2, 2]} -> balanced_across_2;
+        _ -> {unbalanced, Dist}
+    end.
+
+%% Write 1..20 through the frag router. OTP: ok.
+frag_write() ->
+    fragtx(fun() -> [mnesia:write({ftab, K, K * 10}) || K <- lists:seq(1, 20)], ok end).
+
+%% Read every key back through the frag router. Run on the PEER node this proves
+%% a cross-node frag read reaches every fragment wherever it physically lives.
+%% OTP: the 20 {ftab, K, K*10} records, sorted.
+frag_read_all() ->
+    lists:sort(fragtx(fun() ->
+        lists:flatten([mnesia:read(ftab, K) || K <- lists:seq(1, 20)]) end)).
+
+%% Node-name-portable scalar proof that a cross-node frag read sees every record:
+%% sum of the values. OTP: sum(K*10, K<-1..20) = 2100.
+frag_sum() ->
+    fragtx(fun() -> mnesia:foldl(fun({ftab, _, V}, A) -> A + V end, 0, ftab) end).
+
+%% Write one key/value through the frag router (run on the peer to prove a write
+%% routes cross-node into the correct fragment). OTP: ok.
+frag_write_one(K, V) ->
+    fragtx(fun() -> mnesia:write({ftab, K, V}) end),
+    ok.
+
+%% Read one key's value through the frag router. OTP: {ok, V} | not_found.
+frag_read_one(K) ->
+    case fragtx(fun() -> mnesia:read(ftab, K) end) of
+        [{ftab, K, V}] -> {ok, V};
+        [] -> not_found
+    end.
+
+%% Does the fragment a key HASHES to equal the fragment it physically lives in?
+%% The hash is node-independent bytecode, so this must hold from EITHER node even
+%% though the fragment tables live on different nodes (the dirty_read reaches the
+%% remote copy). OTP: {match, FragNumber}.
+frag_placement(K) ->
+    HS = element(5, mnesia:table_info(ftab, frag_hash)),
+    Predicted = mnesia_frag_hash:key_to_frag_number(HS, K),
+    FragName = fun(1) -> ftab;
+                  (N) -> list_to_atom("ftab_frag" ++ integer_to_list(N)) end,
+    Actual = [N || N <- lists:seq(1, 4), mnesia:dirty_read({FragName(N), K}) =/= []],
+    case Actual of
+        [Predicted] -> {match, Predicted};
+        _ -> {mismatch, Predicted, Actual}
+    end.
