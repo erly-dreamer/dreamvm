@@ -704,6 +704,30 @@ pub enum Expr {
         proc: Option<Box<Expr>>,
     },
 
+    /// `{trace, DisableFlags, EnableFlags}` / `{trace, P, DisableFlags,
+    /// EnableFlags}` -- the batch flag-toggle body action: clear every flag in
+    /// `DisableFlags` then set every flag in `EnableFlags`, on the calling
+    /// process (2-arg form) or process `P` (3-arg form). It is the match-spec
+    /// equivalent of `erlang:trace(P, false, DisableFlags)` followed by
+    /// `erlang:trace(P, true, EnableFlags)`. Both operands are LIST expressions;
+    /// each list is expanded to one [`TraceFlagAction`] per element (disables
+    /// first, then enables, so an enable wins a same-call conflict). Evaluates
+    /// to `true`.
+    ///
+    /// Unknown flag atoms in either list are a runtime no-op, not a compile
+    /// error (probed against OTP 29.0.1: `{trace, [], [nonesuch]}` compiles
+    /// clean); the dispatch site drops any flag atom that does not resolve to a
+    /// `trace_flags` bit, mirroring `matchEnableTrace`'s `FAIL_TERM` skip.
+    ///
+    /// OTP: `dmc_trace` (`erl_db_util.c:5261`) -> `matchTrace2` (`c_p`,
+    /// `erl_db_util.c:3023`) / `matchTrace3` (looked-up process,
+    /// `erl_db_util.c:3058`). Arity 2 and 3 only; arity 1 is a compile error.
+    Trace {
+        proc: Option<Box<Expr>>,
+        disable: Box<Expr>,
+        enable: Box<Expr>,
+    },
+
     /// `{caller}` -- the `{M, F, Arity}` of the function that CALLED the traced
     /// function, or the atom `undefined` when the caller is unknown. A
     /// VALUE-producing form (like `{self}`): it pushes the caller MFA tuple onto
@@ -1983,6 +2007,21 @@ fn compile_expr_call(op: &str, args: &[Term], full_term: &Term) -> Result<Expr, 
             proc: Some(Box::new(compile_expr(&args[0])?)),
             flag: Box::new(compile_expr(&args[1])?),
         }),
+        // `{trace, DisableFlags, EnableFlags}` (self) / `{trace, P,
+        // DisableFlags, EnableFlags}` (process P) -- batch flag toggle. OTP:
+        // `dmc_trace` (`erl_db_util.c:5261`) accepts arity 2 and 3, compiling
+        // each operand via `dmc_expr`; any other arity errors (`p[0] !=
+        // make_arityval(3|4)`, probed: `{trace, [call]}` -> badarg).
+        ("trace", 2) if trace_dialect() => Ok(Expr::Trace {
+            proc: None,
+            disable: Box::new(compile_expr(&args[0])?),
+            enable: Box::new(compile_expr(&args[1])?),
+        }),
+        ("trace", 3) if trace_dialect() => Ok(Expr::Trace {
+            proc: Some(Box::new(compile_expr(&args[0])?)),
+            disable: Box::new(compile_expr(&args[1])?),
+            enable: Box::new(compile_expr(&args[2])?),
+        }),
         // `{caller}` -- the caller frame's `{M, F, Arity}` (O4e). Zero-arg
         // value-producing form, trace dialect only.
         // OTP: `dmc_caller` (`erl_db_util.c:5327`) requires exactly the 1-tuple
@@ -2294,6 +2333,17 @@ fn check_expr_vars(expr: &Expr, bound: &std::collections::HashSet<u32>) -> Resul
                 check_expr_vars(p, bound)?;
             }
             Ok(())
+        }
+        Expr::Trace {
+            proc,
+            disable,
+            enable,
+        } => {
+            if let Some(p) = proc {
+                check_expr_vars(p, bound)?;
+            }
+            check_expr_vars(disable, bound)?;
+            check_expr_vars(enable, bound)
         }
         Expr::Seq(exprs) => {
             for e in exprs {
@@ -3017,9 +3067,10 @@ fn eval_expr(e: &Expr, obj: &Term, bindings: &[Option<Term>], env: &MatchEnv) ->
         // nested inside a tuple constructor, which OTP allows and which
         // contributes only its `true` value).
         Expr::ReturnTrace | Expr::ExceptionTrace => Some(crate::table::atom_term("true")),
-        Expr::Silent(_) | Expr::EnableTrace { .. } | Expr::DisableTrace { .. } => {
-            Some(crate::table::atom_term("true"))
-        }
+        Expr::Silent(_)
+        | Expr::EnableTrace { .. }
+        | Expr::DisableTrace { .. }
+        | Expr::Trace { .. } => Some(crate::table::atom_term("true")),
         // Body sequence: evaluate all, return last (guard-mode: no side
         // effects collected; trace bodies go through `eval_trace_body`).
         Expr::Seq(exprs) => {
@@ -3178,6 +3229,44 @@ fn eval_trace_body(
                     proc: proc_term,
                 });
             }
+            crate::table::atom_term("true")
+        }
+        Expr::Trace {
+            proc,
+            disable,
+            enable,
+        } => {
+            // `{trace, DisableFlags, EnableFlags}` (self) / `{trace, P,
+            // DisableFlags, EnableFlags}`. Evaluate the optional proc target and
+            // both flag LISTS, then expand each list into per-flag
+            // `TraceFlagAction`s the dispatch site resolves + applies (same path
+            // as `enable_trace`/`disable_trace`). Disables are recorded before
+            // enables so that a flag named in both lists ends up ENABLED, which
+            // is OTP's `matchTrace` order (`erl_db_util.c:3023`: it clears the
+            // disable mask then ORs the enable mask). An unresolvable flag atom
+            // is dropped by the dispatch site (no-op), matching OTP's runtime
+            // `FAIL_TERM` skip for a bad flag. Evaluates to `true` (OTP pushes
+            // `am_true` when the trace op is applied to a live process).
+            let proc_term = proc
+                .as_ref()
+                .and_then(|p| eval_expr(p, args, bindings, env));
+            let mut record = |list_expr: &Expr, enable: bool| {
+                // A non-list operand records no ops (a runtime no-op), mirroring
+                // `matchTrace`'s handling of a malformed flag list.
+                if let Some(flags) =
+                    eval_expr(list_expr, args, bindings, env).and_then(|l| term_to_list(&l))
+                {
+                    for flag in flags {
+                        actions.flag_ops.push(TraceFlagAction {
+                            enable,
+                            flag,
+                            proc: proc_term.clone(),
+                        });
+                    }
+                }
+            };
+            record(disable, false);
+            record(enable, true);
             crate::table::atom_term("true")
         }
         // A body LIST of trace exprs: OTP evaluates each, the last is the
@@ -6173,6 +6262,89 @@ mod tests {
 
         let res = spec.run_trace(&list(vec![int(5)]), &env);
         assert_eq!(res.message, Some(dump));
+    }
+
+    /// `{trace, DisableFlags, EnableFlags}` (2-arg, self): each flag list is
+    /// expanded to per-flag `TraceFlagAction`s -- disables first, then enables
+    /// (OTP `matchTrace` clears the disable mask then ORs the enable mask,
+    /// `erl_db_util.c:3023`). The body value is `true`, so the call is emitted.
+    #[test]
+    fn body_trace_2_expands_disable_then_enable_ops() {
+        // [{'_', [], [{trace, [return_to], [call]}]}]
+        let body = list(vec![tuple(vec![
+            atom("trace"),
+            list(vec![atom("return_to")]),
+            list(vec![atom("call")]),
+        ])]);
+        let spec_term = build_spec(atom("_"), vec![], body);
+        let spec = compile_trace_match_spec(&spec_term).unwrap();
+
+        let env = MatchEnv::for_caller(pid_on("nonode@nohost", 7));
+        let res = spec.run_trace(&list(vec![int(5)]), &env);
+
+        // Body value `true` -> emit.
+        assert_eq!(res.message, Some(atom("true")));
+        // Disable(return_to) recorded before enable(call).
+        assert_eq!(res.actions.flag_ops.len(), 2);
+        assert!(!res.actions.flag_ops[0].enable);
+        assert_eq!(res.actions.flag_ops[0].flag, atom("return_to"));
+        assert_eq!(res.actions.flag_ops[0].proc, None);
+        assert!(res.actions.flag_ops[1].enable);
+        assert_eq!(res.actions.flag_ops[1].flag, atom("call"));
+        assert_eq!(res.actions.flag_ops[1].proc, None);
+    }
+
+    /// `{trace, P, DisableFlags, EnableFlags}` (3-arg): the resolved proc rides
+    /// every recorded flag op so the dispatch site applies them to `P`, not the
+    /// caller. Here `P` is the bound `'$1'` (arg1 = a pid).
+    #[test]
+    fn body_trace_3_targets_bound_proc() {
+        // [{['$1'], [], [{trace, '$1', [], [call]}]}]
+        let body = list(vec![tuple(vec![
+            atom("trace"),
+            atom("$1"),
+            Term::nil(),
+            list(vec![atom("call")]),
+        ])]);
+        let spec_term = build_spec(list(vec![atom("$1")]), vec![], body);
+        let spec = compile_trace_match_spec(&spec_term).unwrap();
+
+        let target = pid_on("nonode@nohost", 42);
+        let env = MatchEnv::for_caller(pid_on("nonode@nohost", 7));
+        let res = spec.run_trace(&list(vec![target.clone()]), &env);
+
+        assert_eq!(res.actions.flag_ops.len(), 1);
+        assert!(res.actions.flag_ops[0].enable);
+        assert_eq!(res.actions.flag_ops[0].flag, atom("call"));
+        assert_eq!(res.actions.flag_ops[0].proc, Some(target));
+    }
+
+    /// `{trace, _, _}` is trace-dialect ONLY; body-illegal in the table dialect.
+    #[test]
+    fn trace_action_stays_table_illegal() {
+        let body = list(vec![tuple(vec![
+            atom("trace"),
+            Term::nil(),
+            list(vec![atom("call")]),
+        ])]);
+        let spec_term = build_spec(atom("$1"), vec![], body);
+        assert!(
+            compile_match_spec(&spec_term).is_err(),
+            "trace-only {{trace,_,_}} must stay body-illegal in the table dialect"
+        );
+    }
+
+    /// `{trace}` (arity 0) and `{trace, X}` (arity 1) are compile errors even in
+    /// the trace dialect: OTP `dmc_trace` accepts arity 2 and 3 ONLY (probed
+    /// against OTP 29.0.1: `{trace, [call]}` -> badarg at `trace_pattern`).
+    #[test]
+    fn trace_action_bad_arity_is_compile_error() {
+        let one = list(vec![tuple(vec![atom("trace"), list(vec![atom("call")])])]);
+        let spec_one = build_spec(atom("_"), vec![], one);
+        assert!(
+            compile_trace_match_spec(&spec_one).is_err(),
+            "{{trace, X}} (arity 1) must be a compile error"
+        );
     }
 
     /// `{caller}` / `{process_dump}` are trace-dialect ONLY: in the table
