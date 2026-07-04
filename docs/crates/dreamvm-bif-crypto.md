@@ -1076,13 +1076,27 @@ with the crate (ADR 0005).
   `cipher::des_ede3_cbc_decrypt`) on the encryption-scheme OID). AES-192 rides
   the existing 24-byte-key AES-CBC path; DES-EDE3-CBC recovers the byte-identical
   inner key OTP recovers (`tests/legacy_pkcs8_decrypt.rs`, differential anchor =
-  a single RSA modulus both schemes and OTP 29.0.1 agree on). **Still deferred
-  (honest `notsup`): legacy PBES1** (`pbeWithMD5AndDES-CBC` /
-  `pbeWithSHA1AndRC2-CBC`, RFC 8018 §6.1). Engineering reason: PBES1 uses the
-  obsolete PBKDF1 (not PBKDF2) 8-byte-salt KDF over MD5/SHA-1 producing a
-  combined key+IV -- a distinct derive path from the PBES2 code here; no consumer
-  provisions keys under it (modern openssl/PKCS#8 defaults to PBES2), and every
-  PBES2 cipher OTP drives is now covered. Promote when a consumer requires PBES1.
+  a single RSA modulus both schemes and OTP 29.0.1 agree on). **Legacy PBES1
+  (PKCS#5 v1.5) is now implemented** (gap #243a): all four MD5/SHA-1 x DES/RC2
+  OIDs OTP 29 decrypts -- `pbeWithMD5AndDES-CBC` (`{pkcs-5 3}`),
+  `pbeWithMD5AndRC2-CBC` (`{pkcs-5 6}`), `pbeWithSHA1AndDES-CBC` (`{pkcs-5 10}`),
+  `pbeWithSHA1AndRC2-CBC` (`{pkcs-5 11}`). `pem_decode/1` emits the OTP
+  cipher-info shape `{Cipher, {{'PBEParameter', <<Salt>>, Count}, md5|sha}}`
+  (`parse_pbes1_der` / `build_pbes1_cipher_info`), and `pem_entry_decode/2` runs
+  the PKCS#5 v1.5 PBKDF1 derive (`T_1 = H(Password||Salt)`, `T_i = H(T_{i-1})`
+  for `i` in `2..=Count`; `Key = T_Count[0..8]`, `IV = T_Count[8..16]`) then
+  DES-CBC / RC2-CBC decrypt (`cipher::des_cbc_decrypt` / `rc2_cbc_decrypt`,
+  the latter at 64-bit effective key) + PKCS#7 unpad (`pbes1_decrypt`). RC2 uses
+  the crate's existing legacy-cipher primitive; MD5/SHA-1 use `hash::digest_fixed`.
+  Differential-tested against OTP 29.0.1 (`pki.rs` tests `pbes1_*_decodes_like_otp`,
+  anchor = the exact 32-byte P-256 scalar OTP recovers from all four fixtures).
+  The MD2 PBES1 OIDs (`{pkcs-5 1}`/`{pkcs-5 4}`) stay `notsup` -- OTP's
+  `pubkey_pbe:decrypt_parameters/2` has no clause for them either, so matching
+  its error IS the parity outcome. Wrong-password decode raises `error:badarg`
+  (the recovered plaintext fails PKCS#7 unpad / ASN.1 decode); OTP surfaces the
+  same failure as an `error:{badmatch, {error, {asn1, ...}}}` from its
+  `PKCS-FRAME` decode -- both error on a wrong password, DREAM's reason atom is
+  the crate's honest-`badarg` posture, not OTP's internal ASN.1 wrapper.
 - **PKCS#12 (`.p12`/`.pfx`) cert-bundle loading -- no OTP surface to match.**
   OTP 29's `public_key` module exposes **no** PKCS#12 function (probed:
   `public_key:module_info(exports)` has zero `pkcs12`/`p12` entries; OTP has no
@@ -1194,7 +1208,9 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   (`{Tag, CryptDer, {CipherName, _}}` -> PBKDF2 derive + AES-CBC decrypt +
   PKCS#7 unpad -> inner key record). Supported PBES2 ciphers: **AES-128-CBC**
   and **AES-256-CBC** (both differential-tested against OTP 29.0.1; AES-192-CBC
-  and legacy PBES1/DES-EDE3 raise honest `notsup` until a consumer drives them).
+  and DES-EDE3 ride the same PBES2 path). **Legacy PBES1 (PKCS#5 v1.5) is now
+  wired** (gap #243a) -- the four MD5/SHA-1 x DES/RC2 envelopes decrypt to the
+  same key OTP recovers; see the PBES1 note under "Deferred / out of scope".
   **`/1` vs `/2` SubjectPublicKeyInfo asymmetry (matched).** OTP's `/1` has a
   SPECIAL first clause (`public_key.erl:460`) for a `'SubjectPublicKeyInfo'`
   entry: it DEEP-decodes the SPKI into the concrete key record --
@@ -1206,9 +1222,22 @@ JWT validation, hex.pm cert pinning, and Phoenix mutual-auth.
   Live probe (OTP 29.0.1): `pem_entry_decode/1 =:= /2` is `false` for an SPKI
   entry. DREAM routes the two arities through separate paths -- `/1` calls the
   SPKI deep-decoder, `/2` (and `der_decode/2`) call the raw decoder -- so both
-  match OTP. Deep-decode of DSA / ML-DSA / ML-KEM / SLH-DSA SPKI key types is
-  not supported by the der-decode surface; `/1` raises honest `notsup` for them
-  rather than fabricate a record (RSA + EC are covered, which is the v0.6 set).
+  match OTP. **Deep-decode now also covers DSA / ML-DSA / ML-KEM** (gap #243b),
+  all differential-tested against OTP 29.0.1 (`pki.rs` tests
+  `spki_deep_{mldsa44,mlkem512,dsa}_matches_otp`):
+  - **ML-DSA** (OIDs 2.16.840.1.101.3.4.3.{17,18,19}) ->
+    `{'ML-DSAPublicKey', mldsa44|mldsa65|mldsa87, <<RawKey>>}` -- the record wraps
+    the SPKI subjectPublicKey BIT STRING content verbatim under the param-set atom
+    (`mldsa_oid_to_param_set`).
+  - **ML-KEM** (OIDs 2.16.840.1.101.3.4.4.{1,2,3}) ->
+    `{'ML-KEMPublicKey', mlkem512|mlkem768|mlkem1024, <<RawKey>>}` (same shape,
+    `mlkem_oid_to_param_set`).
+  - **DSA** (id-dsa 1.2.840.10040.4.1) -> `{Y, {'Dss-Parms', P, Q, G}}` -- a pure
+    ASN.1 big-integer decode (`decode_dsa_spki_deep`), no DSA primitive needed.
+  **SLH-DSA SPKI stays deferred** (`/1` raises honest `notsup`): no production
+  pure-Rust SLH-DSA verifier is wired (consistent with the crate's SLH-DSA
+  posture -- see the ML-DSA / SLH-DSA sections), so DREAM cannot fabricate the
+  `{'SLH-DSAPublicKey', ...}` record. Promote when an SLH-DSA backend lands.
   **Error-class parity (OTP 29.0.1):** OTP's `pem_entry_decode/{1,2}` is a set
   of guarded pure-BEAM clauses with no catch-all
   (`lib/public_key/src/public_key.erl:460-520`); an entry shape that matches no

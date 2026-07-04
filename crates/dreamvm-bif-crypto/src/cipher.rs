@@ -2406,6 +2406,37 @@ pub(crate) fn des_ede3_cbc_decrypt(
     Ok(blk_cbc(&cipher, 8, &mut iv_vec, data, false))
 }
 
+/// Single-DES-CBC decrypt (8-byte key, 8-byte IV, 8-byte block, no padding).
+///
+/// Backs the PBES1 `DES-CBC` PKCS#8 encryption scheme
+/// (`pki.rs::pbes1_decrypt`): `openssl pkcs8 -v1 PBE-SHA1-DES` / `PBE-MD5-DES`
+/// and OTP 29's `pubkey_pbe:decode/4` (the `"DES-CBC"` arm) drive it.
+pub(crate) fn des_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
+    use des::cipher::KeyInit;
+    if key.len() != 8 || iv.len() != 8 {
+        return Err(legacy_badarg());
+    }
+    let cipher = des::Des::new_from_slice(key).map_err(|_| legacy_badarg())?;
+    let mut iv_vec = iv.to_vec();
+    Ok(blk_cbc(&cipher, 8, &mut iv_vec, data, false))
+}
+
+/// RC2-CBC decrypt (8-byte IV, 8-byte block, no padding). The effective key
+/// bits are `key.len() * 8`, matching OTP's `EVP_CTRL_SET_RC2_KEY_BITS` default
+/// (`lib/crypto/c_src/api_ng.c`); PBES1's 8-byte key yields the 64-bit RC2 used
+/// by `PBE-SHA1-RC2-64` / `PBE-MD5-RC2-64`.
+///
+/// Backs the PBES1 `RC2-CBC` PKCS#8 scheme (`pki.rs::pbes1_decrypt`), driven by
+/// OTP 29's `pubkey_pbe:decode/4` (the `"RC2-CBC"` arm).
+pub(crate) fn rc2_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Result<Vec<u8>, Exception> {
+    if key.is_empty() || key.len() > 128 || iv.len() != 8 {
+        return Err(legacy_badarg());
+    }
+    let cipher = rc2::Rc2::new_with_eff_key_len(key, key.len() * 8);
+    let mut iv_vec = iv.to_vec();
+    Ok(blk_cbc(&cipher, 8, &mut iv_vec, data, false))
+}
+
 fn cbc_dec_with<C: BlockDecrypt + KeyInit>(
     key: &[u8],
     iv: &mut [u8; 16],

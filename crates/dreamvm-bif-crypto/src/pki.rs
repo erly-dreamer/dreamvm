@@ -685,13 +685,25 @@ struct Pbes2DecryptParams {
 /// OTP probe confirmed: the second entry field stores only `encryptedData`;
 /// the third field carries the cipher info.
 fn parse_encrypted_private_key_info(der: &[u8]) -> Result<Term, ()> {
-    let params = parse_pbes2_der(der)?;
-
     let tag = Term::atom(Atom::from_utf8(b"PrivateKeyInfo").expect("ascii"));
-    let enc_data = Term::binary(params.encrypted_data.clone());
-    let cipher_info = build_pbes2_cipher_info(&params);
 
-    Ok(Term::tuple(vec![tag, enc_data, cipher_info]))
+    // PBES2 (PKCS#5 v2.0) is the common modern envelope; try it first.
+    if let Ok(params) = parse_pbes2_der(der) {
+        let enc_data = Term::binary(params.encrypted_data.clone());
+        let cipher_info = build_pbes2_cipher_info(&params);
+        return Ok(Term::tuple(vec![tag, enc_data, cipher_info]));
+    }
+
+    // Legacy PBES1 (PKCS#5 v1.5): pbeWith{MD5,SHA1}And{DES,RC2}-CBC. OTP 29
+    // `pem_decode/1` emits `{'PrivateKeyInfo', <<Enc>>, {Cipher, {PBEParameter,
+    // Hash}}}` for these; match that shape so `pem_entry_decode/2` can decrypt.
+    if let Some(params) = parse_pbes1_der(der) {
+        let enc_data = Term::binary(params.encrypted_data.clone());
+        let cipher_info = build_pbes1_cipher_info(&params);
+        return Ok(Term::tuple(vec![tag, enc_data, cipher_info]));
+    }
+
+    Err(())
 }
 
 /// Build the OTP-compatible cipher-info tuple for a PBES2-encrypted entry.
@@ -769,6 +781,178 @@ fn build_pbes2_cipher_info(params: &Pbes2DecryptParams) -> Term {
     let pbes2_params = record("PBES2-params", vec![kdf_func, enc_scheme]);
 
     Term::tuple(vec![cipher_name_charlist, pbes2_params])
+}
+
+// ---------------------------------------------------------------------------
+// PBES1 (PKCS#5 v1.5) -- EncryptedPrivateKeyInfo parse + cipher-info build
+// ---------------------------------------------------------------------------
+
+/// Parsed PBES1 (PKCS#5 v1.5) parameters extracted from an
+/// `EncryptedPrivateKeyInfo` DER blob.
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl:decrypt_parameters/2`
+/// (the four `pbeWith{MD5,SHA1}And{DES,RC2}-CBC` clauses) +
+/// `lib/public_key/asn1/PKCS5v2-0.asn1` (`PBEParameter`).
+struct Pbes1Params {
+    /// OTP cipher name string, `"DES-CBC"` or `"RC2-CBC"` (Latin-1 bytes).
+    cipher_name: &'static str,
+    /// KDF hash atom, `"md5"` or `"sha"` (SHA-1). Feeds both the cipher-info
+    /// tuple (`pem_decode/1`) and the PBKDF1 key-derivation (`pem_entry_decode`).
+    hash: &'static str,
+    /// PBEParameter salt (8 octets).
+    salt: Vec<u8>,
+    /// PBEParameter iteration count.
+    count: i64,
+    /// Raw encrypted data (`encryptedData` OCTET STRING content).
+    encrypted_data: Vec<u8>,
+}
+
+/// Map a PKCS#5 v1.5 PBE OID (raw sub-identifier bytes) to `(cipher, hash)`.
+///
+/// OTP only decrypts the MD5/SHA-1 variants (`pubkey_pbe:decrypt_parameters/2`
+/// has no clause for the MD2 OIDs `.1` / `.4`, so those raise); we match that.
+///
+/// OTP source: `lib/public_key/asn1/PKCS5v2-0.asn1` (OID assignments),
+/// `lib/public_key/src/pubkey_pbe.erl:decrypt_parameters/2`.
+fn pbes1_oid_to_cipher_hash(oid: &[u8]) -> Option<(&'static str, &'static str)> {
+    // pkcs-5 prefix 1.2.840.113549.1.5 = 0x2a 0x86 0x48 0x86 0xf7 0x0d 0x01 0x05.
+    let prefix: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x05];
+    if oid.len() != prefix.len() + 1 || !oid.starts_with(prefix) {
+        return None;
+    }
+    match oid[prefix.len()] {
+        0x03 => Some(("DES-CBC", "md5")), // pbeWithMD5AndDES-CBC  {pkcs-5 3}
+        0x06 => Some(("RC2-CBC", "md5")), // pbeWithMD5AndRC2-CBC  {pkcs-5 6}
+        0x0a => Some(("DES-CBC", "sha")), // pbeWithSHA1AndDES-CBC {pkcs-5 10}
+        0x0b => Some(("RC2-CBC", "sha")), // pbeWithSHA1AndRC2-CBC {pkcs-5 11}
+        _ => None,
+    }
+}
+
+/// Parse a PBES1 `EncryptedPrivateKeyInfo` DER blob.
+///
+/// `EncryptedPrivateKeyInfo ::= SEQUENCE { encryptionAlgorithm SEQUENCE {
+///   algorithm OID, parameters PBEParameter }, encryptedData OCTET STRING }`
+/// where `PBEParameter ::= SEQUENCE { salt OCTET STRING (SIZE(8)),
+/// iterationCount INTEGER }`.
+///
+/// Returns `None` if the algorithm OID is not one of the four MD5/SHA-1 PBES1
+/// OIDs OTP supports (leaving the caller to raise / try another parser).
+fn parse_pbes1_der(der: &[u8]) -> Option<Pbes1Params> {
+    let outer = der_seq(der).ok()?;
+
+    // encryptionAlgorithm AlgorithmIdentifier (full TLV, tag 0x30).
+    let algo = der_tlv(outer).ok()?;
+    if algo.tag != 0x30 {
+        return None;
+    }
+
+    // algorithm OID + parameters PBEParameter.
+    let algo_oid = der_oid_bytes(algo.content).ok()?;
+    let (cipher_name, hash) = pbes1_oid_to_cipher_hash(algo_oid)?;
+
+    // Advance past the OID TLV to the PBEParameter SEQUENCE.
+    let oid_tlv = der_tlv(algo.content).ok()?;
+    let pbe_param = der_tlv(&algo.content[oid_tlv.total..]).ok()?;
+    if pbe_param.tag != 0x30 {
+        return None;
+    }
+    // PBEParameter ::= SEQUENCE { salt OCTET STRING, iterationCount INTEGER }
+    let (salt, salt_adv) = der_oct_str(pbe_param.content).ok()?;
+    let (count, _) = der_int(&pbe_param.content[salt_adv..]).ok()?;
+    if count <= 0 {
+        return None;
+    }
+
+    // encryptedData OCTET STRING (follows the encryptionAlgorithm TLV).
+    let (enc_data, _) = der_oct_str(&outer[algo.total..]).ok()?;
+
+    Some(Pbes1Params {
+        cipher_name,
+        hash,
+        salt: salt.to_vec(),
+        count,
+        encrypted_data: enc_data.to_vec(),
+    })
+}
+
+/// Build the OTP-compatible cipher-info tuple for a PBES1-encrypted entry.
+///
+/// Returns `{CipherName_charlist, {{'PBEParameter', <<Salt>>, Count}, Hash}}`,
+/// matching OTP 29.0.1's `pem_decode/1` output for a PKCS#5 v1.5 encrypted
+/// PKCS#8 key (probed live):
+///   `{"DES-CBC", {{'PBEParameter', <<8 bytes>>, 2048}, md5}}`.
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl:decrypt_parameters/2`.
+fn build_pbes1_cipher_info(params: &Pbes1Params) -> Term {
+    let cipher_name_charlist = params
+        .cipher_name
+        .bytes()
+        .rev()
+        .fold(Term::nil(), |acc, b| Term::cons(Term::int(b as i64), acc));
+
+    let pbe_parameter = record(
+        "PBEParameter",
+        vec![Term::binary(params.salt.clone()), Term::int(params.count)],
+    );
+    let hash_atom = Term::atom(Atom::from_utf8(params.hash.as_bytes()).expect("ascii"));
+    let key_dev_params = Term::tuple(vec![pbe_parameter, hash_atom]);
+
+    Term::tuple(vec![cipher_name_charlist, key_dev_params])
+}
+
+/// PBES1 decrypt: PBKDF1 key-derivation (PKCS#5 v1.5) + DES/RC2-CBC decrypt +
+/// PKCS#7 unpad. Returns the recovered inner `PrivateKeyInfo` DER.
+///
+/// PBKDF1 (`pubkey_pbe:pbdkdf1/4` + `do_pbdkdf1/4`): `T_1 = H(Password || Salt)`,
+/// `T_i = H(T_{i-1})` for `i` in `2..=Count`; the derived key is `T_Count`. OTP's
+/// accumulator prepends each iterate, so its first 16 bytes are exactly `T_Count`
+/// -- and `password_to_key_and_iv/3` takes `Key = T_Count[0..8]`,
+/// `IV = T_Count[8..16]` (`<<Key:8/binary, IV:8/binary, _/binary>>`). MD5 yields
+/// 16 bytes, SHA-1 20 -- both cover the 16 bytes needed.
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl` (`decode/4` DES/RC2 arms,
+/// `password_to_key_and_iv/3` PBEParameter arm, `pbdkdf1/4`, `do_pbdkdf1/4`).
+///
+/// Raises `error:badarg` on a wrong password (the recovered plaintext fails
+/// PKCS#7 unpad or subsequent ASN.1 decode).
+fn pbes1_decrypt(
+    cipher_name: &str,
+    hash: &str,
+    salt: &[u8],
+    count: i64,
+    password: &[u8],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    // PBKDF1: iterate the hash `count` times; the derived key is the final
+    // iterate. We only need its first 16 bytes (Key || IV).
+    let mut t = {
+        let mut seed = password.to_vec();
+        seed.extend_from_slice(salt);
+        crate::hash::digest_fixed(hash, &seed).ok_or_else(bad)?
+    };
+    for _ in 1..count {
+        t = crate::hash::digest_fixed(hash, &t).ok_or_else(bad)?;
+    }
+    if t.len() < 16 {
+        return Err(bad());
+    }
+    let key = &t[0..8];
+    let iv = &t[8..16];
+
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(8) {
+        return Err(bad());
+    }
+    let mut decrypted = match cipher_name {
+        "DES-CBC" => crate::cipher::des_cbc_decrypt(key, iv, ciphertext)?,
+        "RC2-CBC" => crate::cipher::rc2_cbc_decrypt(key, iv, ciphertext)?,
+        _ => return Err(Exception::error(Term::atom(atom_notsup().clone()))),
+    };
+
+    pkcs7_unpad(&mut decrypted).map_err(|_| bad())?;
+    Ok(decrypted)
 }
 
 /// Parse the PBES2 parameters and encrypted data from an
@@ -1221,15 +1405,48 @@ fn decode_spki_raw(der: &[u8]) -> Result<Term, Exception> {
 ///   - `'ECPoint'`      -> `{#'ECPoint'{point = Key0}, ECCParams}`
 ///
 /// Live probe (OTP 29.0.1) confirmed both shapes (see [`decode_spki_raw`] doc).
-/// DSA / ML-DSA / ML-KEM / SLH-DSA SPKI key types are not yet supported by the
-/// DREAM der-decode surface; we honestly raise `notsup` for them rather than
-/// fabricate a record shape (matches OTP's policy of erroring on what it cannot
-/// decode).
+///
+/// Extended (gap #243b) to the post-quantum / DSA key types OTP 29 deep-decodes,
+/// all verified byte-exact against OTP 29.0.1 `public_key:pem_entry_decode/1`:
+///
+/// - ML-DSA  -> `{'ML-DSAPublicKey', mldsa44|65|87, <<RawKey>>}`
+/// - ML-KEM  -> `{'ML-KEMPublicKey', mlkem512|768|1024, <<RawKey>>}`
+/// - DSA     -> `{Y, #'Dss-Parms'{p,q,g}}`
+///
+/// SLH-DSA stays deferred (no pure-Rust primitive shipped; consistent with the
+/// crate's SLH-DSA posture) and raises `notsup`.
 fn decode_spki_deep(der: &[u8]) -> Result<Term, Exception> {
     let (_, spki) = SubjectPublicKeyInfo::from_der(der)
         .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
 
     let key_data = spki.subject_public_key.data.as_ref();
+    let alg_oid = spki.algorithm.algorithm.as_bytes();
+
+    // ML-DSA / ML-KEM: the deep-decode record wraps the raw BIT STRING content
+    // (the SPKI subjectPublicKey) under a parameter-set atom. Probed against OTP
+    // 29.0.1: the key bytes are copied verbatim from the SPKI.
+    if let Some(param_set) = mldsa_oid_to_param_set(alg_oid) {
+        return Ok(record(
+            "ML-DSAPublicKey",
+            vec![
+                Term::atom(Atom::from_utf8(param_set.as_bytes()).expect("ascii")),
+                Term::binary(key_data.to_vec()),
+            ],
+        ));
+    }
+    if let Some(param_set) = mlkem_oid_to_param_set(alg_oid) {
+        return Ok(record(
+            "ML-KEMPublicKey",
+            vec![
+                Term::atom(Atom::from_utf8(param_set.as_bytes()).expect("ascii")),
+                Term::binary(key_data.to_vec()),
+            ],
+        ));
+    }
+    // DSA (id-dsa 1.2.840.10040.4.1): {Y, #'Dss-Parms'{P,Q,G}}.
+    if alg_oid == [0x2a, 0x86, 0x48, 0xce, 0x38, 0x04, 0x01] {
+        return decode_dsa_spki_deep(der);
+    }
 
     match spki.parsed().ok() {
         Some(PublicKey::RSA(_)) => decode_rsa_pub_key(key_data),
@@ -1242,11 +1459,107 @@ fn decode_spki_deep(der: &[u8]) -> Result<Term, Exception> {
             let curve_term = spki_named_curve(&spki);
             Ok(Term::tuple(vec![ec_point_term, curve_term]))
         }
-        // Unsupported SPKI key algorithm: OTP would deep-decode it; we cannot,
-        // so raise `notsup` rather than silently return raw bytes (which would
-        // diverge from OTP's `{'RSAPublicKey', ...}`-shaped contract).
+        // Unsupported SPKI key algorithm (e.g. SLH-DSA): OTP would deep-decode
+        // it; we cannot, so raise `notsup` rather than silently return raw bytes
+        // (which would diverge from OTP's record-shaped contract).
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
+}
+
+/// Map an ML-DSA SPKI algorithm OID (raw sub-identifier bytes) to its OTP
+/// parameter-set atom string. OIDs: 2.16.840.1.101.3.4.3.{17,18,19}.
+///
+/// OTP source: `lib/public_key/asn1/PKCS-8.asn1` / the NIST FIPS-204 OID
+/// assignments; atoms probed live against OTP 29.0.1.
+fn mldsa_oid_to_param_set(oid: &[u8]) -> Option<&'static str> {
+    // Prefix 2.16.840.1.101.3.4.3 = 0x60 0x86 0x48 0x01 0x65 0x03 0x04 0x03.
+    let prefix: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03];
+    if oid.len() != prefix.len() + 1 || !oid.starts_with(prefix) {
+        return None;
+    }
+    match oid[prefix.len()] {
+        0x11 => Some("mldsa44"), // .17
+        0x12 => Some("mldsa65"), // .18
+        0x13 => Some("mldsa87"), // .19
+        _ => None,
+    }
+}
+
+/// Map an ML-KEM SPKI algorithm OID (raw sub-identifier bytes) to its OTP
+/// parameter-set atom string. OIDs: 2.16.840.1.101.3.4.4.{1,2,3}.
+///
+/// OTP source: NIST FIPS-203 OID assignments; atoms probed live against OTP 29.0.1.
+fn mlkem_oid_to_param_set(oid: &[u8]) -> Option<&'static str> {
+    // Prefix 2.16.840.1.101.3.4.4 = 0x60 0x86 0x48 0x01 0x65 0x03 0x04 0x04.
+    let prefix: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04];
+    if oid.len() != prefix.len() + 1 || !oid.starts_with(prefix) {
+        return None;
+    }
+    match oid[prefix.len()] {
+        0x01 => Some("mlkem512"),  // .1
+        0x02 => Some("mlkem768"),  // .2
+        0x03 => Some("mlkem1024"), // .3
+        _ => None,
+    }
+}
+
+/// Deep-decode a DSA `SubjectPublicKeyInfo` into OTP's `{Y, #'Dss-Parms'{}}`.
+///
+/// ```text
+/// SubjectPublicKeyInfo ::= SEQUENCE {
+///   algorithm SEQUENCE { OID id-dsa, Dss-Parms SEQUENCE { P, Q, G } },
+///   subjectPublicKey BIT STRING { INTEGER Y } }
+/// ```
+///
+/// Verified byte-exact against OTP 29.0.1 `public_key:pem_entry_decode/1`:
+/// `{Y :: integer(), {'Dss-Parms', P, Q, G}}`. Pure ASN.1 (big-integer) decode;
+/// no DSA primitive is required.
+///
+/// OTP source: `lib/public_key/src/public_key.erl` (the DSAPublicKey clause),
+/// `lib/public_key/asn1/DSS.asn1`.
+fn decode_dsa_spki_deep(der: &[u8]) -> Result<Term, Exception> {
+    let bad = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    let seq = der_seq(der).map_err(|_| bad())?;
+
+    // AlgorithmIdentifier { OID, Dss-Parms }.
+    let algo = der_tlv(seq).map_err(|_| bad())?;
+    if algo.tag != 0x30 {
+        return Err(bad());
+    }
+    let oid_tlv = der_tlv(algo.content).map_err(|_| bad())?;
+    let parms = der_tlv(&algo.content[oid_tlv.total..]).map_err(|_| bad())?;
+    if parms.tag != 0x30 {
+        return Err(bad());
+    }
+    // Dss-Parms ::= SEQUENCE { P INTEGER, Q INTEGER, G INTEGER }.
+    let mut pc = parms.content;
+    let mut read_int = || -> Result<Term, Exception> {
+        let t = der_tlv(pc).map_err(|_| bad())?;
+        if t.tag != 0x02 {
+            return Err(bad());
+        }
+        let term = signed_int_term(t.content);
+        pc = &pc[t.total..];
+        Ok(term)
+    };
+    let p = read_int()?;
+    let q = read_int()?;
+    let g = read_int()?;
+
+    // subjectPublicKey BIT STRING wrapping DER INTEGER Y.
+    let spk = der_tlv(&seq[algo.total..]).map_err(|_| bad())?;
+    if spk.tag != 0x03 || spk.content.is_empty() {
+        return Err(bad());
+    }
+    let y_tlv = der_tlv(&spk.content[1..]).map_err(|_| bad())?; // skip unused-bits octet
+    if y_tlv.tag != 0x02 {
+        return Err(bad());
+    }
+    let y = signed_int_term(y_tlv.content);
+
+    let dss_parms = record("Dss-Parms", vec![p, q, g]);
+    Ok(Term::tuple(vec![y, dss_parms]))
 }
 
 /// The `parameters` field of an SPKI `AlgorithmIdentifier`, decoded the way
@@ -4308,6 +4621,50 @@ fn is_pbes2_params(fields: &[Term]) -> bool {
         && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "PBES2-params")
 }
 
+/// `true` if `fields` is a PBES1 `KeyDevParams` tuple as emitted by
+/// `pem_decode/1`: `{{'PBEParameter', <<Salt>>, Count}, md5 | sha}`.
+///
+/// OTP source: `lib/public_key/src/pubkey_pbe.erl:decrypt_parameters/2`.
+fn is_pbes1_key_dev_params(fields: &[Term]) -> bool {
+    parse_pbes1_key_dev_params(fields).is_some()
+}
+
+/// Parse a PBES1 `KeyDevParams` tuple `{{'PBEParameter', <<Salt>>, Count}, Hash}`
+/// into `(salt, count, hash_name)`. `hash_name` is `"md5"` or `"sha"`.
+fn parse_pbes1_key_dev_params(fields: &[Term]) -> Option<(Vec<u8>, i64, &'static str)> {
+    if fields.len() != 2 {
+        return None;
+    }
+    // fields[0] = {'PBEParameter', <<Salt>>, Count}
+    let ReprView::Tuple(pbe) = fields[0].view() else {
+        return None;
+    };
+    if pbe.len() != 3
+        || !matches!(pbe[0].view(), ReprView::Atom(a) if a.atom().as_str() == "PBEParameter")
+    {
+        return None;
+    }
+    let ReprView::Binary(salt) = pbe[1].view() else {
+        return None;
+    };
+    let ReprView::Int(count) = pbe[2].view() else {
+        return None;
+    };
+    if count <= 0 {
+        return None;
+    }
+    // fields[1] = md5 | sha (the KDF hash atom).
+    let hash = match fields[1].view() {
+        ReprView::Atom(a) => match a.atom().as_str() {
+            "md5" => "md5",
+            "sha" => "sha",
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((salt.to_vec(), count, hash))
+}
+
 /// Map a legacy DEK-Info cipher name to its AES key length, or `Err` (notsup)
 /// for ciphers DREAM does not implement here (DES/DES-EDE3/RC2/AES-192).
 ///
@@ -5141,6 +5498,13 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
     enum CipherInfo {
         /// PBES2 via OTP-compatible record: the parsed PBES2-params.
         Pbes2Record(Vec<Term>),
+        /// PBES1 (PKCS#5 v1.5): cipher name bytes + (salt, count, hash).
+        Pbes1 {
+            cipher: Vec<u8>,
+            salt: Vec<u8>,
+            count: i64,
+            hash: &'static str,
+        },
         /// Legacy DEK-Info: (cipher name bytes, salt bytes).
         Legacy(Vec<u8>, Vec<u8>),
     }
@@ -5155,6 +5519,22 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
                     if is_pbes2_params(p2) =>
                 {
                     Some(CipherInfo::Pbes2Record(p2.to_vec()))
+                }
+                // PBES1 (PKCS#5 v1.5): cipher is a charlist, second element is the
+                // `{{'PBEParameter', <<Salt>>, Count}, md5 | sha}` KeyDevParams
+                // tuple. OTP source: pubkey_pbe:decrypt_parameters/2.
+                (ReprView::Cons(_, _) | ReprView::Nil, ReprView::Tuple(kdp))
+                    if is_pbes1_key_dev_params(kdp) =>
+                {
+                    let cipher = flatten_password(&ci[0])?;
+                    let (salt, count, hash) =
+                        parse_pbes1_key_dev_params(kdp).expect("guard verified shape");
+                    Some(CipherInfo::Pbes1 {
+                        cipher,
+                        salt,
+                        count,
+                        hash,
+                    })
                 }
                 // Legacy DEK-Info: cipher is a charlist (string), salt a binary.
                 (ReprView::Cons(_, _) | ReprView::Nil, ReprView::Binary(salt)) => {
@@ -5179,6 +5559,21 @@ pub fn bif_pem_entry_decode_2(pem_entry: Term, password: Term) -> Result<Term, E
             let pw_bytes = flatten_password(&password)?;
             let enc_params = parse_pbes2_params_record(&p2_fields)?;
             let inner_der = pbes2_decrypt_from_params(&der, &enc_params, &pw_bytes)?;
+            return decode_private_key_info(&inner_der);
+        }
+        Some(CipherInfo::Pbes1 {
+            cipher,
+            salt,
+            count,
+            hash,
+        }) => {
+            // PBES1 (PKCS#5 v1.5): PBKDF1 key-derive + DES/RC2-CBC decrypt, then
+            // decode the recovered PrivateKeyInfo. OTP: do_pem_entry_decode ->
+            // pubkey_pem:decipher -> pubkey_pbe:decode/4.
+            let pw_bytes = flatten_password(&password)?;
+            let cipher_name = std::str::from_utf8(&cipher)
+                .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
+            let inner_der = pbes1_decrypt(cipher_name, hash, &salt, count, &pw_bytes, &der)?;
             return decode_private_key_info(&inner_der);
         }
         Some(CipherInfo::Legacy(cipher, salt)) => {
@@ -7160,6 +7555,335 @@ ZerXLqSwYhngjaGDa3II5eACQUW68s+UPKUPv/YZ45aEJOxHDe6sgVg=\n\
         let bad_pw = Term::binary(b"wrongpassword".to_vec());
         let result = bif_pem_entry_decode_2_inner(entry.clone(), bad_pw);
         assert!(result.is_err(), "wrong password must return an error");
+    }
+
+    // ---------------------------------------------------------------------------
+    // PBES1 (PKCS#5 v1.5) EncryptedPrivateKeyInfo -- gap #243a
+    //
+    // Fixtures: a P-256 EC key wrapped by `openssl pkcs8 -topk8 -v1 <ALG>`
+    // (legacy provider), password "secret", for each of the four MD5/SHA-1
+    // DES/RC2 PBES1 algorithms OTP 29 decrypts. All four decode to the SAME EC
+    // key; the differential anchor is the exact 32-byte private scalar OTP
+    // recovers (probed against OTP 29.0.1 `public_key:pem_entry_decode/2`).
+    // ---------------------------------------------------------------------------
+
+    /// The private scalar OTP 29.0.1 recovers from every PBES1 fixture below.
+    const PBES1_EC_PRIV_HEX: &str =
+        "AA972960CB9311AFBB16F9D3FE0051EEC2C8AF79B4BE09304960F02BA90D8501";
+
+    /// Drive `pem_decode/1` -> `pem_entry_decode/2` on a PBES1 PEM and return the
+    /// decoded record, asserting the intermediate cipher-info tuple shape.
+    fn pbes1_decode(pem: &str, exp_cipher: &[u8], exp_hash: &str) -> Term {
+        let entries = bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec()))
+            .expect("pem_decode of PBES1 fixture");
+        let ReprView::Cons(h, _) = entries.view() else {
+            panic!("pem_decode of PBES1 fixture returned empty list")
+        };
+        let entry = h.clone();
+        let ReprView::Tuple(ef) = entry.view() else {
+            panic!("entry must be a 3-tuple")
+        };
+        assert_eq!(ef.len(), 3);
+        assert!(
+            matches!(ef[0].view(), ReprView::Atom(a) if a.atom().as_str() == "PrivateKeyInfo"),
+            "PBES1 entry tag must be 'PrivateKeyInfo'"
+        );
+        // Cipher-info: {CipherCharlist, {{'PBEParameter', <<Salt>>, Count}, Hash}}.
+        let ReprView::Tuple(ci) = ef[2].view() else {
+            panic!("cipher-info must be a tuple")
+        };
+        assert_eq!(ci.len(), 2);
+        let cipher: Vec<u8> = flatten_password(&ci[0]).expect("cipher charlist");
+        assert_eq!(cipher, exp_cipher, "cipher name mismatch");
+        let ReprView::Tuple(kdp) = ci[1].view() else {
+            panic!("KeyDevParams must be a tuple")
+        };
+        assert_eq!(kdp.len(), 2);
+        let ReprView::Tuple(pbe) = kdp[0].view() else {
+            panic!("PBEParameter must be a tuple")
+        };
+        assert_eq!(pbe.len(), 3);
+        assert!(
+            matches!(pbe[0].view(), ReprView::Atom(a) if a.atom().as_str() == "PBEParameter"),
+            "record tag must be 'PBEParameter'"
+        );
+        assert!(
+            matches!(pbe[1].view(), ReprView::Binary(s) if s.len() == 8),
+            "salt is 8 bytes"
+        );
+        assert!(
+            matches!(pbe[2].view(), ReprView::Int(2048)),
+            "iteration count is 2048"
+        );
+        assert!(
+            matches!(kdp[1].view(), ReprView::Atom(a) if a.atom().as_str() == exp_hash),
+            "KDF hash atom must be {exp_hash}"
+        );
+
+        bif_pem_entry_decode_2_inner(entry, Term::binary(b"secret".to_vec()))
+            .expect("pem_entry_decode/2 of PBES1 fixture")
+    }
+
+    /// Assert a decoded PBES1 record is the expected P-256 ECPrivateKey OTP yields.
+    fn assert_pbes1_ec_key(rec: &Term) {
+        let ReprView::Tuple(f) = rec.view() else {
+            panic!("expected ECPrivateKey tuple, got {rec:?}")
+        };
+        assert_eq!(f.len(), 6, "ECPrivateKey is a 6-tuple");
+        assert!(
+            matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ECPrivateKey"),
+            "tag must be 'ECPrivateKey'"
+        );
+        let ReprView::Binary(priv_scalar) = f[2].view() else {
+            panic!("privateKey field must be a binary")
+        };
+        let hex: String = priv_scalar.iter().map(|b| format!("{b:02X}")).collect();
+        assert_eq!(
+            hex, PBES1_EC_PRIV_HEX,
+            "recovered scalar must match OTP byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn pbes1_md5_des_decodes_like_otp() {
+        let rec = pbes1_decode(pbes1_md5_des_pem(), b"DES-CBC", "md5");
+        assert_pbes1_ec_key(&rec);
+    }
+
+    #[test]
+    fn pbes1_sha1_des_decodes_like_otp() {
+        let rec = pbes1_decode(pbes1_sha1_des_pem(), b"DES-CBC", "sha");
+        assert_pbes1_ec_key(&rec);
+    }
+
+    #[test]
+    fn pbes1_sha1_rc2_decodes_like_otp() {
+        let rec = pbes1_decode(pbes1_sha1_rc2_pem(), b"RC2-CBC", "sha");
+        assert_pbes1_ec_key(&rec);
+    }
+
+    #[test]
+    fn pbes1_md5_rc2_decodes_like_otp() {
+        let rec = pbes1_decode(pbes1_md5_rc2_pem(), b"RC2-CBC", "md5");
+        assert_pbes1_ec_key(&rec);
+    }
+
+    #[test]
+    fn pbes1_wrong_password_errors() {
+        let entries =
+            bif_pem_decode_1_inner(Term::binary(pbes1_sha1_des_pem().as_bytes().to_vec())).unwrap();
+        let ReprView::Cons(h, _) = entries.view() else {
+            panic!("empty")
+        };
+        let res = bif_pem_entry_decode_2_inner(h.clone(), Term::binary(b"wrong".to_vec()));
+        assert!(
+            res.is_err(),
+            "wrong password must error (garbage plaintext fails decode)"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // SPKI deep-decode (pem_entry_decode/1) -- gap #243b
+    //
+    // ML-DSA / ML-KEM copy the raw SPKI key verbatim under a param-set atom; DSA
+    // decodes to {Y, #'Dss-Parms'{P,Q,G}}. Anchors probed against OTP 29.0.1.
+    // ---------------------------------------------------------------------------
+
+    fn spki_deep(pem: &str) -> Term {
+        let entries =
+            bif_pem_decode_1_inner(Term::binary(pem.as_bytes().to_vec())).expect("pem_decode SPKI");
+        let ReprView::Cons(h, _) = entries.view() else {
+            panic!("empty SPKI list")
+        };
+        bif_pem_entry_decode_1_inner(h.clone()).expect("pem_entry_decode/1 SPKI deep-decode")
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        crate::hash::digest_fixed("sha256", bytes)
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect()
+    }
+
+    #[test]
+    fn spki_deep_mldsa44_matches_otp() {
+        let rec = spki_deep(mldsa44_pub_pem());
+        let ReprView::Tuple(f) = rec.view() else {
+            panic!("expected tuple")
+        };
+        assert_eq!(f.len(), 3);
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ML-DSAPublicKey"));
+        assert!(matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "mldsa44"));
+        let ReprView::Binary(k) = f[2].view() else {
+            panic!("key must be binary")
+        };
+        assert_eq!(k.len(), 1312, "ML-DSA-44 public key is 1312 bytes");
+        assert_eq!(
+            sha256_hex(k),
+            "58859F9AD23707FF4341269F60BDCB7C39F38F37FEBDF593A0EAFD436AFECB21",
+            "ML-DSA-44 key bytes must match OTP"
+        );
+    }
+
+    #[test]
+    fn spki_deep_mlkem512_matches_otp() {
+        let rec = spki_deep(mlkem512_pub_pem());
+        let ReprView::Tuple(f) = rec.view() else {
+            panic!("expected tuple")
+        };
+        assert_eq!(f.len(), 3);
+        assert!(matches!(f[0].view(), ReprView::Atom(a) if a.atom().as_str() == "ML-KEMPublicKey"));
+        assert!(matches!(f[1].view(), ReprView::Atom(a) if a.atom().as_str() == "mlkem512"));
+        let ReprView::Binary(k) = f[2].view() else {
+            panic!("key must be binary")
+        };
+        assert_eq!(k.len(), 800, "ML-KEM-512 public key is 800 bytes");
+        assert_eq!(
+            sha256_hex(k),
+            "CD547CC299E25C3721C6211EAD6DF5B8EC88BC14FA1657CD0BB0C3E9AB52C72A",
+            "ML-KEM-512 key bytes must match OTP"
+        );
+    }
+
+    #[test]
+    fn spki_deep_dsa_matches_otp() {
+        let rec = spki_deep(dsa_pub_pem());
+        // {Y, {'Dss-Parms', P, Q, G}}
+        let ReprView::Tuple(f) = rec.view() else {
+            panic!("expected 2-tuple")
+        };
+        assert_eq!(f.len(), 2, "DSA deep decode is {{Y, Dss-Parms}}");
+        let y_hex = int_term_to_hex(&f[0]);
+        assert_eq!(y_hex, DSA_Y_HEX, "DSA Y must match OTP");
+        let ReprView::Tuple(parms) = f[1].view() else {
+            panic!("Dss-Parms tuple")
+        };
+        assert_eq!(parms.len(), 4);
+        assert!(matches!(parms[0].view(), ReprView::Atom(a) if a.atom().as_str() == "Dss-Parms"));
+        assert_eq!(int_term_to_hex(&parms[1]), DSA_P_HEX, "DSA P");
+        assert_eq!(int_term_to_hex(&parms[2]), DSA_Q_HEX, "DSA Q");
+        assert_eq!(int_term_to_hex(&parms[3]), DSA_G_HEX, "DSA G");
+    }
+
+    const DSA_Y_HEX: &str = "E6FA04D4161CBC3CE4C76D28EBAA42BAF3B12B41CA31EE3BBDB417D799CA170D5162FCE5A637FCDCDC05147BCC3F6747486FE98CF49E4E5B1D3780FF451F21433636ADF07A87A5AB7DC09A5FD4D8C4000B195A40D8BCE38A0BF9E63EB0212CA6C6B82006F278DCE343EC83D8876EA970F2835A26C30C8909DF1C3C792109022122CA5A3B92EBF72AD113CFB05E3955B7FE8B0F05DEFF4B49313ACF07359A3A6A1084418BAD719F19D79AF1DBD3F44D35242486C9ECCFC40557D79B4F23AE472030C7D99E1BFA5FBC81904F896874FB7AFA4CC262790FE8A4BE38D5C12F26F2DA1F78AF3EAC4CF22D056E30D800C2AAC80BFEB68036AA7376C8371C1192C105AF";
+    const DSA_P_HEX: &str = "F28A4A10187C61501462E74E312A7A0B41B412D4CEDC5EB2878B402DA0525949F7DA57CB0A670DA44DBA763867CAC7CC552DEF2D1DE5E78E22BC6B4857E6124C1E8F6C919F81D5DCF75D112E5FA506B3085E648165005CD44FC4AD470E6349E13660EAA051E021D78DC88D28A92203D731B4E0AB2D5D3EEC1D4F1AFB1D50817BA39C7533A1DC6ECA734797579BF07D499681744F067ED6873C6E5C2A71216CDFCEB7FE302EEF3AA6F5E0F383E4A6FF5DD9FE1406F8FBCDB7C59BC765CB12B06B9223CE230600D9F19257C0B4285FB2A50CE7159781FA20359263CD6550120B1F08DAE80BE524B0B7C2D3DEC84E7248CDC9C041A7C9C4C3526B30651AFE18362D";
+    const DSA_Q_HEX: &str = "868DFC57AB39F77409AE421DAA72622017268B16DFC1A0E3C22D834322D7D7E7";
+    const DSA_G_HEX: &str = "2B32B29C202DD5D5DF56B090E9D317352608D4CD7293217AEF86D8AC01AAE3C8CCF965022B77936FBAC0781CC05960F67A0CF666F0719F7E14FB2A064F7016D4BA9EDEDD70B5EBD3EE8B87E8D782C0BF9B98C4E2A472A10AFB53BB822520FCF4B00833C5DB93766B94FC7C8106BD339D8455F728A0AE9C49DF1ACBE9A8199332A6C7C4B69F9819EE9F6921D1F8E3DE29EF7B8A41C3768D0B10F3190D35A89E91A7C0FB6AA97286022875D86F7719ED5916417181CF9E897D93718728E752C00CBEAAF07E09DC53FFDFFE0CE5D76A3E28E174703E22DA96F01AFC43CF13407F8B405B6A5015802319299354FF908EBBFBD9A1360EC549953627C7279D11DF1730";
+    fn pbes1_md5_des_pem() -> &'static str {
+        r"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGwMBsGCSqGSIb3DQEFAzAOBAiu/wZo54gnIwICCAAEgZDf3DyNnQAGhw+sLmdn
+GsoRkd0qSK4F71vpgkO+AHRKcI6NXr75e6hE8BQ4vPdB90TVA/c7wvIT8WwON7a0
+ObFA2t+EFbovM52PC/8Xp/zkQORU8LwSvqCw9ziSCeDSjrM31tkEChw34vWxtof3
+k/gcta2GnAPyxxXVevZwupvagAVY1cHd+5GBzqDYxbfvcc0=
+-----END ENCRYPTED PRIVATE KEY-----
+"
+    }
+    fn pbes1_sha1_des_pem() -> &'static str {
+        r"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGwMBsGCSqGSIb3DQEFCjAOBAhwEwIJRqQmqQICCAAEgZA3DRlVDHV1m6B9y+EZ
+zl+Xnpq8odxgDOLRPU9cZv0YBYfQ5Pe9MY59/qvBYPDTjpBLjwHXruxvEHBHzWu5
+Lc8gfq3ehqaYKdYiCyp6B7HaHv2vbiUQdxpz07djm9Jxm2LDxhM1VHvKH0BgGW3J
+Prq1Gqn/oOA5pQTiiAMGO1BcvjCM/sicnKfSZ/xZp3qKVbY=
+-----END ENCRYPTED PRIVATE KEY-----
+"
+    }
+    fn pbes1_sha1_rc2_pem() -> &'static str {
+        r"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGwMBsGCSqGSIb3DQEFCzAOBAhIT0B7OSdpugICCAAEgZAf1nvnvdU2VXgHqgy8
+sAf4C5S040rtjvQDHD+TFf0tVGTr0eQ421rDEpQTPsnx8CEyVLG/5v/NQz7d4QX1
+acnMQG5nOkzleWQxFW1lkBqvhPV+/Fr+jnVwOPTayREE2DH/HcS4AcKXQs00jsU+
+/5Y6VpWamBWftWBjVMQa6E4psNHf9JkMI2q0AZ94XT3vgtc=
+-----END ENCRYPTED PRIVATE KEY-----
+"
+    }
+    fn pbes1_md5_rc2_pem() -> &'static str {
+        r"-----BEGIN ENCRYPTED PRIVATE KEY-----
+MIGwMBsGCSqGSIb3DQEFBjAOBAiAjL3aMwePYgICCAAEgZDZUdxhTHJke4ZKno/p
+0nX1jzUmV1xsGAs25qFxITam0N0R4c59jvNJU+8EjmXtiasMPTKoDC2PXYn48cMo
+4pcd1fTBnrKnXzzdYNq4C8ZC0c0WnkKxubhj1siCPH5Z/FicL90YKlpspOd4dNOd
+NO6fFHcKRST7af/cd5BKabJTI42kFEVsWVrTRT4VODAIglY=
+-----END ENCRYPTED PRIVATE KEY-----
+"
+    }
+    fn mldsa44_pub_pem() -> &'static str {
+        r"-----BEGIN PUBLIC KEY-----
+MIIFMjALBglghkgBZQMEAxEDggUhAGegJmEnZSISB/TRqb1IcViz7DFcZToJ6fMr
+izFoBC8n+emWStteodp9vIw8pvmsGald3BFD+o83AvUiLVipaRktO7qcT5uWplHR
+qvrlZooucgUN7HmO1D5ofN4FKoPLiDATRomm0AlwlglJGfLKCJwqg64J6eLP2udp
+BDe5na/09idhMbwXH1OEuKpoiyyKp7vQyZ0Ljo6fnkVqayS+ced0r3J5PLQj4NoF
+bO3aMx7UDg7GYNG7U4CUXrBv/rkU9OZGNAvPdbwABFJRUWyWaBocbGIiPtpAoqoG
+Yj/ycwDSoEyBXqKt1MI/rWyifVn2qkNRngozEq4DtZSC0YNUXwlLSAMW1BD03pFR
+76pDKrpx4uxTOHU9YnqGL+VxKxcvZfBdnlvSoK9aCEse9kpqhYvgHv86RyB0DfRt
+y9NuuT1RK6TyXaf4BV66Fp9pmn6KTCCewEsRrW2zRzHvC9RKgt67UEqgGahyj5QN
+T7B1G1KXp2kwDkRHsjHkWPkDyIa/U2oXqNYTqryfcCMXcDIfwDifeJzZT0tTULKk
+UlZYRg/ygcHPZv/F4wCaUcCJbK9c6d9SZMZnls7B1WZFAIkz0n4ILU8TUVMBbyVX
+wuqMTfnduO1bSF80kFKNSu6qNzQN9wSKRkHsZ0MBEKTdX3A3hZMfooGimBOEA9QE
+5B4aA6flIHZsNuJrDDf093K7uiSYJe0mzYx9PthHbYlFtP6Nuot5iex4Hzq9IPwU
+rdwG+6S/tMirxVWgS+Otoe9RFwwEhearMtkLfe9PL0+mnqwmUbjKnTXLjSoZZU4B
+3kQv8Uh0pwXfItNx6xHpcWAbImHw8hi2sUDT+1v0y8vXqeJcQ6D0H6KLf39PCRMq
+N4/Dc7P0PfZgwJZjV+oZHZ9Y+8uQk3AFb2OHzcFbsheAP0QQun1Gv3nAzB3tol4a
+DL6MDZxXlPM1pD2WBB3wspKcwedxsfJvBEXK82Nt5tcxgcacd5yw3eYFlH6xv37P
+cx0zJNIUSLRzcjCjpLBySNI0Zontq63WkR0aLeatfyQFgeeIUiUelfpq68F8e0bb
+sXtBjjky45D6Btgl7bR6Lh28gcvx1r7u7ZgAX47kIC9Y2Rc5KSHkZ/2zxYErR4wm
+vd0EaHI5Mu4lRyY7HZi3UuP5rywCdNMWF2XgGlSioc10yUNVokqddk7c66qX64vC
+iSXDAaQmH+rA80TwDaCziSQoSTKP5IkfZ3ySdrMIK5yiJam49OCokQdINcWVm49z
+8eVumCsq7WW5YAPU9rADNBZFtxihCUpq1NY/FTc0LDAPHRjhaG7cCSWdVZfz6n8v
+g2fiHtgzaXHkFL5WxXgF/YlUfqEkm55vI7LEWCk+gvG2/kjawWushlG/lBEVxtMv
+CaBMXhYZydod0zaZ9ko20gTsHvOScAIynN3t1eR8mKSukSR0Cs2r3Nf8O0XUV96c
+bI4oIZfKqtsQqEopNtPBWgqo9XE1BRuO2aRby5WCsS4W0v3j038vO5H7EWUA0SYc
+d/fFviveTX3aU36jNqqtTVnu1fu+n4WpAfOWb974HIbi41IKOJVFeq9qYsmT1gBf
+glHUs4486LR6+wvAULLtBMxQEDmrQ8gBz1SMmE7c+jI5WwpPgFr6/lUomCCn6tMP
+jiTuSMlD5y27qfZ6EFqYue8AxXBwUA8fI9OwS2wDDxE3JgibGf1whnXc6LXBzmk4
+gqkKnjkf3temhKClkGQSZIFeqhwn4CVqo+aKjmq+Nlb/bWbOoyk=
+-----END PUBLIC KEY-----
+"
+    }
+    fn mlkem512_pub_pem() -> &'static str {
+        r"-----BEGIN PUBLIC KEY-----
+MIIDMjALBglghkgBZQMEBAEDggMhAJeVikclvz+EAbL2DXi0p8FJkWkkj2vcLDqL
+b/wrtDNwhctrCgB4A8D8eH/WHnG6fs6aLC+hhnWxlHzAFtNwKdIXYKCqo4gXFoYU
+cuqLVvu5e5psQOI6O+vRozd0KXGjwDIWW/poALmMFSG8ddWyx6qSt6CBx8RWebUV
+mA+gdF6DSMFEg8eiGN+kxiPmYxDxlIcLCRe5CzkcZ8IiEAxgT8z1VyTlFZkBNDqm
+E8maB5hAd4zJowtJo8TwxPLUemK2AqpHDjyEmXAikrsUlh6Bmhb4wcE1B66Ghs33
+tXGiASmpH4+0caNEI1s2zDyIb/lUrE2mfF+6eJ8FzxabSioJBOk1OdNTgBrgwwYy
+ZnkEeCAWe2YMI/hGW2ajJUUbB/3zxcUANz96dvOWcymJeYzBabwBRUIIlL9qx0dW
+Ko+IK1nBas94LbaSjUgit0saNRz4EANBA6kgqS4rS1GsClsBeaSGBwDxnJzUDlUw
+jeRBvR35qsAVFgWBbXvZrp8MIX6kI83cICw5WI1zTCnoCQYACIypcAhllFdlahg2
+qWvGIxM0JpKypAg5CX96Cv+bIWgzaRRibKhkp6tiRvCbsQQ3sSuDqXiIBqq1DRUR
+doCrIFgBdmkye2hRxZ40egnWoGi0xInGU9P8A0T6GodJk/fht4c7vZnkSTZ5F7nY
+hcJDe2Rcy4mYm9jxOIihjTRhAa3AcmTHEScAlJnrZzLofUOEg6ADDQspuYv7uQAB
+HK20Qe40xG3JoA18cmHBiSWWKIo0hgfhSQ2byoV7ZIyMbUM5dpq5HvjpzH7mx8BA
+XeLYI9n7mOojpmiRma8GRd8SYpWUwRfIQrxjpHVaRn/xM0v7hWXsUClyCBU3BC70
+C++SdZtIHvtUs5yMMlhEczHjBmzgcHG3TwmwXOEhrcf5kq/LfLw8qaNoPQBaKyWI
+M51wx04IUVczoEbBd5ogjP2cGQmymrEZTH1mWp8FL8fIUD14VUYlSvN8LjN1u4hI
+vDTongSagyxof2hbZt0AonF2hY7qqTOmdgDGeBTo1wt3xpIBAUT67sE9rzGTRv3h
+Ylt428yT
+-----END PUBLIC KEY-----
+"
+    }
+    fn dsa_pub_pem() -> &'static str {
+        r"-----BEGIN PUBLIC KEY-----
+MIIDRzCCAjkGByqGSM44BAEwggIsAoIBAQDyikoQGHxhUBRi504xKnoLQbQS1M7c
+XrKHi0AtoFJZSffaV8sKZw2kTbp2OGfKx8xVLe8tHeXnjiK8a0hX5hJMHo9skZ+B
+1dz3XREuX6UGswheZIFlAFzUT8StRw5jSeE2YOqgUeAh143IjSipIgPXMbTgqy1d
+PuwdTxr7HVCBe6OcdTOh3G7Kc0eXV5vwfUmWgXRPBn7WhzxuXCpxIWzfzrf+MC7v
+Oqb14POD5Kb/Xdn+FAb4+823xZvHZcsSsGuSI84jBgDZ8ZJXwLQoX7KlDOcVl4H6
+IDWSY81lUBILHwja6AvlJLC3wtPeyE5ySM3JwEGnycTDUmswZRr+GDYtAiEAho38
+V6s593QJrkIdqnJiIBcmixbfwaDjwi2DQyLX1+cCggEAKzKynCAt1dXfVrCQ6dMX
+NSYI1M1ykyF674bYrAGq48jM+WUCK3eTb7rAeBzAWWD2egz2ZvBxn34U+yoGT3AW
+1Lqe3t1wtevT7ouH6NeCwL+bmMTipHKhCvtTu4IlIPz0sAgzxduTdmuU/HyBBr0z
+nYRV9yigrpxJ3xrL6agZkzKmx8S2n5gZ7p9pIdH4494p73uKQcN2jQsQ8xkNNaie
+kafA+2qpcoYCKHXYb3cZ7VkWQXGBz56JfZNxhyjnUsAMvqrwfgncU//f/gzl12o+
+KOF0cD4i2pbwGvxDzxNAf4tAW2pQFYAjGSmTVP+Qjrv72aE2DsVJlTYnxyedEd8X
+MAOCAQYAAoIBAQDm+gTUFhy8POTHbSjrqkK687ErQcox7ju9tBfXmcoXDVFi/OWm
+N/zc3AUUe8w/Z0dIb+mM9J5OWx03gP9FHyFDNjat8HqHpat9wJpf1NjEAAsZWkDY
+vOOKC/nmPrAhLKbGuCAG8njc40Psg9iHbqlw8oNaJsMMiQnfHDx5IQkCISLKWjuS
+6/cq0RPPsF45Vbf+iw8F3v9LSTE6zwc1mjpqEIRBi61xnxnXmvHb0/RNNSQkhsns
+z8QFV9ebTyOuRyAwx9meG/pfvIGQT4lodPt6+kzCYnkP6KS+ONXBLyby2h94rz6s
+TPItBW4w2ADCqsgL/raANqpzdsg3HBGSwQWv
+-----END PUBLIC KEY-----
+"
     }
 
     /// pem_entry_decode/1 (no password) on an encrypted entry must raise an error,
