@@ -2830,11 +2830,9 @@ fn bif_link_2(
     // EEP-76: mark it priority so a link EXIT delivers ahead of ordinary
     // messages (receiver-side, OTP `ERTS_ML_FLG_PRIO_ML` on the linker's half).
     let result = bif_link_inner(caller, target.clone(), table)?;
-    if priority {
-        if let ReprView::Pid(p) = target.view() {
-            let caller_erl = caller.inner().clone();
-            table.mark_link_priority(&caller_erl, p.inner());
-        }
+    if priority && let ReprView::Pid(p) = target.view() {
+        let caller_erl = caller.inner().clone();
+        table.mark_link_priority(&caller_erl, p.inner());
     }
     Ok(result)
 }
