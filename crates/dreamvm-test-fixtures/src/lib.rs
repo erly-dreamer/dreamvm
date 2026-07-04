@@ -343,6 +343,14 @@ static FOLDL_CLOSURE_ENV_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/foldl_closure_env_test.beam");
 static PARALLEL_POOL_APPLY_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/parallel_pool_apply_test.beam");
+// meck/proper apply_fun trap+resume (#183/#132): a dynamically-built FUN that
+// blocks in a `receive` (the meck mock / gen_server pattern), applied via
+// apply/2, erlang:apply/3->fun, direct call, and nested apply. The applied fun
+// must SUSPEND on the empty mailbox and RESUME with its captured env + X-regs
+// intact -- identical to a direct-call trap+resume. Source:
+// sources/meck_apply_fun_trap_test.erl.
+static MECK_APPLY_FUN_TRAP_TEST_BEAM: &[u8] =
+    include_bytes!("../fixtures/meck_apply_fun_trap_test.beam");
 // EEP-76 priority messages (OTP 28+): priority-alias sends land ahead of
 // ordinary mailbox traffic (FIFO within class). Drives alias([priority]) +
 // erlang:send(Alias, Msg, [priority]) and the two negative controls.
@@ -1862,6 +1870,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // v0.5 Phase 3 iter 30: closure-with-env passed to lists:foldl/3.
         "foldl_closure_env_test" => FOLDL_CLOSURE_ENV_TEST_BEAM,
         "parallel_pool_apply_test" => PARALLEL_POOL_APPLY_TEST_BEAM,
+        "meck_apply_fun_trap_test" => MECK_APPLY_FUN_TRAP_TEST_BEAM,
         "eep76_priority_msg_test" => EEP76_PRIORITY_MSG_TEST_BEAM,
         "phx_channel_stress" => PHX_CHANNEL_STRESS_BEAM,
         "statem_call_timeout_async" => STATEM_CALL_TIMEOUT_ASYNC_BEAM,
@@ -2461,6 +2470,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "max_heap_size_mailbox_flood",
         "max_heap_size_monitor_down",
         "max_heap_size_offheap_mailbox",
+        "meck_apply_fun_trap_test",
         "native_records",
         "nested_ho_bif_test",
         "nif_convert_fixture",
