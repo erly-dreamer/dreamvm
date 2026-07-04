@@ -82,6 +82,24 @@ pub enum InboxEntry {
         /// The three-state seq_trace token attached at send time
         /// (`am_undefined` / `NIL` / tuple -- see [`MsgToken`]).
         token: MsgToken,
+        /// `true` when this message was delivered while the receiver was in
+        /// `message_queue_data => off_heap` mode, so
+        /// [`Process::copy_message_home`](crate::Process::copy_message_home)
+        /// copied it into a heap-independent off-heap fragment
+        /// (`Arena::off_heap` `Box`/`Arc`-RAII cells) rather than the receiver's
+        /// young `Region`. [`Inbox::roots_mut`] skips these entries so the
+        /// receiver's copying GC never scans them -- the OTP off-heap
+        /// message-queue benefit (`erl_message.c`: off-heap fragments are not in
+        /// `setup_rootset`, so a high-mailbox process pays no GC-scan cost for
+        /// its queued messages). The marker is PER-MESSAGE, not per-process:
+        /// a message delivered while the flag was `on_heap` stays a young-region
+        /// GC root (`false`) even after the process later switches to `off_heap`,
+        /// so a runtime flag switch can never orphan an on-heap message into the
+        /// bulk-reclaimed from-space (the moving-collector-frees-cells hazard).
+        /// Always `false` under the flip-OFF (`--no-default-features`) reference
+        /// collector, where there is no moving young region, so the rootset is
+        /// byte-identical there.
+        off_heap: bool,
     },
     /// A typed control signal awaiting the receiver's next drain.
     Signal(Box<Signal>),
@@ -460,7 +478,25 @@ impl Inbox {
     /// Append a message (with optional boxed token) at the tail, in arrival
     /// order relative to any signals already queued.
     pub fn push_message(&mut self, term: Term, token: MsgToken) {
-        self.entries.push_back(InboxEntry::Message { term, token });
+        self.push_message_with_residency(term, token, false);
+    }
+
+    /// Residency-aware tail append: like [`Self::push_message`], but records
+    /// whether the message lives in an off-heap fragment (`off_heap == true`,
+    /// the `message_queue_data => off_heap` mode) so [`Self::roots_mut`] can
+    /// exclude it from the receiver's GC rootset. The choke point is
+    /// [`Process::copy_message_home`](crate::Process::copy_message_home): it
+    /// copies the term into the off-heap arena iff the flag is set, and the
+    /// caller ([`Process::push_msg_token`](crate::Process::push_msg_token))
+    /// passes the same residency here, so the marker and the actual storage can
+    /// never disagree. `off_heap == false` is the on-heap default every other
+    /// caller (tests, the legacy [`Self::ingest`] fold) gets.
+    pub fn push_message_with_residency(&mut self, term: Term, token: MsgToken, off_heap: bool) {
+        self.entries.push_back(InboxEntry::Message {
+            term,
+            token,
+            off_heap,
+        });
         self.message_count += 1;
     }
 
@@ -491,8 +527,28 @@ impl Inbox {
     ///   strictly below it shifts the bound right by one; it stays a valid lower
     ///   bound (the prefix remains signal-free).
     pub fn push_priority_message(&mut self, term: Term, token: MsgToken) {
+        self.push_priority_message_with_residency(term, token, false);
+    }
+
+    /// Residency-aware counterpart of [`Self::push_priority_message`] (see
+    /// [`Self::push_message_with_residency`] for the `off_heap` marker's role):
+    /// an EEP-76 priority message delivered to an `off_heap`-mode receiver is
+    /// still stored in an off-heap fragment and excluded from the GC rootset.
+    pub fn push_priority_message_with_residency(
+        &mut self,
+        term: Term,
+        token: MsgToken,
+        off_heap: bool,
+    ) {
         let i = self.prio_count;
-        self.entries.insert(i, InboxEntry::Message { term, token });
+        self.entries.insert(
+            i,
+            InboxEntry::Message {
+                term,
+                token,
+                off_heap,
+            },
+        );
         self.message_count += 1;
         self.prio_count += 1;
         if i < self.save_ptr {
@@ -681,18 +737,37 @@ impl Inbox {
         }
     }
 
-    /// Iterate the message terms as in-place-rewritable `&mut Term` GC root
-    /// slots (signals skipped). These are the on-heap message-queue roots OTP's
-    /// `setup_rootset` lists; the copying collector rewrites each slot's
-    /// relocated pointer in place.
+    /// Iterate the ON-HEAP message terms as in-place-rewritable `&mut Term` GC
+    /// root slots (signals and off-heap-fragment messages skipped). These are
+    /// the on-heap message-queue roots OTP's `setup_rootset` lists; the copying
+    /// collector rewrites each slot's relocated pointer in place.
     ///
-    /// Signal-carried terms are deliberately absent: they are detached off-heap
-    /// at enqueue (`Process::push_signal`), so they are heap-independent and not
-    /// roots -- identical to the pre-unification rootset.
+    /// Two classes are deliberately absent:
+    ///
+    /// - **Signal-carried terms:** detached off-heap at enqueue
+    ///   (`Process::push_signal`), so they are heap-independent and not roots --
+    ///   identical to the pre-unification rootset.
+    /// - **`off_heap`-fragment messages** (`message_queue_data => off_heap`):
+    ///   [`Process::copy_message_home`](crate::Process::copy_message_home)
+    ///   copied them into heap-independent `Box`/`Arc`-RAII off-heap cells, NOT
+    ///   the receiver's young `Region`. They are owned (and freed on consume) by
+    ///   the [`InboxEntry`], so they need no root for liveness, and they hold no
+    ///   pointer into the young from-space, so the collector has nothing to
+    ///   relocate in them. Excluding them is the OTP off-heap message-queue
+    ///   benefit -- a high-mailbox `off_heap` process pays ZERO GC-scan cost for
+    ///   its queued messages -- and it is UAF-safe by construction: the marker
+    ///   is set per-message at delivery, so an on-heap message delivered before a
+    ///   runtime switch to `off_heap` stays a root and is relocated correctly.
+    ///   Under the flip-OFF reference collector every marker is `false`, so this
+    ///   yields the identical set to the pre-change rootset.
     pub fn roots_mut(&mut self) -> impl Iterator<Item = &mut Term> {
         self.entries.iter_mut().filter_map(|e| match e {
-            InboxEntry::Message { term, .. } => Some(term),
-            InboxEntry::Signal(_) => None,
+            InboxEntry::Message {
+                term,
+                off_heap: false,
+                ..
+            } => Some(term),
+            InboxEntry::Message { off_heap: true, .. } | InboxEntry::Signal(_) => None,
         })
     }
 
@@ -758,9 +833,17 @@ impl Inbox {
         let prio_count = self.prio_count;
         for entry in old {
             match entry {
-                InboxEntry::Message { term, token } => match decide(&term) {
+                InboxEntry::Message {
+                    term,
+                    token,
+                    off_heap,
+                } => match decide(&term) {
                     SweepAction::Keep => {
-                        kept.push_back(InboxEntry::Message { term, token });
+                        kept.push_back(InboxEntry::Message {
+                            term,
+                            token,
+                            off_heap,
+                        });
                         msg_index += 1;
                     }
                     action => {
@@ -985,8 +1068,30 @@ impl Inbox {
     /// AHEAD of every message that arrived after the signal and BEHIND every
     /// message that arrived before it -- arrival order, not the tail.
     pub fn convert_signal_in_place(&mut self, index: usize, term: Term, token: MsgToken) {
-        self.entries
-            .insert(index, InboxEntry::Message { term, token });
+        self.convert_signal_in_place_with_residency(index, term, token, false);
+    }
+
+    /// Residency-aware counterpart of [`Self::convert_signal_in_place`]: a
+    /// drained Exit/Down signal folded into a message for an `off_heap`-mode
+    /// receiver lands in an off-heap fragment (its term took the same
+    /// [`Process::copy_message_home`](crate::Process::copy_message_home) path)
+    /// and is excluded from the GC rootset. See
+    /// [`Self::push_message_with_residency`].
+    pub fn convert_signal_in_place_with_residency(
+        &mut self,
+        index: usize,
+        term: Term,
+        token: MsgToken,
+        off_heap: bool,
+    ) {
+        self.entries.insert(
+            index,
+            InboxEntry::Message {
+                term,
+                token,
+                off_heap,
+            },
+        );
         self.message_count += 1;
         // The converted message sits at `index`; everything at or below it is
         // messages, so the floor advances past it -- this is what makes the

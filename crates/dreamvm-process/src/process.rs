@@ -2945,8 +2945,32 @@ impl Process {
     /// `erts_proc_sig_send_altact_msg` (`erl_proc_sig_queue.c:2147`) attaches
     /// `NIL` for a tokenless priority send exactly as the ordinary send path does.
     pub fn push_priority_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
+        let off_heap = self.message_stored_off_heap();
         let (msg, token) = self.copy_message_home(msg, token);
-        self.inbox.push_priority_message(msg, token);
+        self.inbox
+            .push_priority_message_with_residency(msg, token, off_heap);
+    }
+
+    /// Whether a message delivered to this process right now is stored in an
+    /// off-heap fragment rather than the young `Region` -- i.e. this process is
+    /// in `message_queue_data => off_heap` mode AND the copying collector is
+    /// live (the flip is on). This is exactly the residency
+    /// [`Process::copy_message_home`] gives the term, so it is the marker the
+    /// inbox records per message for the GC-rootset exclusion ([`Inbox::roots_mut`]).
+    ///
+    /// Under the flip-OFF reference collector there is no moving young region,
+    /// so every message is `Box`/pool-RAII regardless of the flag; the marker is
+    /// forced `false` there to keep the rootset byte-identical.
+    #[inline]
+    fn message_stored_off_heap(&self) -> bool {
+        #[cfg(feature = "unsafe-arena")]
+        {
+            self.flags.message_queue_data_off_heap
+        }
+        #[cfg(not(feature = "unsafe-arena"))]
+        {
+            false
+        }
     }
 
     /// Enqueue a message carrying a `NIL` seq_trace token (reset semantics).
@@ -2964,8 +2988,9 @@ impl Process {
     /// [`MsgToken`]. The public [`Self::push_with_token`] /
     /// [`Self::push_with_nil_token`] wrappers classify the token state.
     pub fn push_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
+        let off_heap = self.message_stored_off_heap();
         let (msg, token) = self.copy_message_home(msg, token);
-        self.inbox.push_message(msg, token);
+        self.inbox.push_message_with_residency(msg, token, off_heap);
     }
 
     /// Copy a message term and its optional seq_trace token into THIS process's
@@ -3048,8 +3073,10 @@ impl Process {
         msg: dreamvm_term::Term,
         token: MsgToken,
     ) {
+        let off_heap = self.message_stored_off_heap();
         let (msg, token) = self.copy_message_home(msg, token);
-        self.inbox.convert_signal_in_place(index, msg, token);
+        self.inbox
+            .convert_signal_in_place_with_residency(index, msg, token, off_heap);
     }
 
     /// Pop the next high-priority signal (a direct kill) for the receive-time

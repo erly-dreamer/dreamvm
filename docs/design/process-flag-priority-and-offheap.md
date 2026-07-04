@@ -17,20 +17,29 @@ each leg as v0.6 fidelity vs v0.7 perf, and recommends sequencing.
   optional real-`.beam` differential fixture. The backlog
   "priority stored-but-not-honored" entry is **STALE-FIXED**; delete it.
 
-- **`message_queue_data => off_heap` -- v0.6-observable legs DONE; the
-  perf residual is v0.7, already coded behind the unwired C4 flip.** The
-  two OTP-observable effects (`process_info(message_queue_data)` returns
-  the mode; an off_heap mailbox is NOT counted toward `max_heap_size` so
-  a flood does not kill the process) are implemented and differentially
-  verified vs OTP 29.0.1. The remaining piece -- storing messages in
-  heap fragments not scanned by the receiver GC, to cut GC pause -- is
-  already coded in `copy_message_home` behind `#[cfg(feature =
-  "unsafe-arena")]`, but the C4 copying collector that would make it
-  observable is default-OFF and NOT wired to the live GC (the S3
-  ownership flip). Until that lands there is no process-heap GC scan to
-  optimize, so the off_heap fragment perf benefit is definitionally
-  unobservable. This is a **v0.7 perf-substrate** item that rides the C4
-  live-wiring, NOT a standalone v0.6 build.
+- **`message_queue_data => off_heap` -- ALL legs DONE (fragment storage
+  landed once C4 shipped default-ON).** The two OTP-observable v0.6 effects
+  (`process_info(message_queue_data)` returns the mode; an off_heap mailbox is
+  NOT counted toward `max_heap_size` so a flood does not kill the process) are
+  implemented and differentially verified vs OTP 29.0.1. The
+  fragment-storage leg -- storing messages in heap fragments not scanned by
+  the receiver GC, to cut GC pause -- is now BUILT: since the C4 copying
+  collector went **default-ON** (`c4-copying-collector.md`, C15; `dreamvm` /
+  `dreamvm-cli` carry `default = ["unsafe-arena"]`), the `copy_message_home`
+  off-heap routing is live in the shipped VM, AND the rootset-exclusion that
+  actually delivers the "reduced GC pressure" benefit landed: each
+  `InboxEntry::Message` now records an `off_heap` residency marker (set at the
+  single `Process::push_msg_token` -> `copy_message_home` choke point from the
+  flag), and `Inbox::roots_mut` skips off-heap fragments so the receiver's
+  copying collector never scans them. The marker is per-message (not
+  per-process), so a runtime `on_heap -> off_heap` switch cannot orphan an
+  already-delivered on-heap message into the bulk-reclaimed from-space (the
+  moving-collector-frees-cells hazard). Validated under `--features
+  unsafe-arena` + ASan (`detect_leaks=0`, the project setting): no
+  use-after-free across the receiver GC, freed on consume by RAII. See
+  `crates/dreamvm-process/tests/offheap_msg_fragment.rs`. Previously this was
+  framed as an unbuildable v0.7 residual "dead until the C4 flip lands"; the
+  flip landed (C15), so it is now built -- section 3.
 
 ## 1. Current state (cited)
 
@@ -124,14 +133,31 @@ the delivery copy. Under the C4 flip it already routes by mode:
 - on_heap -> `Arena::for_region(young_region_ptr)` (a GC root that
   counts toward the heap).
 
-But this branch is `#[cfg(feature = "unsafe-arena")]`. `unsafe-arena`
-(the C4 Cheney copying collector) is **default-OFF and explicitly not
-wired to the live GC** (`dreamvm-gc/Cargo.toml`, `dreamvm-term/
-Cargo.toml`: "ISOLATED and NOT yet wired to the live GC -- that is the
-S3 ownership flip"). Under flip-OFF (the shipped default)
-`copy_message_home` uses `Arena::current()` and `copy_into` == `clone`;
-cons cells come from the `cons_pool` slab/free-list and are freed by
-RAII, with no generational copying collector scanning the process heap.
+This branch is `#[cfg(feature = "unsafe-arena")]`. **As of C15
+(`c4-copying-collector.md`) the C4 Cheney copying collector is default-ON**:
+`dreamvm` / `dreamvm-cli` carry `default = ["unsafe-arena"]`, so this off-heap
+routing is LIVE in the shipped VM (the per-crate `dreamvm-gc` /
+`dreamvm-term` Cargo.toml comments that still read "ISOLATED and NOT yet wired"
+are stale prose predating the top-level flip; the wiring is at the binary
+tier). Under the `--no-default-features` reference build `copy_message_home`
+uses `Arena::current()` and `copy_into` == `clone`; cons cells come from the
+`cons_pool` slab/free-list and are freed by RAII, with no generational copying
+collector scanning the process heap -- so the residency marker is forced
+`false` there and the rootset stays byte-identical.
+
+**The rootset-exclusion leg (what makes off_heap actually cheaper).** The
+routing alone is not enough: `Inbox::roots_mut` used to yield off-heap message
+terms to the collector, which left them in place (safe -- not from-space) but
+still scanned their interiors once for young pointers. That is exactly the
+per-message GC-scan cost `off_heap` is meant to eliminate. So each
+`InboxEntry::Message` now carries an `off_heap: bool` set at delivery
+(`Process::push_msg_token` / `push_priority_msg_token` /
+`convert_signal_in_place_with_token`, all funnelling through
+`copy_message_home` -- the one place the flag is read), and `roots_mut` skips
+the marked entries. An off-heap fragment is owned by the `InboxEntry` (freed on
+consume by RAII) and holds no young pointer, so excluding it is both UAF-safe
+and value-preserving; the exclusion is per-message so a flag switch never
+de-roots an already-delivered on-heap message.
 
 ## 2. Priority -- design judgment
 
@@ -166,12 +192,13 @@ Then DELETE the backlog "priority stored-but-not-honored" entry.
 
 ## 3. off_heap -- design judgment
 
-**Verdict: v0.6-observable fidelity DONE; fragment-storage perf is v0.7,
-rides the C4 collector live-wiring. Do NOT build standalone off_heap
-fragment storage for v0.6 -- it would be dead code until the collector
-is live.**
-
-Rationale:
+**Verdict (UPDATED): DONE end-to-end.** The v0.6-observable legs shipped and
+were differentially verified; the fragment-storage + rootset-exclusion leg is
+now BUILT because the C4 collector went default-ON (C15). The original verdict
+below ("do NOT build standalone off_heap fragment storage -- it would be dead
+code until the collector is live") was correct FOR ITS TIME (flip default-OFF);
+the flip has since landed, so the leg is live and was built + tested +
+ASan-validated. The historical rationale is retained for the record:
 
 - The only OTP-observable effects of off_heap are (a) `process_info`
   reporting the mode and (b) off_heap mailboxes escaping `max_heap_size`.
@@ -192,22 +219,26 @@ Rationale:
   `InboxEntry::Message { term, token }` regardless of arena, and
   `copy_message_home` already feeds it.
 
-**When the C4 copying collector is wired live (S3, v0.7):** the off_heap
-fragment leg comes along largely for free -- the routing exists. The one
-open item to validate at that point is the test-scheduler ordering
-artifact noted in `process_model_flags.rs:426-436`
-(`max_heap_size_off_heap_mailbox_flood_survives` is `#[cfg_attr(feature =
-"unsafe-arena", ignore)]` because `run_one` single-steps the parent to
-completion before the victim sets its flag, so all sends land while the
-mailbox is still on-heap). That is a test-harness scheduling artifact,
-not a GC bug; it needs a spawn-time `message_queue_data` opt in the
-fixture or a preemptive test scheduler.
+**The C4 copying collector is now wired live (default-ON, C15).** The off_heap
+fragment leg was built on top of it: routing (`copy_message_home`) + the
+per-message rootset exclusion (`Inbox::roots_mut`), covered by
+`crates/dreamvm-process/tests/offheap_msg_fragment.rs` (residency, rootset
+exclusion, GC survival, free-on-consume, runtime-switch UAF-safety; ASan-clean
+under `--features unsafe-arena`, `detect_leaks=0`).
 
-**Residual:** rewrite the backlog "off_heap stored-but-not-honored"
-entry to state that the v0.6-observable legs are done + verified and the
-fragment-storage residual is a v0.7 perf item gated on the C4 collector
-live-wiring (already coded behind `unsafe-arena`). No standalone v0.6
-chunk.
+**One remaining follow-on (NOT in `dreamvm-gc` / `dreamvm-process` scope):**
+un-ignore the `dreamvm-sched` test `max_heap_size_off_heap_mailbox_flood_survives`
+(`process_model_flags.rs`, `#[cfg_attr(feature = "unsafe-arena", ignore)]`). It
+is a test-harness scheduling artifact -- `run_one` single-steps the parent to
+completion before the victim sets its flag via `process_flag`, so all sends
+land while the mailbox is still on-heap. The fix is to set
+`{message_queue_data, off_heap}` at SPAWN time in the fixture (so the flag is
+live before the first send) or to use a preemptive test scheduler; it is not a
+GC bug.
+
+**Backlog:** the "off_heap stored-but-not-honored" entry can be deleted -- all
+legs (v0.6 observables + fragment storage + rootset exclusion) are done and
+tested.
 
 ## 4. Recommended sequencing
 
@@ -219,10 +250,13 @@ chunk.
    stored-but-not-honored" entry per section 3.
 3. **Optional v0.6 follow-on:** real-`.beam` priority differential
    fixture (belt-and-suspenders over the existing scheduler unit test).
-4. **v0.7 (perf-substrate, with the C4 S3 live-wiring):** the off_heap
-   fragment-storage leg + un-ignore
-   `max_heap_size_off_heap_mailbox_flood_survives` under the flip; the
-   R6 priority-aware work-stealing policy.
+4. **v0.7 (perf-substrate) -- LANDED for off_heap:** the off_heap
+   fragment-storage + rootset-exclusion leg is built on the now-default-ON C4
+   collector (`Inbox::roots_mut` exclusion + the `InboxEntry` residency marker;
+   `offheap_msg_fragment.rs`). Remaining: un-ignore
+   `max_heap_size_off_heap_mailbox_flood_survives` in `dreamvm-sched` via a
+   spawn-time `message_queue_data` opt in its fixture; the R6 priority-aware
+   work-stealing policy.
 
 ## 5. Test shapes (for the record)
 

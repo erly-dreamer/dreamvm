@@ -44,6 +44,14 @@ inventory = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
 criterion = { workspace = true }
+# Integration tests (tests/) are separate crates and cannot see this crate's
+# normal [dependencies]; the off-heap message-fragment test drives real terms
+# (`dreamvm-term`), the copying-collector rootset (`dreamvm-gc`), and pids
+# (`erly-symbols`). Feature unification carries `--features unsafe-arena`
+# through to these same package instances, so the arena behaviour is consistent.
+dreamvm-term = { path = "../dreamvm-term" }
+dreamvm-gc = { path = "../dreamvm-gc" }
+erly-symbols = { workspace = true }
 
 [[bench]]
 name = "send_envelope"
