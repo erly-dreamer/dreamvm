@@ -134,8 +134,14 @@ async fn oversized_dist_send_drains_a_busy_dist_port_event() {
     let atom_table = Arc::new(AtomTable::default());
     let node_name = "dream_bdd@127.0.0.1";
     let peer_node = "peer_bdd@127.0.0.1";
-    let (mut node, initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table), None).await;
+    let (mut node, initiator) = accept_one_initiator(
+        node_name,
+        peer_node,
+        daemon.addr(),
+        Arc::clone(&atom_table),
+        None,
+    )
+    .await;
 
     // The local process that drives the peer's queue over the limit (`ctx->c_p`,
     // reported as `SusPid`) and a pid on the peer to address the message to.
@@ -205,8 +211,14 @@ async fn sub_limit_dist_send_drains_no_event() {
     let atom_table = Arc::new(AtomTable::default());
     let node_name = "dream_bds@127.0.0.1";
     let peer_node = "peer_bds@127.0.0.1";
-    let (mut node, initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table), None).await;
+    let (mut node, initiator) = accept_one_initiator(
+        node_name,
+        peer_node,
+        daemon.addr(),
+        Arc::clone(&atom_table),
+        None,
+    )
+    .await;
 
     let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 88, 0, 0));
     let target = ErlPid::new(peer_node.parse().unwrap(), 101, 0, 0);

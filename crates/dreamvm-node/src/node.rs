@@ -797,7 +797,8 @@ impl DreamNode {
         self.dialer = dialer.with_tls(tls.clone());
         // The rebuild reset the dialer to the default `+zdbbl` limit; re-apply
         // the configured watermark so a TLS node still honours `+zdbbl`.
-        self.dialer.set_dist_buf_busy_limit(self.dist_buf_busy_limit);
+        self.dialer
+            .set_dist_buf_busy_limit(self.dist_buf_busy_limit);
         self.tls = Some(tls);
         self
     }
