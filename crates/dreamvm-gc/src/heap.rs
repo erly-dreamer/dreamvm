@@ -807,19 +807,20 @@ impl ProcessHeap {
     ///
     /// 1. Merge young + old into a single candidate list.
     /// 2. Walk the root set; any term matching a root is live.
-    /// 3. Live terms are cloned into a fresh old generation.
+    /// 3. Live terms are moved into a fresh young generation.
     /// 4. Dead terms get the drop hook invoked, then are dropped.
-    /// 5. The young generation is cleared; old generation replaced by
-    ///    the fresh copy.
+    /// 5. The old generation is DISCARDED (`old_limit -> 0`, old empty).
     /// 6. `minor_gc_count` is reset to zero.
     ///
     /// ## BEAM equivalence note
     ///
-    /// BEAM's `erts_garbage_collect_literals` / full-sweep path copies all
-    /// live terms to a new heap and frees the old one. DREAM's safe-Rust
-    /// implementation achieves the same observable post-GC invariant. The
-    /// young generation is always empty after a major GC; all survivors are
-    /// in old-gen.
+    /// BEAM's `major_collection` (`erl_gc.c:1819` "Major collection. DISCARD the
+    /// old heap") sweeps ALL live data -- young and old -- into a single fresh
+    /// young heap and frees the old heap outright (`OLD_HEAP = OLD_HTOP = OLD_HEND
+    /// = NULL`). DREAM matches that shape: after a major GC all survivors are in
+    /// the young generation and the old generation is empty with `old_limit == 0`,
+    /// so `process_info(garbage_collection_info)` reports `old_heap_block_size ==
+    /// 0` / `old_heap_size == 0` like C BEAM.
     ///
     /// ## Parameters
     ///
@@ -856,11 +857,12 @@ impl ProcessHeap {
         }
     }
 
-    /// C4 flip major GC (`major_collection`, `erl_gc.c:1824`): both young and old
-    /// regions become from-space; a single fresh old `Region` is to-space;
+    /// C4 flip major GC (`major_collection`, `erl_gc.c:1819`): both young and old
+    /// regions become from-space; a single fresh `Region` is to-space;
     /// `cheney_collect` runs over the union; both from-spaces are bulk-reclaimed.
-    /// `adjust_after_fullsweep` (`erl_gc.c:2030`) sizing is the retained
-    /// `old_limit` shrink/grow logic.
+    /// The compacted survivors become the new YOUNG region and the old region is
+    /// DISCARDED (`old_limit -> 0`), matching OTP's post-fullsweep single-heap
+    /// shape. `adjust_after_fullsweep` (`erl_gc.c:2030`) sizes the young heap.
     #[cfg(feature = "unsafe-arena")]
     fn gc_major_arena(
         &mut self,
@@ -895,16 +897,21 @@ impl ProcessHeap {
         let survivors = to_space.len();
         let young_dropped = young_before.saturating_sub(survivors.min(young_before));
 
-        // Install the compacted survivors as the new old region; bulk-discard
-        // both from-spaces; reset young + RE-INSTALL the arena pointer (SE-3).
-        let dead_young = std::mem::replace(&mut self.young_region, Box::new(Region::new()));
-        let dead_old = std::mem::replace(&mut self.old_region, to_space);
-        dead_young.bulk_reclaim();
+        // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): the
+        // compacted survivors become the new YOUNG region, the old region is freed
+        // outright. Install the survivor region as the current arena (SE-3: cons
+        // now bumps ABOVE the mature survivors, OTP's post-fullsweep single-heap
+        // shape) and bulk-discard both from-spaces.
+        let dead_old = std::mem::replace(&mut self.old_region, Box::new(Region::new()));
+        let dead_young = std::mem::replace(&mut self.young_region, to_space);
         dead_old.bulk_reclaim();
+        dead_young.bulk_reclaim();
         self.install_arena();
 
-        // adjust_after_fullsweep sizing -- shared with the snapshot major path.
-        self.old_limit = adjust_old_after_fullsweep(self.old_limit, self.old_region.len());
+        // Old heap freed (`OLD_HEAP == NULL`): `old_heap_block_size == 0`. Size the
+        // young (new) heap to the survivors -- shared with the snapshot major path.
+        self.old_limit = 0;
+        self.young_limit = adjust_after_fullsweep(self.young_limit, self.young_region.len());
         self.minor_gc_count = 0;
 
         GcStats {
@@ -926,7 +933,7 @@ impl ProcessHeap {
         candidates.append(&mut self.young);
         candidates.append(&mut self.old);
 
-        let mut new_old: Vec<Term> = Vec::with_capacity(candidates.len().max(INITIAL_HEAP_SIZE));
+        let mut new_young: Vec<Term> = Vec::with_capacity(candidates.len().max(INITIAL_HEAP_SIZE));
         let mut young_kept = 0usize;
         let mut young_dropped = 0usize;
         let mut old_kept = 0usize;
@@ -939,7 +946,7 @@ impl ProcessHeap {
         for (i, term) in candidates.into_iter().enumerate() {
             let was_young = i < young_before;
             if live.contains(&term) {
-                new_old.push(term);
+                new_young.push(term);
                 if was_young {
                     young_kept += 1;
                 } else {
@@ -958,16 +965,22 @@ impl ProcessHeap {
             }
         }
 
-        // Replace old generation with the compacted survivors.
-        self.old = new_old;
+        // DISCARD the old heap, OTP `major_collection` (erl_gc.c:1819): all
+        // survivors -- young and old alike -- land in a single fresh young heap;
+        // the old generation is freed outright. `candidates.append(&mut self.old)`
+        // above already emptied `self.old`; keep it empty and drop `old_limit` to
+        // 0 so `process_info(garbage_collection_info)` reports
+        // `old_heap_block_size == 0` / `old_heap_size == 0` like C BEAM after any
+        // fullsweep (`OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`, erl_gc.c:2020-2025).
+        self.young = new_young;
+        self.old_limit = 0;
 
-        // Recalibrate old limit to match the post-sweep occupancy, mirroring
-        // BEAM's `adjust_after_fullsweep` (erl_gc.c:2031-2066). `old_limit` is
-        // DREAM's analogue of OTP's post-fullsweep `HEAP_SIZE`; `old.len()` is
-        // the analogue of `need_after`. The grow and shrink branches are
-        // mutually exclusive (occupancy is either at/over the limit, or well
-        // under it, never both).
-        self.old_limit = adjust_old_after_fullsweep(self.old_limit, self.old.len());
+        // Size the young (new) heap to the post-sweep survivors, mirroring OTP's
+        // `adjust_after_fullsweep` (erl_gc.c:2031-2066). `young_limit` is DREAM's
+        // analogue of the post-fullsweep `HEAP_SIZE`; `young.len()` is the analogue
+        // of `need_after`. The grow and shrink branches are mutually exclusive
+        // (occupancy is either at/over the limit, or well under it, never both).
+        self.young_limit = adjust_after_fullsweep(self.young_limit, self.young.len());
 
         // Reset minor GC counter.
         self.minor_gc_count = 0;
@@ -987,9 +1000,11 @@ impl ProcessHeap {
     /// collected (the same liveness check and drop-hook pipeline as a major
     /// GC), then the old generation's size limit is shrunk to the minimum.
     ///
-    /// Post-hibernate state: young generation is empty; old generation
-    /// contains only the surviving root terms; `old_limit` is at the
-    /// `INITIAL_HEAP_SIZE` floor (minimum heap footprint).
+    /// Post-hibernate state: old generation is DISCARDED (`old_limit == 0`,
+    /// empty); the young generation contains only the surviving root terms;
+    /// `young_limit` is at the `INITIAL_HEAP_SIZE` floor (minimum heap
+    /// footprint). This mirrors OTP `garbage_collect_hibernate`, which frees the
+    /// old heap in `full_sweep_heaps` and compacts everything into one young heap.
     ///
     /// ## Why a full GC rather than a blind copy
     ///
@@ -1012,8 +1027,12 @@ impl ProcessHeap {
     pub fn hibernate(&mut self, roots: &[Term], hook: Option<&dyn ResourceDropHook>) -> GcStats {
         let refs: Vec<&Term> = roots.iter().collect();
         let stats = self.gc_major_refs(&refs, hook);
-        // Shrink old limit to minimal (INITIAL_HEAP_SIZE floor).
-        self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+        // Fullsweep already discarded the old heap (survivors in young, old empty,
+        // `old_limit == 0`). Hibernate compacts to the minimal footprint: shrink
+        // the young limit to the INITIAL_HEAP_SIZE floor. OTP
+        // `garbage_collect_hibernate` (erl_gc.c) frees the old heap in
+        // `full_sweep_heaps` and reallocs the young heap to an exact minimal size.
+        self.young_limit = INITIAL_HEAP_SIZE.max(self.young.len() + 1);
         stats
     }
 
@@ -1024,17 +1043,20 @@ impl ProcessHeap {
         roots: &mut Rootset<'_>,
         hook: Option<&dyn ResourceDropHook>,
     ) -> GcStats {
+        // The fullsweep discarded the old heap (survivors in young, `old_limit ==
+        // 0`); hibernate compacts to the minimal footprint by shrinking the young
+        // limit to the INITIAL_HEAP_SIZE floor. See [`hibernate`].
         #[cfg(feature = "unsafe-arena")]
         {
             let stats = self.gc_major_arena(roots, hook);
-            self.old_limit = INITIAL_HEAP_SIZE.max(self.old_region.len() + 1);
+            self.young_limit = INITIAL_HEAP_SIZE.max(self.young_region.len() + 1);
             stats
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
             let refs: Vec<&Term> = roots.iter().collect();
             let stats = self.gc_major_refs(&refs, hook);
-            self.old_limit = INITIAL_HEAP_SIZE.max(self.old.len() + 1);
+            self.young_limit = INITIAL_HEAP_SIZE.max(self.young.len() + 1);
             stats
         }
     }
@@ -1182,35 +1204,41 @@ fn size_limits_after_minor(
     }
 }
 
-/// Resize `old_limit` after a major (fullsweep) collection, mirroring OTP's
-/// `adjust_after_fullsweep` (`erl_gc.c:2031-2066`). Shared by the snapshot and
-/// arena major paths.
+/// Resize the young (new) heap after a major (fullsweep) collection, mirroring
+/// OTP's `adjust_after_fullsweep` (`erl_gc.c:2031-2066`). Shared by the snapshot
+/// and arena major paths.
 ///
-/// `need_after` is the post-sweep old occupancy (the true live survivors). A
-/// major is the only place `old_limit` is resized; between fullsweeps it stays
-/// fixed so the old-full trigger fires (see `size_limits_after_minor`).
+/// OTP's `major_collection` (`erl_gc.c:1819` "Major collection. DISCARD the old
+/// heap") sweeps ALL live data -- both young and old -- into a single fresh young
+/// heap and frees the old heap outright (`OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`,
+/// `erl_gc.c:2020-2025`). So the post-fullsweep survivors live in the YOUNG heap
+/// and it is `HEAP_SIZE(p)` -- the young block -- that `adjust_after_fullsweep`
+/// grows or shrinks. `heap_size` here is DREAM's `young_limit` (the OTP
+/// `HEAP_SIZE` analogue); `need_after` is the post-sweep young occupancy (the
+/// true live survivors).
 ///
 /// - **Grow** when survivors meet or exceed the limit: snap to a table entry that
 ///   leaves ~2x headroom (`next_heap_size(2 * need_after, 0)`). OTP sizes its
 ///   post-fullsweep heap generously (`wanted = 3 * need_after` on the shrink
-///   side, and the old heap in practice runs several times the live set) so a
-///   process whose live old generation is still growing runs a span of minor GCs
-///   into the headroom before the next fullsweep, rather than escalating to a
-///   major on nearly every slot. A tight one-table-step grow made a
-///   monotonically-growing live structure thrash majors.
+///   side, and the heap in practice runs several times the live set) so a
+///   process whose live set is still growing runs a span of minor GCs into the
+///   headroom before the next fullsweep, rather than escalating to a major on
+///   nearly every slot. A tight one-table-step grow made a monotonically-growing
+///   live structure thrash majors.
 /// - **Shrink** when survivors need under 25% of the limit, toward `2 *
-///   need_after` snapped to a table entry, floored at `INITIAL_HEAP_SIZE` -- the
-///   `adjust_after_fullsweep` shrink branch (only commit when it actually
-///   reduces the limit). This is what collapses the limit back after a
-///   long-running garbage allocator's fullsweep reclaims its promoted garbage.
-fn adjust_old_after_fullsweep(old_limit: usize, need_after: usize) -> usize {
-    if need_after >= old_limit {
-        // Grow with ~2x headroom so a still-growing live old generation runs
-        // minor GCs between fullsweeps instead of escalating to a major almost
-        // every slot. `grow_to_fit` guarantees the result strictly exceeds the
-        // occupancy and never drops below the current limit.
-        grow_to_fit(old_limit, 2 * need_after)
-    } else if 4 * need_after < old_limit && old_limit > INITIAL_HEAP_SIZE {
+///   need_after` snapped to a table entry, floored at `INITIAL_HEAP_SIZE`
+///   (OTP's `H_MIN_SIZE`) -- the `adjust_after_fullsweep` shrink branch (only
+///   commit when it actually reduces the limit). This collapses the young limit
+///   back after a long-running garbage allocator's fullsweep reclaims its
+///   promoted garbage.
+fn adjust_after_fullsweep(heap_size: usize, need_after: usize) -> usize {
+    if need_after >= heap_size {
+        // Grow with ~2x headroom so a still-growing live set runs minor GCs
+        // between fullsweeps instead of escalating to a major almost every slot.
+        // `grow_to_fit` guarantees the result strictly exceeds the occupancy and
+        // never drops below the current limit.
+        grow_to_fit(heap_size, 2 * need_after)
+    } else if 4 * need_after < heap_size && heap_size > INITIAL_HEAP_SIZE {
         // Survivors need under 25% of capacity: shrink toward `2 * need_after`,
         // snapped to a table entry, floored at the minimum heap size. OTP only
         // commits the shrink when it actually reduces the limit.
@@ -1220,13 +1248,13 @@ fn adjust_old_after_fullsweep(old_limit: usize, need_after: usize) -> usize {
         } else {
             next_heap_size(wanted, 0)
         };
-        if shrunk < old_limit {
+        if shrunk < heap_size {
             shrunk
         } else {
-            old_limit
+            heap_size
         }
     } else {
-        old_limit
+        heap_size
     }
 }
 
@@ -1493,29 +1521,23 @@ mod tests {
     // Major GC: collects old + young
     // ------------------------------------------------------------------
 
-    // Failing-first differential (task #20): OTP DISCARDS the old heap on every
-    // fullsweep. `major_collection` (erl_gc.c:1819 "Major collection. DISCARD
-    // the old heap") sweeps ALL live data (young + old) into a fresh single
-    // young heap and frees the old heap outright -- `OLD_HEAP = OLD_HTOP =
-    // OLD_HEND = NULL` (erl_gc.c:2020-2025). So immediately after a major GC,
-    // `process_info(P, garbage_collection_info)` reports
-    // `old_heap_block_size == 0` and `old_heap_size == 0` (verified against the
-    // mise-pinned OTP 29.0.1 host: build survivors, `garbage_collect(P,
-    // [{type,major}])`, then both read 0).
+    // Differential (task #20): OTP DISCARDS the old heap on every fullsweep.
+    // `major_collection` (erl_gc.c:1819 "Major collection. DISCARD the old heap")
+    // sweeps ALL live data (young + old) into a fresh single young heap and frees
+    // the old heap outright -- `OLD_HEAP = OLD_HTOP = OLD_HEND = NULL`
+    // (erl_gc.c:2020-2025). So immediately after a major GC,
+    // `process_info(P, garbage_collection_info)` reports `old_heap_block_size ==
+    // 0` and `old_heap_size == 0` (verified against the mise-pinned OTP 29.0.1
+    // host: build survivors, `garbage_collect(P, [{type,major}])`, then both read
+    // 0).
     //
-    // DREAM's model is INVERTED: `gc_major_refs`/`gc_major_arena` compact the
-    // survivors INTO the old generation and empty young, and
-    // `adjust_old_after_fullsweep` floors `old_limit` at INITIAL_HEAP_SIZE. So
-    // DREAM reports `old_heap_size == survivors` and `old_heap_block_size >=
-    // INITIAL_HEAP_SIZE` where OTP reports 0/0 -- an observable
-    // `garbage_collection_info` divergence, distinct from the already-fixed
-    // spawn-time initial-capacity item (`fresh_heap_old_gen_starts_unallocated_
-    // matching_otp`). Aligning DREAM's fullsweep to OTP (survivors land in
-    // young, old freed) is a generational-model change; tracked in backlog
-    // `## GC + reduction model`. This test is `#[ignore]`d until that lands so
-    // the gate stays green while the divergence stays documented + reproducible.
+    // DREAM previously INVERTED this -- `gc_major_refs`/`gc_major_arena` compacted
+    // survivors INTO the old generation and floored `old_limit` at
+    // INITIAL_HEAP_SIZE, reporting `old_heap_size == survivors` /
+    // `old_heap_block_size >= INITIAL_HEAP_SIZE` where OTP reports 0/0. The
+    // fullsweep now matches OTP: survivors land in the young generation, the old
+    // generation is discarded (`old_len == 0`, `old_limit == 0`).
     #[test]
-    #[ignore = "task #20: post-fullsweep old-heap-discard model change not yet landed (checkpointed to lead)"]
     #[cfg(not(feature = "unsafe-arena"))]
     fn gc_major_discards_old_heap_like_otp() {
         let mut heap = ProcessHeap::new();
@@ -1530,19 +1552,75 @@ mod tests {
         heap.alloc(int(4));
         heap.gc_major(&[int(1)], None);
 
-        // OTP after a fullsweep: the old heap is freed entirely.
+        // OTP after a fullsweep: the old heap is freed entirely; the survivor
+        // lives in the young generation.
         assert_eq!(
             heap.old_len(),
             0,
-            "OTP discards the old heap on fullsweep (old_heap_size == 0); \
-             DREAM leaves survivors in old"
+            "OTP discards the old heap on fullsweep (old_heap_size == 0)"
         );
         assert_eq!(
             heap.old_limit(),
             0,
-            "OTP frees the old heap block on fullsweep (old_heap_block_size == 0); \
-             DREAM floors old_limit at INITIAL_HEAP_SIZE"
+            "OTP frees the old heap block on fullsweep (old_heap_block_size == 0)"
         );
+        assert_eq!(
+            heap.young_len(),
+            1,
+            "the survivor lands in the young generation, OTP's single post-sweep heap"
+        );
+    }
+
+    // Arena-collector counterpart to `gc_major_discards_old_heap_like_otp`: the
+    // Cheney `gc_major_arena` path must ALSO discard the old region on fullsweep
+    // (survivors become the young region, `old_limit -> 0`), so the flip-ON build
+    // reports the same `old_heap_block_size == 0` as C BEAM.
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn gc_major_arena_discards_old_heap_like_otp() {
+        let mut heap = ProcessHeap::new();
+        heap.install_arena();
+
+        // Tenure two survivors into old via a minor GC.
+        let mut a = Term::cons(int(1), Term::nil());
+        let mut b = Term::cons(int(2), Term::nil());
+        crate::exit_arena();
+        {
+            let mut roots = Rootset::with_capacity(2);
+            roots.push(&mut a);
+            roots.push(&mut b);
+            heap.gc_minor_roots(&mut roots, None);
+        }
+        assert_eq!(heap.old_len(), 2, "precondition: survivors tenured to old");
+
+        // Young garbage, then a major keeping only `a`.
+        let _garbage = Term::cons(int(3), Term::nil());
+        crate::exit_arena();
+        {
+            let mut roots = Rootset::with_capacity(1);
+            roots.push(&mut a);
+            heap.gc_major_roots(&mut roots, None);
+        }
+
+        assert_eq!(
+            heap.old_len(),
+            0,
+            "arena fullsweep discards the old region (old_heap_size == 0)"
+        );
+        assert_eq!(
+            heap.old_limit(),
+            0,
+            "arena fullsweep frees the old block (old_heap_block_size == 0)"
+        );
+        assert_eq!(
+            heap.young_len(),
+            1,
+            "the survivor becomes the young region, OTP's single post-sweep heap"
+        );
+
+        crate::exit_arena();
+        std::mem::forget(a);
+        std::mem::forget(b);
     }
 
     #[test]
@@ -1565,13 +1643,28 @@ mod tests {
         let roots2 = vec![int(1), int(3)];
         let stats = heap.gc_major(&roots2, None);
 
-        // 2 was in old, 4 was in young.
+        // 2 was in old, 4 was in young. The stats track survivor PROVENANCE
+        // (which generation each came from), independent of where survivors land.
         assert_eq!(stats.old_kept, 1, "term 1 from old-gen survived");
         assert_eq!(stats.old_dropped, 1, "term 2 from old-gen freed");
         assert_eq!(stats.young_kept, 1, "term 3 from young-gen survived");
         assert_eq!(stats.young_dropped, 1, "term 4 from young-gen freed");
-        assert_eq!(heap.young_len(), 0, "young cleared by major GC");
-        assert_eq!(heap.old_len(), 2, "two survivors in old");
+        // OTP fullsweep discards the old heap: both survivors land in young.
+        assert_eq!(
+            heap.young_len(),
+            2,
+            "both survivors in the young generation"
+        );
+        assert_eq!(
+            heap.old_len(),
+            0,
+            "old generation discarded by the fullsweep"
+        );
+        assert_eq!(
+            heap.old_limit(),
+            0,
+            "old heap block freed (old_heap_block_size == 0)"
+        );
     }
 
     #[test]
@@ -1786,9 +1879,18 @@ mod tests {
         // After major GC the counter is reset.
         assert_eq!(heap.minor_gc_count, 0, "escalation to major resets counter");
         // int(1) was promoted to old in first minor, int(2) was in young.
-        // roots on second call: [int(2)] -- so int(1) is dead.
-        assert!(!heap.old.iter().any(|t| t == &int(1)));
-        assert!(heap.old.iter().any(|t| t == &int(2)));
+        // roots on second call: [int(2)] -- so int(1) is dead. The fullsweep
+        // discards the old heap and compacts the survivor into young.
+        assert_eq!(
+            heap.old_len(),
+            0,
+            "old heap discarded by the escalated fullsweep"
+        );
+        assert!(!heap.young.iter().any(|t| t == &int(1)), "int(1) is dead");
+        assert!(
+            heap.young.iter().any(|t| t == &int(2)),
+            "int(2) survives in young"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -1797,7 +1899,7 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
-    fn hibernate_clears_young_and_compacts_old() {
+    fn hibernate_discards_old_and_compacts_into_young() {
         let mut heap = ProcessHeap::new();
         heap.alloc(int(1));
         heap.alloc(int(2));
@@ -1808,9 +1910,16 @@ mod tests {
         let roots = vec![int(1)];
         heap.hibernate(&roots, None);
 
-        assert_eq!(heap.young_len(), 0, "young cleared by hibernate");
-        assert_eq!(heap.old_len(), 1, "only root survives in old");
-        assert!(heap.old.iter().any(|t| t == &int(1)));
+        // OTP hibernate discards the old heap and compacts survivors into a
+        // single young heap (`old_heap_block_size == 0`).
+        assert_eq!(heap.old_len(), 0, "old generation discarded by hibernate");
+        assert_eq!(
+            heap.old_limit(),
+            0,
+            "old heap block freed (old_heap_block_size == 0)"
+        );
+        assert_eq!(heap.young_len(), 1, "only the root survives, in young");
+        assert!(heap.young.iter().any(|t| t == &int(1)));
     }
 
     #[test]
@@ -1879,9 +1988,10 @@ mod tests {
 
         let stats = heap.hibernate(&roots, None);
 
-        // After hibernate: 100 survivors in old gen, young cleared.
-        assert_eq!(heap.old_len(), 100, "only live roots survive");
-        assert_eq!(heap.young_len(), 0, "young cleared by hibernate");
+        // After hibernate: 100 survivors compacted into the young heap; the old
+        // heap is discarded (OTP fullsweep shape).
+        assert_eq!(heap.young_len(), 100, "only live roots survive, in young");
+        assert_eq!(heap.old_len(), 0, "old generation discarded by hibernate");
 
         // GcStats must reflect the 100 survivors.
         assert_eq!(stats.total_kept(), 100, "GcStats: 100 live words kept");
@@ -1902,50 +2012,65 @@ mod tests {
 
     #[test]
     #[cfg(not(feature = "unsafe-arena"))] // snapshot-model GC; the flip uses the Region (see arena GC tests)
-    fn gc_major_shrinks_old_limit_when_occupancy_collapses() {
+    fn gc_major_shrinks_young_limit_when_occupancy_collapses() {
         // OTP's `adjust_after_fullsweep` (erl_gc.c:2031-2066) shrinks the
-        // post-sweep heap when the survivors need less than 25% of the current
-        // capacity: `4 * need_after < HEAP_SIZE(p) && HEAP_SIZE(p) > H_MIN_SIZE`.
-        // DREAM's `old_limit` is the analogue of OTP's post-fullsweep
-        // `HEAP_SIZE`, so a major GC that collapses occupancy must shrink it.
-        // `process_info(total_heap_size)` reads `young_limit + old_limit`, so a
-        // missing shrink leaves that counter inflated vs C BEAM.
+        // post-sweep YOUNG heap when the survivors need less than 25% of the
+        // current capacity: `4 * need_after < HEAP_SIZE(p) && HEAP_SIZE(p) >
+        // H_MIN_SIZE`. Post-fullsweep the survivors live in the young heap (the
+        // old heap is discarded), so `young_limit` is the analogue of OTP's
+        // post-fullsweep `HEAP_SIZE` and a major GC that collapses occupancy must
+        // shrink it. `process_info(total_heap_size)` reads `young_limit +
+        // old_limit`, so a missing shrink leaves that counter inflated vs C BEAM.
         let mut heap = ProcessHeap::new();
 
-        // The first tenure allocates the old heap (old_limit starts at 0) and
-        // sizes it to `next_heap_size(size_before, 1)`. 600 promoted terms make
-        // size_before >= 600, so old_limit lands well above 2 * INITIAL_HEAP_SIZE.
+        // Tenure 600 terms via a minor GC. The minor grows `young_limit` to fit
+        // the 600 survivors (well above INITIAL_HEAP_SIZE) before the fullsweep.
         let roots: Vec<Term> = (0..600).map(int).collect();
         for r in &roots {
             heap.alloc(r.clone());
         }
         heap.gc_minor(&roots, None);
-        let grown_limit = heap.old_limit();
+        let grown_young = heap.young_limit();
         assert!(
-            grown_limit > INITIAL_HEAP_SIZE * 2,
-            "first tenure of 600 terms should size old_limit above 466, got {grown_limit}"
+            grown_young > INITIAL_HEAP_SIZE,
+            "minor GC of 600 terms should grow young_limit above the floor, got {grown_young}"
         );
         assert_eq!(heap.old_len(), 600);
 
         // Major GC retaining a single root: occupancy collapses to 1, far under
-        // 25% of `grown_limit`. OTP would shrink; DREAM must too.
+        // 25% of `grown_young`. OTP shrinks the young heap; DREAM must too.
         let one = vec![int(0)];
         heap.gc_major(&one, None);
 
-        assert_eq!(heap.old_len(), 1, "only the single root survives");
+        // The old heap is discarded; the single survivor lives in young.
+        assert_eq!(
+            heap.young_len(),
+            1,
+            "only the single root survives, in young"
+        );
+        assert_eq!(
+            heap.old_len(),
+            0,
+            "old generation discarded by the fullsweep"
+        );
+        assert_eq!(
+            heap.old_limit(),
+            0,
+            "old heap block freed (old_heap_block_size == 0)"
+        );
         assert!(
-            heap.old_limit() < grown_limit,
-            "major GC must shrink old_limit when survivors collapse: \
-             stayed at {} (was {grown_limit})",
-            heap.old_limit()
+            heap.young_limit() < grown_young,
+            "major GC must shrink young_limit when survivors collapse: \
+             stayed at {} (was {grown_young})",
+            heap.young_limit()
         );
         // OTP shrinks toward `2 * need_after`, snapped to a table entry, with
         // the min-heap floor (`INITIAL_HEAP_SIZE`). need_after = 1 here, so the
         // floor wins.
         assert_eq!(
-            heap.old_limit(),
+            heap.young_limit(),
             INITIAL_HEAP_SIZE,
-            "single survivor shrinks old_limit to the INITIAL_HEAP_SIZE floor"
+            "single survivor shrinks young_limit to the INITIAL_HEAP_SIZE floor"
         );
     }
 
@@ -1961,17 +2086,23 @@ mod tests {
             heap.alloc(r.clone());
         }
         heap.gc_minor(&roots, None);
-        let grown_limit = heap.old_limit();
+        let grown_young = heap.young_limit();
 
         // Retain half the survivors: 300 of 600. `4 * 300 = 1200` is not less
-        // than `grown_limit` (752), so OTP would not shrink.
+        // than `grown_young`, so OTP would not shrink the young heap.
         let keep: Vec<Term> = (0..300).map(int).collect();
         heap.gc_major(&keep, None);
 
-        assert_eq!(heap.old_len(), 300);
+        // Survivors land in young; the old heap is discarded.
+        assert_eq!(heap.young_len(), 300);
         assert_eq!(
-            heap.old_limit(),
-            grown_limit,
+            heap.old_len(),
+            0,
+            "old generation discarded by the fullsweep"
+        );
+        assert_eq!(
+            heap.young_limit(),
+            grown_young,
             "occupancy above the 25% threshold must not trigger a shrink"
         );
     }
@@ -2206,20 +2337,20 @@ mod tests {
     }
 
     #[test]
-    fn adjust_old_after_fullsweep_grows_with_headroom_and_shrinks_on_collapse() {
-        // Grow branch: a full old generation gets ~2x headroom so a still-growing
-        // live structure runs minors between fullsweeps instead of thrashing
-        // majors. 1000 survivors at a 987 limit -> snap above 2*1000 = 2000.
-        let grown = adjust_old_after_fullsweep(987, 1000);
+    fn adjust_after_fullsweep_grows_with_headroom_and_shrinks_on_collapse() {
+        // Grow branch: a full heap gets ~2x headroom so a still-growing live
+        // structure runs minors between fullsweeps instead of thrashing majors.
+        // 1000 survivors at a 987 limit -> snap above 2*1000 = 2000.
+        let grown = adjust_after_fullsweep(987, 1000);
         assert!(grown >= 2000, "grow must leave ~2x headroom, got {grown}");
         assert_eq!(grown, next_heap_size(2000, 0));
 
         // Shrink branch: survivors collapse to 1 from a large limit -> floor.
-        let shrunk = adjust_old_after_fullsweep(2586, 1);
+        let shrunk = adjust_after_fullsweep(2586, 1);
         assert_eq!(shrunk, INITIAL_HEAP_SIZE, "collapse shrinks to the floor");
 
         // Healthy occupancy (above 25%, below the limit): no change.
-        let same = adjust_old_after_fullsweep(987, 400);
+        let same = adjust_after_fullsweep(987, 400);
         assert_eq!(
             same, 987,
             "occupancy in the healthy band leaves the limit alone"

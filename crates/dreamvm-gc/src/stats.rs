@@ -47,9 +47,12 @@ pub fn gc_cost(live_words: usize, resize_words: usize) -> usize {
 ///
 /// ## Interpreting the counters
 ///
-/// - `young_kept` / `old_kept`: terms that survived into the next
-///   generation. Under minor GC, survivors are promoted to old; under
-///   major GC, they land in a freshly compacted old generation.
+/// - `young_kept` / `old_kept`: terms that survived, counted by the
+///   generation they came FROM (provenance). Under minor GC, survivors are
+///   promoted to old; under major GC, all survivors are compacted into a
+///   fresh young generation and the old heap is discarded (OTP's
+///   `major_collection` shape), so these counters record origin, not
+///   destination.
 /// - `young_dropped` / `old_dropped`: terms that were not reachable
 ///   from the root set and were freed (their `Drop` impl runs).
 ///   `ResourceRef` terms among these trigger the registered drop hook
