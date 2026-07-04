@@ -11507,6 +11507,52 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         emit_return_to_event(ctx.table, &cur_pid, &mark.tracer, &mod_name, &f, a);
     }
 
+    /// OTP `return_to` collapse gate for a stacked chain of locally-traced tail
+    /// calls.
+    ///
+    /// A chain of stacked locally-traced tail calls (`f` tail-calls `g`
+    /// tail-calls `h`, all `[local]`-breakpointed) unwinds to a SINGLE
+    /// `return_to` for the shared caller, NOT one per stacked frame. OTP
+    /// enforces this at PUSH time: `do_call_trace` (`beam_bp.c`) grows the
+    /// stack with a `beam_return_to_trace` continuation for a locally-traced
+    /// call ONLY when the contiguous run of trace frames already on top of the
+    /// stack does not already carry one -- the `!return_to_trace` guard, where
+    /// `return_to_trace` was set by `fixup_cp_before_trace` walking past
+    /// `return_trace` / `return_to_trace` frames to the first real CP. When
+    /// the chain unwinds, `i_return_to_trace` (`emu/trace_instrs.tab`) walks
+    /// that same continuation chain and reads the single real CP once.
+    ///
+    /// DREAM folds the `return_to` carrier onto the frame that also carries
+    /// `return_from`: the [`TAIL_TRACE_RETURN_SENTINEL`] frame for a tail call,
+    /// or the real return frame for a non-tail call. This predicate replays
+    /// OTP's fixup walk: scan the top-of-stack run, and if any frame already
+    /// carries an armed `return_to`, this new tail call must NOT arm another.
+    /// The walk stops at the first REAL caller frame -- the collapse boundary
+    /// (OTP's first real CP), which in DREAM's folded model is itself a
+    /// `return_to` carrier, so it is inspected before the walk terminates. This
+    /// is the exact boundary [`Self::emit_tail_trace_return_to`] resolves the
+    /// reported MFA against, so the surviving emission targets the same caller.
+    ///
+    /// Takes the call stack by slice (not `&self`) so a caller holding a
+    /// `&mut self.proc_ctx` borrow can still consult it -- the disjoint-field
+    /// rule lets `&self.process.call_stack` coexist with that mutable borrow.
+    fn tail_chain_has_return_to(call_stack: &[ReturnFrame]) -> bool {
+        for f in call_stack.iter().rev() {
+            if f.return_trace.as_ref().is_some_and(|m| m.return_to) {
+                return true;
+            }
+            let is_sentinel = f.return_ip == TAIL_TRACE_RETURN_SENTINEL
+                || f.return_ip == APPLY_FUN_RETURN_SENTINEL;
+            if !is_sentinel {
+                // First real caller frame = collapse boundary. Its folded
+                // `return_to` (checked above) is the only carrier that matters;
+                // nothing below it belongs to this contiguous trace run.
+                return false;
+            }
+        }
+        false
+    }
+
     /// Drain the `exception_from` events [`raise_exception`] staged on
     /// `process.pending_exception_from` while unwinding past `{exception_trace}`
     /// -armed frames, emitting each through the trace router (the process
@@ -12486,7 +12532,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
 
-        if let Some(mark) = self.local_call_trace(target_ip) {
+        if let Some(mut mark) = self.local_call_trace(target_ip) {
+            // OTP `return_to` collapse: a stacked chain of locally-traced tail
+            // calls emits ONE `return_to` for the shared caller, not one per
+            // frame. If the chain already carries an armed `return_to`, suppress
+            // it on this frame (`return_from` stays -- OTP still pushes a
+            // per-call `return_trace` frame). See `tail_chain_has_return_to`.
+            if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack) {
+                mark.return_to = false;
+            }
             // `{return_trace}` armed on a tail call: insert the trace return
             // frame. `caller_y_top` is the current watermark, but the sentinel
             // path skips the y_top restore (re-returning through the real frame
@@ -12496,13 +12550,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // synthetic frame and stamps the REAL caller frame below it; the
             // value itself is never consumed (the sentinel path re-returns
             // without a module switch).
-            let cur_mod = Arc::clone(&self.cur_module);
-            self.process.call_stack.push(ReturnFrame {
-                return_ip: TAIL_TRACE_RETURN_SENTINEL,
-                return_module: Some(cur_mod),
-                caller_y_top: self.process.y_top,
-                return_trace: Some(mark),
-            });
+            //
+            // When the collapse leaves nothing to emit on return (a pure
+            // `return_to` mark that just got suppressed), push NO frame at all
+            // -- OTP pushes none for such a tail call either.
+            if mark.return_from || mark.return_to {
+                let cur_mod = Arc::clone(&self.cur_module);
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: TAIL_TRACE_RETURN_SENTINEL,
+                    return_module: Some(cur_mod),
+                    caller_y_top: self.process.y_top,
+                    return_trace: Some(mark),
+                });
+            }
         }
         self.process.ip = target_ip;
         let _ = arity;
@@ -17445,14 +17505,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // local `op_call_only` path). `return_module` is set
                             // non-`None` so it is never re-stamped; the sentinel
                             // path re-returns without consuming it.
-                            if let Some(mark) = return_trace_mark {
-                                let cur_mod = Arc::clone(&self.cur_module);
-                                self.process.call_stack.push(ReturnFrame {
-                                    return_ip: TAIL_TRACE_RETURN_SENTINEL,
-                                    return_module: Some(cur_mod),
-                                    caller_y_top: self.process.y_top,
-                                    return_trace: Some(mark),
-                                });
+                            if let Some(mut mark) = return_trace_mark {
+                                // OTP `return_to` collapse across a stacked
+                                // (cross-module) tail chain: suppress a duplicate
+                                // `return_to` when the chain already carries one,
+                                // and push no frame if nothing is left to emit.
+                                // See `tail_chain_has_return_to` + `op_call_only`.
+                                if mark.return_to
+                                    && Self::tail_chain_has_return_to(&self.process.call_stack)
+                                {
+                                    mark.return_to = false;
+                                }
+                                if mark.return_from || mark.return_to {
+                                    let cur_mod = Arc::clone(&self.cur_module);
+                                    self.process.call_stack.push(ReturnFrame {
+                                        return_ip: TAIL_TRACE_RETURN_SENTINEL,
+                                        return_module: Some(cur_mod),
+                                        caller_y_top: self.process.y_top,
+                                        return_trace: Some(mark),
+                                    });
+                                }
                             }
                             self.cur_module = Arc::clone(target_mod);
                             self.process.ip = entry_ip;

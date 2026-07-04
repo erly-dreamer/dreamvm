@@ -741,3 +741,170 @@ fn return_to_trace_event_emitted() {
         );
     }
 }
+
+/// A stacked chain of locally-traced TAIL calls collapses to a SINGLE
+/// `return_to`, matching OTP 29 -- not one `return_to` per stacked frame.
+///
+/// `run_chain/1` calls `chain_f/1` NON-tail; `chain_f` tail-calls `chain_g`,
+/// which tail-calls `chain_h`. With a `[local]` breakpoint on all three of
+/// `chain_f`/`chain_g`/`chain_h` and the process carrying `return_to`, OTP
+/// pushes only ONE `beam_return_to_trace` continuation for the whole
+/// stacked-tail run (`beam_bp.c` `do_call_trace`, the `!return_to_trace`
+/// guard) and `i_return_to_trace` (`emu/trace_instrs.tab`) walks the
+/// continuation chain once. The trace consumer therefore sees the three
+/// `call` events followed by exactly ONE `return_to` reporting the shared
+/// caller `{trace_events, run_chain, 1}`.
+///
+/// OTP 29.0.1 oracle (probed live, `trace_pattern([local])` on the three chain
+/// functions + `trace(Runner, true, [call, return_to])`):
+/// ```text
+/// {trace, P, call, {trace_events, chain_f, [10]}}
+/// {trace, P, call, {trace_events, chain_g, [11]}}
+/// {trace, P, call, {trace_events, chain_h, [12]}}
+/// {trace, P, return_to, {trace_events, run_chain, 1}}   %% exactly ONE
+/// ```
+///
+/// Before the collapse fix DREAM emitted THREE `return_to` events (one per
+/// stacked sentinel frame + the real caller frame), all targeting
+/// `run_chain/1` -- the over-emission this test guards against. See the
+/// `tail_chain_has_return_to` collapse gate in `dreamvm-interp`.
+#[test]
+fn stacked_tail_return_to_collapses_to_one() {
+    use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
+
+    let (mut sched, module) = build_sched_with_trace_events();
+
+    // Raw process: never scheduled, accumulates trace messages in its mailbox.
+    let tracer_pid = sched.process_table_mut().spawn(SpawnOpts::default());
+
+    // Install `[local]` call-trace breakpoints on all three stacked-tail
+    // callees. `return_to` arms only for LOCAL breakpoints, so both `patterns`
+    // and `local_patterns` must carry each key.
+    {
+        let vm = sched.vm_registries();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
+        for func in ["chain_f", "chain_g", "chain_h"] {
+            let key = MfaKey {
+                module: "trace_events".to_string(),
+                function: func.to_string(),
+                arity: 1,
+            };
+            reg.patterns.insert(key.clone(), MatchSpecValue::Enable);
+            reg.local_patterns.insert(key);
+        }
+        vm.sessions_with_patterns
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    let run_chain_fn = sched.atom_table().intern("run_chain").expect("intern");
+    let target_pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: run_chain_fn,
+            args: vec![Term::int(10)],
+        },
+        SpawnOpts::default(),
+    );
+
+    let flags = trace_flags::TRACE_CALLS | trace_flags::TRACE_RETURN_TO;
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&target_pid)
+            .expect("exists");
+        proc.flags.trace_flags |= flags;
+        proc.flags.tracer = Some(tracer_pid.clone());
+    }
+    {
+        let vm = sched.vm_registries();
+        let mut map = vm.trace.write().unwrap();
+        let reg = map.get_or_default_mut(0);
+        reg.tracees
+            .insert(target_pid.clone(), (flags, tracer_pid.clone()));
+    }
+
+    // Drive the tracee to exit; the raw tracer accumulates every trace message.
+    for _ in 0..5_000 {
+        match sched.run_one() {
+            RunResult::Exited(pid, _, _) if pid == target_pid => break,
+            RunResult::Exception(pid, err) if pid == target_pid => {
+                panic!("target raised exception: {err:?}");
+            }
+            _ => {}
+        }
+    }
+
+    let messages = sched
+        .process_table()
+        .get(&tracer_pid)
+        .expect("tracer exists")
+        .inbox
+        .peek_all();
+
+    let event_kind = |m: &Term| -> Option<String> {
+        if let ReprView::Tuple(elems) = m.view()
+            && elems.len() >= 3
+            && let ReprView::Atom(a) = elems[2].view()
+        {
+            return Some(a.atom().as_str().to_string());
+        }
+        None
+    };
+
+    let calls: Vec<&Term> = messages
+        .iter()
+        .filter(|m| event_kind(m).as_deref() == Some("call"))
+        .collect();
+    let return_tos: Vec<&Term> = messages
+        .iter()
+        .filter(|m| event_kind(m).as_deref() == Some("return_to"))
+        .collect();
+
+    // Three `call` events (chain_f/g/h), one for each locally-traced tail call.
+    assert_eq!(
+        calls.len(),
+        3,
+        "expected 3 call events (chain_f/g/h); got {messages:?}"
+    );
+
+    // THE COLLAPSE INVARIANT: OTP emits exactly ONE return_to for the whole
+    // stacked-tail chain, not one per frame.
+    assert_eq!(
+        return_tos.len(),
+        1,
+        "stacked-tail chain must collapse to ONE return_to (OTP parity); \
+         got {} -- {messages:?}",
+        return_tos.len()
+    );
+
+    // The single return_to reports the shared caller `{trace_events, run_chain, 1}`.
+    let rt = return_tos[0];
+    let ReprView::Tuple(elems) = rt.view() else {
+        panic!("return_to event must be a tuple; got {rt:?}");
+    };
+    assert_eq!(
+        elems.len(),
+        4,
+        "return_to tuple must have 4 elements: {rt:?}"
+    );
+    let ReprView::Tuple(mfa) = elems[3].view() else {
+        panic!("return_to element 4 must be {{M,F,A}}; got {:?}", elems[3]);
+    };
+    assert_eq!(mfa.len(), 3, "return_to MFA must be a 3-tuple: {rt:?}");
+    assert!(
+        matches!(mfa[0].view(), ReprView::Atom(a) if a.atom().as_str() == "trace_events"),
+        "return_to MFA module must be trace_events; got {:?}",
+        mfa[0]
+    );
+    assert!(
+        matches!(mfa[1].view(), ReprView::Atom(a) if a.atom().as_str() == "run_chain"),
+        "collapsed return_to must report the shared caller run_chain/1; got {:?}",
+        mfa[1]
+    );
+    assert!(
+        matches!(mfa[2].view(), ReprView::Int(1)),
+        "return_to caller arity must be 1; got {:?}",
+        mfa[2]
+    );
+}

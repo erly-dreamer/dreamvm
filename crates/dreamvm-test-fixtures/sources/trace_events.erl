@@ -8,9 +8,32 @@
 %%   - erts/preloaded/src/erlang.erl   (trace/3 API)
 -module(trace_events).
 -export([add/2, call_add/2, send_msg/2, recv_one/0, spawn_child/0, do_gc/0, do_nothing_exit/0]).
+-export([run_chain/1, chain_f/1, chain_g/1, chain_h/1]).
 
 %% Used for return_to and call tracing.
 add(A, B) -> A + B.
+
+%% Stacked-tail-call chain for the return_to *collapse* test (v0.7 trace
+%% fidelity). `run_chain/1` calls `chain_f/1` NON-tail, so a real `run_chain`
+%% frame remains for the tail chain to return to. `chain_f` tail-calls
+%% `chain_g`, which tail-calls `chain_h`. With a `[local]` breakpoint on all
+%% three of `chain_f`/`chain_g`/`chain_h` and the process carrying the
+%% `return_to` flag, OTP collapses the whole stacked-tail chain into a SINGLE
+%% `return_to` reporting the caller `{trace_events, run_chain, 1}` -- NOT one
+%% `return_to` per stacked frame. OTP: `beam_bp.c` `do_call_trace` pushes only
+%% ONE `beam_return_to_trace` frame per contiguous trace run (the
+%% `!return_to_trace` guard), and `i_return_to_trace`
+%% (`emu/trace_instrs.tab`) walks the continuation chain past intervening
+%% trace frames before reading the single real CP.
+run_chain(X) ->
+    R = chain_f(X),
+    {ok, R}.
+
+chain_f(X) -> chain_g(X + 1).
+
+chain_g(X) -> chain_h(X + 1).
+
+chain_h(X) -> X * 2.
 
 %% Calls add/2 twice so the first call is not the last, ensuring a
 %% Return opcode fires when add/2 returns to call_add/2 for the first call.
