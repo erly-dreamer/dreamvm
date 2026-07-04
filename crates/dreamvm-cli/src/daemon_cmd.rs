@@ -313,16 +313,20 @@ pub struct DaemonArgs {
     /// Evaluate `$HOME/.erlang` (OTP `c:erlangrc/0`) during boot, matching OTP's
     /// default `erl` -- whose `start.boot` ends with `{apply, {c, erlangrc, []}}`.
     ///
-    /// Not a CLI flag. Set by the `dream erl` arm in `main.rs` ONLY for the
-    /// scripted (`-noshell`) default-boot path -- when the user supplied no
-    /// explicit boot: `dream erl` auto-injects `-boot no_dot_erlang` to start the
-    /// `application_controller` (KA-5), and `no_dot_erlang.boot` deliberately
-    /// omits the erlangrc apply -- so it stands in for `start.boot` and this flag
-    /// adds erlangrc back, running it before the `-s`/`-eval`/`-run` shim. Left
-    /// `false` for the OTP-tool launchers (`iex`/`elixir`/`erlc`/`escript`, which
-    /// ARE `-boot no_dot_erlang` by design), for an explicit user `-boot`/`--boot`
-    /// (that boot script owns its own erlangrc decision), and for the interactive
-    /// REPL (`args.shell`, deferred -- see the `main.rs` call site).
+    /// Not a CLI flag. Set by the `dream erl` arm in `main.rs` for the
+    /// default-boot path -- both the scripted (`-noshell`) and the interactive
+    /// REPL -- when the user supplied no explicit boot: `dream erl` auto-injects
+    /// `-boot no_dot_erlang` to start the `application_controller` (KA-5), and
+    /// `no_dot_erlang.boot` deliberately omits the erlangrc apply -- so it stands
+    /// in for `start.boot` and this flag adds erlangrc back. `read_erlang_startup_file`
+    /// runs it synchronously (via `BootExecutor::run`, which does not poll the
+    /// tokio reactor) before the `-s`/`-eval`/`-run` shim AND before the
+    /// `drive_scheduler_until_signal` serve loop that first drives the interactive
+    /// `user_drv` stdin-select -- so both a scripted `-eval` MFA and the shell's
+    /// first evaluated line observe `.erlang`'s effects, matching OTP's ordering.
+    /// Left `false` for the OTP-tool launchers (`iex`/`elixir`/`erlc`/`escript`,
+    /// which ARE `-boot no_dot_erlang` by design) and for an explicit user
+    /// `-boot`/`--boot` (that boot script owns its own erlangrc decision).
     #[arg(skip)]
     pub eval_erlangrc: bool,
 
@@ -2410,6 +2414,18 @@ async fn run_node(
         })
     };
 
+    // #191/#120: arm the interactive-shell `.erlang`-ordering gate BEFORE the
+    // boot brings up `user_drv`/`shell`. Once armed, a shell that reaches
+    // `init:notify_when_started/1` during boot parks in
+    // `init:wait_until_started/0` instead of racing ahead of erlangrc; the gate
+    // is released post-erlangrc below. Only for the interactive default-boot
+    // path that actually evaluates `.erlang` (`args.shell && args.eval_erlangrc`);
+    // every other path leaves `notify_when_started/1` at its historical
+    // unconditional `started` answer. See `dreamvm_interp::arm_init_started_gate`.
+    if args.shell && args.eval_erlangrc {
+        dreamvm_interp::arm_init_started_gate();
+    }
+
     // ADR 0012: the OTP path is canonical. Drive the `.boot`-script executor
     // when a boot file is configured; otherwise continue with lazy-load-only.
     let boot_script_ran = args.boot.is_some();
@@ -2534,6 +2550,18 @@ async fn run_node(
     // `.erlang` does not depend on distribution.
     if args.eval_erlangrc {
         read_erlang_startup_file(&mut scheduler);
+        // #191/#120: the interactive REPL gates its first evaluated line on
+        // erlangrc completion. OTP's `shell:server/1` parks in
+        // `init:wait_until_started/0` until `init` reports `started` (which OTP
+        // does only after the boot script's trailing `{apply,{c,erlangrc,[]}}`).
+        // DREAM's `dispatch_init` mirrors that via `INIT_STARTED_GATE`, armed
+        // above for this path. Now that erlangrc has run, signal boot complete
+        // and deliver `{init, started}` to any shell parked in
+        // `wait_until_started/0`. Inert on the `-noshell` path (no shell parks;
+        // the gate was never armed unless `args.shell`).
+        if args.shell {
+            release_init_started_gate(&mut scheduler);
+        }
     }
 
     // B1: distribution brought up on-demand by a `net_kernel:start/1,2` issued
@@ -4882,6 +4910,55 @@ fn read_erlang_startup_file(scheduler: &mut Scheduler) {
         tracing::warn!(
             "$HOME/.erlang evaluation via c:erlangrc/0 failed (non-fatal, boot continues): {e}"
         );
+    }
+}
+
+/// Release the interactive-shell `.erlang`-ordering gate (#191/#120): mark boot
+/// complete and deliver `{init, started}` to every shell parked in
+/// `init:wait_until_started/0`.
+///
+/// OTP's `shell:server/1` waits for `init` to report `started` before
+/// evaluating its first line, and `init` reports it only after the boot script's
+/// trailing `{apply,{c,erlangrc,[]}}`. `dreamvm-interp` mirrors this: while the
+/// gate is armed, `init:notify_when_started/1` subscribes the shell and answers
+/// `ok`, so it parks in `wait_until_started/0` (a `receive {init,started}`).
+/// Called right after `read_erlang_startup_file`, this drains the subscribers,
+/// flips the gate to "started" (so any shell that subscribes later sees
+/// `started` and never parks -- no lost wakeup, no hang), and delivers
+/// `{init, started}` to each parked shell, waking it. The shell's selective
+/// receive matched only `{init,started}`, so it could not have evaluated a
+/// queued input line before this point -- erlangrc's effects are in place first,
+/// exactly as on OTP.
+///
+/// A no-op (empty subscriber set) when no shell parked -- including the common
+/// no-`.erlang` boot, where the gate must still be released so the shell is not
+/// stranded.
+fn release_init_started_gate(scheduler: &mut Scheduler) {
+    use dreamvm_term::Term;
+    use erly_symbols::Atom;
+
+    let subscribers = dreamvm_interp::mark_init_started();
+    if subscribers.is_empty() {
+        return;
+    }
+    let msg = || {
+        Term::tuple(vec![
+            Term::atom(Atom::from_utf8(b"init").expect("init atom is ascii")),
+            Term::atom(Atom::from_utf8(b"started").expect("started atom is ascii")),
+        ])
+    };
+    for pid in subscribers {
+        let to = Term::pid(dreamvm_term::Pid::new(pid.clone()));
+        // `wake_target_on_success = true`: flip the parked shell Runnable so the
+        // serve loop resumes it. Sender identity is immaterial to the shell's
+        // `receive {init,started}`, so the shell's own pid stands in for the
+        // (nonexistent in DREAM) `init` process.
+        if let Err(e) = scheduler
+            .process_table_mut()
+            .deliver_send(&pid, &to, msg(), true)
+        {
+            tracing::warn!("failed to deliver {{init, started}} to a parked shell: {e:?}");
+        }
     }
 }
 

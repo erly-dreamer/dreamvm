@@ -2901,6 +2901,72 @@ fn do_hibernate3<P: SchedulingPolicy>(
     process.hibernating = true;
 }
 
+/// Interactive-shell `.erlang`-ordering gate (issue #191/#120).
+///
+/// OTP's `shell:server/1` blocks on `init:notify_when_started/1` +
+/// `init:wait_until_started/0` before evaluating its first line: `init` reports
+/// `started` only once `do_boot` -- including the trailing
+/// `{apply,{c,erlangrc,[]}}` -- has completed (see the "accessing the shell too
+/// early could interfere with the boot procedure" note in `lib/stdlib/src/
+/// shell.erl`). That is what makes an interactive `erl` observe `$HOME/.erlang`'s
+/// effects on the very first prompt. DREAM has no `init` process, so this static
+/// stands in for init's boot-status.
+///
+/// `gating` is armed by the daemon (`dreamvm-cli`) ONLY for the interactive
+/// `dream erl` default-boot path that also evaluates `.erlang`
+/// ([`arm_init_started_gate`]). Every other caller of `notify_when_started/1`
+/// (peer-node boot, `-noshell`, the OTP-tool launchers) leaves it disarmed, so
+/// the intercept keeps its historical unconditional `started` answer and those
+/// paths are byte-for-byte unchanged.
+static INIT_STARTED_GATE: Mutex<InitStartedGate> = Mutex::new(InitStartedGate {
+    gating: false,
+    started: false,
+    subscribers: Vec::new(),
+});
+
+struct InitStartedGate {
+    /// Armed only for the interactive `.erlang` boot; disarmed everywhere else.
+    gating: bool,
+    /// Set once the daemon signals boot complete (post-erlangrc).
+    started: bool,
+    /// Pids that called `notify_when_started/1` while boot was still in
+    /// progress and are parked in `wait_until_started/0`. The daemon delivers
+    /// `{init, started}` to each on [`mark_init_started`].
+    subscribers: Vec<erly_symbols::Pid>,
+}
+
+/// Arm the interactive-shell `.erlang`-ordering gate before boot. Called by the
+/// daemon for the interactive `dream erl` + `$HOME/.erlang` path so a shell that
+/// calls `init:notify_when_started/1` during boot parks in
+/// `init:wait_until_started/0` until erlangrc has finished. Resets any prior
+/// state so a fresh boot starts clean.
+pub fn arm_init_started_gate() {
+    let mut g = INIT_STARTED_GATE
+        .lock()
+        .expect("init-started gate poisoned");
+    g.gating = true;
+    g.started = false;
+    g.subscribers.clear();
+}
+
+/// Signal boot complete (init "started") and return the pids that subscribed via
+/// `init:notify_when_started/1` while boot was still in progress. The daemon
+/// delivers `{init, started}` to each so a shell parked in
+/// `init:wait_until_started/0` proceeds to its first prompt. Sets the started
+/// flag under the same lock the intercept uses, so a shell that subscribes AFTER
+/// this call instead sees `started` and never parks (no lost wakeup, no hang).
+/// A no-op returning an empty vec when the gate was never armed.
+pub fn mark_init_started() -> Vec<erly_symbols::Pid> {
+    let mut g = INIT_STARTED_GATE
+        .lock()
+        .expect("init-started gate poisoned");
+    if !g.gating {
+        return Vec::new();
+    }
+    g.started = true;
+    std::mem::take(&mut g.subscribers)
+}
+
 /// `init:*` external-call interception.
 ///
 /// In C BEAM `init` is the very first process: started by the runtime
@@ -3021,16 +3087,39 @@ fn dispatch_init<P: SchedulingPolicy>(
         // returns `started`; if not it registers the caller for a
         // notification later.
         //
-        // DREAM intercept: DREAM's OTP-AC boot reaches this call after
-        // application:boot (or at least after the kernel supervisor is up),
-        // by which point the boot *is* effectively complete for DREAM's
-        // purposes. Returning `started` immediately causes peer to call
-        // `notify_started/2` right away, which sends `{started, node()}`
-        // to the origin control process -- the signal that makes
-        // `peer:start/1` return `{ok, Pid, NodeName}`.
-        ("notify_when_started", 1) => Some(Ok(Term::atom(
-            erly_symbols::Atom::from_utf8(b"started").expect("started atom"),
-        ))),
+        // DREAM intercept: with the gate DISARMED (the historical default,
+        // covering peer boot / `-noshell` / the OTP-tool launchers) DREAM's
+        // OTP-AC boot reaches this call after application:boot, by which point
+        // the boot *is* effectively complete -- so return `started` immediately.
+        // Returning `started` causes peer to call `notify_started/2` right away,
+        // which sends `{started, node()}` to the origin control process -- the
+        // signal that makes `peer:start/1` return `{ok, Pid, NodeName}`.
+        //
+        // With the gate ARMED (interactive `dream erl` + `$HOME/.erlang`,
+        // #191/#120): mirror OTP's `init` boot-status. While boot is in progress
+        // (erlangrc not yet finished) subscribe the caller and answer `ok`, so
+        // `shell:server/1` falls through to `init:wait_until_started/0` and
+        // parks until the daemon delivers `{init, started}` (post-erlangrc, via
+        // `mark_init_started`). Once started, answer `started` so a shell that
+        // subscribes late never parks. See [`INIT_STARTED_GATE`].
+        ("notify_when_started", 1) => {
+            let mut gate = INIT_STARTED_GATE
+                .lock()
+                .expect("init-started gate poisoned");
+            let started_atom =
+                || Term::atom(erly_symbols::Atom::from_utf8(b"started").expect("started atom"));
+            if !gate.gating || gate.started {
+                Some(Ok(started_atom()))
+            } else {
+                if let ReprView::Pid(p) = args[0].view() {
+                    let pid = p.inner().clone();
+                    if !gate.subscribers.contains(&pid) {
+                        gate.subscribers.push(pid);
+                    }
+                }
+                Some(Ok(ok_atom()))
+            }
+        }
         // init:stop() -> ok
         // Signal a clean shutdown with exit code 0. Mirrors
         // `init.erl::stop/0` which sends `{stop, stop}` to the init

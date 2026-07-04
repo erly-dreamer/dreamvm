@@ -1527,18 +1527,28 @@ fn main() -> ExitCode {
             // evaluate `.erlang` itself. An explicit user `-boot`/`--boot` owns
             // its own erlangrc decision, so leave the flag off there.
             //
-            // Scoped to the scripted (`-noshell`) path (`!args.shell`): erlangrc
-            // then runs to completion before the `-s`/`-eval`/`-run` shim, so its
-            // effects are deterministically visible (pinned by
-            // `dream_dot_erlang_startup_diff`). The INTERACTIVE REPL is deferred:
-            // there the `user_drv` shell begins consuming input concurrently with
-            // boot, so erlangrc's in-VM effects (code path, persistent_term) are
-            // not reliably in place before the first evaluated line -- a
-            // boot-vs-shell-input ordering concern in the interactive-shell path,
-            // tracked separately.
+            // Applies to BOTH the scripted (`-noshell`) and interactive REPL
+            // paths, matching OTP -- whose `start.boot` runs `{apply,{c,erlangrc,
+            // []}}` before the shell serves its first prompt, so an interactive
+            // `erl` sees `.erlang`'s effects on the very first evaluated line.
+            //
+            // `read_erlang_startup_file` (in `run_inner`) dispatches `c:erlangrc/0`
+            // synchronously via `BootExecutor::run` -- a `drive_until_exit`
+            // `run_one` loop that runs the erlangrc apply to completion but never
+            // polls the tokio reactor. The interactive `user_drv` reads stdin only
+            // through that reactor's stdin-select subscription, which is driven
+            // exclusively by the later `drive_scheduler_until_signal` serve loop.
+            // So across the whole erlangrc window `user_drv` is spawned-but-parked
+            // and cannot consume input: erlangrc's in-VM effects (code path,
+            // persistent_term) are in place before the first line is evaluated,
+            // exactly mirroring OTP's ordering. Pinned for both paths by
+            // `dream_dot_erlang_startup_diff`.
+            //
+            // An explicit user `-boot`/`--boot` owns its own erlangrc decision, so
+            // the flag stays off there (`user_supplied_boot`).
             let user_supplied_boot =
                 args.boot.is_some() || daemon_cmd::extract_boot_flag(&args.erl_flags).is_some();
-            args.eval_erlangrc = !user_supplied_boot && !args.shell;
+            args.eval_erlangrc = !user_supplied_boot;
             args.erl_flags = daemon_cmd::inject_scripted_boot(args.erl_flags, args.boot.is_some());
             if args.boot.is_none() {
                 args.boot = daemon_cmd::extract_boot_flag(&args.erl_flags).map(PathBuf::from);
