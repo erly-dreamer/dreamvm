@@ -120,6 +120,29 @@ the reasoning. Bodies of commit messages are exempt from the no-SHAs
 rule because they rebase with the work; durable docs (ADRs, scope
 docs, stewardship) reference work descriptively, not by SHA.
 
+## A BIF never lies silently
+
+When adding or auditing a BIF, there are exactly three acceptable
+outcomes -- and "silently returns a plausible wrong value" is not one
+of them:
+
+1. **Real semantics.** Implement the behaviour and shape faithfully
+   (byte-exact where the value is portable; documented VM-internal
+   differences where it is not).
+2. **Honest error.** Raise the error OTP would raise, or a clearly
+   labelled `notsup`/`not_implemented` with the correct error shape,
+   where the capability is genuinely absent.
+3. **Documented stub + sweep entry.** A deliberate placeholder that
+   is recorded as such (crate *Deferred* section + the coverage
+   sweep) so it is visible, not forgotten.
+
+A stub that returns a made-up value that merely *looks* right is the
+worst outcome: it passes casual inspection, defeats the differential
+oracle's usefulness, and turns into a silent BEAM divergence in
+production. Under the no-surprises bar this is the failure mode to
+hunt: anywhere DREAM `notsup`/`badarg`s but a standard OTP 29 build
+succeeds, and anywhere DREAM answers where OTP would have errored.
+
 ## Where DREAM gets to be opinionated
 
 Where OTP behaviour is implementation-defined and Hyrum's-Law-safe

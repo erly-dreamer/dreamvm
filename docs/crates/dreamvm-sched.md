@@ -1725,3 +1725,28 @@ The discipline that *does* hold: no `Handle::block_on` inside a BIF body
 async BIFs return `BifReturn::Trap(future)`; sync syscalls wrapped in
 tokio types use `std::net` directly. See `docs/stewardship/resilience.md`
 and ADR 0012's amendment of ADR 0011.
+
+### Simulation-readiness invariant (accidental determinism)
+
+The shipped substrate is *near* simulation-ready almost by accident: a
+clock-free timer wheel, a single time epoch, per-scheduler ownership of
+mutable state, and explicit cross-scheduler channels rather than shared
+mutable globals. That property is worth protecting deliberately, because
+it is what would make a deterministic-replay / simulation harness
+tractable later, and it is cheap to keep but expensive to reconstruct
+once lost.
+
+Standing invariant for new scheduler-owned code:
+
+- **Time is a parameter, never ambient.** Take `now` as an argument or
+  route through `dreamvm_timer`'s clock; do not call the wall clock from
+  inside scheduler-owned logic.
+- **Effects travel named channels.** Cross-scheduler communication uses
+  the explicit channel/notify seams, not shared mutable statics.
+- **No ambient randomness in scheduler-owned state.** Seed and thread any
+  randomness explicitly; a scheduler decision must be reproducible from
+  its inputs.
+
+New substrate work that violates these does not "break" anything
+observable today, which is exactly why the erosion is silent -- flag it
+in review the same way a layer-rule violation is flagged.

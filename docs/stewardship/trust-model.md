@@ -95,3 +95,32 @@ A user attacking themselves is out of scope. If the operator can
 load arbitrary bytecode into the VM (and at v0.1-v0.4 they always
 can), they have full access to anything the VM has access to. This
 is the OTP model too.
+
+## Single-tenant assumption hygiene (standing invariant)
+
+The single-tenant trust posture is a deliberate scope choice, not a
+license to bake per-process ambient assumptions into shared state.
+`// single-tenant is fine` comments accrete and quietly encode
+assumptions that would not hold under a future multi-VM / multi-tenant
+test harness (a CONTINGENT axis, not a v0.7 one -- but the cost of the
+cleanup scales with how long the comments sit).
+
+Standing hygiene when touching code carrying such a comment:
+
+- **Reclassify, do not multiply.** Each `// single-tenant is fine`
+  should either become a real invariant statement (why it holds under
+  per-VM isolation) or be removed. Do not copy the phrase into new code
+  as a substitute for reasoning.
+- **Audit new interp intercepts for a matching BIF-layer stub.** Every
+  interpreter intercept is a future divergence surface; it needs a
+  corresponding `#[interp_override_ok]` / BIF-layer stub so the two
+  paths cannot drift silently. (See the "intercept fewer things"
+  methodology note.)
+
+Two related conventions owed a durable home in their crate docs (noted
+here so they are not lost): the daemon **argv precedence table**
+(`vm.args` + CLI flags + `--` passthrough + `--sys-config` + `dream.toml`
++ env) belongs in `docs/crates/dreamvm-config.md`; the **two-`Pid`-types
+convention** (`dreamvm_term::Pid` packed vs `erly_symbols::Pid` raw, at
+the `wants_process` macro, ideally with a compile-time param-type check)
+belongs in `docs/crates/dreamvm-term.md`.
