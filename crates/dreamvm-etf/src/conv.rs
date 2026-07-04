@@ -38,7 +38,7 @@ use dreamvm_term::{
 };
 use erly_etf::{
     BigInt as EtfBigInt, BitBinary as EtfBitBinary, EtfFloat, Export as EtfExport,
-    NewFun as EtfNewFun, Sign as EtfSign, Term as EtfTerm,
+    NativeRecord as EtfNativeRecord, NewFun as EtfNewFun, Sign as EtfSign, Term as EtfTerm,
 };
 use erly_symbols::{Atom as ErlAtom, Port as ErlPort, Ref as ErlRef};
 use num_bigint::{BigInt as NumBigInt, Sign as NumSign};
@@ -269,14 +269,29 @@ fn etf_to_dream_with(
             }))
         }
 
-        // NativeRecord is an erly-side extension carrying the Rust-side typed
-        // payload that survives a Native<->Native ETF roundtrip without going
-        // through the generic tuple shape. DREAM does not consume native
-        // records; the wire-format peer should never send one to a
-        // non-Native receiver, so this branch is a defensive error.
-        EtfTerm::NativeRecord(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "NativeRecord is an erly Native<->Native extension; not consumed by DREAM",
-        }),
+        // RECORD_EXT (tag 67) -> a DREAM native record (OTP 29 typed records).
+        // The wire form is fully self-describing (module, name, export flag, and
+        // the field-name atoms + values in definition order), so a decoded
+        // record needs no reference to the defining module's loaded definition --
+        // exactly OTP's `binary_to_term` behaviour (external.c:5236 rebuilds the
+        // ErtsRecordDefinition from the wire bytes, `erts_canonical_record_def`).
+        // `erly_etf` decodes RECORD_EXT into `EtfTerm::NativeRecord` preserving
+        // the definition field order; the DREAM instance mirrors that order.
+        EtfTerm::NativeRecord(rec) => {
+            let module = mk_atom(&rec.module)?;
+            let name = mk_atom(&rec.name)?;
+            let fields = rec
+                .fields
+                .iter()
+                .map(|(fname, fval)| Ok((mk_atom(fname)?, etf_to_dream_with(fval, mk_atom)?)))
+                .collect::<Result<Vec<_>, EtfError>>()?;
+            Ok(Term::native_record(dreamvm_term::NativeRecord {
+                module,
+                name,
+                is_exported: rec.is_exported,
+                fields,
+            }))
+        }
     }
 }
 
@@ -550,15 +565,29 @@ fn dream_to_etf_inner(term: &Term) -> Result<EtfTerm, EtfError> {
             reason: "binary match context must never be serialised",
         }),
 
-        // Native records (OTP 29 typed records). OTP encodes these with the
-        // `RECORD_EXT` tag (external.c:4002), carrying the definition + field
-        // values. DREAM's interpreter path constructs and reads native records
-        // faithfully, but the RECORD_EXT wire format (definition hashing +
-        // staging) is not yet implemented, so encoding is an HONEST error
-        // rather than wrong bytes. Tracked in docs/crates/dreamvm-interp.md.
-        ReprView::NativeRecord(_) => Err(EtfError::UnsupportedTermShape {
-            reason: "native-record ETF (RECORD_EXT) encoding is not yet implemented",
-        }),
+        // Native records (OTP 29 typed records) -> RECORD_EXT (tag 67). OTP's
+        // wire layout (external.c:4002 `enc_term` RECORD_DEF arm) is: tag,
+        // put_int32(field_count), is_exported byte, module atom, name atom, then
+        // the field-name atoms in DEFINITION order, then the field values in the
+        // same order. `erly_etf`'s `write_native_record` emits exactly that; the
+        // canonical `AtomIndex` carries its `erly_symbols::Atom` (ADR 0004), so
+        // module / name / field-name atoms read straight from the index.
+        // DREAM's `NativeRecord.fields` are stored in definition order (built by
+        // `put_record` creation from the `RecordDef`'s definition-ordered field
+        // list), matching OTP's wire emission order byte-for-byte.
+        ReprView::NativeRecord(rec) => {
+            let fields = rec
+                .fields
+                .iter()
+                .map(|(name, val)| Ok((name.atom().clone(), dream_to_etf_inner(val)?)))
+                .collect::<Result<Vec<_>, EtfError>>()?;
+            Ok(EtfTerm::NativeRecord(EtfNativeRecord {
+                module: rec.module.atom().clone(),
+                name: rec.name.atom().clone(),
+                is_exported: rec.is_exported,
+                fields,
+            }))
+        }
     }
 }
 
@@ -868,20 +897,38 @@ mod tests {
         ));
     }
 
+    /// A native record (OTP 29 typed records) round-trips DREAM -> ETF -> DREAM
+    /// through the RECORD_EXT (tag 67) codec: module, name, export flag, and the
+    /// definition-ordered `(field_name, value)` pairs are all preserved.
     #[test]
-    fn native_record_decode_is_defensive_error() {
-        use erly_etf::NativeRecord;
+    fn native_record_round_trips_dream_etf_dream() {
         let at = atom_table();
-        let rec = EtfTerm::NativeRecord(NativeRecord {
-            module: ErlAtom::from_utf8(b"m").unwrap(),
-            name: ErlAtom::from_utf8(b"r").unwrap(),
-            is_exported: false,
-            fields: vec![],
+        let mk_idx = |n: &str| AtomIndex::pack(ErlAtom::from_utf8(n.as_bytes()).unwrap(), 0, 0);
+        let original = Term::native_record(dreamvm_term::NativeRecord {
+            module: mk_idx("xrec_defs"),
+            name: mk_idx("vec"),
+            is_exported: true,
+            fields: vec![
+                (mk_idx("x"), Term::int(11)),
+                (mk_idx("y"), Term::int(22)),
+                (mk_idx("z"), Term::int(100)),
+            ],
         });
-        assert!(matches!(
-            etf_to_dream(&rec, &at),
-            Err(EtfError::UnsupportedTermShape { .. })
-        ));
+
+        // DREAM -> ETF: must build an EtfTerm::NativeRecord (not an error).
+        let etf = dream_to_etf(&original, &at).expect("record encodes to RECORD_EXT");
+        let EtfTerm::NativeRecord(ref er) = etf else {
+            panic!("expected EtfTerm::NativeRecord, got {etf:?}");
+        };
+        assert_eq!(er.module.as_str(), "xrec_defs");
+        assert_eq!(er.name.as_str(), "vec");
+        assert!(er.is_exported);
+        let field_names: Vec<&str> = er.fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(field_names, ["x", "y", "z"], "definition order preserved");
+
+        // ETF -> DREAM: reconstruct an equal native record.
+        let back = etf_to_dream(&etf, &at).expect("RECORD_EXT decodes to a native record");
+        assert_eq!(back, original, "record survives the ETF round-trip");
     }
 
     /// ETF Port round-trip: `Repr::Port` <-> `EtfTerm::Port` via V4_PORT_EXT

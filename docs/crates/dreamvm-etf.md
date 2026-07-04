@@ -130,9 +130,16 @@ symmetry and to leave the distribution call sites untouched.
   `erts/emulator/beam/external.c` SMALL_DEF (`if ((Uint)val < 256)`). Values
   outside that range stay INTEGER_EXT (sint32) or fall through to the bignum
   encoding.
-- **NativeRecord defensive arm**: `EtfTerm::NativeRecord` (erly's OTP-29 native
-  record extension, tag 67 RECORD_EXT) is a defensive `UnsupportedTermShape`
-  error on decode -- DREAM does not consume native records.
+- **NativeRecord (RECORD_EXT, tag 67)**: a DREAM native record round-trips
+  `ReprView::NativeRecord` <-> `EtfTerm::NativeRecord`. Encode maps the
+  canonical `AtomIndex` module / name / field-name atoms and the
+  definition-ordered field values into `erly-etf`'s `write_native_record`
+  (tag, `u32` field count, `is_exported` byte, module atom, name atom,
+  field-name atoms, values -- all definition order, `external.c` `enc_term`
+  RECORD_DEF arm). Decode rebuilds the self-describing instance from the wire
+  bytes alone (no loaded definition needed, `external.c:5236`). Pinned by a
+  conv round-trip test plus the interp `term_to_binary` byte-match against
+  OTP 29.0.1 (`dreamvm-interp/tests/native_records_cross_module.rs`).
 
 ## Maps (additive over the old distribution copy)
 
@@ -224,10 +231,9 @@ round-trip are wired and tested.
   and prefixes/decodes the 131 version byte; the byte-level tag emission is
   erly's.
 - Shapes DREAM cannot represent as a term -- `UnsupportedTermShape`:
-  `BitBinary` (partial-byte, no byte-aligned analogue), `NativeRecord` (an
-  erly Native<->Native extension DREAM does not consume), the internal
-  sentinels `NonValue` / `MatchContext` (never serialisable), and `Resource`
-  (OTP: not distributable).
+  the internal sentinels `NonValue` / `MatchContext` (never serialisable) and
+  `Resource` (OTP: not distributable). (`BitBinary` and `NativeRecord` are both
+  supported -- BIT_BINARY_EXT tag 77 and RECORD_EXT tag 67 respectively.)
 
 ## Definition of done
 

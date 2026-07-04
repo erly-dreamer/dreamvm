@@ -436,8 +436,11 @@ pub struct NativeRecord {
     /// Whether the record is exported (`-export_record`), i.e. accessible from
     /// other modules. Read by `is_record_accessible` and cross-module reads.
     pub is_exported: bool,
-    /// Field values in canonical (atom-sorted) key order, each paired with its
-    /// field-name atom. The `Term` half is a GC-traced interior slot.
+    /// Field values in record-definition order (the order the `-record`
+    /// declaration lists the fields, which is the order `put_record` creation
+    /// fills them and the order OTP's `term_to_binary` / `~p` emit them), each
+    /// paired with its field-name atom. Field reads are by atom name and so are
+    /// order-independent. The `Term` half is a GC-traced interior slot.
     pub fields: Vec<(AtomIndex, Term)>,
 }
 
