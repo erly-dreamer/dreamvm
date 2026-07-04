@@ -61,10 +61,10 @@ use tokio_rustls::TlsConnector;
 
 use crate::atoms::{
     atom_badarg, atom_cacerts, atom_closed, atom_einval, atom_enoent, atom_error,
-    atom_fail_if_no_peer_cert, atom_incompatible, atom_mutually_exclusive, atom_no_cert,
-    atom_no_cert_or_key_specified, atom_no_runtime, atom_nooptions, atom_not_a_proplist,
-    atom_notsup, atom_ok, atom_options, atom_sni_fun, atom_sni_hosts, atom_socket_options,
-    atom_timeout, atom_verify, atom_verify_none, atom_verify_peer,
+    atom_fail_if_no_peer_cert, atom_incompatible, atom_no_cert, atom_no_cert_or_key_specified,
+    atom_no_runtime, atom_nooptions, atom_not_a_proplist, atom_notsup, atom_ok, atom_options,
+    atom_sni_fun, atom_sni_hosts, atom_socket_options, atom_timeout, atom_verify, atom_verify_none,
+    atom_verify_peer,
 };
 use dreamvm_resources::async_bif;
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
@@ -1560,14 +1560,13 @@ fn parse_sni_hosts(opts: &Term) -> Result<Vec<(String, String, String)>, Term> {
 /// present.
 ///
 /// OTP accepts `{sni_fun, fun((string()) -> SslOpts | unrecognized | undefined)}`
-/// as a server option for per-connection certificate selection
-/// (`lib/ssl/src/ssl.erl:1855`). In DREAM v0.6 the sni_fun per-connection
-/// callback is not supported -- calling an Erlang fun from inside a rustls
-/// handshake callback would require crossing the tokio/Erlang scheduler
-/// boundary (Option B deferred; see `docs/crates/dreamvm-bif-ssl.md`
-/// Deferred section). `bif_listen_2` rejects `{sni_fun, _}` with
-/// `{error, {options, sni_fun}}` so the caller gets an honest error rather
-/// than silent loss of the SNI routing configuration.
+/// as a server option for per-ClientHello certificate/options selection
+/// (`lib/ssl/src/ssl.erl:1855`). DREAM does not support the dynamic callback --
+/// applying the fun at handshake time needs a native-async callback into the
+/// scheduler DREAM lacks; see the `bif_listen_2` doc comment and the "sni_fun"
+/// section of `docs/crates/dreamvm-bif-ssl.md` for the precise substrate.
+/// `bif_listen_2` rejects `{sni_fun, _}` with `{error, {options, sni_fun}}` so
+/// the caller gets an honest error rather than silent loss of SNI routing.
 ///
 /// OTP: `lib/ssl/src/ssl.erl:1855`, `lib/ssl/src/ssl_gen_statem.erl:1352`.
 /// Whether the options list carries a `{Key, _}` tuple for the given key.
@@ -1680,15 +1679,34 @@ fn warn_ocsp_stapling_unimplemented() {
 /// When `{sni_hosts, ...}` is present, each named host gets its own cert/key
 /// pair and rustls dispatches based on the ClientHello SNI extension.
 ///
-/// The `{sni_fun, F}` option (Erlang fun called per-connection to select the
-/// cert) is rejected with `{error, {options, sni_fun}}`. Per-connection
-/// dispatch requires crossing the tokio/Erlang scheduler boundary at rustls
-/// handshake time (Option B); that bridge is deferred to post-v0.6. Use
-/// `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
+/// The `{sni_fun, F}` option (Erlang fun called per-ClientHello to select the
+/// cert/opts) is rejected with `{error, {options, sni_fun}}` -- an honest
+/// boundary, NOT parity. OTP's verified contract (OTP 29.0.1):
+/// - `F` has arity 1 and is called with the SNI `ServerName` as a `string()`
+///   charlist (`ssl.erl:1855`).
+/// - `F(ServerName)` returns `[server_option() | common_option()]` (a full ssl
+///   options list that OTP merges over the listener's options and re-runs
+///   through `ssl_config:init/2` to rebuild the cert_db per connection),
+///   or `undefined` (continue with the default cert), or `unrecognized`
+///   (fatal `unrecognized_name` alert). Invocation:
+///   `ssl_gen_statem:update_ssl_options_from_sni/2` (`ssl_gen_statem.erl:1352`).
+///
+/// Notably OTP implements `{sni_hosts, Hosts}` by SYNTHESISING an sni_fun --
+/// `fun(Host) -> proplists:get_value(Host, Hosts) end` (`ssl_config.erl:1076`) --
+/// so both paths converge on the same per-ClientHello callback. DREAM can honour
+/// the STATIC `sni_hosts` table (pre-resolved into a rustls
+/// `ResolvesServerCertUsingSni`) but cannot honour a raw closure: a fun is not
+/// enumerable up front (no way to pre-resolve its domain into a resolver), and
+/// applying it at handshake time needs a native-async callback into the
+/// scheduler that DREAM does not yet have. See the "sni_fun" section of
+/// `docs/crates/dreamvm-bif-ssl.md` for the precise substrate the dynamic case
+/// requires. Silently serving the default cert would be a silent wrong-cert
+/// divergence; a broken callback would be worse -- hence the honest error.
 ///
 /// OTP specifies that `sni_fun` and `sni_hosts` are mutually exclusive
-/// (`lib/ssl/src/ssl.erl:1836`). If both are present this function returns
-/// `{error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}`.
+/// (`ssl_config.erl:1072`). If both are present this function returns
+/// `{error, {options, incompatible, [sni_fun, sni_hosts]}}` (the shape OTP's
+/// `option_incompatible/1` throws at `ssl_config.erl:1742`).
 ///
 /// OTP: `lib/ssl/src/ssl.erl:listen/2`.
 #[dreamvm_bif_macro::bif(module = "ssl", name = "listen", arity = 2, cost = 50)]
@@ -1712,27 +1730,37 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     };
 
     // Reject `{sni_fun, F}`. OTP calls the fun at handshake time (inside
-    // ssl_gen_statem:update_ssl_options_from_sni/2, `lib/ssl/src/ssl_gen_statem.erl:1352`),
-    // but DREAM's rustls integration runs the handshake in a tokio task -- the
-    // Erlang scheduler is not reachable from there. Silently ignoring sni_fun
-    // would leave the caller with no SNI routing despite having configured it;
-    // an honest error is the correct behaviour (Option A deferred, Option B
-    // deferred -- see docs/crates/dreamvm-bif-ssl.md Deferred section).
-    //
-    // OTP also specifies that sni_fun and sni_hosts are mutually exclusive
-    // (`lib/ssl/src/ssl.erl:1836`).
+    // ssl_gen_statem:update_ssl_options_from_sni/2, `ssl_gen_statem.erl:1352`)
+    // to rebuild the server config per ClientHello. DREAM's rustls integration
+    // completes the handshake inside a `transport_accept` trap on a tokio worker
+    // where the Erlang scheduler (and the interpreter needed to apply the fun)
+    // is not reachable. Applying the fun would require pausing the handshake at
+    // the ClientHello (rustls `LazyConfigAcceptor` can do this), re-entering the
+    // scheduler to apply the fun + build a ServerConfig, then resuming the
+    // handshake -- a native-async callback-into-BEAM primitive DREAM lacks (see
+    // the "sni_fun" section of docs/crates/dreamvm-bif-ssl.md). Silently ignoring
+    // sni_fun would leave the caller with no SNI routing despite having
+    // configured it; an honest error is the correct behaviour.
     let sni_fun_present = parse_sni_fun_present(&opts_term);
     if sni_fun_present {
         if !sni_hosts.is_empty() {
-            // Both supplied: mutual-exclusion violation.
-            // OTP: `lib/ssl/src/ssl.erl:1836`.
-            return Ok(options_error(Term::tuple(vec![
-                Term::atom(atom_mutually_exclusive()),
+            // Both supplied: mutual-exclusion violation. OTP raises
+            // `option_incompatible([sni_fun, sni_hosts])` which throws
+            // `{options, incompatible, [sni_fun, sni_hosts]}`
+            // (`lib/ssl/src/ssl_config.erl:1072` + `option_incompatible/1` at
+            // `ssl_config.erl:1742`) -- a 3-tuple with a two-atom LIST tail,
+            // NOT `{options, {mutually_exclusive, ...}}`. Verified against the
+            // OTP 29.0.1 source.
+            return Ok(options_incompatible(vec![
                 Term::atom(atom_sni_fun()),
                 Term::atom(atom_sni_hosts()),
-            ])));
+            ]));
         }
-        // sni_fun alone: per-connection dispatch not yet supported.
+        // sni_fun alone: OTP SUCCEEDS here (it applies the fun per-ClientHello
+        // to rebuild the server config). DREAM cannot -- see the honest-boundary
+        // rationale in the doc comment above -- so it returns
+        // `{error, {options, sni_fun}}` rather than silently serving the default
+        // cert (a silent wrong-cert divergence) or running a broken callback.
         return Ok(options_error(Term::atom(atom_sni_fun())));
     }
 
@@ -5230,11 +5258,32 @@ pub fn bif_append_cipher_suites_2(
 // subset. Divergences from OTP's contents are rustls limitations, flagged
 // loud here and in `docs/crates/dreamvm-bif-ssl.md` (never silent).
 //
-// PQ status: OTP 29's `ssl:groups/0` leads with `x25519mlkem768` (the hybrid
-// ML-KEM-768 + X25519 key exchange) plus the pure ML-KEM and FFDHE groups.
-// rustls 0.23.40's ring provider exposes only `[X25519, SECP256R1,
-// SECP384R1]` (no ML-KEM, no X448, no brainpool, no FFDHE), so DREAM cannot
-// advertise the PQ group. This is a hard backend gap, reported in the lane.
+// PQ status (verified against OTP 29.0.1, `mise exec -- erl`):
+//   ssl:groups(default) = [x25519mlkem768, x25519, x448, secp521r1,
+//                          secp384r1, secp256r1, brainpoolP512r1tls13,
+//                          brainpoolP384r1tls13, brainpoolP256r1tls13]
+// i.e. OTP 29's DEFAULT-offered TLS 1.3 supported_groups LEAD with the hybrid
+// `x25519mlkem768` (ML-KEM-768 + X25519), gated on the linked OpenSSL 3.5+
+// exposing ML-KEM (`tls_v1:default_pqc_hybrid_groups/0`, filtered by
+// `crypto:supports(kems)`). rustls 0.23.x's ring provider exposes only
+// `[X25519, SECP256R1, SECP384R1]` -- no ML-KEM (that lives in the aws-lc-rs
+// provider, which DREAM does not link), no X448, no brainpool, no FFDHE. So
+// DREAM neither advertises nor negotiates the PQ group.
+//
+// This is NOT a handshake failure against a default OTP 29 peer: OTP offers
+// x25519mlkem768 FIRST but also classical x25519, so a DREAM<->OTP-29 TLS 1.3
+// handshake falls back to classical x25519 and SUCCEEDS. Differential evidence:
+// an OTP client restricted to `{supported_groups,[x25519,secp256r1,secp384r1]}`
+// (DREAM's exact ring-provider offer) completes TLS 1.3 against a default-config
+// OTP 29 server -- and the cross-crate `httpc_https_verify_diff` /
+// `httpd_https_diff` tests already exercise real DREAM-rustls <-> OTP-29-ssl
+// TLS 1.3 interop green. The gap is "no PQ protection", not "no interop"; it is
+// flagged LOUDLY here, in `groups_reports_rustls_backed_set`, and in
+// `docs/crates/dreamvm-bif-ssl.md`. It lifts only when DREAM's rustls provider
+// gains an ML-KEM kx group (aws-lc-rs provider, or a custom SupportedKxGroup
+// bridging the FIPS-203 impl in `dreamvm-bif-crypto::mlkem`). NOTE: the SSH
+// `mlkem768x25519-sha256` kex proves DREAM HAS the ML-KEM primitive, but it is
+// not wired into the rustls TLS key-exchange path -- a separate integration.
 
 fn atom_term(s: &str) -> Term {
     Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("static ASCII atom"))
@@ -6714,6 +6763,23 @@ mod tests {
 
     fn list(items: Vec<Term>) -> Term {
         items.into_iter().rev().fold(nil(), |t, h| Term::cons(h, t))
+    }
+
+    /// Collect a proper list of atoms into a `Vec<String>` of their names.
+    /// Returns whatever it has collected when it hits a non-atom element or a
+    /// non-list tail, so a shape mismatch fails the caller's `==` comparison
+    /// rather than panicking.
+    fn collect_atom_list(t: &Term) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = t.clone();
+        while let ReprView::Cons(h, tail) = cur.view() {
+            match h.view() {
+                ReprView::Atom(a) => out.push(a.atom().as_str().to_string()),
+                _ => break,
+            }
+            cur = tail.clone();
+        }
+        out
     }
 
     fn is_ok_atom(t: &Term) -> bool {
@@ -11216,14 +11282,18 @@ mod tests {
     }
 
     /// `ssl:listen/2` with both `{sni_fun, F}` and `{sni_hosts, [...]}` returns
-    /// `{error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}`.
+    /// `{error, {options, incompatible, [sni_fun, sni_hosts]}}`.
     ///
-    /// OTP specifies that `sni_fun` and `sni_hosts` are mutually exclusive
-    /// (`lib/ssl/src/ssl.erl:1836`). DREAM enforces this at the BIF boundary.
-    ///
-    /// OTP: `lib/ssl/src/ssl.erl:1836`.
+    /// OTP specifies that `sni_fun` and `sni_hosts` are mutually exclusive:
+    /// `option_incompatible(is_function(SniFun) andalso SniHosts =/= [] ...,
+    /// [sni_fun, sni_hosts])` (`ssl_config.erl:1072`), which throws
+    /// `{options, incompatible, [sni_fun, sni_hosts]}` via `option_incompatible/1`
+    /// (`ssl_config.erl:1742`) -- a 4-arity `{options, incompatible, List}` tuple
+    /// with a two-atom LIST tail, verified against the OTP 29.0.1 source. (The
+    /// prior DREAM shape `{options, {mutually_exclusive, sni_fun, sni_hosts}}`
+    /// was a fabricated shape that no OTP build produces.)
     #[test]
-    fn listen_with_sni_fun_and_sni_hosts_returns_mutually_exclusive_error() {
+    fn listen_with_sni_fun_and_sni_hosts_returns_incompatible_error() {
         let (cert_pem, key_pem) = gen_self_signed();
         let cert_path = write_temp_pem("cert-snifun-exclusive", &cert_pem);
         let key_path = write_temp_pem("key-snifun-exclusive", &key_pem);
@@ -11241,23 +11311,18 @@ mod tests {
 
         let result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
 
-        // Expect {error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}.
-        let is_mutual_exclusion_error = match result.view() {
+        // Expect {error, {options, incompatible, [sni_fun, sni_hosts]}}.
+        let is_incompatible_error = match result.view() {
             ReprView::Tuple(outer) if outer.len() == 2 => match outer[0].view() {
                 ReprView::Atom(a) if a.atom().as_str() == "error" => match outer[1].view() {
-                    ReprView::Tuple(inner) if inner.len() == 2 => match inner[0].view() {
-                        ReprView::Atom(opt) if opt.atom().as_str() == "options" => {
-                            match inner[1].view() {
-                                ReprView::Tuple(detail) if detail.len() == 3 => {
-                                    matches!(detail[0].view(), ReprView::Atom(a) if a.atom().as_str() == "mutually_exclusive")
-                                        && matches!(detail[1].view(), ReprView::Atom(a) if a.atom().as_str() == "sni_fun")
-                                        && matches!(detail[2].view(), ReprView::Atom(a) if a.atom().as_str() == "sni_hosts")
-                                }
-                                _ => false,
-                            }
-                        }
-                        _ => false,
-                    },
+                    // OTP shape: a 3-element {options, incompatible, List} tuple.
+                    ReprView::Tuple(inner) if inner.len() == 3 => {
+                        let head_ok = matches!(inner[0].view(), ReprView::Atom(a) if a.atom().as_str() == "options")
+                            && matches!(inner[1].view(), ReprView::Atom(a) if a.atom().as_str() == "incompatible");
+                        // Tail must be the list [sni_fun, sni_hosts].
+                        let list_ok = collect_atom_list(&inner[2]) == vec!["sni_fun", "sni_hosts"];
+                        head_ok && list_ok
+                    }
                     _ => false,
                 },
                 _ => false,
@@ -11265,9 +11330,9 @@ mod tests {
             _ => false,
         };
         assert!(
-            is_mutual_exclusion_error,
+            is_incompatible_error,
             "listen with sni_fun + sni_hosts must return \
-             {{error, {{options, {{mutually_exclusive, sni_fun, sni_hosts}}}}}}, \
+             {{error, {{options, incompatible, [sni_fun, sni_hosts]}}}}, \
              got: {result:?}"
         );
     }

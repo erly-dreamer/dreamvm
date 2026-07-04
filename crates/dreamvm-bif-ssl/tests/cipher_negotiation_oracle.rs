@@ -358,10 +358,15 @@ fn versions_reports_dream_support_set() {
 fn groups_reports_rustls_backed_set() {
     let table = BifTable::new();
     // rustls ring provider: [X25519, SECP256R1, SECP384R1].
-    // OTP 29 additionally advertises the PQ x25519mlkem768 (and x448 /
-    // brainpool / ffdhe / ml-kem); rustls 0.23.40 provides NONE of those, so
-    // DREAM honestly omits them. This assertion pins the honest subset; if
-    // rustls later gains ML-KEM, this test (and the PQ gap doc) must update.
+    // OTP 29.0.1 default (verified via `mise exec -- erl`, ssl:groups(default))
+    // LEADS with the PQ hybrid x25519mlkem768, then x25519, x448, secp521r1,
+    // secp384r1, secp256r1, brainpoolP{512,384,256}r1tls13. rustls 0.23.x's ring
+    // provider offers NONE of the PQ / x448 / brainpool / ffdhe groups (ML-KEM
+    // lives only in the aws-lc-rs provider), so DREAM honestly omits them. The
+    // classical x25519 fallback keeps DREAM<->OTP-29 TLS 1.3 handshakes working
+    // (see the PQ-status block in tls.rs). This assertion pins the honest subset;
+    // if DREAM's rustls provider later gains ML-KEM, this test AND the PQ gap
+    // doc must update.
     let want = list(vec![atom("x25519"), atom("secp384r1"), atom("secp256r1")]);
     assert_eq!(ok(&table, "groups", 0, &[]), want.clone());
     assert_eq!(ok(&table, "groups", 1, &[atom("default")]), want);

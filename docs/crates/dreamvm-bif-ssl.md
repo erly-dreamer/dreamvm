@@ -656,16 +656,41 @@ advertised list -- a fabricated capability is a silent BEAM divergence).
   `supported_groups`, not the ECC extension); other versions raise
   `function_clause`.
 
-**Post-quantum (ML-KEM) gap.** OTP 29's `ssl:groups/0` leads with the hybrid
-PQ group `x25519mlkem768` and also advertises the pure `mlkem512/768/1024`,
-the `secp*mlkem*` hybrids, `x448`, the brainpool curves, and the FFDHE
-groups. rustls 0.23.40's ring provider exposes **only**
-`[X25519, SECP256R1, SECP384R1]` -- no ML-KEM, no X448, no brainpool, no
-FFDHE. DREAM therefore **cannot negotiate or advertise the PQ
-`x25519mlkem768` group**. This is a hard backend limitation, not a DREAM
-defect; it lifts when rustls' provider gains ML-KEM key exchange (the
+**Post-quantum (ML-KEM) gap -- classical fallback, LOUD not silent.** OTP 29
+ships PQ-hybrid TLS default-on. Verified against OTP 29.0.1
+(`mise exec -- erl`, `ssl:groups(default)`):
+
+```
+[x25519mlkem768, x25519, x448, secp521r1, secp384r1, secp256r1,
+ brainpoolP512r1tls13, brainpoolP384r1tls13, brainpoolP256r1tls13]
+```
+
+The default-offered TLS 1.3 `supported_groups` LEAD with the hybrid
+`x25519mlkem768` (ML-KEM-768 + X25519), gated on the linked OpenSSL 3.5+
+exposing ML-KEM (`tls_v1:default_pqc_hybrid_groups/0`, filtered by
+`crypto:supports(kems)`). rustls 0.23.40's ring provider exposes **only**
+`[X25519, SECP256R1, SECP384R1]` -- no ML-KEM, no X448, no brainpool, no FFDHE.
+ML-KEM in rustls lives in the **aws-lc-rs** provider, which DREAM does not link.
+DREAM therefore **does not advertise or negotiate the PQ `x25519mlkem768`
+group**.
+
+**This is a "no PQ protection" gap, NOT a "no interop" gap.** OTP 29 offers
+`x25519mlkem768` first but ALSO classical `x25519`, so a DREAM<->OTP-29 TLS 1.3
+handshake falls back to classical x25519 and succeeds. Differential evidence
+(this lane): an OTP client restricted to
+`{supported_groups, [x25519, secp256r1, secp384r1]}` -- DREAM's exact
+ring-provider offer -- completes a TLS 1.3 handshake against a default-config
+OTP 29 server. The cross-crate `httpc_https_verify_diff` / `httpd_https_diff`
+tests already exercise real DREAM-rustls <-> OTP-29-ssl TLS 1.3 interop green.
+
+The gap lifts when DREAM's rustls provider gains an ML-KEM kx group -- either by
+linking the aws-lc-rs provider (build/portability cost: C toolchain / NASM), or
+a custom `SupportedKxGroup` bridging the FIPS-203 ML-KEM impl DREAM already ships
+in `dreamvm-bif-crypto::mlkem` (used by `crypto:generate_key(mlkem*)` and the
+proven SSH `mlkem768x25519-sha256` kex; NOT wired into rustls TLS). Both are out
+of this lane's scope. The
 `cipher_negotiation_oracle::groups_reports_rustls_backed_set` test pins the
-honest subset and must be updated alongside the doc when that happens).
+honest subset and must be updated alongside this doc when that happens.
 
 ### ssl:connection_information/1,2
 
@@ -786,16 +811,66 @@ include `{certfile, Path}` and `{keyfile, Path}`. The `bif_listen_2` path
 builds a `rustls::server::ResolvesServerCertUsingSni` resolver from the per-
 host cert/key pairs and uses `ServerConfig::builder().with_cert_resolver(...)`.
 
-The `{sni_fun, F}` option (an Erlang fun called per-connection to select the
-cert) is rejected with `{error, {options, sni_fun}}`. Calling an Erlang fun
-from a rustls handshake callback requires crossing the tokio/Erlang scheduler
-boundary (the callback runs inside a tokio worker task, not on a scheduler
-thread) -- Option B is deferred. Silently ignoring the option would leave the
-caller without SNI routing despite having configured it; the honest error is
-required. If both `sni_fun` and `sni_hosts` are present,
-`{error, {options, {mutually_exclusive, sni_fun, sni_hosts}}}` is returned,
-matching OTP's mutual-exclusion rule (`lib/ssl/src/ssl.erl:1836`).
-Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
+If both `sni_fun` and `sni_hosts` are present,
+`{error, {options, incompatible, [sni_fun, sni_hosts]}}` is returned, matching
+OTP's mutual-exclusion rule -- `option_incompatible([sni_fun, sni_hosts])` ->
+`throw_error({options, incompatible, [sni_fun, sni_hosts]})`
+(`ssl_config.erl:1072` + `ssl_config.erl:1742`, verified against OTP 29.0.1).
+(A prior DREAM build returned the fabricated shape
+`{options, {mutually_exclusive, sni_fun, sni_hosts}}`, which no OTP produces --
+fixed.)
+
+#### `{sni_fun, F}` -- honest boundary, NOT parity (dynamic case needs substrate)
+
+The `{sni_fun, F}` option is rejected with `{error, {options, sni_fun}}`. This
+is an honest boundary: OTP SUCCEEDS here, so the error is a known parity gap,
+deliberately preferred over the two worse alternatives (silently serving the
+default cert = silent wrong-cert divergence; a broken callback = worse still).
+
+**Verified OTP 29.0.1 contract** (`ssl.erl:1855`, `ssl_gen_statem.erl:1352`,
+`ssl_config.erl:1070-1079`):
+
+- `F` has arity 1, called with the SNI `ServerName` as a `string()` charlist.
+- `F(ServerName)` returns `[server_option() | common_option()]` (a full ssl
+  options list OTP merges over the listener options and re-runs through
+  `ssl_config:init/2` to rebuild the cert_db per ClientHello), or `undefined`
+  (continue with the default cert/options), or `unrecognized` (fatal
+  `unrecognized_name` alert). A crashing fun -> fatal `handshake_failure`
+  (`sni_fun_crashed`).
+- OTP implements `{sni_hosts, Hosts}` by *synthesising* an sni_fun:
+  `fun(Host) -> proplists:get_value(Host, Hosts) end` (`ssl_config.erl:1076`).
+  Both paths converge on one per-ClientHello callback. This is why the STATIC
+  `sni_hosts` table works in DREAM (pre-resolved into a rustls
+  `ResolvesServerCertUsingSni`) while a raw `sni_fun` closure does not.
+
+**Why the enumerable-subset trick does not rescue sni_fun.** For `sni_hosts`
+DREAM is handed the `{Host, Opts}` list directly, so it can pre-resolve every
+cert into a rustls SNI resolver up front (the sound "enumerable cert set"
+approach). A `sni_fun` is an *opaque closure*: its domain (the set of hostnames
+it recognises) cannot be enumerated, so there is no set of certs to pre-resolve.
+The only way to honour it is to apply the fun at handshake time.
+
+**What the dynamic case needs (substrate not yet present).** DREAM completes
+the TLS handshake inside a `transport_accept` trap on a tokio worker thread,
+where the interpreter/scheduler is unreachable. A real callback would require:
+
+1. Pausing the handshake at the ClientHello -- rustls's `LazyConfigAcceptor`
+   (tokio-rustls 0.26) supports exactly this: accept the TCP connection, read
+   the ClientHello, extract SNI, and defer the `ServerConfig` choice.
+2. Re-entering the scheduler to apply the Erlang `sni_fun` (in some process
+   context) and build a `ServerConfig` from the returned options.
+3. Resuming the paused handshake with that config.
+
+Steps (2)-(3) are a *native-async callback-into-BEAM* primitive: a trapped
+native operation that pauses, requests the scheduler apply an Erlang fun and
+awaits the result, then resumes. DREAM's current `trap_io` is single-shot
+(trap -> run future -> resume with a value; the BIF is never re-entered to apply
+a fun mid-trap). The synchronous HO-BIF `apply_fun` path (`filter_cipher_suites`
+via `SslHoBifTable` / `pending_apply_fun`) applies funs only while the BIF runs
+ON the scheduler, not across a trap. The missing bridge is the same
+callback-into-BEAM capability the NIF/native-boundary track is building (the
+"C wiring" that is not yet landed). Until it lands, `sni_fun` stays an honest
+error. Use `{sni_hosts, [...]}` with a static hostname-to-cert mapping instead.
 
 ### ALPN -- server `{alpn_preferred_protocols, _}` + client `{alpn_advertised_protocols, _}`
 
