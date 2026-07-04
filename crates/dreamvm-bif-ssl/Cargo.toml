@@ -14,6 +14,10 @@ dreamvm-bif-macro = { path = "../dreamvm-bif-macro" }
 # dreamvm-bif-inet (layer 6) provides the shared K1 blocking-I/O trap helper
 # (`trap_io`). Downward edge from ssl (layer 7) -> inet (layer 6).
 dreamvm-bif-inet = { path = "../dreamvm-bif-inet" }
+# dreamvm-bif-crypto (layer 6) provides the OCSP staple validator reused by the
+# TLS StaplingVerifier (full pkix_ocsp_validate/5 parity: parse + responder-sig
+# + good/revoked/unknown + freshness + nonce). Downward edge ssl (7) -> crypto (6).
+dreamvm-bif-crypto = { path = "../dreamvm-bif-crypto" }
 # dreamvm-process (layer 6) is needed for `controlling_process/2` mailbox
 # flush via the `wants_process = true` BIF surface. Downward edge allowed.
 dreamvm-process = { path = "../dreamvm-process" }

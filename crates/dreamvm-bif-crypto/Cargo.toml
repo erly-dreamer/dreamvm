@@ -95,8 +95,12 @@ md4 = { workspace = true }
 # rustls-pemfile 2.x: PEM section parsing; maps headers to OTP pki_asn1_type atoms.
 # x509-parser 0.18.x: X.509 DER certificate parser for der_decode('Certificate', Der).
 # pkcs8 0.10.x: PKCS#8 PrivateKeyInfo DER parser for der_decode('PrivateKeyInfo', Der).
+# The `verify` feature turns on x509-parser's ring-backed signature verification
+# (RSA PKCS#1/PSS, ECDSA P-256/P-384, Ed25519), reused by the OCSP staple
+# validator (src/ocsp.rs). ring is already a direct dependency, so this pulls in
+# no new backend -- just the feature-gated verify path.
 rustls-pemfile = { workspace = true }
-x509-parser = { workspace = true }
+x509-parser = { workspace = true, features = ["verify"] }
 pkcs8 = { workspace = true }
 # ML-KEM (FIPS 203 post-quantum KEM): crypto:generate_key(mlkem*, []),
 # crypto:encapsulate_key/2, crypto:decapsulate_key/3.

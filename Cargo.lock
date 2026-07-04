@@ -1469,6 +1469,7 @@ dependencies = [
 name = "dreamvm-bif-ssl"
 version = "0.6.0"
 dependencies = [
+ "dreamvm-bif-crypto",
  "dreamvm-bif-inet",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",
@@ -5628,6 +5629,7 @@ dependencies = [
  "lazy_static",
  "nom",
  "oid-registry",
+ "ring",
  "rusticata-macros",
  "thiserror",
  "time",

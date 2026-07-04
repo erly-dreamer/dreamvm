@@ -1508,7 +1508,7 @@ fn oid_term(oid: &asn1_rs::Oid<'_>) -> Term {
 // Minimal DER helpers for ECPrivateKey (SEC1) parsing
 // ---------------------------------------------------------------------------
 
-struct DerErr;
+pub(crate) struct DerErr;
 
 fn der_len(buf: &[u8]) -> Result<(usize, usize), DerErr> {
     if buf.is_empty() {
@@ -1621,14 +1621,14 @@ fn der_bit_str(buf: &[u8]) -> Result<(&[u8], usize), DerErr> {
 
 /// A single DER TLV: tag byte, content slice, and total bytes consumed
 /// (header + content) from the start of the input.
-struct DerTlv<'a> {
-    tag: u8,
-    content: &'a [u8],
-    total: usize,
+pub(crate) struct DerTlv<'a> {
+    pub(crate) tag: u8,
+    pub(crate) content: &'a [u8],
+    pub(crate) total: usize,
 }
 
 /// Read one DER TLV from the front of `buf`.
-fn der_tlv(buf: &[u8]) -> Result<DerTlv<'_>, DerErr> {
+pub(crate) fn der_tlv(buf: &[u8]) -> Result<DerTlv<'_>, DerErr> {
     if buf.is_empty() {
         return Err(DerErr);
     }

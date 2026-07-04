@@ -366,16 +366,30 @@ impl rustls::client::danger::ServerCertVerifier for DepthLimitedVerifier {
 /// wrapper rejects an empty `ocsp_response` before delegating chain/host
 /// validation to the inner verifier.
 ///
-/// **Presence enforcement only.**  Full OCSP response validation (signature +
-/// good/revoked status + nonce match, OTP's `public_key:pkix_ocsp_validate/5`)
-/// is the deferred remainder -- a *present* staple is currently trusted.  The
-/// missing-staple case is the dominant OTP-observable divergence (stapling
-/// client vs a server that does not staple), so the presence gate closes the
-/// surprise; validating the DER content of a returned staple needs an OCSP
-/// verification path DREAM does not yet carry.  See the OCSP stapling scope note.
+/// **Presence AND content enforcement.**  A missing staple is rejected as
+/// `bad_certificate` (above).  A *present* staple is fully validated by
+/// `dreamvm_bif_crypto::ocsp::validate_staple` -- a Rust mirror of OTP's
+/// `public_key:pkix_ocsp_validate/5` (parse `OCSPResponse`/`BasicOCSPResponse`,
+/// establish responder trust, verify the responder signature over
+/// `tbsResponseData`, check `producedAt`/`thisUpdate`/`nextUpdate` freshness and
+/// the optional nonce, then read `certStatus`).  The verdict maps onto OTP's
+/// observable path-validation alert:
+///
+/// - `good`  -> accept (delegate the chain/host check to the inner verifier).
+/// - `revoked` -> `CertificateError::Revoked` -> `certificate_revoked` alert,
+///   matching OTP's `{bad_cert, {revoked, _}}` -> `?CERTIFICATE_REVOKED`.
+/// - `undetermined` (unknown status, bad responder signature, stale, nonce
+///   mismatch, no matching response, malformed) -> `CertificateError::BadEncoding`
+///   -> `bad_certificate` alert, matching OTP's
+///   `{bad_cert, {revocation_status_undetermined, _}}` -> `?BAD_CERTIFICATE`.
+///
+/// `roots` carries the configured trust anchors so the issuer certificate can be
+/// resolved when the leaf is signed directly by a root (empty `intermediates`);
+/// in the common case the issuer is `intermediates[0]`.
 #[derive(Debug)]
 struct StaplingVerifier {
     inner: SharedServerVerifier,
+    roots: Arc<Vec<rustls::pki_types::CertificateDer<'static>>>,
 }
 
 impl rustls::client::danger::ServerCertVerifier for StaplingVerifier {
@@ -399,8 +413,44 @@ impl rustls::client::danger::ServerCertVerifier for StaplingVerifier {
                 rustls::CertificateError::BadEncoding,
             ));
         }
-        self.inner
-            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        // Validate the chain/host FIRST (OTP does path validation before the
+        // cert-status extension), so a broken chain surfaces its own alert and a
+        // valid chain is the precondition for reading the OCSP verdict.
+        let verified = self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        )?;
+
+        // The issuer of the end-entity: the first presented intermediate, or --
+        // when the leaf is signed directly by a trust anchor -- the matching root.
+        let issuer_der: &[u8] = match intermediates.first() {
+            Some(issuer) => issuer.as_ref(),
+            None => match resolve_issuer_from_roots(end_entity.as_ref(), &self.roots) {
+                Some(der) => der,
+                // Chain verified but no issuer recoverable: cannot validate the
+                // staple content -> undetermined -> bad_certificate (never a
+                // silent accept of an unvalidated staple).
+                None => {
+                    return Err(rustls::Error::InvalidCertificate(
+                        rustls::CertificateError::BadEncoding,
+                    ));
+                }
+            },
+        };
+
+        // rustls's client does not emit an OCSP nonce in the status_request, so
+        // there is no requested nonce to match (OTP's `{undefined, _} -> ok`).
+        map_ocsp_verdict(dreamvm_bif_crypto::ocsp::validate_staple(
+            ocsp_response,
+            issuer_der,
+            end_entity.as_ref(),
+            now.as_secs(),
+            None,
+        ))?;
+        Ok(verified)
     }
     fn verify_tls12_signature(
         &self,
@@ -421,6 +471,41 @@ impl rustls::client::danger::ServerCertVerifier for StaplingVerifier {
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
         self.inner.supported_verify_schemes()
     }
+}
+
+/// Map an OCSP staple verdict to the rustls certificate error whose alert atom
+/// matches OTP's `ssl_handshake:path_validation_alert/3`:
+///
+/// - `Good` -> `Ok(())` (accept).
+/// - `Revoked` -> `CertificateError::Revoked` -> `certificate_revoked`
+///   (OTP `{bad_cert, {revoked, _}}` -> `?CERTIFICATE_REVOKED`).
+/// - `Undetermined` -> `CertificateError::BadEncoding` -> `bad_certificate`
+///   (OTP `{bad_cert, {revocation_status_undetermined, _}}` -> `?BAD_CERTIFICATE`).
+fn map_ocsp_verdict(outcome: dreamvm_bif_crypto::ocsp::OcspOutcome) -> Result<(), rustls::Error> {
+    use dreamvm_bif_crypto::ocsp::OcspVerdict;
+    match outcome.verdict {
+        OcspVerdict::Good => Ok(()),
+        OcspVerdict::Revoked => Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Revoked,
+        )),
+        OcspVerdict::Undetermined => Err(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::BadEncoding,
+        )),
+    }
+}
+
+/// Resolve the issuer certificate DER for `end_entity` from the configured trust
+/// anchors, used when the leaf is signed directly by a root (rustls presents no
+/// intermediate).  Matches the first root whose subject DN equals the leaf's
+/// issuer DN.  Returns `None` if no root matches (or the leaf is unparseable).
+fn resolve_issuer_from_roots<'a>(
+    end_entity: &[u8],
+    roots: &'a [rustls::pki_types::CertificateDer<'static>],
+) -> Option<&'a [u8]> {
+    roots
+        .iter()
+        .map(|root| root.as_ref())
+        .find(|der| dreamvm_bif_crypto::ocsp::cert_is_issuer_of(der, end_entity))
 }
 
 /// Process-global shared `VerifyNone` for the resumption path. See `VerifyNone`.
@@ -4113,7 +4198,18 @@ fn build_client_config(opts: &TlsConnectOpts) -> Result<rustls::ClientConfig, Te
         // response. OTP hard-fails a missing staple with `bad_certificate`
         // (`{bad_cert, missing_ocsp_staple}`); see `StaplingVerifier`.
         let verifier: SharedServerVerifier = if opts.stapling {
-            Arc::new(StaplingVerifier { inner: verifier })
+            // Carry the trust anchors so the OCSP validator can recover the
+            // issuer when the leaf is signed directly by a root (no intermediate).
+            let roots = Arc::new(
+                root_ders
+                    .iter()
+                    .map(|d| rustls::pki_types::CertificateDer::from(d.clone()))
+                    .collect::<Vec<_>>(),
+            );
+            Arc::new(StaplingVerifier {
+                inner: verifier,
+                roots,
+            })
         } else {
             verifier
         };
@@ -11974,9 +12070,10 @@ mod tests {
     /// `StaplingVerifier` reproduces OTP's `{stapling, staple}` hard-fail on a
     /// missing staple: an empty `ocsp_response` is rejected with the
     /// `bad_certificate` alert atom (OTP's `{bad_cert, missing_ocsp_staple}` ->
-    /// `?BAD_CERTIFICATE`), and a present staple delegates to the inner verifier.
-    /// This is the exact OTP-observable divergence -- before this wrapper a
-    /// stapling DREAM client SUCCEEDED against a non-stapling server.
+    /// `?BAD_CERTIFICATE`), AND a present-but-unparseable staple is rejected as
+    /// `bad_certificate` (revocation status undetermined) rather than blindly
+    /// trusted. The good/revoked/unknown verdicts over real OCSP bytes are
+    /// differential-tested in `tests/ocsp_staple.rs` and in the crypto validator.
     #[test]
     fn stapling_verifier_rejects_missing_staple_with_bad_certificate() {
         use rcgen::{CertificateParams, KeyPair};
@@ -11999,17 +12096,19 @@ mod tests {
             .signed_by(&leaf_kp, &ca_cert, &ca_kp)
             .expect("leaf sign");
 
+        let ca_der = CertificateDer::from(ca_cert.der().to_vec());
         let mut roots = rustls::RootCertStore::empty();
-        roots
-            .add(CertificateDer::from(ca_cert.der().to_vec()))
-            .expect("add ca root");
+        roots.add(ca_der.clone()).expect("add ca root");
         let webpki = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
             .build()
             .expect("webpki verifier");
         // Bind as a trait object so `verify_server_cert` resolves via the vtable
         // (matching the depth test) without importing the sealed trait here.
+        // The CA is the trust anchor, so the leaf is presented without an
+        // intermediate; the verifier recovers the issuer from `roots`.
         let verifier: SharedServerVerifier = Arc::new(StaplingVerifier {
             inner: depth_limited(webpki, 1),
+            roots: Arc::new(vec![ca_der]),
         });
 
         let leaf_der = CertificateDer::from(leaf_cert.der().to_vec());
@@ -12037,12 +12136,159 @@ mod tests {
             "missing OCSP staple must surface as OTP's bad_certificate alert atom"
         );
 
-        // Present staple: any non-empty bytes clear the presence gate and the
-        // inner verifier accepts the valid direct chain. (Full DER validation of
-        // the staple content is the deferred remainder -- see StaplingVerifier.)
+        // Present-but-bogus staple: the bytes clear the presence gate and the
+        // inner verifier accepts the valid direct chain, but the OCSP content
+        // fails to parse -> revocation status undetermined -> `bad_certificate`
+        // (OTP `{bad_cert, {revocation_status_undetermined, _}}`). This is the
+        // content-validation remainder this lane closes: a present staple is no
+        // longer blindly trusted.
+        let err = verifier
+            .verify_server_cert(
+                &leaf_der,
+                &[],
+                &server_name,
+                b"not-a-real-ocsp-response",
+                now,
+            )
+            .expect_err("a present but unparseable OCSP staple must be rejected");
+        let io_err = std::io::Error::other(err);
+        let reason = tls_alert_reason(&io_err).expect("bogus staple must map to a tls_alert");
+        let ReprView::Tuple(outer) = reason.view() else {
+            panic!("{{tls_alert, _}} expected: {reason:?}")
+        };
+        let ReprView::Tuple(inner) = outer[1].view() else {
+            panic!("{{Atom, Desc}} expected: {reason:?}")
+        };
+        let ReprView::Atom(atom) = inner[0].view() else {
+            panic!("alert atom expected: {reason:?}")
+        };
+        assert_eq!(
+            atom.atom().as_str(),
+            "bad_certificate",
+            "an unparseable OCSP staple must surface as bad_certificate (undetermined)"
+        );
+    }
+
+    /// The `StaplingVerifier` drives the full OCSP content validation over real
+    /// OpenSSL-minted staples and maps each verdict to OTP's observable alert:
+    /// `good` accepts, `revoked` -> `certificate_revoked`, `unknown` ->
+    /// `bad_certificate`. The DER + verdict logic is differential-tested against
+    /// OTP 29 in `dreamvm-bif-crypto` (`tests/ocsp_validate.rs`); this test proves
+    /// the TLS wiring and the rustls-error -> alert-atom mapping end to end.
+    ///
+    /// A permissive inner verifier isolates the OCSP path from webpki's chain /
+    /// hostname / validity checks (those are exercised elsewhere); the issuer is
+    /// recovered from the trust anchors since the leaf carries no intermediate.
+    #[test]
+    fn stapling_verifier_validates_real_staple_content() {
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+        use std::time::Duration;
+
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        // Hermetic OpenSSL fixtures (see tests/fixtures/ocsp/README.md); the OTP
+        // 29 gold verdicts are asserted in the crypto crate.
+        let ca_der = CertificateDer::from(include_bytes!("../tests/fixtures/ocsp/ca.der").to_vec());
+        let leaf_der =
+            CertificateDer::from(include_bytes!("../tests/fixtures/ocsp/leaf.der").to_vec());
+        let resp_good = include_bytes!("../tests/fixtures/ocsp/resp_good.der");
+        let resp_revoked = include_bytes!("../tests/fixtures/ocsp/resp_revoked.der");
+        let resp_unknown = include_bytes!("../tests/fixtures/ocsp/resp_unknown.der");
+
+        let verifier: SharedServerVerifier = Arc::new(StaplingVerifier {
+            // VerifyNone always accepts the chain, isolating the OCSP verdict.
+            inner: Arc::new(VerifyNone),
+            roots: Arc::new(vec![ca_der]),
+        });
+        let server_name = ServerName::try_from("localhost").expect("server name");
+        // Fixed instant 2026-07-04T12:00:00Z -- after the responses' producedAt /
+        // thisUpdate (2026-07-04 ~06:41Z, no nextUpdate) so they are always fresh.
+        let now = UnixTime::since_unix_epoch(Duration::from_secs(1_783_166_400));
+
+        let alert_atom = |resp: &[u8]| -> String {
+            let err = verifier
+                .verify_server_cert(&leaf_der, &[], &server_name, resp, now)
+                .expect_err("non-good staple must reject");
+            let io_err = std::io::Error::other(err);
+            let reason = tls_alert_reason(&io_err).expect("must map to a tls_alert");
+            let ReprView::Tuple(outer) = reason.view() else {
+                panic!("{{tls_alert, _}}: {reason:?}")
+            };
+            let ReprView::Tuple(inner) = outer[1].view() else {
+                panic!("{{Atom, Desc}}: {reason:?}")
+            };
+            let ReprView::Atom(atom) = inner[0].view() else {
+                panic!("alert atom: {reason:?}")
+            };
+            atom.atom().as_str().to_string()
+        };
+
+        // good -> accept (OTP {ok, _}).
         verifier
-            .verify_server_cert(&leaf_der, &[], &server_name, b"non-empty-ocsp-der", now)
-            .expect("a present staple over a valid chain must be accepted");
+            .verify_server_cert(&leaf_der, &[], &server_name, resp_good, now)
+            .expect("a good OCSP staple over a valid chain must be accepted");
+
+        // revoked -> certificate_revoked (OTP {bad_cert, {revoked, _}}).
+        assert_eq!(
+            alert_atom(resp_revoked),
+            "certificate_revoked",
+            "a revoked OCSP staple must surface as OTP's certificate_revoked alert"
+        );
+
+        // unknown -> bad_certificate (OTP {bad_cert, {revocation_status_undetermined, _}}).
+        assert_eq!(
+            alert_atom(resp_unknown),
+            "bad_certificate",
+            "an unknown OCSP status must surface as bad_certificate (undetermined)"
+        );
+    }
+
+    /// `map_ocsp_verdict` translates each OCSP verdict to the rustls certificate
+    /// error whose alert atom matches OTP's `path_validation_alert/3`.
+    #[test]
+    fn map_ocsp_verdict_matches_otp_alert_atoms() {
+        use dreamvm_bif_crypto::ocsp::{OcspOutcome, OcspVerdict};
+
+        let out = |verdict| OcspOutcome {
+            verdict,
+            reason: "test",
+        };
+
+        // Good -> Ok (accept).
+        assert!(map_ocsp_verdict(out(OcspVerdict::Good)).is_ok());
+
+        // Revoked -> certificate_revoked.
+        let err = map_ocsp_verdict(out(OcspVerdict::Revoked)).expect_err("revoked rejects");
+        assert_eq!(
+            alert_atom_of(err),
+            "certificate_revoked",
+            "revoked verdict must map to certificate_revoked"
+        );
+
+        // Undetermined -> bad_certificate.
+        let err =
+            map_ocsp_verdict(out(OcspVerdict::Undetermined)).expect_err("undetermined rejects");
+        assert_eq!(
+            alert_atom_of(err),
+            "bad_certificate",
+            "undetermined verdict must map to bad_certificate"
+        );
+    }
+
+    /// Helper: the alert description atom string for a rustls error.
+    fn alert_atom_of(err: rustls::Error) -> String {
+        let io_err = std::io::Error::other(err);
+        let reason = tls_alert_reason(&io_err).expect("must map to a tls_alert");
+        let ReprView::Tuple(outer) = reason.view() else {
+            panic!("{{tls_alert, _}}: {reason:?}")
+        };
+        let ReprView::Tuple(inner) = outer[1].view() else {
+            panic!("{{Atom, Desc}}: {reason:?}")
+        };
+        let ReprView::Atom(atom) = inner[0].view() else {
+            panic!("alert atom: {reason:?}")
+        };
+        atom.atom().as_str().to_string()
     }
 
     // -----------------------------------------------------------------------

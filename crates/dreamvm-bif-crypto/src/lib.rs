@@ -62,6 +62,7 @@ mod hash_equals;
 mod info;
 mod mac;
 mod mlkem;
+pub mod ocsp;
 mod pbkdf2;
 mod pki;
 mod pubkey;
