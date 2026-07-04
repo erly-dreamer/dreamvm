@@ -804,6 +804,71 @@ fn left_pad_be(bytes: &[u8], width: usize) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// DSS / DSA (optional OpenSSL C backend, ADR 0026)
+// ---------------------------------------------------------------------------
+
+/// Big-endian bytes of the first `n` integer components of a DSA key list
+/// (`[P, Q, G, X]` for sign, `[P, Q, G, Y]` for verify). `badarg` on a short or
+/// non-integer list, matching OTP's "Couldn't get DSA key" bad-argument class.
+fn dss_key_components(key: &Term, n: usize) -> Result<Vec<Vec<u8>>, Exception> {
+    let items = collect_list(key)?;
+    if items.len() < n {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    items
+        .iter()
+        .take(n)
+        .map(|t| Ok(key_integer_to_biguint(t)?.to_bytes_be()))
+        .collect()
+}
+
+/// Validate a DSS digest type (matching OTP's "Bad digest type") and decompose
+/// the `Data` argument into `(message_bytes, prehashed)`: `iodata()` hashes
+/// under the digest, `{digest, H}` signs `H` raw.
+fn dss_digest_and_input(
+    digest_type: &Term,
+    data: &Term,
+) -> Result<(String, Vec<u8>, bool), Exception> {
+    let dt = match digest_type.view() {
+        ReprView::Atom(a) => a.atom().as_str().to_string(),
+        _ => return Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    };
+    // OTP validates the digest type up front (a non-digest atom -> "Bad digest
+    // type"). `digest_fixed(_, &[])` is `Some` exactly for the fixed-length
+    // digests DSS accepts.
+    if digest_fixed(&dt, &[]).is_none() {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    let (msg, prehashed) = match get_sign_input(data)? {
+        SignInput::Plaintext(m) => (m, false),
+        SignInput::Prehashed(h) => (h, true),
+    };
+    Ok((dt, msg, prehashed))
+}
+
+/// `crypto:sign(dss, DigestType, Data, [P, Q, G, X])`. Digest-then-sign; the
+/// exotic backend performs the DSA primitive (ADR 0026). Default build: `notsup`.
+fn dss_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Exception> {
+    let (dt, msg, prehashed) = dss_digest_and_input(digest_type, data)?;
+    let c = dss_key_components(key, 4)?;
+    let sig = crate::backend::dss_sign(&dt, &msg, prehashed, &c[0], &c[1], &c[2], &c[3])?;
+    Ok(Term::binary(sig))
+}
+
+/// `crypto:verify(dss, DigestType, Data, Signature, [P, Q, G, Y])`.
+fn dss_verify(
+    digest_type: &Term,
+    data: &Term,
+    signature: &Term,
+    key: &Term,
+) -> Result<bool, Exception> {
+    let (dt, msg, prehashed) = dss_digest_and_input(digest_type, data)?;
+    let sig_bytes = flatten_iodata(signature)?;
+    let c = dss_key_components(key, 4)?;
+    crate::backend::dss_verify(&dt, &msg, prehashed, &sig_bytes, &c[0], &c[1], &c[2], &c[3])
+}
+
+// ---------------------------------------------------------------------------
 // BIF: sign/4
 // ---------------------------------------------------------------------------
 
@@ -834,6 +899,7 @@ pub fn bif_sign_4(
     match algo.as_str() {
         "rsa" => rsa_sign(&digest_type, &data, &key),
         "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
+        "dss" => dss_sign(&digest_type, &data, &key),
         "eddsa" => eddsa_sign(&data, &key),
         "mldsa44" | "mldsa65" | "mldsa87" => {
             crate::mldsa::dispatch_sign(&algo, &mldsa_message(&data)?, &key)
@@ -881,6 +947,7 @@ pub fn bif_verify_5(
     let verified = match algo.as_str() {
         "rsa" => rsa_verify(&digest_type, &data, &signature, &key)?,
         "ecdsa" => ecdsa_verify(&digest_type, &data, &signature, &key)?,
+        "dss" => dss_verify(&digest_type, &data, &signature, &key)?,
         "eddsa" => eddsa_verify(&data, &signature, &key)?,
         "mldsa44" | "mldsa65" | "mldsa87" => {
             crate::mldsa::dispatch_verify(&algo, &mldsa_message(&data)?, &signature, &key)?
@@ -918,13 +985,14 @@ pub fn bif_sign_5(
     };
     match algo.as_str() {
         "rsa" => rsa_sign_with_options(&digest_type, &data, &key, &options),
-        "ecdsa" | "eddsa" | "mldsa44" | "mldsa65" | "mldsa87" => {
+        "ecdsa" | "dss" | "eddsa" | "mldsa44" | "mldsa65" | "mldsa87" => {
             // OTP: only RSA supports Options; a non-empty list is badarg
             // ("Only RSA supports Options", pkey.c:417). An empty list makes
             // sign/5 behave like sign/4.
             require_empty_options(&options)?;
             match algo.as_str() {
                 "ecdsa" => ecdsa_sign(&digest_type, &data, &key),
+                "dss" => dss_sign(&digest_type, &data, &key),
                 "eddsa" => eddsa_sign(&data, &key),
                 _ => crate::mldsa::dispatch_sign(&algo, &mldsa_message(&data)?, &key),
             }
@@ -960,6 +1028,10 @@ pub fn bif_verify_6(
         "ecdsa" => {
             require_empty_options(&options)?;
             ecdsa_verify(&digest_type, &data, &signature, &key)?
+        }
+        "dss" => {
+            require_empty_options(&options)?;
+            dss_verify(&digest_type, &data, &signature, &key)?
         }
         "eddsa" => {
             require_empty_options(&options)?;
@@ -2173,7 +2245,14 @@ fn ecdsa_sign(digest_type: &Term, data: &Term, key: &Term) -> Result<Term, Excep
             // valid ECDSA signature that OTP verifies (verified against OTP 29.0.1).
             sig.to_der().as_bytes().to_vec()
         }
-        other => return Err(unwired_ecdsa_curve_error(other)),
+        // Exotic curves with no mature pure-Rust backend (brainpool, binary
+        // sect*/c2*) are closed by the optional OpenSSL C backend when the
+        // `c-openssl` feature is on (ADR 0026); the default build gets `Ok(None)`
+        // here and keeps the honest `notsup`/`badarg` classification.
+        other => match crate::backend::ecdsa_sign(other, &prehash, &priv_bytes_raw)? {
+            Some(der) => der,
+            None => return Err(unwired_ecdsa_curve_error(other)),
+        },
     };
     Ok(Term::binary(der))
 }
@@ -2268,7 +2347,12 @@ fn ecdsa_verify(
             };
             Ok(vk.verify_prehash(&prehash, &sig).is_ok())
         }
-        other => Err(unwired_ecdsa_curve_error(other)),
+        // Optional OpenSSL C backend for the exotic curves (ADR 0026); default
+        // build gets `Ok(None)` and keeps the honest notsup/badarg class.
+        other => match crate::backend::ecdsa_verify(other, &prehash, &sig_bytes, &point_bytes)? {
+            Some(v) => Ok(v),
+            None => Err(unwired_ecdsa_curve_error(other)),
+        },
     }
 }
 
@@ -2317,6 +2401,9 @@ fn eddsa_sign(data: &Term, key: &Term) -> Result<Term, Exception> {
             let sig = sk.sign(&msg);
             Ok(Term::binary(sig.to_bytes().to_vec()))
         }
+        // Ed448 has no mature pure-Rust backend; the optional OpenSSL C backend
+        // closes it when `c-openssl` is on (ADR 0026). Default build -> notsup.
+        "ed448" => crate::backend::ed448_sign(&msg, &priv_bytes).map(Term::binary),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -2394,8 +2481,10 @@ fn eddsa_verify(data: &Term, signature: &Term, key: &Term) -> Result<bool, Excep
             };
             Ok(vk.verify_strict(&msg, &sig).is_ok())
         }
-        // ed448 has no workspace Rust backend; raise notsup (loud), matching
-        // OTP on an OpenSSL build without the curve.
+        // Ed448: closed by the optional OpenSSL C backend when `c-openssl` is on
+        // (ADR 0026); default build raises notsup (loud), matching an
+        // Ed448-absent OTP build. A wrong-length public key is a bad ARGUMENT.
+        "ed448" => crate::backend::ed448_verify(&msg, &sig_bytes, &pub_bytes),
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }

@@ -482,7 +482,48 @@ production pure-Rust backend and stay an honest `notsup`: the RustCrypto
 arithmetic (wiring ECDSA on top of it would be worse than a loud `notsup`), and
 `brainpoolP512r1` + the GF(2^m) binary curves have no crate at all. This is
 `backend-impossible-in-pure-Rust`, not `no-consumer` -- promote if a maintained
-brainpool/binary backend lands.
+brainpool/binary backend lands. The optional OpenSSL C backend (below) closes
+this tail on demand.
+
+### Optional OpenSSL C backend (`c-openssl` feature, ADR 0026)
+
+DREAM's first C dependency, DEFAULT-OFF. Building with `--features c-openssl`
+binds the `openssl` crate (OpenSSL 3.x) and closes the exotic-parity tail that
+no mature pure-Rust crate reaches. The default build is unchanged: it links no
+C, needs no toolchain, and every algorithm below returns the same honest
+`notsup` it did before. The backend is purely additive -- it is consulted ONLY
+at the `crypto:*` sites that would otherwise return `notsup` (`src/backend.rs`
+is the seam; the shim compiles to `Ok(None)`/`notsup` stubs without the
+feature, so the call sites in `pubkey.rs`/`generate_key.rs` carry no `cfg`).
+
+Closed under `c-openssl`, each cross-verified against OTP 29.0.1 in
+`tests/c_openssl_backend.rs` (OTP built on the same OpenSSL, so deterministic
+Ed448 is byte-exact and randomized ECDSA/DSA cross-verify):
+
+- **Brainpool ECDSA + ECDH** -- `brainpoolP256/320/384/512 r1|t1`
+  (`sign`/`verify`/`generate_key`/`compute_key`). `P160/192/224` stay `notsup`:
+  the `openssl` crate's `Nid` table exposes no typed constant for them.
+- **Binary / characteristic-2 ECDSA + ECDH** -- the OTP `sect*`/`c2*` set.
+- **Ed448** -- `sign`/`verify`/`generate_key`, byte-exact vs OTP.
+- **DSS/DSA** -- `sign`/`verify`/`generate_key`. The plaintext path mirrors
+  OTP's `EVP_DigestSign(md, Msg)` exactly (a raw sign-over-digest path diverges
+  from OTP, so the message+named-digest EVP path is used).
+
+`crypto:supports/*` advertises the added algorithms (`dss` + `ec_gf2m` in
+`public_keys`; Ed448 + the backed brainpool/binary curves in `curves`) ONLY in
+a `c-openssl` build, and never wider than what DREAM actually backs.
+
+**Still `notsup` even with `c-openssl`: SLH-DSA (FIPS 205).** The `openssl`
+crate exposes no safe SLH-DSA binding (OpenSSL 3.5+ surfaces it only via the
+name-based EVP provider API). Closing it would need hand-written raw
+`openssl-sys` EVP FFI, out of scope for this curated backend -- documented
+parity-by-absence-of-binding, not a silent gap.
+
+FFI posture: the `openssl` crate is a safe wrapper (its `unsafe` is internal +
+audited upstream), so this crate keeps `unsafe_code = "forbid"` and writes no
+`unsafe`. The necessary-FFI carve-out of ADR 0021 is satisfied behind the crate
+boundary; the cost (C toolchain + libssl at build time, OpenSSL's CVE surface)
+is why the feature is default-off.
 
 **In scope here:** the `crypto:verify/{5,6}` leaf for RSA and ECDSA cert
 signatures (the common Phoenix / web-PKI cases). The pure-BEAM chain logic

@@ -615,8 +615,13 @@ fn generate_key_eddsa_ed25519_rederive_3arity() {
     );
 }
 
-/// Ed448 is not implemented (ring 0.17 does not expose EVP_PKEY_ED448).
-/// Must raise error:notsup rather than panic or badarg.
+/// Ed448 in the DEFAULT (pure-Rust) build is not implemented (ring 0.17 does not
+/// expose EVP_PKEY_ED448); `generate_key(eddsa, ed448)` must raise `error:notsup`
+/// rather than panic or badarg.
+///
+/// With the `c-openssl` feature (ADR 0026) Ed448 IS backed, so it generates a
+/// fresh 57-byte keypair instead. The byte-exact ed448 parity lives in
+/// `tests/c_openssl_backend.rs`.
 #[test]
 fn generate_key_eddsa_ed448_returns_notsup() {
     let bif_table = BifTable::new();
@@ -626,6 +631,22 @@ fn generate_key_eddsa_ed448_returns_notsup() {
 
     let result =
         unwrap_result(bif_table.dispatch(bif_ref, &[atom_term("eddsa"), atom_term("ed448")]));
+
+    if cfg!(feature = "c-openssl") {
+        let out = result.expect("ed448 keygen must succeed under c-openssl");
+        match out.into_repr_owned() {
+            ReprOwned::Tuple(parts) if parts.len() == 2 => {
+                for part in parts {
+                    match part.into_repr_owned() {
+                        ReprOwned::Binary(b) => assert_eq!(b.len(), 57, "ed448 key is 57 bytes"),
+                        other => panic!("expected Binary key, got {other:?}"),
+                    }
+                }
+            }
+            other => panic!("expected {{Pub, Priv}} tuple, got {other:?}"),
+        }
+        return;
+    }
 
     let err = result.expect_err("ed448 must raise notsup");
     let reason = match err.value.into_repr_owned() {

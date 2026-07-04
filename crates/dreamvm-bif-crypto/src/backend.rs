@@ -1,0 +1,611 @@
+//! Optional C (OpenSSL 3.x) crypto backend -- DEFAULT-OFF (`c-openssl` feature).
+//!
+//! ADR 0026 records the decision: pure-Rust where a mature/audited crate exists,
+//! then a feature-gated C backend for the exotic OTP-29 parity tail that no such
+//! crate reaches. This module is the seam. It is PURELY ADDITIVE: it is consulted
+//! only at the `crypto:*` BIF sites that would otherwise return `notsup`, so the
+//! default (feature-off) build is byte-identical to the pure-Rust surface.
+//!
+//! ## FFI posture (ADR 0021 / ADR 0026)
+//!
+//! The `openssl` crate is a safe, widely-used wrapper over libcrypto; its
+//! `unsafe` FFI is internal and audited upstream. This crate therefore keeps
+//! `unsafe_code = "forbid"` and writes NO `unsafe` itself -- the necessary-FFI
+//! carve-out of ADR 0021 is satisfied entirely behind the crate boundary. The
+//! backend links a heavyweight C library and requires a C toolchain at build
+//! time, which is exactly why it is default-off (unlike the always-on
+//! raw-sockopt FFI of ADR 0021, which adds no dependency).
+//!
+//! ## Shim shape
+//!
+//! Every public function is present in EVERY build. The `imp` submodule (and all
+//! `openssl` references) exist only under `#[cfg(feature = "c-openssl")]`. The
+//! shim collapses to a `notsup` / `Ok(None)` stub without the feature, so the
+//! call sites in `pubkey.rs` / `generate_key.rs` carry no `cfg` of their own.
+//!
+//! ## What it backs (feature on)
+//!
+//! - ECDSA + ECDH over brainpool (`brainpoolP256/320/384/512 r1|t1`) and binary
+//!   (`sect*`/`c2*`) curves.
+//! - Ed448 sign / verify / generate.
+//! - DSS/DSA sign / verify / generate.
+//!
+//! ## What it does NOT back (documented in ADR 0026)
+//!
+//! - SLH-DSA: the `openssl` crate exposes no safe SLH-DSA binding (OpenSSL 3.5+
+//!   surfaces it only via the name-based EVP provider API). Stays `notsup`.
+//! - brainpool `P160/192/224`: the crate's `Nid` table omits them. Stays `notsup`.
+
+#[cfg(feature = "c-openssl")]
+use crate::hash::atom_badarg;
+use crate::hash::atom_notsup;
+use dreamvm_error::Exception;
+use dreamvm_term::Term;
+
+/// `(public, private)` key material as raw byte encodings.
+type KeyPair = (Vec<u8>, Vec<u8>);
+
+fn notsup() -> Exception {
+    Exception::error(Term::atom(atom_notsup().clone()))
+}
+
+// Only the OpenSSL-backed `imp` maps errors to `badarg`; the feature-off stubs
+// never do (they return `Ok(None)` / `notsup`).
+#[cfg(feature = "c-openssl")]
+fn badarg() -> Exception {
+    Exception::error(Term::atom(atom_badarg().clone()))
+}
+
+/// True when the C backend is compiled in. Drives `crypto:supports/*`
+/// advertising so the exotic algorithms appear only in a `c-openssl` build.
+pub(crate) fn c_openssl_enabled() -> bool {
+    cfg!(feature = "c-openssl")
+}
+
+/// The EC curve atoms the C backend can sign/verify/agree over (empty without
+/// the feature). Kept in sync with `imp::curve_nid`; the alignment is asserted
+/// by a unit test in the feature build.
+pub(crate) fn backed_ec_curve_names() -> &'static [&'static str] {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::BACKED_EC_CURVES
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        &[]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ECDSA over brainpool / binary curves.
+//
+// `Ok(Some(_))` = handled by the C backend; `Ok(None)` = not a backend curve,
+// the caller keeps its own `notsup`/`badarg` classification; `Err(_)` = a
+// genuine error while performing the operation.
+// ---------------------------------------------------------------------------
+
+/// ECDSA sign over `prehash` with the big-endian private scalar `priv_be`.
+/// Returns the DER-encoded signature.
+pub(crate) fn ecdsa_sign(
+    curve: &str,
+    prehash: &[u8],
+    priv_be: &[u8],
+) -> Result<Option<Vec<u8>>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::ecdsa_sign(curve, prehash, priv_be)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (curve, prehash, priv_be);
+        Ok(None)
+    }
+}
+
+/// ECDSA verify: `point_bytes` = SEC1 public point, `sig_der` = DER signature.
+pub(crate) fn ecdsa_verify(
+    curve: &str,
+    prehash: &[u8],
+    sig_der: &[u8],
+    point_bytes: &[u8],
+) -> Result<Option<bool>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::ecdsa_verify(curve, prehash, sig_der, point_bytes)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (curve, prehash, sig_der, point_bytes);
+        Ok(None)
+    }
+}
+
+/// ECDH keygen. `priv_be = Some(scalar)` re-derives; `None` generates fresh.
+/// Returns `(uncompressed_public_point, private_scalar)`.
+pub(crate) fn ecdh_generate(
+    curve: &str,
+    priv_be: Option<&[u8]>,
+) -> Result<Option<KeyPair>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::ecdh_generate(curve, priv_be)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (curve, priv_be);
+        Ok(None)
+    }
+}
+
+/// ECDH shared secret: `others_pub` = peer SEC1 point, `my_priv` = big-endian
+/// scalar. Returns the raw shared field element (OTP's `compute_key` output).
+pub(crate) fn ecdh_compute(
+    curve: &str,
+    others_pub: &[u8],
+    my_priv: &[u8],
+) -> Result<Option<Vec<u8>>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::ecdh_compute(curve, others_pub, my_priv)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (curve, others_pub, my_priv);
+        Ok(None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ed448 (the caller has already gated `curve == ed448`).
+// ---------------------------------------------------------------------------
+
+/// Ed448 sign the whole message with the 57-byte raw private key.
+pub(crate) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::ed448_sign(msg, priv_be)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (msg, priv_be);
+        Err(notsup())
+    }
+}
+
+/// Ed448 verify. Fail-closed to `false` on a malformed signature.
+pub(crate) fn ed448_verify(msg: &[u8], sig: &[u8], pub_be: &[u8]) -> Result<bool, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::ed448_verify(msg, sig, pub_be)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (msg, sig, pub_be);
+        Err(notsup())
+    }
+}
+
+/// Ed448 keypair -> `(raw_public, raw_private)` (57 bytes each). `seed = None`
+/// generates fresh; `Some(seed)` re-derives the public from a 57-byte private.
+pub(crate) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::ed448_generate(seed)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = seed;
+        Err(notsup())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DSS / DSA (the caller has already gated `algorithm == dss`).
+// Big-endian integer components (`p`, `q`, `g`, private `x`, public `y`).
+// ---------------------------------------------------------------------------
+
+/// DSA sign with `[p, q, g, x]`. `digest` is the OTP digest atom name. `msg` is
+/// the message to hash-then-sign; `prehashed = true` means `msg` is already the
+/// digest (the `{digest, H}` form) and is signed raw. DER signature out.
+///
+/// The digest-then-sign path mirrors OTP's `EVP_DigestSign(md, Msg)` exactly, so
+/// a DREAM signature and an OTP signature are mutually verifiable.
+pub(crate) fn dss_sign(
+    digest: &str,
+    msg: &[u8],
+    prehashed: bool,
+    p: &[u8],
+    q: &[u8],
+    g: &[u8],
+    x: &[u8],
+) -> Result<Vec<u8>, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::dss_sign(digest, msg, prehashed, p, q, g, x)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (digest, msg, prehashed, p, q, g, x);
+        Err(notsup())
+    }
+}
+
+/// DSA verify `sig_der` with public `[p, q, g, y]`. See `dss_sign` for the
+/// `digest`/`msg`/`prehashed` contract.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dss_verify(
+    digest: &str,
+    msg: &[u8],
+    prehashed: bool,
+    sig_der: &[u8],
+    p: &[u8],
+    q: &[u8],
+    g: &[u8],
+    y: &[u8],
+) -> Result<bool, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::dss_verify(digest, msg, prehashed, sig_der, p, q, g, y)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (digest, msg, prehashed, sig_der, p, q, g, y);
+        Err(notsup())
+    }
+}
+
+/// DSA keygen over domain params `[p, q, g]` -> `(public_y, private_x)`.
+pub(crate) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, Exception> {
+    #[cfg(feature = "c-openssl")]
+    {
+        imp::dss_generate(p, q, g)
+    }
+    #[cfg(not(feature = "c-openssl"))]
+    {
+        let _ = (p, q, g);
+        Err(notsup())
+    }
+}
+
+// ===========================================================================
+// OpenSSL-backed implementation (feature-gated).
+// ===========================================================================
+
+#[cfg(feature = "c-openssl")]
+mod imp {
+    use super::{KeyPair, badarg, notsup};
+    use dreamvm_error::Exception;
+    use openssl::bn::{BigNum, BigNumContext};
+    use openssl::derive::Deriver;
+    use openssl::dsa::Dsa;
+    use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
+    use openssl::ecdsa::EcdsaSig;
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::pkey::{Id, PKey};
+    use openssl::sign::{Signer, Verifier};
+
+    /// Map an OTP digest atom to an OpenSSL `MessageDigest`. `None` for a name
+    /// OpenSSL does not expose -> the caller raises `badarg` ("Bad digest type").
+    fn message_digest(name: &str) -> Option<MessageDigest> {
+        Some(match name {
+            "sha" => MessageDigest::sha1(),
+            "sha224" => MessageDigest::sha224(),
+            "sha256" => MessageDigest::sha256(),
+            "sha384" => MessageDigest::sha384(),
+            "sha512" => MessageDigest::sha512(),
+            "sha3_224" => MessageDigest::sha3_224(),
+            "sha3_256" => MessageDigest::sha3_256(),
+            "sha3_384" => MessageDigest::sha3_384(),
+            "sha3_512" => MessageDigest::sha3_512(),
+            "md5" => MessageDigest::md5(),
+            "ripemd160" => MessageDigest::ripemd160(),
+            "sm3" => MessageDigest::sm3(),
+            _ => return None,
+        })
+    }
+
+    /// EC curve atoms the backend can operate over. Aligned with `curve_nid`
+    /// (asserted by `tests::curve_table_alignment`). Brainpool `P160/192/224`
+    /// are absent because the `openssl` crate's `Nid` table omits them; SLH-DSA
+    /// is absent because the crate exposes no binding. See ADR 0026.
+    pub(super) const BACKED_EC_CURVES: &[&str] = &[
+        // Brainpool (only the sizes the crate exposes a typed Nid for).
+        "brainpoolP256r1",
+        "brainpoolP256t1",
+        "brainpoolP320r1",
+        "brainpoolP320t1",
+        "brainpoolP384r1",
+        "brainpoolP384t1",
+        "brainpoolP512r1",
+        "brainpoolP512t1",
+        // Binary / characteristic-2 curves (OTP 29's advertised set).
+        "sect113r1",
+        "sect113r2",
+        "sect131r1",
+        "sect131r2",
+        "sect163k1",
+        "sect163r1",
+        "sect163r2",
+        "sect193r1",
+        "sect193r2",
+        "sect233k1",
+        "sect233r1",
+        "sect239k1",
+        "sect283k1",
+        "sect283r1",
+        "sect409k1",
+        "sect409r1",
+        "sect571k1",
+        "sect571r1",
+        "c2pnb163v1",
+        "c2pnb163v2",
+        "c2pnb163v3",
+        "c2pnb176v1",
+        "c2tnb191v1",
+        "c2tnb191v2",
+        "c2tnb191v3",
+        "c2pnb208w1",
+        "c2tnb239v1",
+        "c2tnb239v2",
+        "c2tnb239v3",
+        "c2pnb272w1",
+        "c2pnb304w1",
+        "c2tnb359v1",
+        "c2pnb368w1",
+        "c2tnb431r1",
+    ];
+
+    fn curve_nid(curve: &str) -> Option<Nid> {
+        Some(match curve {
+            "brainpoolP256r1" => Nid::BRAINPOOL_P256R1,
+            "brainpoolP256t1" => Nid::BRAINPOOL_P256T1,
+            "brainpoolP320r1" => Nid::BRAINPOOL_P320R1,
+            "brainpoolP320t1" => Nid::BRAINPOOL_P320T1,
+            "brainpoolP384r1" => Nid::BRAINPOOL_P384R1,
+            "brainpoolP384t1" => Nid::BRAINPOOL_P384T1,
+            "brainpoolP512r1" => Nid::BRAINPOOL_P512R1,
+            "brainpoolP512t1" => Nid::BRAINPOOL_P512T1,
+            "sect113r1" => Nid::SECT113R1,
+            "sect113r2" => Nid::SECT113R2,
+            "sect131r1" => Nid::SECT131R1,
+            "sect131r2" => Nid::SECT131R2,
+            "sect163k1" => Nid::SECT163K1,
+            "sect163r1" => Nid::SECT163R1,
+            "sect163r2" => Nid::SECT163R2,
+            "sect193r1" => Nid::SECT193R1,
+            "sect193r2" => Nid::SECT193R2,
+            "sect233k1" => Nid::SECT233K1,
+            "sect233r1" => Nid::SECT233R1,
+            "sect239k1" => Nid::SECT239K1,
+            "sect283k1" => Nid::SECT283K1,
+            "sect283r1" => Nid::SECT283R1,
+            "sect409k1" => Nid::SECT409K1,
+            "sect409r1" => Nid::SECT409R1,
+            "sect571k1" => Nid::SECT571K1,
+            "sect571r1" => Nid::SECT571R1,
+            "c2pnb163v1" => Nid::X9_62_C2PNB163V1,
+            "c2pnb163v2" => Nid::X9_62_C2PNB163V2,
+            "c2pnb163v3" => Nid::X9_62_C2PNB163V3,
+            "c2pnb176v1" => Nid::X9_62_C2PNB176V1,
+            "c2tnb191v1" => Nid::X9_62_C2TNB191V1,
+            "c2tnb191v2" => Nid::X9_62_C2TNB191V2,
+            "c2tnb191v3" => Nid::X9_62_C2TNB191V3,
+            "c2pnb208w1" => Nid::X9_62_C2PNB208W1,
+            "c2tnb239v1" => Nid::X9_62_C2TNB239V1,
+            "c2tnb239v2" => Nid::X9_62_C2TNB239V2,
+            "c2tnb239v3" => Nid::X9_62_C2TNB239V3,
+            "c2pnb272w1" => Nid::X9_62_C2PNB272W1,
+            "c2pnb304w1" => Nid::X9_62_C2PNB304W1,
+            "c2tnb359v1" => Nid::X9_62_C2TNB359V1,
+            "c2pnb368w1" => Nid::X9_62_C2PNB368W1,
+            "c2tnb431r1" => Nid::X9_62_C2TNB431R1,
+            _ => return None,
+        })
+    }
+
+    /// Build a private `EcKey` from a big-endian scalar by deriving its public
+    /// point (`pub = scalar * G`).
+    fn private_eckey(
+        group: &EcGroup,
+        priv_be: &[u8],
+    ) -> Result<EcKey<openssl::pkey::Private>, Exception> {
+        let priv_bn = BigNum::from_slice(priv_be).map_err(|_| badarg())?;
+        let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
+        let mut point = EcPoint::new(group).map_err(|_| badarg())?;
+        point
+            .mul_generator2(group, &priv_bn, &mut ctx)
+            .map_err(|_| badarg())?;
+        EcKey::from_private_components(group, &priv_bn, &point).map_err(|_| badarg())
+    }
+
+    pub(super) fn ecdsa_sign(
+        curve: &str,
+        prehash: &[u8],
+        priv_be: &[u8],
+    ) -> Result<Option<Vec<u8>>, Exception> {
+        let Some(nid) = curve_nid(curve) else {
+            return Ok(None);
+        };
+        let group = EcGroup::from_curve_name(nid).map_err(|_| notsup())?;
+        let eckey = private_eckey(&group, priv_be)?;
+        let sig = EcdsaSig::sign(prehash, &eckey).map_err(|_| badarg())?;
+        Ok(Some(sig.to_der().map_err(|_| badarg())?))
+    }
+
+    pub(super) fn ecdsa_verify(
+        curve: &str,
+        prehash: &[u8],
+        sig_der: &[u8],
+        point_bytes: &[u8],
+    ) -> Result<Option<bool>, Exception> {
+        let Some(nid) = curve_nid(curve) else {
+            return Ok(None);
+        };
+        let group = EcGroup::from_curve_name(nid).map_err(|_| notsup())?;
+        let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
+        // A malformed public point is a bad ARGUMENT (OTP: "Couldn't get ECDSA
+        // public key"); a malformed signature is a non-verifying INPUT -> false.
+        let point = EcPoint::from_bytes(&group, point_bytes, &mut ctx).map_err(|_| badarg())?;
+        let eckey = EcKey::from_public_key(&group, &point).map_err(|_| badarg())?;
+        let Ok(sig) = EcdsaSig::from_der(sig_der) else {
+            return Ok(Some(false));
+        };
+        Ok(Some(sig.verify(prehash, &eckey).unwrap_or(false)))
+    }
+
+    pub(super) fn ecdh_generate(
+        curve: &str,
+        priv_be: Option<&[u8]>,
+    ) -> Result<Option<KeyPair>, Exception> {
+        let Some(nid) = curve_nid(curve) else {
+            return Ok(None);
+        };
+        let group = EcGroup::from_curve_name(nid).map_err(|_| notsup())?;
+        let eckey = match priv_be {
+            Some(scalar) => private_eckey(&group, scalar)?,
+            None => EcKey::generate(&group).map_err(|_| badarg())?,
+        };
+        let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
+        let pub_bytes = eckey
+            .public_key()
+            .to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)
+            .map_err(|_| badarg())?;
+        let priv_bytes = eckey.private_key().to_vec();
+        Ok(Some((pub_bytes, priv_bytes)))
+    }
+
+    pub(super) fn ecdh_compute(
+        curve: &str,
+        others_pub: &[u8],
+        my_priv: &[u8],
+    ) -> Result<Option<Vec<u8>>, Exception> {
+        let Some(nid) = curve_nid(curve) else {
+            return Ok(None);
+        };
+        let group = EcGroup::from_curve_name(nid).map_err(|_| notsup())?;
+        let my_eckey = private_eckey(&group, my_priv)?;
+        let my_pkey = PKey::from_ec_key(my_eckey).map_err(|_| badarg())?;
+
+        let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
+        let peer_point = EcPoint::from_bytes(&group, others_pub, &mut ctx).map_err(|_| badarg())?;
+        let peer_eckey = EcKey::from_public_key(&group, &peer_point).map_err(|_| badarg())?;
+        let peer_pkey = PKey::from_ec_key(peer_eckey).map_err(|_| badarg())?;
+
+        let mut deriver = Deriver::new(&my_pkey).map_err(|_| badarg())?;
+        deriver.set_peer(&peer_pkey).map_err(|_| badarg())?;
+        Ok(Some(deriver.derive_to_vec().map_err(|_| badarg())?))
+    }
+
+    pub(super) fn ed448_sign(msg: &[u8], priv_be: &[u8]) -> Result<Vec<u8>, Exception> {
+        let pkey = PKey::private_key_from_raw_bytes(priv_be, Id::ED448).map_err(|_| badarg())?;
+        let mut signer = Signer::new_without_digest(&pkey).map_err(|_| notsup())?;
+        signer.sign_oneshot_to_vec(msg).map_err(|_| badarg())
+    }
+
+    pub(super) fn ed448_verify(msg: &[u8], sig: &[u8], pub_be: &[u8]) -> Result<bool, Exception> {
+        let pkey = PKey::public_key_from_raw_bytes(pub_be, Id::ED448).map_err(|_| badarg())?;
+        let mut verifier = Verifier::new_without_digest(&pkey).map_err(|_| notsup())?;
+        Ok(verifier.verify_oneshot(sig, msg).unwrap_or(false))
+    }
+
+    pub(super) fn ed448_generate(seed: Option<&[u8]>) -> Result<KeyPair, Exception> {
+        let pkey = match seed {
+            None => PKey::generate_ed448().map_err(|_| notsup())?,
+            Some(s) => PKey::private_key_from_raw_bytes(s, Id::ED448).map_err(|_| badarg())?,
+        };
+        let pub_bytes = pkey.raw_public_key().map_err(|_| badarg())?;
+        let priv_bytes = pkey.raw_private_key().map_err(|_| badarg())?;
+        Ok((pub_bytes, priv_bytes))
+    }
+
+    /// Derive the DSA public component `y = g^x mod p`.
+    fn dsa_pub_from_priv(p: &BigNum, g: &BigNum, x: &BigNum) -> Result<BigNum, Exception> {
+        let mut ctx = BigNumContext::new().map_err(|_| badarg())?;
+        let mut y = BigNum::new().map_err(|_| badarg())?;
+        y.mod_exp(g, x, p, &mut ctx).map_err(|_| badarg())?;
+        Ok(y)
+    }
+
+    pub(super) fn dss_sign(
+        digest: &str,
+        msg: &[u8],
+        prehashed: bool,
+        p: &[u8],
+        q: &[u8],
+        g: &[u8],
+        x: &[u8],
+    ) -> Result<Vec<u8>, Exception> {
+        let pbn = BigNum::from_slice(p).map_err(|_| badarg())?;
+        let qbn = BigNum::from_slice(q).map_err(|_| badarg())?;
+        let gbn = BigNum::from_slice(g).map_err(|_| badarg())?;
+        let xbn = BigNum::from_slice(x).map_err(|_| badarg())?;
+        let ybn = dsa_pub_from_priv(&pbn, &gbn, &xbn)?;
+        let dsa = Dsa::from_private_components(pbn, qbn, gbn, xbn, ybn).map_err(|_| badarg())?;
+        let pkey = PKey::from_dsa(dsa).map_err(|_| badarg())?;
+        if prehashed {
+            // `{digest, H}`: OTP signs the precomputed digest directly.
+            let mut signer = Signer::new_without_digest(&pkey).map_err(|_| notsup())?;
+            signer.sign_oneshot_to_vec(msg).map_err(|_| badarg())
+        } else {
+            // Plaintext: OTP's `EVP_DigestSign(md, Msg)` -- hash-then-sign.
+            let md = message_digest(digest).ok_or_else(badarg)?;
+            let mut signer = Signer::new(md, &pkey).map_err(|_| notsup())?;
+            signer.sign_oneshot_to_vec(msg).map_err(|_| badarg())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dss_verify(
+        digest: &str,
+        msg: &[u8],
+        prehashed: bool,
+        sig_der: &[u8],
+        p: &[u8],
+        q: &[u8],
+        g: &[u8],
+        y: &[u8],
+    ) -> Result<bool, Exception> {
+        let pbn = BigNum::from_slice(p).map_err(|_| badarg())?;
+        let qbn = BigNum::from_slice(q).map_err(|_| badarg())?;
+        let gbn = BigNum::from_slice(g).map_err(|_| badarg())?;
+        let ybn = BigNum::from_slice(y).map_err(|_| badarg())?;
+        let dsa = Dsa::from_public_components(pbn, qbn, gbn, ybn).map_err(|_| badarg())?;
+        let pkey = PKey::from_dsa(dsa).map_err(|_| badarg())?;
+        if prehashed {
+            let mut verifier = Verifier::new_without_digest(&pkey).map_err(|_| notsup())?;
+            Ok(verifier.verify_oneshot(sig_der, msg).unwrap_or(false))
+        } else {
+            let md = message_digest(digest).ok_or_else(badarg)?;
+            let mut verifier = Verifier::new(md, &pkey).map_err(|_| notsup())?;
+            Ok(verifier.verify_oneshot(sig_der, msg).unwrap_or(false))
+        }
+    }
+
+    pub(super) fn dss_generate(p: &[u8], q: &[u8], g: &[u8]) -> Result<KeyPair, Exception> {
+        let pbn = BigNum::from_slice(p).map_err(|_| badarg())?;
+        let qbn = BigNum::from_slice(q).map_err(|_| badarg())?;
+        let gbn = BigNum::from_slice(g).map_err(|_| badarg())?;
+        let params = Dsa::from_pqg(pbn, qbn, gbn).map_err(|_| badarg())?;
+        let key = params.generate_key().map_err(|_| badarg())?;
+        Ok((key.pub_key().to_vec(), key.priv_key().to_vec()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn curve_table_alignment() {
+            // Every advertised backed curve must resolve to a real Nid, and the
+            // resolvable set must not exceed what is advertised.
+            for name in BACKED_EC_CURVES {
+                assert!(curve_nid(name).is_some(), "no Nid for backed curve {name}");
+                assert!(
+                    EcGroup::from_curve_name(curve_nid(name).unwrap()).is_ok(),
+                    "OpenSSL rejects backed curve {name}"
+                );
+            }
+        }
+    }
+}

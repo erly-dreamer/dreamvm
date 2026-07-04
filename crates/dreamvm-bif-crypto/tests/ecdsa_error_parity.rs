@@ -316,12 +316,19 @@ fn ecdsa_md5_plus_bogus_curve_is_badarg() {
 
 #[test]
 fn ecdsa_real_unwired_curve_is_notsup() {
-    // brainpoolP256r1 is a real ECDSA curve OTP supports (round-trips true), but
-    // DREAM has no production pure-Rust backend for the brainpool family (the
-    // RustCrypto bp256/bp384 crates are `wip-arithmetic-do-not-use`), so this is
-    // an honest notsup -- a loud backend gap, never a silent wrong answer. (OTP
-    // would succeed; the divergence is documented in the scope doc.) secp256k1
-    // is NO LONGER in this class -- it is now wired via `k256`.
+    // brainpoolP256r1 is a real ECDSA curve OTP supports (round-trips true).
+    //
+    // - DEFAULT (pure-Rust) build: DREAM has no production pure-Rust backend for
+    //   the brainpool family (the RustCrypto bp256/bp384 crates are
+    //   `wip-arithmetic-do-not-use`), so this is an honest `notsup` -- a loud
+    //   backend gap, never a silent wrong answer.
+    // - `c-openssl` build (ADR 0026): brainpoolP256r1 IS backed, so DREAM now
+    //   matches OTP exactly -- the P-256 public point above is not a valid
+    //   brainpool point, so OpenSSL (like OTP's `EC_POINT_oct2point`) rejects it
+    //   as `badarg` ("Couldn't get ECDSA public key"). More OTP-faithful, not
+    //   less.
+    //
+    // secp256k1 is NO LONGER in this class -- it is wired pure-Rust via `k256`.
     let tbl = BifTable::new();
     let (pub_point, _priv) = gen_p256(&tbl);
 
@@ -332,5 +339,10 @@ fn ecdsa_real_unwired_curve_is_notsup() {
         bin_term(vec![0u8; 8]),
         list2(bin_term(pub_point), atom_term("brainpoolP256r1")),
     );
-    assert_error_reason(r, "notsup", "real-but-unwired curve");
+    let expected = if cfg!(feature = "c-openssl") {
+        "badarg"
+    } else {
+        "notsup"
+    };
+    assert_error_reason(r, expected, "real-but-unwired curve");
 }

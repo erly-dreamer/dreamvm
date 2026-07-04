@@ -99,9 +99,10 @@
 //! The 3-arity form accepts an existing 32-byte seed and re-derives the
 //! public key from it.
 //!
-//! `ed448` raises `error:notsup`; ring 0.17 does not expose Ed448 (OpenSSL
-//! EVP_PKEY_ED448 path). The decline matches OTP behaviour on an OpenSSL
-//! build without Ed448 support.
+//! `ed448` raises `error:notsup` in the DEFAULT build; ring 0.17 does not expose
+//! Ed448 (OpenSSL EVP_PKEY_ED448 path). The decline matches OTP behaviour on an
+//! OpenSSL build without Ed448 support. With the `c-openssl` feature (ADR 0026)
+//! Ed448 is backed by OpenSSL and generates a fresh 57-byte keypair.
 //!
 //! OTP source: `lib/crypto/c_src/evp.c:evp_generate_key_nif` (Ed25519 arm),
 //!             `lib/crypto/src/crypto.erl:generate_key/2,3` (eddsa arm).
@@ -739,6 +740,43 @@ fn eddsa_ed25519_generate(priv_term: &Term) -> Result<Term, Exception> {
 // Shared dispatch
 // ---------------------------------------------------------------------------
 
+/// Big-endian scalar for the OpenSSL-backed ECDH curves: `undefined` -> `None`
+/// (generate fresh), a binary or integer -> `Some(bytes)` (re-derive).
+fn ecdh_priv_scalar(priv_in: &Term) -> Result<Option<Vec<u8>>, Exception> {
+    if is_undefined(priv_in) {
+        return Ok(None);
+    }
+    Ok(Some(match priv_in.view() {
+        ReprView::Binary(b) => b.to_vec(),
+        _ => key_integer_to_biguint(priv_in)?.to_bytes_be(),
+    }))
+}
+
+/// Ed448 seed for the OpenSSL-backed generate: `undefined` -> `None`, a binary
+/// 57-byte private -> `Some`. A non-binary private is a bad argument.
+fn ed448_seed(priv_in: &Term) -> Result<Option<Vec<u8>>, Exception> {
+    if is_undefined(priv_in) {
+        return Ok(None);
+    }
+    match priv_in.view() {
+        ReprView::Binary(b) => Ok(Some(b.to_vec())),
+        _ => Err(Exception::error(Term::atom(atom_badarg().clone()))),
+    }
+}
+
+/// Big-endian bytes of the DSA domain params `[P, Q, G]` (three elements).
+fn dss_params(params: &Term) -> Result<Vec<Vec<u8>>, Exception> {
+    let items = collect_list(params)?;
+    if items.len() < 3 {
+        return Err(Exception::error(Term::atom(atom_badarg().clone())));
+    }
+    items
+        .iter()
+        .take(3)
+        .map(|t| Ok(key_integer_to_biguint(t)?.to_bytes_be()))
+        .collect()
+}
+
 fn dispatch_generate_key(
     type_term: &Term,
     params: &Term,
@@ -762,7 +800,19 @@ fn dispatch_generate_key(
                 "secp256k1" => ecdh_k256_generate(priv_in),
                 "x25519" => x25519_generate(priv_in),
                 // x448 deferred: no Rust X448 backend is a workspace dependency.
-                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                // Brainpool + binary (sect*/c2*) curves are closed by the
+                // optional OpenSSL C backend when `c-openssl` is on (ADR 0026);
+                // the default build gets `Ok(None)` and keeps `notsup`.
+                other => match crate::backend::ecdh_generate(
+                    other,
+                    ecdh_priv_scalar(priv_in)?.as_deref(),
+                )? {
+                    Some((pub_bytes, priv_bytes)) => Ok(make_tuple2(
+                        Term::binary(pub_bytes),
+                        Term::binary(priv_bytes),
+                    )),
+                    None => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                },
             }
         }
         "eddsa" => {
@@ -772,9 +822,17 @@ fn dispatch_generate_key(
             };
             match curve.as_str() {
                 "ed25519" => eddsa_ed25519_generate(priv_in),
-                // Ed448 deferred: ring 0.17 does not expose EVP_PKEY_ED448.
-                // OTP source: lib/crypto/c_src/evp.c:evp_generate_key_nif
-                // (HAVE_ED448 compile-time gate).
+                // Ed448: ring 0.17 does not expose EVP_PKEY_ED448. Closed by the
+                // optional OpenSSL C backend when `c-openssl` is on (ADR 0026);
+                // default build -> notsup.
+                "ed448" => {
+                    let (pub_bytes, priv_bytes) =
+                        crate::backend::ed448_generate(ed448_seed(priv_in)?.as_deref())?;
+                    Ok(make_tuple2(
+                        Term::binary(pub_bytes),
+                        Term::binary(priv_bytes),
+                    ))
+                }
                 _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
             }
         }
@@ -802,6 +860,17 @@ fn dispatch_generate_key(
         // PrivKey)` clause as ML-KEM: `Params` is `[]`, keypair freshly
         // generated (PrivKeyIn ignored). See `mldsa.rs`.
         "mldsa44" | "mldsa65" | "mldsa87" => crate::mldsa::dispatch_generate(type_atom.as_str()),
+        // DSA/DSS keygen over domain params `[P, Q, G]` -- optional OpenSSL C
+        // backend (ADR 0026); default build -> notsup. OTP source:
+        // lib/crypto/c_src/dh.c / evp.c (DSA generate path).
+        "dss" => {
+            let pqg = dss_params(params)?;
+            let (pub_bytes, priv_bytes) = crate::backend::dss_generate(&pqg[0], &pqg[1], &pqg[2])?;
+            Ok(make_tuple2(
+                Term::binary(pub_bytes),
+                Term::binary(priv_bytes),
+            ))
+        }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
     }
 }
@@ -873,7 +942,22 @@ pub fn bif_compute_key_4(
                 "secp384r1" => ecdh_p384_compute(&others_pub, &my_priv),
                 "secp521r1" => ecdh_p521_compute(&others_pub, &my_priv),
                 "secp256k1" => ecdh_k256_compute(&others_pub, &my_priv),
-                _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                // Brainpool + binary curves via the optional OpenSSL C backend
+                // (ADR 0026); default build -> notsup.
+                other => {
+                    let others_bytes = match others_pub.view() {
+                        ReprView::Binary(b) => b.to_vec(),
+                        _ => key_integer_to_biguint(&others_pub)?.to_bytes_be(),
+                    };
+                    let priv_bytes = match my_priv.view() {
+                        ReprView::Binary(b) => b.to_vec(),
+                        _ => key_integer_to_biguint(&my_priv)?.to_bytes_be(),
+                    };
+                    match crate::backend::ecdh_compute(other, &others_bytes, &priv_bytes)? {
+                        Some(ss) => Ok(Term::binary(ss)),
+                        None => Err(Exception::error(Term::atom(atom_notsup().clone()))),
+                    }
+                }
             }
         }
         _ => Err(Exception::error(Term::atom(atom_notsup().clone()))),

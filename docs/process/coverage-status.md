@@ -36,16 +36,26 @@ backed by the RustCrypto `ml-dsa` crate -- the stable signature sibling of the
 shipped `ml-kem`, cross-verified against real OTP 29.0.1 signatures in
 `tests/mldsa_kat.rs`). ML-DSA is advertised in `crypto:supports(public_keys)`.
 
-The residual honest-`notsup` tail is now bounded to what only a C backend
-(OpenSSL / libpcre2) or an immature/security-risky pure-Rust crate would close --
-brainpool + binary (sect*/c2*) EC curves, the remaining PQC signature alg
-**SLH-DSA** (`slh-dsa` is RC-only, below the stable-release maturity bar),
-ed448 (`ed448-goldilocks` is pre-release), DSS/DSA (legacy; deferred), and the
-`re` PCRE2-exotic residue (recursion/DEFINE/`\R`/`\X`, `{newline, cr|any}`).
-Ed25519ph is parity-by-absence -- OTP 29's crypto surface does not expose a
-prehashed-EdDSA path (`ed25519ph`/`ed448ph` raise `function_clause`). None of the
-residual algs are exercised by standard OTP / Elixir / Phoenix code; the
-C-backend-vs-documented-residual call is an open decision (see the backlog).
+The residual honest-`notsup` tail in the DEFAULT (pure-Rust) build is bounded to
+what only a C backend (OpenSSL / libpcre2) or an immature/security-risky
+pure-Rust crate would close -- brainpool + binary (sect*/c2*) EC curves,
+**SLH-DSA** (`slh-dsa` is RC-only), ed448 (`ed448-goldilocks` is pre-release),
+DSS/DSA (legacy), and the `re` PCRE2-exotic residue (recursion/DEFINE/`\R`/`\X`,
+`{newline, cr|any}`). Ed25519ph is parity-by-absence -- OTP 29's crypto surface
+does not expose a prehashed-EdDSA path (`ed25519ph`/`ed448ph` raise
+`function_clause`). None of the residual algs are exercised by standard OTP /
+Elixir / Phoenix code.
+
+**The C-backend call is DECIDED (ADR 0026, Daniel 2026-07-04): pure-Rust OR +C.**
+The optional, DEFAULT-OFF `c-openssl` feature on `dreamvm-bif-crypto` binds
+OpenSSL 3.x and closes **brainpool ECDSA/ECDH (P256/320/384/512 r1|t1), binary
+sect*/c2* ECDSA/ECDH, Ed448, and DSS/DSA** -- each cross-verified against OTP
+29.0.1 (`tests/c_openssl_backend.rs`), advertised in `crypto:supports/*` only in
+that build. The DEFAULT build is unchanged (pure-Rust, single-binary, still the
+honest `notsup` above). **SLH-DSA stays `notsup` even under `c-openssl`**: the
+`openssl` crate exposes no safe SLH-DSA binding (parity-by-absence-of-binding,
+would need raw EVP FFI). The `re` PCRE2 residue is the sibling `c-pcre2`/libpcre2
+lane under the same ADR-0026 posture.
 PKCS#12 is parity-by-absence (OTP 29's `public_key` exports none). The per-module
 `## Stdlib BIFs` residuals track separately below.
 

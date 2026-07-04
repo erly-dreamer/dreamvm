@@ -273,7 +273,7 @@ fn public_key_atoms() -> Vec<Term> {
     static E: OnceLock<Atom> = OnceLock::new();
     static F: OnceLock<Atom> = OnceLock::new();
     static G: OnceLock<Atom> = OnceLock::new();
-    vec![
+    let mut v = vec![
         Term::atom(cached_atom(&A, "ecdh")),
         Term::atom(cached_atom(&B, "ecdsa")),
         Term::atom(cached_atom(&C, "eddsa")),
@@ -281,7 +281,17 @@ fn public_key_atoms() -> Vec<Term> {
         Term::atom(cached_atom(&E, "mldsa44")),
         Term::atom(cached_atom(&F, "mldsa65")),
         Term::atom(cached_atom(&G, "mldsa87")),
-    ]
+    ];
+    // The optional OpenSSL C backend (ADR 0026) adds DSS/DSA and binary-curve
+    // (`ec_gf2m`) support. Advertised ONLY in a `c-openssl` build, and only
+    // because DREAM actually backs them there -- never wider than capability.
+    if crate::backend::c_openssl_enabled() {
+        static DSS: OnceLock<Atom> = OnceLock::new();
+        static EC_GF2M: OnceLock<Atom> = OnceLock::new();
+        v.push(Term::atom(cached_atom(&DSS, "dss")));
+        v.push(Term::atom(cached_atom(&EC_GF2M, "ec_gf2m")));
+    }
+    v
 }
 
 fn curve_atoms() -> Vec<Term> {
@@ -300,14 +310,25 @@ fn curve_atoms() -> Vec<Term> {
     static D: OnceLock<Atom> = OnceLock::new();
     static E: OnceLock<Atom> = OnceLock::new();
     static F: OnceLock<Atom> = OnceLock::new();
-    vec![
+    let mut v = vec![
         Term::atom(cached_atom(&A, "secp256r1")),
         Term::atom(cached_atom(&B, "secp384r1")),
         Term::atom(cached_atom(&E, "secp521r1")),
         Term::atom(cached_atom(&F, "secp256k1")),
         Term::atom(cached_atom(&C, "x25519")),
         Term::atom(cached_atom(&D, "ed25519")),
-    ]
+    ];
+    // The optional OpenSSL C backend (ADR 0026) adds Ed448 plus the brainpool
+    // and binary (`sect*`/`c2*`) curves it can actually sign/verify/agree over.
+    // Advertised ONLY in a `c-openssl` build.
+    if crate::backend::c_openssl_enabled() {
+        static ED448: OnceLock<Atom> = OnceLock::new();
+        v.push(Term::atom(cached_atom(&ED448, "ed448")));
+        for name in crate::backend::backed_ec_curve_names() {
+            v.push(Term::atom(name.parse::<Atom>().expect("valid curve atom")));
+        }
+    }
+    v
 }
 
 fn rsa_opt_atoms() -> Vec<Term> {

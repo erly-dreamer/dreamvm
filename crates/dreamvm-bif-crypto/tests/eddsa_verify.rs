@@ -288,8 +288,12 @@ fn ed25519_sign_round_trip_and_rfc_kat() {
     assert_eq!(r, Ok(true), "DREAM-signed ed25519 must verify true");
 }
 
-/// ed448 is not backed by a workspace Rust crate; it must raise `notsup`
-/// (loud), never a silent wrong answer.
+/// ed448 in the DEFAULT (pure-Rust) build is not backed by a workspace crate; it
+/// must raise `notsup` (loud), never a silent wrong answer.
+///
+/// With the `c-openssl` feature (ADR 0026) ed448 IS backed, so this default-build
+/// property no longer holds -- the call must NOT raise `notsup`. The full
+/// byte-exact ed448-vs-OTP parity lives in `tests/c_openssl_backend.rs`.
 #[test]
 fn ed448_raises_notsup() {
     let tbl = BifTable::new();
@@ -303,11 +307,18 @@ fn ed448_raises_notsup() {
             list2(bin(vec![0u8; 57]), atom("ed448")),
         ],
     );
-    match r {
-        Err(v) => assert!(
-            matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "notsup"),
-            "ed448 must raise notsup, got {v:?}"
-        ),
-        Ok(b) => panic!("ed448 must raise notsup, returned {b}"),
+    if cfg!(feature = "c-openssl") {
+        assert!(
+            !matches!(&r, Err(v) if matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "notsup")),
+            "ed448 is backed under c-openssl; must not raise notsup, got {r:?}"
+        );
+    } else {
+        match r {
+            Err(v) => assert!(
+                matches!(v.view(), ReprView::Atom(a) if a.atom().as_str() == "notsup"),
+                "ed448 must raise notsup, got {v:?}"
+            ),
+            Ok(b) => panic!("ed448 must raise notsup, returned {b}"),
+        }
     }
 }

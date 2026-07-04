@@ -31,6 +31,7 @@ supersede older ones.
 - [0023 -- v0.7 performance goal: parity-or-best-safe-Rust (drop the 1.5x ceiling)](0023-v07-performance-goal.md) (accepted; supersedes the v0.6 1.5x bar of 0019/0020)
 - [0024 -- `unsafe-jit` is DEFAULT-ON in the shipped binary](0024-unsafe-jit-default-on.md) (accepted; amends 0009's default-off posture for the JIT feature -- evidence gate met)
 - [0025 -- Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision -- curated shim trigger-gated as a future ADR)
+- [0026 -- Optional C (OpenSSL) crypto backend for the exotic-parity tail](0026-optional-c-crypto-backend.md) (accepted; DREAM's first C dependency -- default-off `c-openssl` feature, pure-Rust-first, additive-only; relates to 0009/0021/0025)
 
 ## How to add an ADR
 
