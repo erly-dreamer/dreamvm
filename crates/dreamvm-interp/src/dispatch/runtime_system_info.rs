@@ -560,7 +560,29 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
                 .unwrap_or(1);
             Some(Term::from(id))
         }
-        "logical_processors" | "logical_processors_available" | "logical_processors_online" => {
+        // `logical_processors` -- the number of logical CPUs the OS is
+        // *configured* with. OTP: `erts_get_logical_processors` reads the
+        // sysfs online set (Linux). DREAM reads the same
+        // `/sys/devices/system/cpu/online` cardinality, falling back to
+        // `available_parallelism` (the cpuset-visible count) when sysfs is
+        // unreadable. OTP source: `erl_bif_info.c::system_info_1`
+        // `am_logical_processors` -> `erts_get_logical_processors`.
+        "logical_processors" => {
+            let n = crate::cpu_topology::online_count()
+                .map(|c| c as i64)
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism()
+                        .map(|p| p.get() as i64)
+                        .unwrap_or(1)
+                });
+            Some(Term::from(n))
+        }
+        // `logical_processors_available` -- the CPUs *available* to this VM,
+        // i.e. after the cpuset / CPU-affinity mask is applied.
+        // `available_parallelism` reflects exactly that mask.
+        // `logical_processors_online` is kept identical (the mask-visible
+        // count) so `cpu_quota` -- which OTP couples to it -- stays consistent.
+        "logical_processors_available" | "logical_processors_online" => {
             let n = std::thread::available_parallelism()
                 .map(|p| p.get() as i64)
                 .unwrap_or(1);
@@ -1277,41 +1299,44 @@ pub(crate) fn system_info_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Te
             Some(list)
         }
 
-        // `cpu_topology` -- the atom `undefined`.
-        //
-        // OTP external shape (live probe, OTP 29.0.1, this host):
+        // `cpu_topology` -- the detected physical CPU hierarchy, in OTP's
+        // nested external shape (live probe, OTP 29.0.1, this host):
         //   `[{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},
         //                 {core,[{thread,{logical,1}},{thread,{logical,17}}]},
         //                 ...]}]`
         // The external read shape is ALWAYS the nested
-        //   `[{processor,[{core,[{thread,{logical,N}},...]},...]}]`
-        // form -- NEVER the flat `[{cpu,Node,Processor,ProcessorNode,Core,Thread,Logical}]`
-        // C-internal representation.  OTP's `system_info_1` cpu_topology arm
-        // (erl_bif_info.c:3111-3113) calls `erts_get_cpu_topology_term` which builds
-        // the flat `erts_cpu_topology_t` struct list, then TRAPS to
-        // `erlang:format_cpu_topology/1` (erts/preloaded/src/erlang.erl:12782) which
-        // converts the flat C form to the nested external form via `cput_i2e`.  The
-        // flat `{cpu,...}` tuple is never exposed to Erlang code.
+        //   `[{node,[{processor,[{core,[{thread,{logical,N}},...]},...]}]}]`
+        // form (degenerate levels elided) -- NEVER the flat
+        //   `[{cpu,Node,Processor,ProcessorNode,Core,Thread,Logical}]`
+        // C-internal representation. OTP's `system_info_1` cpu_topology arm
+        // (erl_bif_info.c) calls `erts_get_cpu_topology_term` which builds the
+        // flat `erts_cpu_topology_t` struct list, then TRAPS to
+        // `erlang:format_cpu_topology/1` (erts/preloaded/src/erlang.erl) which
+        // converts it to the nested external form via `cput_i2e`. DREAM's
+        // `cpu_topology::detect` probes the same Linux sysfs OTP's
+        // `read_topology` reads and `CpuTopology::to_term` reproduces
+        // `cput_i2e` directly.
         //
         // OTP returns `undefined` when it cannot detect physical topology
-        // (e.g. containers / VMs where hwloc / cpuid is unavailable).  DREAM has no
-        // hwloc integration and therefore genuinely cannot detect topology; returning
-        // `undefined` is the honest, OTP-faithful answer.
+        // (containers / VMs / a CPU-count mismatch). DREAM returns `undefined`
+        // in exactly those cases (`detect()` -> `None`) -- the honest,
+        // OTP-faithful answer; it never fabricates a topology it did not read.
         //
-        // OTP source: erts/preloaded/src/erlang.erl:12788 --
-        //   `cput_i2e(undefined) -> undefined`.
-        // erl_cpu_topology.c:1564-1566 -- returns `am_undefined` when
-        //   `system_cpudata == NULL`.
-        "cpu_topology" => Some(atom("undefined")),
+        // OTP source: erts/preloaded/src/erlang.erl `cput_i2e/1`;
+        //   erl_cpu_topology.c `get_cpu_topology_term`.
+        "cpu_topology" | "cpu_topology_detected" => Some(
+            crate::cpu_topology::detect()
+                .map(|t| t.to_term())
+                .unwrap_or_else(|| atom("undefined")),
+        ),
 
-        // `{cpu_topology, defined}` / `{cpu_topology, detected}` -- flattened
-        // by the lib.rs tuple-key dispatch to these string keys. OTP returns
-        // the user-`defined` topology (or `undefined`) and the `detected`
-        // physical topology (or `undefined` in containers/VMs). DREAM has no
-        // hwloc integration and cannot detect topology, so both are
-        // `undefined` -- the same honest answer as the bare `cpu_topology`
-        // arm above. OTP source: erl_cpu_topology.c:1564-1566.
-        "cpu_topology_defined" | "cpu_topology_detected" => Some(atom("undefined")),
+        // `{cpu_topology, defined}` -- the user-*defined* topology set via
+        // `erlang:system_flag(cpu_topology, _)` / `+sct`. DREAM never accepts a
+        // user override, so this is always `undefined` (OTP likewise returns
+        // `undefined` when no user topology was set). The `detected` arm above
+        // carries the probed physical hierarchy. OTP source:
+        // erl_cpu_topology.c `get_cpu_topology_term` (ERTS_GET_DEFINED...).
+        "cpu_topology_defined" => Some(atom("undefined")),
 
         // The `system_information:report/0` diagnostic keys.
         //
@@ -2565,43 +2590,55 @@ mod tests {
         );
     }
 
-    // WS-9: cpu_topology must return the atom `undefined`.
+    // WS-9: cpu_topology returns the detected nested hierarchy, or the atom
+    // `undefined` when no topology can be probed (containers / non-Linux).
     //
     // OTP 29.0.1 probe (live, this host):
     //   erlang:system_info(cpu_topology) ->
     //     [{processor,[{core,[{thread,{logical,0}},{thread,{logical,16}}]},
     //                  {core,[{thread,{logical,1}},{thread,{logical,17}}]},
     //                  ...]}]
-    // The external shape is ALWAYS the nested `[{processor,[{core,[{thread,{logical,N}},...]},...]}]`
-    // form -- never the flat `[{cpu,...}]` C-internal representation. OTP's
-    // `system_info/1` cpu_topology arm (erl_bif_info.c:3111-3113) traps to
-    // `erlang:format_cpu_topology/1` (erts/preloaded/src/erlang.erl:12782) which
-    // converts the flat C struct via `cput_i2e` before returning it to the caller.
-    // The flat `{cpu, Node, Processor, ...}` tuple is the internal erts_cpu_topology_t
-    // representation, never the read-side API value.
+    // The external shape is ALWAYS the nested
+    //   `[{node,[{processor,[{core,[{thread,{logical,N}},...]},...]}]}]`
+    // form (degenerate levels elided) -- never the flat `[{cpu,...}]` C-internal
+    // representation. `cpu_topology::detect` probes Linux sysfs (the same
+    // `physical_package_id` / `core_id` / NUMA-node files OTP's `read_topology`
+    // reads) and `CpuTopology::to_term` reproduces `cput_i2e`. Exhaustive
+    // shape/order coverage lives in `crate::cpu_topology::tests` (differential
+    // vs live OTP `+sct` / `+sbt` probes); this asserts the wiring + top-level
+    // contract only.
     //
-    // DREAM has no hwloc/cpuid integration and cannot detect real physical topology.
-    // OTP returns `undefined` when it cannot detect topology (e.g. containers).
-    // Returning `undefined` is the honest, OTP-faithful answer for DREAM.
-    // The prior flat-list form was doubly wrong: wrong shape AND non-nil when
-    // DREAM has no real topology information.
-    //
-    // OTP source: erts/preloaded/src/erlang.erl:12788 -- `cput_i2e(undefined) -> undefined`.
+    // OTP source: erts/preloaded/src/erlang.erl `cput_i2e/1`;
+    //   erl_cpu_topology.c `get_cpu_topology_term`.
     #[test]
-    fn cpu_topology_returns_undefined_atom() {
-        let t = si("cpu_topology").expect("cpu_topology must return Some (the atom `undefined`)");
+    fn cpu_topology_is_detected_hierarchy_or_undefined() {
+        let t = si("cpu_topology").expect("cpu_topology must return Some");
         match t.view() {
+            // No sysfs (container / non-Linux): OTP-faithful `undefined`.
             ReprView::Atom(a) => assert_eq!(
                 a.atom().as_str(),
                 "undefined",
-                "system_info(cpu_topology) must be the atom `undefined` -- \
-                 DREAM has no hwloc integration so topology is unknown; \
-                 OTP returns `undefined` when it cannot detect physical topology \
-                 (erl_bif_info.c:3111 + erlang.erl:12788 cput_i2e/1)"
+                "the only atom cpu_topology may return is `undefined`"
             ),
+            // A detected box: a non-empty proper list of `{node|processor,_}`
+            // tuples. The always-present processor level guarantees a list, not
+            // a bare `{logical,_}`.
+            ReprView::Cons(head, _) => match head.view() {
+                ReprView::Tuple(elems) => {
+                    assert_eq!(elems.len(), 2, "topology entries are 2-tuples");
+                    let tag = match elems[0].view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_string(),
+                        other => panic!("entry tag must be an atom, got {other:?}"),
+                    };
+                    assert!(
+                        tag == "node" || tag == "processor",
+                        "top-level topology tag must be node|processor, got {tag}"
+                    );
+                }
+                other => panic!("topology list elements must be tuples, got {other:?}"),
+            },
             other => panic!(
-                "system_info(cpu_topology) must be atom `undefined`, got {:?}",
-                other
+                "system_info(cpu_topology) must be a nested list or `undefined`, got {other:?}"
             ),
         }
     }

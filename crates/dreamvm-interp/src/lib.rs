@@ -43,6 +43,7 @@ use dreamvm_term::{
 };
 use thiserror::Error;
 
+pub mod cpu_topology;
 mod dispatch;
 mod dispatch_trace;
 
