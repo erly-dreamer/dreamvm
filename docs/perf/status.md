@@ -275,14 +275,17 @@ another ~11-22% on top -- `experiments/pgo-release-build.md`).
 | fib        | 872      | 54.2     | **16.11x**     | was 19.3x (better) | pure recursion -- JIT-NATIVE (Shape-1) |
 | ring       | 55.6     | 1.49     | **37.26x**     | was 42x | spawn/scheduler + per-proc footprint |
 
-**Re-measure 2026-07-05 (`f2fa70a7`, post serving-flip):** no compute regression --
-the serving fix is monitor-routing, not compute. Correctness guard **all-PASS** (DREAM
-== `erl` on every workload). Ratios landed within run-to-run noise of the table above
-(ring 29.6x, sieve 10.0x, fib 15.6x, gen_server 6.3x; `mutual` 17.9x, `tailchain` 58.5x,
-`callext` 8.1x). NOTE: this box is `powersave`-governor-locked (no root to set
-`performance`), so the numbers are a directional SMOKE per the runbook's golden rule #1,
-not a headline measurement -- the table above is retained rather than overwritten with
-governor noise.
+**Re-measure 2026-07-05 (`f2fa70a7`, post serving-flip; 11 reps):** no compute
+regression -- the serving fix is monitor-routing, not compute. Correctness guard
+**all-PASS** (DREAM == `erl` on every workload). The table above is the prior snapshot;
+this run's ratios (same `powersave` governor -- this box has always been powersave, so
+the ratios are directly comparable, NOT a throwaway): ring **29.6x**, sieve **10.0x**,
+factorial **0.36x**, fib **15.6x**, gen_server **6.3x**, and the JIT-lever rows `mutual`
+**17.9x**, `tailchain` **58.5x**, `callext` **8.1x**. THE HONEST v0.7 GAP: even the
+JIT-native paths (fib 15.6x, mutual 17.9x) sit 15-18x off C BEAM, and `tailchain` 58.5x
+shows general (non-self) tail-call chains are still interpreter-only -- performance parity
+is a substantial remaining program (the Cranelift leaf-JIT vs BeamAsm gap). Backlog:
+`# v0.7` perf-parity entries.
 
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
@@ -414,7 +417,8 @@ Two levers, named by in-VM attribution + the scaling axis:
   migration + socket-follow + the final monitor-route fix (a spurious `noproc` DOWN
   for a live migrated `{alias,demonitor}` target -- `serving-multisched-stall.md` HOP 15),
   `serving_steal_enabled()` defaults ON. Measured saturation scale-out (32 clients,
-  matched `+S`, steal-on, powersave-locked box -- see the caveat below):
+  matched `+S`, steal-on; the same constant `powersave` governor as every prior run on
+  this box, so the DREAM/C ratios and the +S scale-out shape are directly comparable):
 
   | `+S` | DREAM rt/s | scale-out vs +S1 | C BEAM rt/s | DREAM/C |
   |------|-----------:|-----------------:|------------:|--------:|

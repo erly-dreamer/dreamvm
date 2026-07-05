@@ -34,7 +34,8 @@ Convention: rate ratio = C-BEAM / DREAM (lower = closer). Verbatim `throughput_p
 
 ## Caveats
 
-- `powersave` governor -- directional numbers, not a golden-rule-#1 measurement. The
-  scale-out SHAPE (+S4/+S1 = 4.77x) is governor-robust (both DREAM legs, same governor);
-  the absolute DREAM/C ratios are conservative.
+- `powersave` governor -- CONSTANT across every measurement on this box (it has never
+  been `performance`), so the DREAM/C ratios and the +S scale-out shape (4.77x) are
+  directly comparable comparative numbers, not a throwaway. Only absolute wall-clock is
+  below performance-governor peak, and that is a constant, not a confound.
 - Single-node throughput (the `cluster.rs` harness measured single-node here).

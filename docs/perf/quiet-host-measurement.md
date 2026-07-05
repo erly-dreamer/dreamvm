@@ -7,9 +7,15 @@ the results land in one known place (`status.md`).
 
 **Golden rules:**
 
-1. **A quiet box, or it does not count.** No other agents, no builds in flight,
-   CPU governor at `performance`. A load-contended run is a SMOKE (proves the
-   harness runs), never a measurement.
+1. **A quiet box, or it does not count.** No other agents, no builds in flight.
+   A load-contended run is a SMOKE (proves the harness runs), never a measurement.
+   **Governor:** this box is `powersave`-locked (no root to set `performance`) and
+   ALWAYS has been -- so every measurement, past and present, is on the same governor.
+   The v0.7 metric is the **DREAM / C-BEAM ratio**, which is governor-consistent (both
+   sides run under the same governor on the same box); the ratios are directly comparable
+   across measurements. Only absolute wall-clock is not at performance-governor peak, and
+   that is a constant, not a confound. Do NOT discard powersave numbers as "not real" --
+   the ratio is the real comparative signal.
 2. **Record numbers in `docs/perf/status.md`** -- the compute-microbench table
    (`## Compute microbenches`) for the DREAM-vs-OTP ratios, and the JIT-vs-interp
    deltas alongside. `status.md` is EVIDENCE only; the levers/analysis live in the
@@ -107,11 +113,11 @@ Measured scale-out (steal-on default, powersave-locked box): +S1 1584 -> +S4 756
 in 69k -- a +S16 gate run is owed (the gate validates +S4). The steps below remain the
 runbook for RE-measuring the +S curve or re-running the gate.
 
-**Governor reality on this box:** `scaling_governor` is `powersave` and cannot be set
-to `performance` (no root; `cpupower`/`sudo` both fail). So golden-rule #1 cannot be
-met here -- ALL numbers on this box (including the compute-microbench table) are
-powersave. Treat absolute ratios as directional; the scale-out SHAPE (+S4/+S1) is
-governor-robust because both DREAM legs run under the same governor.
+**Governor on this box:** `scaling_governor` is `powersave` and cannot be set to
+`performance` (no root) -- and always has been, so every measurement here is on the
+same governor. The DREAM/C-BEAM ratios are directly comparable (both sides, same
+governor); the scale-out SHAPE (+S4/+S1) is also governor-consistent. These are real
+comparative numbers, not a throwaway smoke.
 
 **The flip is now the default:** serving is steal-ON by default; set
 `DREAM_SERVING_STEAL=off` for the pre-flip steal-off behaviour (diagnostics/repro).

@@ -162,9 +162,47 @@ v0.7); NORTHSTAR is the erly-`NodeSubstrate` convergence (1.x). See
 **OTP parity = the full drop-in surface: behavioral parity + performance parity +
 NIFs. Large by design. NO-SURPRISES RULE: no `notsup`/`badarg`/stub/wrong-output
 anywhere a standard / mise-pinned OTP 29 build SUCCEEDS.**
+
+### v0.7 PERF-PARITY LEDGER (measured 2026-07-05, `f2fa70a7`; constant `powersave` governor, so DREAM/C-BEAM ratios are comparable)
+
+The performance half of v0.7 (parity-or-better: as fast as C BEAM, or as fast as safe
+Rust gets per ADR 0023) is a LARGE remaining program -- we are still well off the bar.
+Measured DREAM/C-BEAM ratios (lower = closer; the compute-microbench + serving-curve
+rows in `docs/perf/status.md`):
+
+| workload | ratio | what it says |
+|----------|------:|--------------|
+| serving saturation (matched +S4) | 15-29x | scales now (1584->7562 rt/s, 4.77x off +S1 -- the flip landed), but the channel `handle_in` path is interpreter dispatch vs C BEAM BeamAsm |
+| fib (self recursion, JIT-native) | 15.6x | **even the JIT-native path is 15-18x off** -- the Cranelift leaf-JIT is far behind BeamAsm |
+| mutual (SCC recursion, JIT-native) | 17.9x | same -- JIT-native, still 18x |
+| tailchain (general non-self tail-call) | 58.5x | general tail-call chains are STILL INTERPRETER-ONLY (S3e not compiling the chain) -- the single biggest unclaimed lever |
+| callext (cross-module CallExt) | 8.1x | S7 landed but the JIT'd code is still 8x off BeamAsm |
+| ring (spawn/scheduler) | 29.6x | spawn-time + per-proc footprint (`[Perf]` X-reg/spawn axis) |
+| sieve / gen_server | 10x / 6.3x | list recursion / mailbox+spawn |
+| factorial (bignum) | 0.36x | DREAM FASTER (the one PASS) |
+
+**The gap is structural: DREAM's interpreter dispatch + Cranelift leaf-JIT are far behind
+C BEAM's BeamAsm.** The primary levers to close it, in rough order (details in the entries
+below + `dreamvm-jit-cranelift.md`): (1) the JIT readiness residual steps 3-6 -- GC
+safepoints, inter-function `CallOnly`/`CallExt` inlining, deeper Tier-2 specialization,
+scheduler hot-loop (`[Perf/JIT]` below); (2) **general (non-self) tail-call JIT** -- the
+`tailchain` 58x says the chain never leaves the interpreter (own entry below); (3) the JIT
+CODE-QUALITY gap on already-native paths (fib/mutual 15-18x) -- profile the emitted
+Cranelift vs what BeamAsm does; (4) the dispatch-encoding/IR-count + mailbox/copy lever for
+the serving/app-throughput path (`[Perf-rig]` below). Do NOT treat any single one as "the"
+fix -- parity needs most of them. `docs/perf/status.md` is the evidence.
+
+- **[Perf/JIT]** General (non-self) tail-call JIT -- the `tailchain` 58.5x lever. A
+  general tail-call chain (`a -> b -> c -> a`, non-self, cross-function) still runs
+  entirely in the interpreter: the JIT compiles self-recursion (Shape-1) and SCC mutual
+  recursion but bails the general tail-call to DEOPT, so the hottest BEAM idiom (state
+  machines, `gen_*` loops) pays full dispatch. Compile the tail-call chain native
+  (the S3e lever named in `quiet-host-measurement.md` Part A + `dreamvm-jit-cranelift.md`).
+  Biggest single measured JIT lever after the readiness residual; benchmark-gated
+  (criterion `jit_tailchain` + the `perf-throughput.sh` `tailchain` row).
 - **[App-latency]** Meter-fix residuals: (a) switch attribution sampling from the standalone-aligned-node form to in-daemon `-eval`/cluster-rpc sampling into the live node; (b) an acceptance-tier N>1 WS-serving test so "0 errors at +S32" is CI-asserted, not just documented. See `docs/perf/experiments/meter-fix.md`.
-- **[App-latency]** R6 serving half: connection handlers are socket-pinned (`[[scheduler-socket-pin]]`) so serving does not yet core-scale; the compute steal-on-idle half is default-on. See `docs/perf/status.md`.
-- **[Substrate]** Cross-table process migration mid-flight: the serving daemon keeps static placement (a process stays where it spawned), concentrating +S N serving work on the boot scheduler. Sched-level `steal_enabled` defaults ON and the decoupled per-process delivery infra landed (`dreamvm-resources/src/decoupled_inbox.rs`, loom harness `tests/loom_decoupled_inbox.rs`), but the daemon serving path still forces `steal_on=false` (`daemon_cmd.rs:6986`) pending the serving-stall fix. Remaining blockers: preserve a `TrapWaiting` process's in-flight trap future across a move (ADR 0014 invariant #5), the spawn-time migration-race fix, and the migration-FIFO-flush loom harness; H6 port-migration follow-on. Mechanism intact + harnessed (`steal_on_idle`, `migration_handoff`, `fairness_redistribution_oracle`). See `docs/design/multi-scheduler-runtime.md` "After R6" + `decoupled-delivery-plan.md`.
+- **[App-latency]** R6 serving half -- serving now CORE-SCALES (steal-on flipped 2026-07-05, `f2fa70a7`): 1584 -> 7562 rt/s at +S4 (4.77x off the +S1 floor), 0 errors +S{1,4,8}. Both halves (compute + serving) are steal-on-idle default. The remaining serving PERF gap is the dispatch cliff (channel `handle_in` interpreter vs BeamAsm, 15-29x) -- see the PERF-PARITY LEDGER above, not a scaling gap. See `docs/perf/status.md` + `runs/serving-scaleout-2026-07-05.md`.
+- **[Substrate]** Cross-table process migration mid-flight -- LANDED + serving steal-on FLIPPED (2026-07-05). The decoupled per-process delivery (`decoupled_inbox.rs` + `loom_decoupled_inbox.rs`), the FIFO-safe migration + socket-follow, the `TrapWaiting`-future preservation, and the final monitor-route fix all landed; the daemon serving path now defaults `steal_on=true` (`DREAM_SERVING_STEAL=off` escape hatch). Serving core-scales (curve in the PERF-PARITY LEDGER). Only genuine residual: H6 general port-migration (migrating a process that OWNS a non-serving port) -- the serving socket-follow covers the serving case; re-file if a non-serving-port migration workload triggers it. See `docs/design/multi-scheduler-runtime.md` + `serving-multisched-stall.md`.
 - **[Substrate]** ring / gen_server Gate-2 residual = the dispatch loop (`dreamvm-interp`, ADR-0018 dispatch-encoding/IR-count) + per-message `Term::copy_into` (`dreamvm-gc`/`-term`). Two follow-ups: per-slot `RwLock` reads are a real N>1 contention point (revisit with a multi-scheduler contention measurement); `Mailbox` remove-on-match is `VecDeque::remove(i)` = O(n) for a mid-queue match vs OTP's O(1) `erts_msgq_unlink_msg_set_save_first` (bites deep-prefix selective receive).
 - **[GC]** Live-tagged x_reg root subset: both flip states root the full X register file; OTP narrows to the `live` operand, so DREAM over-conserves binaries in dead registers. ~19% sieve N=5000 lever; reinstate only behind a sound, independently-verified live-X source (the C12 `resume_live_x_extent` narrowing caused the GAP-9 UAF). See `c4-copying-collector.md` 9.11.15.
 - **[GC]** Dispatch lever (interpreter) structural gap: the dispatch `match` tax + genuine-move clones (`op_move`, `gc_bif2` owned args). Stable-Rust encoding/IR levers exhausted; per ADR 0018 the structural residual is the JIT (`dreamvm-jit-cranelift`). See `docs/perf/status.md`.
@@ -183,8 +221,8 @@ anywhere a standard / mise-pinned OTP 29 build SUCCEEDS.**
 - **[Perf/JIT]** JIT readiness residual (the leaf type-test cohorts + arity-shaped tests already lower with equivalence tests): data-access `Get*`/`Put*` need GC-touching alloc shims; steps 3-6 (GC safepoints, inter-function `CallOnly`/`CallExt` inlining, Tier-2 type specialization, scheduler hot-loop) are the large trigger-gated remainder -- the co-equal perf half of v0.7. Ordered list in `dreamvm-jit-cranelift.md` "Current state -> Gate-2".
 - **[Perf]** `compile_pattern/1` (Aho-Corasick, implemented) -- measure against the bar when the perf sweep runs.
 - **[Perf-rig]** Dist-throughput large leg vs live C BEAM: run `scripts/perf-dist-throughput.sh` with `PAYLOAD_LARGE >= 65536` against a live peer to confirm the rig completes across the fragmentation boundary (wire-format already proven by `dist_fragmentation_wire_format.rs`).
-- **[Perf-rig]** Phoenix-under-load rig (Class-1, `scripts/perf-phoenix-liveview-load.sh`, 4 modes) -- owed quiet-host re-runs; blocks HAMT large-map + X-register-scale + Class-1-bar triggers. Design `docs/design/remaining-perf-rigs.md` §2 (MANDATORY `systemd-run MemoryMax` + bounded counts, dispatch cliff makes heavy runs a box-killer).
-- **[Perf-rig]** Class-1 saturation is the dominant application-throughput gap: DREAM ~52-70x slower than C BEAM on saturated pipeline throughput (~1870 vs ~98k-131k rt/s), same order as fib/sieve -- the dispatch cliff DOES carry into throughput-bound app paths (synchronous `pingpong` passes ~1.0x, RTT-bound). Fan-out mode ~2-3x is the within-reach part. Lever = dispatch-encoding/IR-count + mailbox/copy, NOT the JIT. Detail `docs/perf/status.md`.
+- **[Perf-rig]** Phoenix-under-load rig (Class-1, `scripts/perf-phoenix-liveview-load.sh`, 4 modes) -- saturation +S curve RE-MEASURED 2026-07-05 (`runs/serving-scaleout-2026-07-05.md`); still owed on a quiet host: the pingpong/fanout/presence modes + the HAMT large-map + X-register-scale triggers. Design `docs/design/remaining-perf-rigs.md` §2 (MANDATORY `systemd-run MemoryMax` + bounded counts, dispatch cliff makes heavy runs a box-killer).
+- **[Perf-rig]** Class-1 saturation is the dominant application-throughput gap. POST-FLIP (2026-07-05): serving now core-scales (1584 -> 7562 rt/s at +S4), but at MATCHED `+S` DREAM is still 15-29x slower than C BEAM (e.g. +S4 7562 vs 139961 rt/s) -- the dispatch cliff carries into throughput-bound app paths (synchronous `pingpong` passes ~1.0x, RTT-bound). Lever = the channel `handle_in` dispatch path (interpreter vs BeamAsm) = dispatch-encoding/IR-count + the JIT + mailbox/copy. See the PERF-PARITY LEDGER above + `docs/perf/status.md`. (The old ~52-70x figure was the pre-flip steal-off floor and is superseded.)
 - **[Perf-rig]** Class-1 fan-out residual is DISPATCH-bound not copy-bound (re-measured: fan-out+saturation moved ZERO after the large-binary copy fast path; payload is sub-64-B on-heap). Closing it needs the dispatch-encoding/IR-count + scheduler/mailbox lever. Follow-up: add a `--payload-size` knob to `ws-load-client` to exercise the share-eligible LARGE-payload fan-out shape (crate-source). Remaining measurement gaps (rig-extensions, not levers): headless-browser render, cross-node fan-out/presence measured single-node only.
 - **[Multi-sched/R6]** io-strand / reader-starvation under heavy N>1: the io-reply migration-strand leg can lose a trailing `io:format` line. RE-ASSESS: the serving steal-on orphan (same cross-sched-under-migration family) was root-caused to a spurious `noproc` DOWN for a live migrated monitor target and fixed by the directory-authoritative monitor route; verify with a focused N>1 io-strand test whether that fix also closes this trailing-line drop, or whether it is a distinct io-reply-strand routing issue. `docs/perf/experiments/serving-multisched-stall.md`.
 ## v0.7 OTP-feature parity via erly-crate consumption
