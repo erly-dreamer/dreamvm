@@ -257,10 +257,7 @@ fn otp_compile_driver(otp_root: &Path, dir: &Path) -> &'static str {
         .arg(&erl)
         .status()
         .expect("spawn OTP erlc");
-    assert!(
-        status.success(),
-        "OTP erlc failed on mnesia_ops_driver.erl"
-    );
+    assert!(status.success(), "OTP erlc failed on mnesia_ops_driver.erl");
     "mnesia_ops_driver"
 }
 
