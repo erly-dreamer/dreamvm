@@ -75,7 +75,10 @@ pub use controllers::application::{
     pack_app_descriptor_etf, pack_app_descriptor_term,
 };
 pub use controllers::boot_executor::{BootExecError, BootExecutor, DEFAULT_APPLY_SLOT_BUDGET};
-pub use dreamvm_node_substrate::{BreakInfoKind, SubstrateQuery, query_break_info};
+pub use dreamvm_node_substrate::{
+    BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
+    query_process_killer_list,
+};
 pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use migration::MigratableProcess;

@@ -29,7 +29,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use dreamvm_node_substrate::BreakInfoKind;
+use dreamvm_node_substrate::{BreakInfoKind, ProcessKillEntry};
 
 use crate::Scheduler;
 
@@ -48,7 +48,6 @@ impl Scheduler {
             BreakInfoKind::ProcInfo => self.render_break_proc_info(),
             BreakInfoKind::Distribution => self.render_break_distribution(),
             BreakInfoKind::DbTables => self.render_break_db_tables(),
-            BreakInfoKind::ProcessKiller => self.render_break_process_killer(),
             BreakInfoKind::PortInfo => self.render_break_port_info(),
         }
     }
@@ -276,27 +275,86 @@ impl Scheduler {
         out
     }
 
-    /// `k` -- process killer. OTP `break.c::process_killer` prints a "Process
-    /// Information" header then walks processes, prompting `(k)ill (n)ext
-    /// (r)eturn` per process and reading a key to act.
+    /// `k` -- process killer listing for the interactive sub-loop.
     ///
-    /// DREAM renders the header + the process listing (real live state) but does
-    /// NOT drive the interactive kill sub-loop: that needs a multi-key
-    /// read/dispatch protocol threaded back through the break handler, which is
-    /// a documented follow-up. The user still gets a faithful process listing;
-    /// no process is killed from here. This is the documented-stub posture the
-    /// task allows for `k`.
-    fn render_break_process_killer(&self) -> String {
-        let mut out = String::new();
-        out.push_str("\n\nProcess Information\n\n");
-        out.push_str("--------------------------------------------------\n");
-        for s in self.table.process_snapshot() {
-            self.render_one_process(&mut out, &s);
+    /// OTP `break.c::process_killer` walks the process table newest-first
+    /// (`for (i = max-1; i >= 0; i--)`) and, per process, prints its
+    /// `print_process_info` block, the `(k)ill (n)ext (r)eturn:` prompt, and
+    /// reads a key: `k` sends a `kill` exit signal, `n` advances, anything else
+    /// returns to the shell.
+    ///
+    /// DREAM cannot run that interactive read on the scheduler thread -- the
+    /// keystrokes arrive on the SIGINT/break-handler thread (ADR 0014). So the
+    /// scheduler hands the break handler the whole listing here (one
+    /// [`ProcessKillEntry`] per process, newest-first, each carrying the
+    /// resolved pid and its pre-rendered info block) and the handler drives the
+    /// per-process navigation over the tty, routing a `k` back through
+    /// [`dreamvm_node_substrate::SubstrateQuery::KillProcess`]. Newest-first =
+    /// descending pid id, matching OTP's descending index walk (DREAM's pid id
+    /// is the allocation counter).
+    pub(crate) fn render_break_process_killer_entries(&self) -> Vec<ProcessKillEntry> {
+        let mut entries: Vec<(erly_symbols::Pid, ProcessKillEntry)> = self
+            .table
+            .iter_pids()
+            .map(|pid| {
+                let pid_text = format!("{pid}");
+                let mut info = String::new();
+                if let Some(s) = self
+                    .table
+                    .process_snapshot()
+                    .into_iter()
+                    .find(|s| s.pid == pid_text)
+                {
+                    self.render_one_process(&mut info, &s);
+                }
+                (
+                    pid.clone(),
+                    ProcessKillEntry {
+                        pid: pid.clone(),
+                        info,
+                    },
+                )
+            })
+            .collect();
+        // Newest-first: descending pid id, OTP's descending-index walk.
+        entries.sort_by(|a, b| b.0.id().cmp(&a.0.id()));
+        entries.into_iter().map(|(_, e)| e).collect()
+    }
+
+    /// Deliver a `kill` exit signal to `pid` (the `k` sub-loop's kill action).
+    ///
+    /// OTP `break.c::process_killer`'s `k` case sends a `kill` exit signal from
+    /// the init process (`erts_proc_sig_send_exit(.., am_kill, ..)`). `kill` is
+    /// the untrappable reason: the target dies with reason `killed` regardless
+    /// of `trap_exit`. Returns `true` if the target was alive (signal
+    /// delivered), `false` for an already-dead pid -- so the break handler can
+    /// confirm the kill before advancing.
+    ///
+    /// Mirrors `apply_host_op`'s `HostOp::Exit` arm (push a `Signal::Exit` +
+    /// wakeup) but pins the reason to [`ExitReason::Kill`]. Only local pids are
+    /// killable from the break menu (the process list is this node's live
+    /// table); a non-local pid is a no-op.
+    pub(crate) fn kill_process_from_break(&mut self, pid: &erly_symbols::Pid) -> bool {
+        use dreamvm_process::ExitReason;
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_term::Pid as DreamPid;
+
+        if pid.node() != self.table.local_node() || !self.table.is_alive(pid) {
+            return false;
         }
-        out.push_str(
-            "(process killer is read-only in DREAM; the interactive (k)ill loop is a follow-up)\n",
-        );
-        out
+        if let Some(proc) = self.table.get_mut(pid) {
+            proc.push_signal(Signal::Exit {
+                from: DreamPid::new(pid.clone()),
+                reason: ExitReason::Kill,
+                link_exit: false,
+                normal_kills: false,
+                trace_token: None,
+                priority: false,
+            });
+            self.table.pending_wakeups.push(pid.clone());
+            return true;
+        }
+        false
     }
 
     /// `o` -- port info. A hidden break key (`do_break` accepts it but the menu
@@ -492,19 +550,82 @@ mod tests {
         }
     }
 
-    /// `k` -- process killer. Documented read-only stub: renders the OTP header
-    /// + the process listing, and says so.
+    /// `k` -- process killer listing. The AC placeholder guarantees at least one
+    /// entry, each carrying its resolved pid and the OTP `print_process_info`
+    /// block. Newest-first (descending pid id) matches OTP's descending walk.
     #[test]
-    fn process_killer_is_documented_readonly_listing() {
-        let out = scheduler().render_break_info(BreakInfoKind::ProcessKiller);
+    fn process_killer_entries_list_processes_newest_first() {
+        let sched = scheduler();
+        let entries = sched.render_break_process_killer_entries();
         assert!(
-            out.contains("Process Information"),
-            "missing OTP killer header:\n{out}"
+            !entries.is_empty(),
+            "killer listing must not be empty (AC placeholder is always live)"
         );
-        assert!(out.contains("=proc:"), "killer must list processes:\n{out}");
+        for e in &entries {
+            assert!(
+                e.info.contains("=proc:") && e.info.contains("State:"),
+                "each entry carries its OTP print_process_info block:\n{}",
+                e.info
+            );
+            assert!(
+                e.info.contains(&format!("=proc:{}", e.pid)),
+                "the info block's pid must match the entry pid {}:\n{}",
+                e.pid,
+                e.info
+            );
+        }
+        // Newest-first: descending pid id.
+        let ids: Vec<u32> = entries.iter().map(|e| e.pid.id()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_by(|a, b| b.cmp(a));
+        assert_eq!(ids, sorted, "entries must be newest-first (descending pid id)");
+    }
+
+    /// `k` sub-loop kill action. Killing a live local process reports `true` and
+    /// queues an untrappable `kill` exit signal (reason [`ExitReason::Kill`]) +
+    /// a wakeup, exactly as OTP `break.c`'s `k` case sends `am_kill` from init.
+    /// A pid not in the live table reports `false` (no signal to send).
+    #[test]
+    fn kill_process_from_break_queues_an_untrappable_kill() {
+        use dreamvm_process::signal_queue::Signal;
+        use dreamvm_process::{ExitReason, SpawnOpts};
+
+        let mut sched = scheduler();
+        let victim = sched.process_table_mut().spawn(SpawnOpts::default());
         assert!(
-            out.contains("read-only"),
-            "killer stub must document itself:\n{out}"
+            sched.process_table().is_alive(&victim),
+            "victim must start alive"
+        );
+
+        assert!(
+            sched.kill_process_from_break(&victim),
+            "killing a live local process must report the signal was delivered"
+        );
+        // The queued signal is an untrappable Kill from the break menu.
+        let proc = sched.process_table_mut().get_mut(&victim).unwrap();
+        let sig = proc.next_signal().expect("a kill Exit signal must be queued");
+        assert!(
+            matches!(
+                sig,
+                Signal::Exit {
+                    reason: ExitReason::Kill,
+                    link_exit: false,
+                    ..
+                }
+            ),
+            "break kill must queue an untrappable Kill exit signal; got {sig:?}"
+        );
+
+        // A pid that is not in the live table cannot be killed.
+        let ghost = erly_symbols::Pid::new(
+            sched.process_table().local_node().clone(),
+            999_999,
+            0,
+            0,
+        );
+        assert!(
+            !sched.kill_process_from_break(&ghost),
+            "killing a pid absent from the live table must report false"
         );
     }
 

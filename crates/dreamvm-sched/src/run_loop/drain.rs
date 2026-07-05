@@ -2112,12 +2112,26 @@ impl Scheduler {
                     let _ = reply.send(resolved);
                 }
                 dreamvm_node_substrate::SubstrateQuery::BreakInfo { kind, reply } => {
-                    // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`k`): the
+                    // The break-menu state dumps (`p`/`i`/`l`/`d`/`D`/`o`): the
                     // SIGINT handler cannot reach the live tables, so it round-
                     // trips here and we render under `&self` on the scheduler
                     // thread. See `break_info.rs`. A dropped reply (handler timed
                     // out / shell exited) is a benign no-op.
                     let _ = reply.send(self.render_break_info(kind));
+                }
+                dreamvm_node_substrate::SubstrateQuery::ProcessKillerList { reply } => {
+                    // `k` sub-loop: hand the break handler the whole process
+                    // listing (newest-first, each entry carrying its resolved pid
+                    // + pre-rendered info block) so it can drive the interactive
+                    // `(k)ill (n)ext (r)eturn:` navigation over the tty. See
+                    // `break_info.rs`.
+                    let _ = reply.send(self.render_break_process_killer_entries());
+                }
+                dreamvm_node_substrate::SubstrateQuery::KillProcess { pid, reply } => {
+                    // `k` sub-loop kill action: deliver an untrappable `kill`
+                    // exit signal to the selected process (OTP `break.c` sends
+                    // `am_kill` from init). Reply whether the target was alive.
+                    let _ = reply.send(self.kill_process_from_break(&pid));
                 }
             }
         }

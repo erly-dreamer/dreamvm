@@ -58,7 +58,10 @@ pub use native_callback::{
     clear_current_native_callback_handle, current_native_callback_handle,
     set_current_native_callback_handle,
 };
-pub use query::{BreakInfoKind, SubstrateQuery, query_break_info};
+pub use query::{
+    BreakInfoKind, ProcessKillEntry, SubstrateQuery, query_break_info, query_kill_process,
+    query_process_killer_list,
+};
 
 /// The mailbox-sentinel message tag the scheduler forwards a dist node-UP event
 /// under, for the net_kernel host to lift to a

@@ -8882,6 +8882,119 @@ fn break_info(kind: dreamvm_sched::BreakInfoKind) -> Option<String> {
     dreamvm_sched::query_break_info(&tx, kind)
 }
 
+/// One key read from the break tty: a byte, end-of-input, or the wall-clock
+/// bound elapsed (also stands in for a hard read error). See [`read_break_key`].
+#[cfg(unix)]
+enum BreakKey {
+    /// A keystroke byte the break dispatch acts on.
+    Byte(u8),
+    /// EOF on stdin (Ctrl+D in cooked mode / closed pty): OTP's `sys_get_key`
+    /// returns <= 0 -> `erts_exit(0)`.
+    Eof,
+    /// No key arrived within the bound, or a hard read error. The caller treats
+    /// this as `c`ontinue so a wedged terminal cannot strand the VM (OTP blocks
+    /// forever here; DREAM bounds it).
+    Timeout,
+}
+
+/// Read ONE key from the break tty, honouring the O_NONBLOCK reader.
+///
+/// The tty is in VMIN=1 raw mode, but `tty_init` set O_NONBLOCK on stdin for the
+/// async reader, so a `read` may return EAGAIN before the keystroke lands. Poll
+/// for readiness with a short backoff, bounded by `deadline` so a wedged terminal
+/// cannot hang the handler. Shared by the top-level break menu and the `k`
+/// process-killer sub-loop so both honour the exact same read semantics.
+#[cfg(unix)]
+fn read_break_key(deadline: std::time::Instant) -> BreakKey {
+    use rustix::stdio::stdin;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            return BreakKey::Timeout;
+        }
+        let mut byte = [0u8; 1];
+        match rustix::io::read(stdin(), &mut byte) {
+            Ok(0) => return BreakKey::Eof,
+            Ok(_) => return BreakKey::Byte(byte[0]),
+            Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            // Hard read error: treat as continue rather than strand the VM.
+            Err(_) => return BreakKey::Timeout,
+        }
+    }
+}
+
+/// Fetch the process-killer listing by round-tripping a query to the scheduler.
+/// `None` if no scheduler sender is published yet or it did not answer in the
+/// bound -- the `k` sub-loop then just returns to the shell.
+#[cfg(unix)]
+fn break_process_killer_list() -> Option<Vec<dreamvm_sched::ProcessKillEntry>> {
+    let slot = BREAK_QUERY_TX.get()?;
+    let tx = slot.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+    dreamvm_sched::query_process_killer_list(&tx)
+}
+
+/// Deliver a `kill` exit signal to `pid` by round-tripping a query to the
+/// scheduler. `false` if no scheduler sender is published, it did not answer, or
+/// the target was already dead.
+#[cfg(unix)]
+fn break_kill_process(pid: erly_symbols::Pid) -> bool {
+    let Some(slot) = BREAK_QUERY_TX.get() else {
+        return false;
+    };
+    let Some(tx) = slot.lock().unwrap_or_else(|p| p.into_inner()).clone() else {
+        return false;
+    };
+    dreamvm_sched::query_kill_process(&tx, pid)
+}
+
+/// Drive the interactive `k` process-killer sub-loop -- DREAM's equivalent of
+/// `erts/emulator/beam/break.c::process_killer`.
+///
+/// OTP prints a "Process Information" header, then walks the process table
+/// newest-first and, per process, prints its `print_process_info` block, the
+/// `(k)ill (n)ext (r)eturn:` prompt, and reads ONE key: `k` sends a `kill` exit
+/// signal (`am_kill` from init) and advances, `n` advances, anything else
+/// returns to the shell; EOF exits the VM.
+///
+/// DREAM cannot run that read on the scheduler thread (the keystrokes arrive
+/// here, on the SIGINT/break-handler thread, ADR 0014), so the scheduler hands
+/// this handler the whole listing up front (one [`dreamvm_sched::ProcessKillEntry`]
+/// per process, each carrying its resolved pid + pre-rendered info block) via a
+/// `SubstrateQuery::ProcessKillerList` round-trip, and a `k` keypress routes back
+/// through a `SubstrateQuery::KillProcess` for that pid. `\n` is cooked to `\r\n`
+/// for the raw tty exactly as the info-key dumps are.
+#[cfg(unix)]
+fn run_process_killer(write: &dyn Fn(&[u8]), deadline: std::time::Instant) {
+    let Some(entries) = break_process_killer_list() else {
+        // No scheduler up / no answer: nothing to walk, back to the shell.
+        return;
+    };
+    // OTP header (`erts_printf("\n\nProcess Information\n\n")` + the divider),
+    // cooked for the raw tty.
+    write(b"\r\n\r\nProcess Information\r\n\r\n");
+    write(b"--------------------------------------------------\r\n");
+    for entry in entries {
+        write(entry.info.replace('\n', "\r\n").as_bytes());
+        write(b"(k)ill (n)ext (r)eturn:\r\n");
+        match read_break_key(deadline) {
+            // `k`: kill the shown process, then advance to the next (OTP's
+            // `case 'k': ...; break;` falls out of the switch into the walk).
+            BreakKey::Byte(b'k') => {
+                let _ = break_kill_process(entry.pid);
+            }
+            // `n`: advance without killing.
+            BreakKey::Byte(b'n') => continue,
+            // EOF: OTP `sys_get_key` <= 0 -> `erts_exit(0)`.
+            BreakKey::Eof => halt_from_break(0),
+            // `r` / any other key / the bound elapsing: OTP `default: return;`
+            // -- leave the killer and return to the shell.
+            _ => return,
+        }
+    }
+}
+
 /// Render the ERTS `BREAK:` menu, read ONE key, and dispatch it -- DREAM's
 /// equivalent of `erts/emulator/beam/break.c::do_break`. OTP routes SIGINT to
 /// this handler (not to the shell process); the menu lets the user abort,
@@ -8918,7 +9031,7 @@ fn break_info(kind: dreamvm_sched::BreakInfoKind) -> Option<String> {
 /// silently swallowed -- they reprint the menu rather than acting as code.
 #[cfg(unix)]
 fn handle_break_signal() {
-    use rustix::stdio::{stdin, stdout};
+    use rustix::stdio::stdout;
 
     // OTP's `do_break` clears the screen below the cursor on a tty (the shell's
     // tab-completion may have written there) then prints the help. We mirror the
@@ -8967,116 +9080,110 @@ fn handle_break_signal() {
 
     write_all(MENU);
 
-    // Read one key at a time and dispatch. The tty is in VMIN=1 raw mode, but
-    // `tty_init` set O_NONBLOCK on stdin for the async reader, so a `read` may
-    // return EAGAIN before the keystroke lands. Poll for readiness, bounded so a
-    // wedged terminal cannot hang the handler.
+    // Read one key at a time and dispatch, bounded so a wedged terminal cannot
+    // hang the handler (see `read_break_key`).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
     loop {
-        if std::time::Instant::now() >= deadline {
-            // No key within the bound: behave as `c`ontinue (do not strand the
-            // VM). Clear the gate and return to the shell.
-            break;
-        }
-        let mut byte = [0u8; 1];
-        match rustix::io::read(stdin(), &mut byte) {
-            Ok(0) => {
-                // EOF on stdin: OTP's `sys_get_key` returns <= 0 -> `erts_exit(0)`.
-                halt_from_break(0);
+        let key = match read_break_key(deadline) {
+            // No key within the bound / hard read error: behave as `c`ontinue
+            // (do not strand the VM). Clear the gate and return to the shell.
+            BreakKey::Timeout => break,
+            // EOF on stdin: OTP's `sys_get_key` returns <= 0 -> `erts_exit(0)`.
+            BreakKey::Eof => halt_from_break(0),
+            BreakKey::Byte(key) => key,
+        };
+        match key {
+            // a / q / * -> abort (halt the VM, exit 0).
+            b'a' | b'q' | b'*' => halt_from_break(0),
+            // Ctrl+D -> exit. OTP runs `do_break` with the terminal reset to
+            // its initial COOKED mode (`erts_do_break_handling` ->
+            // `tcsetattr(.., erl_sys_initial_tty_mode)`), so Ctrl+D is the
+            // canonical VEOF: `read` returns 0, `sys_get_key` returns <= 0,
+            // and `do_break` calls `erts_exit(0)`. DREAM reads the break in
+            // RAW mode (VMIN=1), so Ctrl+D arrives as the byte 0x04 rather
+            // than as EOF; we map it to the same exit so the user-visible
+            // behaviour matches (pressing Ctrl+D at the break prompt quits).
+            0x04 => halt_from_break(0),
+            // A -> abort with crash dump. A full dump is a follow-up; halt
+            // with a non-zero code so the abort-with-dump request is visible.
+            b'A' => {
+                write_all(b"Crash dump requested by user\r\n");
+                halt_from_break(1);
             }
-            Ok(_) => match byte[0] {
-                // a / q / * -> abort (halt the VM, exit 0).
-                b'a' | b'q' | b'*' => halt_from_break(0),
-                // Ctrl+D -> exit. OTP runs `do_break` with the terminal reset to
-                // its initial COOKED mode (`erts_do_break_handling` ->
-                // `tcsetattr(.., erl_sys_initial_tty_mode)`), so Ctrl+D is the
-                // canonical VEOF: `read` returns 0, `sys_get_key` returns <= 0,
-                // and `do_break` calls `erts_exit(0)`. DREAM reads the break in
-                // RAW mode (VMIN=1), so Ctrl+D arrives as the byte 0x04 rather
-                // than as EOF; we map it to the same exit so the user-visible
-                // behaviour matches (pressing Ctrl+D at the break prompt quits).
-                0x04 => halt_from_break(0),
-                // A -> abort with crash dump. A full dump is a follow-up; halt
-                // with a non-zero code so the abort-with-dump request is visible.
-                b'A' => {
-                    write_all(b"Crash dump requested by user\r\n");
-                    halt_from_break(1);
-                }
-                // c -> continue: return to the shell.
-                b'c' => break,
-                // m -> return to the shell with no output. A hidden key: OTP
-                // `do_break`'s `case 'm': return;` accepts it silently (it is not
-                // listed in the menu helpstring). Without this arm DREAM would
-                // reject `m` as "Invalid option", diverging from OTP.
-                b'm' => break,
-                // v -> emulator version. OTP `do_break` prints
-                // `Erlang (BEAM) emulator version <ERTS_VSN>\n` (EMULATOR="BEAM",
-                // ERLANG_VERSION = the ERTS version = `system_info(version)`) and
-                // `return;`s to the shell. We source the version from the same
-                // single point as `system_info(version)` so the two never drift.
-                b'v' => {
-                    write_all(
-                        format!(
-                            "Erlang (BEAM) emulator version {}\n",
-                            dreamvm_interp::pinned_erts_version()
-                        )
-                        .as_bytes(),
-                    );
-                    break;
-                }
-                // State-dump info keys. OTP `do_break` renders each from live VM
-                // state and `return;`s to the shell. DREAM cannot read the live
-                // tables on this SIGINT thread (ADR 0014), so it round-trips a
-                // `SubstrateQuery::BreakInfo` to the scheduler (see `break_info`)
-                // and writes the rendered dump, cooking `\n` -> `\r\n` for the
-                // raw tty. A `None` result (no scheduler up yet / it did not
-                // answer in the bound) falls back to reprinting the menu so the
-                // key is never silently swallowed.
-                // `o` (port info) is a hidden key like `m`: accepted by
-                // `do_break` (`case 'o': port_info(...); return;`) but not shown
-                // in the helpstring.
-                key @ (b'p' | b'i' | b'l' | b'd' | b'D' | b'k' | b'o') => {
-                    use dreamvm_sched::BreakInfoKind;
-                    let kind = match key {
-                        b'p' => BreakInfoKind::ProcInfo,
-                        b'i' => BreakInfoKind::SystemInfo,
-                        b'l' => BreakInfoKind::Loaded,
-                        b'd' => BreakInfoKind::Distribution,
-                        b'D' => BreakInfoKind::DbTables,
-                        b'o' => BreakInfoKind::PortInfo,
-                        _ => BreakInfoKind::ProcessKiller,
-                    };
-                    match break_info(kind) {
-                        Some(text) => {
-                            write_all(text.replace('\n', "\r\n").as_bytes());
-                            break;
-                        }
-                        None => {
-                            write_all(MENU);
-                        }
+            // c -> continue: return to the shell.
+            b'c' => break,
+            // m -> return to the shell with no output. A hidden key: OTP
+            // `do_break`'s `case 'm': return;` accepts it silently (it is not
+            // listed in the menu helpstring). Without this arm DREAM would
+            // reject `m` as "Invalid option", diverging from OTP.
+            b'm' => break,
+            // v -> emulator version. OTP `do_break` prints
+            // `Erlang (BEAM) emulator version <ERTS_VSN>\n` (EMULATOR="BEAM",
+            // ERLANG_VERSION = the ERTS version = `system_info(version)`) and
+            // `return;`s to the shell. We source the version from the same
+            // single point as `system_info(version)` so the two never drift.
+            b'v' => {
+                write_all(
+                    format!(
+                        "Erlang (BEAM) emulator version {}\n",
+                        dreamvm_interp::pinned_erts_version()
+                    )
+                    .as_bytes(),
+                );
+                break;
+            }
+            // k -> interactive process killer. OTP `do_break`'s `case 'k':
+            // process_killer(); return;` drives a per-process `(k)ill (n)ext
+            // (r)eturn:` navigation and returns to the shell. DREAM drives the
+            // same sub-loop here over the tty, routing each kill back to the
+            // scheduler (see `run_process_killer`), then returns to the shell.
+            b'k' => {
+                run_process_killer(&write_all, deadline);
+                break;
+            }
+            // State-dump info keys. OTP `do_break` renders each from live VM
+            // state and `return;`s to the shell. DREAM cannot read the live
+            // tables on this SIGINT thread (ADR 0014), so it round-trips a
+            // `SubstrateQuery::BreakInfo` to the scheduler (see `break_info`)
+            // and writes the rendered dump, cooking `\n` -> `\r\n` for the
+            // raw tty. A `None` result (no scheduler up yet / it did not
+            // answer in the bound) falls back to reprinting the menu so the
+            // key is never silently swallowed.
+            // `o` (port info) is a hidden key like `m`: accepted by
+            // `do_break` (`case 'o': port_info(...); return;`) but not shown
+            // in the helpstring.
+            key @ (b'p' | b'i' | b'l' | b'd' | b'D' | b'o') => {
+                use dreamvm_sched::BreakInfoKind;
+                let kind = match key {
+                    b'p' => BreakInfoKind::ProcInfo,
+                    b'i' => BreakInfoKind::SystemInfo,
+                    b'l' => BreakInfoKind::Loaded,
+                    b'd' => BreakInfoKind::Distribution,
+                    b'D' => BreakInfoKind::DbTables,
+                    // The outer pattern restricts `key` to the info keys above
+                    // plus `o` (port info).
+                    _ => BreakInfoKind::PortInfo,
+                };
+                match break_info(kind) {
+                    Some(text) => {
+                        write_all(text.replace('\n', "\r\n").as_bytes());
+                        break;
+                    }
+                    None => {
+                        write_all(MENU);
                     }
                 }
-                // newline: OTP loops without reprinting.
-                b'\n' | b'\r' => continue,
-                // Anything else: OTP reprints "Invalid option" + the menu.
-                other => {
-                    let msg = format!(
-                        "Invalid option '{}'. Please enter one of the following:\r\n",
-                        other as char
-                    );
-                    write_all(msg.as_bytes());
-                    write_all(MENU);
-                }
-            },
-            Err(rustix::io::Errno::AGAIN) | Err(rustix::io::Errno::INTR) => {
-                // Not yet readable (O_NONBLOCK) or interrupted: brief backoff,
-                // then retry. The deadline above bounds the total wait.
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                continue;
             }
-            Err(_) => {
-                // Hard read error: treat as continue rather than strand the VM.
-                break;
+            // newline: OTP loops without reprinting.
+            b'\n' | b'\r' => continue,
+            // Anything else: OTP reprints "Invalid option" + the menu.
+            other => {
+                let msg = format!(
+                    "Invalid option '{}'. Please enter one of the following:\r\n",
+                    other as char
+                );
+                write_all(msg.as_bytes());
+                write_all(MENU);
             }
         }
     }

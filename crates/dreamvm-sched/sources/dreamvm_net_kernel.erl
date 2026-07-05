@@ -88,6 +88,44 @@ handle_call({is_auth, _Node}, _From, State) ->
 %% `handle_call({connect, _, Node}, ...)` -> `setup/5`.
 handle_call({connect, _Type, Node}, _From, State) when is_atom(Node) ->
     {reply, dreamvm_dist:connect_node(Node), State};
+%% `net_kernel:get_net_ticktime()` (OTP `lib/kernel/src/net_kernel.erl:465`):
+%%
+%%   get_net_ticktime() -> ticktime_res(request(ticktime)).
+%%
+%% `request(ticktime)` is `gen_server:call(net_kernel, ticktime)`, so the call
+%% lands here.  OTP replies `T = State#state.tick#tick.time` -- the tick time in
+%% MILLISECONDS -- and `ticktime_res/1` divides by 1000 to yield SECONDS
+%% (`net_kernel.erl:681`).  This is load-bearing for `erl -remsh <dream-node>`:
+%% `user_drv:init_remote_shell/3` (`user_drv.erl:310`) does
+%% `erpc:call(RemoteNode, net_kernel, get_net_ticktime, [])` and feeds the
+%% result to `ticktime_res`; without a numeric reply here the remsh client
+%% crashes with `function_clause` in `net_kernel:ticktime_res/1`.  DREAM does
+%% not support changing the tick time, so the shim replies the OTP default
+%% (60000 ms -> 60 s); the `{ongoing_change_to, T}` variant never arises.
+%%
+%% OTP reference: `net_kernel.erl:1256` handle_call(ticktime, ...) -> T (ms).
+handle_call(ticktime, _From, State) ->
+    {reply, 60000, State};
+%% `net_kernel:get_state()` (OTP `lib/kernel/src/net_kernel.erl:1322`) reports
+%% the node's static/dynamic naming state as a map.  DREAM nodes are statically
+%% named (the dynamic-node-name path is not a target), so `started` /
+%% `name_type` are `static`; `name` is `node()` and `name_domain` follows the
+%% `-name` (longnames) vs `-sname` (shortnames) flag via the interp-intercepted
+%% `net_kernel:longnames/0` (which reads the init flags, not this gen_server, so
+%% there is no re-entrant call).  Mirrors the native net_kernel host's
+%% `get_state_map` so both boot paths answer `get_state` identically.
+%%
+%% OTP reference: `net_kernel.erl:1322` handle_call(get_state, ...).
+handle_call(get_state, _From, State) ->
+    NameDomain = case net_kernel:longnames() of
+                     true -> longnames;
+                     _ -> shortnames
+                 end,
+    Return = #{started => static,
+               name_type => static,
+               name => node(),
+               name_domain => NameDomain},
+    {reply, Return, State};
 handle_call(_Req, _From, State) ->
     {reply, {error, unsupported}, State}.
 

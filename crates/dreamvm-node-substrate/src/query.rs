@@ -79,11 +79,29 @@ pub enum BreakInfoKind {
     Distribution,
     /// `D` -- ETS tables (`break.c`/`erl_db.c::db_info`).
     DbTables,
-    /// `k` -- process killer listing (`break.c::process_killer`).
-    ProcessKiller,
     /// `o` -- port info (`break.c::port_info`). A hidden key: `do_break` accepts
     /// it but it is not shown in the menu helpstring.
     PortInfo,
+}
+
+/// One process in the interactive `k` (process killer) sub-loop.
+///
+/// OTP's `break.c::process_killer` walks the process table newest-first and, per
+/// process, prints its `print_process_info` block followed by the
+/// `(k)ill (n)ext (r)eturn:` prompt, then reads one key. DREAM cannot run that
+/// interactive loop on the scheduler thread (the keystrokes arrive on the
+/// SIGINT/break-handler thread, ADR 0014), so the scheduler hands the break
+/// handler the whole listing up front -- one entry per process, each carrying
+/// the resolved [`Pid`] (so a `k` keypress routes straight back to a
+/// [`SubstrateQuery::KillProcess`] without re-parsing the pid text) and the
+/// pre-rendered `print_process_info` block the handler prints before the prompt.
+#[derive(Debug, Clone)]
+pub struct ProcessKillEntry {
+    /// The process to kill if the operator presses `k` at this entry's prompt.
+    pub pid: Pid,
+    /// The pre-rendered `print_process_info` block (OTP `break.c` layout) shown
+    /// above the `(k)ill (n)ext (r)eturn:` prompt.
+    pub info: String,
 }
 
 /// An authoritative read request the host sends to the scheduler drain.
@@ -134,6 +152,34 @@ pub enum SubstrateQuery {
         kind: BreakInfoKind,
         /// The one-shot reply channel the scheduler fills with rendered text.
         reply: Sender<String>,
+    },
+
+    /// Snapshot the live process list for the interactive `k` killer sub-loop.
+    ///
+    /// The break handler issues this once when the operator presses `k`, then
+    /// drives the per-process `(k)ill (n)ext (r)eturn:` navigation itself over
+    /// the tty (it owns the keystroke stream, ADR 0014). The scheduler replies
+    /// with one [`ProcessKillEntry`] per live process, newest-first, matching
+    /// OTP `break.c::process_killer`'s descending walk. See
+    /// [`query_process_killer_list`].
+    ProcessKillerList {
+        /// The one-shot reply channel the scheduler fills with the listing.
+        reply: Sender<Vec<ProcessKillEntry>>,
+    },
+
+    /// Deliver a `kill` exit signal to `pid` (the `k` sub-loop's kill action).
+    ///
+    /// Mirrors OTP `break.c::process_killer`'s `k` case, which sends a `kill`
+    /// exit signal from the init process
+    /// (`erts_proc_sig_send_exit(.., am_kill, ..)`). `kill` is the untrappable
+    /// reason: the target dies with reason `killed` regardless of `trap_exit`.
+    /// The scheduler replies `true` if the target was alive (the signal was
+    /// delivered), `false` for an already-dead pid. See [`query_kill_process`].
+    KillProcess {
+        /// The process to kill.
+        pid: Pid,
+        /// The one-shot reply channel: `true` if the target was alive.
+        reply: Sender<bool>,
     },
 }
 
@@ -187,6 +233,40 @@ pub fn query_break_info(tx: &Sender<SubstrateQuery>, kind: BreakInfoKind) -> Opt
     // idle, so a healthy scheduler answers near-instantly. The bound only
     // guards a genuinely stuck scheduler.
     reply_rx.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+/// Issue a process-killer listing round-trip: send [`SubstrateQuery::ProcessKillerList`],
+/// block the calling (break-handler) thread on the one-shot reply.
+///
+/// Returns `None` if the query channel is gone or the scheduler does not answer
+/// within the bound -- the break handler then abandons the `k` sub-loop and
+/// returns to the shell rather than wedging on a dead/stuck scheduler. The bound
+/// matches [`query_break_info`]: the drive loop drains queries every <=10ms even
+/// at idle, so a healthy scheduler answers near-instantly.
+pub fn query_process_killer_list(tx: &Sender<SubstrateQuery>) -> Option<Vec<ProcessKillEntry>> {
+    use std::time::Duration;
+    let (reply, reply_rx) = channel::<Vec<ProcessKillEntry>>();
+    if tx.send(SubstrateQuery::ProcessKillerList { reply }).is_err() {
+        return None; // scheduler gone: nothing to list
+    }
+    reply_rx.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+/// Issue a kill round-trip: send [`SubstrateQuery::KillProcess`] for `pid`, block
+/// on the one-shot reply.
+///
+/// Returns `true` if the scheduler confirmed the target was alive and the `kill`
+/// signal was delivered, `false` for an already-dead pid or if the scheduler is
+/// gone / did not answer in the bound. The round-trip (rather than fire-and-
+/// forget) guarantees the kill is applied before the sub-loop advances to the
+/// next process, so a follow-up `is_process_alive` observes the death.
+pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: Pid) -> bool {
+    use std::time::Duration;
+    let (reply, reply_rx) = channel::<bool>();
+    if tx.send(SubstrateQuery::KillProcess { pid, reply }).is_err() {
+        return false; // scheduler gone: nothing killed
+    }
+    reply_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
 }
 
 pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<Pid> {

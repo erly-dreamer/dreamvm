@@ -166,9 +166,10 @@ impl SupervisedNetKernelHost {
     ///
     /// `node_name` is this node's name -- the reply to `nodename` / the `name`
     /// field of `get_state`. `net_ticktime` is the configured net tick time in
-    /// SECONDS (the reply to `ticktime` / `get_net_ticktime`; OTP's default is
-    /// 60). `longnames` records whether this node uses long names (the `get_state`
-    /// `name_domain` + the `longnames` reply).
+    /// SECONDS (OTP's default is 60); the `ticktime` gen_server reply scales it to
+    /// MILLISECONDS, since `net_kernel:get_net_ticktime/0` divides the reply by
+    /// 1000 (see `serve`). `longnames` records whether this node uses long names
+    /// (the `get_state` `name_domain` + the `longnames` reply).
     pub fn start(
         supervisor_pid: ErlPid,
         inbound: NetKernelHostInbound,
@@ -288,7 +289,8 @@ pub fn install_net_kernel_host(
 struct NetKernelConfig {
     /// This node's name (the `nodename` reply + the `get_state` `name`).
     node_name: Atom,
-    /// The configured net tick time in seconds (the `ticktime` reply).
+    /// The configured net tick time in seconds; the `ticktime` reply scales it
+    /// to milliseconds (see `serve`).
     net_ticktime: i32,
     /// Whether this node uses long names (the `get_state` `name_domain`).
     longnames: bool,
@@ -533,8 +535,8 @@ enum NetKernelRequest {
     /// `get_state` -> the `#{started, name_type, name, name_domain}` map
     /// (`net_kernel.erl:1322`).
     GetState,
-    /// `ticktime` / `get_net_ticktime` -> the net tick time in seconds
-    /// (`net_kernel.erl:1256`).
+    /// `ticktime` / `get_net_ticktime` -> the net tick time in milliseconds
+    /// (`net_kernel.erl:1256`; `get_net_ticktime/0` divides by 1000 for seconds).
     Ticktime,
     /// `longnames` -> the long/short-names boolean (`net_kernel.erl:1239`).
     Longnames,
@@ -615,8 +617,17 @@ fn serve(
     match req {
         // net_kernel.erl:1242 -- handle_call(nodename, ...) -> State#state.node.
         NetKernelRequest::Nodename => EtfTerm::Atom(config.node_name.clone()),
-        // net_kernel.erl:1256 -- handle_call(ticktime, ...) -> T (seconds).
-        NetKernelRequest::Ticktime => EtfTerm::Integer(config.net_ticktime),
+        // net_kernel.erl:1256 -- handle_call(ticktime, ...) -> T, where T is the
+        // tick time in MILLISECONDS (`State#state.tick#tick.time`). The public
+        // `get_net_ticktime/0` wrapper does `ticktime_res(request(ticktime))`,
+        // and `ticktime_res/1` divides by 1000 to yield SECONDS
+        // (`net_kernel.erl:681`). So the gen_server reply must be milliseconds:
+        // returning the config value (seconds) unscaled makes `get_net_ticktime`
+        // report 0, which crashes `erl -remsh`'s `user_drv:init_remote_shell/3`
+        // (it feeds the result to `net_kernel:set_net_ticktime/1`, whose
+        // `T > 0` guard then fails). Scale to ms here, matching the
+        // `dreamvm_net_kernel` shim's `ticktime` reply.
+        NetKernelRequest::Ticktime => EtfTerm::Integer(config.net_ticktime * 1000),
         // net_kernel.erl:1239 -- handle_call(longnames, ...) -> get(longnames).
         NetKernelRequest::Longnames => atom(if config.longnames { "true" } else { "false" }),
         // net_kernel.erl:1322 -- handle_call(get_state, ...) -> the state map.
