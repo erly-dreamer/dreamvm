@@ -420,9 +420,14 @@ pub fn read_existing_source_hashes(provenance_path: &Path) -> HashMap<String, St
 /// ## What it checks
 ///
 /// For each entry in `.provenance.toml [sources]`:
-/// 1. Locate the corresponding `.erl` file in `sources/`.
+/// 1. Locate the corresponding `.erl` (or `.S`) file in `sources/`.
 /// 2. Recompute its sha256.
 /// 3. Compare against the recorded hash.
+///
+/// Escript-generated stems (listed in `.escript-fixtures.toml`) have no
+/// `{stem}.erl`/`{stem}.S` in `sources/`; their recorded hash is the combined
+/// hash of the recipe directory's inputs, so they are compared against
+/// `escript_recipe_hash` instead -- mirroring `check-fixture-provenance`.
 ///
 /// Mismatches are reported as errors. Missing source files (e.g. a provenance
 /// entry for a fixture whose `.erl` was deleted) are also flagged.
@@ -449,10 +454,46 @@ pub fn cmd_verify_fixtures() -> Result<(), String> {
             ));
         }
 
+        // Escript-generated fixtures: stem -> recipe dir. These have no
+        // `{stem}.erl`/`{stem}.S` in `sources/`; their provenance hash is the
+        // combined hash of the recipe's inputs (see read_escript_fixtures).
+        // `gen-fixtures` records that hash in `[sources]` so the gate's
+        // every-.beam-has-an-entry check passes, so without this short-circuit
+        // `verify-fixtures` would falsely flag them as MISSING source. Mirrors
+        // the escript handling in `check-fixture-provenance`.
+        let escript_stems: HashMap<String, PathBuf> = match read_escript_fixtures(&loc.fixtures_dir)
+        {
+            Ok(pairs) => pairs.into_iter().collect(),
+            Err(e) => return Err(e),
+        };
+
         let mut stems: Vec<&str> = recorded.keys().map(String::as_str).collect();
         stems.sort();
 
         for stem in &stems {
+            // Escript-generated fixture: verify against the combined hash of its
+            // recipe inputs instead of a single `{stem}.erl`/`{stem}.S`.
+            if let Some(recipe_dir) = escript_stems.get(*stem) {
+                let actual = escript_recipe_hash(recipe_dir)?;
+                let expected = &recorded[*stem];
+                if &actual == expected {
+                    eprintln!(
+                        "verify-fixtures [{}]: ok  {stem} (escript recipe)",
+                        loc.label
+                    );
+                    ok_count += 1;
+                } else {
+                    mismatches.push(format!(
+                        "HASH MISMATCH [{}]: {stem} (escript recipe)\n  provenance: {expected}\n  actual:     {actual}\n  \
+                         (a recipe input in {} was edited without re-running the escript and \
+                         `cargo xtask refresh-fixture-provenance`)",
+                        loc.label,
+                        recipe_dir.display()
+                    ));
+                }
+                continue;
+            }
+
             // Resolve the source: prefer `.erl`, fall back to `.S` (hand-crafted
             // assembly fixtures that no current OTP compiler emits directly).
             // This mirrors `check-fixture-provenance`; without the `.S` fallback
