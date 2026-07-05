@@ -211,19 +211,24 @@ async fn register_node_error_aborts_listen_loud() {
         return;
     };
     let dir = unique_tmpdir("reg-err");
-    let port = PORT_BASE + 5;
     // register_node always errors -> listen must fail, not silently proceed.
-    let src = format!(
-        "-module(my_epmd).
+    //
+    // listen_port_please returns {ok, 0} (OS-assigned ephemeral port) instead
+    // of a fixed port: this test only verifies that register_node's error
+    // aborts the listen, so the actual bind port is irrelevant, and a fixed
+    // port can collide with another test that grabbed the same number out of
+    // the OS ephemeral range (32768-60999 on Linux includes 47815). Bind
+    // succeeds on whatever free port the OS hands out, then register_node
+    // errors and the listen aborts loud -- the contract under test.
+    let src = "-module(my_epmd).
 -export([start_link/0, listen_port_please/2, register_node/3, address_please/3, port_please/2]).
 start_link() -> ignore.
-listen_port_please(_Name, _Host) -> {{ok, {port}}}.
-register_node(_Name, _Port, _Family) -> {{error, already_registered}}.
-address_please(_Name, _Host, _Family) -> {{ok, {{127,0,0,1}}}}.
-port_please(_Name, _Ip) -> {{port, {port}, 6}}.
-"
-    );
-    let mut sched = scheduler_with_module(&dir, &erlc, "my_epmd", &src);
+listen_port_please(_Name, _Host) -> {ok, 0}.
+register_node(_Name, _Port, _Family) -> {error, already_registered}.
+address_please(_Name, _Host, _Family) -> {ok, {127,0,0,1}}.
+port_please(_Name, _Ip) -> {port, 0, 6}.
+";
+    let mut sched = scheduler_with_module(&dir, &erlc, "my_epmd", src);
     let mut n = node("c@127.0.0.1", &sched);
 
     let res = drive(&mut sched, n.listen(SocketAddr::from(([127, 0, 0, 1], 0)))).await;
