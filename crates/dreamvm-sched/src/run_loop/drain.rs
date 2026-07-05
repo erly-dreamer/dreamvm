@@ -1647,6 +1647,56 @@ impl Scheduler {
         }
     }
 
+    /// Evacuate this scheduler's runnable processes onto online schedulers when
+    /// it has gone OFFLINE (`schedulers_online` reduced below this scheduler's
+    /// id) -- the substrate half of `system_flag(schedulers_online, M)`.
+    ///
+    /// OTP's `erts_set_schedulers_online` suspends a surplus scheduler and
+    /// *evacuates* its run queue onto an online run queue so no process is
+    /// stranded on the inactive scheduler (`erl_process.c`, `evacuate_run_queue`
+    /// then `check_balance`). DREAM's run-queue entry is only a pid -- the
+    /// `Process` and `Task` records live in this scheduler's tables -- so a
+    /// coherent evacuation must *move the records*, which is exactly the
+    /// [`pack_and_route_migration`](Self::pack_and_route_migration) handoff the
+    /// steal / push paths already use. This reuses it: every runnable resident
+    /// process is packed and routed to an online scheduler, round-robin across
+    /// the online homes `0..online`, publishing the migration override so
+    /// subsequent sends find the moved process. A process that cannot migrate
+    /// (port owner or mid-trap -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue) is
+    /// re-enqueued locally by `pack_and_route_migration` and stays this
+    /// scheduler's responsibility; the caller keeps servicing that pinned
+    /// residue (see [`run_one_gated`](Scheduler::run_one_gated)) rather than
+    /// parking on top of it, so it is never stranded.
+    ///
+    /// `online` is the current online count (`>= 1`, always at least the
+    /// primary). Inert at `N == 1` / un-wired (no cross-scheduler outbox: a
+    /// process cannot be routed anywhere), where a scheduler is never offline.
+    /// Unlike the steal / push paths this is NOT gated on `steal_enabled`: an
+    /// offline scheduler must shed its work regardless of whether opportunistic
+    /// stealing is enabled for the run (serving disables steal but still honours
+    /// `schedulers_online`).
+    pub(crate) fn evacuate_offline_to_online(&mut self, online: usize) {
+        debug_assert!(online >= 1, "at least the primary is always online");
+        // Un-wired (N=1): no sibling to route to. A scheduler is never offline
+        // here, so this is defensive -- nothing to evacuate.
+        if self.table.cross_sched_home().is_none() {
+            return;
+        }
+        // Snapshot the runnable set BEFORE mutating (packing removes records).
+        let runnable = self.pool.runnable_pids();
+        // Round-robin the online homes `0..online`. This scheduler's own home is
+        // `id - 1 >= online` (it is offline), so a round-robin over `0..online`
+        // never targets self.
+        for (i, pid) in runnable.into_iter().enumerate() {
+            let dest_home = i % online;
+            // Publish the override (`true`): the pid moves off its pure-resolver
+            // home, so sends must follow it to `dest_home`. Pinned / ineligible
+            // processes are re-enqueued locally by this call (declined), so they
+            // remain runnable here for the caller to service.
+            self.pack_and_route_migration(DreamPid::new(pid), dest_home, true);
+        }
+    }
+
     /// Grant a migration request under the victim's `&mut` (multi-scheduler M1).
     ///
     /// Packs the process + task, publishes the override, and routes the handoff

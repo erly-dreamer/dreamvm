@@ -4412,7 +4412,12 @@ fn run_erl_shim_flags_scaled(
                         if stop_sib.load(Ordering::Relaxed) {
                             return;
                         }
-                        match sib.run_one() {
+                        // `run_one_gated` honours `schedulers_online`: when this
+                        // scheduler is offline (id > online count) it evacuates
+                        // its runnable work to the online schedulers and reports
+                        // Drained, so the bounded park below idles it -- it pulls
+                        // no work until the online count is raised again.
+                        match sib.run_one_gated() {
                             RunResult::Drained => {
                                 if stop_sib.load(Ordering::Relaxed) {
                                     return;
@@ -7668,7 +7673,11 @@ async fn drive_scheduler_until_signal(
                         if stop_sib.load(Ordering::Relaxed) {
                             return;
                         }
-                        match sib.run_one() {
+                        // `run_one_gated` honours `schedulers_online`: an offline
+                        // sibling (id > online count) evacuates its runnable work
+                        // to the online schedulers and reports Drained, so the
+                        // bounded park below idles it until the count is raised.
+                        match sib.run_one_gated() {
                             // Drained: no runnable work. Park briefly waiting for
                             // a cross-scheduler signal or a stop. The bounded park
                             // is the wakeup backstop (a missed poke costs one

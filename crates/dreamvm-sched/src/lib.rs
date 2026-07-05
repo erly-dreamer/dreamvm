@@ -1187,6 +1187,44 @@ impl Scheduler {
         self.id
     }
 
+    /// The current online-scheduler count (`erlang:system_info(schedulers_online)`),
+    /// the mutable cell `erlang:system_flag(schedulers_online, M)` writes.
+    ///
+    /// Boots equal to the fixed total (`schedulers_online == schedulers`); a
+    /// `system_flag(schedulers_online, M)` reduces or raises it within
+    /// `1..=schedulers`. The park-gate reads it each scheduler-thread loop trip
+    /// so a live change takes effect within one bounded park interval. Clamped
+    /// to `>= 1` (the primary is always online).
+    pub fn online_scheduler_count(&self) -> usize {
+        self.env
+            .vm_registries
+            .online_schedulers
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .max(1)
+    }
+
+    /// Whether this scheduler has any runnable process on its run queue.
+    ///
+    /// The public view of the pool's run-queue membership -- the "does this
+    /// scheduler still have work to pull" signal the offline park-gate reports
+    /// through `run_one_gated` (pinned residue that could not evacuate keeps it
+    /// `true` so that work is serviced rather than stranded).
+    pub fn has_runnable_work(&self) -> bool {
+        self.pool.has_runnable()
+    }
+
+    /// Whether THIS scheduler is currently online per `schedulers_online`.
+    ///
+    /// Schedulers `1..=schedulers_online` are online and pull work; a scheduler
+    /// whose id exceeds the online count is OFFLINE and parks instead of pulling
+    /// (the substrate half of `system_flag(schedulers_online, M)`). Read fresh
+    /// each loop trip, so raising the online count re-activates a parked
+    /// scheduler within one bounded park interval. The primary (`id == 1`) is
+    /// always online (`online >= 1`).
+    pub fn is_online(&self) -> bool {
+        (self.id.get() as usize) <= self.online_scheduler_count()
+    }
+
     /// Access the port table for opening ports.
     ///
     /// Callers that open ports (e.g. `erlang:open_port/2` BIF) receive a

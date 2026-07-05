@@ -360,6 +360,48 @@ impl Scheduler {
         dreamvm_bif_erlang::clear_current_vm();
     }
 
+    /// One scheduler-thread step that honours `erlang:system_flag(schedulers_online,
+    /// M)` -- the work-pull gate the daemon's sibling drive loops call in place of
+    /// [`run_one`](Self::run_one).
+    ///
+    /// When this scheduler is ONLINE (`id <= schedulers_online`) it is exactly
+    /// `run_one`: the online schedulers carry all the work. When it is OFFLINE
+    /// (`id > schedulers_online`, i.e. one of the surplus `N - M` schedulers a
+    /// reduced online count parks) it does NOT pull the next process. Instead it
+    /// [evacuates](Self::evacuate_offline_to_online) its runnable processes onto
+    /// the online schedulers so none are stranded, then:
+    ///
+    /// - if pinned residue remains runnable (a port owner / mid-trap process that
+    ///   could not migrate -- OTP's `ERTS_RUNQ_BOUND_FLAG` analogue), runs ONE
+    ///   slot to service it (never stranding it), returning that slot's result;
+    /// - otherwise returns [`RunResult::Drained`] so the caller parks on the
+    ///   existing bounded park -- the offline scheduler is now genuinely idle and
+    ///   pulls no work.
+    ///
+    /// The online count is read fresh here, so raising it via
+    /// `system_flag(schedulers_online, M)` re-activates a parked scheduler on its
+    /// next loop trip (within one bounded park interval). At `N == 1` the primary
+    /// is always online and this is exactly `run_one`.
+    pub fn run_one_gated(&mut self) -> RunResult {
+        let online = self.online_scheduler_count();
+        // Online: the fixed-total fast path -- identical to `run_one`.
+        if (self.id.get() as usize) <= online {
+            return self.run_one();
+        }
+        // Offline (surplus scheduler under a reduced online count): shed work to
+        // the online schedulers instead of pulling the next process.
+        self.evacuate_offline_to_online(online);
+        // Pinned residue that could not migrate must still be serviced -- run a
+        // slot for it rather than parking on top of stranded work. When nothing
+        // runnable remains, report Drained so the caller's bounded park engages
+        // and this thread goes genuinely idle.
+        if self.pool.has_runnable() {
+            self.run_one()
+        } else {
+            RunResult::Drained
+        }
+    }
+
     /// Picks the highest-priority runnable process, runs it for one
     /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
     /// if no runnable processes remain.

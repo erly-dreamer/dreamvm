@@ -1,0 +1,323 @@
+//! `schedulers_online` park-gate: the substrate half of `system_flag(
+//! schedulers_online, M)` (#170).
+//!
+//! #144/#180 landed the OBSERVABLE half: `system_flag(schedulers_online, M)`
+//! validates `1..=schedulers`, stores the online count, and `system_info`
+//! reflects it. That half is pure bookkeeping -- a reduced online count did NOT
+//! stop the surplus scheduler threads executing. This test pins the SUBSTRATE
+//! half: when the online count is reduced below a scheduler's id, that scheduler
+//! goes OFFLINE -- it stops pulling work (`run_one_gated` reports `Drained` so
+//! the caller parks) and EVACUATES its runnable processes onto the online
+//! schedulers so none are stranded. Raising the count re-activates it.
+//!
+//! OTP parity (`erl_process.c::erts_set_schedulers_online`): the surplus
+//! schedulers go inactive (suspended off the run queue, no process scheduling on
+//! them) and their run queue is evacuated onto an online run queue; the M online
+//! schedulers carry all the work; raising the online count resumes the suspended
+//! schedulers.
+//!
+//! # Determinism
+//!
+//! The assertions are over structural counters -- which table owns which pid,
+//! per-process reduction deltas, `has_runnable` -- driven single-threaded, so the
+//! conclusions are deterministic (no wall-clock timing). `run_one_gated` is the
+//! exact method the daemon's sibling drive loops call, so this exercises the real
+//! work-pull gate, not a mock.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+use dreamvm_sched::{EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
+use erly_symbols::Pid as ErlPid;
+
+/// A tight infinite CPU loop: `Label(1); Jump Label(1)`. Stays runnable across
+/// slots (yields on reduction-budget exhaustion, re-enqueues), so it is always
+/// migratable/runnable and its `reductions` advance every slot it runs.
+fn busy_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("busy_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::Jump { label: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+/// Spawn `count` CPU-bound loops on `sched`, returning their pids. They enter the
+/// run queue Runnable but are not driven here.
+fn spawn_busy_loops(sched: &mut Scheduler, count: usize) -> Vec<ErlPid> {
+    let mut pids = Vec::with_capacity(count);
+    for i in 0..count {
+        let (module, func) = busy_loop_module(sched.atom_table(), &format!("p{i}"));
+        let pid = sched.spawn(
+            module,
+            EntryPoint {
+                function: func,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        pids.push(pid);
+    }
+    pids
+}
+
+/// Build an N-scheduler set with an explicit placement directory (the shared
+/// PidGenerator mints pids across all N tables, so the pure `id % N` resolver
+/// would not reflect where we seed). Mirrors the `steal_on_idle` harness.
+fn build_set(
+    n: usize,
+) -> (
+    Vec<Scheduler>,
+    Arc<std::sync::Mutex<HashMap<ErlPid, usize>>>,
+) {
+    let placement: Arc<std::sync::Mutex<HashMap<ErlPid, usize>>> =
+        Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let placement_for_resolver = Arc::clone(&placement);
+    let primary = Scheduler::new(AtomTable::default(), BifTable::new());
+    let set = SchedulerSet::build_with_home_of(
+        primary,
+        n,
+        Arc::new(move |pid: &ErlPid| {
+            *placement_for_resolver
+                .lock()
+                .expect("placement poisoned")
+                .get(pid)
+                .unwrap_or(&0)
+        }),
+    );
+    (set.into_schedulers(), placement)
+}
+
+/// Set the mutable online count (what `system_flag(schedulers_online, M)`
+/// writes). All siblings share one `Arc<Environment>`, so a store on any one is
+/// visible to every scheduler's `is_online` / `run_one_gated`.
+fn set_online(sched: &Scheduler, m: usize) {
+    sched
+        .vm_registries()
+        .online_schedulers
+        .store(m, Ordering::Relaxed);
+}
+
+/// Locate every pid in `wanted` across all scheduler tables, returning
+/// `pid -> owner-index` and asserting no pid is duplicated across tables.
+fn owners_of(scheds: &[Scheduler], wanted: &HashSet<ErlPid>) -> HashMap<ErlPid, usize> {
+    let mut owner = HashMap::new();
+    for (k, sched) in scheds.iter().enumerate() {
+        for pid in sched.process_table().iter_pids() {
+            if wanted.contains(&pid) {
+                assert!(
+                    owner.insert(pid.clone(), k).is_none(),
+                    "pid {pid:?} appears in more than one table (migration duplicated it)"
+                );
+            }
+        }
+    }
+    owner
+}
+
+/// Core: reducing `schedulers_online` below a scheduler's id takes it OFFLINE --
+/// it pulls no work (reports `Drained`) and EVACUATES its runnable processes onto
+/// the online schedulers, which keep running them (no strand, no loss, no dup).
+#[test]
+fn offline_scheduler_evacuates_work_and_parks() {
+    const N: usize = 4;
+    const M: usize = 8; // busy loops seeded on the to-be-offline scheduler
+
+    let (mut scheds, placement) = build_set(N);
+    // Seed all M CPU loops on scheduler index 3 (id 4) -- the one we take offline.
+    let seeded = spawn_busy_loops(&mut scheds[3], M);
+    {
+        let mut map = placement.lock().expect("placement poisoned");
+        for p in &seeded {
+            map.insert(p.clone(), 3);
+        }
+    }
+    let seeded_set: HashSet<ErlPid> = seeded.iter().cloned().collect();
+
+    // Sanity: at full online (4) scheduler 3 owns all M and is runnable.
+    assert_eq!(scheds[3].online_scheduler_count(), N);
+    assert!(scheds[3].is_online(), "id 4 <= online 4 -> online");
+    assert!(scheds[3].has_runnable_work(), "seeded loops are runnable");
+
+    // Reduce online to 3: scheduler id 4 is now OFFLINE.
+    set_online(&scheds[3], 3);
+    assert!(!scheds[3].is_online(), "id 4 > online 3 -> offline");
+
+    // One gated step on the offline scheduler: it must NOT run a seeded loop --
+    // it evacuates them to the online schedulers (homes 0..3) and, with no pinned
+    // residue, reports Drained (the caller would park). The seeded loops must be
+    // GONE from its table, and none may have accrued reductions here.
+    let step = scheds[3].run_one_gated();
+    assert!(
+        matches!(step, RunResult::Drained),
+        "an offline scheduler with only migratable work evacuates + reports Drained, got {step:?}"
+    );
+    assert!(
+        !scheds[3].has_runnable_work(),
+        "the offline scheduler pulled no work: its run queue is empty after evacuation"
+    );
+    let still_on_3: Vec<_> = scheds[3]
+        .process_table()
+        .iter_pids()
+        .filter(|p| seeded_set.contains(p))
+        .collect();
+    assert!(
+        still_on_3.is_empty(),
+        "no seeded loop is stranded on the offline scheduler; found {still_on_3:?}"
+    );
+
+    // Drive the ONLINE schedulers (0,1,2): they drain the migration handoffs,
+    // install the migrants, and RUN them (reductions advance). Bounded passes.
+    for _ in 0..(M * 20) {
+        for online in scheds[..3].iter_mut() {
+            let _ = online.run_one();
+        }
+    }
+
+    // No loss / no dup: every seeded loop lives in exactly one online table.
+    let owner = owners_of(&scheds, &seeded_set);
+    assert_eq!(
+        owner.len(),
+        M,
+        "every seeded loop must live in exactly one table after evacuation"
+    );
+    for (pid, k) in &owner {
+        assert!(
+            *k < 3,
+            "seeded loop {pid:?} must live on an ONLINE scheduler (0..3), found on {k}"
+        );
+    }
+    // No strand: every migrant is making progress on its online scheduler.
+    for pid in &seeded {
+        let owner_k = owner[pid];
+        let reds = scheds[owner_k]
+            .process_table()
+            .get(pid)
+            .map(|p| p.reductions)
+            .unwrap_or(0);
+        assert!(
+            reds > 0,
+            "migrant {pid:?} on online scheduler {owner_k} must run (reductions advanced), got {reds}"
+        );
+    }
+}
+
+/// Raising `schedulers_online` back re-activates a parked scheduler: it resumes
+/// pulling and running work.
+#[test]
+fn raising_online_count_reactivates_scheduler() {
+    const N: usize = 4;
+    let (mut scheds, placement) = build_set(N);
+
+    // Take scheduler id 4 offline; with an empty queue a gated step is Drained.
+    set_online(&scheds[3], 3);
+    assert!(!scheds[3].is_online());
+    assert!(matches!(scheds[3].run_one_gated(), RunResult::Drained));
+
+    // Seed fresh work on the (still offline) scheduler and confirm a gated step
+    // does NOT run it (evacuation only; nothing online-resident yet to strand).
+    let fresh = spawn_busy_loops(&mut scheds[3], 2);
+    {
+        let mut map = placement.lock().expect("placement poisoned");
+        for p in &fresh {
+            map.insert(p.clone(), 3);
+        }
+    }
+    let _ = scheds[3].run_one_gated(); // offline: evacuates, does not run locally
+    for pid in &fresh {
+        let reds = scheds[3]
+            .process_table()
+            .get(pid)
+            .map(|p| p.reductions)
+            .unwrap_or(0);
+        assert_eq!(reds, 0, "offline scheduler must not run {pid:?} locally");
+    }
+
+    // Raise online back to 4: scheduler id 4 is online again. Seed and run.
+    set_online(&scheds[3], N);
+    assert!(scheds[3].is_online(), "id 4 <= online 4 -> online again");
+    let resumed = spawn_busy_loops(&mut scheds[3], 3);
+    for _ in 0..30 {
+        let _ = scheds[3].run_one_gated();
+    }
+    for pid in &resumed {
+        let reds = scheds[3]
+            .process_table()
+            .get(pid)
+            .map(|p| p.reductions)
+            .unwrap_or(0);
+        assert!(
+            reds > 0,
+            "a re-activated scheduler must run its work; {pid:?} has reductions {reds}"
+        );
+    }
+}
+
+/// Default (all schedulers online) is unchanged: `run_one_gated == run_one` for
+/// every scheduler, each runs its own work, and no migration override is written.
+#[test]
+fn all_online_default_runs_every_scheduler_with_no_migration() {
+    const N: usize = 4;
+    let (mut scheds, placement) = build_set(N);
+
+    // Online count is N by construction (`system_info(schedulers_online) == N`).
+    assert_eq!(scheds[0].online_scheduler_count(), N);
+
+    // Seed one busy loop per scheduler; each is on its own home.
+    let mut seeded_per: Vec<ErlPid> = Vec::with_capacity(N);
+    for (k, sched) in scheds.iter_mut().enumerate() {
+        let pid = spawn_busy_loops(sched, 1).pop().unwrap();
+        placement
+            .lock()
+            .expect("placement poisoned")
+            .insert(pid.clone(), k);
+        seeded_per.push(pid);
+    }
+
+    // Every scheduler is online: a gated step runs its local work.
+    for _ in 0..20 {
+        for sched in scheds.iter_mut() {
+            assert!(sched.is_online());
+            let _ = sched.run_one_gated();
+        }
+    }
+
+    // Each seeded loop stayed on its OWN home scheduler and ran there: at full
+    // online no scheduler is offline, so `run_one_gated` never evacuates -- it is
+    // exactly `run_one`. (The spawn-time residency publish is unrelated to the
+    // park-gate; what matters is no process was moved OFF its home by the gate.)
+    for (k, pid) in seeded_per.iter().enumerate() {
+        assert!(
+            scheds[k].process_table().iter_pids().any(|p| &p == pid),
+            "at full online, loop {pid:?} must stay on its home scheduler {k} (no evacuation)"
+        );
+        let reds = scheds[k]
+            .process_table()
+            .get(pid)
+            .map(|p| p.reductions)
+            .unwrap_or(0);
+        assert!(
+            reds > 0,
+            "at full online scheduler {k} runs its own loop {pid:?}, reductions {reds}"
+        );
+    }
+}

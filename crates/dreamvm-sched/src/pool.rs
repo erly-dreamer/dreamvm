@@ -335,6 +335,32 @@ impl<P: SchedulingPolicy> Pool<P> {
         self.tasks.len()
     }
 
+    /// Whether any task is currently runnable (on the run queue), release-safe.
+    ///
+    /// `in_queue` mirrors run-queue membership (the runnable subset of
+    /// `tasks`), so this is the cheap "does this scheduler still have work to
+    /// pull" check the `schedulers_online` park-gate reads: an offline
+    /// scheduler that has evacuated every migratable process reports `false`
+    /// and parks, while pinned residue that could not migrate keeps it `true`
+    /// so that work is serviced rather than stranded.
+    pub fn has_runnable(&self) -> bool {
+        !self.in_queue.is_empty()
+    }
+
+    /// Snapshot the pids currently on the run queue (runnable), release-safe.
+    ///
+    /// Filters the task map by `in_queue` membership, so it returns exactly the
+    /// runnable subset without popping the deque. Used by the offline-scheduler
+    /// evacuation to enumerate the processes to push toward online schedulers.
+    pub fn runnable_pids(&self) -> Vec<ErlPid> {
+        self.tasks
+            .values()
+            .map(|t| t.pid.inner())
+            .filter(|pid| self.in_queue.contains(&pool_key(pid)))
+            .cloned()
+            .collect()
+    }
+
     /// Whether a PID has a Task in this pool.
     ///
     /// Used by the spawn-intent polling in `Scheduler::run_one`: a PID
