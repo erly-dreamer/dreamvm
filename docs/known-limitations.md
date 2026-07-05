@@ -83,15 +83,16 @@ Backlog: "`re:` PCRE2 engine" in Stdlib BIFs.
 
 ## OTP modules
 
-**MISSING: `telemetry` event delivery.**
-`:telemetry.execute/3` calls are silently dropped. Phoenix request
-logging, Ecto query telemetry, and custom instrumentation handlers
-are never fired. Counters and dashboards fed by telemetry events
-will show zeroes.
-Workaround: instrument directly via `logger:info/2` or custom ETS
-counters until this lands. The underlying blocker is the
-`apply_fun` trap+resume substrate.
-Backlog: "telemetry is no-op" in the compat matrix summary.
+**WORKS: `telemetry` event delivery.**
+`:telemetry.attach/4` + `:telemetry.execute/3` dispatch into attached
+handlers; the `apply_fun` trap+resume substrate that blocked it has
+landed. Exercised by the committed `telemock` and `fleet` mix
+differentials (real `:telemetry` handler tables + `execute/3` into a
+stateful aggregator GenServer) and the Phoenix acceptance suite
+(`phoenix_features.rs` asserts the attach/execute/handler path fires a
+non-zero event count). Note: the `telemock`/`fleet` mix suites pull the
+`:telemetry` hex package and so need it in the local offline hex cache
+to run -- see the `mix test` entry under Packaging / tooling.
 
 **PARTIAL: `dets:foldl/3`, `dets:traverse/2`, `dets:select/*`, `dets:match/*`.**
 Core dets operations work: `open_file`, `close`, `insert`, `lookup`, `member`,
@@ -280,10 +281,11 @@ Backlog: "`:dbg`", "`:recon` / `:redbug`" in Observability.
 Call-count profiling via `:cprof` is wired and works. See
 `docs/profilers-guide.md` for usage.
 
-**PARTIAL: `:tprof`.**
-Time profiling via `:tprof` is partially implemented; some call paths
-produce results, others do not. See `docs/profilers-guide.md` for the
-known gaps.
+**WORKS: `:tprof`.**
+The OTP 26+ unified profiler works end-to-end across all three
+measurement types (`call_count`, `call_time`, `call_memory`); the
+per-MFA summary is differentially verified against C BEAM. See
+`docs/profilers-guide.md` for usage.
 
 **MISSING: `:fprof`, `:eprof`.**
 These profilers are not yet wired; they depend on an ERLY-OWNED
@@ -302,28 +304,28 @@ DREAM dumps. For OTP-compatible text dumps, see the diagnostic
 runbook (backlogged item).
 Backlog: "OTP-compatible text `erl_crash.dump`" in Observability.
 
-**STUBBED: `telemetry` handlers.**
-Registered but never fired. Phoenix metrics and request-logging
-counters are silent. This is listed under "OTP modules" above and
-here for completeness.
-
 ---
 
 ## Packaging / tooling
 
-**MISSING: `mix test` against DREAM.**
-Current probe (2026-06-17): `File.touch/1`, direct
-`mix compile.elixir`, and a fresh `mix compile` project are green. A
-fresh `mix test` project compiles the app and starts ExUnit, then test
-compilation fails at `doctest Sample` because module `Sample` is not
-loaded or found; ExUnit then reports `ExUnit.Server` shutdown. Some older
-expected blockers remain downstream: `apply_fun` trap+resume for ExUnit
-async tests and `telemetry` for instrumented test assertions.
-(`code:load_binary/3`, the `meck`-mocking blocker, has since landed --
-see the entry above.)
-Workaround: run unit tests in C BEAM; use DREAM for integration and
-acceptance workloads where the blockers don't apply.
-Backlog: "`mix test` against DREAM" in Migration documentation.
+**WORKS: `mix test` against DREAM.**
+`mix test` runs on DREAM and matches the OTP+Elixir oracle. The
+committed differential is `dream_elixir_mix_project_diff.rs`: the
+`otp_zoo` fixture -- a multi-module OTP-behaviour suite (GenServer with
+every callback, `Agent`, `Task`/`Task.Supervisor`, `Registry`,
+`Supervisor` restart, doctest, `assert_receive`/`setup`/`on_exit`) --
+compiles and runs `mix test` on DREAM with the SAME ExUnit summary line
+as the oracle. The earlier `doctest`/`ExUnit.Server` shutdown blockers
+and the `apply_fun` trap+resume gap for ExUnit async tests are closed.
+Residual (test-environment, not a DREAM gap): the harder
+`telemetry`-instrumented + `meck`-style code-swap fixtures (`telemock`,
+`fleet`) pull the `:telemetry` hex package, so they require it in the
+local offline hex cache to run (`mix deps.get` under `HEX_OFFLINE=1`);
+the DREAM-side divergences they pin -- stale code after a
+`:code.load_binary/3` swap, and an `is_process_alive/1` signal-order
+race -- are fixed and unit-covered (`dream_code_reload_diff`,
+`dreamvm-process` `observed_alive_is_false_for_a_queued_fatal_link_exit`).
+These fixtures are `#[ignore]` (heavy: `mix compile` + `mix test` twice).
 
 **MISSING: `mix release` embedded mode.**
 The `embedded` load mode flag (used by `mix release` to pre-load all

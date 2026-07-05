@@ -108,6 +108,33 @@ exercised by the rebar3/eunit path. A future consumer that needs GL routing
 through the explicit-device arity-2/3 forms would extend `classify_device`
 the same way -- noted, not a current gap.
 
+### GAP-R6b: `io:format/3` to a registered io_server name wrote to stdout [RESOLVED 2026-07-05]
+
+**Surfaced under `rebar3 ct` on a failing suite (#175a).** A failed CT case
+prints an extra `ct_error_notify` separator block (`ct_framework.erl:1004`
+`io:format(?def_gl, ...)` where `?def_gl` is the registered atom
+`ct_default_gl`). OTP suppresses it from stdout: rebar3's quiet worker
+(`rebar_prv_common_test:run_test_quiet/1`) does
+`file:open(".../ct.latest.log", [write])` + `group_leader(F, self())`, so
+`ct_util` inherits the file io_server as its GL, `ct_default_gl`'s parent GL
+is that file server, and the block lands in `ct.latest.log`. DREAM instead
+printed it to stdout because `io:format/3`'s `classify_device` sent any atom
+device that was not `standard_io`/`standard_error`/host-sentinel to
+`Device::Stdout` -- a registered io_server NAME (`ct_default_gl`) was never
+resolved via `whereis`. (Every OTHER framework-log line already reached
+`ct.latest.log`; only the atom-device `io:format(ct_default_gl, ...)` leaked.)
+
+Fix (`dreamvm-bif-erlang/src/io_format.rs`): `io:format/3` + `io:fwrite/3` now
+resolve a registered atom device (other than the `standard_io` GL alias and the
+`standard_error`/host fast-path atoms) via `whereis` and route it through the
+same function-form `format_to_io_pid` path as an explicit pid device -- OTP
+`io.erl` `request(Name) -> request(whereis(Name))`. `ct_default_gl` then relays
+the io_request to its parent (file) GL, so the block reaches `ct.latest.log`,
+not stdout. Regression:
+`dreamvm-bif-erlang/tests/process_bifs.rs::io_format_3_to_registered_io_server_forwards_io_request`.
+End-to-end: `rebar3 ct` on a two-case pass/fail suite now byte-matches OTP's
+stdout (separator block suppressed; block routed to `ct.latest.log`).
+
 ### `rebar3 new` UNBLOCKED 2026-06-15 (slot-3): spawn-port drain
 
 The "run queue drained while boot driver still alive" blocker (the previous

@@ -21,7 +21,7 @@ For general observability (logging, crash dumps, trace env vars), see
 
 | Profiler | Mix task | Status |
 | -------- | -------- | ------ |
-| `tprof` (OTP 26+) | `mix profile.tprof` | Partial |
+| `tprof` (OTP 26+) | `mix profile.tprof` | Works |
 | `cprof` | `mix profile.cprof` | Works |
 | `fprof` | `mix profile.fprof` | Blocked |
 | `eprof` | `mix profile.eprof` | Blocked |
@@ -63,7 +63,7 @@ profiling across rolling reloads.
 
 ---
 
-## tprof -- OTP 26+ combined profiler (Partial)
+## tprof -- OTP 26+ combined profiler (Works)
 
 `tprof` (introduced in OTP 26) is the unified profiler that can
 measure call counts, call time, and heap allocations in a single run.
@@ -77,32 +77,32 @@ auto-loads and runs through interp.
 
 - `erlang:trace_pattern/3` -- landed (Phase 8b).
 - `erlang:trace/3` -- landed (earlier; backs `mix profile.tprof`).
-- IP-tracer port (`erts_internal:trace_session_*` internal surface) --
-  not yet wired; DREAM uses an in-process tracer sink, not an
-  IP-tracer port.
+- Per-MFA `call_count` / `call_time` / `call_memory` accumulators --
+  landed. DREAM uses an in-process tracer sink (not an IP-tracer port),
+  which `tprof` drives via `trace_pattern([Type])` + `trace_info(Type)`;
+  the OTP module runs unmodified over it.
 
-**What works:** call-count mode (`type => call_count`). Example:
+**What works:** all three `tprof` measurement types end-to-end --
+`call_count`, `call_time`, and `call_memory`. Example:
 
     result = :tprof.profile(fn -> MyModule.work() end,
                             pattern: {MyModule, :_, :_},
                             type: :call_count)
     :tprof.format(:tprof.analyze(result))
 
-**What does not work yet:**
+`type: :call_time` and `type: :call_memory` work the same way; the
+default type is also supported, so `mix profile.tprof` runs without an
+explicit `type:` override.
 
-- `type => call_time` -- the `call_time` per-MFA accumulator is
-  stubbed. The `tracer` side of `erlang:trace/3` (IP-tracer port
-  wiring) is deferred (backlog: "IP-tracer port wiring; `call_time`
-  per-MFA accumulator (`:eprof` substrate)").
-- `type => heap` -- heap-allocation tracing is not implemented.
-- `mix profile.tprof` with the default `call_time` type will fail
-  with an undef or return empty results. Pass `type: :call_count`
-  explicitly until the `call_time` substrate lands.
-
-**Workaround for timing data:** use `cprof` for call counts plus
-wall-clock measurement via `:timer.tc/1,2,3`:
-
-    {usec, result} = :timer.tc(fn -> MyModule.work() end)
+**Verified against C BEAM.** The differential probe
+`crates/dreamvm/tests/tprof_differential_probe.rs`
+(`tprof_profile_all_types_match_otp`) loads the real OTP `tprof.beam`,
+profiles a heap-allocating recursion under all three types, and asserts
+DREAM's per-MFA summary matches the C BEAM oracle for each type. The
+per-MFA *entries and hit counts* are the deterministic differential;
+the `call_time` microseconds and `call_memory` words are DREAM-measured
+magnitudes (host-dependent, as on C BEAM), and their non-zero values are
+what let `tprof`'s `Words > 0` filter keep every allocating MFA.
 
 ---
 
@@ -240,12 +240,12 @@ backlog alongside the IP-tracer port work.
 For **call-count hot-path identification**, `cprof` works end-to-end.
 It is the go-to profiler for DREAM at v0.6.
 
-For **timing data**, wrap suspects with `:timer.tc/1,2,3`. Combine with
-`cprof` output to rank candidates before reaching for a flame graph.
+For **combined call-count / call-time / call-memory profiling**, the
+OTP 26+ `tprof` works end-to-end across all three measurement types --
+including the default type, so no `type:` override is needed.
 
-For **call-count plus limited OTP 26+ features**, `tprof` with
-`type: :call_count` works. Avoid the default `type: :call_time` until
-the `call_time` substrate lands.
+For **ad-hoc timing of a single call**, `:timer.tc/1,2,3` is still the
+lightest tool.
 
 For **production call tracing** (rate-limited, zero profiler overhead),
 use `DREAMVM_TRACE_DISPATCH` with a `grep` filter until `recon_trace`
