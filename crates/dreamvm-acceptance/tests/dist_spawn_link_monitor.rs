@@ -117,11 +117,67 @@ impl TargetNode {
     /// `dreamvm-node`'s `daemon_spawn_reply_monitor`: detach the acceptor,
     /// run the handshake on a task while the initiator dials, then fold the
     /// peer in via `register_inbound_peer`.
+    ///
+    /// # Load-flake hardening (#182)
+    ///
+    /// This is one of ~675 test binaries; a full-workspace `cargo test` runs it
+    /// on a CPU-starved, port/EPMD-contended box. The two-node bring-up -- an
+    /// ephemeral listen + `ALIVE2` EPMD register on the DREAM side, an EPMD
+    /// `port_please` resolve + TCP connect + dist handshake on the initiator side
+    /// -- can transiently fail *fast*: the shared private `epmd` (a single-thread
+    /// C process) may reset a `port_please` query, or a handshake read/write may
+    /// hit a connection reset while every scheduler is saturated. That surfaced
+    /// once in a 675-binary run as a ~0.04s fast-fail -- an `.expect()` on the
+    /// single-shot handshake (`accept must succeed` / `initiator handshake must
+    /// complete`), NOT a poll-loop timeout (the `await_*` loops below carry
+    /// multi-second budgets, so a real EXIT-delivery timeout would report seconds,
+    /// not 0.04s). It passes 3/3 isolated on a quiet box; the busy_dist / dist-pid
+    /// / alias changes all validated it green -- a boot-race, not a regression.
+    ///
+    /// So a transient transport `Err` on bring-up is retried with a *fresh* node
+    /// pair on a scaled-up backoff, NOT masked (same class the `mnesia_dist`
+    /// prober + iex/mix SIGTERM probes were de-flaked for): the handshake either
+    /// completes or the whole test still aborts loud after the budget. Nothing
+    /// about the EXIT-delivery assertion the caller makes is weakened -- only an
+    /// unreachable bring-up is retried, never a wrong result. Genuine invariant
+    /// violations (bad node name, missing acceptor) still panic on the first try.
     async fn accept_one_initiator(
         node_name: &str,
         peer_node: &str,
         epmd_addr: SocketAddr,
     ) -> (Self, DistConnection) {
+        // ~6 attempts over a scaled backoff (0.1s + 0.2s + ... = ~1.5s of retry
+        // headroom) absorbs a handshake reset under contention while still
+        // failing promptly when the bring-up is genuinely broken.
+        const MAX_ATTEMPTS: u32 = 6;
+        let mut last_err = String::new();
+        for attempt in 1..=MAX_ATTEMPTS {
+            match Self::try_accept_one_initiator(node_name, peer_node, epmd_addr).await {
+                Ok(pair) => return pair,
+                Err(e) => {
+                    last_err = e;
+                    if attempt < MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(100 * u64::from(attempt))).await;
+                    }
+                }
+            }
+        }
+        panic!(
+            "two-node bring-up ({peer_node} -> {node_name}) failed after {MAX_ATTEMPTS} \
+             attempts -- NOT a transient dial/handshake stall (that clears on retry), so a \
+             real listen / EPMD-register / handshake fault. last err: {last_err}"
+        );
+    }
+
+    /// One bring-up attempt. Returns `Err` (not a panic) on a transient transport
+    /// fault so [`accept_one_initiator`](Self::accept_one_initiator) can retry
+    /// with a fresh node pair; the failed `node` drops here, releasing its
+    /// ephemeral port and EPMD registration before the next attempt.
+    async fn try_accept_one_initiator(
+        node_name: &str,
+        peer_node: &str,
+        epmd_addr: SocketAddr,
+    ) -> Result<(Self, DistConnection), String> {
         let atoms = Arc::new(AtomTable::default());
         let proc_table = ProcessTable::new(Arc::clone(&atoms));
 
@@ -130,7 +186,7 @@ impl TargetNode {
             .with_visibility(true);
         node.listen("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .await
-            .expect("target node must listen + register with EPMD");
+            .map_err(|e| format!("listen / EPMD register failed: {e:?}"))?;
 
         let acceptor = node
             .detach_acceptor()
@@ -145,21 +201,38 @@ impl TargetNode {
                 epmd_address: epmd_addr,
                 ..ConnectOptions::default()
             };
-            connect(&id, &peer, COOKIE, &opts)
-                .await
-                .expect("initiator handshake must complete")
+            connect(&id, &peer, COOKIE, &opts).await
         });
 
-        let (acceptor, accept_result) = acceptor.accept().await;
+        // Bound the accept so a dial that never reaches the acceptor (an
+        // EPMD/TCP fault on the initiator side leaves no inbound connection)
+        // becomes a retryable `Err` rather than an indefinite hang. 15s is well
+        // clear of the 10s `handshake_timeout`, so a genuinely slow handshake
+        // still completes; only a true no-show trips this.
+        let (acceptor, accept_result) =
+            match tokio::time::timeout(Duration::from_secs(15), acceptor.accept()).await {
+                Ok(pair) => pair,
+                Err(_) => {
+                    conn_task.abort();
+                    return Err("acceptor timed out waiting for the initiator dial".to_string());
+                }
+            };
         node.reattach_acceptor(acceptor);
-        let (peer_name, peer_conn) = accept_result.expect("accept must succeed");
+
+        // A transient dial/handshake `Err` on either side is the retryable case;
+        // a task *panic* is a genuine invariant violation and still propagates.
+        let initiator_conn = match conn_task.await.expect("initiator task must not panic") {
+            Ok(conn) => conn,
+            Err(e) => return Err(format!("initiator dial / handshake failed: {e:?}")),
+        };
+        let (peer_name, peer_conn) =
+            accept_result.map_err(|e| format!("inbound accept / handshake failed: {e:?}"))?;
         node.register_inbound_peer(peer_name, peer_conn)
             .await
-            .expect("register_inbound_peer must succeed");
+            .map_err(|e| format!("register_inbound_peer failed: {e:?}"))?;
 
-        let initiator_conn = conn_task.await.expect("initiator task must not panic");
         let (dist_tx, dist_rx) = DistInbox::new();
-        (
+        Ok((
             Self {
                 node,
                 proc_table,
@@ -168,7 +241,7 @@ impl TargetNode {
                 dist_rx,
             },
             initiator_conn,
-        )
+        ))
     }
 
     /// Poll the dist pool until at least one inbound `DistEvent::SpawnRequest`
