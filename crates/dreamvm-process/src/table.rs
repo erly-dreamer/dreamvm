@@ -8995,6 +8995,177 @@ mod tests {
         );
     }
 
+    /// Alias reply-routing across migration (#161): a `gen_server:call` reply is an
+    /// alias-ref send (`Server ! {[alias|Ref], Reply}` -> the send TARGET is the
+    /// alias `Ref`). When the alias OWNER has migrated to a sibling, the reply must
+    /// resolve the owner pid and route to its CURRENT home (via the override-wrapped
+    /// `home_of` + the decoupled producer directory), NOT to the arming scheduler /
+    /// the owner's stale pure home. This is the seam the +S4 serving-saturation gate
+    /// found misrouting a `{[alias|Ref], ok}` reply onto the WRONG process.
+    ///
+    /// Shape modelled: the owner `P`'s CURRENT home resolves to a sibling (B), and
+    /// the reply is sent from the arming scheduler A (a DIFFERENT scheduler than P's
+    /// home). The reply must land in P's mailbox on B -- never on a decoy resident on
+    /// the arming scheduler A.
+    #[test]
+    fn alias_reply_to_migrated_owner_routes_to_current_home_not_arming_scheduler() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+        use dreamvm_term::Ref as DreamRef;
+
+        let atoms = Arc::new(AtomTable::default());
+        // A = the alias-arming / reply-sending scheduler (home 0).
+        // B = the owner's CURRENT home after migration (home 1).
+        // Siblings share ONE `PidGenerator` (as `new_sibling` wires in production),
+        // so pids are node-unique across the two tables -- a per-table generator
+        // would mint COLLIDING pids and make the decoy/owner the same identity.
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        // One node-global alias table across both siblings (as `new_sibling` wires
+        // it in production), so an alias armed by a process on B resolves from a send
+        // running on A.
+        sched_a.set_alias_registry(sched_b.alias_registry_handle());
+
+        // The owner P lives on B (it armed the alias, then was stolen to B). A decoy
+        // D lives on A (the arming/sender scheduler) -- the reply must NOT land on it.
+        let owner = sched_b.spawn(SpawnOpts::default());
+        let decoy = sched_a.spawn(SpawnOpts::default());
+
+        // Arm the alias: `alias_ref -> owner` in the shared node-global registry.
+        let alias_ref = make_ref(4242);
+        sched_a.insert_alias(alias_ref.clone(), owner.clone());
+
+        // Publish P's migration-stable producer at its CURRENT home (B, index 1).
+        let dir = Arc::new(InboxDirectory::new());
+        let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
+        dir.set(owner.clone(), 1, Arc::clone(&owner_producer));
+
+        // A's outbox homes the owner on B (index 1) and everything else on A -- the
+        // override-wrapped resolver's post-migration answer for the stolen owner.
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+        let owner_for_resolver = owner.clone();
+        sched_a.install_cross_sched_outbox(
+            0,
+            vec![a_tx, b_tx],
+            Box::new(
+                move |pid: &ErlPid| {
+                    if *pid == owner_for_resolver { 1 } else { 0 }
+                },
+            ),
+        );
+        sched_a.install_inbox_directory(Arc::clone(&dir));
+
+        // The reply: `deliver_send` with the alias REF as the target (the gen:reply
+        // shape). The payload is a distinctive int -- routing is target-driven, so
+        // the tuple `{[alias|Ref], ok}` shape is orthogonal to which process it
+        // reaches; the int makes the mailbox assertion crisp.
+        let reply = Term::from(4242i64);
+        let alias_term = Term::reference(DreamRef::new(alias_ref));
+        let out = sched_a
+            .deliver_send(&decoy, &alias_term, reply.clone(), true)
+            .expect("alias send is well-formed");
+        assert_eq!(
+            out,
+            Some(owner.clone()),
+            "the alias reply resolves the owner and is accepted (routed to B)"
+        );
+
+        // The reply was NOT delivered onto the arming scheduler's decoy.
+        assert_eq!(
+            sched_a.get(&decoy).expect("decoy on A").inbox.message_len(),
+            0,
+            "the reply must NOT land on a process resident on the arming scheduler"
+        );
+
+        // A Wake hint for the OWNER reached B (its current home), and the payload is
+        // staged in the owner's producer -- delivered on B's next ingest.
+        let queued = b_rx.drain();
+        assert_eq!(queued.len(), 1, "exactly one Wake hint reaches B");
+        match &queued[0] {
+            CrossSchedSignal::Wake { target } => {
+                assert_eq!(target.inner(), &owner, "the Wake names the alias owner")
+            }
+            other => panic!("expected a Wake hint for the owner, got {other:?}"),
+        }
+        sched_b.ingest(&owner);
+        assert_eq!(
+            sched_b.get(&owner).expect("owner").inbox.peek_all(),
+            vec![reply],
+            "the alias reply reaches the MIGRATED owner's mailbox on its current home"
+        );
+    }
+
+    /// Alias reply-routing, the residual "static home is HERE but the owner migrated
+    /// away" shape (#161): the migration-blind pure resolver homes the owner on the
+    /// SENDER's own scheduler (`home_of == our home`), so `home_is_local` is wrongly
+    /// TRUE -- yet the owner is absent here (stolen to a sibling). The alias reply
+    /// must reroute via the authoritative directory into the owner's migration-stable
+    /// producer, NOT direct-push-miss-and-drop (or land on a same-scheduler decoy).
+    /// This is the alias-layer analogue of
+    /// `migrated_away_pure_home_here_reroutes_via_directory_not_drop`.
+    #[test]
+    fn alias_reply_static_home_here_but_migrated_reroutes_via_directory() {
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_resources::cross_sched::Channel;
+        use dreamvm_term::Ref as DreamRef;
+
+        let atoms = Arc::new(AtomTable::default());
+        // Shared pid generator (see the sibling note in the test above): distinct
+        // node-unique pids for the owner and the decoy.
+        let mut sched_a = ProcessTable::new(Arc::clone(&atoms));
+        let mut sched_b = ProcessTable::with_arc_pid_gen(sched_a.arc_pid_gen(), atoms);
+        sched_a.set_alias_registry(sched_b.alias_registry_handle());
+
+        // The owner actually lives on B; a decoy lives on A (the sender).
+        let owner = sched_b.spawn(SpawnOpts::default());
+        let decoy = sched_a.spawn(SpawnOpts::default());
+
+        let alias_ref = make_ref(777);
+        sched_a.insert_alias(alias_ref.clone(), owner.clone());
+
+        let dir = Arc::new(InboxDirectory::new());
+        let owner_producer = sched_b.get(&owner).expect("owner on B").inbox.producer();
+        dir.set(owner.clone(), 1, Arc::clone(&owner_producer));
+
+        let (a_tx, _a_rx) = Channel::<CrossSchedSignal>::new();
+        let (b_tx, b_rx) = Channel::<CrossSchedSignal>::new();
+        // The migration-BLIND resolver homes EVERY pid to A (index 0): `home_is_local`
+        // is wrongly TRUE for the owner even though it migrated to B and is absent
+        // from A -- exactly the stale pure-home shape.
+        sched_a.install_cross_sched_outbox(0, vec![a_tx, b_tx], Box::new(|_pid: &ErlPid| 0));
+        sched_a.install_inbox_directory(Arc::clone(&dir));
+
+        let reply = Term::from(777i64);
+        let alias_term = Term::reference(DreamRef::new(alias_ref));
+        let out = sched_a
+            .deliver_send(&decoy, &alias_term, reply.clone(), true)
+            .expect("alias send is well-formed");
+        assert_eq!(
+            out,
+            Some(owner.clone()),
+            "the alias reply is accepted (rerouted via the directory, not dropped)"
+        );
+        assert_eq!(
+            sched_a.get(&decoy).expect("decoy on A").inbox.message_len(),
+            0,
+            "the reply must NOT land on a same-scheduler decoy"
+        );
+
+        // Wake reached B; ingest delivers the reply to the owner.
+        assert_eq!(
+            b_rx.drain().len(),
+            1,
+            "one Wake reaches the owner's real home"
+        );
+        sched_b.ingest(&owner);
+        assert_eq!(
+            sched_b.get(&owner).expect("owner").inbox.peek_all(),
+            vec![reply],
+            "the alias reply reaches the migrated owner (no drop, no misroute)"
+        );
+    }
+
     /// ADR 0022 point 4 (single visibility point), the B.3 dual-path FIFO hazard:
     /// a sender that reached the receiver CROSS-SCHEDULER (staged an un-ingested
     /// message into its producer) and then became CO-RESIDENT via migration must
