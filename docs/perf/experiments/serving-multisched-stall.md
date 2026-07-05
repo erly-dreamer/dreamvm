@@ -90,6 +90,80 @@
   modeled + real-thread candidate is now EXHAUSTED; serving-steal-off is fully
   substantiated. Flip stays BLOCKED (default-OFF); the live 1/36k race needs a
   full-daemon injection rig or acceptance, not another model. See "## HOP 9".**
+- **UPDATE (2026-07-05, HOP 11): the orphan is now REPRODUCED in the REAL +S4 daemon
+  and its full-state per-ref timeline CAPTURED (new instrument `dreamvm_resources::alias_trace`,
+  env-gated + zero-cost default, 5 hooks: stage/convert/consume/deactiv/down). Caught
+  5x deterministically. The snapshot OVERTURNS the HOPs 5-10 line: the reply is delivered,
+  routed correctly, and CONVERTS with the alias ACTIVE at a tail-consistent slot
+  (`slot == save_ptr`), then is consumed 8-20ms later by a HEAD-scan receive
+  (`save_ptr == 0`, the gen_server MAIN LOOP -> `handle_info`), NOT a parked gen:call
+  receive (which consumes in ~1us) -- the owner is RUNNING its main loop the whole time,
+  with NO monitor DOWN and the alias NEVER deactivated. So it is an ALIAS-LIFETIME miss,
+  NOT a lost wakeup / save_ptr skip: the migration/wakeup/save_ptr machinery is robust
+  (correctly, per 10 hops) but was the WRONG seam. Reoriented root cause: the gen:call
+  owner leaves its receive without deactivating the alias (OTP demonitors on success AND
+  timeout to prevent exactly this), so a promptly-delivered reply becomes a mailbox
+  message. Exact gen:call-exit mechanism is the one OPEN question -> next hop instruments
+  the interp receive-resume + success-path demonitor. Flip stays BLOCKED. See "## HOP 11".**
+- **UPDATE (2026-07-05, HOP 12): the interp receive-resume seam is now INSTRUMENTED
+  (`alias_trace` gains `rcv-park`/`rcv-scan`/`rcv-timeout`/`demon`/`unalias`/`resolve`/
+  `down-msg`/`consume-any`, env-gated + zero-cost) and the orphaned ref's full life story
+  captured 5x in the real +S4 daemon. The orphan is a LEAKED `{alias, demonitor}` alias:
+  the owner IS parked in a selective gen:call receive that PEEKS the reply (`rcv-scan
+  held=true`) but re-parks because it is awaiting a DIFFERENT ref, and the alias is NEVER
+  deactivated -- ALL FOUR OTP deactivation paths FALSIFIED with real data (no demonitor, no
+  receive-timeout, no DOWN-signal, no DOWN-message). This HARDENS HOP 11's alias-lifetime
+  diagnosis and REVISES its "not parked" detail (the owner cycles selective-receive + main
+  loop). `compare_refs` ignoring `creation` is EXONERATED as the cause (it is more lenient
+  than the `held` check, so a peeked held ref would still bytecode-match). The FIFTH abandon
+  path -- how a freshly-minted alias becomes stale -- is UNPINNED: the same owner completes
+  normal alias do_calls in the same run, so it is a rare per-ref migration/timing race, and
+  the owner resumes at a COHERENT but WRONG receive frame. NO fix guess-landed (the discipline
+  eleven hops earned); flip stays BLOCKED. HOP 13 = a gen.erl-frame + parked-caller resume-IP
+  instrument. See "## HOP 12".**
+- **UPDATE (2026-07-05, HOP 13): hypothesis (a) -- that the migration MOVE corrupts a
+  parked selective-receive caller's `resume_ip` / Y-register frame -- is FALSIFIED with a
+  deterministic executable artifact (`serving_resume_frame_snapshot.rs`). A REAL caller
+  parked in a selective `receive Ref -> Ref` (the awaited `Mref` bound in `Y(0)`, gated by a
+  real `IsEqExact(X0,Y0)` -- the discriminator HOP 8's match-ANY receiver lacked) is
+  snapshotted, migrated through the REAL machinery (`MigrateRequest` -> `grant_migration` ->
+  `pack_for_migration` + `pack_task` -> `Migrate` -> `install_migration`), and re-snapshotted:
+  the resume frame is BIT-IDENTICAL (`ip 3 / y_top 1 / y_len 1 / x_len 16 / call_frames [] /
+  Y0=Ref[3207]` before == after) AND on resume it matches the awaited `Mref` and EXITS with it
+  (the orphan symptom inverted); a teeth control proves the receive genuinely gates on `Y(0)`.
+  Root reason: the interp state (`ip`, `x_regs`, `y_stack`, `call_stack`) lives ON the `Task`,
+  every field an owned value (no raw pointers, `ReturnFrame` carries only offsets + shared
+  `Arc<DreamModule>`), `resume_ip` is persisted into `task.interp.ip` at park
+  (`run_loop/mod.rs` `WaitingForMessage` arm), and the `(Process, Task)` pair is packed +
+  installed together under one `&mut` -- so a verbatim `HashMap` remove/insert cannot corrupt
+  it. Combined with HOP 8 (320k real-thread migrations, concurrency robust), (a) is closed
+  from both angles: the MOVE is faithful AND its timing is robust. The HOP 12 evidence
+  (owner HOLDS the ref while running its main loop) fits hypothesis (b) far better: gen.erl's
+  ASYNC `send_request`/`check_response`, which mints the same `{alias, demonitor}` alias but
+  DECOUPLES the mint from the await. No RED, no fix, no flip -- flip stays BLOCKED. HOP 14 =
+  instrument which gen.erl API (`do_call` vs `send_request`) minted the leaked ref in the
+  daemon capture. See "## HOP 13".**
+- **UPDATE (2026-07-05, HOP 14): the mint API is CONFIRMED from real-daemon data --
+  `gen:do_call/4` (synchronous `gen_server:call`), NOT `send_request`. Hypothesis (b) is
+  FALSIFIED: a mint-site instrument (names the gen.erl caller of `erlang:monitor/3` via
+  `function_at_ip`) tagged EVERY one of 1210 alias mints across a +S4 gate run as
+  `mint_site=gen:do_call/4`; ZERO `do_send_request/3`. The true orphan is SINGULAR and rare
+  (exactly 1 per run: 406 alias replies matched healthily at `gen:do_call/4` + `demon` fired;
+  exactly 1 surfaced at `gen_server:loop/5` `handle_info` with 0 demons -- the `~1/36k`).
+  Its shape: `<Owner>` mints an alias in `do_call` CLAUSE B (finite-timeout, `[{alias,demonitor}]`),
+  but is then observed running CLAUSE A (`ip 388`, plain-monitor `{Mref,Reply}` receive) and its
+  `gen_server:loop/5` main loop (`ip 1476`) while HOLDING the leaked alias -- so the clause-B
+  `do_call` that minted it was ABANDONED without ever reaching its `demonitor(Mref,[flush])`
+  (no `demon` for the ref, ever). The reply converts (alias still active) and orphans to
+  `handle_info`. The task's premise (an async-collect deactivation gap) does NOT apply: there is
+  no `send_request`, and DREAM's `demonitor(_,[flush])` deactivates correctly on the 406 healthy
+  do_call collects. The abandon OPCODE is not yet pinned (smoking gun: `do_call` is seen
+  `consume`-ing a bare `atom` message 5us after mint -- a shape NO do_call receive clause can
+  match -- pointing at a mis-match / mis-removal in the mint->pre-park window, a NARROW seam
+  prior hops never exercised; the abandon is steal-ON-only, so it is NOT a plain app-level
+  exception). No fix, no flip -- guess-landing an alias-deactivation change without the pinned
+  abandon violates the 13-hop discipline. HOP 15 = pin how a finite-timeout `do_call` to a local
+  pid is abandoned without `demonitor` under steal-on. See "## HOP 14".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -1596,6 +1670,426 @@ scheduler-injection rig (a controlled `+S4` harness driving the exact migration 
 reply-arrival + nested-receive interleaving under deterministic injection) -- do NOT
 flip on an unreproduced race, and do NOT re-chase the nested-receive `save_ptr`
 (proven robust here, with teeth).
+
+## HOP 10 (2026-07-05): the alias-tag REF PATTERN-MATCH under migration is ROBUST -- the logically-primary "delivered-but-not-matched" mechanism, closed with teeth. Flip stays BLOCKED
+
+Ten hops in, the symptom (delivered + scannable + wakeup-fires but NOT consumed)
+logically implies a *pattern-match* failure -- and none of HOPs 1-9 tested whether the
+delivered `[alias|Ref]` reply tag term-equals (`=:=`) the parked receive pattern's
+`Ref` after migration/copy (loom G *assumed* the match). HOP 10 tested exactly that and
+it is ROBUST, traced in source: a `Ref` is a value type (`erly_symbols::Ref` =
+node+creation+id) deep-cloned faithfully by `copy_into` in both flip states; `=:=`
+routes `compare_refs` (creation-insensitive for local refs, matching OTP `CMP_NODES`);
+migration is a whole-`Process` MOVE so the mailbox rides along verbatim. Deliverables
+(`dreamvm-term/tests/ref_copy_repr.rs`, a `dreamvm-process` migration-MOVE test, and
+`dreamvm-interp/tests/ref_reply_match.rs` driving the real `receive {[alias|Ref],R}`
+against a ref that made the full cross-process copy round-trip -- `probe_alias_tag ->
+done`, byte-matching the OTP 29.0.1 oracle). Teeth: `probe_mismatch -> orphaned`, so the
+GREEN is not vacuous. This closed the last TERM-level candidate; the reframe to
+real-daemon reproduce-and-instrument (HOP 11+) followed. Do NOT re-chase ref-equality.
+
+## HOP 11 (2026-07-05): REPRODUCED in the REAL daemon + captured the full-state per-ref timeline -- the orphan is an ALIAS-LIFETIME miss, NOT a lost wakeup / save_ptr skip. The HOPs 5-10 line is FALSIFIED by real data. Flip stays BLOCKED
+
+HOPs 5-10 recommended a real full-daemon injection rig or acceptance. This hop did
+the thing every prior hop avoided: it INSTRUMENTED THE REAL +S4 Phoenix serving
+daemon to capture a per-ref alias-reply timeline, ran the live `serving_saturation_steal_on`
+gate REPEATEDLY, and caught the orphan **5 times, deterministically (1 per run)**.
+The captured snapshot -- the ordered (event, slot, save_ptr, mailbox_len, home,
+deactivation, DOWN) sequence at the actual failure -- is the one thing ten modeling
+hops could not produce, and it OVERTURNS the working root-cause.
+
+### The instrument (`dreamvm_resources::alias_trace`, env-gated, zero-cost default)
+
+A per-ref timeline map keyed on `erly_symbols::Ref`, gated on `DREAM_ALIAS_TRACE=<sink>`
+(read once into a relaxed atomic at daemon boot; every call site is
+`if alias_trace::enabled()` -- one relaxed load, predictable-not-taken, when off; the
+default binary that never sets the env var pays only the branch). Hooks at the real
+seams:
+- **stage** -- `ProcessTable::deliver_alias_msg_routed` (both arms: cross-scheduler
+  producer-stage with the wake-target home, and resident push with owner status);
+- **convert** -- the interp `Signal::AliasMsg` drain arm, recording the post-fold
+  `save_ptr` / slot / mailbox length and the driving scheduler;
+- **consume** -- `op_remove_message`, recognising the `{[alias|Ref], _}` gen:call
+  reply tag in X[0] and recording the matched `save_ptr`;
+- **deactiv** -- `ProcessTable::remove_alias` (the single deactivation chokepoint:
+  demonitor / unalias / DOWN auto-removal);
+- **down** -- the interp `Signal::Down` arm (a monitor DOWN drained for the ref).
+A consume whose latency from the first event exceeds `DREAM_ALIAS_TRACE_THRESHOLD_US`
+(default 3ms) DUMPS the full timeline. The sink is a plain Rust-opened file, immune to
+the HOP-3 `DREAM_LOG_FILE` / discard-sink capture divergence.
+
+### The captured orphan (5 deterministic reproductions, one representative)
+
+```
+==== ORPHAN alias reply #Ref<0.6788.0.0> : consumed 20500us after stage ====
+  [ 8441246us] stage    home=0            staged-producer   (owner absent here -- cross-sched)
+  [ 8441632us] convert  save_ptr=6 slot=6 mbox_len=7        (386us after stage; alias ACTIVE -> converted)
+  [ 8461746us] consume  save_ptr=0        mbox_len=1        (20114us after convert)
+```
+Every one of the five (gaps 8.5ms / 10.1ms / 11.2ms / 15.7ms / 20.1ms) shows the same
+shape, and it is decisive:
+
+1. **The reply is delivered, routed correctly, and CONVERTS with the alias ACTIVE**
+   (it converts, not drops) within 0.4-4ms. Delivery / routing / the receiver-side
+   convert are CORRECT -- re-confirming the routing-correct finding.
+2. **The convert is tail-consistent** (`slot == save_ptr`): the reply lands AT the
+   scan floor, immediately scannable. The HOP-5(b) save_ptr-behind-slot fold gap does
+   NOT occur live.
+3. **It is consumed 8-20ms later by a HEAD-scan receive** (`save_ptr == 0`, matched at
+   the head), i.e. the gen_server MAIN LOOP's catch-all (-> `handle_info`), **NOT** a
+   parked gen:call selective receive -- which would consume in ~1us AT `save_ptr == slot`
+   (proven by the 100+ non-orphan dumps in the same run, whose convert->consume gap is
+   1-2us). Between convert and consume the mailbox drains 7->1 and `save_ptr` resets
+   repeatedly: **the owner is actively RUNNING its main loop the whole time, not parked.**
+4. **NO monitor DOWN is drained for the ref**, and **the alias is NEVER deactivated**
+   (`remove_alias` never fires for it).
+
+### What this FALSIFIES (with real-daemon evidence)
+
+The entire HOPs 5-10 hypothesis line -- "a delivered reply is orphaned because the
+PARKED selective receive skips it under a migration-gated wakeup/save_ptr interleaving"
+-- is **FALSIFIED**: the receiver is demonstrably NOT parked (a parked receiver consumes
+in ~1us; the orphan owner runs its main loop for 8-20ms). There is no lost wakeup and
+no save_ptr skip. Every mechanism those hops proved robust (migration transit, producer
+stale-home wake, status-vs-wakeup TOCTOU, the 320k real-thread rig, nested-receive
+save_ptr, the tail theorem) is robust -- they were testing the WRONG seam. The bug was
+never in the migration/reply/wake machinery.
+
+### What this POINTS TO (the reoriented root cause)
+
+An **alias-LIFETIME divergence**, i.e. HOP 3's candidate (b) class, but a form HOP 4's
+receiver-side convert-or-drop did NOT close. OTP `gen:call` mints `{alias, demonitor}`
+and calls `erlang:demonitor(Mref, [flush])` on BOTH its success and timeout paths
+(`stdlib/src/gen.erl` do_call, line 257: "Using alias to prevent responses after
+'noconnection' and timeouts"), which deactivates the alias -- so any reply arriving
+after the caller leaves gen:call is DROPPED at the receiver-side alias check. In the
+DREAM orphan the alias is still active when the promptly-delivered reply converts (so it
+becomes a mailbox message) AND is never deactivated (no demonitor, no DOWN), so the reply
+surfaces in the main loop's `handle_info`. The owner is not consuming its own reply at
+the gen:call receive, yet its alias-deactivation never runs.
+
+### The precise OPEN question (next hop = interp receive-resume instrumentation)
+
+The captured events (stage/convert/consume/deactiv/down) leave one contradiction the
+5-event instrument cannot resolve: the owner runs its MAIN LOOP (so gen:call must have
+returned), yet none of gen:call's three exits fired -- no reply-success demonitor, no
+timeout demonitor, no DOWN. The next hop must instrument the INTERP receive-resume seam
+(the parked gen:call `loop_rec` IP + `save_ptr` transitions + the wakeup that resumes it)
+and the gen:call success-path `demonitor`, correlated by ref, to pin WHY the owner leaves
+its gen:call receive without consuming the active, tail-consistent reply and without
+deactivating the alias. Only then is the OTP-faithful fix (the receive-side alias
+once-deactivation / the gen:call-exit deactivation ordering) determined -- an alias-model
+change on the hot message path, ADR-level, NOT to be guess-landed on the serving path
+(the v0.6 non-serving path must not regress; HOP 3 already escalated this class).
+
+### Validation
+
+- Instrument built into the release binary; `serving_saturation_steal_on` gate run 5x
+  with `DREAM_SERVING_STEAL=on` + `DREAM_ALIAS_TRACE`: the gate FAILS all 5 (misroute
+  reproduced, 3673-4754 cross-scheduler migrations each), and the instrument captures
+  exactly ONE large-convert->consume-gap orphan per run (the true #168) plus slow-ingest
+  noise (large stage->convert, ~1us convert->consume -- the owner simply not scheduled
+  for a few ms; NOT orphans).
+- `cargo test -p dreamvm-interp -p dreamvm-process -p dreamvm-sched -p dreamvm-resources`:
+  **0 FAILED** (~1539 passed), incl. every prior HOP guard. `cargo clippy -D warnings`
+  clean on the three touched runtime crates (`--all-targets`); `cargo xtask check-layers`:
+  ok. The instrument is zero-cost in the default build (env-gated, single relaxed load).
+
+### Posture: 11 hops in, the flip stays BLOCKED -- but the search is REORIENTED with hard data
+
+`serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored. No fix
+landed (the exact mechanism needs the interp receive-resume hop; an architectural
+alias-model change is not guess-landed on the hot path). The decisive deliverable is the
+committed instrument (`dreamvm_resources::alias_trace` + the 5 hooks) and the captured
+real-daemon timeline, which -- for the first time in eleven hops -- shows the orphan is an
+alias-lifetime miss on a NOT-parked owner, closing the door on the migration/wakeup/save_ptr
+line and opening the interp gen:call-exit / alias-deactivation door. Do NOT re-chase the
+scheduler/wakeup seam (proven robust AND now shown to be the wrong seam by live capture);
+the next hop instruments the interp gen:call receive-resume + success-path demonitor.
+
+## HOP 12 (2026-07-05): the interp receive-resume seam is instrumented -- the orphan is a LEAKED `{alias, demonitor}` alias; all four OTP deactivation paths FALSIFIED with real data; HOP 11's "not parked" REVISED. Flip stays BLOCKED (no guess-landed fix)
+
+HOP 11 left one open contradiction: the owner's gen:call had returned (main-loop consume)
+yet none of gen:call's exits fired (no success/timeout demonitor, no DOWN). This hop built
+the interp receive-resume instrumentation HOP 11 called for and ran the real +S4 serving
+gate five times, capturing the orphaned ref's FULL life story. The contradiction is
+resolved into a precise, evidence-backed picture -- and it REVISES HOP 11.
+
+### The instrument (added to `dreamvm_resources::alias_trace`, env-gated, zero-cost default)
+
+Standalone, PRUNING-IMMUNE lines (survive the consume-prune that hides
+`record_deactivate`/`record_down`), all keyed on the ref so a leaked alias is
+reconstructable across the whole run:
+- **`rcv-park` / `rcv-parkT`** (interp `op_wait` / `op_wait_timeout`): a process parks in
+  (infinity / timed) `receive` while holding gen:call aliases -- names the pid, resume IP,
+  and every held ref.
+- **`rcv-scan`** (interp `op_loop_rec`): an alias-holder PEEKS an alias-reply tuple --
+  the scan floor (`save_ptr`) and whether the peeked ref is one it holds (`held`).
+- **`rcv-timeout`** (interp `op_timeout`): a receive-after fires while holding aliases.
+- **`demon`** (`demonitor_impl`) / **`unalias`** (`unalias/1`): the gen:call-exit
+  deactivations, with `mon_active` + `alias_in_table` (was the alias still registered?).
+- **`resolve`** (`ProcessTable` alias send): every routing of a reply to an alias.
+- **`down-msg`** / **`consume-any`** (interp `op_remove_message`): an alias-holder consumes
+  a `{'DOWN',Ref,...}` for a held alias, resp. ANY message it matches out (with shape).
+
+### The captured orphan (representative, five deterministic reproductions)
+
+Owner `<0.226.0>`, orphaned alias `#Ref<0.3207.0.0>` (alias 3207 minted just before):
+```
+consume-any 3207 save_ptr=7 consumed=non-alias-msg   (owner matches OTHER msgs, holds 3207)
+rcv-park    3207 ip=388                                (parked in a SELECTIVE gen:call receive)
+resolve     3207 -> owner=<0.226.0>                    (the 3207 reply routes to the owner)
+rcv-scan    3207 save_ptr=7 held=true                  (loop_rec PEEKS the 3207 reply...)
+rcv-park    3207 ip=388                                (...and RE-PARKS: the receive did NOT match it)
+consume-any 3207 save_ptr=8 consumed=non-alias-msg     (the ip-388 receive matches a DIFFERENT msg)
+demon       3235 alias_in_table=false                  (a DIFFERENT ref's gen:call demonitors)
+consume-any 3207 save_ptr=0 consumed=alias-reply=3207  (the 3207 reply finally consumed at HEAD == main loop)
+... 651x rcv-parkT 3207 ip=1476                         (3207 stays HELD forever -- LEAKED)
+```
+
+### What this proves (real-daemon evidence, all four OTP deactivation paths falsified)
+
+1. **The reply is routed correctly and converts with the alias ACTIVE, tail-consistent**
+   (`slot == save_ptr`) -- re-confirming routing/convert are correct.
+2. **The owner IS parked in a selective gen:call receive (`ip 388`) and PEEKS the reply**
+   (`rcv-scan held=true`), then RE-PARKS without matching it. This REVISES HOP 11's "the
+   owner is not parked / runs its main loop": the owner CYCLES between a selective gen:call
+   receive (awaiting a DIFFERENT ref) and its main loop; the orphaned reply is peeked by the
+   selective receive but rejected because that receive is not awaiting THAT ref.
+3. **The rejection is NOT a ref-equality bug.** `compare_refs` (the bytecode `is_eq_exact`
+   for refs, `dreamvm-term::term.rs`) compares node + ids and IGNORES `creation` -- strictly
+   MORE lenient than `erly_symbols::Ref` Eq (which `held=true` uses). So `held=true` implies
+   the bytecode WOULD match if the pattern's bound `Mref` were 3207. The receive re-parks, so
+   its bound `Mref` is NOT 3207 -> the current receive is not gen:call-3207's. Alias 3207 is
+   STALE. (Latent aside: `compare_refs` ignoring `creation` is a cross-node ref-equality
+   footgun -- harmless single-node where `creation == 0`, worth a dist-mode follow-up.)
+4. **Alias 3207 is LEAKED.** It is held in `alias_monitors_out` for the rest of the run
+   (651 subsequent parks) and NEVER deactivated. Every OTP deactivation path is FALSIFIED
+   for the orphaned ref with real data: no `demon` (success/timeout demonitor), no
+   `rcv-timeout`, no `down` (DOWN signal), no `down-msg` (DOWN consumed as a message). The
+   `{alias, demonitor}` alias its gen:call minted was abandoned without deactivation.
+
+So HOP 11's alias-lifetime DIAGNOSIS holds and is now hardened: the orphan is a leaked
+`{alias, demonitor}` alias whose reply, converting against the still-active registry entry,
+surfaces in the gen_server main loop's catch-all -> the documented
+`received unexpected message in handle_info` misroute.
+
+### The precise OPEN question (unpinned -- so NO fix guess-landed)
+
+WHY does a freshly-minted gen:call `{alias, demonitor}` alias become stale -- i.e., by what
+interp control-flow does the owner leave the reply-await for that ref without any of the four
+deactivations firing? The four candidate exits are all falsified, so the abandon path is a
+FIFTH one not yet named. Two hard constraints on it, from the capture:
+- **It is RARE and per-ref, not systematic.** The SAME owner (`<0.226.0>`) completes a normal
+  alias do_call in the same run (`demon 1952 alias_in_table=true` -- matched + demonitored
+  while active) yet LEAKS two other aliases (`3207` + one more). So `do_call` works; the leak
+  is a timing/migration-gated race on specific refs, matching the ~1/run, steal-on-only
+  reproduction.
+- **The abandon lands the owner at a COHERENT but WRONG receive** (`ip 388`, which then
+  matches other messages and completes other gen:calls) -- not garbage. So the parked
+  do_call-3207 caller appears to RESUME into a different receive frame than the one awaiting
+  3207, abandoning that await while the alias stays registered.
+Two leads to separate next: (a) a MIGRATION-RESUME corruption -- a do_call caller parked in
+its reply-await is stolen and resumes at the wrong `resume_ip` / receive frame (the
+scheduler/migration seam HOPs 5-8 declared robust, but never with a parked-do_call-caller
+resume-IP instrument); (b) gen.erl's ASYNCHRONOUS request API (`send_request` +
+`check_response`, `gen.erl:300-490`), which mints the same `{alias, demonitor}` alias but
+DECOUPLES the await from the mint. HOP 13 = a gen.erl-frame + parked-caller resume-IP
+instrument (which API minted the leaked ref, and where its await resumed after any migration).
+Only then is the OTP-faithful deactivation hook determined -- an alias-model / resume-frame
+change on the hot path, NOT guess-landed (the v0.6 non-serving path must not regress; HOP 3
+escalated this class).
+
+### Validation + posture
+
+- Instrument built into the release binary; `serving_saturation_steal_on` gate run 5x with
+  `DREAM_SERVING_STEAL=on` + `DREAM_ALIAS_TRACE`: FAILS all 5 (misroute reproduced, ~4400
+  cross-scheduler migrations/run), the true orphan (large convert->consume gap) captured
+  every run with the full leaked-alias timeline above.
+- `cargo test -p dreamvm-interp -p dreamvm-process -p dreamvm-resources`: **0 FAILED**
+  (~490 passed) incl. every prior HOP guard; `cargo clippy` clean on the touched runtime
+  crates; the instrument is env-gated (one relaxed load when off), same discipline as HOP 11.
+- `serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored. **No fix
+  landed and the flip is NOT flipped** -- the exact abandon path is unpinned, and landing an
+  alias-deactivation hook without it would be a guess (the discipline eleven hops earned).
+  HOP 13 = the gen.erl-frame / send_request-vs-do_call instrument to name the fifth exit.
+
+## HOP 13 (2026-07-05): the migration MOVE preserves a REAL parked selective-receive caller's resume frame BIT-IDENTICALLY -- hypothesis (a) FALSIFIED with a deterministic artifact, the lead sharpens to gen.erl's async API. Flip stays BLOCKED
+
+HOP 12 named two leads for the FIFTH abandon path: (a) a MIGRATION-RESUME corruption --
+a `do_call` caller parked in its reply-await is stolen and resumes at the wrong
+`resume_ip` / receive frame (the seam HOP 8's synthetic receiver never exercised with a
+REAL parked selective-receive caller); (b) gen.erl's async `send_request`/`check_response`.
+This hop built the deterministic artifact for (a) -- the untested seam -- and it comes back
+GREEN: the migration MOVE is faithful. So (a) is closed and the lead sharpens to (b).
+
+### The artifact (`crates/dreamvm-sched/tests/serving_resume_frame_snapshot.rs`)
+
+A REAL interp caller parked in a genuine SELECTIVE receive, `await(Ref) -> receive Ref -> Ref
+end`, built from real `Allocate` / `LoopRec` / `IsEqExact(X0, Y0)` / `LoopRecEnd` / `Wait`
+opcodes so the match GATES on `Ref =:= Y(0)` -- the reference-in-a-Y-register discriminator
+HOP 8's match-ANY `receive Msg -> ok` lacked. It is driven through real `Scheduler`s (steal
+ON, `build_with_home_of`) and migrated by the REAL machinery (`MigrateRequest` ->
+`grant_migration` -> `pack_for_migration` + `pack_task` -> route `Migrate` ->
+`install_migration`). Two oracles bracket the migration:
+
+1. **Raw frame snapshot** (new `#[doc(hidden)] Scheduler::debug_resume_frame` +
+   `ResumeFrameSnapshot`): the continuation IP, the Y-frame shape (`y_top` / `y_len`), the
+   X-file length, the call-stack `(return_ip, caller_y_top)` shape, and the `Y(0)` reference
+   are snapshotted on the victim just before the steal and on the thief just after the install,
+   and asserted byte-identical.
+2. **Behavioural resume** (the orphan symptom itself): the reply for THAT ref is delivered
+   post-migration and the thief driven to quiescence -- a faithful resume matches the awaited
+   `Mref` and EXITS with it; a corrupted frame would await a different ref and strand the reply.
+
+### The result: BIT-IDENTICAL across the move, resumes + matches (both oracles GREEN)
+
+```
+before (victim): ip=3 y_top=1 y_len=1 x_len=16 call_frames=[] Y0=Ref[3207]
+after  (thief) : ip=3 y_top=1 y_len=1 x_len=16 call_frames=[] Y0=Ref[3207]   (== before)
+resume         : delivered Ref[3207] -> receive matches -> process EXITS with Ref[3207]
+```
+
+The teeth control (`migrated_awaiter_does_not_match_a_different_ref_proving_the_gate`)
+migrates a second awaiter, delivers a DIFFERENT ref, and asserts it does NOT match (the
+awaiter stays parked with the reply stranded -- the exact orphan shape) and STILL holds the
+original awaited ref in `Y(0)`; then the correct ref is delivered and matches. So the GREEN
+headline is not vacuous: the receive genuinely gates on the `Y(0)` reference across the move.
+
+### Why this is faithful by construction (the structural reason the artifact confirms)
+
+The interp execution state -- `ip`, `x_regs`, `y_stack`, `y_top`, `call_stack`,
+`catch_stack` -- lives ON the `Task` (`dreamvm-sched::task::Task::interp: ProcessImpl`),
+NOT on the layer-6 `Process` (which holds mailbox / links / monitors / `save_ptr`). Every
+interp field is an OWNED value: `ip`/`y_top` are `usize`, `y_stack`/`x_regs` are `Vec<Term>`,
+and `ReturnFrame` carries only a `return_ip` offset + an `Option<Arc<DreamModule>>` (shared
+immutable code) + a `caller_y_top` -- no raw pointers, no scheduler-local index. `resume_ip`
+is persisted into `task.interp.ip` at park (`run_loop/mod.rs`, the `WaitingForMessage` /
+`WaitingForTimeout` arms). The victim's `pack_and_route_migration` packs the `Process`
+(`pack_for_migration`) AND the `Task` (`pack_task`) together under ONE `&mut`, with no interp
+run between, and the thief's `install_migration` seats both under its `&mut`. A verbatim
+`HashMap` remove -> move -> insert of an owned `Task` cannot corrupt the moved value -- so
+the resume frame is preserved by construction, and the artifact is the executable proof.
+
+### What this closes, and where the lead goes
+
+Combined with HOP 8 (320k real-thread migrations with fault injection, the concurrent
+migrate/reply/wake timing ROBUST), hypothesis (a) is now closed from BOTH angles: the MOVE
+is faithful (HOP 13, deterministic) AND its concurrent timing is robust (HOP 8). The HOP 12
+capture -- the owner HOLDS the leaked alias `3207` while RUNNING its main loop (`ip 388`,
+matching OTHER messages) and only collects the reply much later at `save_ptr=0` -- fits
+hypothesis (b) far better than a migrated-and-corrupted parked `do_call` caller: it is the
+signature of gen.erl's ASYNCHRONOUS request API (`send_request` mints the `{alias,
+demonitor}` alias but DECOUPLES the await from the mint; `check_response`/`receive_response`
+collect later), where a reply that arrives before the collect sits in the mailbox. HOP 14 =
+the gen.erl-frame instrument that names which API (`do_call` vs `send_request`) minted the
+leaked ref in the daemon capture -- the fifth exit, now the only live lead.
+
+### Validation + posture
+
+- `serving_resume_frame_snapshot.rs`: **2/2 GREEN** (headline + teeth), deterministic,
+  ~0.01s. Snapshot before == after (values above); resume matches + exits.
+- `cargo test -p dreamvm-interp -p dreamvm-process -p dreamvm-sched`: **0 FAILED** (136
+  `test result: ok` summaries, every prior HOP guard included). `cargo clippy -p
+  dreamvm-sched --all-targets`: clean (`-D warnings`). `cargo xtask check-layers`: ok.
+- The only production-code change is a `#[doc(hidden)]` read-only `Scheduler::debug_resume_frame`
+  accessor (reuses the existing `pub Pool::get_task`; the `render_process_snapshot` neighbour)
+  + the `ResumeFrameSnapshot` value type -- zero hot-path cost (never called on the serving
+  path), additive, so the +S4 gate is behaviour-identical to HOP 12 (still reproduces the
+  orphan; not re-run because the change cannot affect it).
+- `serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored. **No fix
+  landed and the flip is NOT flipped** -- a GREEN falsification of the leading lead does not
+  authorize a flip. HOP 14 = the gen.erl `do_call`-vs-`send_request` mint instrument.
+
+## HOP 14 (2026-07-05): the mint API is CONFIRMED = `gen:do_call/4` (SYNC gen_server:call), NOT `send_request` -- hypothesis (b) FALSIFIED from real-daemon data. The true orphan is a leaked do_call CLAUSE-B alias abandoned before its demonitor. Flip stays BLOCKED (abandon opcode unpinned)
+
+HOP 13 sharpened the lead to gen.erl's ASYNC `send_request`/`check_response` (b), on the
+strength of the HOP 12 fingerprint (owner holds the ref while running its main loop). This hop
+built the mint-site instrument HOP 13 called for, ran the real +S4 serving gate three times,
+and the data **FALSIFIES (b)**: the leaked ref is minted by SYNCHRONOUS `gen:do_call/4`, and
+there is no `send_request` anywhere in the capture. The lead is redirected with hard data --
+the exact discipline "instrument, do not guess" exists to produce.
+
+### The instrument (`alias_trace::record_mint` + MFA/shape on the HOP 12 hooks)
+
+Three additions to the env-gated `dreamvm_resources::alias_trace` (zero-cost off, one relaxed
+load; same discipline as HOP 11-13):
+- **`# mint <ref> mint_site=<M:F/A>`** (interp `op_call_ext` ProcessBif return arm): when
+  `erlang:monitor/3` returns a ref that registered as a demonitor-class alias
+  (`alias_monitors_out`), name the gen.erl CALLER via `cur_module.function_at_ip(process.ip)`
+  -- `gen:do_call/4` (sync) vs `gen:do_send_request/3` (async). This is THE datum that names
+  the fifth abandon path's origin.
+- **`at=<M:F/A>`** appended to every `rcv-park`/`rcv-parkT`/`consume-any` line
+  (`alias_trace_mfa_at`) -- names ip 388/450/1476 (the two `do_call/4` receive clauses vs
+  `gen_server:loop/5`).
+- **`consumed=non-alias-msg[<shape>]`** (`alias_trace_term_shape`) -- a one-token shape of
+  what a leaking receive matched out (a clause-A `{Mref,Reply}` = `tuple/2 e0=ref`, an `atom`,
+  ...).
+
+### The captured mint histogram (decisive)
+
+```
+1210 mint_site=gen:do_call/4          <- EVERY alias mint
+   0 mint_site=gen:do_send_request/3  <- NONE
+```
+`send_request` is not on the serving path at all (the PingChannel is trivial; the alias traffic
+is Phoenix/OTP-internal `gen_server:call`). Hypothesis (b) is FALSIFIED.
+
+### The true orphan is SINGULAR (the `~1/36k`), and it is a leaked CLAUSE-B alias
+
+Across a run: **406 alias replies consumed at `gen:do_call/4`** (healthy -- matched at do_call's
+own receive, immediately followed by `demon ... mon_active=true alias_in_table=true`), and
+**exactly 1 consumed at `gen_server:loop/5`** (`handle_info`) with **0 demons for its ref** --
+the leaked orphan. The other ~20 blocks the 3ms threshold flags are slow-INGEST noise (matched
++ demonitored healthily at do_call, just not scheduled for a few ms), NOT orphans. Representative
+true orphan (`<Owner>` = `<0.227.0>`, ref `#Ref<0.4494.0.0>`):
+```
+mint       4494 mint_site=gen:do_call/4                              (CLAUSE B: [{alias,demonitor}])
+consume-any 4494 sp=6 consumed=non-alias-msg[atom]  at=gen:do_call/4  (5us later -- a BARE ATOM, matches no do_call clause)
+rcv-park    4494 ip=388                              at=gen:do_call/4  (parked in CLAUSE A, {Mref,Reply} plain-monitor receive)
+resolve     4494 -> <0.227.0>                                         (the reply routes correctly to its owner)
+rcv-scan    4494 sp=6 held=true                                       (clause A PEEKS the [alias|4494] reply...)
+rcv-park    4494 ip=388                              at=gen:do_call/4  (...and RE-PARKS: clause A awaits a bare ref, not [alias|4494])
+consume-any 4494 sp=7 consumed=non-alias-msg[tuple/2 e0=ref] at=gen:do_call/4  (clause A matches its OWN {Mref,Reply})
+consume-any 4494 sp=0 consumed=alias-reply=4494    at=gen_server:loop/5  (the 4494 reply ORPHANS to handle_info)
+... 4494 stays HELD in alias_monitors_out for the rest of the run (LEAKED, never demonitored)
+```
+
+### What this proves (and where it leaves the root cause)
+
+1. **Mint = SYNC `gen:do_call/4`.** Not async. The task's premise (an async-collect
+   deactivation gap) does not apply -- there is no `send_request`, and DREAM's
+   `demonitor(_,[flush])` deactivates correctly on all 406 healthy collects.
+2. **The orphan is a do_call CLAUSE-B alias abandoned BEFORE its demonitor.** `do_call/4`
+   clause B (finite timeout, the `gen_server:call` default) mints `[{alias,demonitor}]`, and on
+   EVERY return-to-caller path (reply match OR `after Timeout`) it runs `demonitor(Mref,[flush])`.
+   For the orphan, `demon` NEVER fires for the ref -- so the clause-B `do_call` that minted it
+   never reached either exit. The owner then runs clause A (`ip 388`) and its main loop
+   (`ip 1476`) holding the leaked alias; the reply converts (alias still active) and surfaces at
+   `handle_info` -- the documented misroute.
+3. **The abandon is steal-ON-only** (steal-off is 0 orphans), so it is NOT a plain app-level
+   exception (which would abandon do_call steal-off too). It is a scheduling-gated abandon in the
+   `do_call` mint->send->pre-park window -- a NARROW seam prior hops never exercised (HOP 13
+   tested an ALREADY-PARKED caller's migration; this is the not-yet-parked window). Smoking gun:
+   `do_call` `consume`-ing a bare `atom` 5us after mint, a shape no `do_call` receive clause can
+   match -- a mis-match / mis-removal, not a clean control-flow exit.
+
+### Validation + posture
+
+- `serving_saturation_steal_on` gate run 3x with `DREAM_SERVING_STEAL=on` + `DREAM_ALIAS_TRACE`:
+  FAILS all 3 (misroute reproduced, ~4200 cross-scheduler migrations/run), the mint histogram
+  (1210 `do_call/4`, 0 `send_request`) + the singular leaked-alias timeline captured each run.
+- `cargo test -p dreamvm-interp -p dreamvm-process -p dreamvm-sched`: **0 FAILED** (every prior
+  HOP guard included). `cargo clippy -p dreamvm-interp -p dreamvm-resources`: clean
+  (`-D warnings`). `cargo xtask check-layers`: ok. The instrument is env-gated (one relaxed load
+  when off).
+- `serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored. **No fix
+  landed and the flip is NOT flipped** -- the abandon OPCODE is unpinned, and landing an
+  alias-deactivation change without it would be a guess (the async-collect fix the task described
+  is inapplicable -- there is no async collect). The decisive deliverable is the mint-site
+  confirmation (`do_call/4`, not `send_request`) + the singular-orphan characterization. HOP 15 =
+  pin how a finite-timeout `do_call` to a LOCAL PID is abandoned without `demonitor` under
+  steal-on (the mint->pre-park mis-match window; the bare-atom consume is the entry point).
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 
