@@ -9,11 +9,13 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time;
 use tokio_rustls::TlsStream;
@@ -449,8 +451,60 @@ impl TlsDistConnection {
     }
 
     /// Number of bytes currently queued in the write buffer.
+    ///
+    /// This counts the plaintext frames still waiting to be handed to rustls,
+    /// NOT any TLS records rustls has already encrypted into its own send buffer
+    /// but not yet pushed to the socket. [`Self::try_flush`] deliberately feeds
+    /// rustls only when its send buffer has drained (see there), so on a stalled
+    /// peer the accumulation shows up here in `write_buf` -- exactly what a
+    /// `+zdbbl`-style busy watermark needs -- rather than vanishing into rustls.
     pub fn pending_write_bytes(&self) -> usize {
         self.state.write_buf_len()
+    }
+
+    /// Encode and QUEUE a message for transmission WITHOUT flushing to the socket
+    /// (the accumulating-producer seam, mirroring the plaintext
+    /// `erly_erldist_tokio::DistConnection::enqueue`).
+    ///
+    /// The non-flushing half of [`AsyncAdapter::send`]: where `send` encodes then
+    /// awaits a full [`flush_tls_write_buf`], this only appends the encoded frame
+    /// to the write buffer and returns immediately -- the bytes are driven onto
+    /// the TLS stream later by [`Self::try_flush`] (or the next `send` / `poll`).
+    /// This lets a caller accumulate frames and drive back-pressure off
+    /// [`Self::pending_write_bytes`] (a `+zdbbl` distribution-buffer busy
+    /// watermark) rather than stalling one send at a time on a slow peer.
+    ///
+    /// Returns `Err(WriteBufferFull)` if the buffer would overflow the configured
+    /// `max_pending_writes_bytes`, `Err(Closed)` if the connection is closed, or
+    /// `Err(EncodeOnSend)` on a codec error. Does not touch the socket, so it
+    /// never blocks and never fails on a transport error.
+    pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), TlsDistTokioError> {
+        self.state.enqueue_message(msg)
+    }
+
+    /// NON-BLOCKING partial flush over TLS: encrypt and push as many queued bytes
+    /// to the socket as it accepts right now, returning the number of *plaintext*
+    /// bytes drained from the write buffer (`0` if nothing could move).
+    ///
+    /// The rustls counterpart of the plaintext
+    /// `erly_erldist_tokio::DistConnection::try_flush`. It never awaits, so a
+    /// slow peer leaves the residual queued (observable via
+    /// [`Self::pending_write_bytes`]) instead of stalling the caller -- the
+    /// property the plaintext `poll_inner` non-blocking flush and the busy-dist
+    /// accumulating producer both rely on. Drive this each serve-loop cycle after
+    /// [`Self::enqueue`]; the buffer accumulates across cycles until the peer
+    /// drains.
+    ///
+    /// Returns `Err(Closed)` if the connection is closed. A genuine socket write
+    /// error surfaces as `Err(Write(_))`; the caller closes the connection as it
+    /// would for a failed [`AsyncAdapter::send`]. A merely-not-writable socket is
+    /// `Ok(_)`, not an error.
+    pub fn try_flush(&mut self) -> Result<usize, TlsDistTokioError> {
+        if self.state.closed_signaled {
+            return Err(TlsDistTokioError::Closed);
+        }
+        let stream = self.tls_stream.as_mut().ok_or(TlsDistTokioError::Closed)?;
+        try_flush_tls_write_buf(stream, &mut self.state)
     }
 
     /// Drain and return all queued lifecycle events.
@@ -615,8 +669,21 @@ impl AsyncAdapter for TlsDistConnection {
             self.state.enqueue_tick()?;
         }
 
-        let flush_result = if !self.state.write_buf.is_empty() {
-            Some(flush_tls_write_buf(stream, &mut self.state).await)
+        // Flush pending writes NON-BLOCKING. A blocking `flush_tls_write_buf`
+        // (`write_all`) here would stall the whole poll on a never-reading /
+        // stalled TLS peer: a concurrent multi-peer driver
+        // (`futures::join_all` over every peer's poll) completes only when EVERY
+        // peer's future is ready, so one peer parked in `write_all` on a full
+        // socket wedges the shared serve loop and hides traffic on every OTHER
+        // peer. This is the exact wedge the plaintext `poll_inner` non-blocking
+        // flush fixed; `try_flush_tls_write_buf` gives TLS the same property --
+        // it pushes whatever the socket accepts right now and leaves the residual
+        // queued (observable via `pending_write_bytes`). A genuinely dead peer is
+        // caught by the `is_peer_not_responding` net-tick deadline above, not by
+        // blocking on the write side. WouldBlock is `Ok(_)`, not an error; only a
+        // REAL transport error surfaces as `Err`, folded to a close as before.
+        let flush_result = if !self.state.write_buf.is_empty() || tls_wants_write(stream) {
+            Some(try_flush_tls_write_buf(stream, &mut self.state))
         } else {
             None
         };
@@ -722,6 +789,121 @@ pub(crate) async fn flush_tls_write_buf(
         }
         Err(e) => Err(TlsDistTokioError::Write(e)),
     }
+}
+
+/// Upper bound on plaintext handed to rustls per `poll_write` call in the
+/// non-blocking flush.
+///
+/// rustls' `Writer::write` buffers everything it is given into an internal send
+/// buffer with no back-pressure of its own, and tokio-rustls' `poll_write`
+/// reports every byte consumed even when the socket underneath refused the
+/// resulting TLS records (it returns `Ready(Ok(pos))` with an internal
+/// would-block; see tokio-rustls `common/mod.rs`). So handing rustls the WHOLE
+/// write buffer at once would drain `write_buf` into rustls' invisible send
+/// buffer even against a peer that is not reading, defeating the `+zdbbl`
+/// watermark that reads off `pending_write_bytes`. Feeding in bounded windows,
+/// and only while rustls' send buffer has already drained (see
+/// [`try_flush_tls_write_buf`]), keeps the residual visible in `write_buf` to
+/// within one window.
+const TLS_FEED_WINDOW: usize = 16 * 1024;
+
+/// Whether rustls still holds TLS records it wants to write to the socket.
+///
+/// When `true`, rustls has already-encrypted bytes buffered that have not
+/// reached the peer; feeding it more plaintext would pile up in that invisible
+/// buffer. [`try_flush_tls_write_buf`] gates on this so a stalled peer's backlog
+/// stays in `write_buf` (visible to `+zdbbl`) instead.
+fn tls_wants_write(stream: &TlsStream<TcpStream>) -> bool {
+    match stream {
+        TlsStream::Client(s) => s.get_ref().1.wants_write(),
+        TlsStream::Server(s) => s.get_ref().1.wants_write(),
+    }
+}
+
+/// NON-BLOCKING partial flush of the write buffer over the TLS stream: encrypt
+/// and push as many pending bytes to the socket as it will accept RIGHT NOW,
+/// leaving the rest queued. Returns the number of *plaintext* bytes drained from
+/// `write_buf`.
+///
+/// The rustls counterpart of the plaintext `try_flush_write_buf`. Where that
+/// drives `TcpStream::try_write` directly, TLS has to go through rustls'
+/// encrypt-then-write pipeline, which tokio-rustls exposes only via the async
+/// `AsyncWrite` methods. We drive those with a no-op waker and treat `Pending`
+/// as WouldBlock -- never awaiting, so one stalled peer cannot wedge a shared
+/// serve loop (the same guarantee the plaintext `poll_inner` non-blocking flush
+/// gives).
+///
+/// Back-pressure fidelity is the subtle part. rustls buffers plaintext into an
+/// internal send buffer that has no natural limit, and tokio-rustls' `poll_write`
+/// reports plaintext as consumed even when the socket refused the encrypted
+/// records. Handing rustls the whole buffer would therefore empty `write_buf`
+/// even against a never-reading peer, so `+zdbbl` (which watches
+/// `pending_write_bytes`) would never trip. To avoid that we:
+///
+/// 1. Flush rustls' already-buffered records first (`poll_flush`). If the socket
+///    cannot take them (`Pending`), STOP without feeding more -- the backlog
+///    stays in `write_buf`, which is exactly what makes the watermark climb.
+/// 2. Only once rustls' send buffer has drained, feed the next bounded
+///    [`TLS_FEED_WINDOW`] of plaintext. This bounds the amount that can sit
+///    invisibly inside rustls to one window, keeping `pending_write_bytes`
+///    representative.
+///
+/// A real socket error (anything other than WouldBlock) is returned as
+/// [`TlsDistTokioError::Write`]; the caller maps it to a close as with
+/// [`flush_tls_write_buf`].
+pub(crate) fn try_flush_tls_write_buf(
+    stream: &mut TlsStream<TcpStream>,
+    state: &mut TlsDistState,
+) -> Result<usize, TlsDistTokioError> {
+    if state.write_buf.is_empty() && !tls_wants_write(stream) {
+        return Ok(0);
+    }
+
+    // A no-op waker: we poll the AsyncWrite methods once and interpret `Pending`
+    // as "socket not writable right now". No task is registered for wakeup; the
+    // serve loop re-drives this each cycle (mirroring the plaintext accumulating
+    // producer, which is likewise re-driven rather than waker-scheduled).
+    let mut cx = Context::from_waker(Waker::noop());
+    let start_len = state.write_buf.len();
+
+    loop {
+        // 1. Drive rustls' buffered TLS records onto the socket before feeding
+        //    any more plaintext. If the socket is full, leave the residual (both
+        //    in rustls and in write_buf) queued and return.
+        if tls_wants_write(stream) {
+            match Pin::new(&mut *stream).poll_flush(&mut cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Pending => break,
+                Poll::Ready(Err(e)) => return Err(TlsDistTokioError::Write(e)),
+            }
+        }
+
+        // 2. rustls' send buffer is drained. Feed the next bounded window of
+        //    plaintext (encrypts into rustls + attempts a socket write). The loop
+        //    then returns to step 1 to push whatever records that produced.
+        if state.write_buf.is_empty() {
+            break;
+        }
+        let end = state.write_buf.len().min(TLS_FEED_WINDOW);
+        match Pin::new(&mut *stream).poll_write(&mut cx, &state.write_buf[..end]) {
+            // A zero-length write is not expected; treat it as "not accepting
+            // more" to avoid spinning.
+            Poll::Ready(Ok(0)) => break,
+            Poll::Ready(Ok(n)) => {
+                state.write_buf.drain(..n);
+            }
+            Poll::Pending => break,
+            Poll::Ready(Err(e)) => return Err(TlsDistTokioError::Write(e)),
+        }
+    }
+
+    let flushed = start_len - state.write_buf.len();
+    if flushed > 0 {
+        state.bytes_sent += flushed as u64;
+        state.last_write_at = Instant::now();
+        state.check_backpressure();
+    }
+    Ok(flushed)
 }
 
 // ---------------------------------------------------------------------------

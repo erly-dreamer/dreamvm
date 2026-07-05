@@ -15,8 +15,8 @@ use std::time::Duration;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 
 use erly_erldist::{
-    AsyncAdapter, DFlag, DFlags, Framing, Handshake, HandshakeEvent, HandshakeIdentity,
-    HandshakeRole,
+    AsyncAdapter, DFlag, DFlags, DistMessage, Framing, Handshake, HandshakeEvent,
+    HandshakeIdentity, HandshakeRole,
 };
 use erly_erldist_tls_tokio::{
     ClientCertVerifier, ConfigError, TlsAcceptOptions, TlsClientMode, TlsConfig,
@@ -24,7 +24,9 @@ use erly_erldist_tls_tokio::{
     bind_without_epmd, connect_at, tls_config_mutual_auth_from_pem_files,
     tls_config_server_auth_from_pem_files, tls_server_config_server_auth_from_pem_files,
 };
+use erly_etf::Term;
 use erly_symbols::NodeName;
+use erly_symbols::{Atom, Pid};
 
 use gen_certs::{TestCerts, generate_test_certs};
 
@@ -1433,4 +1435,81 @@ async fn poll_eof_returns_ok_closed() {
     );
 
     close_handle.await.expect("close task panicked").ok();
+}
+
+/// A never-reading TLS peer must NOT vanish its sender's backlog into rustls'
+/// internal send buffer: the non-blocking `try_flush` leaves the residual
+/// visible in `pending_write_bytes` (so a `+zdbbl` busy watermark can see it)
+/// and it never awaits, so one stalled TLS peer cannot wedge a shared serve
+/// loop.
+///
+/// This is the TLS mirror of the plaintext transport's
+/// `try_flush_is_nonblocking_and_accumulates_on_a_stalled_peer`. rustls buffers
+/// plaintext with no back-pressure of its own -- tokio-rustls' `poll_write`
+/// reports every byte consumed even when the socket refused the encrypted
+/// records -- so a naive flush would drain `write_buf` even against a peer that
+/// reads nothing, defeating `+zdbbl`. `try_flush_tls_write_buf` gates feeding on
+/// rustls' send buffer having drained, so the backlog stays in `write_buf`.
+///
+/// Fail-when-reverted: restore a blocking `flush_tls_write_buf` (`write_all`) in
+/// the `try_flush` path and this hangs on the never-reading peer -> the 10 s
+/// timeout trips it to a failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn try_flush_is_nonblocking_and_accumulates_on_a_stalled_tls_peer() {
+    let certs = generate_test_certs();
+    let (mut client, server) =
+        connect_and_accept(insecure_tls_config(), || insecure_server_config(&certs)).await;
+
+    // Hold the server end but NEVER poll it: it reads nothing, so the OS socket
+    // buffers fill and the non-blocking flush can no longer make progress. The
+    // sender's frames must then pile up in `write_buf`, not inside rustls.
+    let _stuck_server = server;
+
+    let dest = Pid::new(
+        Atom::from_latin1(b"server@127.0.0.1").expect("valid atom"),
+        1,
+        0,
+        2,
+    );
+    let payload = vec![0x5Au8; 64 * 1024];
+
+    // The whole enqueue/try_flush loop is guarded by a timeout FAR above the work
+    // it should do: `try_flush` must return PROMPTLY every call (it tolerates
+    // WouldBlock and returns) rather than blocking on the full socket.
+    let pending = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut pending = 0usize;
+        for _ in 0..512 {
+            let msg = DistMessage::Send {
+                to: dest.clone(),
+                message: Term::Binary(payload.clone()),
+                trace_token: None,
+            };
+            if client.enqueue(msg).is_err() {
+                // Write-buffer cap reached: residual is unambiguously present.
+                pending = client.pending_write_bytes();
+                break;
+            }
+            client
+                .try_flush()
+                .expect("try_flush must not error on a merely-stalled (WouldBlock) TLS peer");
+            pending = client.pending_write_bytes();
+            if pending > 2 * 1024 * 1024 {
+                break;
+            }
+        }
+        pending
+    })
+    .await
+    .expect(
+        "try_flush over a stalled TLS peer must never block: the non-blocking rustls flush \
+         tolerates WouldBlock and leaves the residual queued",
+    );
+
+    assert!(
+        pending > 0,
+        "a never-reading TLS peer must leave the sender's backlog queued in write_buf (visible to \
+         +zdbbl), not silently buffered inside rustls; got {pending} bytes"
+    );
+
+    drop(_stuck_server);
 }
