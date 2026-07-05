@@ -222,11 +222,13 @@ impl SchedulerSet {
             n,
         );
 
-        SchedulerSet {
+        let set = SchedulerSet {
             schedulers,
             notifies,
             stealers,
-        }
+        };
+        set.install_run_queue_observer();
+        set
     }
 
     /// Build the `n - 1` sibling schedulers for a BORROWED primary, wiring the
@@ -289,6 +291,18 @@ impl SchedulerSet {
                 n,
             );
         }
+        // Install the live run-queue observer over the assembled primary +
+        // siblings (id order: primary = id 1, then siblings id 2..=n) so
+        // `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`
+        // can snapshot every scheduler's queue depth + executing state.
+        let mut rq_entries = Vec::with_capacity(n);
+        rq_entries.push((primary.pool_stealers(), primary.async_bif_vm_state()));
+        rq_entries.extend(
+            siblings
+                .iter()
+                .map(|s| (s.pool_stealers(), s.async_bif_vm_state())),
+        );
+        primary.install_run_queue_observer(rq_entries);
         siblings
     }
 
@@ -313,6 +327,22 @@ impl SchedulerSet {
     /// pending cross-table migration (see the module doc).
     pub fn sibling_stealers(&self) -> &[StealHandles] {
         &self.stealers
+    }
+
+    /// Install the live per-scheduler run-queue observer for
+    /// `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`.
+    ///
+    /// Gathers one `(StealHandles, AsyncBifVmState)` pair per scheduler in
+    /// scheduler-id order (index 0 = primary = id 1) and installs the closure
+    /// into the shared `VmRegistries`. Called once at pool build. See
+    /// [`Scheduler::install_run_queue_observer`].
+    fn install_run_queue_observer(&self) {
+        let entries = self
+            .schedulers
+            .iter()
+            .map(|s| (s.pool_stealers(), s.async_bif_vm_state()))
+            .collect();
+        self.schedulers[0].install_run_queue_observer(entries);
     }
 
     /// Borrow the primary scheduler (`SchedulerId(1)`), the one that holds the

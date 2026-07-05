@@ -390,7 +390,43 @@ pub struct VmRegistries {
     /// stderr) since node start. Advanced by the `io:format` / `io:put_chars`
     /// host-fd write path. Read by `statistics(io)`.
     pub io_output_bytes: AtomicU64,
+
+    // -----------------------------------------------------------------------
+    // Live per-scheduler run-queue observation (task #159)
+    // -----------------------------------------------------------------------
+    //
+    // OTP's `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`
+    // walk every run queue reading its atomic length + the executing flag
+    // (`erl_process.c::erts_run_queues_len`). DREAM's per-scheduler run queues
+    // live in `dreamvm-sched` (each scheduler owns a crossbeam work-stealing
+    // deque plus its `AsyncBifVmState` "currently-running pid" cell). The
+    // scheduler pool installs a type-erased observer here at startup so the
+    // `statistics/1` reader in `dreamvm-interp` -- which reaches only
+    // `VmRegistries`, never the scheduler `Environment` -- can take a live
+    // snapshot without a layer inversion.
+    //
+    /// Live per-normal-scheduler run-queue observer, installed once by the
+    /// scheduler pool (`SchedulerSet::build` / `build_siblings_for`). Returns,
+    /// in scheduler-id order (`1..=N`), each normal scheduler's current
+    /// run-queue length (processes waiting, excluding the one executing) and
+    /// whether it is executing a process this instant (the OTP `ERTS_RUNQ_FLG_EXEC`
+    /// analogue). `None` before the pool installs it -- the synchronous
+    /// no-runtime boot (escript / `dream_erl` / epp) and unit tests -- where
+    /// `statistics/1` falls back to a single-scheduler quiescent snapshot.
+    ///
+    /// Read behind a `Mutex` (installed once, read per `statistics/1` call which
+    /// is not on any hot path); the closure itself reads live crossbeam
+    /// `Stealer::len()` and `AsyncBifVmState::current_pid()` atomics.
+    pub run_queue_observer: std::sync::Mutex<Option<RunQueueObserver>>,
 }
+
+/// A type-erased live snapshot source for the per-normal-scheduler run queues.
+///
+/// Each call returns one `(run_queue_len, executing)` per normal scheduler in
+/// scheduler-id order. Installed by `dreamvm-sched` over the per-scheduler
+/// crossbeam stealers + `AsyncBifVmState` cells; see
+/// [`VmRegistries::run_queue_observer`].
+pub type RunQueueObserver = Arc<dyn Fn() -> Vec<(u64, bool)> + Send + Sync>;
 
 impl VmRegistries {
     /// Create an empty per-VM registry set.
@@ -419,7 +455,30 @@ impl VmRegistries {
             module_tracers: RwLock::new(HashMap::new()),
             io_input_bytes: AtomicU64::new(0),
             io_output_bytes: AtomicU64::new(0),
+            run_queue_observer: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Install the live per-normal-scheduler run-queue observer.
+    ///
+    /// Called once by the scheduler pool at startup with a closure that reads
+    /// the per-scheduler crossbeam stealers + `AsyncBifVmState` cells. Last
+    /// writer wins (a re-install replaces the prior observer -- the daemon builds
+    /// the pool exactly once, so this is a single write in practice). See
+    /// [`Self::run_queue_observer`].
+    pub fn install_run_queue_observer(&self, observer: RunQueueObserver) {
+        if let Ok(mut slot) = self.run_queue_observer.lock() {
+            *slot = Some(observer);
+        }
+    }
+
+    /// Take a live per-normal-scheduler run-queue snapshot: `(run_queue_len,
+    /// executing)` in scheduler-id order, or `None` when no pool observer is
+    /// installed (synchronous no-runtime boot / unit tests). Read by
+    /// `statistics(run_queue_lengths | active_tasks | total_* | run_queues)`.
+    pub fn run_queue_snapshot(&self) -> Option<Vec<(u64, bool)>> {
+        let observer = self.run_queue_observer.lock().ok()?.clone()?;
+        Some(observer())
     }
 
     /// Add `n` bytes to the cumulative console-output byte counter.

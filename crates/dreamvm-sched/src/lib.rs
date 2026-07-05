@@ -933,6 +933,49 @@ impl Scheduler {
         Arc::clone(&self.async_bif_vm_state)
     }
 
+    /// Install the live per-normal-scheduler run-queue observer into the shared
+    /// `VmRegistries`, so `statistics(run_queue_lengths | active_tasks |
+    /// total_* | run_queues)` can take a live snapshot.
+    ///
+    /// `entries` is one `(StealHandles, AsyncBifVmState)` pair per normal
+    /// scheduler in scheduler-id order (`1..=N`) -- the pool assembles it from
+    /// every scheduler's [`Scheduler::pool_stealers`] +
+    /// [`Scheduler::async_bif_vm_state`] once the set is wired. The installed
+    /// closure reads, per scheduler:
+    ///
+    ///   - `run_queue_len` = the summed length of the three crossbeam steal
+    ///     lanes (max + high + normal). `Stealer::len()` is a lock-free atomic
+    ///     read valid from any thread, so a snapshot taken on the scheduler
+    ///     running `statistics/1` observes every sibling's live queue depth. The
+    ///     currently-executing process has been popped off the queue, so this is
+    ///     OTP's `rq->len` (waiting, not running).
+    ///   - `executing` = whether that scheduler's `AsyncBifVmState` has a
+    ///     current pid installed -- set at the top of every dispatch step and
+    ///     cleared at slot end -- the OTP `ERTS_RUNQ_FLG_EXEC` analogue that
+    ///     `active_tasks` adds on top of `run_queue_len`.
+    ///
+    /// Called once at pool build; a re-install replaces the prior observer.
+    pub fn install_run_queue_observer(
+        &self,
+        entries: Vec<(
+            crate::queue::StealHandles,
+            Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
+        )>,
+    ) {
+        let observer: dreamvm_bif_erlang::vm_registries::RunQueueObserver = Arc::new(move || {
+            entries
+                .iter()
+                .map(|(stealers, vm_state)| {
+                    let len =
+                        (stealers.max.len() + stealers.high.len() + stealers.normal.len()) as u64;
+                    let executing = vm_state.current_pid().is_some();
+                    (len, executing)
+                })
+                .collect()
+        });
+        self.env.vm_registries.install_run_queue_observer(observer);
+    }
+
     /// Per-VM `prim_inet:async_accept/2` completion inbox.
     ///
     /// Exposed for tests that assert cross-VM isolation by constructing two

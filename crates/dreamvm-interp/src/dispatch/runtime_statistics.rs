@@ -77,6 +77,61 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         epoch.elapsed().as_millis() as i64
     };
 
+    // Live per-normal-scheduler run-queue snapshot for
+    // `run_queue{,_lengths{,_all}} / active_tasks{,_all} / total_* / run_queues`.
+    // Each entry is `(run_queue_len, executing)` in scheduler-id order. The
+    // scheduler pool installs the observer at startup (over the per-scheduler
+    // crossbeam stealers + `AsyncBifVmState` cells); when no pool is installed
+    // -- the synchronous no-runtime boot (escript / `dream_erl` / epp) and unit
+    // tests -- we fall back to a quiescent single-scheduler snapshot: the
+    // calling scheduler is executing THIS BIF, and nothing is queued.
+    //
+    // OTP list/tuple length = `erts_no_run_queues` (the FIXED total-scheduler
+    // count, not the adjustable online count) plus the dirty run queues, so the
+    // normal span uses `total_schedulers`.
+    let run_queue_snapshot = || -> Vec<(u64, bool)> {
+        use std::sync::atomic::Ordering;
+        let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+        if let Some(snap) = vm.run_queue_snapshot()
+            && !snap.is_empty()
+        {
+            return snap;
+        }
+        let n = vm.total_schedulers.load(Ordering::Relaxed).max(1);
+        let mut v = vec![(0u64, false); n];
+        v[0].1 = true; // the calling scheduler is running this BIF.
+        v
+    };
+
+    // Per-normal-scheduler run-queue lengths (waiting processes), one i64 per
+    // scheduler in id order.
+    let normal_lengths =
+        |snap: &[(u64, bool)]| -> Vec<i64> { snap.iter().map(|&(len, _)| len as i64).collect() };
+    // Per-normal-scheduler active-task counts: run-queue length plus 1 when the
+    // scheduler is executing a process (OTP's `ERTS_RUNQ_FLG_EXEC` add-on).
+    let normal_actives = |snap: &[(u64, bool)]| -> Vec<i64> {
+        snap.iter()
+            .map(|&(len, exec)| len as i64 + i64::from(exec))
+            .collect()
+    };
+    // DREAM dispatches dirty-CPU / dirty-IO work to tokio blocking threads with
+    // no tracked run-queue backlog, so the dirty slots always report 0 -- an
+    // honest length for a queue DREAM does not maintain. OTP always emits them,
+    // so appending `dirty` zeros preserves the list/tuple shape: the non-`_all`
+    // keys carry 1 dirty-CPU slot, the `_all` keys 2 (dirty-CPU + dirty-IO), and
+    // `run_queues` always both.
+    let with_dirty = |mut vals: Vec<i64>, dirty: usize| -> Vec<i64> {
+        vals.extend(std::iter::repeat_n(0i64, dirty));
+        vals
+    };
+    let list_of = |vals: &[i64]| -> Term {
+        let mut list = Term::nil();
+        for &v in vals.iter().rev() {
+            list = Term::cons(int(v), list);
+        }
+        list
+    };
+
     match key {
         // `{TotalWallMs, DeltaWallMs}`
         "wall_clock" => {
@@ -201,28 +256,62 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
         // must hold: all three arms return 0 to keep it consistent.
         //
         // OTP source: `erts/preloaded/src/erlang.erl::statistics/1` spec
-        // line 9390; `bif.c::statistics_1` -> `erts_runqs_to_read_count`.
-        "run_queue" => Some(int(0)),
-        // `[RunQueueLength]` per scheduler -- single scheduler: one-element list.
-        // Must equal `[0]` to satisfy `run_queue == lists:sum(rql)`.
-        // OTP spec: `statistics(run_queue_lengths) -> [non_neg_integer()]` (9399).
-        "run_queue_lengths" | "run_queue_lengths_all" => Some(Term::cons(int(0), Term::nil())),
-        // `[ActiveTasks]` per scheduler -- single scheduler: one-element list.
-        //
-        // OTP: the number of active (runnable or running) processes per scheduler.
-        // Returning 0 is conservative and consistent with `run_queue = 0`: the
-        // executing process is dispatched, not counted as waiting in the queue.
-        //
-        // OTP spec: `statistics(active_tasks) -> [non_neg_integer()]` (9372).
-        "active_tasks" | "active_tasks_all" => Some(Term::cons(int(0), Term::nil())),
-        // `ActiveTasks` total (scalar) -- sum of per-scheduler active task counts.
-        // Mirrors `run_queue`: 0 for a quiescent single-scheduler node.
-        // OTP spec: `statistics(total_active_tasks) -> non_neg_integer()` (9419).
-        "total_active_tasks" | "total_active_tasks_all" => Some(int(0)),
-        // `TotalRunQueueLengths` -- sum of per-scheduler queue lengths.
-        // Must equal `run_queue` (== 0) to preserve the mathematical invariant.
-        // OTP spec: `statistics(total_run_queue_lengths) -> non_neg_integer()` (9423).
-        "total_run_queue_lengths" | "total_run_queue_lengths_all" => Some(int(0)),
+        // line 9390; `bif.c::statistics_1` (`am_run_queue`) ->
+        // `erts_run_queues_len(NULL, 1, 0, 0)`: the sum of every normal + dirty-CPU
+        // run-queue length. Equals `total_run_queue_lengths == sum(run_queue_lengths)`.
+        // DREAM's dirty queues contribute 0, so this is the sum of the live
+        // per-normal-scheduler queue depths.
+        "run_queue" => {
+            let snap = run_queue_snapshot();
+            Some(int(normal_lengths(&snap).iter().sum()))
+        }
+        // `[RunQueueLength]` -- one entry per NORMAL scheduler followed by the
+        // dirty run queues. OTP `bif.c::statistics_1` (`am_run_queue_lengths`):
+        // the list length is `erts_no_run_queues + ERTS_NUM_DIRTY_CPU_RUNQS` for
+        // the plain key and `+ ERTS_NUM_DIRTY_IO_RUNQS` for `_all` -- i.e. the
+        // plain key ALREADY carries the single dirty-CPU slot (verified against a
+        // live OTP 29 `+S 4` oracle: `run_queue_lengths` = a 5-element list, one
+        // per normal scheduler + 1, `_all` = 6). Each entry is `rq->len` (waiting
+        // processes; the executing one has been popped off the queue).
+        // OTP spec: `statistics(run_queue_lengths) -> [non_neg_integer()]`.
+        "run_queue_lengths" => {
+            let snap = run_queue_snapshot();
+            Some(list_of(&with_dirty(normal_lengths(&snap), 1)))
+        }
+        "run_queue_lengths_all" => {
+            let snap = run_queue_snapshot();
+            Some(list_of(&with_dirty(normal_lengths(&snap), 2)))
+        }
+        // `[ActiveTasks]` -- per NORMAL scheduler `rq->len + (executing ? 1 : 0)`,
+        // followed by the dirty slots. OTP `bif.c::statistics_1`
+        // (`am_active_tasks`) sets `incl_active_sched`, so a busy scheduler's
+        // count is its queue depth plus one for the process it is running
+        // (`run_queues_len_aux`, `ERTS_RUNQ_FLG_EXEC`). DREAM sources the
+        // executing bit from each scheduler's `AsyncBifVmState` current pid. Same
+        // dirty-slot shape as `run_queue_lengths` (plain = +1 dirty-CPU, `_all` =
+        // +2). OTP spec: `statistics(active_tasks) -> [non_neg_integer()]`.
+        "active_tasks" => {
+            let snap = run_queue_snapshot();
+            Some(list_of(&with_dirty(normal_actives(&snap), 1)))
+        }
+        "active_tasks_all" => {
+            let snap = run_queue_snapshot();
+            Some(list_of(&with_dirty(normal_actives(&snap), 2)))
+        }
+        // `ActiveTasks` total (scalar) -- sum of the per-scheduler active-task
+        // counts (`sum(active_tasks)`). The dirty slots add 0. OTP spec:
+        // `statistics(total_active_tasks) -> non_neg_integer()`.
+        "total_active_tasks" | "total_active_tasks_all" => {
+            let snap = run_queue_snapshot();
+            Some(int(normal_actives(&snap).iter().sum()))
+        }
+        // `TotalRunQueueLengths` -- sum of the per-scheduler queue lengths
+        // (`sum(run_queue_lengths)`), equal to `run_queue`. OTP spec:
+        // `statistics(total_run_queue_lengths) -> non_neg_integer()`.
+        "total_run_queue_lengths" | "total_run_queue_lengths_all" => {
+            let snap = run_queue_snapshot();
+            Some(int(normal_lengths(&snap).iter().sum()))
+        }
         // `[{SchedId, ActiveUs, TotalUs}]` when measurement is enabled;
         // `undefined` otherwise.
         //
@@ -255,19 +344,26 @@ pub(crate) fn statistics_value(key: &str, ctx: &ProcessBifCtx<'_>) -> Option<Ter
 
         // `{N1, N2, ...}` -- run queue lengths as a TUPLE (one element per run queue).
         //
-        // OTP 29.0.1 probe: erlang:statistics(run_queues) ->
-        //   {1,0,0,...,0}  -- a tuple with 34 elements on a 32-core machine
-        //   (32 normal + 1 dirty-cpu + 1 dirty-io per the scheduler layout).
-        // OTP source: statistics_1:4301 (ERTS_IS_ATOM_STR "run_queues").
+        // OTP source: `erl_bif_info.c:4301` (`ERTS_IS_ATOM_STR "run_queues"`) ->
+        // `erts_run_queues_len(qszs, 0, 0, 1)`: run-queue LENGTHS (not active
+        // tasks) over `erts_no_run_queues + ERTS_NUM_DIRTY_RUNQS` queues -- i.e.
+        // the `run_queue_lengths_all` list rendered as a tuple (normal + both
+        // dirty queues). Verified against a live OTP 29 `+S 4` oracle:
+        // `run_queues` = `{1,0,0,0,0,0}` (4 normal + dirty-CPU + dirty-IO), head
+        // matching `run_queue_lengths` (1), not `active_tasks` (2).
         //
         // DISTINCT from `run_queue` (scalar total) and `run_queue_lengths` (list).
-        // This is a hidden key (not in public OTP docs) used by internal ERTS tools.
-        //
-        // DREAM is single-scheduler: return a 1-tuple {0} (no processes waiting
-        // in the run queue -- consistent with `run_queue = 0`). This gives tools
-        // a valid non-empty tuple to iterate while preserving the invariant that
-        // `lists:sum(tuple_to_list(run_queues)) == run_queue == 0`.
-        "run_queues" => Some(tuple(vec![int(0)])),
+        // A hidden key (not in public OTP docs) used by internal ERTS tools;
+        // `lists:sum(tuple_to_list(run_queues)) == total_run_queue_lengths_all`.
+        "run_queues" => {
+            let snap = run_queue_snapshot();
+            Some(tuple(
+                with_dirty(normal_lengths(&snap), 2)
+                    .into_iter()
+                    .map(int)
+                    .collect(),
+            ))
+        }
 
         _ => None,
     }
@@ -285,6 +381,11 @@ mod tests {
     use std::sync::Arc;
 
     use crate::ProcessBifCtx;
+
+    /// Serialise every test that reads/writes the process-wide fallback
+    /// run-queue observer or `total_schedulers`: they mutate a shared
+    /// `current_or_fallback()` cell, so parallel runs would clobber each other.
+    static RUN_QUEUE_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn make_atom_table() -> dreamvm_atom_table::AtomTable {
         dreamvm_atom_table::AtomTable::default()
@@ -308,6 +409,7 @@ mod tests {
     // With DREAM single-scheduler, return a 1-tuple {N} where N = run queue length.
     #[test]
     fn statistics_run_queues_returns_tuple() {
+        let _guard = RUN_QUEUE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
         let t = stats("run_queues").expect(
             "statistics(run_queues) must return Some (OTP statistics_1:4301 returns a tuple)",
         );
@@ -376,5 +478,159 @@ mod tests {
              advanced by {} (expected >= {n}); the pre-fix path only summed port bytes",
             out_after - out_before
         );
+    }
+
+    /// Decode a proper list of small integers into a `Vec<i64>`.
+    fn list_ints(t: &Term) -> Vec<i64> {
+        let mut out = Vec::new();
+        let mut walk = t.clone();
+        while let ReprView::Cons(h, tl) = walk.view() {
+            match h.view() {
+                ReprView::Int(n) => out.push(n),
+                other => panic!("list element must be an integer, got {other:?}"),
+            }
+            let next = tl.clone();
+            walk = next;
+        }
+        assert!(
+            matches!(walk.view(), ReprView::Nil),
+            "must be a proper (nil-terminated) list, got tail {:?}",
+            walk
+        );
+        out
+    }
+
+    fn tuple_ints(t: &Term) -> Vec<i64> {
+        match t.view() {
+            ReprView::Tuple(elems) => elems
+                .iter()
+                .map(|e| match e.view() {
+                    ReprView::Int(n) => n,
+                    other => panic!("tuple element must be an integer, got {other:?}"),
+                })
+                .collect(),
+            other => panic!("expected a tuple, got {other:?}"),
+        }
+    }
+
+    fn scalar_int(t: &Term) -> i64 {
+        match t.view() {
+            ReprView::Int(n) => n,
+            other => panic!("expected a scalar integer, got {other:?}"),
+        }
+    }
+
+    /// The multi-scheduler `statistics/1` run-queue family: install a live
+    /// observer for a synthetic 3-normal-scheduler pool and assert the OTP-29
+    /// SHAPES + invariants byte-for-byte against a live `+S` oracle's structure:
+    ///
+    ///   - `run_queue_lengths`      -> N + 1 (one dirty-CPU slot)
+    ///   - `run_queue_lengths_all`  -> N + 2 (dirty-CPU + dirty-IO)
+    ///   - `active_tasks{,_all}`    -> same lengths, each >= the queue length
+    ///   - `total_run_queue_lengths == sum(run_queue_lengths) == run_queue`
+    ///   - `total_active_tasks == sum(active_tasks)`
+    ///   - `run_queues` (tuple) == `run_queue_lengths_all` rendered as a tuple
+    ///
+    /// The synthetic snapshot: scheduler 1 has 2 queued + is executing, scheduler
+    /// 2 has 3 queued idle, scheduler 3 empty idle. This mirrors an OTP `+S 3`
+    /// gather where one scheduler is busy with a backlog.
+    #[test]
+    fn statistics_run_queue_family_shapes_and_invariants() {
+        let _guard = RUN_QUEUE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        // OTP list length uses the FIXED total-scheduler count, so pin it to N.
+        let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+        vm.total_schedulers
+            .store(3, std::sync::atomic::Ordering::Relaxed);
+        // (2 queued, executing), (3 queued, idle), (0 queued, idle).
+        let snap = vec![(2u64, true), (3u64, false), (0u64, false)];
+        vm.install_run_queue_observer(std::sync::Arc::new(move || snap.clone()));
+
+        let rql = list_ints(&stats("run_queue_lengths").expect("Some"));
+        let rql_all = list_ints(&stats("run_queue_lengths_all").expect("Some"));
+        let at = list_ints(&stats("active_tasks").expect("Some"));
+        let at_all = list_ints(&stats("active_tasks_all").expect("Some"));
+        let trql = scalar_int(&stats("total_run_queue_lengths").expect("Some"));
+        let tat = scalar_int(&stats("total_active_tasks").expect("Some"));
+        let rq = scalar_int(&stats("run_queue").expect("Some"));
+        let rqs = tuple_ints(&stats("run_queues").expect("Some"));
+
+        // Shapes: N + 1 (dirty-CPU) and N + 2 (dirty-CPU + dirty-IO).
+        assert_eq!(
+            rql,
+            vec![2, 3, 0, 0],
+            "run_queue_lengths = normal + dirty-CPU"
+        );
+        assert_eq!(
+            rql_all,
+            vec![2, 3, 0, 0, 0],
+            "run_queue_lengths_all = normal + dirty-CPU + dirty-IO"
+        );
+        // active = queue len + (executing ? 1 : 0); dirty slots 0.
+        assert_eq!(at, vec![3, 3, 0, 0], "active_tasks adds the EXEC flag");
+        assert_eq!(at_all, vec![3, 3, 0, 0, 0]);
+
+        // Elementwise: active >= run-queue length.
+        for (a, l) in at.iter().zip(rql.iter()) {
+            assert!(
+                a >= l,
+                "active_tasks[{a}] must be >= run_queue_lengths[{l}]"
+            );
+        }
+
+        // Sum invariants (byte-matched to a live oracle's arithmetic).
+        assert_eq!(
+            trql,
+            rql.iter().sum::<i64>(),
+            "total_run_queue_lengths == sum(rql)"
+        );
+        assert_eq!(rq, trql, "run_queue == total_run_queue_lengths");
+        assert_eq!(
+            tat,
+            at.iter().sum::<i64>(),
+            "total_active_tasks == sum(active_tasks)"
+        );
+
+        // run_queues is run_queue_lengths_all as a tuple.
+        assert_eq!(
+            rqs, rql_all,
+            "run_queues tuple == run_queue_lengths_all list"
+        );
+
+        // All non-negative.
+        assert!(rql.iter().chain(at.iter()).all(|&v| v >= 0));
+
+        // Clean up the process-wide fallback so sibling tests see no observer.
+        *vm.run_queue_observer.lock().unwrap() = None;
+        vm.total_schedulers
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// With no pool observer installed (the synchronous no-runtime boot: escript
+    /// / `dream_erl` / epp), `statistics/1` falls back to a quiescent
+    /// single-scheduler snapshot: the calling scheduler is executing THIS BIF,
+    /// nothing queued. The invariants still hold and the shapes stay OTP-faithful.
+    #[test]
+    fn statistics_run_queue_fallback_is_single_quiescent_scheduler() {
+        let _guard = RUN_QUEUE_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        // Ensure no observer is installed for this assertion.
+        let vm = dreamvm_bif_erlang::vm_registries::current_or_fallback();
+        *vm.run_queue_observer.lock().unwrap() = None;
+        vm.total_schedulers
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+
+        let rql = list_ints(&stats("run_queue_lengths").expect("Some"));
+        let at = list_ints(&stats("active_tasks").expect("Some"));
+        let trql = scalar_int(&stats("total_run_queue_lengths").expect("Some"));
+        let tat = scalar_int(&stats("total_active_tasks").expect("Some"));
+
+        // N=1 normal + 1 dirty-CPU slot.
+        assert_eq!(rql, vec![0, 0], "fallback: nothing queued");
+        assert_eq!(
+            at,
+            vec![1, 0],
+            "fallback: the calling scheduler is executing"
+        );
+        assert_eq!(trql, 0);
+        assert_eq!(tat, 1);
     }
 }
