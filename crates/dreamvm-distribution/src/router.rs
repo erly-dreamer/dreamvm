@@ -1199,9 +1199,17 @@ pub fn collect_dist_events(
             options,
             ..
         } => {
-            // Convert the ETF arg list to a DREAM Term.
-            match etf_to_dream(arg_list, atom_table) {
-                Ok(args_term) => {
+            // Convert the ETF arg list to a DREAM Term, normalizing every
+            // this-node pid / port / ref nested in the args back to creation 0
+            // (the same decode-boundary treatment SEND / REG_SEND payloads get).
+            // A this-node pid the caller round-tripped through this node -- e.g.
+            // `erpc:call(N, M, F, [SelfPidThatCameFromN])` -- arrives here bearing
+            // the live EPMD creation the outbound encoder stamped; without this
+            // the spawned worker's later `Pid ! Msg` / link / monitor against it
+            // would miss the creation-0 process-table key and silently drop. See
+            // `normalize_inbound_payload` (the RegSend/rex path shares this).
+            match decode_inbound_payload(arg_list, atom_table, local_node, local_creation) {
+                Ok(Some(args_term)) => {
                     let link = options.iter().any(|o| matches!(o, SpawnOption::Link));
                     let monitor = options.iter().any(|o| matches!(o, SpawnOption::Monitor));
                     inbox.push(DistEvent::SpawnRequest {
@@ -1217,6 +1225,7 @@ pub fn collect_dist_events(
                     });
                     Ok(true)
                 }
+                Ok(None) => Ok(false),
                 Err(e) => {
                     if matches!(e, DistError::AtomCapExceeded { .. }) {
                         return Err(e);
@@ -6058,6 +6067,122 @@ mod tests {
                 assert_eq!(to.inner().id(), raw.id(), "pid id preserved");
             }
             other => panic!("expected DistEvent::Send; got {other:?}"),
+        }
+    }
+
+    /// A `SPAWN_REQUEST` whose arg list nests a THIS-NODE pid bearing the live
+    /// EPMD creation -- the shape `erpc:call(N, M, F, [SelfPidThatCameFromN])`
+    /// produces -- must have that pid's creation stripped back to `0` at the
+    /// decode boundary, the same normalization SEND / REG_SEND payloads get.
+    /// Without it the spawned worker's later `Pid ! Msg` / link / monitor
+    /// against the arg pid would miss the creation-0 process-table key and
+    /// silently drop (the erpc/SpawnRequest sibling of the RegSend/rex
+    /// local-send creation-mismatch gap).
+    #[test]
+    fn collect_spawn_request_strips_nested_this_node_pid_creation() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let local_node = "n2@127.0.0.1".parse::<ErlAtom>().unwrap();
+        let remote_from = ErlPid::new("n1@127.0.0.1".parse::<ErlAtom>().unwrap(), 3, 0, 9);
+
+        // A this-node pid stamped with the live incarnation's EPMD creation
+        // (=7), nested inside the spawn arg list.
+        let wire_pid = ErlPid::new(local_node.clone(), 5, 0, 7);
+        let arg_list = EtfTerm::List {
+            elements: vec![EtfTerm::Pid(wire_pid)],
+            tail: Box::new(EtfTerm::Nil),
+        };
+
+        let msg = DistMessage::SpawnRequest {
+            request_id: make_erl_ref(1),
+            from: remote_from.clone(),
+            group_leader: remote_from,
+            module: "m".parse::<ErlAtom>().unwrap(),
+            function: "f".parse::<ErlAtom>().unwrap(),
+            arity: 1,
+            arg_list,
+            options: Vec::new(),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, Some(&local_node), 7).unwrap();
+        drop(tx);
+        assert!(pushed, "SPAWN_REQUEST must push a DistEvent");
+
+        let events = rx.drain();
+        assert_eq!(events.len(), 1, "one SpawnRequest event expected");
+        match &events[0] {
+            dreamvm_resources::DistEvent::SpawnRequest { args, .. } => {
+                let ReprView::Cons(head, _) = args.view() else {
+                    panic!("spawn args must decode to a cons list, got {args:?}");
+                };
+                let ReprView::Pid(p) = head.view() else {
+                    panic!("first spawn arg must be a pid, got {head:?}");
+                };
+                assert_eq!(
+                    p.inner().creation(),
+                    0,
+                    "nested this-node pid must have creation stripped to 0"
+                );
+                assert_eq!(p.inner().id(), 5, "pid id preserved");
+            }
+            other => panic!("expected DistEvent::SpawnRequest; got {other:?}"),
+        }
+    }
+
+    /// A genuinely-REMOTE pid nested in a `SPAWN_REQUEST` arg list keeps its
+    /// creation -- only THIS-NODE pids are canonicalized; a foreign pid's
+    /// creation is real dist identity and must never be rewritten.
+    #[test]
+    fn collect_spawn_request_preserves_remote_pid_creation() {
+        use dreamvm_resources::DistInbox;
+
+        let at = atom_table();
+        let local_node = "n2@127.0.0.1".parse::<ErlAtom>().unwrap();
+        let remote_from = ErlPid::new("n1@127.0.0.1".parse::<ErlAtom>().unwrap(), 3, 0, 9);
+
+        // A pid owned by a DIFFERENT node, creation 9 -- foreign identity.
+        let foreign_pid = ErlPid::new("n1@127.0.0.1".parse::<ErlAtom>().unwrap(), 8, 0, 9);
+        let arg_list = EtfTerm::List {
+            elements: vec![EtfTerm::Pid(foreign_pid)],
+            tail: Box::new(EtfTerm::Nil),
+        };
+
+        let msg = DistMessage::SpawnRequest {
+            request_id: make_erl_ref(2),
+            from: remote_from.clone(),
+            group_leader: remote_from,
+            module: "m".parse::<ErlAtom>().unwrap(),
+            function: "f".parse::<ErlAtom>().unwrap(),
+            arity: 1,
+            arg_list,
+            options: Vec::new(),
+            trace_token: None,
+        };
+
+        let (tx, rx) = DistInbox::new();
+        let pushed = collect_dist_events(&msg, &at, &tx, Some(&local_node), 7).unwrap();
+        drop(tx);
+        assert!(pushed, "SPAWN_REQUEST must push a DistEvent");
+
+        let events = rx.drain();
+        match &events[0] {
+            dreamvm_resources::DistEvent::SpawnRequest { args, .. } => {
+                let ReprView::Cons(head, _) = args.view() else {
+                    panic!("spawn args must decode to a cons list, got {args:?}");
+                };
+                let ReprView::Pid(p) = head.view() else {
+                    panic!("first spawn arg must be a pid, got {head:?}");
+                };
+                assert_eq!(
+                    p.inner().creation(),
+                    9,
+                    "foreign-node pid creation must be preserved (real dist identity)"
+                );
+            }
+            other => panic!("expected DistEvent::SpawnRequest; got {other:?}"),
         }
     }
 

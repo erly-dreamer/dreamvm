@@ -58,41 +58,26 @@
 //! 29.0.1 toolchain or the `dreamvm-cli` binary is absent, or the cluster never
 //! forms (a sandboxed-loopback environment).
 //!
-//! # `#[ignore]` -- a REAL DREAM-as-initiator defect this test surfaces
+//! # History -- the DREAM-as-initiator arg-detach defect (now fixed)
 //!
-//! Running this test against a debug daemon pair reproduces deterministically:
-//! the 2-daemon cluster forms cleanly (both `start/0` round-trip ok, n1's
-//! `erlang:nodes()` lists n2), but the moment n1's coordinator runs
-//! `erlang:spawn_request('n2@..', M, F, [CoordPid], [link, monitor])`, the **n1
-//! (INITIATOR) daemon PANICS** while flushing the queued request to the wire:
+//! This test was written against a real defect and originally committed
+//! `#[ignore]`'d: the 2-daemon cluster formed cleanly, but the moment n1's
+//! coordinator ran
+//! `erlang:spawn_request('n2@..', M, F, [CoordPid], [link, monitor])`, the n1
+//! (INITIATOR) daemon PANICKED while flushing the queued request to the wire
+//! (`Term word has a reserved/unclaimed primary tag 0b101` -- a raw heap
+//! pointer, not a tagged immediate). A `Term` in the spawn_request ARG LIST
+//! (`[CoordPid]`, carrying a `Pid`) held an un-detached process-heap word when
+//! it crossed the BIF -> `PendingDistSpawnRequest` -> daemon-flush ETF-encode
+//! boundary. That was the ownership-boundary escape class: the args must be
+//! detached off the process heap before the async flush.
 //!
-//! ```text
-//! PANIC at crates/dreamvm-term/src/tagged.rs:211:18:
-//!   Term word has a reserved/unclaimed primary tag 0b101: 0x55e8...
-//! ```
-//!
-//! `0x55e8...` is a raw heap pointer, not a tagged immediate -- so a `Term` word
-//! in the spawn_request ARG LIST (`[CoordPid]`, which carries a `Pid`) holds an
-//! un-retagged / un-deep-copied heap word when it crosses the BIF ->
-//! `PendingDistSpawnRequest` -> daemon `flush_pending_dist_spawn_requests` ->
-//! `DreamNode::send_spawn_request` -> `peer.conn.send_spawn_request` ETF-encode
-//! boundary (`crates/dreamvm-cli/src/daemon_cmd.rs::flush_pending_dist_spawn_requests`
-//! -> `crates/dreamvm-node/src/node.rs::send_spawn_request`, encoding `&entry.args`).
-//! This is the ownership-boundary escape class flagged in the
-//! `design-review-2026-06-15.md` note (a per-site `copy_into` that should detach
-//! the args off the process heap before the async flush, but does not on the
-//! spawn_request-initiator args path). The peer-initiates-INTO-DREAM direction is
-//! green (`dist_spawn_link_monitor.rs`); only DREAM-as-INITIATOR is broken.
-//!
-//! It is `#[ignore]`'d (same discipline as `dist_exit_link_e2e`'s reverse-link
-//! step) rather than committed red, so the suite stays green while the gap is
-//! durably captured and reproducible; the test asserts the full OTP-faithful
-//! shape so it passes the moment the `src/` arg-detach fix lands. Reproduce it
-//! explicitly with `cargo test -p dreamvm-acceptance --test dist_spawn_initiator
-//! -- --ignored`. Filed in the backlog "Distribution / Distributed-spawn
-//! residuals": DREAM-as-initiator `spawn_request/4` panics encoding the args
-//! (a Pid) on the daemon flush boundary; detach the args off the process heap
-//! before flush.
+//! Fixed in `dreamvm-bif-erlang` (detach the dist_spawn_request args off-heap
+//! before the async flush, then round-trip the spawn_reply). The test is now
+//! un-`#[ignore]`'d and runs green under the default
+//! `cargo test -p dreamvm-acceptance`, asserting the full OTP-faithful shape:
+//! the reply arrives `ok`, the child runs ON n2, and the reverse `[monitor]`
+//! DOWN lands back on the initiator.
 
 mod harness;
 

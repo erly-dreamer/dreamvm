@@ -628,7 +628,7 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 }
 
 // ---------------------------------------------------------------------------
-// Probe 2 (KNOWN-FAILING, #[ignore]'d): reverse DOP_EXIT on remote process
+// Probe 2 (the live reverse-link gate): reverse DOP_EXIT on remote process
 // death (link_die) + the unlink-severs-it counterpart.
 // ---------------------------------------------------------------------------
 
@@ -644,7 +644,7 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 ///   * unlink:   n1 unlinks first, so the target's death delivers nothing
 ///     (oracle = `none`).
 ///
-/// The reverse link-death back-propagation IS now wired:
+/// The reverse link-death back-propagation is wired:
 /// `dreamvm_process::ProcessTable::exit_process` parks a `PendingDistLinkExit`
 /// on every process death; the daemon's `flush_pending_dist_link_exits` drains
 /// it through `DreamNode::flush_local_link_exit` ->
@@ -658,23 +658,21 @@ fn dist_exit2_and_nodedown_link_exit_matching_c_beam() {
 /// local_death_emits_reverse_dop_exit_and_receiver_link_exits` and at the table
 /// layer by `dreamvm-process` `exit_process_queues_reverse_dop_exit_*`.
 ///
-/// `#[ignore]` -- a DIFFERENT, independent residual still blocks the live
-/// 2-daemon differential: the target on n2 never dies. `kill_target/1` does
-/// `Pid ! {self_exit, boom}` with the target pid the test received over
-/// distribution (`creation` = the EPMD value, e.g. 1781443644), but n2's local
-/// process is keyed creation=0 in `ProcessTable.processes`, so the local send
-/// (`deliver_send` -> `send_with_token`) finds no match and the message is
-/// dropped. The target therefore never enters `exit_process`, so no reverse
-/// DOP_EXIT can fire. This is a local-send inbound-pid normalization gap (strip
-/// creation when a dist-round-tripped pid names a local process), NOT the
-/// link-exit back-prop. Filed in backlog ## Distribution
-/// "local send to a dist-round-tripped local pid drops on creation mismatch".
-/// Un-ignore once that lands.
+/// This test previously `#[ignore]`'d on an INDEPENDENT residual (#163): the n2
+/// target never died because `kill_target/1` does `Pid ! {self_exit, boom}` with
+/// the target pid the test received over distribution (`creation` = the live
+/// EPMD value), and n2's local process is keyed creation=0 in
+/// `ProcessTable.processes`, so the local send found no match and the message
+/// dropped. That is now fixed at the DECODE BOUNDARY:
+/// `router::normalize_inbound_payload` (reached via `decode_inbound_payload` on
+/// every message/payload arm -- REG_SEND/rex here, and now SPAWN_REQUEST args)
+/// strips a this-node pid's stamped creation back to `0` before the scheduler
+/// looks it up, so the round-tripped pid resolves to the live local process and
+/// the send lands. A genuinely-remote pid keeps its creation (real dist
+/// identity). Covered at the unit level by
+/// `router::collect_spawn_request_strips_nested_this_node_pid_creation` +
+/// `..._preserves_remote_pid_creation`.
 #[test]
-#[ignore = "blocked by an INDEPENDENT residual: a local `Pid ! Msg` using a \
-            dist-round-tripped pid drops on creation mismatch, so the n2 target \
-            never dies. The reverse DOP_EXIT wiring itself is in place + covered \
-            by the outbound_exit_link wire test. Filed in backlog ## Distribution."]
 fn dist_remote_link_exit_propagation_matching_c_beam() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP dist_exit_link_e2e: mise OTP 29.0.1 not installed.");

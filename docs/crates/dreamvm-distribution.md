@@ -289,16 +289,18 @@ term encoding/decoding and routes incoming control messages to `dreamvm-mailbox`
     local_death_emits_reverse_dop_exit_and_receiver_link_exits` (DOP_EXIT round-
     trips + the receiver delivers a link-propagated `Signal::Exit`) and the
     `dreamvm-process` `exit_process_queues_reverse_dop_exit_*` unit tests.
-  - **Live 2-daemon e2e still blocked by an INDEPENDENT residual (filed -- see
-    backlog ## Distribution).** `dist_remote_link_exit_propagation_matching_c_beam`
-    stays `#[ignore]`'d: `kill_target/1` does `Pid ! {self_exit, boom}` with the
-    target pid the test holds *over distribution* (its `creation` is the EPMD
-    value), but n2's local process is keyed `creation=0` in
-    `ProcessTable.processes`, so the local send (`deliver_send` ->
-    `send_with_token`) finds no match and the message is dropped. The target
-    never dies, so the back-prop above never fires in this probe. This is a
-    local-send inbound-pid normalization gap (strip creation when a
-    dist-round-tripped pid names a local process), NOT the link-exit wiring.
+  - **Live 2-daemon e2e green.** `dist_remote_link_exit_propagation_matching_c_beam`
+    is un-`#[ignore]`'d and passes: `kill_target/1` does `Pid ! {self_exit, boom}`
+    with the target pid the test holds *over distribution* (its `creation` is the
+    EPMD value), and the target dies as C BEAM does. This used to drop because n2's
+    local process is keyed `creation=0` in `ProcessTable.processes` while the
+    round-tripped pid carried the EPMD creation. Fixed at the DECODE BOUNDARY:
+    `normalize_inbound_payload` (via `decode_inbound_payload` on every
+    message/payload arm -- REG_SEND/rex here, and SPAWN_REQUEST args) strips a
+    this-node pid's stamped creation back to `0` before the scheduler looks it up,
+    so the round-tripped pid canonicalizes to the live local process everywhere
+    (routing AND bytecode `!`). A genuinely-remote pid keeps its creation (real
+    dist identity).
 
 - **Distribution fragmentation send-side + full reassembly (`DOP_*_FRAG`,
   `DFLAG_FRAGMENTS`). DONE (#67).** erly-erldist now advertises
