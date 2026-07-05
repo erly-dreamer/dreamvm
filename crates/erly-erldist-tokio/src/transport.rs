@@ -709,7 +709,9 @@ mod tests {
         let mut stalled = false;
         for _ in 0..4096 {
             // Refill a 64 KiB chunk to flush.
-            state.write_buf.extend(std::iter::repeat_n(0xA5u8, 64 * 1024));
+            state
+                .write_buf
+                .extend(std::iter::repeat_n(0xA5u8, 64 * 1024));
             let queued = state.write_buf.len();
             let flushed = super::try_flush_write_buf(&client, &mut state).expect("flush ok");
             // Never blocks: it returns promptly with however much fit.
@@ -727,6 +729,82 @@ mod tests {
             stalled,
             "a never-reading peer must eventually make try_flush report Ok(0) (WouldBlock), \
              leaving bytes accumulated -- not block"
+        );
+    }
+
+    /// `poll_inner` must NOT block on a never-reading peer that holds a saturated
+    /// socket + residual write buffer: its pre-read residual flush is
+    /// NON-BLOCKING, so the poll returns promptly (leaving the residual queued)
+    /// instead of parking forever in `write_all`.
+    ///
+    /// This is the property the shared multi-peer serve loop depends on: the
+    /// coordinator drives every peer's poll concurrently via `futures::join_all`,
+    /// which completes only when EVERY peer's future is ready. If one peer's poll
+    /// blocks on its write, the whole loop wedges and hides traffic on every
+    /// other peer. Backpressure belongs on the write side (residual stays queued,
+    /// the sender is suspended via `+zdbbl`), never as a serve-loop stall.
+    ///
+    /// Fail-when-reverted: restore the blocking `flush_write_buf(...).await` in
+    /// `poll_inner` and this test hangs -> the 5 s guard trips it to a failure.
+    #[tokio::test]
+    async fn poll_inner_is_nonblocking_on_a_stalled_peer_with_residual() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        use crate::connection::DistConnection;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).await.expect("connect");
+        // Accept but NEVER read: the peer's receive window fills, then our send
+        // buffer fills -- exactly a stuck dist peer that stopped reading.
+        let (_server, _) = listener.accept().await.expect("accept");
+
+        let state = make_state_with_flags(DFlags::default());
+        let mut conn = DistConnection {
+            socket: Some(client),
+            state,
+        };
+
+        // Saturate the socket so a genuine residual stays queued.
+        let mut residual_present = false;
+        for _ in 0..4096 {
+            conn.state
+                .write_buf
+                .extend(std::iter::repeat_n(0xA5u8, 64 * 1024));
+            let flushed = conn.try_flush().expect("try_flush ok");
+            if flushed == 0 {
+                residual_present = true;
+                break;
+            }
+        }
+        assert!(
+            residual_present && !conn.state.write_buf.is_empty(),
+            "precondition: the stalled peer must hold a residual write buffer"
+        );
+
+        // poll_inner with a short read window must RETURN PROMPTLY despite the
+        // residual. A blocking `write_all` residual flush would hang here forever
+        // (the peer never reads); the 5 s guard converts a regression into a
+        // failure instead of a hung test.
+        let events = tokio::time::timeout(
+            Duration::from_secs(5),
+            conn.poll_with_timeout(Duration::from_millis(50)),
+        )
+        .await
+        .expect(
+            "poll must return promptly -- the residual flush must be NON-BLOCKING, not park in \
+             write_all on a never-reading peer",
+        )
+        .expect("poll must not error on a merely-stalled (WouldBlock) socket");
+
+        assert!(
+            events.is_empty(),
+            "a quiet stalled peer yields no inbound events this slice"
+        );
+        // The undrained residual remains queued (backpressure), not dropped.
+        assert!(
+            !conn.state.write_buf.is_empty(),
+            "the residual must stay queued after a non-blocking poll (backpressure, not loss)"
         );
     }
 }

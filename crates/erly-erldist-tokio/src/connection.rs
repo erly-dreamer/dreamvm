@@ -292,9 +292,25 @@ impl DistConnection {
             self.state.enqueue_tick()?;
         }
 
-        // Flush any pending writes (user data and/or the tick just enqueued).
+        // Flush any pending writes (user data and/or the tick just enqueued)
+        // NON-BLOCKING. A blocking `flush_write_buf` (`write_all`) here would
+        // stall the whole poll on a never-reading / stalled peer: a concurrent
+        // multi-peer driver (`futures::join_all` over every peer's poll)
+        // completes only when EVERY peer's future is ready, so one peer parked in
+        // `write_all` on a full socket wedges the shared serve loop and hides
+        // traffic on every OTHER peer. `try_flush_write_buf` pushes whatever the
+        // socket accepts right now and leaves the residual queued (observable via
+        // `pending_write_bytes`); the peer that cannot drain backpressures ONLY
+        // itself, and we proceed to the read below so its inbound frames -- and
+        // every other peer's -- still flow. A genuinely dead peer is caught by
+        // the `is_peer_not_responding` net-tick deadline (checked above on each
+        // call from the inbound side), not by blocking on the write side.
+        //
+        // A merely-not-writable socket returns `Ok(_)` (WouldBlock is not an
+        // error); only a REAL transport error surfaces as `Err`, folded to a
+        // close exactly as the blocking flush did.
         let flush_result = if !self.state.write_buf.is_empty() {
-            Some(flush_write_buf(stream, &mut self.state).await)
+            Some(try_flush_write_buf(&*stream, &mut self.state))
         } else {
             None
         };
