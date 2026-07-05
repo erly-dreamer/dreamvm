@@ -164,7 +164,6 @@ fn probe_lines(stdout: &str) -> Vec<&str> {
 }
 
 #[test]
-#[ignore = "heavy: provisions deps offline + mix compile of Plug/Bandit, then boots the server on OTP and DREAM"]
 fn dream_plug_bandit_http_cycle_matches_oracle() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

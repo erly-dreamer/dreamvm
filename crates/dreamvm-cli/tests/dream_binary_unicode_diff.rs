@@ -410,7 +410,6 @@ main(_) ->
 
 /// Differential binary module sweep: DREAM vs OTP 29.0.1.
 #[test]
-#[ignore = "boots the full OTP runtime on DREAM; run with --ignored"]
 fn binary_module_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -465,7 +464,6 @@ fn binary_module_matches_otp() {
 
 /// Differential unicode module sweep: DREAM vs OTP 29.0.1.
 #[test]
-#[ignore = "boots the full OTP runtime on DREAM; run with --ignored"]
 fn unicode_module_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

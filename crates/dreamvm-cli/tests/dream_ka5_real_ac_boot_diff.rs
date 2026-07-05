@@ -112,7 +112,6 @@ fn run_dream(otp_root: &Path) -> String {
 /// `-run`/`-s`) non-shell path, so the AC never started and the probe produced
 /// a `{noproc, ...}` crash with no `KA5:` lines.
 #[test]
-#[ignore = "heavy: spawns the daemon; run with --ignored"]
 fn dream_erl_scripted_boots_real_application_controller() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

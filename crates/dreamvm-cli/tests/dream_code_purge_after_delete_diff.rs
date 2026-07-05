@@ -120,7 +120,6 @@ fn result_line(stdout: &str) -> Option<&str> {
 }
 
 #[test]
-#[ignore = "shells out to erlc + boots DREAM and OTP; run with --ignored"]
 fn code_purge_after_delete_returns_like_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: requires mise OTP 29.0.1");

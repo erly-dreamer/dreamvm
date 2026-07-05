@@ -186,7 +186,6 @@ main(_) ->
 
 /// Differential `port_close` link-exit + `getifaddrs` sweep: DREAM vs OTP.
 #[test]
-#[ignore = "boots the full OTP runtime on DREAM; run with --ignored"]
 fn port_exit_and_getifaddrs_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(

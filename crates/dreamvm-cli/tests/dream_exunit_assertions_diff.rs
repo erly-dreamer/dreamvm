@@ -168,7 +168,6 @@ end
 "#;
 
 #[test]
-#[ignore = "heavy: shells out to elixir on OTP and DREAM"]
 fn dream_exunit_assertion_failures_match_oracle() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(
@@ -270,7 +269,6 @@ end
 /// exercises the `elixirc` launcher AND the doctest failure formatting end to
 /// end -- one passing example, one failing (`Doctest failed` / `left:`/`right:`).
 #[test]
-#[ignore = "heavy: shells out to elixirc + elixir on OTP and DREAM"]
 fn dream_elixirc_doctest_matches_oracle() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

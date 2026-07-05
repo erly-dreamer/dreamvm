@@ -319,7 +319,11 @@ fn normalize(stdout: &str) -> String {
 // --workspace` sweep it contends with the other daemon/socket tests and
 // intermittently times out (passes reliably in isolation). Gate it to the heavy
 // acceptance path (`just acceptance`) so it does not flake the default validation.
-#[ignore = "heavy diameter daemon differential; run via just acceptance"]
+#[ignore = "parallel-load flake: diameter daemon/peer session contends with \
+            other daemon/socket tests under full-workspace parallel load (31x \
+            slowdown: ~6s isolated -> 180s+ timeout under load; passes reliably \
+            in isolation). B2-flakes candidate. Originally gated as 'heavy' but \
+            root cause is daemon/socket contention, not slowness."]
 #[test]
 fn dream_diameter_peer_session_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {

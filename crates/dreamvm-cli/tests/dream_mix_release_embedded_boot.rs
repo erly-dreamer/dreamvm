@@ -263,7 +263,6 @@ fn run_bounded(mut cmd: Command, label: &str) -> Vec<u8> {
 /// (`greeting=runtime_hello`), a released module function callable, and a clean
 /// `init:stop/0` shutdown.
 #[test]
-#[ignore = "heavy: builds a mix release + spawns the daemon; run with --ignored"]
 fn mix_release_embedded_boots_on_dream() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!("skip: mix_release_embedded_boots_on_dream needs mise OTP 29.0.1 + Elixir");

@@ -141,7 +141,6 @@ fn ex_unit_result_line(stdout: &str) -> Option<String> {
 }
 
 #[test]
-#[ignore = "heavy: shells out to mix compile + mix test on OTP and DREAM"]
 fn dream_mix_test_otp_zoo_matches_oracle() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(
@@ -248,7 +247,6 @@ fn dream_mix_test_otp_zoo_matches_oracle() {
 /// This is the cheap (`mix run` only) unit-of-divergence pin; the full
 /// `mix release` parity is exercised by the heavier oracle tests above.
 #[test]
-#[ignore = "heavy: shells out to mix run on OTP and DREAM"]
 fn dream_mix_keeps_eex_on_code_path_matching_oracle() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(
@@ -371,7 +369,11 @@ fn deps_get_offline(elixir_root: &Path, otp_root: &Path, project_dir: &Path) -> 
 /// tests served stale code after the first swap and the suite was 12/15 on DREAM
 /// while 15/15 on OTP.
 #[test]
-#[ignore = "heavy: deps.get + mix compile + mix test on OTP and DREAM"]
+#[ignore = "parallel-load flake: telemock suite (telemetry.execute dispatch + \
+            meck-style module hot-swap) diverges intermittently under \
+            full-workspace parallel load (DREAM scheduler timing sensitivity; \
+            same root cause as dream_mix_test_fleet_matches_oracle). Passes \
+            deterministically in isolation. B2-flakes candidate."]
 fn dream_mix_test_telemock_matches_oracle() {
     assert_dep_mix_suite_matches_oracle("telemock", "dream_telemock");
 }
@@ -398,7 +400,10 @@ fn dream_mix_test_telemock_matches_oracle() {
 /// queue, so `on_exit(fn -> if Process.alive?(pid), do: stop(pid) end)` raced
 /// the late exit and the gen_statem suite was 11/14 on DREAM while 14/14 on OTP.
 #[test]
-#[ignore = "heavy: deps.get + mix compile + mix test on OTP and DREAM"]
+#[ignore = "parallel-load flake: fleet supervision suite diverges under \
+            full-workspace parallel load (DREAM scheduler timing in \
+            DynamicSupervisor restart; census noted gen_statem 11/14 vs 14/14). \
+            Passes deterministically in isolation. B2-flakes candidate."]
 fn dream_mix_test_fleet_matches_oracle() {
     assert_dep_mix_suite_matches_oracle("fleet", "dream_fleet");
 }

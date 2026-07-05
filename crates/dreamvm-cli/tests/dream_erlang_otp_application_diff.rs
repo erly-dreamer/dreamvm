@@ -186,7 +186,6 @@ const PINNED: &[&str] = &[
 /// on DREAM and OTP-29: same env, same gen_* results, same restart shapes for
 /// both one_for_one and rest_for_one, same clean shutdown.
 #[test]
-#[ignore = "heavy: boots a full OTP application; run with --ignored"]
 fn dream_gizmo_otp_application_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_gizmo_otp_application_matches_otp requires mise OTP 29.0.1");

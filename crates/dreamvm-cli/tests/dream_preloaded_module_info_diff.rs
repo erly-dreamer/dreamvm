@@ -130,7 +130,6 @@ pp(L, V) -> io:format("~s => ~p~n", [L, V]).
 "#;
 
 #[test]
-#[ignore = "boots the full DREAM runtime to run an escript; run with --ignored"]
 fn preloaded_get_module_info_matches_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: preloaded_get_module_info_matches_otp requires mise OTP 29.0.1");

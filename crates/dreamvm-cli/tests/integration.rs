@@ -4416,7 +4416,6 @@ fn dream_mix_compile_fresh_project_succeeds() {
 /// `cargo test -p dreamvm-cli -- --ignored dream_mix_test_exunit`.
 #[cfg(unix)]
 #[test]
-#[ignore = "heavy: boots mix + the Elixir compiler + ExUnit; run with --ignored"]
 fn dream_mix_test_exunit_suite_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root_dir(), mise_elixir_root_dir()) else {
         eprintln!(
@@ -4935,7 +4934,6 @@ fn pinned_rebar3() -> Option<std::path::PathBuf> {
 /// `cargo test -p dreamvm-cli -- --ignored dream_rebar3_eunit`.
 #[cfg(unix)]
 #[test]
-#[ignore = "heavy: boots the rebar3 escript + the OTP compiler + eunit; run with --ignored"]
 fn dream_rebar3_compile_and_eunit_matches_otp() {
     let (Some(otp_root), Some(rebar3)) = (mise_otp_root_dir(), pinned_rebar3()) else {
         eprintln!(

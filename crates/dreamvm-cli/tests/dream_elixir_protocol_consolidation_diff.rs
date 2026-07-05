@@ -202,7 +202,6 @@ fn collect_probe_lines(stdout: &str) -> String {
 }
 
 #[test]
-#[ignore = "heavy: mix compile + mix run on OTP and DREAM"]
 fn dream_protocol_consolidation_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(
