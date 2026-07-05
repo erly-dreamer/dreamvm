@@ -7516,7 +7516,19 @@ async fn drive_scheduler_until_signal(
                     // seam was exercised). Off the hot path (fires once, at teardown).
                     // See `docs/perf/experiments/serving-multisched-stall.md`.
                     if n > 1 && serving_steal_enabled() {
-                        daemon_note!(
+                        // GATE-CAPTURE: this measurement line MUST reach the gate's
+                        // captured log. On the serve-loop / `--sys-config` / endpoint
+                        // boot path the daemon's fd 1 is reopened (embedded-OTP io-tree
+                        // / discard sink), so a `daemon_note!` = `println!` to stdout is
+                        // LOST even under a `> log 2>&1` redirect. Route it through
+                        // `tracing::info!` instead: the subscriber writes to the
+                        // `DREAM_LOG_FILE` file sink directly (opened in Rust, not fd 1),
+                        // so the gate's `parse_migration_count` has a line to read and
+                        // the non-vacuous-log tripwire passes on a clean run. `info`-gated
+                        // (the gate sets `DREAM_LOG=info`); silent for a normal daemon.
+                        // See `serving_saturation_steal_on.rs` + the stall doc's
+                        // "KNOWN GATE-USABILITY DEFECT".
+                        tracing::info!(
                             "dreamvm daemon: scheduler wind-down: {} schedulers, \
                              {} cross-scheduler migrations since boot",
                             n,

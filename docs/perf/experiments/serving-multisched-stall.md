@@ -831,6 +831,123 @@ misroute-detection signal through a capturable sink (`DREAM_LOG_FILE` tracing, w
 the wind-down line demoted to `tracing::info!`) and confirm the Elixir warning
 reaches it rather than the discard sink.
 
+## HOP 3 (2026-07-05): gate-capture FIXED + candidate (b) CONFIRMED as a DREAM divergence -- flip escalated, NOT flipped
+
+Two things this session: the gate-capture defect is fixed (certification now
+possible), and the two open candidates from "ORDERING HYPOTHESIS FALSIFIED" are
+resolved -- **(b) is the defect and it is a DREAM-vs-OTP divergence, not
+OTP-faithful** (correcting an earlier "alias/demonitor-flush is OTP-faithful"
+read that checked only the explicit-`demonitor` path). The load-bearing fix is
+architectural, so the flip is **ESCALATED, not landed** -- a hot serving path is
+not flipped on a fix no deterministic gate can validate here.
+
+### Gate-capture defect: FIXED
+
+Root: the wind-down migration line was a `daemon_note!` = `println!` (daemon
+mode), and the harness captured via `sh -c '... > log 2>&1'`. On the serve-loop /
+`--sys-config` / endpoint boot fd 1 is reopened, so the redirect came back EMPTY.
+Fix (two sites, no runtime-path logic touched):
+- `daemon_cmd.rs` wind-down line -> `tracing::info!` (was `daemon_note!`). The
+  subscriber writes the `DREAM_LOG_FILE` sink directly (opened in Rust, not fd 1),
+  so `parse_migration_count` has a line and the non-vacuous tripwire passes.
+- `tests/harness/mod.rs` `start_captured_serving_daemon_at` -> a direct spawn with
+  `DREAM_LOG_FILE=<tempdir>/daemon.log` (was the `sh -c '> log 2>&1'` wrapper).
+  This captures BOTH the `tracing::info!` wind-down line AND the bridged OTP/Elixir
+  Logger events (the misroute `handle_info` warning + `removed_failing_handler`
+  route through `backend::emit -> bridge_to_tracing -> tracing::warn!/error!`,
+  `dreamvm-logging/src/backend.rs:237-286`), so the misroute log arm is no longer
+  vacuous. The client-error arm (`run_saturation`) is unchanged and remains the
+  primary correctness witness.
+
+### Candidate (a) migration-transit window: DEFENDED (not the drop)
+
+The producer rides with the process by value; `install_migration` unconditionally
+re-`ingest`s + `pending_wakeups.push` (`run_loop/drain.rs:1893-1894`); a stale-home
+wake is forward-on-miss re-routed and buffered in `pending_migration_arrivals`
+(`drain.rs:853-889`). No drop found in the producer-staged reply path. Residual
+thin spot only: an M3 re-home with `publish_override == false` where
+`is_inbound_migration_target` keys on the absent override -- not the observed shape
+(the reply is delivered, exactly once, correctly routed).
+
+### Candidate (b) alias deactivation racing cross-sched reply delivery: THE DIVERGENCE
+
+DREAM resolves and COMMITS an alias-message SENDER-SIDE at send time; OTP defers
+the alias-active check to the RECEIVER's signal-queue processing, in signal order.
+That difference is benign single-stream but is exactly what the migration reorder
+exposes.
+
+- **Sender-side commit (DREAM):** `ProcessTable::deliver_send` calls
+  `resolve_alias(&inner)` at `table.rs:2331`; on a hit the reply is handed straight
+  to `deliver_to_local_pid_routed` and committed to the owner's mailbox; on a miss
+  it returns `Ok(None)` (dropped, `table.rs:2346`). There is NO receiver-side
+  re-check when the owner later ingests/consumes the message.
+- **Receiver-side check (OTP):** an alias message is a SIGNAL; `handle_altact_msg`
+  (`erts/emulator/beam/erl_proc_sig_queue.c:6026-6046`) checks the alias state at
+  signal->message CONVERSION and drops it if the alias is no longer active. So a
+  DOWN processed first (which deactivates the alias) causes the later reply signal
+  to be dropped -- the reply never becomes a mailbox message.
+- **Compounding gap -- no deactivation on monitor DOWN auto-removal:**
+  `parse_monitor_opts` (`crates/dreamvm-bif-erlang/src/process.rs:3943-3944`)
+  collapses every `{alias, _}` to `has_alias` and DISCARDS the
+  `explicit_unalias` / `demonitor` / `reply_demonitor` distinction (its own
+  doc-comment admits it, `:3905-3908`); the observer's DOWN drain
+  (`crates/dreamvm-interp/src/lib.rs:23334-23336`) removes `monitors_out` but never
+  `remove_alias`. So a `{alias,demonitor}` alias -- exactly what `gen:call` uses --
+  stays ACTIVE after its monitor fires DOWN. OTP deactivates it:
+  `erl_proc_sig_queue.c:6458-6484` (the `ERTS_ML_STATE_ALIAS_DEMONITOR` /
+  `ALIAS_ONCE` arms fall to `default:` -> `erts_monitor_tree_delete` with no alias
+  node re-inserted; only `ALIAS_UNALIAS` survives).
+
+**Why this is the observed orphan.** `gen:call` = `monitor(process, P,
+[{alias,demonitor}])`, send tagged `[alias|Mref]`, `receive {[alias|Mref],Reply} ->
+demonitor(Mref,[flush]); {'DOWN',Mref,_,_,R} -> exit(R)` (`stdlib/src/gen.erl:252-281`).
+The DOWN clause returns WITHOUT demonitor, relying on `{alias,demonitor}` having
+auto-deactivated the alias. In DREAM, when the monitored server replies-then-exits
+and the migration reorder makes the DOWN visible to the owner BEFORE the reply,
+`gen:call` matches the DOWN, returns to the gen_server main loop, and the alias is
+NOT deactivated. The reply (sent while the alias was active -> committed sender-side)
+then lands in the mailbox and the main loop's catch-all delivers it to
+`handle_info` as `{[alias|Ref], _}`. This matches every element of the 2026-07-05
+corrected symptom: reply delivered exactly once, correctly routed, at
+`save_ptr == tail`, but surfacing in `handle_info` ~27ms late while the owner keeps
+running -- because the receive-scan and the routing ARE correct; the reply simply
+should never have been a mailbox message OTP-side. OTP has TWO robustness layers
+(message-before-DOWN ordering AND receiver-side alias drop); DREAM lacks both, and
+fixing EITHER closes the symptom OTP-faithfully.
+
+**One empirical link still owed (honest gap):** that a monitor DOWN (or a short
+`gen:call` timeout) actually fires in the Phoenix ping path was inferred from the
+symptom (it is the only OTP mechanism that makes `gen:call` return before the
+reply), NOT observed on the live rig. Live instrumentation of the monitor/DOWN
+traffic under the +S4 rig (or a differential `gen:call`-to-a-dying-server test with
+a forced DOWN-before-reply ordering) would confirm it.
+
+### Fix direction + why ESCALATED (do NOT flip)
+
+Two fixes, both OTP-faithful:
+1. **Bounded (deterministically testable, does NOT alone flip the gate):** thread
+   the `{alias,_}` sub-option through per-monitor state and, on monitor
+   auto-removal (the DOWN drain + the immediate-`noproc`-DOWN sites), call
+   `remove_alias` iff the sub-option is `demonitor`/`reply_demonitor` (mirror OTP's
+   `ERTS_ML_STATE_ALIAS_MASK` switch). Testable via a `{alias,demonitor}`-monitor
+   differential: target dies, then a send to the alias -> OTP DROPS, DREAM currently
+   DELIVERS. This closes the DOWN-then-send ordering but NOT the serving case (the
+   reply is committed sender-side BEFORE the owner's DOWN-deactivation).
+2. **Load-bearing (architectural):** make the alias-active decision RECEIVER-SIDE --
+   defer the convert-or-drop to when the owner ingests/consumes the alias-tagged
+   message (OTP's signal-queue model), so a reply sent-while-active is still dropped
+   if the alias deactivated before the owner processes it. This changes the alias
+   delivery model (sender-side commit -> receiver-side ordered convert-or-drop) on
+   the hot message path -> ADR-level, material beyond the crate, and the +S4
+   1/35k repro is not deterministically reproducible off a quiet box. Per the
+   disciplines ("do NOT flip unless 0-errors DETERMINISTIC"; the v0.6 non-serving
+   path MUST NOT regress) this is escalated to Daniel, not guess-landed on the
+   serving path.
+
+`serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored.
+The gate is now CAPTURE-CORRECT (non-vacuous on a clean run), so when fix (2) lands
+the gate can PASS deterministically and the flip follows.
+
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 
 The durable rule ("ANY Term stored in process-independent state must be

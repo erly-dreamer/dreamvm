@@ -772,9 +772,10 @@ pub fn start_single_daemon_no_dist_with_acceptance_app() -> Option<SingleDaemon>
 /// scheduler AND scan for the misrouted-reply signature. Identical to
 /// [`start_single_daemon_no_dist_with_acceptance_app`] except it (a) forces the
 /// scheduler count via `DREAM_SCHEDULERS`, (b) opts serving into steal-on-idle via
-/// `DREAM_SERVING_STEAL=on`, and (c) redirects the daemon's stdout/stderr into
-/// `<tempdir>/daemon.log` via a shell wrapper (the same proven redirect the perf
-/// rig uses -- a bare `Stdio::from(File)` under steal-on capture came up empty).
+/// `DREAM_SERVING_STEAL=on`, and (c) captures the daemon's log into
+/// `<tempdir>/daemon.log` via `DREAM_LOG_FILE` (the `tracing` file sink, opened in
+/// Rust). An fd-1 `> log 2>&1` redirect came back EMPTY on this serve-loop path
+/// because the endpoint boot reopens fd 1; `DREAM_LOG_FILE` bypasses fd 1 entirely.
 pub struct CapturedDaemon {
     pub single: SingleDaemon,
     /// Path to the daemon's captured stdout+stderr (lives in the guard's temp
@@ -855,27 +856,32 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         }
     }
 
-    // Launch through a shell wrapper so the daemon's stdout+stderr are captured
-    // by a `> log 2>&1` redirect (the exact mechanism the perf rig uses and which
-    // reliably captures the boot notes + the wind-down migration line + the
-    // misroute warning). `exec` replaces the shell so the recorded child PID *is*
-    // the VM -- SIGTERM to it reaps the node, same as a direct spawn.
+    // Capture via `DREAM_LOG_FILE`, NOT an fd-1 `> log 2>&1` redirect. On the
+    // serve-loop / `--sys-config` / endpoint boot path the daemon's fd 1 is
+    // reopened (embedded-OTP io-tree / discard sink), so a stdout redirect comes
+    // back EMPTY -- the documented "KNOWN GATE-USABILITY DEFECT". `DREAM_LOG_FILE`
+    // routes the `tracing` fmt layer to a file opened directly in Rust (bypassing
+    // fd 1 entirely), so it reliably captures BOTH the wind-down migration line
+    // (now a `tracing::info!`, daemon_cmd.rs) AND the bridged OTP/Elixir Logger
+    // events (the misroute `handle_info` warning + the `removed_failing_handler`
+    // cascade route through `backend::emit -> bridge_to_tracing`). A direct spawn
+    // makes the recorded child PID the VM -- SIGTERM reaps the node.
     let log_path = dir.path().join("daemon.log");
-    let child = Command::new("sh")
-        .arg("-c")
-        .arg(r#"exec "$1" daemon --config "$2" --sys-config "$3" > "$4" 2>&1"#)
-        .arg("sh") // $0
-        .arg(&bin) // $1
-        .arg(&toml) // $2
-        .arg(&sys_config) // $3
-        .arg(&log_path) // $4
+    let child = Command::new(&bin)
+        .arg("daemon")
+        .arg("--config")
+        .arg(&toml)
+        .arg("--sys-config")
+        .arg(&sys_config)
         .env("DREAM_SCHEDULERS", &sched)
         .env("DREAM_SERVING_STEAL", "on")
-        // See the `--check` probe above: `info` is required for the wind-down
-        // migration-count line and the migration diagnostics to reach the log, so
-        // the gate's non-vacuous migration assertion has a line to parse.
+        // `info` so the wind-down migration line + the Logger misroute events are
+        // emitted; `DREAM_LOG_FILE` so they land in a readable file the gate parses.
         .env("DREAM_LOG", "info")
+        .env("DREAM_LOG_FILE", &log_path)
         .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .ok()?;
 
