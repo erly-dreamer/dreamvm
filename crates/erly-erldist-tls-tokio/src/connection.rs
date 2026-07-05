@@ -586,11 +586,20 @@ impl TlsDistConnection {
             None => return Ok(()),
         };
 
+        // Best-effort flush: push whatever the socket accepts right now, but
+        // never block. A peer that stopped reading should not be able to hang
+        // our shutdown; the residual is dropped on the floor (the socket close
+        // below tears down the connection regardless).
         if !self.state.write_buf.is_empty() {
-            let _ = flush_tls_write_buf(stream, &mut self.state).await;
+            let _ = try_flush_tls_write_buf(stream, &mut self.state);
         }
 
-        let _ = stream.shutdown().await;
+        // Bounded graceful shutdown: a TLS close_notify exchange requires the
+        // peer to read and respond. A stalled peer (the exact scenario this
+        // connection might be torn down for) would otherwise wedge shutdown
+        // forever. Bound it; if the peer does not cooperate within the bound,
+        // fall through to the synchronous socket close in Drop.
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), stream.shutdown()).await;
         self.tls_stream.take();
         Ok(())
     }
