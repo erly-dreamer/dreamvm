@@ -124,7 +124,6 @@ IO.write(\"iowrite: \u{2603}\\n\")\n\
 :io.put_chars(:standard_io, \"ascii only: hello world\\n\")\n";
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn elixir_io_latin1_downcoding_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

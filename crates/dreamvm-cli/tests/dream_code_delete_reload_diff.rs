@@ -126,7 +126,6 @@ fn compile_swapmod(erlc: &Path, dir: &Path, ret: &str) {
 }
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s) + erlc; run with --ignored"]
 fn code_delete_reload_dispatches_new_version_like_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

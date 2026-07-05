@@ -375,7 +375,6 @@ fn fixtures() -> Option<(PathBuf, PathBuf, Vec<PathBuf>)> {
 /// The in-process battery: byte-exact derivations, error shapes, and the
 /// single-node PubSub delivery flow must print byte-identical on both VMs.
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn plug_crypto_pubsub_battery_matches_otp() {
     let Some((otp, elixir, ebins)) = fixtures() else {
         return;
@@ -413,7 +412,6 @@ fn plug_crypto_pubsub_battery_matches_otp() {
 /// verify on the OTHER, for the SAME secret. Run BOTH directions so neither a
 /// DREAM-signs/OTP-verifies nor an OTP-signs/DREAM-verifies divergence hides.
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM several times; run with --ignored"]
 fn plug_crypto_cross_vm_token_interop() {
     let Some((otp, elixir, ebins)) = fixtures() else {
         return;

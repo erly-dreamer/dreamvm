@@ -612,7 +612,6 @@ fn run_differential(battery: &str, battery_name: &str, elixir_root: &Path, otp_r
 }
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn inspect_algebra_primitives_match_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(
@@ -625,7 +624,6 @@ fn inspect_algebra_primitives_match_otp() {
 }
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn inspect_deep_wrap_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(
@@ -638,7 +636,6 @@ fn inspect_deep_wrap_matches_otp() {
 }
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn code_formatter_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

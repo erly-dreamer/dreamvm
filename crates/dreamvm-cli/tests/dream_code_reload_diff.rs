@@ -169,7 +169,6 @@ B.p("code_purge.bool", :code.purge(Cp))
 "#;
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn code_reload_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

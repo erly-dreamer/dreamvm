@@ -148,7 +148,6 @@ B.t("query.repeated", fn -> URI.decode_query("k=%31&k=%32") end)
 "#;
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn elixir_uri_decode_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

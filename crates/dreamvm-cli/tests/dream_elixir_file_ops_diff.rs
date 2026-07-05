@@ -167,7 +167,6 @@ t.("File.cp_r_deep", fn -> File.read!(Path.join(base, "tree_copy/sub/deep.txt"))
 "#;
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn elixir_file_copy_battery_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

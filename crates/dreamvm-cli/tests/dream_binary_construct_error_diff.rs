@@ -157,7 +157,6 @@ P.m("seg_after_merge", fn -> x = P.opaque(:bad); <<"prefix", 1, 2, x::binary>> e
 "#;
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn binary_construct_errors_match_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

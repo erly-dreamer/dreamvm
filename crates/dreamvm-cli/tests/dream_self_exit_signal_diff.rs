@@ -159,7 +159,6 @@ P.line("other_alive ||| " <> inspect(Process.alive?(other)))
 "#;
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn self_exit_signal_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(

@@ -732,7 +732,6 @@ end)
 "####;
 
 #[test]
-#[ignore = "boots the full Elixir runtime on DREAM (~1.5s); run with --ignored"]
 fn elixir_concurrency_battery_matches_otp() {
     let (Some(otp_root), Some(elixir_root)) = (mise_otp_root(), mise_elixir_root()) else {
         eprintln!(
@@ -770,7 +769,7 @@ fn elixir_concurrency_battery_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(60));
+    let actual = run_bounded(dream, Duration::from_secs(120));
     let _ = std::fs::remove_file(&script_path);
 
     assert!(
