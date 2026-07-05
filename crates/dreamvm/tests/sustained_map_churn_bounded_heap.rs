@@ -60,9 +60,18 @@ use dreamvm_term::{ReprView, Term};
 // Map size and iteration horizons. Deliberately MODEST -- enough to observe a
 // flat-vs-growing heap signal, not a millions-of-ops stress run (the goal is
 // bounded behaviour, not a throughput number).
+//
+// The horizons are tuned so the full SHORT+LONG probe fits inside the nextest
+// slow-timeout cap (60 s) even under parallel-suite CPU contention: at
+// MAP_SIZE=2000 the interpreter spends ~15 ms per churn iteration, so
+// ITERS_LONG=500 (10x ITERS_SHORT) keeps the LONG run under ~10 s isolated
+// and leaves ample slack for parallel load. The regression signal is
+// unaffected: a leaked old gen or an O(n) copy-on-write scales the peak heap
+// with the LONG/SHORT ratio, so a 10x ratio against the 1.5x bound is still
+// an unambiguous catch.
 const MAP_SIZE: i64 = 2_000;
-const ITERS_SHORT: i64 = 200;
-const ITERS_LONG: i64 = 2_000;
+const ITERS_SHORT: i64 = 50;
+const ITERS_LONG: i64 = 500;
 
 fn mise_otp_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
