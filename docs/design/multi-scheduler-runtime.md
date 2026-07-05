@@ -979,15 +979,15 @@ producer is ever staged into, so the path is byte-identical (`ingest`'s
   lookup inside `ingest` -- fold it into the existing lookup) and socket-follow on
   migration (a separate strand; see below).
 
-**Throughput verification is ENV-BLOCKED.** Re-enabling steal for serving (drop
-the serve-loop `disable_steal`) and MEASURING the +S serving scale-out needs a
-serving-load rig on a quiet box; this box has neither. So serving stays steal-OFF
-by default until the signal sites land AND the multi-daemon serving throughput
-gate runs green on a real rig. The mechanism + FIFO correctness (loom + the
-table-level regression + the mnesia contended-txn cross-scheduler differential,
-steal-on) is proven in-repo; the throughput number is not claimed here. See
-`experiments/serving-multisched-stall.md` for the caveat and the re-enable
-checklist.
+**Serving steal-ON is FLIPPED + measured (2026-07-05).** The last correctness bug was
+a spurious `noproc` DOWN for a live migrated `{alias,demonitor}` monitor target (monitor
+routing trusted the pure `id%N` resolver over the inbox directory -- HOP 15); fixed by
+directory-authoritative monitor routing. `serving_steal_enabled()` defaults ON, the
+saturation gate is a permanent regression guard (5/5), and the +S serving scale-out was
+measured: 1584 -> 7562 rt/s at +S4 (4.77x off the +S1 floor), 0 errors +S{1,4,8}. The
+FIFO correctness (loom + the table-level regression + the mnesia contended-txn cross-
+scheduler differential) was proven first. See `experiments/serving-multisched-stall.md`
+(the full 15-hop narrative) + `perf/runs/serving-scaleout-2026-07-05.md` (the curve).
 
 ### After R6: scoped follow-ons (deferred with triggers)
 

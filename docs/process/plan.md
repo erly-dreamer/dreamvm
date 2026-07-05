@@ -44,44 +44,42 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**(No active work -- clean stopping point, 2026-07-05, origin/main `ab06294e`,
-full-workspace-green 726 suites / 0 FAILED.)** The steward asked to pause for a
-couple of days.
+**(No active work -- clean point, 2026-07-05, origin/main `8daa2e08`.)** v0.7's
+BEHAVIORAL half + the deep substrate + the serving flip are done; the PERFORMANCE
+half (parity-or-better) is the defining remaining work.
 
 **v0.7 = FULL OTP PARITY, "NO SURPRISES" BAR**: anything a standard OTP 29 build
 does, DREAM does too -- no `notsup`/`badarg`/stub where the reference succeeds;
-behavioral parity AND performance parity. v0.7 is **complete and verified except
-one localized+parked serving item**:
+behavioral parity AND performance parity.
 
 - **Behavioral-parity surface VERIFIED-CLOSED**: `bif-gap-sweep` ZERO, a latent-gap
   sweep found no hidden gaps, the 3 it surfaced resolved (dist_exit_link, both ssh
   gaps via the general active-mode framing fix, rolling_upgrade re-classified NORTHSTAR). NIF
   surface complete; exotic crypto is ADR 0026 (`pure-Rust OR +C`, sole residual
   SLH-DSA on the stable crate); `re` PCRE2-exotic is ADR 0009 (libpcre2 feature).
-- **Deep substrate SHIPPED** (all were "documented-blocked", all buildable): off_heap
-  message fragments, mid-run JIT preemption, `+stbt` real affinity + full topology/
-  7-spread/`cpu_topology` parity, multi-scheduler `statistics` run-queue/active-task
-  keys, `schedulers_online` surplus-thread parking, busy_dist_port TRUE process-suspend
-  ACTIVATED (erly `enqueue`/`try_flush` producer, erly main advanced), never-reading-peer
-  serve-loop wedge fixed (erly non-blocking `poll_inner`).
-- **Perf-half is a REPORT** (ADR 0019/0020/0023), re-measured 2026-07-05 no-regression
-  (fib 16.1x, sieve 9.1x, factorial 0.36x faster; `docs/perf/status.md`). The dispatch
-  cliff (interp vs BeamAsm-JIT) is the documented co-equal lever.
-- **THE ONE PARKED ITEM -- the serving steal-ON core-scale flip.** Serving is
-  CORRECT at steal-OFF (shipped, compute-steal default-ON); steal-off is a legitimate
-  v0.7 state since the perf-half is a report. The ~1/36k orphan was driven through
-  14 hops: HOPs 1-10 (executable proofs + teeth, incl. HOP 8's 320k-migration
-  real-thread fault-inject rig) FALSIFIED the scheduler/migration/save_ptr/wakeup/
-  ref-match line; HOPs 11-14 (REPRODUCE-AND-INSTRUMENT in the real +S4 daemon)
-  LOCALIZED it to a finite-timeout `gen:do_call/4` clause-B alias abandoned in the
-  mint->pre-park window under steal-on, before its `demonitor` -> alias leaks + reply
-  orphans to `handle_info`. NOT flipped (unpinned bug; never flip on an unreproduced
-  race). The HOP 15 lead + the instruments are research assets on the
-  `lane/serving-async-request` branch; do NOT re-chase the falsified seams.
-  Full 14-hop narrative: `docs/perf/experiments/serving-multisched-stall.md`.
+- **Deep substrate SHIPPED**: off_heap message fragments, mid-run JIT preemption,
+  `+stbt` real affinity + full topology parity, multi-scheduler `statistics` keys,
+  `schedulers_online` surplus-thread parking, busy_dist_port TRUE process-suspend
+  (plaintext + TLS non-blocking producer), the never-reading-peer serve-loop fix.
+- **Serving steal-ON core-scale flip -- DONE (`f2fa70a7`).** After 15 hops the ~1/36k
+  orphan was root-caused: a spurious `noproc` DOWN for a live migrated `{alias,demonitor}`
+  monitor target (monitor routing trusted the pure `id%N` resolver over the inbox
+  directory); fixed by directory-authoritative monitor routing. `serving_steal_enabled()`
+  defaults ON; serving core-scales (1584 -> 7562 rt/s at +S4, 4.77x). Validated:
+  saturation gate 5/5, full-workspace 727/0, acceptance 23/0. Also landed: compare_refs
+  creation (`f7d92af3`), TLS-dist non-blocking (`3a0fed1d`). Full narrative:
+  `docs/perf/experiments/serving-multisched-stall.md`.
+- **THE REMAINING v0.7 HALF -- PERFORMANCE PARITY (a large program, well off the bar).**
+  Measured 2026-07-05 with all unsafe features (`unsafe-jit`+`unsafe-arena`) + PGO: even
+  the best build is ~14-37x off C BEAM on compute (fib/mutual ~14x JIT-native, `tailchain`
+  37.5x = general tail-call still interpreter-only) and 14-24x on serving (the `handle_in`
+  dispatch cliff). The gap is structural: the interpreter dispatch + Cranelift leaf-JIT
+  are far behind BeamAsm. Levers in the backlog `# v0.7` PERF-PARITY LEDGER + the JIT
+  entries. This is where v0.7 goes from here.
 
-Small open follow-ups (parked, not started): compare_refs ignoring `creation` (a
-latent cross-node ref-equality edge), and the serving HOP 15 flip. The forward queue is
+Small open follow-ups (backlog + task list): compare_pids/ports creation, the dead dist
+observer path, the recv_marker/Mailbox-O(n) perf lever, the io-strand re-verify, the
++S16 serving gate. The forward queue is
 `backlog.md`; per-crate detail in `docs/crates/`.
 
 ---
@@ -107,20 +105,19 @@ or ADR-decided.)
 
 ## Last completed
 
-**v0.7 substrate + serving-localization stretch (2026-07-05), origin/main
-`ab06294e`, full-workspace-green.** Shipped every "documented-blocked" substrate
-item (off_heap fragments, mid-run JIT preemption, `+stbt` full topology/spread
-parity, multi-scheduler `statistics` keys, `schedulers_online` parking, busy_dist
-TRUE process-suspend activated via the erly `enqueue`/`try_flush` producer);
-verified the behavioral-parity surface closed (bif-gap-sweep zero + a latent sweep);
-fixed real gaps the review discipline surfaced (`msacc:print` crash, never-reading-peer
-serve-loop wedge, `code:get_doc/1`, the sieve harness `~p`-wrap, fixture-provenance
-escript path); re-measured the compute microbench (no regression). Drove the serving
-steal-ON flip through 14 hops to a precise LOCALIZATION (a `gen:do_call/4` clause-B
-alias abandoned in the mint->pre-park window under steal-on) -- not flipped, parked
-with the instruments + fault-inject rig committed as research assets;
-serving stays correct at steal-off. Gates: `just gate`, full workspace (726 suites/0
-FAILED), `check-fixture-provenance`. Full serving narrative: `serving-multisched-stall.md`.
+**Serving steal-ON flip + integration wave (2026-07-05), origin/main `8daa2e08`.**
+Landed the serving flip (HOP 15: the ~1/36k orphan was a spurious `noproc` DOWN for a
+live migrated `{alias,demonitor}` monitor target -- monitor routing trusted the pure
+`id%N` resolver over the inbox directory; fixed by directory-authoritative monitor
+routing), validated through all three default-flip gates (saturation 5/5, full-workspace
+727/0, acceptance 23/0). Same wave: compare_refs `creation` fix (`f7d92af3`), TLS-dist
+non-blocking parity (`3a0fed1d`, erly `6ab9260e`), the `#NNN` task-ref cleanup across
+the durable docs, and the perf re-measurement -- serving now core-scales (1584 -> 7562
+rt/s at +S4, 4.77x) and the compute + serving ratios were captured with all unsafe
+features + PGO (the honest gap: still 14-24x off C BEAM -- the PERF-PARITY LEDGER in
+`backlog.md`). Follow-ups filed as tasks (compare_pids/ports, dead observer, recv_marker,
+io-strand, +S16 gate). Full serving narrative: `serving-multisched-stall.md`;
+perf run artifact: `docs/perf/runs/serving-scaleout-2026-07-05.md`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
@@ -150,12 +147,6 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   ownership flip (the RAII-cons -> GC-owned young-heap flag-day). The
   remaining Term-rep work (N4 bignum/float guard, native-record)
   serializes around it (ADR 0013 / the N3 playbook).
-- **Multi-scheduler / serving steal-on.** Cross-table migration + socket-follow
-  LANDED (the R6 keystone); the ADR-0014 loom DoD + the R6 seam-repair are green. The one
-  remaining seam is the serving steal-ON flip -- serving runs steal-OFF (correct,
-  the compute-steal half is default-on); the ~1/36k orphan is localized+parked
-  (do NOT flip on it, do NOT re-chase the falsified seams). See
-  `docs/perf/experiments/serving-multisched-stall.md`.
 - **Phase 1b pty test race.** One path hangs on the dev-container pty's
   master-to-slave forwarding limit. `#[ignore]`'d; un-ignore once the
   substrate change is confirmed sound under the multi_thread runtime.

@@ -26,22 +26,21 @@ Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 > workspace 632/0, real multi-node serving/LiveView acceptance. See ADR 0022's
 > ROOT-CAUSE CORRECTION + `experiments/scheduler-decoupled-delivery.md`.
 >
-> STILL REMAINING (the SERVING half): serving does not core-scale, and the
-> reason is now precisely established (2026-07-03). **CORRECTION to the old
-> "handlers stay socket-pinned and do not migrate" framing:** the R6 #32
-> socket-pin relax MADE connection handlers migratable at the process level --
-> and that UNMASKED a correctness disaster: a stolen handler severs its
-> scheduler-pinned socket I/O and MISROUTES its gen_call replies (the +S>1
-> serving stall), and the same churn tripped an ETS tid_term use-after-free.
-> Both found + fixed 2026-07-03 (`experiments/serving-multisched-stall.md`).
-> So serving now deliberately runs STEAL-OFF (a shared-`AtomicBool` gate flipped
-> at the shim->serve handoff; compute/escript keeps steal ON), sitting at the S1
-> dispatch floor. The socket-resource-migration path below (increments 2-3) is
-> the RIGHT closer but it is now understood as the ADR 0022 FIFO-safe-migration +
-> socket-follow seam repair -- serving scale-out returns only when that lands.
-> Also open: steal cadence/cooldown tuning at high +S. The per-thread dispatch
-> cliff (orthogonal closer) is now the DEFAULT-ON JIT (ADR 0024) --
-> `docs/crates/dreamvm-jit-cranelift.md` + `experiments/jit-net-win.md`.
+> SERVING now CORE-SCALES -- steal-ON FLIPPED (2026-07-05). The socket-pin relax made
+> handlers migratable, which unmasked a chain of cross-scheduler-under-migration bugs
+> (a stolen handler's socket I/O + gen_call reply misroute; an ETS tid_term UAF -- both
+> fixed 2026-07-03); the LAST one, found via 15 hops of reproduce-and-instrument, was a
+> spurious `noproc` DOWN for a LIVE migrated `{alias,demonitor}` monitor target -- monitor
+> routing trusted the pure `id%N` resolver over the inbox directory (the same directory
+> fix that landed for alias REPLY routing, never applied to the monitor SIGNAL). Fixed by
+> `ProcessTable::route_delivery_via_directory` (2026-07-05). `serving_steal_enabled()`
+> now defaults ON (`DREAM_SERVING_STEAL=off` escape hatch); the saturation gate is a
+> permanent regression guard (5/5). Measured scale-out: 1584 -> 7562 rt/s at +S4 (4.77x
+> off the +S1 floor), 0 errors +S{1,4,8}; validated full-workspace 727/0 + acceptance
+> 23/0. The remaining serving PERF gap is the per-thread dispatch cliff (channel
+> `handle_in` interpreter vs BeamAsm, 14-24x) = the DEFAULT-ON JIT (ADR 0024) +
+> `dreamvm-jit-cranelift.md`, NOT a scaling gap. Also open: steal cadence/cooldown tuning
+> at high +S. Full narrative: `experiments/serving-multisched-stall.md`.
 
 DREAM currently does NOT scale with cores on the serving workload: BEAM
 spawn is local (child runs on the spawning scheduler) and inbound
@@ -612,8 +611,10 @@ concern (see `dreamvm-jit-cranelift.md` JIT reduction accounting).
   increment for the SERVING workload, where M2/M5 do not help: a
   Phoenix/ThousandIsland endpoint accepts every connection on one scheduler and
   spawns a handler process per connection, so static placement (M3) piles all
-  per-connection work onto the acceptor's scheduler while the other N-1 sit idle
-  -- DREAM does not scale with cores under saturation. M6 distributes a
+  per-connection work onto the acceptor's scheduler while the other N-1 sit idle.
+  (UPDATE 2026-07-05: the steal-ON flip now makes serving scale via MIGRATION --
+  1584 -> 7562 rt/s at +S4, 4.77x; M6 spawn-placement is the COMPLEMENTARY lever,
+  mechanism landed but daemon-off pending the async-I/O hazard below.) M6 distributes a
   freshly-spawned child round-robin across the N schedulers at its FIRST enqueue,
   which is exactly where OTP balances: `select_enqueue_run_queue` calls
   `erts_check_emigration_need` on every enqueue (incl. a new process's first),
