@@ -837,6 +837,13 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         .arg("--check")
         .env("DREAM_SCHEDULERS", &sched)
         .env("DREAM_SERVING_STEAL", "on")
+        // The gate's correctness signals -- the scheduler wind-down migration
+        // count (a `daemon_note!` = `tracing::info!`) AND the migration diagnostics
+        // -- are emitted at `info`. Without `DREAM_LOG=info` the wind-down line
+        // never lands in the captured log, so `parse_migration_count` finds nothing
+        // and the gate cannot prove migration happened (gate (c) goes vacuous). Set
+        // it for BOTH the `--check` probe and the real launch below.
+        .env("DREAM_LOG", "info")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
@@ -864,6 +871,10 @@ pub fn start_captured_serving_daemon_at(schedulers: usize) -> Option<CapturedDae
         .arg(&log_path) // $4
         .env("DREAM_SCHEDULERS", &sched)
         .env("DREAM_SERVING_STEAL", "on")
+        // See the `--check` probe above: `info` is required for the wind-down
+        // migration-count line and the migration diagnostics to reach the log, so
+        // the gate's non-vacuous migration assertion has a line to parse.
+        .env("DREAM_LOG", "info")
         .stdin(Stdio::null())
         .spawn()
         .ok()?;

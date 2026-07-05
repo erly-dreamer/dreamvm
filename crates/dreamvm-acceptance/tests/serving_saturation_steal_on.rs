@@ -79,6 +79,14 @@ const PIPELINE: usize = 8;
 /// which logs an "unexpected message in handle_info/2".
 const MISROUTE_SIGNATURE: &str = "received unexpected message in handle_info";
 
+/// The downstream cascade of a misrouted `gen_server:call` reply: a stray reply
+/// lands on the default `logger` handler, which crashes and is removed. A SECOND,
+/// independent witness of the same #168 defect -- it can surface even in the rare
+/// run where the `handle_info` warning is filtered, so the gate treats a nonzero
+/// count of EITHER signature as a hard failure (belt-and-suspenders against a
+/// vacuous pass on a partially-captured log).
+const REMOVED_HANDLER_SIGNATURE: &str = "removed_failing_handler";
+
 #[test]
 #[ignore = "BLOCKED: steal-on serving still misroutes gen_call replies (ADR 0022 \
             alias reply-routing seam); repro for the seam-repair follow-up. See \
@@ -168,14 +176,30 @@ fn serving_saturation_steal_on_no_stall_and_migrates() {
     // a lucky run while the daemon still misroutes internally (a stray reply the
     // waiter never needed), so the log is the authoritative correctness signal.
     let misroutes = log.matches(MISROUTE_SIGNATURE).count();
+    let removed_handlers = log.matches(REMOVED_HANDLER_SIGNATURE).count();
     assert_eq!(
-        misroutes,
+        misroutes + removed_handlers,
         0,
         "gate (a) NO misroute: the daemon log shows {misroutes} misrouted gen_call \
-         reply(ies) (`{MISROUTE_SIGNATURE} ...`) -- the ADR 0022 alias reply-routing \
-         seam is corrupting delivery under steal-on serving. This is the flip blocker. \
-         Log tail:\n{}",
+         reply(ies) (`{MISROUTE_SIGNATURE} ...`) and {removed_handlers} \
+         `{REMOVED_HANDLER_SIGNATURE}` logger crash(es) -- the #168 selective-receive \
+         / cross-scheduler-wakeup seam is orphaning a delivered reply under steal-on \
+         serving. This is the flip blocker. Log tail:\n{}",
         log_tail(&log, 30)
+    );
+
+    // Non-vacuous-log guard: the gate's correctness assertions are only meaningful
+    // if the daemon actually LOGGED at `info` (the harness sets `DREAM_LOG=info`).
+    // An empty / info-suppressed log would let the `misroutes == 0` assertion pass
+    // while proving nothing -- so require the log to carry the boot-note surface
+    // the daemon always emits at info under this config. The wind-down line
+    // (asserted below via `parse_migration_count`) is the load-bearing witness;
+    // this is the early, explicit tripwire.
+    assert!(
+        !log.trim().is_empty(),
+        "vacuous gate: the captured daemon log is EMPTY -- the misroute/migration \
+         signals are `info`-level, so an empty log means logging was suppressed and \
+         the gate proves nothing. Ensure the harness launches with DREAM_LOG=info."
     );
 
     // Gate (c): siblings actually migrated (work moved off the boot scheduler).

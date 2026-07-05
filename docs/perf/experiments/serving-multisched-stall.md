@@ -751,6 +751,86 @@ the next session should instrument the OWNER's `receive`/`loop_rec` resumption +
 the `save_ptr` vs cross-scheduler `ingest`/wakeup ordering to isolate the skipped
 scan, NOT the alias routing hop (which is proven correct here).
 
+## ORDERING HYPOTHESIS FALSIFIED (2026-07-05): the ingest-before-wake / scan-re-arm slice is loom-proven robust -- the #168 miss is NOT there
+
+The natural next hypothesis after the routing correction was an INGEST-vs-WAKE
+ORDERING hole on the cross-scheduler delivery path: a parked receiver re-scans
+only when a wake re-enters its scheduler slot, so a staged message whose wake is
+dropped (or published before the stage is visible) would leave the parked scan
+un-re-armed and the reply orphaned. That hypothesis is now FALSIFIED for the
+modeled delivery slice, the same way the routing hypothesis was.
+
+**Static audit (the whole receive/ingest/wake/park path).** Every park decision
+INGESTS before it observes: `op_loop_rec`, `op_wait`, and `op_wait_timeout` all
+call `drain_signals` (which folds the migration-stable `InboxProducer` via
+`ProcessTable::ingest`) BEFORE peeking the mailbox, and a resumed process re-enters
+at the `LoopRec` label and ingests again -- the universal pre-observation hook. The
+sender STAGES into the producer and only THEN posts the wake (`post_wake`, stage-
+before-wake, `Release`). The owning scheduler's `Wake`-drain arm ingests + pushes
+`pending_wakeups`; `drain_table_signal_wakeups` flips the target `Waiting ->
+Runnable` (gated on `wake_eligible`). The resident direct-push path
+(`deliver_to_local_pid_routed`) ingests before the push and appends at the tail
+(`save_ptr <= entries.len()`), so a message delivered to a receiver parked at
+`save_ptr == tail` lands AT the save pointer, not behind it. No single-message
+interleaving I could construct skips a matching message.
+
+**Loom proof (`dreamvm-resources`, `loom_decoupled_inbox.rs` scenario G).** Added
+`parked_receive_always_rescans_staged_message_on_wake`: a receiver PARKED in a
+selective receive whose ONLY re-scan trigger is a wake, racing a producer stage +
+wake, modelled against the REAL ordering (stage-before-wake; drain-wake-then-ingest;
+a no-match scan parks and re-runs only on a pending wake). Across EVERY interleaving
+the staged message is found -- never skipped. A negative control
+(`wake_before_stage_strands_parked_receiver_negative_control`, `#[should_panic]`)
+REVERSES the ordering and loom finds the stranding interleaving, so the harness has
+teeth and the stage-before-wake ordering (`post_wake`) is proven load-bearing. Green
+under `RUSTFLAGS="--cfg loom"`.
+
+**Conclusion.** The #168 orphaned-reply miss is NOT an ingest-before-wake ordering
+hole -- that ordering is correct and loom-proven. Combined with the earlier routing
+correction (routing is correct) and the FIFO/socket-follow loom DoD, the remaining
+hop is narrowed further: it is a migration-gated interleaving OUTSIDE the modeled
+producer-stage / wake / parked-rescan slice. The two candidates not yet closed by a
+model are (a) the migration-TRANSIT window (owner removed from V, not yet installed
+on T; the staged reply + its wake arriving during transit -- `pending_migration_arrivals`
+buffering + the forward-on-miss re-route), and (b) the gen/OTP-level alias/monitor
+deactivation timing relative to the reply's arrival (a reply delivered in the window
+between the selective receive returning and `demonitor(Ref, [flush])` deactivating
+the alias would land in the mailbox and surface in `handle_info` -- a
+demonitor-flush-vs-alias-deactivation question, not a receive-scan bug). The next
+session should instrument BOTH under the +S4 rig; the interp receive-scan slice is
+now ruled out and should not be re-chased.
+
+**Gate re-run (2026-07-05, quiet box, fresh binary, `DREAM_SERVING_STEAL=on`,
+`serving_saturation_steal_on` `#[ignore]`d gate).** Three runs: two at 0 client
+errors (~8.3-9.3k rt/s, ~5x the S1 floor), one with **1 `join-reply` client error**
+at 35024 roundtrips -- the #168 orphaned-reply surfacing client-visibly, matching the
+documented ~1-per-35k signature. **The flip stays BLOCKED** (bug unfixed; the ordering
+hypothesis was wrong, not a missing fix).
+
+**Gate HARDENED against a vacuous pass (this session, `dreamvm-acceptance`):**
+- the misroute assertion now also counts the `removed_failing_handler` cascade
+  signature (a second, independent witness of the same orphaned-reply defect);
+- an explicit `!log.trim().is_empty()` tripwire fails LOUDLY on an empty captured
+  log rather than letting the `misroutes == 0` assertion pass on suppressed logging;
+- the harness launches the daemon with `DREAM_LOG=info` so the `info`-level
+  migration wind-down line is emitted.
+
+**KNOWN GATE-USABILITY DEFECT surfaced by the tripwire (follow-up):** on the
+serve-loop / `--sys-config` / endpoint path the harness-captured daemon log
+(`daemon.log`, `sh -c 'exec dreamvm daemon ... > log 2>&1'`) comes back EMPTY -- the
+daemon's own `println!` boot notes AND the `daemon_note!` migration wind-down line
+do not reach the redirected fd (Rust stdout is line-buffered, so this is NOT a
+flush/`process::exit` loss; fd 1 is simply not the log file in that path, likely the
+embedded-OTP io-tree / `--sys-config` boot reopening it, and the Elixir Logger output
+goes to DREAM's "discard sink" io device). The minimal-config `dreamvm daemon`
+captures stdout fine, so the divergence is in the serve-loop/endpoint boot. Until
+this is fixed the gate can only FAIL (correctly, via the client-error arm or the
+empty-log tripwire) -- it cannot PASS even once #168 is fixed, because the misroute
+log arm has no log to read. The fix is to route the migration wind-down line + a
+misroute-detection signal through a capturable sink (`DREAM_LOG_FILE` tracing, with
+the wind-down line demoted to `tracing::info!`) and confirm the Elixir warning
+reaches it rather than the discard sink.
+
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 
 The durable rule ("ANY Term stored in process-independent state must be

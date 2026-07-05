@@ -58,6 +58,13 @@
 //!   followed by a resident signal push (link-EXIT / monitor-DOWN / exit BIF)
 //!   stays ordered [message, signal] with the fold -- the signal-vs-message fold
 //!   order at ingest, which the local signal sites now honour.
+//! - **Lost-wakeup / scan-re-arm** (scenario G, #168). A receiver PARKED in a
+//!   selective receive (save_ptr at the tail) whose only re-scan trigger is a
+//!   cross-scheduler wake, racing a producer stage + wake. Across every
+//!   interleaving the staged message is found by the parked receiver's next
+//!   wake-driven scan -- never skipped to a later receive. A wake-BEFORE-stage
+//!   negative control strands the message, proving the stage-before-wake ordering
+//!   (`post_wake`) is load-bearing.
 
 #![cfg(loom)]
 
@@ -502,6 +509,158 @@ fn coresidency_flip_mixed_message_then_signal_stays_ordered() {
             vec![('m', 1, 1), ('s', 1, 2)],
             "S's message stays ahead of its later signal across the co-residency \
              flip -- the mixed message/signal per-sender FIFO invariant",
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario G: the LOST-WAKEUP / scan-re-arm race (#168). A receiver PARKED in a
+// selective receive (save_ptr at the mailbox tail) whose ONLY re-scan trigger is
+// a cross-scheduler WAKE, racing a concurrent producer stage + wake.
+//
+// Scenarios A-F prove the fold's ORDER (FIFO / no-loss / arrival position). None
+// of them model the receive-WAKEUP interleaving: they always finish with an
+// UNCONDITIONAL final `ingest()` + scan, which masks a lost wakeup (the message
+// is found because the harness rescans regardless, not because a wake drove it).
+//
+// The #168 defect surfaced under +S4 steal-on serving as a `gen_server:call`
+// reply correctly delivered to the owner's mailbox (at `save_ptr == tail`, once)
+// yet SKIPPED by the owner's selective-receive scan and only seen ~27ms later in
+// `handle_info` (`docs/perf/experiments/serving-multisched-stall.md`
+// "ROOT-CAUSE CORRECTION"). The hypothesised mechanism is an INGEST-vs-WAKE
+// ordering hole: a parked receiver re-scans ONLY when a wake re-enters its
+// scheduler slot, so if a staged message's wake is dropped (or published before
+// the stage is visible), the parked scan never re-runs and the message is
+// orphaned until an unrelated later wake.
+//
+// This models that path faithfully against the REAL delivery ordering DREAM uses:
+//
+//   - The sender STAGES into the migration-stable producer, then POSTS the wake
+//     (`ProcessTable::deliver_cross_sched_via_producer` -> `post_wake`: the
+//     stage-BEFORE-wake ordering, `Release` on the wake).
+//   - The owning scheduler, at each slot's top-of-loop, DRAINS the wake and
+//     `ingest()`s (`run_loop::drain` `CrossSchedSignal::Wake` arm: `table.ingest`
+//     + `pending_wakeups`), then the process's `loop_rec` `ingest()`s again
+//     (`drain_signals`, the universal pre-observation hook) and scans.
+//   - A no-match scan PARKS (`DispatchStep::Wait`). The parked process re-runs a
+//     slot ONLY when a wake is pending for it -- there is NO unconditional
+//     re-scan (that is the whole point of parking).
+//
+// The invariant loom proves across every interleaving: a message that is staged
+// and woken is ALWAYS found by the parked receiver's next wake-driven scan --
+// never skipped to a later receive. The negative control below removes the
+// stage-before-wake ordering and loom finds the exact interleaving that strands
+// the message, proving the harness has teeth and the ordering is load-bearing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn parked_receive_always_rescans_staged_message_on_wake() {
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        // The Wake hint the owning scheduler drains at its slot top-of-loop.
+        // Set by the sender AFTER the stage (post_wake's stage-before-wake).
+        let wake = Arc::new(AtomicBool::new(false));
+
+        let wake_w = Arc::clone(&wake);
+        let sender = loom::thread::spawn(move || {
+            producer.push_message(1, 1); // stage into the migration-stable producer
+            wake_w.store(true, Ordering::Release); // post the wake AFTER the stage
+        });
+
+        let matches = |p: u32, s: u32| (p, s) == (1, 1);
+        let mut found = false;
+
+        // --- Slot 1 (mid-flight): the receiver's scheduler runs one slot. ---
+        // Top-of-loop: drain the wake -> ingest (the drain.rs `Wake` arm).
+        if wake.swap(false, Ordering::AcqRel) {
+            inbox.ingest();
+        }
+        // The process's `loop_rec`: `drain_signals` ingests again (idempotent),
+        // then scans. A no-match here PARKS -- no unconditional re-scan follows.
+        inbox.ingest();
+        if inbox.try_receive(matches).is_some() {
+            found = true;
+        }
+
+        sender.join().expect("sender panicked");
+
+        // --- The scheduler's guaranteed re-entry on the POSTED wake. ---
+        // A parked receiver is re-run EXACTLY when a wake was posted for it (the
+        // wake_eligible + pending_wakeups path). GATED on a pending wake: if the
+        // sender's wake was lost, the parked scan never re-runs and `found` stays
+        // false -- which is precisely the #168 orphaned-reply failure this asserts
+        // against. Staging-before-wake guarantees the wake is still pending here.
+        if !found && wake.swap(false, Ordering::AcqRel) {
+            inbox.ingest();
+            if inbox.try_receive(matches).is_some() {
+                found = true;
+            }
+        }
+
+        assert!(
+            found,
+            "a staged + woken message must be found by the parked receiver's next \
+             wake-driven scan -- never skipped to a later receive (the #168 \
+             lost-wakeup / scan-re-arm defect)",
+        );
+    });
+}
+
+// Negative control for scenario G: REVERSE the delivery ordering to wake-BEFORE-
+// stage. Loom then finds the interleaving where the scheduler drains the wake and
+// ingests an EMPTY producer, scans (miss), parks, and only THEN is the message
+// staged -- with no surviving wake to re-run the parked scan. The message is
+// stranded and the assertion fires. This documents that the stage-before-wake
+// ordering (`post_wake` posting the wake AFTER the producer stage) is load-
+// bearing, not incidental -- exactly the property the #168 fix must preserve.
+//
+// `#[should_panic]`: loom explores the losing interleaving and the same
+// `found` assertion inside fails, so the model panics as expected.
+#[test]
+#[should_panic(expected = "lost-wakeup")]
+fn wake_before_stage_strands_parked_receiver_negative_control() {
+    use loom::sync::Arc;
+    use loom::sync::atomic::{AtomicBool, Ordering};
+
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        let wake = Arc::new(AtomicBool::new(false));
+
+        let wake_w = Arc::clone(&wake);
+        let sender = loom::thread::spawn(move || {
+            // DEFECTIVE ORDERING: post the wake BEFORE the stage is visible.
+            wake_w.store(true, Ordering::Release);
+            producer.push_message(1, 1);
+        });
+
+        let matches = |p: u32, s: u32| (p, s) == (1, 1);
+        let mut found = false;
+
+        if wake.swap(false, Ordering::AcqRel) {
+            inbox.ingest();
+        }
+        inbox.ingest();
+        if inbox.try_receive(matches).is_some() {
+            found = true;
+        }
+
+        sender.join().expect("sender panicked");
+
+        if !found && wake.swap(false, Ordering::AcqRel) {
+            inbox.ingest();
+            if inbox.try_receive(matches).is_some() {
+                found = true;
+            }
+        }
+
+        assert!(
+            found,
+            "lost-wakeup: wake-before-stage strands the message (negative control)",
         );
     });
 }
