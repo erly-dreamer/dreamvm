@@ -233,25 +233,18 @@ fn otp_level_directive(level: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
-    /// `#[ignore]`d by default: this is the ONLY test that installs a
-    /// process-global `tracing` subscriber (`init` -> `try_init` ->
+    /// This is the ONLY test in the crate that installs a process-global
+    /// `tracing` subscriber (`init` -> `try_init` ->
     /// `set_global_default`). That registration is sticky and process-wide --
     /// once it lands, tracing's global callsite-interest cache shadows the
     /// scoped `with_default` subscriber that
     /// `backend::tests::bridge_maps_levels_and_preserves_otp_level_field`
     /// relies on, so the two cannot share a test process (a mutex cannot undo a
-    /// global registration). Isolating this test out of the default run keeps
-    /// the lib-test process free of any global subscriber, so the bridge test's
-    /// scoped capture is deterministic.
-    ///
-    /// Run it in its own process (which is also the only honest way to assert
-    /// "the FIRST init wins"):
-    ///   `cargo test -p dreamvm-logging --lib -- --ignored second_init_is_a_no_op`
+    /// global registration). cargo-nextest runs each test in its OWN process,
+    /// so the global-subscriber contamination vanishes automatically: this test
+    /// no longer needs to be `#[ignore]`d. Running it in its own process is
+    /// also the only honest way to assert "the FIRST init wins".
     #[test]
-    #[ignore = "installs a process-global tracing subscriber; run in isolation \
-                (cargo test -p dreamvm-logging --lib -- --ignored \
-                second_init_is_a_no_op) so it does not shadow the scoped-subscriber \
-                bridge test via tracing's global callsite cache"]
     fn second_init_is_a_no_op() {
         // The first init in this process installs the subscriber; a subsequent
         // init must report false and not panic. We call twice here to guarantee
