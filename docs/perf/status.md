@@ -34,24 +34,40 @@ homes:
 > primary way to locate hot allocations/`from_iter`; the "portable in-VM counters"
 > note above is superseded for CPU attribution.
 
-## v0.7 status -- OTP-parity progress (2026-07-04)
+## v0.7 status -- OTP-parity progress (2026-07-05)
 
-**SCOPE CORRECTION:** v0.7 = FULL OTP PARITY under a NO-SURPRISES bar -- anything a
-standard OTP 29 build does, DREAM does too (no `notsup`/`badarg`/stub where the
-reference succeeds). The "release-readiness" framing in the sections below was
-PREMATURE: they record what has SHIPPED (native-code + the correctness hardening +
-the perf half, in progress), but v0.7 is NOT done. The remaining work is the
-OTP-parity GAP-CLOSURE build program -- complete the NIF surface + close every
-functional gap vs stock OTP 29 (socket/net, exotic crypto, ssh, native-records,
-zstd-streaming, erl_tracer, scrypt, jiffy, re, mnesia_frag, runtime_tools) + the
-real-world NIF-package tests + the perf-parity dispatch cliff. Authoritative model +
-gap list: `docs/process/backlog.md` `# v0.7` + plan.md *Now* + the NIF audit. The
-"deferred-with-reason" list below mis-classifies several PARITY gaps as deferred --
-under no-surprises those are v0.7 build-work; only the env-blocked serving-throughput
-rig, the old-heap-discard GC pass, and the dormant perf levers are genuinely deferred.
+**v0.7 = FULL OTP PARITY under a NO-SURPRISES bar** (anything a standard OTP 29 build
+does, DREAM does too -- no `notsup`/`badarg`/stub where the reference succeeds).
 
-Numbers referenced are the measured tables further down this doc; re-run the meter on
-the final cut binary before tagging.
+**BEHAVIORAL-PARITY SURFACE VERIFIED-CLOSED (2026-07-05).** The OTP-parity gap-closure
+build program the 2026-07-04 revision of this section listed as "remaining" is DONE:
+the NIF surface is complete (socket/net, exotic crypto behind ADR-0026 `+C`, ssh,
+native-records, zstd-streaming, erl_tracer, jiffy, re behind the libpcre2 ADR,
+mnesia_frag, runtime_tools) + the real-world NIF-package tests pass. A latent-gap sweep
+confirmed `cargo xtask bif-gap-sweep` is ZERO (sole out-of-domain residual
+`wxe_util:queue_cmd/16`) and no hidden ssh-class gaps; the 3 gaps it found are all
+resolved (dist_exit_link creation-fix, both ssh gaps closed by the #150 general
+active-mode-framing fix, rolling_upgrade_2pc re-classified NORTHSTAR = cross-node 2PC
+is DREAM-beyond-BEAM). The DEEP SUBSTRATE that earlier revisions called "documented-
+blocked" was BUILDABLE and SHIPPED: message_queue_data=>off_heap fragments, mid-run JIT
+preemption, `+stbt` real CPU-affinity + full topology/7-spread-order/`cpu_topology`
+parity (byte-identical to OTP), the multi-scheduler `statistics` run-queue/active-task
+keys, `schedulers_online` surplus-thread parking, and busy_dist_port TRUE process-
+suspend (ACTIVATED -- the accumulating erly producer flip is live; erly main advanced).
+
+**The one genuinely-open v0.7 item is a RESEARCH-GRADE race, not a gap:** the serving
+steal-ON core-scale FLIP (`docs/process/backlog.md` + task #181). Serving is CORRECT at
+steal-OFF (the shipped posture; the compute-steal half is default-ON); the flip trips a
+~1/36k migration-gated orphaned gen_call reply that survived SEVEN focused hops, EACH
+with an executable robustness proof, and is not reproducible in any deterministic or
+exhaustive (loom) model -> it needs a deterministic-scheduler-injection stress rig or
+acceptance. The perf-half is a REPORT (ADR 0019/0020/0023), so serving-steal-off is a
+legitimate v0.7 state. The compute dispatch cliff (the interp-vs-BeamAsm-JIT ratio, the
+co-equal perf lever) is measured below -- a report, the JIT/dispatch-encoding work.
+Beyond v0.7: erly-NORTHSTAR convergence (dist-pool, cross-node 2PC) is post-v0.7.
+
+Numbers below are the 2026-07-05 re-measurement on the final main binary (no regression
+across the v0.7 flip/substrate batch).
 
 ### SHIPPED -- the v0.7 headline (on main)
 - **NIF native-code track (ADR 0025):** BifReturn->NativeOutcome boundary, registry
@@ -64,8 +80,14 @@ the final cut binary before tagging.
   JIT binary beats the plain interpreter on pure message-passing.
 - **R6 compute half (steal-on-idle DEFAULT ON):** flat +S compute curve; the +S8
   regression (trace-gate Arc RMW) fixed; monotonic to +S16.
-- **Compute microbenches off the interpreter floor:** fib 70x->19.3x (now JIT-native),
-  sieve ~8.1x, factorial 0.33x (faster). See the microbench table.
+- **Compute microbenches off the interpreter floor:** fib 16.1x (was 70x; now JIT-native),
+  sieve ~9.1x, factorial 0.36x (faster). 2026-07-05 re-measure, no regression. See the table.
+- **Multi-scheduler substrate (2026-07-05, all SHIPPED):** message_queue_data=>off_heap
+  fragments (C4-arena, per-message marker, ASan-clean); mid-run JIT preemption (yield-safe,
+  equivalence-proven); `+stbt` real CPU-affinity + full topology/7-spread/`cpu_topology`
+  (byte-identical to OTP); `statistics` run_queue_lengths/active_tasks/totals on real
+  per-scheduler state; `schedulers_online` surplus-thread parking (default-safe); busy_dist
+  TRUE process-suspend ACTIVATED (accumulating erly producer, fast-path 4.4us/send).
 
 ### CORRECTNESS HARDENING (the shipped-default config is now safe)
 v0.7 ships moving collector (`unsafe-arena`) + `unsafe-jit` + N=CPU multi-scheduler as
@@ -91,20 +113,26 @@ the DEFAULT. This cycle closed the memory-safety + FIFO gaps that config exposes
   {badmatch,false} handler-death class (test un-ignored + green at N=2).
 Net: moving-collector + N>1-default is memory-safe + FIFO-correct on main.
 
-### DEFERRED-WITH-REASON (not v0.7 blockers)
-- **R6 SERVING throughput scale-out + socket-follow:** env-blocked (needs a multi-daemon
-  serving-load rig + quiet host). Serving runs steal-OFF at the correct S1 floor; the old
-  10.8k rt/s reading rode unsafe migration and is VOID.
-- **Old-heap-discard-on-major GC divergence:** real garbage_collection_info differential
-  (OTP zeroes old_heap_block_size on fullsweep; DREAM keeps survivors), but a VM-internal
-  introspection value + a UAF-prone generational change -> its own post-cut pass.
-  Failing-first repro committed live (#[ignore]d).
-- **EEP-76 priority messages:** real parity gap but niche ("very seldom needed"),
-  all-or-nothing receive-lane rework, parity not perf/native.
+### CLOSED since the 2026-07-04 revision (were listed deferred; now done)
+- **Old-heap-discard-on-major GC divergence -- CLOSED** (#114: gc_info differential now
+  OTP-faithful, the consumer alloc_pressure/hibernate asserts flipped to OTP shape).
+- **EEP-76 priority messages -- CLOSED** (#86/#87: full N>1 cross-sched + priority
+  monitor/link/exit + dist encode/decode).
+- **ssh reader-starvation -- CLOSED** (#150/#166: was a MISDIAGNOSIS; the real cause was
+  the general active-mode framing bug, and the same #150 fix closed the ssh reverify AND
+  the ssh-client-vs-foreign-daemon handshake, verified 19/19 vs a real OTP sshd).
+- **+C time-warp mode -- done** (#119); **native-record repr -- done** (full interp + JIT).
+
+### DEFERRED / OUT-OF-v0.7 (genuinely not v0.7 blockers)
+- **R6 SERVING steal-ON core-scale FLIP:** a RESEARCH-GRADE ~1/36k migration race (7 hops,
+  every modeled slice proven robust -- task #181). Serving is CORRECT at steal-OFF (the
+  shipped posture, S1 floor); the flip needs a deterministic-scheduler-injection stress
+  rig or acceptance. NOT a behavioral gap; the perf-half is a report. The old 10.8k rt/s
+  reading rode unsafe migration and is VOID; the current gate infra + `DREAM_SERVING_STEAL=on`
+  opt-in + `DREAM_LOG_FILE` capture are in place to certify a fix if the race is ever caught.
 - **io_uring / dist small-msg RTT** (~1.46x near-bar, DREAM lever rejected, erly-owned);
-  **ssh reader-starvation** (rides the JIT arc); **+C time-warp mode** (observable time
-  already byte-matches); **native-record repr** (trigger-gated); `investigate-later.md`
-  levers.
+  the compute **dispatch cliff** (the JIT/dispatch-encoding lever, the co-equal perf half,
+  measured below); erly-NORTHSTAR convergence (post-v0.7). `investigate-later.md`.
 
 ### RETIRED AS STALE (verify-first confirmed already-satisfied)
 The verify-first sweeps confirmed the parity-tail is already-satisfied on main; the
