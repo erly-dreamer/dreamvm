@@ -1301,7 +1301,7 @@ reduction-accounting cluster (see the K3 deferral below).
 
 ## BEAM-compat deviations
 
-- **Node-down teardown sweep (task #54).** When an application master exit takes
+- **Node-down teardown sweep.** When an application master exit takes
   the node down, `apply_app_master_exit_policy` drives a controller teardown
   pass before the verdict is surfaced: `deliver_node_teardown` `exit(Master,
   shutdown)`s every remaining running master (newest-started first), and
@@ -1443,7 +1443,7 @@ reduction-accounting cluster (see the K3 deferral below).
   else runnable while idle); multi-scheduler idle coordination is a v0.6
   deferral. See `docs/crates/dreamvm-timer.md`.
 
-- **Owner-EOL socket/listener sweep (task #63).** `close_owned_ports` (the
+- **Owner-EOL socket/listener sweep.** `close_owned_ports` (the
   scheduler's process-exit cleanup helper in `crates/dreamvm-sched/src/lib.rs`)
   now calls both `dreamvm_bif_inet::close_owned_sockets_for_owner` and
   `dreamvm_bif_ssl::close_owned_sockets_for_owner` under the same
@@ -1457,7 +1457,7 @@ reduction-accounting cluster (see the K3 deferral below).
   These calls are what make the sched crate depend on `dreamvm-bif-inet`
   (layer 6) and `dreamvm-bif-ssl` (layer 7, same-layer DAG, no cycle):
   both were added to `crates/dreamvm-sched/Cargo.toml` as direct path deps
-  at task #63. A `PortTable::close_ports_for_owner` call existed from
+  for this sweep. A `PortTable::close_ports_for_owner` call existed from
   post-mortem #4; the socket sweeps are the same pattern extended to inet
   and ssl resources.
 
