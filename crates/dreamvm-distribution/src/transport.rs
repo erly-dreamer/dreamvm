@@ -78,6 +78,43 @@ impl DistTransport {
         }
     }
 
+    /// ENCODE + QUEUE an outbound frame WITHOUT flushing (the accumulating
+    /// producer seam). Plaintext only -- the caller gates on [`Self::is_tls`]
+    /// because the TLS transport keeps the synchronous [`Self::send`] path (a
+    /// non-blocking rustls flush is a separate follow-up).
+    pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistError> {
+        match self {
+            DistTransport::Plain(c) => c.enqueue(msg).map_err(DistError::from),
+            // Gated out at every call site by `is_tls()`; a Tls arm here would be
+            // an accumulating-path invariant violation.
+            DistTransport::Tls(_) => {
+                unreachable!("accumulating enqueue is plaintext-only; guard on is_tls()")
+            }
+        }
+    }
+
+    /// NON-BLOCKING partial flush of the queued write buffer: push as many bytes
+    /// as the socket accepts right now, returning the number flushed (`0` if not
+    /// writable). Plaintext only -- see [`Self::enqueue`].
+    pub fn try_flush(&mut self) -> Result<usize, DistError> {
+        match self {
+            DistTransport::Plain(c) => c.try_flush().map_err(DistError::from),
+            DistTransport::Tls(_) => {
+                unreachable!("accumulating try_flush is plaintext-only; guard on is_tls()")
+            }
+        }
+    }
+
+    /// Bytes currently queued in the transport's write buffer (the accumulating
+    /// producer's live back-pressure signal). `0` for TLS, which never
+    /// accumulates (it flushes synchronously in [`Self::send`]).
+    pub fn pending_write_bytes(&self) -> usize {
+        match self {
+            DistTransport::Plain(c) => c.pending_write_bytes(),
+            DistTransport::Tls(_) => 0,
+        }
+    }
+
     /// Poll for the next batch of decoded events, blocking up to one tick
     /// interval on a quiet peer (the single-peer drive path).
     pub async fn poll(&mut self) -> Result<Vec<DistEvent>, DistError> {

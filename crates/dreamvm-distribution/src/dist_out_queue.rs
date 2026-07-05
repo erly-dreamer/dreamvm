@@ -353,6 +353,33 @@ impl DistOutQueue {
         }
     }
 
+    /// Reconcile the queued-byte counter down to the transport's ACTUAL pending
+    /// write-buffer size, recording a resume on the down-crossing.
+    ///
+    /// The robust drain the serve-loop backstop (and the send path) use instead
+    /// of a raw [`Self::note_frame_flushed`]: rather than trusting a single
+    /// `try_flush` return value, it treats `pending_now` (the transport's live
+    /// `pending_write_bytes()`) as the source of truth and drains whatever left
+    /// the write buffer since the last reconcile -- however it left. This closes
+    /// the accounting hole where the buffer is flushed by a path OTHER than the
+    /// accumulating `try_flush`: erly's `poll` flushes the whole buffer
+    /// (`flush_write_buf` / `write_all`) once a slow peer starts reading, and the
+    /// other synchronous `conn.send()` control frames (exit, monitor-down,
+    /// spawn-reply) flush it too. Without this reconcile those bytes leave the
+    /// socket but the watermark counter stays high, so the queue reads busy
+    /// forever and parked senders never resume.
+    ///
+    /// Draining exactly `queued - pending_now` keeps the counter equal to the
+    /// real buffer occupancy, so the busy->non-busy edge (below `+zdbbl / 2`)
+    /// fires exactly once when the buffer genuinely drains, whichever path
+    /// emptied it.
+    pub fn reconcile_flushed(&mut self, pending_now: u64) {
+        let queued = self.shared.queue_size();
+        if queued > pending_now {
+            self.note_frame_flushed(queued - pending_now);
+        }
+    }
+
     /// Drain the TRUE-park crossings recorded by [`Self::note_frame_queued`],
     /// clearing the log. The scheduler suspends each `SusPid` on its `DistPort`.
     pub fn take_parks(&mut self) -> Vec<(DreamPid, DreamPort)> {
@@ -531,6 +558,42 @@ mod tests {
         let resumes = q.take_resumes();
         assert_eq!(resumes.len(), 1, "one resume for the port");
         // One-shot drain.
+        assert!(q.take_resumes().is_empty());
+    }
+
+    /// `reconcile_flushed` drains the watermark down to the transport's real
+    /// pending bytes and fires the resume down-crossing -- even when the bytes
+    /// left the buffer via a path (erly `poll` `write_all`, a control `send`)
+    /// that never called `note_frame_flushed`. This is the accounting hole the
+    /// serve-loop backstop closes: without it the counter stays busy forever and
+    /// parked senders never resume.
+    #[test]
+    fn reconcile_flushed_drains_to_real_pending_and_resumes() {
+        let mut q = DistOutQueue::new(1000, Some(dist_port()));
+        let alice = pid(1);
+
+        // Two frames accumulate to 1200 bytes -> busy up-crossing, alice parks.
+        q.note_frame_queued(Some(&alice), 700);
+        q.note_frame_queued(Some(&alice), 500);
+        assert!(q.is_busy());
+        assert_eq!(q.take_parks().len(), 1);
+        assert_eq!(q.queue_size(), 1200);
+
+        // The peer starts reading and erly's `poll` `write_all` empties the whole
+        // buffer -- pending_write_bytes is now 0 -- but no `note_frame_flushed`
+        // ran. Reconciling to 0 drains all 1200 and records the resume.
+        q.reconcile_flushed(0);
+        assert_eq!(q.queue_size(), 0);
+        assert!(!q.is_busy(), "the queue is no longer busy after the buffer emptied");
+        assert_eq!(
+            q.take_resumes().len(),
+            1,
+            "reconciling to empty fires exactly one resume down-crossing"
+        );
+
+        // Idempotent: a reconcile with the counter already at/under pending is a
+        // no-op (no spurious drain, no phantom resume).
+        q.reconcile_flushed(0);
         assert!(q.take_resumes().is_empty());
     }
 

@@ -3476,6 +3476,37 @@ impl DreamNode {
         }
     }
 
+    /// The live queued (`+zdbbl`) byte count for a pooled peer's outbound dist
+    /// queue, or `None` if no such peer. Observability parity for OTP's
+    /// `dep->qsize`; also lets the busy-dist tests watch the watermark drain.
+    pub fn dist_peer_queue_size(&self, node: &str) -> Option<u64> {
+        self.pool.get(node).map(|p| p.conn.out_queue.queue_size())
+    }
+
+    /// Serve-loop backstop for the accumulating dist producer: NON-BLOCKING
+    /// `try_flush` every pooled peer, reconciling each peer's `+zdbbl` watermark
+    /// to its real pending write bytes.
+    ///
+    /// Run once per cycle BETWEEN [`DreamNode::drain_busy_dist_suspends`] and
+    /// [`DreamNode::drain_busy_dist_resumes`]: it pushes whatever each peer's
+    /// socket will now accept and records the resume down-crossings for a peer
+    /// that has caught up, so the immediately-following `drain_busy_dist_resumes`
+    /// routes them as `ResumeDistSenders` and returns the parked senders to the
+    /// run queue -- even when no new frame was sent this cycle. TLS peers
+    /// (synchronous flush) are a no-op.
+    ///
+    /// A `try_flush` transport error means the peer's socket is gone; the peer is
+    /// left in the pool for the following `poll_all` to observe the close and run
+    /// the normal nodedown fan-out (this backstop does not itself evict peers).
+    pub fn backstop_flush_dist(&mut self) {
+        for peer in self.pool.values_mut() {
+            // A write error here is not fatal to the loop: the subsequent
+            // `poll_all` reads the same broken socket and drives the nodedown
+            // path. Swallow it so the backstop stays infallible.
+            let _ = peer.conn.backstop_flush();
+        }
+    }
+
     /// Fan node-down signals out to every local process affected by a dropped
     /// peer, then deliver `{nodedown, Node}` to `monitor_nodes` subscribers.
     ///

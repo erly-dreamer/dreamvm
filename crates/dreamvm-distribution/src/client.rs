@@ -351,7 +351,23 @@ impl PeerConnection {
             ))
         });
         let out_queue = DistOutQueue::new(busy_limit, dist_port);
-        conn.attach_out_queue(out_queue.shared());
+        // The `+zdbbl` watermark has TWO drivers, one per flush model, and they
+        // must not both run on the same connection:
+        //
+        // - TLS (synchronous flush): the traffic observer's `observe_outbound`
+        //   enqueues+drains each frame's wire bytes within the send, and
+        //   `note_send` attributes the busy crossing. Attach the observer.
+        // - Plaintext (accumulating producer): `send_term`/`send_reg` drive the
+        //   watermark explicitly via `note_frame_queued` (up-crossing) and
+        //   `reconcile_flushed` (down-crossing) off the transport's real pending
+        //   bytes. The observer's `observe_outbound` would DOUBLE-drive here --
+        //   its per-frame drain clears the busy flag that the accumulating
+        //   crossing detection relies on, so a genuine crossing across sends is
+        //   missed. Leave the accounting-only observer (installed by the `From`
+        //   conversion) in place; it still feeds `statistics(io)`.
+        if conn.is_tls() {
+            conn.attach_out_queue(out_queue.shared());
+        }
         PeerConnection {
             conn,
             peer_creation,
@@ -401,6 +417,32 @@ impl PeerConnection {
     /// the scheduler applies via `ProcessTable::resume_dist_port`.
     pub fn take_busy_dist_resumes(&mut self) -> Vec<dreamvm_term::Port> {
         self.out_queue.take_resumes()
+    }
+
+    /// Serve-loop backstop drain (accumulating producer): push whatever the
+    /// socket will accept right now with a NON-BLOCKING `try_flush`, then
+    /// reconcile the `+zdbbl` watermark down to the transport's real pending
+    /// bytes -- recording a resume once the queue drains below `+zdbbl / 2`.
+    ///
+    /// The daemon serve loop calls this once per cycle so a peer that was busy
+    /// and has since started reading drains and RESUMES its parked senders on the
+    /// same cycle it caught up -- without any sender having to send again.
+    /// Reconciling off `pending_write_bytes` (rather than this call's `try_flush`
+    /// return alone) also absorbs any bytes erly's `poll` flushed via `write_all`
+    /// on the read path, so the watermark can never get stuck busy after the
+    /// buffer genuinely emptied.
+    ///
+    /// TLS connections never accumulate (synchronous flush), so this is a no-op
+    /// for them. A transport write error surfaces as `Err`; the caller folds it
+    /// to a peer close exactly as a failed `poll`/`send` would.
+    pub fn backstop_flush(&mut self) -> Result<(), DistError> {
+        if self.conn.is_tls() {
+            return Ok(());
+        }
+        self.conn.try_flush()?;
+        self.out_queue
+            .reconcile_flushed(self.conn.pending_write_bytes() as u64);
+        Ok(())
     }
 
     /// Set this connection's `+zdbbl` distribution buffer busy limit (bytes).
@@ -1322,14 +1364,57 @@ impl PeerConnection {
             }
         };
 
-        // `+zdbbl` back-pressure: capture the busy-crossing generation, send
-        // (the traffic observer feeds the frame's wire bytes into the queue),
-        // then attribute a busy_dist_port suspend to `from` if the frame crossed
-        // the limit. OTP: `erts_dsig_send` suspends the caller + fires
-        // `monitor_busy_dist_port` on the busy up-crossing (`dist.c:3746`).
-        let edges_before = self.out_queue.busy_edges();
-        self.conn.send(dist_msg).await?;
-        self.out_queue.note_send(from, edges_before);
+        self.dispatch_with_backpressure(dist_msg, from).await
+    }
+
+    /// Emit an outbound message frame, applying the `+zdbbl` back-pressure model
+    /// appropriate to the transport's flush strategy.
+    ///
+    /// - **Plaintext (accumulating producer):** `enqueue` the frame WITHOUT
+    ///   flushing, feed its wire size (the pending-bytes delta) into the
+    ///   watermark via `note_frame_queued` -- which records a TRUE park + a
+    ///   monitor crossing on the busy up-crossing -- then do a single NON-BLOCKING
+    ///   `try_flush` and reconcile the counter to the real pending bytes. A fast
+    ///   peer drains the frame in that one `try_flush`, so the queue never
+    ///   accumulates and the sender never parks (zero added latency). A slow peer
+    ///   leaves bytes queued; the queue STAYS busy across sends and the sender is
+    ///   suspended off the run queue until the serve-loop backstop drains it.
+    ///   OTP: `erts_dsig_send` buffers on `dep->qsize`, suspends the caller +
+    ///   fires `monitor_busy_dist_port` on the busy up-crossing (`dist.c:3746`),
+    ///   resumes on the drain below `+zdbbl / 2` (`dist.c:4718-4720`).
+    ///
+    /// - **TLS (synchronous flush):** unchanged -- `send` flushes the frame
+    ///   within the `.await` (the observer feeds the watermark) and `note_send`
+    ///   attributes a monitor-only crossing. A non-blocking rustls flush is a
+    ///   separate follow-up, so the accumulating park path is plaintext-gated.
+    async fn dispatch_with_backpressure(
+        &mut self,
+        dist_msg: DistMessage,
+        from: Option<&DreamPid>,
+    ) -> Result<(), DistError> {
+        if self.conn.is_tls() {
+            let edges_before = self.out_queue.busy_edges();
+            self.conn.send(dist_msg).await?;
+            self.out_queue.note_send(from, edges_before);
+            return Ok(());
+        }
+
+        // Accumulating producer (plaintext). The pending-bytes delta is exactly
+        // this frame's wire size -- `enqueue` appends it and does not flush.
+        let pending_before = self.conn.pending_write_bytes();
+        self.conn.enqueue(dist_msg)?;
+        let queued_len = self
+            .conn
+            .pending_write_bytes()
+            .saturating_sub(pending_before) as u64;
+        self.out_queue.note_frame_queued(from, queued_len);
+
+        // Best-effort immediate drain: a fast peer takes the whole frame here, so
+        // it never accumulates. `reconcile_flushed` drains the watermark by
+        // however much actually left the buffer and records the resume edge.
+        self.conn.try_flush()?;
+        self.out_queue
+            .reconcile_flushed(self.conn.pending_write_bytes() as u64);
         Ok(())
     }
 
@@ -1391,20 +1476,16 @@ impl PeerConnection {
             None
         };
 
-        // `+zdbbl` back-pressure on the registered-name send path (same model as
-        // `send_term`): a `DOP_REG_SEND` frame that crosses the busy limit
-        // records a busy_dist_port suspend for `from`.
-        let edges_before = self.out_queue.busy_edges();
-        self.conn
-            .send(DistMessage::RegSend {
-                from: resolve_local_pid(from.inner().clone(), local_id),
-                to_name: name_atom,
-                message: etf_msg,
-                trace_token: etf_token,
-            })
-            .await?;
-        self.out_queue.note_send(Some(from), edges_before);
-        Ok(())
+        // `+zdbbl` back-pressure on the registered-name send path: same model as
+        // `send_term` -- accumulating producer for plaintext (park on the busy
+        // up-crossing), synchronous flush for TLS.
+        let reg_send = DistMessage::RegSend {
+            from: resolve_local_pid(from.inner().clone(), local_id),
+            to_name: name_atom,
+            message: etf_msg,
+            trace_token: etf_token,
+        };
+        self.dispatch_with_backpressure(reg_send, Some(from)).await
     }
 
     /// Drive the reverse distribution signals to this peer on local process exit.
