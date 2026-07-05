@@ -231,6 +231,43 @@ fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Devic
     classify_device(device)
 }
 
+/// Resolve an atom device that names a live *local* io_server to its pid,
+/// mirroring OTP `io.erl::request/2` (`request(Name) -> request(whereis(Name))`).
+///
+/// This is the atom-device leg of `io:format/3` / `io:fwrite/3` for a REGISTERED
+/// io_server name (e.g. common_test's `ct_default_gl`, which relays the
+/// io_request to its parent group leader). The three fast-path atoms handled
+/// directly by [`classify_device_3`] / [`classify_device`] are excluded so their
+/// existing host-write behaviour is unchanged:
+///   - `standard_io` -> the group-leader alias (`resolve_gl_device`),
+///   - `standard_error` -> the direct host-stderr write,
+///   - `dreamvm_host_stdout` / `dreamvm_host_stderr` -> the io_server's own
+///     already-encoded host sink (must NOT re-enter the io_protocol).
+///
+/// Returns `None` (so the caller keeps the raw classification) when the name is
+/// unregistered, dead, remote, or the caller itself -- OTP's
+/// `execute_request(Pid, ...) when Pid =:= self()` refuses an io_request-to-self.
+///
+/// OTP source: `lib/stdlib/src/io.erl` `request(Name, Request) when is_atom(Name)`.
+fn registered_format_io_server(device: &Term, caller: &Pid, table: &ProcessTable) -> Option<ErlPid> {
+    let ReprView::Atom(a) = device.view() else {
+        return None;
+    };
+    match a.atom().as_str() {
+        "standard_io" | "standard_error" | "dreamvm_host_stdout" | "dreamvm_host_stderr" => None,
+        _ => match table.whereis_name(a) {
+            Some(dreamvm_process::RegName::Pid(p))
+                if p.node() == table.local_node()
+                    && table.is_alive(&p)
+                    && &p != caller.inner() =>
+            {
+                Some(p)
+            }
+            _ => None,
+        },
+    }
+}
+
 /// Resolve a `io:put_chars/2` device argument, mirroring OTP's `io:request/3`
 /// (`lib/stdlib/src/io.erl`): `standard_io` aliases `group_leader()` and any
 /// other atom name is resolved via `whereis/1`, forwarding the write to that
@@ -1231,6 +1268,16 @@ pub fn bif_io_format_3(
     if matches!(device.view(), ReprView::Pid(_)) {
         return format_to_io_pid(caller, &device, "format", &format, &args, table);
     }
+    // A REGISTERED io_server name (other than the standard_io/standard_error/host
+    // fast-path atoms) resolves via whereis and takes the same function-form
+    // io_protocol path as an explicit pid device -- OTP io.erl `request(Name) ->
+    // request(whereis(Name))`. common_test's `ct_default_gl` relies on this: it
+    // relays the io_request to its parent group leader, so under `rebar3 ct` the
+    // `ct_error_notify` separator block reaches `ct.latest.log`, not stdout (#175a).
+    if let Some(server) = registered_format_io_server(&device, caller, table) {
+        let server_term = Term::pid(Pid::new(server));
+        return format_to_io_pid(caller, &server_term, "format", &format, &args, table);
+    }
     let dev = classify_device_3(&device, caller, table);
     let enc = caller_output_encoding(caller, table);
     let is_io_server = matches!(dev, Device::IoServer(_));
@@ -1313,6 +1360,11 @@ pub fn bif_io_fwrite_3(
     // fwrite forwards the `fwrite` function atom per OTP io.erl:1754.
     if matches!(device.view(), ReprView::Pid(_)) {
         return format_to_io_pid(caller, &device, "fwrite", &format, &args, table);
+    }
+    // Registered io_server name -> whereis -> pid path (see bif_io_format_3).
+    if let Some(server) = registered_format_io_server(&device, caller, table) {
+        let server_term = Term::pid(Pid::new(server));
+        return format_to_io_pid(caller, &server_term, "fwrite", &format, &args, table);
     }
     let dev = classify_device_3(&device, caller, table);
     let enc = caller_output_encoding(caller, table);

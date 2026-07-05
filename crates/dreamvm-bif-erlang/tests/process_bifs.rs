@@ -2664,6 +2664,103 @@ fn io_put_chars_1_empty_iolist_encodes_to_empty_binary() {
     assert!(bytes.is_empty(), "empty iolist must encode to <<>>");
 }
 
+/// `io:format(RegisteredName, Fmt, Args)` where `RegisteredName` names a live
+/// local io_server (NOT the `standard_io` GL alias, nor the `standard_error` /
+/// host fast-path atoms) must resolve the name via `whereis` and forward the
+/// io_request to that process -- OTP `io.erl::request(Name) ->
+/// request(whereis(Name))`. common_test's `ct_default_gl` is the motivating
+/// consumer: under `rebar3 ct` it relays the io_request to a `file:open`
+/// group leader, so `ct_framework`'s `ct_error_notify` separator block lands in
+/// `ct.latest.log`, NOT on stdout.
+///
+/// Pre-fix, `classify_device` sent any non-special atom device to
+/// `Device::Stdout`, so `io:format(ct_default_gl, ...)` wrote to host stdout and
+/// delivered no io_request -- the extra separator block OTP suppresses leaked
+/// onto `rebar3 ct` stdout (#175a). The write must be the function-form io_request
+/// `{io_request, Caller, ReplyAs, {put_chars, unicode, io_lib, format, [Fmt, Args]}}`
+/// with `Fmt`/`Args` forwarded UNEVALUATED (matching the explicit-pid device path).
+#[test]
+fn io_format_3_to_registered_io_server_forwards_io_request() {
+    let table = ProcessBifTable::new();
+    let mut pt = make_table();
+    let caller = spawn_in(&mut pt);
+    let server = spawn_in(&mut pt);
+    // Register the server under a ct_default_gl-like name.
+    dispatch(
+        &table,
+        "erlang",
+        "register",
+        2,
+        &caller,
+        &[atom_term("ct_default_gl"), Term::pid(server.clone())],
+        &mut pt,
+    )
+    .expect("register/2 must succeed");
+
+    let fmt = Term::binary(b"~ts~n".to_vec());
+    let args = Term::cons(Term::binary(b"block".to_vec()), Term::nil());
+    dispatch_allow_trap(
+        &table,
+        "io",
+        "format",
+        3,
+        &caller,
+        &[atom_term("ct_default_gl"), fmt.clone(), args.clone()],
+        &mut pt,
+    )
+    .expect("io:format/3 to a registered io_server must not raise");
+
+    let msgs = mailbox_msgs(&pt, &server);
+    assert_eq!(
+        msgs.len(),
+        1,
+        "the registered io_server must receive exactly one io_request (not host stdout), got {msgs:?}"
+    );
+    let ReprView::Tuple(elems) = msgs[0].view() else {
+        panic!("io_request must be a 4-tuple, got {:?}", msgs[0].view());
+    };
+    assert_eq!(elems.len(), 4, "io_request tuple arity");
+    assert!(
+        matches!(elems[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_request"),
+        "tag must be io_request"
+    );
+    assert!(
+        matches!(elems[1].view(), ReprView::Pid(p) if p.inner() == caller.inner()),
+        "From must be the caller pid so the io_reply routes back to it"
+    );
+    // Function-form request: {put_chars, unicode, io_lib, format, [Fmt, Args]}.
+    let ReprView::Tuple(req) = elems[3].view() else {
+        panic!("request must be a {{put_chars, unicode, io_lib, format, [Fmt, Args]}} tuple");
+    };
+    assert_eq!(req.len(), 5, "function-form put_chars request arity");
+    assert!(
+        matches!(req[0].view(), ReprView::Atom(a) if a.atom().as_str() == "put_chars"),
+        "request tag must be put_chars"
+    );
+    assert!(
+        matches!(req[3].view(), ReprView::Atom(a) if a.atom().as_str() == "format"),
+        "function atom must be format (unevaluated function-form, per OTP io.erl:1752)"
+    );
+    // [Fmt, Args] forwarded unevaluated.
+    let ReprView::Cons(h, t) = req[4].view() else {
+        panic!("[Fmt, Args] must be a cons");
+    };
+    assert!(
+        matches!(h.view(), ReprView::Binary(b) if b == b"~ts~n"),
+        "Fmt must be forwarded unevaluated"
+    );
+    let ReprView::Cons(a2, _) = t.view() else {
+        panic!("Args must be the second list element");
+    };
+    let ReprView::Cons(inner, _) = a2.view() else {
+        panic!("Args must be the ['block'] list");
+    };
+    assert!(
+        matches!(inner.view(), ReprView::Binary(b) if b == b"block"),
+        "Args must be forwarded unevaluated"
+    );
+}
+
 /// With no custom group leader (GL == self, the default), `io:put_chars/1`
 /// fast-paths to host stdout and returns `ok` -- it must NOT trap or deliver an
 /// io_request to itself. This guards against regressing the common headless
