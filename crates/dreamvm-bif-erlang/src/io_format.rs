@@ -249,7 +249,11 @@ fn classify_device_3(device: &Term, caller: &Pid, table: &ProcessTable) -> Devic
 /// `execute_request(Pid, ...) when Pid =:= self()` refuses an io_request-to-self.
 ///
 /// OTP source: `lib/stdlib/src/io.erl` `request(Name, Request) when is_atom(Name)`.
-fn registered_format_io_server(device: &Term, caller: &Pid, table: &ProcessTable) -> Option<ErlPid> {
+fn registered_format_io_server(
+    device: &Term,
+    caller: &Pid,
+    table: &ProcessTable,
+) -> Option<ErlPid> {
     let ReprView::Atom(a) = device.view() else {
         return None;
     };
@@ -257,9 +261,7 @@ fn registered_format_io_server(device: &Term, caller: &Pid, table: &ProcessTable
         "standard_io" | "standard_error" | "dreamvm_host_stdout" | "dreamvm_host_stderr" => None,
         _ => match table.whereis_name(a) {
             Some(dreamvm_process::RegName::Pid(p))
-                if p.node() == table.local_node()
-                    && table.is_alive(&p)
-                    && &p != caller.inner() =>
+                if p.node() == table.local_node() && table.is_alive(&p) && &p != caller.inner() =>
             {
                 Some(p)
             }
