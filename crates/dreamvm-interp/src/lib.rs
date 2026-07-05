@@ -23371,6 +23371,41 @@ fn drain_signals(
                     }
                 }
             }
+            Signal::AliasMsg {
+                alias,
+                msg,
+                token,
+                priority,
+            } => {
+                // RECEIVER-SIDE alias-active check (OTP `handle_altact_msg`,
+                // `erl_proc_sig_queue.c:6019-6046`): the sender routed this
+                // alias-tagged message to us WITHOUT deciding active/dropped; we
+                // re-check the alias state HERE, at signal-queue conversion, in
+                // arrival order relative to any monitor DOWN. A DOWN drained
+                // earlier in this same loop deactivates a `{alias, demonitor}`
+                // alias (`Signal::Down`'s `remove_alias`, #173), so a reply that
+                // arrived after it -- the serving migration reorder -- resolves to
+                // no owner here and is DROPPED, never reaching the mailbox. An
+                // alias still active converts to the mailbox message at this
+                // signal's arrival slot (OTP `convert_to_msg`).
+                if ctx.table.resolve_alias(&alias).is_some() {
+                    // Still active. Re-derive the EEP-76 priority bit from the live
+                    // registry (a priority alias loses its flag only by full
+                    // deactivation, handled by the drop arm above, so the carried
+                    // bit and the live check agree whenever the alias is active).
+                    let prio = priority && ctx.table.is_priority_alias(&alias);
+                    DrainOutcome::Convert {
+                        msg,
+                        token,
+                        priority: prio,
+                    }
+                } else {
+                    // Deactivated before we processed it: drop the message,
+                    // settling the vacated slot. Matches OTP's `remove_nm_sig` +
+                    // `erts_cleanup_messages` for an inactive alias.
+                    DrainOutcome::Discard
+                }
+            }
             Signal::Monitor { ref_id, by } => {
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     let observer_erl_pid = by.inner().clone();
@@ -34338,6 +34373,168 @@ mod tests {
             process_table.resolve_alias(&mref),
             Some(caller_erl_pid),
             "an {{alias, explicit_unalias}} alias must survive the DOWN (active until unalias/1)"
+        );
+    }
+
+    /// RECEIVER-SIDE alias model, the happy path: an `AliasMsg` signal whose alias
+    /// is still ACTIVE converts to a mailbox message at the owner's drain (OTP
+    /// `handle_altact_msg` -> `convert_to_msg`, `erl_proc_sig_queue.c:6019,6113`).
+    /// This is the ordinary `gen_server:call` reply / `Task.await` delivery: sent
+    /// to a live alias, received as a message.
+    #[test]
+    fn alias_msg_signal_with_active_alias_converts_to_mailbox_message() {
+        use dreamvm_process::{MsgToken, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let owner = process_table.spawn(SpawnOpts::default());
+
+        let mref = make_monitor_ref();
+        process_table.insert_alias(mref.clone(), owner.clone());
+        let reply = Term::from(7777i64);
+        if let Some(proc) = process_table.get_mut(&owner) {
+            proc.push_signal(Signal::AliasMsg {
+                alias: mref.clone(),
+                msg: reply.clone(),
+                token: MsgToken::Nil,
+                priority: false,
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &owner).expect("drain must succeed");
+
+        let msgs = process_table.get(&owner).unwrap().inbox.peek_all();
+        assert_eq!(
+            msgs,
+            vec![reply],
+            "an active-alias AliasMsg converts to a mailbox message"
+        );
+    }
+
+    /// RECEIVER-SIDE alias model, THE SERVING FIX: the migration reorder that puts
+    /// a monitor DOWN AHEAD of the `gen:call` reply. The DOWN is drained first and
+    /// DEACTIVATES the `{alias, demonitor}` alias (#173); the reply `AliasMsg` that
+    /// follows then resolves to NO active alias and is DROPPED at conversion --
+    /// never reaching the mailbox. OTP does exactly this: the alias state is read
+    /// receiver-side, in signal order (`erl_proc_sig_queue.c:6019-6046` drops a
+    /// message whose alias flag is gone). Pre-fix DREAM committed the reply
+    /// sender-side, so it orphaned into `handle_info` -- the serving-core misroute.
+    #[test]
+    fn down_before_alias_reply_drops_the_orphan_reply() {
+        use dreamvm_process::{MsgToken, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let owner = process_table.spawn(SpawnOpts::default());
+
+        let server = make_signal_sender_pid();
+        let mref = make_monitor_ref();
+
+        // `gen:call` shape: a `{alias, demonitor}` monitor on the server, its
+        // node-global alias entry, and the deactivate-on-DOWN mark.
+        process_table.insert_alias(mref.clone(), owner.clone());
+        let reply = Term::from(7777i64);
+        if let Some(proc) = process_table.get_mut(&owner) {
+            proc.monitors_out
+                .insert(mref.clone(), server.inner().clone());
+            proc.alias_monitors_out.insert(mref.clone());
+            // ARRIVAL ORDER = the migration reorder: the DOWN lands AHEAD of the
+            // reply in the one shared arrival-ordered queue.
+            proc.push_signal(Signal::Down {
+                ref_id: mref.clone(),
+                pid: server.clone(),
+                reason: Term::from(42i64),
+            });
+            proc.push_signal(Signal::AliasMsg {
+                alias: mref.clone(),
+                msg: reply.clone(),
+                token: MsgToken::Nil,
+                priority: false,
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &owner).expect("drain must succeed");
+
+        // The alias was deactivated by the DOWN, so the later reply was DROPPED:
+        // the mailbox holds ONLY the DOWN message, not the orphaned reply.
+        assert_eq!(
+            process_table.resolve_alias(&mref),
+            None,
+            "DOWN deactivated it"
+        );
+        let msgs = process_table.get(&owner).unwrap().inbox.peek_all();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "only the DOWN survives; the reply was dropped"
+        );
+        assert!(
+            matches!(msgs[0].view(), ReprView::Tuple(e) if e.len() == 5),
+            "the surviving message is the {{'DOWN', Ref, process, Pid, Reason}} tuple; got {:?}",
+            msgs[0]
+        );
+        assert!(
+            !msgs.contains(&reply),
+            "the orphaned reply must NOT be delivered (OTP drops it receiver-side)"
+        );
+    }
+
+    /// RECEIVER-SIDE alias model, the NORMAL order (reply before DOWN): the reply
+    /// arrives first, the alias is still active, so it CONVERTS to a message; the
+    /// DOWN that follows converts too. Both land -- the gen-level `receive` matches
+    /// the reply and flushes the DOWN, but at the raw drain both are delivered.
+    /// This pins that the fix does NOT regress ordinary delivery when no reorder
+    /// occurs (the overwhelming common case, and every `+S 1` case).
+    #[test]
+    fn alias_reply_before_down_delivers_the_reply() {
+        use dreamvm_process::{MsgToken, ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let owner = process_table.spawn(SpawnOpts::default());
+
+        let server = make_signal_sender_pid();
+        let mref = make_monitor_ref();
+        process_table.insert_alias(mref.clone(), owner.clone());
+        let reply = Term::from(7777i64);
+        if let Some(proc) = process_table.get_mut(&owner) {
+            proc.monitors_out
+                .insert(mref.clone(), server.inner().clone());
+            proc.alias_monitors_out.insert(mref.clone());
+            // NORMAL order: the reply arrives BEFORE the DOWN.
+            proc.push_signal(Signal::AliasMsg {
+                alias: mref.clone(),
+                msg: reply.clone(),
+                token: MsgToken::Nil,
+                priority: false,
+            });
+            proc.push_signal(Signal::Down {
+                ref_id: mref.clone(),
+                pid: server.clone(),
+                reason: Term::from(42i64),
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &owner).expect("drain must succeed");
+
+        let msgs = process_table.get(&owner).unwrap().inbox.peek_all();
+        assert_eq!(msgs.len(), 2, "reply-before-DOWN delivers both");
+        assert_eq!(
+            msgs[0], reply,
+            "the reply converts first (alias still active)"
+        );
+        assert!(
+            matches!(msgs[1].view(), ReprView::Tuple(e) if e.len() == 5),
+            "the DOWN folds in behind the reply"
         );
     }
 

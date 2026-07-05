@@ -19,6 +19,12 @@
   loom-proven + wired for the message path; signal sites + socket-follow +
   env-blocked throughput gate still owed before serving flips steal-ON. See
   "## SEAM REPAIR" at the end.**
+- **UPDATE (2026-07-05): the RECEIVER-SIDE alias model (OTP `handle_altact_msg`) is
+  now LANDED -- alias-tagged sends convert-or-drop at the owner's signal-queue
+  drain, not sender-side. It is a real BEAM-compat fix but does NOT close the gate:
+  the +S4 steal-on misroute SURVIVES it (~1/36k, deterministic across 3 runs), so
+  HOP 3's alias-deactivation diagnosis is NOT the flip blocker -- the residual is
+  the #168 selective-receive/wakeup skip. Flip stays BLOCKED. See "## HOP 4".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -947,6 +953,97 @@ Two fixes, both OTP-faithful:
 `serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored.
 The gate is now CAPTURE-CORRECT (non-vacuous on a clean run), so when fix (2) lands
 the gate can PASS deterministically and the flip follows.
+
+## HOP 4 (2026-07-05): the RECEIVER-SIDE alias model is LANDED + OTP-faithful -- but it does NOT close the gate; the residual orphan is #168, not alias deactivation
+
+Fix (2) above -- the load-bearing receiver-side convert-or-drop -- is now BUILT and
+correct, and the gate RE-RUN with it in place FALSIFIES HOP 3's diagnosis that the
+alias-deactivation divergence is the serving flip blocker. It is a real divergence
+(now fixed OTP-faithfully), but it is NOT the (dominant) serving orphan mechanism.
+
+### What landed (the alias delivery model change)
+
+A local alias-tagged send (`AliasRef ! Msg`, the `[alias|Ref]` reply target) no
+longer resolves-and-COMMITS the message sender-side. The sender resolves the alias
+ONLY to find the OWNER to route to and enqueues a new `Signal::AliasMsg { alias,
+msg, token, priority }` into the owner's arrival-ordered inbox (the ADR-0022
+migration-stable producer at N>1 -- the SAME single visibility point the monitor
+DOWN rides, staged as `Signal::Down` by `deliver_cross_sched_via_producer`, so the
+reply and the DOWN share ONE ordered queue). The owner's drain
+(`dreamvm-interp::drain_signals`, the `Signal::AliasMsg` arm) re-checks
+`resolve_alias` at CONVERSION, in arrival order relative to the DOWN:
+
+- alias still active -> convert to the `msg` mailbox message at the signal's arrival
+  slot (OTP `convert_to_msg`);
+- alias deactivated (a DOWN drained first, which removes a `{alias,demonitor}`
+  alias via #173) -> DROP.
+
+This is OTP's `handle_altact_msg` (`erl_proc_sig_queue.c:6012-6046`) model exactly,
+and it serialises with #173 correctly (the DOWN's `remove_alias` and the AliasMsg's
+`resolve_alias` re-check run in the same drain loop, in deque order). Sites:
+`dreamvm-process` (`Signal::AliasMsg`, `deliver_send_prio`'s Ref arm ->
+`deliver_alias_msg_routed`, `detach_terms`), `dreamvm-interp` (the drain arm).
+Proven by three interp drain tests: active->convert, DOWN-before-reply->DROP (the
+reorder), reply-before-DOWN->deliver-both. All process/interp/sched/node/bif-erlang
+suites green; check-layers + clippy -D warnings clean.
+
+### The gate result (do NOT flip): the orphan SURVIVES the receiver-side fix
+
++S4 `serving_saturation_steal_on` with `DREAM_SERVING_STEAL=on` on this (LOADED,
+load avg ~7-11 -- NOT a quiet box) host, 3 runs, fresh release binary carrying the
+fix:
+
+| run | round1 rt/s | round2 rt/s | migrations | client errors | misroutes (log) |
+|---|---|---|---|---|---|
+| 1 | 8639 | 7572 | 4030 | 0 | **1** |
+| 2 | 6904 | 8687 | 4891 | 0 | **1** |
+| 3 | (same shape) | | | 0 | **1** |
+
+Scaling (b/c/d) is strong -- ~7-8.7k rt/s (~5x the S1 floor), 4000+ migrations, 0
+client errors. But gate (a) still shows exactly **1 misrouted `gen_server:call`
+reply per ~36k roundtrips**, DETERMINISTICALLY across all 3 runs -- the SAME rate
+the pre-fix binary showed (~1/35k). The receiver-side model is verifiably ACTIVE on
+the reply path (`op_send` -> `deliver_send` -> the Ref arm -> `AliasMsg` signal), so
+this is not a bypass: the orphan simply is not the alias-active-at-conversion
+divergence.
+
+### Root-cause refinement: HOP 3 (b) was NOT the blocker -- it is the #168 receive-scan skip
+
+That the orphan survives an OTP-faithful receiver-side convert-or-drop rules out
+candidate (b) as the flip blocker and re-confirms the earlier "ROOT-CAUSE
+CORRECTION" reading (the section above HOP 3): the reply is **delivered exactly
+once, correctly routed, alias still active at conversion -> it legitimately becomes
+a mailbox message**, and is then **SKIPPED by the owner's selective `receive` scan**
+under a migration-gated wakeup/`save_ptr` interleaving (#168), surfacing late in
+`handle_info`. HOP 3 over-attributed the symptom to the alias deactivation because a
+`{alias,demonitor}` DOWN is the only mechanism that makes `gen:call` return before
+its reply -- but the empirical link "a DOWN actually fires in the ping path" was
+noted as inferred-not-observed, and this gate run is the disproof: if (b) were the
+mechanism, the receiver-side drop would have closed it.
+
+So the alias divergence (b) was REAL and is now fixed on BEAM-compat grounds (a
+send-while-active reply whose alias deactivates before the owner converts it is now
+dropped receiver-side, matching OTP -- strictly more than #173's send-side removal),
+but it is ORTHOGONAL to the serving flip. The remaining flip blocker is the #168
+selective-receive / cross-scheduler-wakeup skip: a delivered-and-converted reply
+that the parked `receive` scan misses. The "ORDERING HYPOTHESIS FALSIFIED" section
+loom-proved the MODELED ingest/wake/parked-rescan slice is robust, so the live skip
+is in a migration interleaving OUTSIDE that model -- most likely the migration
+TRANSIT window (owner removed from V, not yet installed on T) racing the reply's
+arrival + its wake, or the converted-message-vs-`save_ptr` position after an
+`AliasMsg`/`Down` in-place fold at a reduction-boundary drain (not a LoopRec).
+
+### Posture
+
+`serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored.
+The receiver-side alias model is KEPT (it is the OTP-faithful model + a real
+BEAM-compat fix, correct + tested + no regression), but it is NOT sufficient to flip
+-- and the box here is loaded, so even a hypothetical 0-misroute run could not
+certify the flip. Next session: instrument the OWNER's `receive`/`loop_rec`
+resumption + `save_ptr` vs the cross-scheduler `ingest`/wake ordering under the +S4
+rig with a LIVE monitor/DOWN trace to confirm whether a DOWN fires at all, and
+isolate the #168 skip (the alias routing AND the alias resolution model are now both
+proven correct + OTP-faithful; do not re-chase either).
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

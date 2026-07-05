@@ -82,7 +82,7 @@
 use dreamvm_term::{AtomIndex, Pid, Ref, Term};
 use erly_symbols::Ref as ErlRef;
 
-use crate::process::SeqTraceToken;
+use crate::process::{MsgToken, SeqTraceToken};
 use crate::signals::ExitReason;
 
 // ---------------------------------------------------------------------------
@@ -333,6 +333,57 @@ pub enum Signal {
         /// The kind of system task being requested.
         kind: SystemTaskKind,
     },
+
+    /// An alias-tagged message signal (`AliasRef ! Msg`, the OTP 24+
+    /// `[alias|Ref]` reply target). The RECEIVER-SIDE half of DREAM's
+    /// alias-message model: the alias-active decision is deferred to the
+    /// owner's signal-queue conversion, in arrival order, exactly as OTP's
+    /// `handle_altact_msg` (`erl_proc_sig_queue.c:6012-6046`) does.
+    ///
+    /// # Why this is a signal, not a committed mailbox message
+    ///
+    /// DREAM previously resolved the alias SENDER-SIDE at
+    /// [`crate::ProcessTable::deliver_send_prio`]: on a live alias the message
+    /// was committed straight to the owner's mailbox; on a dead alias it was
+    /// dropped. That is benign single-stream, but it diverges from OTP under a
+    /// migration-driven reorder of a `gen:call` DOWN vs its reply: OTP keeps the
+    /// alias-active check RECEIVER-SIDE, so a monitor DOWN processed BEFORE the
+    /// reply deactivates the `{alias, demonitor}` alias (see
+    /// `alias_monitors_out` + `ProcessTable::remove_alias`, #173) and the later
+    /// reply signal is DROPPED at conversion -- it never becomes a mailbox
+    /// message. DREAM's sender-side commit had already delivered it, so the reply
+    /// orphaned into `handle_info` (the serving-core `{[alias|Ref], _}` misroute).
+    ///
+    /// This variant restores OTP's model. The sender resolves the alias only to
+    /// find the OWNER to route to (which inbox to enqueue into) and enqueues this
+    /// signal; the owner's [`crate::inbox::Inbox`] drain re-checks the alias state
+    /// (`resolve_alias`) at conversion time, in one arrival-ordered queue shared
+    /// with the DOWN signal:
+    ///
+    /// - alias still active -> convert to the `msg` mailbox message at the
+    ///   signal's arrival slot (OTP `convert_to_msg`, `*next_sig = msg`);
+    /// - alias deactivated (a DOWN drained first) -> drop the message.
+    ///
+    /// OTP: `erl_proc_sig_queue.c:6012` `handle_altact_msg` -- the alias state is
+    /// read from the receiver's own monitor tree at signal processing, and an
+    /// inactive alias drops the message (`remove_nm_sig` + `erts_cleanup_messages`).
+    AliasMsg {
+        /// The alias reference the message was sent to. Re-checked against the
+        /// node-global alias table at drain to decide convert-or-drop.
+        alias: ErlRef,
+        /// The message term to deliver if the alias is still active.
+        msg: Term,
+        /// The three-state seq_trace message token (PRESERVE / RESET / INSTALL),
+        /// applied to the converted mailbox message exactly as the resident
+        /// mailbox push would have (`MsgToken::from_user_send`).
+        token: MsgToken,
+        /// EEP-76 priority-alias delivery. `true` only when the `[priority]`
+        /// option was passed AND the alias resolved to an active *priority
+        /// alias* at send time (a priority alias loses its priority flag only by
+        /// full deactivation, which drops the message entirely, so the resolved
+        /// bit stays valid whenever the alias is still active at conversion).
+        priority: bool,
+    },
 }
 
 impl Signal {
@@ -361,6 +412,7 @@ impl Signal {
                 ..
             } => *t = t.copy_into(&mut off),
             Signal::Down { reason, .. } => *reason = reason.copy_into(&mut off),
+            Signal::AliasMsg { msg, .. } => *msg = msg.copy_into(&mut off),
             Signal::SystemTask {
                 request_id, kind, ..
             } => {

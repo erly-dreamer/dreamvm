@@ -15346,12 +15346,17 @@ mod tests {
         );
     }
 
-    /// Sending a message to an active alias ref delivers it to the owner's mailbox.
+    /// Sending a message to an active alias ref enqueues it as an `AliasMsg`
+    /// signal on the owner (the RECEIVER-SIDE alias model): the sender routes to
+    /// the owner but the alias-active decision + mailbox conversion happen at the
+    /// owner's drain, matching OTP's `handle_altact_msg`. This is how
+    /// gen_server:call's reply routing works.
     ///
-    /// This tests the `Repr::Ref` arm of `ProcessTable::deliver_send` (the
-    /// alias delivery path), which is how gen_server:call's reply routing works.
+    /// This tests the `Repr::Ref` arm of `ProcessTable::deliver_send` (the alias
+    /// delivery path). The signal->message conversion is an interp-drain test
+    /// (`dreamvm-interp` `alias_msg_signal_with_active_alias_converts_to_mailbox_message`).
     #[test]
-    fn send_to_alias_ref_delivers_to_owner_mailbox() {
+    fn send_to_alias_ref_enqueues_alias_signal_on_owner() {
         let mut pt = make_table();
         let owner_erl = pt.spawn(SpawnOpts::default());
         let owner = Pid::new(owner_erl.clone());
@@ -15368,18 +15373,23 @@ mod tests {
         let result = bif_send_inner(&sender, alias_term, msg.clone(), &mut pt).unwrap();
         assert_eq!(result, msg, "send to alias must return the message");
 
-        // Message must be in the owner's mailbox.
+        // The reply is queued as an AliasMsg signal, not committed to the mailbox.
         let owner_proc = pt.get(&owner_erl).unwrap();
-        let mailbox_msgs = owner_proc.inbox.peek_all();
+        assert!(
+            owner_proc.inbox.peek_all().is_empty(),
+            "the reply must NOT be a committed mailbox message at send time"
+        );
         assert_eq!(
-            mailbox_msgs.len(),
+            owner_proc.inbox.signal_len(),
             1,
-            "message sent to alias must arrive in owner's mailbox"
+            "the reply must be queued as one AliasMsg signal for the owner's drain"
         );
-        assert_eq!(
-            mailbox_msgs[0], msg,
-            "delivered message must match sent message"
-        );
+        match owner_proc.inbox.signal_iter().next() {
+            Some(dreamvm_process::signal_queue::Signal::AliasMsg { msg: queued, .. }) => {
+                assert_eq!(*queued, msg, "the AliasMsg carries the sent message");
+            }
+            other => panic!("expected an AliasMsg signal, got {other:?}"),
+        }
     }
 
     /// Sending to an unaliased ref is silently dropped (no error, no delivery).

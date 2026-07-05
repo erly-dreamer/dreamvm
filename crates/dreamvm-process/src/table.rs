@@ -2349,10 +2349,19 @@ impl ProcessTable {
                     // `[priority]` option was passed AND this ref is an active
                     // priority alias. Otherwise it is delivered as ordinary.
                     let is_prio = priority && self.is_priority_alias(&inner);
-                    // USER alias-ref send (gen_server reply / Task.await) ->
-                    // reset on tokenless (OTP `erts_proc_sig_send_altact_msg`).
-                    return Ok(self.deliver_to_local_pid_routed(
+                    // RECEIVER-SIDE alias model (OTP `handle_altact_msg`,
+                    // `erl_proc_sig_queue.c:6012`): the sender resolves the alias
+                    // ONLY to find the owner to route to; it does NOT commit the
+                    // message. Instead it enqueues a `Signal::AliasMsg` into the
+                    // owner's arrival-ordered inbox, and the owner's drain re-checks
+                    // the alias state at conversion -- so a monitor DOWN drained
+                    // first (which deactivates a `{alias, demonitor}` alias, #173)
+                    // drops the later reply signal exactly as OTP does under the
+                    // serving migration reorder. USER alias-ref send (gen_server
+                    // reply / Task.await) -> reset on tokenless.
+                    return Ok(self.deliver_alias_msg_routed(
                         owner_pid,
+                        inner,
                         msg,
                         MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
@@ -2499,6 +2508,105 @@ impl ProcessTable {
                 self.pending_wakeups.push(target.clone());
             }
             Some(target)
+        } else {
+            None
+        }
+    }
+
+    /// Enqueue a [`Signal::AliasMsg`] to a resolved local-node alias `owner`,
+    /// routed to whichever scheduler currently owns it -- the RECEIVER-SIDE
+    /// alias-message delivery seam.
+    ///
+    /// This is the alias-tagged sibling of [`Self::deliver_to_local_pid_routed`]:
+    /// a resident owner takes the direct-push path (fold the migration-stable
+    /// producer first, then `push_signal`); a sibling-owned or stolen-away owner
+    /// stages the signal DIRECTLY into that owner's producer (the ADR-0022 single
+    /// visibility point) and posts a payload-free `Wake` to its current home. It
+    /// funnels through the producer, NOT the per-scheduler channel, so the alias
+    /// reply signal and the monitor DOWN (which rides the same producer at N>1,
+    /// staged as `Signal::Down` by `deliver_cross_sched_via_producer`) share ONE
+    /// arrival-ordered queue -- the property the receiver-side convert-or-drop
+    /// relies on to reproduce OTP's DOWN-then-reply drop under the migration
+    /// reorder.
+    ///
+    /// The alias-active check is DEFERRED to the owner's drain (the interp
+    /// `Signal::AliasMsg` arm re-runs `resolve_alias`); this method does NOT
+    /// re-check activity, matching OTP's send path, which routes to the owner and
+    /// lets the receiver decide.
+    ///
+    /// Returns `Some(owner)` when the signal was enqueued (resident or staged),
+    /// `None` when the owner is genuinely gone (absent from this table AND the
+    /// directory) -- the OTP dead-target drop. At N=1 (no directory) every owner
+    /// is resident, so this is a bare `push_signal`.
+    fn deliver_alias_msg_routed(
+        &mut self,
+        owner: ErlPid,
+        alias: ErlRef,
+        msg: Term,
+        token: MsgToken,
+        wake_target_on_success: bool,
+        priority: bool,
+    ) -> Option<ErlPid> {
+        // Not resident in this table -> the owner is sibling-owned or stolen away.
+        // Stage the AliasMsg into its migration-stable producer via the directory
+        // (the single visibility point, ordered with the DOWN), then Wake its
+        // current home. The producer entry is published at spawn for every live
+        // process at N>1, so directory absence is the liveness oracle: no entry ->
+        // genuinely dead -> drop (OTP dead-target no-op). At N=1 the directory is
+        // never installed, so this branch is never taken.
+        if !self.processes.contains_key(&owner) {
+            if let Some((home, producer)) =
+                self.inbox_directory.as_ref().and_then(|d| d.get(&owner))
+            {
+                // The signal crosses a scheduler thread that GCs independently:
+                // detach the message term off-heap so it is heap-independent (the
+                // same contract `deliver_to_local_pid_routed`'s staged transient
+                // honours). `push_signal`'s `detach_terms` runs only on the
+                // resident path, so detach explicitly here.
+                #[cfg(feature = "unsafe-arena")]
+                let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
+                #[cfg(not(feature = "unsafe-arena"))]
+                let transient = msg.clone();
+                producer.stage_signal(Signal::AliasMsg {
+                    alias,
+                    msg: transient,
+                    token,
+                    priority,
+                });
+                if let Some(outbox) = &self.cross_sched {
+                    outbox.senders[home].send(CrossSchedSignal::Wake {
+                        target: Pid::new(owner.clone()),
+                    });
+                    if let Some(wake) = &outbox.wake_home {
+                        wake(home);
+                    }
+                }
+                return Some(owner);
+            }
+            // Absent from this table and the directory: the owner is dead. Drop.
+            return None;
+        }
+        // Resident owner. ADR 0022 point 4 (single visibility point): fold any
+        // cross-scheduler entries already staged in this owner's producer BEFORE
+        // the resident signal push, so the AliasMsg lands strictly AFTER them in
+        // one ordered queue -- keeping the reply signal in per-sender arrival order
+        // behind an earlier still-staged message/signal across a co-residency flip.
+        // N>1-gated (`+S 1` never stages, so this is skipped and byte-identical).
+        if self.inbox_directory.is_some() {
+            self.ingest(&owner);
+        }
+        if let Some(proc) = self.processes.get_mut(&owner) {
+            // `push_signal` detaches the message term off-heap (idempotent).
+            proc.push_signal(Signal::AliasMsg {
+                alias,
+                msg,
+                token,
+                priority,
+            });
+            if wake_target_on_success {
+                self.pending_wakeups.push(owner.clone());
+            }
+            Some(owner)
         } else {
             None
         }
@@ -6857,13 +6965,28 @@ mod tests {
             t.take_pending_dist_sends().is_empty(),
             "local alias must not queue a dist send"
         );
-        // Message is in the owner's mailbox.
+        // RECEIVER-SIDE model: the reply is enqueued as an `AliasMsg` SIGNAL, not
+        // committed as a mailbox message. It materialises (or drops, if the alias
+        // deactivated first) only when the OWNER drains its signal queue -- the
+        // interp `Signal::AliasMsg` conversion. At this layer we assert the signal
+        // is queued carrying the payload; the convert-or-drop is an interp test.
         let owner_proc = t.get(&owner).expect("owner must still exist");
         assert_eq!(
             owner_proc.inbox.message_len(),
-            1,
-            "message must arrive in mailbox"
+            0,
+            "the reply must NOT be a committed mailbox message pre-drain"
         );
+        assert_eq!(
+            owner_proc.inbox.signal_len(),
+            1,
+            "the reply must be queued as one AliasMsg signal"
+        );
+        match owner_proc.inbox.signal_iter().next() {
+            Some(crate::signal_queue::Signal::AliasMsg { msg, .. }) => {
+                assert_eq!(*msg, Term::from(77i64), "the AliasMsg carries the payload");
+            }
+            other => panic!("expected an AliasMsg signal, got {other:?}"),
+        }
     }
 
     /// Sending to a dead local alias (alias_table has no entry for the ref)
@@ -6955,11 +7078,18 @@ mod tests {
             t.take_pending_dist_sends().is_empty(),
             "the local alias reply must NOT be queued as a remote DOP_ALIAS_SEND"
         );
+        // RECEIVER-SIDE model: the reply is queued as an `AliasMsg` signal for the
+        // owner's drain to convert, not committed to the mailbox at send.
         let owner_proc = t.get(&owner).expect("owner must still exist");
         assert_eq!(
             owner_proc.inbox.message_len(),
+            0,
+            "the reply must not be a committed mailbox message pre-drain"
+        );
+        assert_eq!(
+            owner_proc.inbox.signal_len(),
             1,
-            "the reply must land in the owner's mailbox"
+            "the reply must be queued as one AliasMsg signal for the owner's drain"
         );
     }
 
@@ -6991,6 +7121,72 @@ mod tests {
         match &pending[0].target {
             DistSendTarget::AliasRef { alias, .. } => assert_eq!(alias, &remote_ref),
             other => panic!("expected AliasRef, got {other:?}"),
+        }
+    }
+
+    /// RECEIVER-SIDE model, cross-scheduler leg: a local alias whose owner is NOT
+    /// resident in the sending table (sibling-owned / stolen away) stages the
+    /// `AliasMsg` signal DIRECTLY into the owner's migration-stable producer via
+    /// the directory -- the same single visibility point the monitor DOWN rides,
+    /// so the reply and the DOWN share one arrival-ordered queue and the owner's
+    /// drain resolves them in order. No dist send; the signal is not committed
+    /// as a message here.
+    #[test]
+    fn deliver_send_local_alias_to_nonresident_owner_stages_signal_into_producer() {
+        use crate::inbox::Inbox;
+        use crate::inbox_directory::InboxDirectory;
+        use dreamvm_term::Ref as DreamRef;
+
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+
+        // An owner that lives on a SIBLING: present in the shared alias table and
+        // the directory, but absent from THIS table's `processes`.
+        let local_node = "nonode@nohost".parse::<Atom>().expect("valid atom");
+        let owner = ErlPid::new(local_node.clone(), 4242, 0, 0);
+
+        // Install a directory so the non-resident branch is reachable, and publish
+        // the owner's producer into it (as spawn does at N>1).
+        let owner_inbox = Inbox::new();
+        let producer = owner_inbox.producer();
+        let dir = std::sync::Arc::new(InboxDirectory::new());
+        dir.set(owner.clone(), 1, std::sync::Arc::clone(&producer));
+        t.install_inbox_directory(std::sync::Arc::clone(&dir));
+
+        let erl_ref = ErlRef::new(local_node, 0, &[9, 0, 0]).expect("valid ref");
+        t.insert_alias(erl_ref.clone(), owner.clone());
+
+        let to = Term::reference(DreamRef::new(erl_ref));
+        let result = t.deliver_send(&caller, &to, Term::from(123i64), false);
+        assert_eq!(
+            result.unwrap(),
+            Some(owner.clone()),
+            "a non-resident alias owner returns Some (staged to its producer)"
+        );
+        assert!(
+            t.take_pending_dist_sends().is_empty(),
+            "a LOCAL alias must never queue a dist send"
+        );
+
+        // The signal is staged in the owner's producer; ingest it into the inbox
+        // and confirm it arrived as an AliasMsg (NOT committed as a message).
+        let mut owner_inbox = owner_inbox;
+        owner_inbox.ingest();
+        assert_eq!(
+            owner_inbox.message_len(),
+            0,
+            "the staged reply is a signal, not a committed message"
+        );
+        assert_eq!(
+            owner_inbox.signal_len(),
+            1,
+            "one AliasMsg staged + ingested"
+        );
+        match owner_inbox.signal_iter().next() {
+            Some(crate::signal_queue::Signal::AliasMsg { msg, .. }) => {
+                assert_eq!(*msg, Term::from(123i64));
+            }
+            other => panic!("expected an AliasMsg signal, got {other:?}"),
         }
     }
 
@@ -9231,11 +9427,19 @@ mod tests {
             other => panic!("expected a Wake hint for the owner, got {other:?}"),
         }
         sched_b.ingest(&owner);
-        assert_eq!(
-            sched_b.get(&owner).expect("owner").inbox.peek_all(),
-            vec![reply],
-            "the alias reply reaches the MIGRATED owner's mailbox on its current home"
+        // RECEIVER-SIDE model: the reply arrives as an `AliasMsg` SIGNAL in the
+        // migrated owner's queue (converted at the owner's drain), NOT a committed
+        // mailbox message. Routing correctness is what this test pins: the signal
+        // reached the owner's producer on its CURRENT home, not the arming decoy.
+        let owner_b = sched_b.get(&owner).expect("owner");
+        assert!(
+            owner_b.inbox.peek_all().is_empty(),
+            "the reply is a signal, not yet a committed mailbox message"
         );
+        match owner_b.inbox.signal_iter().next() {
+            Some(crate::signal_queue::Signal::AliasMsg { msg, .. }) => assert_eq!(*msg, reply),
+            other => panic!("expected the reply as an AliasMsg signal, got {other:?}"),
+        }
     }
 
     /// Alias reply-routing, the residual "static home is HERE but the owner migrated
@@ -9301,11 +9505,18 @@ mod tests {
             "one Wake reaches the owner's real home"
         );
         sched_b.ingest(&owner);
-        assert_eq!(
-            sched_b.get(&owner).expect("owner").inbox.peek_all(),
-            vec![reply],
-            "the alias reply reaches the migrated owner (no drop, no misroute)"
+        // RECEIVER-SIDE model: the reply arrives as an `AliasMsg` signal on the
+        // migrated owner's current home (converted at its drain), not a committed
+        // message and not on the same-scheduler decoy.
+        let owner_b = sched_b.get(&owner).expect("owner");
+        assert!(
+            owner_b.inbox.peek_all().is_empty(),
+            "the reply is a signal, not yet a committed mailbox message"
         );
+        match owner_b.inbox.signal_iter().next() {
+            Some(crate::signal_queue::Signal::AliasMsg { msg, .. }) => assert_eq!(*msg, reply),
+            other => panic!("expected the reply as an AliasMsg signal, got {other:?}"),
+        }
     }
 
     /// ADR 0022 point 4 (single visibility point), the B.3 dual-path FIFO hazard:
