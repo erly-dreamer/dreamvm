@@ -43,6 +43,7 @@
 //!
 //! `docs/crates/dreamvm-resources.md`.
 
+pub mod alias_trace;
 pub mod async_bif;
 pub mod cancel;
 pub mod connect_queue;

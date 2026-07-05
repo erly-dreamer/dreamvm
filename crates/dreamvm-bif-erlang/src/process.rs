@@ -3710,6 +3710,32 @@ fn monitor_setup(
                         .monitors_out
                         .insert(mref.clone(), target_erl.clone());
                 }
+            } else if table.route_delivery_via_directory(CrossSchedSignal::Monitor {
+                target: Pid::new(target_erl.clone()),
+                from: caller.clone(),
+                mref: Ref::new(mref.clone()),
+            }) {
+                // Cross-scheduler monitor of a MIGRATED target whose pure `home_of`
+                // resolver still names THIS scheduler (so `home_is_local` above
+                // reports it local and the sibling-routing branch was skipped), but
+                // which has physically migrated to a sibling -- the inbox directory
+                // (authoritative post-migration) has a live entry for it. Without
+                // this branch the `is_alive`/`monitor` fall-through below fires a
+                // SPURIOUS `noproc` DOWN for a live process: under serving steal-on
+                // this is the `gen:do_call/4` alias-leak orphan
+                // (`serving-multisched-stall.md` HOP 15) -- the do_call's freshly
+                // minted `{alias,demonitor}` alias is abandoned to the bogus DOWN,
+                // never demonitored, and the target's real reply orphans to
+                // `handle_info`. The routed `Monitor` records `monitors_in` on the
+                // target's home; record the watcher's `monitors_out` here so
+                // `demonitor/{1,2}` + exit-time DOWN fan-out resolve. Mirrors the
+                // sibling-owned branch above, differing only in the routing oracle
+                // (directory vs pure resolver).
+                if let Some(caller_proc) = table.get_mut(&caller_erl) {
+                    caller_proc
+                        .monitors_out
+                        .insert(mref.clone(), target_erl.clone());
+                }
             } else if !table.is_alive(&target_erl)
                 || table
                     .monitor(&caller_erl, &target_erl, mref.clone())
@@ -4173,6 +4199,24 @@ pub fn demonitor_impl(
         }
         false
     };
+
+    // HOP 12 receive-resume seam: log the gen:call-exit demonitor for THIS ref
+    // BEFORE remove_alias fires, standalone (pruning-immune). `was_active`
+    // reports whether the caller still held the monitor; the resolve below
+    // reports whether the alias was still registered at demonitor time -- the
+    // datum that resolves whether the orphan's gen:call ever exited via
+    // demonitor for its ref (HOP 11's open contradiction).
+    if dreamvm_resources::alias_trace::enabled() {
+        let alias_in_table = table.resolve_alias(&erl_ref).is_some();
+        dreamvm_resources::alias_trace::record_exit_event(
+            "demon",
+            &erl_ref,
+            &format!(
+                "by={} mon_active={was_active} alias_in_table={alias_in_table} flush={flush}",
+                caller_erl
+            ),
+        );
+    }
 
     // Clean up any alias registration for this ref.
     table.remove_alias(&erl_ref);
@@ -9171,6 +9215,14 @@ fn shim_unalias_1(caller: &Pid, args: &[Term], table: &mut ProcessTable) -> Nati
         if let Some(owner) = table.resolve_alias(&erl_ref)
             && &owner == caller_erl
         {
+            // HOP 12: standalone, pruning-immune unalias exit event.
+            if dreamvm_resources::alias_trace::enabled() {
+                dreamvm_resources::alias_trace::record_exit_event(
+                    "unalias",
+                    &erl_ref,
+                    &format!("by={caller_erl} alias_in_table=true"),
+                );
+            }
             table.remove_alias(&erl_ref);
             return Ok(NativeOutcome::Return(cached_atom!("true")));
         }

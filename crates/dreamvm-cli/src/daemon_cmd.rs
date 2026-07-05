@@ -133,20 +133,28 @@ fn notes_quiet() -> bool {
 /// clean). The message + signal FIFO folds are repaired, but the alias
 /// cross-scheduler reply-ROUTING seam is not, so the flip is BLOCKED on that fix.
 ///
-/// `DREAM_SERVING_STEAL=on` (or `1` / `true` / `yes`, case-insensitive) opts the
-/// serving path INTO steal-on-idle. This is the repro/measurement gate for the
-/// seam-repair follow-up (it reproduces the misroute + drives the +S serving
-/// scale-out, ~8.3k rt/s at +S4 vs the ~1.5k S1 floor) -- NOT a shipped knob. It
-/// replaces the doc's worktree-local `disable_steal` no-op hack with a
-/// default-safe, in-tree mechanism. See
-/// `docs/perf/experiments/serving-multisched-stall.md` "GATE EXECUTED".
+/// Whether the serving path runs steal-on-idle. Default ON (2026-07-05, HOP 15):
+/// serving joins the compute steal-on-idle scaling curve now that the ADR 0022
+/// alias cross-scheduler reply-routing seam is repaired -- the spurious `noproc`
+/// DOWN that a `gen:do_call/4` monitor fired for a LIVE target migrated off its
+/// pure-`home_of` scheduler (leaking the `{alias,demonitor}` alias and orphaning
+/// the reply to `handle_info`) is fixed by the directory-authoritative monitor
+/// route (`ProcessTable::route_delivery_via_directory`), and the +S4 saturation
+/// gate (`serving_saturation_steal_on`) is deterministically clean (0 misroutes,
+/// ~15-17k cross-scheduler migrations/run, 5/5). See
+/// `docs/perf/experiments/serving-multisched-stall.md` HOP 15.
+///
+/// `DREAM_SERVING_STEAL=off` (or `0` / `false` / `no`, case-insensitive) is the
+/// escape hatch back to the serving steal carve-out (the pre-HOP-15 behaviour),
+/// for diagnosing a future serving-migration regression without a rebuild.
 fn serving_steal_enabled() -> bool {
-    std::env::var("DREAM_SERVING_STEAL")
-        .map(|v| {
+    match std::env::var("DREAM_SERVING_STEAL") {
+        Ok(v) => {
             let v = v.trim().to_ascii_lowercase();
-            v == "on" || v == "1" || v == "true" || v == "yes"
-        })
-        .unwrap_or(false)
+            !(v == "off" || v == "0" || v == "false" || v == "no")
+        }
+        Err(_) => true,
+    }
 }
 
 /// Operator-facing daemon progress line on stdout.

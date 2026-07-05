@@ -613,6 +613,12 @@ impl Inbox {
         self.save_ptr
     }
 
+    /// Total number of entries (messages AND signals) currently in the unified
+    /// arrival-ordered deque. Diagnostics only (alias_trace timeline capture).
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
+    }
+
     /// Selective-receive scan with BEAM save-pointer semantics, over the
     /// message entries of the unified deque.
     ///

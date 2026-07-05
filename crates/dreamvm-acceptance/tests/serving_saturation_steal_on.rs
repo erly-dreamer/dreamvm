@@ -5,22 +5,21 @@
 //! `DREAM_SERVING_STEAL=on` (the opt-in the daemon exposes for exactly this
 //! measurement) and drives 32 concurrent pipelined-saturation WebSocket clients.
 //!
-//! ## Status: `#[ignore]`d REPRO -- the flip is BLOCKED (2026-07-04)
+//! ## Status: ACTIVE gate -- serving steal-on FLIPPED (2026-07-05, HOP 15)
 //!
-//! When executed on a quiet box this test currently FAILS gate (a): steal-on
-//! serving still misroutes `gen_server:call` replies. A `{[alias|Ref], _}` reply
-//! is delivered to the WRONG process (it lands in `PingChannel`'s `handle_info/2`
-//! as an "unexpected message"), which cascades into `{removed_failing_handler,
-//! default}` logger errors and, intermittently, a client-visible `pong-read`
-//! error. Reproduced twice at +S4 (~8.3k rt/s, 2600+ migrations each). Steal-OFF
-//! is clean (0 migrations, 0 misroutes). So the message + signal FIFO folds are
-//! repaired but the ADR 0022 alias cross-scheduler reply-ROUTING seam is not --
-//! the flip cannot land until that hop is fixed. Details + root-cause direction:
-//! `docs/perf/experiments/serving-multisched-stall.md` "GATE EXECUTED".
-//!
-//! This test is the executable gate for the seam-repair follow-up: when the
-//! alias reply-routing hop is fixed, this passes and the `#[ignore]` (plus the
-//! `serving_steal_enabled()` default in `daemon_cmd.rs`) flip to steal-on. Run it
+//! This gate now PASSES and is no longer `#[ignore]`d: the ADR 0022 alias
+//! cross-scheduler reply-routing seam is repaired. The residual misroute was a
+//! spurious `noproc` DOWN fired by `gen:do_call/4`'s `erlang:monitor(_, _,
+//! [{alias,demonitor}])` for a LIVE target that had migrated off its pure
+//! `home_of` scheduler (which `home_is_local` misreported as local); the do_call
+//! abandoned its freshly minted alias to the bogus DOWN, never demonitored it,
+//! and the target's real reply orphaned to `PingChannel`'s `handle_info/2`. The
+//! fix (`ProcessTable::route_delivery_via_directory` -- route the monitor by the
+//! authoritative inbox directory, not the pure resolver) makes monitoring a
+//! live-but-migrated pid route cross-scheduler instead of noproc-ing. On a quiet
+//! box this gate is deterministically clean (0 misroutes, ~15-17k cross-scheduler
+//! migrations/run, 5/5), so `serving_steal_enabled()` now defaults ON. Root-cause
+//! trail: `docs/perf/experiments/serving-multisched-stall.md` HOP 15. Run it
 //! with:
 //!
 //! ```text
@@ -28,13 +27,13 @@
 //! cargo build --release -p dreamvm-cli
 //! DREAM_CLI_BIN=$HOME/dream-<slot>-disk/release/dreamvm \
 //!   RUSTFLAGS="--cfg acceptance" cargo test -p dreamvm-acceptance \
-//!   --test serving_saturation_steal_on -- --ignored --nocapture --test-threads=1
+//!   --test serving_saturation_steal_on -- --nocapture --test-threads=1
 //! ```
 //!
 //! ## The four-part correctness gate (`docs/perf/quiet-host-measurement.md` Part C)
 //!
 //! 1. **0 errors** -- every request completes; NO misrouted-reply signature in
-//!    the daemon log. (The current blocker.)
+//!    the daemon log.
 //! 2. **No stall** -- nonzero round-trips complete inside the load window.
 //! 3. **Siblings migrate** -- the wind-down line reports a NONZERO cross-scheduler
 //!    migration count (work moved off the boot scheduler; the seam was exercised).
@@ -47,11 +46,11 @@
 //!
 //! ## Gating
 //!
-//! `#![cfg(acceptance)]` + `#[ignore]`. Built via `just acceptance` (sets
-//! `RUSTFLAGS=--cfg acceptance` + provisions the release binary + ebins); a plain
-//! `cargo test` compiles this to an empty binary. `#[ignore]` keeps it out of the
-//! default acceptance run while the flip is blocked. The starter returns a clean
-//! SKIP when the acceptance ebins or release binary are absent.
+//! `#![cfg(acceptance)]`. Built via `just acceptance` (sets `RUSTFLAGS=--cfg
+//! acceptance` + provisions the release binary + ebins); a plain `cargo test`
+//! compiles this to an empty binary. It runs in the default acceptance sweep now
+//! that the serving steal-on flip has landed (HOP 15). The starter returns a
+//! clean SKIP when the acceptance ebins or release binary are absent.
 #![cfg(acceptance)]
 
 use std::time::Duration;
@@ -88,9 +87,6 @@ const MISROUTE_SIGNATURE: &str = "received unexpected message in handle_info";
 const REMOVED_HANDLER_SIGNATURE: &str = "removed_failing_handler";
 
 #[test]
-#[ignore = "BLOCKED: steal-on serving still misroutes gen_call replies (ADR 0022 \
-            alias reply-routing seam); repro for the seam-repair follow-up. See \
-            docs/perf/experiments/serving-multisched-stall.md."]
 fn serving_saturation_steal_on_no_stall_and_migrates() {
     let Some(mut captured) = start_captured_serving_daemon_at(SCHEDULERS) else {
         // Clean SKIP: acceptance ebins or the release binary are not provisioned.

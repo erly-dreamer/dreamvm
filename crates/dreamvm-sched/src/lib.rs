@@ -615,6 +615,39 @@ pub struct Scheduler {
     async_bif_vm_state: Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
 }
 
+/// A read-only snapshot of a task's interpreter *resume frame*: the exact
+/// continuation a parked (or yielded) process would re-enter on its next slot.
+///
+/// Not part of the stable public API (`#[doc(hidden)]`, test-support). It exists
+/// so the serving-flip HOP 13 resume-frame integrity test can assert that a REAL
+/// caller parked in a selective `receive` -- its continuation IP plus the
+/// Y-register frame holding the awaited reference -- survives a cross-scheduler
+/// migration MOVE bit-identically, matching OTP's suspend/resume contract (a
+/// migrated process resumes at exactly its saved continuation with its full stack
+/// intact). It captures the interp state that rides on the `Task` (moved by
+/// `Pool::pack_task` / `install_migrated`), which HOP 8's synthetic
+/// match-any receiver never exercised across a migration.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResumeFrameSnapshot {
+    /// Continuation instruction pointer (`ProcessImpl::ip`) -- where the process
+    /// re-enters on resume. For a parked selective `receive` this is the
+    /// `LoopRec` offset persisted at park time.
+    pub ip: usize,
+    /// Logical Y-stack depth watermark (`ProcessImpl::y_top`).
+    pub y_top: usize,
+    /// Physical Y-stack length (`y_stack.len()`).
+    pub y_len: usize,
+    /// X-register file length (`x_regs.len()`).
+    pub x_len: usize,
+    /// Per call-return frame `(return_ip, caller_y_top)` -- the call-stack shape.
+    pub call_frames: Vec<(usize, usize)>,
+    /// The reference held in `Y(0)`, if any -- the selective-receive discriminator
+    /// (the awaited `Mref`). Extracted so it can be compared across a migration
+    /// without relying on `Term` heap-identity.
+    pub y0_ref: Option<erly_symbols::Ref>,
+}
+
 impl Scheduler {
     /// Create a new scheduler with empty pool and empty process table.
     ///
@@ -1440,6 +1473,31 @@ impl Scheduler {
     /// Mutable borrow of the `ProcessTable`.
     pub fn process_table_mut(&mut self) -> &mut ProcessTable {
         &mut self.table
+    }
+
+    /// Test-support: snapshot a resident task's interpreter resume frame
+    /// (serving-flip HOP 13). Returns `None` if the pid has no task on this
+    /// scheduler (exited, or resident on a sibling after a migration). Not a
+    /// stable API -- see [`ResumeFrameSnapshot`].
+    #[doc(hidden)]
+    pub fn debug_resume_frame(&self, pid: &ErlPid) -> Option<ResumeFrameSnapshot> {
+        let interp = &self.pool.get_task(pid)?.interp;
+        let y0_ref = interp.y_stack.first().and_then(|t| match t.view() {
+            ReprView::Ref(r) => Some(r.inner().clone()),
+            _ => None,
+        });
+        Some(ResumeFrameSnapshot {
+            ip: interp.ip,
+            y_top: interp.y_top,
+            y_len: interp.y_stack.len(),
+            x_len: interp.x_regs.len(),
+            call_frames: interp
+                .call_stack
+                .iter()
+                .map(|f| (f.return_ip, f.caller_y_top))
+                .collect(),
+            y0_ref,
+        })
     }
 
     /// Borrow of the `RwLock<EtsRegistry>`.

@@ -2345,6 +2345,16 @@ impl ProcessTable {
                 // At N=1 (no outbox) `deliver_to_local_pid_routed` is the bare
                 // `send_with_token` it was before -- byte-identical.
                 if let Some(owner_pid) = self.resolve_alias(&inner) {
+                    // HOP 12: standalone resolve log -- every routing of a reply
+                    // to this alias, including a SECOND (re-delivery) route the
+                    // per-ref timeline would miss once the first was consumed.
+                    if dreamvm_resources::alias_trace::enabled() {
+                        dreamvm_resources::alias_trace::record_exit_event(
+                            "resolve",
+                            &inner,
+                            &format!("-> owner={owner_pid}"),
+                        );
+                    }
                     // EEP-76: the message is a priority message only when the
                     // `[priority]` option was passed AND this ref is an active
                     // priority alias. Otherwise it is delivered as ordinary.
@@ -2567,6 +2577,15 @@ impl ProcessTable {
                 let transient = msg.copy_into(&mut dreamvm_term::Arena::off_heap());
                 #[cfg(not(feature = "unsafe-arena"))]
                 let transient = msg.clone();
+                if dreamvm_resources::alias_trace::enabled() {
+                    dreamvm_resources::alias_trace::record_stage(
+                        &alias,
+                        u32::MAX,
+                        "absent",
+                        home as i64,
+                        "staged-producer",
+                    );
+                }
                 producer.stage_signal(Signal::AliasMsg {
                     alias,
                     msg: transient,
@@ -2596,6 +2615,23 @@ impl ProcessTable {
             self.ingest(&owner);
         }
         if let Some(proc) = self.processes.get_mut(&owner) {
+            if dreamvm_resources::alias_trace::enabled() {
+                let status = match proc.status {
+                    ProcessStatus::Waiting => "Waiting",
+                    ProcessStatus::Runnable => "Runnable",
+                    ProcessStatus::Running => "Running",
+                    ProcessStatus::Created => "Created",
+                    ProcessStatus::TrapWaiting => "TrapWaiting",
+                    _ => "other",
+                };
+                dreamvm_resources::alias_trace::record_stage(
+                    &alias,
+                    u32::MAX,
+                    status,
+                    -1,
+                    "resident",
+                );
+            }
             // `push_signal` detaches the message term off-heap (idempotent).
             proc.push_signal(Signal::AliasMsg {
                 alias,
@@ -2916,6 +2952,50 @@ impl ProcessTable {
             wake(home);
         }
         true
+    }
+
+    /// Route a DELIVERY signal to a target using the inbox DIRECTORY as the
+    /// authoritative residency + liveness oracle, independent of the pure
+    /// `home_of` (`id % N`) resolver.
+    ///
+    /// [`Self::try_route_cross_sched`] and [`Self::home_is_local`] trust the pure
+    /// `home_of` resolver: a pid whose `home_of` names THIS scheduler is treated
+    /// as self-owned even when it has MIGRATED AWAY and physically lives on a
+    /// sibling (its directory override points elsewhere). For a plain message that
+    /// is harmless -- `home_is_local` short-circuits `contains_key` first and a
+    /// resident-miss falls through to the directory forward-on-miss. But a caller
+    /// that must distinguish "alive on a sibling" from "genuinely dead" (the
+    /// monitor BIF, which otherwise fires a spurious `noproc` DOWN for a live
+    /// migrated target monitored from its pure-home scheduler) needs the
+    /// directory, which is published synchronously at spawn AND migration and so
+    /// is authoritative post-migration. This mirrors [`Self::deliver_alias_msg_routed`]'s
+    /// "directory absence is the liveness oracle" rule.
+    ///
+    /// Returns `true` when the target is NOT physically resident here but the
+    /// directory has a live entry for it and the signal was staged to that entry's
+    /// home (the sibling actually owning the pid). Returns `false` when the target
+    /// is resident here (the caller handles it locally), is remote-node, the
+    /// directory has no entry (genuinely dead -> the caller's dead-target path),
+    /// or no outbox/directory is installed (N=1).
+    pub fn route_delivery_via_directory(&self, signal: CrossSchedSignal) -> bool {
+        let Some(outbox) = &self.cross_sched else {
+            return false;
+        };
+        let target = signal.target().inner();
+        if target.node() != self.local_node() {
+            return false; // remote-node: the dist queue handles it.
+        }
+        if self.processes.contains_key(target) {
+            return false; // resident here: the caller delivers locally.
+        }
+        let Some(dir) = &self.inbox_directory else {
+            return false;
+        };
+        if dir.get(target).is_some() && is_cross_sched_delivery(&signal) {
+            self.deliver_cross_sched_via_producer(outbox, dir, signal);
+            return true;
+        }
+        false
     }
 
     /// Deliver a sibling-owned DELIVERY signal by the ADR-0022 decoupled path:
@@ -5836,10 +5916,19 @@ impl ProcessTable {
     /// Remove a single alias (`erlang:unalias/1` / demonitor-with-flush),
     /// returning the owner it was bound to.
     pub fn remove_alias(&mut self, alias: &ErlRef) -> Option<ErlPid> {
-        self.alias_table
+        let removed = self
+            .alias_table
             .write()
             .expect("alias registry poisoned")
-            .remove(alias)
+            .remove(alias);
+        // HOP 11: record every alias deactivation so a captured orphan timeline
+        // shows IF and WHEN the alias was deactivated relative to the reply's
+        // convert. `was_active` distinguishes a real deactivation from a no-op
+        // remove (already gone).
+        if dreamvm_resources::alias_trace::enabled() {
+            dreamvm_resources::alias_trace::record_deactivate(alias, removed.is_some());
+        }
+        removed
     }
 
     /// Clone the shared node-global alias-table handle.

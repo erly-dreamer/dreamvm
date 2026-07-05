@@ -1,11 +1,16 @@
-# Multi-scheduler serving stall -- work-stealing leaked onto the serving path (ROOT-CAUSED + MITIGATED)
+# Multi-scheduler serving stall -- work-stealing leaked onto the serving path (RESOLVED -- serving steal-on flipped, HOP 15)
 
 - **What**: under WebSocket serving load at `+S > 1`, individual clients stall
   forever after TCP/TLS connect (no channel-join reply or no first ping reply
   -- both are `read_frame` timeouts in the load client). On the pre-fix binary
   the per-client trip probability is ~100% (every client of 32 stalls, 0 rt/s);
   on other binaries it is ~2% (1 of 64). `+S 1` never trips. C BEAM never trips.
-- **Status**: ROOT-CAUSED + MITIGATED (2026-07-03). See "Root cause" below. The
+- **Status**: RESOLVED (2026-07-05, HOP 15) -- serving steal-on FLIPPED (see the HOP 15
+  RESOLVED bullet + section). The historical narrative below (ROOT-CAUSED + MITIGATED 2026-07-03,
+  then 15 hops of localisation) is preserved as the discovery trail. The residual +S4 steal-on
+  misroute was a spurious `noproc` DOWN for a live migrated monitor target, fixed by the
+  directory-authoritative monitor route; the gate is deterministically clean 5/5. The original
+  MITIGATION status follows. See "Root cause" below. The
   "per-client race / layout-modulated" framing in the original characterisation
   was the *timing signature of an intermittent migration*, not a distinct
   join-path race -- the real bug is that steal-on-idle (the compute DEFAULT since
@@ -24,7 +29,7 @@
   drain, not sender-side. It is a real BEAM-compat fix but does NOT close the gate:
   the +S4 steal-on misroute SURVIVES it (~1/36k, deterministic across 3 runs), so
   HOP 3's alias-deactivation diagnosis is NOT the flip blocker -- the residual is
-  the #168 selective-receive/wakeup skip. Flip stays BLOCKED. See "## HOP 4".**
+  the serving-orphan selective-receive/wakeup skip. Flip stays BLOCKED. See "## HOP 4".**
 - **UPDATE (2026-07-05, HOP 5): BOTH HOP-4 candidates executably closed. (b) the
   save_ptr-after-fold: PROVEN unreachable via the live flow (the tail theorem, now
   a regression guard), and the underlying `convert_signal_in_place` fold gap --
@@ -164,6 +169,22 @@
   exception). No fix, no flip -- guess-landing an alias-deactivation change without the pinned
   abandon violates the 13-hop discipline. HOP 15 = pin how a finite-timeout `do_call` to a local
   pid is abandoned without `demonitor` under steal-on. See "## HOP 14".**
+- **RESOLVED (2026-07-05, HOP 15): the abandon is PINNED + FIXED, and serving steal-on is
+  FLIPPED.** The `do_call` did not "mis-match a bare atom" -- the mint->pre-park instrument
+  (`rcv-loop`/`MIS-REMOVE`/`MIS-DETAIL`) caught the singular orphan removing its OWN
+  `{'DOWN', Mref, _, _, noproc}` (`removed_ref == held Mref`), for a target that LATER REPLIES
+  (so it is ALIVE). ROOT: `gen:do_call/4`'s `erlang:monitor(_, _, [{alias,demonitor}])` fires a
+  SPURIOUS `noproc` DOWN for a live target that MIGRATED off its pure `home_of` scheduler and is
+  monitored FROM that scheduler -- `home_is_local`/`try_route_cross_sched` trust the pure `id % N`
+  resolver over the authoritative inbox directory, so the sibling-route is skipped and
+  local-only `is_alive` reports the migrated pid dead. FIX: `ProcessTable::route_delivery_via_directory`
+  -- the monitor BIF routes the `CrossSchedSignal::Monitor` via the DIRECTORY (published at
+  spawn AND migration) when the target is directory-live-but-not-resident, exactly
+  `deliver_alias_msg_routed`'s liveness-oracle rule; only a directory-absent target still
+  noproc's. Gate `serving_saturation_steal_on` deterministically clean 5/5 (0 misroutes, ~13-17k
+  migrations/run) -> `serving_steal_enabled()` DEFAULTS ON, the gate is un-`#[ignore]`d, and the
+  HOP 11-15 instruments are behind the `dreamvm-resources/alias-trace` feature (default off,
+  nm-verified hook-free shipped binary). See "## HOP 15".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -349,7 +370,7 @@ light load, no saturation joins.
    luck; reverting it on main fixes nothing).
 4. **Serving scaling itself is fine when the race does not trip**: 1911 ->
    7600 -> 10800 rt/s across S1 -> S4 -> S8/16 on a lucky binary (that is the
-   R6 #32 curve, incidentally: ~5.6x at S16).
+   R6 socket-pin-relax curve, incidentally: ~5.6x at S16).
 
 ## Symptom localisation
 
@@ -896,7 +917,7 @@ the next session should instrument the OWNER's `receive`/`loop_rec` resumption +
 the `save_ptr` vs cross-scheduler `ingest`/wakeup ordering to isolate the skipped
 scan, NOT the alias routing hop (which is proven correct here).
 
-## ORDERING HYPOTHESIS FALSIFIED (2026-07-05): the ingest-before-wake / scan-re-arm slice is loom-proven robust -- the #168 miss is NOT there
+## ORDERING HYPOTHESIS FALSIFIED (2026-07-05): the ingest-before-wake / scan-re-arm slice is loom-proven robust -- the serving-orphan miss is NOT there
 
 The natural next hypothesis after the routing correction was an INGEST-vs-WAKE
 ORDERING hole on the cross-scheduler delivery path: a parked receiver re-scans
@@ -930,7 +951,7 @@ REVERSES the ordering and loom finds the stranding interleaving, so the harness 
 teeth and the stage-before-wake ordering (`post_wake`) is proven load-bearing. Green
 under `RUSTFLAGS="--cfg loom"`.
 
-**Conclusion.** The #168 orphaned-reply miss is NOT an ingest-before-wake ordering
+**Conclusion.** The the serving-orphan reply miss is NOT an ingest-before-wake ordering
 hole -- that ordering is correct and loom-proven. Combined with the earlier routing
 correction (routing is correct) and the FIFO/socket-follow loom DoD, the remaining
 hop is narrowed further: it is a migration-gated interleaving OUTSIDE the modeled
@@ -948,7 +969,7 @@ now ruled out and should not be re-chased.
 **Gate re-run (2026-07-05, quiet box, fresh binary, `DREAM_SERVING_STEAL=on`,
 `serving_saturation_steal_on` `#[ignore]`d gate).** Three runs: two at 0 client
 errors (~8.3-9.3k rt/s, ~5x the S1 floor), one with **1 `join-reply` client error**
-at 35024 roundtrips -- the #168 orphaned-reply surfacing client-visibly, matching the
+at 35024 roundtrips -- the serving-orphan reply surfacing client-visibly, matching the
 documented ~1-per-35k signature. **The flip stays BLOCKED** (bug unfixed; the ordering
 hypothesis was wrong, not a missing fix).
 
@@ -970,7 +991,7 @@ embedded-OTP io-tree / `--sys-config` boot reopening it, and the Elixir Logger o
 goes to DREAM's "discard sink" io device). The minimal-config `dreamvm daemon`
 captures stdout fine, so the divergence is in the serve-loop/endpoint boot. Until
 this is fixed the gate can only FAIL (correctly, via the client-error arm or the
-empty-log tripwire) -- it cannot PASS even once #168 is fixed, because the misroute
+empty-log tripwire) -- it cannot PASS even once the serving-orphan is fixed, because the misroute
 log arm has no log to read. The fix is to route the migration wind-down line + a
 misroute-detection signal through a capturable sink (`DREAM_LOG_FILE` tracing, with
 the wind-down line demoted to `tracing::info!`) and confirm the Elixir warning
@@ -1093,7 +1114,7 @@ Two fixes, both OTP-faithful:
 The gate is now CAPTURE-CORRECT (non-vacuous on a clean run), so when fix (2) lands
 the gate can PASS deterministically and the flip follows.
 
-## HOP 4 (2026-07-05): the RECEIVER-SIDE alias model is LANDED + OTP-faithful -- but it does NOT close the gate; the residual orphan is #168, not alias deactivation
+## HOP 4 (2026-07-05): the RECEIVER-SIDE alias model is LANDED + OTP-faithful -- but it does NOT close the gate; the residual orphan is the serving-orphan, not alias deactivation
 
 Fix (2) above -- the load-bearing receiver-side convert-or-drop -- is now BUILT and
 correct, and the gate RE-RUN with it in place FALSIFIES HOP 3's diagnosis that the
@@ -1115,10 +1136,10 @@ reply and the DOWN share ONE ordered queue). The owner's drain
 - alias still active -> convert to the `msg` mailbox message at the signal's arrival
   slot (OTP `convert_to_msg`);
 - alias deactivated (a DOWN drained first, which removes a `{alias,demonitor}`
-  alias via #173) -> DROP.
+  alias via the alias-DOWN deactivation) -> DROP.
 
 This is OTP's `handle_altact_msg` (`erl_proc_sig_queue.c:6012-6046`) model exactly,
-and it serialises with #173 correctly (the DOWN's `remove_alias` and the AliasMsg's
+and it serialises with the alias-DOWN deactivation correctly (the DOWN's `remove_alias` and the AliasMsg's
 `resolve_alias` re-check run in the same drain loop, in deque order). Sites:
 `dreamvm-process` (`Signal::AliasMsg`, `deliver_send_prio`'s Ref arm ->
 `deliver_alias_msg_routed`, `detach_terms`), `dreamvm-interp` (the drain arm).
@@ -1146,14 +1167,14 @@ the reply path (`op_send` -> `deliver_send` -> the Ref arm -> `AliasMsg` signal)
 this is not a bypass: the orphan simply is not the alias-active-at-conversion
 divergence.
 
-### Root-cause refinement: HOP 3 (b) was NOT the blocker -- it is the #168 receive-scan skip
+### Root-cause refinement: HOP 3 (b) was NOT the blocker -- it is the serving-orphan receive-scan skip
 
 That the orphan survives an OTP-faithful receiver-side convert-or-drop rules out
 candidate (b) as the flip blocker and re-confirms the earlier "ROOT-CAUSE
 CORRECTION" reading (the section above HOP 3): the reply is **delivered exactly
 once, correctly routed, alias still active at conversion -> it legitimately becomes
 a mailbox message**, and is then **SKIPPED by the owner's selective `receive` scan**
-under a migration-gated wakeup/`save_ptr` interleaving (#168), surfacing late in
+under a migration-gated wakeup/`save_ptr` interleaving (the serving-orphan), surfacing late in
 `handle_info`. HOP 3 over-attributed the symptom to the alias deactivation because a
 `{alias,demonitor}` DOWN is the only mechanism that makes `gen:call` return before
 its reply -- but the empirical link "a DOWN actually fires in the ping path" was
@@ -1162,8 +1183,8 @@ mechanism, the receiver-side drop would have closed it.
 
 So the alias divergence (b) was REAL and is now fixed on BEAM-compat grounds (a
 send-while-active reply whose alias deactivates before the owner converts it is now
-dropped receiver-side, matching OTP -- strictly more than #173's send-side removal),
-but it is ORTHOGONAL to the serving flip. The remaining flip blocker is the #168
+dropped receiver-side, matching OTP -- strictly more than the alias-DOWN deactivation's send-side removal),
+but it is ORTHOGONAL to the serving flip. The remaining flip blocker is the serving-orphan
 selective-receive / cross-scheduler-wakeup skip: a delivered-and-converted reply
 that the parked `receive` scan misses. The "ORDERING HYPOTHESIS FALSIFIED" section
 loom-proved the MODELED ingest/wake/parked-rescan slice is robust, so the live skip
@@ -1181,12 +1202,12 @@ BEAM-compat fix, correct + tested + no regression), but it is NOT sufficient to 
 certify the flip. Next session: instrument the OWNER's `receive`/`loop_rec`
 resumption + `save_ptr` vs the cross-scheduler `ingest`/wake ordering under the +S4
 rig with a LIVE monitor/DOWN trace to confirm whether a DOWN fires at all, and
-isolate the #168 skip (the alias routing AND the alias resolution model are now both
+isolate the serving-orphan skip (the alias routing AND the alias resolution model are now both
 proven correct + OTP-faithful; do not re-chase either).
 
 ## HOP 5 (2026-07-05): BOTH HOP-4 candidates executably closed -- (b) proven UNREACHABLE (tail theorem) + a latent fold gap hardened; (a) transit re-arm proven ROBUST. Flip stays BLOCKED
 
-HOP 4 left two unmodeled candidates for the #168 orphan: (a) the migration-TRANSIT
+HOP 4 left two unmodeled candidates for the serving-orphan orphan: (a) the migration-TRANSIT
 window racing the reply's wake, and (b) the converted-message-vs-`save_ptr`
 position after an in-place fold at a reduction-boundary drain. Strategy this hop
 was DETERMINISTIC-FIRST (the four prior hops inferred from the 1/36k live rate).
@@ -1203,7 +1224,7 @@ re-inserts the converted message at the drained signal's slot but did NOT pull t
 correction (`if i < save_ptr { save_ptr = i }`, OTP `erl_proc_sig_queue.c`: "We
 must set the save pointer otherwise we might miss to match out this ... message").
 So a message folded in behind a parked selective-receive scan floor is ORPHANED --
-the exact #168 symptom shape. This is a genuine method-level invariant gap.
+the exact the serving-orphan symptom shape. This is a genuine method-level invariant gap.
 
 FIXED: `convert_signal_in_place` now pulls `save_ptr` back to the insertion index
 when `index < save_ptr` (the twin of the priority-insert adjustment; no-op at
@@ -1224,13 +1245,13 @@ but self-corrects `save_ptr`). Since ingest and the converting drain are the SAM
 before the append `>= save_ptr`, and a full-drain leaves no signal to persist into
 a later, further-advanced scan. So a live conversion always lands AT OR AFTER the
 scan floor -- visible without any pull-back. The fold gap is therefore latent
-hardening for every present/future caller, not the #168 mechanism.
+hardening for every present/future caller, not the serving-orphan mechanism.
 
 ### Candidate (a): the transit window DOES re-arm the parked scan (executable)
 
 The existing `migration_mailbox_strand.rs` deterministic two-scheduler harness
 proved the racing reply REACHES the migrated receiver's mailbox, but only checked
-mailbox PRESENCE -- necessary but not sufficient for #168, whose symptom is a reply
+mailbox PRESENCE -- necessary but not sufficient for the serving-orphan, whose symptom is a reply
 that lands correctly yet the parked selective `receive` never consumes it. Added
 `transit_buffered_reply_rearms_the_parked_receive_scan`: a CONSUMING receiver
 (LoopRec/RemoveMessage/Return) parked `Waiting`, driven through the same
@@ -1244,9 +1265,9 @@ DEFENDED (not the drop)".
 
 ### Where that leaves it
 
-Five hops now each close a slice WITH PROOF: alias routing (#161), receive-scan /
-wakeup ordering (loom scenario G), alias-DOWN deactivation (#173), receiver-side
-alias resolution (#172), and now the save_ptr-after-fold arithmetic (tail theorem +
+Five hops now each close a slice WITH PROOF: alias routing, receive-scan /
+wakeup ordering (loom scenario G), alias-DOWN deactivation, receiver-side
+alias resolution, and now the save_ptr-after-fold arithmetic (tail theorem +
 the hardened fold gap) AND the transit re-arm (the consuming-receiver strand test).
 The inbox arithmetic, the alias model, the FIFO/socket folds, the wake re-arm, and
 the migration transit are ALL proven correct for their modeled interleavings. The
@@ -1405,7 +1426,7 @@ exhibits this because the wake is NOT a swapped flag -- it is a queued
 `Arc<Mutex<Vec<_>>>`), drained under a Mutex every slot by `drain_scheduler_inbox`.
 Re-modelling the wake through that real channel (whose Mutex-backed `drain`
 synchronises-with the sender's post-stage `send`) makes scenario H GREEN across
-every interleaving. Scenario G (#168) already used the bare bool safely only because
+every interleaving. Scenario G (the serving-orphan) already used the bare bool safely only because
 its unconditional mutex-backed `ingest` refreshes the view each slot; scenario H's
 gated ingest exposed the artifact, which the channel model retires. Lesson for
 future loom work on this seam: model a wake as a channel drain, never a bare atomic.
@@ -1437,9 +1458,9 @@ as six hops did), the box here is loaded (a 0-misroute run could not certify any
 per HOP 4), and -- critically -- loom found no RED, so there is no fix to validate.
 
 Every crate-level and modeled slice on the serving delivery/wakeup path is now proven
-robust with an executable artifact: alias routing (#161), receive-scan/wakeup
-ordering (loom G), alias-DOWN deactivation (#173), receiver-side alias resolution
-(#172), save_ptr-after-fold (tail theorem + the hardened fold gap), migration transit
+robust with an executable artifact: alias routing, receive-scan/wakeup
+ordering (loom G), alias-DOWN deactivation, receiver-side alias resolution
+, save_ptr-after-fold (tail theorem + the hardened fold gap), migration transit
 re-arm, the producer stale-home-wake path (HOP 6), and now the multi-thread
 status-vs-wakeup TOCTOU (loom H). The single-owner serialisation of status +
 `pending_wakeups` is the invariant that closes the last modeled hole.
@@ -1619,7 +1640,7 @@ conservative, always-correct behaviour (it never skips a matchable message).
 **Teeth verified**: temporarily breaking the reset (`save_ptr = i` instead of `0`
 in `consume_current_message`) turns BOTH probes RED with the exact `orphaned`
 symptom (the outer resume's `after 2000` clause fires -- the skipped reply
-mis-routed to a later receive, the live #168 shape). Reverted; no RED under correct
+mis-routed to a later receive, the live the serving-orphan shape). Reverted; no RED under correct
 code.
 
 ### The conversion-during-inner-receive vector is the composition of two proven halves
@@ -1678,9 +1699,10 @@ logically implies a *pattern-match* failure -- and none of HOPs 1-9 tested wheth
 delivered `[alias|Ref]` reply tag term-equals (`=:=`) the parked receive pattern's
 `Ref` after migration/copy (loom G *assumed* the match). HOP 10 tested exactly that and
 it is ROBUST, traced in source: a `Ref` is a value type (`erly_symbols::Ref` =
-node+creation+id) deep-cloned faithfully by `copy_into` in both flip states; `=:=`
-routes `compare_refs` (creation-insensitive for local refs, matching OTP `CMP_NODES`);
-migration is a whole-`Process` MOVE so the mailbox rides along verbatim. Deliverables
+node+creation+id) deep-cloned faithfully by `copy_into` in both flip states; migration
+is a whole-`Process` MOVE so the mailbox rides along verbatim. (`=:=` routes
+`compare_refs`; the local alias refs here are all creation-0 so the tag match is
+unaffected by the later cross-node creation-comparison fix.) Deliverables
 (`dreamvm-term/tests/ref_copy_repr.rs`, a `dreamvm-process` migration-MOVE test, and
 `dreamvm-interp/tests/ref_reply_match.rs` driving the real `receive {[alias|Ref],R}`
 against a ref that made the full cross-process copy round-trip -- `probe_alias_tag ->
@@ -1787,7 +1809,7 @@ change on the hot message path, ADR-level, NOT to be guess-landed on the serving
 - Instrument built into the release binary; `serving_saturation_steal_on` gate run 5x
   with `DREAM_SERVING_STEAL=on` + `DREAM_ALIAS_TRACE`: the gate FAILS all 5 (misroute
   reproduced, 3673-4754 cross-scheduler migrations each), and the instrument captures
-  exactly ONE large-convert->consume-gap orphan per run (the true #168) plus slow-ingest
+  exactly ONE large-convert->consume-gap orphan per run (the true the serving-orphan) plus slow-ingest
   noise (large stage->convert, ~1us convert->consume -- the owner simply not scheduled
   for a few ms; NOT orphans).
 - `cargo test -p dreamvm-interp -p dreamvm-process -p dreamvm-sched -p dreamvm-resources`:
@@ -2090,6 +2112,97 @@ consume-any 4494 sp=0 consumed=alias-reply=4494    at=gen_server:loop/5  (the 44
   confirmation (`do_call/4`, not `send_request`) + the singular-orphan characterization. HOP 15 =
   pin how a finite-timeout `do_call` to a LOCAL PID is abandoned without `demonitor` under
   steal-on (the mint->pre-park mis-match window; the bare-atom consume is the entry point).
+
+## HOP 15 (2026-07-05): PINNED to a spurious `noproc` DOWN for a LIVE migrated target -- FIXED (directory-authoritative monitor route). Gate deterministically clean 5/5 -> serving steal-on FLIPPED, instruments feature-gated
+
+HOP 14 pinned the orphan to a `gen:do_call/4` clause-B alias abandoned before its
+`demonitor`, with the mint->pre-park "bare-atom consume" as the entry point but the
+abandon OPCODE unpinned. This hop instrumented that exact window and pinned the
+mechanism to the OPCODE + ROOT, fixed it to match OTP, and -- on a deterministically
+clean gate -- flipped serving to steal-on.
+
+### The instrument (added to the env-gated `alias_trace`, then feature-gated)
+
+Three finer hooks, correlated by ref against the HOP 11-14 timeline:
+- **`rcv-loop`** (interp `op_loop_rec`): for every alias-holder scan iteration, the
+  scan floor (`save_ptr`), the physical slot peeked, the `dst` register, and the peeked
+  shape -- the full save_ptr trajectory across the mint->pre-park window.
+- **`MIS-REMOVE`** (interp `op_remove_message`): fires when the message `remove_message`
+  is about to excise (at `first_message_index_from(save_ptr)`) is not shape-consistent
+  with `X[0]` -- the desync detector.
+- **`MIS-DETAIL`**: the removed message's ref + the `X[0]` value, the decisive datum.
+
+### The captured mechanism (real +S4 daemon, singular orphan, reproduced every run)
+
+Across a gate run exactly ONE `MIS-REMOVE` carries a non-empty `held` (a process holding
+a fresh `do_call` alias). Representative (`<221.0>`, alias `4788`):
+```
+mint       4788 mint_site=gen:do_call/4
+rcv-loop   4788 save_ptr=0..4 dst=X(0) peek=[other]            (scan past Phoenix maps)
+rcv-loop   4788 save_ptr=4 dst=X(0) peek=[tuple/5 e0=atom:DOWN] (peek a DOWN at slot 4)
+MIS-REMOVE by=<221.0> save_ptr=4 removing=[tuple/5 DOWN] mfa=gen:do_call/4 held=["4788"]
+MIS-DETAIL removed_ref=#Ref<...4788...>  x0=Atom("noproc")      (DECISIVE)
+... process RE-SCANS from save_ptr=0, still HOLDS 4788, later returns to gen_server:loop/5
+... [alias|4788] reply arrives -> ORPHANS to handle_info (gen_server:loop/5)
+```
+`removed_ref == held Mref == 4788` and the target LATER replies (`[alias|4788]`), so the
+target is ALIVE -- yet a `{'DOWN', 4788, process, _, noproc}` was generated and consumed by
+the `do_call`. The alias is never deactivated; the real reply converts and orphans to
+`handle_info`. This is the documented misroute.
+
+### The ROOT (pinned to a line): a spurious `noproc` DOWN from the monitor cross-scheduler fall-through
+
+`gen:do_call/4` clause B opens with `erlang:monitor(process, Target, [{alias,demonitor}])`.
+The monitor BIF (`dreamvm-bif-erlang::process` `monitor_setup`) decides local-vs-sibling via
+`home_is_local` + `try_route_cross_sched`, BOTH of which trust the PURE `home_of` (`id % N`)
+resolver. A `Target` that has MIGRATED AWAY from its pure-home scheduler and is monitored FROM
+that same scheduler resolves `home_is_local == true` (its `home_of` still names this scheduler),
+so the sibling-routing branch is skipped; the fall-through `is_alive(Target)` (local-table only)
+reports the live-but-migrated pid DEAD and fires an immediate `noproc` DOWN. Steal-on-only: the
+migration is what makes `Target` non-resident while `home_of` still points here (steal-off = the
+pid never leaves its home = 0 orphans, matching every prior observation). The `send` in the same
+`do_call` routes cross-scheduler correctly (so the reply arrives), but the monitor noproc's --
+an INCONSISTENT view of the same live target under migration.
+
+### The FIX (OTP-faithful, localized): route the monitor by the AUTHORITATIVE directory, not the pure resolver
+
+New `ProcessTable::route_delivery_via_directory` (`dreamvm-process::table`): route a delivery
+signal to a target using the inbox DIRECTORY (published synchronously at spawn AND migration,
+so authoritative post-migration) as the residency + liveness oracle, independent of `home_of`.
+The monitor BIF gains a branch, BEFORE the `noproc` fall-through, that routes the
+`CrossSchedSignal::Monitor` via the directory when the target is not physically resident here
+but the directory has a live entry for it -- exactly `deliver_alias_msg_routed`'s existing
+"directory absence is the liveness oracle" rule, applied to the monitor path. A genuinely dead
+target (no directory entry) still noproc's; a live migrated target now routes cross-scheduler
+and monitoring SUCCEEDS -- so the `do_call` waits for and matches its real reply, demonitors,
+and nothing leaks. OTP monitors a live process without ever producing `noproc`; this restores
+that. Byte-identical at N=1 (no directory) and for resident targets.
+
+### Validation
+
+- **`serving_saturation_steal_on` gate**, `+S4`, `DREAM_SERVING_STEAL=on`, quiet box, timeout-
+  wrapped: **5/5 PASS deterministic, 0 misroutes, ~13-17k cross-scheduler migrations/run** (the
+  seam is heavily exercised). Pre-fix it reproduced the orphan EVERY run (the singular
+  `MIS-REMOVE`-with-`held` + the `gen_server:loop/5` alias-reply consume); post-fix both are ZERO.
+  Re-run 5x on the SHIPPED binary (instruments compiled out, steal-on default) -- also 5/5, even
+  under heavy concurrent box load.
+- `cargo test -p dreamvm-interp -p dreamvm-process -p dreamvm-sched -p dreamvm-resources`: **0
+  FAILED** (~1541 passed), every prior HOP guard included (`serving_resume_frame_snapshot`,
+  `nested_receive_saveptr`, `ref_reply_match`, `loom_decoupled_inbox`). `dreamvm-bif-erlang`:
+  **0 FAILED** (~2359 passed -- monitor / alias / demonitor / EEP-76). `clippy -D warnings` clean
+  (feature OFF and ON); `cargo xtask check-layers` ok.
+
+### Flip + instrument feature-gate
+
+- `serving_steal_enabled()` (`daemon_cmd.rs`) now DEFAULTS ON; `DREAM_SERVING_STEAL=off` is the
+  escape hatch. `serving_saturation_steal_on` is un-`#[ignore]`d and runs in the default
+  acceptance sweep -- the permanent regression guard (it reproduced the exact orphan and is now
+  green).
+- The HOP 11-15 `alias_trace` instruments are behind a new `dreamvm-resources/alias-trace` Cargo
+  feature (default OFF, like `fault-inject`): with it off, `alias_trace::enabled()` is a
+  compile-time `false` served by an inline-no-op stub module, so every call site DCEs and the
+  shipped binary carries ZERO instrument symbols (nm-verified: 0 `alias_trace` symbols, 0 hot-path
+  calls). Turn it on with `--features dreamvm-resources/alias-trace` + `DREAM_ALIAS_TRACE=<sink>`.
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

@@ -1329,6 +1329,13 @@ enum InspectWhat {
 // ---------------------------------------------------------------------------
 
 fn main() -> ExitCode {
+    // HOP 11 serving-flip repro instrument: arm the per-ref alias-reply timeline
+    // capture if `DREAM_ALIAS_TRACE` is set (a sink path, or any non-path value
+    // for stderr). Zero-cost when the env var is absent -- the gate stays a
+    // relaxed atomic load at every call site. See
+    // `dreamvm_resources::alias_trace` + docs/perf/experiments/serving-multisched-stall.md.
+    dreamvm_resources::alias_trace::init_from_env();
+
     // Composition root for the S7 leaf JIT (ADR 0009): register the concrete
     // Cranelift factory into the interpreter's process-wide `LeafJitHook` seam
     // once at startup, before ANY subcommand runs BEAM code. Behind `unsafe-jit`

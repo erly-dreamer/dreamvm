@@ -17284,6 +17284,49 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let step = match result {
                     NativeOutcome::Return(value) => {
                         self.process.x_regs[0] = value;
+                        // HOP 14 MINT-SITE tag: when `erlang:monitor/3` just
+                        // returned a ref that got registered as a demonitor-class
+                        // alias (`alias_monitors_out`), name the gen.erl CALLER
+                        // function (`function_at_ip` at the call site) so the
+                        // orphaned ref's mint API is CONFIRMED from real-daemon
+                        // data -- `gen:do_call/4` (sync) vs `gen:do_send_request/3`
+                        // (async). Zero-cost off (one relaxed load); only reached
+                        // for `erlang:monitor/3` returning a Ref when the trace is on.
+                        if dreamvm_resources::alias_trace::enabled()
+                            && module_name == "erlang"
+                            && func_name == "monitor"
+                            && arity == 3
+                            && let ReprView::Ref(r) = self.process.x_regs[0].view()
+                        {
+                            let alias = r.inner().clone();
+                            let ctx = self.proc_ctx.as_ref().expect("checked above");
+                            let pid = self.process.pid.inner().clone();
+                            let is_alias = ctx
+                                .table
+                                .get(&pid)
+                                .map(|p| p.alias_monitors_out.contains(&alias))
+                                .unwrap_or(false);
+                            if is_alias {
+                                let mfa = match self.cur_module.function_at_ip(self.process.ip) {
+                                    Some(f) => format!(
+                                        "{}:{}/{}",
+                                        self.cur_module.name.atom().as_str(),
+                                        f.name.atom().as_str(),
+                                        f.arity
+                                    ),
+                                    None => format!(
+                                        "{}:?ip={}",
+                                        self.cur_module.name.atom().as_str(),
+                                        self.process.ip
+                                    ),
+                                };
+                                dreamvm_resources::alias_trace::record_mint(
+                                    &alias,
+                                    &pid.to_string(),
+                                    &mfa,
+                                );
+                            }
+                        }
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         // Sync trace_flags immediately after erts_internal:trace
                         // or erlang:trace when the BIF has just mutated the
@@ -20399,6 +20442,55 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         if let Some(msg) = peeked {
+            // HOP 12 loop_rec-grain: when an alias-holder scans a message that IS
+            // an alias-reply tuple, log the scan floor + whether the peeked ref is
+            // one it holds. This distinguishes a save_ptr-skip (the scan never
+            // peeks the reply's slot) from a match-fail (peeks it but the pattern
+            // rejects it). The `# rcv-scan` line names the peeked ref; correlate
+            // with the held refs from the `# rcv-park` lines.
+            if dreamvm_resources::alias_trace::enabled()
+                && let Some(peeked_ref) = extract_alias_reply_ref(&msg)
+                && let Some(ctx) = self.proc_ctx.as_ref()
+            {
+                let pid = self.process.pid.inner().clone();
+                if let Some(proc) = ctx.table.get(&pid)
+                    && !proc.alias_monitors_out.is_empty()
+                {
+                    let sp = proc.inbox.save_ptr();
+                    let held = proc.alias_monitors_out.contains(&peeked_ref);
+                    dreamvm_resources::alias_trace::record_exit_event(
+                        "rcv-scan",
+                        &peeked_ref,
+                        &format!("by={pid} save_ptr={sp} held={held}"),
+                    );
+                }
+            }
+            // HOP 15 loop_rec trajectory: for an alias-holder, log the scan floor,
+            // the physical slot peeked, the dst register loop_rec stores into, and
+            // the peeked shape. Correlated with the MIS-REMOVE line this pins the
+            // save_ptr trajectory across the mint->pre-park window: whether the
+            // matched slot's message is what remove_message later excises.
+            if dreamvm_resources::alias_trace::enabled()
+                && let Some(ctx) = self.proc_ctx.as_ref()
+            {
+                let pid = self.process.pid.inner().clone();
+                if let Some(proc) = ctx.table.get(&pid)
+                    && !proc.alias_monitors_out.is_empty()
+                {
+                    let sp = proc.inbox.save_ptr();
+                    let shape = alias_trace_term_shape(&msg);
+                    let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
+                    let held: Vec<erly_symbols::Ref> =
+                        proc.alias_monitors_out.iter().cloned().collect();
+                    for r in &held {
+                        dreamvm_resources::alias_trace::record_exit_event(
+                            "rcv-loop",
+                            r,
+                            &format!("by={pid} save_ptr={sp} dst={dst:?} peek=[{shape}] at={mfa}"),
+                        );
+                    }
+                }
+            }
             // Put the peeked message into dst. The message stays in the
             // mailbox until remove_message (or loop_rec_end advances past it).
             store_register(*dst, msg, self.process)?;
@@ -20444,6 +20536,129 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
+
+            // HOP 11 alias-reply timeline CONSUME: X[0] holds the matched message
+            // (LoopRec stored it there). If it is a `{[alias|Ref], _}` gen:call
+            // reply, record the consume against its ref -- the save_ptr here is
+            // the matched index (the scan floor the receive resolved to). A
+            // consume that lands long after the reply was staged is the orphan
+            // signature, and `record_consume` dumps the full timeline for it.
+            if dreamvm_resources::alias_trace::enabled()
+                && let Some(alias) = extract_alias_reply_ref(&self.process.x_regs[0])
+            {
+                let sched = ctx
+                    .scheduler_info
+                    .as_ref()
+                    .map(|s| s.scheduler_id)
+                    .unwrap_or(0);
+                if let Some(proc) = ctx.table.get(&caller_erl_pid) {
+                    let sp = proc.inbox.save_ptr();
+                    let len = proc.inbox.entry_count();
+                    dreamvm_resources::alias_trace::record_consume(&alias, sched, sp, len);
+                }
+            }
+
+            // HOP 12 DOWN-branch test: when an alias-holder consumes a
+            // `{'DOWN', Ref, ...}` message for an alias it still holds in
+            // `alias_monitors_out`, log it. If the orphaned ref's owner leaves its
+            // gen:call via this branch (consuming the DOWN as a MESSAGE), the
+            // `{alias,demonitor}` auto-deactivation (OTP-tied to DOWN processing)
+            // did NOT run -- that is the leaked-alias exit path.
+            if dreamvm_resources::alias_trace::enabled()
+                && let Some(down_ref) = extract_down_ref(&self.process.x_regs[0])
+                && let Some(proc) = ctx.table.get(&caller_erl_pid)
+                && proc.alias_monitors_out.contains(&down_ref)
+            {
+                dreamvm_resources::alias_trace::record_exit_event(
+                    "down-msg",
+                    &down_ref,
+                    &format!("by={caller_erl_pid} consumed DOWN for held alias"),
+                );
+            }
+
+            // HOP 12 exit-path pin: log EVERY consume by a process that still holds
+            // gen:call aliases, tagged with the consumed message's shape. This
+            // exposes what a leaking gen:call actually matched-out when it left its
+            // receive (a wrong alias reply? a DOWN? a non-alias message?), keyed on
+            // each held alias so the orphaned ref's owner's consume sequence is
+            // reconstructable.
+            if dreamvm_resources::alias_trace::enabled()
+                && let Some(proc) = ctx.table.get(&caller_erl_pid)
+                && !proc.alias_monitors_out.is_empty()
+            {
+                let sp = proc.inbox.save_ptr();
+                let shape = match extract_alias_reply_ref(&self.process.x_regs[0]) {
+                    Some(r) => format!("alias-reply={r}"),
+                    None => match extract_down_ref(&self.process.x_regs[0]) {
+                        Some(r) => format!("DOWN={r}"),
+                        None => format!(
+                            "non-alias-msg[{}]",
+                            alias_trace_term_shape(&self.process.x_regs[0])
+                        ),
+                    },
+                };
+                let held: Vec<erly_symbols::Ref> =
+                    proc.alias_monitors_out.iter().cloned().collect();
+                let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
+                for r in &held {
+                    dreamvm_resources::alias_trace::record_exit_event(
+                        "consume-any",
+                        r,
+                        &format!("by={caller_erl_pid} save_ptr={sp} consumed={shape} at={mfa}"),
+                    );
+                }
+            }
+
+            // HOP 15 mis-removal detector: `remove_message` consumes the message
+            // at the SAVE POINTER (`consume_current_msg_token` ->
+            // `first_message_index_from(save_ptr)`), trusting that `save_ptr`
+            // still addresses the message `LoopRec` matched into X[0]. If the term
+            // that WILL be removed is not shape-equal to X[0] (or one is an alias
+            // reply and the other is not), `save_ptr` moved between the match and
+            // the remove -- the mint->pre-park mis-removal seam. Emit a loud,
+            // pruning-immune line keyed on the mis-removing pid + its held aliases.
+            if dreamvm_resources::alias_trace::enabled()
+                && let Some(proc) = ctx.table.get(&caller_erl_pid)
+            {
+                let matched_shape = alias_trace_term_shape(&self.process.x_regs[0]);
+                let to_remove = proc.inbox.peek_current();
+                let remove_shape = to_remove
+                    .map(alias_trace_term_shape)
+                    .unwrap_or_else(|| "NONE".to_string());
+                let matched_is_reply = extract_alias_reply_ref(&self.process.x_regs[0]).is_some();
+                let remove_is_reply = to_remove.and_then(extract_alias_reply_ref).is_some();
+                if matched_shape != remove_shape || matched_is_reply != remove_is_reply {
+                    let sp = proc.inbox.save_ptr();
+                    let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
+                    let held: Vec<erly_symbols::Ref> =
+                        proc.alias_monitors_out.iter().cloned().collect();
+                    // Decisive datum: the ref of the DOWN/alias message being
+                    // removed. If it EQUALS a held Mref, a do_call DOWN clause
+                    // legitimately matched (but should have exited, not re-parked);
+                    // if it does NOT, the DOWN clause matched a foreign ref -- a
+                    // ref-discrimination failure in the mint->pre-park window.
+                    let removed_ref = to_remove
+                        .and_then(|t| extract_down_ref(t).or_else(|| extract_alias_reply_ref(t)))
+                        .map(|r| format!("{r}"))
+                        .unwrap_or_else(|| "-".to_string());
+                    let x0 = format!("{:?}", self.process.x_regs[0].view());
+                    dreamvm_resources::alias_trace::record_mis_remove(
+                        &caller_erl_pid.to_string(),
+                        sp,
+                        &matched_shape,
+                        &remove_shape,
+                        &mfa,
+                        &held,
+                    );
+                    if let Some(h) = held.first() {
+                        dreamvm_resources::alias_trace::record_exit_event(
+                            "MIS-DETAIL",
+                            h,
+                            &format!("removed_ref={removed_ref} x0={x0}"),
+                        );
+                    }
+                }
+            }
 
             // Chain B: emit receive trace event BEFORE consuming the message.
             // OTP: `trace_receive` / `trace_receive_session` in erl_trace.c:854.
@@ -20543,6 +20758,54 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Returns WaitingForMessage so the scheduler can park the self.process.
     /// The `start` label is the LoopRec instruction to resume at.
     /// Opcode helper for [`Instruction::Wait`] (extracted iter 42 Stage 2).
+    /// HOP 12 receive-resume seam instrument. When the running process parks in
+    /// (or times out of) a `receive` while it still holds one or more ACTIVE
+    /// gen:call aliases (`alias_monitors_out` non-empty -> mid-`gen:call`), emit a
+    /// standalone, pruning-immune line naming the held ref(s), the pid, the event
+    /// `tag`, and an ip. This is the datum HOP 11's 5-event instrument could not
+    /// surface: whether a gen:call OWNER parks holding the orphaned ref and by
+    /// what path it leaves the receive. A receive-timeout logs `rcv-timeout`; a
+    /// re-park (non-matching wake) logs `rcv-park`; the eventual demonitor logs
+    /// `demon`; a match logs the timeline consume. Correlate by ref in the sink.
+    /// Zero-cost when the alias trace is off (one relaxed load, early return).
+    /// Resolve a `module:function/arity` label for an ip in `self.cur_module`,
+    /// for the HOP 14 receive/consume instruments (names ip 388/450/1476 so the
+    /// abandoned-do_call receive is identified). Only called under the trace gate.
+    fn alias_trace_mfa_at(cur_module: &DreamModule, ip: usize) -> String {
+        match cur_module.function_at_ip(ip) {
+            Some(f) => format!(
+                "{}:{}/{}",
+                cur_module.name.atom().as_str(),
+                f.name.atom().as_str(),
+                f.arity
+            ),
+            None => format!("{}:?", cur_module.name.atom().as_str()),
+        }
+    }
+
+    fn alias_trace_receive_event(&self, tag: &str, ip: usize) {
+        if !dreamvm_resources::alias_trace::enabled() {
+            return;
+        }
+        let Some(ctx) = self.proc_ctx.as_ref() else {
+            return;
+        };
+        let pid = self.process.pid.inner().clone();
+        if let Some(proc) = ctx.table.get(&pid)
+            && !proc.alias_monitors_out.is_empty()
+        {
+            let held: Vec<erly_symbols::Ref> = proc.alias_monitors_out.iter().cloned().collect();
+            let mfa = Self::alias_trace_mfa_at(&self.cur_module, ip);
+            for r in &held {
+                dreamvm_resources::alias_trace::record_exit_event(
+                    tag,
+                    r,
+                    &format!("by={pid} ip={ip} at={mfa}"),
+                );
+            }
+        }
+    }
+
     fn op_wait(
         &mut self,
         start: &Label,
@@ -20557,6 +20820,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Save self.cur_module so the self.process resumes in the correct module
         // if it was parked inside a cross-module callee.
         self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+        self.alias_trace_receive_event("rcv-park", resume_ip);
         Ok(DispatchStep::Wait { resume_ip })
     }
 
@@ -21002,7 +21266,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             match timeout_ms {
                 // infinity: park forever, no timer (identical to `wait`).
-                None => return Ok(DispatchStep::Wait { resume_ip }),
+                None => {
+                    self.alias_trace_receive_event("rcv-park", resume_ip);
+                    return Ok(DispatchStep::Wait { resume_ip });
+                }
                 // Zero: do not park; run the `after` clause immediately by
                 // falling through to the `timeout` opcode at ip+1.
                 Some(0) => {
@@ -21023,8 +21290,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         .map(|p| p.receive_timer.is_some())
                         .unwrap_or(false);
                     if already_armed {
+                        self.alias_trace_receive_event("rcv-park", resume_ip);
                         return Ok(DispatchStep::Wait { resume_ip });
                     }
+                    self.alias_trace_receive_event("rcv-parkT", resume_ip);
                     return Ok(DispatchStep::WaitTimeout {
                         resume_ip,
                         timeout_ip: self.process.ip + 1,
@@ -21050,6 +21319,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::Timeout`] (extracted iter 42 Stage 2).
     fn op_timeout(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        self.alias_trace_receive_event("rcv-timeout", self.process.ip);
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
             if let Some(proc) = ctx.table.get_mut(&caller_erl_pid) {
@@ -23130,6 +23400,97 @@ enum DrainOutcome {
 ///
 /// OTP source: `handle_exit_signal` / `convert_prepared_down_message` and the
 /// link/monitor signal handlers in `erl_proc_sig_queue.c`.
+/// HOP 11 alias-reply timeline: recognise the OTP `gen:call` reply tag
+/// `{[alias|Ref], _}` in a matched-out message and return its `Ref`. The reply a
+/// `gen_server:call` waits on is a 2-tuple whose first element is the improper
+/// cons `[alias | Mref]` (`gen.erl` sends `Tag ! {Tag, Reply}` with
+/// `Tag = [alias | Mref]`). Any other shape returns `None`. Only called while the
+/// `alias_trace` gate is on.
+/// HOP 12: recognise a `{'DOWN', Ref, Type, Object, Reason}` monitor-DOWN mailbox
+/// message and return its `Ref`. Used to test whether a gen:call owner leaves its
+/// receive via the DOWN branch (consuming the DOWN as a message) without the
+/// `{alias,demonitor}` auto-deactivation running. Only called under the trace gate.
+fn extract_down_ref(term: &Term) -> Option<erly_symbols::Ref> {
+    use dreamvm_term::ReprView;
+    let ReprView::Tuple(elems) = term.view() else {
+        return None;
+    };
+    if elems.len() != 5 {
+        return None;
+    }
+    match elems[0].view() {
+        ReprView::Atom(a) if a.atom().as_str() == "DOWN" => {}
+        _ => return None,
+    }
+    if let ReprView::Ref(r) = elems[1].view() {
+        Some(r.inner().clone())
+    } else {
+        None
+    }
+}
+
+/// HOP 14: a compact one-token shape of a consumed message, so the trace names
+/// WHAT a leaking `gen:do_call/4` receive actually matched out (a clause-A
+/// `{Mref, Reply}` plain-monitor reply vs some other tuple) without dumping the
+/// whole term. Only called under the alias trace gate on the non-alias arm.
+fn alias_trace_term_shape(term: &Term) -> String {
+    use dreamvm_term::ReprView;
+    fn kind(t: &Term) -> &'static str {
+        match t.view() {
+            ReprView::Atom(_) => "atom",
+            ReprView::Ref(_) => "ref",
+            ReprView::Pid(_) => "pid",
+            ReprView::Int(_) => "int",
+            ReprView::Tuple(_) => "tuple",
+            ReprView::Cons(_, _) => "cons",
+            ReprView::Nil => "nil",
+            ReprView::Binary(_) => "bin",
+            _ => "other",
+        }
+    }
+    match term.view() {
+        ReprView::Tuple(elems) => {
+            let e0 = elems.first().map(kind).unwrap_or("-");
+            if let Some(ReprView::Atom(a)) = elems.first().map(|e| e.view()) {
+                return format!("tuple/{} e0=atom:{}", elems.len(), a.atom().as_str());
+            }
+            format!("tuple/{} e0={e0}", elems.len())
+        }
+        other => {
+            let _ = other;
+            kind(term).to_string()
+        }
+    }
+}
+
+fn extract_alias_reply_ref(term: &Term) -> Option<erly_symbols::Ref> {
+    use dreamvm_term::ReprView;
+    let ReprView::Tuple(elems) = term.view() else {
+        return None;
+    };
+    if elems.len() != 2 {
+        return None;
+    }
+    let ReprView::Cons(head, tail) = elems[0].view() else {
+        return None;
+    };
+    // `head` is the atom `alias`; `tail` the monitor ref. Structural match on
+    // (atom, ref) is a precise enough filter -- `[atom|ref]` in a reply tuple's
+    // first slot is the alias reply tag and nothing else.
+    if !matches!(head.view(), ReprView::Atom(_)) {
+        return None;
+    }
+    if let ReprView::Ref(r) = tail.view() {
+        // `dreamvm_term::Ref` is a transparent wrapper over the canonical
+        // `erly_symbols::Ref` (ADR 0004); `.inner()` is the same identity the
+        // `Signal::AliasMsg` alias carries, so stage/convert/consume key on the
+        // same ref.
+        Some(r.inner().clone())
+    } else {
+        None
+    }
+}
+
 fn drain_signals(
     ctx: &mut ProcessBifCtx<'_>,
     caller_erl_pid: &erly_symbols::Pid,
@@ -23168,6 +23529,13 @@ fn drain_signals(
             None => break,
             Some(item) => item,
         };
+
+        // HOP 11 alias-reply timeline capture: stash the alias ref of an
+        // `AliasMsg` we are about to convert/drop so we can record the
+        // receiver-side event AFTER the slot settles (with the post-fold
+        // save_ptr / mailbox length). `(ref, converted)`; only built while the
+        // trace gate is on.
+        let mut alias_trace_capture: Option<(erly_symbols::Ref, bool)> = None;
 
         let outcome = match signal {
             Signal::Exit {
@@ -23315,6 +23683,12 @@ fn drain_signals(
                 pid,
                 reason,
             } => {
+                // HOP 11: record a DOWN drained for this monitor/alias ref, so a
+                // captured orphan timeline shows whether the caller's gen:call
+                // took the DOWN branch (which OTP deactivates the alias on).
+                if dreamvm_resources::alias_trace::enabled() {
+                    dreamvm_resources::alias_trace::record_down(&ref_id);
+                }
                 // Audit B1 (2026-06-04): gate the mailbox push on the
                 // origin monitor still being live in `monitors_out`. OTP's
                 // `erl_proc_sig_queue.c::handle_monitor_down` (lines
@@ -23476,6 +23850,9 @@ fn drain_signals(
                     // deactivation, handled by the drop arm above, so the carried
                     // bit and the live check agree whenever the alias is active).
                     let prio = priority && ctx.table.is_priority_alias(&alias);
+                    if dreamvm_resources::alias_trace::enabled() {
+                        alias_trace_capture = Some((alias.clone(), true));
+                    }
                     DrainOutcome::Convert {
                         msg,
                         token,
@@ -23485,6 +23862,9 @@ fn drain_signals(
                     // Deactivated before we processed it: drop the message,
                     // settling the vacated slot. Matches OTP's `remove_nm_sig` +
                     // `erts_cleanup_messages` for an inactive alias.
+                    if dreamvm_resources::alias_trace::enabled() {
+                        alias_trace_capture = Some((alias.clone(), false));
+                    }
                     DrainOutcome::Discard
                 }
             }
@@ -23704,6 +24084,30 @@ fn drain_signals(
                 if let (Some(i), Some(proc)) = (index, ctx.table.get_mut(caller_erl_pid)) {
                     proc.discard_signal_slot(i);
                 }
+            }
+        }
+
+        // HOP 11: record the receiver-side alias event now that the slot has
+        // settled -- the post-fold save_ptr and mailbox length are the state the
+        // parked selective receive will scan against on resume.
+        if let Some((alias, converted)) = alias_trace_capture {
+            let sched = ctx
+                .scheduler_info
+                .as_ref()
+                .map(|s| s.scheduler_id)
+                .unwrap_or(0);
+            if converted {
+                if let (Some(i), Some(proc)) = (index, ctx.table.get(caller_erl_pid)) {
+                    dreamvm_resources::alias_trace::record_convert(
+                        &alias,
+                        sched,
+                        proc.inbox.save_ptr(),
+                        i,
+                        proc.inbox.entry_count(),
+                    );
+                }
+            } else {
+                dreamvm_resources::alias_trace::record_drop(&alias, sched);
             }
         }
     }

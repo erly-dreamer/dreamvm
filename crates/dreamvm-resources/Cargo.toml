@@ -20,6 +20,16 @@ default = []
 # `--features dreamvm-sched/fault-inject`). See
 # `docs/perf/experiments/serving-multisched-stall.md` HOP 8.
 fault-inject = []
+# Real-daemon per-ref alias-reply timeline capture (`src/alias_trace.rs`, the
+# HOP 11-15 serving-stall instrument). OFF by default so the shipped hot path
+# carries ZERO instrument code: with the feature off, `alias_trace::enabled()`
+# is a compile-time `false`, so every `if alias_trace::enabled() { ... }` call
+# site across the interp / process / bif-erlang crates is dead-code-eliminated
+# at -O and the record hooks are stripped at link (nm-verified hook-free). Turn
+# it on to reproduce/inspect the serving steal-on alias timeline:
+# `--features dreamvm-resources/alias-trace` + `DREAM_ALIAS_TRACE=<sink>`. See
+# `docs/perf/experiments/serving-multisched-stall.md` HOP 15.
+alias-trace = []
 
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
