@@ -38,11 +38,13 @@
 //!   Pushes `Signal::Monitor` into target's signal queue.
 //!   `erl_proc_sig_queue.h:179` -- `ERTS_SIG_Q_OP_MONITOR`.
 //! - `erlang:monitor/3`: 3-arg form per OTP 25+ -- `monitor(Type, Target, Opts)`.
-//!   The `{alias, ...}` option registers the returned ref in `alias_table`.
-//!   `{alias, reply_demonitor}` auto-deactivation on receive is not yet wired
-//!   (the `reply` option creates the alias but does not auto-deactivate it on
-//!   receive; this matches OTP correctness for the non-reply path). See `alias/1`
-//!   and `unalias/1` below.
+//!   The `{alias, Mode}` option registers the returned ref in `alias_table` and
+//!   retains `Mode`. On the monitor's DOWN, a `demonitor` / `reply_demonitor`
+//!   alias is DEACTIVATED (matching OTP `erl_proc_sig_queue.c:6458-6484`, the
+//!   ALIAS_DEMONITOR / ALIAS_ONCE arm), while an `explicit_unalias` alias survives
+//!   until `unalias/1`. The `reply_demonitor` RECEIVE-side once-deactivation
+//!   (deactivate on the first message received via the alias) is still deferred
+//!   (see Deferrals) -- that path is orthogonal to the DOWN-side wired here.
 //! - `erlang:alias/0,1`: create a standalone alias ref (OTP 24+). Backed by
 //!   `ProcessTable::alias_table`. The `reply` auto-deactivation on receive is
 //!   deferred (see Deferrals).
@@ -3870,7 +3872,7 @@ fn bif_monitor_3(
         }
     }
 
-    if options.has_alias {
+    if let Some(mode) = options.alias {
         // Register the returned ref as an alias pointing to the caller.
         // Sending to this ref (via erlang:send or !) will deliver to the
         // caller's mailbox. This is how gen_server:call works in OTP 24+
@@ -3878,17 +3880,64 @@ fn bif_monitor_3(
         // as the reply tag; the actual message is delivered to `Mref` alias).
         if let ReprView::Ref(r) = result.view() {
             let caller_erl = caller.inner().clone();
-            table.insert_alias(r.inner().clone(), caller_erl);
+            let alias_ref = r.inner().clone();
+            table.insert_alias(alias_ref.clone(), caller_erl);
+            // Record the deactivate-on-DOWN mark for a demonitor-class alias
+            // (`demonitor` / `reply_demonitor`). When the monitor fires its DOWN
+            // the signal drain consults this and removes the alias, matching OTP
+            // (`erl_proc_sig_queue.c:6458-6484`). An `explicit_unalias` alias is
+            // NOT marked -- it survives the DOWN until an explicit `unalias/1`.
+            if mode.deactivates_on_down()
+                && let Some(proc) = table.get_mut(caller.inner())
+            {
+                proc.alias_monitors_out.insert(alias_ref);
+            }
         }
     }
 
     Ok(result)
 }
 
+/// The `{alias, Mode}` sub-option of `erlang:monitor/3` (OTP 24+).
+///
+/// Mirrors OTP's `ERTS_ML_STATE_ALIAS_MASK` states (`erl_monitor_link.h:488-495`,
+/// selected in `bif.c:718-732`). All three register the returned ref as an alias
+/// in the node-global alias table; they differ only in WHEN the alias
+/// deactivates:
+///
+/// - [`ExplicitUnalias`](AliasMode::ExplicitUnalias) (`ERTS_ML_STATE_ALIAS_UNALIAS`):
+///   the alias stays active until an explicit `unalias/1`. On DOWN, OTP REPLACES
+///   the monitor with a standalone `ERTS_MON_TYPE_ALIAS` monitor -- the alias
+///   survives the DOWN (`erl_proc_sig_queue.c:6459-6474`).
+/// - [`Demonitor`](AliasMode::Demonitor) (`ERTS_ML_STATE_ALIAS_DEMONITOR`): the
+///   alias deactivates when the monitor fires its DOWN. This is what `gen:call/3`
+///   mints (`gen.erl` `do_call/4`). On DOWN the monitor (and its alias) is
+///   deleted (`erl_proc_sig_queue.c:6476-6483`).
+/// - [`ReplyDemonitor`](AliasMode::ReplyDemonitor) (`ERTS_ML_STATE_ALIAS_ONCE`):
+///   deactivates on the FIRST message received via the alias AND on DOWN. The
+///   receive-side once-deactivation is a separate deferral (see module doc); the
+///   DOWN-side deactivation is identical to `Demonitor` and IS handled here.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AliasMode {
+    ExplicitUnalias,
+    Demonitor,
+    ReplyDemonitor,
+}
+
+impl AliasMode {
+    /// Whether the alias must be DEACTIVATED when the monitor fires its DOWN.
+    /// `demonitor` and `reply_demonitor` deactivate on DOWN; `explicit_unalias`
+    /// does not (`erl_proc_sig_queue.c:6458-6484`).
+    fn deactivates_on_down(self) -> bool {
+        matches!(self, AliasMode::Demonitor | AliasMode::ReplyDemonitor)
+    }
+}
+
 /// Parsed monitor options.
 struct MonitorOpts {
-    /// `true` if any `{alias, ...}` option was present.
-    has_alias: bool,
+    /// The `{alias, Mode}` sub-option, if present (OTP 24+). `Some(mode)` -> the
+    /// returned ref is registered as an alias; `mode` controls deactivation.
+    alias: Option<AliasMode>,
     /// The `{tag, T}` custom DOWN tag, if given (OTP 24+). `None` -> default
     /// `'DOWN'`. Any term is accepted as the tag.
     tag: Option<Term>,
@@ -3902,10 +3951,11 @@ struct MonitorOpts {
 /// Accepted option shapes:
 /// - `{alias, explicit_unalias | demonitor | reply_demonitor}`: registers the
 ///   returned monitor ref as an alias in `alias_table`. The sub-option value
-///   controls deactivation semantics in OTP; DREAM currently treats all
-///   sub-options as `explicit_unalias` (alias stays until `unalias/1` or
-///   `demonitor`). See module doc Deferrals for the reply auto-deactivation
-///   deferral.
+///   ([`AliasMode`]) controls deactivation: `demonitor` and `reply_demonitor`
+///   deactivate the alias when the monitor fires its DOWN; `explicit_unalias`
+///   keeps it active until `unalias/1`. An unrecognised sub-option value is
+///   `badarg` (OTP `bif.c:730`). The `reply_demonitor` receive-side
+///   once-deactivation is a separate deferral (see module doc).
 /// - `{tag, T}`: customises the DOWN message's first element (OTP 24+). The
 ///   tag is recorded in `ProcessTable::monitor_tags` by `monitor_setup` and
 ///   used by every DOWN-build site -- the live-exit DOWN AND the immediate
@@ -3921,7 +3971,7 @@ struct MonitorOpts {
 ///   (`case am_priority`).
 fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
     let mut result = MonitorOpts {
-        has_alias: false,
+        alias: None,
         tag: None,
         priority: false,
     };
@@ -3941,7 +3991,19 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
                     // Tuple options: {Key, Val}.
                     ReprView::Tuple(elems) if elems.len() == 2 => {
                         if is_atom_named(&elems[0], "alias") {
-                            result.has_alias = true;
+                            // {alias, Mode}: retain the mode so the DOWN drain can
+                            // deactivate a demonitor-class alias (OTP `bif.c:718-732`
+                            // selects the ERTS_ML_STATE_ALIAS_MASK state). An
+                            // unrecognised Mode is badarg, matching OTP's default arm.
+                            result.alias = Some(if is_atom_named(&elems[1], "demonitor") {
+                                AliasMode::Demonitor
+                            } else if is_atom_named(&elems[1], "reply_demonitor") {
+                                AliasMode::ReplyDemonitor
+                            } else if is_atom_named(&elems[1], "explicit_unalias") {
+                                AliasMode::ExplicitUnalias
+                            } else {
+                                return Err(Exception::badarg_no_interner());
+                            });
                         } else if is_atom_named(&elems[0], "tag") {
                             // {tag, T}: customise the monitor's DOWN tag (OTP 24+).
                             // Any term is a valid tag; the last one wins (OTP keeps
@@ -15383,6 +15445,100 @@ mod tests {
             owner,
             Some(caller_erl),
             "monitor/3 {{alias,...}} must register ref in alias_table"
+        );
+        // #173: `demonitor` is a deactivate-on-DOWN mode, so the ref must carry the
+        // mark that tells the DOWN drain to remove the alias.
+        assert!(
+            pt.get(caller.inner())
+                .unwrap()
+                .alias_monitors_out
+                .contains(&erl_ref),
+            "monitor/3 {{alias, demonitor}} must mark the ref deactivate-on-DOWN"
+        );
+    }
+
+    /// Build a `monitor(process, Target, [{alias, Mode}])` opts list and return the
+    /// registered alias ref together with whether it carries the deactivate-on-DOWN
+    /// mark (`alias_monitors_out`). Shared by the per-mode #173 tests below.
+    #[cfg(test)]
+    fn alias_mode_probe(mode: &str) -> bool {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl.clone());
+
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        let target_term = Term::pid(Pid::new(target_erl));
+
+        let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
+        let mode_atom = Term::atom_indexed(at.intern(mode).unwrap());
+        let alias_tuple = Term::tuple(vec![alias_atom, mode_atom]);
+        let opts = Term::cons(alias_tuple, Term::nil());
+
+        let mref_term =
+            bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt).unwrap();
+        let erl_ref = match mref_term.view() {
+            ReprView::Ref(r) => r.inner().clone(),
+            other => panic!("monitor/3 must return a Ref, got {other:?}"),
+        };
+        // Every mode registers the alias.
+        assert_eq!(
+            pt.resolve_alias(&erl_ref),
+            Some(caller_erl),
+            "monitor/3 {{alias, {mode}}} must register the ref in alias_table"
+        );
+        pt.get(caller.inner())
+            .unwrap()
+            .alias_monitors_out
+            .contains(&erl_ref)
+    }
+
+    /// #173: `{alias, reply_demonitor}` (ERTS_ML_STATE_ALIAS_ONCE) deactivates the
+    /// alias on DOWN, so it carries the mark (the receive-side once-deactivation is
+    /// a separate deferral). OTP `erl_proc_sig_queue.c:6476` folds ONCE in with
+    /// DEMONITOR.
+    #[test]
+    fn monitor_3_reply_demonitor_alias_is_marked_deactivate_on_down() {
+        assert!(
+            alias_mode_probe("reply_demonitor"),
+            "{{alias, reply_demonitor}} must be marked deactivate-on-DOWN"
+        );
+    }
+
+    /// #173 control: `{alias, explicit_unalias}` (ERTS_ML_STATE_ALIAS_UNALIAS)
+    /// SURVIVES the DOWN, so it is NOT marked. OTP `erl_proc_sig_queue.c:6459`
+    /// replaces the monitor with a standalone alias monitor.
+    #[test]
+    fn monitor_3_explicit_unalias_alias_is_not_marked_deactivate_on_down() {
+        assert!(
+            !alias_mode_probe("explicit_unalias"),
+            "{{alias, explicit_unalias}} must NOT be marked deactivate-on-DOWN (survives)"
+        );
+    }
+
+    /// #173: an unrecognised `{alias, Mode}` sub-option is `badarg`, matching OTP's
+    /// default arm (`bif.c:730`).
+    #[test]
+    fn monitor_3_unknown_alias_mode_is_badarg() {
+        let at = Arc::new(AtomTable::default());
+        let mut pt = ProcessTable::new(Arc::clone(&at));
+        let caller_erl = pt.spawn(SpawnOpts::default());
+        let target_erl = pt.spawn(SpawnOpts::default());
+        let caller = Pid::new(caller_erl);
+
+        let process_atom = Term::atom_indexed(at.intern("process").unwrap());
+        let target_term = Term::pid(Pid::new(target_erl));
+
+        let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
+        let bogus_atom = Term::atom_indexed(at.intern("spanish_inquisition").unwrap());
+        let alias_tuple = Term::tuple(vec![alias_atom, bogus_atom]);
+        let opts = Term::cons(alias_tuple, Term::nil());
+
+        let res = bif_monitor_3_inner(&caller, process_atom, target_term, opts, &mut pt);
+        assert!(
+            res.is_err(),
+            "monitor/3 with an unrecognised {{alias, Mode}} must be badarg; got {res:?}"
         );
     }
 

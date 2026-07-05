@@ -4671,6 +4671,9 @@ impl ProcessTable {
             observer.monitors_out.remove(&mref.0);
             // Clear any EEP-76 priority-monitor mark alongside the monitor.
             observer.priority_monitors_out.remove(&mref.0);
+            // Clear any demonitor-class alias mark alongside the monitor (the
+            // alias itself is removed by the demonitor BIF's `remove_alias`).
+            observer.alias_monitors_out.remove(&mref.0);
             if flush {
                 Self::scrub_down(&mut observer, &mref.0);
             }
@@ -5160,6 +5163,7 @@ impl ProcessTable {
                         &self.atom_table,
                     ),
                 };
+                let mut deactivate_alias = false;
                 if let Some(observer_proc) = self.processes.get_mut(observer_pid) {
                     // Gate on the monitor still being live (the observer may have
                     // demonitored), mirroring the interp B1 `still_subscribed`
@@ -5176,11 +5180,20 @@ impl ProcessTable {
                             observer_proc.push_with_token(down, None);
                         }
                         observer_proc.monitors_out.remove(monitor_ref);
+                        // A `{alias, demonitor}` / `{alias, reply_demonitor}`
+                        // name-target monitor deactivates its alias on DOWN, exactly
+                        // like the pid-target interp-drain path
+                        // (`erl_proc_sig_queue.c:6476-6483`). Deferred to after the
+                        // process borrow ends (the alias table is a sibling field).
+                        deactivate_alias = observer_proc.alias_monitors_out.remove(monitor_ref);
                         if observer_proc.wake_eligible() {
                             observer_proc.status = ProcessStatus::Runnable;
                             self.pending_wakeups.push(observer_pid.clone());
                         }
                     }
+                }
+                if deactivate_alias {
+                    self.remove_alias(monitor_ref);
                 }
                 continue;
             }

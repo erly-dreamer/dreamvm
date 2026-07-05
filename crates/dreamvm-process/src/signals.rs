@@ -375,6 +375,11 @@ impl SignalDispatch {
         // `bif.c:1178`). Keeps `priority_monitors_out` a strict subset of the
         // live `monitors_out` keys.
         observer.priority_monitors_out.remove(monitor_ref);
+        // Drop any demonitor-class alias mark alongside the monitor. The alias
+        // itself is removed from the node-global table by the demonitor BIF's
+        // `remove_alias`; this keeps `alias_monitors_out` a strict subset of the
+        // live `monitors_out` keys so a later DOWN cannot re-trigger deactivation.
+        observer.alias_monitors_out.remove(monitor_ref);
 
         if flush {
             // Scrub any pending DOWN from both the mailbox (already converted

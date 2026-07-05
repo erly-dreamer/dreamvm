@@ -2140,6 +2140,34 @@ pub struct Process {
     /// equivalent.
     pub priority_monitors_out: HashSet<ErlRef>,
 
+    /// Monitor refs this process placed with a *demonitor-class* `{alias, Mode}`
+    /// option -- `{alias, demonitor}` or `{alias, reply_demonitor}` -- whose
+    /// alias must be DEACTIVATED when the monitor fires its DOWN
+    /// (`erlang:monitor(process, Target, [{alias, demonitor}])`, OTP 24+; this is
+    /// what `gen:call/3` mints). A subset of `monitors_out`'s keys, and each ref
+    /// also has a live `alias_table` entry pointing back to this process.
+    ///
+    /// Presence marks the DOWN as alias-deactivating: when `Target` dies, the
+    /// signal drain removes the ref from the node-global alias table so a send to
+    /// the alias ref AFTER the DOWN is silently dropped, exactly like OTP.
+    ///
+    /// A pure additive overlay on `monitors_out`, mirroring `priority_monitors_
+    /// out`: an ordinary (non-alias) monitor, and an `{alias, explicit_unalias}`
+    /// alias (which stays active past the DOWN until `unalias/1`), are BOTH absent
+    /// from this set. Cleared alongside the `monitors_out` entry when the DOWN is
+    /// delivered (a monitor DOWN is one-shot).
+    ///
+    /// OTP keeps the alias mode in `ERTS_ML_STATE_ALIAS_MASK` on the ORIGIN
+    /// (observer) half of the monitor (`erts_monitor_opts`, `bif.c:718-732`). On
+    /// DOWN, `handle_message_enqueued` reads that mask
+    /// (`erl_proc_sig_queue.c:6458-6484`): `ERTS_ML_STATE_ALIAS_DEMONITOR` and
+    /// `ERTS_ML_STATE_ALIAS_ONCE` (reply_demonitor) fall through to
+    /// `erts_monitor_tree_delete` -- the alias goes with the monitor -- whereas
+    /// `ERTS_ML_STATE_ALIAS_UNALIAS` (explicit_unalias) is REPLACED with a
+    /// standalone `ERTS_MON_TYPE_ALIAS` monitor and survives. This set is DREAM's
+    /// observer-side equivalent of the "deactivate on DOWN" half of that mask.
+    pub alias_monitors_out: HashSet<ErlRef>,
+
     /// Registered-name + node override for the DOWN `Object` of a *remote*
     /// `monitor(process, {Name, RemoteNode})` name-target monitor placed by
     /// THIS process.
@@ -2760,6 +2788,7 @@ impl Process {
             unlink_id_counter: AtomicU64::new(1),
             monitors_out: HashMap::new(),
             priority_monitors_out: HashSet::new(),
+            alias_monitors_out: HashSet::new(),
             name_monitors_out: HashMap::new(),
             monitors_in: HashMap::new(),
             name_monitors_in: HashMap::new(),

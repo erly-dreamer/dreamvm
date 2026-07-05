@@ -23326,6 +23326,17 @@ fn drain_signals(
                     // which is exactly what this drain (running on the observer)
                     // reads. The mark clears with the one-shot monitor.
                     let mut prio = false;
+                    // A `{alias, demonitor}` / `{alias, reply_demonitor}` monitor
+                    // (`alias_monitors_out`) DEACTIVATES its alias when the DOWN
+                    // fires: OTP's `handle_message_enqueued` deletes the monitor
+                    // together with its alias for the DEMONITOR / ONCE states
+                    // (`erl_proc_sig_queue.c:6476-6483`), so a send to the alias ref
+                    // AFTER the DOWN is silently dropped. `explicit_unalias` aliases
+                    // are absent from this set and survive (OTP `:6459-6474` replaces
+                    // the monitor with a standalone alias monitor). This is what
+                    // `gen:call/3` relies on to reject a late reply once the callee
+                    // has died.
+                    let mut deactivate_alias = false;
                     if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                         // Down is a one-shot; clear monitors_out (+ the name-target
                         // override) so a later demonitor on the same ref correctly
@@ -23334,6 +23345,10 @@ fn drain_signals(
                         proc.monitors_out.remove(&ref_id);
                         proc.name_monitors_out.remove(&ref_id);
                         prio = proc.priority_monitors_out.remove(&ref_id);
+                        deactivate_alias = proc.alias_monitors_out.remove(&ref_id);
+                    }
+                    if deactivate_alias {
+                        ctx.table.remove_alias(&ref_id);
                     }
                     // Fold the DOWN message in at the signal's arrival slot, not the
                     // mailbox tail. A monitor DOWN PRESERVES the receiver's active
@@ -34213,6 +34228,116 @@ mod tests {
             matches!(msgs[1].view(), ReprView::Tuple(e) if e.len() == 5),
             "ordinary DOWN folds in behind; got {:?}",
             msgs[1]
+        );
+    }
+
+    /// #173 -- a `{alias, demonitor}` alias (what `gen:call/3` mints) DEACTIVATES
+    /// when its monitor fires the DOWN. After the DOWN, a send to the alias ref is
+    /// silently dropped -- the alias is gone from the node-global table.
+    ///
+    /// OTP 29.0.1 oracle: `monitor(process, P, [{alias, demonitor}])`, kill P, on
+    /// the DOWN a subsequent `Ref ! Msg` is DROPPED
+    /// (`erl_proc_sig_queue.c:6476-6483`, the ALIAS_DEMONITOR / ALIAS_ONCE arm
+    /// deletes the monitor together with its alias). Pre-fix DREAM left the alias
+    /// active and delivered the post-DOWN send -- a BEAM-compat divergence.
+    #[test]
+    fn down_deactivates_demonitor_class_alias() {
+        use dreamvm_process::{ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let target = make_signal_sender_pid();
+        let mref = make_monitor_ref();
+
+        // Establish a `{alias, demonitor}` monitor exactly as `monitor/3` does:
+        // an origin monitor, a node-global alias entry pointing at the caller, and
+        // the deactivate-on-DOWN mark.
+        process_table.insert_alias(mref.clone(), caller_erl_pid.clone());
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.monitors_out
+                .insert(mref.clone(), target.inner().clone());
+            proc.alias_monitors_out.insert(mref.clone());
+            proc.push_signal(Signal::Down {
+                ref_id: mref.clone(),
+                pid: target.clone(),
+                reason: Term::from(42i64),
+            });
+        }
+
+        // The alias is live before the DOWN.
+        assert_eq!(
+            process_table.resolve_alias(&mref),
+            Some(caller_erl_pid.clone()),
+            "alias must be active before the monitor fires"
+        );
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        // The DOWN deactivated the alias: a subsequent send to the ref resolves to
+        // nothing and is dropped, matching OTP.
+        assert_eq!(
+            process_table.resolve_alias(&mref),
+            None,
+            "a {{alias, demonitor}} alias must be deactivated when its DOWN fires"
+        );
+        assert!(
+            !process_table
+                .get(&caller_erl_pid)
+                .unwrap()
+                .alias_monitors_out
+                .contains(&mref),
+            "the deactivate-on-DOWN mark must clear with the one-shot DOWN"
+        );
+    }
+
+    /// #173 control -- an `{alias, explicit_unalias}` alias SURVIVES its monitor's
+    /// DOWN. It stays active (deliverable) until an explicit `unalias/1`.
+    ///
+    /// OTP 29.0.1 oracle: `monitor(process, P, [{alias, explicit_unalias}])`, kill
+    /// P, on the DOWN a subsequent `Ref ! Msg` is still DELIVERED
+    /// (`erl_proc_sig_queue.c:6459-6474` replaces the monitor with a standalone
+    /// `ERTS_MON_TYPE_ALIAS` monitor -- the alias persists). An explicit_unalias
+    /// alias is absent from `alias_monitors_out`, so the drain leaves it alone.
+    #[test]
+    fn down_keeps_explicit_unalias_alias_active() {
+        use dreamvm_process::{ProcessTable, Signal, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(make_atom_table());
+        let process_bif_table = dreamvm_bif_erlang::ProcessBifTable::new();
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller_erl_pid = process_table.spawn(SpawnOpts::default());
+
+        let target = make_signal_sender_pid();
+        let mref = make_monitor_ref();
+
+        // `{alias, explicit_unalias}`: alias entry + origin monitor, but NO
+        // deactivate-on-DOWN mark.
+        process_table.insert_alias(mref.clone(), caller_erl_pid.clone());
+        if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
+            proc.monitors_out
+                .insert(mref.clone(), target.inner().clone());
+            // Deliberately NOT inserted into alias_monitors_out.
+            proc.push_signal(Signal::Down {
+                ref_id: mref.clone(),
+                pid: target.clone(),
+                reason: Term::from(42i64),
+            });
+        }
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        drain_signals(&mut ctx, &caller_erl_pid).expect("drain must succeed");
+
+        // The alias outlives the DOWN: still resolves to the caller.
+        assert_eq!(
+            process_table.resolve_alias(&mref),
+            Some(caller_erl_pid),
+            "an {{alias, explicit_unalias}} alias must survive the DOWN (active until unalias/1)"
         );
     }
 
