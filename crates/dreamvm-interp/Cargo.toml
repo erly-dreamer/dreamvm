@@ -101,6 +101,11 @@ erly-symbols = { workspace = true }
 # file:consult produces) + convert erly_etf::Term -> dreamvm_term::Term.
 # erly-erl-term is layer 2; dreamvm-etf is layer 5. Both are below interp (7).
 erly-erl-term = { workspace = true }
+# code:get_doc/1 reads the EEP-48 "Docs" beam chunk on demand from the loaded
+# module's .beam bytes (dispatch_code_bif). erly-beam-format is the IFF/chunk
+# parser dreamvm-loader (below interp) already drives; a downward edge here
+# reuses ParsedBeam::chunk rather than reimplementing the container scan.
+erly-beam-format = { workspace = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 imbl = { workspace = true }
 # Inline-backed scratch buffer for the get_map_elements multi-key resolve

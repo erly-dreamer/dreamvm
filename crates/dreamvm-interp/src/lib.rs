@@ -5001,6 +5001,88 @@ fn dispatch_code_bif<P: SchedulingPolicy>(
                 charlist_from_str(&filename.to_string_lossy()),
             ])))
         }
+        // code:get_doc(Module) -> {ok, #docs_v1{}} | {error, missing | non_existing}
+        //
+        // OTP `lib/kernel/src/code.erl:1860 get_doc/1` reads the EEP-48 "Docs"
+        // beam chunk: `which(Mod)` -> `beam_lib:chunks(Fn, ["Docs"])` ->
+        // `{ok, binary_to_term(Bin)}` (code.erl:1896-1902). On DREAM the pure-
+        // Erlang path returns `{error, non_existing}` for every loaded module:
+        // code.erl's `which/1` and `is_loaded/1` reach `code_server:is_loaded/1`
+        // via *local* calls (not `call_ext`), so DREAM's `code:is_loaded/1`
+        // interception never fires; the real `code_server:is_loaded/1` bytecode
+        // then does `ets:lookup(code_server, Mod)` (code_server.erl:75-76) on the
+        // moddb table, which DREAM never populates (module loads go through the
+        // Rust code server). The lookup returns `[]`, so `which/1` falls through
+        // to a code-path search that misses the embedded/in-memory `.beam`, and
+        // get_doc reports `non_existing`. In a bare-shell / remsh completion
+        // context (edlin_expand:expand_name/5 -> code:get_doc/1) the same moddb
+        // table can be absent entirely, surfacing an `ets:lookup` BADARG.
+        //
+        // Resolve the Docs chunk on demand from the loaded module's `.beam`
+        // bytes -- the same resolution `get_object_code/1` uses above:
+        //   * chunk present   -> {ok, binary_to_term(Docs)}  (code.erl:1902)
+        //   * chunk absent     -> {error, missing}           (a `.beam` with no
+        //                          Docs chunk and no debug_info; code.erl:1897)
+        //   * unresolvable mod -> {error, non_existing}       (which/1 ==
+        //                          non_existing; code.erl:1889-1890)
+        //
+        // Note on the debug_info fallback: OTP get_doc/1 uses sources
+        // [eep48, debug_info] and, for a `.beam` that carries abstract code but
+        // no Docs chunk, *generates* docs from the AST. DREAM matches OTP for the
+        // common case (stdlib carries Docs; a stripped `.beam` carries neither)
+        // and returns {error, missing} for the abstract-code-only case rather
+        // than reconstructing docs from the AST.
+        ("get_doc", 1) => {
+            let Some(m) = module_atom(&args[0]) else {
+                // code.erl:1860 head-guards `is_atom(Mod)` -> function_clause.
+                return Some(Err(Exception::function_clause_no_interner()));
+            };
+            // Prefer a recorded filesystem path; else search the code path. An
+            // atom filename (cover_compiled) has no readable bytes and falls
+            // through to the code-path / in-memory lookup below.
+            let source_path = {
+                let server_guard = ctx.code_server.as_deref().map(|mu| mu.lock().unwrap());
+                server_guard
+                    .as_deref()
+                    .and_then(|s| match s.source_path(&m) {
+                        Some(dreamvm_code_server::LoadedFilename::Path(p)) => Some(p.clone()),
+                        _ => None,
+                    })
+            };
+            let path_arc = ctx.code_path.clone();
+            let path_guard = path_arc.as_deref().map(|rw| rw.read().unwrap());
+            let path = path_guard.as_deref().unwrap();
+            let filename = source_path.or_else(|| path.which(&m));
+            let Some(filename) = filename else {
+                return Some(Ok(tuple(vec![atom("error"), atom("non_existing")])));
+            };
+            let bytes = std::fs::read(&filename)
+                .ok()
+                .or_else(|| path.read_module_bytes(&m));
+            let Some(bytes) = bytes else {
+                return Some(Ok(tuple(vec![atom("error"), atom("non_existing")])));
+            };
+            // Extract the "Docs" chunk (raw payload). Absent chunk / unparseable
+            // .beam -> {error, missing}.
+            let docs_bin = match erly_beam_format::ParsedBeam::parse(&bytes) {
+                Ok(beam) => beam.chunk(b"Docs").map(|c| c.data.to_vec()),
+                Err(_) => None,
+            };
+            let Some(docs_bin) = docs_bin else {
+                return Some(Ok(tuple(vec![atom("error"), atom("missing")])));
+            };
+            // {ok, binary_to_term(Bin)}. Intern the doc term's atoms into the
+            // node table before the decode, mirroring erlang:binary_to_term/1's
+            // non-safe erts_atom_put (strip the 131 version byte first).
+            if docs_bin.len() > 1 {
+                let _ = dreamvm_etf::intern_atoms(&docs_bin[1..], ctx.atom_table);
+            }
+            match dreamvm_etf::binary_to_term(&docs_bin) {
+                Ok(t) => Some(Ok(tuple(vec![atom("ok"), t]))),
+                // A corrupt Docs chunk mirrors binary_to_term/1's badarg.
+                Err(_) => Some(Err(Exception::badarg_no_interner())),
+            }
+        }
         // code:get_path() -> [Dir]
         ("get_path", 0) => {
             let path_arc = ctx.code_path.clone();

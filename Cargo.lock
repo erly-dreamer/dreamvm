@@ -1797,6 +1797,7 @@ dependencies = [
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-trace",
+ "erly-beam-format",
  "erly-erl-term",
  "erly-symbols",
  "imbl",
