@@ -238,13 +238,13 @@ ratios are noisy because their C-BEAM compute is sub-2ms (the DREAM D-cmp ms is
 the stable signal); this is the plain release, NOT the PGO build (which is
 another ~11-22% on top -- `experiments/pgo-release-build.md`).
 
-| Workload   | D-cmp ms | C-cmp ms | ratio (2026-07-03) | vs prior | Dominant cost |
+| Workload   | D-cmp ms | C-cmp ms | ratio (2026-07-05) | vs prior | Dominant cost |
 |------------|----------|----------|--------------------|----------|---------------|
-| factorial  | 215      | 656      | **0.33x** PASS | = | bignum-dominated (DREAM faster) |
-| sieve      | 4.4      | 0.54     | **8.13x**      | was ~13-18x | list recursion (now native) |
-| gen_server | 19.6     | 1.82     | **10.78x**     | ~11-13x | mailbox + spawn (JIT can't touch) |
-| fib        | 1072     | 55.5     | **19.30x**     | **was ~70x** | pure recursion -- NOW JIT-NATIVE (Shape-1) |
-| ring       | 64.9     | 1.54     | **42.07x**     | was ~130x | spawn/scheduler + per-proc footprint |
+| factorial  | 230      | 638      | **0.36x** PASS | = | bignum-dominated (DREAM faster) |
+| sieve      | 4.7      | 0.52     | **9.07x**      | =~8.1x (harness parse-fix: ~p-wrapped list) | list recursion (native) |
+| gen_server | 14.7     | 1.82     | **8.04x**      | =~11x (noisy sub-2ms C; #172 alias-reply cost within noise) | mailbox + spawn (JIT can't touch) |
+| fib        | 872      | 54.2     | **16.11x**     | was 19.3x (better) | pure recursion -- JIT-NATIVE (Shape-1) |
+| ring       | 55.6     | 1.49     | **37.26x**     | was 42x | spawn/scheduler + per-proc footprint |
 
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B

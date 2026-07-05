@@ -245,7 +245,7 @@ erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
   halt()."; }
 
 dream_sieve() { "$DREAM_BIN" run "$FIXTURES/sieve.beam" 'sieve:run/1' "$SIEVE_N" \
-                  | awk -F',' '{ print NF }'; }
+                  | tr -d '\n ' | awk -F',' '{ print NF }'; }
 erl_sieve()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = length(sieve:run($SIEVE_N)),
