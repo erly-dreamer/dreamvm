@@ -50,12 +50,13 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_distribution::{DistClient, DistError, DistServer, DistTlsConfig};
 use dreamvm_process::{ProcessTable, SpawnOpts};
-use dreamvm_term::Term;
+use dreamvm_term::{Pid as DreamPid, Term};
+use erly_symbols::Pid as ErlPid;
 
 mod common;
 use common::TlsCertFiles;
@@ -255,6 +256,182 @@ async fn tls_wrong_ca_peer_is_rejected() {
         0,
         "no connection may be recorded for a rejected TLS peer"
     );
+}
+
+/// A backed-up TLS peer suspends its sender via `busy_dist_port` (TRUE park),
+/// then resumes once it drains -- through the REAL accumulating producer path,
+/// now that TLS shares the plaintext enqueue / non-blocking `try_flush` seam.
+///
+/// # What this proves (the no-surprises question)
+///
+/// Before this, the TLS transport flushed each frame synchronously inside
+/// `send().await`, so a backed-up TLS peer could NOT suspend its sender the way
+/// plaintext does (`erts_dsig_send` suspends the caller + fires
+/// `monitor_busy_dist_port` on the `dep->qsize` busy up-crossing, `dist.c:3746`,
+/// and resumes below `+zdbbl / 2`, `dist.c:4718-4720`). A never-reading TLS peer
+/// would also have deadlocked the sender on a synchronous `write_all`. TLS now
+/// routes through the same accumulating producer as plaintext -- `enqueue` +
+/// non-blocking rustls `try_flush` -- so `send_term`:
+///
+/// 1. records a TRUE park on the busy up-crossing WITHOUT blocking (the residual
+///    stays queued in the rustls-backed write buffer, visible to `+zdbbl`), and
+/// 2. the serve-loop backstop reconciles below `+zdbbl / 2` and records the
+///    resume once the peer drains.
+///
+/// It also asserts the serve-loop READ step (`poll_events`) returns promptly on
+/// the stuck TLS peer -- the non-blocking pre-read flush must not wedge it (the
+/// TLS analogue of the plaintext `poll_inner` stuck-peer fix).
+///
+/// Fail-when-reverted: restore the `is_tls()` gate that kept TLS on the
+/// synchronous `send` path and no park is recorded -> the `parks.len() == 1`
+/// assertion fails. Restore a blocking rustls flush and the oversized send to
+/// the never-reading peer deadlocks -> the send-latency guard trips.
+///
+/// Real mutual-TLS handshake (rcgen certs), private in-process epmd.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_busy_dist_port_parks_then_resumes() {
+    let (_daemon, epmd_addr) = start_epmd();
+
+    let certs = TlsCertFiles::generate("busydist");
+    let tls = DistTlsConfig::mutual_auth(&certs.cert_pem, &certs.key_pem, &certs.ca_pem);
+
+    let atom_table = Arc::new(AtomTable::default());
+    let mut proc_table = ProcessTable::new(Arc::clone(&atom_table));
+
+    // Acceptor: TLS, registered with the private epmd.
+    let mut server = DistServer::with_epmd(
+        "dream_tls_busy_acc@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        false,
+        epmd_addr,
+    )
+    .expect("valid acceptor node name")
+    .with_tls(tls.clone());
+    let mut listener = server
+        .bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .await
+        .expect("TLS bind + EPMD registration must succeed");
+
+    // Initiator: TLS, same epmd + CA.
+    let client = DistClient::with_epmd(
+        "dream_tls_busy_init@127.0.0.1",
+        COOKIE,
+        Arc::clone(&atom_table),
+        epmd_addr,
+    )
+    .expect("valid initiator node name")
+    .with_tls(tls);
+
+    let dialer = tokio::spawn(async move {
+        let peer = client
+            .connect_peer("dream_tls_busy_acc@127.0.0.1")
+            .await
+            .expect("TLS initiator handshake must complete");
+        (client, peer)
+    });
+
+    let node_key = server
+        .accept_one(&mut listener)
+        .await
+        .expect("TLS acceptor handshake must complete");
+    assert_eq!(node_key, "dream_tls_busy_init@127.0.0.1");
+
+    let (_client, mut peer) = dialer.await.expect("dialer task must not panic");
+    assert!(
+        peer.conn.is_tls(),
+        "the initiator's established connection must be TLS-protected"
+    );
+
+    let sender = DreamPid::new(ErlPid::new(
+        "dream_tls_busy_init@127.0.0.1".parse().unwrap(),
+        22,
+        0,
+        0,
+    ));
+    let target = ErlPid::new("dream_tls_busy_acc@127.0.0.1".parse().unwrap(), 200, 0, 0);
+    // Default 1 MiB +zdbbl; a 4 MiB payload -> a > 4 MiB wire frame, far above
+    // the limit AND any plausible loopback socket buffer, so the residual STAYS
+    // queued past the inline `try_flush` and the sender parks.
+    let big = Term::binary(vec![0xC3u8; 4 * 1024 * 1024]);
+
+    // The acceptor is NOT polled yet -> it never reads. The old synchronous TLS
+    // send (`write_all`) would DEADLOCK on the full socket; the accumulating
+    // rustls path returns immediately having recorded the park.
+    let send_start = Instant::now();
+    peer.send_term(&target, &big, Some(&sender), None, &atom_table, None)
+        .await
+        .expect("oversized TLS send to a stalled peer must not error OR block");
+    let send_elapsed = send_start.elapsed();
+    assert!(
+        send_elapsed < Duration::from_secs(5),
+        "the accumulating TLS send must not block on a non-reading peer; took {send_elapsed:?}"
+    );
+
+    // SUSPEND: the busy up-crossing recorded exactly one TRUE park for the sender.
+    let parks = peer.take_busy_dist_parks();
+    assert_eq!(
+        parks.len(),
+        1,
+        "an oversized TLS frame that stays queued past +zdbbl must record exactly one park; \
+         got {parks:?}"
+    );
+    assert_eq!(
+        parks[0].0, sender,
+        "the park must name the sending process as SusPid"
+    );
+
+    // The residual is genuinely queued in the rustls-backed write buffer (visible
+    // to +zdbbl), not silently buffered inside rustls.
+    assert!(
+        peer.conn.pending_write_bytes() > 0,
+        "a stalled TLS peer must hold a residual outbound queue for +zdbbl to see"
+    );
+
+    // Serve-loop READ step must NOT wedge on the stuck peer: `poll_events`
+    // (the concurrent multi-peer read the node drives) returns promptly despite
+    // the saturated, undrained write buffer.
+    let poll_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        peer.poll_events(Duration::from_millis(50)),
+    )
+    .await;
+    assert!(
+        poll_res.is_ok(),
+        "poll_events on a stuck TLS peer must return promptly -- the non-blocking pre-read flush \
+         must not wedge the shared serve loop"
+    );
+
+    // RESUME: the acceptor now reads (draining the initiator's socket); the
+    // serve-loop backstop reconciles the watermark below +zdbbl/2 and records the
+    // resume. Bound by wall time -- draining 4 MiB over loopback is many rounds.
+    let mut resumed = false;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        // Bound the acceptor read: the initiator's remaining backlog is only
+        // pushed by `backstop_flush` BELOW, so an unbounded `poll_all` would
+        // block waiting for bytes that cannot arrive until it returns. A short
+        // read window interleaves reading (drains the socket) with pushing
+        // (refills it). `poll_all` is cancel-safe -- cancelling only interrupts a
+        // pending read, no bytes are lost -- and the routed SEND targets a
+        // nonexistent pid, so dropping it on cancel is irrelevant here.
+        let _ = tokio::time::timeout(Duration::from_millis(100), server.poll_all(&mut proc_table))
+            .await;
+        peer.backstop_flush()
+            .expect("backstop_flush must not error");
+        if !peer.take_busy_dist_resumes().is_empty() {
+            resumed = true;
+            break;
+        }
+    }
+    assert!(
+        resumed,
+        "once the acceptor drains the TLS peer below +zdbbl/2 the backstop must record a resume \
+         (final pending={} bytes)",
+        peer.conn.pending_write_bytes()
+    );
+
+    let _ = peer.conn.close().await;
 }
 
 // ---------------------------------------------------------------------------

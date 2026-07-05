@@ -79,39 +79,38 @@ impl DistTransport {
     }
 
     /// ENCODE + QUEUE an outbound frame WITHOUT flushing (the accumulating
-    /// producer seam). Plaintext only -- the caller gates on [`Self::is_tls`]
-    /// because the TLS transport keeps the synchronous [`Self::send`] path (a
-    /// non-blocking rustls flush is a separate follow-up).
+    /// producer seam). Both transports participate: the plaintext arm queues into
+    /// erly's write buffer; the TLS arm queues into the rustls-backed write buffer
+    /// (drained by the non-blocking `try_flush` that drives rustls' encrypt path
+    /// with WouldBlock tolerated -- the TLS counterpart of the plaintext
+    /// non-blocking flush).
     pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistError> {
         match self {
             DistTransport::Plain(c) => c.enqueue(msg).map_err(DistError::from),
-            // Gated out at every call site by `is_tls()`; a Tls arm here would be
-            // an accumulating-path invariant violation.
-            DistTransport::Tls(_) => {
-                unreachable!("accumulating enqueue is plaintext-only; guard on is_tls()")
-            }
+            DistTransport::Tls(c) => c.enqueue(msg).map_err(DistError::from),
         }
     }
 
     /// NON-BLOCKING partial flush of the queued write buffer: push as many bytes
     /// as the socket accepts right now, returning the number flushed (`0` if not
-    /// writable). Plaintext only -- see [`Self::enqueue`].
+    /// writable). Both transports; the TLS arm drives rustls' encrypt-then-write
+    /// pipeline with a no-op waker and leaves the residual queued on WouldBlock.
     pub fn try_flush(&mut self) -> Result<usize, DistError> {
         match self {
             DistTransport::Plain(c) => c.try_flush().map_err(DistError::from),
-            DistTransport::Tls(_) => {
-                unreachable!("accumulating try_flush is plaintext-only; guard on is_tls()")
-            }
+            DistTransport::Tls(c) => c.try_flush().map_err(DistError::from),
         }
     }
 
     /// Bytes currently queued in the transport's write buffer (the accumulating
-    /// producer's live back-pressure signal). `0` for TLS, which never
-    /// accumulates (it flushes synchronously in [`Self::send`]).
+    /// producer's live back-pressure signal). For TLS this counts plaintext still
+    /// awaiting rustls, not TLS records rustls has already buffered internally --
+    /// the non-blocking flush feeds rustls only while its send buffer has drained,
+    /// so a stalled peer's backlog stays visible here (what `+zdbbl` needs).
     pub fn pending_write_bytes(&self) -> usize {
         match self {
             DistTransport::Plain(c) => c.pending_write_bytes(),
-            DistTransport::Tls(_) => 0,
+            DistTransport::Tls(c) => c.pending_write_bytes(),
         }
     }
 

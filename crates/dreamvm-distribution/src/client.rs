@@ -327,11 +327,12 @@ impl PeerConnection {
     ///
     /// Mints the distribution controller port (OTP `dep->cid`, reported as the
     /// `Port` element of the `busy_dist_port` monitor message) from the local
-    /// node identity + the peer creation, builds the [`DistOutQueue`], and
-    /// attaches its watermark to the transport's outbound-traffic observer so
-    /// every message frame's wire bytes drive the busy accounting.
+    /// node identity + the peer creation and builds the [`DistOutQueue`]. Both
+    /// transports drive that watermark through the accumulating producer (the
+    /// send path's `note_frame_queued` / `reconcile_flushed`), so no per-frame
+    /// traffic observer is attached here -- see the body.
     pub(crate) fn assemble(
-        mut conn: DistTransport,
+        conn: DistTransport,
         peer_creation: u32,
         local_creation: u32,
         local_node: Option<Atom>,
@@ -351,23 +352,17 @@ impl PeerConnection {
             ))
         });
         let out_queue = DistOutQueue::new(busy_limit, dist_port);
-        // The `+zdbbl` watermark has TWO drivers, one per flush model, and they
-        // must not both run on the same connection:
-        //
-        // - TLS (synchronous flush): the traffic observer's `observe_outbound`
-        //   enqueues+drains each frame's wire bytes within the send, and
-        //   `note_send` attributes the busy crossing. Attach the observer.
-        // - Plaintext (accumulating producer): `send_term`/`send_reg` drive the
-        //   watermark explicitly via `note_frame_queued` (up-crossing) and
-        //   `reconcile_flushed` (down-crossing) off the transport's real pending
-        //   bytes. The observer's `observe_outbound` would DOUBLE-drive here --
-        //   its per-frame drain clears the busy flag that the accumulating
-        //   crossing detection relies on, so a genuine crossing across sends is
-        //   missed. Leave the accounting-only observer (installed by the `From`
-        //   conversion) in place; it still feeds `statistics(io)`.
-        if conn.is_tls() {
-            conn.attach_out_queue(out_queue.shared());
-        }
+        // BOTH transports now use the accumulating producer (plaintext via erly's
+        // non-blocking `try_flush`, TLS via the rustls non-blocking flush), so
+        // neither attaches the watermark-driving traffic observer. `send_term` /
+        // `send_reg` drive the `+zdbbl` watermark explicitly via
+        // `note_frame_queued` (up-crossing) and `reconcile_flushed`
+        // (down-crossing) off the transport's real pending bytes. Attaching the
+        // observer's per-frame `observe_outbound` would DOUBLE-drive it -- its
+        // per-frame drain clears the busy flag the accumulating crossing
+        // detection relies on, so a genuine crossing across sends would be missed.
+        // The accounting-only observer installed by the `From` conversion stays
+        // in place; it still feeds `statistics(io)`.
         PeerConnection {
             conn,
             peer_creation,
@@ -428,17 +423,15 @@ impl PeerConnection {
     /// and has since started reading drains and RESUMES its parked senders on the
     /// same cycle it caught up -- without any sender having to send again.
     /// Reconciling off `pending_write_bytes` (rather than this call's `try_flush`
-    /// return alone) also absorbs any bytes erly's `poll` flushed via `write_all`
-    /// on the read path, so the watermark can never get stuck busy after the
-    /// buffer genuinely emptied.
+    /// return alone) also absorbs any bytes erly's `poll` flushed on the read
+    /// path, so the watermark can never get stuck busy after the buffer genuinely
+    /// emptied.
     ///
-    /// TLS connections never accumulate (synchronous flush), so this is a no-op
-    /// for them. A transport write error surfaces as `Err`; the caller folds it
-    /// to a peer close exactly as a failed `poll`/`send` would.
+    /// Both transports accumulate: plaintext via erly's non-blocking `try_flush`,
+    /// TLS via the rustls non-blocking flush (which drives rustls' encrypt path
+    /// with WouldBlock tolerated). A transport write error surfaces as `Err`; the
+    /// caller folds it to a peer close exactly as a failed `poll`/`send` would.
     pub fn backstop_flush(&mut self) -> Result<(), DistError> {
-        if self.conn.is_tls() {
-            return Ok(());
-        }
         self.conn.try_flush()?;
         self.out_queue
             .reconcile_flushed(self.conn.pending_write_bytes() as u64);
@@ -1370,37 +1363,32 @@ impl PeerConnection {
     /// Emit an outbound message frame, applying the `+zdbbl` back-pressure model
     /// appropriate to the transport's flush strategy.
     ///
-    /// - **Plaintext (accumulating producer):** `enqueue` the frame WITHOUT
-    ///   flushing, feed its wire size (the pending-bytes delta) into the
-    ///   watermark via `note_frame_queued` -- which records a TRUE park + a
-    ///   monitor crossing on the busy up-crossing -- then do a single NON-BLOCKING
-    ///   `try_flush` and reconcile the counter to the real pending bytes. A fast
-    ///   peer drains the frame in that one `try_flush`, so the queue never
-    ///   accumulates and the sender never parks (zero added latency). A slow peer
-    ///   leaves bytes queued; the queue STAYS busy across sends and the sender is
-    ///   suspended off the run queue until the serve-loop backstop drains it.
-    ///   OTP: `erts_dsig_send` buffers on `dep->qsize`, suspends the caller +
-    ///   fires `monitor_busy_dist_port` on the busy up-crossing (`dist.c:3746`),
-    ///   resumes on the drain below `+zdbbl / 2` (`dist.c:4718-4720`).
+    /// Both transports use the **accumulating producer**: `enqueue` the frame
+    /// WITHOUT flushing, feed its wire size (the pending-bytes delta) into the
+    /// watermark via `note_frame_queued` -- which records a TRUE park + a monitor
+    /// crossing on the busy up-crossing -- then do a single NON-BLOCKING
+    /// `try_flush` and reconcile the counter to the real pending bytes. A fast
+    /// peer drains the frame in that one `try_flush`, so the queue never
+    /// accumulates and the sender never parks (zero added latency). A slow peer
+    /// leaves bytes queued; the queue STAYS busy across sends and the sender is
+    /// suspended off the run queue until the serve-loop backstop drains it.
     ///
-    /// - **TLS (synchronous flush):** unchanged -- `send` flushes the frame
-    ///   within the `.await` (the observer feeds the watermark) and `note_send`
-    ///   attributes a monitor-only crossing. A non-blocking rustls flush is a
-    ///   separate follow-up, so the accumulating park path is plaintext-gated.
+    /// Plaintext drains via erly's non-blocking `try_flush` over raw TCP; TLS via
+    /// the rustls non-blocking flush (drives rustls' encrypt-then-write pipeline
+    /// with a no-op waker, WouldBlock tolerated, residual left queued). The TLS
+    /// arm previously flushed synchronously inside `send().await` and could not
+    /// suspend a backed-up sender; it now backpressures identically to plaintext.
+    ///
+    /// OTP: `erts_dsig_send` buffers on `dep->qsize`, suspends the caller + fires
+    /// `monitor_busy_dist_port` on the busy up-crossing (`dist.c:3746`), resumes
+    /// on the drain below `+zdbbl / 2` (`dist.c:4718-4720`).
     async fn dispatch_with_backpressure(
         &mut self,
         dist_msg: DistMessage,
         from: Option<&DreamPid>,
     ) -> Result<(), DistError> {
-        if self.conn.is_tls() {
-            let edges_before = self.out_queue.busy_edges();
-            self.conn.send(dist_msg).await?;
-            self.out_queue.note_send(from, edges_before);
-            return Ok(());
-        }
-
-        // Accumulating producer (plaintext). The pending-bytes delta is exactly
-        // this frame's wire size -- `enqueue` appends it and does not flush.
+        // Accumulating producer. The pending-bytes delta is exactly this frame's
+        // wire size -- `enqueue` appends it and does not flush.
         let pending_before = self.conn.pending_write_bytes();
         self.conn.enqueue(dist_msg)?;
         let queued_len = self
