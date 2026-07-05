@@ -744,7 +744,14 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .env("RUST_LOG", "off")
         // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
         .env("DREAM_SCHEDULERS", "1");
-    let dream_mem_out = run_capped(dream_mem_cmd, Duration::from_secs(30));
+    // DREAM's etop:start/{1,2} currently BLOCKS (a runtime divergence from
+    // OTP, which returns after spawning the periodic-output process); the
+    // escript never reaches timer:sleep/halt and the cap is what stops it.
+    // The output the test asserts on is produced within the first ~2 s
+    // (etop's interval is 1 s); 8 s is ample even under parallel-suite CPU
+    // contention, and keeps the three invocations (OTP 10 s + DREAM 8 s +
+    // DREAM 8 s = 26 s) inside nextest's 60 s slow-timeout cap.
+    let dream_mem_out = run_capped(dream_mem_cmd, Duration::from_secs(8));
     check_output("DREAM sort=memory", &dream_mem_out);
     let _ = std::fs::remove_file(&mem_script);
 
@@ -766,7 +773,7 @@ fn dream_etop_text_columns_and_sort_match_otp() {
         .env("RUST_LOG", "off")
         // K-A chunk 6: pin to one scheduler (count-sensitive etop probe).
         .env("DREAM_SCHEDULERS", "1");
-    let dream_reds_out = run_capped(dream_reds_cmd, Duration::from_secs(30));
+    let dream_reds_out = run_capped(dream_reds_cmd, Duration::from_secs(8));
     check_output("DREAM sort=reductions", &dream_reds_out);
     let _ = std::fs::remove_file(&reds_script);
 }
