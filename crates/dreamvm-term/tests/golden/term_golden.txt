@@ -98,15 +98,15 @@ hash=0839c907b4f1fd0e
 [entry ref_one_id]
 debug=Ref(Ref(Ref { node: Atom { inner: "nonode@nohost" }, creation: 0, ids: [1] }))
 display=#Ref<0.1>
-hash=8c36a194341f3377
+hash=6449a7d714a7dc67
 [entry ref_three_ids]
 debug=Ref(Ref(Ref { node: Atom { inner: "nonode@nohost" }, creation: 0, ids: [10, 20, 30] }))
 display=#Ref<0.30.20.10>
-hash=5ab291126a695a04
+hash=84a7cb215dbacef4
 [entry ref_trailing_zero]
 debug=Ref(Ref(Ref { node: Atom { inner: "nonode@nohost" }, creation: 0, ids: [5, 0] }))
 display=#Ref<0.0.5>
-hash=0c4bf172db484133
+hash=e45ef7b5bbd0ea23
 [entry port_local]
 debug=Port(Port(Port { node: Atom { inner: "nonode@nohost" }, id: 1234, creation: 0 }))
 display=#Port<0.1234>

@@ -47,10 +47,11 @@
 //! words); its `copy_into` deep clone (`tagged::deep_copy_word ->
 //! Boxed::Ref(r.clone())`) is a faithful value clone -- no re-mint, no
 //! re-encode. `=:=` on references routes through `Term::cmp -> compare_refs`,
-//! which compares node atom then id words and is creation-INSENSITIVE for local
-//! refs (OTP `utils.c` `CMP_NODES` fires only when node objects differ), so even
-//! a hypothetical re-stamped creation could not break the match. This test is
-//! the executable proof of that end to end.
+//! which compares node sysname, then creation, then id words (matching OTP
+//! `utils.c` `CMP_NODES`). Local refs are all creation 0 (mint +
+//! collect-boundary internalization), so the creation tier is a no-op among
+//! them and even a hypothetical re-stamped creation could not break the match
+//! here. This test is the executable proof of that end to end.
 //!
 //! # OTP 29.0.1 oracle (verified live, `erlc` + `mise exec -- erl`)
 //!

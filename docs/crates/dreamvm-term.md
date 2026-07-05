@@ -1031,6 +1031,36 @@ layer-5 dreamvm-resources). Key decisions:
   comparison (via `AtomIndex::index()`). Tests in `atom_index.rs` and `term.rs`
   lock in both semantics. OTP source: `erl_utils.h:193`, `utils.c:1737`, `utils.c:1536`.
 
+- **Ref `creation` dropped from `compare_refs` / `=:=`. RESOLVED.**
+  `compare_refs` compared node sysname + id words but not `creation`. OTP's
+  `CMP_NODES` (`utils.c:1714-1723`) compares node `ErlNode*` *entries* keyed by
+  `(sysname, creation)`: for the same sysname it falls through to
+  `RETURN_NEQ((AN)->creation < (BN)->creation ? -1 : 1)`, so two refs naming the
+  same node NAME from different incarnations (a restart/reconnect bumps
+  creation) are NOT equal and order by creation. Verified live against OTP
+  29.0.1: two hand-crafted `NEWER_REFERENCE_EXT` refs with identical node atom +
+  id words but creation 1 vs 2 give `R1 =:= R2 -> false`, `R1 < R2` (they print
+  identically as `#Ref<15558.7>`). Single-node this was harmless (local refs are
+  creation 0), but cross-node it was a latent ref-identity collision across a
+  peer restart. FIX: `compare_refs` (and the `Ref` `Hash`) now compare `creation`
+  as the second tier (after sysname, before id words), matching `CMP_NODES`.
+  Safe for this-node refs because they are canonicalized to creation 0 before
+  term comparison -- all local refs mint creation 0, and an inbound this-node
+  ref that round-tripped through a peer has its stamped live creation stripped
+  back to 0 at the distribution collect boundary (`dreamvm-distribution`
+  `normalize_inbound_ref` + `is_this_node_roundtrip`), the analogue of OTP's
+  `dec_is_this_node` decode-time internalization; a foreign node's creation is
+  deliberately preserved there as real identity. Lock tests in `term.rs`
+  (`ref_ordering_*` + the creation cases). OTP source: `utils.c:1714-1723`,
+  `utils.c:2262-2287`, `external.c` `dec_is_this_node`.
+
+  *Follow-on (separate lane, NOT bundled):* `compare_pids` / `compare_ports`
+  drop `creation` the same way (their `pid_eq_creation_ignored` /
+  `port_eq_creation_ignored` tests lock in the drop). The identical
+  foreign-incarnation divergence applies; distinguishing pid/port incarnations
+  has a much wider blast radius (process registry, links, monitors, every send
+  target) and warrants its own lane with full cross-node acceptance validation.
+
 - **`Term::atom(Atom)` index-0 collision. RESOLVED (v0.6 Chain T).**
   `Term::atom()` now packs `index=0, generation=UNTABLED_GEN` (0xFFFF).
   `dreamvm-types::classify` checks `a.generation() == UNTABLED_GEN` and

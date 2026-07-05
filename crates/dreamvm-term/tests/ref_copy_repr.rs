@@ -128,14 +128,19 @@ fn distinct_refs_are_not_equal() {
     );
 }
 
-/// Reference `=:=` is creation-INSENSITIVE for local (same-node) references,
-/// matching OTP's `utils.c` `CMP_NODES` (creation enters comparison only when
-/// node objects differ). This is the property that makes the hypothesised
-/// failure mode -- a migration/copy that re-stamps the creation word -- HARMLESS:
-/// even if a copy changed the creation, the match would still hold. Documented
-/// here so the robustness is not merely incidental.
+/// Reference `=:=` DISTINGUISHES `creation`, matching OTP's `utils.c`
+/// `CMP_NODES`. `CMP_NODES` compares node `ErlNode*` *entries* keyed by
+/// `(sysname, creation)`: two refs naming the same node NAME but from different
+/// incarnations point to different entries and compare NOT equal, ordered by
+/// creation (verified live against OTP 29.0.1). The copy path stays robust not
+/// because comparison ignores creation, but because `copy_into` is a FAITHFUL
+/// clone (creation preserved, never re-stamped) and every reachable this-node
+/// ref carries creation 0 (mint + dist collect-boundary internalization) -- so
+/// the reply tag and the parked pattern always share the same creation. A copy
+/// that DID re-stamp creation would now break the match, which is exactly why
+/// the faithful-clone guarantee (proved by the tests above) matters.
 #[test]
-fn local_ref_equality_ignores_creation() {
+fn same_node_refs_with_different_creation_are_distinct() {
     let node = erly_symbols::Atom::from_utf8(b"nonode@nohost").expect("valid node atom");
     let ids = [7u32, 3, 0];
     let creation_zero = Term::reference(Ref::new(
@@ -145,14 +150,14 @@ fn local_ref_equality_ignores_creation() {
         erly_symbols::Ref::new(node, 7, &ids).expect("valid ref"),
     ));
 
-    assert_eq!(
+    assert_ne!(
         creation_zero, creation_seven,
-        "two same-node references with identical id words must `=:=` regardless \
-         of creation (OTP CMP_NODES fires only when node objects differ)"
+        "two same-name references from different incarnations (different \
+         creation) must NOT `=:=` (OTP CMP_NODES compares creation)"
     );
     assert_eq!(
         creation_zero.cmp(&creation_seven),
-        Ordering::Equal,
-        "creation must not enter local-reference ordering"
+        Ordering::Less,
+        "creation enters reference ordering: lower creation sorts first"
     );
 }

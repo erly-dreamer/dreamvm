@@ -3868,11 +3868,13 @@ impl Hash for Term {
     ///   index + old_uniq + env; external funs hash module + function + arity.
     ///   OTP citation: `utils.c` lines 1257-1278.
     ///
-    /// - `Ref`: hashed on node atom + significant id words (trailing zeros
-    ///   stripped), matching `compare_refs` which defines `Eq` for refs.
-    ///   OTP citation: `utils.c` lines 2262-2287.
-    ///   `creation` is NOT hashed: it does not participate in `compare_refs`
-    ///   (creation enters only through `CMP_NODES` when node objects differ).
+    /// - `Ref`: hashed on node atom + `creation` + significant id words
+    ///   (trailing zeros stripped), matching `compare_refs` which defines `Eq`
+    ///   for refs. OTP citation: `utils.c` lines 2262-2287 (`ref_common`) +
+    ///   1714-1723 (`CMP_NODES`, which folds `creation` into node identity).
+    ///   Hashing `creation` keeps the "hash exactly the equality-defining
+    ///   fields" invariant; it is a no-op for this-node refs (all creation 0)
+    ///   and separates foreign different-incarnation refs (now `!=` under Eq).
     ///
     /// - `Port`: hashed on node atom + id (not creation), matching
     ///   `compare_ports`. OTP citation: `utils.c` lines 2229-2234.
@@ -3936,13 +3938,15 @@ impl Hash for Term {
                     }
                 }
             }
-            // Ref: hash only the fields that define equality: node atom and
-            // the significant id words (trailing zeros stripped), matching
-            // compare_refs. creation is NOT hashed.
+            // Ref: hash the fields that define equality: node atom, creation,
+            // and the significant id words (trailing zeros stripped), matching
+            // compare_refs. creation is a no-op for this-node refs (all 0) and
+            // distinguishes foreign different-incarnation refs.
             ReprView::Ref(r) => {
                 3u8.hash(state);
                 let ir = r.inner();
                 ir.node().hash(state);
+                ir.creation().hash(state);
                 let ids = ir.ids();
                 // Strip trailing zeros for hash consistency with compare_refs.
                 let sig_len = ids.iter().rposition(|&w| w != 0).map_or(0, |p| p + 1);
@@ -4258,38 +4262,78 @@ fn compare_float_terms(a: f64, b: f64) -> Ordering {
     }
 }
 
-/// Ref comparison: node atom first, then id words from high index to low index.
+/// Ref comparison: node sysname, then creation, then id words high-to-low.
 ///
 /// OTP source: `erts/emulator/beam/utils.c` lines 2262-2287 (`ref_common` label).
 ///
 /// The algorithm (from OTP):
-/// 1. Compare node atoms via `CMP_NODES` (node sysname, then creation if nodes
-///    are different objects).
+///
+/// 1. `CMP_NODES(anode, bnode)` (lines 1714-1723): the node operands are
+///    `ErlNode*` *entries* keyed by `(sysname, creation)`. When the entries
+///    differ it compares sysname first, then -- for the same sysname -- the
+///    `creation`:
+///
+/// ```c
+/// if ((AN)->sysname != (BN)->sysname)
+///     RETURN_NEQ(erts_cmp_atoms((AN)->sysname, (BN)->sysname));
+/// RETURN_NEQ(((AN)->creation < (BN)->creation) ? -1 : 1);
+/// ```
+///
+///    So two refs that name the SAME node but come from different incarnations
+///    (different creation) are NOT equal, and order by creation. Verified live
+///    against OTP 29.0.1: two `NEWER_REFERENCE_EXT` refs with identical node
+///    atom + id words but creation 1 vs 2 give `R1 =:= R2 -> false`, `R1 < R2`
+///    (they even print identically as `#Ref<...>`).
 /// 2. Length-normalize: strip trailing zero words from the longer ref until
 ///    lengths match (a ref with trailing zeros compares equal to a shorter ref
 ///    with the same non-zero prefix).
-/// 3. Compare words from highest index down to 0 (high-to-low).
+/// 3. Compare words from highest index down to 0 (high-to-low), lines 2284-2286:
 ///
-/// Specifically lines 2284-2286:
-///   `for (i = (Sint) alen - 1; i >= 0; i--)`
-///   `  if (anum[i] != bnum[i])`
-///   `    RETURN_NEQ(anum[i] < bnum[i] ? -1 : 1);`
+/// ```c
+/// for (i = (Sint) alen - 1; i >= 0; i--)
+///   if (anum[i] != bnum[i])
+///     RETURN_NEQ(anum[i] < bnum[i] ? -1 : 1);
+/// ```
 ///
-/// Note: `compare_refs` does NOT compare `creation` as an independent field.
-/// Creation enters only through `CMP_NODES` (lines 1714-1723) when the node
-/// atom objects differ. For v0.1 (no distribution), all refs share one node
-/// so the node comparison is a no-op.
+/// # Why comparing `creation` is correct AND safe for this-node refs
+///
+/// `creation` is compared as a full tier (after sysname, before ids), matching
+/// `CMP_NODES`. This distinguishes foreign refs from different incarnations of
+/// the same node NAME -- the latent cross-node ref-identity collision a node
+/// restart/reconnect (which bumps creation) would otherwise cause.
+///
+/// It does NOT perturb this-node ref equality because every this-node ref is
+/// canonicalized to `creation = 0` before it reaches term comparison: DREAM
+/// mints all local refs (`make_ref/0`, monitors, timers, socket/alias refs)
+/// with creation 0, and an inbound this-node ref that round-tripped through a
+/// peer has its stamped live creation stripped back to 0 at the distribution
+/// collect boundary (`dreamvm-distribution` `normalize_inbound_ref` +
+/// `is_this_node_roundtrip` payload walk), the DREAM analogue of OTP's
+/// `dec_is_this_node` / `make_internal_ref` decode-time internalization
+/// (`external.c`). A FOREIGN node's creation is deliberately preserved there --
+/// it is real identity -- so it survives to be compared here. Two this-node
+/// refs therefore always share creation 0 and the creation tier is a no-op
+/// among them; only genuinely foreign, different-incarnation refs differ.
+///
+/// (The identical `creation`-dropping shape still exists in `compare_pids` /
+/// `compare_ports`; distinguishing pid/port incarnations is a separate,
+/// higher-blast-radius change and is intentionally NOT bundled here.)
 fn compare_refs(a: &Ref, b: &Ref) -> Ordering {
     let ia = a.inner();
     let ib = b.inner();
-    // Step 1: node atom (and creation via CMP_NODES if node objects differ).
+    // Step 1a: node sysname (CMP_NODES's first discriminator).
     let node_cmp = ia.node().cmp(ib.node());
     if node_cmp != Ordering::Equal {
         return node_cmp;
     }
-    // For v0.1 (no distribution) all refs share one logical node; creation
-    // is not compared independently -- CMP_NODES only fires when node objects
-    // differ (utils.c line 1717: `if ((AN) != (BN))`).
+    // Step 1b: creation -- CMP_NODES's second discriminator, comparing node
+    // ENTRIES bound to `(sysname, creation)`. This-node refs are all creation 0
+    // (mint + collect-boundary internalization); foreign incarnations differ
+    // here and OTP orders them by creation before ever reaching the id words.
+    let creation_cmp = ia.creation().cmp(&ib.creation());
+    if creation_cmp != Ordering::Equal {
+        return creation_cmp;
+    }
 
     // Steps 2-3: trailing-zero stripping then high-to-low word comparison.
     let a_ids = ia.ids();
@@ -5070,6 +5114,116 @@ mod tests {
     fn ref_reflexive() {
         let r = make_ref("nonode@nohost", 0, &[1, 2, 3]);
         assert_eq!(r.cmp(&r.clone()), Ordering::Equal);
+    }
+
+    // ------------------------------------------------------------------
+    // Ref creation participates in comparison (matches OTP CMP_NODES).
+    //
+    // OTP source: erts/emulator/beam/utils.c CMP_NODES (1714-1723) compares
+    // node ErlNode* entries keyed by (sysname, creation); for the same sysname
+    // it returns the creation comparison. ref_common (2262-2287) runs CMP_NODES
+    // before the id-word loop, so creation dominates the id words.
+    //
+    // Differential oracle (OTP 29.0.1, hand-crafted NEWER_REFERENCE_EXT refs
+    // decoded via binary_to_term):
+    //   node "a@b", creation 1, id 7  =:=  node "a@b", creation 2, id 7  -> false
+    //   (< -> true; both print identically as #Ref<15558.7>)
+    //   node "a@b", creation 2, id 5   >   node "a@b", creation 1, id 9  -> true
+    //     (creation dominates the id words)
+    //   node "a@b", creation 9         <   node "z@b", creation 1        -> true
+    //     (node sysname dominates creation)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn ref_creation_distinguishes_same_name_different_incarnation() {
+        // The reachable cross-node footgun: two foreign refs naming the SAME
+        // node from different incarnations (creation bumped by a restart) with
+        // otherwise-identical id words. OTP treats them as distinct; DREAM must
+        // too, or a stale-incarnation ref collides with a fresh one.
+        let r1 = make_ref("a@b", 1, &[7]);
+        let r2 = make_ref("a@b", 2, &[7]);
+        assert_ne!(r1, r2, "refs differing only in creation must not be =:= ");
+        assert_eq!(
+            r1.cmp(&r2),
+            Ordering::Less,
+            "lower creation orders first (OTP: R1 < R2)"
+        );
+    }
+
+    #[test]
+    fn ref_creation_dominates_id_words() {
+        // Creation is compared before the id words (CMP_NODES precedes the id
+        // loop in ref_common), so a higher creation outranks a higher id word.
+        let higher_creation_lower_id = make_ref("a@b", 2, &[5]);
+        let lower_creation_higher_id = make_ref("a@b", 1, &[9]);
+        assert_eq!(
+            higher_creation_lower_id.cmp(&lower_creation_higher_id),
+            Ordering::Greater,
+            "creation dominates the id words (OTP oracle)"
+        );
+    }
+
+    #[test]
+    fn ref_node_name_dominates_creation() {
+        // Node sysname is CMP_NODES's first discriminator, before creation.
+        let a_high_creation = make_ref("a@b", 9, &[1]);
+        let z_low_creation = make_ref("z@b", 1, &[1]);
+        assert_eq!(
+            a_high_creation.cmp(&z_low_creation),
+            Ordering::Less,
+            "node sysname (a < z) dominates creation (OTP oracle)"
+        );
+    }
+
+    #[test]
+    fn ref_same_creation_stays_equal() {
+        // Same node, same creation, same significant ids: equal. Guards against
+        // the creation tier accidentally breaking genuinely-equal foreign refs.
+        let r1 = make_ref("a@b", 4, &[1, 2, 3]);
+        let r2 = make_ref("a@b", 4, &[1, 2, 3]);
+        assert_eq!(r1, r2, "identical foreign refs stay =:= ");
+        assert_eq!(r1.cmp(&r2), Ordering::Equal);
+    }
+
+    #[test]
+    fn local_refs_are_creation_zero_so_the_creation_tier_is_a_noop() {
+        // This-node refs are canonicalized to creation 0 (mint + dist
+        // collect-boundary internalization), so among them the new creation
+        // tier never fires and same-node equality/ordering is unchanged. A
+        // creation-0 ref and a creation-N ref that DO NOT share a node identity
+        // in OTP terms would differ -- but no reachable this-node ref carries a
+        // non-zero creation at term-comparison time, so this pins the invariant
+        // the fix relies on: local refs compare exactly as they did before.
+        let a = make_ref("nonode@nohost", 0, &[1, 2, 3]);
+        let b = make_ref("nonode@nohost", 0, &[1, 2, 4]);
+        assert!(a < b, "local ref ordering unchanged (id words decide)");
+        let c = make_ref("nonode@nohost", 0, &[1, 2, 3]);
+        assert_eq!(a, c, "identical local refs stay =:= ");
+    }
+
+    #[test]
+    fn ref_creation_hash_consistent_with_eq() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        fn term_hash(t: &Term) -> u64 {
+            let mut h = DefaultHasher::new();
+            t.hash(&mut h);
+            h.finish()
+        }
+        // Equal refs (same creation) must hash equal (Hash/Eq contract).
+        let r1 = make_ref("a@b", 4, &[1, 2, 3]);
+        let r2 = make_ref("a@b", 4, &[1, 2, 3]);
+        assert_eq!(r1, r2);
+        assert_eq!(term_hash(&r1), term_hash(&r2), "equal refs must hash equal");
+        // Creation-differing refs are now unequal; hashing creation separates
+        // them (not required by the contract, but keeps hash quality).
+        let r3 = make_ref("a@b", 5, &[1, 2, 3]);
+        assert_ne!(r1, r3);
+        assert_ne!(
+            term_hash(&r1),
+            term_hash(&r3),
+            "creation participates in the ref hash"
+        );
     }
 
     // ------------------------------------------------------------------
