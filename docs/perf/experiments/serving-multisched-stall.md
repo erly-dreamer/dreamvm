@@ -59,6 +59,20 @@
   perf-lever state is serving-steal-OFF; the flip needs a real multi-thread
   stress-repro rig or acceptance as research-grade. Flip stays BLOCKED. See
   "## HOP 7".**
+- **UPDATE (2026-07-05, HOP 8): the REAL multi-thread stress-repro rig HOP 7 asked
+  for is BUILT (`crates/dreamvm-sched/tests/serving_realthread_stress.rs` +
+  `dreamvm_resources::fault_inject`) and the migration/reply/wake seam is ROBUST: 3
+  real schedulers on 3 real OS threads driving the production steal + producer-wake
+  handoff, with fault injection at every suspect seam, over **320,000 real
+  cross-thread migrations -> 0 orphans**. A negative control that swallows the
+  migration wakeup orphans **300/300 & 500/500** with the exact bug signature
+  (reply in mailbox, receiver parked, never woken), so the rig has TEETH and the
+  null is not vacuous. Eight hops -- five strand slices, loom G+H, and now real
+  threads + fault injection -- none reproduce it. The residual is NOT in the
+  `-process`/`-sched`/`-resources` machinery; the one remaining non-crate candidate
+  is the interp NESTED selective-receive `save_ptr` path (out of this rig's scope).
+  Flip stays BLOCKED; recommendation firmed: ship serving-steal-off, re-file
+  core-scale as bounded research. See "## HOP 8".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -1350,6 +1364,115 @@ rig's statistical 1/36k) could surface. Recommendation to escalate: either build
 stress rig or accept serving-steal-off as the shipped posture and re-file serving
 core-scale as a bounded research item -- do NOT flip on an unreproduced race, and do
 NOT re-chase the status/wakeup TOCTOU (loom-proven robust here).
+
+## HOP 8 (2026-07-05): the REAL-THREAD fault-injection rig -- the migration/reply/wake seam is ROBUST under 320k real migrations. Flip stays BLOCKED (research-limit finding hardened, now with a committed repro harness)
+
+HOP 7 recommended exactly one of two next moves: build a REAL multi-thread
+stress-repro rig, or accept steal-off and re-file serving core-scale as bounded
+research. This hop built the rig -- the tool the seven prior hops did NOT try (they
+used single-thread strand models and `loom`, an exhaustive model of a SIMPLIFIED
+thread/memory model; HOP 7's own lesson was that the model abstracts away the real
+timing). The rig reproduces the orphan on demand under a negative control but finds
+ZERO orphans in the real code across 320,000 real cross-thread migrations with
+fault injection at every suspect seam. That is a STRONGER research-limit finding
+than the models gave, and it ships with the harness for any future attempt.
+
+### What was built (`crates/dreamvm-sched/tests/serving_realthread_stress.rs`)
+
+Three REAL `Scheduler`s on three REAL OS threads, wired exactly as production
+(`SchedulerSet::build_with_home_of` installs the cross-scheduler outbox + the
+ADR-0022 inbox directory + the migration-stable producers + the steal state + the
+wakers). Per iteration it drives the exact live shape with each actor on its own
+thread so they genuinely race:
+
+- the victim (sched 0) spawns a fresh CONSUMING receiver `A` parked in a `receive`
+  (the gen-call caller awaiting its reply, published into the directory);
+- the thief (sched 1) issues the REAL steal (`route_migration_to` enqueues a
+  `MigrateRequest` -> the victim's `grant_migration` packs `A` + publishes the
+  override + routes the `Migrate` handoff -> the thief's `install_migration` seats
+  it) -- the whole production handoff, executed across the X and Y threads;
+- the replier (sched 2) sends the reply via the REAL producer path
+  (`try_route_cross_sched` -> `deliver_cross_sched_via_producer`: stage into `A`'s
+  migration-stable producer + post the payload-free `Wake` to `A`'s resolved home);
+
+all three fired concurrently so the reply/wake races the handoff. Then it drives
+every scheduler to GLOBAL QUIESCENCE and checks the orphan directly and
+timing-free: at true quiescence a correctly-delivered reply must have woken `A`, so
+`A` ran its `receive`, consumed the reply, and EXITED. `A` still resident + parked
+(`Waiting`) with the reply stranded in its mailbox == a lost wakeup == the orphan
+(no 27ms threshold, no flake -- absence/presence is the oracle).
+
+### Fault injection widens the 1/36k window (`dreamvm_resources::fault_inject`)
+
+A new test-only module (behind the off-by-default `fault-inject` cargo feature on
+`dreamvm-resources`, propagated to `-process`/`-sched`; every call site is
+`#[cfg(feature = "fault-inject")]` so the DEFAULT release compiles the hooks out
+ENTIRELY -- not even a relaxed atomic load: `nm` shows 0 `fault_inject` code symbols
+in the default `dreamvm-sched`/`-process` rlibs, the shipped scheduler hot path is
+hook-free) stalls -- never reorders -- the calling thread at the exact seams the
+prior hops flagged: `AfterStageBeforeWake` (stage-vs-wake, HOP 6's
+stale-home window), `MigrationTransit` (packed-off-V-not-yet-on-T, HOP 5's transit),
+`AfterStatusFlipBeforeWake` (the `Waiting->Runnable`-flip-vs-`pool.wake` TOCTOU,
+HOP 7), and `BeforeWakeIngest`. The sweep arms each point, and three cross-seam
+combinations, at high intensity. A correct implementation must be robust to
+arbitrary delays here; a delay that produced an orphan would reveal a real ordering
+bug.
+
+### The result: 320,000 real migrations, ZERO orphans
+
+`[baseline] / [stage-before-wake] / [migration-transit] / [status-flip-before-wake]
+/ [before-wake-ingest] / [transit+stage] / [transit+statusflip] / [stage+statusflip]`
+= 8 configs x 40,000 iterations, **40,000/40,000 migrations, 0 orphans on every
+one** (plus the committed default sweep 8 x 800 and multiple intensity settings).
+The real code wakes the migrated parked receiver correctly on every interleaving
+the rig could force.
+
+### The rig has TEETH (the decisive control, why the null is not vacuous)
+
+The negative control (`teeth_check_swallowed_migration_wake_orphans_the_parked_receiver`,
+`fault_inject::set_swallow_migration_wakes`) SWALLOWS the migration wakeup push
+(`install_migration`'s unconditional re-wake + the `Wake`-drain arm's re-wake) while
+keeping the ingest -- re-creating the exact lost-wakeup orphan. Armed, the rig
+orphans **300/300 and 500/500** iterations with the precise bug signature
+(`present: true, waiting: true, mailbox_len: 1` -- reply in the mailbox, receiver
+parked, never woken). So the detector fires reliably AND every reply in the rig
+genuinely rides the migration re-ingest/wake seam under suspicion -- the green sweep
+exercises the suspect path 100% of the time and it holds. This is the real-thread
+analogue of HOP 7's loom `#[should_panic]` swallowed-flip control that proved that
+harness had teeth.
+
+### Faithfulness note (what the rig does and does not model)
+
+The rig force-migrates a parked (`Waiting`) receiver via a real `MigrateRequest`;
+organic steal only SELECTS runnable tasks, but selection is not where a lost-wakeup
+lives -- the pack/route/install + producer-stage + `Wake` DELIVERY seam is exercised
+byte-identically regardless of the victim's status, and migrating a
+parked-awaiting-reply process is the tightest stress of that seam (a runnable
+migration cannot orphan -- the process runs and self-ingests at its next
+`LoopRec`). So the rig targets exactly the seam the orphan would inhabit.
+
+### Posture: the flip stays BLOCKED -- and this is now the strongest form of the finding
+
+`serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored. No
+live +S4 gate was run (loom + real-thread rig both find no RED, so there is no fix to
+validate, and the box is loaded). Eight hops -- five deterministic strand slices, two
+loom scenarios (G + H), and now a real-thread + fault-injection rig over 320k
+migrations -- each close the serving delivery/wakeup seam with an executable artifact
+and none reproduce the orphan. The residual ~1/36k live-serving orphan is NOT in the
+`dreamvm-process`/`-sched`/`-resources` migration/reply/wake machinery. The ONE
+remaining non-crate candidate is HOP 5's out-of-crate interp NESTED
+selective-receive `save_ptr` path (tail-theorem-latent, needs an interp-level rig,
+not this scheduler-level one). Recommendation UNCHANGED and now decisively evidenced:
+accept serving-steal-off as the shipped posture and re-file serving core-scale as a
+bounded research item; do NOT flip on an unreproduced race. The rig
+(`serving_realthread_stress.rs` + `fault_inject`) is the committed deliverable for
+the next attempt -- run it with
+`cargo test -p dreamvm-sched --features fault-inject --test serving_realthread_stress`
+(`RT_STRESS_ITERS` / `RT_STRESS_INTENSITY` env-tunable; default build is an empty
+binary, hook-free) -- point it at the interp nested-receive path (drive `A` through
+a multi-clause selective receive that advances `save_ptr` past a slot) rather than
+re-running the scheduler seam (robust here). Do NOT re-chase the migration/reply/wake
+seam.
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

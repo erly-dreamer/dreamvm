@@ -3020,6 +3020,14 @@ impl ProcessTable {
             // is_cross_sched_delivery gates this arm to the delivery variants only.
             other => unreachable!("non-delivery signal staged into a producer: {other:?}"),
         }
+        // Fault-injection seam (test-only, compiled OUT in the default build via the
+        // `fault-inject` feature): stretch the gap between the producer stage and the
+        // wake post so a racing migration can move the receiver's directory home and
+        // make this `Wake` target a stale home.
+        #[cfg(feature = "fault-inject")]
+        dreamvm_resources::fault_inject::point(
+            dreamvm_resources::fault_inject::Point::AfterStageBeforeWake,
+        );
         self.post_wake(outbox, wake_home, target);
     }
 

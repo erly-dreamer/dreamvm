@@ -125,6 +125,16 @@ impl Scheduler {
                     if let Some(proc) = self.table.get_mut(&pid) {
                         proc.status = ProcessStatus::Runnable;
                     }
+                    // Fault-injection seam (test-only, compiled OUT in the default
+                    // build via the `fault-inject` feature): stall between the
+                    // Waiting -> Runnable flip and the pool.wake enqueue, so a
+                    // concurrent thread can observe the Runnable status while the pid
+                    // is still absent from the run queue (the wedge TOCTOU), or
+                    // re-home the target in the gap.
+                    #[cfg(feature = "fault-inject")]
+                    dreamvm_resources::fault_inject::point(
+                        dreamvm_resources::fault_inject::Point::AfterStatusFlipBeforeWake,
+                    );
                     // If this wakeup came from a `receive ... after` timer
                     // firing, advance the IP to the `after` clause before
                     // re-enqueueing (timer expiry records the resume IP on
@@ -1167,8 +1177,25 @@ impl Scheduler {
             // no process).
             CrossSchedSignal::Wake { target } => {
                 let key = target.into_inner();
+                // Fault-injection seam (test-only, compiled OUT in the default build
+                // via the `fault-inject` feature): stall between draining the wake
+                // hint and folding the producer, so a stage / migration can land in
+                // the gap.
+                #[cfg(feature = "fault-inject")]
+                dreamvm_resources::fault_inject::point(
+                    dreamvm_resources::fault_inject::Point::BeforeWakeIngest,
+                );
                 self.table.ingest(&key);
+                // Default build: the wakeup enqueue is unconditional (hook-free hot
+                // path). Under `fault-inject` the negative-control swallow can drop it
+                // (keeping the ingest) to re-create the lost-wakeup orphan and prove
+                // the real-thread rig's teeth.
+                #[cfg(not(feature = "fault-inject"))]
                 self.table.pending_wakeups.push(key);
+                #[cfg(feature = "fault-inject")]
+                if !dreamvm_resources::fault_inject::swallow_migration_wakes() {
+                    self.table.pending_wakeups.push(key);
+                }
             }
 
             // Observability O4a (ADR 0016): a cross-process introspection
@@ -1896,6 +1923,16 @@ impl Scheduler {
     /// here (the victim published it), so this scheduler is now the authoritative
     /// home.
     fn install_migration(&mut self, payload: dreamvm_resources::cross_sched::MigratePayload) {
+        // Fault-injection seam (test-only, compiled OUT in the default build via the
+        // `fault-inject` feature): stall the thief BEFORE it seats the records,
+        // stretching the transit window during which the process is resident in
+        // NEITHER table (packed off the victim, not yet installed here). A racing
+        // reply + wake must be buffered / forwarded and flushed correctly across this
+        // widened gap.
+        #[cfg(feature = "fault-inject")]
+        dreamvm_resources::fault_inject::point(
+            dreamvm_resources::fault_inject::Point::MigrationTransit,
+        );
         let boxed = payload.into_inner().as_any();
         let Ok(records) = boxed.downcast::<crate::MigratableProcess>() else {
             debug_assert!(false, "Migrate payload was not a MigratableProcess");
@@ -1941,7 +1978,16 @@ impl Scheduler {
         // what closes the stale-home Wake window. Idempotent (an empty producer is a
         // no-op; the wakeup gates on status).
         self.table.ingest(&key);
+        // Default build: install_migration's re-wake is unconditional (hook-free).
+        // Under `fault-inject` the negative-control swallow (see the `Wake`-drain arm
+        // above) can drop it, leaving a reply ingested during the transit window
+        // stranded -- the rig's teeth check.
+        #[cfg(not(feature = "fault-inject"))]
         self.table.pending_wakeups.push(key);
+        #[cfg(feature = "fault-inject")]
+        if !dreamvm_resources::fault_inject::swallow_migration_wakes() {
+            self.table.pending_wakeups.push(key);
+        }
         // M2: count the migration (the fairness oracle asserts a bounded ceiling;
         // a livelocking steal policy would blow it).
         self.env

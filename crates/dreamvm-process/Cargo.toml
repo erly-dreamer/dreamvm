@@ -8,6 +8,10 @@ description = "Spawn / link / monitor / exit / hibernate process lifecycle; PID 
 
 [features]
 default = []
+# Test-only race-window fault injection (HOP 8). Forwards to
+# `dreamvm-resources/fault-inject` so the `deliver_cross_sched_via_producer`
+# stage-vs-wake hook exists. OFF by default -- the shipped hot path is hook-free.
+fault-inject = ["dreamvm-resources/fault-inject"]
 # C4 copying-collector arena passthrough (ADR 0009 perf gate). Forwards to
 # `dreamvm-gc/unsafe-arena` so the per-process young `Region` field exists on
 # `ProcessHeap`. Enables the rehash-survival test that proves the boxed-arena

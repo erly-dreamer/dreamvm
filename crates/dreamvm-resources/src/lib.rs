@@ -52,6 +52,8 @@ pub mod dist_inbox;
 pub mod env_store;
 mod erased;
 mod error;
+#[cfg(feature = "fault-inject")]
+pub mod fault_inject;
 pub mod inet_async_inbox;
 pub mod native_panic;
 mod nif_resource;

@@ -10,6 +10,17 @@ description = "Resource<T> wrappers, explicit-close BIF pattern, and Drop coordi
 # were moved there so Repr::Resource(ResourceRef) can live at layer 4 without
 # inverting the dependency graph. dreamvm-resources re-exports both types for
 # backwards-compat and implements ErasedResource on ResourceInner<T> here.
+[features]
+default = []
+# Test-only race-window fault injection (`src/fault_inject.rs`). OFF by default so
+# the shipped hot path carries ZERO fault-injection code -- the module and every
+# consumer-crate call site are `#[cfg]`'d out entirely (not even a relaxed atomic
+# load). Enabled only by the real-thread stress rig
+# (`dreamvm-sched/tests/serving_realthread_stress.rs`, run with
+# `--features dreamvm-sched/fault-inject`). See
+# `docs/perf/experiments/serving-multisched-stall.md` HOP 8.
+fault-inject = []
+
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 # erly-symbols supplies the canonical `Atom` the async-BIF trap registry (K1)

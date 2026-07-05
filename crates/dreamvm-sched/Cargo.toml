@@ -8,6 +8,16 @@ description = "Single LatencyPolicy pool and top-level Scheduler coordinator; sa
 
 [features]
 default = []
+# Test-only race-window fault injection (HOP 8). Forwards to the resources module
+# + the process-crate stage hook so all four suspect-seam hooks (stage-vs-wake,
+# migration transit, status-flip-vs-wake, wake-vs-ingest) and the negative-control
+# wake-swallow exist. OFF by default -- the shipped scheduler hot path is hook-free.
+# Enabled by the real-thread stress rig
+# (`tests/serving_realthread_stress.rs`, `--features fault-inject`).
+fault-inject = [
+    "dreamvm-resources/fault-inject",
+    "dreamvm-process/fault-inject",
+]
 # C4 copying-collector flip (C2, ADR 0009 perf gate). Forwards to the GC +
 # process arena features so the scheduler's GC point drives the Cheney scan over
 # the per-process `Region` and the message-copy path targets the receiver arena.
