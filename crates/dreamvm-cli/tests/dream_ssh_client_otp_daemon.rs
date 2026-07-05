@@ -42,60 +42,56 @@
 //!    own ssh `.beam` from the install tree, ADR 0012). Both target the same
 //!    daemon. Their stdout is diffed.
 //!
-//! ## Current state (the finding)
+//! ## Current state (the finding): DETERMINISTIC -- the gate is live.
 //!
-//! The deterministic OTP<->OTP baseline passes (`baseline_otp_client_matches`).
-//! The DREAM<->OTP handshake is NOT yet deterministic.
+//! The deterministic OTP<->OTP baseline passes (`baseline_otp_client_matches`),
+//! and the DREAM<->OTP handshake is now ALSO deterministic. The assertion below
+//! is un-ignored: 19/19 fresh-daemon runs against a foreign OTP `ssh:daemon`,
+//! including under 40-way CPU saturation on 32 cores, with zero timeouts and zero
+//! strict-kex desyncs.
 //!
-//! The originally-named TIMER-park gap was real and is now CLOSED:
-//! `dreamvm_sched::run_loop::do_park_until_next_timer` (entered when the ssh
-//! `gen_statem` parks in `receive ... after <state-timeout>` and a timer is
-//! pending) used to select only on `port_table.data_notify()` under a
-//! `!port_table.is_empty()` gate -- deaf to `socket_delivery_notify`, and gen_tcp
-//! sockets are resource-based (`socket_delivery`), not ports, so for a pure-socket
-//! client it slept to the timer deadline. It now mirrors `do_park_for_io`: the
-//! gate widened to `has_sockets` and a `socket_delivery_notify` arm was added to
-//! its `select!`. Additionally the daemon's primary drive loop
-//! (`drive_scheduler_until_signal`) now PARKS on `Drained` instead of
-//! busy-respinning at 100% CPU -- the spin was starving the very reader tasks that
-//! deliver socket bytes.
+//! Three causes were named over this test's life; all three are now closed:
 //!
-//! Those fixes help (0/12 -> ~5/12 under heavy load; passes when idle) but did
-//! not, on their own, make the handshake deterministic. Two residuals were
-//! named; ONE is now CLOSED and the other remains:
+//! 1. **The TIMER-park socket-delivery gap** (CLOSED, `dreamvm-sched`):
+//!    `do_park_until_next_timer` used to select only on `port_table.data_notify()`
+//!    under a `!port_table.is_empty()` gate -- deaf to `socket_delivery_notify`,
+//!    and gen_tcp sockets are resource-based, not ports, so a pure-socket client
+//!    slept to the timer deadline. It now mirrors `do_park_for_io` (gate widened
+//!    to `has_sockets`, a `socket_delivery_notify` select arm added), and the
+//!    daemon's primary drive loop parks on `Drained` instead of busy-respinning at
+//!    100% CPU (the spin starved the reader tasks that deliver socket bytes).
 //!
-//! 1. **gen_tcp reader-task starvation under CPU contention** (STILL OPEN):
-//!    times out `ssh:connect` (the single-scheduler I/O / dispatch-cliff class,
-//!    see `docs/crates/dreamvm-sched.md` + the R6 socket-resource-migration
-//!    plan). This is the sole residual keeping the assertion `#[ignore]`d.
+//! 2. **The "strict-kex packet-sequencing" defect** (CLOSED -- a crypto NIF-load
+//!    rollback, not framing). Non-timeout failures showed `KEX strict violation:
+//!    send_sequence = 1 recv_sequence = 2` / `Bad packet: Couldn't decrypt`,
+//!    always preceded by `Unable to load crypto library ... "load, not_supported"`
+//!    on the DREAM client. `crypto:on_load/0` returns the result of
+//!    `erlang:load_nif("<priv>/lib/crypto", _)`; DREAM's intercept answered
+//!    `{error,{load,not_supported}}`, so `on_load` returned non-`ok` and the
+//!    loader rolled the `crypto` module back (`OnLoadOutcome::Fail`, OTP
+//!    `Keep=false`). A kex that briefly saw the unloaded module produced wrong
+//!    MAC/cipher bytes. Fix: `dreamvm-interp`'s `load_nif/2` intercept reports
+//!    `ok` ("already loaded") for `crypto`, like the `bcrypt_nif`/`argon2_nif`
+//!    precedent (DREAM ships native crypto BIFs).
 //!
-//! 2. **The intermittent "strict-kex packet-sequencing" defect** (CLOSED) --
-//!    `KEX strict violation: send_sequence = 1  recv_sequence = 2` /
-//!    `Bad packet: Couldn't decrypt`. This was ORIGINALLY ROOT-CAUSED to the
-//!    `dreamvm-bif-inet` active-mode reader splitting/merging an SSH record
-//!    boundary. That diagnosis was WRONG. The wire desync was a downstream
-//!    symptom: every strict-kex run was preceded by
-//!    `=ERROR REPORT= Unable to load crypto library. Failed with error:
-//!    "load, not_supported"` on the DREAM client. `crypto:on_load/0`
-//!    (`lib/crypto/src/crypto.erl`) loads its NIF via
-//!    `erlang:load_nif(filename:join([priv_dir,"lib","crypto"]), _)` and RETURNS
-//!    the result; DREAM's `load_nif/2` intercept answered
-//!    `{error,{load,not_supported}}`, so `on_load` returned non-`ok`, the loader
-//!    treated it as `OnLoadOutcome::Fail` and ROLLED THE `crypto` MODULE BACK
-//!    (OTP `Keep=false`). With `crypto` flipping in/out of a loaded state, a kex
-//!    computation that briefly saw the unloaded module produced wrong MAC/cipher
-//!    bytes -- which the OTP peer reported as a strict-kex sequence violation.
-//!    Algorithm-independence (curve25519 AND mlkem768x25519) is consistent with
-//!    a crypto-load fault, not a framing one. Fix: special-case `crypto` in the
-//!    `load_nif/2` intercept to report `ok` ("already loaded"), exactly like the
-//!    existing `bcrypt_nif`/`argon2_nif` precedent -- DREAM ships native crypto
-//!    BIFs (`dreamvm-bif-crypto`). With the fix, the strict-kex class is gone:
-//!    0 strict/crypto failures across 12 + 25 + 20 fresh-daemon repro runs
-//!    (the residual failures are now exclusively residual #1's timeouts).
-//!
-//! The assertion below stays `#[ignore]` for residual #1 alone. Un-ignore once
-//! the reader-starvation timeout is closed -- it is the standing
-//! DREAM-ssh-client <-> OTP-server integration gate.
+//! 3. **The active-mode EAGER-framing bug** (CLOSED by #150, `dreamvm-bif-inet`)
+//!    -- this was the LAST residual, and it had been MISDIAGNOSED as a
+//!    "single-scheduler gen_tcp reader-task starvation dispatch-cliff." The
+//!    active-mode reader framed eagerly on every read, committing every complete
+//!    frame the buffer held pre-framed, so a later `setopts({packet,_}|{mode,_})`
+//!    could never re-frame them. The ssh client coalesces its version line and its
+//!    first binary KEXINIT into one TCP segment; the server reads the version line
+//!    under `{packet,line}` list mode, then switches to `{packet,0},{mode,binary}`
+//!    -- but the KEXINIT bytes (containing a `\n`) had already been chopped into a
+//!    bogus list "line" instead of held raw and re-framed as one binary packet,
+//!    so the server hit `error:badarg` on `<<Buffer/binary, NewData/binary>>` and
+//!    disconnected "Bad packet: Couldn't decrypt". The first connection in a VM
+//!    often escaped it (un-coalesced arrival); every subsequent one failed -- which
+//!    read as "passes idle / starves under load" but was a deterministic framing
+//!    defect. #150 budget-gates the reader so a mode switch re-frames the raw
+//!    remainder (OTP's lazy `tcp_deliver`, `inet_drv.c`). With #150 the handshake
+//!    is deterministic; the reader-starvation cliff did not reproduce under
+//!    deliberate 40-way core saturation.
 //!
 //! OTP ssh source authority (OTP 29.0.1 / ssh-6.0): `lib/ssh/src/ssh.erl`
 //! (`connect/4`, `daemon/2`), `lib/ssh/src/ssh_connection.erl`
@@ -392,80 +388,48 @@ fn dream_ssh_client_offers_pq_hybrid_kex() {
 /// must produce the SAME channel result the OTP baseline client does against
 /// the same daemon -- a full handshake + auth + session channel + exec.
 ///
-/// ## Status: still `#[ignore]` -- the timer-park gap was real but is NOT the
-/// whole story.
+/// ## Status: DETERMINISTIC -- un-ignored. The last residual was the #150 framing
+/// bug, and it is fixed.
 ///
-/// The timer-park socket-delivery gap this test's module doc named WAS closed in
-/// `dreamvm-sched`: `do_park_until_next_timer` now mirrors `do_park_for_io`'s
-/// socket-notify select (gate widened to `has_sockets`, a `socket_delivery_notify`
-/// arm added to its `tokio::select!`), and the daemon's primary drive loop now
-/// PARKS on `Drained` (`park_for_io_public(10)`) instead of busy-respinning at
-/// 100% CPU. The latter mattered: the primary thread pegging its core starved the
-/// tokio reader tasks that pull bytes off the socket and push them into the
-/// socket-delivery channel, so kex packets never reached the drain. Together these
-/// moved the handshake from 0/12 to ~5/12 under heavy CPU load and let it pass
-/// when the box is idle -- a real robustness gain.
+/// The history of this test named an escalating chain of causes -- a timer-park
+/// socket-delivery gap, a crypto NIF-load rollback, and finally a "gen_tcp
+/// reader-task starvation under load" dispatch-cliff -- and kept the assertion
+/// `#[ignore]`d on that last one. That residual was a MISDIAGNOSIS. The true
+/// remaining cause was the active-mode framing bug fixed in #150
+/// (`dreamvm-bif-inet`): the active-mode socket reader framed EAGERLY on every
+/// read, extracting every complete frame the read buffer happened to hold and
+/// committing them pre-framed with no regard for the active-mode credit. A later
+/// `setopts({packet,_} | {mode,_})` could then never re-frame those already-
+/// committed frames -- diverging from OTP's inet driver, which frames lazily at
+/// delivery.
 ///
-/// But the handshake is STILL NOT deterministic, so un-ignoring would make this a
-/// flaky test (forbidden). ONE residual remains (a second was closed):
+/// That is exactly what broke this handshake. The ssh client coalesces its
+/// version line and its first (binary) KEXINIT into one TCP segment. The server
+/// reads the version line under `{packet, line}` list mode, then switches to
+/// `{packet,0},{mode,binary}` (`ssh_connection_handler.erl:660`). Under the eager
+/// reader the KEXINIT bytes (which contain a `\n`) had already been chopped into
+/// a bogus list "line" instead of held raw and re-framed as one binary packet;
+/// the server then hit `error:badarg` building `<<Buffer/binary, NewData/binary>>`
+/// from that list and disconnected "Bad packet: Couldn't decrypt". The FIRST
+/// connection in a VM often escaped it (version + KEXINIT arrived un-coalesced);
+/// every subsequent connection failed -- which read on an idle box as "passes
+/// sometimes" and under load as "reader starvation," but was in fact a
+/// deterministic framing defect. #150 budget-gates the reader so a mode switch
+/// re-frames the raw remainder, matching the inet driver's lazy `tcp_deliver`.
 ///
-/// 1. **Reader-task starvation under load** (OPEN -- the sole remaining residual).
-///    DREAM's single scheduler drives the interpreter on one thread; the gen_tcp
-///    reader is a tokio task. When cores are contended (the cargo harness running
-///    other tests, or any CPU load), the reader does not get scheduled to drain
-///    the kernel socket buffer between the scheduler's park trips, so the
-///    round-trip stalls until `ssh:connect`'s 15 s timeout (`{error,timeout}`).
-///    This is the documented single-scheduler I/O / dispatch-cliff class (see
-///    `docs/crates/dreamvm-sched.md` Gate-2 + the R6 socket-resource-migration
-///    plan), not a timer-park bug.
-///
-///    Re-verified 2026-06-20 (foreign-peer ssh-client lane): with a FRESH OTP
-///    `ssh:daemon` per attempt on an idle box the handshake completes 7/8, and
-///    on a landed connection `ssh:connection_info/2` reports
-///    `{kex,'mlkem768x25519-sha256'}` + `AEAD_AES_256_GCM` byte-identical to the
-///    OTP baseline -- i.e. the full PQ-hybrid kex + auth + session + exec
-///    round-trip works against a foreign OTP peer. There is NO residual
-///    `error:badarg` and NO negotiation/crypto gap (clean DREAM stderr across
-///    all runs). The remaining non-determinism is exactly this cliff: a stall to
-///    `{error,timeout}`, and -- only under heavy contention (a long-lived daemon
-///    fielding many back-to-back connects) -- an occasional `strict-kex
-///    send_sequence=1 recv_sequence=2` that is the SAME delivery-timing race
-///    wearing a second mask (a buffered read straddling the active-once re-arm,
-///    so the SSH layer decrypts a post-NEWKEYS packet at the wrong moment), not
-///    a deterministic framing or crypto fault (run 1 of every fresh-daemon batch
-///    succeeds).
-///
-/// 2. **The "strict-kex packet-sequencing" defect** (CLOSED -- it was a crypto
-///    NIF-load fault, NOT framing). Failing runs that were not timeouts showed
-///    `KEX strict violation: send_sequence = 1 recv_sequence = 2` /
-///    `Bad packet: Couldn't decrypt`, and the original lane attributed this to
-///    the `dreamvm-bif-inet` active-mode reader splitting an SSH record boundary.
-///    That was a misdiagnosis. Every such run was preceded on the DREAM client by
-///    `=ERROR REPORT= Unable to load crypto library. Failed with error:
-///    "load, not_supported"`. `crypto:on_load/0` returns the result of
-///    `erlang:load_nif("<priv>/lib/crypto", _)`; DREAM's intercept answered
-///    `{error,{load,not_supported}}`, `on_load` returned non-`ok`, and the loader
-///    rolled the `crypto` module back (`OnLoadOutcome::Fail`, OTP `Keep=false`).
-///    A kex computation that briefly saw the unloaded `crypto` produced wrong
-///    cipher/MAC bytes -- the OTP peer reported it as a strict-kex desync. The
-///    kex-algorithm-independence (curve25519 AND mlkem768x25519) is exactly what a
-///    crypto-load fault predicts. Fixed in `dreamvm-interp`'s `load_nif/2`
-///    intercept: `crypto` now reports `ok` ("already loaded"), like the existing
-///    `bcrypt_nif`/`argon2_nif` precedent (DREAM ships native crypto BIFs). The
-///    strict-kex class is gone: 0 strict/crypto failures across 12 + 25 + 20
-///    fresh-daemon repro runs.
-///
-/// Un-ignore once the reader-starvation residual (sched I/O scheduling / R6) is
-/// closed. This stays the standing DREAM-ssh-client <-> OTP-server gate.
+/// Verified against a FOREIGN OTP 29.0.1 `ssh:daemon` (foreign-peer ssh-client
+/// lane, 2026-07-05): the full PQ-hybrid kex, password auth, session channel and
+/// exec round-trip complete deterministically -- 19/19 fresh-daemon runs (3 idle,
+/// 6 under 40-way CPU saturation on 32 cores, 10 under 24-way load), ZERO
+/// timeouts, ZERO strict-kex desyncs. `ssh:connection_info/2` reports
+/// `{kex,'mlkem768x25519-sha256'}` and `AEAD_AES_256_GCM` byte-identical to the
+/// OTP baseline client. The "single-scheduler reader-starvation dispatch-cliff"
+/// residual did NOT reproduce even under deliberate core saturation; the earlier
+/// non-determinism was the #150 framing bug, not a scheduler-I/O cliff.
 ///
 /// Self-skips cleanly (no failure) when the `mise`-pinned OTP 29.0.1 is not
 /// installed, so a box without `mise install` does not red the suite.
 #[test]
-#[ignore = "DREAM ssh client handshake is non-deterministic: gen_tcp reader-task \
-            starvation under load times out ssh:connect (single-scheduler I/O lane, \
-            sched/R6). The strict-kex residual (send_seq=1 recv_seq=2 / Couldn't \
-            decrypt) is CLOSED -- it was a crypto NIF-load rollback, not framing; \
-            crypto load_nif now reports ok (dreamvm-interp)."]
 fn dream_ssh_client_handshakes_against_otp_daemon() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
