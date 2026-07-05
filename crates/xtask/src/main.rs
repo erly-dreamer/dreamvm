@@ -371,7 +371,27 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             Some("--cfg acceptance"),
         ),
-        ("test", &["test", "--workspace"], None),
+        // Tests run under `cargo nextest` instead of `cargo test`. cargo test
+        // runs the workspace's ~649 test binaries one at a time, holding the
+        // machine to ~1 core while the rest sit idle (measured baseline:
+        // ~116% CPU = 1.16 of 32 cores, never finishes inside the 20-min
+        // preflight cap). nextest runs binaries in parallel across cores
+        // (~16.7 of 32 averaged, ~31 of 32 at peak) and bounds hangs via the
+        // slow-timeout in .config/nextest.toml (180s hard cap) so a stuck
+        // test is reported as a bounded failure instead of hanging preflight
+        // forever. nextest reuses cargo's test build artifacts, so this stage
+        // inherits the warm `cargo build --workspace` above.
+        //
+        // Two stages: nextest 0.9.138 in this build does not expose a
+        // `--doctests` / `--doc` flag (that support is gated behind the
+        // `nextest-experimental` cargo feature, which is not enabled in the
+        // shipped binary; `cargo nextest run --doctests` errors with
+        // "unexpected argument"). nextest handles unit + integration tests;
+        // doctests stay on `cargo test --doc` so coverage is preserved.
+        // Doctests are few and not the throughput sink, so the split has no
+        // perf cost worth chasing.
+        ("test (nextest)", &["nextest", "run", "--workspace"], None),
+        ("doctest", &["test", "--workspace", "--doc"], None),
         // The dreamvm-jit-cranelift execution path (execute_jit, shims) and
         // its interp-vs-JIT equivalence tests sit behind the `unsafe-jit`
         // feature, which is off by default (ADR 0009). The workspace stages

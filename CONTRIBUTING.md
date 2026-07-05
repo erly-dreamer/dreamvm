@@ -49,7 +49,15 @@ preflight before pushing or when in doubt.
 `just preflight` adds:
 
     cargo build --workspace
-    cargo test --workspace
+    cargo nextest run --workspace    # unit + integration tests, parallel
+    cargo test --workspace --doc     # doctests (nextest does not run them)
+
+`preflight` requires `cargo-nextest` (not shipped with rustup). Install once:
+
+    cargo install cargo-nextest        # or: cargo binstall -y cargo-nextest
+
+`just gate` and `just check` stay on `cargo test` (small surface, no nextest
+prereq for the fast pre-commit loop).
 
 The acceptance suite (three OS daemons forming a real cluster) is separate:
 

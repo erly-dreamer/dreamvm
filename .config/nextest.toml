@@ -1,0 +1,27 @@
+# DREAM workspace nextest config.
+#
+# nextest auto-loads this file (`.config/nextest.toml` at the workspace
+# root). `cargo nextest run` from any directory in the workspace picks
+# it up; no `--config-file` needed.
+#
+# Why this exists: `cargo test --workspace` runs the 649 test binaries
+# one at a time, holding the machine to ~1 core while 31 sit idle.
+# nextest runs them in parallel across cores (~16.7 of 32 averaged,
+# ~31 of 32 at peak) and bounds hangs as timeouts so a stuck test
+# terminates the run instead of hanging it forever.
+#
+# slow-timeout: 60s period x 3 = 180s hard cap. The legit slow tail
+# (differential oracles like dream_filename_sweep_matches_otp and
+# dream_mnesia_advanced_matches_otp) sits at ~57-60s; a 60s period
+# lets those pass while a genuinely hung test (the 4 known hangs on
+# the test-perf branch) hits the 180s cap and is reported as a
+# bounded failure, not an infinite hang. terminate-after = 3 means
+# SIGTERM after the first period that exceeds the cap, then SIGKILL.
+#
+# retries: deliberately unset (default 0). The project bar is
+# failure = bug: a flaky test is a defect to root-cause and fix, not
+# retry-until-green. Setting retries would mask real bugs (port
+# collisions, race conditions) behind a green check.
+
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 3 }
