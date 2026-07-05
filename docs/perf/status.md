@@ -124,12 +124,19 @@ Net: moving-collector + N>1-default is memory-safe + FIFO-correct on main.
 - **+C time-warp mode -- done** (#119); **native-record repr -- done** (full interp + JIT).
 
 ### DEFERRED / OUT-OF-v0.7 (genuinely not v0.7 blockers)
-- **R6 SERVING steal-ON core-scale FLIP:** a RESEARCH-GRADE ~1/36k migration race (7 hops,
-  every modeled slice proven robust -- task #181). Serving is CORRECT at steal-OFF (the
-  shipped posture, S1 floor); the flip needs a deterministic-scheduler-injection stress
-  rig or acceptance. NOT a behavioral gap; the perf-half is a report. The old 10.8k rt/s
-  reading rode unsafe migration and is VOID; the current gate infra + `DREAM_SERVING_STEAL=on`
-  opt-in + `DREAM_LOG_FILE` capture are in place to certify a fix if the race is ever caught.
+- **R6 SERVING steal-ON core-scale FLIP:** a LOCALIZED ~1/36k orphan, PARKED for a future
+  pass (14 hops -- tasks #181/#192). Serving is CORRECT at steal-OFF (the shipped posture,
+  S1 floor); NOT a behavioral gap, the perf-half is a report. HOPs 1-10 (executable proofs
+  + teeth) falsified the scheduler/migration/save_ptr/wakeup/ref-match line (incl. HOP 8's
+  320k-migration real-thread fault-inject rig). HOPs 11-14 REPRODUCED it in the real +S4
+  daemon (caught every run) and LOCALIZED it: a finite-timeout `gen:do_call/4` clause-B
+  (`gen_server:call`) alias ABANDONED in the mint->pre-park window, steal-ON-only, before
+  its `demonitor(Mref,[flush])` -> the alias leaks + the reply orphans to `handle_info`
+  (smoking gun: the caller consumes a bare atom ~5us after mint). NOT async send_request
+  (HOP 14: 0 on the path). The old 10.8k rt/s reading rode unsafe migration and is VOID.
+  Assets for the next pass (HOP 15 = #192): the instruments on `lane/serving-async-request`,
+  the fault-inject rig on main (feature-gated), the gate infra + `DREAM_SERVING_STEAL=on`
+  + `DREAM_LOG_FILE`. Do NOT flip on the unpinned bug; do NOT re-chase the falsified seams.
 - **io_uring / dist small-msg RTT** (~1.46x near-bar, DREAM lever rejected, erly-owned);
   the compute **dispatch cliff** (the JIT/dispatch-encoding lever, the co-equal perf half,
   measured below); erly-NORTHSTAR convergence (post-v0.7). `investigate-later.md`.
