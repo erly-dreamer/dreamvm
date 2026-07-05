@@ -55,16 +55,15 @@ parity (byte-identical to OTP), the multi-scheduler `statistics` run-queue/activ
 keys, `schedulers_online` surplus-thread parking, and busy_dist_port TRUE process-
 suspend (ACTIVATED -- the accumulating erly producer flip is live; erly main advanced).
 
-**The one genuinely-open v0.7 item is a LOCALIZED race, not a gap:** the serving
-steal-ON core-scale FLIP (see `docs/process/backlog.md` + the serving lab notebook).
-Serving is CORRECT at steal-OFF (the shipped posture; the compute-steal half is
-default-ON); the flip trips a ~1/36k orphaned gen_call reply that was driven through
-FOURTEEN hops -- HOPs 1-10 (each an executable robustness proof + teeth) falsified the
-scheduler/migration/save_ptr/wakeup/ref line; HOPs 11-14 (reproduce-and-instrument on
-the real +S4 daemon) localized it to a `gen:do_call/4` clause-B alias abandoned in the
-mint->pre-park window under steal-on. Parked, not flipped (never flip on an unpinned
-bug). The perf-half is a REPORT (ADR 0019/0020/0023), so serving-steal-off is a
-legitimate v0.7 state. The compute dispatch cliff (the interp-vs-BeamAsm-JIT ratio, the
+**Serving steal-ON now core-scales -- the last open scheduler item is CLOSED (2026-07-05,
+`f2fa70a7`).** The ~1/36k orphaned gen_call reply (driven through 15 hops) was a spurious
+`noproc` DOWN for a live migrated `{alias,demonitor}` monitor target -- monitor routing
+trusted the pure `id%N` resolver over the inbox directory (the fix that landed for alias
+REPLY routing, never applied to the monitor SIGNAL); fixed by directory-authoritative
+monitor routing. `serving_steal_enabled()` defaults ON; serving scales 1584 -> 7562 rt/s
+at +S4 (4.77x off the +S1 floor -- the full curve is in the R6-scheduler section).
+Validated: saturation gate 5/5, full-workspace 727/0, acceptance 23/0. The perf-half is
+a REPORT (ADR 0019/0020/0023). The compute dispatch cliff (the interp-vs-BeamAsm-JIT ratio, the
 co-equal perf lever) is measured below -- a report, the JIT/dispatch-encoding work.
 Beyond v0.7: erly-NORTHSTAR convergence (dist-pool, cross-node 2PC) is post-v0.7.
 
@@ -124,21 +123,15 @@ Net: moving-collector + N>1-default is memory-safe + FIFO-correct on main.
   the general active-mode framing bug, and the same framing fix closed the ssh reverify AND
   the ssh-client-vs-foreign-daemon handshake, verified 19/19 vs a real OTP sshd).
 - **+C time-warp mode -- done**; **native-record repr -- done** (full interp + JIT).
+- **R6 SERVING steal-ON core-scale FLIP -- DONE (2026-07-05, `f2fa70a7`).** The ~1/36k
+  orphan was a spurious `noproc` DOWN for a live migrated `{alias,demonitor}` monitor
+  target (monitor routing trusted the pure `id%N` resolver over the inbox directory);
+  fixed by directory-authoritative monitor routing. `serving_steal_enabled()` defaults ON.
+  Serving now core-scales (1584 -> 7562 rt/s at +S4, 4.77x -- see the scale-out table in
+  the R6-scheduler section). Validated: saturation gate 5/5, full-workspace 727/0,
+  acceptance 23/0. The 15 hops are in `serving-multisched-stall.md`.
 
 ### DEFERRED / OUT-OF-v0.7 (genuinely not v0.7 blockers)
-- **R6 SERVING steal-ON core-scale FLIP:** a LOCALIZED ~1/36k orphan, PARKED for a future
-  pass (14 hops). Serving is CORRECT at steal-OFF (the shipped posture,
-  S1 floor); NOT a behavioral gap, the perf-half is a report. HOPs 1-10 (executable proofs
-  + teeth) falsified the scheduler/migration/save_ptr/wakeup/ref-match line (incl. HOP 8's
-  320k-migration real-thread fault-inject rig). HOPs 11-14 REPRODUCED it in the real +S4
-  daemon (caught every run) and LOCALIZED it: a finite-timeout `gen:do_call/4` clause-B
-  (`gen_server:call`) alias ABANDONED in the mint->pre-park window, steal-ON-only, before
-  its `demonitor(Mref,[flush])` -> the alias leaks + the reply orphans to `handle_info`
-  (smoking gun: the caller consumes a bare atom ~5us after mint). NOT async send_request
-  (HOP 14: 0 on the path). The old 10.8k rt/s reading rode unsafe migration and is VOID.
-  Assets for the next pass (the HOP 15 lead): the instruments on `lane/serving-async-request`,
-  the fault-inject rig on main (feature-gated), the gate infra + `DREAM_SERVING_STEAL=on`
-  + `DREAM_LOG_FILE`. Do NOT flip on the unpinned bug; do NOT re-chase the falsified seams.
 - **io_uring / dist small-msg RTT** (~1.46x near-bar, DREAM lever rejected, erly-owned);
   the compute **dispatch cliff** (the JIT/dispatch-encoding lever, the co-equal perf half,
   measured below); erly-NORTHSTAR convergence (post-v0.7). `investigate-later.md`.
@@ -282,6 +275,15 @@ another ~11-22% on top -- `experiments/pgo-release-build.md`).
 | fib        | 872      | 54.2     | **16.11x**     | was 19.3x (better) | pure recursion -- JIT-NATIVE (Shape-1) |
 | ring       | 55.6     | 1.49     | **37.26x**     | was 42x | spawn/scheduler + per-proc footprint |
 
+**Re-measure 2026-07-05 (`f2fa70a7`, post serving-flip):** no compute regression --
+the serving fix is monitor-routing, not compute. Correctness guard **all-PASS** (DREAM
+== `erl` on every workload). Ratios landed within run-to-run noise of the table above
+(ring 29.6x, sieve 10.0x, fib 15.6x, gen_server 6.3x; `mutual` 17.9x, `tailchain` 58.5x,
+`callext` 8.1x). NOTE: this box is `powersave`-governor-locked (no root to set
+`performance`), so the numbers are a directional SMOKE per the runbook's golden rule #1,
+not a headline measurement -- the table above is retained rather than overwritten with
+governor noise.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7
@@ -407,17 +409,25 @@ Two levers, named by in-VM attribution + the scaling axis:
   steal-on-idle migration is now DEFAULT ON. A compute-bound parallel bench (16
   independent CPU-bound workers) went from a FLAT curve (steal off: +S1 == +S2 ==
   12.3s) to 2.3x at +S4 (steal on) -- the flat-`+S` curve for compute-parallel work
-  is CLOSED (`experiments/scheduler-decoupled-delivery.md`). The SERVING path
-  does NOT scale across schedulers, and the reason is now precisely known
-  (2026-07-03): migrating a connection handler is UNSAFE -- it severs
-  scheduler-pinned socket I/O and misroutes gen_call replies (the +S>1 serving
-  stall + the ETS tid_term UAF, `experiments/serving-multisched-stall.md`), so
-  serving deliberately runs steal-OFF and sits at the S1 dispatch floor.
-  (CORRECTION: the earlier "connection handlers are socket-pinned and do not
-  migrate" line was invalidated by the R6 socket-pin relax, which is what
-  UNMASKED the stall.) Serving core-scaling returns only when ADR 0022's
-  FIFO-safe migration + socket-follow lands (`dreamvm-sched.md` R6 increments,
-  still open -- now the true remaining R6 half). **The +S8-compute regression is FIXED
+  is CLOSED (`experiments/scheduler-decoupled-delivery.md`). **The SERVING path
+  NOW core-scales too (2026-07-05, steal-on FLIPPED).** After ADR 0022's FIFO-safe
+  migration + socket-follow + the final monitor-route fix (a spurious `noproc` DOWN
+  for a live migrated `{alias,demonitor}` target -- `serving-multisched-stall.md` HOP 15),
+  `serving_steal_enabled()` defaults ON. Measured saturation scale-out (32 clients,
+  matched `+S`, steal-on, powersave-locked box -- see the caveat below):
+
+  | `+S` | DREAM rt/s | scale-out vs +S1 | C BEAM rt/s | DREAM/C |
+  |------|-----------:|-----------------:|------------:|--------:|
+  | 1    | 1584       | (floor)          | 45947       | 29.0x   |
+  | 4    | 7562       | **4.77x**        | 139961      | 18.5x   |
+  | 8    | 11214      | 7.08x            | 183619      | 16.4x   |
+  | 16   | 13407      | 8.47x            | 202070      | 15.1x   |
+
+  Before the flip serving was steal-OFF -- FLAT at the ~1584 `+S1` floor regardless of
+  `+S`; +S4 is now 4.77x above it. The 15-29x gap vs C BEAM is the dispatch cliff
+  (channel `handle_in` on the interpreter vs BeamAsm), the documented co-equal perf
+  lever, NOT the flip. 0 errors at +S{1,4,8}; +S16 showed 1 error in 69k (the gate is
+  validated at +S4 5/5 -- a +S16 gate run is owed). **The +S8-compute regression is FIXED
   (2026-07-02):** `perf` pinned it to a shared-`Arc<VmRegistries>` refcount RMW on
   the per-local-call trace gate (85% CPU at +S8); reading the counter through a
   borrow (`with_current_or_fallback`) restored monotonic scaling (+S8 5522 -> 687ms,
@@ -439,7 +449,7 @@ on a quiet host (owed -- needs the mise toolchain + acceptance ebins) will show
 each gating class at its isolated-equivalent ratio. The +S1 figure is the
 dispatch gate; +S{4,32} the scaling gate.
 
-## OPEN BUG: multi-scheduler serving stall (found 2026-07-03 by the first +S curve)
+## RESOLVED: multi-scheduler serving stall -> serving core-scales (steal-on FLIPPED 2026-07-05)
 
 The first-ever `SCHEDULERS={1,4,8,16}` saturation curve exposed a per-client
 join-path race: at `+S > 1` individual WS clients stall FOREVER after connect;
@@ -455,11 +465,15 @@ WRONG process and an eventual application_controller crash). Fix: one shared
 `Arc<AtomicBool>` steal gate per SchedulerSet, flipped OFF at the shim->serve
 handoff -- compute (escript/-eval) keeps steal ON and its scaling (parscale
 ~790ms restored; a first fix draft that blanket-disabled steal cost 4.1x and
-was caught in review), serving is correct at the S1 dispatch floor (~1800
-rt/s at any +S, 0 errors, oracle 5/5 + layout-shaken 3/3). IMPORTANT
-correction: the earlier "serving scales 1911 -> 10800 rt/s" reading RODE THE
-UNSAFE MIGRATION and is void -- real serving scale-out returns with ADR
-0022's FIFO-safe migration (the true remaining R6 half). The arena UAF that surfaced during the debug is now ALSO fixed: ASan
+was caught in review), and serving stayed correct at the S1 dispatch floor
+(~1800 rt/s at any +S, 0 errors) as the shipped posture WHILE the migration
+seam was hardened. **NOW SUPERSEDED (2026-07-05): steal-on is FLIPPED and serving
+core-scales** -- the phase-scoped steal gate was the interim mitigation; ADR 0022's
+FIFO-safe migration + socket-follow + the HOP-15 monitor-route fix made migration
+safe, so `serving_steal_enabled()` defaults ON and the +S curve above (1584 -> 7562
+at +S4, 4.77x) is the real measured scale-out. (The old "1911 -> 10800 rt/s" reading
+that rode the UNSAFE migration was correctly voided; the curve above is the honest
+steal-on-safe replacement.) The arena UAF that surfaced during the debug is now ALSO fixed: ASan
 root-caused it to the ETS tid_term (a shared-cross-thread box minted
 non-atomic under the flip -- a missed arc-A shared source), fixed by an atomic
 `with_shared_boxes` mint, validated 0-ASan across 5 steal-on rounds (was a

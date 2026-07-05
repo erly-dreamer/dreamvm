@@ -94,23 +94,28 @@ compute-microbench table in `status.md` next to `fib`/`sieve`.
 
 ---
 
-## Part C -- R6 serving +S4 steal-on scale-out gate
+## Part C -- R6 serving +S4 steal-on scale-out gate -- PASSED + FLIPPED (2026-07-05)
 
-The gate before serving migration flips steal-ON. **EXECUTED 2026-07-04 and it
-FAILED on CORRECTNESS** -- steal-on serving still misroutes a `gen_server:call`
-reply (`experiments/serving-multisched-stall.md` "GATE EXECUTED"). The message +
-signal FIFO folds + socket-follow (loom-proven) were necessary but not sufficient;
-the alias cross-scheduler reply-ROUTING hop is a remaining correctness bug. So the
-flip is BLOCKED. Serving stays steal-OFF by default; `DREAM_SERVING_STEAL=on` opts
-in for the repro. The steps below remain the runbook for RE-running the gate once
-the reply-routing seam is fixed; a green run then flips
-`serving_steal_enabled()`'s default and un-`#[ignore]`s
-`crates/dreamvm-acceptance/tests/serving_saturation_steal_on.rs`.
+**DONE.** The gate passed and `serving_steal_enabled()` now defaults ON. The last
+correctness bug was a spurious `noproc` DOWN for a live migrated `{alias,demonitor}`
+monitor target (monitor routing trusted the pure `id%N` resolver over the inbox
+directory -- `experiments/serving-multisched-stall.md` HOP 15); fixed by
+directory-authoritative monitor routing. `crates/dreamvm-acceptance/tests/serving_saturation_steal_on.rs`
+is un-`#[ignore]`d and is now a permanent regression guard (5/5 deterministic).
+Measured scale-out (steal-on default, powersave-locked box): +S1 1584 -> +S4 7562
+(4.77x) -> +S8 11214 -> +S16 13407 rt/s; 0 errors at +S{1,4,8}; +S16 showed 1 error
+in 69k -- a +S16 gate run is owed (the gate validates +S4). The steps below remain the
+runbook for RE-measuring the +S curve or re-running the gate.
 
-**The flip (env opt-in, no rebuild):** serving is steal-OFF by default; set
-`DREAM_SERVING_STEAL=on` to opt the serve loop into steal-on-idle. (This replaces
-the old worktree-local "comment out `disable_steal()`" hack.) A migration-count
-wind-down line is emitted at teardown under this mode for gate (c).
+**Governor reality on this box:** `scaling_governor` is `powersave` and cannot be set
+to `performance` (no root; `cpupower`/`sudo` both fail). So golden-rule #1 cannot be
+met here -- ALL numbers on this box (including the compute-microbench table) are
+powersave. Treat absolute ratios as directional; the scale-out SHAPE (+S4/+S1) is
+governor-robust because both DREAM legs run under the same governor.
+
+**The flip is now the default:** serving is steal-ON by default; set
+`DREAM_SERVING_STEAL=off` for the pre-flip steal-off behaviour (diagnostics/repro).
+A migration-count wind-down line is emitted at teardown under steal-on for gate (c).
 
 ```bash
 DREAM_SERVING_STEAL=on ... scripts/perf-phoenix-liveview-load.sh   # steal-ON serving
