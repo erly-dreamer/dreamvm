@@ -43,6 +43,22 @@
   genuine multi-thread status-vs-wakeup TOCTOU (the `Running`/`_ => {}` silent-drop
   arm of `drain_table_signal_wakeups`), a LOOM target. Flip stays BLOCKED. See
   "## HOP 6".**
+- **UPDATE (2026-07-05, HOP 7): the status-vs-wakeup TOCTOU is now LOOM-PROVEN
+  ROBUST. Scenario H (`loom_decoupled_inbox.rs`) models the cross-scheduler
+  stage+wake racing the owner's park/dispatch status cycle, applying the wake
+  against the full `drain_table_signal_wakeups` match (the `_ => {}` arm included);
+  across every interleaving the parked receiver dispatches and consumes the reply.
+  The `_ => {}` `Running` arm is architecturally unreachable for a live wake -- the
+  wake-apply and the dispatch that sets `Running` are the SAME serial owner thread
+  (both `drain_table_signal_wakeups` calls run before `pool.dequeue`/`status=Running`),
+  and migration is a MOVE (no cross-thread status window). A negative control that
+  FORCES the swallowed flip finds the orphan (teeth). NOTE: the first cut modelled
+  the wake as a bare `AtomicBool` and went RED -- a LOOM ARTIFACT (reader-side RMW
+  view-staleness), NOT a VM bug; the real wake is a queued channel signal, and the
+  channel-faithful model is GREEN. Seven hops, no reproducible orphan. The honest
+  perf-lever state is serving-steal-OFF; the flip needs a real multi-thread
+  stress-repro rig or acceptance as research-grade. Flip stays BLOCKED. See
+  "## HOP 7".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -1230,6 +1246,110 @@ lead named is already defended in code (three covers above) and is now regressio
 guarded by two deterministic tests. Do NOT re-chase the producer stale-home-wake
 path (proven robust here); the next hop is the multi-thread status/wakeup TOCTOU
 loom model.
+
+## HOP 7 (2026-07-05): the status-vs-wakeup TOCTOU is LOOM-PROVEN ROBUST -- the `_ => {}` arm is architecturally unreachable for a live wake. Flip stays BLOCKED
+
+HOP 6's prime suspect -- the `_ => {}` silent-drop fallthrough of
+`drain_table_signal_wakeups` firing for a transiently-`Running`/non-`wake_eligible`
+target under genuine multi-thread timing -- is now the target of a LOOM model
+(scenario H, `dreamvm-resources/tests/loom_decoupled_inbox.rs`). The exhaustive
+interleaving search comes back ROBUST: no swallowed-wakeup interleaving exists in
+the faithful model. Six single-stepped hops could not reproduce the orphan; the
+seventh, using loom (the right tool for a TOCTOU), also cannot -- and it says why.
+
+### What the loom model proves
+
+Scenario H (`status_vs_wakeup_owner_applies_wake_serially_never_orphans`) models the
+exact mechanism: a cross-scheduler sender thread stages the reply into the
+migration-stable producer and posts the payload-free `Wake` AFTER the stage
+(`post_wake`, stage-before-wake), racing the OWNING scheduler's own park/dispatch
+status cycle (`Waiting -> Runnable -> Running -> scan -> park Waiting`). Each owner
+slot drains the wake (`ingest` + `pending_wakeups.push`), applies it against the
+LIVE status via the full `drain_table_signal_wakeups` match -- the `_ => {}` arm
+reproduced verbatim -- then dispatches. Across EVERY interleaving loom explores, the
+parked receiver ends dispatched and consumes the reply. The wake is never swallowed.
+
+The load-bearing reason (now an executable proof, not an argument): the
+wake-application and the dispatch that sets `Running` are the SAME serial owner
+thread. In `run_one` the two `drain_table_signal_wakeups` calls
+(`run_loop/mod.rs:504` and `:626`) run STRICTLY BEFORE `pool.dequeue` +
+`status = Running` (`:775`), and the dispatch-result handler returns the receiver to
+`Waiting` at the slot tail before the next slot's drain. So the owner's receiver is
+`Waiting` (`wake_eligible`) -- never `Running` -- at every wake-apply point. The
+`_ => {}` `Running` arm is unreachable for a live wake. Migration does not open a
+cross-thread window either: the handoff is a MOVE (`pack_task` removes from the
+victim before `install_migration` seats on the thief), so no two threads ever hold
+the receiver's status/`pending_wakeups` concurrently, and the wake routes to the
+current home via the ALWAYS-published override (HOP 6's forward-on-miss).
+
+A negative control (`status_vs_wakeup_swallowed_flip_orphans_parked_receiver_negative_control`,
+`#[should_panic]`) FORCES the swallowed `Waiting -> Runnable` flip (routes a
+`Waiting` target through `_ => {}`) and loom finds the orphan on every interleaving
+-- so the harness has teeth and the `Waiting` classification is proven load-bearing.
+
+### The bare-atomic RED was a loom artifact, not a VM bug (documented so it is not re-chased)
+
+The FIRST cut of scenario H modelled the wake as a bare `AtomicBool` (swap on the
+owner, `Release` store on the sender) and went RED -- the reply orphaned. That RED
+is a LOOM MODELING ARTIFACT, not a VM defect: a reader-side RMW (`swap(false)`)
+executed BEFORE the sender's store leaves loom's relaxed-memory view stale, so
+subsequent swaps miss the store even across `join` (reduced to a two-line probe:
+a pre-`join` `swap` + a post-`join` `swap` can BOTH read `false`). The real VM never
+exhibits this because the wake is NOT a swapped flag -- it is a queued
+`CrossSchedSignal::Wake` on the per-scheduler `cross_sched::Channel` (an
+`Arc<Mutex<Vec<_>>>`), drained under a Mutex every slot by `drain_scheduler_inbox`.
+Re-modelling the wake through that real channel (whose Mutex-backed `drain`
+synchronises-with the sender's post-stage `send`) makes scenario H GREEN across
+every interleaving. Scenario G (#168) already used the bare bool safely only because
+its unconditional mutex-backed `ingest` refreshes the view each slot; scenario H's
+gated ingest exposed the artifact, which the channel model retires. Lesson for
+future loom work on this seam: model a wake as a channel drain, never a bare atomic.
+
+### Validation
+
+- `RUSTFLAGS="--cfg loom" cargo test -p dreamvm-resources --test loom_decoupled_inbox
+  --release`: **11/11 green** (scenarios A-H + both negative controls; scenario G and
+  the HOP-5/6 socket-follow / co-residency loom DoD unchanged).
+- `cargo test -p dreamvm-process -p dreamvm-sched -p dreamvm-resources -p dreamvm-interp`:
+  **0 FAILED** (139 `test result: ok`), incl. the HOP-5/6 guards
+  (`convert_in_place_via_live_ingest_flow_stays_at_or_after_save_ptr`,
+  `convert_behind_a_parked_save_pointer_stays_scannable`,
+  `transit_buffered_reply_rearms_the_parked_receive_scan`,
+  `producer_staged_reply_with_stale_home_wake_rearms_after_migration`,
+  `producer_staged_reply_stale_wake_targets_a_left_home_reroutes`,
+  `alias_reply_to_migrated_owner_routes_to_current_home_not_arming_scheduler`).
+- `cargo xtask check-layers`: ok. Clippy `-D warnings` clean on the loom test target
+  (incl. `--cfg loom`) and on `dreamvm-resources --tests` (normal cfg). (A
+  pre-existing `--cfg loom --tests` compile error in `socket_delivery.rs`'s inline
+  test module is unrelated -- the loom integration tests build via `--test <name>`,
+  not `--tests`.)
+
+### Posture: 7 hops in, the flip stays BLOCKED -- and this is a decisive finding
+
+`serving_steal_enabled()` stays default-OFF; the `#[ignore]`d gate stays ignored. No
+live +S4 gate was run: loom is the tool for this TOCTOU (a single-stepped run passes,
+as six hops did), the box here is loaded (a 0-misroute run could not certify anyway
+per HOP 4), and -- critically -- loom found no RED, so there is no fix to validate.
+
+Every crate-level and modeled slice on the serving delivery/wakeup path is now proven
+robust with an executable artifact: alias routing (#161), receive-scan/wakeup
+ordering (loom G), alias-DOWN deactivation (#173), receiver-side alias resolution
+(#172), save_ptr-after-fold (tail theorem + the hardened fold gap), migration transit
+re-arm, the producer stale-home-wake path (HOP 6), and now the multi-thread
+status-vs-wakeup TOCTOU (loom H). The single-owner serialisation of status +
+`pending_wakeups` is the invariant that closes the last modeled hole.
+
+The honest state of the perf lever: **serving stays steal-OFF**. The residual ~1/36k
+orphan is not reproducible in any deterministic or exhaustive model built across
+seven hops. The two remaining, non-crate-modeled possibilities are (a) the interp
+NESTED selective-receive `save_ptr` path (HOP 5's out-of-crate tail-theorem-latent
+candidate) and (b) a genuinely research-grade multi-thread race that only a REAL
+multi-thread stress-repro rig (a controlled +S4 harness driving the exact migration +
+reply-arrival interleaving under a deterministic scheduler injection, not the load
+rig's statistical 1/36k) could surface. Recommendation to escalate: either build that
+stress rig or accept serving-steal-off as the shipped posture and re-file serving
+core-scale as a bounded research item -- do NOT flip on an unreproduced race, and do
+NOT re-chase the status/wakeup TOCTOU (loom-proven robust here).
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

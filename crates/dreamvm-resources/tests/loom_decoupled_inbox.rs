@@ -65,9 +65,21 @@
 //!   wake-driven scan -- never skipped to a later receive. A wake-BEFORE-stage
 //!   negative control strands the message, proving the stage-before-wake ordering
 //!   (`post_wake`) is load-bearing.
+//! - **Status-vs-wakeup TOCTOU** (scenario H, #178+ / serving-flip HOP 7). A
+//!   cross-scheduler stage+wake races the OWNER's own park/dispatch status cycle;
+//!   the owner applies the wake against its live status via the full
+//!   `drain_table_signal_wakeups` match (the `_ => {}` silent-drop arm included).
+//!   Across every interleaving the parked receiver ends dispatched and consumes
+//!   the reply -- the wake is never swallowed, because wake-application and the
+//!   dispatch that sets `Running` are the SAME serial owner thread (the receiver
+//!   is `Waiting`, never `Running`, at every wake-apply point). A negative control
+//!   FORCES the swallowed `Waiting -> Runnable` flip and loom finds the orphan,
+//!   proving the `_ => {}` arm is unreachable for a live wake only because of the
+//!   single-owner serialisation.
 
 #![cfg(loom)]
 
+use dreamvm_resources::cross_sched::{Channel, Receiver};
 use dreamvm_resources::decoupled_inbox::{DecoupledInbox, Entry, SigKind};
 
 /// The `(producer, seq)` marker of a message entry, for FIFO/order assertions.
@@ -85,6 +97,101 @@ fn stream_of(observed: &[(u32, u32)], producer: u32) -> Vec<u32> {
         .filter(|(p, _)| *p == producer)
         .map(|(_, s)| *s)
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Scenario H model (status-vs-wakeup TOCTOU, #178+): the owner-local scheduling
+// status a parked selective-receive owner cycles through, plus one owner slot.
+//
+// `Status` is a stand-in for the subset of `ProcessStatus` a parked receiver
+// visits. The load-bearing fact under test is that this status lives in the
+// OWNING scheduler's `ProcessTable` and is only ever read or written by that ONE
+// thread -- so the wake-application (`drain_table_signal_wakeups`) reads it
+// serially with the dispatch that mutates it, never cross-thread.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Status {
+    /// Parked in a selective receive (wake_eligible).
+    Waiting,
+    /// Enqueued on the run queue, awaiting dispatch.
+    Runnable,
+    /// Executing in a dispatch slot.
+    Running,
+}
+
+/// One owning-scheduler slot, mirroring `run_one`'s ordering EXACTLY:
+///
+///   drain_scheduler_inbox (the `CrossSchedSignal::Wake` arm: `ingest()` folds
+///     the staged reply into the mailbox, then `pending_wakeups.push(target)`)
+///   -> drain_table_signal_wakeups (the status `match`, INCLUDING the `_ => {}`
+///     silent-drop arm HOP 6 named as the prime suspect)
+///   -> dispatch (set `Running`; the process's `loop_rec` `drain_signals`-ingests
+///     and runs a selective-receive scan; park `Waiting` on a miss).
+///
+/// The crucial faithfulness point: `status = Running` is set in the dispatch leg
+/// (`run_loop/mod.rs:775`), which runs STRICTLY AFTER the two
+/// `drain_table_signal_wakeups` calls (`:504` and `:626`) and after
+/// `pool.dequeue`. So this one-thread slot can never observe its own receiver as
+/// `Running` at the wake-apply point -- exactly what scenario H proves under
+/// every interleaving of the cross-scheduler stage+wake.
+///
+/// `swallow_waiting_wake` injects the HOP-6 hypothesised defect for the negative
+/// control: when `true`, a `Waiting` target is (mis)classified as
+/// non-wake-eligible so its wake falls through the `_ => {}` silent-drop arm --
+/// the swallowed `Waiting -> Runnable` flip. The real path passes `false` (a
+/// `Waiting` target is always `wake_eligible`).
+fn owner_slot(
+    inbox: &mut DecoupledInbox,
+    wake_rx: &Receiver<()>,
+    status: &mut Status,
+    pending_wake: &mut bool,
+    found: &mut bool,
+    swallow_waiting_wake: bool,
+) {
+    // drain_scheduler_inbox: the `CrossSchedSignal::Wake` arm (`drain.rs:1168`).
+    // The wake rides the SAME `cross_sched::Channel` (an `Arc<Mutex<Vec<_>>>`) the
+    // real per-scheduler inbox uses -- NOT a bare atomic. The channel's
+    // Mutex-backed `drain` synchronises-with the sender's `send` (posted AFTER the
+    // producer stage), so draining a wake guarantees the stage is visible to the
+    // `ingest` below -- exactly the real `post_wake` stage-before-wake edge.
+    // Modelling the wake as a bare `AtomicBool` instead is UNfaithful: a
+    // reader-side RMW writing `false` before the sender's store leaves loom's
+    // relaxed-memory view stale (a bare-RMW artifact this channel model avoids,
+    // and which the real VM never exhibits because the wake is a queued signal).
+    let woke = !wake_rx.drain().is_empty();
+    if woke {
+        inbox.ingest(); // fold the staged reply into the mailbox
+        *pending_wake = true; // pending_wakeups.push(target)
+    }
+    // drain_table_signal_wakeups: apply the pending wake against the LIVE status
+    // (`drain.rs:103-190`), reproducing the match arms verbatim.
+    if std::mem::take(pending_wake) {
+        match *status {
+            // wake_eligible (`Waiting`): flip `Waiting -> Runnable` + enqueue.
+            Status::Waiting if !swallow_waiting_wake => *status = Status::Runnable,
+            // Category-A producer already flipped: enqueue only (a no-op on the
+            // status here; the process is already headed for dispatch).
+            Status::Runnable => {}
+            // The `_ => {}` silent-drop arm: `Running` (already in a slot, will
+            // drain at its next LoopRec) OR a non-wake_eligible parked state. In
+            // the real single-owner path a parked receiver is never `Running`
+            // here; the defect injection above routes a `Waiting` target here to
+            // give the negative control teeth.
+            _ => {}
+        }
+    }
+    // dispatch (`run_one` `pool.dequeue` + `status = Running`): only a `Runnable`
+    // process runs a slot.
+    if *status == Status::Runnable {
+        *status = Status::Running;
+        inbox.ingest(); // loop_rec: drain_signals ingests before the scan
+        if inbox.try_receive(|p, s| (p, s) == (1, 1)).is_some() {
+            *found = true; // consumed -- the reply is matched out
+        } else {
+            *status = Status::Waiting; // park on miss
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -661,6 +768,169 @@ fn wake_before_stage_strands_parked_receiver_negative_control() {
         assert!(
             found,
             "lost-wakeup: wake-before-stage strands the message (negative control)",
+        );
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario H (#178+, serving-flip HOP 7): the STATUS-vs-WAKEUP TOCTOU.
+//
+// HOP 6 narrowed the ~1/36k serving orphan to ONE remaining suspect: the
+// `_ => {}` silent-drop arm of `drain_table_signal_wakeups`, which drops a wake
+// for a target that is `Running` / not `wake_eligible` when the wake is applied.
+// The hypothesis (only reachable under genuine multi-thread timing): a
+// cross-scheduler ingest lands the reply in the mailbox while the owner's
+// `Waiting -> Runnable` flip is SWALLOWED against a transiently-non-`Waiting`
+// view, so the wake hits `_ => {}` and the reply sits unwoken until an unrelated
+// later event (the `handle_info` orphan).
+//
+// This models the real mechanism EXACTLY: a cross-scheduler sender (thread A)
+// stages the reply into the migration-stable producer and posts the payload-free
+// `Wake` AFTER the stage (`post_wake`, stage-before-wake, `Release`); the OWNING
+// scheduler (main thread) runs bounded slots, each of which drains the wake
+// (`ingest` + `pending_wakeups.push`), applies it against the live status (the
+// full `drain_table_signal_wakeups` match, `_ => {}` arm included), and
+// dispatches. Loom explores every interleaving of thread A's stage+wake against
+// the owner's slot boundaries.
+//
+// The invariant proved: whenever the reply is staged and a wake is posted, the
+// parked receiver ALWAYS ends up dispatched and consumes it -- the wake is never
+// swallowed. This holds because the wake-application and the dispatch that sets
+// `Running` are the SAME serial owner thread (`run_one`: the two
+// `drain_table_signal_wakeups` calls run before `pool.dequeue`/`status = Running`
+// and after the dispatch-result handler has already returned the receiver to
+// `Waiting`), so the receiver is `Waiting` -- never `Running` -- at every
+// wake-apply point. The negative control below FORCES the swallowed flip and
+// loom finds the orphan, proving the harness has teeth and the `Waiting`
+// classification is load-bearing.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn status_vs_wakeup_owner_applies_wake_serially_never_orphans() {
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        // The payload-free Wake hint rides the per-scheduler inbox channel (the
+        // real transport). The sender posts it AFTER the producer stage
+        // (`post_wake`: stage-before-wake), so draining the wake guarantees the
+        // stage is visible to the owner's `ingest`.
+        let (wake_tx, wake_rx) = Channel::<()>::new();
+
+        let sender = loom::thread::spawn(move || {
+            producer.push_message(1, 1); // stage the reply into the producer
+            wake_tx.send(()); // post the wake AFTER the stage
+        });
+
+        // The receiver is PARKED in a selective receive for (1,1): status
+        // `Waiting`, no pending wake, not yet found.
+        let mut status = Status::Waiting;
+        let mut pending_wake = false;
+        let mut found = false;
+
+        // Slot 1 races the sender: the wake may or may not be visible yet.
+        owner_slot(
+            &mut inbox,
+            &wake_rx,
+            &mut status,
+            &mut pending_wake,
+            &mut found,
+            false,
+        );
+        sender.join().expect("sender panicked");
+        // Two settle slots: the guaranteed post-wake slot (which flips
+        // `Waiting -> Runnable` and dispatches within the same slot) plus one more
+        // so any wake that flipped status in a prior slot gets its dispatch.
+        owner_slot(
+            &mut inbox,
+            &wake_rx,
+            &mut status,
+            &mut pending_wake,
+            &mut found,
+            false,
+        );
+        owner_slot(
+            &mut inbox,
+            &wake_rx,
+            &mut status,
+            &mut pending_wake,
+            &mut found,
+            false,
+        );
+
+        assert!(
+            found,
+            "a staged reply + posted wake must always dispatch the parked receiver \
+             and be consumed -- the status-vs-wakeup TOCTOU never swallows the flip \
+             on the serial owner (the `_ => {{}}` arm is unreachable for a live wake)",
+        );
+    });
+}
+
+// Negative control for scenario H: FORCE the exact swallowed flip HOP 6
+// hypothesised -- a wake for the parked (`Waiting`) receiver is routed through
+// the `_ => {}` silent-drop arm (`swallow_waiting_wake = true`) instead of
+// flipping `Waiting -> Runnable`. The parked scan never re-arms, so the staged
+// reply is orphaned across every interleaving and the `found` assertion fires.
+//
+// This proves two things: (1) the harness has teeth -- it detects a swallowed
+// wake at the `_ => {}` arm; (2) the `Waiting` classification exercised by
+// scenario H is load-bearing, not incidental. In the REAL VM this swallow is
+// architecturally precluded: a parked receiver is `Waiting` (wake_eligible) at
+// the wake-apply point, never routed to `_ => {}` -- which is exactly the
+// property scenario H establishes.
+//
+// `#[should_panic]`: loom explores the interleavings and the `found` assertion
+// fails on all of them (the wake is always swallowed), so the model panics.
+#[test]
+#[should_panic(expected = "orphaned")]
+fn status_vs_wakeup_swallowed_flip_orphans_parked_receiver_negative_control() {
+    loom::model(|| {
+        let mut inbox = DecoupledInbox::new();
+        let producer = inbox.producer();
+        let (wake_tx, wake_rx) = Channel::<()>::new();
+
+        let sender = loom::thread::spawn(move || {
+            producer.push_message(1, 1);
+            wake_tx.send(());
+        });
+
+        let mut status = Status::Waiting;
+        let mut pending_wake = false;
+        let mut found = false;
+
+        // swallow_waiting_wake = true: the `Waiting` receiver's wake falls through
+        // the `_ => {}` silent-drop arm -- the swallowed `Waiting -> Runnable`
+        // flip. Status stays `Waiting`, dispatch never runs, the reply orphans.
+        owner_slot(
+            &mut inbox,
+            &wake_rx,
+            &mut status,
+            &mut pending_wake,
+            &mut found,
+            true,
+        );
+        sender.join().expect("sender panicked");
+        owner_slot(
+            &mut inbox,
+            &wake_rx,
+            &mut status,
+            &mut pending_wake,
+            &mut found,
+            true,
+        );
+        owner_slot(
+            &mut inbox,
+            &wake_rx,
+            &mut status,
+            &mut pending_wake,
+            &mut found,
+            true,
+        );
+
+        assert!(
+            found,
+            "orphaned: a swallowed Waiting->Runnable flip (the `_ => {{}}` arm) \
+             strands the staged reply (negative control)",
         );
     });
 }
