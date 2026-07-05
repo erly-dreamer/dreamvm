@@ -167,19 +167,25 @@ anywhere a standard / mise-pinned OTP 29 build SUCCEEDS.**
 
 The performance half of v0.7 (parity-or-better: as fast as C BEAM, or as fast as safe
 Rust gets per ADR 0023) is a LARGE remaining program -- we are still well off the bar.
-Measured DREAM/C-BEAM ratios (lower = closer; the compute-microbench + serving-curve
-rows in `docs/perf/status.md`):
+Measured with ALL perf features on -- `unsafe-jit` + `unsafe-arena` (the only two unsafe
+features; both default-on, ADR 0024) AND the PGO build (`just release-pgo`, the best
+variant). DREAM/C-BEAM ratios below (lower = closer; `default` = shipped `cargo build
+--release`, `PGO` = the profile-guided build; detail in `docs/perf/status.md`):
 
-| workload | ratio | what it says |
-|----------|------:|--------------|
-| serving saturation (matched +S4) | 15-29x | scales now (1584->7562 rt/s, 4.77x off +S1 -- the flip landed), but the channel `handle_in` path is interpreter dispatch vs C BEAM BeamAsm |
-| fib (self recursion, JIT-native) | 15.6x | **even the JIT-native path is 15-18x off** -- the Cranelift leaf-JIT is far behind BeamAsm |
-| mutual (SCC recursion, JIT-native) | 17.9x | same -- JIT-native, still 18x |
-| tailchain (general non-self tail-call) | 58.5x | general tail-call chains are STILL INTERPRETER-ONLY (S3e not compiling the chain) -- the single biggest unclaimed lever |
-| callext (cross-module CallExt) | 8.1x | S7 landed but the JIT'd code is still 8x off BeamAsm |
-| ring (spawn/scheduler) | 29.6x | spawn-time + per-proc footprint (`[Perf]` X-reg/spawn axis) |
-| sieve / gen_server | 10x / 6.3x | list recursion / mailbox+spawn |
-| factorial (bignum) | 0.36x | DREAM FASTER (the one PASS) |
+| workload | default | **PGO (best)** | what it says |
+|----------|--------:|---------------:|--------------|
+| serving saturation (matched +S4) | 18.5x | **16.2x** | scales now (PGO 1966->8769 rt/s +S1->S4, 4.5x -- the flip landed), but `handle_in` is interpreter dispatch vs C BEAM BeamAsm |
+| fib (self recursion, JIT-native) | 15.6x | **14.3x** | **even the JIT-native path is ~14x off** -- the Cranelift leaf-JIT is far behind BeamAsm |
+| mutual (SCC recursion, JIT-native) | 17.9x | **14.3x** | same -- JIT-native, still 14x |
+| tailchain (general non-self tail-call) | 58.5x | **37.5x** | general tail-call chains are STILL INTERPRETER-ONLY (S3e not compiling the chain) -- the single biggest unclaimed lever (PGO helps but does not compile it) |
+| callext (cross-module CallExt) | 8.1x | **7.5x** | S7 landed but the JIT'd code is still ~8x off BeamAsm |
+| ring (spawn/scheduler) | 29.6x | **29.9x** | spawn-time + per-proc footprint; PGO does not touch it (`[Perf]` X-reg/spawn axis) |
+| sieve / gen_server | 10x / 6.3x | **6.6x / 6.4x** | list recursion / mailbox+spawn |
+| factorial (bignum) | 0.36x | **0.37x** | DREAM FASTER (the one PASS) |
+
+PGO buys 7-36% (biggest on the loop-heavy tailchain/sieve/mutual); it is NOT the shipped
+default (opt-in `just release-pgo`). Even at the PGO best-case, compute is ~14-37x and
+serving 14-24x off C BEAM.
 
 **The gap is structural: DREAM's interpreter dispatch + Cranelift leaf-JIT are far behind
 C BEAM's BeamAsm.** The primary levers to close it, in rough order (details in the entries

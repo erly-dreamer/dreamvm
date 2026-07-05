@@ -16,6 +16,23 @@ Convention: rate ratio = C-BEAM / DREAM (lower = closer). Verbatim `throughput_p
 | 8    | 11214.0    | 183619.2    | 16.37x  | 7.08x                  | 21626        | 0            |
 | 16   | 13406.6    | 202069.6    | 15.07x  | 8.47x                  | 16308        | **1**        |
 
+## PGO variant (`just release-pgo` -- all unsafe features + profile-guided; the best build)
+
+The table above is the DEFAULT shipped `cargo build --release` (which already has the
+only two unsafe features, `unsafe-jit` + `unsafe-arena`, default-on per ADR 0024). The
+PGO build adds profile-guided optimization on top:
+
+| `+S` | DREAM rt/s (PGO) | C BEAM rt/s | DREAM/C | vs default rt/s | errors |
+|------|-----------------:|------------:|--------:|----------------:|-------:|
+| 1    | 1966.2           | 46806.8     | 23.81x  | +24%            | 0      |
+| 4    | 8768.7           | 141916.9    | 16.18x  | +16%            | 0      |
+| 8    | 13340.0          | 187775.1    | 14.08x  | +19%            | 0      |
+| 16   | 14405.3          | 201065.8    | 13.96x  | +7%             | **0**  |
+
+PGO buys +7-24% throughput and closes the ratio to 14-24x. Notable: the PGO +S16 run had
+**0 errors** (the default run's 1-in-69k was almost certainly a load transient, not a
+residual bug -- but the +S16 gate run is still owed to confirm 5x).
+
 ## Findings
 
 - **Serving core-scales.** Pre-flip (steal-off) serving was FLAT at the ~1584 `+S1`

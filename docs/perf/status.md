@@ -281,11 +281,15 @@ regression -- the serving fix is monitor-routing, not compute. Correctness guard
 this run's ratios (same `powersave` governor -- this box has always been powersave, so
 the ratios are directly comparable, NOT a throwaway): ring **29.6x**, sieve **10.0x**,
 factorial **0.36x**, fib **15.6x**, gen_server **6.3x**, and the JIT-lever rows `mutual`
-**17.9x**, `tailchain` **58.5x**, `callext` **8.1x**. THE HONEST v0.7 GAP: even the
-JIT-native paths (fib 15.6x, mutual 17.9x) sit 15-18x off C BEAM, and `tailchain` 58.5x
-shows general (non-self) tail-call chains are still interpreter-only -- performance parity
-is a substantial remaining program (the Cranelift leaf-JIT vs BeamAsm gap). Backlog:
-`# v0.7` perf-parity entries.
+**17.9x**, `tailchain` **58.5x**, `callext` **8.1x**. **PGO variant (`just release-pgo`,
+all unsafe features + profile-guided, the best build):** ring 29.9x, sieve **6.6x**,
+factorial 0.37x, fib **14.3x**, gen_server 6.4x, mutual **14.3x**, tailchain **37.5x**,
+callext **7.5x** -- PGO buys 7-36% (biggest on the loop-heavy tailchain/sieve/mutual),
+correctness all-PASS. THE HONEST v0.7 GAP: even at the PGO best-case with all unsafe
+features on, the JIT-native paths (fib/mutual ~14x) sit ~14x off C BEAM, and `tailchain`
+37.5x shows general (non-self) tail-call chains are still interpreter-only -- performance
+parity is a substantial remaining program (the Cranelift leaf-JIT vs BeamAsm gap). Backlog:
+`# v0.7` PERF-PARITY LEDGER.
 
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
@@ -427,8 +431,12 @@ Two levers, named by in-VM attribution + the scaling axis:
   | 8    | 11214      | 7.08x            | 183619      | 16.4x   |
   | 16   | 13407      | 8.47x            | 202070      | 15.1x   |
 
+  PGO build (`just release-pgo`, all unsafe features + profile-guided -- the best
+  variant, not the shipped default): +S1 1966, +S4 8769 (16.2x), +S8 13340 (14.1x),
+  +S16 14405 (14.0x) rt/s -- +7-24% over default, **0 errors at every +S incl +S16**.
+
   Before the flip serving was steal-OFF -- FLAT at the ~1584 `+S1` floor regardless of
-  `+S`; +S4 is now 4.77x above it. The 15-29x gap vs C BEAM is the dispatch cliff
+  `+S`; +S4 is now 4.77x above it. The 15-29x gap vs C BEAM (14-24x with PGO) is the dispatch cliff
   (channel `handle_in` on the interpreter vs BeamAsm), the documented co-equal perf
   lever, NOT the flip. 0 errors at +S{1,4,8}; +S16 showed 1 error in 69k (the gate is
   validated at +S4 5/5 -- a +S16 gate run is owed). **The +S8-compute regression is FIXED
