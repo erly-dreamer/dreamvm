@@ -1063,10 +1063,23 @@ impl Inbox {
     /// from. Re-inserting the message there reoccupies it: the take's plain
     /// remove and this insert are positionally inverse, so the net physical
     /// layout is the original with the signal now a message at its arrival
-    /// position, and the save pointer (untouched by both operations) still
-    /// addresses the same physical slot. The converted message therefore lands
-    /// AHEAD of every message that arrived after the signal and BEHIND every
-    /// message that arrived before it -- arrival order, not the tail.
+    /// position. The converted message therefore lands AHEAD of every message
+    /// that arrived after the signal and BEHIND every message that arrived
+    /// before it -- arrival order, not the tail.
+    ///
+    /// The save pointer, however, is NOT merely positionally invariant: the
+    /// converted message is a BRAND-NEW mailbox message that the currently
+    /// suspended selective `receive` has never inspected, so it must fall at or
+    /// after the scan floor. If the fold lands the message strictly BEFORE the
+    /// save pointer (the signal occupied a slot a prior miss-scan already parked
+    /// past), the pointer is pulled back to the insertion index so the receive
+    /// re-scans and can match it -- the same `FS_SET_SAVE_INFO_FIRST` correction
+    /// [`Self::push_priority_message`] applies for an EEP-76 insert
+    /// (`erl_proc_sig_queue.c`: "We must set the save pointer otherwise we might
+    /// miss to match out this ... message"). Messages between the reset point
+    /// and the old pointer were already rejected by this receive and re-reject
+    /// identically (match is a pure function of the term), so the redundant
+    /// rescan is harmless and never double-matches.
     pub fn convert_signal_in_place(&mut self, index: usize, term: Term, token: MsgToken) {
         self.convert_signal_in_place_with_residency(index, term, token, false);
     }
@@ -1099,6 +1112,14 @@ impl Inbox {
         // floor -- an insert into the signal-free prefix -- shifts it up by one,
         // which the same expression yields.)
         self.signal_floor = self.signal_floor.max(index) + 1;
+        // Save-pointer floor: a converted message is new to the suspended
+        // receive, so it must be scannable. If it folded in strictly before the
+        // save pointer, pull the pointer back to it (the `FS_SET_SAVE_INFO_FIRST`
+        // rule; the twin of `push_priority_message`'s adjustment). At or after
+        // the pointer needs no correction -- the next scan already covers it.
+        if index < self.save_ptr {
+            self.save_ptr = index;
+        }
     }
 
     /// Settle a non-converting drained signal: apply the save-pointer
@@ -1608,6 +1629,113 @@ mod tests {
             order,
             vec![int(1), int(99), int(2)],
             "converted message keeps the signal's arrival position, not the tail"
+        );
+    }
+
+    #[test]
+    fn convert_behind_a_parked_save_pointer_stays_scannable() {
+        // #168 serving-stall candidate (b): an in-place signal->message fold whose
+        // slot the suspended selective `receive` has ALREADY parked past must pull
+        // the save pointer back to the converted message, exactly as an EEP-76
+        // priority insert does (`priority_insert_resets_a_parked_save_pointer`).
+        //
+        // Sequence (the "reduction-boundary drain while parked at a receive"
+        // shape): a signal sits between two non-matching messages; a miss-scan
+        // parks the save pointer at the tail, PAST the signal's slot; then the
+        // signal drains and converts to the awaited reply -- landing at its
+        // arrival slot, which is now strictly behind the save pointer.
+        //
+        // Pre-fix the reply was orphaned (scan floor sat past it -> Suspend, the
+        // gen_server:call reply surfacing later in handle_info). This is a
+        // constructed-input invariant test: the current interp always drains
+        // signals BEFORE it scans (`op_loop_rec`/`op_wait` call `drain_signals`
+        // first), so ingest-at-tail keeps a live-flow conversion at index
+        // >= save_ptr and this exact ordering is not reached today
+        // (`convert_in_place_via_live_ingest_flow_stays_at_or_after_save_ptr`
+        // guards that). The fold itself must nonetheless honour the save-pointer
+        // floor for every caller, present and future -- the sibling
+        // `push_priority_message` already does.
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_signal(exit_sig(ExitReason::Abnormal(int(7)), true));
+        ib.push_message(int(2), MsgToken::Undefined);
+
+        // The suspended receive scanned both messages, matched neither, and
+        // parked the pointer at the deque end -- past the signal at index 1.
+        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::Suspend);
+        assert_eq!(
+            ib.save_ptr(),
+            3,
+            "miss parks save_ptr at the tail, past the signal"
+        );
+
+        // Drain the signal and fold it to the awaited reply (int(42)) at its
+        // arrival slot (index 1) -- now strictly behind the parked pointer.
+        let (i, _sig) = ib.take_next_queued_signal().expect("a queued signal");
+        assert_eq!(i, 1);
+        ib.convert_signal_in_place(i, int(42), MsgToken::Undefined);
+        assert_eq!(
+            ib.save_ptr(),
+            1,
+            "the fold pulls the save pointer back to the converted reply (FS_SET_SAVE_INFO_FIRST)"
+        );
+
+        // The re-scan finds the reply -- not orphaned behind the pointer.
+        assert_eq!(
+            ib.try_receive(msg_match(42)),
+            RecvResult::Consumed(int(42)),
+            "the converted reply is scannable; pre-fix it was skipped (Suspend)"
+        );
+    }
+
+    #[test]
+    fn convert_in_place_via_live_ingest_flow_stays_at_or_after_save_ptr() {
+        // The tail theorem (why candidate (b) is not the LIVE #168 orphan): in the
+        // real interp every scan point (`op_loop_rec`/`op_wait`) drains signals
+        // BEFORE it peeks, and `ingest` folds a cross-scheduler arrival at the TAIL
+        // (an ordinary message via `push_message`, a signal via `push_signal`;
+        // a priority message folds to the front but self-corrects the pointer).
+        // So a signal is always converted at an index >= the parked save pointer
+        // and lands at or after the scan floor -- visible without any pull-back.
+        //
+        // This models that live ordering: a selective receive parks (no signals
+        // present), THEN the reply is staged into the producer and ingested (tail),
+        // THEN drained + converted. The converted reply sits at save_ptr and is
+        // found -- byte-identical whether or not the candidate-(b) fold correction
+        // fires (it does not, index == save_ptr).
+        let mut ib = Inbox::new();
+        ib.push_message(int(1), MsgToken::Undefined);
+        ib.push_message(int(2), MsgToken::Undefined);
+        // Suspended receive: both messages rejected, pointer parked at the tail.
+        assert_eq!(ib.try_receive(msg_match(42)), RecvResult::Suspend);
+        assert_eq!(
+            ib.save_ptr(),
+            2,
+            "parked past the two messages, no signal present"
+        );
+
+        // Cross-scheduler reply staged, then ingested at the tail (as the Wake /
+        // install re-ingest does) -- a signal at index 2 == save_ptr.
+        let p = ib.producer();
+        p.stage_signal(exit_sig(ExitReason::Abnormal(int(42)), true));
+        ib.ingest();
+
+        // Drain converts it in place at index 2 (>= save_ptr): visible, no pull-back.
+        let (i, _sig) = ib.take_next_queued_signal().expect("a queued signal");
+        assert_eq!(
+            i, 2,
+            "ingest appended the signal at the tail, at the save pointer"
+        );
+        ib.convert_signal_in_place(i, int(42), MsgToken::Undefined);
+        assert_eq!(
+            ib.save_ptr(),
+            2,
+            "index == save_ptr: no correction, still at the floor"
+        );
+        assert_eq!(
+            ib.try_receive(msg_match(42)),
+            RecvResult::Consumed(int(42)),
+            "the live ingest+drain flow keeps the reply at/after the scan floor",
         );
     }
 

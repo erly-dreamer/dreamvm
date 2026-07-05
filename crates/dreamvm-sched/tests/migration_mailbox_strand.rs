@@ -45,6 +45,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
+use dreamvm_process::ProcessStatus;
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
@@ -92,6 +93,66 @@ fn recv_loop_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_te
 /// Spawn a parked receiver on `sched` and drive until it parks (Waiting).
 fn spawn_parked_receiver(sched: &mut Scheduler, suffix: &str) -> ErlPid {
     let (module, func) = recv_loop_module(sched.atom_table(), suffix);
+    let pid = sched.spawn(
+        module,
+        EntryPoint {
+            function: func,
+            args: vec![],
+        },
+        SpawnOpts::default(),
+    );
+    for _ in 0..16 {
+        if let RunResult::Drained = sched.run_one() {
+            break;
+        }
+    }
+    pid
+}
+
+/// A CONSUMING receiver: a bare `receive` that removes the matched message and
+/// returns it (exiting the process). Unlike [`recv_loop_module`] (which peeks and
+/// re-parks forever), this proves the parked scan was RE-ARMED and actually
+/// consumed the delivered reply -- the observable the #168 candidate-(a)
+/// transit-window question hinges on. (The `cross_sched_bare_receive_wakeup.rs`
+/// `receive_return` shape.)
+fn recv_consume_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
+    let mod_name = atoms
+        .intern(&format!("strand_consume_{suffix}"))
+        .expect("intern module name");
+    let func_name = atoms.intern("loop").expect("intern function name");
+    let instructions = vec![
+        Instruction::Label { n: 1 },
+        Instruction::LoopRec {
+            fail: Label(2),
+            dst: Register::X(0),
+        },
+        Instruction::RemoveMessage,
+        Instruction::Return,
+        Instruction::Label { n: 2 },
+        Instruction::Wait { start: Label(1) },
+    ];
+    let mut label_offsets = LabelOffsets::new();
+    for (i, instr) in instructions.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            label_offsets.insert(Label(*n), i);
+        }
+    }
+    let module = DreamModule::with_defaults(
+        mod_name,
+        vec![FunctionIr {
+            name: func_name.clone(),
+            arity: 0,
+            entry: Label(1),
+        }],
+        instructions,
+        label_offsets,
+    );
+    (module, func_name)
+}
+
+/// Spawn a CONSUMING receiver on `sched` and drive until it parks (Waiting).
+fn spawn_parked_consumer(sched: &mut Scheduler, suffix: &str) -> ErlPid {
+    let (module, func) = recv_consume_module(sched.atom_table(), suffix);
     let pid = sched.spawn(
         module,
         EntryPoint {
@@ -336,4 +397,95 @@ fn send_to_dead_pid_homed_here_is_dropped_not_buffered() {
         scheds[THIEF].process_table().get(&ghost).is_none(),
         "a send to a dead pid must not resurrect it"
     );
+}
+
+/// #168 serving-stall candidate (a) -- the transit window must RE-ARM the parked
+/// receive scan, not merely land the reply in the mailbox.
+///
+/// The existing strand tests prove the racing reply REACHES `P`'s mailbox. But the
+/// #168 orphan symptom is a reply that is delivered correctly yet the parked
+/// selective `receive` never consumes it (it surfaces late in `handle_info`). So a
+/// mailbox-presence assertion is necessary-but-not-sufficient: the load-bearing
+/// question is whether `install_migration`'s re-ingest + `pending_wakeups.push`
+/// actually flips the freshly-installed receiver `Waiting -> Runnable` and drives
+/// its scan to CONSUME the buffered reply.
+///
+/// This drives a CONSUMING receiver through the same reply-racing-migrate strand
+/// and asserts the receiver wakes and consumes the reply (the process runs its
+/// `RemoveMessage`/`Return` and exits). A lost transit-window wakeup would leave it
+/// `Waiting` with the reply stranded in its mailbox -- RED.
+#[test]
+fn transit_buffered_reply_rearms_the_parked_receive_scan() {
+    let (mut scheds, placement) = two_schedulers();
+
+    // A CONSUMING receiver parked (Waiting) on the victim with an empty mailbox.
+    let p = spawn_parked_consumer(&mut scheds[VICTIM], "rearm");
+    // Non-vacuous guard: it is a real parked entry (not a never-spawned pid), so a
+    // later `get(&p).is_none()` genuinely means "consumed + exited", not "absent".
+    assert_eq!(
+        scheds[VICTIM]
+            .process_table()
+            .get(&p)
+            .expect("receiver resident on the victim")
+            .status,
+        ProcessStatus::Waiting,
+        "the receiver must be parked (Waiting) before the strand",
+    );
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(p.clone(), VICTIM);
+
+    // Losing interleaving: the reply Send lands on the thief AHEAD of the Migrate
+    // handoff (the replier won the inbox lock), so it is buffered against the
+    // absent-but-homed-here pid and flushed at install.
+    scheds[THIEF]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Send {
+            target: DreamPid::new(p.clone()),
+            msg: Term::from(42i64),
+            token: dreamvm_sched::StagedToken::Preserve,
+            priority: false,
+        });
+
+    // The victim grants the migration: packs P, publishes the override (P -> THIEF),
+    // routes the Migrate handoff onto the thief's inbox (AFTER the reply Send).
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(p.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+
+    // The thief drains [Send(P,42), Migrate(P)]: buffers the reply, installs P,
+    // flushes the buffer + re-ingests + queues the wakeup. Subsequent slots must
+    // wake the receiver and run its scan to completion (consume + return + exit).
+    for _ in 0..8 {
+        let _ = scheds[THIEF].run_one();
+    }
+
+    // The re-arm observable: the receiver consumed the reply and exited. If the
+    // transit-window wakeup were lost, P would still be resident and `Waiting`
+    // with 42 stranded in its mailbox.
+    match scheds[THIEF].process_table().get(&p) {
+        None => { /* consumed the reply, returned, exited -- the scan was re-armed */ }
+        Some(proc) => {
+            let stranded: Vec<i64> = proc
+                .inbox
+                .peek_all()
+                .iter()
+                .map(|m| match m.view() {
+                    ReprView::Int(n) => n,
+                    other => panic!("mailbox payload must be int, got {other:?}"),
+                })
+                .collect();
+            panic!(
+                "the parked receive scan was NOT re-armed across the migration transit \
+                 window: receiver still {:?} with mailbox {stranded:?} (the #168 orphaned \
+                 reply -- delivered but never consumed)",
+                proc.status,
+            );
+        }
+    }
 }

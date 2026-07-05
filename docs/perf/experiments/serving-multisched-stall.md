@@ -25,6 +25,13 @@
   the +S4 steal-on misroute SURVIVES it (~1/36k, deterministic across 3 runs), so
   HOP 3's alias-deactivation diagnosis is NOT the flip blocker -- the residual is
   the #168 selective-receive/wakeup skip. Flip stays BLOCKED. See "## HOP 4".**
+- **UPDATE (2026-07-05, HOP 5): BOTH HOP-4 candidates executably closed. (b) the
+  save_ptr-after-fold: PROVEN unreachable via the live flow (the tail theorem, now
+  a regression guard), and the underlying `convert_signal_in_place` fold gap --
+  real, the twin of `push_priority_message`'s `FS_SET_SAVE_INFO_FIRST` correction --
+  is FIXED with a deterministic RED->GREEN. (a) the migration-transit re-arm:
+  PROVEN robust (a consuming-receiver strand test wakes + consumes the buffered
+  reply). Neither is the ~1/36k orphan; the flip stays BLOCKED. See "## HOP 5".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -1044,6 +1051,91 @@ resumption + `save_ptr` vs the cross-scheduler `ingest`/wake ordering under the 
 rig with a LIVE monitor/DOWN trace to confirm whether a DOWN fires at all, and
 isolate the #168 skip (the alias routing AND the alias resolution model are now both
 proven correct + OTP-faithful; do not re-chase either).
+
+## HOP 5 (2026-07-05): BOTH HOP-4 candidates executably closed -- (b) proven UNREACHABLE (tail theorem) + a latent fold gap hardened; (a) transit re-arm proven ROBUST. Flip stays BLOCKED
+
+HOP 4 left two unmodeled candidates for the #168 orphan: (a) the migration-TRANSIT
+window racing the reply's wake, and (b) the converted-message-vs-`save_ptr`
+position after an in-place fold at a reduction-boundary drain. Strategy this hop
+was DETERMINISTIC-FIRST (the four prior hops inferred from the 1/36k live rate).
+Both candidates are now settled with executable artifacts, and neither is the
+serving flip's blocker -- the orphan lives in an even finer interleaving than
+either models.
+
+### Candidate (b): a REAL latent fold gap, but PROVEN unreachable via the live flow
+
+`Inbox::convert_signal_in_place_with_residency` (`dreamvm-process/src/inbox.rs`)
+re-inserts the converted message at the drained signal's slot but did NOT pull the
+`save_ptr` back when that slot sits strictly BEFORE the pointer -- unlike its twin
+`push_priority_message`, which applies exactly that `FS_SET_SAVE_INFO_FIRST`
+correction (`if i < save_ptr { save_ptr = i }`, OTP `erl_proc_sig_queue.c`: "We
+must set the save pointer otherwise we might miss to match out this ... message").
+So a message folded in behind a parked selective-receive scan floor is ORPHANED --
+the exact #168 symptom shape. This is a genuine method-level invariant gap.
+
+FIXED: `convert_signal_in_place` now pulls `save_ptr` back to the insertion index
+when `index < save_ptr` (the twin of the priority-insert adjustment; no-op at
+`index >= save_ptr`). Deterministic RED->GREEN regression
+(`convert_behind_a_parked_save_pointer_stays_scannable`, `dreamvm-process`):
+pre-fix the fold leaves `save_ptr` past the reply and the re-scan returns `Suspend`
+(orphaned); post-fix the pointer pulls back and the reply is `Consumed`. Verified
+RED by reverting the one-line guard.
+
+BUT this gap is NOT the live orphan -- it is UNREACHABLE via the interp flow. The
+**tail theorem** (now an executable guard,
+`convert_in_place_via_live_ingest_flow_stays_at_or_after_save_ptr`): every scan
+point (`op_loop_rec` / `op_wait`) calls `drain_signals` BEFORE it peeks, and
+`ingest` folds a cross-scheduler arrival at the TAIL (ordinary message via
+`push_message`; signal via `push_signal`; a priority message folds to the front
+but self-corrects `save_ptr`). Since ingest and the converting drain are the SAME
+`drain_signals` call, a signal is always converted at an index `>= entries.len()`
+before the append `>= save_ptr`, and a full-drain leaves no signal to persist into
+a later, further-advanced scan. So a live conversion always lands AT OR AFTER the
+scan floor -- visible without any pull-back. The fold gap is therefore latent
+hardening for every present/future caller, not the #168 mechanism.
+
+### Candidate (a): the transit window DOES re-arm the parked scan (executable)
+
+The existing `migration_mailbox_strand.rs` deterministic two-scheduler harness
+proved the racing reply REACHES the migrated receiver's mailbox, but only checked
+mailbox PRESENCE -- necessary but not sufficient for #168, whose symptom is a reply
+that lands correctly yet the parked selective `receive` never consumes it. Added
+`transit_buffered_reply_rearms_the_parked_receive_scan`: a CONSUMING receiver
+(LoopRec/RemoveMessage/Return) parked `Waiting`, driven through the same
+reply-Send-racing-Migrate strand, must WAKE and CONSUME the buffered reply (the
+process runs to exit), not merely receive it. GREEN: `install_migration`'s
+unconditional re-ingest + `pending_wakeups.push` flips the freshly-installed
+receiver `Waiting -> Runnable` and its scan consumes the reply. So the transit
+buffer re-arms the scan for the modeled strand interleaving -- candidate (a) is
+executably defended for that slice, consistent with HOP 3's static "candidate (a):
+DEFENDED (not the drop)".
+
+### Where that leaves it
+
+Five hops now each close a slice WITH PROOF: alias routing (#161), receive-scan /
+wakeup ordering (loom scenario G), alias-DOWN deactivation (#173), receiver-side
+alias resolution (#172), and now the save_ptr-after-fold arithmetic (tail theorem +
+the hardened fold gap) AND the transit re-arm (the consuming-receiver strand test).
+The inbox arithmetic, the alias model, the FIFO/socket folds, the wake re-arm, and
+the migration transit are ALL proven correct for their modeled interleavings. The
+~1/36k orphan persists in an interleaving none of these capture. The strongest
+remaining lead is a MULTI-signal / cross-path interaction the single-inbox and
+single-strand models do not cover (e.g. a reply staged via the decoupled producer
+whose `post_wake` targets the STALE pre-migration home and is dropped, racing
+`install_migration`'s compensating re-ingest at a boundary the strand harness does
+not step through, OR a reply converted while a DIFFERENT selective receive has
+`save_ptr` advanced past it and then abandoned) -- to be reproduced by EXTENDING
+the strand harness to drive the producer-stage + stale-home-wake path and a nested
+selective receive, deterministically, before any further live-rig inference.
+
+**Posture: the flip stays BLOCKED.** `serving_steal_enabled()` default-OFF, the
+`#[ignore]`d gate stays ignored. The convert_signal_in_place hardening is a real
+BEAM-compat correctness fix (kept), but the tail theorem proves it does not reach
+the live orphan, so it does NOT certify the flip. No live gate was run (the box is
+loaded; a 0-misroute run could not certify anyway per HOP 4). Do NOT re-chase
+candidate (b)'s save_ptr arithmetic (proven correct) or the modeled transit re-arm
+(proven robust); the next hop is the finer producer-stale-wake / nested-receive
+interleaving above.
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 
