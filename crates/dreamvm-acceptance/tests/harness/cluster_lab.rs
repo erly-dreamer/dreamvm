@@ -642,7 +642,29 @@ impl ClusterLab {
                     // env in the guard so `restart` can re-launch this exact node.
                     match spawn_daemon(&spec.name, &bin, &toml, sys_config.as_deref(), &daemon_env)
                     {
-                        Ok(guard) => daemons.push(guard),
+                        Ok(guard) => {
+                            // The FIRST DREAM daemon owns the embedded EPMD
+                            // (every later Dream or CBeam node registers against
+                            // it). Wait for that EPMD port to accept connections
+                            // before spawning any subsequent node, so a sibling
+                            // never races an unbound EPMD: under parallel load a
+                            // daemon can take seconds to bind, and an `"auto"`
+                            // sibling that probes during that window may try to
+                            // bind its own EPMD on the same port and fail
+                            // nondeterministically. This is the readiness poll
+                            // the `start_delay` field approximates with a fixed
+                            // sleep; doing it once on the EPMD owner is enough.
+                            if daemons.is_empty() && !wait_tcp(epmd_port, Duration::from_secs(60)) {
+                                eprintln!(
+                                    "SKIP ClusterLab::boot: the first DREAM daemon ({}) \
+                                    never brought up the shared embedded EPMD on \
+                                    {epmd_addr} (cluster cannot form).",
+                                    spec.name
+                                );
+                                return None;
+                            }
+                            daemons.push(guard);
+                        }
                         Err(e) => {
                             eprintln!(
                                 "SKIP ClusterLab::boot: could not spawn daemon {}: {e}",
@@ -1155,7 +1177,13 @@ impl Drop for CBeamGuard {
 /// EPMD a DREAM daemon binds is up), or the deadline elapses. Returns whether
 /// it came up. A `CBeam` node must not boot before the EPMD it registers
 /// against exists (`-start_epmd false` means `erl` will not bind one itself).
-fn wait_tcp(port: u16, timeout: Duration) -> bool {
+///
+/// This is THE readiness primitive that replaces fixed boot sleeps: a daemon
+/// that owns an embedded EPMD is "ready for peers to register" exactly when
+/// its EPMD port accepts connections. Polling that bound (instead of sleeping
+/// a fixed `Duration::from_millis(750)` that races under parallel load) keeps
+/// the boot deterministic regardless of host CPU pressure.
+pub fn wait_tcp(port: u16, timeout: Duration) -> bool {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     let deadline = Instant::now() + timeout;
     loop {

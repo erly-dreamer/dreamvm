@@ -134,6 +134,26 @@ fn free_port() -> u16 {
         .port()
 }
 
+/// Readiness poll: wait until `127.0.0.1:port` accepts a TCP connection, or
+/// the deadline elapses. Replaces a fixed `Duration::from_millis(750)` boot
+/// sleep that raced n2's spawn against n1's EPMD bind under parallel load
+/// (under host CPU pressure, n1 can take seconds to bind; n2's `"auto"` probe
+/// during that window failed nondeterministically). The 60s budget absorbs the
+/// boot latency; on a healthy host the poll returns in tens of milliseconds.
+fn wait_tcp(port: u16, timeout: Duration) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let deadline = Instant::now() + timeout;
+    loop {
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fixture ebin materialisation + per-node config.
 // ---------------------------------------------------------------------------
@@ -438,7 +458,17 @@ fn boot_cluster(bin: &Path, otp_root: &Path) -> Option<Cluster> {
             return None;
         }
     };
-    std::thread::sleep(Duration::from_millis(750));
+    // n1 owns the embedded EPMD (`epmd_mode = "embedded"`); wait until that
+    // EPMD port is accepting connections before spawning n2 (which probes it in
+    // `"auto"` mode). A fixed 750ms sleep here raced n2's probe against n1's
+    // bind under parallel load and was the dominant dist_exit_link_e2e flake.
+    if !wait_tcp(epmd_port, Duration::from_secs(60)) {
+        eprintln!(
+            "SKIP dist_exit_link_e2e: n1's embedded EPMD on {epmd_addr} never came up \
+             (sandboxed-loopback environment)."
+        );
+        return None;
+    }
     let d2 = match spawn_daemon(bin, &toml2) {
         Ok(d) => d,
         Err(e) => {
