@@ -270,21 +270,35 @@ impl DaemonGuard {
 
 impl Drop for DaemonGuard {
     fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
+        if let Some(child) = self.child.take() {
+            // The daemon may have spawned its own children that we want torn
+            // down with it (e.g. a `peer:start_link` re-execs the dream binary
+            // as a peer child). Killing only the daemon's PID leaves that peer
+            // child orphaned and still holding the inherited stdout/stderr,
+            // which nextest surfaces as a leak. The daemon was spawned in its
+            // own process group (`process_group(0)` in `spawn_daemon`); signal
+            // the NEGATIVE pid to tear the whole group down.
+            let pgid = child.id() as i32;
             let _ = Command::new("kill")
                 .arg("-TERM")
-                .arg(child.id().to_string())
+                .arg(format!("-{pgid}"))
                 .status();
             let deadline = Instant::now() + Duration::from_millis(800);
+            let mut child = child;
             loop {
                 match child.try_wait() {
-                    Ok(Some(_)) => return,
+                    Ok(Some(_)) => break,
                     Ok(None) if Instant::now() < deadline => {
                         std::thread::sleep(Duration::from_millis(20));
                     }
                     _ => break,
                 }
             }
+            // SIGKILL the group as well, then reap the daemon child.
+            let _ = Command::new("kill")
+                .arg("-KILL")
+                .arg(format!("-{pgid}"))
+                .status();
             let _ = child.kill();
             let _ = child.wait();
         }
@@ -1084,6 +1098,7 @@ fn spawn_daemon(
     sys_config: Option<&Path>,
     env: &[(String, String)],
 ) -> std::io::Result<DaemonGuard> {
+    use std::os::unix::process::CommandExt;
     let mut cmd = Command::new(bin);
     cmd.arg("daemon").arg("--config").arg(toml);
     if let Some(sys) = sys_config {
@@ -1092,6 +1107,11 @@ fn spawn_daemon(
     for (k, v) in env {
         cmd.env(k, v);
     }
+    // Put the daemon in its own process group so a DaemonGuard::drop can tear
+    // the whole tree down (daemon + any peer:start_link children) with a
+    // group-signal -- otherwise a lingering peer child keeps the inherited
+    // stdout/stderr open and nextest reports the test as leaky.
+    cmd.process_group(0);
     let child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::inherit())
