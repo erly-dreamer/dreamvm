@@ -46,7 +46,7 @@ native-records, zstd-streaming, erl_tracer, jiffy, re behind the libpcre2 ADR,
 mnesia_frag, runtime_tools) + the real-world NIF-package tests pass. A latent-gap sweep
 confirmed `cargo xtask bif-gap-sweep` is ZERO (sole out-of-domain residual
 `wxe_util:queue_cmd/16`) and no hidden ssh-class gaps; the 3 gaps it found are all
-resolved (dist_exit_link creation-fix, both ssh gaps closed by the #150 general
+resolved (dist_exit_link creation-fix, both ssh gaps closed by the general
 active-mode-framing fix, rolling_upgrade_2pc re-classified NORTHSTAR = cross-node 2PC
 is DREAM-beyond-BEAM). The DEEP SUBSTRATE that earlier revisions called "documented-
 blocked" was BUILDABLE and SHIPPED: message_queue_data=>off_heap fragments, mid-run JIT
@@ -55,13 +55,15 @@ parity (byte-identical to OTP), the multi-scheduler `statistics` run-queue/activ
 keys, `schedulers_online` surplus-thread parking, and busy_dist_port TRUE process-
 suspend (ACTIVATED -- the accumulating erly producer flip is live; erly main advanced).
 
-**The one genuinely-open v0.7 item is a RESEARCH-GRADE race, not a gap:** the serving
-steal-ON core-scale FLIP (`docs/process/backlog.md` + task #181). Serving is CORRECT at
-steal-OFF (the shipped posture; the compute-steal half is default-ON); the flip trips a
-~1/36k migration-gated orphaned gen_call reply that survived SEVEN focused hops, EACH
-with an executable robustness proof, and is not reproducible in any deterministic or
-exhaustive (loom) model -> it needs a deterministic-scheduler-injection stress rig or
-acceptance. The perf-half is a REPORT (ADR 0019/0020/0023), so serving-steal-off is a
+**The one genuinely-open v0.7 item is a LOCALIZED race, not a gap:** the serving
+steal-ON core-scale FLIP (see `docs/process/backlog.md` + the serving lab notebook).
+Serving is CORRECT at steal-OFF (the shipped posture; the compute-steal half is
+default-ON); the flip trips a ~1/36k orphaned gen_call reply that was driven through
+FOURTEEN hops -- HOPs 1-10 (each an executable robustness proof + teeth) falsified the
+scheduler/migration/save_ptr/wakeup/ref line; HOPs 11-14 (reproduce-and-instrument on
+the real +S4 daemon) localized it to a `gen:do_call/4` clause-B alias abandoned in the
+mint->pre-park window under steal-on. Parked, not flipped (never flip on an unpinned
+bug). The perf-half is a REPORT (ADR 0019/0020/0023), so serving-steal-off is a
 legitimate v0.7 state. The compute dispatch cliff (the interp-vs-BeamAsm-JIT ratio, the
 co-equal perf lever) is measured below -- a report, the JIT/dispatch-encoding work.
 Beyond v0.7: erly-NORTHSTAR convergence (dist-pool, cross-node 2PC) is post-v0.7.
@@ -114,18 +116,18 @@ the DEFAULT. This cycle closed the memory-safety + FIFO gaps that config exposes
 Net: moving-collector + N>1-default is memory-safe + FIFO-correct on main.
 
 ### CLOSED since the 2026-07-04 revision (were listed deferred; now done)
-- **Old-heap-discard-on-major GC divergence -- CLOSED** (#114: gc_info differential now
+- **Old-heap-discard-on-major GC divergence -- CLOSED** (gc_info differential now
   OTP-faithful, the consumer alloc_pressure/hibernate asserts flipped to OTP shape).
-- **EEP-76 priority messages -- CLOSED** (#86/#87: full N>1 cross-sched + priority
+- **EEP-76 priority messages -- CLOSED** (full N>1 cross-sched + priority
   monitor/link/exit + dist encode/decode).
-- **ssh reader-starvation -- CLOSED** (#150/#166: was a MISDIAGNOSIS; the real cause was
-  the general active-mode framing bug, and the same #150 fix closed the ssh reverify AND
+- **ssh reader-starvation -- CLOSED** (was a MISDIAGNOSIS; the real cause was
+  the general active-mode framing bug, and the same framing fix closed the ssh reverify AND
   the ssh-client-vs-foreign-daemon handshake, verified 19/19 vs a real OTP sshd).
-- **+C time-warp mode -- done** (#119); **native-record repr -- done** (full interp + JIT).
+- **+C time-warp mode -- done**; **native-record repr -- done** (full interp + JIT).
 
 ### DEFERRED / OUT-OF-v0.7 (genuinely not v0.7 blockers)
 - **R6 SERVING steal-ON core-scale FLIP:** a LOCALIZED ~1/36k orphan, PARKED for a future
-  pass (14 hops -- tasks #181/#192). Serving is CORRECT at steal-OFF (the shipped posture,
+  pass (14 hops). Serving is CORRECT at steal-OFF (the shipped posture,
   S1 floor); NOT a behavioral gap, the perf-half is a report. HOPs 1-10 (executable proofs
   + teeth) falsified the scheduler/migration/save_ptr/wakeup/ref-match line (incl. HOP 8's
   320k-migration real-thread fault-inject rig). HOPs 11-14 REPRODUCED it in the real +S4
@@ -134,7 +136,7 @@ Net: moving-collector + N>1-default is memory-safe + FIFO-correct on main.
   its `demonitor(Mref,[flush])` -> the alias leaks + the reply orphans to `handle_info`
   (smoking gun: the caller consumes a bare atom ~5us after mint). NOT async send_request
   (HOP 14: 0 on the path). The old 10.8k rt/s reading rode unsafe migration and is VOID.
-  Assets for the next pass (HOP 15 = #192): the instruments on `lane/serving-async-request`,
+  Assets for the next pass (the HOP 15 lead): the instruments on `lane/serving-async-request`,
   the fault-inject rig on main (feature-gated), the gate infra + `DREAM_SERVING_STEAL=on`
   + `DREAM_LOG_FILE`. Do NOT flip on the unpinned bug; do NOT re-chase the falsified seams.
 - **io_uring / dist small-msg RTT** (~1.46x near-bar, DREAM lever rejected, erly-owned);
@@ -143,13 +145,12 @@ Net: moving-collector + N>1-default is memory-safe + FIFO-correct on main.
 
 ### RETIRED AS STALE (verify-first confirmed already-satisfied)
 The verify-first sweeps confirmed the parity-tail is already-satisfied on main; the
-BEAM-shaped parity backlog (v0.6's gate) stays EMPTY. This cycle: pg #6 (per-scope
-dispatch wired) + #19 (demonitor flush already bytecode); fprof return_to #22 (gate
-already OTP-correct); system_profile #23 (runnable_procs edge-triggered); Tracker.Shard
-#2 (fixed + regression-guarded by `cluster.rs`); seq_trace_token #48 (full OTP 5-tuple,
-`process.rs`); reconnect backoff #50 (exponential, `node.rs`). Plus the earlier 4-lane
-sweep's ~18/21. Real-fix-landed alongside: coverage BIFs #25 (-> OTP badarg),
-error_handler module-not-found #39, backtrace_depth=0 floor #42.
+BEAM-shaped parity backlog (v0.6's gate) stays EMPTY. This cycle: pg per-scope
+dispatch (wired) + pg demonitor-flush (already bytecode); fprof return_to (gate
+already OTP-correct); system_profile runnable_procs (edge-triggered); Tracker.Shard
+(fixed + regression-guarded by `cluster.rs`); seq_trace_token (full OTP 5-tuple,
+`process.rs`); reconnect backoff (exponential, `node.rs`). Real-fix-landed alongside:
+coverage BIFs (-> OTP badarg), error_handler module-not-found, backtrace_depth=0 floor.
 
 ### REMAINING BEFORE CUT
 1. This batch's validation green (full workspace + `just acceptance`).
@@ -168,7 +169,7 @@ No category-1 surprise remains.
 The `pingpong` exit-criterion class (two processes exchanging 400K messages,
 single scheduler -- pure dispatch + send + mailbox + process-table cost) profiled
 and cut **2.75x** this session: **4686ms -> ~1700ms (28x -> 10.4x off OTP's 167ms)**.
-The `perf`-attributed wins: the trace-gate Arc RMW (#31), ProcessTable + pool
+The `perf`-attributed wins: the trace-gate Arc RMW, ProcessTable + pool
 pid-keying (node-`Atom` SipHash was ~45% of CPU), the run-queue scrub gate, the
 system_profile per-schedule gate, `drain_spawn_intents` (scan values, not
 clone-every-pid-per-slot), inline small-tuples (`Boxed::Tuple(SmallVec<[Term;4]>)`),
@@ -277,7 +278,7 @@ another ~11-22% on top -- `experiments/pgo-release-build.md`).
 |------------|----------|----------|--------------------|----------|---------------|
 | factorial  | 230      | 638      | **0.36x** PASS | = | bignum-dominated (DREAM faster) |
 | sieve      | 4.7      | 0.52     | **9.07x**      | =~8.1x (harness parse-fix: ~p-wrapped list) | list recursion (native) |
-| gen_server | 14.7     | 1.82     | **8.04x**      | =~11x (noisy sub-2ms C; #172 alias-reply cost within noise) | mailbox + spawn (JIT can't touch) |
+| gen_server | 14.7     | 1.82     | **8.04x**      | =~11x (noisy sub-2ms C; alias-reply cost within noise) | mailbox + spawn (JIT can't touch) |
 | fib        | 872      | 54.2     | **16.11x**     | was 19.3x (better) | pure recursion -- JIT-NATIVE (Shape-1) |
 | ring       | 55.6     | 1.49     | **37.26x**     | was 42x | spawn/scheduler + per-proc footprint |
 
@@ -413,11 +414,11 @@ Two levers, named by in-VM attribution + the scaling axis:
   stall + the ETS tid_term UAF, `experiments/serving-multisched-stall.md`), so
   serving deliberately runs steal-OFF and sits at the S1 dispatch floor.
   (CORRECTION: the earlier "connection handlers are socket-pinned and do not
-  migrate" line was invalidated by the R6 #32 socket-pin relax, which is what
+  migrate" line was invalidated by the R6 socket-pin relax, which is what
   UNMASKED the stall.) Serving core-scaling returns only when ADR 0022's
   FIFO-safe migration + socket-follow lands (`dreamvm-sched.md` R6 increments,
-  still open -- now the true remaining R6 half). **The +S8-compute regression is FIXED (#31,
-  2026-07-02):** `perf` pinned it to a shared-`Arc<VmRegistries>` refcount RMW on
+  still open -- now the true remaining R6 half). **The +S8-compute regression is FIXED
+  (2026-07-02):** `perf` pinned it to a shared-`Arc<VmRegistries>` refcount RMW on
   the per-local-call trace gate (85% CPU at +S8); reading the counter through a
   borrow (`with_current_or_fallback`) restored monotonic scaling (+S8 5522 -> 687ms,
   14.9x at +S16) -- NOT the distribution-quality cause the code-read guessed. See
@@ -458,7 +459,7 @@ was caught in review), serving is correct at the S1 dispatch floor (~1800
 rt/s at any +S, 0 errors, oracle 5/5 + layout-shaken 3/3). IMPORTANT
 correction: the earlier "serving scales 1911 -> 10800 rt/s" reading RODE THE
 UNSAFE MIGRATION and is void -- real serving scale-out returns with ADR
-0022's FIFO-safe migration (the true remaining R6 #32). The arena UAF that surfaced during the debug is now ALSO fixed: ASan
+0022's FIFO-safe migration (the true remaining R6 half). The arena UAF that surfaced during the debug is now ALSO fixed: ASan
 root-caused it to the ETS tid_term (a shared-cross-thread box minted
 non-atomic under the flip -- a missed arc-A shared source), fixed by an atomic
 `with_shared_boxes` mint, validated 0-ASan across 5 steal-on rounds (was a

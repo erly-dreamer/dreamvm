@@ -55,7 +55,7 @@ one localized+parked serving item**:
 
 - **Behavioral-parity surface VERIFIED-CLOSED**: `bif-gap-sweep` ZERO, a latent-gap
   sweep found no hidden gaps, the 3 it surfaced resolved (dist_exit_link, both ssh
-  gaps via the #150 framing fix, rolling_upgrade re-classified NORTHSTAR). NIF
+  gaps via the general active-mode framing fix, rolling_upgrade re-classified NORTHSTAR). NIF
   surface complete; exotic crypto is ADR 0026 (`pure-Rust OR +C`, sole residual
   SLH-DSA on the stable crate); `re` PCRE2-exotic is ADR 0009 (libpcre2 feature).
 - **Deep substrate SHIPPED** (all were "documented-blocked", all buildable): off_heap
@@ -67,7 +67,7 @@ one localized+parked serving item**:
 - **Perf-half is a REPORT** (ADR 0019/0020/0023), re-measured 2026-07-05 no-regression
   (fib 16.1x, sieve 9.1x, factorial 0.36x faster; `docs/perf/status.md`). The dispatch
   cliff (interp vs BeamAsm-JIT) is the documented co-equal lever.
-- **THE ONE PARKED ITEM -- serving steal-ON core-scale flip (#181/#192).** Serving is
+- **THE ONE PARKED ITEM -- the serving steal-ON core-scale flip.** Serving is
   CORRECT at steal-OFF (shipped, compute-steal default-ON); steal-off is a legitimate
   v0.7 state since the perf-half is a report. The ~1/36k orphan was driven through
   14 hops: HOPs 1-10 (executable proofs + teeth, incl. HOP 8's 320k-migration
@@ -76,11 +76,12 @@ one localized+parked serving item**:
   LOCALIZED it to a finite-timeout `gen:do_call/4` clause-B alias abandoned in the
   mint->pre-park window under steal-on, before its `demonitor` -> alias leaks + reply
   orphans to `handle_info`. NOT flipped (unpinned bug; never flip on an unreproduced
-  race). HOP 15 lead + instruments = #192; do NOT re-chase the falsified seams.
+  race). The HOP 15 lead + the instruments are research assets on the
+  `lane/serving-async-request` branch; do NOT re-chase the falsified seams.
   Full 14-hop narrative: `docs/perf/experiments/serving-multisched-stall.md`.
 
-Small open follow-ups (parked, not started): #190 (compare_refs ignores creation --
-latent cross-node ref-equality edge), #192 (serving HOP 15). The forward queue is
+Small open follow-ups (parked, not started): compare_refs ignoring `creation` (a
+latent cross-node ref-equality edge), and the serving HOP 15 flip. The forward queue is
 `backlog.md`; per-crate detail in `docs/crates/`.
 
 ---
@@ -117,7 +118,7 @@ serve-loop wedge, `code:get_doc/1`, the sieve harness `~p`-wrap, fixture-provena
 escript path); re-measured the compute microbench (no regression). Drove the serving
 steal-ON flip through 14 hops to a precise LOCALIZATION (a `gen:do_call/4` clause-B
 alias abandoned in the mint->pre-park window under steal-on) -- not flipped, parked
-at #181/#192 with the instruments + fault-inject rig committed as research assets;
+with the instruments + fault-inject rig committed as research assets;
 serving stays correct at steal-off. Gates: `just gate`, full workspace (726 suites/0
 FAILED), `check-fixture-provenance`. Full serving narrative: `serving-multisched-stall.md`.
 
@@ -150,10 +151,10 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   remaining Term-rep work (N4 bignum/float guard, native-record)
   serializes around it (ADR 0013 / the N3 playbook).
 - **Multi-scheduler / serving steal-on.** Cross-table migration + socket-follow
-  LANDED (#146); the ADR-0014 loom DoD + the R6 seam-repair are green. The one
+  LANDED (the R6 keystone); the ADR-0014 loom DoD + the R6 seam-repair are green. The one
   remaining seam is the serving steal-ON flip -- serving runs steal-OFF (correct,
-  the compute-steal half is default-on); the ~1/36k orphan is localized+parked at
-  #181/#192 (do NOT flip on it, do NOT re-chase the falsified seams). See
+  the compute-steal half is default-on); the ~1/36k orphan is localized+parked
+  (do NOT flip on it, do NOT re-chase the falsified seams). See
   `docs/perf/experiments/serving-multisched-stall.md`.
 - **Phase 1b pty test race.** One path hangs on the dev-container pty's
   master-to-slave forwarding limit. `#[ignore]`'d; un-ignore once the
