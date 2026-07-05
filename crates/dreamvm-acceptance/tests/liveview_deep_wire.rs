@@ -53,6 +53,17 @@ mod harness;
 use harness::start_single_daemon_no_dist_with_acceptance_app;
 use harness::tls_client::{WsClient, https_get, ws_connect};
 
+/// TLS client connection descriptor for the acceptance daemon's HTTPS/WSS
+/// endpoint: the port plus the mTLS material every wire helper needs. Bundling
+/// these four into one value keeps the protocol helpers under a sane arg count
+/// and reads better at the call sites than four positional path/port args.
+struct Conn<'a> {
+    port: u16,
+    ca_pem: &'a std::path::Path,
+    cert: &'a std::path::Path,
+    key: &'a std::path::Path,
+}
+
 /// Scrape `attr="value"` for the first match of `attr` in an HTML string.
 fn scrape_attr(html: &str, attr: &str) -> Option<String> {
     let needle = format!("{attr}=\"");
@@ -86,13 +97,8 @@ async fn read_until(
 
 /// Scrape the LV container id + tokens from a dead render HTML page.
 /// Returns (id, session_token, static_token) or panics.
-async fn scrape_lv_tokens(
-    port: u16,
-    ca_pem: &std::path::Path,
-    cert: &std::path::Path,
-    key: &std::path::Path,
-) -> (String, String, String) {
-    let resp = https_get(port, "/", ca_pem, cert, key)
+async fn scrape_lv_tokens(conn: &Conn<'_>) -> (String, String, String) {
+    let resp = https_get(conn.port, "/", conn.ca_pem, conn.cert, conn.key)
         .await
         .unwrap_or_else(|e| panic!("dead-render GET / failed: {e}"));
     assert_eq!(
@@ -114,22 +120,26 @@ async fn scrape_lv_tokens(
 /// Open the LiveView WebSocket and complete a phx_join, returning the joined
 /// WsClient and the confirmed joined topic string.
 async fn lv_join(
-    port: u16,
-    ca_pem: &std::path::Path,
-    cert: &std::path::Path,
-    key: &std::path::Path,
+    conn: &Conn<'_>,
     id: &str,
     session: &str,
     static_tok: &str,
     join_ref: &str,
     join_id: &str,
 ) -> (WsClient, String) {
-    let mut ws = ws_connect(port, "/live/websocket", "vsn=2.0.0", ca_pem, cert, key)
-        .await
-        .unwrap_or_else(|e| panic!("WS upgrade to /live/websocket failed: {e}"));
+    let mut ws = ws_connect(
+        conn.port,
+        "/live/websocket",
+        "vsn=2.0.0",
+        conn.ca_pem,
+        conn.cert,
+        conn.key,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("WS upgrade to /live/websocket failed: {e}"));
 
     let topic = format!("lv:{id}");
-    let url = format!("https://localhost:{port}/");
+    let url = format!("https://localhost:{}/", conn.port);
     let join_payload = format!(
         r#"{{"url":"{url}","params":{{"_csrf_token":"","_mounts":0}},"session":"{session}","static":"{static_tok}"}}"#
     );
@@ -186,20 +196,15 @@ fn liveview_phx_leave_acknowledged() {
     rt.block_on(async {
         tokio::time::sleep(Duration::from_secs(8)).await;
 
-        let (id, session, static_tok) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
-
-        let (mut ws, topic) = lv_join(
+        let conn = Conn {
             port,
-            &ca_pem,
-            &cert,
-            &key,
-            &id,
-            &session,
-            &static_tok,
-            "4",
-            "4",
-        )
-        .await;
+            ca_pem: &ca_pem,
+            cert: &cert,
+            key: &key,
+        };
+        let (id, session, static_tok) = scrape_lv_tokens(&conn).await;
+
+        let (mut ws, topic) = lv_join(&conn, &id, &session, &static_tok, "4", "4").await;
 
         // Send phx_leave.
         let leave_ref = "6";
@@ -263,20 +268,15 @@ fn liveview_push_event_in_reply_diff_e_key() {
     rt.block_on(async {
         tokio::time::sleep(Duration::from_secs(8)).await;
 
-        let (id, session, static_tok) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
-
-        let (mut ws, topic) = lv_join(
+        let conn = Conn {
             port,
-            &ca_pem,
-            &cert,
-            &key,
-            &id,
-            &session,
-            &static_tok,
-            "4",
-            "4",
-        )
-        .await;
+            ca_pem: &ca_pem,
+            cert: &cert,
+            key: &key,
+        };
+        let (id, session, static_tok) = scrape_lv_tokens(&conn).await;
+
+        let (mut ws, topic) = lv_join(&conn, &id, &session, &static_tok, "4", "4").await;
 
         // Send "push_echo" event -- LV calls push_event in handle_event.
         let ev_ref = "5";
@@ -358,20 +358,15 @@ fn liveview_push_event_server_push_diff_frame() {
     rt.block_on(async {
         tokio::time::sleep(Duration::from_secs(8)).await;
 
-        let (id, session, static_tok) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
-
-        let (mut ws, topic) = lv_join(
+        let conn = Conn {
             port,
-            &ca_pem,
-            &cert,
-            &key,
-            &id,
-            &session,
-            &static_tok,
-            "4",
-            "4",
-        )
-        .await;
+            ca_pem: &ca_pem,
+            cert: &cert,
+            key: &key,
+        };
+        let (id, session, static_tok) = scrape_lv_tokens(&conn).await;
+
+        let (mut ws, topic) = lv_join(&conn, &id, &session, &static_tok, "4", "4").await;
 
         // trigger_server_push: calls send(self(), {:do_push_event,...}), which
         // handle_info handles and calls push_event -- server-initiated path.
@@ -449,20 +444,15 @@ fn liveview_push_event_and_diff_in_single_reply() {
     rt.block_on(async {
         tokio::time::sleep(Duration::from_secs(8)).await;
 
-        let (id, session, static_tok) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
-
-        let (mut ws, topic) = lv_join(
+        let conn = Conn {
             port,
-            &ca_pem,
-            &cert,
-            &key,
-            &id,
-            &session,
-            &static_tok,
-            "4",
-            "4",
-        )
-        .await;
+            ca_pem: &ca_pem,
+            cert: &cert,
+            key: &key,
+        };
+        let (id, session, static_tok) = scrape_lv_tokens(&conn).await;
+
+        let (mut ws, topic) = lv_join(&conn, &id, &session, &static_tok, "4", "4").await;
 
         // Send push_and_bump: updates counter AND pushes an event.
         let ev_ref = "5";
@@ -545,20 +535,15 @@ fn liveview_phx_error_on_crash() {
     rt.block_on(async {
         tokio::time::sleep(Duration::from_secs(8)).await;
 
-        let (id, session, static_tok) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
-
-        let (mut ws, topic) = lv_join(
+        let conn = Conn {
             port,
-            &ca_pem,
-            &cert,
-            &key,
-            &id,
-            &session,
-            &static_tok,
-            "4",
-            "4",
-        )
-        .await;
+            ca_pem: &ca_pem,
+            cert: &cert,
+            key: &key,
+        };
+        let (id, session, static_tok) = scrape_lv_tokens(&conn).await;
+
+        let (mut ws, topic) = lv_join(&conn, &id, &session, &static_tok, "4", "4").await;
 
         // Send crash_lv event to deliberately raise inside the LV.
         let ev_ref = "5";
@@ -781,7 +766,13 @@ fn liveview_rendered_diff_structure() {
     rt.block_on(async {
         tokio::time::sleep(Duration::from_secs(8)).await;
 
-        let (id, session, static_tok) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
+        let conn = Conn {
+            port,
+            ca_pem: &ca_pem,
+            cert: &cert,
+            key: &key,
+        };
+        let (id, session, static_tok) = scrape_lv_tokens(&conn).await;
 
         // Open fresh WS and capture the join reply directly.
         let mut ws = ws_connect(port, "/live/websocket", "vsn=2.0.0", &ca_pem, &cert, &key)
@@ -873,19 +864,14 @@ fn liveview_presence_diff_triggers_rerender() {
         tokio::time::sleep(Duration::from_secs(8)).await;
 
         // First connection: join and settle.
-        let (id1, session1, static_tok1) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
-        let (mut ws1, topic1) = lv_join(
+        let conn = Conn {
             port,
-            &ca_pem,
-            &cert,
-            &key,
-            &id1,
-            &session1,
-            &static_tok1,
-            "4",
-            "4",
-        )
-        .await;
+            ca_pem: &ca_pem,
+            cert: &cert,
+            key: &key,
+        };
+        let (id1, session1, static_tok1) = scrape_lv_tokens(&conn).await;
+        let (mut ws1, topic1) = lv_join(&conn, &id1, &session1, &static_tok1, "4", "4").await;
         eprintln!("presence_diff: ws1 joined topic {topic1}");
 
         // Give presence time to settle for ws1 so the initial presence_diff
@@ -904,19 +890,8 @@ fn liveview_presence_diff_triggers_rerender() {
 
         // Second connection: scrape and join. This triggers Presence.track on ws2's LV
         // which broadcasts a presence_diff to all subscribers on the topic.
-        let (id2, session2, static_tok2) = scrape_lv_tokens(port, &ca_pem, &cert, &key).await;
-        let (mut ws2, _topic2) = lv_join(
-            port,
-            &ca_pem,
-            &cert,
-            &key,
-            &id2,
-            &session2,
-            &static_tok2,
-            "5",
-            "5",
-        )
-        .await;
+        let (id2, session2, static_tok2) = scrape_lv_tokens(&conn).await;
+        let (mut ws2, _topic2) = lv_join(&conn, &id2, &session2, &static_tok2, "5", "5").await;
         eprintln!("presence_diff: ws2 joined");
 
         // Now ws1 should receive a diff whose "1" key (the present-count dynamic)

@@ -2,9 +2,11 @@
 //!
 //! Subcommands:
 //! - `preflight`          -- run the full local CI sweep: fmt, build, clippy,
-//!   test, the JIT `unsafe-jit` stages, and the full `just gate` integrity set
-//!   (check-layers, check-bif-duplicates, check-shim-callers,
-//!   check-compat-matrix, check-fixture-provenance).
+//!   the `--cfg acceptance` clippy pass over `dreamvm-acceptance` (the
+//!   cfg-gated harnesses the default clippy never compiles), test, the JIT
+//!   `unsafe-jit` stages, and the full `just gate` integrity set (check-layers,
+//!   check-bif-duplicates, check-shim-callers, check-compat-matrix,
+//!   check-fixture-provenance).
 //! - `check-layers`       -- enforce the layered-architecture rule (ADR 0001).
 //! - `gen-fixtures`       -- recompile `.beam` fixtures from sources under
 //!   `crates/dreamvm-test-fixtures/sources/` via the mise-pinned OTP toolchain
@@ -331,9 +333,12 @@ fn usage() {
 }
 
 fn cmd_preflight() -> Result<(), String> {
-    let stages: &[(&str, &[&str])] = &[
-        ("fmt", &["fmt", "--check", "--all"]),
-        ("build", &["build", "--workspace"]),
+    // Each stage is (label, cargo args, optional RUSTFLAGS). The RUSTFLAGS
+    // slot lets a stage lint/build code that only compiles under a `--cfg`
+    // the workspace default never sets; `None` uses the ambient environment.
+    let stages: &[(&str, &[&str], Option<&str>)] = &[
+        ("fmt", &["fmt", "--check", "--all"], None),
+        ("build", &["build", "--workspace"], None),
         (
             "clippy",
             &[
@@ -344,8 +349,29 @@ fn cmd_preflight() -> Result<(), String> {
                 "-D",
                 "warnings",
             ],
+            None,
         ),
-        ("test", &["test", "--workspace"]),
+        // The dreamvm-acceptance cluster/channels/liveview harnesses sit behind
+        // `#![cfg(acceptance)]`, so the `--workspace --all-targets` clippy above
+        // never compiles them -- a clippy error inside an acceptance test is
+        // latent until someone runs `just acceptance`. Lint the acceptance
+        // crate's tests under the cfg so those errors surface in CI, not on a
+        // release day. Scoped to `-p dreamvm-acceptance --tests` to stay cheap
+        // (one crate under one extra cfg, not the whole workspace twice).
+        (
+            "acceptance-cfg clippy",
+            &[
+                "clippy",
+                "-p",
+                "dreamvm-acceptance",
+                "--tests",
+                "--",
+                "-D",
+                "warnings",
+            ],
+            Some("--cfg acceptance"),
+        ),
+        ("test", &["test", "--workspace"], None),
         // The dreamvm-jit-cranelift execution path (execute_jit, shims) and
         // its interp-vs-JIT equivalence tests sit behind the `unsafe-jit`
         // feature, which is off by default (ADR 0009). The workspace stages
@@ -364,6 +390,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "-D",
                 "warnings",
             ],
+            None,
         ),
         (
             "jit unsafe-jit test",
@@ -374,6 +401,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "--features",
                 "unsafe-jit",
             ],
+            None,
         ),
         // The full integrity-gate set that `just gate` runs (justfile gate
         // recipe). preflight is documented as the full local CI sweep and
@@ -381,29 +409,44 @@ fn cmd_preflight() -> Result<(), String> {
         // gate` treats as mandatory -- not just check-layers. Otherwise a
         // green preflight could mask a failing BIF-duplicate, shim-caller,
         // compat-matrix, or fixture-provenance check.
-        ("xtask check-layers", &["xtask", "check-layers"]),
+        ("xtask check-layers", &["xtask", "check-layers"], None),
         (
             "xtask check-bif-duplicates",
             &["xtask", "check-bif-duplicates"],
+            None,
         ),
-        ("xtask check-shim-callers", &["xtask", "check-shim-callers"]),
+        (
+            "xtask check-shim-callers",
+            &["xtask", "check-shim-callers"],
+            None,
+        ),
         (
             "xtask check-compat-matrix",
             &["xtask", "check-compat-matrix"],
+            None,
         ),
         (
             "xtask check-fixture-provenance",
             &["xtask", "check-fixture-provenance"],
+            None,
         ),
-        ("xtask check-trace-oracle", &["xtask", "check-trace-oracle"]),
+        (
+            "xtask check-trace-oracle",
+            &["xtask", "check-trace-oracle"],
+            None,
+        ),
     ];
 
     let total_start = Instant::now();
-    for (label, args) in stages {
+    for (label, args, rustflags) in stages {
         let stage_start = Instant::now();
         eprintln!("preflight: {label} ...");
-        let status = Command::new("cargo")
-            .args(*args)
+        let mut cmd = Command::new("cargo");
+        cmd.args(*args);
+        if let Some(flags) = rustflags {
+            cmd.env("RUSTFLAGS", flags);
+        }
+        let status = cmd
             .status()
             .map_err(|e| format!("failed to spawn cargo for stage `{label}`: {e}"))?;
         if !status.success() {

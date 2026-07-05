@@ -786,15 +786,13 @@ async fn await_frame_containing(
     deadline: std::time::Instant,
 ) -> bool {
     while std::time::Instant::now() < deadline {
-        match ws.read_frame(Duration::from_secs(5)).await {
-            Ok(frame) => {
-                let text = frame.text();
-                if text.contains(topic) && text.contains(needle) {
-                    return true;
-                }
+        // A read error is the per-read timeout (socket quiet): ignore it and
+        // keep polling until the outer `deadline`.
+        if let Ok(frame) = ws.read_frame(Duration::from_secs(5)).await {
+            let text = frame.text();
+            if text.contains(topic) && text.contains(needle) {
+                return true;
             }
-            // Per-read timeout (socket quiet): keep polling until `deadline`.
-            Err(_) => {}
         }
     }
     false
