@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-04T20:15:17Z"
-git_commit       = "bf2f9ba9888d61d7a9568d8e6d5961a244208db5"
+generated_at     = "2026-07-05T07:18:56Z"
+git_commit       = "81bda1f9003e706c46a80f1c36f433a486e2c0e8"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -199,6 +199,7 @@ max_heap_size_offheap_mailbox = "775a82f6ccecaf88307cd8edafeb7dde2709a1ba48f8236
 meck_apply_fun_trap_test = "ca131a3c01b4a370db20f90eec02970c002908e582fb61d33258540b98c666e3"
 native_records = "d207c92eda04944132ee77c7c7988bac03c3ce2fed332d73d3c08cf8f4943331"
 nested_ho_bif_test = "8f2bc7c0ec22e05cf97e3a976dd413a03b9307b371d16f8a71335b544f4993be"
+nested_receive_saveptr = "2a94d982eaa49c6319f6d1c0a6c9b803260e632c4b96d3f59d58211adb0fa9dc"
 nif_convert_fixture = "6c25d6522fe054590fd355f9fd06e7e8794e43e8352ccd5f0de42b077e90336f"
 nif_resource_fixture = "f57f29c5ef412e0c848f97ce71fa53f55daef975b8275812bfd48026874f4f1e"
 on_load_fail = "40480c88094cf6b265913bb86ef7f4b141a8a9383b57559334947ab8b8859936"
@@ -241,6 +242,7 @@ rec_hold = "66ae48e5e748835dfe88eefa394f16150fd57b25e6fa83f0a8a69ea8f3780784"
 rec_mutual = "db2b5e83e40b246660aa76d2b383feefb82fe1ead2505b85f27c8c61874f9de2"
 rec_raise = "3078e45cf5661d9b41358324ec904162ac05e73da3053876de0bc7619dcdb162"
 recv_marker_test = "e6e16362a03a981bc22b64cd2ba4f3b8adac1d4146d3cbf163aeca7b8224d4bc"
+ref_reply_match = "1a4c8260784a7fa35b14aa18c5a669f3f405b1f5e5f3f9d6e5b236448fa7a11e"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 run_queue_probe = "e800b659f198eb317370768f2cbfe5e5ba7b218efa648f49ea4c921c58d97e38"
 sb_bridge_cb = "7fbe6be14dc351384aee5733df2447a84082a832c04f9b23fe5b97712bfd06a5"

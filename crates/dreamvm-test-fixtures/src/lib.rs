@@ -212,6 +212,7 @@ static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 static NESTED_RECEIVE_SAVEPTR_BEAM: &[u8] =
     include_bytes!("../fixtures/nested_receive_saveptr.beam");
+static REF_REPLY_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/ref_reply_match.beam");
 
 // ---------------------------------------------------------------------------
 // v0.6 perf-bar benchmarks: compute-bound + gen_server ping-pong.
@@ -1809,6 +1810,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
         "nested_receive_saveptr" => NESTED_RECEIVE_SAVEPTR_BEAM,
+        "ref_reply_match" => REF_REPLY_MATCH_BEAM,
         // v0.6 perf-bar benchmark fixtures.
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
@@ -2563,6 +2565,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "rec_mutual",
         "rec_raise",
         "recv_marker_test",
+        "ref_reply_match",
         "ring",
         "run_queue_probe",
         "select_arity_test",

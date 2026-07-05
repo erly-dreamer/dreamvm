@@ -7198,6 +7198,84 @@ mod tests {
         }
     }
 
+    /// Serving-flip HOP 10: a `gen_server:call` alias reference survives a REAL
+    /// migration MOVE (`pack_for_migration` off the victim + `install_migrated`
+    /// onto the thief) with BOTH its alias resolution AND its term-equality
+    /// intact -- the exact reference a caller parks on while its owner is stolen
+    /// mid-call. Nine prior hops proved the reply reaches the mailbox, is
+    /// scannable, and the wakeup fires; this pins the one untested link: after
+    /// the owner migrates, the delivered `[alias|Ref]` reply tag still `=:=` the
+    /// parked pattern's `Ref` and still resolves to the migrated owner. The
+    /// handoff is a MOVE of the whole `Process` record (its mailbox rides along
+    /// verbatim -- identity sets are location-independent), so no reference is
+    /// ever re-stamped or re-encoded; this test is the executable proof.
+    #[test]
+    fn alias_reply_ref_survives_migration_move_with_eq_and_resolution_intact() {
+        use dreamvm_term::Ref as DreamRef;
+
+        let mut victim = table();
+        let owner = victim.spawn(SpawnOpts::default());
+
+        // Arm the gen:call alias (Ref -> owner) in the shared node-global table.
+        let erl_ref = make_ref(76);
+        victim.insert_alias(erl_ref.clone(), owner.clone());
+
+        // The reply the server sends back: {[alias|Ref], ok}, seated in the
+        // owner's mailbox as the resident reply that raced the migration.
+        let alias_atom = Term::atom("alias".parse::<Atom>().expect("valid atom"));
+        let ok_atom = Term::atom("ok".parse::<Atom>().expect("valid atom"));
+        let tag = Term::cons(
+            alias_atom.clone(),
+            Term::reference(DreamRef::new(erl_ref.clone())),
+        );
+        let reply_tuple = Term::tuple(vec![tag, ok_atom]);
+        victim
+            .get_mut(&owner)
+            .expect("owner resident on the victim")
+            .inbox
+            .push_message(reply_tuple.clone(), MsgToken::Undefined);
+
+        // MIGRATE: pack the whole record off the victim and install it on a
+        // sibling thief that shares the node-global alias registry (as
+        // `Scheduler::new_sibling` wires it), so resolution follows the process.
+        let mut thief = table();
+        thief.set_alias_registry(victim.alias_registry_handle());
+        let packed = victim
+            .pack_for_migration(&owner)
+            .expect("a fresh runnable owner packs for migration");
+        assert!(
+            victim.get(&owner).is_none(),
+            "the packed owner is REMOVED from the victim (a MOVE, not a share)"
+        );
+        thief.install_migrated(owner.clone(), packed);
+
+        // Post-migration: the alias still resolves to the owner.
+        assert_eq!(
+            thief.resolve_alias(&erl_ref),
+            Some(owner.clone()),
+            "the armed alias must still resolve to the migrated owner"
+        );
+
+        // Post-migration: the migrated mailbox reply is preserved and its
+        // `[alias|Ref]` tag still term-EQUALS the pattern the caller parked on.
+        let mailbox = thief
+            .get(&owner)
+            .expect("owner resident on the thief")
+            .inbox
+            .peek_all();
+        assert_eq!(mailbox.len(), 1, "the reply survived the migration MOVE");
+        assert_eq!(
+            mailbox[0], reply_tuple,
+            "the migrated reply tuple must `=:=` the original"
+        );
+        let elems = mailbox[0].as_tuple().expect("reply is a 2-tuple");
+        let pattern_tag = Term::cons(alias_atom, Term::reference(DreamRef::new(erl_ref)));
+        assert_eq!(
+            elems[0], pattern_tag,
+            "the migrated `[alias|Ref]` tag must `=:=` the parked receive pattern"
+        );
+    }
+
     /// A local pid that round-tripped over Erlang distribution comes back
     /// carrying the live EPMD-assigned creation (`LocalNodeIdentity::resolve`
     /// stamps it on the way out), but our processes are keyed under the
