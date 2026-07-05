@@ -21,7 +21,7 @@ use erly_symbols::NodeName;
 
 use crate::error::DistTokioError;
 use crate::events::{DistConnectionEvent, DistConnectionStats};
-use crate::transport::{AsyncDistState, flush_write_buf};
+use crate::transport::{AsyncDistState, flush_write_buf, try_flush_write_buf};
 
 // ---------------------------------------------------------------------------
 // DistConnection
@@ -107,6 +107,48 @@ impl DistConnection {
     /// Number of bytes currently queued in the write buffer.
     pub fn pending_write_bytes(&self) -> usize {
         self.state.write_buf_len()
+    }
+
+    /// Encode and QUEUE a message for transmission WITHOUT flushing to the socket
+    /// (the accumulating-producer seam).
+    ///
+    /// The non-flushing half of [`AsyncAdapter::send`]: where `send` encodes then
+    /// awaits a full [`flush_write_buf`], this only appends the encoded frame to
+    /// the write buffer and returns immediately -- the bytes are flushed later by
+    /// [`Self::try_flush`] (or the next `send` / `poll`). This lets a caller
+    /// accumulate multiple frames and drive back-pressure off
+    /// [`Self::pending_write_bytes`] (e.g. a `+zdbbl` distribution-buffer busy
+    /// watermark) rather than stalling one send at a time on a slow peer.
+    ///
+    /// Returns `Err(WriteBufferFull)` if the buffer would overflow the configured
+    /// `max_pending_writes_bytes`, `Err(Closed)` if the connection is closed, or
+    /// `Err(EncodeOnSend)` on a codec error -- identical to the encode step of
+    /// `send`. Does not touch the socket, so it never blocks and never fails on a
+    /// transport error.
+    pub fn enqueue(&mut self, msg: DistMessage) -> Result<(), DistTokioError> {
+        self.state.enqueue_message(msg)
+    }
+
+    /// NON-BLOCKING partial flush: push as many queued bytes to the socket as it
+    /// accepts right now, returning the number flushed (`0` if not writable).
+    ///
+    /// The accumulating-producer counterpart of the synchronous flush inside
+    /// [`AsyncAdapter::send`]: it never awaits, so a slow peer leaves the residual
+    /// bytes queued in the write buffer (observable via
+    /// [`Self::pending_write_bytes`]) instead of stalling the caller. Drive this
+    /// each serve-loop cycle after [`Self::enqueue`] to move whatever the socket
+    /// will take; the buffer accumulates across cycles until the peer drains.
+    ///
+    /// Returns `Err(Closed)` if the connection is closed. A genuine socket write
+    /// error surfaces as `Err(Write(_))`; the caller closes the connection as it
+    /// would for a failed [`AsyncAdapter::send`]. A merely-not-writable socket is
+    /// `Ok(0)`, not an error.
+    pub fn try_flush(&mut self) -> Result<usize, DistTokioError> {
+        if self.state.closed_signaled {
+            return Err(DistTokioError::Closed);
+        }
+        let stream = self.socket.as_ref().ok_or(DistTokioError::Closed)?;
+        try_flush_write_buf(stream, &mut self.state)
     }
 
     /// Drain and return all queued lifecycle events.

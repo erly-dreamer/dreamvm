@@ -378,6 +378,51 @@ pub(crate) async fn flush_write_buf(
     }
 }
 
+/// NON-BLOCKING partial flush of the write buffer: push as many pending bytes to
+/// the socket as it will accept RIGHT NOW, leaving the rest queued. Returns the
+/// number of bytes actually flushed (`0` if the socket is not writable).
+///
+/// The accumulating-producer counterpart of [`flush_write_buf`]: where that
+/// awaits until EVERY byte lands (so a slow peer stalls the sending task), this
+/// never awaits -- it drives `TcpStream::try_write` until the socket returns
+/// `WouldBlock` (or the buffer empties), then returns. The residual bytes stay
+/// in `write_buf` and accumulate across calls, which is exactly what a
+/// `+zdbbl`-style back-pressure watermark on `pending_write_bytes` needs: a slow
+/// peer's buffer grows across sends instead of blocking the caller.
+///
+/// Only the flushed prefix is removed from `write_buf`; `bytes_sent` /
+/// `last_write_at` / backpressure lifecycle are updated for the flushed amount.
+/// A real socket error (anything other than `WouldBlock`) is returned as
+/// [`DistTokioError::Write`]; the caller maps it to a close as with
+/// [`flush_write_buf`].
+pub(crate) fn try_flush_write_buf(
+    stream: &TcpStream,
+    state: &mut AsyncDistState,
+) -> Result<usize, DistTokioError> {
+    if state.write_buf.is_empty() {
+        return Ok(0);
+    }
+    let total = state.write_buf.len();
+    let mut flushed = 0usize;
+    while flushed < total {
+        match stream.try_write(&state.write_buf[flushed..]) {
+            // A successful zero-length write is not expected; treat it as
+            // "socket not accepting more" to avoid spinning.
+            Ok(0) => break,
+            Ok(n) => flushed += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(DistTokioError::Write(e)),
+        }
+    }
+    if flushed > 0 {
+        state.write_buf.drain(..flushed);
+        state.bytes_sent += flushed as u64;
+        state.last_write_at = Instant::now();
+        state.check_backpressure();
+    }
+    Ok(flushed)
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -592,6 +637,96 @@ mod tests {
         assert!(
             state.should_send_tick(),
             "should_send_tick must return true for idle published peer after interval elapsed"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Non-blocking accumulating flush (`try_flush_write_buf`)
+    // -----------------------------------------------------------------------
+
+    /// A non-blocking flush on a writable socket moves the queued bytes onto the
+    /// wire, empties `write_buf`, and advances `bytes_sent` -- the accumulating
+    /// producer's drain step. An empty buffer flushes nothing (`Ok(0)`).
+    #[tokio::test]
+    async fn try_flush_moves_available_bytes_and_drains_the_buffer() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).await.expect("connect");
+        let (mut server, _) = listener.accept().await.expect("accept");
+
+        let mut state = make_state_with_flags(DFlags::default());
+
+        // Empty buffer: nothing to flush.
+        assert_eq!(
+            super::try_flush_write_buf(&client, &mut state).expect("empty flush ok"),
+            0
+        );
+
+        // Queue known bytes (bypassing the codec: this exercises the flush, not
+        // the encoder) and flush them non-blockingly.
+        let payload = [0xDE, 0xAD, 0xBE, 0xEF, 0x42];
+        state.write_buf.extend_from_slice(&payload);
+        let sent_before = state.bytes_sent;
+
+        let flushed = super::try_flush_write_buf(&client, &mut state).expect("flush ok");
+        assert_eq!(flushed, payload.len(), "all queued bytes flushed");
+        assert!(state.write_buf.is_empty(), "buffer drained after flush");
+        assert_eq!(
+            state.bytes_sent,
+            sent_before + payload.len() as u64,
+            "bytes_sent advanced by the flushed amount"
+        );
+
+        // The bytes really landed on the peer.
+        let mut got = [0u8; 5];
+        server.read_exact(&mut got).await.expect("read");
+        assert_eq!(got, payload, "peer received exactly the queued bytes");
+    }
+
+    /// A non-blocking flush against a peer that has stopped reading eventually
+    /// returns `Ok(0)` (the socket buffer filled -> `WouldBlock`) rather than
+    /// blocking, leaving the residual bytes queued -- the property a `+zdbbl`
+    /// accumulating watermark relies on: a slow peer's buffer GROWS instead of
+    /// stalling the caller.
+    #[tokio::test]
+    async fn try_flush_is_nonblocking_and_accumulates_on_a_stalled_peer() {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = TcpStream::connect(addr).await.expect("connect");
+        // Accept but NEVER read: the peer's receive window fills, then our send
+        // buffer fills, so `try_write` reports `WouldBlock`.
+        let (_server, _) = listener.accept().await.expect("accept");
+
+        let mut state = make_state_with_flags(DFlags::default());
+
+        // Push far more than any socket buffer will absorb without a reader,
+        // one chunk per iteration, until a flush makes no progress (Ok(0)).
+        let mut stalled = false;
+        for _ in 0..4096 {
+            // Refill a 64 KiB chunk to flush.
+            state.write_buf.extend(std::iter::repeat_n(0xA5u8, 64 * 1024));
+            let queued = state.write_buf.len();
+            let flushed = super::try_flush_write_buf(&client, &mut state).expect("flush ok");
+            // Never blocks: it returns promptly with however much fit.
+            assert!(flushed <= queued);
+            if flushed == 0 {
+                // The socket buffer is full: the flush made no progress and the
+                // bytes remain queued (accumulated), proving non-blocking
+                // back-pressure rather than a stall.
+                assert!(!state.write_buf.is_empty(), "residual bytes stay queued");
+                stalled = true;
+                break;
+            }
+        }
+        assert!(
+            stalled,
+            "a never-reading peer must eventually make try_flush report Ok(0) (WouldBlock), \
+             leaving bytes accumulated -- not block"
         );
     }
 }
