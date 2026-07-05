@@ -3435,8 +3435,43 @@ impl DreamNode {
     /// (`ctx->c_p`), which DREAM records as `SusPid` at send time.
     pub fn drain_busy_dist_suspends(&mut self, inbox: &DistInboxSender) {
         for peer in self.pool.values_mut() {
+            // `system_monitor` hook (observability): one BusyDistPort per busy
+            // up-crossing, delivered to the monitor when the flag is set.
             for (sus_pid, dist_port) in peer.conn.take_busy_dist_suspends() {
                 inbox.push(DistEvent::BusyDistPort { sus_pid, dist_port });
+            }
+            // TRUE back-pressure suspend (accumulating producer only): park the
+            // sender off the run queue until the queue drains. Empty under the
+            // synchronous-flush path, so this is a no-op there.
+            for (sus_pid, dist_port) in peer.conn.take_busy_dist_parks() {
+                inbox.push(DistEvent::SuspendDistSender { sus_pid, dist_port });
+            }
+        }
+    }
+
+    /// Drain the `busy_dist_port` RESUME crossings recorded on every pooled peer
+    /// since the last drain, emitting one [`DistEvent::ResumeDistSenders`] per
+    /// down-crossing onto the scheduler `inbox`.
+    ///
+    /// The symmetric twin of [`DreamNode::drain_busy_dist_suspends`]: where that
+    /// routes the busy UP-crossings (park the sender), this routes the DOWN-
+    /// crossings (a peer's outbound queue drained below `+zdbbl / 2`) so the
+    /// scheduler's `apply_dist_events` calls `ProcessTable::resume_dist_port`,
+    /// returning EVERY sender parked on that peer's port to the run queue.
+    ///
+    /// The daemon serve loop calls this once per cycle, right after
+    /// [`DreamNode::drain_busy_dist_suspends`], so a slow peer that catches up on
+    /// this cycle's `try_flush` releases its parked senders on the same cycle it
+    /// drained.
+    ///
+    /// # OTP citation
+    ///
+    /// `erts/emulator/beam/dist.c:4718-4720`: `qsize < erts_dist_buf_busy_limit/2`
+    /// triggers `erts_resume_processes(get_suspended_on_de(dep))`.
+    pub fn drain_busy_dist_resumes(&mut self, inbox: &DistInboxSender) {
+        for peer in self.pool.values_mut() {
+            for dist_port in peer.conn.take_busy_dist_resumes() {
+                inbox.push(DistEvent::ResumeDistSenders { dist_port });
             }
         }
     }

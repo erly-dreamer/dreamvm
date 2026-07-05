@@ -8222,6 +8222,10 @@ async fn run_until_signal(
         //     after `flush_pending_dist_sends` (whose wire sends populate the
         //     per-peer suspend logs) and before `poll_all`.
         node.drain_busy_dist_suspends(&dist_inbox);
+        // 3a-post (resume): the down-crossing twin. A slow peer whose queue
+        //     drained below `+zdbbl / 2` on this cycle's flush releases every
+        //     sender parked on it, via `ResumeDistSenders` -> `resume_dist_port`.
+        node.drain_busy_dist_resumes(&dist_inbox);
         match node.poll_all(&dist_inbox).await {
             Err(e) => {
                 let msg = e.to_string();
@@ -8742,6 +8746,9 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     // Drain `busy_dist_port` suspends the send flush recorded (mirrors
     // run_until_signal; the B1 on-demand duplicate of that path).
     node.drain_busy_dist_suspends(&dist_inbox);
+    // ...and the matching resume crossings (a slow peer that drained this cycle
+    // releases its parked senders on the same cycle).
+    node.drain_busy_dist_resumes(&dist_inbox);
     if let Err(e) = node.poll_all(&dist_inbox).await {
         tracing::debug!("on-demand dist poll error: {e}");
     }

@@ -29,6 +29,7 @@ use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
+use erly_symbols::Port as ErlPort;
 use erly_symbols::Ref as ErlRef;
 
 use crate::inbox::Inbox;
@@ -2292,6 +2293,35 @@ pub struct Process {
     /// [`CrossSchedSignal::ReleaseSuspend`]: dreamvm_resources::cross_sched::CrossSchedSignal::ReleaseSuspend
     pub suspending_remote: HashSet<ErlPid>,
 
+    /// Distribution controller ports this process is parked on because it drove
+    /// the peer's outbound queue over the `+zdbbl` busy limit
+    /// (`busy_dist_port` back-pressure).
+    ///
+    /// The PORT-keyed analogue of [`Self::suspenders`]: where a
+    /// `suspend_process/1` suspend is keyed by the SUSPENDER pid (with a nested
+    /// count), a `busy_dist_port` park is keyed by the busy distribution port and
+    /// carries no count -- OTP resumes *every* sender parked on a distribution
+    /// entry at once when the queue drains below `+zdbbl / 2`
+    /// (`erts_resume_processes(get_suspended_on_de(...))`, `dist.c:4720`), rather
+    /// than per-suspender. A synthetic suspender pid derived from the port would
+    /// collide with a real process pid (pid/port ids overlap as `u32`), so the
+    /// dist-port parks live in their own set, distinct from the pid-keyed
+    /// suspenders.
+    ///
+    /// This process is scheduler-suspended -- status [`ProcessStatus::Suspended`],
+    /// held off the run queue -- iff [`Self::has_suspend_hold`] is `true`, i.e.
+    /// either this set OR [`Self::suspenders`] is non-empty. Resuming one kind of
+    /// hold only returns the process to the run queue once the OTHER is also
+    /// empty, so a process both explicitly suspended and dist-busy-parked stays
+    /// off the queue until both clear.
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c:3746` (`erts_suspend` of the sender
+    /// on the busy up-crossing) / `:4720` (`erts_resume_processes` of all senders
+    /// on the down-crossing). OTP tracks the suspended senders on the
+    /// distribution entry (`dep->suspended`); DREAM tracks the reverse mapping on
+    /// [`crate::ProcessTable`] and the forward set here.
+    pub dist_busy_ports: HashSet<ErlPort>,
+
     /// Entry intent set by `bif_spawn_3`.
     ///
     /// `Some(intent)` after `bif_spawn_3` records the MFA to execute.
@@ -2825,6 +2855,7 @@ impl Process {
             suspenders: HashMap::new(),
             suspending: HashSet::new(),
             suspending_remote: HashSet::new(),
+            dist_busy_ports: HashSet::new(),
             spawn_intent: None,
             receive_timer: None,
             receive_timeout_ip: None,
@@ -2864,6 +2895,19 @@ impl Process {
     /// Whether any process is currently suspending this one.
     pub fn is_suspended(&self) -> bool {
         !self.suspenders.is_empty()
+    }
+
+    /// Whether this process is held off the run queue by any suspend hold --
+    /// either an explicit `suspend_process/1` suspender OR a `busy_dist_port`
+    /// park ([`Self::dist_busy_ports`]).
+    ///
+    /// The scheduler transitions the process back to [`ProcessStatus::Runnable`]
+    /// only when this is `false`: releasing one kind of hold must not resume a
+    /// process the other kind still holds. OTP layers the equivalent as separate
+    /// reasons over the single `ERTS_PSFLG_SUSPENDED` flag; DREAM's single
+    /// `status` field is driven by this combined predicate.
+    pub fn has_suspend_hold(&self) -> bool {
+        !self.suspenders.is_empty() || !self.dist_busy_ports.is_empty()
     }
 
     /// Whether `suspender` is currently suspending this process (count `>= 1`).

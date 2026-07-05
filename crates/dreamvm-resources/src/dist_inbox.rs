@@ -609,6 +609,53 @@ pub enum DistEvent {
         dist_port: ErlPort,
     },
 
+    /// A local process must be TRULY suspended (parked off the run queue) because
+    /// it drove a peer's outbound distribution queue over `+zdbbl` AND the queue
+    /// STAYED busy (the accumulating-producer back-pressure path).
+    ///
+    /// The behavioral half of `busy_dist_port` back-pressure that [`Self::BusyDistPort`]
+    /// (the `system_monitor` observability hook) does NOT carry: pushed by the
+    /// distribution coordinator when `PeerConnection::take_busy_dist_parks`
+    /// reports a sender whose frame crossed the busy limit under the accumulating
+    /// producer (where the queue does not drain within the same send). The
+    /// scheduler's `apply_dist_events` calls `ProcessTable::suspend_on_dist_port`,
+    /// holding the sender off the run queue until a matching
+    /// [`Self::ResumeDistSenders`] fires on the down-crossing.
+    ///
+    /// It is a SEPARATE event from [`Self::BusyDistPort`] because the two fire
+    /// under different conditions: the monitor hook fires on every busy
+    /// up-crossing regardless of flush model (harmless observability), whereas a
+    /// real park is only safe when a later drain will resume it -- the
+    /// synchronous-flush path (a single oversized frame that drains within the
+    /// send) fires the monitor but must NOT park a sender that nothing would ever
+    /// resume.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c:3746`, where `erts_suspend`
+    /// suspends the sending process on the busy up-crossing.
+    SuspendDistSender {
+        /// The local process to suspend (`ctx->c_p`).
+        sus_pid: ErlPid,
+        /// The busy peer's distribution controller port to park the sender on.
+        dist_port: ErlPort,
+    },
+
+    /// Every local process parked on a peer's busy distribution port must resume
+    /// because that peer's outbound queue drained below `+zdbbl / 2`.
+    ///
+    /// The down-crossing counterpart of [`Self::SuspendDistSender`]: pushed by
+    /// the distribution coordinator when `PeerConnection::take_busy_dist_resumes`
+    /// reports a peer whose queue drained below half the busy limit. The
+    /// scheduler's `apply_dist_events` calls `ProcessTable::resume_dist_port`,
+    /// which returns EVERY sender parked on that port to the run queue at once.
+    ///
+    /// OTP citation: `erts/emulator/beam/dist.c:4718-4720`, where `qsize <
+    /// erts_dist_buf_busy_limit/2` triggers
+    /// `erts_resume_processes(get_suspended_on_de(dep))`.
+    ResumeDistSenders {
+        /// The peer's distribution controller port whose parked senders resume.
+        dist_port: ErlPort,
+    },
+
     /// A remote node went down.
     ///
     /// `link_pairs` lists local-remote pid pairs where a link existed,

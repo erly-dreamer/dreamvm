@@ -47,7 +47,7 @@
 //! reverse lookup `id_to_name`). See `register.c::erts_register_name` for
 //! the `am_registered_name` guard.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::inbox::StagedEntry;
@@ -1235,6 +1235,20 @@ pub struct ProcessTable {
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
     pub pending_wakeups: Vec<ErlPid>,
 
+    /// Reverse index of `busy_dist_port` parks: distribution controller port ->
+    /// the set of local senders currently parked on it (`Process::dist_busy_ports`
+    /// is the forward half).
+    ///
+    /// When a peer's outbound queue crosses `+zdbbl`, [`Self::suspend_on_dist_port`]
+    /// parks the sending process here; when the queue drains below `+zdbbl / 2`,
+    /// [`Self::resume_dist_port`] resumes EVERY sender in the port's set at once
+    /// (OTP's `erts_resume_processes(get_suspended_on_de(dep))`, `dist.c:4720`).
+    /// The set-per-port shape is what makes the resume-all-on-drain O(parked)
+    /// rather than a full-table scan, and keeps the dist parks completely separate
+    /// from the pid-keyed [`Process::suspenders`] (a synthetic port-derived
+    /// suspender pid would collide with a real pid).
+    dist_port_suspends: HashMap<ErlPort, HashSet<ErlPid>>,
+
     /// One-shot signal that the currently-running process called an explicit
     /// self-GC BIF (`erlang:garbage_collect/0`, `garbage_collect/1` on self,
     /// or `erts_internal:garbage_collect/1`) during this slot.
@@ -1626,6 +1640,7 @@ impl ProcessTable {
             pid_gen: Arc::new(PidGenerator::local()),
             atom_table,
             pending_wakeups: Vec::new(),
+            dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
@@ -1676,6 +1691,7 @@ impl ProcessTable {
             pid_gen,
             atom_table,
             pending_wakeups: Vec::new(),
+            dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
             pending_self_signal_drain: false,
             pending_dist_sends: Vec::new(),
@@ -3622,13 +3638,18 @@ impl ProcessTable {
     /// OTP source: `erts/emulator/beam/erl_process.c` `resume_process_1`
     /// (origin monitor decrement; delete + resume at zero).
     pub fn resume_target(&mut self, suspender: &ErlPid, target: &ErlPid) -> Option<u32> {
-        let total = {
+        let (total, fully_clear) = {
             let proc = self.processes.get_mut(target)?;
             let total = proc.remove_suspender(suspender)?;
-            if total == 0 && proc.status == ProcessStatus::Suspended {
+            // Only return the target to the run queue when NO hold remains: a
+            // process still parked on a busy distribution port (`dist_busy_ports`)
+            // stays suspended even after its last `suspend_process` suspender
+            // resumes it. `has_suspend_hold` folds both kinds.
+            let fully_clear = total == 0 && !proc.has_suspend_hold();
+            if fully_clear && proc.status == ProcessStatus::Suspended {
                 proc.status = ProcessStatus::Runnable;
             }
-            total
+            (total, fully_clear)
         };
         // Origin half: this suspender no longer suspends the target once its
         // own count hits zero. Re-check the target's per-suspender map because
@@ -3642,7 +3663,8 @@ impl ProcessTable {
             origin.suspending.remove(target);
         }
         // The target became schedulable; ask the scheduler to re-enqueue it.
-        if total == 0 {
+        // Only when every hold cleared -- a dist-busy park keeps it parked.
+        if fully_clear {
             self.pending_wakeups.push(target.clone());
         }
         Some(total)
@@ -3688,7 +3710,7 @@ impl ProcessTable {
     pub fn release_suspend_of(&mut self, suspender: &ErlPid, target: &ErlPid) {
         if let Some(tproc) = self.processes.get_mut(target)
             && tproc.suspenders.remove(suspender).is_some()
-            && tproc.suspenders.is_empty()
+            && !tproc.has_suspend_hold()
             && tproc.status == ProcessStatus::Suspended
         {
             tproc.status = ProcessStatus::Runnable;
@@ -3733,6 +3755,106 @@ impl ProcessTable {
                 target: Pid::new(target),
                 suspender: Pid::new(suspender.clone()),
             });
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Port-keyed `busy_dist_port` suspend / resume (distribution back-pressure)
+    // -----------------------------------------------------------------------
+
+    /// Park `sender` on the busy distribution port `dist_port` because it drove
+    /// the peer's outbound queue over `+zdbbl` (`busy_dist_port` back-pressure).
+    ///
+    /// The PORT-keyed analogue of [`Self::suspend_target`]: idempotent per
+    /// `(port, sender)` pair (a sender already parked on this port is a no-op),
+    /// records the park on both the forward set ([`crate::Process::dist_busy_ports`])
+    /// and the reverse index ([`Self::dist_port_suspends`]), and transitions the
+    /// sender to [`ProcessStatus::Suspended`] when it is in a schedulable run
+    /// state -- holding it off the run queue exactly like an explicit
+    /// `suspend_process/1`. A sender that is already suspended (whether by a
+    /// `suspend_process` suspender or a park on another busy port) stays
+    /// suspended; the park just adds a hold. A gone sender is a silent no-op.
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c:3746`, where `erts_suspend`
+    /// suspends the sending process (`ctx->c_p`) on the busy up-crossing and adds
+    /// it to the distribution entry's suspended set.
+    pub fn suspend_on_dist_port(&mut self, sender: &ErlPid, dist_port: &ErlPort) {
+        let newly = {
+            let Some(proc) = self.processes.get_mut(sender) else {
+                return;
+            };
+            let inserted = proc.dist_busy_ports.insert(dist_port.clone());
+            if inserted
+                && matches!(
+                    proc.status,
+                    ProcessStatus::Created | ProcessStatus::Runnable | ProcessStatus::Running
+                )
+            {
+                proc.status = ProcessStatus::Suspended;
+            }
+            inserted
+        };
+        if newly {
+            self.dist_port_suspends
+                .entry(dist_port.clone())
+                .or_default()
+                .insert(sender.clone());
+        }
+    }
+
+    /// Resume EVERY sender parked on `dist_port` because its outbound queue
+    /// drained below `+zdbbl / 2` (`busy_dist_port` down-crossing).
+    ///
+    /// The PORT-keyed, resume-all counterpart of [`Self::resume_target`]:
+    /// consumes the port's whole parked set at once, drops the port from each
+    /// sender's forward set, and transitions any sender with no remaining hold
+    /// ([`crate::Process::has_suspend_hold`]) back to [`ProcessStatus::Runnable`],
+    /// pushing it onto [`Self::pending_wakeups`] so the scheduler re-enqueues it.
+    /// A sender that is ALSO explicitly `suspend_process`-suspended, or parked on
+    /// another still-busy port, stays suspended. Idempotent: a port with no
+    /// parked senders is a no-op.
+    ///
+    /// OTP source: `erts/emulator/beam/dist.c:4718-4720`, where the queue
+    /// draining below `erts_dist_buf_busy_limit/2` triggers
+    /// `erts_resume_processes(get_suspended_on_de(dep))` -- resuming all senders
+    /// suspended on the distribution entry in one shot.
+    pub fn resume_dist_port(&mut self, dist_port: &ErlPort) {
+        let Some(parked) = self.dist_port_suspends.remove(dist_port) else {
+            return;
+        };
+        for sender in parked {
+            if let Some(proc) = self.processes.get_mut(&sender) {
+                proc.dist_busy_ports.remove(dist_port);
+                if !proc.has_suspend_hold() && proc.status == ProcessStatus::Suspended {
+                    proc.status = ProcessStatus::Runnable;
+                    self.pending_wakeups.push(sender.clone());
+                }
+            }
+        }
+    }
+
+    /// Drop the exiting process from every `busy_dist_port` park set it held.
+    ///
+    /// The target-half cleanup for dist-port parks (mirrors the suspend-monitor
+    /// cleanup on the exit path): the dying process's forward
+    /// [`crate::Process::dist_busy_ports`] set names the ports whose reverse
+    /// index still references it, so each is dropped, and any port whose set
+    /// thereby empties is removed. A dead sender must not linger in a port's
+    /// parked set (a later `resume_dist_port` would iterate a dangling pid).
+    fn release_dist_parks_of(&mut self, sender: &ErlPid) {
+        let ports: Vec<ErlPort> = match self.processes.get(sender) {
+            Some(proc) if !proc.dist_busy_ports.is_empty() => {
+                proc.dist_busy_ports.iter().cloned().collect()
+            }
+            _ => return,
+        };
+        for port in ports {
+            if let Some(set) = self.dist_port_suspends.get_mut(&port) {
+                set.remove(sender);
+                if set.is_empty() {
+                    self.dist_port_suspends.remove(&port);
+                }
+            }
         }
     }
 
@@ -4854,6 +4976,10 @@ impl ProcessTable {
         // those owners' tables, unreachable from here -- route a fire-and-forget
         // release to each). #138: OTP's DOWN auto-resume reaches any scheduler.
         self.release_remote_suspends_by(pid);
+        // Dist-port parks (`busy_dist_port` back-pressure): drop the dying sender
+        // from every busy distribution port's parked set so a later
+        // `resume_dist_port` never iterates a dangling pid.
+        self.release_dist_parks_of(pid);
         for suspender_pid in &suspended_by {
             if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
                 suspender_proc.suspending.remove(pid);
@@ -5354,6 +5480,9 @@ impl ProcessTable {
         // Origin half, SIBLING-owned targets (#138): route a release to each
         // sibling target's owner, as in `exit_process`.
         self.release_remote_suspends_by(pid);
+        // Dist-port parks (`busy_dist_port`): drop the dying sender from every
+        // busy distribution port's parked set (same rationale as `exit_process`).
+        self.release_dist_parks_of(pid);
         for suspender_pid in &suspended_by {
             if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
                 suspender_proc.suspending.remove(pid);
@@ -9711,6 +9840,166 @@ mod tests {
     fn pid(num: u32) -> ErlPid {
         let node = "nonode@nohost".parse::<Atom>().expect("static atom");
         ErlPid::new(node, num, 0, 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // Port-keyed `busy_dist_port` suspend / resume (distribution back-pressure)
+    // -----------------------------------------------------------------------
+
+    fn dist_port(num: u64) -> ErlPort {
+        let node = "nonode@nohost".parse::<Atom>().expect("static atom");
+        ErlPort::new(node, num, 0)
+    }
+
+    /// A sender parked on a busy dist port leaves the run queue (Suspended); when
+    /// the port drains, EVERY sender parked on it resumes at once (Runnable +
+    /// pushed onto `pending_wakeups`). The port-keyed resume-all semantics.
+    #[test]
+    fn dist_port_park_suspends_then_resume_all_releases() {
+        let mut t = table();
+        let port = dist_port(42);
+        let a = t.spawn(SpawnOpts::default());
+        let b = t.spawn(SpawnOpts::default());
+
+        t.suspend_on_dist_port(&a, &port);
+        t.suspend_on_dist_port(&b, &port);
+        assert_eq!(t.get(&a).unwrap().status, ProcessStatus::Suspended);
+        assert_eq!(t.get(&b).unwrap().status, ProcessStatus::Suspended);
+        // Nothing schedulable while parked.
+        assert!(t.take_pending_wakeups().is_empty());
+
+        t.resume_dist_port(&port);
+        assert_eq!(t.get(&a).unwrap().status, ProcessStatus::Runnable);
+        assert_eq!(t.get(&b).unwrap().status, ProcessStatus::Runnable);
+        let woken = t.take_pending_wakeups();
+        assert!(woken.contains(&a) && woken.contains(&b), "both resumed");
+        // Idempotent: the port's set is consumed; a second resume is a no-op.
+        t.resume_dist_port(&port);
+        assert!(t.take_pending_wakeups().is_empty());
+    }
+
+    /// Resuming one busy port does not release a sender parked on a DIFFERENT
+    /// still-busy port.
+    #[test]
+    fn dist_port_resume_only_clears_its_own_port() {
+        let mut t = table();
+        let (port_a, port_b) = (dist_port(1), dist_port(2));
+        let p = t.spawn(SpawnOpts::default());
+
+        t.suspend_on_dist_port(&p, &port_a);
+        t.resume_dist_port(&port_b); // unrelated port
+        assert_eq!(
+            t.get(&p).unwrap().status,
+            ProcessStatus::Suspended,
+            "still parked on port_a"
+        );
+        assert!(t.take_pending_wakeups().is_empty());
+
+        t.resume_dist_port(&port_a);
+        assert_eq!(t.get(&p).unwrap().status, ProcessStatus::Runnable);
+    }
+
+    /// A dist park and an explicit `suspend_process/1` suspend are independent
+    /// holds: the process stays off the run queue until BOTH clear, regardless of
+    /// which is released first.
+    #[test]
+    fn dist_park_and_suspend_process_are_independent_holds() {
+        let mut t = table();
+        let port = dist_port(9);
+        let suspender = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+
+        t.suspend_target(&suspender, &target); // explicit hold
+        t.suspend_on_dist_port(&target, &port); // dist hold
+        assert_eq!(t.get(&target).unwrap().status, ProcessStatus::Suspended);
+
+        // Release the dist hold first: the explicit suspend still holds it.
+        t.resume_dist_port(&port);
+        assert_eq!(
+            t.get(&target).unwrap().status,
+            ProcessStatus::Suspended,
+            "explicit suspend_process hold remains"
+        );
+        assert!(t.take_pending_wakeups().is_empty());
+
+        // Release the explicit hold: now fully clear -> runnable.
+        assert_eq!(t.resume_target(&suspender, &target), Some(0));
+        assert_eq!(t.get(&target).unwrap().status, ProcessStatus::Runnable);
+        assert!(t.take_pending_wakeups().contains(&target));
+    }
+
+    /// The reverse-order release of the two independent holds also only resumes
+    /// once both clear (guards the `resume_target` / `release_suspend_of`
+    /// combined-predicate change).
+    #[test]
+    fn suspend_process_resume_does_not_release_a_dist_park() {
+        let mut t = table();
+        let port = dist_port(11);
+        let suspender = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+
+        t.suspend_target(&suspender, &target);
+        t.suspend_on_dist_port(&target, &port);
+
+        // Release the explicit hold first: the dist park still holds it.
+        assert_eq!(t.resume_target(&suspender, &target), Some(0));
+        assert_eq!(
+            t.get(&target).unwrap().status,
+            ProcessStatus::Suspended,
+            "dist park hold remains"
+        );
+        assert!(t.take_pending_wakeups().is_empty());
+
+        t.resume_dist_port(&port);
+        assert_eq!(t.get(&target).unwrap().status, ProcessStatus::Runnable);
+        assert!(t.take_pending_wakeups().contains(&target));
+    }
+
+    /// Parking the same `(port, sender)` twice is idempotent (one hold), and a
+    /// single resume clears it.
+    #[test]
+    fn dist_port_park_is_idempotent() {
+        let mut t = table();
+        let port = dist_port(5);
+        let p = t.spawn(SpawnOpts::default());
+
+        t.suspend_on_dist_port(&p, &port);
+        t.suspend_on_dist_port(&p, &port); // no-op second park
+        assert_eq!(t.get(&p).unwrap().status, ProcessStatus::Suspended);
+
+        t.resume_dist_port(&port);
+        assert_eq!(t.get(&p).unwrap().status, ProcessStatus::Runnable);
+    }
+
+    /// A sender that exits while parked is dropped from the port's parked set, so
+    /// a later `resume_dist_port` never touches a dangling pid (no panic, no
+    /// spurious wakeup).
+    #[test]
+    fn exiting_sender_is_removed_from_dist_park_set() {
+        let mut t = table();
+        let port = dist_port(7);
+        let doomed = t.spawn(SpawnOpts::default());
+        let survivor = t.spawn(SpawnOpts::default());
+
+        t.suspend_on_dist_port(&doomed, &port);
+        t.suspend_on_dist_port(&survivor, &port);
+
+        t.exit_process(&doomed, ExitReason::Normal);
+
+        // The surviving sender still resumes; the dead one is simply gone.
+        t.resume_dist_port(&port);
+        assert_eq!(t.get(&survivor).unwrap().status, ProcessStatus::Runnable);
+        let woken = t.take_pending_wakeups();
+        assert!(woken.contains(&survivor));
+        assert!(!woken.contains(&doomed), "dead sender not woken");
+    }
+
+    /// Resuming a port with no parked senders is a no-op.
+    #[test]
+    fn resume_unknown_dist_port_is_noop() {
+        let mut t = table();
+        t.resume_dist_port(&dist_port(99));
+        assert!(t.take_pending_wakeups().is_empty());
     }
 
     /// The `pending_dist_*` rootset must surface EXACTLY the terms carried by the

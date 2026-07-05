@@ -3586,6 +3586,39 @@ impl Scheduler {
                         }
                     }
                 }
+
+                DistEvent::SuspendDistSender { sus_pid, dist_port } => {
+                    // TRUE busy_dist_port back-pressure suspend. A local sender
+                    // drove a peer's outbound queue over `+zdbbl` and the queue
+                    // STAYED busy (the accumulating-producer path): park the
+                    // sender off the run queue via the PORT-keyed suspend set
+                    // until a `ResumeDistSenders` on the down-crossing releases
+                    // it. Unconditional -- the suspend is core back-pressure, not
+                    // an observability hook, so it fires regardless of whether
+                    // `system_monitor` has the `busy_dist_port` flag (unlike the
+                    // BusyDistPort monitor arm above).
+                    //
+                    // OTP: `dist.c:3746` `erts_suspend` of `ctx->c_p` on the busy
+                    // up-crossing, adding it to `dep->suspended`.
+                    self.table
+                        .suspend_on_dist_port(sus_pid.inner(), dist_port.inner());
+                }
+
+                DistEvent::ResumeDistSenders { dist_port } => {
+                    // busy_dist_port down-crossing: the peer's outbound queue
+                    // drained below `+zdbbl / 2`, so EVERY sender parked on this
+                    // port resumes at once (the port-keyed resume-all). Each
+                    // resumed sender with no other suspend hold is flipped to
+                    // Runnable and pushed onto `pending_wakeups`; the
+                    // `drain_table_signal_wakeups()` later in this same slot
+                    // (run_loop/mod.rs, after the inbox drain) re-enqueues them --
+                    // the identical park/unpark contract the cross-scheduler
+                    // `resume_process` arm uses.
+                    //
+                    // OTP: `dist.c:4720`
+                    // `erts_resume_processes(get_suspended_on_de(dep))`.
+                    self.table.resume_dist_port(dist_port.inner());
+                }
             }
         }
     }

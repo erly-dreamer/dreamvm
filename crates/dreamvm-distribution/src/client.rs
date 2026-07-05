@@ -378,6 +378,31 @@ impl PeerConnection {
         self.out_queue.take_suspends()
     }
 
+    /// Drain the TRUE `busy_dist_port` parks recorded on this connection since
+    /// the last drain (accumulating-producer model): `(SusPid, DistPort)` pairs
+    /// for senders the scheduler must suspend off the run queue until the peer's
+    /// queue drains. Cleared by the drain.
+    ///
+    /// The suspend-side companion of [`Self::take_busy_dist_suspends`] (which is
+    /// the `system_monitor`-only hook): the daemon loop routes each as a
+    /// [`dreamvm_resources::DistEvent::SuspendDistSender`] the scheduler applies
+    /// via `ProcessTable::suspend_on_dist_port`.
+    pub fn take_busy_dist_parks(&mut self) -> Vec<(DreamPid, dreamvm_term::Port)> {
+        self.out_queue.take_parks()
+    }
+
+    /// Drain the `busy_dist_port` resume crossings recorded on this connection
+    /// since the last drain (accumulating-producer model): the `DistPort`s whose
+    /// outbound queue drained below `+zdbbl / 2`, so every parked sender resumes.
+    /// Cleared by the drain.
+    ///
+    /// The down-crossing companion of [`Self::take_busy_dist_parks`]: the daemon
+    /// loop routes each as a [`dreamvm_resources::DistEvent::ResumeDistSenders`]
+    /// the scheduler applies via `ProcessTable::resume_dist_port`.
+    pub fn take_busy_dist_resumes(&mut self) -> Vec<dreamvm_term::Port> {
+        self.out_queue.take_resumes()
+    }
+
     /// Set this connection's `+zdbbl` distribution buffer busy limit (bytes).
     pub fn set_dist_buf_busy_limit(&self, limit: u64) {
         self.out_queue.set_limit(limit);
