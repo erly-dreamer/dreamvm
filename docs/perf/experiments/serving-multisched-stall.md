@@ -709,6 +709,48 @@ the cross-scheduler migration total (gate-(c) observability, emitted only under
 `DREAM_SERVING_STEAL=on` at N>1). The `#[ignore]`d saturation test is the
 executable gate for the fix.
 
+## ROOT-CAUSE CORRECTION (2026-07-05): the alias reply-ROUTING seam is CORRECT -- the miss is downstream in the selective `receive`
+
+The "GATE EXECUTED" section above names the alias cross-scheduler reply-ROUTING
+hop (`resolve_alias` + `deliver_to_local_pid_routed`'s cross-sched arm routing to
+the stale static home `pid.id() % N`) as the flip blocker. **That root-cause is
+FALSIFIED.** Re-running the `#[ignore]`d gate on a fresh binary (the prior gate
+almost certainly ran a stale one -- the release binary rebuilt interp/sched/jit on
+a clean `cargo build --release`) reproduced the misroute, and live instrumentation
+of the routing hop shows the routing is CORRECT:
+
+- The misroute log line is
+  `PingChannel <0.213.0> received unexpected message ... {[alias|#Ref<0.0.0.10526>], dropped}`.
+- Instrumenting the alias arm of `deliver_send` (`resolve_alias` -> owner) AND the
+  final mailbox-insertion funnel (`send_msg_token_prio`) on the live +S4 daemon:
+  for the misrouted ref, `resolve_alias(Ref)` returns the CORRECT owner (owner ==
+  the receiving pid), and the reply is pushed into that owner's mailbox EXACTLY
+  ONCE (`status=Waiting`, the reply lands at `save_ptr == mailbox tail`, identical
+  to the ~35k SUCCESSFUL deliveries in the same run). So it is **not a wrong-process
+  misroute and not a DREAM-side duplicate** -- the ADR-0022 override-wrapped
+  `home_of` + the decoupled `InboxDirectory` producer path route the reply to the
+  right owner's migration-stable producer correctly.
+- Why "unexpected", then: the correctly-delivered gen_call reply is NOT consumed by
+  the owner's selective `receive` (the `gen` call's `{[alias|Ref], Reply}` clause).
+  It sits at the mailbox tail and surfaces ~27ms later in `handle_info` (NOT the 5s
+  gen timeout -- the owner keeps running gen_calls throughout). This is a rare
+  (~1 per ~35k roundtrips, ~1900-2000 migrations) selective-receive / wakeup
+  interleaving under migration where a delivered reply is skipped by the `receive`
+  scan and orphaned. It is **collector-independent, steal/migration-gated**
+  (steal-OFF is clean), and lives DOWNSTREAM of alias routing -- in the receive-scan
+  / cross-scheduler-wakeup path (`dreamvm-interp`'s `loop_rec`/`wait` + the
+  ingest-wakeup seam), not in `try_route_cross_sched` / `resolve_alias`.
+
+**Regression guard landed (`dreamvm-process`):**
+`alias_reply_to_migrated_owner_routes_to_current_home_not_arming_scheduler` and
+`alias_reply_static_home_here_but_migrated_reroutes_via_directory` pin the routing
+seam correct across a migrated alias owner in both stale-home shapes (they FAIL
+only under a pid-collision, i.e. independent per-table pid generators -- the
+production shape shares one generator, so they PASS). **The flip stays BLOCKED**;
+the next session should instrument the OWNER's `receive`/`loop_rec` resumption +
+the `save_ptr` vs cross-scheduler `ingest`/wakeup ordering to isolate the skipped
+scan, NOT the alias routing hop (which is proven correct here).
+
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 
 The durable rule ("ANY Term stored in process-independent state must be
