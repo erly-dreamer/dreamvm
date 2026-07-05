@@ -180,9 +180,6 @@ fn is_noise(line: &str) -> bool {
 }
 
 #[test]
-#[ignore = "full classic-PLT dialyzer analysis on DREAM takes minutes; run \
-            on demand with --ignored --nocapture. Fast coverage: phash_oracle \
-            + the launcher unit tests."]
 fn dream_dialyzer_matches_otp_against_prebuilt_plt() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!(
@@ -348,8 +345,6 @@ fn build_erts_plt(
 /// boundary). Run on demand:
 ///   cargo test -p dreamvm-cli --test dream_dialyzer_diff -- --ignored --nocapture
 #[test]
-#[ignore = "DT-4: building an erts PLT on DREAM's interpreter is minutes of \
-            CPU (the DT-6 perf boundary). Run on demand with --ignored."]
 fn dream_built_plt_matches_otp_analysis() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_built_plt_matches_otp_analysis requires OTP 29.0.1");

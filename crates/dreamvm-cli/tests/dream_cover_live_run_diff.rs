@@ -222,8 +222,6 @@ show(Tag, {ok, V}) -> io:format(\"~s ~p~n\", [Tag, V]).\n";
 /// byte-identical to OTP -- proving the per-line/per-clause counter
 /// instrumentation executes correctly on DREAM's interp + ets layer.
 #[test]
-#[ignore = "boots kernel+stdlib+tools and runs cover's gen_server on DREAM's \
-            interpreter (seconds of CPU); run on demand with --ignored --nocapture"]
 fn dream_cover_analyse_matrix_matches_otp() {
     assert_cover_run_matches(
         "matrix",
@@ -291,8 +289,6 @@ show(Tag, {ok, V}) -> io:format(\"~s ~p~n\", [Tag, V]).\n";
 /// DREAM's branch-clause counting and the cross-process counter bump route
 /// match OTP exactly, including the line count of a clause that raises.
 #[test]
-#[ignore = "boots kernel+stdlib+tools and runs cover's gen_server on DREAM's \
-            interpreter (seconds of CPU); run on demand with --ignored --nocapture"]
 fn dream_cover_branch_and_crash_matches_otp() {
     assert_cover_run_matches("branch", "covbranch", BRANCH_SRC, BRANCH_DRIVER);
 }
@@ -337,8 +333,6 @@ show(Tag, {ok, V}) -> io:format(\"~s ~p~n\", [Tag, V]).\n";
 /// loses no increments and races nowhere under real multi-process pressure --
 /// the count matches OTP exactly.
 #[test]
-#[ignore = "boots kernel+stdlib+tools and runs cover's gen_server on DREAM's \
-            interpreter (seconds of CPU); run on demand with --ignored --nocapture"]
 fn dream_cover_concurrent_counters_match_otp() {
     assert_cover_run_matches("hot", "covhot", HOT_SRC, HOT_DRIVER);
 }

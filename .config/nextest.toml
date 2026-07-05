@@ -25,3 +25,17 @@
 
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+# Per-test slow-timeout overrides for known-heavy tests that legitimately
+# exceed the default 180s cap. The global 180s cap above is unchanged; each
+# override is a right-sized exception for one test that does minutes of
+# genuine CPU work (census family 1G: minutes-cpu, parallel-safe but
+# expensive). Scoped by test name so no other test is affected.
+#
+# dream_built_plt_matches_otp_analysis builds a full erts PLT on DREAM's
+# interpreter: ~320s wall-clock in isolation (single-threaded CPU work),
+# observed up to ~400s under full-workspace parallel load. 60s x 12 = 720s
+# gives comfortable headroom for parallel contention without being generous.
+[[profile.default.overrides]]
+filter = 'test(dream_built_plt_matches_otp_analysis)'
+slow-timeout = { period = "60s", terminate-after = 12 }
