@@ -246,7 +246,10 @@ pub fn query_break_info(tx: &Sender<SubstrateQuery>, kind: BreakInfoKind) -> Opt
 pub fn query_process_killer_list(tx: &Sender<SubstrateQuery>) -> Option<Vec<ProcessKillEntry>> {
     use std::time::Duration;
     let (reply, reply_rx) = channel::<Vec<ProcessKillEntry>>();
-    if tx.send(SubstrateQuery::ProcessKillerList { reply }).is_err() {
+    if tx
+        .send(SubstrateQuery::ProcessKillerList { reply })
+        .is_err()
+    {
         return None; // scheduler gone: nothing to list
     }
     reply_rx.recv_timeout(Duration::from_secs(5)).ok()
@@ -266,7 +269,9 @@ pub fn query_kill_process(tx: &Sender<SubstrateQuery>, pid: Pid) -> bool {
     if tx.send(SubstrateQuery::KillProcess { pid, reply }).is_err() {
         return false; // scheduler gone: nothing killed
     }
-    reply_rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false)
+    reply_rx
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or(false)
 }
 
 pub(crate) fn query_whereis(tx: &Sender<SubstrateQuery>, name: &Atom) -> Option<Pid> {

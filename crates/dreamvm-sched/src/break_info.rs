@@ -578,7 +578,10 @@ mod tests {
         let ids: Vec<u32> = entries.iter().map(|e| e.pid.id()).collect();
         let mut sorted = ids.clone();
         sorted.sort_by(|a, b| b.cmp(a));
-        assert_eq!(ids, sorted, "entries must be newest-first (descending pid id)");
+        assert_eq!(
+            ids, sorted,
+            "entries must be newest-first (descending pid id)"
+        );
     }
 
     /// `k` sub-loop kill action. Killing a live local process reports `true` and
@@ -603,7 +606,9 @@ mod tests {
         );
         // The queued signal is an untrappable Kill from the break menu.
         let proc = sched.process_table_mut().get_mut(&victim).unwrap();
-        let sig = proc.next_signal().expect("a kill Exit signal must be queued");
+        let sig = proc
+            .next_signal()
+            .expect("a kill Exit signal must be queued");
         assert!(
             matches!(
                 sig,
@@ -617,12 +622,8 @@ mod tests {
         );
 
         // A pid that is not in the live table cannot be killed.
-        let ghost = erly_symbols::Pid::new(
-            sched.process_table().local_node().clone(),
-            999_999,
-            0,
-            0,
-        );
+        let ghost =
+            erly_symbols::Pid::new(sched.process_table().local_node().clone(), 999_999, 0, 0);
         assert!(
             !sched.kill_process_from_break(&ghost),
             "killing a pid absent from the live table must report false"
