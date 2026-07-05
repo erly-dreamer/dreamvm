@@ -52,15 +52,13 @@
 //! ## Why DREAM<->DREAM (both ends on DREAM), single daemon over loopback
 //!
 //! Same rationale as `dream_sftp_differential.rs` / `dream_ssh_pubkey_auth_diff.rs`:
-//! the DREAM ssh *client* <-> OTP ssh *daemon* handshake has a documented
-//! residual (gen_tcp reader-task starvation under CPU contention times out
-//! `ssh:connect` -- the single-scheduler I/O / dispatch-cliff class, see
-//! `docs/crates/dreamvm-sched.md` Gate-2 + R6, and the `#[ignore]` on
-//! `dream_ssh_client_otp_daemon.rs`). Running BOTH ends in one DREAM VM over
-//! loopback isolates the forwarding + host-key + crypto layers from that
-//! cross-VM reader residual. Each connect is short-lived (a tunnel round-trip
-//! or a host-key check), so the long-lived-daemon contention that re-triggers
-//! the cliff does not arise -- verified deterministic across repeated runs.
+//! the cross-VM DREAM ssh *client* <-> OTP ssh *daemon* handshake is covered
+//! (and green) by `dream_ssh_client_otp_daemon.rs` -- un-ignored after #150
+//! closed its last residual. Running BOTH ends in one DREAM VM over loopback
+//! here isolates the forwarding + host-key + crypto layers from the cross-VM
+//! handshake, keeping the diff focused on those layers. Each connect is
+//! short-lived (a tunnel round-trip or a host-key check) -- verified
+//! deterministic across repeated runs.
 //!
 //! ## Hermetic + deterministic
 //!

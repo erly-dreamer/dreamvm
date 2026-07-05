@@ -26,17 +26,15 @@
 //!
 //! ## Why DREAM<->DREAM (both ends on DREAM), single daemon + single connect
 //!
-//! Same rationale as `dream_sftp_differential.rs`: the DREAM ssh *client* <->
-//! OTP ssh *daemon* handshake has a documented residual (gen_tcp reader-task
-//! starvation under CPU contention times out `ssh:connect` -- the
-//! single-scheduler I/O / dispatch-cliff class, see `docs/crates/dreamvm-sched.md`
-//! Gate-2 + R6, and the `#[ignore]` on `dream_ssh_client_otp_daemon.rs`).
-//! Running BOTH ends in one DREAM VM over loopback isolates the auth/crypto
-//! layers from that cross-VM reader residual. The probe does ONE daemon + ONE
-//! connect per VM invocation (one VM per key type); piling many sequential
-//! connects into a single VM re-triggers the cliff, so each key type is its own
-//! one-shot run -- the same one-shot shape the SFTP differential uses and the
-//! reason it, too, is deterministic.
+//! Same rationale as `dream_sftp_differential.rs`: the cross-VM DREAM ssh
+//! *client* <-> OTP ssh *daemon* handshake is covered (and green) by
+//! `dream_ssh_client_otp_daemon.rs` -- un-ignored after #150 closed its last
+//! residual. Running BOTH ends in one DREAM VM over loopback here isolates the
+//! auth/crypto layers from the cross-VM handshake, keeping the diff focused on
+//! those layers. The probe does ONE daemon + ONE connect per VM invocation
+//! (one VM per key type); each key type is its own one-shot run -- the same
+//! one-shot shape the SFTP differential uses, which keeps each run
+//! deterministic.
 //!
 //! ## Hermetic
 //!

@@ -178,8 +178,12 @@ fn run_driver(py: &Path, driver_src: &str, bin: &Path, via_argv0: bool, dir: &Pa
         bin.to_path_buf()
     };
 
+    // Backstop only -- each driver self-caps internally via its own HARD_CAP.
+    // Generous (150s) so it clears the SIGSTOP/SIGCONT driver's raised HARD_CAP
+    // (120s): that driver's boot-to-prompt wait is CPU-starved under a saturated
+    // full-workspace run and needs the headroom (see #152 note on PTY_DRIVER_STOP).
     let out = Command::new("timeout")
-        .arg("75")
+        .arg("150")
         .arg(py)
         .arg(&driver)
         .arg(&target)
@@ -433,8 +437,15 @@ fn ctrl_g_job_control_matches_otp() {
 const PTY_DRIVER_STOP: &str = r#"
 import os, sys, pty, select, time, signal, errno, struct, fcntl, termios
 CMD = sys.argv[1:]
-HARD_CAP = 55.0
-PROMPT_WAIT = 40.0
+# #152: this differential LOAD-FLAKES, not fails -- it passes isolated but under
+# a MAX-concurrency full-workspace run the single-scheduler VM boot is CPU-starved
+# and the `1>` prompt can take far longer than the old 40s to appear (the resume
+# leg itself completes fine, just slowly). The waits below are BOUNDED polls, so
+# raising the bounds only grants a saturated box more room; it does not mask a
+# real hang (HARD_CAP still terminates a genuine wedge and the differential
+# assertion still runs). PROMPT_WAIT 40->90, HARD_CAP 55->120.
+HARD_CAP = 120.0
+PROMPT_WAIT = 90.0
 start = time.time()
 def set_winsize(fd, rows, cols):
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))

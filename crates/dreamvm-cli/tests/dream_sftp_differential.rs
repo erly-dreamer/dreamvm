@@ -14,15 +14,13 @@
 //!
 //! ## Why DREAM<->DREAM (both ends on DREAM), not DREAM<->OTP
 //!
-//! The DREAM ssh *client* <-> OTP ssh *daemon* handshake has a documented
-//! residual: gen_tcp reader-task starvation under CPU contention times out
-//! `ssh:connect` (the single-scheduler I/O / dispatch-cliff class, see
-//! `docs/crates/dreamvm-sched.md` Gate-2 + the R6 socket-resource-migration
-//! plan, and the `#[ignore]` on `dream_ssh_client_otp_daemon.rs`). Running BOTH
-//! ends in one DREAM VM over loopback is the clean, deterministic path: it
-//! isolates the SFTP protocol + channel + file layers from the cross-VM reader
-//! residual, and it is exactly what this test wants to gate. The OTP run is the
-//! oracle for *what the bytes must be*, not a live peer.
+//! The cross-VM DREAM ssh *client* <-> OTP ssh *daemon* handshake is covered
+//! (and green) by `dream_ssh_client_otp_daemon.rs` -- that test is un-ignored
+//! after #150 closed its last residual. This differential deliberately runs
+//! BOTH ends in one DREAM VM over loopback instead: it isolates the SFTP
+//! protocol + channel + file layers from the cross-VM handshake so the diff
+//! stays focused on the SFTP surface, and it is exactly what this test wants to
+//! gate. The OTP run is the oracle for *what the bytes must be*, not a live peer.
 //!
 //! ## Hermetic + deterministic
 //!
