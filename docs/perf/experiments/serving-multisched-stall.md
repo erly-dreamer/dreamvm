@@ -73,6 +73,23 @@
   is the interp NESTED selective-receive `save_ptr` path (out of this rig's scope).
   Flip stays BLOCKED; recommendation firmed: ship serving-steal-off, re-file
   core-scale as bounded research. See "## HOP 8".**
+- **UPDATE (2026-07-05, HOP 9): the LAST concrete modeled candidate -- the interp
+  NESTED selective-receive `save_ptr` path (HOP 5's out-of-crate, tail-theorem-latent
+  lead) -- is now closed with a DETERMINISTIC real-`.beam` repro through the live
+  interp Dispatcher (`nested_receive_saveptr` fixture, `dreamvm-interp`). A message
+  matching the OUTER receive that is skipped while the process is parked in a NESTED
+  inner receive is matched by the resumed OUTER receive, not orphaned -- GREEN,
+  byte-matching the OTP 29.0.1 oracle (`probe -> late_payload`, `probe_multi -> [a,b]`).
+  The single per-process save pointer is reset to the head on the inner match
+  (`op_remove_message -> consume_current_message` sets `save_ptr = 0`, OTP
+  `erts_msgq_set_save_first`), so the outer resume re-scans the whole queue. Teeth
+  verified: breaking the reset (`save_ptr = i`) turns both probes RED with the exact
+  `orphaned` symptom. No RED under correct code. The conversion-during-inner-receive
+  vector is the composition of this interp sequencing with HOP 5's tail theorem
+  (append-at-tail is depth-independent) -- both halves independently proven. Every
+  modeled + real-thread candidate is now EXHAUSTED; serving-steal-off is fully
+  substantiated. Flip stays BLOCKED (default-OFF); the live 1/36k race needs a
+  full-daemon injection rig or acceptance, not another model. See "## HOP 9".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -1473,6 +1490,112 @@ binary, hook-free) -- point it at the interp nested-receive path (drive `A` thro
 a multi-clause selective receive that advances `save_ptr` past a slot) rather than
 re-running the scheduler seam (robust here). Do NOT re-chase the migration/reply/wake
 seam.
+## HOP 9 (2026-07-05): the interp NESTED selective-receive `save_ptr` is DETERMINISTICALLY ROBUST -- the last concrete modeled candidate closed. Flip stays BLOCKED
+
+HOP 5/6/7 each named the same lone out-of-crate residual: the interpreter's NESTED
+selective-receive `save_ptr` save/restore (HOP 5: "a reply converted while a
+DIFFERENT selective receive has `save_ptr` advanced past it and then abandoned...
+a nested selective receive"; HOP 6/7: "the interp NESTED selective-receive
+`save_ptr` path -- out of this crate's scope, tail-theorem-latent"). This hop drove
+that exact path DETERMINISTICALLY through the LIVE interp Dispatcher with a real
+`.beam` fixture (the deliverable the prior hops deferred), and it does NOT orphan.
+
+### The nested gen:call shape, reproduced
+
+`crates/dreamvm-test-fixtures/sources/nested_receive_saveptr.erl` +
+`crates/dreamvm-interp/tests/nested_receive_saveptr.rs` (driven via
+`Harness::run_scheduled`, the real interp scheduler with live mailboxes):
+
+- A server runs an OUTER receive; its matched clause body enters an INNER selective
+  receive (the nested gen:call: a gen_server whose `handle_call` makes a nested
+  `gen:call`, parking in an inner receive for the sub-reply).
+- The driver hands the server `outer_start`, waits for an `inner_ready` handshake
+  (proving `outer_start` was consumed and the mailbox drained), then sends the
+  OUTER-matching `{outer_late, _}` FIRST and the INNER `{inner, _}` SECOND. FIFO
+  message ordering from the single driver guarantees `{outer_late, _}` sits BEHIND
+  `{inner, _}`, so the inner scan is FORCED to skip it (advancing the save pointer)
+  before matching `{inner, _}`. No timing race: whether the server is already parked
+  in the inner receive or still executing toward it, the save-pointer sequence is
+  identical.
+- On resume the OUTER receive must match the skipped `{outer_late, _}`.
+
+`probe/0` returns `late_payload`; `probe_multi/0` (two outer-matching messages
+interleaved with non-matching noise) returns `[a,b]` in mailbox order. Both
+byte-match the OTP 29.0.1 oracle (verified live, `erlc` + `mise exec -- escript`).
+
+### Why it is robust (single save pointer + reset-on-consume, matching OTP)
+
+The per-process save pointer is SINGLE and shared by every nested receive
+(`Inbox::save_ptr`). Every receive that COMPLETES does so via a match or a timeout,
+and BOTH reset it to the head:
+
+1. **Match**: `op_remove_message -> Inbox::consume_current_message` sets
+   `save_ptr = 0` (`crates/dreamvm-process/src/inbox.rs`). OTP:
+   `remove_message -> erts_msgq_set_save_first(c_p)`.
+2. **Timeout**: `op_timeout -> Inbox::reset_save` sets `save_ptr = 0`. OTP:
+   `timeout() -> erts_msgq_set_save_first(c_p)`.
+
+So when the inner receive matches its own message it resets the pointer, and the
+resumed outer receive re-scans the WHOLE queue from the head -- the message the
+inner scan skipped is at its original slot, ahead of the reset floor, and is found.
+DREAM's `recv_marker_*` opcodes are no-ops (`op_recv_marker_reserve/bind/use/clear`
+never touch `save_ptr`), so every receive is a full-queue scan from the head -- the
+conservative, always-correct behaviour (it never skips a matchable message).
+
+**Teeth verified**: temporarily breaking the reset (`save_ptr = i` instead of `0`
+in `consume_current_message`) turns BOTH probes RED with the exact `orphaned`
+symptom (the outer resume's `after 2000` clause fires -- the skipped reply
+mis-routed to a later receive, the live #168 shape). Reverted; no RED under correct
+code.
+
+### The conversion-during-inner-receive vector is the composition of two proven halves
+
+The one thing a single-scheduler `.beam` fixture does not exercise is the
+cross-scheduler signal->message CONVERSION fold DURING the inner receive. That vector
+is exactly the composition of (a) this hop's interp nested-receive `save_ptr`
+sequencing and (b) HOP 5's tail theorem -- and the tail theorem's append-at-tail
+invariant is DEPTH-INDEPENDENT: `ingest` folds a cross-scheduler arrival at
+`entries.len()`, and `save_ptr <= entries.len()` holds no matter how far an inner
+receive has advanced the pointer, so a converted message always lands AT OR AFTER
+the inner scan floor. If it matches the inner pattern it is consumed; if it matches
+the outer it is skipped and survives the inner match's `save_ptr = 0` reset for the
+outer resume. Both halves are independently proven
+(`convert_in_place_via_live_ingest_flow_stays_at_or_after_save_ptr` +
+`convert_behind_a_parked_save_pointer_stays_scannable` in `dreamvm-process`; this
+hop's fixture in `dreamvm-interp`). No un-modeled interleaving remains in the
+single-owner model.
+
+### Validation
+
+- `cargo test -p dreamvm-interp`: **0 FAILED** (incl. the two new
+  `nested_receive_saveptr` probes; all receive-semantics tests green).
+- `cargo test -p dreamvm-process -p dreamvm-sched -p dreamvm-resources`: **0 FAILED**
+  (112 `test result: ok`), incl. the HOP-5 tail-theorem guard, the
+  `convert_behind_a_parked_save_pointer_stays_scannable` fold guard, the HOP-5
+  transit re-arm (`transit_buffered_reply_rearms_the_parked_receive_scan`), and the
+  HOP-6 producer stale-home-wake strands.
+- `cargo test -p dreamvm-jit-cranelift --test equivalence --features unsafe-jit`:
+  **66 passed, 0 failed** (interp vs JIT parity intact).
+- `cargo xtask check-layers`: ok. Clippy `-D warnings` clean on `dreamvm-interp` +
+  `dreamvm-test-fixtures` (`--all-targets`); `cargo fmt --check` clean. The loom G/H
+  DoD is untouched (this hop adds only a fixture + an interp test; no
+  `dreamvm-resources` change).
+
+### Posture: 9 hops in, the flip stays BLOCKED -- and the candidate space is now EXHAUSTED
+
+`serving_steal_enabled()` stays default-OFF; the `#[ignore]`d
+`serving_saturation_steal_on` gate stays ignored. No bug was found and there is
+therefore no fix to validate -- the nested-receive `save_ptr` is robust exactly as
+the scheduler machinery (HOP 8's 320k-migration real-thread rig) and every prior
+modeled slice were. This closes the LAST concrete modeled candidate. The residual
+~1/36k orphan is not reproducible in any deterministic, exhaustive, real-thread, OR
+interp-level model built across nine hops. Recommendation (unchanged from HOP 7, now
+fully substantiated): accept serving-steal-off as the shipped posture and re-file
+serving core-scale as a bounded research item requiring a real full-daemon
+scheduler-injection rig (a controlled `+S4` harness driving the exact migration +
+reply-arrival + nested-receive interleaving under deterministic injection) -- do NOT
+flip on an unreproduced race, and do NOT re-chase the nested-receive `save_ptr`
+(proven robust here, with teeth).
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

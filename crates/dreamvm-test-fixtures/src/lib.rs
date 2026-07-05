@@ -210,6 +210,8 @@ static STATISTICS_PROFILE_PROBE_BEAM: &[u8] =
 static RUN_QUEUE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/run_queue_probe.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
+static NESTED_RECEIVE_SAVEPTR_BEAM: &[u8] =
+    include_bytes!("../fixtures/nested_receive_saveptr.beam");
 
 // ---------------------------------------------------------------------------
 // v0.6 perf-bar benchmarks: compute-bound + gen_server ping-pong.
@@ -1806,6 +1808,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "alloc_pressure_probe" => ALLOC_PRESSURE_PROBE_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,
+        "nested_receive_saveptr" => NESTED_RECEIVE_SAVEPTR_BEAM,
         // v0.6 perf-bar benchmark fixtures.
         "sieve" => SIEVE_BEAM,
         "fib" => FIB_BEAM,
@@ -2492,6 +2495,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "meck_apply_fun_trap_test",
         "native_records",
         "nested_ho_bif_test",
+        "nested_receive_saveptr",
         "nif_convert_fixture",
         "nif_resource_fixture",
         "on_load_fail",
