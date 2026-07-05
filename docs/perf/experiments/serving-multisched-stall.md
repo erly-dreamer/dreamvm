@@ -32,6 +32,17 @@
   is FIXED with a deterministic RED->GREEN. (a) the migration-transit re-arm:
   PROVEN robust (a consuming-receiver strand test wakes + consumes the buffered
   reply). Neither is the ~1/36k orphan; the flip stays BLOCKED. See "## HOP 5".**
+- **UPDATE (2026-07-05, HOP 6): HOP 5's STRONGEST lead -- the decoupled-producer
+  stale-home-wake path -- is FALSIFIED. Two deterministic tests now drive the
+  producer-stage + post_wake-to-stale-home pair in the losing order (stage AFTER the
+  migration completes; wake to the left home): BOTH GREEN. The stale-home wake is
+  neither dropped nor mis-buffered -- three independent covers (install unconditional
+  re-ingest+re-wake; forward-on-miss following the ALWAYS-published override; pack
+  leaves the directory entry intact). No RED. The 1/36k orphan is NOT in the
+  process/sched producer/wake/forward model; the prime remaining suspect is a
+  genuine multi-thread status-vs-wakeup TOCTOU (the `Running`/`_ => {}` silent-drop
+  arm of `drain_table_signal_wakeups`), a LOOM target. Flip stays BLOCKED. See
+  "## HOP 6".**
 
 ## Root cause (2026-07-03): steal-on-idle re-enabled behind the serve loop
 
@@ -1136,6 +1147,89 @@ loaded; a 0-misroute run could not certify anyway per HOP 4). Do NOT re-chase
 candidate (b)'s save_ptr arithmetic (proven correct) or the modeled transit re-arm
 (proven robust); the next hop is the finer producer-stale-wake / nested-receive
 interleaving above.
+
+## HOP 6 (2026-07-05): the decoupled-producer STALE-HOME-WAKE path is executably ROBUST -- HOP 5's strongest lead FALSIFIED. Flip stays BLOCKED
+
+HOP 5 named its strongest remaining lead precisely: "a reply staged via the
+decoupled producer whose `post_wake` targets the STALE pre-migration home and is
+dropped, racing `install_migration`'s compensating re-ingest at a boundary the
+strand harness does not step through." This hop drove that exact path
+DETERMINISTICALLY (the deliverable HOP 5 asked for -- a repro, not another
+inference) and it does NOT drop. The stale-home-wake hypothesis is FALSIFIED at the
+`dreamvm-process` / `dreamvm-sched` level.
+
+### What was built (the coverage gap HOP 5 flagged, now closed)
+
+The prior strand tests deliver the racing reply via the per-scheduler INBOX
+(`CrossSchedSignal::Send` routed to the thief) -- they never exercise the PRODUCTION
+N>1 delivery, which STAGES the message into the owner's migration-stable
+`InboxProducer` and posts only a payload-free `Wake` to the home resolved AT SEND
+(`ProcessTable::deliver_cross_sched_via_producer`: `dir.get(target).home` +
+`post_wake`). Two deterministic tests now drive the producer-stage + stale-home-wake
+pair in the LOSING order (`dreamvm-sched/tests/migration_mailbox_strand.rs`):
+
+- `producer_staged_reply_with_stale_home_wake_rearms_after_migration`: the reply is
+  staged into the producer AFTER the owner has FULLY migrated V->T (so T's
+  `install_migration` re-ingest already ran on an EMPTY producer and missed it), and
+  only then does the stale-home `Wake` land on V. The consuming receiver must still
+  wake + consume.
+- `producer_staged_reply_stale_wake_targets_a_left_home_reroutes`: the strongest
+  mis-target the two-scheduler harness can drive -- the stale wake lands on a home
+  the owner has LEFT ENTIRELY (mid-hop of a T->V move). Forward-on-miss must follow
+  the override to the current home.
+
+BOTH are GREEN. The stale-home wake is neither dropped nor mis-buffered.
+
+### Why it is robust (three independent covers, verified in source)
+
+1. **`install_migration` unconditionally re-ingests + re-wakes** (`run_loop/drain.rs`
+   `install_migration`: `table.ingest(&key)` + `pending_wakeups.push(key)` after
+   seating the records) -- any message already in the producer at seat time is folded
+   and the receiver woken.
+2. **Forward-on-miss follows the ALWAYS-published override** to the process's current
+   home. A stale-home `Wake` for an absent-here owner resolves `home_of` = the
+   override (or the pure resolver), and `try_route_cross_sched` re-routes the `Wake`
+   (a coordination signal) onto the true home's inbox AND pokes it; that home ingests
+   the migration-stable producer and consumes. Critically, the override is published
+   on EVERY genuine migration: all four `pack_and_route_migration` call sites pass
+   `publish_override = true` (`grant_migration`, the M5 push, the M3 spawn re-home).
+   The `publish_override = false` arm is documented-but-unreached, so `home_of` can
+   never resolve to a scheduler the owner has left -- forward-on-miss cannot drop or
+   mis-buffer a stale-home wake in the single-owner model.
+3. **`pack_for_migration` leaves the directory entry intact** (it removes only the
+   `Process` record + cancels the receive timer; the `InboxDirectory` entry and its
+   stable producer `Arc` persist). So `dir.get(owner)` during transit returns
+   `Some((old_home, producer))`, never `None` -- there is no window where a live
+   migrating owner is mistaken for a dead pid and its staged reply dropped by
+   `deliver_cross_sched_via_producer`'s directory-absence dead-target arm.
+
+### The 6th narrowing (precise)
+
+Every crate-level mechanism on the producer / wake / forward / install / transit path
+now has a deterministic proof or a source-verified cover; combined with the loom DoD
+(scenario G, socket-follow) and the HOP-5 tail theorem, the single-owner,
+single-threaded model is exhausted -- there is no permanent-loss interleaving in it.
+The lone silent-drop arm in `drain_table_signal_wakeups` (the `_ => {}` fallthrough
+for a target that is `Running` / not `wake_eligible` when its wakeup is processed)
+CANNOT fire in the deterministic model: a process is dispatched and its inbox drained
+by the SAME home scheduler, serially between slots, so it is never `Running` at the
+instant that scheduler applies its own wakeup. That arm is therefore the prime
+suspect for the live 1/36k orphan, but only under GENUINE multi-thread timing -- a
+status-vs-wakeup TOCTOU where the ingest lands the message in the mailbox while the
+`Waiting -> Runnable` flip is swallowed against a transiently-non-`Waiting` view.
+That is a LOOM target (model the real `pending_wakeups.push` + `drain_table_signal_wakeups`
+status read racing the owner's own park/dispatch transition), NOT a single-step
+strand target, and it is the recommended next hop. The alternative residual is the
+interp NESTED selective-receive `save_ptr` path (HOP 5 candidate, out of this crate's
+scope, tail-theorem-latent) -- to be probed only if the loom status/wakeup model
+comes back robust too.
+
+**Posture: the flip stays BLOCKED.** `serving_steal_enabled()` default-OFF, the
+`#[ignore]`d gate stays ignored. No RED was produced -- because the mechanism HOP 5's
+lead named is already defended in code (three covers above) and is now regression-
+guarded by two deterministic tests. Do NOT re-chase the producer stale-home-wake
+path (proven robust here); the next hop is the multi-thread status/wakeup TOCTOU
+loom model.
 
 ## THIRD STRIKE (2026-07-03): three MORE trace-config statics stored raw boxes -- FIXED + PERMANENT rig added
 

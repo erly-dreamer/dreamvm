@@ -45,7 +45,7 @@ use std::sync::{Arc, Mutex};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Register};
-use dreamvm_process::ProcessStatus;
+use dreamvm_process::{MsgToken, ProcessStatus};
 use dreamvm_sched::{CrossSchedSignal, EntryPoint, RunResult, Scheduler, SchedulerSet, SpawnOpts};
 use dreamvm_term::{Pid as DreamPid, ReprView, Term};
 use erly_symbols::Pid as ErlPid;
@@ -488,4 +488,195 @@ fn transit_buffered_reply_rearms_the_parked_receive_scan() {
             );
         }
     }
+}
+
+/// Assert a consuming receiver `p` woke, consumed its reply, and exited off `sched`
+/// -- the #168 re-arm observable. A still-resident `p` is RED: the wakeup was lost
+/// and the reply is stranded in its mailbox.
+fn assert_consumed_and_exited(sched: &Scheduler, p: &ErlPid, ctx: &str) {
+    match sched.process_table().get(p) {
+        None => { /* consumed + returned + exited: the scan was re-armed */ }
+        Some(proc) => {
+            let stranded: Vec<i64> = proc
+                .inbox
+                .peek_all()
+                .iter()
+                .map(|m| match m.view() {
+                    ReprView::Int(n) => n,
+                    other => panic!("mailbox payload must be int, got {other:?}"),
+                })
+                .collect();
+            panic!(
+                "{ctx}: the parked receive scan was NOT re-armed -- receiver still {:?} \
+                 with mailbox {stranded:?} (the #168 orphaned reply: delivered but never \
+                 consumed)",
+                proc.status,
+            );
+        }
+    }
+}
+
+/// #168 serving-stall HOP 6 -- the DECOUPLED-PRODUCER stale-home-wake path the
+/// per-scheduler-inbox strand tests above do NOT exercise.
+///
+/// Production N>1 delivery does not route a `CrossSchedSignal::Send` onto the
+/// owner's inbox; it STAGES the message into the owner's migration-stable
+/// `InboxProducer` and posts a payload-free `Wake` to the owner's home AS RESOLVED
+/// AT SEND (`ProcessTable::deliver_cross_sched_via_producer` reads `dir.get(target)`
+/// for the wake home, then `post_wake`). If the owner MIGRATES between the send
+/// resolving that home and the `Wake` landing, the `Wake` is posted to the STALE
+/// pre-migration home.
+///
+/// This reproduces exactly that pair, deterministically, in the LOSING order the
+/// strand harness never steps through: the reply is staged into the producer AFTER
+/// the owner has fully migrated to the thief (so the thief's `install_migration`
+/// re-ingest already ran on an EMPTY producer and missed it), and only then does
+/// the stale-home `Wake` land on the victim. The receiver must still wake + consume.
+#[test]
+fn producer_staged_reply_with_stale_home_wake_rearms_after_migration() {
+    let (mut scheds, placement) = two_schedulers();
+
+    let p = spawn_parked_consumer(&mut scheds[VICTIM], "prod_stale");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(p.clone(), VICTIM);
+
+    // A sender resolves the owner's home NOW: capture the migration-stable producer
+    // + the resolved (soon-stale) home, exactly as `deliver_cross_sched_via_producer`
+    // reads `dir.get(target)` before it stages + posts the wake.
+    let producer = scheds[VICTIM]
+        .process_table()
+        .get(&p)
+        .expect("receiver resident on the victim")
+        .inbox
+        .producer();
+    let stale_home = VICTIM;
+
+    // The owner migrates VICTIM -> THIEF, FULLY, before the reply is staged. The
+    // thief installs, re-ingests the (still empty) producer, queues a wakeup, runs
+    // the receiver's scan (finds nothing), and re-parks it Waiting.
+    scheds[VICTIM]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(p.clone()),
+            requester_home: THIEF,
+        });
+    let _ = scheds[VICTIM].run_one();
+    for _ in 0..8 {
+        let _ = scheds[THIEF].run_one();
+    }
+    assert_eq!(
+        scheds[THIEF]
+            .process_table()
+            .get(&p)
+            .expect("P must live on the thief after the handoff installs")
+            .status,
+        ProcessStatus::Waiting,
+        "the migrated receiver must be re-parked Waiting with an empty mailbox",
+    );
+
+    // NOW the (slow) sender stages the reply into the producer and posts the Wake
+    // to the STALE home -- the exact `deliver_cross_sched_via_producer` pair, but
+    // with the home resolved one migration ago. The stage is AFTER the thief's
+    // install-ingest, so only this stale-home Wake can rescue it.
+    producer.stage_message_token(Term::from(42i64), MsgToken::Nil, false);
+    scheds[stale_home]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Wake {
+            target: DreamPid::new(p.clone()),
+        });
+
+    // Drive the STALE home first (forward-on-miss must re-route the Wake to the
+    // thief), then the thief (which ingests the producer + wakes + consumes).
+    let _ = scheds[stale_home].run_one();
+    for _ in 0..8 {
+        let _ = scheds[THIEF].run_one();
+    }
+
+    assert_consumed_and_exited(
+        &scheds[THIEF],
+        &p,
+        "producer-staged reply with a stale-home wake after a completed migration",
+    );
+}
+
+/// #168 HOP 6 -- the stale-home wake targets a home the owner has since LEFT
+/// ENTIRELY (a mid-hop of a two-step migration), the strongest mis-target the
+/// two-scheduler harness can drive.
+///
+/// The owner lives on THIEF, then migrates THIEF -> VICTIM (back toward the origin).
+/// A sender resolves the owner's home while it was on THIEF (capturing the producer
+/// and the soon-stale `wake_home = THIEF`), but stages plus posts the wake only
+/// AFTER the owner has fully migrated to VICTIM. The `Wake` lands on THIEF -- a home
+/// the owner no longer occupies. Forward-on-miss must follow the override (now
+/// VICTIM) and re-route the wake there, so the receiver still wakes and consumes. A
+/// stale-home wake that is dropped (applied locally against the absent pid) or
+/// mis-buffered as an inbound migration arrival would strand the reply -- RED, the
+/// #168 orphan shape.
+#[test]
+fn producer_staged_reply_stale_wake_targets_a_left_home_reroutes() {
+    let (mut scheds, placement) = two_schedulers();
+
+    // Owner starts on THIEF.
+    let p = spawn_parked_consumer(&mut scheds[THIEF], "left_home");
+    placement
+        .lock()
+        .expect("placement poisoned")
+        .insert(p.clone(), THIEF);
+
+    // Sender resolves the owner's home NOW (THIEF): capture producer + stale home.
+    let producer = scheds[THIEF]
+        .process_table()
+        .get(&p)
+        .expect("receiver resident on the thief")
+        .inbox
+        .producer();
+    let stale_home = THIEF;
+
+    // Owner migrates THIEF -> VICTIM, fully. Override is republished (P -> VICTIM);
+    // the owner no longer lives on THIEF at all.
+    scheds[THIEF]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::MigrateRequest {
+            pid: DreamPid::new(p.clone()),
+            requester_home: VICTIM,
+        });
+    let _ = scheds[THIEF].run_one();
+    for _ in 0..8 {
+        let _ = scheds[VICTIM].run_one();
+    }
+    assert_eq!(
+        scheds[VICTIM]
+            .process_table()
+            .get(&p)
+            .expect("P must live on the victim after the handoff installs")
+            .status,
+        ProcessStatus::Waiting,
+        "the migrated receiver must be re-parked Waiting",
+    );
+    assert!(
+        scheds[THIEF].process_table().get(&p).is_none(),
+        "the owner must have LEFT the stale home entirely",
+    );
+
+    // Stage the reply + post the wake to the LEFT home (THIEF).
+    producer.stage_message_token(Term::from(7i64), MsgToken::Nil, false);
+    scheds[stale_home]
+        .cross_sched_inbox_sender()
+        .send(CrossSchedSignal::Wake {
+            target: DreamPid::new(p.clone()),
+        });
+
+    // Drive the left home (forward-on-miss -> VICTIM), then the current home.
+    let _ = scheds[stale_home].run_one();
+    for _ in 0..8 {
+        let _ = scheds[VICTIM].run_one();
+    }
+
+    assert_consumed_and_exited(
+        &scheds[VICTIM],
+        &p,
+        "producer-staged reply with a wake to a LEFT (mid-hop) home",
+    );
 }
