@@ -1254,14 +1254,15 @@ fn erlang_statistics_other_keys_return_without_raising() {
         ),
         other => panic!("scheduler_wall_time must be undefined atom, got {other:?}"),
     }
-    // microstate_accounting: undefined (not implemented)
+    // microstate_accounting: a per-scheduler list even when the flag is off.
+    // Unlike scheduler_wall_time (a refcounted opt-in that is `undefined` until
+    // enabled), a standard msacc-compiled-in OTP build returns the gathered list
+    // whether the flag is on or off (`erl_msacc.c`: GATHER never yields
+    // non-value). `undefined` is the not-compiled-in value; returning it broke
+    // `msacc:available/0` + `msacc:print/0`.
     match elems[6].view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "undefined",
-            "microstate_accounting must be undefined"
-        ),
-        other => panic!("microstate_accounting must be undefined atom, got {other:?}"),
+        ReprView::Cons(_, _) => {}
+        other => panic!("microstate_accounting must be a per-scheduler list, got {other:?}"),
     }
     // BadKey: EXIT tuple (badarg)
     match elems[7].view() {
@@ -1283,14 +1284,17 @@ fn erlang_statistics_other_keys_return_without_raising() {
 ///
 /// Differential SHAPE oracle (ADR 0008): the time *values* are wall-clock-
 /// dependent, so the oracle pins the structure, the state keys, and the
-/// enable/disable semantics -- not exact nanosecond counts (the same strategy
-/// `scheduler_wall_time` uses: enabled accumulates, disabled is `undefined`).
+/// enable/disable semantics -- not exact nanosecond counts.
 ///
-/// OTP 29.0.1: `erlang:statistics(microstate_accounting)` returns `undefined`
-/// when disabled, and a list of `#{type=>scheduler, id=>Id, counters=>#{...}}`
-/// maps when enabled (`erts/emulator/beam/erl_msacc.c::erts_msacc_gather_stats`).
-/// `erlang:system_flag(microstate_accounting, true|false|reset)` toggles it and
-/// returns the prior enabled boolean.
+/// OTP 29.0.1: on a standard (msacc-compiled-in) build,
+/// `erlang:statistics(microstate_accounting)` returns a list of
+/// `#{type=>scheduler, id=>Id, counters=>#{...}}` maps whether the flag is on or
+/// off -- `erts/emulator/beam/erl_msacc.c` GATHER never yields non-value, so
+/// `undefined` is only the *not-compiled-in* value. (This is unlike
+/// `scheduler_wall_time`, a refcounted opt-in that is `undefined` until
+/// enabled.) `erlang:system_flag(microstate_accounting, true|false|reset)`
+/// toggles accumulation and returns the prior enabled boolean; while off the
+/// counters are frozen (disable does not clear them).
 ///
 /// DREAM accounts the faithful subset (`aux`, `emulator`, `gc`, `other`,
 /// `sleep`); `check_io` / `port` are omitted (no DREAM thread analogue), which
@@ -1328,14 +1332,14 @@ fn erlang_microstate_accounting_enable_gather_disable() {
     };
     assert_eq!(elems.len(), 5, "expected 5-tuple");
 
-    // 1. Disabled (default) -> undefined.
+    // 1. Before enabling -> already a per-scheduler list (msacc is compiled in;
+    //    `undefined` is the not-compiled-in value). Counters read zero since
+    //    nothing has accumulated yet.
     match elems[0].view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "undefined",
-            "msacc must be undefined when disabled (the default)"
+        ReprView::Cons(_, _) => {}
+        other => panic!(
+            "msacc statistics must be a per-scheduler list even before enabling, got {other:?}"
         ),
-        other => panic!("disabled msacc must be undefined atom, got {other:?}"),
     }
     // 2. system_flag(.., true) returns the prior enabled boolean (false).
     match elems[1].view() {
@@ -1411,14 +1415,11 @@ fn erlang_microstate_accounting_enable_gather_disable() {
         ),
         other => panic!("system_flag prior must be a boolean atom, got {other:?}"),
     }
-    // 5. After disabling -> undefined again.
+    // 5. After disabling -> still a per-scheduler list (disable freezes rather
+    //    than clears the counters), never `undefined`.
     match elems[4].view() {
-        ReprView::Atom(a) => assert_eq!(
-            a.atom().as_str(),
-            "undefined",
-            "msacc must be undefined after disabling"
-        ),
-        other => panic!("disabled msacc must be undefined atom, got {other:?}"),
+        ReprView::Cons(_, _) => {}
+        other => panic!("msacc statistics must be a list after disabling, got {other:?}"),
     }
 
     let _ = std::fs::remove_dir_all(&dir);

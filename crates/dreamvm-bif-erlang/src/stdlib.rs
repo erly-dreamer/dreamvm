@@ -1193,11 +1193,13 @@ pub fn bif_nodes_2(arg: Term, opts: Term) -> Result<Term, Exception> {
 ///   STUB: stored in a static cell; never consulted by the scheduler.
 ///
 /// - `microstate_accounting` -- enable/disable/reset per-thread microstate
-///   accounting (`msacc`). Accepted values: `true`, `false`, `reset`.
-///   DREAM has no msacc counters; the prior state is always `false`.
+///   accounting (`msacc`). Accepted values: `true`, `false`, `reset`. Returns
+///   the prior enabled boolean and toggles the real per-VM counters (see
+///   `crate::msacc`): enabling/`reset` clear the accumulators, the scheduler
+///   slot loop accumulates while enabled, and `statistics(microstate_
+///   accounting)` gathers the per-scheduler list.
 ///   OTP: `bif.c::system_flag_2` `am_microstate_accounting` (conditional on
 ///   `ERTS_ENABLE_MSACC`).
-///   STUB: prior value stored in a static cell; no actual counters.
 ///
 /// - `error_logger` -- set or clear the legacy error_logger process/atom.
 ///   OTP 21+ uses `logger`; this flag is the backward-compat surface.

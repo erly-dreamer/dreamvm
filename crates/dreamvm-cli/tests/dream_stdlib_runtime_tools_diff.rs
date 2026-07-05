@@ -18,10 +18,12 @@
 //!   `utilization/1,2`, `get_sample/0`. Shape-checked (not value-checked,
 //!   since wall-clock counts vary).
 //!
-//! - **`msacc`** (`runtime_tools` app): `available/0`. DREAM returns `false`
-//!   (no microstate-accounting NIF); when `available/0` returns `false` OTP
-//!   also returns the same shapes from `stats/0`, `start/0`, `stop/0`,
-//!   `reset/0` -- verified.
+//! - **`msacc`** (`runtime_tools` app): the full run-to-completion contract --
+//!   `available/0` (now `true`, matching OTP: msacc presents as compiled-in),
+//!   `start/0`, `stats/0`, `stop/0`, `reset/0`, and `print/0` returning `ok`.
+//!   `statistics(microstate_accounting)` returns the per-scheduler list whether
+//!   the flag is on or off (`undefined` is the not-compiled-in value); returning
+//!   it when off used to crash `msacc:print/0` with `{case_clause, undefined}`.
 //!
 //! - **`sasl` / `release_handler`**: `which_releases/0` after starting the
 //!   `sasl` app, `release_handler:which_releases/1`.
@@ -302,60 +304,86 @@ const MSACC_PROBE: &str = r#"#!/usr/bin/env escript
 main(_) ->
     Avail = msacc:available(),
     io:format("msacc_available=~p~n", [Avail]),
-    %% When not available: start/stop/reset all return false/true/false
-    %% (these are the return values from erlang:system_flag(microstate_accounting, ...)).
-    %% When available: start returns false (was disabled), stop returns true, reset false.
-    %% Both cases are boolean returns -- the shape is the same.
+    %% start/stop/reset return the erlang:system_flag(microstate_accounting, ...)
+    %% prior-boolean; shapes match across both VMs.
     StartR = msacc:start(),
     io:format("msacc_start_is_bool=~p~n", [is_boolean(StartR)]),
+    _ = burn(50000, 0),
+    %% stats/0 must be a proper list (the per-thread microstate records).
+    Stats = msacc:stats(),
+    io:format("msacc_stats_is_list=~p~n", [is_list(Stats) andalso Stats =/= []]),
     StopR = msacc:stop(),
     io:format("msacc_stop_is_bool=~p~n", [is_boolean(StopR)]),
     ResetR = msacc:reset(),
     io:format("msacc_reset_is_bool=~p~n", [is_boolean(ResetR)]),
+    %% print/0 folds over the gathered stats -- it CRASHES on a VM that returns
+    %% `undefined` from statistics(microstate_accounting) (the pre-fix DREAM bug:
+    %% `{case_clause, undefined}` inside lists:map/2). Capture whether it runs.
+    PrintR = try msacc:print() of R -> R catch C:E -> {C, E} end,
+    io:format("msacc_print_ok=~p~n", [PrintR =:= ok]),
     halt(0).
+
+burn(0, Acc) -> Acc;
+burn(N, Acc) -> burn(N - 1, Acc + N).
 "#;
 
-/// DREAM's `msacc` module returns structurally correct results.
+/// DREAM's `msacc` tool RUNS end-to-end, matching a standard OTP 29 node.
 ///
-/// `msacc:available/0` returns `false` in DREAM (no NIF) vs `true` in OTP --
-/// this is the expected esock-disabled contract, not a divergence. When
-/// `available/0` returns `false` the start/stop/reset calls still return
-/// booleans (erlang:system_flag/2 return value), matching OTP's shape.
+/// A standard (msacc-compiled-in) OTP build returns a per-thread list from
+/// `erlang:statistics(microstate_accounting)` whether the flag is on or off
+/// (`erl_msacc.c`: the GATHER request never yields a non-value, so `undefined`
+/// is only the *not-compiled-in* value). DREAM used to return `undefined` when
+/// the flag was off, which made `msacc:available/0` report `false` and, worse,
+/// `msacc:print/0` CRASH with `{case_clause, undefined}` inside `lists:map/2`
+/// -- a user-observable divergence from OTP, which prints a microstate table.
+///
+/// This test pins the no-surprises fix: `msacc:available/0` matches OTP (both
+/// `true`), `msacc:stats/0` is a non-empty per-scheduler list on both, and
+/// `msacc:print/0` returns `ok` on both (no crash). The counter *values* differ
+/// (DREAM accounts a faithful 5-state subset and its scheduler set differs), so
+/// only the run-to-completion contract is diffed, not the numbers.
 #[test]
-fn dream_msacc_available_contract() {
+fn dream_msacc_available_and_print_match_otp() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: msacc sweep requires mise OTP 29.0.1");
         return;
     };
     let script = write_escript("msacc", MSACC_PROBE);
-    // OTP has msacc available=true; DREAM has available=false.
-    // The structural shape (is_boolean) must match across both.
     let otp_out = run_escript_simple(&otp_escript(&otp_root), &[], &script);
     let dream_out = run_escript_simple(&dream_bin(), &["escript"], &script);
     let _ = std::fs::remove_file(&script);
 
-    // Shape predicates must match even though available differs.
+    // Every observable must now MATCH OTP byte-for-byte: available/stats-shape/
+    // start/stop/reset booleans, and -- the load-bearing pin -- print returning
+    // ok (a VM that returns `undefined` from the msacc statistics primitive
+    // would crash print and report `msacc_print_ok=false`).
     for key in &[
+        "msacc_available=",
         "msacc_start_is_bool=",
+        "msacc_stats_is_list=",
         "msacc_stop_is_bool=",
         "msacc_reset_is_bool=",
+        "msacc_print_ok=",
     ] {
         let otp_val = line_value(&otp_out, key);
         let dream_val = line_value(&dream_out, key);
         assert_eq!(
             otp_val, dream_val,
-            "msacc shape divergence on {key}\notp={otp_out}\ndream={dream_out}"
+            "msacc divergence on {key}\notp={otp_out}\ndream={dream_out}"
         );
     }
-    // available must be a boolean in both (different values are expected).
-    for (label, out) in [("otp", &otp_out), ("dream", &dream_out)] {
-        let val = line_value(out, "msacc_available=")
-            .unwrap_or_else(|| panic!("{label} missing msacc_available line: {out}"));
-        assert!(
-            val == "true" || val == "false",
-            "{label} msacc:available/0 must return a boolean, got {val:?}"
-        );
-    }
+    // Absolute assertions (not just DREAM==OTP): a standard OTP node is
+    // available and prints, so DREAM must too.
+    assert_eq!(
+        line_value(&dream_out, "msacc_available="),
+        Some("true"),
+        "DREAM msacc:available/0 must be true (msacc presents as compiled-in): {dream_out}"
+    );
+    assert_eq!(
+        line_value(&dream_out, "msacc_print_ok="),
+        Some("true"),
+        "DREAM msacc:print/0 must run to completion (no {{case_clause, undefined}}): {dream_out}"
+    );
 }
 
 // ---------------------------------------------------------------------------

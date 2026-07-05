@@ -66,6 +66,8 @@
 //! correctly. This keeps the value self-consistent with the perf-counter unit
 //! DREAM already reports rather than fabricating an OTP-internal tick scale.
 
+use std::collections::HashMap;
+
 use dreamvm_term::Term;
 use erly_symbols::Atom;
 
@@ -313,44 +315,69 @@ fn reset_counters(vm: &crate::vm_registries::VmRegistries) {
 
 /// Build the `statistics(microstate_accounting)` result.
 ///
-/// Returns `undefined` (the atom) when msacc is disabled -- OTP's
-/// disabled-default behaviour (`erl_bif_info.c`, the `am_microstate_accounting`
-/// statistics arm returns `am_undefined` when accounting is off).
-///
-/// When enabled, returns a list of one map per scheduler that has accumulated
-/// time:
+/// Always returns a list of one `#{type, id, counters}` map per online
+/// scheduler:
 ///
 /// ```erlang
 /// [#{type => scheduler, id => Id, counters => #{aux => Ns, emulator => Ns, ...}}]
 /// ```
 ///
-/// The maps are sorted by scheduler id so the list is deterministic. Each
-/// `counters` map carries the five DREAM-accounted states (see the module
-/// docs for the omitted-states rationale).
+/// # Why never `undefined`
 ///
-/// OTP source: `erl_msacc.c::erts_msacc_gather_stats` builds each
-/// `#{type, id, counters}` map; `statistics(microstate_accounting)` gathers
-/// one per thread into the result list.
+/// A standard OTP build compiles microstate accounting *in* (`ERTS_ENABLE_MSACC`
+/// defined) and `erlang:statistics(microstate_accounting)` then returns a list
+/// whether the runtime flag is on or off -- `erl_bif_info.c` calls
+/// `erts_msacc_request(ERTS_MSACC_GATHER)`, which never returns non-value for a
+/// GATHER (only the ENABLE/DISABLE double-toggle does), so the `am_undefined`
+/// arm is unreachable on a compiled-in build. `undefined` is the *not-compiled-
+/// in* value (`--disable-msacc`), and on that build the whole statistics arm is
+/// `#ifdef`'d out (a bare `badarg`), not an `undefined` return.
+///
+/// The stock `msacc` library depends on this: `msacc:available/0` probes
+/// `[_|_] = erlang:statistics(microstate_accounting)`, and `msacc:print/0` folds
+/// over the gathered list. Returning `undefined` made `available/0` report
+/// `false` and `msacc:print/0` crash with `{case_clause, undefined}` inside
+/// `lists:map/2` -- a user-observable divergence from a standard OTP 29 node,
+/// which prints a microstate table. DREAM presents as "msacc compiled in": the
+/// counters are zero until a scheduler accumulates under an enabled flag, but
+/// the shape is always the OTP list, so the tool runs.
+///
+/// The counters accumulate only while [`is_enabled`] holds (the scheduler slot
+/// loop gates the per-slot flush on the flag -- the zero-cost-when-disabled
+/// contract is unchanged); this gather reads whatever the map holds and fills
+/// any online scheduler that never flushed with a zeroed counter map, exactly
+/// as `scheduler_wall_time` enumerates `1..=N` with `Active=0` for idle
+/// schedulers.
+///
+/// OTP source: `erl_msacc.c::erts_msacc_request` (GATHER never yields non-value)
+/// + `erts_msacc_gather_stats` (builds each `#{type, id, counters}` map).
 pub fn statistics_result() -> Term {
     use std::sync::atomic::Ordering;
     let atom = |s: &str| Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"));
 
     let vm = current_or_fallback();
-    if !vm.msacc_enabled.load(Ordering::Relaxed) {
-        return atom("undefined");
-    }
 
     // Snapshot the per-scheduler counters under the lock, then build terms
     // outside it.
-    let mut entries: Vec<(u32, MsaccCounters)> = {
+    let accumulated: HashMap<u32, MsaccCounters> = {
         let map = vm.msacc_counters.lock().expect("msacc_counters poisoned");
-        map.iter().map(|(id, c)| (*id, *c)).collect()
+        map.clone()
     };
-    entries.sort_by_key(|(id, _)| *id);
+
+    // Enumerate every online scheduler `1..=N` (never an empty list: at least
+    // the main scheduler), filling the ones that never accumulated with zeroed
+    // counters -- the same `1..=N`-with-idle-fill shape `scheduler_wall_time`
+    // uses so the result matches OTP's one-record-per-thread contract.
+    let n = vm
+        .online_schedulers
+        .load(Ordering::Relaxed)
+        .max(1)
+        .min(u32::MAX as usize) as u32;
 
     // Build the list back-to-front so the head is the lowest scheduler id.
     let mut list = Term::nil();
-    for (id, counters) in entries.into_iter().rev() {
+    for id in (1..=n).rev() {
+        let counters = accumulated.get(&id).copied().unwrap_or_default();
         let scheduler_map = build_scheduler_map(&atom, id, &counters);
         list = Term::cons(scheduler_map, list);
     }
@@ -428,16 +455,40 @@ mod tests {
     }
 
     #[test]
-    fn disabled_by_default_returns_undefined() {
+    fn disabled_still_returns_scheduler_list_not_undefined() {
+        use std::sync::atomic::Ordering;
         let _g = MSACC_GUARD.lock().unwrap();
         let _r = ResetOnDrop;
-        // Ensure disabled.
+        // Disabled + counters cleared (reset).
         set_enabled(Some(false));
+        set_enabled(None);
+        // Pin the online-scheduler count so the enumeration is deterministic
+        // against the shared fallback VM (sibling tests may have stored a
+        // different value).
+        current_or_fallback()
+            .online_schedulers
+            .store(1, Ordering::Relaxed);
         let res = statistics_result();
-        assert!(
-            matches!(res.view(), ReprView::Atom(a) if a.atom().as_str() == "undefined"),
-            "disabled msacc must return the undefined atom, got {res:?}"
+        // A standard (msacc-compiled-in) OTP build returns a LIST from
+        // `statistics(microstate_accounting)` whether the flag is on or off --
+        // never `undefined` (which is the not-compiled-in value). msacc's own
+        // `available/0` (`[_|_] = statistics(...)`) and `print/0` depend on this;
+        // returning `undefined` crashed `msacc:print/0` with `{case_clause,
+        // undefined}`. See `statistics_result` for the OTP-source citation.
+        let items = list_elems(&res);
+        assert_eq!(
+            items.len(),
+            1,
+            "disabled msacc must still return one scheduler map (zeroed), got {res:?}"
         );
+        let counters = map_get(&items[0], "counters").expect("counters key");
+        for state in ["aux", "emulator", "gc", "other", "sleep"] {
+            let v = map_get(&counters, state).unwrap_or_else(|| panic!("missing {state}"));
+            assert!(
+                matches!(v.view(), ReprView::Int(0)),
+                "disabled counter {state} must be zero, got {v:?}"
+            );
+        }
     }
 
     #[test]
@@ -455,23 +506,38 @@ mod tests {
     }
 
     #[test]
-    fn enabled_empty_returns_nil_list() {
+    fn enabled_empty_returns_zeroed_scheduler_list() {
+        use std::sync::atomic::Ordering;
         let _g = MSACC_GUARD.lock().unwrap();
         let _r = ResetOnDrop;
         set_enabled(Some(true)); // enable also clears counters
+        current_or_fallback()
+            .online_schedulers
+            .store(1, Ordering::Relaxed);
         let res = statistics_result();
-        // No scheduler has flushed yet -> empty list (not `undefined`).
-        assert!(
-            matches!(res.view(), ReprView::Nil),
-            "enabled-but-empty msacc must return [], got {res:?}"
+        // No scheduler has flushed yet -> one zeroed scheduler map (OTP gathers
+        // one record per thread regardless of accumulation), NOT `undefined` and
+        // NOT an empty list.
+        let items = list_elems(&res);
+        assert_eq!(
+            items.len(),
+            1,
+            "enabled-but-empty msacc must return one zeroed scheduler map, got {res:?}"
         );
     }
 
     #[test]
     fn accumulate_then_gather_shapes_the_otp_map() {
+        use std::sync::atomic::Ordering;
         let _g = MSACC_GUARD.lock().unwrap();
         let _r = ResetOnDrop;
         set_enabled(Some(true));
+        // Pin the online-scheduler count so exactly one entry (scheduler 1, the
+        // one we flush into) is enumerated, deterministic against the shared
+        // fallback VM.
+        current_or_fallback()
+            .online_schedulers
+            .store(1, Ordering::Relaxed);
 
         // Flush a scheduler accumulator with some emulator + gc time. The
         // statistics reader uses the fallback registry off-slot, so flush into
@@ -521,10 +587,12 @@ mod tests {
 
     #[test]
     fn reset_zeroes_counters_but_keeps_enabled() {
+        use std::sync::atomic::Ordering;
         let _g = MSACC_GUARD.lock().unwrap();
         let _r = ResetOnDrop;
         set_enabled(Some(true));
         let vm = current_or_fallback();
+        vm.online_schedulers.store(1, Ordering::Relaxed);
         let mut acc = SlotAccumulator::new();
         acc.record(MsaccState::Emulator, 5000);
         acc.flush_into(&vm, 1);
@@ -533,10 +601,20 @@ mod tests {
         let prior = set_enabled(None);
         assert!(prior, "reset returns the current (enabled) state");
         assert!(is_enabled(), "reset leaves msacc enabled");
+        // After reset the per-scheduler list is still returned (OTP shape), but
+        // every counter reads back zero.
         let res = statistics_result();
+        let items = list_elems(&res);
+        assert_eq!(
+            items.len(),
+            1,
+            "one zeroed scheduler map after reset, got {res:?}"
+        );
+        let counters = map_get(&items[0], "counters").expect("counters key");
+        let emu = map_get(&counters, "emulator").expect("emulator key");
         assert!(
-            matches!(res.view(), ReprView::Nil),
-            "after reset the counters are cleared -> [], got {res:?}"
+            matches!(emu.view(), ReprView::Int(0)),
+            "after reset emulator must be zero, got {emu:?}"
         );
     }
 }

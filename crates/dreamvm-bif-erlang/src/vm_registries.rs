@@ -302,10 +302,14 @@ pub struct VmRegistries {
     //
     // OTP source: `erts/emulator/beam/erl_msacc.c` (gather + reset),
     // `erts/emulator/beam/bif.c::system_flag_2` (the enable/reset switch).
-    /// Whether microstate accounting is currently enabled. `false` by default
-    /// (OTP's disabled default); toggled by `system_flag(microstate_accounting,
-    /// true | false)`. When `false`, `statistics(microstate_accounting)`
-    /// returns `undefined` and the scheduler slot loop does not accumulate.
+    /// Whether microstate accounting is currently *accumulating*. `false` by
+    /// default (OTP's disabled default); toggled by
+    /// `system_flag(microstate_accounting, true | false)`. When `false`, the
+    /// scheduler slot loop does not accumulate (the zero-cost-when-disabled
+    /// contract). It does NOT gate the gather: `statistics(microstate_
+    /// accounting)` returns the per-scheduler list whether the flag is on or
+    /// off, matching a standard (msacc-compiled-in) OTP build -- `undefined` is
+    /// the not-compiled-in value, not the flag-off value.
     pub msacc_enabled: AtomicBool,
     /// Per-scheduler-id microstate counters, keyed by `SchedulerId` (`1..=N`).
     /// A scheduler flushes its slot-state nanoseconds here at slot end while
