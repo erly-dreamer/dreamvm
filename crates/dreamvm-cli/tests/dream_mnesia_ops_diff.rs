@@ -50,25 +50,17 @@ fn dream_bin() -> PathBuf {
     bin
 }
 
-/// The combined driver escript. Each probe prints exactly one `tag|term` line.
-///
-/// QLC cross-join: the two-table comprehension uses `lists:sort/1` on the
-/// result to eliminate set-order non-determinism (both tables are `set` type).
-///
-/// Error shapes: each call returns `{aborted, Reason}` directly from
-/// `mnesia:transaction/1`; no try/catch is needed inside the fun because mnesia
-/// converts internal exits into an aborted return at the transaction boundary.
-/// `table_info/2` on a missing table is the exception -- it raises an exit
-/// outside any transaction, so it is caught with `try ... catch ... end`.
-///
-/// Detailed subscribe events have the form
-/// `{mnesia_table_event, {write, Tab, NewRecord, OldRecords, TransId}}`,
-/// distinguishing from simple events which omit `Tab` and `OldRecords`.
-const DRIVER: &str = r#"#!/usr/bin/env escript
-%%! -mnesia schema_location ram -noshell
+/// The driver module source. This is compiled ONCE with the pinned OTP `erlc`
+/// (which runs the qlc parse transform at compile time) into a `.beam` that
+/// both OTP and DREAM then execute. Pre-compiling sidesteps DREAM's source-mode
+/// qlc parse-transform compile cost (a documented substrate perf item, same
+/// approach as `dream_qlc_engine_diff`) so the differential isolates the mnesia
+/// engine, not the source-compile latency.
+const DRIVER_SRC: &str = r#"-module(mnesia_ops_driver).
+-export([main/0]).
 -include_lib("stdlib/include/qlc.hrl").
 
-main(_) ->
+main() ->
     ok = mnesia:start(),
     qlc_cross_join(),
     qlc_traversal_opts(),
@@ -240,25 +232,65 @@ subscribe_events() ->
 
 "#;
 
-fn write_driver() -> PathBuf {
+fn make_tmpdir(tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     p.push(format!(
-        "dream-mnesia-ops-{}-{nanos}.escript",
+        "dream-mnesia-ops-{tag}-{}-{nanos}",
         std::process::id()
     ));
-    std::fs::write(&p, DRIVER).expect("write driver escript");
+    std::fs::create_dir_all(&p).expect("mkdir driver dir");
+    p
+}
+
+/// Compile `mnesia_ops_driver.erl` with the pinned OTP `erlc` (the qlc parse
+/// transform runs here, once) into `dir`, returning the module name.
+fn otp_compile_driver(otp_root: &Path, dir: &Path) -> &'static str {
+    let erl = dir.join("mnesia_ops_driver.erl");
+    std::fs::write(&erl, DRIVER_SRC).expect("write driver .erl");
+    let status = Command::new(otp_bin(otp_root, "erlc"))
+        .arg("-o")
+        .arg(dir)
+        .arg(&erl)
+        .status()
+        .expect("spawn OTP erlc");
+    assert!(
+        status.success(),
+        "OTP erlc failed on mnesia_ops_driver.erl"
+    );
+    "mnesia_ops_driver"
+}
+
+/// A one-line escript runner that adds `dir` to the code path and calls
+/// `mnesia_ops_driver:main/0`. Both VMs run this same runner over the same
+/// `erlc`-produced `.beam`, so the only variable is the VM executing the
+/// already-parse-transformed bytecode.
+fn write_runner(dir: &Path) -> PathBuf {
+    let runner = dir.join("run_mnesia_ops_driver.escript");
+    let src = format!(
+        "#!/usr/bin/env escript\n\
+         %%! -mnesia schema_location ram -noshell\n\
+         main(_) ->\n\
+         \x20   code:add_path(\"{}\"),\n\
+         \x20   application:set_env(mnesia, schema_location, ram),\n\
+         \x20   mnesia_ops_driver:main(),\n\
+         \x20   halt(0).\n",
+        dir.display()
+    );
+    std::fs::write(&runner, src).expect("write runner escript");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perm = std::fs::metadata(&p).expect("stat driver").permissions();
+        let mut perm = std::fs::metadata(&runner)
+            .expect("stat runner")
+            .permissions();
         perm.set_mode(0o755);
-        std::fs::set_permissions(&p, perm).expect("chmod driver");
+        std::fs::set_permissions(&runner, perm).expect("chmod runner");
     }
-    p
+    runner
 }
 
 fn run_driver(bin: &Path, prefix_args: &[&str], script: &Path, otp_root: &Path) -> Vec<String> {
@@ -309,7 +341,9 @@ fn dream_mnesia_ops_matches_otp() {
         eprintln!("skip: dream_mnesia_ops_matches_otp requires mise OTP 29.0.1");
         return;
     };
-    let script = write_driver();
+    let dir = make_tmpdir("driver");
+    otp_compile_driver(&otp_root, &dir);
+    let script = write_runner(&dir);
 
     // Sanity gate: OTP 29.0.1 must run the whole driver and emit a non-trivial
     // set of result lines. An empty result means the driver itself broke.
@@ -324,7 +358,7 @@ fn dream_mnesia_ops_matches_otp() {
 
     // The contract: DREAM matches OTP line-for-line across the whole battery.
     let dream_lines = run_driver(&dream_bin(), &["escript"], &script, &otp_root);
-    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(
         dream_lines, otp_lines,
