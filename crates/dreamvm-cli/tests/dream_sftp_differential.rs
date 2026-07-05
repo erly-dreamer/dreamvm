@@ -261,9 +261,8 @@ fn write_probe() -> PathBuf {
 /// Run the probe and return its normalized, sorted result lines (the `tag=...`
 /// lines only -- ssh/crypto report noise on stderr is dropped) -- or
 /// `Err(diagnostic)` when no result line was produced. A fresh work dir per run
-/// keeps the runs independent. The OTP oracle treats an empty result as fatal;
-/// the DREAM side treats it as a candidate transient cliff (see
-/// `is_transient_cliff`).
+/// keeps the runs independent. An empty result is fatal for both the OTP oracle
+/// and DREAM.
 fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, String> {
     let work = tempdir(tag);
     let out = cmd
@@ -292,29 +291,6 @@ fn run_probe(mut cmd: Command, script: &Path, tag: &str) -> Result<Vec<String>, 
     Ok(lines)
 }
 
-/// True when a DREAM probe outcome is a TRANSIENT artifact of the
-/// single-scheduler reader-starvation / dispatch cliff (R6 / Gate-2, see
-/// `docs/crates/dreamvm-sched.md`) rather than a real SFTP result. Under
-/// full-workspace parallel load the in-VM gen_tcp reader task starves and the
-/// leading `{ok, Conn} = ssh:connect(...)` / `{ok, Ch} = ssh_sftp:start_channel`
-/// badmatch-crashes the escript before any `tag=` line is printed (an `Err`
-/// here), or a per-`tag` line carries `timeout` / `"Protocol error"` / `closed`.
-/// None of these is an SFTP file-op VERDICT, so retrying a fresh one-shot run
-/// cannot mask a wrong verdict -- only an unreachable/stalled connect is
-/// retried.
-fn is_transient_cliff(result: &Result<Vec<String>, String>) -> bool {
-    match result {
-        // The leading connect/start_channel badmatch-crashed: no lines at all.
-        Err(_) => true,
-        // A `tag=...` line whose value is a bare transient-cliff token.
-        Ok(lines) => lines.iter().any(|l| {
-            l.ends_with("={error,timeout}")
-                || l.ends_with("={error,closed}")
-                || l.ends_with(r#"={error,"Protocol error"}"#)
-        }),
-    }
-}
-
 /// The differential gate: the full SFTP surface (channel + protocol + file)
 /// must produce identical results under DREAM and under C BEAM.
 ///
@@ -337,29 +313,15 @@ fn dream_sftp_matches_otp_end_to_end() {
         .expect("OTP sftp oracle must produce result lines");
 
     // DREAM: both the SFTP server and client in one DREAM VM over loopback,
-    // consuming OTP's own ssh `.beam` from the install tree. Retry ONLY a
-    // transient cliff outcome (see `is_transient_cliff`) on a small scaled
-    // backoff; a real result set is diffed below, so a genuine SFTP divergence
-    // still fails loud.
-    const MAX_ATTEMPTS: u32 = 4;
-    let mut dream_result = Err(String::new());
-    for attempt in 1..=MAX_ATTEMPTS {
-        let mut dream_cmd = Command::new(dream_bin());
-        dream_cmd
-            .arg("escript")
-            .env("DREAM_OTP_ROOT", &otp_root)
-            .env("RUST_LOG", "off");
-        dream_result = run_probe(dream_cmd, &probe, "dream");
-        if !is_transient_cliff(&dream_result) || attempt == MAX_ATTEMPTS {
-            break;
-        }
-        eprintln!(
-            "retry: DREAM sftp probe hit the transient reader-starvation cliff; \
-             attempt {attempt}/{MAX_ATTEMPTS}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(500 * u64::from(attempt)));
-    }
-    let dream_lines = dream_result
+    // consuming OTP's own ssh `.beam` from the install tree. Since the #150
+    // active-mode framing fix the handshake lands deterministically on the first
+    // run, so the result set is diffed directly against the OTP oracle.
+    let mut dream_cmd = Command::new(dream_bin());
+    dream_cmd
+        .arg("escript")
+        .env("DREAM_OTP_ROOT", &otp_root)
+        .env("RUST_LOG", "off");
+    let dream_lines = run_probe(dream_cmd, &probe, "dream")
         .unwrap_or_else(|diag| panic!("DREAM sftp probe never produced result lines:\n{diag}"));
 
     assert_eq!(
