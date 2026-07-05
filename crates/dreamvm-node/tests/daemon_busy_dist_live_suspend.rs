@@ -108,9 +108,14 @@ async fn fast_peer_never_parks_and_stays_fast() {
     let atom_table = Arc::new(AtomTable::default());
     let node_name = "dream_fast@127.0.0.1";
     let peer_node = "peer_fast@127.0.0.1";
-    let (mut node, mut initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table), None)
-            .await;
+    let (mut node, mut initiator) = accept_one_initiator(
+        node_name,
+        peer_node,
+        daemon.addr(),
+        Arc::clone(&atom_table),
+        None,
+    )
+    .await;
 
     let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 11, 0, 0));
     let target = ErlPid::new(peer_node.parse().unwrap(), 100, 0, 0);
@@ -166,9 +171,14 @@ async fn slow_peer_parks_then_resumes_end_to_end() {
     let peer_node = "peer_slow@127.0.0.1";
     // Keep the default 1 MiB +zdbbl; send a frame comfortably above both the
     // limit AND any plausible loopback socket buffer so residual STAYS queued.
-    let (mut node, mut initiator) =
-        accept_one_initiator(node_name, peer_node, daemon.addr(), Arc::clone(&atom_table), None)
-            .await;
+    let (mut node, mut initiator) = accept_one_initiator(
+        node_name,
+        peer_node,
+        daemon.addr(),
+        Arc::clone(&atom_table),
+        None,
+    )
+    .await;
 
     let sender = DreamPid::new(ErlPid::new(node_name.parse().unwrap(), 22, 0, 0));
     let target = ErlPid::new(peer_node.parse().unwrap(), 200, 0, 0);

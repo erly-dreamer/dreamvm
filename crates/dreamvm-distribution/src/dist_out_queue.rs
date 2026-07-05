@@ -584,7 +584,10 @@ mod tests {
         // ran. Reconciling to 0 drains all 1200 and records the resume.
         q.reconcile_flushed(0);
         assert_eq!(q.queue_size(), 0);
-        assert!(!q.is_busy(), "the queue is no longer busy after the buffer emptied");
+        assert!(
+            !q.is_busy(),
+            "the queue is no longer busy after the buffer emptied"
+        );
         assert_eq!(
             q.take_resumes().len(),
             1,
