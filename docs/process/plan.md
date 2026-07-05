@@ -44,80 +44,44 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**The v0.7 native-code half (the NIF track) is COMPLETE** (2026-07-03):
-ADR 0025, the boundary + registry unification, typed conversion, resources
-round two, the dirty scheduler, and zstd (`compress/1,2` + `decompress/1,2`)
-as the first differentially-validated consumer -- all on main. Full record:
-*Last completed* + `docs/perf/experiments/nif-abi.md` + git log. (History is
-NOT re-listed here per the update protocol.)
+**(No active work -- clean stopping point, 2026-07-05, origin/main `ab06294e`,
+full-workspace-green 726 suites / 0 FAILED.)** The steward asked to pause for a
+couple of days.
 
-**v0.7 = FULL OTP PARITY, "NO SURPRISES" BAR** (Daniel, 2026-07-04): anything a
-standard OTP 29 build does, DREAM does too -- no `notsup`/`badarg`/stub where the
-reference succeeds. Behavioral parity (the whole BIF / observability / distribution
-/ NIF surface) AND performance parity. v0.7 is NOT release-ready; the correctness +
-native-code work below was necessary-not-sufficient. (The earlier "release-ready"
-framing was premature.)
+**v0.7 = FULL OTP PARITY, "NO SURPRISES" BAR**: anything a standard OTP 29 build
+does, DREAM does too -- no `notsup`/`badarg`/stub where the reference succeeds;
+behavioral parity AND performance parity. v0.7 is **complete and verified except
+one localized+parked serving item**:
 
-**The v0.7 OTP-parity FUNCTIONAL gap-closure batch is SHIPPED** to origin/main
-`c80501d3..9a2ac67a` (2026-07-04): socket/`net` native esock host, `jiffy` arity-2,
-the full `zstd` streaming/dict surface, the crypto sweep (secp256k1, RSA-PSS
-distinct-MGF1, RC4, legacy block ciphers, PBES2 PKCS#8, AES unaligned-input, cert
-`der_encode` round-trip), TLS `sni_fun` fix + pure-Rust PQ-hybrid `x25519mlkem768`,
-native records (`put_record` interp path), observability (break-menu + system_profile),
-`{silent,true}` trace fix, `zlib`/`memsup` contracts, `ssh`/`ssh_sftp` (already
-delivered via OTP beam -- docs corrected), and `-epmd_module` config-layer parity +
-the fabricated-citation cleanup. NIF MFA surface is now at parity (see
-`docs/process/nif-gap-inventory.md`).
+- **Behavioral-parity surface VERIFIED-CLOSED**: `bif-gap-sweep` ZERO, a latent-gap
+  sweep found no hidden gaps, the 3 it surfaced resolved (dist_exit_link, both ssh
+  gaps via the #150 framing fix, rolling_upgrade re-classified NORTHSTAR). NIF
+  surface complete; exotic crypto is ADR 0026 (`pure-Rust OR +C`, sole residual
+  SLH-DSA on the stable crate); `re` PCRE2-exotic is ADR 0009 (libpcre2 feature).
+- **Deep substrate SHIPPED** (all were "documented-blocked", all buildable): off_heap
+  message fragments, mid-run JIT preemption, `+stbt` real affinity + full topology/
+  7-spread/`cpu_topology` parity, multi-scheduler `statistics` run-queue/active-task
+  keys, `schedulers_online` surplus-thread parking, busy_dist_port TRUE process-suspend
+  ACTIVATED (erly `enqueue`/`try_flush` producer, erly main advanced), never-reading-peer
+  serve-loop wedge fixed (erly non-blocking `poll_inner`).
+- **Perf-half is a REPORT** (ADR 0019/0020/0023), re-measured 2026-07-05 no-regression
+  (fib 16.1x, sieve 9.1x, factorial 0.36x faster; `docs/perf/status.md`). The dispatch
+  cliff (interp vs BeamAsm-JIT) is the documented co-equal lever.
+- **THE ONE PARKED ITEM -- serving steal-ON core-scale flip (#181/#192).** Serving is
+  CORRECT at steal-OFF (shipped, compute-steal default-ON); steal-off is a legitimate
+  v0.7 state since the perf-half is a report. The ~1/36k orphan was driven through
+  14 hops: HOPs 1-10 (executable proofs + teeth, incl. HOP 8's 320k-migration
+  real-thread fault-inject rig) FALSIFIED the scheduler/migration/save_ptr/wakeup/
+  ref-match line; HOPs 11-14 (REPRODUCE-AND-INSTRUMENT in the real +S4 daemon)
+  LOCALIZED it to a finite-timeout `gen:do_call/4` clause-B alias abandoned in the
+  mint->pre-park window under steal-on, before its `demonitor` -> alias leaks + reply
+  orphans to `handle_info`. NOT flipped (unpinned bug; never flip on an unreproduced
+  race). HOP 15 lead + instruments = #192; do NOT re-chase the falsified seams.
+  Full 14-hop narrative: `docs/perf/experiments/serving-multisched-stall.md`.
 
-**REMAINING for v0.7:**
-- **Perf-parity half (the co-equal v0.7 gate):** the dispatch cliff via the JIT +
-  R6 serving scale-out; the pre-tag JIT-path perf-meter re-run.
-- **Native-callback-into-BEAM substrate (TASK #33):** primitive LANDED; consumers
-  wired: custom `epmd_module` (MFA), custom `erl_tracer`, dynamic TLS `{sni_fun, F}`
-  (closure -- handle relocated to `dreamvm-node-substrate` + `ApplyFunNative`;
-  fun runs on the VM per ClientHello, right cert served -- see
-  `dreamvm-sched/tests/sni_fun_dynamic.rs`). REMAINING consumers on the same
-  primitive: socket `select`/`nowait`, `verify_fun`-across-trap.
-- **DANIEL'S DECISION (TASK #36):** the backend-limited exotic tail (brainpool/binary
-  EC curves, PQC sig algs, ed448/Ed25519ph, `re` PCRE2-exotic) -- add a C backend
-  (OpenSSL/libpcre2) vs documented honest-`notsup`. None hit by standard code.
-- **Bounded items:** `-epmd_module` custom-dispatch (config landed), `term_to_binary`
-  `[{compressed,zstd}]`, `mnesia_frag` multi-node, cover-compiled modules, records
-  residuals (cross-module/ETF/phash2/JIT), `runtime_tools` profilers (erly-owned),
-  `~p` wrap. See `# v0.7` in `backlog.md` + the task list.
-- **Real-world NIF-package acceptance tests:** bcrypt/argon2/JWT(joken-jose)/TLS
-  cert-chain/postgrex+SCRAM/zlib+zstd (run on a quiet host -- daemon-spawn flakes
-  under parallel load). cowboy is pure Erlang -- no NIF.
-Owed: gen_sctp SCTP probe (RESOLVED -- pinned OTP 29 also lacks it, parity); whether
-the OTP tools (erl_call/heart/run_erl) join v0.7.
-
-**SHIPPED so far (necessary, not sufficient):** native-code half (NIF track / ADR
-0025 + zstd; `unsafe-jit` DEFAULT-ON + native recursion + PGO), R6 compute half
-(steal-on-idle default ON), and the correctness completion batch (main ffa3b547):
-arc-A UAF third strike fixed + ASan-guarded; R6 cross-scheduler FIFO closed for
-message + signal delivery (ADR-0014 loom DoD) -- so the shipped-default (moving
-collector + `unsafe-jit` + N=CPU) is memory-safe + FIFO-correct. Backlog reframed
-version-organized + no-tombstones (main 285f9d4b + the OTP-parity re-bucket).
-Genuinely-deferred (NOT parity gaps): R6 serving THROUGHPUT scale-out (env-blocked
-rig), old-heap-discard-on-major GC (post-cut pass, repro committed live), the
-dormant perf levers in `docs/perf/investigate-later.md`.
-
-**v0.7 state (compact).** `unsafe-jit` is DEFAULT-ON (ADR 0024): self +
-mutual recursion native, Tier-2 fixnum arith/comparison/Y-operand fast
-paths, PGO release recipe (`just release-pgo`, ~11-22% on top); fib
-70x -> 19.3x, sieve ~8.1x vs OTP; the PGO'd JIT binary beats the old
-interpreter build on pure message-passing (carrying cost erased). R6 compute
-half landed (steal-on-idle default ON; the +S8 regression was the trace-gate
-Arc RMW, fixed); serving runs steal-OFF pending ADR 0022 FIFO-safe migration
-(the 10.8k rt/s curve rode unsafe migration and is VOID -- real serving
-scale-out is the parked R6 work). Two shipped correctness bugs found by the
-first +S serving curve, both fixed + acceptance-validated (steal-leak
-serving stall; ETS tid_term UAF). Full detail: `docs/perf/status.md`, ADR
-0023/0024, and `docs/perf/experiments/{jit-recursion-deopt,jit-net-win,
-pgo-release-build,serving-multisched-stall}.md`. Remaining v0.7 behind the
-NIF track: R6 serving scale-out, cross-node dist ASan (cluster-gated),
-fun-closure lazy-detach (meter landed), BOLT (env-blocked), the zeek MAYBE
-tail, and `docs/perf/investigate-later.md`'s attributed levers.
+Small open follow-ups (parked, not started): #190 (compare_refs ignores creation --
+latent cross-node ref-equality edge), #192 (serving HOP 15). The forward queue is
+`backlog.md`; per-crate detail in `docs/crates/`.
 
 ---
 
@@ -136,50 +100,26 @@ plus `docs/perf/investigate-later.md` (unmeasured perf levers). The
 v0.7 differential-tail worklist below is the parallel-fan-out INDEX into
 backlog anchors; it fills sessions the NIF track cannot parallelize into.
 
-## v0.7 differential-tail worklist -- CLEARED (2026-07-04)
-
-The ranked parity-tail worklist is RETIRED. The verify-first sweeps proved the
-"mostly-stale" hypothesis to completion: every ranked item is now real-fix-landed,
-stale-retired (already-satisfied on main), or deferred-with-reason. Full
-disposition: `docs/perf/status.md` "v0.7 completion / release-readiness"
-(RETIRED-STALE + DEFERRED sections). Retired-stale this cycle: pg #6/#19, fprof
-`return_to` #22, system_profile #23, Tracker-shard #2, seq_trace_token #48,
-reconnect backoff #50. Real-fix-landed: coverage BIFs #25, error_handler
-module-not-found + backtrace_depth=0 (#39/#42).
-
-Residual items that remain genuinely OPEN but are NOT v0.7 blockers (all
-deferred-with-reason, in `backlog.md` at their anchors):
-- **#1 Chain A `file_server_2` sole front door** (erly `get_until`) -- KA-4
-  architectural-purity cleanup; KA-3 already closed the functional gap. Erly-dep.
-- **#5 rpc/erpc GL I/O** -- differential test committed (proves the already-4/4
-  redirection); the `-remsh` pty leg is a separate small verify.
-- **#8 native-record repr** -- trigger-gated (XL); serializes around the C4 flag-day.
-- **#30 mix test meck / telemetry** -- needs hex deps; pre-release docs pass.
-- **#49 SASL / error_logger MULTI-NODE report routing** -- likely
-  satisfied-by-composition (single-node byte-exact; OTP does not cross-route
-  reports); ACC-verify only.
-- **#4 user_drv** -- stack SHIPPED; residual coverage only, not gating.
+(The v0.7 forward queue is `backlog.md` `# v0.7`; the ranked parity-tail
+worklist that used to live here is retired -- everything landed, stale-retired,
+or ADR-decided.)
 
 ## Last completed
 
-**v0.7 completion batch (2026-07-04).** A 4-lane parallel close that made v0.7
-release-ready. The two remaining correctness blockers CLOSED: (1) the arc-A UAF
-class THIRD STRIKE -- three `system_flag` trace-config statics (cpu_topology /
-error_logger / system_logger) stored raw process-heap boxes; fixed by off-heap
-detach, ASan-validated RED->clean (heap-UAF at `term.rs` raw_word reached through
-the read-back compare), plus a PERMANENT monitor/profile/logger-enabled slice
-added to the arc-A ASan matrix (`trace_config_uaf.escript`) -- the slice that
-would have caught all three of this class; (2) the R6 cross-scheduler FIFO seam
-(ADR 0022) closed for BOTH message and signal delivery (ingest-before-push,
-N>1-gated, +S1 byte-identical), with the ADR-0014 loom DoD green (7 scenarios
-incl. mixed message+signal). Plus real parity fixes: `code:coverage_*` -> OTP
-badarg (#25), custom `error_handler` on module-not-found (#39), `backtrace_depth=0`
-stacktrace floor (#42); and verify-first proof that the parity-tail remainder
-(pg #6/#19, fprof #22, system_profile #23, Tracker #2, seq_trace #48, reconnect
-#50) is already-satisfied on main. Gc old-heap-discard divergence CONFIRMED REAL
-with a committed failing-first repro (fix deferred post-cut -- UAF-prone
-generational change). Gates: `just gate`, full workspace, `just acceptance`.
-Release-readiness record: `docs/perf/status.md` "v0.7 completion".
+**v0.7 substrate + serving-localization stretch (2026-07-05), origin/main
+`ab06294e`, full-workspace-green.** Shipped every "documented-blocked" substrate
+item (off_heap fragments, mid-run JIT preemption, `+stbt` full topology/spread
+parity, multi-scheduler `statistics` keys, `schedulers_online` parking, busy_dist
+TRUE process-suspend activated via the erly `enqueue`/`try_flush` producer);
+verified the behavioral-parity surface closed (bif-gap-sweep zero + a latent sweep);
+fixed real gaps the review discipline surfaced (`msacc:print` crash, never-reading-peer
+serve-loop wedge, `code:get_doc/1`, the sieve harness `~p`-wrap, fixture-provenance
+escript path); re-measured the compute microbench (no regression). Drove the serving
+steal-ON flip through 14 hops to a precise LOCALIZATION (a `gen:do_call/4` clause-B
+alias abandoned in the mint->pre-park window under steal-on) -- not flipped, parked
+at #181/#192 with the instruments + fault-inject rig committed as research assets;
+serving stays correct at steal-off. Gates: `just gate`, full workspace (726 suites/0
+FAILED), `check-fixture-provenance`. Full serving narrative: `serving-multisched-stall.md`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
@@ -209,22 +149,12 @@ Surface when a chunk reaches them. Detail in `backlog.md`.
   ownership flip (the RAII-cons -> GC-owned young-heap flag-day). The
   remaining Term-rep work (N4 bignum/float guard, native-record)
   serializes around it (ADR 0013 / the N3 playbook).
-- **`apply_fun` external-fun trap path -- DONE.** Multi-item
-  `ets:foldl/foldr` (and the native lists/maps HO BIFs) now trap+resume
-  across every item: `ApplyFunContinuation::EtsFold` carries the
-  iteration state, `resume_ets_fold` re-`setup_closure_entry`s the next
-  item, and a `.beam` callback that parks on a `receive` parks+resumes
-  per item. Proven by `dreamvm/tests/ets_foldl_receive_park.rs`
-  (5 items, 5 park+resume cycles) and `ho_bif_preempt.rs`. The sync
-  fallback remains only for callbacks `setup_closure_entry` cannot lay
-  out (native-BIF MFAs run inline / unloadable modules), which cannot
-  park anyway.
-- **Multi-scheduler residuals.** Cross-table process migration
-  mid-flight is NOT wired (the `Stealer` seam is in place; the
-  migration-FIFO-flush loom harness is owed), and the per-seam loom
-  harnesses named in ADR 0014's DoD still owe coverage. Ports pin to
-  their owner scheduler until migration lands. See
-  `docs/design/multi-scheduler-runtime.md`.
+- **Multi-scheduler / serving steal-on.** Cross-table migration + socket-follow
+  LANDED (#146); the ADR-0014 loom DoD + the R6 seam-repair are green. The one
+  remaining seam is the serving steal-ON flip -- serving runs steal-OFF (correct,
+  the compute-steal half is default-on); the ~1/36k orphan is localized+parked at
+  #181/#192 (do NOT flip on it, do NOT re-chase the falsified seams). See
+  `docs/perf/experiments/serving-multisched-stall.md`.
 - **Phase 1b pty test race.** One path hangs on the dev-container pty's
   master-to-slave forwarding limit. `#[ignore]`'d; un-ignore once the
   substrate change is confirmed sound under the multi_thread runtime.
