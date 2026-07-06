@@ -43,49 +43,36 @@
 //! - `lib/debugger/src/dbg_ieval.erl` (the meta-interpreter; reads abstract
 //!   code, never re-enters native bytecode)
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::Ordering;
 
 use erly_symbols::Atom;
 
-/// Count of modules currently marked interpreted. The interpreter hot path
-/// reads this with a single relaxed load before touching the registry lock;
-/// when it is zero (the common case, no active debug session) the reroute
-/// check costs one atomic load and falls straight through.
-static INTERPRETED_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// The set of modules whose calls reroute to `error_handler:breakpoint/3`.
-///
-/// Behind an `RwLock`: writes happen only on `int:i/1` / `int:n/1`
-/// (rare, human-driven), reads happen only when [`any_breakpoint_active`] is
-/// already true (i.e. at least one module is interpreted), so the lock is
-/// never contended on the no-debugger fast path.
-fn registry() -> &'static RwLock<HashSet<Atom>> {
-    static REG: OnceLock<RwLock<HashSet<Atom>>> = OnceLock::new();
-    REG.get_or_init(|| RwLock::new(HashSet::new()))
-}
+use crate::vm_registries::{current_or_fallback, with_current_or_fallback};
 
 /// True when at least one module is marked interpreted.
 ///
 /// The interpreter's call-dispatch choke-point gates the per-call reroute
-/// lookup on this -- a single relaxed atomic load, so the breakpoint
-/// mechanism is free when no debug session is active.
+/// lookup on this -- a single relaxed atomic load on the per-VM
+/// `interpreted_count`, so the breakpoint mechanism is free when no debug
+/// session is active. Reads through [`with_current_or_fallback`] (a
+/// thread-local borrow, no `Arc` clone) to keep the per-call hot path
+/// clone-free.
 #[inline]
 pub fn any_breakpoint_active() -> bool {
-    INTERPRETED_COUNT.load(Ordering::Relaxed) != 0
+    with_current_or_fallback(|vm| vm.interpreted_count.load(Ordering::Relaxed) != 0)
 }
 
 /// True when calls into `module` should reroute to
 /// `error_handler:breakpoint/3`.
 ///
 /// Callers MUST gate on [`any_breakpoint_active`] first; this acquires the
-/// registry read lock and is only cheap relative to that gate.
+/// per-VM registry read lock and is only cheap relative to that gate.
 pub fn is_interpreted(module: &Atom) -> bool {
     if !any_breakpoint_active() {
         return false;
     }
-    registry()
+    let vm = current_or_fallback();
+    vm.breakpoints
         .read()
         .expect("breakpoint registry poisoned")
         .contains(module)
@@ -94,12 +81,14 @@ pub fn is_interpreted(module: &Atom) -> bool {
 /// Mark `module` interpreted (its calls reroute). Returns `true` if this was a
 /// new entry (the module was not already interpreted).
 pub fn set_interpreted(module: Atom) -> bool {
-    let inserted = registry()
+    let vm = current_or_fallback();
+    let inserted = vm
+        .breakpoints
         .write()
         .expect("breakpoint registry poisoned")
         .insert(module);
     if inserted {
-        INTERPRETED_COUNT.fetch_add(1, Ordering::Relaxed);
+        vm.interpreted_count.fetch_add(1, Ordering::Relaxed);
     }
     inserted
 }
@@ -107,24 +96,16 @@ pub fn set_interpreted(module: Atom) -> bool {
 /// Clear `module`'s interpreted mark (its calls run natively again). Returns
 /// `true` if an entry was removed.
 pub fn clear_interpreted(module: &Atom) -> bool {
-    let removed = registry()
+    let vm = current_or_fallback();
+    let removed = vm
+        .breakpoints
         .write()
         .expect("breakpoint registry poisoned")
         .remove(module);
     if removed {
-        INTERPRETED_COUNT.fetch_sub(1, Ordering::Relaxed);
+        vm.interpreted_count.fetch_sub(1, Ordering::Relaxed);
     }
     removed
-}
-
-/// Drop every interpreted mark. Used by tests to restore the global registry
-/// to its pristine state between cases (the registry is process-global).
-#[doc(hidden)]
-pub fn clear_all_for_test() {
-    let mut reg = registry().write().expect("breakpoint registry poisoned");
-    let n = reg.len();
-    reg.clear();
-    INTERPRETED_COUNT.fetch_sub(n, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -135,45 +116,46 @@ mod tests {
         Atom::from_utf8(s.as_bytes()).expect("ascii atom")
     }
 
-    /// The registry is process-global, so the two tests that assert on
-    /// `any_breakpoint_active` / `clear_all_for_test` must not interleave.
-    /// Serialize them through a shared mutex (cargo runs tests in one binary
-    /// across threads).
-    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    /// Run `f` against a fresh per-test `VmRegistries` so each test owns its
+    /// own breakpoint registry; the read/write helpers route through
+    /// `current_or_fallback` to this fresh Arc, and the thread-local is
+    /// per-thread, so parallel tests never share state.
+    fn with_test_vm<F: FnOnce()>(f: F) {
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
+        f();
+        crate::vm_registries::clear_current_vm();
     }
 
     #[test]
     fn empty_registry_is_inactive() {
-        let _guard = test_lock();
-        clear_all_for_test();
-        assert!(!any_breakpoint_active());
-        assert!(!is_interpreted(&atom("nonexistent_mod_xyz")));
+        with_test_vm(|| {
+            assert!(!any_breakpoint_active());
+            assert!(!is_interpreted(&atom("nonexistent_mod_xyz")));
+        });
     }
 
     #[test]
     fn set_then_query_then_clear() {
-        let _guard = test_lock();
-        clear_all_for_test();
-        let m = atom("bp_test_mod_alpha");
-        assert!(!is_interpreted(&m));
+        with_test_vm(|| {
+            let m = atom("bp_test_mod_alpha");
+            assert!(!is_interpreted(&m));
 
-        assert!(set_interpreted(m.clone()));
-        assert!(any_breakpoint_active());
-        assert!(is_interpreted(&m));
-        // A different module is not interpreted.
-        assert!(!is_interpreted(&atom("bp_test_mod_beta")));
+            assert!(set_interpreted(m.clone()));
+            assert!(any_breakpoint_active());
+            assert!(is_interpreted(&m));
+            // A different module is not interpreted.
+            assert!(!is_interpreted(&atom("bp_test_mod_beta")));
 
-        // Re-setting an already-interpreted module is idempotent (no
-        // double-count) and reports "not new".
-        assert!(!set_interpreted(m.clone()));
+            // Re-setting an already-interpreted module is idempotent (no
+            // double-count) and reports "not new".
+            assert!(!set_interpreted(m.clone()));
 
-        assert!(clear_interpreted(&m));
-        assert!(!is_interpreted(&m));
-        // Clearing again reports nothing removed.
-        assert!(!clear_interpreted(&m));
-        clear_all_for_test();
-        assert!(!any_breakpoint_active());
+            assert!(clear_interpreted(&m));
+            assert!(!is_interpreted(&m));
+            // Clearing again reports nothing removed.
+            assert!(!clear_interpreted(&m));
+            assert!(!any_breakpoint_active());
+        });
     }
 }

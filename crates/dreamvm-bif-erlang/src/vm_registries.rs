@@ -55,7 +55,7 @@
 //! start.  Phase 2 (task #39e) closed the deferral.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -158,6 +158,18 @@ pub struct VmRegistries {
     /// `drain_disconnect_requests` on-slot). Replaces `lifecycle.rs`'s
     /// `static QUEUE: OnceLock<Mutex<Vec<String>>>` in `disconnect_queue`.
     pub(crate) disconnect_queue: std::sync::Mutex<Vec<String>>,
+
+    /// The `erts_debug:breakpoint/2` reroute set: modules whose calls reroute
+    /// to `error_handler:breakpoint/3`. Replaces `breakpoint.rs`'s
+    /// `static REG: OnceLock<RwLock<HashSet<Atom>>>`. OTP source:
+    /// `beam_debug.c::erts_debug_breakpoint_2`.
+    pub(crate) breakpoints: RwLock<HashSet<erly_symbols::Atom>>,
+
+    /// Count of modules currently marked interpreted (the fast-path gate read
+    /// on every call in `dispatch_resolved_mfa`). Replaces `breakpoint.rs`'s
+    /// `static INTERPRETED_COUNT: AtomicUsize`. Kept in lockstep with
+    /// [`Self::breakpoints`] by `set_interpreted` / `clear_interpreted`.
+    pub(crate) interpreted_count: AtomicUsize,
 
     // -----------------------------------------------------------------------
     // Scheduler wall-time accumulators (task #120)
@@ -511,6 +523,8 @@ impl VmRegistries {
             node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
+            breakpoints: RwLock::new(HashSet::new()),
+            interpreted_count: AtomicUsize::new(0),
             wall_time_enabled: AtomicBool::new(false),
             active_us: AtomicU64::new(0),
             total_us: AtomicU64::new(0),
