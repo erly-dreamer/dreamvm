@@ -1224,7 +1224,8 @@ Honest failures on the DEFAULT (pure-Rust) build; all CLOSED by the opt-in
   so a duplicate name silently shadows.
 
 **c-pcre2 backend (DECIDED per #36 -- pure-Rust where mature, then a
-feature-gated C backend for the rest).** The `c-pcre2` per-crate Cargo
+feature-gated C backend for the rest; the governing ADR is 0027, the second
+curated C backend after ADR 0026).** The `c-pcre2` per-crate Cargo
 feature (DEFAULT OFF) routes exactly the C-only tail above to libpcre2 --
 the SAME engine OTP's `re` is built on -- so those patterns match OTP
 byte-for-byte. Everything `fancy-regex` accepts (the whole oracle-verified

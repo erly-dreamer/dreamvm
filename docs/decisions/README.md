@@ -32,6 +32,7 @@ supersede older ones.
 - [0024 -- `unsafe-jit` is DEFAULT-ON in the shipped binary](0024-unsafe-jit-default-on.md) (accepted; amends 0009's default-off posture for the JIT feature -- evidence gate met)
 - [0025 -- Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision -- curated shim trigger-gated as a future ADR)
 - [0026 -- Optional C (OpenSSL) crypto backend for the exotic-parity tail](0026-optional-c-crypto-backend.md) (accepted; DREAM's first C dependency -- default-off `c-openssl` feature, pure-Rust-first, additive-only; relates to 0009/0021/0025)
+- [0027 -- Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail](0027-optional-c-pcre2-regex-backend.md) (accepted; the second curated C backend, default-off `c-pcre2` feature, pure-Rust-first, additive-only; relates to 0026/0009/0021/0008/0025)
 
 ## How to add an ADR
 
