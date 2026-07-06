@@ -171,6 +171,27 @@ pub struct VmRegistries {
     /// [`Self::breakpoints`] by `set_interpreted` / `clear_interpreted`.
     pub(crate) interpreted_count: AtomicUsize,
 
+    /// The registered `erl_debugger` process + its session token, or `None`.
+    /// Replaces `debugger.rs`'s `static DBG: OnceLock<RwLock<Option<(Pid,u32)>>>`.
+    /// OTP source: `erl_debugger.c` `debugger_pid` / `debugger_ref`.
+    pub(crate) debugger: RwLock<Option<(erly_symbols::Pid, u32)>>,
+
+    /// Fast "is a debugger attached?" gate (the per-call hit-path load).
+    /// Replaces `debugger.rs`'s `static DEBUGGER_ATTACHED: AtomicBool`.
+    pub(crate) debugger_attached: AtomicBool,
+
+    /// Session-token counter for `erl_debugger:register/1`. Replaces
+    /// `debugger.rs`'s `static SESSION_SEQ: AtomicUsize` (was inside `register`).
+    pub(crate) debugger_session_seq: AtomicUsize,
+
+    /// Installed line breakpoints, keyed by `(module, line)`. Replaces
+    /// `debugger.rs`'s `static BP: OnceLock<RwLock<HashSet<(Atom,u32)>>>`.
+    pub(crate) line_breakpoints: RwLock<HashSet<(erly_symbols::Atom, u32)>>,
+
+    /// Count of installed line breakpoints (the `line`-marker hot-path gate).
+    /// Replaces `debugger.rs`'s `static LINE_BP_COUNT: AtomicUsize`.
+    pub(crate) line_bp_count: AtomicUsize,
+
     // -----------------------------------------------------------------------
     // Scheduler wall-time accumulators (task #120)
     // -----------------------------------------------------------------------
@@ -525,6 +546,11 @@ impl VmRegistries {
             disconnect_queue: std::sync::Mutex::new(Vec::new()),
             breakpoints: RwLock::new(HashSet::new()),
             interpreted_count: AtomicUsize::new(0),
+            debugger: RwLock::new(None),
+            debugger_attached: AtomicBool::new(false),
+            debugger_session_seq: AtomicUsize::new(1),
+            line_breakpoints: RwLock::new(HashSet::new()),
+            line_bp_count: AtomicUsize::new(0),
             wall_time_enabled: AtomicBool::new(false),
             active_us: AtomicU64::new(0),
             total_us: AtomicU64::new(0),

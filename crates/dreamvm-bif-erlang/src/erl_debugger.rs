@@ -249,8 +249,8 @@ mod tests {
 
     #[test]
     fn register_whereis_unregister_roundtrip() {
-        let _guard = debugger::test_lock();
-        debugger::clear_all_for_test();
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
         let pid_term = Term::pid(dreamvm_term::Pid::new(a_pid()));
         // register succeeds and mints a session, visible via the registry.
         let reg = bif_erl_debugger_register_inner(pid_term.clone()).unwrap();
@@ -273,13 +273,13 @@ mod tests {
             atom("ok")
         );
         assert_eq!(bif_erl_debugger_whereis_inner().unwrap(), atom("undefined"));
-        debugger::clear_all_for_test();
+        crate::vm_registries::clear_current_vm();
     }
 
     #[test]
     fn breakpoint_install_and_remove() {
-        let _guard = debugger::test_lock();
-        debugger::clear_all_for_test();
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
         let m = Atom::from_utf8(b"dbg_bif_test_mod").unwrap();
         assert_eq!(
             bif_erl_debugger_breakpoint_inner(Term::atom(m.clone()), Term::int(17), atom("true"))
@@ -297,6 +297,6 @@ mod tests {
         assert!(
             bif_erl_debugger_breakpoint_inner(Term::atom(m), atom("nope"), atom("true")).is_err()
         );
-        debugger::clear_all_for_test();
+        crate::vm_registries::clear_current_vm();
     }
 }

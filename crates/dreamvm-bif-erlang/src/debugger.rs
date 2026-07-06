@@ -48,12 +48,12 @@
 //!
 //! # State home
 //!
-//! Like [`crate::breakpoint`], this is a process-global registry rather than
-//! per-`VmRegistries` state: OTP models exactly one debugger per node
-//! (`debugger_pid` is a single global behind a rwlock), and DREAM is
-//! single-tenant (CLAUDE.md trust model). The line-breakpoint lookup on the
-//! interpreter hot path is gated by [`any_line_breakpoint`] -- a single
-//! relaxed atomic load -- so a VM with no debugger attached pays nothing.
+//! Like [`crate::breakpoint`], this lives on the per-VM
+//! [`crate::vm_registries::VmRegistries`]: OTP models exactly one debugger per
+//! node (`debugger_pid` is a single global behind a rwlock), and DREAM mirrors
+//! that one-per-VM. The line-breakpoint lookup on the interpreter hot path is
+//! gated by [`any_line_breakpoint`] -- a single relaxed atomic load -- so a VM
+//! with no debugger attached pays nothing.
 //!
 //! OTP source:
 //! - `erts/emulator/beam/erl_debugger.c` (register/unregister/whereis,
@@ -63,52 +63,21 @@
 //!   `notify_breakpoint_hit/3`)
 //! - `lib/kernel/src/erl_debugger.erl` (the public API + event types)
 
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, RwLock};
+use std::sync::atomic::Ordering;
 
 use erly_symbols::{Atom, Pid};
 
-/// Fast "is a debugger attached?" gate.
-///
-/// The interpreter's call choke-point (`dispatch_resolved_mfa`) reads this with
-/// a single relaxed load before doing any string compare for
-/// `erts_internal:breakpoint/4`, so a VM with no debugger attached pays one
-/// atomic load. Mirrors the [`crate::breakpoint`] `INTERPRETED_COUNT` gate.
-static DEBUGGER_ATTACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+use crate::vm_registries::{current_or_fallback, with_current_or_fallback};
 
 /// True when a debugger is currently registered.
 ///
-/// Gate for the interpreter's `erts_internal:breakpoint/4` hit path.
+/// Gate for the interpreter's `erts_internal:breakpoint/4` hit path. Reads the
+/// per-VM `debugger_attached` flag through [`with_current_or_fallback`] (a
+/// thread-local borrow, no `Arc` clone) so the per-call hot path stays a single
+/// relaxed load.
 #[inline]
 pub fn attached() -> bool {
-    DEBUGGER_ATTACHED.load(Ordering::Relaxed)
-}
-
-/// The registered debugger and its session token.
-///
-/// `None` when no process is registered as debugger (OTP's `debugger_pid ==
-/// NIL`). Behind an `RwLock`: writes happen only on register/unregister
-/// (rare), reads on every `notify_breakpoint_hit/3` (only while a process is
-/// hitting a breakpoint, itself gated by an active debug session).
-fn debugger() -> &'static RwLock<Option<(Pid, u32)>> {
-    static DBG: OnceLock<RwLock<Option<(Pid, u32)>>> = OnceLock::new();
-    DBG.get_or_init(|| RwLock::new(None))
-}
-
-/// Count of installed line breakpoints. The interpreter's `line`-marker hook
-/// reads this with a single relaxed load before touching the registry lock;
-/// when it is zero (the common case, no active breakpoint) the check falls
-/// straight through.
-static LINE_BP_COUNT: AtomicUsize = AtomicUsize::new(0);
-
-/// The set of installed line breakpoints, keyed by `(module, line)`.
-///
-/// Behind an `RwLock`: writes only on `erl_debugger:breakpoint/3` (rare,
-/// debugger-driven), reads only when [`any_line_breakpoint`] is already true.
-fn line_breakpoints() -> &'static RwLock<HashSet<(Atom, u32)>> {
-    static BP: OnceLock<RwLock<HashSet<(Atom, u32)>>> = OnceLock::new();
-    BP.get_or_init(|| RwLock::new(HashSet::new()))
+    with_current_or_fallback(|vm| vm.debugger_attached.load(Ordering::Relaxed))
 }
 
 /// Register `pid` as the node debugger, returning its freshly minted session
@@ -117,18 +86,18 @@ fn line_breakpoints() -> &'static RwLock<HashSet<(Atom, u32)>> {
 /// OTP's `erl_debugger_register_1` returns `{error, already_exists}` when a
 /// debugger is already registered; the caller maps `None` to that. The session
 /// is a small integer (OTP uses `erts_sched_local_random`); DREAM increments a
-/// monotonic counter, which is equally opaque to callers and keeps the token a
-/// fixnum. `1` is the first session (never `0`, so a stale `0` can never be
-/// mistaken for a valid token).
+/// monotonic per-VM counter, which is equally opaque to callers and keeps the
+/// token a fixnum. `1` is the first session (never `0`, so a stale `0` can
+/// never be mistaken for a valid token).
 pub fn register(pid: Pid) -> Option<u32> {
-    let mut guard = debugger().write().expect("debugger registry poisoned");
+    let vm = current_or_fallback();
+    let mut guard = vm.debugger.write().expect("debugger registry poisoned");
     if guard.is_some() {
         return None;
     }
-    static SESSION_SEQ: AtomicUsize = AtomicUsize::new(1);
-    let session = SESSION_SEQ.fetch_add(1, Ordering::Relaxed) as u32;
+    let session = vm.debugger_session_seq.fetch_add(1, Ordering::Relaxed) as u32;
     *guard = Some((pid, session));
-    DEBUGGER_ATTACHED.store(true, Ordering::Relaxed);
+    vm.debugger_attached.store(true, Ordering::Relaxed);
     Some(session)
 }
 
@@ -139,13 +108,14 @@ pub fn register(pid: Pid) -> Option<u32> {
 /// no-op there); the caller returns `ok` either way and uses the bool only to
 /// decide whether to also clear breakpoints.
 pub fn unregister(pid: &Pid, session: u32) -> bool {
-    let mut guard = debugger().write().expect("debugger registry poisoned");
+    let vm = current_or_fallback();
+    let mut guard = vm.debugger.write().expect("debugger registry poisoned");
     if let Some((cur_pid, cur_session)) = guard.as_ref()
         && cur_pid == pid
         && *cur_session == session
     {
         *guard = None;
-        DEBUGGER_ATTACHED.store(false, Ordering::Relaxed);
+        vm.debugger_attached.store(false, Ordering::Relaxed);
         return true;
     }
     false
@@ -153,7 +123,8 @@ pub fn unregister(pid: &Pid, session: u32) -> bool {
 
 /// The registered debugger pid, or `None`.
 pub fn whereis() -> Option<Pid> {
-    debugger()
+    let vm = current_or_fallback();
+    vm.debugger
         .read()
         .expect("debugger registry poisoned")
         .as_ref()
@@ -165,7 +136,8 @@ pub fn whereis() -> Option<Pid> {
 /// Read by `notify_breakpoint_hit/3` to build the `{debugger_event, Session,
 /// ...}` envelope and route it to the debugger's mailbox.
 pub fn registered() -> Option<(Pid, u32)> {
-    debugger()
+    let vm = current_or_fallback();
+    vm.debugger
         .read()
         .expect("debugger registry poisoned")
         .clone()
@@ -174,21 +146,24 @@ pub fn registered() -> Option<(Pid, u32)> {
 /// True when at least one line breakpoint is installed.
 ///
 /// The interpreter's `line`-marker hook gates on this -- a single relaxed
-/// atomic load, so the breakpoint mechanism is free when none are set.
+/// atomic load on the per-VM `line_bp_count`, so the breakpoint mechanism is
+/// free when none are set. Reads through [`with_current_or_fallback`] (no
+/// `Arc` clone) for the same hot-path reason as [`attached`].
 #[inline]
 pub fn any_line_breakpoint() -> bool {
-    LINE_BP_COUNT.load(Ordering::Relaxed) != 0
+    with_current_or_fallback(|vm| vm.line_bp_count.load(Ordering::Relaxed) != 0)
 }
 
 /// True when a breakpoint is installed at `(module, line)`.
 ///
 /// Callers MUST gate on [`any_line_breakpoint`] first; this acquires the
-/// registry read lock.
+/// per-VM registry read lock.
 pub fn is_line_breakpoint(module: &Atom, line: u32) -> bool {
     if !any_line_breakpoint() {
         return false;
     }
-    line_breakpoints()
+    let vm = current_or_fallback();
+    vm.line_breakpoints
         .read()
         .expect("debugger registry poisoned")
         .contains(&(module.clone(), line))
@@ -196,50 +171,47 @@ pub fn is_line_breakpoint(module: &Atom, line: u32) -> bool {
 
 /// Install a breakpoint at `(module, line)`. Returns `true` if newly added.
 pub fn set_line_breakpoint(module: Atom, line: u32) -> bool {
-    let inserted = line_breakpoints()
+    let vm = current_or_fallback();
+    let inserted = vm
+        .line_breakpoints
         .write()
         .expect("debugger registry poisoned")
         .insert((module, line));
     if inserted {
-        LINE_BP_COUNT.fetch_add(1, Ordering::Relaxed);
+        vm.line_bp_count.fetch_add(1, Ordering::Relaxed);
     }
     inserted
 }
 
 /// Remove the breakpoint at `(module, line)`. Returns `true` if one was there.
 pub fn clear_line_breakpoint(module: &Atom, line: u32) -> bool {
-    let removed = line_breakpoints()
+    let vm = current_or_fallback();
+    let removed = vm
+        .line_breakpoints
         .write()
         .expect("debugger registry poisoned")
         .remove(&(module.clone(), line));
     if removed {
-        LINE_BP_COUNT.fetch_sub(1, Ordering::Relaxed);
+        vm.line_bp_count.fetch_sub(1, Ordering::Relaxed);
     }
     removed
 }
 
-/// Drop all debugger + breakpoint state. For tests: the registry is
-/// process-global, so cases that assert on it must not interleave.
+/// Drop all debugger + breakpoint state. For tests that target the fallback
+/// `Arc<VmRegistries>` directly; per-test isolation is preferred (install a
+/// fresh VM via `set_current_vm`).
 #[doc(hidden)]
 pub fn clear_all_for_test() {
-    *debugger().write().expect("debugger registry poisoned") = None;
-    DEBUGGER_ATTACHED.store(false, Ordering::Relaxed);
-    let mut bp = line_breakpoints()
+    let vm = current_or_fallback();
+    *vm.debugger.write().expect("debugger registry poisoned") = None;
+    vm.debugger_attached.store(false, Ordering::Relaxed);
+    let mut bp = vm
+        .line_breakpoints
         .write()
         .expect("debugger registry poisoned");
     let n = bp.len();
     bp.clear();
-    LINE_BP_COUNT.fetch_sub(n, Ordering::Relaxed);
-}
-
-/// Shared serialization lock for every test that touches the process-global
-/// debugger registry -- across BOTH this module's tests and
-/// [`crate::erl_debugger`]'s (they run in the same test binary and mutate the
-/// same statics, so a per-module lock would not prevent cross-module races).
-#[cfg(test)]
-pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    vm.line_bp_count.fetch_sub(n, Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -255,44 +227,53 @@ mod tests {
         Pid::new(atom("nonode@nohost"), 42, 0, 0)
     }
 
+    /// Run `f` against a fresh per-test `VmRegistries` so each test owns its
+    /// own debugger + line-breakpoint registry; the helpers route through
+    /// `current_or_fallback` to this fresh Arc, and the thread-local is
+    /// per-thread, so parallel tests never share state.
+    fn with_test_vm<F: FnOnce()>(f: F) {
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
+        f();
+        crate::vm_registries::clear_current_vm();
+    }
+
     #[test]
     fn register_is_single_holder() {
-        let _guard = test_lock();
-        clear_all_for_test();
-        assert!(whereis().is_none());
-        let s1 = register(a_pid()).expect("first register succeeds");
-        assert_eq!(whereis(), Some(a_pid()));
-        // Second register is rejected while one is live.
-        assert!(register(a_pid()).is_none());
-        // Wrong session does not unregister.
-        assert!(!unregister(&a_pid(), s1.wrapping_add(1)));
-        assert!(whereis().is_some());
-        // Correct session clears it; a fresh register then succeeds.
-        assert!(unregister(&a_pid(), s1));
-        assert!(whereis().is_none());
-        assert!(register(a_pid()).is_some());
-        clear_all_for_test();
+        with_test_vm(|| {
+            assert!(whereis().is_none());
+            let s1 = register(a_pid()).expect("first register succeeds");
+            assert_eq!(whereis(), Some(a_pid()));
+            // Second register is rejected while one is live.
+            assert!(register(a_pid()).is_none());
+            // Wrong session does not unregister.
+            assert!(!unregister(&a_pid(), s1.wrapping_add(1)));
+            assert!(whereis().is_some());
+            // Correct session clears it; a fresh register then succeeds.
+            assert!(unregister(&a_pid(), s1));
+            assert!(whereis().is_none());
+            assert!(register(a_pid()).is_some());
+        });
     }
 
     #[test]
     fn line_breakpoint_set_query_clear() {
-        let _guard = test_lock();
-        clear_all_for_test();
-        let m = atom("dbg_test_mod");
-        assert!(!any_line_breakpoint());
-        assert!(!is_line_breakpoint(&m, 10));
+        with_test_vm(|| {
+            let m = atom("dbg_test_mod");
+            assert!(!any_line_breakpoint());
+            assert!(!is_line_breakpoint(&m, 10));
 
-        assert!(set_line_breakpoint(m.clone(), 10));
-        assert!(any_line_breakpoint());
-        assert!(is_line_breakpoint(&m, 10));
-        assert!(!is_line_breakpoint(&m, 11));
-        // Idempotent re-set.
-        assert!(!set_line_breakpoint(m.clone(), 10));
+            assert!(set_line_breakpoint(m.clone(), 10));
+            assert!(any_line_breakpoint());
+            assert!(is_line_breakpoint(&m, 10));
+            assert!(!is_line_breakpoint(&m, 11));
+            // Idempotent re-set.
+            assert!(!set_line_breakpoint(m.clone(), 10));
 
-        assert!(clear_line_breakpoint(&m, 10));
-        assert!(!is_line_breakpoint(&m, 10));
-        assert!(!any_line_breakpoint());
-        assert!(!clear_line_breakpoint(&m, 10));
-        clear_all_for_test();
+            assert!(clear_line_breakpoint(&m, 10));
+            assert!(!is_line_breakpoint(&m, 10));
+            assert!(!any_line_breakpoint());
+            assert!(!clear_line_breakpoint(&m, 10));
+        });
     }
 }
