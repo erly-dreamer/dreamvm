@@ -37,6 +37,10 @@ dreamvm-timer = { path = "../dreamvm-timer" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 erly-symbols = { workspace = true }
 tracing = { workspace = true }
+# Lock-free read path for SpawnDefaults (read once per spawn, written rarely
+# by erlang:system_flag/2). See perf/spawn-defaults-lockfree lever note in
+# docs/crates/dreamvm-process.md.
+arc-swap = { workspace = true }
 # Link-time collection of process-aware BIF registrations (the `#[bif(...,
 # wants_process)]` surface). Mirrors the stateless `BifRegistration` inventory
 # in `dreamvm-error`; the shared `ProcessBifRegistration` type lives here

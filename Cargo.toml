@@ -158,6 +158,11 @@ erly-erl-term = { path = "../erly/crates/erly-erl-term" }
 # crates require them; pinning is policy and the rationale belongs in
 # an ADR or the consuming crate's scope doc.
 cargo_metadata = "0.22"
+# arc-swap: lock-free ArcSwap for read-heavy / rare-write VM-globals.
+# Consumed by dreamvm-process::SpawnDefaults (one load per spawn, written
+# only by erlang:system_flag/2). The audited, concurrency-tested primitive
+# (no `unsafe` lands in our code; the strategy internals live in the dep).
+arc-swap = "1"
 thiserror = "2.0"
 # rustc-hash: FxHash (fast non-crypto hash) for internal indexes whose keys are
 # trusted (atom table, etc.). Not a DoS-resistant hasher; the consuming crates

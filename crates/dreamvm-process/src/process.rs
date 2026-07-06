@@ -25,6 +25,8 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use arc_swap::ArcSwap;
+
 use dreamvm_error::Exception;
 use dreamvm_gc::ProcessHeap;
 use dreamvm_term::{AtomIndex, Pid, ReprView, Term};
@@ -1446,8 +1448,23 @@ pub struct SpawnOpts {
 /// `erlang:system_flag(Flag, Value)` writes to this store; `Process::new`
 /// reads from it to initialise the per-process `ProcessFlags` fields.
 ///
-/// The store is a global `OnceLock<Mutex<SpawnDefaults>>`.  All writes go
-/// through `SpawnDefaults::with_mut`; all reads through `SpawnDefaults::get`.
+/// The store is a global `OnceLock<ArcSwap<SpawnDefaults>>`.  All reads go
+/// through `SpawnDefaults::get`, which is LOCK-FREE: one atomic-acquire load
+/// followed by a `Clone` of the small, `Copy`-shaped snapshot out from behind
+/// the shared `Arc`.  All writes go through `SpawnDefaults::with_mut`, which
+/// takes a write-side `Mutex` (to serialise writers so concurrent
+/// `system_flag` calls can't lose updates), then load-clone-mutate-store a
+/// fresh `Arc`.  The read-heavy / rare-write profile -- one `get` per spawn,
+/// a `with_mut` only when a process mutates VM-wide flags -- is the classic
+/// lock-free fit, so the per-spawn cost is now an atomic load + memcpy
+/// instead of a `Mutex::lock`.
+///
+/// Cross-scheduler correctness (ADR 0014): every reader observes either the
+/// pre- or post-write snapshot in full -- never a torn read across fields --
+/// because the whole `SpawnDefaults` is immutable behind the published `Arc`.
+/// A `Release` store on the write side pairs with the `Acquire` load on the
+/// read side, so a write becomes visible to subsequent readers on every
+/// scheduler.
 ///
 /// When per-VM isolation lands (#39 Phase 2) this global will migrate to a
 /// per-`Vm` field.  Until then, a single OnceLock is consistent with the
@@ -1536,32 +1553,87 @@ impl Default for SpawnDefaults {
 
 /// The process-global spawn-defaults store.
 ///
-/// Initialised to `SpawnDefaults::default()` on first access.  All mutations
-/// go via `SpawnDefaults::with_mut`.
-static SPAWN_DEFAULTS: OnceLock<Mutex<SpawnDefaults>> = OnceLock::new();
+/// Initialised to `SpawnDefaults::default()` on first access.  Readers load
+/// the published `Arc` lock-free via a per-thread [`arc_swap::cache::Cache`]
+/// (one `Relaxed` pointer revalidation per read; a full load only when a
+/// writer published a new `Arc`); writers publish a fresh `Arc` under
+/// [`SPAWN_DEFAULTS_WRITE_LOCK`].
+static SPAWN_DEFAULTS: OnceLock<ArcSwap<SpawnDefaults>> = OnceLock::new();
 
-fn spawn_defaults_lock() -> &'static Mutex<SpawnDefaults> {
-    SPAWN_DEFAULTS.get_or_init(|| Mutex::new(SpawnDefaults::default()))
+/// Serialises writers so two concurrent `with_mut` calls can't lose updates.
+///
+/// Without this, two writers would each `load`-`clone` the same original,
+/// mutate their private copy, and the second `store` would overwrite the
+/// first.  Readers (`get`) NEVER touch this lock -- the per-spawn read path
+/// stays lock-free.  The write path is rare (only `erlang:system_flag/2`),
+/// so a `Mutex` here is the right shape.
+static SPAWN_DEFAULTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn spawn_defaults_store() -> &'static ArcSwap<SpawnDefaults> {
+    SPAWN_DEFAULTS.get_or_init(|| ArcSwap::from_pointee(SpawnDefaults::default()))
+}
+
+// Per-thread cache of the published `SpawnDefaults` `Arc`.
+//
+// Each read of `SpawnDefaults::get` revalidates the cache with a single
+// `Relaxed` atomic pointer compare against the published `ArcSwap`; on a
+// match (the overwhelming common case -- writers are `system_flag`, rare)
+// the cached snapshot is cloned out with no refcount inc/dec and no lock.
+// On a mismatch (a writer published a new `Arc` since this thread's last
+// read) one `load_full` refreshes the cache.  This is the arc-swap-
+// recommended read-heavy pattern (its docs measure 10-25x over `load`),
+// and it is also multi-scheduler-correct by construction: each scheduler
+// thread carries its own cache, so a `get` on one thread never blocks or
+// serialises against a `get` on another.  Visibility lag is one slot at
+// most -- a `system_flag` write is picked up by a scheduler on its next
+// `get`, matching OTP's "affects subsequently spawned processes" semantics.
+// (A regular `//` block because the `thread_local!` macro does not propagate
+// doc comments.)
+thread_local! {
+    static SPAWN_DEFAULTS_CACHE:
+        std::cell::RefCell<arc_swap::cache::Cache<&'static ArcSwap<SpawnDefaults>, Arc<SpawnDefaults>>> =
+        std::cell::RefCell::new(arc_swap::cache::Cache::new(spawn_defaults_store()));
 }
 
 impl SpawnDefaults {
     /// Read a snapshot of the current spawn defaults.
+    ///
+    /// LOCK-FREE and (in the common case) NEARLY ATOMIC-COST: the per-thread
+    /// [`Cache`] revalidates with one `Relaxed` pointer compare against the
+    /// published `ArcSwap`, then clones out the small `SpawnDefaults`.  No
+    /// `Mutex`, no refcount inc/dec on the hot path.  The returned value is
+    /// a CONSISTENT snapshot -- never a torn read across fields -- because
+    /// the whole struct is immutable behind the published `Arc`.  Call sites
+    /// are unchanged from the prior `Mutex`-backed form (returns an owned
+    /// `SpawnDefaults`), so the win is confined to this definition site.
     pub fn get() -> SpawnDefaults {
-        spawn_defaults_lock()
-            .lock()
-            .expect("SPAWN_DEFAULTS lock poisoned")
-            .clone()
+        SPAWN_DEFAULTS_CACHE.with(|cache| {
+            let mut guard = cache.borrow_mut();
+            let arc = guard.load();
+            SpawnDefaults::clone(&**arc)
+        })
     }
 
-    /// Mutate the spawn defaults under the global lock.
+    /// Mutate the spawn defaults under the write-side lock and publish the
+    /// result.
     ///
-    /// The closure receives `&mut SpawnDefaults` and returns a value of type
-    /// `T`.  Typical usage: swap one field and return its old value.
+    /// Takes [`SPAWN_DEFAULTS_WRITE_LOCK`] (serialising writers), loads +
+    /// clones the current snapshot, hands `&mut` to the closure, then
+    /// publishes the mutated copy via a single `Release` store of a fresh
+    /// `Arc<SpawnDefaults>`.  Subsequent `get` calls observe the new values
+    /// in full (each thread's [`Cache`] revalidates against the new pointer
+    /// on its next read).  Typical usage: swap one field and return its old
+    /// value.
     pub fn with_mut<T, F: FnOnce(&mut SpawnDefaults) -> T>(f: F) -> T {
-        let mut guard = spawn_defaults_lock()
+        let _write_guard = SPAWN_DEFAULTS_WRITE_LOCK
             .lock()
-            .expect("SPAWN_DEFAULTS lock poisoned");
-        f(&mut guard)
+            .expect("SPAWN_DEFAULTS_WRITE_LOCK poisoned");
+        // Writers are rare; `load_full()` is fine here (the owned Arc gives a
+        // stable handle to clone from while we mutate a private copy).
+        let mut snapshot = spawn_defaults_store().load_full().as_ref().clone();
+        let ret = f(&mut snapshot);
+        spawn_defaults_store().store(Arc::new(snapshot));
+        ret
     }
 }
 
