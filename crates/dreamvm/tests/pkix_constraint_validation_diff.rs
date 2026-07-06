@@ -40,7 +40,7 @@
 //! it the test prints a skip line and exits clean.
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
@@ -154,13 +154,6 @@ impl AtomLowerer for TableLowerer<'_> {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-}
-
-fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
 }
 
 fn mise_otp_root() -> Option<PathBuf> {
@@ -305,8 +298,6 @@ fn run_case(
 /// DREAM as on OTP 29.0.1 for every X.509 extension-constraint case.
 #[test]
 fn pkix_path_validation_constraints_match_otp() {
-    let _guard = test_guard();
-
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;
