@@ -548,100 +548,6 @@ async fn spawn_target(c2: &DaemonClient, tag: &'static str) -> Term {
     target
 }
 
-/// The pid of n1's coordinator (`delx_coord`), fetched over RPC. The
-/// coordinator is the trap_exit linker the `link_die` step arms; its pid is the
-/// one that must appear in the n2 target's `links` list once the DOP_LINK
-/// propagates.
-async fn n1_coord_pid(c1: &DaemonClient) -> Term {
-    let pid = rpc_call_mod(
-        c1,
-        "erlang",
-        "whereis",
-        vec![Term::Atom(Atom::from_utf8(b"delx_coord").unwrap())],
-        "erlang:whereis/1 (delx_coord)",
-    )
-    .await
-    .expect("whereis(delx_coord) on n1");
-    assert!(
-        matches!(pid, Term::Pid(_)),
-        "n1 delx_coord must be a registered pid, got {pid:?}"
-    );
-    pid
-}
-
-/// Readiness poll that confirms n1's outbound `DOP_LINK` has propagated to n2:
-/// the target process on n2 must list n1's coordinator pid in its `links`.
-///
-/// This replaces a fixed inter-step sleep with a real readiness signal. The
-/// race it closes: `link/1` returns to n1 after recording the link locally and
-/// queueing `DOP_LINK` on the n1->n2 dist channel; the kill that follows
-/// arrives at n2 over a SEPARATE connection (the prober->n2 RPC channel), so
-/// nothing orders the kill after the DOP_LINK. If the kill lands first, the
-/// target dies with no record of n1's link, no DOP_EXIT is sent back, and n1's
-/// `collect_exit` times out (`none`). OTP's eager dist-flush after every
-/// link-BIF shrinks the window to microseconds on loopback; DREAM's flush is
-/// documented-as-asynchronous, so the window is wide enough to flake under
-/// parallel load. Polling n2's view of the link before issuing the kill is the
-/// deterministic fix.
-///
-/// Returns `true` if the link propagated within `timeout`, else `false`.
-async fn await_link_propagated(
-    c2: &DaemonClient,
-    target: &Term,
-    n1_coord: &Term,
-    timeout: Duration,
-) -> bool {
-    let links_arg: Vec<Term> = vec![
-        target.clone(),
-        Term::Atom(Atom::from_utf8(b"links").unwrap()),
-    ];
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(reply) = rpc_call_mod(
-            c2,
-            "erlang",
-            "process_info",
-            links_arg.clone(),
-            "erlang:process_info/2 (links readiness)",
-        )
-        .await
-        {
-            // Reply shape: `{links, [Pids...]}`. A `nil` (process gone) or an
-            // atom error means the target already died; treat as not-yet (the
-            // caller will see it on the next poll or timeout).
-            if let Term::Tuple(elements) = &reply
-                && elements.len() == 2
-                && atom_str(&elements[0]).as_deref() == Some("links")
-                && term_list_contains(&elements[1], n1_coord)
-            {
-                return true;
-            }
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-}
-
-/// Walk a list term and report whether `needle` is one of its elements. Used
-/// by [`await_link_propagated`] to scan the `links` list. Handles both
-/// `Term::List` (the canonical proper-list shape) and `Term::Nil` (empty).
-fn term_list_contains(list: &Term, needle: &Term) -> bool {
-    match list {
-        Term::Nil => false,
-        Term::List { elements, tail } => {
-            if elements.iter().any(|e| e == needle) {
-                return true;
-            }
-            // Recurse into the tail for improper-list robustness; a proper
-            // list's tail is `Term::Nil` and returns false immediately.
-            term_list_contains(tail, needle)
-        }
-        _ => false,
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Probe 1 (the live gate): outbound exit/2 + nodedown link-exit teardown.
 // ---------------------------------------------------------------------------
@@ -836,11 +742,6 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
     } = cluster;
 
     rt.block_on(async {
-        // n1's coordinator pid: the trap_exit linker the link_die step arms.
-        // Cached once; both the link-propagation readiness poll and the
-        // unlink-step poll use it.
-        let n1_coord = n1_coord_pid(c1).await;
-
         // ---- link_die: n1 links, n2 target exits abnormally --------------
         rpc_call(c1, "clear", vec![], "drv:clear/0 (link_die)")
             .await
@@ -849,17 +750,17 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
         rpc_call(c1, "link_remote", vec![target.clone()], "drv:link_remote/1")
             .await
             .expect("link_remote on n1");
-        // Wait for the outbound DOP_LINK to land on n2 before issuing the
-        // kill: the kill arrives over a SEPARATE dist connection (the
-        // prober->n2 RPC channel) and nothing orders it after the DOP_LINK,
-        // so without this readiness poll the kill can race ahead of the
-        // link, the target dies unlinked, and n1's collect_exit sees `none`.
-        // See `await_link_propagated` for the full root-cause writeup.
-        assert!(
-            await_link_propagated(c2, &target, &n1_coord, Duration::from_secs(10)).await,
-            "link_die: DOP_LINK never reached n2 (target's links never listed \
-             n1's coordinator). Cannot proceed with the kill."
-        );
+        // The daemon's post-batch dist flush now drains `pending_dist_links`
+        // BEFORE `pending_dist_sends`, so the outbound DOP_LINK is on the
+        // n1->n2 wire before the RPC reply to this `link_remote` call. The
+        // kill below arrives at n2 over a separate connection (the
+        // prober->n2 RPC channel) and can only be issued once this call
+        // returns (i.e. after the reply, which is behind the DOP_LINK); the
+        // DOP_LINK therefore lands first, the target records n1's link, and
+        // its death sends the reverse DOP_EXIT back. No readiness poll
+        // needed; see the runtime fix in `daemon_cmd.rs` (flush_pending_dist_
+        // links ahead of flush_pending_dist_sends) + OTP `erts_dsig_send_link`
+        // (dist.c:1453, called in-BIF from link_opt at bif.c:371).
         rpc_call(c2, "kill_target", vec![target.clone()], "drv:kill_target/1")
             .await
             .expect("kill_target on n2");
@@ -892,15 +793,9 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
         )
         .await
         .expect("link_remote on n1");
-        // Same DOP_LINK propagation poll as the link_die step (same race;
-        // the unlink path needs the link established on n2 first or the
-        // DOP_UNLINK_ID handshake has nothing to retract and the "severed
-        // before death" assertion can spuriously pass).
-        assert!(
-            await_link_propagated(c2, &target, &n1_coord, Duration::from_secs(10)).await,
-            "unlink: DOP_LINK never reached n2 (target's links never listed \
-             n1's coordinator). Cannot verify the unlink severance."
-        );
+        // Same eager-DOP_LINK ordering as the link_die step: the link is on
+        // the n1->n2 wire before this call's reply, so the unlink-id
+        // handshake has a real link to retract.
         rpc_call(
             c1,
             "unlink_remote",
@@ -911,7 +806,7 @@ fn dist_remote_link_exit_propagation_matching_c_beam() {
         .expect("unlink_remote on n1");
         // Give the DOP_UNLINK_ID/ACK handshake time to drain before the
         // target dies. (TODO: replace this fixed sleep with a readiness poll
-        // on the un-link propagation, mirroring `await_link_propagated`.)
+        // on the un-link propagation.)
         tokio::time::sleep(Duration::from_millis(500)).await;
         rpc_call(
             c2,
