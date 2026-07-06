@@ -16,11 +16,55 @@ leg against the prologue.
 
 ## Status
 
-Research candidate. This covers the per-slot cost of constructing
-`ProcessBifCtx`, before the interpreter executes the first instruction in the
-slot.
+The wakeups + signal_wakeups leg LANDED (per-scheduler scratch reuse;
+see "Result" below). The remaining legs (spawn_requests / loaded_modules
+/ deleted_modules scratch, cached immutable handles, generation-stamped
+module / init-arg snapshots, lazy rare-subsystem context) are still
+research candidates.
 
-## Current shape
+This doc covers the per-slot cost of constructing `ProcessBifCtx`,
+before the interpreter executes the first instruction in the slot.
+
+## Result (wakeups + signal_wakeups reuse, landed)
+
+Moved the `wakeups` and `signal_wakeups` output queues into per-
+scheduler scratch (`Scheduler::wakeups_scratch` /
+`signal_wakeups_scratch`). Each slot seeds them into `ProcessBifCtx` via
+`mem::take` (the field type stays `Vec<Pid>`, unchanged); the
+post-dispatch wakeup loops drain them with `.drain(..)` (order-identical
+to the prior `for x in vec` consume) and hand the empty, capacity-
+preserved buffer back to the scratch field. Mirrors the
+`ProcessTable::pending_wakeups` restore pattern; the only difference is
+where the persistent capacity parks between slots (a `Scheduler` field
+here, since `ProcessBifCtx` owns the Vec for the slot and has no field
+to hand back to).
+
+Attribution is via an LD_PRELOAD malloc counter
+(`~/dreamvm-test-perf/scripts/sched-wakeup-malloc-slope.sh`): the
+per-round-trip malloc slope is deterministic and host-noise-immune,
+which matters because a wall-clock A/B of a ~2-malloc/round-trip delta
+is noise-bound on a busy host (needs quiet-host A/B). Measured on the
+`pingpong` and `gs_pingpong` rigs:
+
+- pingpong: 17.0 -> 15.0 mallocs / round-trip (exactly -2.0; two slots
+  per round-trip, each previously allocating a fresh wakeups Vec on its
+  first push).
+- gs_pingpong: 120 -> 118 mallocs / round-trip (same -2 signal, buried
+  in a heavier-dispatch rig).
+
+Wall-clock: directional A/B was neutral-to-slightly-positive on a busy
+host (pingpong N=200000, fixed 1.596s +/- 0.074 vs base 1.643s +/- 0.097;
+sigma overlaps); needs a quiet-host run to resolve.
+
+Semantics are byte-identical (drain order, loop site, and empty-between-
+slots invariant are unchanged); N=1 unchanged; the scratch is per-
+scheduler so no cross-scheduler contamination. The change reuses the
+existing `ProcessBifCtx` Vec storage without adding fields to the ctx or
+restructuring its layout, so it is orthogonal to the v0.8 table +
+services split. The full `dreamvm-sched` suite (incl. the fairness /
+ordering / migration oracles) stays green.
+
+## Current shape (pre-landed)
 
 Every scheduler slot builds a fresh `ProcessBifCtx`
 (`crates/dreamvm-sched/src/run_loop/mod.rs:806`). That setup currently:

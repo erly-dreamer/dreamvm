@@ -429,14 +429,20 @@ section targets (still open).
 - **Inbox signal ops are O(n) scans** over the whole deque (`inbox.rs:446-552`);
   `signal_len`/`is_empty` run every slot. **S-M** -- cache a `signal_count`
   (mirror the existing message counter).
-- **Per-slot `ProcessBifCtx` wakeup Vecs are freshly allocated every slot**
-  (`run_loop/mod.rs` builds `proc_ctx` with `wakeups`/`signal_wakeups`
-  `Vec::new()` each slot, moved out at slot end). Under message/signal traffic
-  these push every slot, so each slot reallocates from zero -- the same churn the
-  persistent `pending_wakeups` fix removed, but here there is no persistent field
-  to hand back to; reuse needs a per-scheduler scratch threaded into the per-slot
-  ctx construction (the ctx borrows slot-local state, so this is a lifetime
-  refactor, not a papercut). **S-M.**
+- **Per-slot `ProcessBifCtx` wakeup Vecs** LANDED for `wakeups` /
+  `signal_wakeups`: a per-scheduler scratch (`Scheduler::wakeups_scratch`
+  / `signal_wakeups_scratch`) is seeded into each slot's `ProcessBifCtx`
+  via `mem::take` and handed back after the post-dispatch wakeup loops
+  drain it with `.drain(..)` (capacity reused, order byte-identical).
+  See `experiments/process-bif-context-setup.md` (Result). Measured via
+  malloc-count slope: pingpong 17.0 -> 15.0 / round-trip (exactly -2),
+  gs_pingpong 120 -> 118 (same -2 buried in noise); wall-clock needs a
+  quiet host. REMAINING legs in the same family still open: the
+  `spawn_requests` / `loaded_modules` / `deleted_modules` Vecs (cold;
+  only pushed on spawn / code load), the per-slot module-registry and
+  `init_args` lock reads + `Arc` clones (the generation-stamped-snapshot
+  / cached-handles / lazy-rare-context legs of the experiment doc), and
+  the `ArcSwap` trigger armed for the module snapshot. **S-M (remaining).**
 - **Cross-scheduler inbox is a single `Arc<Mutex<Vec>>` per destination**
   (`cross_sched.rs:787-797`) -- all-producers-to-one-lock funnel once +S scales.
   **M-L** -- lock-free MPSC. (Distinct from the migration-FIFO decoupled-delivery
