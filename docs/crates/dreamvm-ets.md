@@ -547,6 +547,53 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
   Needs quiet-host A/B (CPU governor is powersave; relative A/B is sound).
   OTP source: `erl_db.c::ets_new_2` `am_read_concurrency` /
   `am_write_concurrency` arms; `erl_db.c::ets_info_2` read-back.
+- **`read_concurrency` honoured for `ordered_set` too (wave-2).**
+  `{read_concurrency, true}` on an `ordered_set` table now selects a
+  `ShardedBTree` backend (a fixed array of 16 `RwLock<BTreeMap>` shards), the
+  direct analogue of the hash backend's `ShardedHash`. A keyed op routes to one
+  shard via `route_hash` and locks ONLY that shard, so concurrent keyed reads on
+  different keys take different locks. The wave-1 note that "a `BTreeMap` cannot
+  be soundly partitioned by key hash" held for a SINGLE shared map; wave-2
+  sidesteps it by giving each shard its OWN `BTreeMap` (so each shard's ordering
+  invariant spans only that shard) and merging across shards for the
+  ordered-iteration paths.
+
+  *Numeric-tie-safe routing.* `ordered_set` keys on ETS comparison (`==`), so
+  `1` and `1.0` are ONE key (OTP: `1 == 1.0` collapses; verified live on OTP
+  29.0.1). `Term::hash` is `=:=`-consistent (`Int(1)` and `Float(1.0)` hash
+  differently), so a naive hash route would split the tie across shards and
+  silently duplicate the key (size 2 where OTP reports 1). `route_hash`
+  canonicalises every number to its integer form before hashing (integer-valued
+  floats route with the equal `Int`/`BigInt`; `+0.0`/`-0.0` route with `Int(0)`;
+  huge integer-valued floats decompose to their exact `BigInt` via
+  `float_to_bigint`). The shard's `BTreeMap` keys on `OrderedKey`, so a hash
+  collision (distinct keys in one shard) stays correct.
+
+  *Ordered iteration across shards.* Hash-routing means a key's position in the
+  global order is independent of its shard, so ordered iteration (`first` /
+  `next` / `last` / `prev`, key-range `select`, `tab2list`, `slot`) consults
+  EVERY shard and merges in key order (`first` = min of each shard's first key;
+  `range_objects` / `tab2list` collect the in-range slice from every shard and
+  sort by `OrderedKey`). These are the rarer paths; keyed reads (the win) touch
+  one shard only.
+
+  *Bench signal.* `benches/ets_read_concurrency.rs` extends the wave-1 rig with
+  `oset/{1..32}r_{rwc,plain}` (keyed lookup) and `oset_range/{1..32}r_{rwc,plain}`
+  (bounded-range `select`, the mnesia shape). At 32 concurrent readers on a busy
+  powersave host, the keyed `rwc` curve runs ~1.34x the `plain` curve (matches
+  the wave-1 shape: sharding relieves the single-lock reader-count contention).
+  The range `rwc` curve runs ~0.84x `plain`: a range query spans every shard
+  under hash-routing, so it pays 16 lock acquires + a cross-shard merge the
+  single-lock `BTreeMap` does not. That is the deliberate tradeoff of
+  hash-routing's robustness (it spreads ANY key distribution; a range-routed
+  design would hot-shard on skewed keys the bench would not catch). Real mnesia
+  ordered_set workloads are keyed-heavy (index lookups), so the net is positive;
+  the flag is opt-in. Needs quiet-host A/B (CPU governor is powersave; the host
+  was busy with parallel agents during measurement, so absolute wall shifts
+  run-to-run; the within-run `rwc`-vs-`plain` ratio is the sound signal).
+  OTP source: `erl_db.c::ets_new_2` `am_read_concurrency` arm;
+  `erl_db_tree.c` (the tree backend whose read-concurrency variant makes reads
+  not block each other, the property `ShardedBTree` mirrors).
 - **`write_concurrency` real sharding (CATree)**: still inert. The flag is
   accepted, stored, and read back honestly via `ets:info/2` (#ep-1 chunk: 8
   unit tests, `{write_concurrency, auto}` normalised to `true`; non-boolean
