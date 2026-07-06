@@ -13,9 +13,17 @@
 //                               workload (`experiments/jit-recursion-deopt.md`).
 //        * `rec_mutual:ev/1` -- a 2-function MUTUAL (SCC) recursion, ev/od
 //                               (increment-2 native recursion, deep + non-tail).
-//   2. `tailchain` -- `jit_tailchain:run/1`, a GENERAL (non-self) tail-call
-//        chain (ping tail-calls pong tail-calls ping). Isolates the S3e general
-//        tail-call lever, distinct from the S3b SELF-tail loop.
+//   2. `tailchain` -- `jit_tailchain:run/1`, a 2-function TAIL CYCLE (`ping`
+//        tail-calls `pong`, `pong` tail-calls `ping`). This is the mutual-tail-
+//        recursion workload (the `tailchain` perf-parity ledger row). The
+//        `ping`/`pong` pair batch-compiles as a recursion SCC whose
+//        inter-member edges are `CallOnly` (the tail-call-cycle increment);
+//        before that increment it ran entirely in the interpreter. `run/1`
+//        itself tail-calls into `ping` (it stays interpreter-only -- its tail
+//        target's tree is cyclic -- but the interpreter's `op_call_only` routes
+//        `ping` into the JIT hook, so the cycle runs native). Activation is
+//        pinned by `tests/jit_tailchain_activation.rs`. Distinct from the S3b
+//        SELF-tail loop.
 //   3. `callext` -- `jit_callext_a:run/2`, a self-tail loop whose body makes one
 //        CROSS-MODULE `call_ext` into `jit_callext_b:add/2` per iteration.
 //        Isolates the S7 cross-module CallExt DEOPT path: a recursion-mode body

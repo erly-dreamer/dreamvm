@@ -172,11 +172,15 @@ call (slot-boundary-only GC, no new stack maps). Correctness: 6 interp-vs-JIT
 equivalence tests under `unsafe-jit` (`tests/equivalence.rs`) -- tail-to-leaf,
 the `f->g->h` tail chain, tail-call-with-base-case-return, heap-term-survives-
 the-chain (GC-root liveness), self-tail-loop-plus-general-tail-call, and
-mutual-tail-recursion-stays-on-deopt-but-matches (the negative pin). What STAYS
-on deopt (enumerated): `CallExt`/`CallExtOnly` (cross-module); mutual/cyclic tail
-recursion; a tail target whose tree reaches a non-tail recursion SCC, an
-unsupported/impure op, or a self-tail loop; ackermann (its `call_last` tail
-self-call mixes with non-tail self-recursion, which recursion mode rejects). Perf
+mutual-tail-recursion-stays-on-deopt-but-matches (the negative pin). **UPDATE
+(2026-07-06): the tail-call-CYCLE case (`p` tail-calls `q`, `q` tail-calls `p`)
+NO LONGER stays on deopt -- it now batch-compiles as a recursion SCC; see the
+"Tail-call cycles" section below.** What STAYS on deopt (enumerated):
+`CallExt`/`CallExtOnly` (cross-module); a tail target whose tree reaches a
+non-tail recursion SCC, an unsupported/impure op, or a self-tail loop; a
+tail-cycle member whose body makes a cross-module call (recursion mode +
+`CallExt` cannot coexist); ackermann (its `call_last` tail self-call mixes with
+non-tail self-recursion, which recursion mode rejects). Perf
 was NOT measured in this lane (deferred to a quiet single-lane pass).
 
 **`unsafe-jit` is now IN CI (2026-07-01, ADR 0009 s5).** The `.github/workflows/
@@ -184,7 +188,6 @@ ci.yml` `unsafe-jit` job runs clippy + the interp-vs-JIT equivalence suite under
 `--features unsafe-jit`. The layer edge from S7 wiring (`dreamvm` L7 -> this crate L8)
 was fixed: the `register_leaf_jit_factory` call moved from `Vm::new` to the
 `dreamvm-cli` composition root (`dreamvm` no longer depends on this crate).
-
 **HONEST both-modes measurement (`perf-throughput.sh`, safe vs unsafe-jit,
 `docs/perf/status.md`): the JIT is a NET LOSS on the classic microbenches** -- fib
 ~47% SLOWER, sieve ~1.7x, neutral elsewhere. Not a contradiction of the region win:
@@ -219,26 +222,25 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   are native. `docs/perf/experiments/jit-recursion-deopt.md`. Residual
   increments: `young_alloc_pressure` at the backedge; loop-carried Y (a proven
   non-case for tail loops).
-- **Mid-run preemption -- PROVEN yield-safe + byte-equivalent (#155).** Both
-  unbounded JIT shapes have a yield-safe suspension point that yields at the
+- **Mid-run preemption -- PROVEN yield-safe + byte-equivalent (#155).** Every
+  unbounded JIT shape has a yield-safe suspension point that yields at the
   reduction budget and resumes to the interpreter's exact result: the S3b
   self-tail-loop backedge (`fcalls<=0 -> JITFRAME_YIELD`, loop state live in the
-  process X bank, Y empty = GC-safe) and the Shape-1/SCC recursion burst
+  process X bank, Y empty = GC-safe), the Shape-1/SCC non-tail recursion burst
   (budget-clamped native calls unwind to the interpreter, which reconstructs +
-  resumes). The one long-running shape that is NOT natively preemptible -- a
-  mutual/cyclic TAIL loop (`p` tail-calls `q`, `q` tail-calls `p`) -- is REJECTED
-  by the acyclicity guard and runs in the interpreter, which preempts it normally;
-  so no JIT'd region can monopolise a scheduler slot. Coverage: a self-tail loop
-  driven through BOTH the interpreter `Dispatcher` and `execute_jit` yields ~90x
-  on a small budget and resumes identically, agreeing on total reductions to
-  within one-per-yield (`tests/equivalence.rs`
+  resumes), AND the tail-call-cycle burst (the same SCC burst machinery, with a
+  frame-less tail-call spill -- `len = 0` at a `CallOnly` -- and a
+  `resume_ip = callonly_ip` so the interpreter re-executes the tail call; see
+  the "Tail-call cycles" section below). The burst clamp bounds native
+  machine-stack depth on all recursion shapes (each native call charges >= 1, so
+  depth <= burst), so no JIT'd region can monopolise a scheduler slot. Coverage:
+  a self-tail loop driven through BOTH the interpreter `Dispatcher` and
+  `execute_jit` yields ~90x on a small budget and resumes identically, agreeing
+  on total reductions to within one-per-yield (`tests/equivalence.rs`
   `self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp`); and the
   same loop yields across many slots through the LIVE preemptible scheduler seam
-  (`tests/recursion_fairness.rs`, alongside the recursion-unwind fairness cases).
-  Deferred: NATIVE compilation of the mutual/cyclic tail loop (the "Still
-  deferred: tail-call cycles" note below -- it needs the recursion-mode
-  reduction-yield machinery, with a resume-target continuation, extended to tail
-  loops; the current reject-to-interpreter is correct and non-monopolising).
+  (`tests/recursion_fairness.rs`, alongside the recursion-unwind fairness
+  cases).
 - **JIT inline policy -- LANDED (2026-07-02).** The `>=2x -> native-call` rule
   was runtime-suboptimal (inline beats native ~10%); the corrected policy
   (inline-when-it-fits via a pure pre-scan, native ONLY as the over-budget
@@ -251,9 +253,11 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   hot-swap-correct). **MIXED heads (#110) LANDED (2026-07-04):** a head that MIXES
   a local same-module `Call`/`CallOnly` (inline / native call / native tail call)
   WITH a cross-module `CallExt`/`CallExtOnly` (epoch-guarded) now native-lowers
-  both legs over the shared frame (see the mixed-head note below). Still deferred:
-  tail-call cycles (mutual tail recursion needs the recursion-mode reduction-yield
-  machinery extended to tail loops).
+  both legs over the shared frame (see the mixed-head note below). **Tail-call
+  cycles (mutual/cyclic TAIL recursion) -- LANDED (2026-07-06):** a 2+ function
+  TAIL cycle (`p` tail-calls `q`, `q` tail-calls `p`) now batch-compiles as a
+  recursion SCC whose inter-member edges are `CallOnly`; see the tail-cycle note
+  below.
 
 ### Cross-module `CallExt`/`CallExtOnly` -- NATIVE LOWERING LANDED (P1/P2, hot-swap-correct via the epoch guard)
 
@@ -361,6 +365,73 @@ the interpreter running an equivalent same-module program (the harness has no
 `module_table`, so the cross-module caller is not directly interp-runnable; the
 same-module equivalent is the oracle). The real-`.beam` hot-swap oracle remains
 `crates/dreamvm/tests/jit_callext_reload.rs`.
+
+### Tail-call cycles (mutual / cyclic TAIL recursion) -- NATIVE LOWERING LANDED (2026-07-06)
+
+A multi-function TAIL cycle -- `p` tail-calls `q`, `q` tail-calls `p` (the
+universal OTP tail-call idiom; the `tailchain` row in the perf-parity ledger is
+the single biggest measured JIT lever, ~37-58x off C BEAM before this) -- now
+batch-compiles as a recursion SCC whose inter-member edges are `CallOnly`,
+instead of deopting the whole caller to the interpreter. The increment reuses
+the WHOLE Shape-1 / mutual-recursion substrate (batch-compile `compile_scc`,
+the burst clamp, `JITFRAME_UNWIND` + `shim_spill_frame`, the interp
+`reconstruct_unwind_and_resume`) UNCHANGED -- the only new machinery is the
+admission scan + one emit arm. See
+`docs/perf/experiments/jit-tailcall-cycles.md`.
+
+What lands, per component (all `dreamvm-jit-cranelift`):
+
+- **Admission (`recursion_scc`).** The SCC BFS now walks BOTH non-tail `Call`
+  AND tail `CallOnly` edges. Two cycle shapes admit: a NON-TAIL cycle (any `Call`
+  edge back to the head -- self or mutual non-tail recursion, increments 1/2) or
+  a MULTI-FUNCTION TAIL cycle (a `CallOnly` edge back to the head from a
+  DIFFERENT member). A pure SELF-tail loop (the head tail-calling ITSELF,
+  `|S|==1`) is NOT admitted -- it stays on the S3b native-loop backedge path in
+  `compile_one` (the tightest lowering). `recursion_admit` admits a member
+  `CallOnly` (rejecting one to a non-member, or one with a non-empty live Y
+  frame -- a defensive fence, since valid BEAM tail calls always clean their
+  frame).
+- **Codegen (`emit_instrs` `CallOnly` arm, recursion mode).** A member
+  `CallOnly` lowers as a budget-checked native tail call: load `frame.fcalls`,
+  branch on `<= 0` to a frame-less unwind (`resume_ip = callonly_ip`, spill
+  `len = 0` -- a tail call has an empty live Y frame), else native-call the
+  member over the shared frame and RETURN its status directly. A tail call has
+  no continuation, so OK (the callee wrote the tail result to X0, which IS this
+  function's result) and a non-OK UNWIND both propagate straight up. The caller
+  has no Y frame and no continuation to record, so a callee unwind is FORWARDED
+  without spilling -- only the innermost budget-spent site produces a spill
+  record. The shared per-block CFG-exact reduction charge (already ON for
+  recursion) bills each member's body exactly, so JIT reductions == interpreter
+  reductions.
+- **Stack + scheduler fairness.** The burst clamp (`recursive` ->
+  `min(fcalls, JIT_RECURSION_BURST)` in `try_call`) bounds the native
+  machine-stack depth (each native tail call charges >= 1, so depth <= burst).
+  On burst exhaustion the JIT returns `LeafJitOutcome::Unwound { frames: [{
+  resume_ip: callonly_ip, y_frame: [] }] }`; the interpreter's
+  `op_call_only` -> `reconstruct_unwind_and_resume(TailCall)` arm already handles
+  it: no entry frame (tail semantics), `ip = callonly_ip`, then yield (real
+  budget spent) or continue (real budget remains -> the next `op_call_only`
+  re-enters native with a fresh burst). No interpreter-side change was needed.
+- **Set-wide demotion.** A tail-cycle SCC carries its `scc_group` like any
+  mutual-recursion SCC, so a non-budget unwind (spec-miss / raise) counts toward
+  the deopt backstop keyed on the entry and demotes the whole set together (a
+  compiled member can never native-call a demoted member's freed code).
+
+Correctness is pinned by four constructed-IR interp-differential tests in
+`tests/equivalence.rs` under `--features unsafe-jit`: the flipped 2-function
+mutual tail cycle (`mutual_tail_recursion_compiles_and_matches_interpreter`,
+shallow + deep + entry-via-the-other-member), a 3-function cycle
+(`three_function_tail_cycle_compiles_and_matches_interpreter`), a heap term
+surviving the cycle incl. burst unwinds (`heap_term_survives_tail_cycle`, the GC
+root), and the successor negative pin
+(`tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches`, a cycle
+member with a `CallExt` rejects the whole SCC). The activation proof for the
+real-`.beam` bench workload is
+`crates/dreamvm/tests/jit_tailchain_activation.rs` (asserts
+`recursive_scc_lowerings()` increased driving `jit_tailchain:run/1`). The
+existing `bench_tailchain` leg + the `scripts/perf-throughput.sh` `tailchain`
+row are the end-to-end signals (both ran entirely in the interpreter before
+this; they now measure the native cycle, needs a quiet-host A/B).
 
 The original blocking investigation is preserved below for the reasoning trail.
 
@@ -789,10 +860,11 @@ keystone.** The detailed per-step ledger + the live A/B verdict live in
    per-iteration `iter_cost`. See the "JIT reduction accounting -- EXACT" section
    above.
 5. **Inter-function calls (`Call`/`CallOnly`/`CallExt`/`CallExtOnly`) -- S3,
-   THE KEYSTONE. Same-module `Call` (S3a inline / S3d native) and same-module
-   `CallOnly` (S3e native tail call) now stay in JIT; recursion (self + mutual)
-   is native. REMAINING: cross-module `CallExt`/`CallExtOnly`, and tail-call
-   cycles (mutual tail recursion).** The structural cliff. The live-path A/B
+   THE KEYSTONE. Same-module `Call` (S3a inline / S3d native), same-module
+   `CallOnly` (S3e native tail call), cross-module `CallExt`/`CallExtOnly`
+   (epoch-guarded native), recursion (self + mutual, non-tail), and tail-call
+   cycles (mutual/cyclic TAIL recursion) ALL stay in JIT natively.** The
+   structural cliff. The live-path A/B
    (step 6) proved that JIT'ing leaves one-call-at-a-time through the
    re-entrant seam is a NET LOSS (~2.4x slower; per-call re-entry overhead
    is the ceiling). The win requires compiling a hot function AND its leaf
