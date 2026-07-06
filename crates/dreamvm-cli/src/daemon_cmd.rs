@@ -8309,7 +8309,9 @@ async fn run_until_signal(
         //     `noconnection` link/monitor teardown + `{nodedown, Node}` that
         //     OTP's `net_kernel:disconnect/1` delivers (a bare socket close
         //     would leak them), and is a no-op for unknown nodes.
-        for peer_name in dreamvm_bif_erlang::drain_disconnect_requests() {
+        for peer_name in
+            dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&scheduler.vm_registries())
+        {
             tracing::debug!(peer_name, "daemon: processing BIF disconnect_node request");
             node.disconnect_and_fanout(&peer_name, &dist_inbox).await;
         }
@@ -8825,7 +8827,9 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     // BIF-initiated disconnects (erlang:disconnect_node/1): fire the local
     // `noconnection` link/monitor teardown + `{nodedown, Node}` OTP delivers,
     // not a bare socket close.
-    for peer_name in dreamvm_bif_erlang::drain_disconnect_requests() {
+    for peer_name in
+        dreamvm_bif_erlang::lifecycle::drain_disconnect_requests_on(&scheduler.vm_registries())
+    {
         node.disconnect_and_fanout(&peer_name, &dist_inbox).await;
     }
 

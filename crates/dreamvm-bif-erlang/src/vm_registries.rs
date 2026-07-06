@@ -152,6 +152,13 @@ pub struct VmRegistries {
     /// `static QUEUE: OnceLock<Mutex<Vec<NodeFlagChange>>>` in `node_flag_queue`.
     pub(crate) node_flag_queue: std::sync::Mutex<Vec<crate::lifecycle::NodeFlagChange>>,
 
+    /// Pending disconnect requests queued by `erlang:disconnect_node/1` for the
+    /// daemon's event loop to drain (via
+    /// [`crate::lifecycle::drain_disconnect_requests_on`] off-slot, or
+    /// `drain_disconnect_requests` on-slot). Replaces `lifecycle.rs`'s
+    /// `static QUEUE: OnceLock<Mutex<Vec<String>>>` in `disconnect_queue`.
+    pub(crate) disconnect_queue: std::sync::Mutex<Vec<String>>,
+
     // -----------------------------------------------------------------------
     // Scheduler wall-time accumulators (task #120)
     // -----------------------------------------------------------------------
@@ -503,6 +510,7 @@ impl VmRegistries {
             node_pool: RwLock::new(crate::lifecycle::NodePoolView::default()),
             node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
             node_flag_queue: std::sync::Mutex::new(Vec::new()),
+            disconnect_queue: std::sync::Mutex::new(Vec::new()),
             wall_time_enabled: AtomicBool::new(false),
             active_us: AtomicU64::new(0),
             total_us: AtomicU64::new(0),

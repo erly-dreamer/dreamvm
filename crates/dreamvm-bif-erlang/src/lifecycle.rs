@@ -1012,30 +1012,24 @@ pub fn node_creation_value() -> u32 {
 // erlang:disconnect_node/1
 // ---------------------------------------------------------------------------
 
-/// Pending disconnect requests queued by `bif_disconnect_node`.
-///
-/// The BIF layer (layer 6) cannot reach the connection pool at layer 9
-/// synchronously. Instead, `bif_disconnect_node` pushes the target node name
-/// here; the daemon's event loop drains this queue each iteration and calls
-/// `DreamNode::disconnect` for each entry.
-///
-/// Seeded with a live queue by [`seed_disconnect_queue`] when the daemon
-/// starts distribution. Until then, pushes accumulate but have no effect
-/// (the queue is only drained by the daemon, which is not running yet).
-///
-/// The `OnceLock` wrapper ensures the `Mutex<Vec>` is allocated once and
-/// lives for the process lifetime, matching the cookie-store pattern.
-fn disconnect_queue() -> &'static Mutex<Vec<String>> {
-    static QUEUE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
-}
+// Pending disconnect requests queued by `bif_disconnect_node`.
+//
+// The BIF layer (layer 6) cannot reach the connection pool at layer 9
+// synchronously. Instead, `bif_disconnect_node` pushes the target node name
+// into the per-VM [`VmRegistries::disconnect_queue`]; the daemon's event loop
+// drains it each iteration and calls `DreamNode::disconnect` for each entry.
+//
+// Pushes accumulate but have no effect until the daemon starts draining (the
+// daemon is the only drainer, and it is not running until distribution starts).
+// The `is_alive_override` gate in [`push_disconnect_request`] mirrors OTP's
+// `net_kernel`-registered precondition.
 
 /// Push a disconnect request from the BIF layer.
 ///
 /// Used by [`bif_disconnect_node`] to queue a disconnect to be processed
 /// by the daemon on its next event-loop iteration. Returns `true` if the
 /// push succeeded (i.e. distribution is running and the queue is live),
-/// `false` otherwise.
+/// `false` otherwise. Routes through [`current_or_fallback`].
 fn push_disconnect_request(node_name: &str) -> bool {
     // Distribution is "running" when IS_ALIVE_OVERRIDE is set: the daemon
     // has set it just before starting the dist handshake loop. This is the
@@ -1043,7 +1037,8 @@ fn push_disconnect_request(node_name: &str) -> bool {
     if !is_alive_override() {
         return false;
     }
-    if let Ok(mut q) = disconnect_queue().lock() {
+    let vm = current_or_fallback();
+    if let Ok(mut q) = vm.disconnect_queue.lock() {
         q.push(node_name.to_owned());
         true
     } else {
@@ -1054,11 +1049,22 @@ fn push_disconnect_request(node_name: &str) -> bool {
 /// Drain all pending disconnect requests from the queue.
 ///
 /// Called by the daemon's event loop to process disconnect requests
-/// that BIF calls have queued since the last iteration.
+/// that BIF calls have queued since the last iteration. Routes through
+/// [`current_or_fallback`]; the daemon (off-slot) uses
+/// [`drain_disconnect_requests_on`] with the scheduler's explicit Arc.
 ///
 /// Returns the drained list of node names to disconnect.
 pub fn drain_disconnect_requests() -> Vec<String> {
-    if let Ok(mut q) = disconnect_queue().lock() {
+    drain_disconnect_requests_on(&current_or_fallback())
+}
+
+/// Per-VM variant for the daemon's off-slot drain. See
+/// [`update_node_pool_on`] for why the daemon passes the scheduler's explicit
+/// `Arc<VmRegistries>` rather than going through `current_or_fallback`.
+pub fn drain_disconnect_requests_on(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+) -> Vec<String> {
+    if let Ok(mut q) = vm.disconnect_queue.lock() {
         std::mem::take(&mut *q)
     } else {
         Vec::new()
