@@ -450,6 +450,34 @@ pub struct Scheduler {
     /// NOT a wall clock, just a slot tick, so the cooldown is deterministic.
     slot_clock: u64,
 
+    /// Per-scheduler scratch backing the slot-local `ProcessBifCtx.wakeups`
+    /// Vec (the in-slot BIF-output queue of message wakeups). Seeded into each
+    /// slot's `ProcessBifCtx` via `mem::take`, drained (not dropped) at slot
+    /// end, and handed back here so the capacity is reused across slots
+    /// instead of reallocating from zero each slot. Mirrors the
+    /// `ProcessTable::pending_wakeups` restore pattern (`drain_table_signal_wakeups`);
+    /// the two differ only in where the persistent capacity lives (there a
+    /// `ProcessTable` field, here on `Scheduler` because `ProcessBifCtx` owns
+    /// the Vec for the slot and has no field to hand back to).
+    ///
+    /// The Vec is empty between slots: the in-slot producers (`ctx.wakeups.push`)
+    /// fill it, the post-dispatch wakeup loop drains it via `.drain(..)`
+    /// (order-identical to the prior `for x in vec` consume). So no stale pids
+    /// survive across slots. A plain `Vec` (single-owner: `ProcessBifCtx` borrows
+    /// it for the slot under this scheduler's `&mut self`); no cross-scheduler
+    /// sharing. N=1 byte-identical (the only behavioural change is the alloc
+    /// pattern). See `docs/perf/experiments/process-bif-context-setup.md`.
+    wakeups_scratch: Vec<ErlPid>,
+
+    /// Per-scheduler scratch backing `ProcessBifCtx.signal_wakeups` (the
+    /// in-slot BIF-output queue of signal wakeups: Exit / Down / Monitor /
+    /// Link / Unlink). Same seed-take-drain-restore pattern as `wakeups_scratch`;
+    /// kept as a separate field rather than one shared buffer so the two
+    /// wakeup classes never cross-contaminate (a pid drained into the message
+    /// buffer must not be mis-processed by the signal-wakeup loop, and vice
+    /// versa). Empty in slots with no signal traffic (e.g. plain pingpong).
+    signal_wakeups_scratch: Vec<ErlPid>,
+
     /// Whether this scheduler thread currently counts as *active* for
     /// `system_profile(_, [scheduler])` -- i.e. it has emitted an unmatched
     /// `active` edge and not yet its paired `inactive`.
@@ -786,6 +814,10 @@ impl Scheduler {
             // (ADR 0014) mints SchedulerId(2..=N) for the additional threads.
             id: SchedulerId::FIRST,
             slot_clock: 0,
+            // Empty until the first slot fills + drains them; thereafter each
+            // retains its capacity across slots (clear-don't-realloc).
+            wakeups_scratch: Vec::new(),
+            signal_wakeups_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
@@ -878,6 +910,12 @@ impl Scheduler {
             io: SchedulerIo::new(),
             id,
             slot_clock: 0,
+            // Each sibling owns its own scratch (never shared with the primary
+            // or other siblings): a pid pushed into a slot's ProcessBifCtx is
+            // homed on THIS scheduler, so draining it back here is correct and
+            // never crosses a sibling's table.
+            wakeups_scratch: Vec::new(),
+            signal_wakeups_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,

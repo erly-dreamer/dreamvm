@@ -1001,7 +1001,14 @@ impl Scheduler {
         // process table. The block scope ensures `proc_ctx` (and thus the
         // mutable borrow of `self.table`) is dropped before the subsequent
         // `self.table.exit_process(...)` calls below.
-        let (result, wakeups, signal_wakeups, loaded_modules, deleted_modules, slot_elapsed) = {
+        let (
+            result,
+            mut wakeups,
+            mut signal_wakeups,
+            loaded_modules,
+            deleted_modules,
+            slot_elapsed,
+        ) = {
             // Snapshot the init_args for this slot (Chunk 7 per-op-locking
             // discipline). The read lock is held only for the Arc::clone, then
             // dropped immediately. The slot's ProcessBifCtx holds the Arc
@@ -1022,8 +1029,13 @@ impl Scheduler {
                 process_bif_table: &self.env.bifs.process_bif_table,
                 atom_table: &self.env.atom_table,
                 spawn_requests: Vec::new(),
-                wakeups: Vec::new(),
-                signal_wakeups: Vec::new(),
+                // Seed from the per-scheduler scratch (mem::take leaves an empty
+                // Vec in its place) so the slot reuses the prior slot's capacity
+                // instead of reallocating from zero. The drained buffer is handed
+                // back at the post-dispatch wakeup loops below. Same reuse shape
+                // as `ProcessTable::take_pending_wakeups` / `restore_wakeups_buffer`.
+                wakeups: std::mem::take(&mut self.wakeups_scratch),
+                signal_wakeups: std::mem::take(&mut self.signal_wakeups_scratch),
                 lists_ho_bif_table: Some(&self.env.bifs.lists_ho_bif_table),
                 maps_ho_bif_table: Some(&self.env.bifs.maps_ho_bif_table),
                 ets_bif_table: Some(&self.env.bifs.ets_bif_table),
@@ -1685,7 +1697,14 @@ impl Scheduler {
         // ProcessTable::send does NOT change process status; the scheduler is the
         // sole authority on when a process transitions Waiting -> Runnable and
         // gets re-enqueued on the run queue.
-        for wake_pid in wakeups {
+        //
+        // `drain(..)` (not `into_iter`) so the Vec keeps its capacity; hand it back
+        // to `wakeups_scratch` afterwards so the next slot reuses the allocation
+        // (the same seed-take-drain-restore shape `drain_table_signal_wakeups`
+        // uses for `pending_wakeups`). Drain order is front-to-back, identical to
+        // the prior `for wake_pid in wakeups` consume, so wakeup processing order
+        // is byte-identical.
+        for wake_pid in wakeups.drain(..) {
             // Only wake if the process is actually Waiting (parked on receive).
             if self
                 .table
@@ -1710,6 +1729,9 @@ impl Scheduler {
                 self.reap_taskless_introspect(&wake_pid);
             }
         }
+        // Hand the drained (empty, capacity-preserved) buffer back to the
+        // per-scheduler scratch so the next slot's `ProcessBifCtx` reuses it.
+        self.wakeups_scratch = wakeups;
 
         // Signal wakeups: re-enqueue any Waiting processes that received a signal.
         //
@@ -1722,7 +1744,8 @@ impl Scheduler {
         // whenever a non-message signal is enqueued in the outer queue. It
         // transitions the receiving process from `Waiting` to `Runnable` if it
         // is parked in a receive.
-        for wake_pid in signal_wakeups {
+        // Same drain-and-restore as the message-wakeup loop above.
+        for wake_pid in signal_wakeups.drain(..) {
             let (status, wake_eligible) = self
                 .table
                 .get(&wake_pid)
@@ -1760,6 +1783,7 @@ impl Scheduler {
                 _ => {}
             }
         }
+        self.signal_wakeups_scratch = signal_wakeups;
 
         // GC trigger: slot-boundary collection between wakeup drain and spawn drain.
         //
