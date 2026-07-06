@@ -8329,7 +8329,9 @@ async fn run_until_signal(
         //     - Listen(false): stop accepting new inbound connections.
         //     listen=false implies hidden=true (OTP net_kernel.erl:984);
         //     the BIF layer already pushes both changes in that case.
-        for change in dreamvm_bif_erlang::drain_node_flag_changes() {
+        for change in
+            dreamvm_bif_erlang::lifecycle::drain_node_flag_changes_on(&scheduler.vm_registries())
+        {
             use dreamvm_bif_erlang::NodeFlagChange;
             match change {
                 NodeFlagChange::Hidden(hidden) => {

@@ -89,7 +89,7 @@
 //! The flag changes are queued (via the same pattern as `disconnect_node/1`)
 //! for the daemon's event loop to process.
 
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::{Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
 use dreamvm_error::{Exception, NativeOutcome};
@@ -351,11 +351,12 @@ pub enum NodeFlagChange {
     Listen(bool),
 }
 
-/// Current node flag values (mirror of what was last set).
+/// Current node flag values (mirror of what was last set). Lives per-VM on
+/// [`VmRegistries::node_flags`].
 #[derive(Clone)]
-struct NodeFlags {
-    hidden: bool,
-    listen: bool,
+pub(crate) struct NodeFlags {
+    pub hidden: bool,
+    pub listen: bool,
 }
 
 impl Default for NodeFlags {
@@ -368,22 +369,23 @@ impl Default for NodeFlags {
     }
 }
 
-fn node_flags_store() -> &'static RwLock<NodeFlags> {
-    static STORE: OnceLock<RwLock<NodeFlags>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(NodeFlags::default()))
-}
-
-fn node_flag_queue() -> &'static Mutex<Vec<NodeFlagChange>> {
-    static QUEUE: OnceLock<Mutex<Vec<NodeFlagChange>>> = OnceLock::new();
-    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
-}
-
 /// Drain all pending node-flag changes.
 ///
 /// Called by the daemon's event loop to apply flag changes that BIF calls
-/// have queued since the last iteration.
+/// have queued since the last iteration. Routes through
+/// [`current_or_fallback`]; the daemon (off-slot) uses
+/// [`drain_node_flag_changes_on`] with the scheduler's explicit Arc.
 pub fn drain_node_flag_changes() -> Vec<NodeFlagChange> {
-    if let Ok(mut q) = node_flag_queue().lock() {
+    drain_node_flag_changes_on(&current_or_fallback())
+}
+
+/// Per-VM variant for the daemon's off-slot drain. See
+/// [`update_node_pool_on`] for why the daemon passes the scheduler's explicit
+/// `Arc<VmRegistries>` rather than going through `current_or_fallback`.
+pub fn drain_node_flag_changes_on(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+) -> Vec<NodeFlagChange> {
+    if let Ok(mut q) = vm.node_flag_queue.lock() {
         std::mem::take(&mut *q)
     } else {
         Vec::new()
@@ -1413,27 +1415,28 @@ pub fn bif_set_node_flag_2(flag: Term, value: Term) -> Result<Term, Exception> {
         _ => return Err(Exception::badarg_no_interner()),
     };
 
+    let vm = current_or_fallback();
     let prev = match flag_name {
         "hidden" => {
-            let prev = node_flags_store().read().map(|f| f.hidden).unwrap_or(false);
-            if let Ok(mut flags) = node_flags_store().write() {
+            let prev = vm.node_flags.read().map(|f| f.hidden).unwrap_or(false);
+            if let Ok(mut flags) = vm.node_flags.write() {
                 flags.hidden = bool_val;
             }
-            if let Ok(mut q) = node_flag_queue().lock() {
+            if let Ok(mut q) = vm.node_flag_queue.lock() {
                 q.push(NodeFlagChange::Hidden(bool_val));
             }
             prev
         }
         "listen" => {
-            let prev = node_flags_store().read().map(|f| f.listen).unwrap_or(true);
-            if let Ok(mut flags) = node_flags_store().write() {
+            let prev = vm.node_flags.read().map(|f| f.listen).unwrap_or(true);
+            if let Ok(mut flags) = vm.node_flags.write() {
                 flags.listen = bool_val;
                 // OTP net_kernel.erl:984: dist_listen=false implies hidden=true.
                 if !bool_val {
                     flags.hidden = true;
                 }
             }
-            if let Ok(mut q) = node_flag_queue().lock() {
+            if let Ok(mut q) = vm.node_flag_queue.lock() {
                 q.push(NodeFlagChange::Listen(bool_val));
                 if !bool_val {
                     q.push(NodeFlagChange::Hidden(true));
@@ -1475,13 +1478,14 @@ pub fn bif_get_node_flag_1(flag: Term) -> Result<Term, Exception> {
         ReprView::Atom(a) => a.atom().as_str(),
         _ => return Err(Exception::badarg_no_interner()),
     };
+    let vm = current_or_fallback();
     match flag_name {
         "hidden" => {
-            let v = node_flags_store().read().map(|f| f.hidden).unwrap_or(false);
+            let v = vm.node_flags.read().map(|f| f.hidden).unwrap_or(false);
             Ok(if v { atom_true() } else { atom(b"false") })
         }
         "listen" => {
-            let v = node_flags_store().read().map(|f| f.listen).unwrap_or(true);
+            let v = vm.node_flags.read().map(|f| f.listen).unwrap_or(true);
             Ok(if v { atom_true() } else { atom(b"false") })
         }
         _ => Err(Exception::badarg_no_interner()),

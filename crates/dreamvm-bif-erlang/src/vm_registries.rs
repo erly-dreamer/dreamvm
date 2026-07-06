@@ -138,6 +138,20 @@ pub struct VmRegistries {
     /// analogue: the `connections` ETS table in `net_kernel` that `nodes/1` reads.
     pub(crate) node_pool: RwLock<crate::lifecycle::NodePoolView>,
 
+    /// Mirror of the `hidden` / `listen` distribution node flags set by
+    /// `erlang:set_node_flag/2` and read by `erlang:get_node_flag/1`. Replaces
+    /// `lifecycle.rs`'s `static STORE: OnceLock<RwLock<NodeFlags>>` in
+    /// `node_flags_store`. OTP analogue: `net_kernel`'s `hidden` /
+    /// `dist_listen` state (a DREAM extension; `set_node_flag/2` is not in
+    /// OTP 29).
+    pub(crate) node_flags: RwLock<crate::lifecycle::NodeFlags>,
+
+    /// Pending node-flag changes queued by `set_node_flag/2` for the daemon's
+    /// event loop to drain (via [`crate::lifecycle::drain_node_flag_changes_on`]
+    /// off-slot, or `drain_node_flag_changes` on-slot). Replaces `lifecycle.rs`'s
+    /// `static QUEUE: OnceLock<Mutex<Vec<NodeFlagChange>>>` in `node_flag_queue`.
+    pub(crate) node_flag_queue: std::sync::Mutex<Vec<crate::lifecycle::NodeFlagChange>>,
+
     // -----------------------------------------------------------------------
     // Scheduler wall-time accumulators (task #120)
     // -----------------------------------------------------------------------
@@ -487,6 +501,8 @@ impl VmRegistries {
             trace: RwLock::new(SessionMap::default()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
             node_pool: RwLock::new(crate::lifecycle::NodePoolView::default()),
+            node_flags: RwLock::new(crate::lifecycle::NodeFlags::default()),
+            node_flag_queue: std::sync::Mutex::new(Vec::new()),
             wall_time_enabled: AtomicBool::new(false),
             active_us: AtomicU64::new(0),
             total_us: AtomicU64::new(0),
