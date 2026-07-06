@@ -168,14 +168,25 @@ Cost values per `#[bif(cost = N)]`:
   once (genuinely bulk; not called in a per-element fold). `to_list/1` does no
   sort (the Vec is already sorted).
 - `from_list/1`, `from_keys/2`: `cost = 3` (O(n log n) sort).
-- `keys/1`, `values/1`: `cost = 2` (O(n) allocation).
+- `keys/1`, `values/1`: `cost = 2` (O(n) cons cells). Perf: build the
+  result cons chain directly off the sorted slice by reverse iteration,
+  skipping the intermediate `Vec<Term>` the collect-then-`vec_to_list`
+  shape paid (mirrors the lists wave-1 borrow-stream discipline). One
+  Vec allocation per call eliminated; per-entry work is a clone + a cons.
 - `iterator/1`: `cost = 2`. `iterator/2`: `cost = 3` (atom Order) / `cost = 5`
-  (fun Order, HO path). `next/1`: `cost = 2`.
+  (fun Order, HO path). `next/1`: `cost = 2`. The `ordered`/`reversed` arms
+  build the observable `[Keys | Map]` key list the same streamed way as
+  `keys/1` (no intermediate Vec).
 - `merge/2`: `cost = 3` (O(n+m) sorted merge).
 - HO BIFs: `update_with/{3,4}`: `cost = 3`; `merge_with/3`,
   `intersect_with/3`: `cost = 5`.
 - `erts_internal:map_next/3`: `cost = 2`; `mc_iterator/1`, `mc_refill/1`:
-  `cost = 1`.
+  `cost = 1`. Perf: `build_iterator_chain` (3-tuple) and `build_list_prefix`
+  (2-tuple) build each tuple via `Term::tuple3` / `Term::tuple2`, which
+  write the inline `SmallVec<[Term; 4]>` store directly with no transient
+  `Vec<Term>` malloc per tuple. This is the primitive `maps:fold/3` /
+  `map/2` / `filter/2` / `filtermap/2` lower to via `maps.beam`'s
+  user-module body, so the saving lands on every full-map iteration.
 
 ### Exception integration
 
