@@ -1170,11 +1170,13 @@ dependencies = [
 name = "dreamvm-atom-table"
 version = "0.6.0"
 dependencies = [
+ "criterion",
  "dreamvm-loader",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",
  "proptest",
+ "rustc-hash",
  "serde",
  "toml 0.8.23",
 ]

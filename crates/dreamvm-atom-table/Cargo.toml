@@ -9,13 +9,19 @@ description = "In-VM atom table with index-recycling GC and generation counter"
 [dependencies]
 dreamvm-term = { path = "../dreamvm-term" }
 erly-symbols = { workspace = true }
+rustc-hash = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+criterion = { workspace = true }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+
+[[bench]]
+name = "intern"
+harness = false
 
 [lints]
 workspace = true

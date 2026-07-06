@@ -29,12 +29,13 @@
 //! occupies the low 20 bits. 20 bits gives 1M slots per shard; with 16
 //! shards that exceeds the configurable cap ceiling.
 
-use std::collections::HashMap;
-use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+use rustc_hash::FxHashMap;
+use rustc_hash::FxHasher;
 
 use dreamvm_term::AtomIndex;
 use erly_symbols::Atom;
@@ -142,7 +143,7 @@ struct ShardState {
     /// Name-to-shard-local-index lookup. Values are shard-local indices
     /// (NOT global packed indices). Key is `Arc<str>` to share allocation
     /// with `AtomEntry.name` and avoid double-allocation on intern.
-    by_name: HashMap<Arc<str>, u32>,
+    by_name: FxHashMap<Arc<str>, u32>,
     /// Shard-local-index to entry. Grows as atoms are allocated.
     entries: Vec<AtomEntry>,
     /// Recycled shard-local indices available for re-use.
@@ -152,7 +153,7 @@ struct ShardState {
 impl ShardState {
     fn new() -> Self {
         Self {
-            by_name: HashMap::new(),
+            by_name: FxHashMap::default(),
             entries: Vec::new(),
             freelist: Vec::new(),
         }
@@ -601,12 +602,17 @@ fn decode_latin1(bytes: &[u8]) -> Option<String> {
     Atom::from_latin1(bytes).ok().map(|a| a.as_str().to_owned())
 }
 
-/// Compute the shard id for a name using DefaultHasher.
+/// Compute the shard id for a name using FxHash.
 ///
 /// Shard selection: `hash(name) & 0xF` (16 shards via mask; power-of-two
-/// for cheap modulo).
+/// for cheap modulo). A fast non-crypto hash is correct here: only 4 bits of
+/// distribution are needed, and shard selection is not a DoS surface (the
+/// `by_name` map is the index of record; a shard collision just routes two
+/// names to the same shard and costs one extra RwLock, not a correctness or
+/// quality issue). Using a crypto hasher here previously cost a full SipHash
+/// per intern solely to choose 4 bits.
 fn shard_id_for(name: &str) -> usize {
-    let mut h = DefaultHasher::new();
+    let mut h = FxHasher::default();
     name.hash(&mut h);
     (h.finish() & SHARD_MASK) as usize
 }
@@ -1105,7 +1111,7 @@ mod tests {
         let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
 
         // All threads must agree on the AtomIndex for any given name.
-        let mut canonical: HashMap<String, AtomIndex> = HashMap::new();
+        let mut canonical: FxHashMap<String, AtomIndex> = FxHashMap::default();
         for thread_results in &results {
             for (name, idx) in thread_results {
                 let entry = canonical.entry(name.clone()).or_insert_with(|| idx.clone());
