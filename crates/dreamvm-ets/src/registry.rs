@@ -9,16 +9,19 @@
 //!
 //! # Design
 //!
-//! `EtsRegistry` holds `Arc<RwLock<Table>>` entries so that callers can get
-//! an Arc reference and then drop the registry lock before acquiring the
-//! per-table lock. This avoids holding the registry lock for the duration of
-//! a table scan (which could be long).
+//! `EtsRegistry` holds `Arc<Table>` entries. The `Table` carries its mutable
+//! state in interior-mutable cells (`access` atomic, `owner`/`name`/`heir`/
+//! `tid_ref` `RwLock`s) and its storage in per-variant locks, so callers deref
+//! the `Arc` directly -- there is NO outer table-wide `RwLock`. That outer lock
+//! was the read-scaling cap (profiling under multi-scheduler load: ~21%
+//! `RwLock::read_contended` on the outer lock alone); dropping it lets reads
+//! take only the per-shard storage lock.
 //!
 //! OTP source: `erts/emulator/beam/erl_db.c` -- `erts_db_table_alloc` (new),
 //! `erts_db_table_get` (lookup), `erts_db_table_free` (delete).
 
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 use dreamvm_term::{Ref as DreamRef, ReprView, Term, next_ref_counter, ref_counter_words};
 use erly_symbols::Pid as ErlPid;
@@ -170,7 +173,7 @@ fn mint_local_ref() -> ErlRef {
 /// is the concurrency primitive for table operations within a scheduler slot.
 pub struct EtsRegistry {
     /// All live tables, keyed by `TableId`.
-    tables: HashMap<TableId, Arc<RwLock<Table>>>,
+    tables: HashMap<TableId, Arc<Table>>,
     /// Named table index: atom name -> TableId.
     ///
     /// Only populated for tables created with `named_table` option.
@@ -292,7 +295,7 @@ impl EtsRegistry {
         // for `ets:info` but is NOT reachable as `ets:lookup(myname, K)`.
         // Verified live against OTP 29.0.1.
         let table = Table::new(id.0, Some(name.clone()), owner, opts.clone());
-        let arc = Arc::new(RwLock::new(table));
+        let arc = Arc::new(table);
 
         if opts.named_table {
             let name_str = atom_name_str(&name).unwrap();
@@ -325,8 +328,9 @@ impl EtsRegistry {
         // Store the tid reference inside the table so `ets:info(T, id)` can
         // return it directly. OTP `erl_db.c::ets_info_2` `am_id` case:
         // `RETVAL(tb->common.id)` -- the same magic ref the BIF returned.
+        // `set_tid_ref` writes the interior `RwLock`; no table-wide lock needed.
         let arc = self.tables.get(&id).expect("just inserted");
-        arc.write().unwrap().set_tid_ref(tid_term);
+        arc.set_tid_ref(tid_term);
 
         Ok(id)
     }
@@ -347,22 +351,22 @@ impl EtsRegistry {
     /// Look up a table by `TableId`.
     ///
     /// OTP source: `erts_db_table_get` in `erl_db.c`.
-    pub fn get_by_id(&self, id: TableId) -> Option<Arc<RwLock<Table>>> {
+    pub fn get_by_id(&self, id: TableId) -> Option<Arc<Table>> {
         self.tables.get(&id).cloned()
     }
 
     /// Look up a table by name atom string.
-    pub fn get_by_name(&self, name: &str) -> Option<Arc<RwLock<Table>>> {
+    pub fn get_by_name(&self, name: &str) -> Option<Arc<Table>> {
         let id = self.named.get(name)?;
         self.tables.get(id).cloned()
     }
 
-    /// Resolve a `Term` to an `Arc<RwLock<Table>>`.
+    /// Resolve a `Term` to an `Arc<Table>`.
     ///
     /// Accepts a reference tid (the value `ets:new/2` hands user code, N5),
     /// an integer tid (the internal round-trip form in-VM controllers build
     /// from a `TableId`), or (for named tables) an atom name.
-    pub fn resolve(&self, tid_term: &Term) -> Result<Arc<RwLock<Table>>, EtsError> {
+    pub fn resolve(&self, tid_term: &Term) -> Result<Arc<Table>, EtsError> {
         // Try the reference tid first (the OTP-faithful external form).
         if let ReprView::Ref(r) = tid_term.view() {
             return self
@@ -392,7 +396,7 @@ impl EtsRegistry {
     /// charges the scan size up front since it does the full match in one slice.
     pub fn item_count_of(&self, tid_term: &Term) -> Option<u64> {
         let arc = self.resolve(tid_term).ok()?;
-        let table = arc.read().ok()?;
+        let table = &*arc;
         Some(table.item_count())
     }
 
@@ -414,9 +418,9 @@ impl EtsRegistry {
         // unnamed tables, several sharing a first-arg name with a real named
         // table). The `name` field is the right key for a genuinely-named table
         // (rename/2 keeps `name` and the `self.named` entry in lockstep).
-        let table = arc.read().unwrap();
+        let table = &*arc;
         if table.options.named_table
-            && let Some(name) = &table.name
+            && let Some(name) = &*table.name.read().unwrap()
             && let Some(s) = atom_name_str(name)
         {
             self.named.remove(&s);
@@ -456,12 +460,12 @@ impl EtsRegistry {
         {
             // Write-access check (DB_WRITE == DB_PUBLIC): a public table is
             // destroyable by any process; protected/private only by the owner.
-            let t = arc.read().unwrap();
+            let t = &*arc;
             t.check_write(caller)?;
         }
         // Resolve the numeric id for delete_table.
         let id = {
-            let t = arc.read().unwrap();
+            let t = &*arc;
             TableId(t.id)
         };
         self.delete_table(id)?;
@@ -491,17 +495,13 @@ impl EtsRegistry {
         // on every process exit, so drop the exiting pid's fixes from every
         // table before the owner-transfer/destroy pass below.
         for arc in self.tables.values() {
-            let t = arc.read().unwrap();
-            t.fixation.lock().unwrap().drop_proc(owner);
+            arc.fixation.lock().unwrap().drop_proc(owner);
         }
 
         let owned_ids: Vec<TableId> = self
             .tables
             .iter()
-            .filter(|(_, arc)| {
-                let t = arc.read().unwrap();
-                &t.owner == owner
-            })
+            .filter(|(_, arc)| &*arc.owner.read().unwrap() == owner)
             .map(|(id, _)| *id)
             .collect();
 
@@ -510,8 +510,7 @@ impl EtsRegistry {
         for id in owned_ids {
             let heir_config = {
                 let arc = self.tables.get(&id).unwrap();
-                let t = arc.read().unwrap();
-                t.options.heir.clone()
+                arc.heir.read().unwrap().clone()
             };
 
             match heir_config {
@@ -526,8 +525,7 @@ impl EtsRegistry {
                     // Transfer ownership to the heir.
                     {
                         let arc = self.tables.get(&id).unwrap();
-                        let mut t = arc.write().unwrap();
-                        t.owner = heir_pid.clone();
+                        *arc.owner.write().unwrap() = heir_pid.clone();
                     }
                     // Build the ETS-TRANSFER message:
                     // {'ETS-TRANSFER', Tid, FromPid, HeirData}. The tid is the
@@ -590,22 +588,22 @@ impl EtsRegistry {
     ) -> Result<(ErlPid, Term), EtsError> {
         let arc = self.resolve(tid)?;
         let id = {
-            let t = arc.read().unwrap();
+            // Take the owner write lock once and do both the not-owner /
+            // same-owner rejection and the transfer under it, so a concurrent
+            // `give_away` cannot slip between the check and the update.
+            let mut owner = arc.owner.write().unwrap();
             // OTP `ets_give_away_3` order: first reject a non-owner caller with
             // cause `not_owner` (`EXI_NOT_OWNER`), then reject giving the table
             // to its current owner with cause `owner` (`EXI_OWNER`).
-            if t.owner != *caller {
+            if *owner != *caller {
                 return Err(EtsError::NotOwner);
             }
-            if t.owner == new_owner {
+            if *owner == new_owner {
                 return Err(EtsError::Owner);
             }
-            TableId(t.id)
+            *owner = new_owner.clone();
+            TableId(arc.id)
         };
-        {
-            let mut t = arc.write().unwrap();
-            t.owner = new_owner.clone();
-        }
         // Embed the reference tid (N5) the table was minted with.
         let tid_term = self.tid_term_for(id).unwrap_or_else(|| id.to_term());
         let msg = ets_transfer_msg(tid_term, caller.clone(), gift_data);
@@ -624,7 +622,7 @@ impl EtsRegistry {
     pub fn all_table_terms(&self) -> Vec<Term> {
         let mut out: Vec<Term> = Vec::with_capacity(self.tables.len());
         for (id, arc) in &self.tables {
-            let t = arc.read().unwrap();
+            let t: &Table = arc;
             // A named table reports its name atom; an anonymous one reports
             // its numeric tid (mirrors OTP `ets:all/0` -> table identifier
             // which is the atom for named tables, the integer otherwise).
@@ -635,7 +633,7 @@ impl EtsRegistry {
             // here. OTP `ets:all/0` lists the atom only for genuinely named
             // tables; a renamed unnamed table stays a tid. Verified live on
             // OTP 29.0.1.
-            match &t.name {
+            match &*t.name.read().unwrap() {
                 Some(name_term) if t.options.named_table => out.push(name_term.clone()),
                 _ => out.push(self.tid_term_for(*id).unwrap_or_else(|| id.to_term())),
             }
@@ -660,17 +658,17 @@ impl EtsRegistry {
     pub fn ets_snapshot(&self) -> Vec<EtsTableSnapshot> {
         let mut out = Vec::with_capacity(self.tables.len());
         for arc in self.tables.values() {
-            let t = arc.read().unwrap();
+            let t: &Table = arc;
             // Crashdump display: a named table shows its atom name; an unnamed
             // table shows its numeric tid. Gate on `named_table`, not on
             // `name.is_some()` -- every table now carries a creation-name as
             // metadata, but the crashdump identifier for an unnamed table is its
             // tid (mirrors OTP's crashdump `=ets:` slot).
-            let name = match &t.name {
+            let name = match &*t.name.read().unwrap() {
                 Some(n) if t.options.named_table => format!("{n}"),
                 _ => format!("{}", t.id),
             };
-            let owner = format!("{}", t.owner);
+            let owner = format!("{}", t.owner.read().unwrap());
             let table_type = match t.options.table_type {
                 TableType::Set => "set",
                 TableType::Bag => "bag",
@@ -699,9 +697,8 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_insert_2`.
     pub fn insert(&self, tid: &Term, caller: &ErlPid, objects: Term) -> Result<(), EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
-        drop(t);
 
         let objs = if matches!(objects.view(), ReprView::Tuple(_)) {
             vec![objects]
@@ -709,7 +706,7 @@ impl EtsRegistry {
             term_to_list(&objects).ok_or(EtsError::BadArg)?
         };
 
-        let t = arc.read().unwrap();
+        let t = &*arc;
         for obj in objs {
             t.insert_one(obj)?;
         }
@@ -730,9 +727,8 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_insert_new_2`.
     pub fn insert_new(&self, tid: &Term, caller: &ErlPid, objects: Term) -> Result<bool, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
-        drop(t);
 
         let objs = if matches!(objects.view(), ReprView::Tuple(_)) {
             vec![objects]
@@ -740,7 +736,7 @@ impl EtsRegistry {
             term_to_list(&objects).ok_or(EtsError::BadArg)?
         };
 
-        let t = arc.read().unwrap();
+        let t = &*arc;
         // Pre-scan: reject only if any key already exists IN THE TABLE. Done
         // under the same read lock that subsequently insert_one acquires under
         // its own write lock; at v0.5 single-scheduler that's atomic-enough (a
@@ -775,7 +771,7 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_lookup_2`.
     pub fn lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let objects = t.lookup(&key);
         Ok(vec_to_list(objects))
@@ -796,7 +792,7 @@ impl EtsRegistry {
         pos: usize,
     ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         t.lookup_element(&key, pos)
     }
@@ -810,7 +806,7 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_member_2`.
     pub fn member(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let found = t.member(&key);
         Ok(atom_term(if found { "true" } else { "false" }))
@@ -828,7 +824,7 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_2`.
     pub fn delete_key(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         t.delete_key(&key);
         Ok(atom_term("true"))
@@ -845,7 +841,7 @@ impl EtsRegistry {
     /// OTP source: `erts/emulator/beam/erl_db.c::ets_delete_object_2`.
     pub fn delete_object(&self, tid: &Term, caller: &ErlPid, obj: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         t.delete_object(&obj)?;
         Ok(atom_term("true"))
@@ -860,7 +856,7 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_first_1`.
     pub fn first(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         Ok(t.first().unwrap_or_else(end_of_table))
     }
@@ -870,7 +866,7 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_next_2`.
     pub fn next(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         Ok(t.next(&key).unwrap_or_else(end_of_table))
     }
@@ -880,7 +876,7 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_last_1`.
     pub fn last(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         Ok(t.last().unwrap_or_else(end_of_table))
     }
@@ -890,7 +886,7 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_prev_2`.
     pub fn prev(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         Ok(t.prev(&key).unwrap_or_else(end_of_table))
     }
@@ -918,9 +914,9 @@ impl EtsRegistry {
     /// OTP source: `ets.erl::first_lookup/1`.
     pub fn first_lookup(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(&t, t.first()))
+        Ok(key_lookup_pair(t, t.first()))
     }
 
     /// Return `{Key, [Object]}` for the last key, or `'$end_of_table'`.
@@ -928,9 +924,9 @@ impl EtsRegistry {
     /// OTP source: `ets.erl::last_lookup/1`.
     pub fn last_lookup(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(&t, t.last()))
+        Ok(key_lookup_pair(t, t.last()))
     }
 
     /// Return `{NextKey, [Object]}` for the key after `key`, or
@@ -943,9 +939,9 @@ impl EtsRegistry {
     /// OTP source: `ets.erl::next_lookup/2`.
     pub fn next_lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(&t, t.next(&key)))
+        Ok(key_lookup_pair(t, t.next(&key)))
     }
 
     /// Return `{PrevKey, [Object]}` for the key before `key`, or
@@ -954,9 +950,9 @@ impl EtsRegistry {
     /// OTP source: `ets.erl::prev_lookup/2`.
     pub fn prev_lookup(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
-        Ok(key_lookup_pair(&t, t.prev(&key)))
+        Ok(key_lookup_pair(t, t.prev(&key)))
     }
 
     // -----------------------------------------------------------------------
@@ -974,7 +970,7 @@ impl EtsRegistry {
     /// `ets:internal_delete_all/2` BIF -> `erl_db.c::ets_internal_delete_all_2`.
     pub fn delete_all_objects(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         t.clear();
         Ok(atom_term("true"))
@@ -989,7 +985,7 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_tab2list_1`.
     pub fn tab2list(&self, tid: &Term, caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let objects = t.tab2list();
         Ok(vec_to_list(objects))
@@ -1013,13 +1009,13 @@ impl EtsRegistry {
         caller: &ErlPid,
     ) -> Result<(Tab2FileMeta, Vec<Term>), EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let objects = t.tab2list();
         let meta = Tab2FileMeta {
-            name: t.name.clone(),
+            name: t.name.read().unwrap().clone(),
             table_type: t.options.table_type,
-            access: t.options.access,
+            access: AccessMode::from_u8(t.access.load(std::sync::atomic::Ordering::Acquire)),
             named_table: t.options.named_table,
             keypos: t.options.keypos,
             size: objects.len() as u64,
@@ -1039,7 +1035,7 @@ impl EtsRegistry {
     /// OTP source: `erl_db.c::ets_info_1`.
     pub fn info_all(&self, tid: &Term, _caller: &ErlPid) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         let items = t.info_items();
         let pairs: Vec<Term> = items
             .into_iter()
@@ -1062,7 +1058,7 @@ impl EtsRegistry {
     ///   T = ets:new(t,[]), catch ets:info(T, no_such_key) -> {'EXIT',{badarg,...}}
     pub fn info_item(&self, tid: &Term, _caller: &ErlPid, key: &str) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.info_item(key).ok_or(EtsError::BadArg)
     }
 
@@ -1081,7 +1077,7 @@ impl EtsRegistry {
     pub fn select(&self, tid: &Term, caller: &ErlPid, spec_term: &Term) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         // Keyed fast paths, narrowest first (all behavior-identical -- each
@@ -1141,7 +1137,7 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         // OTP: a non-positive Limit raises badarg.
         // Source: erl_db.c::ets_select_3 checks `is_small(BIF_ARG_3)` and
@@ -1169,7 +1165,6 @@ impl EtsRegistry {
             .iter()
             .filter_map(|obj| ms.run_with_env(obj, &env))
             .collect();
-        drop(t);
         // `limit >= 1` is guaranteed above; `try_from` is infallible on 64-bit.
         // Cap (rather than truncate via `as usize`) on the theoretical 32-bit
         // overflow -- `batch_results` clamps with `.min(len)` regardless.
@@ -1225,7 +1220,7 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let is_ordered = t.options.table_type.is_ordered();
@@ -1287,7 +1282,7 @@ impl EtsRegistry {
         }
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let is_ordered = t.options.table_type.is_ordered();
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
@@ -1312,7 +1307,6 @@ impl EtsRegistry {
         if is_ordered {
             results.reverse();
         }
-        drop(t);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(batch_results(results, limit))
     }
@@ -1371,7 +1365,7 @@ impl EtsRegistry {
             _ => return Err(EtsError::BadArg),
         };
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         match t.objects_at_virtual_slot(slot_idx)? {
             None => Ok(atom_term("$end_of_table")),
@@ -1397,7 +1391,7 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let deleted = t.select_delete(&ms, &env);
@@ -1423,7 +1417,7 @@ impl EtsRegistry {
         let spec_term = build_match_delete_spec(pattern);
         let ms = compile_match_spec_cached(&spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         let _ = t.match_delete(&ms, &env);
@@ -1571,7 +1565,7 @@ impl EtsRegistry {
         default: Term,
     ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         // OTP lookup_element/4 distinguishes two failure modes:
         // - key not found  -> return Default (not an error)
@@ -1611,7 +1605,7 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         let updates = parse_pos_val_list(pos_val)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         match t.update_element(&key, &updates)? {
             true => Ok(atom_term("true")),
@@ -1643,7 +1637,7 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         let updates = parse_pos_val_list(pos_val)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         if !t.member(&key) {
             let keyed_default = default_with_key(&default, key.clone(), t.options.keypos)?;
@@ -1688,7 +1682,7 @@ impl EtsRegistry {
         default_obj: Option<Term>,
     ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         let keypos = t.options.keypos;
 
@@ -1711,7 +1705,6 @@ impl EtsRegistry {
 
         let (ops, returns_list) = parse_counter_ops(upop, keypos)?;
         let result = t.update_counter(&key, &ops)?;
-        drop(t);
 
         match result {
             // OTP: key not found -> badarg with cause `badkey`
@@ -1807,7 +1800,7 @@ impl EtsRegistry {
     /// invoking the fold fun (which may re-enter and touch ETS again).
     pub fn snapshot_foldl(&self, tid: &Term, caller: &ErlPid) -> Result<Vec<Term>, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         Ok(t.all_objects_foldl())
     }
@@ -1817,7 +1810,7 @@ impl EtsRegistry {
     /// See [`EtsRegistry::snapshot_foldl`].
     pub fn snapshot_foldr(&self, tid: &Term, caller: &ErlPid) -> Result<Vec<Term>, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         Ok(t.all_objects_foldr())
     }
@@ -1850,7 +1843,7 @@ impl EtsRegistry {
     ) -> Result<Term, EtsError> {
         let ms = compile_match_spec_cached(spec_term).map_err(|_| EtsError::BadArg)?;
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
         let env = MatchEnv::for_caller(pid_term(caller.clone()));
         // Keyed fast paths (see `select`): ordered_set RANGE, then bound KEY,
@@ -1910,7 +1903,7 @@ impl EtsRegistry {
         spec_term: &Term,
     ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         // OTP rejects `bag` tables outright (duplicate_bag is allowed).
         // Source: ets_select_replace_2 `if (tb->common.status & DB_BAG)`.
@@ -1962,12 +1955,9 @@ impl EtsRegistry {
 
         let arc = self.resolve(tid)?;
 
-        {
-            let t = arc.read().unwrap();
-            // Only the owner may rename (write access required).
-            if &t.owner != caller {
-                return Err(EtsError::AccessDenied);
-            }
+        // Only the owner may rename (write access required).
+        if &*arc.owner.read().unwrap() != caller {
+            return Err(EtsError::AccessDenied);
         }
 
         // "Named" for index purposes means the table was created with
@@ -1976,9 +1966,9 @@ impl EtsRegistry {
         // `name.is_some()`, but it must keep taking the unnamed branch so a
         // second rename does not register it in the named index.
         let (is_named, old_name_str) = {
-            let t = arc.read().unwrap();
+            let t = &*arc;
             let named = t.options.named_table;
-            let old = t.name.as_ref().and_then(atom_name_str);
+            let old = t.name.read().unwrap().as_ref().and_then(atom_name_str);
             (named, old)
         };
 
@@ -1986,10 +1976,7 @@ impl EtsRegistry {
             // New name must not already be claimed by a different table.
             if let Some(existing_id) = self.named.get(&new_name_str).copied() {
                 // Allow rename to the same name (idempotent).
-                let self_id = {
-                    let t = arc.read().unwrap();
-                    TableId(t.id)
-                };
+                let self_id = TableId(arc.id);
                 if existing_id != self_id {
                     return Err(EtsError::AlreadyExists);
                 }
@@ -2000,25 +1987,16 @@ impl EtsRegistry {
                 self.named.remove(old);
             }
             // Insert new name entry.
-            let self_id = {
-                let t = arc.read().unwrap();
-                TableId(t.id)
-            };
+            let self_id = TableId(arc.id);
             self.named.insert(new_name_str, self_id);
 
             // Update the stored name term in the table.
-            {
-                let mut t = arc.write().unwrap();
-                t.name = Some(new_name.clone());
-            }
+            *arc.name.write().unwrap() = Some(new_name.clone());
 
             Ok(new_name)
         } else {
             // Non-named table: just update internal name field; return tid.
-            {
-                let mut t = arc.write().unwrap();
-                t.name = Some(new_name);
-            }
+            *arc.name.write().unwrap() = Some(new_name);
             Ok(tid.clone())
         }
     }
@@ -2036,7 +2014,7 @@ impl EtsRegistry {
     /// per-backend `db_take` in `erl_db_hash.c` / `erl_db_tree.c`.
     pub fn take(&self, tid: &Term, caller: &ErlPid, key: Term) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_write(caller)?;
         let objects = t.lookup(&key);
         let result = vec_to_list(objects);
@@ -2069,7 +2047,7 @@ impl EtsRegistry {
     pub fn safe_fixtable(&self, tid: &Term, caller: &ErlPid, fix: &Term) -> Result<Term, EtsError> {
         // Validate: table must exist and be accessible.
         let arc = self.resolve(tid)?;
-        let t = arc.read().unwrap();
+        let t = &*arc;
         t.check_read(caller)?;
 
         // Validate: Fix must be true or false.
@@ -2122,12 +2100,9 @@ impl EtsRegistry {
         opts_term: &Term,
     ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        {
-            let t = arc.read().unwrap();
-            // Only the owner may call setopts.
-            if &t.owner != caller {
-                return Err(EtsError::AccessDenied);
-            }
+        // Only the owner may call setopts.
+        if &*arc.owner.read().unwrap() != caller {
+            return Err(EtsError::AccessDenied);
         }
 
         // Normalise: single tuple -> one-element list.
@@ -2219,18 +2194,20 @@ impl EtsRegistry {
             }
         }
 
-        // Apply validated changes.
-        let mut t = arc.write().unwrap();
+        // Apply validated changes to the live interior-mutable cells. The
+        // heir list is written under the `heir` RwLock; `protection` is an
+        // atomic store into `access`.
         for change in changes {
             match change {
                 SetOpt::HeirNone => {
-                    t.options.heir = HeirConfig::None;
+                    *arc.heir.write().unwrap() = HeirConfig::None;
                 }
                 SetOpt::HeirPid { pid, data } => {
-                    t.options.heir = HeirConfig::Pid { pid, data };
+                    *arc.heir.write().unwrap() = HeirConfig::Pid { pid, data };
                 }
                 SetOpt::Protection(mode) => {
-                    t.options.access = mode;
+                    arc.access
+                        .store(mode.to_u8(), std::sync::atomic::Ordering::Release);
                 }
             }
         }
@@ -4420,8 +4397,8 @@ mod tests {
         assert_eq!(elems.len(), 4);
         // Verify ownership changed.
         let arc = reg.get_by_id(id).unwrap();
-        let t = arc.read().unwrap();
-        assert_eq!(t.owner, new_owner);
+        let t = &*arc;
+        assert_eq!(*t.owner.read().unwrap(), new_owner);
     }
 
     #[test]
@@ -4481,8 +4458,8 @@ mod tests {
         assert_eq!(elems.len(), 4);
         // Table should still exist, now owned by heir.
         let arc = reg.get_by_id(id).unwrap();
-        let t = arc.read().unwrap();
-        assert_eq!(t.owner, heir_pid);
+        let t = &*arc;
+        assert_eq!(*t.owner.read().unwrap(), heir_pid);
     }
 
     // -----------------------------------------------------------------------
@@ -5611,7 +5588,7 @@ mod tests {
         let arc = reg
             .get_by_name("new_name")
             .expect("new name must be indexed");
-        assert_eq!(arc.read().unwrap().id, id.0);
+        assert_eq!(arc.id, id.0);
     }
 
     /// `rename/2` on an UNNAMED table updates the metadata name but must not

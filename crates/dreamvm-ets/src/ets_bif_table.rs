@@ -287,7 +287,7 @@ fn shim_whereis_1(
     let guard = ets.read().expect("ets registry lock poisoned");
     match guard.get_by_name(&name) {
         Some(arc) => {
-            let id = TableId(arc.read().expect("ets table lock poisoned").id);
+            let id = TableId(arc.id);
             Ok(guard
                 .tid_term_for(id)
                 .expect("named table must carry a tid ref"))
@@ -2374,8 +2374,7 @@ mod tests {
             .get_by_name("logger_cfg")
             .expect("name resolves");
         assert_eq!(
-            by_ref.read().unwrap().id,
-            by_name.read().unwrap().id,
+            by_ref.id, by_name.id,
             "the whereis reference must point at the named table (id {created:?})",
         );
     }

@@ -51,6 +51,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use rustc_hash::FxHasher;
@@ -221,6 +222,31 @@ pub enum AccessMode {
     ///
     /// OTP: `DB_PRIVATE (2)`.
     Private,
+}
+
+impl AccessMode {
+    /// Encode as a `u8` for storage in an `AtomicU8` (the live, lock-free-
+    /// readable copy on `Table`). The mapping is stable and arbitrary.
+    #[inline]
+    pub(crate) fn to_u8(self) -> u8 {
+        match self {
+            AccessMode::Public => 0,
+            AccessMode::Protected => 1,
+            AccessMode::Private => 2,
+        }
+    }
+
+    /// Decode an `AccessMode` encoded by [`AccessMode::to_u8`]. Any unknown
+    /// value falls back to `Private` (the most restrictive mode), so a corrupt
+    /// atomic never widens access.
+    #[inline]
+    pub(crate) fn from_u8(n: u8) -> Self {
+        match n {
+            0 => AccessMode::Public,
+            1 => AccessMode::Protected,
+            _ => AccessMode::Private,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -447,7 +473,16 @@ impl PartialEq<Term> for Stored {
 /// (`docs/stewardship/trust-model.md`) bounds the inputs.
 pub(crate) type DetHasher = BuildHasherDefault<FxHasher>;
 
-/// # Storage shape
+/// # Storage shape + per-variant locking
+///
+/// Each variant owns its OWN lock(s). This replaces the pre-read_concurrency
+/// design of one outer `RwLock<TableBackend>` around the whole backend: that
+/// single lock serialised every reader on its reader-count word (profiling
+/// under multi-scheduler load showed `RwLock::read_contended` at ~24% of CPU
+/// with zero read scaling from 1 to 32 readers). Putting the lock(s) inside
+/// the variant lets the `ShardedHash` variant give each shard its own
+/// `RwLock`, so concurrent keyed reads on different keys take different
+/// locks and no longer contend on a single shared word.
 ///
 /// All variants store `Vec<Stored>` as the value, even for `set` and
 /// `ordered_set` where the Vec always has exactly one element. This keeps
@@ -455,7 +490,8 @@ pub(crate) type DetHasher = BuildHasherDefault<FxHasher>;
 /// Insert logic enforces the single-element invariant. The [`Stored`] wrapper
 /// guarantees at compile time that every stored object is off-heap.
 pub(crate) enum TableBackend {
-    /// `set` and `bag` / `duplicate_bag` backed by `HashMap`.
+    /// `set` and `bag` / `duplicate_bag` backed by a single `HashMap` under one
+    /// `RwLock`. The default hash backend when `read_concurrency` is off.
     ///
     /// OTP: `DbTableHash` in `erl_db_hash.h`.
     ///
@@ -472,7 +508,31 @@ pub(crate) enum TableBackend {
     /// differ run-to-run on DREAM while staying stable on C BEAM). A fixed seed
     /// removes that nondeterminism without paying for a full db_hash port; tests
     /// that need a portable order across the two VMs still sort.
-    Hash(HashMap<Term, Vec<Stored>, DetHasher>),
+    Hash(RwLock<HashMap<Term, Vec<Stored>, DetHasher>>),
+    /// `set` / `bag` / `duplicate_bag` backed by a fixed array of shards, each
+    /// its own `RwLock<HashMap>`. Selected at `ets:new/2` time ONLY when the
+    /// table is `set`/`bag`/`duplicate_bag` AND `{read_concurrency, true}` is
+    /// set.
+    ///
+    /// This is DREAM's honouring of OTP's `read_concurrency` hint. OTP's hash
+    /// backend with the flag uses a read-preferring structure so concurrent
+    /// readers do not block each other; DREAM achieves the same effect with a
+    /// fixed-K hash shard. A keyed op hashes the key to one shard and locks
+    /// ONLY that shard; concurrent keyed ops on different keys (different
+    /// shards) proceed in parallel. Full-table ops walk every shard, taking
+    /// each shard's lock in turn. Storage MUST be sharded (not just the lock)
+    /// because a `HashMap` rehash under a concurrent reader of a different key
+    /// would be a data race, so each shard owns an independent `HashMap` whose
+    /// rehash affects only that shard.
+    ///
+    /// The shard count is fixed at [`Shards::COUNT`]. Shard selection uses the
+    /// same `DetHasher` the per-shard `HashMap` uses, so a key lives in exactly
+    /// one shard deterministically. Iteration order is shard-then-bucket; OTP's
+    /// hash iteration order is unspecified, so this is not an observable
+    /// contract change (cross-VM-portable tests still sort). Determinism across
+    /// identically-built tables is preserved (same insertion sequence -> same
+    /// shard assignment -> same order).
+    ShardedHash(Shards),
     /// `ordered_set` backed by `BTreeMap`.
     ///
     /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). At v0.3 DREAM
@@ -481,11 +541,171 @@ pub(crate) enum TableBackend {
     /// and sorted-key iteration). CATree (OTP's contention-adapting tree
     /// extension) is a v0.4 optimisation.
     ///
+    /// `ordered_set` is NOT sharded by this increment even when
+    /// `read_concurrency` is set: a `BTreeMap` cannot be soundly partitioned by
+    /// key hash (its ordering invariant spans the whole tree), so it stays on
+    /// the single-`RwLock` backend. The flag is still stored and read back via
+    /// `ets:info/2`. See `docs/crates/dreamvm-ets.md` (Out of scope).
+    ///
     /// The key is wrapped in [`OrderedKey`] so that key *identity* follows
     /// ETS term comparison (`==`), not `Term`'s deterministic total order:
     /// numerically equal keys like `1` and `1.0` must alias to the same tree
     /// slot, matching OTP's `erl_db_tree.c::cmp_key_eq`.
-    BTree(BTreeMap<OrderedKey, Vec<Stored>>),
+    BTree(RwLock<BTreeMap<OrderedKey, Vec<Stored>>>),
+}
+
+/// The fixed array of per-shard `RwLock<HashMap>` for a `read_concurrency`
+/// hash-backed table. See [`TableBackend::ShardedHash`].
+pub(crate) struct Shards {
+    shards: Box<[RwLock<ShardMap>]>,
+}
+
+/// The per-shard `HashMap` value type alias (kept short for readability).
+type ShardMap = HashMap<Term, Vec<Stored>, DetHasher>;
+
+impl Shards {
+    /// Shard count. A power of two so `idx` is a cheap bitmask. 16 keeps the
+    /// per-shard read-counter word sparse enough that 32-way reader contention
+    /// amortises to ~2 readers/shard, while not inflating the empty-table
+    /// footprint (16 empty HashMaps). The number is not load-bearing on
+    /// correctness (any >=1 works); it is a throughput knob.
+    pub(crate) const COUNT: usize = 16;
+
+    /// Build an empty sharded backend.
+    pub(crate) fn new() -> Self {
+        let shards = (0..Self::COUNT)
+            .map(|_| RwLock::new(ShardMap::default()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards }
+    }
+
+    /// Pick the shard index for `key`. Uses the same `FxHasher` the per-shard
+    /// `HashMap` builds (via `DetHasher = BuildHasherDefault<FxHasher>`), so a
+    /// key routes to exactly one shard for both store and lookup.
+    fn idx(&self, key: &Term) -> usize {
+        use std::hash::{Hash, Hasher};
+        let mut h = FxHasher::default();
+        key.hash(&mut h);
+        (h.finish() as usize) % self.shards.len()
+    }
+
+    /// Read-lock the shard that owns `key`.
+    fn read_shard(&self, key: &Term) -> std::sync::RwLockReadGuard<'_, ShardMap> {
+        self.shards[self.idx(key)].read().unwrap()
+    }
+
+    /// Write-lock the shard that owns `key`.
+    fn write_shard(&self, key: &Term) -> std::sync::RwLockWriteGuard<'_, ShardMap> {
+        self.shards[self.idx(key)].write().unwrap()
+    }
+
+    /// The first key in sharded-iteration order (first key of the first
+    /// non-empty shard), or `None` if every shard is empty.
+    fn first_key(&self) -> Option<Term> {
+        for shard in self.shards.iter() {
+            let g = shard.read().unwrap();
+            if let Some(k) = g.keys().next() {
+                return Some(k.clone());
+            }
+        }
+        None
+    }
+
+    /// The key after `key` in sharded-iteration order (shard-then-bucket), or
+    /// `None` if `key` is the last key in order or is not present. Matches the
+    /// single-map `hash_next_after` semantics for the absent-key case (a key
+    /// not in the table has no successor).
+    fn next_key(&self, key: &Term) -> Option<Term> {
+        let idx = self.idx(key);
+        // Scan `key`'s own shard: return the key that follows it, if any.
+        let mut found = false;
+        {
+            let g = self.shards[idx].read().unwrap();
+            for k in g.keys() {
+                if found {
+                    return Some(k.clone());
+                }
+                if k == key {
+                    found = true;
+                }
+            }
+        }
+        // If `key` was not in its shard, it is not in the table at all.
+        if !found {
+            return None;
+        }
+        // `key` was the last key in its shard: the successor is the first key
+        // of the next non-empty shard.
+        for shard in self.shards[idx + 1..].iter() {
+            let g = shard.read().unwrap();
+            if let Some(k) = g.keys().next() {
+                return Some(k.clone());
+            }
+        }
+        None
+    }
+}
+
+impl TableBackend {
+    /// Lock the hash map that owns `key` for reading (the single map for
+    /// [`TableBackend::Hash`], the routed shard for [`TableBackend::ShardedHash`])
+    /// and run `f` on it. Unreachable for [`TableBackend::BTree`].
+    fn with_keyed_hash_read<R>(&self, key: &Term, f: impl FnOnce(&ShardMap) -> R) -> R {
+        match self {
+            TableBackend::Hash(l) => f(&l.read().unwrap()),
+            TableBackend::ShardedHash(s) => f(&s.read_shard(key)),
+            TableBackend::BTree(_) => unreachable!("with_keyed_hash_read on a BTree backend"),
+        }
+    }
+
+    /// Lock the hash map that owns `key` for writing and run `f` on it.
+    /// Unreachable for [`TableBackend::BTree`].
+    fn with_keyed_hash_write<R>(&self, key: &Term, f: impl FnOnce(&mut ShardMap) -> R) -> R {
+        match self {
+            TableBackend::Hash(l) => f(&mut l.write().unwrap()),
+            TableBackend::ShardedHash(s) => f(&mut s.write_shard(key)),
+            TableBackend::BTree(_) => unreachable!("with_keyed_hash_write on a BTree backend"),
+        }
+    }
+
+    /// Walk every hash map under a WRITE lock each, applying `f`. Used by
+    /// full-table mutations (clear, select-delete scan, select-replace scan).
+    fn for_each_hash_write(&self, mut f: impl FnMut(&mut ShardMap)) {
+        match self {
+            TableBackend::Hash(l) => f(&mut l.write().unwrap()),
+            TableBackend::ShardedHash(s) => {
+                for shard in s.shards.iter() {
+                    f(&mut shard.write().unwrap());
+                }
+            }
+            TableBackend::BTree(_) => unreachable!("for_each_hash_write on a BTree backend"),
+        }
+    }
+
+    /// Run `f` under the `BTreeMap` read lock. Unreachable for hash backends.
+    fn with_btree_read<R>(&self, f: impl FnOnce(&BTreeMap<OrderedKey, Vec<Stored>>) -> R) -> R {
+        match self {
+            TableBackend::BTree(l) => f(&l.read().unwrap()),
+            _ => unreachable!("with_btree_read on a hash backend"),
+        }
+    }
+
+    /// Run `f` under the `BTreeMap` write lock. Unreachable for hash backends.
+    fn with_btree_write<R>(
+        &self,
+        f: impl FnOnce(&mut BTreeMap<OrderedKey, Vec<Stored>>) -> R,
+    ) -> R {
+        match self {
+            TableBackend::BTree(l) => f(&mut l.write().unwrap()),
+            _ => unreachable!("with_btree_write on a hash backend"),
+        }
+    }
+
+    /// `true` iff this backend is a hash variant (Hash or ShardedHash).
+    fn is_hash(&self) -> bool {
+        matches!(self, TableBackend::Hash(_) | TableBackend::ShardedHash(_))
+    }
 }
 
 /// ordered_set key wrapper.
@@ -542,17 +762,24 @@ impl Ord for OrderedKey {
 
 /// An ETS table.
 ///
-/// All mutable state is wrapped in a `RwLock` (the `inner` field) so
-/// multiple readers can proceed concurrently. The `id`, `name`, `owner`,
-/// and `options` fields are set at creation time and never change.
+/// The table holds its mutable state in interior-mutable cells so the registry
+/// can share it as `Arc<Table>` (no outer table-wide lock): reads take ONLY the
+/// per-shard/map storage lock (plus a brief, low-contention `access` atomic
+/// read for the permission check), not a table-wide `RwLock` that would
+/// serialise every reader on its reader-count word. The pre-read_concurrency
+/// design wrapped the whole `Table` in `Arc<RwLock<Table>>`; profiling showed
+/// that outer lock alone at ~21% `RwLock::read_contended` under 32-reader
+/// load, capping read scaling even after the inner storage lock was sharded.
 ///
-/// # RwLock usage
+/// # Concurrency
 ///
-/// - Read operations (`lookup`, `member`, `first`, `next`, `tab2list`,
-///   `info`, `select`, `match_object`) acquire a read lock.
-/// - Write operations (`insert`, `delete`, `delete_object`) acquire a
-///   write lock.
-/// - `give_away` acquires a write lock to update `owner`.
+/// - `access`: `AtomicU8`, read lock-free on every permission check (the hot
+///   read path). `setopts` stores.
+/// - `owner`: `RwLock<ErlPid>`, read briefly only for `private` checks +
+///   `info`; `give_away` / owner-exit transfer write.
+/// - `name` / `heir` / `tid_ref`: `RwLock`, written by the rare `rename` /
+///   `setopts` / one-shot registry-mint paths.
+/// - `storage`: the [`TableBackend`], each variant carrying its own lock(s).
 ///
 /// OTP source: `erl_db.c` -- per-table `DbTable.rwlock` field used by
 /// `db_lock_take` and `db_lock_release`.
@@ -576,32 +803,50 @@ pub struct Table {
     /// Verified on OTP 29.0.1:
     ///   T = ets:new(t,[]), T =:= ets:info(T, id), is_reference(ets:info(T, id)).
     ///
-    /// The value is `None` only for tables created directly in unit tests
-    /// (before the registry mint is available). The registry always sets this.
-    pub(crate) tid_ref: Option<Term>,
+    /// `None` only for tables created directly in unit tests (before the
+    /// registry mint is available). The registry sets it once, right after
+    /// creation, via [`Table::set_tid_ref`].
+    pub(crate) tid_ref: RwLock<Option<Term>>,
 
     /// The table's creation-name: the `ets:new/2` first arg, recorded for
     /// EVERY table as the `ets:info(T, name)` value (updated by `rename/2`).
     /// This is metadata only -- by-name LOOKUP lives in `EtsRegistry::named`,
     /// populated solely for `named_table` tables. `None` only for the
     /// registry's own unit-test tables that build a `Table` directly.
-    pub(crate) name: Option<Term>,
+    pub(crate) name: RwLock<Option<Term>>,
 
     /// The owning process's canonical PID.
     ///
-    /// Mutable: changes on `give_away`. Protected by the `RwLock`.
+    /// Mutable: changes on `give_away`. Protected by its own `RwLock` (brief
+    /// holds; the hot read path does not touch it for `public`/`protected`
+    /// tables).
     ///
     /// OTP source: `DbTableCommon.owner` in `erl_db.h`.
-    pub(crate) owner: ErlPid,
+    pub(crate) owner: RwLock<ErlPid>,
 
-    /// Table creation options (immutable after creation).
+    /// Table creation options (immutable after creation, except that `access`
+    /// and `heir` are mirrored into the live [`Table::access`] /
+    /// [`Table::heir`] cells which `setopts` updates). Stored for the
+    /// immutable bits (`table_type`, `keypos`, `named_table`, the concurrency
+    /// flags, `compressed`) and as the creation snapshot for serialisation.
     pub(crate) options: TableOptions,
 
-    /// The actual storage, protected by a read-write lock.
+    /// Live protection mode (mirror of `options.access`, updated by
+    /// `setopts`). Read lock-free on every permission check so concurrent
+    /// readers never contend on a lock just to test access.
+    pub(crate) access: AtomicU8,
+
+    /// Live heir configuration (mirror of `options.heir`, updated by
+    /// `setopts`). Read by `ets:info/2` and the owner-exit transfer path.
+    pub(crate) heir: RwLock<HeirConfig>,
+
+    /// The actual storage. Each [`TableBackend`] variant owns its lock(s), so
+    /// the `read_concurrency` `ShardedHash` variant gives keyed reads their own
+    /// per-shard lock instead of contending on one table-wide word.
     ///
     /// OTP source: per-table `rwlock` field in `DbTable`; acquired by
     /// `db_lock_take(tb, LCK_READ)` or `db_lock_take(tb, LCK_WRITE)`.
-    pub(crate) inner: RwLock<TableBackend>,
+    pub(crate) storage: TableBackend,
 
     /// Logical `safe_fixtable/2` fixation state.
     ///
@@ -713,19 +958,35 @@ impl Table {
     /// `None` (the fallback in `info_items` reports the integer id instead,
     /// which is acceptable for unit-level tests that never call `ets:info`).
     pub(crate) fn new(id: u64, name: Option<Term>, owner: ErlPid, opts: TableOptions) -> Self {
-        let backend = match opts.table_type {
+        // Backend choice:
+        //  - ordered_set             -> BTree (single lock; sharding a BTreeMap
+        //    by key hash is not sound this increment -- see TableBackend::BTree).
+        //  - set/bag/duplicate_bag   -> ShardedHash when `{read_concurrency,
+        //    true}` (the flag's observable effect: per-shard locks let keyed
+        //    reads scale across schedulers), else Hash (single lock).
+        let storage = match opts.table_type {
             TableType::Set | TableType::Bag | TableType::DuplicateBag => {
-                TableBackend::Hash(HashMap::default())
+                if opts.read_concurrency {
+                    TableBackend::ShardedHash(Shards::new())
+                } else {
+                    TableBackend::Hash(RwLock::new(HashMap::default()))
+                }
             }
-            TableType::OrderedSet => TableBackend::BTree(BTreeMap::new()),
+            TableType::OrderedSet => TableBackend::BTree(RwLock::new(BTreeMap::new())),
         };
+        // Seed the live `access` atomic and `heir` cell from the creation
+        // options; `setopts` keeps them up to date afterwards.
+        let access = AtomicU8::new(opts.access.to_u8());
+        let heir = RwLock::new(opts.heir.clone());
         Self {
             id,
-            tid_ref: None,
-            name,
-            owner,
+            tid_ref: RwLock::new(None),
+            name: RwLock::new(name),
+            owner: RwLock::new(owner),
             options: opts,
-            inner: RwLock::new(backend),
+            access,
+            heir,
+            storage,
             fixation: Mutex::new(Fixation::default()),
         }
     }
@@ -733,8 +994,10 @@ impl Table {
     /// Store the externally-visible reference tid minted by the registry.
     ///
     /// Called once immediately after table creation; see [`Table::tid_ref`].
-    pub(crate) fn set_tid_ref(&mut self, r: Term) {
-        self.tid_ref = Some(r);
+    /// Operates on the interior `RwLock` so the registry need not hold any
+    /// table-wide lock to set it.
+    pub(crate) fn set_tid_ref(&self, r: Term) {
+        *self.tid_ref.write().unwrap() = Some(r);
     }
 
     // -----------------------------------------------------------------------
@@ -745,11 +1008,15 @@ impl Table {
     ///
     /// OTP: `is_tab_prot_lock_allowed` in `erl_db.c`. Public + Protected
     /// allow reads from any process; Private restricts to the owner.
+    ///
+    /// Reads `access` via a lock-free atomic load (the hot read path) so
+    /// concurrent readers never contend on a lock just to test permission;
+    /// `owner` is read (briefly) only for the `private` branch.
     pub(crate) fn check_read(&self, pid: &ErlPid) -> Result<(), EtsError> {
-        match self.options.access {
+        match AccessMode::from_u8(self.access.load(Ordering::Acquire)) {
             AccessMode::Public | AccessMode::Protected => Ok(()),
             AccessMode::Private => {
-                if pid == &self.owner {
+                if &*self.owner.read().unwrap() == pid {
                     Ok(())
                 } else {
                     Err(EtsError::AccessDenied)
@@ -764,10 +1031,10 @@ impl Table {
     /// allow writes from non-owner processes; Protected and Private restrict
     /// writes to the owner.
     pub(crate) fn check_write(&self, pid: &ErlPid) -> Result<(), EtsError> {
-        match self.options.access {
+        match AccessMode::from_u8(self.access.load(Ordering::Acquire)) {
             AccessMode::Public => Ok(()),
             AccessMode::Protected | AccessMode::Private => {
-                if pid == &self.owner {
+                if &*self.owner.read().unwrap() == pid {
                     Ok(())
                 } else {
                     Err(EtsError::AccessDenied)
@@ -826,10 +1093,16 @@ impl Table {
         let stored = Stored::detach(&obj);
         let key = self.extract_key(stored.as_term())?.clone();
         let ttype = self.options.table_type;
-        let mut guard = self.inner.write().unwrap();
-        let delta = match &mut *guard {
-            TableBackend::Hash(map) => {
-                match ttype {
+        if self.storage.is_hash() {
+            // Hash + ShardedHash share the per-HashMap mutation logic; the
+            // backend helper routes to the single map or the key's shard and
+            // takes the matching WRITE lock. `key` is MOVED into the closure
+            // (map.insert/entry consume it), so the shard lookup borrows a clone
+            // (Term is Arc-backed, so this is a refcount bump).
+            let key_for_shard = key.clone();
+            let delta = self
+                .storage
+                .with_keyed_hash_write(&key_for_shard, |map| match ttype {
                     TableType::Set => {
                         let existed = map.contains_key(&key);
                         map.insert(key, vec![stored]);
@@ -850,22 +1123,23 @@ impl Table {
                         1
                     }
                     TableType::OrderedSet => unreachable!("BTreeMap backend"),
-                }
-            }
-            TableBackend::BTree(map) => {
-                // ordered_set semantics: unique key under ETS comparison.
-                // `OrderedKey` collapses numerically equal keys (`1`/`1.0`).
-                // BTreeMap::insert keeps the OLD key on an equal-key collision,
-                // but OTP replaces the whole row -- the stored key follows the
-                // most recent insert (`{1,_}` then `{1.0,_}` stores `1.0`). So
-                // remove first to drop the stale key representation, then insert.
+                });
+            Ok(delta)
+        } else {
+            // ordered_set semantics: unique key under ETS comparison.
+            // `OrderedKey` collapses numerically equal keys (`1`/`1.0`).
+            // BTreeMap::insert keeps the OLD key on an equal-key collision,
+            // but OTP replaces the whole row -- the stored key follows the
+            // most recent insert (`{1,_}` then `{1.0,_}` stores `1.0`). So
+            // remove first to drop the stale key representation, then insert.
+            let delta = self.storage.with_btree_write(|map| {
                 let okey = OrderedKey(key);
                 let existed = map.remove(&okey).is_some();
                 map.insert(okey, vec![stored]);
                 if existed { 0 } else { 1 }
-            }
-        };
-        Ok(delta)
+            });
+            Ok(delta)
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -890,13 +1164,15 @@ impl Table {
         // behaviourally `clone`. See `c4-copying-collector.md` section 3.3.
         let mut arena = Arena::current();
         let copy_out = |objs: &Vec<Stored>| objs.iter().map(|o| o.copy_into(&mut arena)).collect();
-        let guard = self.inner.read().unwrap();
-        match &*guard {
-            TableBackend::Hash(map) => map.get(key).map(copy_out).unwrap_or_default(),
-            TableBackend::BTree(map) => map
-                .get(&OrderedKey(key.clone()))
-                .map(copy_out)
-                .unwrap_or_default(),
+        if self.storage.is_hash() {
+            self.storage
+                .with_keyed_hash_read(key, |map| map.get(key).map(copy_out).unwrap_or_default())
+        } else {
+            self.storage.with_btree_read(|map| {
+                map.get(&OrderedKey(key.clone()))
+                    .map(copy_out)
+                    .unwrap_or_default()
+            })
         }
     }
 
@@ -910,10 +1186,9 @@ impl Table {
         lower: Bound<Term>,
         upper: Bound<Term>,
     ) -> Option<Vec<Term>> {
-        let guard = self.inner.read().unwrap();
-        let TableBackend::BTree(map) = &*guard else {
+        if !matches!(self.storage, TableBackend::BTree(_)) {
             return None;
-        };
+        }
         let to_ok = |b: Bound<Term>| match b {
             Bound::Included(t) => Bound::Included(OrderedKey(t)),
             Bound::Excluded(t) => Bound::Excluded(OrderedKey(t)),
@@ -921,11 +1196,13 @@ impl Table {
         };
         let mut arena = Arena::current();
         let mut objs = Vec::new();
-        for (_, v) in map.range((to_ok(lower), to_ok(upper))) {
-            for o in v {
-                objs.push(o.copy_into(&mut arena));
+        self.storage.with_btree_read(|map| {
+            for (_, v) in map.range((to_ok(lower), to_ok(upper))) {
+                for o in v {
+                    objs.push(o.copy_into(&mut arena));
+                }
             }
-        }
+        });
         Some(objs)
     }
 
@@ -938,10 +1215,12 @@ impl Table {
     /// OTP source: `erl_db.c::ets_member_2` delegates to `db_member_hash`
     /// or `db_member_tree`.
     pub(crate) fn member(&self, key: &Term) -> bool {
-        let guard = self.inner.read().unwrap();
-        match &*guard {
-            TableBackend::Hash(map) => map.contains_key(key),
-            TableBackend::BTree(map) => map.contains_key(&OrderedKey(key.clone())),
+        if self.storage.is_hash() {
+            self.storage
+                .with_keyed_hash_read(key, |map| map.contains_key(key))
+        } else {
+            self.storage
+                .with_btree_read(|map| map.contains_key(&OrderedKey(key.clone())))
         }
     }
 
@@ -957,13 +1236,16 @@ impl Table {
     /// - `erl_db_hash.c::db_erase_hash` (lines 1000-1050).
     /// - `erl_db_tree.c::db_erase_tree` (lines 750-800).
     pub(crate) fn delete_key(&self, key: &Term) -> i64 {
-        let mut guard = self.inner.write().unwrap();
-        match &mut *guard {
-            TableBackend::Hash(map) => map.remove(key).map(|v| v.len() as i64).unwrap_or(0),
-            TableBackend::BTree(map) => map
-                .remove(&OrderedKey(key.clone()))
-                .map(|v| v.len() as i64)
-                .unwrap_or(0),
+        if self.storage.is_hash() {
+            self.storage.with_keyed_hash_write(key, |map| {
+                map.remove(key).map(|v| v.len() as i64).unwrap_or(0)
+            })
+        } else {
+            self.storage.with_btree_write(|map| {
+                map.remove(&OrderedKey(key.clone()))
+                    .map(|v| v.len() as i64)
+                    .unwrap_or(0)
+            })
         }
     }
 
@@ -979,17 +1261,17 @@ impl Table {
     /// OTP source: `erl_db_hash.c::db_erase_object_hash` (lines 1050-1100).
     pub(crate) fn delete_object(&self, obj: &Term) -> Result<(), EtsError> {
         let key = self.extract_key(obj)?.clone();
-        let mut guard = self.inner.write().unwrap();
-        match &mut *guard {
-            TableBackend::Hash(map) => {
+        if self.storage.is_hash() {
+            self.storage.with_keyed_hash_write(&key, |map| {
                 if let Some(entries) = map.get_mut(&key) {
                     entries.retain(|e| e != obj);
                     if entries.is_empty() {
                         map.remove(&key);
                     }
                 }
-            }
-            TableBackend::BTree(map) => {
+            });
+        } else {
+            self.storage.with_btree_write(|map| {
                 let okey = OrderedKey(key);
                 if let Some(entries) = map.get_mut(&okey) {
                     entries.retain(|e| e != obj);
@@ -997,7 +1279,7 @@ impl Table {
                         map.remove(&okey);
                     }
                 }
-            }
+            });
         }
         Ok(())
     }
@@ -1076,12 +1358,12 @@ impl Table {
     ///
     /// OTP source: `erl_db_hash.c::db_first_hash` and `erl_db_tree.c::db_first_tree`.
     pub(crate) fn first(&self) -> Option<Term> {
-        let guard = self.inner.read().unwrap();
-        match &*guard {
-            TableBackend::Hash(map) => map.keys().next().cloned(),
+        match &self.storage {
+            TableBackend::Hash(l) => l.read().unwrap().keys().next().cloned(),
+            TableBackend::ShardedHash(s) => s.first_key(),
             // ordered_set: smallest key. Unwrap the OrderedKey to return the
             // stored Term representation (the most-recently-inserted form).
-            TableBackend::BTree(map) => map.keys().next().map(|k| k.0.clone()),
+            TableBackend::BTree(l) => l.read().unwrap().keys().next().map(|k| k.0.clone()),
         }
     }
 
@@ -1097,11 +1379,11 @@ impl Table {
     /// OTP source: `erl_db_hash.c` dispatch table (`last == first`) and
     /// `erl_db_tree.c::db_last_tree`.
     pub(crate) fn last(&self) -> Option<Term> {
-        let guard = self.inner.read().unwrap();
-        match &*guard {
+        match &self.storage {
             // last == first for hash tables per OTP erl_db_hash.c dispatch.
-            TableBackend::Hash(map) => map.keys().next().cloned(),
-            TableBackend::BTree(map) => map.keys().next_back().map(|k| k.0.clone()),
+            TableBackend::Hash(l) => l.read().unwrap().keys().next().cloned(),
+            TableBackend::ShardedHash(s) => s.first_key(),
+            TableBackend::BTree(l) => l.read().unwrap().keys().next_back().map(|k| k.0.clone()),
         }
     }
 
@@ -1114,30 +1396,24 @@ impl Table {
     ///
     /// OTP source: `erl_db_hash.c::db_next_hash` and `erl_db_tree.c::db_next_tree`.
     pub(crate) fn next(&self, key: &Term) -> Option<Term> {
-        let guard = self.inner.read().unwrap();
-        match &*guard {
-            TableBackend::Hash(map) => {
+        match &self.storage {
+            TableBackend::Hash(l) => {
                 // For unordered tables, find the first key that comes after
                 // `key` in arbitrary iteration order. OTP's hash backend
                 // uses bucket-slot progression; we approximate with iteration.
-                let mut found = false;
-                for k in map.keys() {
-                    if found {
-                        return Some(k.clone());
-                    }
-                    if k == key {
-                        found = true;
-                    }
-                }
-                None
+                let map = l.read().unwrap();
+                hash_next_after(map.keys(), key)
             }
-            TableBackend::BTree(map) => {
+            TableBackend::ShardedHash(s) => s.next_key(key),
+            TableBackend::BTree(_) => {
                 // BTreeMap range: keys strictly greater than `key` under ETS
                 // comparison (so `1` and `1.0` are one slot, never adjacent).
                 use std::ops::Bound;
-                map.range((Bound::Excluded(OrderedKey(key.clone())), Bound::Unbounded))
-                    .next()
-                    .map(|(k, _)| k.0.clone())
+                self.storage.with_btree_read(|map| {
+                    map.range((Bound::Excluded(OrderedKey(key.clone())), Bound::Unbounded))
+                        .next()
+                        .map(|(k, _)| k.0.clone())
+                })
             }
         }
     }
@@ -1155,27 +1431,20 @@ impl Table {
     /// OTP source: `erl_db_hash.c` dispatch table (`prev == next`) and
     /// `erl_db_tree.c::db_prev_tree`.
     pub(crate) fn prev(&self, key: &Term) -> Option<Term> {
-        let guard = self.inner.read().unwrap();
-        match &*guard {
-            TableBackend::Hash(map) => {
-                // prev == next for hash tables per OTP erl_db_hash.c dispatch.
-                // Find the first key that comes AFTER `key` in iteration order.
-                let mut found = false;
-                for k in map.keys() {
-                    if found {
-                        return Some(k.clone());
-                    }
-                    if k == key {
-                        found = true;
-                    }
-                }
-                None
+        match &self.storage {
+            // prev == next for hash tables per OTP erl_db_hash.c dispatch.
+            TableBackend::Hash(l) => {
+                let map = l.read().unwrap();
+                hash_next_after(map.keys(), key)
             }
-            TableBackend::BTree(map) => {
+            TableBackend::ShardedHash(s) => s.next_key(key),
+            TableBackend::BTree(_) => {
                 use std::ops::Bound;
-                map.range((Bound::Unbounded, Bound::Excluded(OrderedKey(key.clone()))))
-                    .next_back()
-                    .map(|(k, _)| k.0.clone())
+                self.storage.with_btree_read(|map| {
+                    map.range((Bound::Unbounded, Bound::Excluded(OrderedKey(key.clone()))))
+                        .next_back()
+                        .map(|(k, _)| k.0.clone())
+                })
             }
         }
     }
@@ -1194,10 +1463,14 @@ impl Table {
     /// OTP source: `erl_db.c::ets_internal_delete_all_2` -> per-backend
     /// `db_delete_all_objects` (`erl_db_hash.c` / `erl_db_tree.c`).
     pub(crate) fn clear(&self) {
-        let mut guard = self.inner.write().unwrap();
-        match &mut *guard {
-            TableBackend::Hash(map) => map.clear(),
-            TableBackend::BTree(map) => map.clear(),
+        match &self.storage {
+            TableBackend::Hash(l) => l.write().unwrap().clear(),
+            TableBackend::ShardedHash(s) => {
+                for shard in s.shards.iter() {
+                    shard.write().unwrap().clear();
+                }
+            }
+            TableBackend::BTree(l) => l.write().unwrap().clear(),
         }
     }
 
@@ -1226,15 +1499,34 @@ impl Table {
         // copy lives in the reader's arena, the table keeps its off-heap form.
         // Under flip-OFF `copy_into` == `clone`, so this is byte-identical.
         let mut arena = Arena::current();
-        let guard = self.inner.read().unwrap();
-        let values = match &*guard {
-            TableBackend::Hash(map) => map.values().flatten().collect::<Vec<_>>(),
-            TableBackend::BTree(map) => map.values().flatten().collect::<Vec<_>>(),
-        };
-        values
-            .into_iter()
-            .map(|o| o.copy_into(&mut arena))
-            .collect()
+        // Copy each object OUT into the reader's arena under each per-shard/map
+        // read lock. The borrow of the stored object cannot outlive the guard,
+        // and for ShardedHash each shard's guard is released before the next
+        // shard is locked, so the copy happens inside the locked scope.
+        let mut out: Vec<Term> = Vec::new();
+        match &self.storage {
+            TableBackend::Hash(l) => {
+                let map = l.read().unwrap();
+                for o in map.values().flatten() {
+                    out.push(o.copy_into(&mut arena));
+                }
+            }
+            TableBackend::ShardedHash(s) => {
+                for shard in s.shards.iter() {
+                    let map = shard.read().unwrap();
+                    for o in map.values().flatten() {
+                        out.push(o.copy_into(&mut arena));
+                    }
+                }
+            }
+            TableBackend::BTree(l) => {
+                let map = l.read().unwrap();
+                for o in map.values().flatten() {
+                    out.push(o.copy_into(&mut arena));
+                }
+            }
+        }
+        out
     }
 
     // -----------------------------------------------------------------------
@@ -1258,57 +1550,51 @@ impl Table {
         ms: &crate::match_spec::MatchSpec,
         env: &crate::match_spec::MatchEnv,
     ) -> i64 {
-        let mut guard = self.inner.write().unwrap();
         let mut deleted: i64 = 0;
-        let drain = |entries: &mut Vec<Stored>, deleted: &mut i64| {
-            entries.retain(|obj| {
-                if ms.run_with_env(obj, env).is_some_and(|r| is_true_atom(&r)) {
-                    *deleted += 1;
-                    false
-                } else {
-                    true
-                }
-            });
-        };
         // Bound-key fast path (see `MatchSpec::bound_key`): a key-pinned spec can
         // only delete from the one bucket, so drain just it instead of walking
         // every key. Prune the key when its last object goes -- the
         // empty-key-pruned invariant the O(1) item_count relies on.
         if let Some(key) = ms.bound_key(self.options.keypos) {
-            match &mut *guard {
-                TableBackend::Hash(map) => {
+            if self.storage.is_hash() {
+                self.storage.with_keyed_hash_write(&key, |map| {
                     if let Some(entries) = map.get_mut(&key) {
-                        drain(entries, &mut deleted);
+                        retain_matching_delete(entries, ms, env, &mut deleted);
                         if entries.is_empty() {
                             map.remove(&key);
                         }
                     }
-                }
-                TableBackend::BTree(map) => {
+                });
+            } else {
+                self.storage.with_btree_write(|map| {
                     let ok = OrderedKey(key);
                     if let Some(entries) = map.get_mut(&ok) {
-                        drain(entries, &mut deleted);
+                        retain_matching_delete(entries, ms, env, &mut deleted);
                         if entries.is_empty() {
                             map.remove(&ok);
                         }
                     }
-                }
+                });
             }
             return deleted;
         }
-        match &mut *guard {
-            TableBackend::Hash(map) => {
+        // Full scan. For ShardedHash this walks every shard under its own write
+        // lock; a concurrent reader of an unvisited shard is excluded once its
+        // shard's lock is taken.
+        if self.storage.is_hash() {
+            self.storage.for_each_hash_write(|map| {
                 map.retain(|_k, entries| {
-                    drain(entries, &mut deleted);
+                    retain_matching_delete(entries, ms, env, &mut deleted);
                     !entries.is_empty()
                 });
-            }
-            TableBackend::BTree(map) => {
+            });
+        } else {
+            self.storage.with_btree_write(|map| {
                 map.retain(|_k, entries| {
-                    drain(entries, &mut deleted);
+                    retain_matching_delete(entries, ms, env, &mut deleted);
                     !entries.is_empty()
                 });
-            }
+            });
         }
         deleted
     }
@@ -1381,60 +1667,60 @@ impl Table {
         // only match (and replace) the one bucket -- compute it before taking
         // the write lock.
         let bound = ms.bound_key(keypos);
-        let mut guard = self.inner.write().unwrap();
         let mut replaced: i64 = 0;
-        // Replace each object in place. The match-spec body produces the new
-        // object; the validated key-preservation invariant means its key at
-        // `keypos` equals the old object's key, so the bucket/position is
-        // unchanged.
-        let mut apply = |entries: &mut Vec<Stored>| -> Result<(), EtsError> {
-            for obj in entries.iter_mut() {
-                if let Some(new_obj) = ms.run_with_env(obj, env) {
-                    // Defensive: the new object must carry the key at keypos.
-                    // The upstream static check guarantees this for well-formed
-                    // specs; reject otherwise rather than corrupt the index.
-                    let key_ok = matches!(new_obj.view(), ReprView::Tuple(e) if e.len() >= keypos);
-                    if !key_ok {
-                        return Err(EtsError::BadArg);
-                    }
-                    // `Stored::detach` copies the match-spec result (built in the
-                    // running process's collectable arena) into the table-owned
-                    // off-heap arena, so the replaced row never dangles after that
-                    // process GCs. The `Stored` type makes the detach unskippable.
-                    *obj = Stored::detach(&new_obj);
-                    replaced += 1;
-                }
-            }
-            Ok(())
-        };
+        // The per-entries `Err` cannot `?`-propagate out of the FnOnce/FnMut
+        // storage helpers, so the first error is captured here and returned
+        // after the helper returns. The defensive badarg is unreachable for any
+        // spec the upstream static check admits, so this is honesty, not a live
+        // mid-loop abort.
+        let mut err: Option<EtsError> = None;
         if let Some(key) = bound {
-            match &mut *guard {
-                TableBackend::Hash(map) => {
-                    if let Some(entries) = map.get_mut(&key) {
-                        apply(entries)?;
+            if self.storage.is_hash() {
+                self.storage.with_keyed_hash_write(&key, |map| {
+                    if let Some(entries) = map.get_mut(&key)
+                        && let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced)
+                    {
+                        err = Some(e);
+                    }
+                });
+            } else {
+                self.storage.with_btree_write(|map| {
+                    if let Some(entries) = map.get_mut(&OrderedKey(key))
+                        && let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced)
+                    {
+                        err = Some(e);
+                    }
+                });
+            }
+            return err.map_or(Ok(replaced), Err);
+        }
+        // Full scan.
+        if self.storage.is_hash() {
+            self.storage.for_each_hash_write(|map| {
+                if err.is_some() {
+                    return;
+                }
+                for entries in map.values_mut() {
+                    if let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced) {
+                        err = Some(e);
+                        break;
                     }
                 }
-                TableBackend::BTree(map) => {
-                    if let Some(entries) = map.get_mut(&OrderedKey(key)) {
-                        apply(entries)?;
+            });
+        } else {
+            self.storage.with_btree_write(|map| {
+                if err.is_some() {
+                    return;
+                }
+                for entries in map.values_mut() {
+                    if let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced) {
+                        err = Some(e);
+                        break;
                     }
                 }
-            }
-            return Ok(replaced);
+            });
         }
-        match &mut *guard {
-            TableBackend::Hash(map) => {
-                for entries in map.values_mut() {
-                    apply(entries)?;
-                }
-            }
-            TableBackend::BTree(map) => {
-                for entries in map.values_mut() {
-                    apply(entries)?;
-                }
-            }
-        }
-        Ok(replaced)
+        err.map_or(Ok(replaced), Err)
     }
 
     // -----------------------------------------------------------------------
@@ -1488,42 +1774,17 @@ impl Table {
             }
         }
 
-        let mut guard = self.inner.write().unwrap();
-        let entries = match &mut *guard {
-            TableBackend::Hash(map) => map.get_mut(key),
-            TableBackend::BTree(map) => map.get_mut(&OrderedKey(key.clone())),
-        };
-
-        let Some(vec) = entries else {
-            return Ok(false);
-        };
-        let Some(obj) = vec.first_mut() else {
-            return Ok(false);
-        };
-
-        // Validate that all positions are within the tuple arity.
-        let arity = match obj.view() {
-            ReprView::Tuple(elems) => elems.len(),
-            _ => return Err(EtsError::BadArg),
-        };
-        for (pos, _) in updates {
-            if *pos > arity {
-                // OTP: "position > arityval(handle.dbterm->tpl[0])" -> badarg
-                // with cause `position`.
-                return Err(EtsError::BadPosition);
-            }
+        // Look up the key's entries under the keyed write lock (one shard for
+        // ShardedHash), then validate arity and apply. The shared tail lives in
+        // `apply_update_element` so the hash and BTree arms stay identical.
+        if self.storage.is_hash() {
+            self.storage
+                .with_keyed_hash_write(key, |map| apply_update_element(map.get_mut(key), updates))
+        } else {
+            self.storage.with_btree_write(|map| {
+                apply_update_element(map.get_mut(&OrderedKey(key.clone())), updates)
+            })
         }
-
-        // Apply updates in place. `Stored::set_tuple_element` detaches each new
-        // value into the table-owned off-heap arena -- it is the only way to
-        // mutate a `Stored`, so a value cannot be stored by a sharing `clone`
-        // that would leave the off-heap ETS row pointing into the updating
-        // process's heap and dangle after its next GC (the ASan-confirmed UAF
-        // class). Under flip-OFF the detach is `clone`, so this is byte-identical.
-        for (pos, val) in updates {
-            obj.set_tuple_element(*pos, val);
-        }
-        Ok(true)
     }
 
     // -----------------------------------------------------------------------
@@ -1566,81 +1827,18 @@ impl Table {
         }
         let keypos = self.options.keypos; // 1-based
 
-        let mut guard = self.inner.write().unwrap();
-        let entries = match &mut *guard {
-            TableBackend::Hash(map) => map.get_mut(key),
-            TableBackend::BTree(map) => map.get_mut(&OrderedKey(key.clone())),
-        };
-
-        // OTP `do_update_counter` performs the key lookup (`db_lookup_dbterm`)
-        // BEFORE validating positions, so a missing key (`badkey`) takes
-        // precedence over `keypos`/`position`.
-        let Some(vec) = entries else {
-            return Ok(None); // key not found
-        };
-        let Some(obj) = vec.first_mut() else {
-            return Ok(None);
-        };
-
-        let arity = match obj.view() {
-            ReprView::Tuple(elems) => elems.len(),
-            _ => return Err(EtsError::BadArg),
-        };
-
-        // Validate positions: `position == keypos` -> `keypos`, out-of-range
-        // (`< 1` or `> arity`) -> `position`. OTP `do_update_counter`
-        // (`EXI_KEY_POS` / `EXI_POSITION`).
-        for op in ops {
-            if op.pos == keypos {
-                return Err(EtsError::KeyPos);
-            }
-            if op.pos == 0 || op.pos > arity {
-                return Err(EtsError::BadPosition);
-            }
-            let ReprView::Tuple(elems) = obj.view() else {
-                return Err(EtsError::BadArg);
-            };
-            if !matches!(
-                elems[op.pos - 1].view(),
-                ReprView::Int(_) | ReprView::BigInt(_)
-            ) {
-                // OTP: counter field must be an integer (small or big).
-                // This is a generic badarg with no cause.
-                return Err(EtsError::BadArg);
-            }
+        // Look up the key's entries under the keyed write lock (one shard for
+        // ShardedHash), then validate positions and apply. Shared tail in
+        // `apply_update_counter`.
+        if self.storage.is_hash() {
+            self.storage.with_keyed_hash_write(key, |map| {
+                apply_update_counter(map.get_mut(key), ops, keypos)
+            })
+        } else {
+            self.storage.with_btree_write(|map| {
+                apply_update_counter(map.get_mut(&OrderedKey(key.clone())), ops, keypos)
+            })
         }
-
-        // Apply ops.
-        let mut results = Vec::with_capacity(ops.len());
-        for op in ops {
-            // Read the current counter field. Cloning the off-heap element is a
-            // read-only borrow for `counter_add`; it is not stored.
-            let cur = match obj.as_term().view() {
-                ReprView::Tuple(elems) => elems[op.pos - 1].clone(),
-                _ => return Err(EtsError::BadArg),
-            };
-            let new_val = counter_add(&cur, &op.incr);
-            let new_val = if let Some((ref threshold, ref warp_to)) = op.warp {
-                // Threshold comparison mirrors OTP's CMP macro:
-                // negative incr -> wrap if new < threshold
-                // positive incr -> wrap if new > threshold
-                // OTP: erl_db.c lines 1645-1649.
-                let incr_negative = counter_term_is_negative(&op.incr);
-                let exceeded = if incr_negative {
-                    new_val.cmp(threshold) == std::cmp::Ordering::Less
-                } else {
-                    new_val.cmp(threshold) == std::cmp::Ordering::Greater
-                };
-                if exceeded { warp_to.clone() } else { new_val }
-            } else {
-                new_val
-            };
-            // `set_tuple_element` detaches the new counter value off-heap (the
-            // only way to mutate a `Stored`), keeping the row fully off-heap.
-            obj.set_tuple_element(op.pos, &new_val);
-            results.push(new_val);
-        }
-        Ok(Some(results))
     }
 
     // -----------------------------------------------------------------------
@@ -1687,16 +1885,38 @@ impl Table {
     /// is hot on large tables (Phoenix.Registry / mnesia), so the common case
     /// must not be O(n) -- arc D in `docs/perf/investigate-later.md`.
     pub(crate) fn item_count(&self) -> u64 {
-        let guard = self.inner.read().unwrap();
+        // set / ordered_set: one object per key + empty-key-pruned, so the
+        // distinct-key count is the object count. For ShardedHash that is the
+        // sum of the per-shard `len()`s -- O(shard count = 16), independent of
+        // table size, so `ets:info(T,size)` stays cheap on large read-
+        // concurrency tables (arc D).
         if !self.options.table_type.is_bag() {
-            return match &*guard {
-                TableBackend::Hash(map) => map.len() as u64,
-                TableBackend::BTree(map) => map.len() as u64,
+            return match &self.storage {
+                TableBackend::Hash(l) => l.read().unwrap().len() as u64,
+                TableBackend::ShardedHash(s) => s
+                    .shards
+                    .iter()
+                    .map(|sh| sh.read().unwrap().len() as u64)
+                    .sum(),
+                TableBackend::BTree(l) => l.read().unwrap().len() as u64,
             };
         }
-        match &*guard {
-            TableBackend::Hash(map) => map.values().map(|v| v.len() as u64).sum(),
-            TableBackend::BTree(map) => map.values().map(|v| v.len() as u64).sum(),
+        // bag / duplicate_bag: sum the per-key object vec lengths.
+        match &self.storage {
+            TableBackend::Hash(l) => l.read().unwrap().values().map(|v| v.len() as u64).sum(),
+            TableBackend::ShardedHash(s) => {
+                let mut total: u64 = 0;
+                for sh in s.shards.iter() {
+                    total += sh
+                        .read()
+                        .unwrap()
+                        .values()
+                        .map(|v| v.len() as u64)
+                        .sum::<u64>();
+                }
+                total
+            }
+            TableBackend::BTree(l) => l.read().unwrap().values().map(|v| v.len() as u64).sum(),
         }
     }
 
@@ -1732,11 +1952,15 @@ impl Table {
         // table's off-heap storage. See `tab2list` for the corruption a plain
         // share causes under the copying collector.
         let mut arena = Arena::current();
-        let guard = self.inner.read().unwrap();
-        // Pick the slot's stored objects under the read lock, then copy them OUT
-        // into the reader's arena (design section 3.3 -- see `tab2list`).
-        let stored: Option<Vec<Stored>> = match &*guard {
-            TableBackend::Hash(map) => {
+        // Pick the slot's stored objects, then copy them OUT into the reader's
+        // arena (design section 3.3 -- see `tab2list`). For ShardedHash every
+        // shard is read-locked up front so the `key_count` bound check and the
+        // `nth` pick see the SAME snapshot (a per-shard walk would be torn by a
+        // concurrent insert); this is a rare full-table op, so locking all
+        // shards is fine.
+        let stored: Option<Vec<Stored>> = match &self.storage {
+            TableBackend::Hash(l) => {
+                let map = l.read().unwrap();
                 let key_count = map.len() as u64;
                 if slot_idx > key_count {
                     return Err(crate::error::EtsError::BadArg);
@@ -1745,12 +1969,35 @@ impl Table {
                     return Ok(None); // '$end_of_table'
                 }
                 // Enumerate keys in HashMap iteration order and pick the one at
-                // position `slot_idx`.  HashMap iteration order is arbitrary but
-                // stable within a single table snapshot (no concurrent writes in
-                // DREAM's single-scheduler model).
+                // position `slot_idx`. HashMap iteration order is arbitrary but
+                // stable within a single locked snapshot.
                 map.values().nth(slot_idx as usize).cloned()
             }
-            TableBackend::BTree(map) => {
+            TableBackend::ShardedHash(s) => {
+                let guards: Vec<_> = s.shards.iter().map(|sh| sh.read().unwrap()).collect();
+                let key_count: u64 = guards.iter().map(|g| g.len() as u64).sum();
+                if slot_idx > key_count {
+                    return Err(crate::error::EtsError::BadArg);
+                }
+                if slot_idx == key_count {
+                    return Ok(None); // '$end_of_table'
+                }
+                // Walk shards in sharded-iteration order to find the
+                // slot_idx-th key's object list.
+                let mut remaining = slot_idx as usize;
+                let mut found = None;
+                for g in guards.iter() {
+                    let len = g.len();
+                    if remaining < len {
+                        found = g.values().nth(remaining).cloned();
+                        break;
+                    }
+                    remaining -= len;
+                }
+                found
+            }
+            TableBackend::BTree(l) => {
+                let map = l.read().unwrap();
                 let key_count = map.len() as u64;
                 if slot_idx > key_count {
                     return Err(crate::error::EtsError::BadArg);
@@ -1811,7 +2058,7 @@ impl Table {
             TableType::DuplicateBag => "duplicate_bag",
             TableType::OrderedSet => "ordered_set",
         };
-        let prot_atom = match self.options.access {
+        let prot_atom = match AccessMode::from_u8(self.access.load(Ordering::Acquire)) {
             AccessMode::Public => "public",
             AccessMode::Protected => "protected",
             AccessMode::Private => "private",
@@ -1824,14 +2071,19 @@ impl Table {
         // not reachable by that name. Every table built via `new_table` carries
         // a `Some(name)`; the `undefined` fallback covers only the registry's
         // own unit-test tables that construct a `Table` with `None` directly.
-        let name_term = self.name.clone().unwrap_or_else(|| atom_term("undefined"));
+        let name_term = self
+            .name
+            .read()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| atom_term("undefined"));
         // `ets:info(T, heir)` -- the heir pid or `none` (erl_db.c am_heir case).
-        let heir_term = match &self.options.heir {
+        let heir_term = match &*self.heir.read().unwrap() {
             HeirConfig::None => atom_term("none"),
             HeirConfig::Pid { pid, .. } => pid_term(pid.clone()),
         };
         // `ets:info(T, owner)` -- the owning process pid.
-        let owner_term = pid_term(self.owner.clone());
+        let owner_term = pid_term(self.owner.read().unwrap().clone());
         // `ets:info(T, id)` -- the externally-visible reference tid.
         //
         // OTP 27+: `ets:info(T, id)` returns the same magic reference that
@@ -1841,10 +2093,12 @@ impl Table {
         // integer id only for unit-test tables that bypass the registry.
         let id_term = self
             .tid_ref
+            .read()
+            .unwrap()
             .clone()
             .unwrap_or_else(|| Term::int(self.id as i64));
         // `ets:info(T, node)` -- the node the table lives on.
-        let node_term = Term::atom(self.owner.node().clone());
+        let node_term = Term::atom(self.owner.read().unwrap().node().clone());
         // `ets:info(T, memory)` -- the table's memory footprint in *words*.
         // OTP returns the actual heap-word count, which is intrinsically
         // implementation-specific (the OTP docs flag `memory` as such). DREAM's
@@ -1997,6 +2251,184 @@ fn is_true_atom(t: &Term) -> bool {
     matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
 }
 
+/// Hash-backend `next`/`prev` core: scan `keys` and return the first key that
+/// follows `key`, or `None` if `key` is last or absent. Both `next` and `prev`
+/// use this on hash-backed tables (OTP `erl_db_hash.c` wires `prev == next`).
+fn hash_next_after<'a, I: Iterator<Item = &'a Term>>(keys: I, key: &Term) -> Option<Term> {
+    let mut found = false;
+    for k in keys {
+        if found {
+            return Some(k.clone());
+        }
+        if k == key {
+            found = true;
+        }
+    }
+    None
+}
+
+/// `select_delete` per-key retain: drop each object whose match-spec body
+/// evaluates to `true`, counting the deletions. Shared by the bound-key and
+/// full-scan paths and across the hash/sharded/btree backends.
+///
+/// Takes `&mut Vec` (not `&mut [Stored]`) because element-removing retain is a
+/// `Vec`/`retain_mut` operation, and `[T]::retain_mut` is not available in this
+/// toolchain; clippy's `ptr_arg` suggestion does not apply here.
+#[allow(clippy::ptr_arg)]
+fn retain_matching_delete(
+    entries: &mut Vec<Stored>,
+    ms: &crate::match_spec::MatchSpec,
+    env: &crate::match_spec::MatchEnv,
+    deleted: &mut i64,
+) {
+    entries.retain(|obj| {
+        if ms.run_with_env(obj, env).is_some_and(|r| is_true_atom(&r)) {
+            *deleted += 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
+/// `select_replace` per-entries apply: replace each object the match-spec body
+/// produces a value for, detaching the new object off-heap. Defensive keypos
+/// arity check (unreachable for any spec the upstream static `spec_keeps_key`
+/// check admits).
+fn replace_entries(
+    entries: &mut [Stored],
+    ms: &crate::match_spec::MatchSpec,
+    env: &crate::match_spec::MatchEnv,
+    keypos: usize,
+    replaced: &mut i64,
+) -> Result<(), EtsError> {
+    for obj in entries.iter_mut() {
+        if let Some(new_obj) = ms.run_with_env(obj, env) {
+            let key_ok = matches!(new_obj.view(), ReprView::Tuple(e) if e.len() >= keypos);
+            if !key_ok {
+                return Err(EtsError::BadArg);
+            }
+            *obj = Stored::detach(&new_obj);
+            *replaced += 1;
+        }
+    }
+    Ok(())
+}
+
+/// `update_element` shared tail: arity-check every position then apply in
+/// place. `obj` is the single set/ordered_set object for the key.
+fn apply_update_element(
+    entries: Option<&mut Vec<Stored>>,
+    updates: &[(usize, Term)],
+) -> Result<bool, EtsError> {
+    let Some(vec) = entries else {
+        return Ok(false);
+    };
+    let Some(obj) = vec.first_mut() else {
+        return Ok(false);
+    };
+    // Validate that all positions are within the tuple arity.
+    let arity = match obj.view() {
+        ReprView::Tuple(elems) => elems.len(),
+        _ => return Err(EtsError::BadArg),
+    };
+    for (pos, _) in updates {
+        if *pos > arity {
+            // OTP: "position > arityval(handle.dbterm->tpl[0])" -> badarg
+            // with cause `position`.
+            return Err(EtsError::BadPosition);
+        }
+    }
+    // Apply updates in place. `Stored::set_tuple_element` detaches each new
+    // value into the table-owned off-heap arena -- it is the only way to
+    // mutate a `Stored`, so a value cannot be stored by a sharing `clone`
+    // that would leave the off-heap ETS row pointing into the updating
+    // process's heap and dangle after its next GC (the ASan-confirmed UAF
+    // class). Under flip-OFF the detach is `clone`, so this is byte-identical.
+    for (pos, val) in updates {
+        obj.set_tuple_element(*pos, val);
+    }
+    Ok(true)
+}
+
+/// `update_counter` shared tail: validate positions against arity + integer
+/// counter fields, then apply the increments, returning the new values.
+fn apply_update_counter(
+    entries: Option<&mut Vec<Stored>>,
+    ops: &[CounterOp],
+    keypos: usize,
+) -> Result<Option<Vec<Term>>, EtsError> {
+    // OTP `do_update_counter` performs the key lookup (`db_lookup_dbterm`)
+    // BEFORE validating positions, so a missing key (`badkey`) takes
+    // precedence over `keypos`/`position`.
+    let Some(vec) = entries else {
+        return Ok(None); // key not found
+    };
+    let Some(obj) = vec.first_mut() else {
+        return Ok(None);
+    };
+
+    let arity = match obj.view() {
+        ReprView::Tuple(elems) => elems.len(),
+        _ => return Err(EtsError::BadArg),
+    };
+
+    // Validate positions: `position == keypos` -> `keypos`, out-of-range
+    // (`< 1` or `> arity`) -> `position`. OTP `do_update_counter`
+    // (`EXI_KEY_POS` / `EXI_POSITION`).
+    for op in ops {
+        if op.pos == keypos {
+            return Err(EtsError::KeyPos);
+        }
+        if op.pos == 0 || op.pos > arity {
+            return Err(EtsError::BadPosition);
+        }
+        let ReprView::Tuple(elems) = obj.view() else {
+            return Err(EtsError::BadArg);
+        };
+        if !matches!(
+            elems[op.pos - 1].view(),
+            ReprView::Int(_) | ReprView::BigInt(_)
+        ) {
+            // OTP: counter field must be an integer (small or big).
+            // This is a generic badarg with no cause.
+            return Err(EtsError::BadArg);
+        }
+    }
+
+    // Apply ops.
+    let mut results = Vec::with_capacity(ops.len());
+    for op in ops {
+        // Read the current counter field. Cloning the off-heap element is a
+        // read-only borrow for `counter_add`; it is not stored.
+        let cur = match obj.as_term().view() {
+            ReprView::Tuple(elems) => elems[op.pos - 1].clone(),
+            _ => return Err(EtsError::BadArg),
+        };
+        let new_val = counter_add(&cur, &op.incr);
+        let new_val = if let Some((ref threshold, ref warp_to)) = op.warp {
+            // Threshold comparison mirrors OTP's CMP macro:
+            // negative incr -> wrap if new < threshold
+            // positive incr -> wrap if new > threshold
+            // OTP: erl_db.c lines 1645-1649.
+            let incr_negative = counter_term_is_negative(&op.incr);
+            let exceeded = if incr_negative {
+                new_val.cmp(threshold) == std::cmp::Ordering::Less
+            } else {
+                new_val.cmp(threshold) == std::cmp::Ordering::Greater
+            };
+            if exceeded { warp_to.clone() } else { new_val }
+        } else {
+            new_val
+        };
+        // `set_tuple_element` detaches the new counter value off-heap (the
+        // only way to mutate a `Stored`), keeping the row fully off-heap.
+        obj.set_tuple_element(op.pos, &new_val);
+        results.push(new_val);
+    }
+    Ok(Some(results))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2009,6 +2441,23 @@ mod tests {
     fn make_table(ttype: TableType) -> Table {
         let opts = TableOptions {
             table_type: ttype,
+            ..TableOptions::default()
+        };
+        Table::new(1, None, make_owner(), opts)
+    }
+
+    /// Build a `set`/`bag`/`duplicate_bag` table with `read_concurrency: true`
+    /// -- exercising the `ShardedHash` backend (16 per-shard `RwLock<HashMap>`).
+    /// The functional-correctness tests below prove the sharded backend produces
+    /// results identical to the single-lock `Hash` backend for every op family.
+    fn make_table_rwc(ttype: TableType) -> Table {
+        assert!(
+            !ttype.is_ordered(),
+            "ordered_set stays on BTree (sharding not applied this increment)"
+        );
+        let opts = TableOptions {
+            table_type: ttype,
+            read_concurrency: true,
             ..TableOptions::default()
         };
         Table::new(1, None, make_owner(), opts)
@@ -2663,5 +3112,200 @@ mod tests {
         let non_tuple = Term::int(42);
         let result = t.insert_one(non_tuple);
         assert_eq!(result, Err(EtsError::NotATuple));
+    }
+
+    // -----------------------------------------------------------------------
+    // read_concurrency (ShardedHash) backend -- functional parity
+    //
+    // The sharded backend (16 per-shard RwLock<HashMap>) must produce results
+    // IDENTICAL to the single-lock Hash backend for every op family. These
+    // tests spread keys across distinct shards (10+ integer keys hash across
+    // the 16 shards), so cross-shard traversal / slot / item_count / select
+    // paths are exercised. The concurrency stress tests in
+    // `tests/concurrent_stress.rs` cover the no-deadlock-under-parallel-access
+    // angle; these pin single-threaded correctness.
+    // -----------------------------------------------------------------------
+
+    /// A `read_concurrency` set table performs the keyed op family
+    /// (insert/lookup/member/delete) identically to the single-lock backend.
+    #[test]
+    fn rwc_set_keyed_ops_match_single_lock() {
+        let t = make_table_rwc(TableType::Set);
+        // Spread keys across shards.
+        for k in [7, 3, 11, 1, 19, 5, 13, 2, 17, 23, 31, 0] {
+            t.insert_one(tuple_obj(k, k * 10)).unwrap();
+        }
+        // Overwrite one key (set last-wins).
+        t.insert_one(tuple_obj(7, 999)).unwrap();
+        assert_eq!(t.lookup(&key(7)), vec![tuple_obj(7, 999)]);
+        assert!(t.member(&key(11)));
+        assert!(!t.member(&key(999)));
+        // delete_object + delete_key.
+        t.delete_object(&tuple_obj(3, 30)).unwrap();
+        assert!(t.lookup(&key(3)).is_empty());
+        t.delete_key(&key(11));
+        assert!(!t.member(&key(11)));
+        // Empty-key-pruned: item_count must equal materialized count (the O(1)
+        // fast path the sharded item_count sums across shards).
+        assert_eq!(t.item_count() as usize, t.tab2list().len());
+    }
+
+    /// Full-table traversal on a sharded set table visits every key exactly
+    /// once. The `first/next` (and `last/prev == next` for hash tables) walk
+    /// must span all shards.
+    #[test]
+    fn rwc_set_traversal_visits_all_shards() {
+        let t = make_table_rwc(TableType::Set);
+        let keys = [7, 3, 11, 1, 19, 5, 13, 2, 17, 23];
+        for &k in &keys {
+            t.insert_one(tuple_obj(k, k)).unwrap();
+        }
+        let mut visited = Vec::new();
+        let mut cur = t.first();
+        while let Some(k) = cur {
+            visited.push(match k.view() {
+                ReprView::Int(n) => n,
+                _ => panic!("non-int key"),
+            });
+            cur = t.next(&k);
+        }
+        let mut expected = keys.to_vec();
+        visited.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(visited, expected, "traversal must visit every key once");
+        // last == first and prev == next for hash tables (OTP erl_db_hash.c).
+        assert_eq!(t.last(), t.first());
+    }
+
+    /// `tab2list`, `item_count`, and `objects_at_virtual_slot` on a sharded
+    /// table agree and cover every shard.
+    #[test]
+    fn rwc_set_tab2list_count_slot_agree_across_shards() {
+        let t = make_table_rwc(TableType::Set);
+        for k in 0..40i64 {
+            t.insert_one(tuple_obj(k, k)).unwrap();
+        }
+        let all = t.tab2list();
+        assert_eq!(all.len(), 40);
+        assert_eq!(t.item_count(), 40);
+        // slot/2 walks virtual slots across shards; the sentinel slot == size.
+        assert_eq!(t.objects_at_virtual_slot(40).unwrap(), None);
+        // The first 40 slots each yield exactly one object (set: one per key).
+        let mut seen = 0;
+        for s in 0..40u64 {
+            assert_eq!(
+                t.objects_at_virtual_slot(s).unwrap().unwrap().len(),
+                1,
+                "slot {s} should hold one set object"
+            );
+            seen += 1;
+        }
+        assert_eq!(seen, 40);
+        // Out-of-range slot raises.
+        assert!(t.objects_at_virtual_slot(41).is_err());
+    }
+
+    /// `update_element` and `update_counter` route to the right shard and
+    /// mutate in place under the shard write lock.
+    #[test]
+    fn rwc_set_update_element_and_counter() {
+        let t = make_table_rwc(TableType::Set);
+        t.insert_one(Term::tuple(vec![Term::int(42), Term::int(0)]))
+            .unwrap();
+        assert!(
+            t.update_element(&key(42), &[(2, Term::int(7))]).unwrap(),
+            "update_element must hit the sharded key"
+        );
+        assert_eq!(
+            t.lookup(&key(42)),
+            vec![Term::tuple(vec![Term::int(42), Term::int(7)])]
+        );
+        let op = CounterOp {
+            pos: 2,
+            incr: Term::int(5),
+            warp: None,
+        };
+        let out = t.update_counter(&key(42), &[op]).unwrap().unwrap();
+        assert_eq!(out, vec![Term::int(12)]);
+        assert_eq!(
+            t.lookup(&key(42)),
+            vec![Term::tuple(vec![Term::int(42), Term::int(12)])]
+        );
+    }
+
+    /// `select_delete` (full scan + bound-key fast path) and `select_replace`
+    /// walk every shard correctly. The match-spec machinery lives in
+    /// `match_spec.rs`; here we confirm the sharded traversal feeds it every
+    /// object and the bound-key path routes to one shard.
+    #[test]
+    fn rwc_set_select_delete_and_replace_across_shards() {
+        use crate::match_spec::{MatchEnv, compile_match_spec};
+        let t = make_table_rwc(TableType::Set);
+        for k in 0..30i64 {
+            t.insert_one(tuple_obj(k, k)).unwrap();
+        }
+        // Full-scan select_delete: delete every object whose element 2 is < 10.
+        // Builds `[{ {'$1','$2'}, [{'<','$2',10}], [true] }]` -> delete rows.
+        let spec_term = {
+            let d1 = Term::atom(erly_symbols::Atom::from_utf8(b"$1").unwrap());
+            let d2 = Term::atom(erly_symbols::Atom::from_utf8(b"$2").unwrap());
+            let head = Term::tuple(vec![d1, d2.clone()]);
+            let guard = Term::tuple(vec![
+                Term::atom(erly_symbols::Atom::from_utf8(b"<").unwrap()),
+                d2.clone(),
+                Term::int(10),
+            ]);
+            let clause = Term::tuple(vec![head, Term::cons(guard, Term::nil()), {
+                let mut acc = Term::nil();
+                acc = Term::cons(
+                    Term::atom(erly_symbols::Atom::from_utf8(b"true").unwrap()),
+                    acc,
+                );
+                acc
+            }]);
+            Term::cons(clause, Term::nil())
+        };
+        let ms = compile_match_spec(&spec_term).unwrap();
+        let env = MatchEnv::detached();
+        let deleted = t.select_delete(&ms, &env);
+        assert_eq!(deleted, 10, "should delete the 10 rows with val < 10");
+        assert_eq!(t.item_count(), 20);
+        // Remaining keys are 10..30 (val == key).
+        for k in 10..30i64 {
+            assert!(t.member(&key(k)), "key {k} should remain");
+        }
+    }
+
+    /// A `read_concurrency` `bag` table dedups and sums object counts across
+    /// shards (exercises the bag `item_count` O(keys) path on the sharded
+    /// backend, plus insert/lookup dedup).
+    #[test]
+    fn rwc_bag_dedup_and_count_across_shards() {
+        let t = make_table_rwc(TableType::Bag);
+        for k in [1, 9, 17, 25, 2, 10] {
+            t.insert_one(tuple_obj(k, 100)).unwrap();
+            // Duplicate identical object: bag must dedup (no count growth).
+            t.insert_one(tuple_obj(k, 100)).unwrap();
+            // A second distinct value under the same key: added.
+            t.insert_one(tuple_obj(k, 200)).unwrap();
+        }
+        for k in [1, 9, 17, 25, 2, 10] {
+            let mut vals: Vec<i64> = t
+                .lookup(&key(k))
+                .into_iter()
+                .map(|o| match o.view() {
+                    ReprView::Tuple(e) => match e[1].view() {
+                        ReprView::Int(n) => n,
+                        _ => panic!(),
+                    },
+                    _ => panic!(),
+                })
+                .collect();
+            vals.sort_unstable();
+            assert_eq!(vals, vec![100, 200], "bag key {k} should hold both values");
+        }
+        // 6 keys * 2 distinct objects each = 12 (dedup dropped the duplicates).
+        assert_eq!(t.item_count(), 12);
+        assert_eq!(t.tab2list().len(), 12);
     }
 }

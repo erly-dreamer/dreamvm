@@ -523,18 +523,38 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
 - **`eval_guard` ordering comparators (Lt/Gt/Le/Ge) clone per side per row.**
   O(rows) allocations per comparator per row. Profile when select is benchmarked;
   optimise if hot. v0.6-CONTINGENT (perf trigger).
-- **`read_concurrency` / `write_concurrency` real sharding**: flags are
-  accepted at `ets:new/2`, stored, and read back honestly via `ets:info/2`
-  (#ep-1 chunk: 8 unit tests, `{write_concurrency, auto}` normalised to
-  `true`; non-boolean values raise `badarg`).  These are creation-only
-  options -- OTP rejects them in `ets:setopts/2`, so DREAM does too.  The
-  underlying lock is `std::sync::RwLock` which
-  already permits concurrent reads; the flags have no additional structural
-  effect at v0.6.  The real CATree shard split (per-key sharding + lock-free
-  reads) is v0.6-CONTINGENT (trigger: concurrent scheduler benchmarks show
-  contention; `parking_lot` / `crossbeam` not yet in workspace deps).
-  OTP source: `erl_db.c::ets_new_2` `am_read_concurrency` / `am_write_concurrency`
-  arms; `erl_db.c::ets_info_2` read-back.
+- **`read_concurrency` honoured for the hash backend (set / bag /
+  duplicate_bag); `write_concurrency` still inert.** `{read_concurrency, true}`
+  at `ets:new/2` selects a `ShardedHash` backend (a fixed array of 16
+  `RwLock<HashMap>` shards); a keyed op hashes the key to one shard and locks
+  ONLY that shard, so concurrent keyed reads on different keys no longer
+  contend on a single table-wide lock word. Combined with the registry holding
+  tables as `Arc<Table>` (no outer `Arc<RwLock<Table>>` read lock on the hot
+  path -- `access` is a lock-free `AtomicU8`, `owner` a `RwLock` touched only
+  by `private` checks + `give_away`), this lets read-heavy multi-scheduler
+  tables scale: the criterion bench (`benches/ets_read_concurrency.rs`) shows a
+  `read_concurrency` `set` table running ~1.9x faster than a plain one at 32
+  concurrent readers (25 vs 13 M lookups/s), with no single-reader overhead.
+  Profiling drove the design in two measured steps: the inner storage lock was
+  the first cap (~24% `RwLock::read_contended` under 32 readers; sharding
+  removed it), then the outer table lock became the next cap (~21%; dropping
+  `Arc<RwLock<Table>>` for `Arc<Table>` removed it). The residual is the
+  per-shard lock acquire itself plus the `resolve`-by-name cost.
+  `ordered_set` keeps the single-lock `BTreeMap` (a `BTreeMap` cannot be soundly
+  partitioned by key hash this increment); the flag is still stored and read
+  back via `ets:info/2` for `ordered_set`. `write_concurrency` remains inert
+  (the CATree / per-key write shard is the separate backlog item).
+  Needs quiet-host A/B (CPU governor is powersave; relative A/B is sound).
+  OTP source: `erl_db.c::ets_new_2` `am_read_concurrency` /
+  `am_write_concurrency` arms; `erl_db.c::ets_info_2` read-back.
+- **`write_concurrency` real sharding (CATree)**: still inert. The flag is
+  accepted, stored, and read back honestly via `ets:info/2` (#ep-1 chunk: 8
+  unit tests, `{write_concurrency, auto}` normalised to `true`; non-boolean
+  values raise `badarg`). These are creation-only options -- OTP rejects them
+  in `ets:setopts/2`, so DREAM does too. The real CATree shard split (per-key
+  write sharding + lock-free reads) is a separate backlog item (trigger:
+  concurrent-scheduler write-heavy benchmarks show contention).
+  OTP source: `erl_db.c::ets_new_2` `am_write_concurrency` arm.
 - **`decentralized_counters` flag accepted and stored**: `{decentralized_counters,
   boolean()}` is parsed at `ets:new/2` (creation-only; rejected by
   `ets:setopts/2` like OTP), stored in `TableOptions`, and returned by

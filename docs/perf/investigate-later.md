@@ -363,17 +363,27 @@ section targets (still open).
 
 ## Medium, self-contained
 
-- **ETS concurrency backends: every table is one `Arc<RwLock<Table>>`;
-  `read_concurrency`/`write_concurrency` are accepted-but-inert flags**
-  (`dreamvm-ets/src/registry.rs:173`, `table.rs:45` says so itself; verified
-  2026-07-03). The old deferral reason -- no concurrent schedulers -- is gone
-  (ADR 0014 landed, steal-on default for compute). Any multi-scheduler
-  ETS-heavy workload (Phoenix.PubSub/Registry, mnesia) serializes reads on
-  the table lock today. **M-L** -- honor `read_concurrency` first (sharded or
-  lock-free read path on set/ordered_set), measure on the mscheduler_stress
-  + Phoenix rigs before any write-side work. NOTE the tid_term UAF lesson:
-  anything stored in the process-independent registry and cloned by
-  schedulers must be an ATOMIC box (arc-A discipline).
+- **ETS concurrency backends: `read_concurrency` now honoured for the hash
+  backend (LANDED 2026-07-06, branch `perf/ets-read-concurrency`); `write_concurrency`
+  still inert.** Every table used to be one `Arc<RwLock<Table>>` (outer) over a
+  `RwLock<TableBackend>` (inner), and the flags were accepted-but-inert. The
+  branch made `read_concurrency` MEAN something for `set`/`bag`/`duplicate_bag`:
+  the registry now holds `Arc<Table>` (no outer read lock on the hot path;
+  `access` is a lock-free `AtomicU8`, `owner` a `RwLock` only `private`/`give_away`
+  touch), and a `read_concurrency` hash table uses a 16-shard `RwLock<HashMap>`
+  backend so keyed reads take one per-shard lock. Measurement-first: a
+  spawn-free barrier-pool criterion bench (`benches/ets_read_concurrency.rs`)
+  showed reads serialized on the inner lock (~24% `RwLock::read_contended` at 32
+  readers, zero scaling), then on the outer lock (~21% after inner sharding).
+  After both fixes, a `read_concurrency` `set` table runs ~1.9x faster than a
+  plain one at 32 readers (25 vs 13 M lookups/s), no single-reader overhead.
+  Profiling residual: the per-shard lock acquire (~37% `Shards::read_shard`) and
+  `resolve`-by-name SipHash (~17%, partly a bench artifact -- real code resolves
+  by ref). `ordered_set` keeps single-lock `BTreeMap` (sound sharding by hash is
+  a separate item). `write_concurrency` / CATree remains the open backlog item.
+  NOTE the tid_term UAF lesson (arc-A): anything stored in the process-independent
+  registry and cloned by schedulers must be an ATOMIC box. The `read_concurrency`
+  work kept that discipline (the tid ref is minted via `with_shared_boxes`).
 - **`call_ext` BIF resolution allocates two `String`s per call** to key a
   `HashMap<(String,String,u32),_>` (`bif-erlang/src/dispatch.rs:493-496`,
   `process.rs:10743`). The `gc_bif`/`bif` path is already clean (pre-resolved u32
