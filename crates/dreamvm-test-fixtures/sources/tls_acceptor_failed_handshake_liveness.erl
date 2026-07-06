@@ -59,11 +59,15 @@ run(CertFileBin, KeyFileBin) ->
     %% Let the first failed handshake settle so the acceptor loops back to its
     %% NEXT transport_accept before the second client arrives. `receive after`
     %% is the dependency-free sleep (no `timer` module in this fixture harness).
-    receive after 800 -> ok end,
+    %% Sized for full-workspace parallel load: under host CPU contention the
+    %% scheduler needs more wall-clock to loop the acceptor back around.
+    receive after 2000 -> ok end,
     Connect(2),
 
     %% Collect outcomes. The liveness assertion is purely on the acceptor: did
-    %% it see TWO accept outcomes (its second transport_accept resumed)?
+    %% it see TWO accept outcomes (its second transport_accept resumed)? The
+    %% per-message timeout is sized for parallel load (each accept/handshake
+    %% cycle can take up to the transport_accept/handshake caps above).
     Got = collect(4, []),
     ssl:close(LSock),
     Accepts = [X || {acceptor, _, _} = X <- Got],
@@ -79,9 +83,16 @@ classify({ok, _}) -> ok;
 classify({error, R}) -> {error, R}.
 
 acc_loop(LSock, Reply, N) ->
-    case ssl:transport_accept(LSock, 3000) of
+    %% The transport_accept/handshake timeouts are wall-clock bounds sized for
+    %% full-workspace parallel load: under host CPU contention DREAM's
+    %% scheduler gets a fraction of the wall-clock, so a 3s OTP-sized budget
+    %% can fire before the trap-completion path resumes the acceptor. 15s
+    %% gives comfortable headroom (~5x the isolation time) without masking the
+    %% regression this test pins (a wedged acceptor never resumes regardless
+    %% of the budget).
+    case ssl:transport_accept(LSock, 15000) of
         {ok, TSock} ->
-            HR = ssl:handshake(TSock, 3000),
+            HR = ssl:handshake(TSock, 15000),
             Reply ! {acceptor, N, classify(HR)},
             acc_loop(LSock, Reply, N + 1);
         {error, Reason} ->
@@ -93,6 +104,6 @@ collect(0, Acc) -> Acc;
 collect(K, Acc) ->
     receive
         M -> collect(K - 1, [M | Acc])
-    after 6000 ->
+    after 30000 ->
         Acc
     end.

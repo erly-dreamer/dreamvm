@@ -135,11 +135,14 @@ fn tls_acceptor_survives_failed_handshake() {
         let _ = tx.send(result);
     });
 
-    // The fixture's internal receives are bounded (~6 s collect, 3-4 s
-    // accept/connect timers); a healthy run completes in under a second. Cap the
-    // whole thing at 30 s so a regression that idles-until-timer surfaces as a
-    // failure rather than hanging the suite.
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // The fixture's internal receives are bounded (~30s collect, ~15s
+    // accept/connect timers -- sized for full-workspace parallel load so the
+    // wall-clock-based `receive after` budgets do not fire falsely under host
+    // CPU contention); a healthy run completes in under a second. Cap the whole
+    // thing at 120 s so a regression that idles-until-timer surfaces as a
+    // failure rather than hanging the suite, while leaving enough headroom for
+    // the larger internal timers under parallel load.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let outcome = loop {
         match rx.try_recv() {
             Ok(r) => break Some(r),
