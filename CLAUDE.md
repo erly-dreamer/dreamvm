@@ -272,9 +272,18 @@ just preflight   # full local CI sweep -- run before push or when in doubt
 cargo fmt --check --all
 cargo build --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo nextest run --workspace
+cargo test --workspace --doc
 cargo xtask check-layers
 ```
+
+The test stage is `cargo-nextest`, not `cargo test`: nextest runs the
+workspace's many test binaries in parallel across cores and bounds hangs
+via the `.config/nextest.toml` slow-timeout, where `cargo test` runs them
+one at a time. Doctests stay on `cargo test --doc` (nextest's doctest
+support is gated behind an unbuilt experimental feature). cargo-nextest is
+a prerequisite: `cargo install cargo-nextest` (or `cargo binstall
+cargo-nextest`).
 
 The BEAM-side toolchain (Erlang, Elixir, Gleam) is pinned in
 `mise.toml` so differential tests, fixture regeneration, and oracle

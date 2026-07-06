@@ -304,10 +304,13 @@ This runs:
 - `cargo fmt --check --all`
 - `cargo build --workspace`
 - `cargo clippy --workspace --all-targets -- -D warnings`
-- `cargo test --workspace`
+- `cargo nextest run --workspace`
+- `cargo test --workspace --doc`
 - `cargo xtask check-layers`
 
-Plus the JIT-unsafe-feature path.  All must pass.
+Plus the JIT-unsafe-feature path.  All must pass.  The test stage uses
+`cargo-nextest` (parallel, slow-timeout-bounded); install it with
+`cargo install cargo-nextest` if it is not already on PATH.
 
 ### Step 8: Run acceptance (if infrastructure available)
 
