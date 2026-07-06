@@ -43,7 +43,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_code_server::{ApplyEntry, BootInstruction, BootScript, KernelProcessEntry};
@@ -136,15 +136,6 @@ impl AtomLowerer for TableLowerer<'_> {
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("ascii atom")
-}
-
-/// Serialize: each test boots a kernel; running them concurrently contends on
-/// shared process-global tables. Mirrors `eldap_ber_encode_probe`'s guard.
-fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
 }
 
 fn mise_otp_root() -> Option<PathBuf> {
@@ -267,8 +258,6 @@ fn hex(bytes: &[u8]) -> String {
 /// OTP 29.0.1 while running on DREAM.
 #[test]
 fn deep_der_codec_encodes_byte_identical_to_otp() {
-    let _guard = test_guard();
-
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;

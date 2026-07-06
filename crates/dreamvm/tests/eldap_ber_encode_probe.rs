@@ -64,7 +64,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
@@ -78,30 +78,6 @@ use dreamvm_sched::{
 use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-
-/// Serialize the socket-bearing probes. Each test builds its own `Scheduler`,
-/// and the pid-keyed async-completion *routing* is now per-VM: the
-/// `inet_async_inbox` (`{inet_async, ...}` accept completions) and the
-/// `socket_delivery` registry both live on `Environment` and route by the
-/// owning VM, so one scheduler can no longer drain the other's completions
-/// (that pid-collision mis-route was the original intermittent `{error,closed}`
-/// -- closed by the per-VM lift; see
-/// `dreamvm-sched::tests::per_vm_socket_isolation`).
-///
-/// The guard stays for the OS-resource axis: DREAM's inet layer still keeps
-/// *process-global* `static` resource tables (`tcp::SOCKET_TABLE` /
-/// `LISTENER_TABLE`, `udp::UDP_TABLE`). They are keyed by globally-unique
-/// resource ids (no cross-VM mis-route), but two full-VM socket probes running
-/// in parallel still contend on real OS sockets and ports. Serialising keeps
-/// the probes deterministic without depending on OS-level timing. This is a
-/// harness concern, not an eldap / asn1 / gen_tcp correctness issue (each test
-/// passes 100% in isolation).
-fn socket_test_guard() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
 
 // ---------------------------------------------------------------------------
 // The driver source. Each `enc_*/0` builds the LDAPMessage record `eldap.erl`
@@ -534,7 +510,6 @@ fn closed_loopback_port() -> u16 {
 /// path (with `{packet, asn1}`) end-to-end.
 #[test]
 fn eldap_open_to_closed_port_matches_otp() {
-    let _guard = socket_test_guard();
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;
@@ -709,7 +684,6 @@ responder(Parent) ->
 /// returns `ok` -- the asn1-over-gen_tcp stack end to end.
 #[test]
 fn eldap_simple_bind_roundtrip_over_gen_tcp() {
-    let _guard = socket_test_guard();
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;
