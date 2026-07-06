@@ -73,5 +73,9 @@ harness = false
 name = "spawn_footprint"
 harness = false
 
+[[bench]]
+name = "live_set_contains"
+harness = false
+
 [lints]
 workspace = true
