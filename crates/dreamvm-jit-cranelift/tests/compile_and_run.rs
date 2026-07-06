@@ -2071,3 +2071,160 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
         "a leaf that deopts on every call must be demoted to interpreter_only by the backstop"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Tier-2 cross-op unboxed lattice (carry raw i61 accumulators across the S3b
+// self-tail-loop backedge)
+// ---------------------------------------------------------------------------
+
+/// The unboxed lattice carries the accumulator's raw i64 value across the S3b
+/// backedge via a loop-header PHI, so the body operates on raw registers instead
+/// of tagged Terms. `gc_stress:run/2` is the canonical lattice-eligible loop
+/// (every accumulator write is fixnum arith + a lattice-propagating Move).
+///
+/// This case starts `Acc` near `FIXNUM_MAX` so the running accumulator EXCEEDS
+/// i61 mid-loop (promoting to a bignum in the slab at the backedge flush), but
+/// the lattice carries the raw i64 across the backedge WITHOUT deopting (the
+/// PHI feeds the raw value directly; the entry guard passed because the INITIAL
+/// Acc was fixnum). The loop completes in a single native invocation (100
+/// iterations, ~600 reductions, well within the 4000 slot budget), so no
+/// yield/resume boundary forces a re-entry guard. The result is a genuine
+/// bignum (exceeds i61), proving the lattice handled the out-of-i61 raw value.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
+    use dreamvm_term::fixnum::FIXNUM_MAX;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    // 100 iterations; each adds 3*i+3 (i=100..1). Total addition ~15450.
+    // Acc starts at FIXNUM_MAX-1000, ends at FIXNUM_MAX+14450 (beyond i61).
+    let args = [Term::int(100), Term::int(FIXNUM_MAX - 1000)];
+
+    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
+        .expect("interp gc_stress:run/2");
+    assert!(
+        interp.as_int().is_none(),
+        "the result must be a bignum (exceeds i61): the lattice carried a raw i64 \
+         beyond the fixnum range across the backedge"
+    );
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute gc_stress:run/2");
+
+    assert!(
+        cache.get_compiled(&module.name, &run, 2).is_some(),
+        "the self-tail loop must JIT-compile (the lattice is active)"
+    );
+    assert_eq!(
+        jit, interp,
+        "the unboxed-lattice native loop must equal the interpreter"
+    );
+    assert!(
+        jit.as_int().is_none(),
+        "the JIT result must be a bignum (exceeds i61), matching the interpreter"
+    );
+}
+
+/// The lattice's entry-edge guard: when a self-tail loop is entered with a
+/// NON-fixnum accumulator, the loop-header PHI guard deopts immediately (the
+/// whole region re-runs in the interpreter). `gc_stress:run/2` entered with a
+/// float `Acc` triggers this: x[1] fails the fixnum guard at the loop header,
+/// `execute_jit` returns `NotCompiled`, and `run_or_interpret` falls back to
+/// `call_function`, which handles the float arithmetic faithfully. The result
+/// must match the interpreter (which also does float arithmetic).
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn unboxed_lattice_deopts_on_non_fixnum_entry() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    // Float Acc: the entry guard checks x[1] is fixnum; a float deopts.
+    let args = [Term::int(5), Term::float(2.5)];
+
+    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
+        .expect("interp gc_stress:run/2 with float Acc");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must handle the deopt");
+
+    assert_eq!(
+        jit, interp,
+        "the float-entry deopt must produce the interpreter's float-arithmetic result"
+    );
+}
+
+/// The lattice's yield/resume deopt path: a large loop with a bignum-range
+/// accumulator. The lattice carries the raw i64 across backedges within each
+/// native invocation, but at a yield boundary the accumulator is flushed to the
+/// slab (as a bignum, since it exceeds i61). On resume, the entry-edge guard
+/// re-checks the slab value, finds a bignum, and DEOPTS. `run_or_interpret`
+/// then re-runs the whole function in the interpreter from the original args
+/// (sound: the function is pure). The final result must match the interpreter.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc() {
+    use dreamvm_term::fixnum::FIXNUM_MAX;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    // Large N (many yield boundaries) + Acc starting near FIXNUM_MAX. After the
+    // first ~600 iterations Acc exceeds i61; the next yield/resume deopts.
+    let args = [Term::int(10_000), Term::int(FIXNUM_MAX - 1000)];
+
+    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
+        .expect("interp gc_stress:run/2");
+    assert!(
+        interp.as_int().is_none(),
+        "the result must be a bignum (Acc exceeds i61 over 10k iterations)"
+    );
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must handle the yield+deopt+resume");
+
+    assert_eq!(
+        jit, interp,
+        "the yield/deopt/resume path must produce the interpreter's result"
+    );
+}

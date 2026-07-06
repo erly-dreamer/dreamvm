@@ -51,7 +51,9 @@ use std::sync::Arc;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{AbiParam, Block, Function, InstBuilder, MemFlags, UserFuncName};
+use cranelift_codegen::ir::{
+    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlags, UserFuncName,
+};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
@@ -1662,6 +1664,15 @@ fn emit_instrs(
     // (return, jump, brif). New instructions should not be added.
     let mut block_terminated = false;
 
+    // Tier-2 cross-op unboxed lattice: carries raw i64 accumulator values
+    // across the S3b self-tail-loop backedge so the loop body operates on raw
+    // registers, not tagged Terms. Eligible only for the head instance of a
+    // non-recursion self-tail loop whose body produces every accumulator via
+    // fixnum arithmetic or a lattice-propagating Move (`lattice_eligible`).
+    let mut lattice = UnboxedLattice::default();
+    let lattice_on =
+        inst_id == 0 && rec.is_none() && lattice_eligible(instrs, self_loop, bif_table);
+
     for (idx, instr) in instrs.iter().enumerate() {
         // Recursion mode: shadow the shared `deopt_block` with a per-instruction
         // cold UNWIND block. Any arm that would branch to `deopt_block` (a fixnum
@@ -1681,6 +1692,38 @@ fn emit_instrs(
         } else {
             deopt_block
         };
+        // Tier-2 lattice coherence: any instruction that reads or writes the X
+        // slab through a shim (NOT through the fixnum fast path / Move lattice
+        // propagation) needs the lattice flushed first, because a lattice-held
+        // register has a STALE boxed occupant. The fixnum-arith / fixnum-cmp /
+        // Move arms manage their own lattice interaction; the catch-all below
+        // covers every other instruction (Return, guards like IsEqExact, data
+        // access, Bif1, Allocate, etc.). Line / TestHeap / Label / CallOnly are
+        // excluded (no-ops, control flow, or handled by their own arm).
+        if lattice.active
+            && !matches!(
+                instr,
+                Instruction::GcBif2 { .. }
+                    | Instruction::Bif2 { .. }
+                    | Instruction::IsGe { .. }
+                    | Instruction::IsLt { .. }
+                    | Instruction::Move { .. }
+                    | Instruction::Line { .. }
+                    | Instruction::TestHeap { .. }
+                    | Instruction::Label { .. }
+                    | Instruction::CallOnly { .. }
+            )
+        {
+            flush_lattice(
+                builder,
+                jit_module,
+                shim_ids,
+                frame_ptr,
+                ctx_ptr,
+                zero,
+                &mut lattice,
+            );
+        }
         // #207 EXACT (CFG-aware): charge this instruction's `StandardCost` into the
         // block that will execute it, matching the interpreter's per-dispatch
         // charge on the taken path. A `Label` first switches to its OWN block, so
@@ -1703,13 +1746,57 @@ fn emit_instrs(
 
             Instruction::Label { n } => {
                 let new_block = state.label_blocks[&(inst_id, *n)];
+                let is_loop_header = loop_header_key == Some((inst_id, *n));
                 if !block_terminated {
-                    builder.ins().jump(new_block, &[]);
+                    if is_loop_header && lattice_on {
+                        // Loop-header PHI: one i64 block param per accumulator.
+                        // The entry edge guards each accumulator is fixnum
+                        // (deopt otherwise: a non-fixnum accumulator at loop
+                        // entry re-runs in the interpreter); the backedge edge
+                        // supplies the raw value from the lattice. Both feed
+                        // the same block params, so the body sees a uniform raw
+                        // SSA value for each accumulator on every iteration.
+                        let arity = self_loop.arity as usize;
+                        for _ in 0..arity {
+                            builder.append_block_param(new_block, I64);
+                        }
+                        // Entry-edge guard chain: load each X[i], fixnum-guard
+                        // (branch to deopt on miss), extract the raw i61 value.
+                        let mut entry_vals = Vec::with_capacity(arity);
+                        for i in 0..arity {
+                            let x_base = builder.ins().load(
+                                I64,
+                                MemFlags::trusted(),
+                                frame_ptr,
+                                X_REGS_OFFSET,
+                            );
+                            let word = builder.ins().load(
+                                I64,
+                                MemFlags::trusted(),
+                                x_base,
+                                (i * 8) as i32,
+                            );
+                            let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+                            let is_fix =
+                                builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+                            let ok = builder.create_block();
+                            builder.ins().brif(is_fix, ok, &[], deopt_block, &[]);
+                            builder.seal_block(ok);
+                            builder.switch_to_block(ok);
+                            let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
+                            entry_vals.push(val);
+                        }
+                        let entry_args: Vec<BlockArg> =
+                            entry_vals.into_iter().map(BlockArg::from).collect();
+                        builder.ins().jump(new_block, &entry_args);
+                    } else {
+                        builder.ins().jump(new_block, &[]);
+                    }
                 }
                 builder.switch_to_block(new_block);
                 // Defer sealing the self-tail loop header (the backedge adds a
                 // second predecessor later); `seal_all_blocks` seals it at the end.
-                if loop_header_key != Some((inst_id, *n)) {
+                if !is_loop_header {
                     builder.seal_block(new_block);
                 }
                 // #207 EXACT: charge the label's own dispatch cost into ITS block
@@ -1722,6 +1809,16 @@ fn emit_instrs(
                     charge_reductions(builder, frame_ptr, StandardCost::cost(instr) as i32);
                 }
                 block_terminated = false;
+                // Populate the lattice from the PHI params (the raw SSA values
+                // for x[0..arity] at the loop header). Subsequent fixnum-arith
+                // ops read these directly, eliding load + guard + extract.
+                if is_loop_header && lattice_on {
+                    lattice.active = true;
+                    let params = builder.block_params(new_block);
+                    for (i, &param) in params.iter().enumerate() {
+                        lattice.vals.insert(i, param);
+                    }
+                }
             }
 
             Instruction::FuncInfo { .. } => {
@@ -1763,6 +1860,61 @@ fn emit_instrs(
             Instruction::Move { src, dst } => {
                 if block_terminated {
                     continue;
+                }
+                // Lattice propagation: when the lattice is active, a Move
+                // `X(s) -> X(d)` where s has a known raw SSA value, or a
+                // fixnum literal -> X(d), elides the slab write (the boxed
+                // value is written lazily at the backedge flush or a non-
+                // lattice read). The raw SSA value is carried in the lattice so
+                // the next fixnum-arith op reads it directly.
+                if lattice.active {
+                    if let Register::X(d) = *dst {
+                        let d = d as usize;
+                        let propagated = match src {
+                            Operand::Register(Register::X(s)) => {
+                                lattice.vals.get(&(*s as usize)).copied().map(|v| {
+                                    lattice.vals.insert(d, v);
+                                })
+                            }
+                            Operand::Literal(t) => t.as_int().map(|n| {
+                                let v = builder.ins().iconst(I64, n);
+                                lattice.vals.insert(d, v);
+                            }),
+                            _ => None,
+                        };
+                        if propagated.is_some() {
+                            block_terminated = false;
+                            continue;
+                        }
+                        // Not propagatable: flush, then emit the real Move so
+                        // the slab is coherent for the shim.
+                        flush_lattice(
+                            builder,
+                            jit_module,
+                            shim_ids,
+                            frame_ptr,
+                            ctx_ptr,
+                            zero,
+                            &mut lattice,
+                        );
+                        emit_move(
+                            builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, src,
+                            *dst,
+                        );
+                        block_terminated = false;
+                        continue;
+                    }
+                    // dst is Y: the shim reads the src from the slab, which may
+                    // be stale (a lattice-held value not yet flushed).
+                    flush_lattice(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        &mut lattice,
+                    );
                 }
                 emit_move(
                     builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, src, *dst,
@@ -1855,7 +2007,9 @@ fn emit_instrs(
                 // region (a non-fixnum operand is a specialization miss, not a
                 // BEAM guard failure); `Mul` also deopts when the product
                 // overflows i64 (the interp builds the bignum). Div/Rem stay on
-                // the generic path (they raise on a 0 divisor).
+                // the generic path (they raise on a 0 divisor). When the unboxed
+                // lattice is active (self-tail loop body), the result is kept
+                // raw across the op boundary instead of being re-boxed.
                 if let Register::X(dst_x) = dst
                     && let Some(op) = bif_table.int_fast_op(*bif)
                     && matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul)
@@ -1874,10 +2028,23 @@ fn emit_instrs(
                         &fa,
                         &fb,
                         *dst_x as usize,
+                        &mut lattice,
                     );
                     block_terminated = false;
                     continue;
                 }
+                // Generic BIF path: the operands are read from the X slab by
+                // `shim_bif2`, so any lattice-held value must be flushed first
+                // (its slab occupant is stale).
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
                 let (ai, bi) = materialize_two(
                     state, builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, a, b,
                 );
@@ -2021,10 +2188,20 @@ fn emit_instrs(
                         IntCC::SignedGreaterThanOrEqual,
                         &fa,
                         &fb,
+                        &lattice,
                     );
                     block_terminated = false;
                     continue;
                 }
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
                 let av = builder.ins().iconst(I64, ae as i64);
@@ -2065,10 +2242,20 @@ fn emit_instrs(
                         IntCC::SignedLessThan,
                         &fa,
                         &fb,
+                        &lattice,
                     );
                     block_terminated = false;
                     continue;
                 }
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
                 let av = builder.ins().iconst(I64, ae as i64);
@@ -3261,15 +3448,76 @@ fn emit_instrs(
                 // The backedge's own cost is >= 1, so every iteration makes budget
                 // progress (never-starve). No `iter_cost` decrement -- that flat
                 // whole-body charge over-billed the un-taken arm each iteration.
+                //
+                // When the unboxed lattice is active, the backedge ALSO: (a) flushes
+                // each accumulator's raw lattice value to the X slab via
+                // `shim_store_int` (yield coherence: on a budget-yield the loop
+                // state must be live in the boxed X bank for the interpreter
+                // resume), and (b) passes the raw values as PHI back-edge args so
+                // the next iteration reads them directly (no load + guard +
+                // extract). An accumulator not in the lattice (flushed mid-body by
+                // a non-lattice op and not re-written) is loaded + guarded from the
+                // slab; a non-fixnum (e.g. bignum overflow since the last flush)
+                // deopts to the interpreter.
+                let header = state.label_blocks[&(0, self_loop.label)];
+                let mut backedge_args: Vec<cranelift_codegen::ir::Value> = Vec::new();
+                if lattice.active {
+                    let arity = self_loop.arity as usize;
+                    backedge_args.reserve(arity);
+                    for i in 0..arity {
+                        if let Some(&v) = lattice.vals.get(&i) {
+                            backedge_args.push(v);
+                            let dst_v = builder.ins().iconst(I64, i as i64);
+                            call_shim!(
+                                builder,
+                                jit_module,
+                                shim_ids.store_int,
+                                frame_ptr,
+                                ctx_ptr,
+                                v,
+                                dst_v,
+                                zero
+                            );
+                        } else {
+                            let x_base = builder.ins().load(
+                                I64,
+                                MemFlags::trusted(),
+                                frame_ptr,
+                                X_REGS_OFFSET,
+                            );
+                            let word = builder.ins().load(
+                                I64,
+                                MemFlags::trusted(),
+                                x_base,
+                                (i * 8) as i32,
+                            );
+                            let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+                            let is_fix =
+                                builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+                            let ok = builder.create_block();
+                            builder.ins().brif(is_fix, ok, &[], deopt_block, &[]);
+                            builder.seal_block(ok);
+                            builder.switch_to_block(ok);
+                            let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
+                            backedge_args.push(val);
+                        }
+                    }
+                    lattice.vals.clear();
+                }
                 let fc = builder
                     .ins()
                     .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
                 let zero32 = builder.ins().iconst(I32, 0);
                 let spent = builder.ins().icmp(IntCC::SignedLessThanOrEqual, fc, zero32);
-                let header = state.label_blocks[&(0, self_loop.label)];
-                builder
-                    .ins()
-                    .brif(spent, self_loop.yield_block, &[], header, &[]);
+                let backedge_block_args: Vec<BlockArg> =
+                    backedge_args.iter().map(|&v| v.into()).collect();
+                builder.ins().brif(
+                    spent,
+                    self_loop.yield_block,
+                    &[],
+                    header,
+                    &backedge_block_args,
+                );
                 block_terminated = true;
             }
 
@@ -4425,6 +4673,184 @@ fn emit_move(
 }
 
 // ---------------------------------------------------------------------------
+// Tier-2 cross-op unboxed lattice (carry raw i61 accumulators across the S3b
+// self-tail-loop backedge so the body operates on raw values, not tagged Terms)
+// ---------------------------------------------------------------------------
+
+/// Tracks X-registers whose current value is available as a raw i64 SSA value
+/// (known fixnum), eliding the per-op load + tag-guard + shift-extract + store
+/// roundtrip. Active within a self-tail loop body between the loop-header PHI
+/// and the backedge flush.
+///
+/// The lattice has two soundness invariants:
+///   1. **X-coherence at backedge / non-lattice read**: any X register in the
+///      lattice may have a STALE boxed occupant in the slab (the body wrote the
+///      raw SSA value to the lattice, not the slab). Before the backedge (for
+///      yield coherence) or before any shim that reads the slab, the lattice
+///      must be FLUSHED: `shim_store_int` writes the boxed value so the slab is
+///      coherent again.
+///   2. **PHI correctness**: the loop-header PHI has one i64 block param per
+///      accumulator. The entry edge guards each accumulator is fixnum at loop
+///      entry (deopt otherwise); the backedge edge supplies the raw value from
+///      the lattice (or loads + guards from the slab if the accumulator was
+///      written outside the lattice and is not in the map). Both edges feed the
+///      same block params, so the body sees a uniform raw SSA value for each
+///      accumulator on every iteration.
+#[derive(Default)]
+struct UnboxedLattice {
+    /// X-register index -> raw i64 SSA value. Present iff the register's current
+    /// value is a known fixnum available as a raw SSA value.
+    vals: HashMap<usize, cranelift_codegen::ir::Value>,
+    /// Whether the loop-header PHI is established. When true, the fixnum-arith
+    /// fast path records its raw result in `vals` and SKIPS `shim_store_int`
+    /// (the box is deferred to the backedge flush or a non-lattice read). When
+    /// false, the fast path calls `shim_store_int` (the pre-lattice behavior).
+    active: bool,
+}
+
+/// Determine whether a self-tail loop body is eligible for the unboxed lattice.
+///
+/// The check is a conservative forward abstract interpretation: it tracks which
+/// X-registers are "known fixnum" (in the lattice), starting with the
+/// accumulators `x[0..arity]`. A register enters the lattice when written by a
+/// fixnum-arith op (`+`/`-`/`*` with classifiable operands, X-reg dst) or a
+/// `Move` from another lattice register / fixnum literal. Any other write to an
+/// ACCUMULATOR (`x[i]` where `i < arity`) makes the loop ineligible: that
+/// accumulator cannot be represented as a raw i64 at the backedge, so the PHI
+/// would be unsound. Non-accumulator writes simply invalidate that register
+/// from the lattice (handled at runtime, not here).
+///
+/// The scan is conservative: it does not distinguish the loop-body path from
+/// the base-case exit path, so a base case that writes a non-fixnum to an
+/// accumulator (e.g. `foo(0) -> done`) makes the loop ineligible even though
+/// the recursive case is perfectly lattice-shaped. This is a missed
+/// optimization, never a correctness risk; the loop falls back to the existing
+/// per-op box/unbox behavior.
+fn lattice_eligible(instrs: &[Instruction], self_loop: SelfLoop, bif_table: &BifTable) -> bool {
+    let arity = self_loop.arity as usize;
+
+    // Must contain a self-tail backedge (a CallOnly to the head's own label
+    // with matching arity). Without it, there is no loop to carry values
+    // across.
+    let has_backedge = instrs.iter().any(|i| {
+        matches!(i, Instruction::CallOnly { label, arity: a }
+            if label.0 == self_loop.label && *a == self_loop.arity)
+    });
+    if !has_backedge {
+        return false;
+    }
+
+    // Forward abstract interpretation: track which X-regs are known fixnum.
+    let mut known: HashSet<usize> = (0..arity).collect();
+    for instr in instrs {
+        match instr {
+            Instruction::GcBif2 { bif, a, b, dst, .. }
+            | Instruction::Bif2 { bif, a, b, dst, .. } => {
+                if let Register::X(i) = dst {
+                    let i = *i as usize;
+                    let fast = bif_table
+                        .int_fast_op(*bif)
+                        .map(|op| matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul))
+                        .unwrap_or(false)
+                        && classify_fixnum_operand(a).is_some()
+                        && classify_fixnum_operand(b).is_some();
+                    if fast {
+                        known.insert(i);
+                    } else {
+                        known.remove(&i);
+                        if i < arity {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Instruction::Move {
+                src,
+                dst: Register::X(i),
+            } => {
+                let i = *i as usize;
+                match src {
+                    Operand::Register(Register::X(j)) => {
+                        if known.contains(&(*j as usize)) {
+                            known.insert(i);
+                        } else {
+                            known.remove(&i);
+                            if i < arity {
+                                return false;
+                            }
+                        }
+                    }
+                    Operand::Literal(t) => {
+                        if t.as_int().is_some() {
+                            known.insert(i);
+                        } else {
+                            known.remove(&i);
+                            if i < arity {
+                                return false;
+                            }
+                        }
+                    }
+                    Operand::Register(Register::Y(_)) => {
+                        known.remove(&i);
+                        if i < arity {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // GcBif1 / Bif1 write an X dst via a generic shim (not fixnum-arith).
+            Instruction::GcBif1 { dst, .. } | Instruction::Bif1 { dst, .. } => {
+                if let Register::X(i) = dst {
+                    let i = *i as usize;
+                    known.remove(&i);
+                    if i < arity {
+                        return false;
+                    }
+                }
+            }
+            // Instructions that do not write X registers: safe (no lattice
+            // effect). This covers Label, Line, TestHeap, the guard/test cohort
+            // (IsEqExact, IsLt, IsGe, IsInteger, ...), Allocate, Deallocate,
+            // InitYregs, Return, FuncInfo, CallOnly (the backedge itself), and
+            // any instruction the JIT does not lower (rejected by the pre-scan).
+            _ => {}
+        }
+    }
+    // Every accumulator must still be in the lattice at the backedge.
+    (0..arity).all(|i| known.contains(&i))
+}
+
+/// Box every lattice value back into the X slab via `shim_store_int`, then clear
+/// the lattice. Called before the backedge (yield coherence: on a budget-yield
+/// the loop state must be live in X), and before any shim that reads the slab
+/// directly (a non-lattice op reading a register whose boxed occupant is stale).
+#[allow(clippy::too_many_arguments)]
+fn flush_lattice(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    lattice: &mut UnboxedLattice,
+) {
+    for (&i, &v) in lattice.vals.iter() {
+        let dst_v = builder.ins().iconst(I64, i as i64);
+        call_shim!(
+            builder,
+            jit_module,
+            ids.store_int,
+            frame_ptr,
+            ctx_ptr,
+            v,
+            dst_v,
+            zero
+        );
+    }
+    lattice.vals.clear();
+}
+
+// ---------------------------------------------------------------------------
 // Tier-2 fixnum arithmetic fast path (increment 1: Add/Sub)
 // ---------------------------------------------------------------------------
 
@@ -4480,6 +4906,7 @@ fn fixnum_operand_value(
     frame_ptr: cranelift_codegen::ir::Value,
     deopt_block: Block,
     fo: &FixnumOperand,
+    lattice: &UnboxedLattice,
 ) -> (
     cranelift_codegen::ir::Value,
     Option<cranelift_codegen::ir::Value>,
@@ -4487,6 +4914,15 @@ fn fixnum_operand_value(
     match fo {
         FixnumOperand::LitValue(n) => (builder.ins().iconst(I64, *n), None),
         FixnumOperand::XReg(i) => {
+            // Lattice hit: the register's raw i64 SSA value is already known
+            // (it was guarded at the loop-header PHI entry, or it is the result
+            // of a prior fixnum-arith op in this iteration). No load, no guard,
+            // no extract: the value is used directly.
+            if lattice.active
+                && let Some(&v) = lattice.vals.get(i)
+            {
+                return (v, None);
+            }
             let x_base = builder
                 .ins()
                 .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
@@ -4531,15 +4967,20 @@ fn fixnum_operand_value(
 /// Emit the fixnum `Add`/`Sub`/`Mul` fast path in place of a `shim_bif2` dispatch.
 ///
 /// Both operands' i61 values are extracted (X-registers loaded + guarded,
-/// literals folded); each X-register guard chains to `deopt_block` on a miss --
-/// a non-fixnum operand is a *specialization* miss (e.g. float arithmetic), NOT
-/// a BEAM guard failure, so it must re-run the whole region in the interpreter
-/// rather than branch to the BIF fail label. `Add`/`Sub` are exact in `i64`
-/// (two i61 values cannot overflow it); `Mul` can, so it deopts when the product
-/// overflows `i64` (the interpreter then builds the bignum). The drop-safe
+/// literals folded, or -- when the unboxed lattice is active -- taken directly
+/// from the lattice with no load/guard); each X-register guard chains to
+/// `deopt_block` on a miss -- a non-fixnum operand is a *specialization* miss
+/// (e.g. float arithmetic), NOT a BEAM guard failure, so it must re-run the
+/// whole region in the interpreter rather than branch to the BIF fail label.
+/// `Add`/`Sub` are exact in `i64` (two i61 values cannot overflow it); `Mul`
+/// can, so it deopts when the product overflows `i64` (the interpreter then
+/// builds the bignum). When the lattice is INACTIVE, the drop-safe
 /// `shim_store_int` boxes the result (fixnum or bignum, via `Term::int`) into
-/// `X[dst]`, matching `IntFastOp::eval`. On return the builder is positioned on
-/// the fall-through (all-fixnum, non-overflowing) block, not terminated.
+/// `X[dst]`, matching `IntFastOp::eval`. When the lattice is ACTIVE, the raw
+/// result is recorded in the lattice and the box is DEFERRED to the backedge
+/// flush (or a non-lattice read), so a chained fixnum-arith op reads it with no
+/// load/guard/extract. On return the builder is positioned on the fall-through
+/// (all-fixnum, non-overflowing) block, not terminated.
 fn emit_fixnum_arith(
     builder: &mut FunctionBuilder<'_>,
     jit_module: &mut JITModule,
@@ -4552,9 +4993,10 @@ fn emit_fixnum_arith(
     a: &FixnumOperand,
     b: &FixnumOperand,
     dst_x: usize,
+    lattice: &mut UnboxedLattice,
 ) {
-    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a);
-    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b);
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice);
     let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
 
     if !guards.is_empty() {
@@ -4604,17 +5046,25 @@ fn emit_fixnum_arith(
         // The caller gates on Add/Sub/Mul; no other op reaches here.
         _ => unreachable!("emit_fixnum_arith: op must be Add, Sub, or Mul"),
     };
-    let dst_v = builder.ins().iconst(I64, dst_x as i64);
-    call_shim!(
-        builder,
-        jit_module,
-        ids.store_int,
-        frame_ptr,
-        ctx_ptr,
-        r,
-        dst_v,
-        zero
-    );
+    if lattice.active {
+        // Record the raw result in the lattice; the slab write is deferred to
+        // the backedge flush (yield coherence) or a non-lattice read. A chained
+        // fixnum-arith op reading `X[dst]` will take the lattice value directly,
+        // eliding the load + guard + extract + store roundtrip.
+        lattice.vals.insert(dst_x, r);
+    } else {
+        let dst_v = builder.ins().iconst(I64, dst_x as i64);
+        call_shim!(
+            builder,
+            jit_module,
+            ids.store_int,
+            frame_ptr,
+            ctx_ptr,
+            r,
+            dst_v,
+            zero
+        );
+    }
 }
 
 /// Emit the fixnum comparison-guard fast path (`IsLt`/`IsGe`) in place of a
@@ -4638,9 +5088,10 @@ fn emit_fixnum_cmp(
     cc: IntCC,
     a: &FixnumOperand,
     b: &FixnumOperand,
+    lattice: &UnboxedLattice,
 ) {
-    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a);
-    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b);
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice);
     let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
 
     if !guards.is_empty() {

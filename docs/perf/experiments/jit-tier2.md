@@ -113,8 +113,97 @@ interp (interp ~14.0ms vs JIT **~2.32ms**): all three per-iteration arithmetic o
 
 **Remaining Tier-2 increments:** the `Bif2` comparison FORM (`X = A < B` writing a
 bool, distinct from the guard/test instructions increment 2 handled -- lower value,
-rarer in hot code), and the cross-op unboxed lattice (keep an accumulator unboxed
-ACROSS the S3b backedge -- deferred; it must flush to X before `JITFRAME_YIELD`).
+rarer in hot code).
+
+## Increment 4 (2026-07-06): cross-op unboxed accumulator lattice -- LANDED
+
+The cross-op unboxed lattice carries a self-tail loop's accumulators as RAW i64
+SSA values ACROSS the S3b backedge, so the loop body operates on raw registers
+instead of tagged Terms. Before this increment, each Tier-2 fixnum-arith fast
+path (`+`/`-`/`*`) computed a raw result, then RE-BOXED it to a tagged Term via
+`shim_store_int` at every op boundary; the next op UNBOXED it again
+(load + tag-guard + shift-extract). The per-op boxing cost was the remaining
+wall S3d identified. The lattice eliminates it for the hot loop body.
+
+What lands:
+
+- **Loop-header PHI.** When a self-tail loop is lattice-eligible (see below),
+  one i64 Cranelift block param is created per accumulator (`x[0..arity]`) on
+  the loop header block. The ENTRY edge guards each accumulator is fixnum at
+  loop entry (deopt otherwise: a non-fixnum accumulator re-runs in the
+  interpreter). The BACKEDGE edge supplies the raw value from the lattice. Both
+  feed the same block params, so the body sees a uniform raw SSA value for each
+  accumulator on every iteration -- no per-iteration load + guard + extract.
+
+- **Intra-iteration chaining.** A fixnum-arith fast path whose operand X-reg is
+  in the lattice reads the raw value directly (no load, no guard, no extract).
+  Its result is recorded in the lattice and the `shim_store_int` box is DEFERRED
+  to the backedge flush (or a non-lattice read). So a chained sequence
+  (`N-1 -> temp`, `N*3 -> temp`, `Acc + temp -> Acc`) stays in raw SSA across
+  the whole body, paying zero box/unbox at op boundaries.
+
+- **Move propagation.** A `Move X(s) -> X(d)` where `s` is in the lattice
+  propagates the raw SSA value to `d` and elides the `shim_move_x_x` shim call.
+  A fixnum-literal -> X move becomes an `iconst` in the lattice.
+
+- **Backedge flush.** At the self-tail `CallOnly`, each accumulator's raw lattice
+  value is flushed to the X slab via `shim_store_int` (yield coherence: on a
+  budget-yield the loop state must be live in the boxed X bank for the
+  interpreter resume). The raw values are passed as PHI back-edge args.
+
+- **Lattice coherence.** A catch-all flush runs before any instruction that
+  reads or writes the X slab through a shim (NOT through the fixnum fast path /
+  Move propagation): `Return`, `IsEqExact`, `Bif1`, data-access ops, etc. The
+  GcBif2/Bif2 and IsLt/IsGe arms manage their own flush (only before the
+  generic shim path, not the fast path).
+
+- **Eligibility (`lattice_eligible`).** A conservative forward abstract
+  interpretation verifies every accumulator write is via fixnum arith or a
+  lattice-propagating Move. A non-fixnum write to an accumulator (e.g. a
+  `Move atom(done) -> x0` in the base case, or a `GetTl` producing a cons)
+  makes the loop ineligible; it falls back to the pre-lattice per-op behavior.
+  This prevents regressions: a loop with a non-fixnum accumulator is NOT
+  deopted at the entry guard (the lattice is simply not activated).
+
+**Soundness (deopt paths, each re-runs the whole region in the interpreter,
+matching the existing Tier-2 guard discipline):**
+
+- Non-fixnum entry: the loop-header PHI guard deopts immediately.
+- Mul overflow: the `smulhi` overflow check (already in the fixnum-arith fast
+  path) deopts, unchanged.
+- Bignum-range accumulator mid-loop (single invocation): the lattice carries
+  the raw i64 across the backedge WITHOUT deopting (the PHI feeds the raw
+  value directly). The result is a correct bignum (the backedge flush's
+  `shim_store_int` boxes it).
+- Bignum-range accumulator at a yield/resume boundary: the backedge flush
+  writes a bignum to the slab; on resume, the entry guard re-checks and deopts.
+  The interpreter re-runs from the original args (sound: the function is pure).
+
+**Correctness (`unsafe-jit`, 3 new tests in `tests/compile_and_run.rs`):**
+`unboxed_lattice_carries_bignum_range_accumulator_across_backedge` (Acc starts
+near `FIXNUM_MAX`, exceeds i61 mid-loop, result is a bignum matching interp),
+`unboxed_lattice_deopts_on_non_fixnum_entry` (float Acc -> entry guard deopt ->
+interp float arithmetic), and
+`unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc` (large loop
+with bignum-range Acc, yields, deopts on resume, interp fallback produces the
+correct result). The full 130-test JIT suite passes.
+
+**Measured (`count_loop` bench = `gc_stress:run/2` N=100k, `unsafe-jit`):**
+interp ~13.9ms vs JIT ~2.10ms = **6.6x** (up from increment 3's 6.0x;
+~10% faster than the pre-lattice JIT). Needs quiet-host A/B (powersave
+governor; single run). The `gc_stress:run/2` shape is the headline micro-
+signal; `scripts/perf-throughput.sh` `fib`/`mutual`/`tailchain` rows are the
+end-to-end signal.
+
+**What remains for the next Tier-2 increment:**
+
+- The `Bif2` comparison FORM (`X = A < B` writing a bool, distinct from the
+  guard/test instructions increment 2 handled).
+- Broadening the eligibility scan to skip the base-case exit path (a base case
+  that writes a non-fixnum to an accumulator currently makes the loop
+  ineligible, even though the recursive case is lattice-shaped).
+- The intra-iteration lattice for LEAF functions (non-loop fixnum-arith chains
+  that would benefit from deferred boxing within a straight-line body).
 
 ### Original plan (superseded by the LANDED note above)
 
