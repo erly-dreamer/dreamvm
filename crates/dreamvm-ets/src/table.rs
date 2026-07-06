@@ -48,11 +48,12 @@
 //! implementation requires per-key sharding + lock-free reads; deferred to
 //! v0.4 alongside the concurrent scheduler.
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
 use std::sync::{Mutex, RwLock};
+
+use rustc_hash::FxHasher;
 
 use num_bigint::BigInt as NumBigInt;
 
@@ -431,12 +432,20 @@ impl PartialEq<Term> for Stored {
 
 /// Fixed-seed `BuildHasher` for the `set` / `bag` hash backend.
 ///
-/// `BuildHasherDefault<DefaultHasher>` constructs a `DefaultHasher` seeded with
-/// fixed constants (SipHash-1-3 with zero keys) rather than the per-process
-/// random seed `RandomState` uses. That makes `HashMap` iteration order a pure
-/// function of the insertion sequence -- deterministic across VM starts, the way
-/// C BEAM's `set` order is. See the `TableBackend::Hash` doc comment.
-pub(crate) type DetHasher = BuildHasherDefault<DefaultHasher>;
+/// `BuildHasherDefault<FxHasher>` constructs a non-cryptographic FxHash with no
+/// per-process random seed, so `HashMap` iteration order is a pure function of
+/// the insertion sequence, deterministic across VM starts, the way C BEAM's
+/// `set` order is. See the `TableBackend::Hash` doc comment.
+///
+/// The hasher is fixed-seed (deterministic) by design; FxHash replaces the
+/// previous fixed-seed SipHash-1-3 (`DefaultHasher`). Both are deterministic
+/// and neither is robustly DoS-resistant under a fixed seed; OTP's own db_hash
+/// is likewise not a keyed crypto hash. ETS iteration order is documented as
+/// unspecified (OTP and DREAM both), so the exact bucket sequence changing
+/// between hasher choices is not an observable contract break: tests that need
+/// a portable order still sort. The single-tenant trust model
+/// (`docs/stewardship/trust-model.md`) bounds the inputs.
+pub(crate) type DetHasher = BuildHasherDefault<FxHasher>;
 
 /// # Storage shape
 ///

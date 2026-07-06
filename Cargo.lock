@@ -1718,6 +1718,7 @@ dependencies = [
  "erly-symbols",
  "num-bigint",
  "num-traits",
+ "rustc-hash",
  "serde",
  "toml 0.8.23",
  "tracing",
