@@ -60,7 +60,7 @@ use dreamvm_ir::{
     AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
     lower,
 };
-use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
+use dreamvm_jit_cranelift::{JitCache, JitCompiler, lattice_activations, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use std::hint::black_box;
@@ -448,12 +448,84 @@ fn bench_count_loop(c: &mut Criterion) {
     group.finish();
 }
 
+// LATTICE-ACTIVE self-tail count loop (`lattice_loop:run/2`). Same arithmetic
+// workload as gc_stress:run/2 (N*3+3 per iteration), but the loop-header test
+// is is_ge (NOT is_eq_exact), so the Tier-2 unboxed lattice STAYS active across
+// iterations: raw i64 accumulators are carried across the backedge via the
+// loop-header PHI, eliminating per-op box/unbox. The gc_stress count_loop bench
+// above has an is_eq_exact header that triggers the catch-all flush every
+// iteration (the lattice is inert there). This bench measures the REAL lattice
+// win on a lattice-active loop.
+fn bench_lattice_loop(c: &mut Criterion) {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
+    let module_repr = parse_beam(bytes).expect("parse lattice_loop.beam");
+    let lowerer = TableLowerer(&atom_table);
+    let module = lower(&module_repr, &lowerer, bif_table.as_ref()).expect("lower lattice_loop");
+    let run = atom_table.intern("run").expect("intern run");
+
+    let mut group = c.benchmark_group("lattice_loop");
+    let args = [Term::int(100_000), Term::int(0)];
+    let expected = dreamvm_interp::call_function(&module, run.clone(), &args, &bif_table)
+        .expect("interp lattice_loop:run/2");
+
+    group.bench_function("n100k/interp", |b| {
+        b.iter(|| {
+            let r =
+                dreamvm_interp::call_function(&module, run.clone(), black_box(&args), &bif_table);
+            debug_assert_eq!(r.unwrap(), expected);
+        });
+    });
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let before = lattice_activations();
+    let _ = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        &bif_table,
+    );
+    let after = lattice_activations();
+    assert!(
+        cache.get_compiled(&module.name, &run, 2).is_some()
+            && !cache.is_interpreter_only(&module.name, &run, 2),
+        "lattice_loop:run/2 must JIT-compile as a native loop"
+    );
+    assert!(
+        after > before,
+        "the lattice must be active for lattice_loop:run/2 (activations {} -> {})",
+        before,
+        after
+    );
+    group.bench_function("n100k/jit", |b| {
+        b.iter(|| {
+            let r = run_or_interpret(
+                &mut cache,
+                &mut compiler,
+                &module,
+                run.clone(),
+                2,
+                black_box(&args),
+                &bif_table,
+            );
+            debug_assert_eq!(r.unwrap(), expected);
+        });
+    });
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_arith_add_interp,
     bench_arith_add_jit,
     bench_chain,
     bench_cmp_chain,
-    bench_count_loop
+    bench_count_loop,
+    bench_lattice_loop
 );
 criterion_main!(benches);

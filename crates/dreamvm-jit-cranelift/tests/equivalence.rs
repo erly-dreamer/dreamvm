@@ -3922,6 +3922,95 @@ fn self_tail_loop_with_general_tail_call_stays_in_jit() {
     );
 }
 
+/// A SELF-tail loop with an `is_lt` loop-header test (so the Tier-2 unboxed
+/// lattice STAYS active, unlike the `is_eq_exact` variant above which flushes
+/// immediately) combined with a general native tail call in the exit clause.
+/// The exit-clause `move x1 -> x0` before `call_only finish` is a lattice-
+/// propagating Move: the raw value is carried in the lattice and the slab is
+/// NOT written. Without flushing before the native tail call, `finish` would
+/// read a STALE slab value (the original x0, not the propagated Acc). This
+/// test pins the flush-before-non-self-tail-CallOnly fix.
+#[test]
+fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, fns) =
+        build_multi_module(&atoms, "tc_lattice", &[("f", 2), ("finish", 1)], |entry| {
+            vec![
+                vec![
+                    // if N (X0) >= 1, jump to the loop body. is_lt(X0, 1):
+                    // N < 1 -> fall through to exit; N >= 1 -> fail -> loop body.
+                    // The is_lt is in the lattice catch-all EXCLUSION set, so the
+                    // lattice stays active here (unlike is_eq_exact).
+                    Instruction::IsLt {
+                        fail: Label(100),
+                        a: Operand::Register(Register::X(0)),
+                        b: Operand::Literal(Term::int(1)),
+                    },
+                    // N < 1 exit: X0 = Acc (X1), then tail-call finish(Acc).
+                    // The Move propagates X1's raw lattice value to X0 WITHOUT
+                    // writing the slab. The native tail call must flush first
+                    // or finish reads a stale X0.
+                    Instruction::Move {
+                        src: Operand::Register(Register::X(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::CallOnly {
+                        label: entry(1),
+                        arity: 1,
+                    },
+                    // Loop body: N = N-1, Acc = Acc+1, self-tail-call f.
+                    Instruction::Label { n: 100 },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: minus(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: Operand::Literal(Term::int(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: plus(&bif),
+                        a: Operand::Register(Register::X(1)),
+                        b: Operand::Literal(Term::int(1)),
+                        dst: Register::X(1),
+                    },
+                    Instruction::CallOnly {
+                        label: entry(0),
+                        arity: 2,
+                    },
+                ],
+                vec![arith_x0(times(&bif), 2), Instruction::Return],
+            ]
+        });
+    // f(0, 9): N < 1 immediately -> exit -> finish(9) = 18.
+    // Without the flush-before-native-tail-call fix, finish would read the
+    // stale x0 (the original N=0) and return 0, not 18.
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(0), Term::int(9)],
+        &bif,
+    );
+    assert_eq!(
+        r,
+        Term::int(18),
+        "f(0,9): the lattice-propagated Acc must reach finish (stale-slab-read fix)"
+    );
+    // f(5, 0): loops to f(0, 5), then finish(5) = 10.
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(5), Term::int(0)],
+        &bif,
+    );
+    assert_eq!(r, Term::int(10), "f(5,0) loops to Acc=5 then finish(5)=10");
+}
+
 /// Terminating MUTUAL tail recursion `p(N,Acc) -> q(N-1,Acc+1)` /
 /// `q(N,Acc) -> p(N-1,Acc+1)` (base case `_(0,Acc) -> Acc`). This is the
 /// canonical 2-function tail-call CYCLE: `p` tail-calls `q`, `q` tail-calls

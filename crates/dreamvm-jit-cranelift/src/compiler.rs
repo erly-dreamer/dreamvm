@@ -316,6 +316,19 @@ pub fn recursive_scc_lowerings() -> u64 {
     RECURSIVE_SCC_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Monotonic counter of Tier-2 unboxed-lattice activations. Incremented once
+/// per self-tail loop whose loop-header PHI is established (the lattice
+/// carries raw i64 accumulators across the backedge). Read by activation tests
+/// to prove a loop really did take the lattice path (vs. an immediate
+/// catch-all flush that leaves it inert). Diagnostic only, `Relaxed`.
+static LATTICE_ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read [`LATTICE_ACTIVATIONS`]: how many self-tail loops have had the
+/// unboxed-lattice PHI established this process.
+pub fn lattice_activations() -> u64 {
+    LATTICE_ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Cache mapping `{module, function, arity}` to compiled or interpreter entries.
 pub struct JitCache {
     /// Functions successfully JIT-compiled.
@@ -1814,6 +1827,7 @@ fn emit_instrs(
                 // ops read these directly, eliding load + guard + extract.
                 if is_loop_header && lattice_on {
                     lattice.active = true;
+                    LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let params = builder.block_params(new_block);
                     for (i, &param) in params.iter().enumerate() {
                         lattice.vals.insert(i, param);
@@ -3425,6 +3439,24 @@ fn emit_instrs(
                     continue;
                 }
                 if let Some(&callee_fid) = native_map.get(&label.0) {
+                    // Flush the lattice before a non-self-tail native tail call
+                    // (S3e). The callee reads its args from the X slab, but a
+                    // lattice-propagating Move earlier in the body may have left
+                    // a stale boxed occupant in the slot the callee reads. (The
+                    // self-tail backedge below handles its own flush + PHI-arg
+                    // passing, so it is excluded from the catch-all; this path
+                    // is the gap.)
+                    if lattice.active {
+                        flush_lattice(
+                            builder,
+                            jit_module,
+                            shim_ids,
+                            frame_ptr,
+                            ctx_ptr,
+                            zero,
+                            &mut lattice,
+                        );
+                    }
                     let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                     let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                     let status = builder.inst_results(call)[0];
@@ -4972,9 +5004,12 @@ fn fixnum_operand_value(
 /// `deopt_block` on a miss -- a non-fixnum operand is a *specialization* miss
 /// (e.g. float arithmetic), NOT a BEAM guard failure, so it must re-run the
 /// whole region in the interpreter rather than branch to the BIF fail label.
-/// `Add`/`Sub` are exact in `i64` (two i61 values cannot overflow it); `Mul`
-/// can, so it deopts when the product overflows `i64` (the interpreter then
-/// builds the bignum). When the lattice is INACTIVE, the drop-safe
+/// `Add`/`Sub` are exact in `i64` for two freshly-guarded i61 operands, so no
+/// overflow check is needed when the lattice is INACTIVE; but the lattice
+/// carries raw i64 accumulators across the S3b backedge, so when the lattice is
+/// ACTIVE an operand may have grown beyond i61 and `Add`/`Sub` must detect
+/// signed i64 overflow and deopt (the interpreter then builds the bignum). `Mul`
+/// can overflow `i64` even for two i61 values, so it always deopts on overflow. When the lattice is INACTIVE, the drop-safe
 /// `shim_store_int` boxes the result (fixnum or bignum, via `Term::int`) into
 /// `X[dst]`, matching `IntFastOp::eval`. When the lattice is ACTIVE, the raw
 /// result is recorded in the lattice and the box is DEFERRED to the backedge
@@ -5019,9 +5054,44 @@ fn emit_fixnum_arith(
     // Now on the all-fixnum path (either `fast`, or -- when both operands are
     // literals -- the original current block).
     let r = match op {
-        // Two i61 values can never overflow i64, so the sum/difference is exact.
-        IntFastOp::Add => builder.ins().iadd(va, vb),
-        IntFastOp::Sub => builder.ins().isub(va, vb),
+        // For two freshly-guarded i61 operands the sum/difference cannot
+        // overflow i64, so NO overflow check is needed when the lattice is
+        // INACTIVE. When the lattice is ACTIVE it carries raw i64 accumulators
+        // across the S3b backedge, so an operand may have grown beyond i61 over
+        // iterations; detect signed i64 overflow and deopt so the interpreter
+        // builds the bignum (mirrors the Mul overflow-deopt below).
+        IntFastOp::Add => {
+            let sum = builder.ins().iadd(va, vb);
+            if lattice.active {
+                // Signed overflow iff a,b share a sign the sum does not:
+                // ((a^sum) & (b^sum)) has its sign bit set.
+                let ax = builder.ins().bxor(va, sum);
+                let bx = builder.ins().bxor(vb, sum);
+                let both = builder.ins().band(ax, bx);
+                let overflow = builder.ins().icmp_imm(IntCC::SignedLessThan, both, 0);
+                let ok = builder.create_block();
+                builder.ins().brif(overflow, deopt_block, &[], ok, &[]);
+                builder.seal_block(ok);
+                builder.switch_to_block(ok);
+            }
+            sum
+        }
+        IntFastOp::Sub => {
+            let diff = builder.ins().isub(va, vb);
+            if lattice.active {
+                // Signed overflow iff a,b differ in sign and a,diff differ:
+                // ((a^b) & (a^diff)) has its sign bit set.
+                let ab = builder.ins().bxor(va, vb);
+                let ad = builder.ins().bxor(va, diff);
+                let both = builder.ins().band(ab, ad);
+                let overflow = builder.ins().icmp_imm(IntCC::SignedLessThan, both, 0);
+                let ok = builder.create_block();
+                builder.ins().brif(overflow, deopt_block, &[], ok, &[]);
+                builder.seal_block(ok);
+                builder.switch_to_block(ok);
+            }
+            diff
+        }
         // The product of two i61 values CAN exceed i64. Detect that with the
         // high half (`smulhi`): the low 64 bits are a faithful product iff the
         // high 64 bits equal the sign-extension of the low bits. On overflow,

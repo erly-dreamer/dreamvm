@@ -38,7 +38,9 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
     AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
 };
-use dreamvm_jit_cranelift::{JitCache, JitCompiler, JitError, run_or_interpret};
+use dreamvm_jit_cranelift::{
+    JitCache, JitCompiler, JitError, lattice_activations, run_or_interpret,
+};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
@@ -2073,23 +2075,66 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
 }
 
 // ---------------------------------------------------------------------------
-// Tier-2 cross-op unboxed lattice (carry raw i61 accumulators across the S3b
+// Tier-2 cross-op unboxed lattice (carry raw i64 accumulators across the S3b
 // self-tail-loop backedge)
 // ---------------------------------------------------------------------------
+// `lattice_loop` is the LATTICE-ACTIVE fixture: its loop-header test is
+// `is_ge` (in the catch-all EXCLUSION set), so the lattice PHI stays populated
+// across iterations and raw i64 values are carried across the backedge. The
+// `gc_stress` fixture's `run/2` has an `is_eq_exact(N, 0)` base-case test at
+// its loop header which triggers the catch-all flush every iteration, leaving
+// the lattice inert (flush-and-reload each iteration, never carrying raw
+// values across the backedge).
 
-/// The unboxed lattice carries the accumulator's raw i64 value across the S3b
-/// backedge via a loop-header PHI, so the body operates on raw registers instead
-/// of tagged Terms. `gc_stress:run/2` is the canonical lattice-eligible loop
-/// (every accumulator write is fixnum arith + a lattice-propagating Move).
-///
-/// This case starts `Acc` near `FIXNUM_MAX` so the running accumulator EXCEEDS
-/// i61 mid-loop (promoting to a bignum in the slab at the backedge flush), but
-/// the lattice carries the raw i64 across the backedge WITHOUT deopting (the
-/// PHI feeds the raw value directly; the entry guard passed because the INITIAL
-/// Acc was fixnum). The loop completes in a single native invocation (100
-/// iterations, ~600 reductions, well within the 4000 slot budget), so no
-/// yield/resume boundary forces a re-entry guard. The result is a genuine
-/// bignum (exceeds i61), proving the lattice handled the out-of-i61 raw value.
+/// The lattice activates for `lattice_loop:run/2` (the loop-header PHI is
+/// established). Proved via the `lattice_activations()` counter: it increases
+/// after compiling+running the loop. This is the necessary precondition for
+/// the overflow / deopt tests below -- without activation, those tests would
+/// exercise the slab path, not the lattice path.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn lattice_activates_for_lattice_loop_run() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    let before = lattice_activations();
+    let args = [Term::int(10), Term::int(0)];
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret lattice_loop:run/2");
+    let after = lattice_activations();
+    assert!(
+        after > before,
+        "lattice_activations must increase ({} -> {}): the loop-header PHI was established",
+        before,
+        after
+    );
+    assert_eq!(
+        jit,
+        dreamvm_interp::call_function(&module, run, &args, bif_table.as_ref())
+            .expect("interp lattice_loop:run/2"),
+        "lattice_loop:run/2 JIT must equal the interpreter"
+    );
+}
+
+/// The lattice carries a raw i64 that EXCEEDS i61 (bignum-range) across the
+/// backedge without deopting, within a single native invocation (no yield).
+/// `lattice_loop:sum/3` with Acc starting just below FIXNUM_MAX and Step=1:
+/// after one iteration Acc exceeds i61 but stays well within i64 (no overflow),
+/// so the lattice carries the raw value and the backedge flush boxes it as a
+/// bignum. The result is a genuine bignum matching the interpreter.
 #[cfg(feature = "unsafe-jit")]
 #[test]
 fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
@@ -2097,16 +2142,16 @@ fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
 
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
-    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let sum = atom_table.intern("sum").expect("intern sum");
 
-    // 100 iterations; each adds 3*i+3 (i=100..1). Total addition ~15450.
-    // Acc starts at FIXNUM_MAX-1000, ends at FIXNUM_MAX+14450 (beyond i61).
-    let args = [Term::int(100), Term::int(FIXNUM_MAX - 1000)];
+    // 100 iterations adding 1 each; Acc ends at FIXNUM_MAX+50 (beyond i61,
+    // within i64). ~500 reductions, no yield.
+    let args = [Term::int(100), Term::int(FIXNUM_MAX - 50), Term::int(1)];
 
-    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
-        .expect("interp gc_stress:run/2");
+    let interp = dreamvm_interp::call_function(&module, sum.clone(), &args, bif_table.as_ref())
+        .expect("interp lattice_loop:sum/3");
     assert!(
         interp.as_int().is_none(),
         "the result must be a bignum (exceeds i61): the lattice carried a raw i64 \
@@ -2119,15 +2164,15 @@ fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
         &mut cache,
         &mut compiler,
         &module,
-        run.clone(),
-        2,
+        sum.clone(),
+        3,
         &args,
         bif_table.as_ref(),
     )
-    .expect("run_or_interpret must compute gc_stress:run/2");
+    .expect("run_or_interpret lattice_loop:sum/3");
 
     assert!(
-        cache.get_compiled(&module.name, &run, 2).is_some(),
+        cache.get_compiled(&module.name, &sum, 3).is_some(),
         "the self-tail loop must JIT-compile (the lattice is active)"
     );
     assert_eq!(
@@ -2140,27 +2185,36 @@ fn unboxed_lattice_carries_bignum_range_accumulator_across_backedge() {
     );
 }
 
-/// The lattice's entry-edge guard: when a self-tail loop is entered with a
-/// NON-fixnum accumulator, the loop-header PHI guard deopts immediately (the
-/// whole region re-runs in the interpreter). `gc_stress:run/2` entered with a
-/// float `Acc` triggers this: x[1] fails the fixnum guard at the loop header,
-/// `execute_jit` returns `NotCompiled`, and `run_or_interpret` falls back to
-/// `call_function`, which handles the float arithmetic faithfully. The result
-/// must match the interpreter (which also does float arithmetic).
+/// The overflow-deopt gate (Task 1): when the lattice carries a raw i64 that
+/// grows past `i64::MAX`, the Add overflow check MUST fire and deopt to the
+/// interpreter (which builds the bignum). `lattice_loop:sum/3` with
+/// Acc=FIXNUM_MAX and Step=FIXNUM_MAX overflows i64 at iteration 8 (9 fixnum
+/// sums > i64::MAX), well inside the reduction budget so no yield catches it.
+/// WITHOUT the overflow check the raw i64 wraps silently and the JIT returns a
+/// wrong (negative) value; WITH the check it deopts and matches the interpreter.
+/// This test can ONLY pass if the lattice carried the raw value across the
+/// backedge (otherwise the value flushes to a bignum and the fixnum guard
+/// deopts on reload, a different path).
 #[cfg(feature = "unsafe-jit")]
 #[test]
-fn unboxed_lattice_deopts_on_non_fixnum_entry() {
+fn unboxed_lattice_overflow_deopts_to_bignum() {
+    use dreamvm_term::fixnum::FIXNUM_MAX;
+
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
-    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let sum = atom_table.intern("sum").expect("intern sum");
 
-    // Float Acc: the entry guard checks x[1] is fixnum; a float deopts.
-    let args = [Term::int(5), Term::float(2.5)];
+    // 10 iterations of +FIXNUM_MAX: overflows i64 at iter 8.
+    let args = [Term::int(10), Term::int(FIXNUM_MAX), Term::int(FIXNUM_MAX)];
 
-    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
-        .expect("interp gc_stress:run/2 with float Acc");
+    let interp = dreamvm_interp::call_function(&module, sum.clone(), &args, bif_table.as_ref())
+        .expect("interp lattice_loop:sum/3 overflow");
+    assert!(
+        interp.as_int().is_none(),
+        "the correct result (11 * FIXNUM_MAX) exceeds i64, so it is a bignum"
+    );
 
     let mut cache = JitCache::new();
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
@@ -2168,8 +2222,49 @@ fn unboxed_lattice_deopts_on_non_fixnum_entry() {
         &mut cache,
         &mut compiler,
         &module,
-        run.clone(),
-        2,
+        sum,
+        3,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret lattice_loop:sum/3 overflow");
+
+    assert_eq!(
+        jit, interp,
+        "the Add overflow must deopt to the interpreter, producing the correct bignum \
+         (a mismatch means the raw i64 wrapped silently)"
+    );
+}
+
+/// The lattice's entry-edge guard: when a self-tail loop is entered with a
+/// NON-fixnum accumulator, the loop-header PHI guard deopts immediately (the
+/// whole region re-runs in the interpreter). `lattice_loop:sum/3` entered with
+/// a float `Acc` triggers this: x[1] fails the fixnum guard at the loop header,
+/// the deopt backstop re-runs in the interpreter, which handles the float
+/// arithmetic faithfully.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn unboxed_lattice_deopts_on_non_fixnum_entry() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let sum = atom_table.intern("sum").expect("intern sum");
+
+    // Float Acc: the entry guard checks x[1] is fixnum; a float deopts.
+    let args = [Term::int(5), Term::float(2.5), Term::int(1)];
+
+    let interp = dreamvm_interp::call_function(&module, sum.clone(), &args, bif_table.as_ref())
+        .expect("interp lattice_loop:sum/3 with float Acc");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        sum,
+        3,
         &args,
         bif_table.as_ref(),
     )
@@ -2195,16 +2290,17 @@ fn unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc() {
 
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
-    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let bytes = dreamvm_test_fixtures::fixture_bytes("lattice_loop");
     let module = load_module(bytes, &atom_table, bif_table.as_ref());
-    let run = atom_table.intern("run").expect("intern run");
+    let sum = atom_table.intern("sum").expect("intern sum");
 
-    // Large N (many yield boundaries) + Acc starting near FIXNUM_MAX. After the
-    // first ~600 iterations Acc exceeds i61; the next yield/resume deopts.
-    let args = [Term::int(10_000), Term::int(FIXNUM_MAX - 1000)];
+    // Large N (many yield boundaries) + Acc starting at FIXNUM_MAX + Step=1.
+    // After iteration 1 Acc exceeds i61; the next yield flushes a bignum; on
+    // resume the entry guard deopts.
+    let args = [Term::int(10_000), Term::int(FIXNUM_MAX), Term::int(1)];
 
-    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
-        .expect("interp gc_stress:run/2");
+    let interp = dreamvm_interp::call_function(&module, sum.clone(), &args, bif_table.as_ref())
+        .expect("interp lattice_loop:sum/3");
     assert!(
         interp.as_int().is_none(),
         "the result must be a bignum (Acc exceeds i61 over 10k iterations)"
@@ -2216,8 +2312,8 @@ fn unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc() {
         &mut cache,
         &mut compiler,
         &module,
-        run.clone(),
-        2,
+        sum,
+        3,
         &args,
         bif_table.as_ref(),
     )
