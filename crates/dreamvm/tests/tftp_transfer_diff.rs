@@ -71,7 +71,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
@@ -85,18 +84,6 @@ use dreamvm_sched::{
 use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-
-/// Serialize the socket-bearing probes. DREAM's inet layer keeps
-/// process-global async-completion inboxes and a socket-delivery registry;
-/// running two socket tests on parallel cargo threads lets one scheduler drain
-/// the other's in-flight UDP deliveries. A process-wide guard makes the socket
-/// tests deterministic (same rationale as `eldap_ber_encode_probe.rs`).
-fn socket_test_guard() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
 
 // ---------------------------------------------------------------------------
 // The driver. `run/1` takes the tmpdir (a charlist) where the default
@@ -294,7 +281,6 @@ fn charlist(s: &str) -> Term {
 /// 29.0.1.
 #[test]
 fn tftp_transfers_files_over_gen_udp_byte_identical_to_otp() {
-    let _guard = socket_test_guard();
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;

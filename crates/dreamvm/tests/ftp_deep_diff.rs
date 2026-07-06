@@ -47,7 +47,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
@@ -61,17 +61,6 @@ use dreamvm_sched::{
 use dreamvm_term::{ReprView, Term};
 use erly_etf::Term as EtfTerm;
 use erly_symbols::Atom;
-
-/// Serialize the socket-bearing probes (same rationale as the baseline ftp
-/// probe): DREAM's inet layer keeps process-global socket-delivery state, so two
-/// socket tests on parallel cargo threads can drain each other's in-flight
-/// completions.
-fn socket_test_guard() -> MutexGuard<'static, ()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
 
 const DRIVER_SRC: &str = r#"-module(ftp_deep_probe).
 -export([run/0]).
@@ -397,7 +386,6 @@ fn drive_to_exit_timed(sched: &mut Scheduler, entry: &erly_symbols::Pid) -> Resu
 /// byte-identical to OTP 29.0.1.
 #[test]
 fn ftp_deep_command_surface_byte_identical_to_otp() {
-    let _guard = socket_test_guard();
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("SKIP: mise OTP 29.0.1 not installed");
         return;
