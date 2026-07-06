@@ -1968,7 +1968,7 @@ impl SpawnIntent {
 /// case (a process that never suspends, never drives an async unlink, never
 /// calls `io:setopts`, never traps an io_reply, never serves a cross-scheduler
 /// introspect reply, never drives a `purge`, never enables `save_calls`, and
-/// never draws from `rand:*`). Inlining ~12 empty `HashMap`/`HashSet`/`Vec`
+/// never draws from `rand:*`). Inlining ~11 empty `HashMap`/`HashSet`/`Vec`
 /// collections directly on `Process` taxed every spawn (zeroing the inline
 /// representations) and every `Process::drop` (running each empty collection's
 /// `Drop`) and pushed the hot `status`/`flags`/`reductions` reads across more
@@ -2768,7 +2768,7 @@ impl Process {
     ///
     /// This is the one accessor writers reach the rare fields through
     /// (`suspenders` / `suspending` / `suspending_remote` / `dist_busy_ports` /
-    /// `links_unlinking` / `unlink_id_counter` / `io_opts` / `io_reply_waiters`
+    /// `links_unlinking` / `io_opts` / `io_reply_waiters`
     /// / `introspect_reply_waiters` / `pending_purge_scan` / `last_calls` /
     /// `rand_state`). The box is allocated once per process lifetime, paid only
     /// by a process that actually uses a rare feature; readers on a hot path
@@ -3587,7 +3587,7 @@ mod tests {
     fn rare_state_holds_the_cold_cluster() {
         let proc_size = std::mem::size_of::<Process>();
         let rare_size = std::mem::size_of::<ProcessRareState>();
-        // The cold cluster (12 rare fields) is materially larger than the
+        // The cold cluster (11 rare fields) is materially larger than the
         // inline `Option<Box<ProcessRareState>>` slot (8 bytes) that replaces
         // it on `Process`. If this ever inverts, the hoist has lost its point.
         assert!(
