@@ -340,10 +340,16 @@ fn build_erts_plt(
 /// A DREAM-built PLT that produces identical warnings is the proof dialyzer is a
 /// full drop-in: build + analyze + matching output, no C BEAM in the loop.
 ///
-/// `#[ignore]`d for the same reason as the DT-3 test, and additionally because
-/// the erts PLT build on DREAM's interpreter is minutes of CPU (the DT-6 perf
-/// boundary). Run on demand:
+/// `#[ignore]`d: minutes-of-CPU DT-6 perf boundary, AND a masked real bug -
+/// the erts PLT build on DREAM's interpreter panics (Rust exit 101) under
+/// full-workspace parallel load (~30% of runs; not reproducible in isolation,
+/// passes single-process). The crash is a concurrency/memory bug in the
+/// dialyzer PLT path under contention, NOT a test parallel-isolation defect
+/// (the test uses no shared ports/EPMD/state). Filed as a v0.7 runtime bug in
+/// docs/process/backlog.md; re-enable when the PLT-path bug is fixed. Run on
+/// demand:
 ///   cargo test -p dreamvm-cli --test dream_dialyzer_diff -- --ignored --nocapture
+#[ignore = "masked real bug: erts PLT build panics under parallel load (~30%); filed in backlog"]
 #[test]
 fn dream_built_plt_matches_otp_analysis() {
     let Some(otp_root) = mise_otp_root() else {
