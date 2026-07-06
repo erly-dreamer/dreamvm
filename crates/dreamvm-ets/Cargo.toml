@@ -32,5 +32,9 @@ toml = { workspace = true }
 name = "ets_ops"
 harness = false
 
+[[bench]]
+name = "ets_read_concurrency"
+harness = false
+
 [lints]
 workspace = true
