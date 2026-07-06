@@ -1,4 +1,4 @@
-//! Criterion bench for the hot `lists:*` search BIFs.
+//! Criterion bench for the hot `lists:*` search + key-mutation BIFs.
 //!
 //! Perf lever: `docs/perf/experiments/lists-hot-bifs.md`. Measures
 //! `lists:member/2`, `lists:keyfind/3`, `lists:keysearch/3`, and
@@ -7,6 +7,13 @@
 //! iteration cost is the signal; the `hit_front` variants isolate the
 //! early-exit cost (which exposes the unnecessary materialization the
 //! streaming-scan lever removes).
+//!
+//! The key-mutation BIFs (`lists:keydelete/3`, `lists:keyreplace/4`,
+//! `lists:keystore/4`) are measured with the same hit_front/hit_back/miss
+//! matrix: `hit_front` exposes the prefix-only rebuild (a front match
+//! rebuilds zero prefix cells and reuses the suffix), `miss` exposes the
+//! no-op return (keydelete/keyreplace return the original list verbatim;
+//! keystore appends so it still materializes).
 //!
 //! All measurements go through `BifTable::dispatch` -- the production
 //! call path -- so the shim's per-call args clone is folded in. That
@@ -172,6 +179,121 @@ fn bench_keytake(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_keydelete(c: &mut Criterion) {
+    let bif = BifTable::new();
+    let mut group = c.benchmark_group("lists_keydelete_3");
+    for &n in SIZES {
+        let list = tuple_list(n);
+        let n_term = Term::int(1);
+        // hit_front: rebuild zero prefix, reuse suffix (near-free rebuild).
+        let key_front = atom_term("k0");
+        // hit_back: rebuild the whole prefix, reuse the empty suffix.
+        let key_back = atom_term(&format!("k{}", n - 1));
+        // miss: return the original list verbatim (no materialisation).
+        let key_miss = atom_term("zzz_not_present");
+        let args_front = vec![key_front.clone(), n_term.clone(), list.clone()];
+        let args_back = vec![key_back.clone(), n_term.clone(), list.clone()];
+        let args_miss = vec![key_miss.clone(), n_term.clone(), list.clone()];
+        group.bench_function(format!("hit_front/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keydelete", 3, black_box(&args_front))));
+        });
+        group.bench_function(format!("hit_back/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keydelete", 3, black_box(&args_back))));
+        });
+        group.bench_function(format!("miss/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keydelete", 3, black_box(&args_miss))));
+        });
+    }
+    group.finish();
+}
+
+/// Replacement tuple for the keyreplace/keystore benches: a 2-tuple keyed by
+/// the searched key (so a hit replaces, not just any tuple).
+fn new_tuple_for(key: &Term) -> Term {
+    Term::tuple(vec![key.clone(), atom_term("new_val")])
+}
+
+fn bench_keyreplace(c: &mut Criterion) {
+    let bif = BifTable::new();
+    let mut group = c.benchmark_group("lists_keyreplace_4");
+    for &n in SIZES {
+        let list = tuple_list(n);
+        let n_term = Term::int(1);
+        let key_front = atom_term("k0");
+        let key_back = atom_term(&format!("k{}", n - 1));
+        let key_miss = atom_term("zzz_not_present");
+        let args_front = vec![
+            key_front.clone(),
+            n_term.clone(),
+            list.clone(),
+            new_tuple_for(&key_front),
+        ];
+        let args_back = vec![
+            key_back.clone(),
+            n_term.clone(),
+            list.clone(),
+            new_tuple_for(&key_back),
+        ];
+        let args_miss = vec![
+            key_miss.clone(),
+            n_term.clone(),
+            list.clone(),
+            new_tuple_for(&key_miss),
+        ];
+        group.bench_function(format!("hit_front/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keyreplace", 4, black_box(&args_front))));
+        });
+        group.bench_function(format!("hit_back/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keyreplace", 4, black_box(&args_back))));
+        });
+        group.bench_function(format!("miss/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keyreplace", 4, black_box(&args_miss))));
+        });
+    }
+    group.finish();
+}
+
+fn bench_keystore(c: &mut Criterion) {
+    let bif = BifTable::new();
+    let mut group = c.benchmark_group("lists_keystore_4");
+    for &n in SIZES {
+        let list = tuple_list(n);
+        let n_term = Term::int(1);
+        let key_front = atom_term("k0");
+        let key_back = atom_term(&format!("k{}", n - 1));
+        let key_miss = atom_term("zzz_not_present");
+        let args_front = vec![
+            key_front.clone(),
+            n_term.clone(),
+            list.clone(),
+            new_tuple_for(&key_front),
+        ];
+        let args_back = vec![
+            key_back.clone(),
+            n_term.clone(),
+            list.clone(),
+            new_tuple_for(&key_back),
+        ];
+        // miss appends: keystore materialises the whole list + adds new_tuple.
+        let args_miss = vec![
+            key_miss.clone(),
+            n_term.clone(),
+            list.clone(),
+            new_tuple_for(&key_miss),
+        ];
+        group.bench_function(format!("hit_front/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keystore", 4, black_box(&args_front))));
+        });
+        group.bench_function(format!("hit_back/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keystore", 4, black_box(&args_back))));
+        });
+        group.bench_function(format!("miss/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "keystore", 4, black_box(&args_miss))));
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_member,
@@ -179,5 +301,8 @@ criterion_group!(
     bench_keysearch,
     bench_keymember,
     bench_keytake,
+    bench_keydelete,
+    bench_keyreplace,
+    bench_keystore,
 );
 criterion_main!(benches);
