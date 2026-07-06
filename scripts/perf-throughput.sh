@@ -87,7 +87,7 @@
 #       loaded lazily by DREAM's D1b ensure_module_loaded hook (same as
 #       daemon); no pre-loading, just --pa pointing at fixtures + otp dir.
 #     * mutual    -- rec_mutual:mf/1, fib-like MUTUAL (SCC) recursion (S3d).
-#     * tailchain -- jit_tailchain:run/1, general (non-self) tail-call chain (S3e).
+#     * tailchain -- jit_tailchain:run/1, a 2-function mutual TAIL cycle (native tail-cycle SCC).
 #     * callext   -- jit_callext_a:run/2, cross-module call_ext per iteration (S7).
 #       The last three are the v0.7 JIT call-path levers -- the OTP-ratio
 #       companions to the criterion JIT-vs-interp A/B in
@@ -233,7 +233,7 @@ GENSERVER_N=1000               # 1000 ping-pong rounds; clears DREAM's ~4ms floo
 # v0.7 JIT call-path levers (companions to the criterion A/B in
 # crates/dreamvm/benches/jit_call_paths.rs; see docs/perf/quiet-host-measurement.md).
 MUTUAL_N=32                    # rec_mutual:mf(32)=2178309; fib-like MUTUAL (SCC) recursion (S3d)
-TAILCHAIN_N=5000000            # jit_tailchain:run/1; general (non-self) tail-call chain (S3e)
+TAILCHAIN_N=5000000            # jit_tailchain:run/1; 2-function mutual TAIL cycle (native tail-cycle SCC)
 CALLEXT_N=5000000              # jit_callext_a:run/2; cross-module call_ext per iteration (S7)
 
 dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
@@ -309,9 +309,11 @@ erl_mutual()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
   io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
   halt()."; }
 
-# general tail-call chain: jit_tailchain:run/1 -- ping tail-calls pong tail-calls
-# ping, each a call_only to a DIFFERENT local function (S3e general tail-call,
-# distinct from the S3b self-tail loop). run(N)=N; a tight tail loop with zero
+# general tail-call CYCLE: jit_tailchain:run/1 -- ping tail-calls pong tail-calls
+# ping, a 2-function mutual TAIL recursion (each a call_only to a DIFFERENT
+# local function). Native via the tail-call-cycle increment (a recursion SCC
+# over CallOnly edges, budget-checked native tail calls with burst-unwind),
+# distinct from the S3b self-tail loop. run(N)=N; a tight tail cycle with zero
 # frame growth, so a large N is stack-safe and clears the floor.
 dream_tailchain() { "$DREAM_BIN" run "$FIXTURES/jit_tailchain.beam" 'jit_tailchain:run/1' "$TAILCHAIN_N"; }
 erl_tailchain()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
