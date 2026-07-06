@@ -271,6 +271,13 @@ A flat tuples; the rest are smaller/riskier.
 
 ### D. ETS keyed-select cliff + match-spec recompilation
 The Phoenix.Registry / PubSub / mnesia keyed-select path.
+
+**Hash backend LANDED (distinct from the keyed-select lever below):** the
+set/bag `HashMap` hash backend switched SipHash to FxHash (criterion insert
+-9.9%). Deterministic; iteration order is unspecified on both OTP and DREAM,
+and DREAM is single-tenant so there is no HashDoS surface. Operation-level
+win; does not surface on the dispatch-bound ledger rigs.
+
 - `ets:select`/`match` copied the WHOLE table out (`tab2list()` -> per-object
   `copy_into`) with NO bound-key fast path. **`select/2` bound-key fast path
   LANDED (2026-06-30, `perf/ets-keyed-select`):** `MatchSpec::bound_key(keypos)`
@@ -347,6 +354,12 @@ every `'DOWN'`/`process` build. **M-L** under multi-scheduler atom/dist load.
 arc-swap / seqlock / hazard-pointer read path so steady-state resolves are
 wait-free. (The roadmap already names this as the hazard-pointer rewrite trigger.)
 Measure AFTER steal/spawn-placement come back on, or it reads as flat.
+
+**Complementary hash-path win LANDED:** the shard-selection + `by_name` map
+hash backend switched SipHash to FxHash (criterion: intern -36.5%, lookup
+-32.6%). Operation-level; does not surface on the dispatch-bound ledger rigs.
+This is the HASH cost, distinct from the `RwLock` read-path lock cost this
+section targets (still open).
 
 ## Medium, self-contained
 
