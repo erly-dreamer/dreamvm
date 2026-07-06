@@ -101,6 +101,29 @@ pub enum JitError {
     #[error("cranelift module error: {0}")]
     Module(#[from] cranelift_module::ModuleError),
 
+    /// The `JitCompiler` was poisoned by an earlier mid-finalize panic and
+    /// can no longer be trusted to produce sound native code.
+    ///
+    /// `JITModule::finalize_definitions` runs cranelift's relocation pass,
+    /// which is NOT panic-safe: a panic mid-pass (the x86_64 PC-rel32 overflow
+    /// under ASLR, see [`JitError::FinalizePanicked`]) can leave the shared
+    /// module's bookkeeping in an inconsistent state (a half-applied
+    /// relocation, a partially-finalized segment, dangling `FuncId`
+    /// registrations). Compiling more functions through such a module risks
+    /// emitting subtly wrong code -- a silent BEAM-compat divergence. After a
+    /// `FinalizePanicked` the compiler marks itself poisoned; every
+    /// subsequent compile returns this error so the JIT hook degrades ALL
+    /// further compiles on this scheduler thread to interpreter-only
+    /// (correctness preserved; only the JIT acceleration is lost for the
+    /// thread's lifetime).
+    ///
+    /// This is the sound backstop while the root-cause memory-layout fix
+    /// (custom `JITMemoryProvider` that sites JIT'd code within PC-rel32
+    /// reach of host symbols) remains blocked on cranelift 0.131's private
+    /// `JITMemoryKind` re-export. Filed as a v0.7 JIT follow-up.
+    #[error("JIT compiler poisoned by an earlier mid-finalize panic")]
+    CompilerPoisoned,
+
     /// The requested function was not found in the module.
     #[error("function not found: {name:?}/{arity}")]
     FunctionNotFound {
@@ -122,12 +145,20 @@ pub enum JitError {
     /// `JITModule::finalize_definitions` panicked. The cranelift-jit x86_64
     /// backend panics via `unwrap()` when a PC-relative relocation cannot reach
     /// its target (the JIT'd code and the host symbol land >2 GiB apart under
-    /// ASLR -- `SystemMemoryProvider` lets each function's mmap land anywhere in
-    /// the user address space). That is a runtime placement limitation outside
-    /// DREAM's control, not an invariant violation: the right action is to
-    /// degrade the affected function to interpreter-only and continue, which the
-    /// hook's existing `Err(_) => interpreter_only` arm already does. The
-    /// `message` preserves the original panic payload for diagnosis.
+    /// ASLR -- `SystemMemoryProvider` lets each function's mmap land anywhere
+    /// in the user address space). That is a runtime placement limitation
+    /// outside DREAM's control, not an invariant violation: the right action
+    /// is to degrade the affected function to interpreter-only and continue,
+    /// which the hook's existing `Err(_) => interpreter_only` arm already does.
+    /// The `message` preserves the original panic payload for diagnosis.
+    ///
+    /// Receiving this error also POISONS the `JitCompiler`: the shared
+    /// `JITModule` cannot be trusted after a mid-finalize panic (cranelift is
+    /// not panic-safe), so every subsequent compile returns
+    /// [`JitError::CompilerPoisoned`] (and degrades to interpreter). The
+    /// root-cause memory-layout fix (custom `JITMemoryProvider`) is filed as
+    /// a v0.7 JIT follow-up; it is currently blocked on cranelift 0.131's
+    /// private `JITMemoryKind` re-export.
     #[error("JIT finalization panicked (degrading to interpreter): {message}")]
     FinalizePanicked {
         /// The original panic payload (typically a `String` from `unwrap()`).
@@ -379,6 +410,13 @@ pub struct JitCompiler {
     /// the runtime table's. Execution still threads the process's own BIF table
     /// through `ShimCtx`; this one is never called on the hot path.
     bif_table: Arc<BifTable>,
+    /// Set after a [`JitError::FinalizePanicked`]: cranelift is not
+    /// panic-safe, so a mid-finalize panic can leave the shared `JITModule`'s
+    /// bookkeeping inconsistent. Once poisoned, every subsequent compile
+    /// returns [`JitError::CompilerPoisoned`] so the hook degrades all
+    /// further compiles on this scheduler thread to interpreter-only. See
+    /// [`JitError::CompilerPoisoned`] for the BEAM-compat reasoning.
+    poisoned: bool,
 }
 
 impl JitCompiler {
@@ -463,6 +501,7 @@ impl JitCompiler {
         Ok(Self {
             jit_module,
             bif_table,
+            poisoned: false,
         })
     }
 
@@ -491,7 +530,41 @@ impl JitCompiler {
     /// compiles via the dedicated ext-caller path (epoch-guarded native calls,
     /// P1/P2); anything else takes the shipped recursion / inline / native / leaf
     /// path (which still rejects `CallExt`, keeping it interpreter_only).
+    ///
+    /// POISON-ON-PANIC: if the underlying cranelift finalize step panics (the
+    /// x86_64 PC-rel32 overflow under ASLR -- see [`JitError::FinalizePanicked`]),
+    /// the compiler marks itself poisoned and every subsequent compile returns
+    /// [`JitError::CompilerPoisoned`] so the hook degrades ALL further compiles
+    /// on this scheduler thread to interpreter-only. Cranelift is not
+    /// panic-safe; the shared `JITModule` cannot be trusted after a mid-finalize
+    /// panic, so continuing to compile through it risks silently-wrong code.
     pub fn compile_function_with_ext(
+        &mut self,
+        module: &DreamModule,
+        name: AtomIndex,
+        arity: u32,
+        ext_view: &ExtView,
+    ) -> Result<CompiledFunction, JitError> {
+        if self.poisoned {
+            return Err(JitError::CompilerPoisoned);
+        }
+        match self.compile_function_with_ext_inner(module, name, arity, ext_view) {
+            Ok(compiled) => Ok(compiled),
+            Err(JitError::FinalizePanicked { message }) => {
+                // The shared JITModule may now be in an inconsistent state.
+                // Poison the compiler so every subsequent compile degrades to
+                // interpreter (BEAM-compat: never emit potentially-corrupted
+                // JIT code). The root-cause memory-layout fix is filed as a
+                // v0.7 JIT follow-up; this is the sound backstop until it
+                // lands.
+                self.poisoned = true;
+                Err(JitError::FinalizePanicked { message })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn compile_function_with_ext_inner(
         &mut self,
         module: &DreamModule,
         name: AtomIndex,
@@ -622,6 +695,22 @@ impl JitCompiler {
             && !compiled.has_ext_calls
             && region_module_agnostic(module, &func_ir);
         Ok(compiled)
+    }
+
+    /// Test-only hook: flip the compiler into the poisoned state so a test can
+    /// assert the public contract (a poisoned compiler degrades every
+    /// subsequent compile to [`JitError::CompilerPoisoned`] instead of
+    /// emitting potentially-corrupted native code through the shared
+    /// `JITModule`).
+    ///
+    /// Production code never constructs a poisoned compiler directly: the
+    /// flag is set inside [`JitCompiler::compile_function_with_ext`] when the
+    /// underlying cranelift finalize step panics. This hook exists because
+    /// inducing that panic deterministically is not possible without ASLR
+    /// luck (the relocation overflow is a runtime placement limitation).
+    #[cfg(test)]
+    pub(crate) fn poison_for_test(&mut self) {
+        self.poisoned = true;
     }
 
     /// Plan + compile the head's LOCAL same-module native-call targets, returning
@@ -6458,5 +6547,70 @@ mod tests {
             Err("Trim-y-renumber"),
             "a trimming region must stay interpreter-only (Y renumbering unmodelled)"
         );
+    }
+
+    /// A poisoned `JitCompiler` must reject every subsequent compile request
+    /// with [`JitError::CompilerPoisoned`] -- never running another
+    /// `finalize_definitions` through the shared `JITModule` that an earlier
+    /// mid-finalize panic may have left inconsistent. This is the
+    /// BEAM-compat backstop: a half-applied relocation or dangling `FuncId`
+    /// could silently corrupt the next compile, so the only sound choice is
+    /// to degrade every subsequent compile on this thread to interpreter.
+    ///
+    /// Production code poisons the compiler by triggering a real
+    /// `JITModule::finalize_definitions` panic (the x86_64 PC-rel32 overflow
+    /// under ASLR + parallel load). That panic is a runtime placement
+    /// limitation we cannot reproduce deterministically in a unit test, so
+    /// [`JitCompiler::poison_for_test`] flips the flag directly -- the flag
+    /// is private and the transition is otherwise only set inside
+    /// [`JitCompiler::compile_function_with_ext`] when
+    /// [`JitError::FinalizePanicked`] is returned.
+    #[test]
+    fn poisoned_compiler_degrades_subsequent_compiles_to_interpreter() {
+        use dreamvm_ir::LabelOffsets;
+
+        let bif_table = Arc::new(BifTable::new());
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("JitCompiler::new");
+
+        // Sanity: before poisoning, a compile of a non-existent function
+        // fails with FunctionNotFound, NOT CompilerPoisoned -- the poison
+        // gate is what we are testing, not the function-lookup.
+        let atom = AtomIndex::pack(
+            "no_such_function"
+                .parse::<erly_symbols::Atom>()
+                .expect("atom"),
+            1,
+            0,
+        );
+        let module_name = AtomIndex::pack(
+            "no_such_module"
+                .parse::<erly_symbols::Atom>()
+                .expect("atom"),
+            1,
+            0,
+        );
+        let module = DreamModule::with_defaults(
+            module_name,
+            Vec::new(),
+            Vec::new(),
+            LabelOffsets::default(),
+        );
+        match compiler.compile_function(&module, atom.clone(), 0) {
+            Err(JitError::FunctionNotFound { .. }) => {}
+            Err(other) => panic!("pre-poison failure must be FunctionNotFound, got {other:?}"),
+            Ok(_) => panic!("pre-poison compile must fail on an empty module"),
+        }
+
+        // Flip the poisoned flag (the production transition is set inside
+        // `compile_function_with_ext` on `JitError::FinalizePanicked`).
+        compiler.poison_for_test();
+
+        // Every subsequent compile must short-circuit with CompilerPoisoned,
+        // WITHOUT touching the shared JITModule (which may now be corrupt).
+        match compiler.compile_function(&module, atom, 0) {
+            Err(JitError::CompilerPoisoned) => {}
+            Err(other) => panic!("poisoned compiler must return CompilerPoisoned, got {other:?}"),
+            Ok(_) => panic!("poisoned compiler must not compile"),
+        }
     }
 }
