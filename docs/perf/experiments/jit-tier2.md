@@ -171,6 +171,12 @@ matching the existing Tier-2 guard discipline):**
 - Non-fixnum entry: the loop-header PHI guard deopts immediately.
 - Mul overflow: the `smulhi` overflow check (already in the fixnum-arith fast
   path) deopts, unchanged.
+- Add/Sub overflow (lattice-active): the lattice carries raw i64 accumulators
+  across the backedge, so an operand may have grown beyond i61 over iterations.
+  `Add`/`Sub` detect signed i64 overflow via the sign-bit XOR test and deopt
+  (the interpreter's `checked_add`/`checked_sub` then builds the bignum). This
+  mirrors the existing `Mul` overflow-deopt. When the lattice is INACTIVE the
+  two freshly-guarded i61 operands cannot overflow i64, so no check is emitted.
 - Bignum-range accumulator mid-loop (single invocation): the lattice carries
   the raw i64 across the backedge WITHOUT deopting (the PHI feeds the raw
   value directly). The result is a correct bignum (the backedge flush's
@@ -178,22 +184,47 @@ matching the existing Tier-2 guard discipline):**
 - Bignum-range accumulator at a yield/resume boundary: the backedge flush
   writes a bignum to the slab; on resume, the entry guard re-checks and deopts.
   The interpreter re-runs from the original args (sound: the function is pure).
+- Non-self-tail native tail call (S3e): the lattice is flushed before a
+  `CallOnly` that lowers to a native JIT->JIT tail call, so the callee reads a
+  coherent X slab (a lattice-propagating Move earlier in the body would
+  otherwise leave a stale boxed occupant).
 
-**Correctness (`unsafe-jit`, 3 new tests in `tests/compile_and_run.rs`):**
-`unboxed_lattice_carries_bignum_range_accumulator_across_backedge` (Acc starts
-near `FIXNUM_MAX`, exceeds i61 mid-loop, result is a bignum matching interp),
-`unboxed_lattice_deopts_on_non_fixnum_entry` (float Acc -> entry guard deopt ->
-interp float arithmetic), and
-`unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc` (large loop
-with bignum-range Acc, yields, deopts on resume, interp fallback produces the
-correct result). The full 130-test JIT suite passes.
+**Correctness (`unsafe-jit`, 5 tests in `tests/compile_and_run.rs` on the
+`lattice_loop` fixture + 1 constructed-IR test in `tests/equivalence.rs`):**
+the 3 original tests used the `gc_stress` fixture, whose loop-header `is_eq_exact`
+triggers the catch-all flush every iteration (the lattice is INERT for gc_stress
+-- the PHI values are immediately re-boxed, so the raw-across-backedge path was
+never exercised). They are replaced by tests on `lattice_loop` (a fixture whose
+`is_ge` loop header is in the catch-all EXCLUSION set, so the lattice stays
+active): `lattice_activates_for_lattice_loop_run` (activation counter proof),
+`unboxed_lattice_carries_bignum_range_accumulator_across_backedge` (Acc exceeds
+i61 mid-loop, lattice carries raw i64, result is a bignum),
+`unboxed_lattice_overflow_deopts_to_bignum` (Acc grows past `i64::MAX` via 9 adds
+of `FIXNUM_MAX`, the Add overflow check deopts, interp builds the bignum -- this
+test can ONLY pass if the lattice carried the raw value across the backedge),
+`unboxed_lattice_deopts_on_non_fixnum_entry` (float Acc -> entry guard deopt),
+`unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc` (large loop,
+yields, bignum-range Acc flush, deopt on resume), and
+`lattice_active_self_tail_loop_flushes_before_native_tail_exit` (constructed IR:
+an `is_lt` header + lattice-propagating Move before a non-self-tail native tail
+call -- pins the flush-before-S3e-CallOnly fix). The full 130-test JIT suite
+passes.
 
-**Measured (`count_loop` bench = `gc_stress:run/2` N=100k, `unsafe-jit`):**
-interp ~13.9ms vs JIT ~2.10ms = **6.6x** (up from increment 3's 6.0x;
-~10% faster than the pre-lattice JIT). Needs quiet-host A/B (powersave
-governor; single run). The `gc_stress:run/2` shape is the headline micro-
-signal; `scripts/perf-throughput.sh` `fib`/`mutual`/`tailchain` rows are the
-end-to-end signal.
+**Measured (`lattice_loop` bench = `lattice_loop:run/2` N=100k, `unsafe-jit`,
+powersave governor, two runs):**
+- `lattice_loop` (LATTICE-ACTIVE, `is_ge` header): interp ~12.2-13.1ms vs JIT
+  ~0.71-0.76ms = **~17x** faster than interp.
+- `count_loop` (LATTICE-INERT, `gc_stress:run/2`, `is_eq_exact` header): interp
+  ~14.6ms vs JIT ~2.23ms = **~6.5x** (consistent with the pre-fix 6.0-6.6x; the
+  lattice is inert here because `is_eq_exact` triggers the catch-all flush every
+  iteration, so the PHI values are immediately re-boxed).
+- The ~17x lattice-active win is REAL and reproducible (not noise): the lattice
+  eliminates per-op box/unbox for the whole loop body when the header test is
+  in the exclusion set. The prior "6.0 -> 6.6x" increment-4 claim was an inert-
+  lattice measurement (the gc_stress bench cannot distinguish lattice-active
+  from lattice-inert). The `lattice_loop` bench measures the genuine lattice
+  delta: JIT 0.76ms (active) vs JIT 2.23ms (inert) = **2.9x** from the lattice
+  alone.
 
 **What remains for the next Tier-2 increment:**
 
