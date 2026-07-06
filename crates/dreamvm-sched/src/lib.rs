@@ -2761,6 +2761,7 @@ mod tests {
                         module: erlang,
                         function: yield_fn,
                         arity: 0,
+                        bif_ref: None,
                     },
                 },
                 Instruction::Move {
@@ -2794,6 +2795,7 @@ mod tests {
                 module,
                 function,
                 arity: 0,
+                bif_ref: None,
             },
         };
         let ok = atom_table.intern("ok").unwrap();
@@ -3625,6 +3627,7 @@ mod tests {
                         module: erlang,
                         function: exit_fn,
                         arity: 1,
+                        bif_ref: None,
                     },
                 },
             ],
@@ -6310,6 +6313,7 @@ mod tests {
                         module: ghost_mod,
                         function: run_fn,
                         arity: 0,
+                        bif_ref: None,
                     },
                 },
             ],

@@ -682,7 +682,7 @@ fn lower_instruction_into(
         "call_ext" => {
             expect_arg_count(op, args, 2)?;
             let arity = require_u(op, args, 0, "arity")?;
-            let dest = require_ext_func(op, args, 1, "dest", atom_table)?;
+            let dest = require_ext_func(op, args, 1, "dest", atom_table, bif_resolver)?;
             out.push(Instruction::CallExt { arity, dest });
         }
 
@@ -692,7 +692,7 @@ fn lower_instruction_into(
         "call_ext_only" => {
             expect_arg_count(op, args, 2)?;
             let arity = require_u(op, args, 0, "arity")?;
-            let dest = require_ext_func(op, args, 1, "dest", atom_table)?;
+            let dest = require_ext_func(op, args, 1, "dest", atom_table, bif_resolver)?;
             out.push(Instruction::CallExtOnly { arity, dest });
         }
 
@@ -704,7 +704,7 @@ fn lower_instruction_into(
         "call_ext_last" => {
             expect_arg_count(op, args, 3)?;
             let arity = require_u(op, args, 0, "arity")?;
-            let dest = require_ext_func(op, args, 1, "dest", atom_table)?;
+            let dest = require_ext_func(op, args, 1, "dest", atom_table, bif_resolver)?;
             let dealloc_n = require_u_as_u16(op, args, 2, "deallocate_n")?;
             out.push(Instruction::Deallocate { n: dealloc_n });
             out.push(Instruction::CallExtOnly { arity, dest });
@@ -959,7 +959,7 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 2)?;
             // arg 0 is the import-table reference (resolved to ExtFunc by
             // erly-beam-disasm's resolve pass); arg 1 is the destination.
-            let dest = require_ext_func(op, args, 0, "dest", atom_table)?;
+            let dest = require_ext_func(op, args, 0, "dest", atom_table, bif_resolver)?;
             let dst = require_dst_reg(op, args, 1, "dst")?;
             out.push(Instruction::Bif0 { dest, dst });
         }
@@ -3616,12 +3616,18 @@ fn operand_to_register(
 }
 
 /// Require an `ExtFunc` operand at `pos` and lower to `ExtFunc`.
+///
+/// The static-BIF resolution is cached on the returned [`ExtFunc::bif_ref`]
+/// via `bif_resolver`, so the interpreter's per-call `call_ext` path is a
+/// bare index read instead of a `String`-allocating `HashMap` lookup. The
+/// resolver runs once per call site (cold lower-time path), not per call.
 fn require_ext_func(
     op: Opcode,
     args: &[DisasmOperand],
     pos: usize,
     name: &'static str,
     atom_table: &impl AtomLowerer,
+    bif_resolver: &impl BifResolver,
 ) -> Result<ExtFunc, IrError> {
     match get_arg(op, args, pos, name)? {
         DisasmOperand::ExtFunc {
@@ -3632,6 +3638,12 @@ fn require_ext_func(
             module: atom_table.try_lower_atom(module)?,
             function: atom_table.try_lower_atom(function)?,
             arity: *arity,
+            // Cache the static-BIF resolution once per call site so the
+            // interpreter's per-call `call_ext` path is a bare index read
+            // (no per-call String allocation / HashMap probe). Static-only:
+            // process-BIF sentinels are deliberately excluded (see
+            // `BifResolver::resolve_static_bif`).
+            bif_ref: bif_resolver.resolve_static_bif(module, function, *arity),
         }),
         other => Err(mismatch(
             op,

@@ -56,4 +56,28 @@ pub trait BifResolver {
         function: &erly_symbols::Atom,
         arity: u32,
     ) -> Option<BifRef>;
+
+    /// Resolve a BIF for the static-table fast path only (no process-BIF
+    /// sentinels).
+    ///
+    /// Used by [`dreamvm_ir::ExtFunc::bif_ref`] to cache the resolution that
+    /// the interpreter's `call_ext` static-BIF point consults. A process-BIF
+    /// (spawn/send/monitor/...) resolves via the process-BIF table at dispatch
+    /// time, so its sentinel [`BifRef`] MUST NOT be cached here: dispatching a
+    /// sentinel through the static `BifFn` path panics. Returns `None` for
+    /// process BIFs so the dispatch chain falls through to the process-BIF
+    /// table as before.
+    ///
+    /// The default returns `None` (no cache), so non-`BifTable` resolvers used
+    /// in tests disable the fast path rather than mis-cache. The canonical
+    /// implementor (`dreamvm_bif_erlang::BifTable`) overrides it to call its
+    /// static-only `lookup`.
+    fn resolve_static_bif(
+        &self,
+        _module: &erly_symbols::Atom,
+        _function: &erly_symbols::Atom,
+        _arity: u32,
+    ) -> Option<BifRef> {
+        None
+    }
 }

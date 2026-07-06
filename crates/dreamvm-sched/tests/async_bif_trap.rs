@@ -90,6 +90,7 @@ fn call_bif_module(
                 module: callee_mod_idx,
                 function: callee_fun_idx,
                 arity: call_arity,
+                bif_ref: None,
             },
         },
         Instruction::Return,
@@ -654,6 +655,7 @@ fn tail_cross_process_info_module(
                 module: erlang_idx,
                 function: pi_idx,
                 arity: 2,
+                bif_ref: None,
             },
         },
     ];

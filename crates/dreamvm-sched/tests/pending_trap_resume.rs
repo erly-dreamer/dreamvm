@@ -50,6 +50,7 @@ fn trap_bif_module(atoms: &AtomTable) -> (DreamModule, AtomIndex) {
                 module: test_mod,
                 function: trap_fun,
                 arity: 0,
+                bif_ref: None,
             },
         },
         // Resume point: after trap completes, execution continues here.

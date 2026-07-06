@@ -71,6 +71,7 @@ fn hibernator_module(
                 module: atoms.intern("erlang").unwrap(),
                 function: atoms.intern("hibernate").unwrap(),
                 arity: 3,
+                bif_ref: None,
             },
         },
         // Unreachable: hibernate/3 never returns. A `Move` of a sentinel the
@@ -273,6 +274,7 @@ fn hibernate3_non_atom_module_raises_badarg() {
                 module: atoms.intern("erlang").unwrap(),
                 function: atoms.intern("hibernate").unwrap(),
                 arity: 3,
+                bif_ref: None,
             },
         },
         Instruction::Return,
@@ -330,6 +332,7 @@ fn hibernate0_resumes_caller_with_ok_when_no_receive_follows() {
                 module: atoms.intern("erlang").unwrap(),
                 function: atoms.intern("hibernate").unwrap(),
                 arity: 0,
+                bif_ref: None,
             },
         },
         // A non-receive follow-on: just return whatever hibernate/0 left in X0.

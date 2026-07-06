@@ -10572,6 +10572,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             module: unicode_mod,
             function: int_fn_atom,
             arity: 2,
+            bif_ref: None,
         };
         // The two args (Data, Encoding) are already in x_regs[0..2] -- the trap
         // forwards them unchanged, so no register shuffle is needed.
@@ -15090,6 +15091,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &target_fun_name,
             eff_arity,
             DispatchSite::Apply3 { is_tail },
+            None,
         ) {
             MfaDispatchOutcome::Handled(step) => Some(step),
             MfaDispatchOutcome::FallThrough => {
@@ -15266,6 +15268,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &fun_name,
                     closure.arity,
                     DispatchSite::Apply2 { is_tail },
+                    None,
                 ) {
                     MfaDispatchOutcome::Handled(step) => return Some(step),
                     MfaDispatchOutcome::FallThrough => {
@@ -16903,12 +16906,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// and take `is_tail`, so the dynamic sites splat the expanded apply args
     /// into the register bank (`install_dynamic_apply_args`) before calling in;
     /// the register layout is identical to a direct `CallExt` of the same MFA.
+    ///
+    /// `static_bif_hint` is the cached static-table resolution from the
+    /// [`dreamvm_ir::ExtFunc::bif_ref`] operand field (populated at IR-lowering
+    /// time). When present it replaces the per-call `BifTable::lookup` (two
+    /// `String` allocations + a `HashMap` probe) at the static-BIF point below;
+    /// when `None` the lookup runs as before. Dynamic sites (apply / call_fun)
+    /// have no `ExtFunc` and pass `None`.
     fn dispatch_resolved_mfa(
         &mut self,
         module_name: &str,
         func_name: &str,
         arity: u32,
         site: DispatchSite,
+        static_bif_hint: Option<BifRef>,
     ) -> MfaDispatchOutcome {
         // P6: this is THE MFA-resolution funnel (CallExt / CallExtOnly / apply /
         // call_fun). Hold a `CaughtDispatch` guard across the whole body so every
@@ -17140,7 +17151,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // maps:iterator/2 with a fun Order is the higher-order form: skip the
         // regular BIF (atom Order only) so the chain falls through to the maps
         // HO fallback (Fallback 2b).
-        if let Some(bif_ref) = self.bif_table.lookup(module_name, func_name, dest_arity)
+        //
+        // `static_bif_hint` (from `ExtFunc::bif_ref`, populated at lower time)
+        // is the cached resolution: `Some` => dispatch directly by index;
+        // `None` => the MFA is known-absent from the static table (cached miss),
+        // so the lookup is skipped too. Either way no per-call `String`
+        // allocation / `HashMap` probe. Dynamic sites (apply) pass `None` from a
+        // real lookup; the `or_else` keeps their behaviour identical.
+        if let Some(bif_ref) =
+            static_bif_hint.or_else(|| self.bif_table.lookup(module_name, func_name, dest_arity))
             && !self.is_maps_iterator_fun_order(module_name, func_name, arity)
             && !self.unicode_bif_defers_to_bytecode(module_name, func_name, arity)
         {
@@ -17753,8 +17772,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // ordered intercept chain + static BIF / process-BIF / HO tables /
         // ETS / runtime BIF. On `FallThrough` (none of those) run the
         // CallExt-specific user-module / autoload Fallback 3 below.
-        match self.dispatch_resolved_mfa(module_name, func_name, dest.arity, DispatchSite::CallExt)
-        {
+        match self.dispatch_resolved_mfa(
+            module_name,
+            func_name,
+            dest.arity,
+            DispatchSite::CallExt,
+            dest.bif_ref,
+        ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback::<JIT>(dest),
         }
@@ -18196,6 +18220,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             func_name,
             dest.arity,
             DispatchSite::CallExtOnly,
+            dest.bif_ref,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_only_user_module_fallback(dest),
@@ -21887,7 +21912,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 DispatchSite::CallFun
             };
-            match self.dispatch_resolved_mfa(&mod_name, &fun_name, arity, bif_site) {
+            match self.dispatch_resolved_mfa(&mod_name, &fun_name, arity, bif_site, None) {
                 MfaDispatchOutcome::Handled(step) => return step,
                 MfaDispatchOutcome::FallThrough => {
                     // Not a native BIF: dispatch into the user module.
@@ -22156,8 +22181,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // x[arity], F at x[arity+1]), exactly the layout the intercept chain +
         // BIF tail read, so no register splat is needed. On `FallThrough` run
         // the user-module / autoload tail below.
-        match self.dispatch_resolved_mfa(&mod_name_str, &fun_name_str, *arity, DispatchSite::Apply)
-        {
+        match self.dispatch_resolved_mfa(
+            &mod_name_str,
+            &fun_name_str,
+            *arity,
+            DispatchSite::Apply,
+            None,
+        ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
                 // Not a native BIF: fall back to user-module dispatch.
@@ -22335,6 +22365,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &fun_name_str,
             *arity,
             DispatchSite::ApplyLast,
+            None,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
@@ -29488,6 +29519,7 @@ mod tests {
                     module: helper_mod.clone(),
                     function: leaf.clone(),
                     arity: 0,
+                    bif_ref: None,
                 },
             },
             Instruction::Return,
@@ -29633,6 +29665,7 @@ mod tests {
             module: erlang_mod,
             function: is_integer_fn,
             arity: 1,
+            bif_ref: None,
         };
 
         // Module layout:
@@ -29791,6 +29824,7 @@ mod tests {
             module: erlang_atom,
             function: self_atom,
             arity: 0,
+            bif_ref: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -30479,6 +30513,7 @@ mod tests {
             module: erlang_index,
             function: apply_index,
             arity: 3,
+            bif_ref: None,
         };
         let instructions = vec![
             Instruction::Label { n: 10 },
@@ -30865,6 +30900,7 @@ mod tests {
             module: binary_atom,
             function: part_atom,
             arity: 2,
+            bif_ref: None,
         };
         // run/0:  catch binary:part(<<"abc">>, {0,9})  -- raises badarg.
         let instructions = vec![
@@ -31220,6 +31256,7 @@ mod tests {
             module: erlang_atom,
             function: pi_atom,
             arity: 2,
+            bif_ref: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -33484,6 +33521,7 @@ mod tests {
             module: erlang_atom,
             function: apply_atom,
             arity: 2,
+            bif_ref: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -33991,6 +34029,7 @@ mod tests {
                     module: erlang_atom,
                     function: send_atom,
                     arity: 2,
+                    bif_ref: None,
                 },
             },
         ];
@@ -36248,6 +36287,7 @@ mod tests {
                     module: callee_mod,
                     function: callee_fun,
                     arity: 0,
+                    bif_ref: None,
                 },
             },
             Instruction::Return,

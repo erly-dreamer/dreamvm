@@ -1353,6 +1353,7 @@ fn leaf_function_does_not_absorb_following_function() {
                 module: module_atom.clone(),
                 function: callee_atom,
                 arity: 0,
+                bif_ref: None,
             },
         },
         Instruction::Return,
@@ -1473,6 +1474,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
                     module: mod_b_atom.clone(),
                     function: callee_atom,
                     arity: 0,
+                    bif_ref: None,
                 },
             },
         ];

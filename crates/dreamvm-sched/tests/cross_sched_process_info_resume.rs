@@ -112,6 +112,7 @@ fn probe_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomIndex) {
                 module: erlang,
                 function: process_info,
                 arity: 2,
+                bif_ref: None,
             },
         },
     ];

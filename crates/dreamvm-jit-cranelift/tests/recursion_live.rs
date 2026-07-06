@@ -194,6 +194,7 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
                 module: fib_mod.name.clone(),
                 function: fib.clone(),
                 arity: 1,
+                bif_ref: None,
             },
         },
         Instruction::Return,

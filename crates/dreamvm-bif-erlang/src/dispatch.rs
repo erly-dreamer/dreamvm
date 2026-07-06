@@ -747,6 +747,18 @@ impl BifResolver for BifTable {
                 self.process_resolver.get(&key).copied()
             })
     }
+
+    /// Static-table-only resolution for [`dreamvm_ir::ExtFunc::bif_ref`].
+    ///
+    /// Consults [`BifTable::lookup`] (the `by_mfa` static + ext index) and
+    /// intentionally NOT the process-resolver: process BIFs dispatch through
+    /// the process-BIF table at runtime, so a sentinel cached on `ExtFunc`
+    /// would be mis-dispatched through the static `BifFn` path. Returning
+    /// `None` for a process BIF leaves the dispatch chain's process-BIF lookup
+    /// to resolve it, identical to the pre-cache behaviour.
+    fn resolve_static_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
+        self.lookup(module.as_str(), function.as_str(), arity)
+    }
 }
 
 // ---------------------------------------------------------------------------
