@@ -1360,6 +1360,44 @@ impl Term {
         Term::from_boxed(Boxed::Tuple(elems.into()))
     }
 
+    /// Construct a 2-tuple `{A, B}` directly into the inline `TupleElems`
+    /// store, with no transient `Vec<Term>` heap allocation.
+    ///
+    /// The general [`Term::tuple`] takes a `Vec<Term>`: callers writing
+    /// `Term::tuple(vec![a, b])` pay a malloc/free per tuple (the Vec is
+    /// built, then `SmallVec::from(Vec)` copies it inline and drops the Vec).
+    /// For arity-2 tuples built in a tight loop (`maps:to_list/1`,
+    /// `erts_internal:map_next/3`'s fold primitive), this constructor skips
+    /// the Vec: it builds the `SmallVec<[Term; 4]>` inline from two pushes
+    /// (2 <= the inline capacity of 4), so no heap traffic occurs.
+    ///
+    /// Additive over [`Term::tuple`]; storage is the same `Boxed::Tuple`.
+    #[inline]
+    pub fn tuple2(a: Term, b: Term) -> Term {
+        let mut elems: tagged::TupleElems = smallvec::SmallVec::new();
+        elems.push(a);
+        elems.push(b);
+        Term::from_boxed(Boxed::Tuple(elems))
+    }
+
+    /// Construct a 3-tuple `{A, B, C}` directly into the inline `TupleElems`
+    /// store, with no transient `Vec<Term>` heap allocation.
+    ///
+    /// See [`Term::tuple2`] for the rationale. Used on the
+    /// `erts_internal:map_next/3` iterator-chain hot path (each step emits
+    /// `{K, V, NextIter}`), which backs `maps:fold/3` / `map/2` /
+    /// `filter/2` via `maps.beam`'s user-module body.
+    ///
+    /// Additive over [`Term::tuple`]; storage is the same `Boxed::Tuple`.
+    #[inline]
+    pub fn tuple3(a: Term, b: Term, c: Term) -> Term {
+        let mut elems: tagged::TupleElems = smallvec::SmallVec::new();
+        elems.push(a);
+        elems.push(b);
+        elems.push(c);
+        Term::from_boxed(Boxed::Tuple(elems))
+    }
+
     /// Construct a pid `Term` from an in-VM [`Pid`].
     ///
     /// Corresponds to BEAM's `NEW_PID_EXT` (tag 88). Named constructor for
