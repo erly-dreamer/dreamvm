@@ -3618,7 +3618,9 @@ impl Scheduler {
                     // `monitor_busy_dist_port(ctx->c_p, cid)` ->
                     // `erl_trace.c:1942` `monitor_generic(p, am_busy_dist_port,
                     // spec)` -> `TUPLE4(am_monitor, p->id, am_busy_dist_port, cid)`.
-                    let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+                    let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
+                        &self.env.vm_registries,
+                    );
                     if snap.busy_dist_port
                         && let Some(mon_pid) = snap.pid.as_ref()
                     {

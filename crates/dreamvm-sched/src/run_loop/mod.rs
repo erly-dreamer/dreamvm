@@ -1418,7 +1418,8 @@ impl Scheduler {
             // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
             // is stored in ms. OTP fires when `diff > threshold`; with
             // threshold=0 this means any slot that takes > 0ns fires.
-            let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+            let snap =
+                dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(&self.env.vm_registries);
             if let Some(mon_pid) = snap.pid.as_ref() {
                 let threshold = std::time::Duration::from_millis(snap.long_schedule_ms);
                 if snap.long_schedule_ms == 0 && !slot_elapsed.is_zero()
@@ -1487,7 +1488,8 @@ impl Scheduler {
         // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
         // (`erl_proc_sig_queue.h:1979-1993`).
         {
-            let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+            let snap =
+                dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(&self.env.vm_registries);
             if let Some(mon_pid) = snap.pid.as_ref()
                 && let Some(proc) = self.table.get_mut(&erl_pid)
                 && let Some((_, msg)) = check_long_msgq(
@@ -1527,7 +1529,9 @@ impl Scheduler {
         {
             let suspends = self.io.port_table.take_busy_suspends();
             if !suspends.is_empty() {
-                let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+                let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
+                    &self.env.vm_registries,
+                );
                 if snap.busy_port
                     && let Some(mon_pid) = snap.pid.as_ref()
                 {
@@ -2507,7 +2511,9 @@ impl Scheduler {
             // OTP: `erl_gc.c:873-888` -- checked unconditionally after every
             // GC sweep: `erts_system_monitor_long_gc` + `erts_system_monitor_large_heap`.
             if gc_did_run {
-                let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot();
+                let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
+                    &self.env.vm_registries,
+                );
                 // Call emit if a monitor pid is configured, regardless of
                 // threshold values: the threshold checks inside determine
                 // whether each individual message fires.  A threshold of 0

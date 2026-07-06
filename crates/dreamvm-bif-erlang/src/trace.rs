@@ -2607,29 +2607,24 @@ pub fn system_profile_target() -> Option<(ErlPid, Term)> {
 // system_monitor/0,1,2 -- store config, no-op effect + parsed snapshot
 // ---------------------------------------------------------------------------
 
-static SYSTEM_MONITOR: OnceLock<RwLock<Option<(ErlPid, Term)>>> = OnceLock::new();
-
-fn monitor_store() -> &'static RwLock<Option<(ErlPid, Term)>> {
-    SYSTEM_MONITOR.get_or_init(|| RwLock::new(None))
-}
-
 /// Common implementation for setting/reading the system monitor.
 ///
 /// Called directly by `erts_internal::bif_erts_internal_system_monitor_1`.
 pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
-    let mut guard = monitor_store().write().unwrap();
+    let vm = trace_vm();
+    let mut guard = vm.system_monitor.write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
         Some((p, o)) => Term::tuple(vec![Term::pid(DreamPid::new(p.clone())), o.clone()]),
     };
     match pid {
         None => *guard = None,
-        // Detach off-heap before storing in the process-independent
-        // SYSTEM_MONITOR static: the setter's next major GC frees the arena a raw
-        // process-heap term points into (heap-use-after-free -- exactly what
-        // `large_heap` monitoring provokes, ASan-confirmed), and readers clone the
-        // stored opts concurrently under the RwLock read lock (a non-atomic `Rc`
-        // refcount race). Off-heap is heap-independent + atomic, like ETS /
+        // Detach off-heap before storing in the per-VM system_monitor slot: the
+        // setter's next major GC frees the arena a raw process-heap term points
+        // into (heap-use-after-free -- exactly what `large_heap` monitoring
+        // provokes, ASan-confirmed), and readers clone the stored opts
+        // concurrently under the RwLock read lock (a non-atomic `Rc` refcount
+        // race). Off-heap is heap-independent + atomic, like ETS /
         // persistent_term / the timer wheel. No-op-shaped under the Box-RAII flip.
         Some(p) => *guard = Some((p, opts.copy_into(&mut dreamvm_term::Arena::off_heap()))),
     }
@@ -2640,7 +2635,8 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
 ///
 /// Called from both `bif_system_monitor_0` and `erts_internal::bif_erts_internal_system_monitor_1`.
 pub fn read_system_monitor() -> Result<Term, Exception> {
-    let guard = monitor_store().read().unwrap();
+    let vm = trace_vm();
+    let guard = vm.system_monitor.read().unwrap();
     match guard.as_ref() {
         None => Ok(atom_undefined()),
         Some((pid, opts)) => Ok(Term::tuple(vec![
@@ -2661,7 +2657,19 @@ pub fn read_system_monitor() -> Result<Term, Exception> {
 /// OTP: the global scalars (`erts_system_monitor_long_gc` etc.) are set by
 /// `erl_bif_trace.c::set_sysmon_global_limit` inside `erts_internal:system_monitor/3`.
 pub fn get_system_monitor_snapshot() -> SystemMonitorSnapshot {
-    let guard = monitor_store().read().unwrap();
+    let vm = trace_vm();
+    get_system_monitor_snapshot_on(&vm)
+}
+
+/// Per-VM variant for scheduler callers that hold an explicit
+/// `&VmRegistries` (the post-dispatch epilogue in `run_one` runs AFTER
+/// `clear_current_vm`, so `current_or_fallback()` would read the fallback
+/// rather than this scheduler's registries). Mirrors the `msacc::is_enabled_on`
+/// / `scheduler_wall_time::is_enabled_on` pattern.
+pub fn get_system_monitor_snapshot_on(
+    vm: &crate::vm_registries::VmRegistries,
+) -> SystemMonitorSnapshot {
+    let guard = vm.system_monitor.read().unwrap();
     let (pid, opts) = match guard.as_ref() {
         None => return SystemMonitorSnapshot::default(),
         Some((p, o)) => (p.clone(), o.clone()),

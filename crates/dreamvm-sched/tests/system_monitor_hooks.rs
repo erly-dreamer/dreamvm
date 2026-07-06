@@ -30,14 +30,7 @@
 //! - `erl_gc.c:873-882` + `erl_trace.c::monitor_long_gc_session`
 //! - `beam_common.c:347` + `erl_trace.c::monitor_long_schedule_proc_session`
 
-use std::sync::{Arc, Mutex};
-
-// The three system_monitor tests share the global SYSTEM_MONITOR static in
-// `dreamvm-bif-erlang`.  When run in parallel (Rust's default), one test's
-// fixture can overwrite another's monitor setting, causing spurious failures.
-// Serialise them with a per-binary mutex so each test has exclusive use of the
-// global for its duration.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
+use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
@@ -57,16 +50,9 @@ impl AtomLowerer for TableLowerer<'_> {
 /// return the result term.  The scheduler is driven up to 20_000 slots with
 /// up to 50 consecutive Drained cycles (sleeping 5ms each) before panicking.
 ///
-/// Acquires [`TEST_LOCK`] for the duration so that concurrent test threads
-/// cannot interfere with the shared `SYSTEM_MONITOR` global in
-/// `dreamvm-bif-erlang`.  All three tests in this file must share the lock.
+/// Each test's Scheduler owns its own `VmRegistries`, so the `system_monitor`
+/// state is per-VM: parallel tests never overwrite each other's settings.
 fn run_fixture(fixture_name: &str) -> Term {
-    // Recover from a poisoned lock: when a sibling test panics inside
-    // `run_fixture` (e.g. a fixture assertion fails), the lock is poisoned.
-    // The shared state (`SYSTEM_MONITOR`) is just a `RwLock<Option<...>>` --
-    // the next test overwrites it before it reads, so the poisoning is benign
-    // here. Take the inner guard either way.
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = dreamvm_test_fixtures::fixture_bytes(fixture_name);
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
 
@@ -255,8 +241,6 @@ fn busy_port_options_round_trip_without_badarg() {
         canonicalize_system_monitor_opts, get_system_monitor_snapshot, set_system_monitor,
     };
     use erly_symbols::Pid as ErlPid;
-
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
     let mon_pid = ErlPid::new(node, 7, 0, 0);

@@ -24,8 +24,6 @@
 //! oversized send -> busy edge -> recorded suspend -> `BusyDistPort` event ->
 //! OTP-shaped monitor message.
 
-use std::sync::Mutex;
-
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
@@ -34,16 +32,6 @@ use dreamvm_resources::DistEvent;
 use dreamvm_sched::{EntryPoint, Scheduler};
 use dreamvm_term::{Pid as DreamPid, Port as DreamPort, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Port as ErlPort};
-
-// Both tests drive the process-global `SYSTEM_MONITOR` static in
-// `dreamvm-bif-erlang` (`set_system_monitor` / `get_system_monitor_snapshot`).
-// Run in parallel (Rust's default), one test's `system_monitor` fixture can
-// overwrite the other's between the arm and the `apply_dist_events` read,
-// making the delivery assertion flaky. Serialise them on a per-binary mutex so
-// each test holds the global exclusively for its duration -- the deterministic
-// fix (mirrors `system_monitor_hooks.rs`); the busy trigger is the queue-size
-// crossing modelled by `DistEvent::BusyDistPort`, never a sleep or a race.
-static TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn make_scheduler() -> Scheduler {
     Scheduler::new(AtomTable::default(), BifTable::new())
@@ -108,11 +96,12 @@ fn dist_port() -> DreamPort {
 /// mailbox.
 #[test]
 fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
-    // Recover from a poisoned lock (a sibling test panicked mid-arm): the shared
-    // `SYSTEM_MONITOR` is overwritten before it is read, so the poisoning is
-    // benign here.
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut sched = make_scheduler();
+    // Install this scheduler's per-VM registries so `set_system_monitor`
+    // (via `current_or_fallback`) and `apply_dist_events` (via `_on`) see the
+    // same `system_monitor` slot. Each test owns its own Scheduler, so parallel
+    // tests never share state.
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     let mon_pid = spawn_and_arm_monitor(&mut sched, "busy_dist_port");
     let sender = sus_pid();
 
@@ -164,6 +153,7 @@ fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
     );
 
     dreamvm_bif_erlang::trace::set_system_monitor(None, Term::nil());
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
 }
 
 /// Without the `busy_dist_port` flag (only `busy_port` armed, or no monitor),
@@ -171,8 +161,8 @@ fn busy_dist_port_event_delivers_otp_shaped_monitor_message() {
 /// `erts_system_monitor_busy_dist_port_cnt` guard.
 #[test]
 fn busy_dist_port_without_flag_is_discarded() {
-    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut sched = make_scheduler();
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     // Arm only `busy_port` (the local-port flag), NOT `busy_dist_port`.
     let mon_pid = spawn_and_arm_monitor(&mut sched, "busy_port");
     let sender = sus_pid();
@@ -193,4 +183,5 @@ fn busy_dist_port_without_flag_is_discarded() {
     );
 
     dreamvm_bif_erlang::trace::set_system_monitor(None, Term::nil());
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
 }

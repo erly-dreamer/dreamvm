@@ -281,6 +281,19 @@ pub struct VmRegistries {
     /// `erts_get_system_seq_tracer`.
     pub system_seq_tracer: RwLock<Option<erly_symbols::Pid>>,
 
+    /// The registered system monitor target: `(MonitorPid, Options)`.
+    ///
+    /// Set by `erlang:system_monitor/2` (via `set_system_monitor`) and read by
+    /// `system_monitor/0,1` plus the scheduler's GC / long-schedule / busy-port
+    /// hooks (`get_system_monitor_snapshot`). `None` is the disabled default
+    /// (`undefined` read-back). Replaces `trace.rs`'s
+    /// `static SYSTEM_MONITOR: OnceLock<RwLock<Option<(ErlPid, Term)>>>`.
+    ///
+    /// OTP analog: `erts_system_monitor` global in `erl_bif_trace.c`, set by
+    /// `set_system_monitor` and read by `system_monitor_get` / the GC and
+    /// scheduler probe sites.
+    pub system_monitor: RwLock<Option<(erly_symbols::Pid, dreamvm_term::Term)>>,
+
     // -----------------------------------------------------------------------
     // Microstate accounting (msacc) -- per-scheduler thread-state timing
     // -----------------------------------------------------------------------
@@ -453,6 +466,7 @@ impl VmRegistries {
             sessions_with_call_time: AtomicU64::new(0),
             sessions_with_call_memory: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),
+            system_monitor: RwLock::new(None),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
             port_tracers: RwLock::new(HashMap::new()),
