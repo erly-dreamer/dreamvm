@@ -8157,6 +8157,27 @@ async fn run_until_signal(
                     // Exited / Exception / Yielded / Waiting: keep driving the batch.
                     _ => {}
                 }
+                // Eager dist-link/unlink flush. A link/unlink BIF can only park
+                // a `PendingDistLink` / `PendingDistUnlink` (the BIF layer is 6,
+                // below the node at 9, so it has no connection handle). Break
+                // out of the batch the moment one is parked so the post-batch
+                // flush emits the `DOP_LINK` / `DOP_UNLINK_ID` this iteration,
+                // not up to `SLOT_BATCH` slots later. Combined with the
+                // links-before-sends flush order below, this gets the
+                // `DOP_LINK` onto the n1->n2 wire ahead of any same-batch RPC
+                // reply, matching OTP's in-BIF enqueue + port-task schedule
+                // (`erts_dsig_send_link`, dist.c:1453, from `link_opt`,
+                // bif.c:371). Without it the `DOP_LINK` can still be sitting in
+                // the outbound buffer when a kill over a separate connection
+                // arrives at the peer, so the target dies unlinked and no
+                // reverse `DOP_EXIT` is sent. The check is two `Vec::is_empty`
+                // reads; link/unlink BIFs are rare, so the early break costs at
+                // most one slot of batch throughput.
+                if !scheduler.process_table().pending_dist_links.is_empty()
+                    || !scheduler.process_table().pending_dist_unlinks.is_empty()
+                {
+                    break;
+                }
             }
             (drained, stop_code)
         });
@@ -8184,17 +8205,34 @@ async fn run_until_signal(
         //     ordering.
         drain_beam_connect_requests(node, scheduler).await;
 
-        // 3a. Flush any outbound dist sends accumulated by `bif_send` /
-        //     `bif_send_3` for remote pids or `{Name, Node}` targets. The
-        //     BIF body cannot reach the node (it only sees `&mut
-        //     ProcessTable`), so it parks the request on
-        //     `pending_dist_sends`; we drain it here after the BEAM batch
-        //     and before the inbound poll so a fan-out send is observable
-        //     on the next peer poll.
+        // 3a. Flush outbound dist work parked by the BIF layer. The BIF body
+        //     cannot reach the node (it only sees `&mut ProcessTable`, layer 6
+        //     below the node at layer 9), so it parks each request on a
+        //     `pending_dist_*` queue; we drain them here after the BEAM batch
+        //     and before the inbound poll.
+        //
+        //     Ordering: `flush_pending_dist_links` runs FIRST so an outbound
+        //     `DOP_LINK` hits the wire before any message send (including an RPC
+        //     reply) queued in the same batch. OTP enqueues the DOP_LINK output
+        //     buffer and schedules the dist port task INSIDE `link_opt`
+        //     (`erts_dsig_send_link`, dist.c:1453, called from bif.c:371)
+        //     before the BIF returns, so the DOP_LINK is ahead of any later send
+        //     (e.g. the rex RPC reply). DREAM's type-ordered flush block would
+        //     otherwise drain `pending_dist_sends` first and flush the reply
+        //     ahead of the DOP_LINK; a kill triggered by that reply over a
+        //     separate connection can then race the DOP_LINK and the target dies
+        //     unlinked (no reverse DOP_EXIT). Flushing links first restores
+        //     OTP's enqueue ordering.
+        //
+        //     `flush_pending_dist_unlinks` stays after `flush_pending_dist_link_
+        //     exits` below: a dying process whose unlink is still pending-ACK
+        //     must still emit its reverse DOP_EXIT (the link is live until the
+        //     ACK), and `notify_local_exit` reads the `dist_links` entry that
+        //     `send_unlink` would otherwise remove first.
+        flush_pending_dist_links(node, scheduler).await;
         flush_pending_dist_sends(node, scheduler).await;
         flush_pending_dist_monitors(node, scheduler).await;
         flush_pending_dist_demonitors(node, scheduler).await;
-        flush_pending_dist_links(node, scheduler).await;
         flush_pending_dist_exits(node, scheduler).await;
         // Spawn-reply replies (which insert the connection-level
         // `dist_links` / `dist_monitors` entries via `send_spawn_reply`) MUST
@@ -8744,11 +8782,14 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     drain_beam_connect_requests(node, scheduler).await;
 
     // Flush outbound dist work parked by the BIF layer. KEEP this order: the
-    // spawn-reply-before-link-exit ordering is load-bearing (see run_until_signal).
+    // eager `flush_pending_dist_links` first (DOP_LINK ahead of any same-batch
+    // send / RPC reply, matching OTP's in-BIF enqueue via
+    // `erts_dsig_send_link` at dist.c:1453), and the spawn-reply-before-link-
+    // exit ordering is load-bearing (see run_until_signal).
+    flush_pending_dist_links(node, scheduler).await;
     flush_pending_dist_sends(node, scheduler).await;
     flush_pending_dist_monitors(node, scheduler).await;
     flush_pending_dist_demonitors(node, scheduler).await;
-    flush_pending_dist_links(node, scheduler).await;
     flush_pending_dist_exits(node, scheduler).await;
     flush_pending_dist_spawn_requests(node, scheduler).await;
     flush_pending_dist_spawn_req_replies(node, scheduler).await;
