@@ -3652,10 +3652,8 @@ impl ProcessTable {
         // cross-scheduler `is_process_alive` sees it even when it is later homed
         // on / stolen onto a sibling. Removed at exit; migration leaves it in
         // place. The pid is local-node (minted from this node's generator).
-        self.live_set
-            .write()
-            .expect("live set poisoned")
-            .insert(erl_pid.clone());
+        // The set is sharded so this locks only the pid's own shard.
+        self.live_set.insert(erl_pid.clone());
 
         // Inherit group leader from the parent at spawn time
         // (`erl_create_process` in OTP sets `child->group_leader =
@@ -4150,11 +4148,9 @@ impl ProcessTable {
             // creation) must be re-minted to hit. A non-round-tripped local pid
             // is returned borrowed unchanged (no allocation on the hot path).
             let key = self.localize_pid_for_lookup(pid);
-            return self
-                .live_set
-                .read()
-                .expect("live set poisoned")
-                .contains(&key);
+            // The set is sharded; this locks only the key's own shard (read),
+            // not a node-global lock.
+            return self.live_set.contains(&key);
         };
         if !self.is_alive(pid) {
             return false;
@@ -5614,11 +5610,8 @@ impl ProcessTable {
         // Drop the pid from the node-global live set (K-A chunk 5f): the process
         // has exited, so a cross-scheduler `is_process_alive` must now answer
         // `false`. This pairs with the spawn-time insert; migration never touches
-        // the set, so only a real exit clears it.
-        self.live_set
-            .write()
-            .expect("live set poisoned")
-            .remove(pid);
+        // the set, so only a real exit clears it. Locks only the pid's shard.
+        self.live_set.remove(pid);
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
@@ -5730,11 +5723,8 @@ impl ProcessTable {
 
         // Drop the pid from the node-global live set (K-A chunk 5f), same as
         // exit_process: the process is gone, so cross-scheduler liveness must
-        // answer `false`.
-        self.live_set
-            .write()
-            .expect("live set poisoned")
-            .remove(pid);
+        // answer `false`. Locks only the pid's shard.
+        self.live_set.remove(pid);
 
         // Remove the process from the table.
         if let Some(proc) = self.processes.get_mut(pid) {
