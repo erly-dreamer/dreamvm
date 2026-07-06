@@ -30,13 +30,17 @@
 //! With v0.5 multi-scheduler:
 //!   - `EtsRegistry` would itself need an outer `RwLock` (or sharding) to
 //!     make `new_table`/`delete_table` thread-safe.
-//!   - The `read_concurrency` sharding (currently a no-op flag) would need
-//!     to split the inner `HashMap`/`BTreeMap` into independent shards with
-//!     per-shard locks (the CATree idea).
+//!   - The `read_concurrency` sharding now EXISTS: `{read_concurrency, true}`
+//!     selects a sharded backend for every table type (wave-1 sharded the
+//!     `set`/`bag` hash backend; wave-2 added the `ordered_set` ShardedBTree
+//!     backend, hash-routed `RwLock<BTreeMap>` shards with a numeric-tie-safe
+//!     route hash). `write_concurrency` (the CATree) remains inert.
 //!   - Counter updates would need to use `AtomicI64` for the common small-
 //!     integer case to avoid write-lock contention on update_counter hotpaths.
-//!   - The current tests would serve as a regression baseline; sharding
-//!     correctness would require an extended suite asserting per-key isolation.
+//!   - The current tests serve as a regression baseline; `stress_ordered_set_
+//!     read_concurrency_multi_reader` (wave-2) extends the suite with the
+//!     cross-shard ordered invariants (ascending first/next walk, the
+//!     `1`/`1.0` numeric-tie aliasing under hash routing).
 
 use std::sync::Arc;
 
@@ -620,5 +624,214 @@ fn stress_single_scheduler_interleaved_ops() {
         } else {
             panic!("sched_sim: row is not a tuple");
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// wave-2 stress: multi-scheduler readers on an `ordered_set` +
+// `read_concurrency` table (the ShardedBTree backend).
+//
+// Same shape as stress test 2 (concurrent readers + writers), but on an
+// `ordered_set` table created with `{read_concurrency, true}`, which selects
+// the hash-routed `ShardedBTree` backend (16 `RwLock<BTreeMap>` shards). The
+// point is to drive the sharded ordered backend under genuine OS-thread
+// parallelism and verify:
+//   - no panic / no data race;
+//   - every keyed read returns a structurally valid row whose key matches;
+//   - a `first`/`next` walk observed mid-stress never goes backwards (a torn
+//     cross-shard merge would surface as a descending step);
+//   - the `1` / `1.0` numeric-tie aliases to ONE row (the routing hazard the
+//     ShardedBTree must handle: both keys must land in the same shard);
+//   - after the stress, `tab2list` is ascending and `item_count` is exact.
+//
+// DREAM is single-scheduler at v0.6, but the per-shard `RwLock`s are real, so
+// this is a stricter test than the scheduler asks today and guards the
+// sharding correctness the multi-scheduler substrate will rely on.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn stress_ordered_set_read_concurrency_multi_reader() {
+    const NUM_READERS: u32 = 16;
+    const NUM_WRITERS: u32 = 4;
+    const KEY_SPACE: i64 = 500;
+    const READS_PER_READER: i64 = 2_000;
+    const WRITES_PER_WRITER: i64 = 2_000;
+
+    let owner = make_pid(0);
+    let mut registry = EtsRegistry::new();
+    let opts = TableOptions {
+        table_type: TableType::OrderedSet,
+        access: dreamvm_ets::AccessMode::Public,
+        read_concurrency: true,
+        ..TableOptions::default()
+    };
+    let id = registry
+        .new_table(atom_term("oset_rwc_stress"), opts, owner.clone())
+        .unwrap();
+    let tid = id.to_term();
+
+    // Prefill 0..KEY_SPACE so readers always find a row.
+    for k in 0..KEY_SPACE {
+        registry
+            .insert(&tid, &owner, tuple2(int(k), int(0)))
+            .unwrap();
+    }
+    // Numeric-tie sentinel: {5, a} then {5.0, b} must collapse to ONE row
+    // (key 5, value b). Under ShardedBTree both keys must route to the same
+    // shard; if they split, item_count would be KEY_SPACE+1 and lookup(5)
+    // would be ambiguous.
+    registry
+        .insert(&tid, &owner, tuple2(int(5), int(100)))
+        .unwrap();
+    registry
+        .insert(&tid, &owner, tuple2(Term::float(5.0), int(200)))
+        .unwrap();
+
+    let reg = Arc::new(registry);
+    let mut handles = Vec::with_capacity((NUM_READERS + NUM_WRITERS) as usize);
+
+    // Writers: overwrite existing keys (no key-count change) so readers see a
+    // churned but consistently-shaped table. Key 5 is hammered too.
+    for w in 0..NUM_WRITERS {
+        let reg = Arc::clone(&reg);
+        let tid = tid.clone();
+        let pid = make_pid(w + 1);
+        handles.push(std::thread::spawn(move || {
+            for i in 0..WRITES_PER_WRITER {
+                let key = int(i % KEY_SPACE);
+                let val = (w as i64) * 10_000 + i;
+                reg.insert(&tid, &pid, tuple2(key, int(val)))
+                    .expect("oset rwc writer insert");
+            }
+        }));
+    }
+
+    // Readers: keyed lookup (verify key matches) + a first/next walk (verify
+    // ascending) on every iteration. Both paths cross every shard under
+    // ShardedBTree, so a torn merge or a routing bug surfaces as a panic or an
+    // assertion failure.
+    for r in 0..NUM_READERS {
+        let reg = Arc::clone(&reg);
+        let tid = tid.clone();
+        let pid = make_pid(NUM_WRITERS + r + 1);
+        handles.push(std::thread::spawn(move || {
+            use dreamvm_ets::term_to_list;
+            for i in 0..READS_PER_READER {
+                let key = int(i % KEY_SPACE);
+                let result = reg
+                    .lookup(&tid, &pid, key.clone())
+                    .expect("oset rwc reader lookup");
+                let rows = term_to_list(&result).unwrap_or_default();
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "ordered_set keyed lookup must return exactly 1 row for key {key:?}"
+                );
+                if let ReprView::Tuple(elems) = rows[0].view() {
+                    assert_eq!(
+                        elems[0], key,
+                        "oset rwc: returned row key must match the lookup key"
+                    );
+                } else {
+                    panic!("oset rwc: lookup returned a non-tuple row");
+                }
+
+                // Periodically walk first/next and assert ascending. A torn
+                // cross-shard merge would produce a non-monotonic step.
+                if i % 500 == 0 {
+                    let mut prev = reg
+                        .first(&tid, &pid)
+                        .expect("oset rwc: first must succeed on a non-empty table");
+                    assert_ne!(
+                        prev,
+                        atom_term("$end_of_table"),
+                        "oset rwc: first must not be '$end_of_table'"
+                    );
+                    let mut steps = 1usize;
+                    loop {
+                        let nxt = reg
+                            .next(&tid, &pid, prev.clone())
+                            .expect("oset rwc: next must succeed");
+                        if nxt == atom_term("$end_of_table") {
+                            break;
+                        }
+                        assert!(
+                            nxt > prev,
+                            "oset rwc: first/next walk must be ascending, got {nxt:?} after {prev:?}"
+                        );
+                        prev = nxt;
+                        steps += 1;
+                    }
+                    // KEY_SPACE distinct keys (5 and 5.0 alias to one slot).
+                    assert_eq!(
+                        steps, KEY_SPACE as usize,
+                        "oset rwc: first/next walk must visit every key once"
+                    );
+                }
+            }
+        }));
+    }
+
+    for h in handles {
+        h.join().expect("oset rwc stress thread panicked");
+    }
+
+    // Post-stress invariants.
+    use dreamvm_ets::term_to_list;
+    // 1. item_count: KEY_SPACE keys (5 and 5.0 collapsed to one).
+    let info_size = reg
+        .info_item(&tid, &owner, "size")
+        .expect("oset rwc: info size");
+    assert_eq!(
+        info_size,
+        int(KEY_SPACE),
+        "oset rwc: size must be {KEY_SPACE} (5 and 5.0 alias to one row)"
+    );
+
+    // 2. Numeric tie: lookup(5) and lookup(5.0) both return the SAME single
+    //    row (the last-written {5.0, 200}, per OTP ordered_set last-wins).
+    let lookup_int = term_to_list(
+        &reg.lookup(&tid, &owner, int(5))
+            .expect("oset rwc: lookup(5)"),
+    )
+    .unwrap_or_default();
+    let lookup_float = term_to_list(
+        &reg.lookup(&tid, &owner, Term::float(5.0))
+            .expect("oset rwc: lookup(5.0)"),
+    )
+    .unwrap_or_default();
+    assert_eq!(lookup_int.len(), 1, "oset rwc: lookup(5) must be one row");
+    assert_eq!(
+        lookup_float.len(),
+        1,
+        "oset rwc: lookup(5.0) must be one row"
+    );
+    assert_eq!(
+        lookup_int[0], lookup_float[0],
+        "oset rwc: lookup(5) and lookup(5.0) must return the identical row (numeric tie aliases)"
+    );
+
+    // 3. tab2list is strictly ascending by key (the cross-shard merge order).
+    let all = reg.tab2list(&tid, &owner).expect("oset rwc: tab2list");
+    let items = term_to_list(&all).unwrap_or_default();
+    assert_eq!(
+        items.len(),
+        KEY_SPACE as usize,
+        "oset rwc: tab2list must contain every key once"
+    );
+    let mut prev_key: Option<Term> = None;
+    for row in &items {
+        let ReprView::Tuple(elems) = row.view() else {
+            panic!("oset rwc: tab2list row is not a tuple");
+        };
+        if let Some(pk) = &prev_key {
+            assert!(
+                elems[0] > *pk,
+                "oset rwc: tab2list must be ascending, got {:?} after {:?}",
+                elems[0],
+                pk
+            );
+        }
+        prev_key = Some(elems[0].clone());
     }
 }

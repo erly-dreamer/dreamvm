@@ -533,7 +533,8 @@ pub(crate) enum TableBackend {
     /// identically-built tables is preserved (same insertion sequence -> same
     /// shard assignment -> same order).
     ShardedHash(Shards),
-    /// `ordered_set` backed by `BTreeMap`.
+    /// `ordered_set` backed by a single `BTreeMap` under one `RwLock`. Selected
+    /// when `ordered_set` is created WITHOUT `{read_concurrency, true}`.
     ///
     /// OTP: `DbTableTree` in `erl_db_tree.h` (AVL backend). At v0.3 DREAM
     /// uses `BTreeMap` (Rust's B-tree) instead of a custom AVL tree because
@@ -541,17 +542,36 @@ pub(crate) enum TableBackend {
     /// and sorted-key iteration). CATree (OTP's contention-adapting tree
     /// extension) is a v0.4 optimisation.
     ///
-    /// `ordered_set` is NOT sharded by this increment even when
-    /// `read_concurrency` is set: a `BTreeMap` cannot be soundly partitioned by
-    /// key hash (its ordering invariant spans the whole tree), so it stays on
-    /// the single-`RwLock` backend. The flag is still stored and read back via
-    /// `ets:info/2`. See `docs/crates/dreamvm-ets.md` (Out of scope).
+    /// The single table-wide read lock serialises concurrent keyed readers on
+    /// its reader-count word (profiled ~5.6x wall rise from 1 to 32 readers in
+    /// `ets_read_concurrency`); the `read_concurrency` hint selects
+    /// [`TableBackend::ShardedBTree`] instead, which gives each keyed reader
+    /// its own per-shard lock.
     ///
     /// The key is wrapped in [`OrderedKey`] so that key *identity* follows
     /// ETS term comparison (`==`), not `Term`'s deterministic total order:
     /// numerically equal keys like `1` and `1.0` must alias to the same tree
     /// slot, matching OTP's `erl_db_tree.c::cmp_key_eq`.
     BTree(RwLock<BTreeMap<OrderedKey, Vec<Stored>>>),
+    /// `ordered_set` backed by a fixed array of hash-routed shards, each its
+    /// own `RwLock<BTreeMap>`. Selected at `ets:new/2` time ONLY when the
+    /// table is `ordered_set` AND `{read_concurrency, true}` is set. The
+    /// direct analogue of [`TableBackend::ShardedHash`] for the ordered
+    /// backend.
+    ///
+    /// A keyed op routes to one shard via [`route_hash`] (numeric-tie-safe) and
+    /// locks ONLY it, so concurrent keyed reads on different keys take
+    /// different locks and scale across schedulers (the wave-2 win for
+    /// multi-scheduler `ordered_set` reads, the mnesia / range-query backend).
+    /// Ordered iteration (`first`/`next`/`last`/`prev`, key-range `select`,
+    /// `tab2list`, `slot`) consults every shard and merges in key order; those
+    /// are the rarer paths, so the per-shard-lock scaling on keyed reads is the
+    /// observable effect of the flag.
+    ///
+    /// See [`BTreeShards`] for why hash-routing is sound for an ordered
+    /// structure (the numeric-tie canonicalisation) and how ordered iteration
+    /// merges across shards.
+    ShardedBTree(BTreeShards),
 }
 
 /// The fixed array of per-shard `RwLock<HashMap>` for a `read_concurrency`
@@ -647,6 +667,155 @@ impl Shards {
     }
 }
 
+/// The per-shard `BTreeMap` value type for the `ShardedBTree` backend (kept
+/// short for readability). Identical to the single-`BTree` map type, so the
+/// ordered-set ops run unchanged on either once the right `BTreeMap` is in
+/// hand.
+type BTreeShardMap = BTreeMap<OrderedKey, Vec<Stored>>;
+
+/// The fixed array of per-shard `RwLock<BTreeMap>` for a `read_concurrency`
+/// `ordered_set` table. The direct analogue of [`Shards`] for the ordered
+/// backend: a keyed op routes to one shard and locks ONLY it, so concurrent
+/// keyed reads on different keys take different locks and scale across
+/// schedulers.
+///
+/// # Why hash-routing is sound here (the numeric-tie hazard)
+///
+/// `ordered_set` keys on ETS comparison (`==`, via [`OrderedKey`]):
+/// numerically equal keys (`1` and `1.0`) are ONE key. [`Term::hash`] is
+/// consistent with `=:=` (exact), so a naive `Term::hash` route would split
+/// the tie across shards, silently duplicating the key (size 2 where OTP
+/// reports 1). [`BTreeShards::idx`] routes via [`route_hash`], which
+/// canonicalizes every number to its integer form before hashing, so
+/// `cmp_equiv_eq` keys hash the same and route together. The shard's
+/// `BTreeMap` keys on `OrderedKey`, so two distinct keys landing in one shard
+/// (a hash collision) stay distinct.
+///
+/// # Ordered iteration across shards
+///
+/// Hash-routing means a key's POSITION in the global order is independent of
+/// its shard, so ordered iteration (first/next/last/prev, range `select`,
+/// `tab2list`, `slot`) must consult EVERY shard and merge in key order. These
+/// are the rarer paths; keyed reads (the win) touch one shard only.
+pub(crate) struct BTreeShards {
+    shards: Box<[RwLock<BTreeShardMap>]>,
+}
+
+impl BTreeShards {
+    /// Shard count (matches [`Shards::COUNT`]). A power of two so `idx` is a
+    /// cheap bitmask; 16 amortises 32-way reader contention to ~2/shard.
+    pub(crate) const COUNT: usize = 16;
+
+    /// Build an empty sharded ordered backend.
+    pub(crate) fn new() -> Self {
+        let shards = (0..Self::COUNT)
+            .map(|_| RwLock::new(BTreeShardMap::new()))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self { shards }
+    }
+
+    /// Pick the shard index for `key` via [`route_hash`] (numeric-tie-safe).
+    fn idx(&self, key: &Term) -> usize {
+        (route_hash(key) as usize) % self.shards.len()
+    }
+
+    /// Read-lock the shard that owns `key`.
+    fn read_shard(&self, key: &Term) -> std::sync::RwLockReadGuard<'_, BTreeShardMap> {
+        self.shards[self.idx(key)].read().unwrap()
+    }
+
+    /// Write-lock the shard that owns `key`.
+    fn write_shard(&self, key: &Term) -> std::sync::RwLockWriteGuard<'_, BTreeShardMap> {
+        self.shards[self.idx(key)].write().unwrap()
+    }
+}
+
+/// Canonicalizing hash for [`BTreeShards`] shard routing. See
+/// [`BTreeShards`] for the numeric-tie hazard. Hash *collisions* between
+/// distinct keys are harmless (the shard `BTreeMap` keys on [`OrderedKey`]);
+/// only `cmp_equiv_eq`-equal keys MUST hash the same, and this helper
+/// guarantees that by canonicalising every number to its integer form.
+fn route_hash(key: &Term) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = FxHasher::default();
+    match key.view() {
+        ReprView::Int(n) => {
+            0u8.hash(&mut h);
+            n.hash(&mut h);
+        }
+        ReprView::BigInt(n) => {
+            // Canonical with Int: under DREAM's eager-demote invariant a
+            // BigInt never holds an i64-range value, so this arm only fires for
+            // huge integers (no Int partner). It hashes consistently with the
+            // huge-integer-valued Float arm below.
+            0u8.hash(&mut h);
+            n.hash(&mut h);
+        }
+        ReprView::Float(f) => {
+            if f.is_finite() && f.fract() == 0.0 {
+                // Integer-valued float: route with the equal Int / BigInt. The
+                // `f.fract() == 0.0` test also covers +0.0 / -0.0 (both route
+                // with Int(0)). Discriminant 0u8 matches the Int/BigInt arms.
+                let two_pow_63 = (1u64 << 63) as f64;
+                if f.abs() < two_pow_63 {
+                    (0u8, f as i64).hash(&mut h);
+                } else {
+                    // Huge integer-valued float: decompose to its exact BigInt
+                    // so it routes with the equal BigInt (the only partner).
+                    (0u8, float_to_bigint(f)).hash(&mut h);
+                }
+            } else {
+                // True (non-integer) float. Two cmp_equiv_eq non-integer floats
+                // have identical bit patterns (no non-integer float has an
+                // integer-valued twin of a different pattern), so bit-pattern
+                // hashing is OrderedKey-consistent here.
+                (1u8, f.to_bits()).hash(&mut h);
+            }
+        }
+        _ => {
+            // Non-number: Term::hash is Eq-consistent, and Eq == cmp_equiv_eq
+            // outside the numeric tie, so it is OrderedKey-consistent.
+            2u8.hash(&mut h);
+            key.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+/// Exact `BigInt` value of a finite integer-valued `f64`, for [`route_hash`]'s
+/// huge-integer-float arm. Decomposes the IEEE-754 double (sign | exponent |
+/// 52-bit mantissa) so the conversion is exact for every finite integer-valued
+/// f64, including those far beyond i128 range (e.g. `1e308`), which a saturating
+/// `f as i128` cast would clamp to the wrong value.
+fn float_to_bigint(f: f64) -> NumBigInt {
+    debug_assert!(
+        f.is_finite() && f.fract() == 0.0,
+        "integer-valued finite float"
+    );
+    let bits = f.to_bits();
+    let neg = bits >> 63 != 0;
+    let raw_exp = ((bits >> 52) & 0x7ff) as i32;
+    let mant = bits & 0x000f_ffff_ffff_ffff;
+    if raw_exp == 0 {
+        return NumBigInt::from(0); // subnormal integer-valued double == 0
+    }
+    // value = sign * (2^52 + mant) * 2^(raw_exp - 1023 - 52).
+    let e = raw_exp - 1023 - 52;
+    let sig = NumBigInt::from((1u64 << 52) | mant);
+    let mut mag = if e >= 0 {
+        sig << e
+    } else {
+        // Integer-valued f with e < 0 implies sig's low |e| bits are zero, so
+        // the right shift is exact (no truncation).
+        sig >> (-e)
+    };
+    if neg {
+        mag = -mag;
+    }
+    mag
+}
+
 impl TableBackend {
     /// Lock the hash map that owns `key` for reading (the single map for
     /// [`TableBackend::Hash`], the routed shard for [`TableBackend::ShardedHash`])
@@ -655,17 +824,21 @@ impl TableBackend {
         match self {
             TableBackend::Hash(l) => f(&l.read().unwrap()),
             TableBackend::ShardedHash(s) => f(&s.read_shard(key)),
-            TableBackend::BTree(_) => unreachable!("with_keyed_hash_read on a BTree backend"),
+            TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => {
+                unreachable!("with_keyed_hash_read on a BTree backend")
+            }
         }
     }
 
     /// Lock the hash map that owns `key` for writing and run `f` on it.
-    /// Unreachable for [`TableBackend::BTree`].
+    /// Unreachable for the BTree backends.
     fn with_keyed_hash_write<R>(&self, key: &Term, f: impl FnOnce(&mut ShardMap) -> R) -> R {
         match self {
             TableBackend::Hash(l) => f(&mut l.write().unwrap()),
             TableBackend::ShardedHash(s) => f(&mut s.write_shard(key)),
-            TableBackend::BTree(_) => unreachable!("with_keyed_hash_write on a BTree backend"),
+            TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => {
+                unreachable!("with_keyed_hash_write on a BTree backend")
+            }
         }
     }
 
@@ -679,32 +852,123 @@ impl TableBackend {
                     f(&mut shard.write().unwrap());
                 }
             }
-            TableBackend::BTree(_) => unreachable!("for_each_hash_write on a BTree backend"),
+            TableBackend::BTree(_) | TableBackend::ShardedBTree(_) => {
+                unreachable!("for_each_hash_write on a BTree backend")
+            }
         }
     }
 
-    /// Run `f` under the `BTreeMap` read lock. Unreachable for hash backends.
-    fn with_btree_read<R>(&self, f: impl FnOnce(&BTreeMap<OrderedKey, Vec<Stored>>) -> R) -> R {
+    /// Lock the `BTreeMap` that owns `key` for reading (the single map for
+    /// [`TableBackend::BTree`], the routed shard for
+    /// [`TableBackend::ShardedBTree`]) and run `f` on it. Unreachable for hash
+    /// backends.
+    fn with_keyed_btree_read<R>(
+        &self,
+        key: &Term,
+        f: impl FnOnce(&BTreeMap<OrderedKey, Vec<Stored>>) -> R,
+    ) -> R {
         match self {
             TableBackend::BTree(l) => f(&l.read().unwrap()),
-            _ => unreachable!("with_btree_read on a hash backend"),
+            TableBackend::ShardedBTree(s) => f(&s.read_shard(key)),
+            _ => unreachable!("with_keyed_btree_read on a hash backend"),
         }
     }
 
-    /// Run `f` under the `BTreeMap` write lock. Unreachable for hash backends.
-    fn with_btree_write<R>(
+    /// Lock the `BTreeMap` that owns `key` for writing and run `f` on it.
+    /// Unreachable for hash backends.
+    fn with_keyed_btree_write<R>(
         &self,
+        key: &Term,
         f: impl FnOnce(&mut BTreeMap<OrderedKey, Vec<Stored>>) -> R,
     ) -> R {
         match self {
             TableBackend::BTree(l) => f(&mut l.write().unwrap()),
-            _ => unreachable!("with_btree_write on a hash backend"),
+            TableBackend::ShardedBTree(s) => f(&mut s.write_shard(key)),
+            _ => unreachable!("with_keyed_btree_write on a hash backend"),
+        }
+    }
+
+    /// Lock EVERY `BTreeMap` (the single map for [`TableBackend::BTree`], every
+    /// shard for [`TableBackend::ShardedBTree`]) for reading and run `f` with a
+    /// view of the locked maps. Ordered-iteration ops (first/last/next/prev,
+    /// range `select`, `tab2list`, `slot`) use this to get a consistent
+    /// snapshot of every shard for global key-order merging. Unreachable for
+    /// hash backends.
+    ///
+    /// The locks are taken in a fixed shard order. Two concurrent
+    /// `with_all_btree_read` callers take the same order (no deadlock); a
+    /// `with_all_btree_read` vs a single-shard `with_keyed_btree_write` cannot
+    /// deadlock because the read side only takes READ locks and the keyed write
+    /// takes one WRITE lock on one shard (read locks on the other shards
+    /// proceed; the one contested shard serialises read-vs-write, which is
+    /// correct mutual exclusion).
+    fn with_all_btree_read<R>(&self, f: impl FnOnce(BTreeMapsView<'_>) -> R) -> R {
+        match self {
+            TableBackend::BTree(l) => {
+                let g = l.read().unwrap();
+                f(BTreeMapsView::from_single(&g))
+            }
+            TableBackend::ShardedBTree(s) => {
+                // Hold every shard's read guard for the duration of `f` so the
+                // global-order merge sees a single consistent snapshot. Each
+                // guard is a separate lock word, so concurrent keyed READS on
+                // other keys (in any shard) are not blocked by this scan.
+                let guards: Vec<std::sync::RwLockReadGuard<'_, BTreeShardMap>> =
+                    s.shards.iter().map(|sh| sh.read().unwrap()).collect();
+                f(BTreeMapsView::from_guards(&guards))
+            }
+            _ => unreachable!("with_all_btree_read on a hash backend"),
+        }
+    }
+
+    /// Walk every `BTreeMap` under a WRITE lock each, applying `f`. Used by
+    /// full-table ordered mutations (clear, full-scan select-delete /
+    /// select-replace). No ordering guarantee across the maps (these ops return
+    /// a count or mutate in place, never an ordered result). Unreachable for
+    /// hash backends.
+    fn for_each_btree_write(&self, mut f: impl FnMut(&mut BTreeMap<OrderedKey, Vec<Stored>>)) {
+        match self {
+            TableBackend::BTree(l) => f(&mut l.write().unwrap()),
+            TableBackend::ShardedBTree(s) => {
+                for shard in s.shards.iter() {
+                    f(&mut shard.write().unwrap());
+                }
+            }
+            _ => unreachable!("for_each_btree_write on a hash backend"),
         }
     }
 
     /// `true` iff this backend is a hash variant (Hash or ShardedHash).
     fn is_hash(&self) -> bool {
         matches!(self, TableBackend::Hash(_) | TableBackend::ShardedHash(_))
+    }
+}
+
+/// A read-locked view of every `BTreeMap` in an ordered backend (one map for
+/// [`TableBackend::BTree`], every shard for [`TableBackend::ShardedBTree`]).
+/// Passed to the closure of [`TableBackend::with_all_btree_read`] so ordered
+/// ops merge across shards with one uniform code path. The maps are borrowed
+/// for the duration of the closure; the read guards live in the helper's frame.
+pub(crate) struct BTreeMapsView<'a> {
+    maps: Vec<&'a BTreeMap<OrderedKey, Vec<Stored>>>,
+}
+
+impl<'a> BTreeMapsView<'a> {
+    fn from_single(m: &'a BTreeMap<OrderedKey, Vec<Stored>>) -> Self {
+        Self { maps: vec![m] }
+    }
+
+    fn from_guards(guards: &'a [std::sync::RwLockReadGuard<'_, BTreeShardMap>]) -> Self {
+        // `RwLockReadGuard: Deref<Target = BTreeMap>`, so `&**g` is `&BTreeMap`.
+        use std::ops::Deref;
+        Self {
+            maps: guards.iter().map(|g| g.deref()).collect(),
+        }
+    }
+
+    /// The slice of locked maps. Ordered ops iterate / merge across these.
+    pub(crate) fn maps(&self) -> &[&'a BTreeMap<OrderedKey, Vec<Stored>>] {
+        &self.maps
     }
 }
 
@@ -958,12 +1222,12 @@ impl Table {
     /// `None` (the fallback in `info_items` reports the integer id instead,
     /// which is acceptable for unit-level tests that never call `ets:info`).
     pub(crate) fn new(id: u64, name: Option<Term>, owner: ErlPid, opts: TableOptions) -> Self {
-        // Backend choice:
-        //  - ordered_set             -> BTree (single lock; sharding a BTreeMap
-        //    by key hash is not sound this increment -- see TableBackend::BTree).
-        //  - set/bag/duplicate_bag   -> ShardedHash when `{read_concurrency,
-        //    true}` (the flag's observable effect: per-shard locks let keyed
-        //    reads scale across schedulers), else Hash (single lock).
+        // Backend choice (mirrors the hash backend's read_concurrency split):
+        //  - set/bag/duplicate_bag -> ShardedHash when `{read_concurrency,
+        //    true}` (per-shard locks let keyed reads scale), else Hash.
+        //  - ordered_set           -> ShardedBTree when `{read_concurrency,
+        //    true}` (the ordered analogue: hash-routed BTreeMap shards, see
+        //    BTreeShards for the numeric-tie-safe routing), else BTree.
         let storage = match opts.table_type {
             TableType::Set | TableType::Bag | TableType::DuplicateBag => {
                 if opts.read_concurrency {
@@ -972,7 +1236,13 @@ impl Table {
                     TableBackend::Hash(RwLock::new(HashMap::default()))
                 }
             }
-            TableType::OrderedSet => TableBackend::BTree(RwLock::new(BTreeMap::new())),
+            TableType::OrderedSet => {
+                if opts.read_concurrency {
+                    TableBackend::ShardedBTree(BTreeShards::new())
+                } else {
+                    TableBackend::BTree(RwLock::new(BTreeMap::new()))
+                }
+            }
         };
         // Seed the live `access` atomic and `heir` cell from the creation
         // options; `setopts` keeps them up to date afterwards.
@@ -1132,7 +1402,11 @@ impl Table {
             // but OTP replaces the whole row -- the stored key follows the
             // most recent insert (`{1,_}` then `{1.0,_}` stores `1.0`). So
             // remove first to drop the stale key representation, then insert.
-            let delta = self.storage.with_btree_write(|map| {
+            //
+            // ShardedBTree routes by `route_hash(key)`; `route_key` is a cheap
+            // Arc-bump clone used for routing while `key` moves into the closure.
+            let route_key = key.clone();
+            let delta = self.storage.with_keyed_btree_write(&route_key, |map| {
                 let okey = OrderedKey(key);
                 let existed = map.remove(&okey).is_some();
                 map.insert(okey, vec![stored]);
@@ -1168,7 +1442,7 @@ impl Table {
             self.storage
                 .with_keyed_hash_read(key, |map| map.get(key).map(copy_out).unwrap_or_default())
         } else {
-            self.storage.with_btree_read(|map| {
+            self.storage.with_keyed_btree_read(key, |map| {
                 map.get(&OrderedKey(key.clone()))
                     .map(copy_out)
                     .unwrap_or_default()
@@ -1186,7 +1460,7 @@ impl Table {
         lower: Bound<Term>,
         upper: Bound<Term>,
     ) -> Option<Vec<Term>> {
-        if !matches!(self.storage, TableBackend::BTree(_)) {
+        if self.storage.is_hash() {
             return None;
         }
         let to_ok = |b: Bound<Term>| match b {
@@ -1194,14 +1468,31 @@ impl Table {
             Bound::Excluded(t) => Bound::Excluded(OrderedKey(t)),
             Bound::Unbounded => Bound::Unbounded,
         };
+        let lo = to_ok(lower);
+        let hi = to_ok(upper);
         let mut arena = Arena::current();
-        let mut objs = Vec::new();
-        self.storage.with_btree_read(|map| {
-            for (_, v) in map.range((to_ok(lower), to_ok(upper))) {
+        // Collect the in-range slice from every map (one for BTree, every shard
+        // for ShardedBTree), then merge into ascending key order. Each map's
+        // `range` is already key-sorted; sort the concatenated slice to get the
+        // GLOBAL order. (A streaming k-way merge is O(N log K) vs this O(N log
+        // N); range_objects feeds `select`/`select_reverse`, which already
+        // snapshot into a Vec, so the sort is a marginal addition over the
+        // existing collect. Revisit with a heap merge if a large-range select
+        // shows hot.)
+        let objs = self.storage.with_all_btree_read(|view| {
+            let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> = view
+                .maps()
+                .iter()
+                .flat_map(|m| m.range::<OrderedKey, _>((lo.clone(), hi.clone())))
+                .collect();
+            entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+            let mut out = Vec::new();
+            for (_, v) in entries {
                 for o in v {
-                    objs.push(o.copy_into(&mut arena));
+                    out.push(o.copy_into(&mut arena));
                 }
             }
+            out
         });
         Some(objs)
     }
@@ -1220,7 +1511,7 @@ impl Table {
                 .with_keyed_hash_read(key, |map| map.contains_key(key))
         } else {
             self.storage
-                .with_btree_read(|map| map.contains_key(&OrderedKey(key.clone())))
+                .with_keyed_btree_read(key, |map| map.contains_key(&OrderedKey(key.clone())))
         }
     }
 
@@ -1241,7 +1532,7 @@ impl Table {
                 map.remove(key).map(|v| v.len() as i64).unwrap_or(0)
             })
         } else {
-            self.storage.with_btree_write(|map| {
+            self.storage.with_keyed_btree_write(key, |map| {
                 map.remove(&OrderedKey(key.clone()))
                     .map(|v| v.len() as i64)
                     .unwrap_or(0)
@@ -1271,8 +1562,8 @@ impl Table {
                 }
             });
         } else {
-            self.storage.with_btree_write(|map| {
-                let okey = OrderedKey(key);
+            self.storage.with_keyed_btree_write(&key, |map| {
+                let okey = OrderedKey(key.clone());
                 if let Some(entries) = map.get_mut(&okey) {
                     entries.retain(|e| e != obj);
                     if entries.is_empty() {
@@ -1361,9 +1652,17 @@ impl Table {
         match &self.storage {
             TableBackend::Hash(l) => l.read().unwrap().keys().next().cloned(),
             TableBackend::ShardedHash(s) => s.first_key(),
-            // ordered_set: smallest key. Unwrap the OrderedKey to return the
-            // stored Term representation (the most-recently-inserted form).
-            TableBackend::BTree(l) => l.read().unwrap().keys().next().map(|k| k.0.clone()),
+            // ordered_set (BTree + ShardedBTree): smallest key per BEAM term
+            // order. For ShardedBTree the min is taken across every shard's
+            // first key. Unwrap `OrderedKey` to return the stored Term repr
+            // (the most-recently-inserted form).
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|m| m.keys().next())
+                    .min()
+                    .map(|k| k.0.clone())
+            }),
         }
     }
 
@@ -1383,7 +1682,15 @@ impl Table {
             // last == first for hash tables per OTP erl_db_hash.c dispatch.
             TableBackend::Hash(l) => l.read().unwrap().keys().next().cloned(),
             TableBackend::ShardedHash(s) => s.first_key(),
-            TableBackend::BTree(l) => l.read().unwrap().keys().next_back().map(|k| k.0.clone()),
+            // ordered_set (BTree + ShardedBTree): largest key globally. For
+            // ShardedBTree the max is across every shard's last key.
+            _ => self.storage.with_all_btree_read(|view| {
+                view.maps()
+                    .iter()
+                    .filter_map(|m| m.keys().next_back())
+                    .max()
+                    .map(|k| k.0.clone())
+            }),
         }
     }
 
@@ -1405,14 +1712,22 @@ impl Table {
                 hash_next_after(map.keys(), key)
             }
             TableBackend::ShardedHash(s) => s.next_key(key),
-            TableBackend::BTree(_) => {
-                // BTreeMap range: keys strictly greater than `key` under ETS
-                // comparison (so `1` and `1.0` are one slot, never adjacent).
+            // ordered_set (BTree + ShardedBTree): the global successor of `key`
+            // is the min (under ETS comparison) of each map's successor. For
+            // ShardedBTree that scans every shard's `range(Excluded(key), ..)`.
+            // `1` and `1.0` are one slot, never adjacent (OrderedKey cmp).
+            _ => {
                 use std::ops::Bound;
-                self.storage.with_btree_read(|map| {
-                    map.range((Bound::Excluded(OrderedKey(key.clone())), Bound::Unbounded))
-                        .next()
-                        .map(|(k, _)| k.0.clone())
+                self.storage.with_all_btree_read(|view| {
+                    view.maps()
+                        .iter()
+                        .filter_map(|m| {
+                            m.range((Bound::Excluded(OrderedKey(key.clone())), Bound::Unbounded))
+                                .next()
+                                .map(|(k, _)| k)
+                        })
+                        .min()
+                        .map(|k| k.0.clone())
                 })
             }
         }
@@ -1438,12 +1753,22 @@ impl Table {
                 hash_next_after(map.keys(), key)
             }
             TableBackend::ShardedHash(s) => s.next_key(key),
-            TableBackend::BTree(_) => {
+            // ordered_set (BTree + ShardedBTree): the global predecessor of
+            // `key` is the max (under ETS comparison) of each map's
+            // predecessor. For ShardedBTree that scans every shard's reverse
+            // range up to `key`.
+            _ => {
                 use std::ops::Bound;
-                self.storage.with_btree_read(|map| {
-                    map.range((Bound::Unbounded, Bound::Excluded(OrderedKey(key.clone()))))
-                        .next_back()
-                        .map(|(k, _)| k.0.clone())
+                self.storage.with_all_btree_read(|view| {
+                    view.maps()
+                        .iter()
+                        .filter_map(|m| {
+                            m.range((Bound::Unbounded, Bound::Excluded(OrderedKey(key.clone()))))
+                                .next_back()
+                                .map(|(k, _)| k)
+                        })
+                        .max()
+                        .map(|k| k.0.clone())
                 })
             }
         }
@@ -1470,7 +1795,15 @@ impl Table {
                     shard.write().unwrap().clear();
                 }
             }
+            // ordered_set (BTree + ShardedBTree): clear every map under its own
+            // write lock. No ordering need (the whole table empties atomically
+            // w.r.t. each shard's lock).
             TableBackend::BTree(l) => l.write().unwrap().clear(),
+            TableBackend::ShardedBTree(s) => {
+                for shard in s.shards.iter() {
+                    shard.write().unwrap().clear();
+                }
+            }
         }
     }
 
@@ -1519,11 +1852,26 @@ impl Table {
                     }
                 }
             }
-            TableBackend::BTree(l) => {
-                let map = l.read().unwrap();
-                for o in map.values().flatten() {
-                    out.push(o.copy_into(&mut arena));
-                }
+            // ordered_set (BTree + ShardedBTree): return objects in ascending
+            // key order. For ShardedBTree the shards' BTreeMaps are each
+            // key-sorted but the shards are hash-partitioned, so concatenate +
+            // sort by OrderedKey for the global order (see `range_objects`).
+            // The copy-out runs INSIDE `with_all_btree_read` so the borrows into
+            // the maps do not outlive the read guards.
+            _ => {
+                let ordered: Vec<Term> = self.storage.with_all_btree_read(|view| {
+                    let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
+                        view.maps().iter().flat_map(|m| m.iter()).collect();
+                    entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+                    let mut acc = Vec::new();
+                    for (_, v) in entries {
+                        for o in v {
+                            acc.push(o.copy_into(&mut arena));
+                        }
+                    }
+                    acc
+                });
+                out.extend(ordered);
             }
         }
         out
@@ -1566,8 +1914,8 @@ impl Table {
                     }
                 });
             } else {
-                self.storage.with_btree_write(|map| {
-                    let ok = OrderedKey(key);
+                self.storage.with_keyed_btree_write(&key, |map| {
+                    let ok = OrderedKey(key.clone());
                     if let Some(entries) = map.get_mut(&ok) {
                         retain_matching_delete(entries, ms, env, &mut deleted);
                         if entries.is_empty() {
@@ -1578,9 +1926,9 @@ impl Table {
             }
             return deleted;
         }
-        // Full scan. For ShardedHash this walks every shard under its own write
-        // lock; a concurrent reader of an unvisited shard is excluded once its
-        // shard's lock is taken.
+        // Full scan. For ShardedHash / ShardedBTree this walks every shard under
+        // its own write lock; a concurrent reader of an unvisited shard is
+        // excluded once its shard's lock is taken.
         if self.storage.is_hash() {
             self.storage.for_each_hash_write(|map| {
                 map.retain(|_k, entries| {
@@ -1589,7 +1937,7 @@ impl Table {
                 });
             });
         } else {
-            self.storage.with_btree_write(|map| {
+            self.storage.for_each_btree_write(|map| {
                 map.retain(|_k, entries| {
                     retain_matching_delete(entries, ms, env, &mut deleted);
                     !entries.is_empty()
@@ -1684,8 +2032,8 @@ impl Table {
                     }
                 });
             } else {
-                self.storage.with_btree_write(|map| {
-                    if let Some(entries) = map.get_mut(&OrderedKey(key))
+                self.storage.with_keyed_btree_write(&key, |map| {
+                    if let Some(entries) = map.get_mut(&OrderedKey(key.clone()))
                         && let Err(e) = replace_entries(entries, ms, env, keypos, &mut replaced)
                     {
                         err = Some(e);
@@ -1708,7 +2056,7 @@ impl Table {
                 }
             });
         } else {
-            self.storage.with_btree_write(|map| {
+            self.storage.for_each_btree_write(|map| {
                 if err.is_some() {
                     return;
                 }
@@ -1781,7 +2129,7 @@ impl Table {
             self.storage
                 .with_keyed_hash_write(key, |map| apply_update_element(map.get_mut(key), updates))
         } else {
-            self.storage.with_btree_write(|map| {
+            self.storage.with_keyed_btree_write(key, |map| {
                 apply_update_element(map.get_mut(&OrderedKey(key.clone())), updates)
             })
         }
@@ -1835,7 +2183,7 @@ impl Table {
                 apply_update_counter(map.get_mut(key), ops, keypos)
             })
         } else {
-            self.storage.with_btree_write(|map| {
+            self.storage.with_keyed_btree_write(key, |map| {
                 apply_update_counter(map.get_mut(&OrderedKey(key.clone())), ops, keypos)
             })
         }
@@ -1899,9 +2247,18 @@ impl Table {
                     .map(|sh| sh.read().unwrap().len() as u64)
                     .sum(),
                 TableBackend::BTree(l) => l.read().unwrap().len() as u64,
+                // ordered_set + read_concurrency: sum of per-shard `len()`s,
+                // O(shard count = 16), independent of table size.
+                TableBackend::ShardedBTree(s) => s
+                    .shards
+                    .iter()
+                    .map(|sh| sh.read().unwrap().len() as u64)
+                    .sum(),
             };
         }
-        // bag / duplicate_bag: sum the per-key object vec lengths.
+        // bag / duplicate_bag: sum the per-key object vec lengths. (ShardedBTree
+        // is ordered_set-only, so its arm is unreachable here but kept for
+        // exhaustiveness.)
         match &self.storage {
             TableBackend::Hash(l) => l.read().unwrap().values().map(|v| v.len() as u64).sum(),
             TableBackend::ShardedHash(s) => {
@@ -1917,6 +2274,18 @@ impl Table {
                 total
             }
             TableBackend::BTree(l) => l.read().unwrap().values().map(|v| v.len() as u64).sum(),
+            TableBackend::ShardedBTree(s) => {
+                let mut total: u64 = 0;
+                for sh in s.shards.iter() {
+                    total += sh
+                        .read()
+                        .unwrap()
+                        .values()
+                        .map(|v| v.len() as u64)
+                        .sum::<u64>();
+                }
+                total
+            }
         }
     }
 
@@ -2008,6 +2377,30 @@ impl Table {
                 // ordered_set: slot I is the I-th object in ascending key order.
                 // BTreeMap::values() iterates in key order.
                 map.values().nth(slot_idx as usize).cloned()
+            }
+            TableBackend::ShardedBTree(s) => {
+                // Lock every shard up front so the bound check and the nth pick
+                // see ONE snapshot (a per-shard walk would be torn by a
+                // concurrent insert); rare full-table op, fine to lock all.
+                let guards: Vec<_> = s.shards.iter().map(|sh| sh.read().unwrap()).collect();
+                let key_count: u64 = guards.iter().map(|g| g.len() as u64).sum();
+                if slot_idx > key_count {
+                    return Err(crate::error::EtsError::BadArg);
+                }
+                if slot_idx == key_count {
+                    return Ok(None); // '$end_of_table'
+                }
+                // ordered_set: slot I is the I-th object in ascending GLOBAL
+                // key order. Collect every shard's entries, sort by OrderedKey
+                // (shards are hash-partitioned, so concatenation is not yet
+                // global-ordered), then pick the I-th.
+                let mut entries: Vec<(&OrderedKey, &Vec<Stored>)> =
+                    guards.iter().flat_map(|g| g.iter()).collect();
+                entries.sort_by(|(a, _), (b, _)| (*a).cmp(*b));
+                entries
+                    .into_iter()
+                    .nth(slot_idx as usize)
+                    .map(|(_, v)| v.clone())
             }
         };
         Ok(Some(

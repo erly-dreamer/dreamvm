@@ -9,18 +9,19 @@
 //
 // OTP's `{read_concurrency, true}` is a creation-only hint that a table is
 // read-heavy from many schedulers; OTP then ensures reads do not block each
-// other (a read-preferring structure for the hash backend). DREAM accepted the
-// flag historically but stored it inert (one `RwLock` per table backend). The
-// deferral reason -- no concurrent schedulers -- is gone (ADR 0014 landed,
-// steal-on default). This rig characterizes the read-scaling curve so the
-// lever is justified or retired on evidence.
+// other (a read-preferring structure for the hash backend, and an equivalent
+// for the ordered_set tree backend). DREAM's wave-1 pass sharded the hash
+// backend (set/bag/duplicate_bag); this rig was extended to `ordered_set` to
+// drive the wave-2 read-friendly ordered backend (keyed lookup is the primary
+// signal, range query is the mnesia-shape secondary signal).
 //
 // # What is measured
 //
-// A `set` table is prefilled, then N worker threads each perform a fixed
-// PER_THREAD_OPS batch of keyed lookups in parallel. The reported time is the
-// wall-clock for one parallel batch (barrier-released start, barrier-joined
-// end). With PER_THREAD_OPS fixed, the curve is read directly:
+// A table is prefilled, then N worker threads each perform a fixed
+// PER_THREAD_OPS batch of reads (keyed lookup OR a bounded range `select`) in
+// parallel. The reported time is the wall-clock for one parallel batch
+// (barrier-released start, barrier-joined end). With PER_THREAD_OPS fixed, the
+// curve is read directly:
 //   - FLAT wall as N rises  -> reads scale (no cross-reader contention);
 //   - RISING wall as N rises -> reads serialize (contention on a shared lock).
 //
@@ -31,16 +32,16 @@
 // thread-spawn per worker inside the timed region, dwarfing the per-thread ETS
 // work at high reader counts and making the bench measure `clone` of a thread
 // handle, not ETS. The barrier pool keeps the timed region to two barrier
-// waits + the parallel lookup bodies.
+// waits + the parallel read bodies.
 //
 // # Cases
 //
-//   set/{1,2,4,8,16,32}r_rwc   -- table created with `read_concurrency` (the
-//                                 sharded hash backend; the flag's effect).
-//   set/{1,2,4,8,16,32}r_plain -- table with the flag OFF (single-lock hash).
-//                                 Today this is the structural contrast; the
-//                                 gap between the two curves is the headroom
-//                                 the flag unlocks.
+//   set/{1,2,4,8,16,32}r_rwc     -- hash sharded backend (wave-1 reference).
+//   set/{1,2,4,8,16,32}r_plain    -- single-lock hash backend (the contrast).
+//   oset/{1,2,4,8,16,32}r_rwc     -- ordered read-friendly backend (wave-2).
+//   oset/{1,2,4,8,16,32}r_plain   -- single-lock BTree (current ordered_set).
+//   oset_range/{1,2,4,8,16,32}r_rwc   -- bounded-range `select` on wave-2.
+//   oset_range/{1,2,4,8,16,32}r_plain -- bounded-range `select` on single-lock.
 //
 // HOW TO READ IT: run `cargo bench -p dreamvm-ets --bench ets_read_concurrency`.
 // A flat `rwc` curve vs a rising `plain` curve is the observable effect of the
@@ -57,19 +58,29 @@ use std::sync::{Arc, Barrier};
 use std::thread::{self, JoinHandle};
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use dreamvm_ets::{EtsRegistry, TableOptions, TableType};
+use dreamvm_ets::{EtsRegistry, TableOptions, TableType, vec_to_list};
 use dreamvm_term::Term;
 use erly_symbols::{Atom, Pid as ErlPid};
 
-/// Lookups EACH worker performs per timed iteration. Fixed across reader
-/// counts so each thread does the same amount of work; the wall-clock then
-/// directly reflects contention (flat = parallel, rising = serialized).
-const PER_THREAD_OPS: usize = 4_000;
+/// Lookups EACH worker performs per timed iteration (keyed shape). Fixed across
+/// reader counts so each thread does the same amount of work; the wall-clock
+/// then directly reflects contention (flat = parallel, rising = serialized).
+const PER_THREAD_OPS_KEYED: usize = 4_000;
+
+/// Range `select`s EACH worker performs per timed iteration (range shape).
+/// Smaller than the keyed count: each range op scans a ~100-object window, so
+/// the per-op cost is ~100x a keyed lookup; 200 keeps the batch meaningful
+/// without inflating absolute wall past the keyed cases.
+const PER_THREAD_OPS_RANGE: usize = 200;
 
 /// Rows prefilled into the table. Large enough that lookups touch distinct
 /// cache lines (the lock counter is the only shared word), small enough to
 /// stay in cache.
 const PREFILL: i64 = 4_000;
+
+/// Inclusive `[lo, hi]` key window each range-select covers (`mnesia`-shape).
+const RANGE_LO: i64 = 1_000;
+const RANGE_HI: i64 = 1_099;
 
 fn owner_pid() -> ErlPid {
     let node = "nonode@nohost".parse::<Atom>().expect("valid node atom");
@@ -80,13 +91,32 @@ fn table_name(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("valid ascii atom"))
 }
 
-/// Build a registry with one prefilled `set` table.
-fn registry_with_table(name: &str, read_conc: bool) -> Arc<EtsRegistry> {
+fn atom(s: &str) -> Term {
+    Term::atom(Atom::from_utf8(s.as_bytes()).expect("valid ascii atom"))
+}
+
+/// Build the match-spec term for a bounded-key range select:
+///   `[{{'$1','_'},[{'>=','$1',LO},{'=<','$1',HI}],['$_']}]`
+/// which `MatchSpec::key_range` lifts to `range_objects` on `ordered_set`.
+fn range_spec(lo: i64, hi: i64) -> Term {
+    let head = Term::tuple(vec![atom("$1"), atom("_")]);
+    let g_ge = Term::tuple(vec![atom(">="), atom("$1"), Term::int(lo)]);
+    let g_le = Term::tuple(vec![atom("=<"), atom("$1"), Term::int(hi)]);
+    let clause = Term::tuple(vec![
+        head,
+        vec_to_list(vec![g_ge, g_le]),
+        vec_to_list(vec![atom("$_")]),
+    ]);
+    vec_to_list(vec![clause])
+}
+
+/// Build a registry with one prefilled table of the given type + read_conc flag.
+fn registry_with_table(name: &str, ttype: TableType, read_conc: bool) -> Arc<EtsRegistry> {
     let mut reg = EtsRegistry::new();
     reg.new_table(
         table_name(name),
         TableOptions {
-            table_type: TableType::Set,
+            table_type: ttype,
             named_table: true,
             read_concurrency: read_conc,
             ..TableOptions::default()
@@ -103,13 +133,22 @@ fn registry_with_table(name: &str, read_conc: bool) -> Arc<EtsRegistry> {
     Arc::new(reg)
 }
 
-/// One worker body: `ops` keyed lookups cycling through the prefilled key
-/// range (every lookup hits a present key).
+/// One worker body for the KEYED shape: `ops` keyed lookups cycling through the
+/// prefilled key range (every lookup hits a present key).
 fn lookup_body(reg: &EtsRegistry, name: &str, owner: &ErlPid, ops: usize) {
     let tid = table_name(name);
     for i in 0..ops {
         let key = Term::int(i as i64 % PREFILL);
         let _ = black_box(reg.lookup(&tid, owner, key).expect("lookup"));
+    }
+}
+
+/// One worker body for the RANGE shape: `ops` bounded range selects, each
+/// covering the fixed `[RANGE_LO, RANGE_HI]` window.
+fn range_body(reg: &EtsRegistry, name: &str, owner: &ErlPid, ops: usize, spec: &Term) {
+    let tid = table_name(name);
+    for _ in 0..ops {
+        let _ = black_box(reg.select(&tid, owner, spec).expect("range select"));
     }
 }
 
@@ -172,44 +211,119 @@ impl Drop for WorkerPool {
     }
 }
 
+/// The read shape a combo drives.
+#[derive(Clone, Copy)]
+enum Shape {
+    /// `ets:lookup/2` cycling through present keys.
+    Keyed,
+    /// `ets:select/2` with a bounded key-range match spec (the mnesia win).
+    Range,
+}
+
+/// Run one (table_type, read_conc, shape) combo across `reader_counts`.
+fn bench_combo<M: criterion::measurement::Measurement>(
+    group: &mut criterion::BenchmarkGroup<'_, M>,
+    ttype: TableType,
+    read_conc: bool,
+    shape: Shape,
+    owner: &ErlPid,
+    reader_counts: &[usize],
+) {
+    let table_tag = match (ttype, &shape) {
+        (TableType::Set, Shape::Keyed) => "set",
+        (TableType::OrderedSet, Shape::Keyed) => "oset",
+        (TableType::OrderedSet, Shape::Range) => "oset_range",
+        _ => unreachable!("bench combo not configured for this type/shape"),
+    };
+    let suffix = if read_conc { "rwc" } else { "plain" };
+    let reg = registry_with_table(&format!("{table_tag}_{suffix}"), ttype, read_conc);
+    let (ops, spec) = match shape {
+        Shape::Keyed => (PER_THREAD_OPS_KEYED, None),
+        Shape::Range => (PER_THREAD_OPS_RANGE, Some(range_spec(RANGE_LO, RANGE_HI))),
+    };
+    for &threads in reader_counts {
+        let label = format!("{table_tag}/{threads}r_{suffix}");
+        let body: Arc<dyn Fn() + Send + Sync> = {
+            let reg = reg.clone();
+            let owner = owner.clone();
+            let spec = spec.clone();
+            Arc::new(move || match shape {
+                Shape::Keyed => lookup_body(&reg, &format!("{table_tag}_{suffix}"), &owner, ops),
+                Shape::Range => range_body(
+                    &reg,
+                    &format!("{table_tag}_{suffix}"),
+                    &owner,
+                    ops,
+                    spec.as_ref().expect("range spec built above"),
+                ),
+            })
+        };
+        let pool = WorkerPool::new(threads, body);
+        group.bench_with_input(BenchmarkId::from_parameter(&label), &threads, |b, _| {
+            b.iter(|| pool.run_iter());
+        });
+    }
+}
+
 fn bench_read_scale(c: &mut Criterion) {
     let owner = owner_pid();
     let reader_counts: &[usize] = &[1, 2, 4, 8, 16, 32];
     let mut group = c.benchmark_group("ets_rwc_read_scale");
 
-    // read_concurrency ON -- the table the flag is meant to help.
-    {
-        let reg = registry_with_table("rwc_set", true);
-        for &threads in reader_counts {
-            let label = format!("set/{threads}r_rwc");
-            let body: Arc<dyn Fn() + Send + Sync> = {
-                let reg = reg.clone();
-                let owner = owner.clone();
-                Arc::new(move || lookup_body(&reg, "rwc_set", &owner, PER_THREAD_OPS))
-            };
-            let pool = WorkerPool::new(threads, body);
-            group.bench_with_input(BenchmarkId::from_parameter(&label), &threads, |b, _| {
-                b.iter(|| pool.run_iter());
-            });
-        }
-    }
+    // Wave-1 reference: set keyed lookup, rwc (sharded hash) vs plain (single lock).
+    bench_combo(
+        &mut group,
+        TableType::Set,
+        true,
+        Shape::Keyed,
+        &owner,
+        reader_counts,
+    );
+    bench_combo(
+        &mut group,
+        TableType::Set,
+        false,
+        Shape::Keyed,
+        &owner,
+        reader_counts,
+    );
 
-    // read_concurrency OFF -- the structural contrast.
-    {
-        let reg = registry_with_table("plain_set", false);
-        for &threads in reader_counts {
-            let label = format!("set/{threads}r_plain");
-            let body: Arc<dyn Fn() + Send + Sync> = {
-                let reg = reg.clone();
-                let owner = owner.clone();
-                Arc::new(move || lookup_body(&reg, "plain_set", &owner, PER_THREAD_OPS))
-            };
-            let pool = WorkerPool::new(threads, body);
-            group.bench_with_input(BenchmarkId::from_parameter(&label), &threads, |b, _| {
-                b.iter(|| pool.run_iter());
-            });
-        }
-    }
+    // Wave-2: ordered_set keyed lookup, rwc (read-friendly ordered backend) vs
+    // plain (single-lock BTree).
+    bench_combo(
+        &mut group,
+        TableType::OrderedSet,
+        true,
+        Shape::Keyed,
+        &owner,
+        reader_counts,
+    );
+    bench_combo(
+        &mut group,
+        TableType::OrderedSet,
+        false,
+        Shape::Keyed,
+        &owner,
+        reader_counts,
+    );
+
+    // Wave-2: ordered_set bounded range select (mnesia-shape), rwc vs plain.
+    bench_combo(
+        &mut group,
+        TableType::OrderedSet,
+        true,
+        Shape::Range,
+        &owner,
+        reader_counts,
+    );
+    bench_combo(
+        &mut group,
+        TableType::OrderedSet,
+        false,
+        Shape::Range,
+        &owner,
+        reader_counts,
+    );
 
     group.finish();
 }
