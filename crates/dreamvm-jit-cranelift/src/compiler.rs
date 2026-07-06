@@ -301,6 +301,19 @@ pub fn ext_caller_lowerings() -> u64 {
     EXT_CALLER_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Monotonic counter of recursion-SCC batch compiles (self-recursion, mutual
+/// non-tail recursion, and tail-call cycles). Incremented once per
+/// [`compile_scc`] call; read by activation tests to prove a bench workload
+/// really did take the native recursion path (not a silent deopt). Diagnostic
+/// only, `Relaxed`.
+static RECURSIVE_SCC_LOWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Read [`RECURSIVE_SCC_LOWERINGS`]: how many recursion-SCC batch compiles
+/// (self / mutual / tail-cycle) this process has performed.
+pub fn recursive_scc_lowerings() -> u64 {
+    RECURSIVE_SCC_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Cache mapping `{module, function, arity}` to compiled or interpreter entries.
 pub struct JitCache {
     /// Functions successfully JIT-compiled.
@@ -1507,6 +1520,8 @@ fn compile_scc(
     members: &[SccMember],
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
+    // Diagnostic: count one batch compile per SCC (self / mutual / tail-cycle).
+    RECURSIVE_SCC_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // 1. Declare every member's `FuncId` first (so a cross-member call has a
     //    target to reference) and build the shared member map used by every
     //    member's recursion codegen: entry label -> (FuncId, arity).
@@ -3166,6 +3181,62 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                // RECURSION MODE member tail-call (Shape-1 / SCC tail cycle).
+                // Admission guarantees a `CallOnly` in a recursion member
+                // targets a fellow SCC member (the tail-cycle increment: mutual
+                // / cyclic TAIL recursion, e.g. `p` tail-calls `q`, `q`
+                // tail-calls `p`). The body's per-block charge already billed
+                // this activation's taken path -- this `CallOnly` included
+                // (`StandardCost::cost(CallOnly) == 1`) -- so here we merely
+                // CHECK the budget: spent -> UNWIND at this tail-call ip
+                // (`resume_ip = callonly_ip`, `len = 0`: a tail call has an
+                // empty live Y frame, so the spill is frame-less); the
+                // interpreter re-executes the `call_only`, re-entering the JIT
+                // with a fresh burst or yielding. Otherwise native-tail-call the
+                // member over the shared frame and RETURN its status directly:
+                // a tail call has no continuation, so OK (X0 holds the tail
+                // result, which IS this function's result) and a non-OK UNWIND
+                // both propagate straight up. The caller has no Y frame
+                // (`y_open == 0`, admission-fenced) and no continuation to
+                // record, so a callee unwind is FORWARDED without spilling --
+                // only the innermost budget-spent site produces a spill record.
+                // The burst clamp (`recursive` -> `min(fcalls, BURST)`) bounds
+                // the native machine-stack depth: each native tail call charges
+                // >= 1, so depth <= burst.
+                if let Some(rec) = rec.as_ref() {
+                    let (member_fid, member_arity) = *rec
+                        .members
+                        .get(&label.0)
+                        .expect("recursion admission admits only SCC-member CallOnly");
+                    debug_assert!(
+                        *arity == member_arity,
+                        "a member tail call's arity must match the member's arity"
+                    );
+                    let fc = builder
+                        .ins()
+                        .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                    let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
+                    // Budget-spent unwind: spill length 0 (y_open == 0 at a tail
+                    // call); resume at the callonly ip so the interp re-executes
+                    // the tail call.
+                    let spent_blk = builder.create_block();
+                    let spent_ip = (rec.base_ip + idx) as i64;
+                    unwind_blocks.push((spent_blk, spent_ip, 0));
+                    let do_call = builder.create_block();
+                    builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
+                    builder.seal_block(do_call);
+                    builder.switch_to_block(do_call);
+                    // Native tail call to the member over the shared frame; the
+                    // callee has written the tail result to X0 on OK, or returns
+                    // UNWIND on a propagated unwind. Either way, return the
+                    // status directly (no continuation, no own-frame spill).
+                    let fref = jit_module.declare_func_in_func(member_fid, builder.func);
+                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                    let status = builder.inst_results(call)[0];
+                    builder.ins().return_(&[status]);
+                    block_terminated = true;
+                    continue;
+                }
                 if let Some(&callee_fid) = native_map.get(&label.0) {
                     let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                     let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
@@ -3834,18 +3905,35 @@ struct SccMember {
 /// interpreted.
 const RECURSION_SCC_MAX: usize = 8;
 
-/// Recursion-mode admission, unified across increment 1 (self-recursion) and
-/// increment 2 (mutual recursion). If the head participates in a closed local
-/// recursion SCC -- a set `S` of same-module functions reachable from the head
-/// over NON-tail `Call` edges, closed under those edges, `|S| <= RECURSION_SCC_MAX`,
-/// with the head ON a cycle -- return the ordered members (head first), each
-/// admitted (`recursion_admit`) and Y-depth-analysed. Otherwise `None` (the
-/// caller runs the non-recursion inline/native/leaf path). A depth-1 self-`Call`
-/// is the `|S|=1` case -- ONE code path, no self-only special-casing.
+/// Recursion-mode admission, unified across increment 1 (self-recursion),
+/// increment 2 (mutual recursion), and tail-call cycles (mutual/cyclic TAIL
+/// recursion). If the head participates in a closed local recursion SCC -- a
+/// set `S` of same-module functions reachable from the head over NON-tail `Call`
+/// and/or TAIL `CallOnly` edges, closed under those edges, `|S| <=
+/// RECURSION_SCC_MAX`, with the head ON an admitted cycle -- return the ordered
+/// members (head first), each admitted (`recursion_admit`) and Y-depth-analysed.
+/// Otherwise `None` (the caller runs the non-recursion inline/native/leaf path).
+/// A depth-1 self-`Call` is the `|S|=1` case -- ONE code path, no self-only
+/// special-casing.
 ///
 /// Requiring the head to be on a cycle is what keeps a plain acyclic helper call
 /// (`h -> g`, `g` a leaf) OUT of recursion mode: that is better served by the
 /// inline/native path, which need not pay the burst/unwind machinery.
+///
+/// CYCLE ADMISSION (the tail-call-cycle increment). Two cycle shapes admit:
+///   * a NON-TAIL cycle: any `Call` edge back to the head (a self-`Call` is the
+///     length-1 case; a partner `Call` is mutual non-tail recursion), or
+///   * a MULTI-FUNCTION TAIL cycle: a `CallOnly` edge back to the head from a
+///     DIFFERENT member (e.g. `p` tail-calls `q`, `q` tail-calls `p`).
+///
+/// A pure SELF-tail loop (the head tail-calling ITSELF, `|S|==1`) is NOT
+/// admitted here: it is the S3b native reduction-yielding loop (lowered as a
+/// tight backedge in `compile_one`), not the burst/unwind recursion path. The
+/// self-tail edge sets neither flag below, so a head whose only cycle is a
+/// self-`CallOnly` falls through to `compile_one`'s S3b handling. A self-`Call`
+/// (non-tail) DOES admit (increment 1); a head mixing a self-`Call` with a
+/// self-`CallOnly` admits via the `Call` edge and the `CallOnly` lowers as a
+/// recursion-mode member tail call (correct, just not the tightest loop).
 fn recursion_scc(
     module: &DreamModule,
     head: &FunctionIr,
@@ -3854,46 +3942,64 @@ fn recursion_scc(
     let label_map: HashMap<u32, &FunctionIr> =
         module.functions.iter().map(|f| (f.entry.0, f)).collect();
 
-    // BFS the local call graph over NON-tail `Call` edges from the head. `order`
-    // is discovery order (head first); `in_set` dedups by entry label. A `Call`
-    // target that does not resolve to a local function, or whose arity disagrees
-    // with the resolved function, is malformed for a clean SCC -> bail (the
-    // non-recursion path handles it). `head_on_cycle` becomes true when any
-    // member calls the head (a self-`Call` is the length-1 cycle).
+    // BFS the local call graph over NON-tail `Call` AND tail `CallOnly` edges
+    // from the head. `order` is discovery order (head first); `in_set` dedups by
+    // entry label. A `Call`/`CallOnly` target that does not resolve to a local
+    // function, or whose arity disagrees with the resolved function, is malformed
+    // for a clean SCC -> bail (the non-recursion path handles it).
+    // `head_on_cycle_call` is set by any `Call` edge back to the head (self or
+    // mutual non-tail recursion). `head_on_tail_cycle_multi` is set by a
+    // `CallOnly` edge back to the head from a DIFFERENT member (a multi-function
+    // tail cycle); a self-tail edge sets NEITHER (S3b owns it).
     let mut in_set: HashSet<u32> = HashSet::new();
     in_set.insert(head.entry.0);
     let mut order: Vec<&FunctionIr> = vec![head];
     let mut queue: std::collections::VecDeque<&FunctionIr> = std::collections::VecDeque::new();
     queue.push_back(head);
-    let mut head_on_cycle = false;
+    let mut head_on_cycle_call = false;
+    let mut head_on_tail_cycle_multi = false;
 
     while let Some(f) = queue.pop_front() {
         let (s, e) = function_instruction_range(module, f);
         for instr in &module.instructions[s..e] {
-            if let Instruction::Call { label, arity } = instr {
-                let callee = label_map.get(&label.0)?;
-                if callee.arity != *arity {
+            let (label, arity, is_tail) = match instr {
+                Instruction::Call { label, arity } => (label, arity, false),
+                Instruction::CallOnly { label, arity } => (label, arity, true),
+                _ => continue,
+            };
+            let callee = label_map.get(&label.0)?;
+            if callee.arity != *arity {
+                return None;
+            }
+            if label.0 == head.entry.0 {
+                if is_tail {
+                    // A self-tail edge (head -> head via CallOnly) is S3b's
+                    // territory; only a DIFFERENT member's tail edge to the head
+                    // opens an admitted multi-function tail cycle.
+                    if f.entry.0 != head.entry.0 {
+                        head_on_tail_cycle_multi = true;
+                    }
+                } else {
+                    head_on_cycle_call = true;
+                }
+            }
+            if in_set.insert(label.0) {
+                if in_set.len() > RECURSION_SCC_MAX {
                     return None;
                 }
-                if label.0 == head.entry.0 {
-                    head_on_cycle = true;
-                }
-                if in_set.insert(label.0) {
-                    if in_set.len() > RECURSION_SCC_MAX {
-                        return None;
-                    }
-                    order.push(callee);
-                    queue.push_back(callee);
-                }
+                order.push(callee);
+                queue.push_back(callee);
             }
         }
     }
 
-    if !head_on_cycle {
+    if !(head_on_cycle_call || head_on_tail_cycle_multi) {
         return None;
     }
 
     // The member `(entry-label, arity)` set, for per-member call-target checks.
+    // Both `Call` and `CallOnly` targets are members; `recursion_admit` admits a
+    // member `CallOnly` (tail call) as well as a member `Call` (non-tail).
     let members: HashSet<(u32, u32)> = order.iter().map(|f| (f.entry.0, f.arity)).collect();
 
     // Admit every member (Tier set + verified Y-depth). Any rejection fails the
@@ -3989,11 +4095,14 @@ fn recursion_terminates_block(instr: &Instruction) -> bool {
 /// at every unwind site. `members` is the `(entry-label, arity)` set of the whole
 /// SCC (a self-recursion is the singleton case). Rejects (falling the whole SCC
 /// back to the interpreter, which is always sound) if: a `Call` targets a
-/// non-member; a `CallOnly` appears (recursion mode is pure NON-tail recursion --
-/// a member mixing tail and non-tail calls stays interpreted); a `Trim` appears
-/// (its Y-depth effect is not modelled by the JIT's no-op lowering); any op
-/// outside the Tier-1/Tier-2 support set appears; or the Y-depth cannot be
-/// statically verified consistent at a control-flow join.
+/// non-member; a `CallOnly` targets a non-member, or has a non-empty live Y frame
+/// at the call (a defensive fence -- valid BEAM tail calls always clean their
+/// frame); a `Trim` appears (its Y-depth effect is not modelled by the JIT's
+/// no-op lowering); any op outside the Tier-1/Tier-2 support set appears; or the
+/// Y-depth cannot be statically verified consistent at a control-flow join. A
+/// `CallOnly` to a fellow member IS admitted (the tail-call-cycle increment): it
+/// lowers as a budget-checked native tail call that unwinds on budget exhaustion
+/// (spill length 0 at the call site -- the Y frame is empty there).
 fn recursion_admit(
     instrs: &[Instruction],
     members: &HashSet<(u32, u32)>,
@@ -4034,7 +4143,25 @@ fn recursion_admit(
                     return Err("recursion-nonmember-call");
                 }
             }
-            Instruction::CallOnly { .. } => return Err("recursion-call-only"),
+            Instruction::CallOnly { label, arity } => {
+                // A tail call to a fellow SCC member lowers as a recursion-mode
+                // native tail call (budget-checked, unwind-propagating). A tail
+                // call to a NON-member rejects the whole SCC.
+                if !members.contains(&(label.0, *arity)) {
+                    return Err("recursion-call-only-nonmember");
+                }
+                // Defensive fence mirroring the S3b self-tail invariant: a
+                // `CallOnly` in valid BEAM always has an empty live Y frame
+                // (`call_only` has no frame, or `call_last N L D` lowers to
+                // `Deallocate(N) + CallOnly`, driving `y_open` to 0 first). The
+                // spill length at a tail-call unwind site is this instruction's
+                // `y_depth` (= `y_open`); a non-zero value would lose the frame
+                // on a mid-cycle yield, so reject defensively (the interpreter
+                // is always a correct executor).
+                if y_open != 0 {
+                    return Err("recursion-call-only-y-open");
+                }
+            }
             Instruction::Trim { .. } => return Err("recursion-trim"),
             Instruction::Allocate { stack_need, .. } => {
                 y_open += *stack_need as usize;

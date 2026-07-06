@@ -3923,12 +3923,16 @@ fn self_tail_loop_with_general_tail_call_stays_in_jit() {
 }
 
 /// Terminating MUTUAL tail recursion `p(N,Acc) -> q(N-1,Acc+1)` /
-/// `q(N,Acc) -> p(N-1,Acc+1)` (base case `_(0,Acc) -> Acc`). The tail cycle would
-/// native-recurse unbounded and never yield reductions, so the acyclicity guard
-/// REJECTS it: `p` stays interpreter-only (deopt), yet the result still matches
-/// the interpreter. This is the load-bearing "unsound case stays on deopt" pin.
+/// `q(N,Acc) -> p(N-1,Acc+1)` (base case `_(0,Acc) -> Acc`). This is the
+/// canonical 2-function tail-call CYCLE: `p` tail-calls `q`, `q` tail-calls
+/// `p`. It now COMPILES in recursion mode (the tail-cycle increment) as a
+/// batch-compiled SCC whose inter-member edges are `CallOnly`: each member tail
+/// call lowers to a budget-checked native tail call that unwinds to the
+/// interpreter when the reduction burst is spent. The native machine-stack
+/// depth is bounded by the burst clamp (each native tail call charges >= 1).
+/// `p` must compile (not interpreter-only) and match the interpreter.
 #[test]
-fn mutual_tail_recursion_stays_on_deopt_but_matches() {
+fn mutual_tail_recursion_compiles_and_matches_interpreter() {
     let atoms = AtomTable::default();
     let bif = BifTable::new();
     let body = |other: &dyn Fn() -> Label| {
@@ -3973,17 +3977,288 @@ fn mutual_tail_recursion_stays_on_deopt_but_matches() {
         vec![body(&|| entry(1)), body(&|| entry(0))]
     });
     // p(6, 0): 6 alternating steps, each +1 -> Acc = 6.
-    let r = assert_interp_only_and_matches(
+    let r = assert_jit_matches_interp(
         &module,
         fns[0].clone(),
         2,
         &[Term::int(6), Term::int(0)],
         &bif,
     );
+    assert_eq!(r, Term::int(6), "p(6,0) = 6 (mutual tail cycle)");
+    // A deeper run exercises the burst clamp + the unwind/reconstruct cadence.
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(50_000), Term::int(0)],
+        &bif,
+    );
     assert_eq!(
         r,
-        Term::int(6),
-        "p(6,0) = 6 (mutual tail loop, via interpreter)"
+        Term::int(50_000),
+        "p(50000,0) = 50000 (deep mutual tail cycle, many burst unwinds)"
+    );
+    // Entering via the OTHER member must also match (every member is a valid
+    // entry point: each gets its own cache entry).
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[1].clone(),
+        2,
+        &[Term::int(7), Term::int(0)],
+        &bif,
+    );
+    assert_eq!(r, Term::int(7), "q(7,0) = 7 (cycle entered via q)");
+}
+
+/// A 3-function tail-call CYCLE: `a` tail-calls `b`, `b` tail-calls `c`, `c`
+/// tail-calls `a` (base case `_(0,Acc) -> Acc`). Generalises the 2-function
+/// mutual case and proves the SCC admission + batch compile handle a cycle
+/// longer than a pair. Must compile (not interpreter-only) and match.
+#[test]
+fn three_function_tail_cycle_compiles_and_matches_interpreter() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let body = |next: &dyn Fn() -> Label| {
+        vec![
+            Instruction::IsEqExact {
+                fail: Label(100),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(0)),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 100 },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: minus(&bif),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: plus(&bif),
+                a: Operand::Register(Register::X(1)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(1),
+            },
+            Instruction::CallOnly {
+                label: next(),
+                arity: 2,
+            },
+        ]
+    };
+    let (module, fns) = build_multi_module(
+        &atoms,
+        "tc_cycle3",
+        &[("a", 2), ("b", 2), ("c", 2)],
+        |entry| vec![body(&|| entry(1)), body(&|| entry(2)), body(&|| entry(0))],
+    );
+    // a(9, 0): 9 steps around the 3-cycle, each +1 -> Acc = 9.
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(9), Term::int(0)],
+        &bif,
+    );
+    assert_eq!(r, Term::int(9), "a(9,0) = 9 (3-function tail cycle)");
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(30_000), Term::int(0)],
+        &bif,
+    );
+    assert_eq!(
+        r,
+        Term::int(30_000),
+        "a(30000,0) deep 3-cycle, many burst unwinds"
+    );
+}
+
+/// A HEAP term (a nested tuple/list) carried as the sole argument through a
+/// mutual tail-call cycle `p(T) -> q(T)`, `q(T) -> p(T)` (base case via a
+/// step counter in X0) must come back bit-identical: the native tail calls run
+/// over the SHARED X-register frame, so the heap root stays live across each
+/// native call boundary AND each mid-cycle burst-unwind (the term lives in the
+/// process X bank, which is the GC root, and the tail-call unwind spills no Y
+/// frame). Pins the GC-safety property for the tail-cycle path.
+#[test]
+fn heap_term_survives_tail_cycle() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    // p(N, T) / q(N, T): shuttle T back and forth N times, return T at 0.
+    let body = |other: &dyn Fn() -> Label| {
+        vec![
+            Instruction::IsEqExact {
+                fail: Label(100),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(0)),
+            },
+            // N == 0: return T (X1).
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            // else: N = N-1, tail-call other(N-1, T).
+            Instruction::Label { n: 100 },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: minus(&bif),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::CallOnly {
+                label: other(),
+                arity: 2,
+            },
+        ]
+    };
+    let (module, fns) = build_multi_module(&atoms, "tc_heap", &[("p", 2), ("q", 2)], |entry| {
+        vec![body(&|| entry(1)), body(&|| entry(0))]
+    });
+    let heap = Term::tuple(vec![
+        Term::atom_indexed(atoms.intern("held").expect("held")),
+        Term::cons(Term::int(1), Term::cons(Term::int(2), Term::nil())),
+    ]);
+    // A deep run forces many burst unwinds while the heap term is live in X1.
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(20_000), heap.clone()],
+        &bif,
+    );
+    assert_eq!(
+        r, heap,
+        "the heap term must survive the tail cycle (incl. burst unwinds) intact"
+    );
+}
+
+/// A tail-call cycle that reaches an UNSUPPORTED op stays on the deopt path
+/// (interpreter-only), yet still matches the interpreter. This is the successor
+/// to the old "mutual tail recursion stays on deopt" pin: now that a clean
+/// mutual tail cycle COMPILES, the negative pin moves to the shape the JIT
+/// still cannot lower -- a cycle member whose body makes a cross-module
+/// `call_ext` (recursion mode + cross-module call cannot coexist). The whole
+/// SCC rejects, both members stay interpreter-only, and the result matches.
+#[test]
+fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    // p(N,Acc) -> q(N-1, Acc+1); q(N,Acc) -> p(N-1, Acc+1), BUT q ALSO makes a
+    // cross-module call_ext (unsupported in recursion mode). The cross-module
+    // call rejects the whole SCC.
+    let p_body = |q_entry: &dyn Fn() -> Label| {
+        vec![
+            Instruction::IsEqExact {
+                fail: Label(100),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(0)),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 100 },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: minus(&bif),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: plus(&bif),
+                a: Operand::Register(Register::X(1)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(1),
+            },
+            Instruction::CallOnly {
+                label: q_entry(),
+                arity: 2,
+            },
+        ]
+    };
+    let (module, fns) = build_multi_module(&atoms, "tc_unsupp", &[("p", 2), ("q", 2)], |entry| {
+        // q's body: the recursive tail call back to p, PLUS a cross-module
+        // call_ext that makes the SCC non-admissible (recursion mode rejects
+        // CallExt outright). The call_ext targets a foreign module/func that
+        // need not exist -- admission rejects before any resolution.
+        let foreign = dreamvm_ir::ExtFunc {
+            module: atoms.intern("no_such_module").expect("module"),
+            function: atoms.intern("no_such_fn").expect("fn"),
+            arity: 0,
+        };
+        vec![
+            p_body(&|| entry(1)),
+            vec![
+                Instruction::IsEqExact {
+                    fail: Label(100),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(0)),
+                },
+                Instruction::Move {
+                    src: Operand::Register(Register::X(1)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+                Instruction::Label { n: 100 },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: minus(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(1)),
+                    dst: Register::X(0),
+                },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: plus(&bif),
+                    a: Operand::Register(Register::X(1)),
+                    b: Operand::Literal(Term::int(1)),
+                    dst: Register::X(1),
+                },
+                Instruction::CallExt {
+                    arity: 0,
+                    dest: foreign,
+                },
+                Instruction::CallOnly {
+                    label: entry(0),
+                    arity: 2,
+                },
+            ],
+        ]
+    });
+    // p stays interpreter-only (the SCC rejects because q has a CallExt). The
+    // run still matches the interpreter (q's call_ext would raise at runtime in
+    // BOTH engines, so use a base-case input that returns before reaching q's
+    // call_ext -- pinning the ADMISSION rejection, not a runtime raise).
+    let r = assert_interp_only_and_matches(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(0), Term::int(42)],
+        &bif,
+    );
+    assert_eq!(
+        r,
+        Term::int(42),
+        "p(0,42) = 42 (base case; the SCC is interpreter-only by admission)"
     );
 }
 
