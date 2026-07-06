@@ -4197,3 +4197,528 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
          (diff {red_diff}, interp_slots {interp_slots}, jit_slots {jit_slots})"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Cross-module CallExt / CallExtOnly native lowering (P1/P2)
+// ---------------------------------------------------------------------------
+//
+// The constructed-IR `call_function` harness has no `module_table`, so it CANNOT
+// drive a cross-module `CallExt` through the interpreter directly (the callee
+// module would not resolve). The cross-module native lowering's end-to-end
+// correctness is therefore pinned by `crates/dreamvm/tests/jit_callext_reload.rs`
+// (a real `.beam` hot-swap oracle). These tests pin the lowering's VALUE
+// correctness at the codegen level: the JIT cross-module caller is compiled with
+// an `ExtView` (the callee already compiled + `ext_callable`), run via
+// `execute_jit`, and its result is diffed against the INTERPRETER running an
+// EQUIVALENT same-module program (the callee's body reached by a local `Call`).
+// That is a genuine interp-vs-JIT differential: both programs are semantically
+// identical, one exercises the native cross-module call, the other the
+// interpreter's local call. A mis-lowered CallExt continuation, a wrong baked
+// `FuncId`, or a broken shared-frame arg marshal surfaces as an inequality.
+
+#[cfg(feature = "unsafe-jit")]
+mod callext_native {
+    use super::{AtomTable, BifTable, Label, Operand, Register, Term, offsets_by_scan};
+    use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction};
+    use dreamvm_jit_cranelift::{ExtView, JitCompiler, execute_jit};
+    use dreamvm_term::BifRef;
+    use std::sync::Arc;
+
+    /// The full 1024-slot X bank the codegen's fixed offsets require.
+    const X_REG_SLAB: usize = 1024;
+
+    /// Build a single-function leaf module `mname` exporting `fname/arity` whose
+    /// body (after the standard `FuncInfo` preamble) is `body`.
+    fn leaf_module(
+        table: &AtomTable,
+        mname: &str,
+        fname: &str,
+        arity: u32,
+        body: Vec<Instruction>,
+    ) -> (
+        DreamModule,
+        dreamvm_term::AtomIndex,
+        dreamvm_term::AtomIndex,
+    ) {
+        let m = table.intern(mname).expect("intern module");
+        let f = table.intern(fname).expect("intern func");
+        let mut instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: m.clone(),
+                function: f.clone(),
+                arity,
+            },
+            Instruction::Label { n: 2 },
+        ];
+        instrs.extend(body);
+        let mut offsets = offsets_by_scan(&instrs);
+        // FuncInfo body label (2) is always at index 2 here; offsets_by_scan
+        // already recorded every Label, so just assert presence.
+        assert!(offsets.contains_key(&Label(2)));
+        let _ = &mut offsets;
+        let module = DreamModule::with_defaults(
+            m.clone(),
+            vec![FunctionIr {
+                name: f.clone(),
+                arity,
+                entry: Label(2),
+            }],
+            instrs,
+            offsets,
+        );
+        (module, m, f)
+    }
+
+    fn plus(bif: &BifTable) -> BifRef {
+        bif.lookup("erlang", "+", 2).expect("erlang:+/2")
+    }
+
+    fn times(bif: &BifTable) -> BifRef {
+        bif.lookup("erlang", "*", 2).expect("erlang:*/2")
+    }
+
+    /// Run `func/arity(args)` through the interpreter (`call_function`) as the
+    /// differential oracle. The function must be reachable in a single module.
+    fn interp_oracle(
+        module: &DreamModule,
+        func: &dreamvm_term::AtomIndex,
+        args: &[Term],
+        bif: &BifTable,
+    ) -> Term {
+        dreamvm_interp::call_function(module, func.clone(), args, bif)
+            .expect("interpreter oracle must produce a result")
+    }
+
+    /// A NON-TAIL cross-module `CallExt` whose result feeds a local continuation:
+    /// the caller `a:hot(X) = b:inc(X) + 1000`. The native lowering must resume at
+    /// the post-CallExt continuation block with the callee's result in X0, then run
+    /// the local `+ 1000`. The oracle is the same-module equivalent
+    /// `o:hot(X) = o:local_inc(X) + 1000` run through the interpreter.
+    #[test]
+    fn callext_native_non_tail_call_matches_interp() {
+        let table = AtomTable::default();
+        let bif = Arc::new(BifTable::new());
+        let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+
+        // The leaf callee: b:inc(X) -> X + 1.
+        let (bmod, b_name, inc) = leaf_module(
+            &table,
+            "cxn_b",
+            "inc",
+            1,
+            vec![
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: plus(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(1)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+        );
+
+        // Compile the callee FIRST so its FuncId is a stable native target, and
+        // verify it classifies as ext_callable (a module-agnostic leaf).
+        let b_compiled = compiler
+            .compile_function(&bmod, inc.clone(), 1)
+            .expect("compile callee b:inc/1");
+        assert!(b_compiled.ext_callable, "b:inc/1 must be ext_callable");
+
+        let mut ext_view = ExtView::new();
+        ext_view.insert((b_name.clone(), inc.clone(), 1), (b_compiled.func_id, true));
+
+        // The cross-module caller: a:hot(X) -> b:inc(X) + 1000.
+        let (amod, _a_name, hot) = leaf_module(
+            &table,
+            "cxn_a",
+            "hot",
+            1,
+            vec![
+                Instruction::CallExt {
+                    arity: 1,
+                    dest: ExtFunc {
+                        module: b_name.clone(),
+                        function: inc.clone(),
+                        arity: 1,
+                    },
+                },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: plus(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(1000)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+        );
+        let a_compiled = compiler
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view)
+            .expect("compile caller a:hot/1 with the ext view");
+        assert!(
+            a_compiled.has_ext_calls,
+            "a:hot/1 must have native-lowered its CallExt (has_ext_calls) -- \
+             otherwise this is not exercising the cross-module native path"
+        );
+
+        // The interpreter oracle: o:hot(X) -> local_inc(X) + 1000, same-module.
+        let (omod, _o_name, o_hot) = leaf_module(
+            &table,
+            "cxn_o",
+            "hot",
+            1,
+            vec![
+                Instruction::Call {
+                    arity: 1,
+                    label: Label(4),
+                },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: plus(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(1000)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+                // local_inc/1: X0 = X0 + 1.
+                Instruction::Label { n: 3 },
+                Instruction::FuncInfo {
+                    module: table.intern("cxn_o").expect("intern module"),
+                    function: table.intern("local_inc").expect("intern local_inc"),
+                    arity: 1,
+                },
+                Instruction::Label { n: 4 },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: plus(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(1)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+        );
+
+        for &arg in &[41_i64, 0, -5, 7777] {
+            let arg = Term::int(arg);
+            // JIT: native cross-module CallExt -> b:inc, then + 1000.
+            let mut x = vec![Term::nil(); X_REG_SLAB];
+            x[0] = arg.clone();
+            let mut fcalls = 4000;
+            let out = execute_jit(
+                a_compiled.code_ptr,
+                hot.clone(),
+                1,
+                &amod,
+                &mut x,
+                &bif,
+                &mut fcalls,
+                true,
+            );
+            let jit = match out {
+                dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,
+                _ => panic!("JIT a:hot({arg:?}) native cross-module run did not return Ran(Ok)"),
+            };
+            let want = interp_oracle(&omod, &o_hot, std::slice::from_ref(&arg), &bif);
+            assert_eq!(
+                jit, want,
+                "JIT cross-module a:hot({arg:?}) must equal interpreter oracle"
+            );
+        }
+    }
+
+    /// A TAIL cross-module `CallExtOnly`: the caller `a:hot(X) = b:double(X)` --
+    /// the callee's result IS the caller's result (no continuation). The native
+    /// lowering emits an epoch-guarded native call followed by an unconditional
+    /// return of the callee status. Oracle: `o:hot(X) = o:local_double(X)`.
+    #[test]
+    fn callext_native_tail_call_matches_interp() {
+        let table = AtomTable::default();
+        let bif = Arc::new(BifTable::new());
+        let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+
+        let (bmod, b_name, double) = leaf_module(
+            &table,
+            "cxt_b",
+            "double",
+            1,
+            vec![
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: times(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(2)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+        );
+        let b_compiled = compiler
+            .compile_function(&bmod, double.clone(), 1)
+            .expect("compile callee b:double/1");
+        assert!(b_compiled.ext_callable);
+
+        let mut ext_view = ExtView::new();
+        ext_view.insert(
+            (b_name.clone(), double.clone(), 1),
+            (b_compiled.func_id, true),
+        );
+
+        let (amod, _a_name, hot) = leaf_module(
+            &table,
+            "cxt_a",
+            "hot",
+            1,
+            vec![Instruction::CallExtOnly {
+                arity: 1,
+                dest: ExtFunc {
+                    module: b_name.clone(),
+                    function: double.clone(),
+                    arity: 1,
+                },
+            }],
+        );
+        let a_compiled = compiler
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view)
+            .expect("compile caller a:hot/1 (tail CallExtOnly) with the ext view");
+        assert!(
+            a_compiled.has_ext_calls,
+            "a:hot/1 must have native-lowered its tail CallExtOnly"
+        );
+
+        let (omod, _o_name, o_hot) = leaf_module(
+            &table,
+            "cxt_o",
+            "hot",
+            1,
+            vec![
+                Instruction::CallOnly {
+                    arity: 1,
+                    label: Label(4),
+                },
+                Instruction::Label { n: 3 },
+                Instruction::FuncInfo {
+                    module: table.intern("cxt_o").expect("intern module"),
+                    function: table.intern("local_double").expect("intern local_double"),
+                    arity: 1,
+                },
+                Instruction::Label { n: 4 },
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 2,
+                    bif: times(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Literal(Term::int(2)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+        );
+
+        for &arg in &[21_i64, 0, -50, 333] {
+            let arg = Term::int(arg);
+            let mut x = vec![Term::nil(); X_REG_SLAB];
+            x[0] = arg.clone();
+            let mut fcalls = 4000;
+            let out = execute_jit(
+                a_compiled.code_ptr,
+                hot.clone(),
+                1,
+                &amod,
+                &mut x,
+                &bif,
+                &mut fcalls,
+                true,
+            );
+            let jit = match out {
+                dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,
+                _ => {
+                    panic!("JIT a:hot({arg:?}) native tail cross-module run did not return Ran(Ok)")
+                }
+            };
+            let want = interp_oracle(&omod, &o_hot, std::slice::from_ref(&arg), &bif);
+            assert_eq!(
+                jit, want,
+                "JIT cross-module tail a:hot({arg:?}) must equal interpreter oracle"
+            );
+        }
+    }
+
+    /// MULTIPLE cross-module `CallExt` sites in ONE acyclic head (the shape the
+    /// `jit_callext_native_a:hot/1` bench workload exercises): `a:hot(X)` makes
+    /// three chained cross-module calls to `b:add/2`, each result feeding the
+    /// next. All three sites must native-lower and the continuations between them
+    /// must thread the X0 result correctly. Oracle: the same-module equivalent.
+    #[test]
+    fn callext_native_multiple_sites_match_interp() {
+        let table = AtomTable::default();
+        let bif = Arc::new(BifTable::new());
+        let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+
+        let (bmod, b_name, add) = leaf_module(
+            &table,
+            "cxm_b",
+            "add",
+            2,
+            vec![
+                Instruction::GcBif2 {
+                    fail: Label(0),
+                    live: 3,
+                    bif: plus(&bif),
+                    a: Operand::Register(Register::X(0)),
+                    b: Operand::Register(Register::X(1)),
+                    dst: Register::X(0),
+                },
+                Instruction::Return,
+            ],
+        );
+        let b_compiled = compiler
+            .compile_function(&bmod, add.clone(), 2)
+            .expect("compile callee b:add/2");
+        assert!(b_compiled.ext_callable);
+
+        let mut ext_view = ExtView::new();
+        ext_view.insert((b_name.clone(), add.clone(), 2), (b_compiled.func_id, true));
+
+        let dest = || ExtFunc {
+            module: b_name.clone(),
+            function: add.clone(),
+            arity: 2,
+        };
+        let set_x1 = |n: i64| Instruction::Move {
+            src: Operand::Literal(Term::int(n)),
+            dst: Register::X(1),
+        };
+        let (amod, _a_name, hot) = leaf_module(
+            &table,
+            "cxm_a",
+            "hot",
+            1,
+            vec![
+                set_x1(1),
+                Instruction::CallExt {
+                    arity: 2,
+                    dest: dest(),
+                },
+                set_x1(2),
+                Instruction::CallExt {
+                    arity: 2,
+                    dest: dest(),
+                },
+                set_x1(3),
+                Instruction::CallExt {
+                    arity: 2,
+                    dest: dest(),
+                },
+                Instruction::Return,
+            ],
+        );
+        let a_compiled = compiler
+            .compile_function_with_ext(&amod, hot.clone(), 1, &ext_view)
+            .expect("compile caller a:hot/1 with multiple ext sites");
+        assert!(
+            a_compiled.has_ext_calls,
+            "a:hot/1 must have native-lowered all three CallExt sites"
+        );
+
+        // Oracle: same-module o:hot(X) -> ((local_add(X,1), 2), 3) = X + 6.
+        let o_name = table.intern("cxm_o").expect("intern module");
+        let local_add = table.intern("local_add").expect("intern local_add");
+        let instrs = vec![
+            Instruction::Label { n: 1 },
+            Instruction::FuncInfo {
+                module: o_name.clone(),
+                function: table.intern("hot").expect("intern hot"),
+                arity: 1,
+            },
+            Instruction::Label { n: 2 },
+            set_x1(1),
+            Instruction::Call {
+                arity: 2,
+                label: Label(6),
+            },
+            set_x1(2),
+            Instruction::Call {
+                arity: 2,
+                label: Label(6),
+            },
+            set_x1(3),
+            Instruction::Call {
+                arity: 2,
+                label: Label(6),
+            },
+            Instruction::Return,
+            // local_add/2: X0 = X0 + X1.
+            Instruction::Label { n: 5 },
+            Instruction::FuncInfo {
+                module: o_name.clone(),
+                function: local_add.clone(),
+                arity: 2,
+            },
+            Instruction::Label { n: 6 },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 3,
+                bif: plus(&bif),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+        let offsets = offsets_by_scan(&instrs);
+        let omod = DreamModule::with_defaults(
+            o_name,
+            vec![
+                FunctionIr {
+                    name: table.intern("hot").expect("intern hot"),
+                    arity: 1,
+                    entry: Label(2),
+                },
+                FunctionIr {
+                    name: local_add,
+                    arity: 2,
+                    entry: Label(6),
+                },
+            ],
+            instrs,
+            offsets,
+        );
+        let o_hot = table.intern("hot").expect("intern hot");
+
+        for &arg in &[10_i64, 0, -3, 500] {
+            let arg = Term::int(arg);
+            let mut x = vec![Term::nil(); X_REG_SLAB];
+            x[0] = arg.clone();
+            let mut fcalls = 4000;
+            let out = execute_jit(
+                a_compiled.code_ptr,
+                hot.clone(),
+                1,
+                &amod,
+                &mut x,
+                &bif,
+                &mut fcalls,
+                true,
+            );
+            let jit = match out {
+                dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,
+                _ => {
+                    panic!("JIT a:hot({arg:?}) multi-site cross-module run did not return Ran(Ok)")
+                }
+            };
+            let want = interp_oracle(&omod, &o_hot, std::slice::from_ref(&arg), &bif);
+            assert_eq!(
+                jit, want,
+                "JIT multi-site cross-module a:hot({arg:?}) must equal interpreter oracle"
+            );
+        }
+    }
+}

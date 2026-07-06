@@ -342,6 +342,26 @@ co-resident in the caller's per-thread hook cache at caller-compile time
 work). All keep the caller on the shipped deopt path -- correct, just not
 accelerated.
 
+**Bench + equivalence coverage (2026-07-06):** the native cross-module path is
+now covered by a criterion bench leg AND by constructed-IR interp-differential
+cases. `crates/dreamvm/benches/jit_call_paths.rs` has TWO callext legs: `callext`
+(the `jit_callext_a:run/2` self-tail-loop + CallExt shape, which CANNOT
+native-lower because recursion-mode + CallExt do not coexist -- the deopt-path
+control) and `callext_native` (the `jit_callext_native_drv:run/1` ->
+`jit_callext_native_a:hot/1` acyclic-head shape, which native-lowers K=4 head-
+level cross-module CallExts to `jit_callext_b:add/2` -- the native-path leg the
+batched quiet-host A/B measures). The bench workload's activation (it really
+does take the native path, not a silent deopt) is pinned by
+`crates/dreamvm/tests/jit_callext_native_activation.rs` (asserts
+`ext_caller_lowerings()` increased). The JIT crate's constructed-IR oracle
+(`tests/equivalence.rs`, module `callext_native`) has three cases --
+non-tail `CallExt` with a local continuation, tail `CallExtOnly`, and multiple
+`CallExt` sites in one head -- each diffing the JIT cross-module caller against
+the interpreter running an equivalent same-module program (the harness has no
+`module_table`, so the cross-module caller is not directly interp-runnable; the
+same-module equivalent is the oracle). The real-`.beam` hot-swap oracle remains
+`crates/dreamvm/tests/jit_callext_reload.rs`.
+
 The original blocking investigation is preserved below for the reasoning trail.
 
 A cross-module `CallExt` USED TO deopt the whole region to the interpreter

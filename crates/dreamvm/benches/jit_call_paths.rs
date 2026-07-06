@@ -18,12 +18,24 @@
 //        tail-call lever, distinct from the S3b SELF-tail loop.
 //   3. `callext` -- `jit_callext_a:run/2`, a self-tail loop whose body makes one
 //        CROSS-MODULE `call_ext` into `jit_callext_b:add/2` per iteration.
-//        Isolates the S7 cross-module CallExt lever. NOTE: as of authoring the
-//        JIT keeps cross-module CallExt on DEOPT (a hot-swap-correct native
-//        cross-module call needs a code-reload invalidation substrate that does
-//        not exist yet -- see `docs/crates/dreamvm-jit-cranelift.md`). So JIT-on,
-//        this leg's per-iteration CallExt unwinds to the interpreter and the
-//        delta is ~flat TODAY; when S7 lands the SAME bench reports the win.
+//        Isolates the S7 cross-module CallExt DEOPT path: a recursion-mode body
+//        cannot coexist with a CallExt, so this loop compiles its self-tail
+//        driver but each cross-module `add/2` call unwinds to the interpreter.
+//        The delta is ~flat; this leg quantifies WHERE the boundary sits for the
+//        loop-shape workload that CANNOT native-lower.
+//   4. `callext_native` -- `jit_callext_native_drv:run/1`, a self-tail driver
+//        loop that calls `jit_callext_native_a:hot/1` (cross-module) each
+//        iteration. `hot/1` is an ACYCLIC head making K=4 cross-module `call_ext`s
+//        into `jit_callext_b:add/2` per invocation; the driver stays on the
+//        interpreter (its recursion-mode body + its own CallExt to hot cannot
+//        coexist), but each `op_call_ext` into `hot/1` goes through
+//        `try_jit_ext_leaf`, so hot runs natively with its 4 native cross-module
+//        calls to b:add. THIS leg is the native cross-module CallExt lowering
+//        (P1/P2) workload -- the delta between the interp-phase (hot runs
+//        interpreted) and the jit-phase (hot runs natively) is the per-hot-
+//        invocation native cross-module dispatch cost. Activation (the caller
+//        actually native-lowered its CallExt sites) is pinned end-to-end by
+//        `crates/dreamvm/tests/jit_callext_reload.rs`.
 //
 // HOW THE A/B WORKS (the `live_jit` precedent)
 //   The leaf-JIT factory is process-wide + permanent (a `OnceLock`), so both
@@ -86,6 +98,23 @@ fn build_callext_vm() -> Vm {
     // loaded modules, so loading both is sufficient.
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_callext_a"))
         .expect("jit_callext_a.beam must load");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
+        .expect("jit_callext_b.beam must load");
+    vm
+}
+
+fn build_callext_native_vm() -> Vm {
+    let mut vm = Vm::new();
+    // The driver (self-tail loop calling a:hot cross-module), the acyclic caller
+    // head (hot/1 makes K=4 native cross-module CallExts to b:add), and the leaf
+    // callee (b:add/2). Vm::call seeds the cross-module resolution table from
+    // the loaded modules.
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
+        "jit_callext_native_drv",
+    ))
+    .expect("jit_callext_native_drv.beam must load");
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_callext_native_a"))
+        .expect("jit_callext_native_a.beam must load");
     vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
         .expect("jit_callext_b.beam must load");
     vm
@@ -194,6 +223,35 @@ fn bench_callext(c: &mut Criterion, mode: &str, vm: &Vm) {
     group.finish();
 }
 
+fn bench_callext_native(c: &mut Criterion, mode: &str, vm: &Vm) {
+    let mut group = c.benchmark_group(format!("jit_callext_native/{mode}"));
+
+    // run(N) loops N times; each iteration native-calls hot/1 which makes K=4
+    // cross-module CallExts to b:add/2. N sweeps the per-invocation native
+    // cross-module dispatch cost.
+    for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
+        let arg = Term::from(n);
+        group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
+            b.iter_batched(
+                || (),
+                |_| {
+                    let r = vm
+                        .call(
+                            black_box("jit_callext_native_drv"),
+                            black_box("run"),
+                            black_box(slice(&arg)),
+                        )
+                        .expect("jit_callext_native_drv:run/1 must not fail");
+                    black_box(r);
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
 // Single-arg slice helper (mirrors the fib bench's `slice::from_ref`).
 fn slice(t: &Term) -> &[Term] {
     std::slice::from_ref(t)
@@ -207,11 +265,13 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     let recursion_vm = build_recursion_vm();
     let tailchain_vm = build_tailchain_vm();
     let callext_vm = build_callext_vm();
+    let callext_native_vm = build_callext_native_vm();
 
     // ---- Phase 1: interpreter (no JIT factory registered) --------------------
     bench_recursion(c, "interp", &recursion_vm);
     bench_tailchain(c, "interp", &tailchain_vm);
     bench_callext(c, "interp", &callext_vm);
+    bench_callext_native(c, "interp", &callext_native_vm);
 
     // ---- Register the process-wide Cranelift leaf-JIT (permanent) ------------
     // Only under `--features unsafe-jit`; without it the JIT phase re-runs the
@@ -224,6 +284,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     bench_recursion(c, "jit", &recursion_vm);
     bench_tailchain(c, "jit", &tailchain_vm);
     bench_callext(c, "jit", &callext_vm);
+    bench_callext_native(c, "jit", &callext_native_vm);
 }
 
 criterion_group!(benches, bench_jit_call_paths);
