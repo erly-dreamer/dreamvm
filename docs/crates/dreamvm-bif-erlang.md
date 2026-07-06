@@ -2096,9 +2096,11 @@ the NOW triple `{Mega, Sec, Micro}`; `monotonic_timestamp` /
 DREAM has no port scheduler. Pinned by the `statistics_profile_oracle`
 differential (`dreamvm-sched/tests`).
 
-**`system_monitor/0,1,2`.** Store and read config in `SYSTEM_MONITOR` global.
-`erts_internal:system_monitor/1` (called by `erlang:system_monitor/0`) now
-reads from the real store. `erts_internal:system_monitor/3` writes it.
+**`system_monitor/0,1,2`.** Store and read config per-VM on
+`VmRegistries::system_monitor` (the `TraceRegistry` pattern; migrated off the
+process-wide `SYSTEM_MONITOR` static). `erts_internal:system_monitor/1`
+(called by `erlang:system_monitor/0`) now reads from the real store.
+`erts_internal:system_monitor/3` writes it.
 `get_system_monitor_snapshot()` parses the stored Term into a typed
 `SystemMonitorSnapshot` consumed by `dreamvm-sched` at GC and slot
 boundaries to fire `{large_heap, N}`, `{long_gc, N}`, `{long_schedule, N}`

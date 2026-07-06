@@ -609,7 +609,15 @@ pub use compiler::{CompiledFunction, JitCache, JitCompiler, JitError, run_or_int
 - `run_or_interpret(cache, compiler, module, name, arity, args, bif_table) -> Result<Term, InterpError>` --
   compiles on first call; routes to native (with `unsafe-jit`) or
   interpreter; always returns correct results.
-- `JitError` -- `UnsupportedOpcode`, `Module(ModuleError)`, `FunctionNotFound`.
+- `JitError` -- `UnsupportedOpcode`, `Module(ModuleError)`, `FunctionNotFound`, `FinalizePanicked`.
+  `FinalizePanicked` wraps a `catch_unwind` around `finalize_definitions`: a
+  cranelift relocation-overflow panic (a PC-rel32 relocation cannot reach the
+  host symbol under ASLR) is caught, the affected function degrades to
+  interpreter-only, and a `FinalizePanicked` POISONS the `JitCompiler` so
+  every subsequent compile on that thread also degrades (cranelift is not
+  panic-safe). The proper fix (a custom `JITMemoryProvider` sited within
+  PC-rel32 reach of the host shims) is blocked on a cranelift API gap; see
+  the `[Perf/JIT]` relocation-overflow entry in `docs/process/backlog.md`.
 
 ## Open questions
 
