@@ -1,5 +1,59 @@
 # Hot list BIFs
 
+## Status (implemented on `perf/lists-hot-bifs`)
+
+Implemented: borrowed cons iteration for the named targets, plus a
+criterion bench (`crates/dreamvm-bif-lists/benches/lists_search.rs`)
+exercising `member/2` and the `keyfind` family across sizes 10/100/1000.
+
+The cleanest wins from this doc landed:
+
+- `lists:member/2` walks the spine by `view()` instead of
+  `into_repr_owned()`. On the pool path the two converge (both pair a
+  per-cell read with an eventual free); the win is on the arena path,
+  where `into_repr_owned` deep-clones each head and `view()` is a word
+  borrow.
+- `lists:keyfind/3`, `lists:keysearch/3`, `lists:keymember/3` no longer
+  call `term_to_vec` (which materialised a `Vec<Term>` of every tuple
+  head before scanning). They stream the cons spine by borrow and test
+  each tuple in place; a hit now pays O(match_pos), a miss pays no
+  allocation at all.
+- `lists:keytake/3` runs a two-pass scan: borrow-only to locate the
+  match, then a bounded prefix-rebuild walk. On miss it allocates
+  nothing (was N head-clones via `term_to_vec`).
+
+Criterion signal (criterion `--baseline baseline`, p<0.05, default
+pool path, powersave governor):
+
+```
+keyfind_3/hit_front/1000  -98.5%  (3.84 us -> 56 ns)
+keyfind_3/hit_front/100   -90.1%  (576 ns -> 57 ns)
+keyfind_3/miss/N          -27..-30%
+keysearch_3/miss/N        -12..-35%
+keymember_3/miss/N        -23..-33% (1000 case in the noise band)
+keytake_3/miss/1000       ~16 us -> ~12 us (in line with keymember)
+member_2/miss/N           -7..-15%
+```
+
+The `keyfind_3/hit_front` win is the qlc-attribution target from the
+triage note: a match at position 0 of a 1000-element row list no longer
+pays the full O(n) materialisation. The `member/2` and `keymember_3` at
+N=1000 land in criterion's noise band on the pool path; the
+`needs quiet-host A/B` flag below applies.
+
+BEAM-compat verdict: the lists oracle (`lists_oracle_passes`, 122 entries
+dispatched through `BifTable`) is byte-identical, including the
+`function_clause` vs `badarg` split between the pure-Erlang key ops and
+the C-BIF keyfind family. Workspace `nextest` 9550/9550 green; `just
+gate` clean.
+
+Measured-null / not pursued here: the "exact-match fast paths" lever
+(atom-vs-atom / small-int vs small-int fast paths before falling back
+to full term equality) is left for a separate lever. The streaming-scan
+change already removes the dominant per-element allocation, so the
+fast-path specialisation would be attacking the comparison cost itself,
+which is a different attribution target.
+
 ## Triage note (2026-07-02 pull)
 
 Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
