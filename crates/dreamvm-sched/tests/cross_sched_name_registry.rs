@@ -232,6 +232,19 @@ fn name_uniqueness_is_enforced_node_global() {
 /// must NEVER see a stale/foreign pid. Pre-fix (per-scheduler maps) a lookup
 /// thread reading a different scheduler's table never sees the registration.
 ///
+/// Invariant validation uses a SeqLock-style write-generation counter per name
+/// (not just a boolean "is registered" flag). The registrar bumps the counter
+/// before and after every register/unregister; the lookup reads the counter
+/// before and after `whereis` and skips the invariant check when the counter
+/// changed. A plain boolean flag is unsound here: the registrar can flip the
+/// flag `true -> false -> true` (clear-before-unregister, set-after-register)
+/// between the lookup's `before` and `after` reads while the name is
+/// momentarily unregistered in the registry, and the lookup would see
+/// `before=true, after=true` with `whereis=None`, a false-positive flake that
+/// intermittently fired under full-workspace parallel load. The generation
+/// counter is the standard SeqLock fix; the underlying `Arc<RwLock<NameRegistry>>`
+/// was always correct.
+///
 /// This is the documented real-thread substitute for a loom harness, since
 /// `dreamvm-sched` does not build under `--cfg loom`. Moderate width (8 names,
 /// 4 lookup threads, 200 rounds) keeps it well under the host's process-pressure
@@ -276,6 +289,19 @@ fn concurrent_register_whereis_burst_is_consistent() {
     // `registry` is already an `Arc<RwLock<NameRegistry>>` (SharedNameRegistry).
 
     let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    // Per-name write generation counter (SeqLock-style). The registrar bumps
+    // this BEFORE and AFTER every register/unregister write; the lookup reads
+    // it before and after its `whereis` and skips the invariant check when the
+    // value changed (a write raced the lookup, so the "continuously
+    // registered" precondition does not hold). A plain boolean flag cannot
+    // detect the clear-and-reset race: the registrar can flip the flag
+    // `true -> false -> true` (clear-before-unregister, set-after-register)
+    // between the lookup's `before` and `after` reads while the name is
+    // momentarily unregistered in the registry, and the lookup sees
+    // `before=true, after=true` with `whereis=None` -- a false positive that
+    // intermittently fails this test under parallel load. The generation
+    // counter is the standard fix.
+    let write_gen: Arc<Vec<AtomGenBox>> = Arc::new((0..NAMES).map(|_| AtomGenBox::new()).collect());
     let registered_mask: Arc<Vec<AtomBoolBox>> =
         Arc::new((0..NAMES).map(|_| AtomBoolBox::new()).collect());
     let stop = Arc::new(AtomicBool::new(false));
@@ -290,27 +316,34 @@ fn concurrent_register_whereis_burst_is_consistent() {
         let names = Arc::clone(&names);
         let registry = Arc::clone(&registry);
         let registered_mask = Arc::clone(&registered_mask);
+        let write_gen = Arc::clone(&write_gen);
         let stop = Arc::clone(&stop);
         let barrier = Arc::clone(&barrier);
         handles.push(std::thread::spawn(move || {
             barrier.wait();
             for _round in 0..ROUNDS {
                 for i in 0..NAMES {
-                    // Register, then publish the expectation.
+                    // Bump the write generation before and after the write so a
+                    // concurrent lookup can detect that a write happened and
+                    // skip its "continuously registered" invariant check.
+                    write_gen[i].bump();
                     let _ = registry
                         .write()
                         .expect("registry poisoned")
                         .register(names[i].clone(), RegName::Pid(pids[i].clone()));
                     registered_mask[i].set(true);
+                    write_gen[i].bump();
                 }
                 for i in 0..NAMES {
                     // Retract the expectation BEFORE unregistering, so a lookup
                     // never expects a name we are about to remove.
+                    write_gen[i].bump();
                     registered_mask[i].set(false);
                     registry
                         .write()
                         .expect("registry poisoned")
                         .unregister(&names[i]);
+                    write_gen[i].bump();
                 }
             }
             stop.store(true, Ordering::SeqCst);
@@ -324,6 +357,7 @@ fn concurrent_register_whereis_burst_is_consistent() {
         let names = Arc::clone(&names);
         let registry = Arc::clone(&registry);
         let registered_mask = Arc::clone(&registered_mask);
+        let write_gen = Arc::clone(&write_gen);
         let stop = Arc::clone(&stop);
         let failure = Arc::clone(&failure);
         let barrier = Arc::clone(&barrier);
@@ -331,15 +365,22 @@ fn concurrent_register_whereis_burst_is_consistent() {
             barrier.wait();
             while !stop.load(Ordering::SeqCst) {
                 for i in 0..NAMES {
-                    // Read the expectation BEFORE the lookup. If it says
-                    // registered both before AND after the lookup, the name was
-                    // continuously live across the lookup, so whereis must hit.
+                    // SeqLock-style validation: read the write generation
+                    // before and after the lookup. If it changed, a registrar
+                    // write (register or unregister) raced this lookup, so the
+                    // "name was continuously registered" precondition cannot
+                    // be asserted -- skip.
+                    let gen_before = write_gen[i].get();
                     let before = registered_mask[i].get();
                     let seen = registry
                         .read()
                         .expect("registry poisoned")
                         .whereis(&names[i]);
                     let after = registered_mask[i].get();
+                    let gen_after = write_gen[i].get();
+                    if gen_before != gen_after {
+                        continue;
+                    }
                     if before && after && seen != Some(RegName::Pid(pids[i].clone())) {
                         let mut slot = failure.lock().expect("failure poisoned");
                         if slot.is_none() {
@@ -380,5 +421,26 @@ impl AtomBoolBox {
     }
     fn get(&self) -> bool {
         self.inner.load(Ordering::SeqCst) != 0
+    }
+}
+
+/// A cheap padded atomic generation counter (SeqLock write-version) so per-name
+/// generations do not false-share. The registrar bumps this around every
+/// registry write; the lookup reads it before and after `whereis` and skips the
+/// invariant check when it changed (a write raced the lookup).
+struct AtomGenBox {
+    inner: AtomicUsize,
+}
+impl AtomGenBox {
+    fn new() -> Self {
+        Self {
+            inner: AtomicUsize::new(0),
+        }
+    }
+    fn bump(&self) {
+        self.inner.fetch_add(1, Ordering::SeqCst);
+    }
+    fn get(&self) -> usize {
+        self.inner.load(Ordering::SeqCst)
     }
 }
