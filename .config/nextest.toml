@@ -34,10 +34,14 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 #
 # dream_built_plt_matches_otp_analysis builds a full erts PLT on DREAM's
 # interpreter: ~320s wall-clock in isolation when every JIT compile succeeds,
-# observed 390-520s under full-workspace parallel load (the JIT bails to
-# interpreter for any function whose cranelift relocation overflows i32 under
-# ASLR, which slows the build but preserves correctness). 60s x 12 = 720s
-# gives comfortable headroom for parallel contention + JIT bail-out without
+# observed 390-520s under full-workspace parallel load. Under ASLR the JIT
+# may relocate-overflow on a host-symbol call (cranelift 0.131 panics via
+# `unwrap()` on i32 PC-rel displacement >2 GiB); the panic is caught
+# (`JitError::FinalizePanicked`), the affected function degrades to
+# interpreter, AND the compiler is poisoned so every subsequent compile on
+# that thread also degrades -- correctness preserved, but the build slows
+# toward the pure-interpreter floor. 60s x 12 = 720s gives comfortable
+# headroom for parallel contention + the worst-case full bail-out without
 # being generous.
 [[profile.default.overrides]]
 filter = 'test(dream_built_plt_matches_otp_analysis)'
