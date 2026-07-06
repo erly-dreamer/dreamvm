@@ -196,6 +196,11 @@ static FILE_BIF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/file_bif_test.bea
 // so the oracle test can assert correctness + accounting monotonicity.
 static GC_STATS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gc_stats_probe.beam");
 static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
+// LATTICE-ACTIVE self-tail accumulator loop fixture: the loop-header test is
+// is_ge (NOT is_eq_exact like gc_stress), so the Tier-2 unboxed lattice stays
+// active across iterations. run/2 is the gc_stress-equivalent workload; sum/3
+// is a constant-addend loop for overflow-deopt testing.
+static LATTICE_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/lattice_loop.beam");
 // K3 allocation-pressure GC trigger probe: builds a large list in one
 // tail-recursive cons burst and returns {MinGcsBefore, MinGcsAfter, ListLen}
 // so the oracle can assert a GC fired DURING the build (mid-slot), not only
@@ -1812,6 +1817,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "file_bif_test" => FILE_BIF_TEST_BEAM,
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
         "gc_stress" => GC_STRESS_BEAM,
+        "lattice_loop" => LATTICE_LOOP_BEAM,
         "alloc_pressure_probe" => ALLOC_PRESSURE_PROBE_BEAM,
         "guards" => GUARDS_BEAM,
         "ring" => RING_BEAM,

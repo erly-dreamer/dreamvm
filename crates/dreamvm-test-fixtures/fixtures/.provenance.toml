@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-06T17:41:53Z"
-git_commit       = "3f79ff4a83983f682af6155ff67bd669d9e4b6ee"
+generated_at     = "2026-07-06T23:15:24Z"
+git_commit       = "bd93ad4fbbeff3d7d2b6540b3d37ef49fc4da6ce"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -183,6 +183,7 @@ json_differential = "c05050020f9b6ac79d9c69090adf609e07af396d0acdd5cb44721df9a66
 json_encode2_decode3 = "66f81d920622c5c74d423de7c4112eb3c84e84e334a3f6b9fcf4eb261f0cf356"
 jump_test = "0e9891a048c8dd2e8c876b012fa81c0d203d8692628ee38b3658665598e8c67a"
 kill_uncatchable_in_receive = "af3ac07d48610a03061966240f605615133dfbdedb91144ccc4c53d448e760ff"
+lattice_loop = "08fa0a4cd645d722188746303f31f20289ee3040756b152fc0505a2817e295ef"
 logger_calls = "c73d6a0eae8fe41d861abca97b93ba54377961e15947ee7e80cf88ef98531c22"
 logger_olp_probe = "96c254663e9c15dd2be144cc7438f475a04037dcc08642231b01376c974116e1"
 mailbox_cap_fifo_intact = "794fd2c8594967072d208fb297d883cf2e6ef6f1d29869ed14ad4cd731156467"
