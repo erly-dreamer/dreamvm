@@ -138,10 +138,15 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
     let profiler = spawn_parked(&mut sched);
 
     // Register a [scheduler] profiler via the real BIF entry point.
+    // Install the scheduler's per-VM registries so the BIF writes to THIS
+    // scheduler's system_profile slot, the same slot the schedule-IN/OUT hooks
+    // read via _on.
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     let profiler_term = Term::pid(dreamvm_term::Pid::new(profiler.clone()));
     let options = Term::cons(atom("scheduler"), Term::nil());
     dreamvm_bif_erlang::trace::bif_system_profile_2_inner(profiler_term, options)
         .expect("system_profile(Profiler, [scheduler]) must register");
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // A CPU-bound countdown that spans many scheduler slots (20_000 recursions
     // >> the 4_000-reduction slot budget), then exits.
@@ -173,8 +178,10 @@ fn system_profile_scheduler_emits_on_sleep_wake_edge_not_per_slot() {
     assert!(worker_exited, "spin worker must run to completion");
 
     // Clear the profiler so this process-global config does not leak.
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     dreamvm_bif_erlang::trace::bif_system_profile_2_inner(atom("undefined"), Term::nil())
         .expect("clearing system_profile must succeed");
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let msgs = sched
         .process_table_mut()

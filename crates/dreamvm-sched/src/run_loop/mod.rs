@@ -63,6 +63,7 @@ impl Scheduler {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
         dreamvm_bif_erlang::system_profile::emit_scheduler(
+            &env.vm_registries,
             table,
             scheduler_id,
             "active",
@@ -93,6 +94,7 @@ impl Scheduler {
             .fetch_sub(1, std::sync::atomic::Ordering::Relaxed)
             .saturating_sub(1);
         dreamvm_bif_erlang::system_profile::emit_scheduler(
+            &env.vm_registries,
             table,
             scheduler_id,
             "inactive",
@@ -124,8 +126,8 @@ impl Scheduler {
     /// Scheduler-activity messages are unaffected: OTP enqueues those with
     /// `from = NIL` (`erl_trace.c:1990`), which never equals a pid receiver, so
     /// they are never self-dropped.
-    fn is_system_profiler(pid: &ErlPid) -> bool {
-        dreamvm_bif_erlang::trace::system_profile_target()
+    fn is_system_profiler(pid: &ErlPid, vm: &dreamvm_bif_erlang::VmRegistries) -> bool {
+        dreamvm_bif_erlang::trace::system_profile_target_on(vm)
             .is_some_and(|(profiler, _)| &profiler == pid)
     }
 
@@ -928,9 +930,9 @@ impl Scheduler {
         // (mirroring OTP, where the state is tracked and only the message is
         // dropped at delivery), so the paired schedule-OUT `inactive` is likewise
         // suppressed for the profiler and never leaks a self-message.
-        if dreamvm_bif_erlang::system_profile::runnable_procs_active()
+        if dreamvm_bif_erlang::system_profile::runnable_procs_active(&self.env.vm_registries)
             && !task.profile_runnable
-            && !Self::is_system_profiler(&erl_pid)
+            && !Self::is_system_profiler(&erl_pid, &self.env.vm_registries)
         {
             let module = task
                 .interp
@@ -939,6 +941,7 @@ impl Scheduler {
                 .unwrap_or(&*task.module);
             let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
             dreamvm_bif_erlang::system_profile::emit_runnable_proc(
+                &self.env.vm_registries,
                 &mut self.table,
                 &erl_pid,
                 "active",
@@ -1317,8 +1320,8 @@ impl Scheduler {
         // Self-drop (OTP `from == receiver`): the registered profiler never
         // receives an `inactive` about itself. The flag is still cleared so a
         // later re-activation edge is detected cleanly, but no message is built.
-        if dreamvm_bif_erlang::system_profile::runnable_procs_active()
-            && !Self::is_system_profiler(&erl_pid)
+        if dreamvm_bif_erlang::system_profile::runnable_procs_active(&self.env.vm_registries)
+            && !Self::is_system_profiler(&erl_pid, &self.env.vm_registries)
         {
             let stays_runnable = matches!(result, Err(InterpError::Yielded { .. }));
             if !stays_runnable
@@ -1333,6 +1336,7 @@ impl Scheduler {
                     .unwrap_or(&*task.module);
                 let where_term = mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table);
                 dreamvm_bif_erlang::system_profile::emit_runnable_proc(
+                    &self.env.vm_registries,
                     &mut self.table,
                     &erl_pid,
                     "inactive",

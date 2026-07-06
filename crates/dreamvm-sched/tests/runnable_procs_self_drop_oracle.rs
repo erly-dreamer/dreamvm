@@ -136,10 +136,15 @@ fn system_profile_runnable_procs_drops_self_messages() {
     let profiler = spawn_parked(&mut sched);
 
     // Register the parked process as the [runnable_procs] profiler of ITSELF.
+    // Install the scheduler's per-VM registries so the BIF (via
+    // current_or_fallback) writes to THIS scheduler's system_profile slot, the
+    // same slot the schedule-IN/OUT hooks read via _on.
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     let profiler_term = Term::pid(Pid::new(profiler.clone()));
     let options = Term::cons(atom("runnable_procs"), Term::nil());
     dreamvm_bif_erlang::trace::bif_system_profile_2_inner(profiler_term, options)
         .expect("system_profile(Profiler, [runnable_procs]) must register");
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     // A CPU-bound worker whose runnable transitions generate `{profile, Worker,
     // ...}` messages to the profiler. Delivering those wakes the profiler, which
@@ -171,8 +176,10 @@ fn system_profile_runnable_procs_drops_self_messages() {
     assert!(worker_exited, "spin worker must run to completion");
 
     // Clear the profiler so this process-global config does not leak.
+    dreamvm_bif_erlang::vm_registries::set_current_vm(sched.vm_registries());
     dreamvm_bif_erlang::trace::bif_system_profile_2_inner(atom("undefined"), Term::nil())
         .expect("clearing system_profile must succeed");
+    dreamvm_bif_erlang::vm_registries::clear_current_vm();
 
     let msgs = sched
         .process_table_mut()

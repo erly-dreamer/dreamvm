@@ -48,6 +48,8 @@ use dreamvm_trace::flags as trace_flags;
 use dreamvm_trace::message::timestamp_term;
 use erly_symbols::{Atom, Pid as ErlPid};
 
+use crate::vm_registries::VmRegistries;
+
 /// Intern a named atom term.
 fn atom(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("static profile atom"))
@@ -104,14 +106,14 @@ fn profile_timestamp(ts_type: u32) -> Term {
 /// `true` if a profiler is registered with `runnable_procs` requested. The
 /// scheduler checks this before building the (possibly non-trivial) `{M,F,A}`
 /// `where` term, so the hot path pays nothing when no profiler is attached.
-pub fn runnable_procs_active() -> bool {
+pub fn runnable_procs_active(vm: &VmRegistries) -> bool {
     // Cheap gate first: the common case (no profiler attached) pays one relaxed
     // atomic load instead of an RwLock read + two clones. Called per schedule
     // event, so this is the hot one.
     if !crate::trace::system_profile_is_active() {
         return false;
     }
-    crate::trace::system_profile_target()
+    crate::trace::system_profile_target_on(vm)
         .map(|(_, opts)| options_request(&opts, "runnable_procs"))
         .unwrap_or(false)
 }
@@ -130,6 +132,7 @@ pub fn runnable_procs_active() -> bool {
 ///
 /// OTP: `erts/emulator/beam/erl_trace.c::profile_runnable_proc`.
 pub fn emit_runnable_proc(
+    vm: &VmRegistries,
     table: &mut ProcessTable,
     pid: &ErlPid,
     activity: &str,
@@ -138,7 +141,7 @@ pub fn emit_runnable_proc(
     if !crate::trace::system_profile_is_active() {
         return;
     }
-    let Some((profiler, options)) = crate::trace::system_profile_target() else {
+    let Some((profiler, options)) = crate::trace::system_profile_target_on(vm) else {
         return;
     };
     if !options_request(&options, "runnable_procs") {
@@ -171,6 +174,7 @@ pub fn emit_runnable_proc(
 ///
 /// OTP: `erts/emulator/beam/erl_trace.c::profile_scheduler`.
 pub fn emit_scheduler(
+    vm: &VmRegistries,
     table: &mut ProcessTable,
     scheduler_id: u32,
     activity: &str,
@@ -179,7 +183,7 @@ pub fn emit_scheduler(
     if !crate::trace::system_profile_is_active() {
         return;
     }
-    let Some((profiler, options)) = crate::trace::system_profile_target() else {
+    let Some((profiler, options)) = crate::trace::system_profile_target_on(vm) else {
         return;
     };
     if !options_request(&options, "scheduler") {

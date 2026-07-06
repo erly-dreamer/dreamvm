@@ -72,7 +72,7 @@
 //! `erts/emulator/nifs/common/erl_tracer_nif.c` (the trace-vs-trace_ts shape).
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use dreamvm_error::Exception;
 use dreamvm_process::ProcessTable;
@@ -2439,23 +2439,17 @@ pub fn bif_trace_delivered(
 // system_profile/0,2 -- store config, no-op effect
 // ---------------------------------------------------------------------------
 
-static SYSTEM_PROFILE: OnceLock<RwLock<Option<(ErlPid, Term)>>> = OnceLock::new();
-
 /// Cheap "is any system_profile target registered" gate, mirroring the
-/// `Option` in [`SYSTEM_PROFILE`]. The scheduler consults `runnable_procs_active`
-/// / `emit_scheduler` on EVERY schedule event, and each of those went through
-/// `system_profile_target()` -- an `RwLock` read plus a `pid.clone()` +
-/// `opts.clone()` -- just to discover, in the overwhelmingly common case, that no
-/// profiler is attached (the same shared-lock-on-the-hot-path shape as R6 #31).
-/// A relaxed `AtomicBool` load short-circuits that to nothing. Written only under
-/// the `profile_store()` write lock (rare: `erlang:system_profile/2`), so it
-/// never races the `Option` it mirrors.
+/// `Option` in [`system_profile_target`]. The scheduler consults
+/// `runnable_procs_active` / `emit_scheduler` on EVERY schedule event, and each
+/// of those went through `system_profile_target()` -- an `RwLock` read plus a
+/// `pid.clone()` + `opts.clone()` -- just to discover, in the overwhelmingly
+/// common case, that no profiler is attached (the same shared-lock-on-the-hot-
+/// path shape as R6 #31). A relaxed `AtomicBool` load short-circuits that to
+/// nothing. Written only under the `system_profile` write lock (rare:
+/// `erlang:system_profile/2`), so it never races the `Option` it mirrors.
 static SYSTEM_PROFILE_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn profile_store() -> &'static RwLock<Option<(ErlPid, Term)>> {
-    SYSTEM_PROFILE.get_or_init(|| RwLock::new(None))
-}
 
 /// Whether a system_profile target is currently registered -- a single relaxed
 /// atomic load, safe to call on the scheduler hot path before any lock.
@@ -2468,7 +2462,8 @@ pub fn system_profile_is_active() -> bool {
 /// OTP source: `erlang.erl::system_profile/0`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 0, cost = 1)]
 pub fn bif_system_profile_0() -> Result<Term, Exception> {
-    let guard = profile_store().read().unwrap();
+    let vm = trace_vm();
+    let guard = vm.system_profile.read().unwrap();
     match guard.as_ref() {
         None => Ok(atom_undefined()),
         Some((pid, opts)) => Ok(Term::tuple(vec![
@@ -2550,7 +2545,8 @@ fn canonicalize_system_profile_opts(opts: &Term) -> Result<Term, Exception> {
 /// OTP source: `erlang.erl::system_profile/2`.
 #[dreamvm_bif_macro::bif(module = "erlang", name = "system_profile", arity = 2, cost = 1)]
 pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, Exception> {
-    let mut guard = profile_store().write().unwrap();
+    let vm = trace_vm();
+    let mut guard = vm.system_profile.write().unwrap();
     let prev = match guard.as_ref() {
         None => atom_undefined(),
         Some((pid, opts)) => Term::tuple(vec![Term::pid(DreamPid::new(pid.clone())), opts.clone()]),
@@ -2570,14 +2566,14 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
             // Validate + canonicalise BEFORE committing so a bad option leaves
             // the prior profiler untouched (OTP commits only on success).
             let canon = canonicalize_system_profile_opts(&options)?;
-            // The opts term is stored in the process-independent SYSTEM_PROFILE
-            // static, so it outlives the setter's arena (its next major GC frees
-            // the slab a raw process-heap term points into -> heap-use-after-free)
-            // and is cloned concurrently by readers under the RwLock READ lock (a
-            // non-atomic `Rc` refcount RMW race under the moving-collector flip).
-            // Detach off-heap so the box is heap-independent AND atomic -- the same
-            // rule ETS / persistent_term / the timer wheel follow. No-op-shaped
-            // under the Box-RAII flip.
+            // The opts term is stored in the per-VM system_profile slot, so it
+            // outlives the setter's arena (its next major GC frees the slab a
+            // raw process-heap term points into -> heap-use-after-free) and is
+            // cloned concurrently by readers under the RwLock READ lock (a
+            // non-atomic `Rc` refcount RMW race under the moving-collector
+            // flip). Detach off-heap so the box is heap-independent AND atomic
+            // -- the same rule ETS / persistent_term / the timer wheel follow.
+            // No-op-shaped under the Box-RAII flip.
             let canon = canon.copy_into(&mut dreamvm_term::Arena::off_heap());
             *guard = Some((p.inner().clone(), canon));
             SYSTEM_PROFILE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -2593,10 +2589,19 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
 /// passed to `system_profile/2` (e.g. `[runnable_procs, scheduler, timestamp]`).
 /// The profile *emitter* (`crate::system_profile`) resolves the requested
 /// activities and timestamp type from the option list and builds the
-/// `{profile, ...}` messages. Kept here so the `SYSTEM_PROFILE` store stays a
+/// `{profile, ...}` messages. Kept here so the `system_profile` store stays a
 /// single source of truth.
 pub fn system_profile_target() -> Option<(ErlPid, Term)> {
-    profile_store()
+    let vm = trace_vm();
+    system_profile_target_on(&vm)
+}
+
+/// Per-VM variant for scheduler callers that hold an explicit
+/// `&VmRegistries` (the schedule-IN/OUT profile hooks run outside the dispatch
+/// slot where `current_or_fallback()` would read the fallback). Mirrors the
+/// `get_system_monitor_snapshot_on` / `msacc::is_enabled_on` pattern.
+pub fn system_profile_target_on(vm: &crate::vm_registries::VmRegistries) -> Option<(ErlPid, Term)> {
+    vm.system_profile
         .read()
         .unwrap()
         .as_ref()

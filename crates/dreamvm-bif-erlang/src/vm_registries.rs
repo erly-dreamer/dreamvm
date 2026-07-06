@@ -294,6 +294,18 @@ pub struct VmRegistries {
     /// scheduler probe sites.
     pub system_monitor: RwLock<Option<(erly_symbols::Pid, dreamvm_term::Term)>>,
 
+    /// The registered system profiler target: `(ProfilerPid, Options)`.
+    ///
+    /// Set by `erlang:system_profile/2` (via `bif_system_profile_2`) and read by
+    /// `system_profile/0` plus the scheduler's profile-emit hooks
+    /// (`system_profile_target`). `None` is the disabled default (`undefined`
+    /// read-back). Replaces `trace.rs`'s
+    /// `static SYSTEM_PROFILE: OnceLock<RwLock<Option<(ErlPid, Term)>>>`.
+    ///
+    /// OTP analog: `system_profile` global in `erl_bif_trace.c`, set by
+    /// `system_profile_2` and read by `system_profile_get`.
+    pub system_profile: RwLock<Option<(erly_symbols::Pid, dreamvm_term::Term)>>,
+
     // -----------------------------------------------------------------------
     // Microstate accounting (msacc) -- per-scheduler thread-state timing
     // -----------------------------------------------------------------------
@@ -467,6 +479,7 @@ impl VmRegistries {
             sessions_with_call_memory: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),
             system_monitor: RwLock::new(None),
+            system_profile: RwLock::new(None),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
             port_tracers: RwLock::new(HashMap::new()),
