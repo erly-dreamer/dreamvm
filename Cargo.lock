@@ -1416,6 +1416,7 @@ dependencies = [
 name = "dreamvm-bif-maps"
 version = "0.6.0"
 dependencies = [
+ "criterion",
  "dreamvm-bif-lists",
  "dreamvm-bif-macro",
  "dreamvm-bif-traits",

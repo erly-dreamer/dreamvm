@@ -17,10 +17,23 @@ imbl = { workspace = true }
 inventory = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
 erly-symbols = { workspace = true }
 serde = { workspace = true }
 toml = { workspace = true }
+
+# Perf lever `maps-hot-bifs` (mirrors the lists wave-1 borrow pass): criterion
+# bench for `maps:keys/1`, `maps:values/1`, `maps:to_list/1`, the
+# `erts_internal:map_next/3` iterator/list primitives (the path maps:fold/3 /
+# map/2 / filter/2 lower to), and `maps:from_list/1` across realistic sizes
+# (10/100/1000; flatmap + HAMT shapes). Measures per-entry build cost
+# end-to-end through `BifTable::dispatch` (the production call path: includes
+# the shim's per-call args clone, which is constant across A/B and drops out
+# of the delta). Run via `cargo bench -p dreamvm-bif-maps --bench maps_iter`.
+[[bench]]
+name = "maps_iter"
+harness = false
 
 [lints]
 workspace = true
