@@ -3348,11 +3348,15 @@ mod tests {
 
     // ---- dynamic_node_name ----
 
-    /// Serialize dynamic_node_name tests via the lifecycle lock to avoid races
-    /// on the shared VmRegistries::is_alive flag.
+    /// Run `dynamic_node_name` tests against a fresh per-test `VmRegistries`
+    /// so each test owns its own `is_alive` flag (now per-VM). The BIF
+    /// read/write routes through `current_or_fallback` to this fresh Arc; the
+    /// thread-local is per-thread, so parallel tests never share state.
     fn with_dyn_name_lock<F: FnOnce()>(f: F) {
-        let _guard = crate::lifecycle::test_global_lock().lock().unwrap();
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
         f();
+        crate::vm_registries::clear_current_vm();
     }
 
     /// After `dynamic_node_name(true)`, the getter returns `true`.

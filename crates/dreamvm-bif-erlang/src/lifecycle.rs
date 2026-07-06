@@ -392,19 +392,6 @@ pub fn drain_node_flag_changes_on(
     }
 }
 
-/// Serialization lock for tests that touch the global node pool / flag stores.
-///
-/// Exposed as `pub(crate)` so BIF-module tests (`lifecycle`, `stdlib`) can
-/// use the same lock to prevent inter-test races on the shared global state
-/// (`NodePoolView`, `NodeFlags`, `IS_ALIVE_OVERRIDE`, disconnect queue).
-/// All tests that read or write these globals must hold this lock for their
-/// entire execution.
-#[cfg(test)]
-pub(crate) fn test_global_lock() -> &'static std::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(Default::default)
-}
-
 // ---------------------------------------------------------------------------
 // Atom helpers
 // ---------------------------------------------------------------------------
@@ -1728,26 +1715,28 @@ mod tests {
         Term::atom(erly_symbols::Atom::from_utf8(s.as_bytes()).expect("valid atom"))
     }
 
-    /// Serialize all tests that touch shared global state.
-    ///
-    /// Uses the `test_global_lock()` shared across all BIF test modules so
-    /// `stdlib` and `lifecycle` tests that modify the node pool, flags store,
-    /// IS_ALIVE_OVERRIDE, or disconnect queue don't race each other.
-    fn with_lifecycle_lock<F: FnOnce()>(f: F) {
-        let _guard = test_global_lock().lock().unwrap();
+    /// Run `f` against a fresh per-test `VmRegistries` so each test owns its
+    /// own node pool / flags / disconnect queue / cookie store / `is_alive`
+    /// flag, installed via `set_current_vm`. The BIF read/write helpers route
+    /// through `current_or_fallback`, which resolves to this fresh Arc; the
+    /// thread-local is per-thread, so parallel test threads see two different
+    /// `Arc`s and no inter-test serialisation is needed. Replaces the former
+    /// `test_global_lock` now that every lifecycle static it guarded is per-VM.
+    fn with_test_vm<F: FnOnce()>(f: F) {
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(vm);
         f();
+        crate::vm_registries::clear_current_vm();
     }
 
-    /// Run `f` with the per-VM `is_alive` flag forced to `alive`, restoring the
-    /// prior value afterwards. The cookie BIFs gate on this flag (OTP's
-    /// `whereis(auth)` precondition), so the store-success tests must run
-    /// "distributed". Serialised via the shared lifecycle lock.
+    /// Run `f` with the per-VM `is_alive` flag forced to `alive`. The cookie
+    /// BIFs gate on this flag (OTP's `whereis(auth)` precondition), so the
+    /// store-success tests must run "distributed". Runs against a fresh
+    /// per-test VM (no restore needed; the VM is dropped on exit).
     fn with_alive<F: FnOnce()>(alive: bool, f: F) {
-        with_lifecycle_lock(|| {
-            let prev = is_alive_override();
+        with_test_vm(|| {
             set_is_alive_override(alive);
             f();
-            set_is_alive_override(prev);
         });
     }
 
@@ -1902,7 +1891,7 @@ mod tests {
 
     #[test]
     fn disconnect_node_returns_ignored_when_not_alive() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             // Ensure distribution is not active.
             set_is_alive_override(false);
             let node = atom_term("some_node@host");
@@ -1917,7 +1906,7 @@ mod tests {
 
     #[test]
     fn disconnect_node_returns_true_and_queues_when_alive() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             // Temporarily set IS_ALIVE_OVERRIDE so the BIF thinks distribution is running.
             let was_alive = is_alive_override();
             set_is_alive_override(true);
@@ -1949,7 +1938,7 @@ mod tests {
 
     #[test]
     fn disconnect_node_returns_false_when_node_not_connected() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             let was_alive = is_alive_override();
             set_is_alive_override(true);
             // Pool is empty -- "ghost@host" is not connected.
@@ -1977,7 +1966,7 @@ mod tests {
 
     #[test]
     fn disconnect_node_self_returns_ignored_when_not_alive() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             let was_alive = is_alive_override();
             // Self-disconnect when distribution is NOT started: ignored.
             // OTP: net_kernel:request/1 returns `ignored` when net_kernel is not
@@ -2001,7 +1990,7 @@ mod tests {
 
     #[test]
     fn disconnect_node_self_returns_false_when_alive() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             let was_alive = is_alive_override();
             // Self-disconnect when distribution IS running: false.
             // OTP: net_kernel handle_call({disconnect, Node}, ...) when Node =:= node()
@@ -2024,7 +2013,7 @@ mod tests {
 
     #[test]
     fn disconnect_node_returns_false_for_hidden_peer_absent_from_pool() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             let was_alive = is_alive_override();
             set_is_alive_override(true);
             // Seed only a hidden peer; asking about a different node returns false.
@@ -2045,7 +2034,7 @@ mod tests {
 
     #[test]
     fn disconnect_node_returns_true_for_hidden_connected_peer() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             let was_alive = is_alive_override();
             set_is_alive_override(true);
             // Seed as a hidden peer.
@@ -2270,7 +2259,7 @@ mod tests {
 
     #[test]
     fn set_node_flag_hidden_returns_prev_and_stores() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             // Reset flag to known state (false) before the test.
             let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
             let _ = drain_node_flag_changes();
@@ -2306,7 +2295,7 @@ mod tests {
 
     #[test]
     fn set_node_flag_listen_false_implies_hidden_true() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             // Reset flags.
             let _ = bif_set_node_flag_2_inner(atom_term("hidden"), atom_term("false"));
             let _ = bif_set_node_flag_2_inner(atom_term("listen"), atom_term("true"));
@@ -2406,7 +2395,7 @@ mod tests {
 
     #[test]
     fn update_node_pool_is_reflected_in_reads() {
-        with_lifecycle_lock(|| {
+        with_test_vm(|| {
             update_node_pool(
                 vec![("visible_peer@host".to_owned(), 1u64)],
                 vec![("hidden_peer@host".to_owned(), 2u64)],

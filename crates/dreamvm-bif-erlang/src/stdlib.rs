@@ -7303,14 +7303,14 @@ mod phase4_iter_tests {
 
     // ---- nodes/0 and nodes/1 with pool store ----
     //
-    // These tests modify the global node pool snapshot. To prevent inter-test
-    // races (the pool is a single OnceLock<RwLock<...>> shared across threads),
-    // each test holds a module-level Mutex for the duration of its pool access.
+    // The node pool now lives on a per-VM `VmRegistries`. Each test installs a
+    // fresh VM via `set_current_vm` so the pool reads/writes route through
+    // `current_or_fallback` to a test-private `Arc<VmRegistries>`; parallel
+    // test threads see distinct Arcs, so no serialisation is needed.
 
     fn with_pool<F: FnOnce()>(visible: Vec<String>, hidden: Vec<String>, f: F) {
-        // Use the shared test lock from lifecycle so stdlib + lifecycle tests
-        // don't race on the same global node pool.
-        let _guard = crate::lifecycle::test_global_lock().lock().unwrap();
+        let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+        crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
         // Convert to (name, connection_id) pairs; use sequential IDs for tests.
         let vis: Vec<(String, u64)> = visible
             .into_iter()
@@ -7324,7 +7324,7 @@ mod phase4_iter_tests {
             .collect();
         crate::lifecycle::update_node_pool(vis, hid);
         f();
-        crate::lifecycle::update_node_pool(vec![], vec![]);
+        crate::vm_registries::clear_current_vm();
     }
 
     #[test]
@@ -8092,12 +8092,19 @@ mod phase4_iter_tests {
     //
     // OTP source: erts/emulator/beam/bif.c::system_flag_2.
 
+    // SpawnDefaults lives in `dreamvm-process` (layer 5) and is still
+    // process-global (not on `VmRegistries`); tests that mutate it must
+    // serialise under `cargo test`'s thread-per-test model. Dedicated lock
+    // (mirrors `SPAWN_DEFAULTS_LOCK` in `dreamvm-sched`'s
+    // `erlang_runtime_bifs` tests); removed once SpawnDefaults is per-VM.
+    static SPAWN_DEFAULTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     // -- fullsweep_after --
 
     #[test]
     fn system_flag_fullsweep_after_returns_prior_and_clamps() {
         // Read the current default so we can restore it.
-        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
+        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().fullsweep_after;
 
         // Set a known value; prior must equal the original.
@@ -8137,7 +8144,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_min_heap_size_returns_prior() {
-        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
+        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().min_heap_size;
         let a = atom("min_heap_size");
 
@@ -8165,7 +8172,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_min_bin_vheap_size_returns_prior() {
-        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
+        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().min_bin_vheap_size;
         let a = atom("min_bin_vheap_size");
 
@@ -8193,7 +8200,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_backtrace_depth_returns_prior_and_caps_at_128() {
-        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
+        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
         let original = dreamvm_process::SpawnDefaults::get().backtrace_depth;
         let a = atom("backtrace_depth");
 
@@ -8243,7 +8250,7 @@ mod phase4_iter_tests {
 
     #[test]
     fn system_flag_max_heap_size_stores_and_returns_prior_map() {
-        let _g = crate::lifecycle::test_global_lock().lock().unwrap();
+        let _g = SPAWN_DEFAULTS_LOCK.lock().unwrap();
         // Integer + map forms exercised sequentially in one test: they write the
         // same process-global SpawnDefaults fields, so keeping them in a single
         // test (as the other GC-defaults tests do per-field) avoids cross-test
@@ -8446,12 +8453,16 @@ mod phase4_iter_tests {
     // value or an unrecognised atom is badarg. `scheduler_bindings` reads
     // `{unbound}` regardless at N=1, so no real affinity placement is observable.
 
+    // `scheduler_bind_type` is a process-global cell shared with the interp
+    // read side (not yet per-VM); serialise this test under `cargo test`.
+    static SCHED_BIND_TYPE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn system_flag_scheduler_bind_type_stores_returns_prior_and_normalises_default_bind() {
         // Shares the process-global bind-type cell with the interp read side;
-        // hold the BIF-wide test lock so parallel shared-global tests do not
+        // hold the dedicated lock so parallel shared-global tests do not
         // interleave, and restore `unbound` on the way out.
-        let _guard = crate::lifecycle::test_global_lock().lock().unwrap();
+        let _guard = SCHED_BIND_TYPE_LOCK.lock().unwrap();
         let a = atom("scheduler_bind_type");
 
         // Ensure a known baseline: prior is whatever a preceding test left; set

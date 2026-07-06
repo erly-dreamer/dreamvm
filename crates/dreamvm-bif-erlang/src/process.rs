@@ -10548,34 +10548,35 @@ mod tests {
     }
 
     /// RAII guard that puts the VM-global distribution state into a "distributed,
-    /// `peer` connected" posture for the duration of a test, then restores it.
+    /// `peer` connected" posture for the duration of a test, then tears it down.
     ///
     /// The cross-node `dist_spawn_request` / `monitor(process, {Name, Node})`
     /// BIFs short-circuit to an immediate `noconnection` (or `badarg` when not
     /// alive) unless the target node is in the connection pool snapshot and the
     /// VM is alive -- the OTP `erts_dsig_prepare` NOT_ALIVE / NOT_CONNECTED gate.
     /// Tests that assert the daemon-flush *queue* path therefore have to seed the
-    /// connected posture. Holds [`crate::lifecycle::test_global_lock`] so the
-    /// per-process global pool / alive-override stores cannot race a sibling test.
-    struct ConnectedPeerGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
-    }
+    /// connected posture.
+    ///
+    /// Installs a fresh per-test `VmRegistries` via `set_current_vm` so the
+    /// `is_alive` flag, node pool, and disconnect queue the guard writes (via
+    /// `current_or_fallback`) are test-private; parallel test threads see
+    /// distinct Arcs, so no serialisation is needed. Replaces the former
+    /// `test_global_lock` now that every lifecycle static is per-VM.
+    struct ConnectedPeerGuard;
 
     impl ConnectedPeerGuard {
         fn new(peer: &str) -> Self {
-            let lock = crate::lifecycle::test_global_lock()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let vm = std::sync::Arc::new(crate::vm_registries::VmRegistries::new());
+            crate::vm_registries::set_current_vm(std::sync::Arc::clone(&vm));
             crate::lifecycle::set_is_alive_override(true);
             crate::lifecycle::update_node_pool(vec![(peer.to_owned(), 1)], Vec::new());
-            ConnectedPeerGuard { _lock: lock }
+            ConnectedPeerGuard
         }
     }
 
     impl Drop for ConnectedPeerGuard {
         fn drop(&mut self) {
-            crate::lifecycle::update_node_pool(Vec::new(), Vec::new());
-            crate::lifecycle::set_is_alive_override(false);
+            crate::vm_registries::clear_current_vm();
         }
     }
 
