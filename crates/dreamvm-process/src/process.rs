@@ -3478,6 +3478,110 @@ mod tests {
         SpawnDefaults::with_mut(|d| d.min_heap_size = orig.min_heap_size);
     }
 
+    /// Multi-scheduler snapshot consistency: concurrent `with_mut` writers
+    /// (the `process_flag`/`system_flag` write path) racing `get` readers
+    /// (the per-spawn read path) must NEVER observe a torn snapshot.
+    ///
+    /// Each writer publishes a CORRELATED pair `(min_heap_size = V,
+    /// fullsweep_after = V)` in one `with_mut` call; because `with_mut`
+    /// publishes a whole immutable `SpawnDefaults` behind a fresh `Arc`, a
+    /// reader must observe either the pre- or post-publish snapshot in full
+    /// -- never `min_heap_size` from one write and `fullsweep_after` from
+    /// another. The reader asserts that correlation on every `get`. A
+    /// per-field-atomic implementation (the wrong design) would fail this
+    /// under the racing writers; the `ArcSwap`-published snapshot passes by
+    /// construction.
+    ///
+    /// This is the highest-signal check for the lock-free conversion: it
+    /// exercises exactly the cross-scheduler race the conversion's
+    /// correctness argument hinges on (ADR 0014: N schedulers each calling
+    /// `Process::new` -> `SpawnDefaults::get` while another mutates VM-wide
+    /// flags). The `spawn_defaults_guard` isolates this test's mutations
+    /// from sibling SpawnDefaults-mutating tests; the test's OWN threads run
+    /// concurrently among themselves.
+    #[test]
+    fn spawn_defaults_concurrent_get_vs_with_mut_never_tears() {
+        let _guard = spawn_defaults_guard();
+        let orig = SpawnDefaults::get();
+
+        // Seed a CORRELATED initial snapshot (min_heap_size == fullsweep_after)
+        // before any worker starts. The OTP defaults (233 / u16::MAX) are not
+        // correlated, so every writer below sets the pair together and every
+        // reader checks the pair -- we need the pre-write baseline to satisfy
+        // the same invariant so a reader racing the first write has a valid
+        // correlated snapshot to observe.
+        SpawnDefaults::with_mut(|d| {
+            d.min_heap_size = 300;
+            d.fullsweep_after = 300;
+        });
+
+        // Writers publish the pair; readers check the pair matches. Values
+        // stay in a sane heap-size range so a real spawn using the snapshot
+        // stays valid.
+        const READERS: usize = 4;
+        const WRITERS: usize = 2;
+        const ITERS: usize = 100_000;
+
+        let readers_hit = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let mut handles = Vec::new();
+
+        for _ in 0..READERS {
+            let readers_hit = std::sync::Arc::clone(&readers_hit);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..ITERS {
+                    let d = SpawnDefaults::get();
+                    // The correlation invariant: a published snapshot always
+                    // carries matching min_heap_size / fullsweep_after (every
+                    // writer below -- and the seed above -- sets them
+                    // together). A torn read would break this.
+                    assert_eq!(
+                        d.min_heap_size as u32, d.fullsweep_after,
+                        "torn SpawnDefaults snapshot: min_heap_size={} fullsweep_after={}",
+                        d.min_heap_size, d.fullsweep_after,
+                    );
+                    readers_hit.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }));
+        }
+        for w in 0..WRITERS {
+            handles.push(std::thread::spawn(move || {
+                // Distinct correlated V per writer, cycled so each write
+                // publishes a fresh pair.
+                let vs = [300_u32, 400, 500, 600];
+                for i in 0..ITERS {
+                    let v = vs[(w + i) % vs.len()] as usize;
+                    SpawnDefaults::with_mut(|d| {
+                        d.min_heap_size = v;
+                        d.fullsweep_after = v as u32;
+                    });
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker thread panicked");
+        }
+
+        // Every reader iteration observed a correlated snapshot.
+        assert_eq!(
+            readers_hit.load(std::sync::atomic::Ordering::Relaxed),
+            (READERS * ITERS) as u64,
+            "all reader iterations must complete"
+        );
+        // Final state is still a consistent (correlated) snapshot -- the last
+        // writer's pair landed together, no torn publish.
+        let final_d = SpawnDefaults::get();
+        assert_eq!(
+            final_d.min_heap_size as u32, final_d.fullsweep_after,
+            "final SpawnDefaults snapshot must be correlated after concurrent writes"
+        );
+
+        // Restore the global so sibling tests observe the OTP defaults.
+        SpawnDefaults::with_mut(|d| {
+            d.min_heap_size = orig.min_heap_size;
+            d.fullsweep_after = orig.fullsweep_after;
+        });
+    }
+
     /// A `Process::new` call picks up the active `SpawnDefaults` when
     /// `SpawnOpts::min_heap_size` is `None`.
     #[test]

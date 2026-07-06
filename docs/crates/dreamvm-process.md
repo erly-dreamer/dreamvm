@@ -507,6 +507,67 @@ tests pin the post-hoist size so a future field addition lands in the
 right cluster. See the "Process struct bloat" bullet in
 `docs/perf/investigate-later.md`.
 
+### SpawnDefaults lock-free read path (2026-07-06)
+
+`SpawnDefaults` (the VM-wide spawn defaults: `fullsweep_after`,
+`min_heap_size`, `min_bin_vheap_size`, `backtrace_depth`, the
+`max_heap_size` quartet) is read once per `Process::new` (the sans-io
+spine of every `spawn/1,2,3`) and written only by
+`erlang:system_flag/2`. The read-heavy / rare-write profile made the
+prior `Mutex<SpawnDefaults>` (a `Mutex::lock` per spawn, profiled as
+the single biggest spawn cost after the Process-struct hoist) the
+classic lock-free fit.
+
+The store is now `OnceLock<ArcSwap<SpawnDefaults>>` (the `arc-swap`
+crate). Readers go through a per-thread `arc_swap::cache::Cache`:
+`SpawnDefaults::get` revalidates the cache with one `Relaxed` pointer
+compare against the published `ArcSwap`, then clones out the small
+snapshot -- no `Mutex`, no refcount inc/dec on the hot path. Writers
+(`SpawnDefaults::with_mut`) take a separate `SPAWN_DEFAULTS_WRITE_LOCK`
+(serialising writers so concurrent `system_flag` calls can't lose
+updates), then publish a fresh `Arc` via `store`, which each thread's
+cache picks up on its next `get`. The `get` / `with_mut` signatures are
+unchanged, so every call site (`Process::new`, the `system_info`
+GC-defaults read side, the `stdlib.rs` `system_flag` write side, the
+interp `cap_provided_stacktrace` read) is byte-identical; the win is
+confined to the definition site.
+
+`get()` / `with_mut()` signatures are stable by design so this and any
+future read-path change stays localised.
+
+Cross-scheduler correctness (ADR 0014): a reader observes either the
+pre- or post-publish snapshot in full -- never a torn read across
+fields -- because the whole `SpawnDefaults` is immutable behind the
+published `Arc`. Each scheduler thread carries its own cache, so a
+`get` on one thread never serialises against a `get` on another. A
+`system_flag` write becomes visible to a scheduler on its next spawn
+(one-slot visibility lag at most), matching OTP's "affects subsequently
+spawned processes" semantics. The `spawn_defaults_concurrent_get_vs_
+with_mut_never_tears` test exercises exactly this race (4 reader
+threads + 2 writer threads, correlated-pair writes + correlated-pair
+read checks) under both the default and `--features unsafe-arena`
+builds.
+
+Measurement (powersave governor, so relative A/B only, needs quiet-host
+verification): the isolated read path (`benches/spawn_footprint.rs`
+`spawn_defaults_get/read`) drops from ~9-10 ns (`Mutex::lock` + clone)
+to ~5.6-6.1 ns (cache revalidate + clone), a ~38-40% per-`get` cut. The
+whole-`Process::new` cost (~220 ns/elem, dominated by heap alloc + field
+zeroing) is within noise of unchanged on this microbench -- the
+isolated read-path bench is the directional signal. Two arc-swap
+primitives were measured and rejected: `load_full()` (~17 ns, refcount
+inc/dec, SLOWER than uncontended Mutex) and `load()` Guard (~10 ns,
+parity with Mutex). The cache is strictly better than both and scales
+to N>1 schedulers (where a Mutex would serialise every spawn).
+
+The measured-null caveat the perf-campaign playbook names applies here:
+at single-scheduler N=1 the cache win is small in absolute terms (a few
+ns per spawn); the lock-free conversion's real payoff is that it removes
+the ONE global lock that would have serialised spawns across all
+schedulers once N>1 lands. The per-spawn lock-acquire cost (even
+uncontended) is the target the cache removes; it does so whether or not
+there is live contention.
+
 ### per-message delivery cost note (2026-06-14)
 
 A profiling pass on the `ring` workload (the Gate-2 scheduler/spawn
