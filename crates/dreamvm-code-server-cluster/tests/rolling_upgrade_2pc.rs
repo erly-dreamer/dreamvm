@@ -538,8 +538,15 @@ fn three_node_2pc_prepare_failure_aborts_all_nodes() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore = "BLOCKER: G1 driver gap -- DreamNode has no code-server-cluster receiver wiring; \
-             see rolling_upgrade_2pc.rs inline notes for the four missing pieces"]
+#[ignore = "NORTHSTAR feature gap -- DreamNode has no code-server-cluster receiver \
+            wiring (4 pieces: CODE_SERVER_CLUSTER_NAME registration, v1 pre-load, \
+            DistInbox drain -> ClusterReload::on_message routing + action execution, \
+            version-query RPC). See docs/process/backlog.md [Cluster-2PC] entry + \
+            the inline notes at rolling_upgrade_2pc.rs:41-48 + \
+            docs/crates/dreamvm-code-server-cluster.md Deferred section. The pure \
+            state machine ships; the live driver does not. Standard OTP does not do \
+            cluster-wide 2PC (per-node code:load_file + sync_nodes barrier is the \
+            OTP-parity path, covered by v0.7 [Hot-upgrade] release_handler work)."]
 fn rolling_upgrade_live_cluster() {
     // When this runs: use the MeshNode pattern from partition_heal.rs to form a
     // 3-node TLS cluster, then:
