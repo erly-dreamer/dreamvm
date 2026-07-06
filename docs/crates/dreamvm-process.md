@@ -568,6 +568,57 @@ schedulers once N>1 lands. The per-spawn lock-acquire cost (even
 uncontended) is the target the cache removes; it does so whether or not
 there is live contention.
 
+### Live-set sharded read path (2026-07-06)
+
+The node-global live-pid set (`live_set::LiveSet`, the cross-scheduler
+view behind `erlang:is_process_alive/1`) is read once per probe for a
+pid homed on a sibling scheduler and written only at spawn / exit. The
+hottest named reader is OTP's `logger_h_common:log/2`, which probes the
+owner pid on EVERY log event; at the N=CPU default the owner frequently
+lives on a sibling, so the probe falls through to the set. The pre-lever
+shape was a single `Arc<RwLock<HashSet<ErlPid>>>`, so every cross-
+scheduler probe took the ONE global read lock and the read-side atomic
+serialised on one cache line across all readers.
+
+The set is now sharded into `NUM_SHARDS` (= 16) independent
+`RwLock<HashSet<ErlPid>>` buckets behind `Arc<LiveSet>` (the outer lock
+is gone). The shard key is the low bits of the local pid `id`, which the
+`PidGenerator` increments by one per spawn, so consecutive pids round-
+robin across the shards. A `contains` probe locks ONE shard (read); a
+concurrent probe for a pid in a different shard takes a different lock
+and does not bounce this probe's cache line. Writes (spawn insert, exit
+remove) lock only the owning shard, so an exit on shard K does not
+block a probe on shard J. The four `table.rs` call sites (spawn insert,
+`is_alive_observed` contains, exit remove, halt remove) dropped their
+`.write()/.read().expect()` wrappers and now call `insert` / `remove` /
+`contains` directly on the shared `Arc<LiveSet>`.
+
+Sharding (not `ArcSwap` copy-on-write) is the sound fit here: the set
+can hold thousands of live pids under supervision churn, so a COW
+snapshot would be O(set size) per spawn / exit. A future lever could go
+fully lock-free (epoch-based reclamation / a dense generation-indexed
+table); this lever removes the single global lock from the hot path at
+low risk and leaves the shape open to that later swap.
+
+Liveness contract preserved: a `contains` racing a `remove` on the same
+shard observes pre- or post-remove (the shard `RwLock` serialises the
+two), the same window the pre-lever single-lock set had. OTP allows a
+just-exited process to read alive-or-dead in this window; the sharded
+set keeps it, no wider. Migration still never touches the set. Stress:
+`concurrent_contains_vs_remove_stays_defined` and
+`multi_thread_spawn_exit_probe_churn_across_all_shards` prove the
+contract holds under N-way contention; the existing
+`cross_sched_is_process_alive` suite stays green.
+
+Measurement (powersave governor, so relative A/B only, needs quiet-host
+verification): `benches/live_set_contains.rs` drives `contains` from N
+threads with a per-thread pseudo-random probe walk over 4096 live pids.
+Per-probe cost: legacy (single global lock) climbs ~33 ns at N=1 to
+~80-145 ns at N=4-16, while sharded stays flat at ~22-31 ns at every N,
+with parity at N=1 (no single-scheduler regression). The curve shape
+(legacy climbs, sharded flat) is the defensible signal on a busy host;
+the absolute wall-clock headline needs a quiet-host run.
+
 ### per-message delivery cost note (2026-06-14)
 
 A profiling pass on the `ring` workload (the Gate-2 scheduler/spawn

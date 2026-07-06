@@ -1,5 +1,21 @@
 # Live pid liveness fast path
 
+## Status
+
+LANDED (2026-07-06): the node-global live-pid set is sharded into sixteen
+independent `RwLock<HashSet<ErlPid>>` buckets behind `Arc<LiveSet>`, so a
+`contains` probe (`is_process_alive/1`'s sibling-owned arm) locks ONE shard
+instead of the single global `RwLock`. The "Sharded or read-copy-update set"
+candidate (lowest-risk option) won; the per-shard lock is the read path, and
+the shard key is the low bits of the local pid `id` (round-robin across
+shards). See the "Live-set sharded read path" note in
+`docs/crates/dreamvm-process.md` and the bench at
+`crates/dreamvm-process/benches/live_set_contains.rs`. The remaining
+candidates below (packed local pid key, generation-indexed dense table,
+logger-local cache, full lock-free / epoch-based reclamation) are NOT
+landed; they are open follow-ups for a future lever if the sharded lock
+itself becomes the bottleneck.
+
 ## Triage note (2026-07-02 pull)
 
 Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, strong-MAYBE
