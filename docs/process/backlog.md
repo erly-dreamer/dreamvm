@@ -266,7 +266,6 @@ C-FFI ADR (ADR 0009).
 Networking / distribution (OTP 29 esock is default-on; OTP ships ssh) -- `[Network]`:
 
 - **[Dist]** `-epmd_module Mod` residual: the custom-module dispatch (start_link/register_node/port_please/address_please via the native-callback primitive) works for the boot listen/connect path, and the post-boot OUTBOUND-dial scheduler pump is wired (`maybe_pump_dial` at the serve-loop seed dials, reconnect, `wait_sync_nodes` barrier, and post-boot connect requests). SOLE remaining: the inbound-handshake ADVERTISED creation stays at the bind-time placeholder -- adopting the `register_node` creation there needs an erly `DistListenerNoEpmd::set_creation` seam (erly pool).
-- **[Dist]** `link/1`/`unlink/1` dist-flush race (surfaced by `dist_exit_link_e2e link_die` under parallel load): DREAM queues `DOP_LINK`/`DOP_UNLINK` asynchronously and returns from the BIF before the bytes flush; OTP flushes the dist output buffer eagerly before the BIF returns. The async window lets a kill arriving over a separate connection race the `DOP_LINK` delivery, so the link is not yet installed on the peer when the exit signal lands. Runtime fix: flush the dist output buffer before `link/1`/`unlink/1` return (match OTP's eager flush). Test workaround in place (polls `process_info(Target, links)` for the propagated link before the kill). See `crates/dreamvm-acceptance/tests/dist_exit_link_e2e.rs`.
 
 Stdlib / output fidelity (OTP succeeds; DREAM notsup/badarg or wrong output) -- `[Stdlib]`:
 
@@ -285,42 +284,39 @@ Debugger / coverage completeness:
 > out-of-backlog design set. No concrete bullets yet; the live v0.8 content below
 > is the test-suite work moved out of v0.7.
 
-## TOP: test-suite parallelism / developer velocity
+## TOP: acceptance-suite parallelism / developer velocity
 
-**Problem.** Integration validation (`cargo test --workspace` + `just
-acceptance`) leaves most cores idle -- observed 2026-07-03: a single core at
-~20% through the whole acceptance phase on a many-core box. The acceptance
-suite is largely SEQUENTIAL and latency-bound (daemon boots, OTP-oracle `erl`
-subprocesses, epmd/TLS handshakes, fixed retry/backoff sleeps), and several
-diffs (the DETS oracle tests) are pinned `--test-threads=1`. Every integration
-validation pays this wall-clock, so it compounds. This is a developer-velocity
-lever (not a v0.6/v0.7 product gate), but it taxes every merge.
+The workspace half of this landed: `just preflight` now runs the workspace
+test stage under `cargo-nextest` (parallel across cores, bounded by the
+`.config/nextest.toml` slow-timeout; doctests still go through
+`cargo test --doc`). `cargo-nextest` is a build prerequisite
+(`cargo install cargo-nextest` / `cargo binstall cargo-nextest`; see CLAUDE.md).
+The open half is the ACCEPTANCE suite, which still runs via the serial
+`just acceptance` justfile recipe.
+
+**Problem.** The acceptance suite is largely SEQUENTIAL and latency-bound
+(daemon boots, OTP-oracle `erl` subprocesses, epmd/TLS handshakes, fixed
+retry/backoff sleeps), and several diffs (the DETS oracle tests) are pinned
+`--test-threads=1`. Observed 2026-07-03: a single core at ~20% through the
+whole acceptance phase on a many-core box. Every integration validation pays
+this wall-clock, so it compounds. This is a developer-velocity lever (not a
+v0.6/v0.7 product gate), but it taxes every merge.
 
 **Levers, cheapest first:**
 
-1. **Run `cargo test --workspace` and `just acceptance` CONCURRENTLY in the
-   validation flow.** They are independent and their resource profiles are
-   complementary -- workspace is CPU-bound, acceptance is I/O/latency-bound --
-   so overlapping them hides the acceptance idle time behind workspace
-   compute. Orchestration change only (two background jobs, gate the merge on
-   BOTH), no code. Do this immediately for the next integration.
-2. **Parallelize the acceptance suite itself.** Most acceptance tests are
+1. **Parallelize the acceptance suite itself.** Most acceptance tests are
    independent daemon scenarios serialized only by RESOURCE COLLISION (fixed
    epmd ports, node names, TCP ports, tmp dirs, a shared OTP-oracle), NOT by
    inherent dependency. Give each test isolated ports + node-names + epmd
    instance + tmp dir so `cargo test` can fan them across cores. The
    `--test-threads=1` pin on the DETS/OTP-oracle diffs exists because they
-   "flake under parallel cargo load" -- that is a resource-isolation bug to
+   "flake under parallel cargo load"; that is a resource-isolation bug to
    fix, not an inherent serialization.
-3. **Adopt `cargo-nextest`** for workspace + acceptance: per-test process
-   isolation, better parallel scheduling, and per-test timeouts (which would
-   also have surfaced the DETS 610s hang as a timeout, not a wall-clock
-   mystery). Evaluate against the OTP-oracle subprocess tests.
-4. **Audit the `#[ignore]`d OTP-oracle-subprocess tests** (`just acceptance`
-   runs them serially) for which can parallelize once (2) lands.
+2. **Audit the `#[ignore]`d OTP-oracle-subprocess tests** (`just acceptance`
+   runs them serially) for which can parallelize once (1) lands.
 
 Owner: test-infra. Gate for any change: the differential/oracle tests must stay
-deterministic under the new parallelism (isolation is the whole point -- a flake
+deterministic under the new parallelism (isolation is the whole point; a flake
 means isolation is incomplete).
 
 ## Test-suite work (moved from v0.7)
