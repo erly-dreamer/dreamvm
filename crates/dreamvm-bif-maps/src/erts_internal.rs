@@ -233,10 +233,11 @@ fn build_iterator_chain_list_path(pairs: &[(Term, Term)], keys: &Term) -> Result
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
-    // Build the nested-tuple chain in reverse.
+    // Build the nested-tuple chain in reverse via the inline tuple3
+    // constructor (no per-tuple Vec malloc).
     let mut acc = none_atom_owned();
     for (k, v) in ordered_pairs.into_iter().rev() {
-        acc = Term::tuple(vec![k, v, acc]);
+        acc = Term::tuple3(k, v, acc);
     }
     Ok(acc)
 }
@@ -262,11 +263,15 @@ fn none_atom() -> Term {
 /// For a slice `[(k_s, v_s), (k_{s+1}, v_{s+1}), ..., (k_{n-1}, v_{n-1})]`,
 /// returns `{k_s, v_s, {k_{s+1}, v_{s+1}, ... {k_{n-1}, v_{n-1}, none}}}`.
 /// Empty slice -> `none`.
+///
+/// Perf: builds each 3-tuple via `Term::tuple3`, which writes the inline
+/// `SmallVec<[Term; 4]>` store directly (no transient `Vec<Term>` malloc
+/// per tuple). This is the `maps:fold/3` / `map/2` / `filter/2` hot path.
 fn build_iterator_chain(pairs: &[(Term, Term)], start: usize) -> Term {
     let mut acc = none_atom();
     for i in (start..pairs.len()).rev() {
         let (k, v) = &pairs[i];
-        acc = Term::tuple(vec![k.clone(), v.clone(), acc]);
+        acc = Term::tuple3(k.clone(), v.clone(), acc);
     }
     acc
 }
@@ -275,11 +280,14 @@ fn build_iterator_chain(pairs: &[(Term, Term)], start: usize) -> Term {
 ///
 /// Walks the slice in reverse to prepend cons cells onto `Acc`, matching
 /// OTP's `while(n--) { res = CONS(hp, tup, res); }` pattern.
+///
+/// Perf: builds each 2-tuple via `Term::tuple2` (inline SmallVec, no
+/// per-tuple Vec malloc).
 fn build_list_prefix(pairs: &[(Term, Term)], start: usize, acc: Term) -> Term {
     let mut result = acc;
     for i in (start..pairs.len()).rev() {
         let (k, v) = &pairs[i];
-        let tup = Term::tuple(vec![k.clone(), v.clone()]);
+        let tup = Term::tuple2(k.clone(), v.clone());
         result = Term::cons(tup, result);
     }
     result

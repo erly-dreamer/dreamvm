@@ -6,7 +6,7 @@ use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
-use crate::helpers::{as_map, badarg, badmap, vec_to_list};
+use crate::helpers::{as_map, badarg, badmap};
 
 // ---------------------------------------------------------------------------
 // maps:keys/1
@@ -25,11 +25,21 @@ use crate::helpers::{as_map, badarg, badmap, vec_to_list};
 /// `erts_ycf_trap_driver` with `iterations_per_red = 15` (`erl_map.c:1242`),
 /// yielding + charging ~1 reduction per 15 entries. `len(arg1)` counts the
 /// map's key-value pairs (the cost DSL sizes both the small and HAMT shapes).
+///
+/// Perf: builds the cons chain directly off the sorted slice by reverse
+/// iteration, skipping the intermediate `Vec<Term>` the earlier
+/// `collect()`-then-`vec_to_list` shape paid. Mirrors the lists wave-1
+/// borrow-stream discipline: the per-entry work is one clone + one cons cell,
+/// with no transient Vec allocation. Iteration order (ascending BEAM term
+/// order for small maps, sorted for HAMT) is unchanged.
 #[dreamvm_bif_macro::bif(module = "maps", name = "keys", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_keys(map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
-    Ok(vec_to_list(keys))
+    let mut list = Term::nil();
+    for (k, _) in pairs.iter().rev() {
+        list = Term::cons(k.clone(), list);
+    }
+    Ok(list)
 }
 
 // ---------------------------------------------------------------------------
@@ -47,11 +57,18 @@ pub fn maps_keys(map: Term) -> Result<Term, Exception> {
 /// Cost is size-proportional (K3 Gap B): OTP `maps_values_1` runs through the
 /// `erts_ycf_trap_driver` with `iterations_per_red = 15` (`erl_map.c:2299`),
 /// matching `maps:keys/1`. `len(arg1)` counts the map's key-value pairs.
+///
+/// Perf: builds the cons chain directly off the sorted slice by reverse
+/// iteration, skipping the intermediate `Vec<Term>` the earlier
+/// `collect()`-then-`vec_to_list` shape paid (same shape as `keys/1`).
 #[dreamvm_bif_macro::bif(module = "maps", name = "values", arity = 1, cost = "len(arg1) / 15")]
 pub fn maps_values(map: Term) -> Result<Term, Exception> {
     let pairs = as_map(&map).ok_or_else(|| badmap(map.clone()))?;
-    let values: Vec<Term> = pairs.iter().map(|(_, v)| v.clone()).collect();
-    Ok(vec_to_list(values))
+    let mut list = Term::nil();
+    for (_, v) in pairs.iter().rev() {
+        list = Term::cons(v.clone(), list);
+    }
+    Ok(list)
 }
 
 // ---------------------------------------------------------------------------
@@ -135,15 +152,24 @@ pub fn maps_iterator_2(map: Term, order: Term) -> Result<Term, Exception> {
         }
         // ordered: ascending BEAM term order. DREAM's Vec is already sorted,
         // so the key sequence is the keys as-is. Return [Keys | Map].
+        // Build the cons chain directly off the slice by reverse iteration
+        // (no intermediate Vec), matching `keys/1`.
         ReprView::Atom(a) if a.atom().as_str() == "ordered" => {
-            let keys: Vec<Term> = pairs.iter().map(|(k, _)| k.clone()).collect();
-            let key_list = vec_to_list(keys);
+            let mut key_list = Term::nil();
+            for (k, _) in pairs.iter().rev() {
+                key_list = Term::cons(k.clone(), key_list);
+            }
             Ok(make_iterator(key_list, map))
         }
-        // reversed: descending order -- reverse the key list.
+        // reversed: descending order -- the key list head is the largest key.
+        // Build the cons chain directly: iterate the slice forward, prepending
+        // (no intermediate Vec). Forward iteration + prepend yields the same
+        // descending order the collect-reverse-then-vec_to_list shape did.
         ReprView::Atom(a) if a.atom().as_str() == "reversed" => {
-            let rev_keys: Vec<Term> = pairs.iter().rev().map(|(k, _)| k.clone()).collect();
-            let key_list = vec_to_list(rev_keys);
+            let mut key_list = Term::nil();
+            for (k, _) in pairs.iter() {
+                key_list = Term::cons(k.clone(), key_list);
+            }
             Ok(make_iterator(key_list, map))
         }
         // Fun: handled by the HO path; pure-BIF form raises badarg.

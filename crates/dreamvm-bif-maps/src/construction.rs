@@ -85,11 +85,17 @@ pub fn maps_from_list(list: Term) -> Result<Term, Exception> {
 pub fn maps_to_list(map: Term) -> Result<Term, Exception> {
     // Fast path: a direct map term.
     if let Some(pairs) = as_map(&map) {
-        let tuples: Vec<Term> = pairs
-            .iter()
-            .map(|(k, v)| Term::tuple(vec![k.clone(), v.clone()]))
-            .collect();
-        return Ok(vec_to_list(tuples));
+        // Build the cons chain directly off the sorted slice by reverse
+        // iteration, skipping the intermediate `Vec<Term>` of tuples the
+        // earlier `collect()`-then-`vec_to_list` shape paid. Mirrors the
+        // lists wave-1 borrow-stream discipline: per-entry work is one tuple
+        // + one cons cell, no transient Vec. Pair order (ascending BEAM term
+        // order) is unchanged.
+        let mut list = Term::nil();
+        for (k, v) in pairs.iter().rev() {
+            list = Term::cons(Term::tuple2(k.clone(), v.clone()), list);
+        }
+        return Ok(list);
     }
     // Iterator path: walk via maps:next/1. Any error becomes {badmap, Iter}.
     to_list_from_iterator(&map).map_err(|_| badmap(map.clone()))
@@ -105,7 +111,7 @@ fn to_list_from_iterator(iter: &Term) -> Result<Term, Exception> {
         match stepped.view() {
             // {K, V, NextIter}: collect the pair, continue.
             ReprView::Tuple(parts) if parts.len() == 3 => {
-                tuples.push(Term::tuple(vec![parts[0].clone(), parts[1].clone()]));
+                tuples.push(Term::tuple2(parts[0].clone(), parts[1].clone()));
                 cur = parts[2].clone();
             }
             // none: exhausted.
