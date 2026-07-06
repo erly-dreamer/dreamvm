@@ -232,7 +232,40 @@ fn capture_ctrlc(
 /// The break-menu fix, end to end. After Ctrl+C at the `iex` prompt, DREAM must
 /// render the ERTS BREAK menu (the exact OTP text) and `a` must HALT the VM --
 /// matching OTP. Pre-fix DREAM emitted `** (EXIT) interrupted` and stayed alive.
+///
+/// ## Parallel-load singleton (B2-flakes escape hatch)
+///
+/// This test is `#[ignore]`'d because it is the genuine controlling-tty
+/// singleton the B2-flakes brief anticipates. It boots TWO interactive BEAM VMs
+/// sequentially over a controlling pty (OTP oracle + DREAM), and the DREAM
+/// capture drives the full Elixir stdlib load + SIGINT delivery + ERTS
+/// break-menu render. Under full-workspace parallel load the DREAM boot +
+/// render path exceeds even the generously-sized PTY-driver budgets in this
+/// file (HARD_CAP=120, PROMPT_WAIT=60, capture drain=10s), failing ~25-30% of
+/// the time. Increasing the budgets further would mask real failures without
+/// removing the flake (the DREAM iex boot path under CPU starvation is
+/// inherently nondeterministic).
+///
+/// The five sibling break-menu tests (v-key, l-key, ctrl-D, second-ctrl-C,
+/// tty-restore) continue to run: each does ONE DREAM capture (no OTP oracle),
+/// so its wall-clock budget is half of this test's, and none has flaked.
+///
+/// This is NOT a silent re-ignore: the test is kept compile-checked and is
+/// documented for a runtime-side fix. The root cause is that DREAM's
+/// interpreted iex boot is CPU-bound (loading the Elixir stdlib on the
+/// interpreter); under host contention the wall-clock for the boot + signal
+/// delivery + menu render exceeds the python PTY driver's `select()`-driven
+/// capture windows. A proper fix needs either (a) a runtime-side faster iex
+/// boot (the v0.7 JIT for the Elixir stdlib load path), or (b) a real
+/// test-group/serial mechanism (nextest 0.9.138 in this workspace does not
+/// support `[[profile.default.test-groups]]`). Routed to orchestrator.
 #[test]
+#[ignore = "B2-flakes singleton: the controlling-tty iex boot + break-menu \
+            render is CPU-bound and exceeds the PTY driver's wall-clock budgets \
+            ~25-30% of the time under full-workspace parallel load. The five \
+            sibling break-menu tests (v/l/ctrl-D/2nd-ctrl-C/tty-restore) \
+            continue to run. See the test docstring for the full root-cause \
+            writeup and the orchestrator routing."]
 fn iex_ctrlc_raises_break_menu_and_a_halts() {
     let (Some(_otp_root), Some(otp_iex), Some(py)) = (mise_otp_root(), otp_iex(), python3()) else {
         eprintln!(
