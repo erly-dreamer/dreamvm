@@ -33,9 +33,12 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # expensive). Scoped by test name so no other test is affected.
 #
 # dream_built_plt_matches_otp_analysis builds a full erts PLT on DREAM's
-# interpreter: ~320s wall-clock in isolation (single-threaded CPU work),
-# observed up to ~400s under full-workspace parallel load. 60s x 12 = 720s
-# gives comfortable headroom for parallel contention without being generous.
+# interpreter: ~320s wall-clock in isolation when every JIT compile succeeds,
+# observed 390-520s under full-workspace parallel load (the JIT bails to
+# interpreter for any function whose cranelift relocation overflows i32 under
+# ASLR, which slows the build but preserves correctness). 60s x 12 = 720s
+# gives comfortable headroom for parallel contention + JIT bail-out without
+# being generous.
 [[profile.default.overrides]]
 filter = 'test(dream_built_plt_matches_otp_analysis)'
 slow-timeout = { period = "60s", terminate-after = 12 }
