@@ -119,8 +119,14 @@ fn tempdir(tag: &str) -> PathBuf {
 const PTY_DRIVER: &str = r#"
 import os, sys, pty, select, time, signal, errno
 CMD = sys.argv[1:]
-HARD_CAP = 50.0
-PROMPT_WAIT = 40.0
+# Timing budgets sized for full-workspace parallel load: DREAM's interpreted
+# iex boot and break-menu render are CPU-heavy; under 30x+ parallel contention
+# the prompt arrives at ~15-20s and the break-menu render takes ~5-8s after
+# SIGINT. HARD_CAP=120 + PROMPT_WAIT=60 give comfortable headroom without
+# masking real bugs (the test still asserts the menu text + halt, just allows
+# more wall-clock for the CPU-starved VM to produce them).
+HARD_CAP = 120.0
+PROMPT_WAIT = 60.0
 start = time.time()
 pid, fd = pty.fork()
 if pid == 0:
@@ -155,13 +161,13 @@ while b"iex(1)>" not in buf:
     buf += drain(1.0)
 # First Ctrl+C: should raise the BREAK menu.
 os.write(fd, b"\x03")
-menu = drain(4.0)
+menu = drain(10.0)
 # Then 'a' (abort) at the menu: should HALT the VM.
 try:
     os.write(fd, b"a")
 except OSError:
     pass
-drain(4.0)
+drain(10.0)
 # Give the process a beat to exit, then poll liveness.
 halted = 0
 for _ in range(20):
@@ -200,7 +206,7 @@ fn capture_ctrlc(
     };
 
     let out = Command::new("timeout")
-        .arg("70")
+        .arg("130")
         .arg(py)
         .arg(driver)
         .arg(&target)
@@ -294,8 +300,8 @@ fn iex_ctrlc_raises_break_menu_and_a_halts() {
 const PTY_DRIVER_VKEY: &str = r#"
 import os, sys, pty, select, time, signal, errno
 CMD = sys.argv[1:]
-HARD_CAP = 50.0
-PROMPT_WAIT = 40.0
+HARD_CAP = 120.0
+PROMPT_WAIT = 60.0
 start = time.time()
 pid, fd = pty.fork()
 if pid == 0:
@@ -330,16 +336,16 @@ while b"iex(1)>" not in buf:
     buf += drain(1.0)
 # Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
 os.write(fd, b"\x03")
-drain(4.0)
+drain(10.0)
 # 'v': print the emulator version, returning to the shell.
 os.write(fd, b"v")
-vout = drain(4.0)
+vout = drain(10.0)
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
 try:
     os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a")
 except OSError:
     pass
-drain(2.0)
+drain(6.0)
 kill()
 sys.stdout.write("VOUT_HEX=" + vout.hex() + "\n")
 "#;
@@ -363,7 +369,7 @@ fn capture_vkey(
     };
 
     let out = Command::new("timeout")
-        .arg("70")
+        .arg("130")
         .arg(py)
         .arg(driver)
         .arg(&target)
@@ -451,8 +457,8 @@ fn break_menu_v_prints_emulator_version() {
 const PTY_DRIVER_LKEY: &str = r#"
 import os, sys, pty, select, time, signal, errno
 CMD = sys.argv[1:]
-HARD_CAP = 50.0
-PROMPT_WAIT = 40.0
+HARD_CAP = 120.0
+PROMPT_WAIT = 60.0
 start = time.time()
 pid, fd = pty.fork()
 if pid == 0:
@@ -487,16 +493,16 @@ while b"iex(1)>" not in buf:
     buf += drain(1.0)
 # Ctrl+C: raise the BREAK menu, then drain (and discard) the menu render.
 os.write(fd, b"\x03")
-drain(4.0)
+drain(10.0)
 # 'l': dump loaded modules, returning to the shell.
 os.write(fd, b"l")
-lout = drain(4.0)
+lout = drain(10.0)
 # Clean shutdown: Ctrl+C then 'a' (abort) so no child is left running.
 try:
     os.write(fd, b"\x03"); drain(1.0); os.write(fd, b"a")
 except OSError:
     pass
-drain(2.0)
+drain(6.0)
 kill()
 sys.stdout.write("LOUT_HEX=" + lout.hex() + "\n")
 "#;
@@ -509,7 +515,7 @@ fn capture_lkey(py: &Path, driver: &Path, bin: &Path, dir: &Path) -> Option<Vec<
     std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
 
     let out = Command::new("timeout")
-        .arg("70")
+        .arg("130")
         .arg(py)
         .arg(driver)
         .arg(&link)
@@ -578,8 +584,8 @@ const PTY_DRIVER_EXIT: &str = r#"
 import os, sys, pty, select, time, signal, errno
 AFTER = bytes.fromhex(sys.argv[1])
 CMD = sys.argv[2:]
-HARD_CAP = 50.0
-PROMPT_WAIT = 40.0
+HARD_CAP = 120.0
+PROMPT_WAIT = 60.0
 start = time.time()
 pid, fd = pty.fork()
 if pid == 0:
@@ -614,13 +620,13 @@ while b"iex(1)>" not in buf:
     buf += drain(1.0)
 # Raise the BREAK menu, drain the render.
 os.write(fd, b"\x03")
-drain(4.0)
+drain(10.0)
 # Send the control-path exit input under test.
 try:
     os.write(fd, AFTER)
 except OSError:
     pass
-drain(4.0)
+drain(10.0)
 halted = 0
 for _ in range(20):
     if not alive():
@@ -646,7 +652,7 @@ fn capture_exit_probe(
     std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
 
     let out = Command::new("timeout")
-        .arg("70")
+        .arg("130")
         .arg(py)
         .arg(driver)
         .arg(after_hex)
@@ -749,8 +755,8 @@ import os, sys, pty, select, time, signal, errno, termios
 RAISE = bytes.fromhex(sys.argv[1])
 EXIT = bytes.fromhex(sys.argv[2])
 CMD = sys.argv[3:]
-HARD_CAP = 50.0
-PROMPT_WAIT = 40.0
+HARD_CAP = 120.0
+PROMPT_WAIT = 60.0
 start = time.time()
 pid, fd = pty.fork()
 if pid == 0:
@@ -796,12 +802,12 @@ before = mode()
 # Raise (e.g. the BREAK menu), then send the exit input under test.
 if RAISE:
     os.write(fd, RAISE)
-    drain(4.0)
+    drain(10.0)
 try:
     os.write(fd, EXIT)
 except OSError:
     pass
-drain(4.0)
+drain(10.0)
 halted = 0
 for _ in range(25):
     if not alive():
@@ -838,7 +844,7 @@ fn capture_tty_restore(
     std::os::unix::fs::symlink(bin, &link).expect("symlink iex");
 
     let out = Command::new("timeout")
-        .arg("70")
+        .arg("130")
         .arg(py)
         .arg(driver)
         .arg(raise_hex)
