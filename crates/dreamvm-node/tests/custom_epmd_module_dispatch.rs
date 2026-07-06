@@ -27,7 +27,7 @@
 //! Skips when the pinned `erlc` is absent (matches the repo's erlc-gated tests).
 
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -45,11 +45,22 @@ use dreamvm_sched::{RunResult, Scheduler};
 const BOGUS_EPMD: SocketAddr =
     SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 1);
 
-/// Slot-1-distinct base port so parallel slot runs do not collide. Each test
-/// offsets from here.
-const PORT_BASE: u16 = 47810;
-
 const COOKIE: &str = "custom_epmd_cookie";
+
+/// An OS-assigned free TCP port on loopback. Used to pick a unique fixed-port
+/// for the `my_epmd` callbacks so parallel test invocations (sibling slots,
+/// other workspace tests that bind ephemeral ports) do not collide on a
+/// hardcoded port number. A small race window remains (another process could
+/// grab the port between the listener drop and the test's bind), but on a
+/// loopback test box it is negligible and far better than a constant port that
+/// GUARANTEES a collision under parallel load.
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .expect("bind 0")
+        .local_addr()
+        .expect("local_addr")
+        .port()
+}
 
 fn erlc_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -158,7 +169,10 @@ async fn custom_epmd_module_drives_listen_register_and_a_connect_round_trip() {
         return;
     };
     let dir = unique_tmpdir("roundtrip");
-    let port = PORT_BASE;
+    // Pick a fresh OS-assigned free port so parallel test invocations do not
+    // collide on a fixed port number (the previous PORT_BASE constant
+    // collided intermittently under full-workspace parallel load).
+    let port = free_port();
     let src = happy_epmd_src(port);
 
     // Two independent VMs (separate nodes), each with my_epmd loaded.
