@@ -24,7 +24,7 @@
 //! Verified against OTP 29.0.1 (see `tests/newer_edge_differential.rs`).
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprView, Term};
+use dreamvm_term::{ReprOwned, ReprView, Term};
 
 use crate::construction::{false_term, term_to_vec, value_atom_term, vec_to_list};
 
@@ -139,21 +139,71 @@ pub fn bif_keystore_4(key: Term, n: Term, list: Term, new_tuple: Term) -> Result
 /// head guard fails / inner recursion hits no matching clause). Not badarg.
 /// Verified OTP 29.0.1: `lists:keytake(a, 0, [...])` -> function_clause;
 /// `lists:keytake(a, 1, not_a_list)` -> function_clause.
+///
+/// Perf: two-pass over the cons spine. The first pass is *borrow-only*
+/// (`view()`) and locates the match position; on miss it allocates nothing
+/// (the earlier `term_to_vec` cloned every element into a Vec before
+/// scanning). The second pass walks the owned list via `into_repr_owned`
+/// only up to the match, cloning the prefix and reusing the suffix as the
+/// tail of `RestList` -- so a hit at position P pays P prefix clones + the
+/// one matched-tuple clone, never N. Total work on miss is one N-cell
+/// borrow walk; on hit it is N borrows + P clones + P cons cells.
 #[dreamvm_bif_macro::bif(module = "lists", name = "keytake", arity = 3, cost = 3)]
 pub fn bif_keytake_3(key: Term, n: Term, list: Term) -> Result<Term, Exception> {
     let n_int = extract_key_pos(&n)?;
-    // Non-list L: OTP's inner keytake/4 hits no matching clause -> function_clause.
-    let mut elems = term_to_vec(&list).ok_or_else(Exception::function_clause_no_interner)?;
-    if let Some(pos) = elems.iter().position(|e| match e.view() {
-        ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
-        _ => false,
-    }) {
-        let found = elems.remove(pos);
-        let rest = vec_to_list(elems);
-        Ok(Term::tuple(vec![value_atom_term(), found, rest]))
-    } else {
-        Ok(false_term())
+    // Pass 1: borrow-only scan to find the match position (or rule it out).
+    // A non-list / improper tail raises function_clause exactly when OTP's
+    // inner keytake/4 hits no matching clause.
+    let mut match_pos: Option<usize> = None;
+    let mut pos = 0;
+    let mut cur: &Term = &list;
+    loop {
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(elem, tail) => {
+                let matched = match elem.view() {
+                    ReprView::Tuple(v) => v.len() >= n_int && v[n_int - 1].cmp_equiv_eq(&key),
+                    _ => false,
+                };
+                if matched {
+                    match_pos = Some(pos);
+                    break;
+                }
+                pos += 1;
+                cur = tail;
+            }
+            _ => return Err(Exception::function_clause_no_interner()),
+        }
     }
+    let Some(mp) = match_pos else {
+        return Ok(false_term());
+    };
+
+    // Pass 2: rebuild RestList = prefix ++ tail_after_match. The input list
+    // is owned by the BIF, so `into_repr_owned` consumes the cells we walk
+    // past (no leak, no double-free). The suffix at position `mp` becomes
+    // the tail of RestList as-is, with the cloned prefix prepended.
+    let mut cur = list;
+    let mut prefix: Vec<Term> = Vec::with_capacity(mp);
+    for _ in 0..mp {
+        let (head, tail) = match cur.into_repr_owned() {
+            ReprOwned::Cons(h, t) => (h, t),
+            // Pass 1 validated list shape and length > mp; fall back to
+            // function_clause if the spine changed under us (defensive).
+            _ => return Err(Exception::function_clause_no_interner()),
+        };
+        prefix.push(head);
+        cur = tail;
+    }
+    let (matched, mut rest) = match cur.into_repr_owned() {
+        ReprOwned::Cons(h, t) => (h, t),
+        _ => return Err(Exception::function_clause_no_interner()),
+    };
+    // Prepend the prefix (in reverse) onto the live suffix.
+    for p in prefix.into_iter().rev() {
+        rest = Term::cons(p, rest);
+    }
+    Ok(Term::tuple(vec![value_atom_term(), matched, rest]))
 }
 
 // ---------------------------------------------------------------------------
