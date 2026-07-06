@@ -30,30 +30,20 @@
 //! 3. No `{noproc, ...}` error appears in stdout/stderr.
 //! 4. Explicit `-boot no_dot_erlang` is still honoured (not double-booted).
 //!
-//! ## Why `#[ignore]`
-//!
-//! Boots the full VM twice (DREAM + OTP) and requires the pinned OTP install.
-//! Run explicitly:
-//!
-//! ```text
-//! cargo test -p dreamvm-cli --test dream_gleam_application_controller_diff -- --ignored
-//! ```
+//! Originally `#[ignore]`d while the DIV-1 gap was open. The fix landed
+//! (the `erl` shim injects `-boot no_dot_erlang` for `-eval`/`-run` with no
+//! explicit `-boot`); all three assertions now pass deterministically against
+//! the pinned OTP install. The ignores were stale and are removed here. The
+//! per-test temp dir (via `support::tempdir`) keeps the three runs parallel-
+//! safe under `cargo test --workspace`.
+
+mod support;
+
+use support::{dream_bin, mise_otp_root, tempdir};
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-
-fn mise_otp_root() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    let root = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1");
-    root.is_dir().then_some(root)
-}
-
-fn dream_bin() -> PathBuf {
-    let bin = PathBuf::from(env!("CARGO_BIN_EXE_dreamvm"));
-    assert!(bin.exists(), "CARGO_BIN_EXE_dreamvm missing: {bin:?}");
-    bin
-}
 
 /// Create a temp directory with an `erl` symlink pointing to the DREAM binary.
 /// This simulates how DREAM acts as the `erl` shim via compat-binary install.
@@ -83,7 +73,6 @@ fn run_dream_erl(tmp: &Path, args: &[&str]) -> String {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore]
 fn application_controller_registered_in_noshell_eval() {
     let otp_root = match mise_otp_root() {
         Some(r) => r,
@@ -94,8 +83,7 @@ fn application_controller_registered_in_noshell_eval() {
     };
     let otp_erl = otp_root.join("bin").join("erl");
 
-    let tmp = std::env::temp_dir().join("dream_gleam_ac_test");
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = tempdir("gleam-ac-test");
 
     // Gleam form (b): erl [-pa <ebins>] -eval Module:run(M) -noshell [-extra]
     // Simplified probe: just check AC is registered.
@@ -135,7 +123,6 @@ fn application_controller_registered_in_noshell_eval() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore]
 fn ensure_all_started_kernel_in_noshell_eval() {
     let otp_root = match mise_otp_root() {
         Some(r) => r,
@@ -145,8 +132,7 @@ fn ensure_all_started_kernel_in_noshell_eval() {
         }
     };
     let otp_erl = otp_root.join("bin").join("erl");
-    let tmp = std::env::temp_dir().join("dream_gleam_eas_test");
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = tempdir("gleam-eas-test");
 
     let args = &[
         "-noshell",
@@ -184,14 +170,12 @@ fn ensure_all_started_kernel_in_noshell_eval() {
 // ---------------------------------------------------------------------------
 
 #[test]
-#[ignore]
 fn explicit_boot_no_dot_erlang_registers_ac() {
     if mise_otp_root().is_none() {
         eprintln!("SKIP: OTP 29.0.1 not installed");
         return;
     }
-    let tmp = std::env::temp_dir().join("dream_gleam_boot_flag_test");
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = tempdir("gleam-boot-flag-test");
 
     // With an explicit -boot no_dot_erlang, AC should also be registered
     let args = &[
