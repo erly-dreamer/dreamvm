@@ -65,5 +65,9 @@ harness = false
 name = "inbox_recv"
 harness = false
 
+[[bench]]
+name = "spawn_footprint"
+harness = false
+
 [lints]
 workspace = true

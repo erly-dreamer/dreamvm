@@ -471,11 +471,41 @@ Exit signal semantics cited from OTP source:
 - Spawn: under 5 microseconds per process (heap alloc + PID
   assignment + mailbox init + scheduler enqueue).
 - Spawn throughput is exercised end-to-end (spawn + send + receive) by the
-  top-level `dreamvm/benches/ring.rs` Criterion harness; this crate ships no
-  separate per-crate spawn micro-bench, since the sans-io `Process::new` path
-  has no forcing consumer beyond what the ring bench already covers.
+  top-level `dreamvm/benches/ring.rs` Criterion harness; the per-crate
+  `benches/spawn_footprint.rs` Criterion harness isolates the sans-io
+  `Process::new` cost (heap alloc + field zeroing) for layout A/Bs.
 - Exit / signal delivery: O(|links| + |monitors|) per process;
   acceptable for BEAM-scale link fan-out.
+
+### rare-state hoist (2026-07-06)
+
+`Process`'s cold cluster is hoisted off the hot record into a lazily-
+allocated `Box<ProcessRareState>` (`rare: Option<Box<ProcessRareState>>`,
+`None` until first cold-field access). The cluster holds the fields that
+are empty for the overwhelming common case: `suspenders` / `suspending` /
+`suspending_remote` / `dist_busy_ports` (suspend + busy_dist_port),
+`links_unlinking` (async-unlink tracking), `io_opts` / `io_reply_waiters`
+(io-server substrate), `introspect_reply_waiters` (cross-sched N>1),
+`pending_purge_scan` (purge fan-out), `last_calls` (`save_calls`), and
+`rand_state` (`rand:*`). The hot fields (`pid` / `heap` / `inbox` / `flags`
+/ `status` / `reductions` / the trap + apply-fun + pdict + introspect
+slots / `unlink_id_counter` / the receive-after timer state) stay inline.
+
+Writers reach the rare fields through `Process::rare_mut` (materialise-once
+via `get_or_insert_with`); hot readers (`has_suspend_hold`, `suspend_count`,
+`is_suspended`, `is_suspended_by`, the GC root scan, the exit walks) consult
+the non-materialising `Process::rare_opt` / `rare_opt_mut` so a process that
+never touches a rare feature pays nothing for the cluster at spawn, per slot,
+or exit. `unlink_id_counter` stays inline because `next_unlink_id(&self)`
+relies on the `AtomicU64`'s `&self` interior mutability (a materialise-on-
+read would need `&mut self`).
+
+Struct footprint: `Process` shrank from 1688 B to 1240 B (under
+`--features unsafe-arena`, 1224 B default), a 464 B / ~28% cut. The
+`process_hot_record_stays_compact` / `rare_state_holds_the_cold_cluster`
+tests pin the post-hoist size so a future field addition lands in the
+right cluster. See the "Process struct bloat" bullet in
+`docs/perf/investigate-later.md`.
 
 ### per-message delivery cost note (2026-06-14)
 

@@ -628,7 +628,9 @@ impl Scheduler {
         // Self-owned requester (a co-homed edge): fill its reply slot locally so
         // the trap resumes without an inbox round-trip.
         if let Some(proc) = self.table.get_mut(requester.inner())
-            && let Some(slot) = proc.introspect_reply_waiters.remove(req_ref.inner())
+            && let Some(slot) = proc
+                .rare_opt_mut()
+                .and_then(|r| r.introspect_reply_waiters.remove(req_ref.inner()))
             && let Ok(mut guard) = slot.lock()
         {
             *guard = Some(result);
@@ -1312,7 +1314,9 @@ impl Scheduler {
             } => {
                 let key = target.into_inner();
                 if let Some(proc) = self.table.get_mut(&key)
-                    && let Some(slot) = proc.introspect_reply_waiters.remove(req_ref.inner())
+                    && let Some(slot) = proc
+                        .rare_opt_mut()
+                        .and_then(|r| r.introspect_reply_waiters.remove(req_ref.inner()))
                     && let Ok(mut guard) = slot.lock()
                 {
                     *guard = Some(result);

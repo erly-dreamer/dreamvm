@@ -2217,8 +2217,12 @@ impl Scheduler {
                         roots.push(k);
                         roots.push(v);
                     }
-                    for v in proc.io_opts.values_mut() {
-                        roots.push(v);
+                    // Split-borrow `proc.rare` (a distinct field from the
+                    // outstanding `proc_heap = &mut proc.heap` borrow above).
+                    if let Some(r) = proc.rare.as_deref_mut() {
+                        for v in r.io_opts.values_mut() {
+                            roots.push(v);
+                        }
                     }
                     // Table-global outbound-dist queue terms (the dist-churn UAF
                     // fix): a `!` / `exit/2` / `spawn_request` to a remote target
@@ -2375,15 +2379,17 @@ impl Scheduler {
                     for (n, m) in proc.inbox.message_iter().enumerate() {
                         report(&format!("mailbox[{n}]"), m);
                     }
-                    for (rf, slot) in proc.io_reply_waiters.iter() {
-                        if let Ok(g) = slot.lock()
-                            && let Some(t) = g.as_ref()
-                        {
-                            report(&format!("io_reply_waiters[{rf:?}]"), t);
+                    if let Some(r) = proc.rare_opt() {
+                        for (rf, slot) in r.io_reply_waiters.iter() {
+                            if let Ok(g) = slot.lock()
+                                && let Some(t) = g.as_ref()
+                            {
+                                report(&format!("io_reply_waiters[{rf:?}]"), t);
+                            }
                         }
-                    }
-                    for (k, v) in proc.io_opts.iter() {
-                        report(&format!("io_opts[{k:?}]"), v);
+                        for (k, v) in r.io_opts.iter() {
+                            report(&format!("io_opts[{k:?}]"), v);
+                        }
                     }
                     for (n, (k, v)) in proc.pending_pdict_writes.iter().enumerate() {
                         report(&format!("pending_pdict_writes[{n}].k"), k);

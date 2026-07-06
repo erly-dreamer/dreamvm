@@ -13288,7 +13288,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // (self-only scan) at the next poll.
         let poll_cells: Vec<IntrospectReply> = replies.iter().map(|(_, r)| r.clone()).collect();
         if let Some(proc) = ctx.table.get_mut(&self_erl) {
-            proc.pending_purge_scan = Some(dreamvm_process::PendingPurgeScan {
+            proc.rare_mut().pending_purge_scan = Some(dreamvm_process::PendingPurgeScan {
                 module: module_term,
                 is_hard,
                 return_shape,
@@ -13354,7 +13354,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_deref_mut()
             .and_then(|ctx| ctx.table.get_mut(&self_erl))
-            .and_then(|p| p.pending_purge_scan.take())
+            .and_then(|p| p.rare_opt_mut().and_then(|r| r.pending_purge_scan.take()))
         {
             Some(s) => s,
             // Defensive: lost the state (should not happen). Degrade to the safe
@@ -13483,7 +13483,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .proc_ctx
             .as_deref()
             .and_then(|ctx| ctx.table.get(&self_erl))
-            .is_some_and(|p| p.pending_purge_scan.is_some());
+            .is_some_and(|p| p.rare_opt().is_some_and(|r| r.pending_purge_scan.is_some()));
         if !has_scan {
             return;
         }
@@ -15986,6 +15986,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             std::sync::Arc::new(std::sync::Mutex::new(None));
         if let Some(self_proc) = ctx.table.get_mut(caller.inner()) {
             self_proc
+                .rare_mut()
                 .introspect_reply_waiters
                 .insert(req_ref.inner().clone(), std::sync::Arc::clone(&slot));
         } else {
@@ -16005,8 +16006,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             },
         );
         if !routed {
-            if let Some(self_proc) = ctx.table.get_mut(caller.inner()) {
-                self_proc.introspect_reply_waiters.remove(req_ref.inner());
+            if let Some(self_proc) = ctx.table.get_mut(caller.inner())
+                && let Some(r) = self_proc.rare_opt_mut()
+            {
+                r.introspect_reply_waiters.remove(req_ref.inner());
             }
             return None;
         }
@@ -23607,14 +23610,18 @@ fn drain_signals(
                 // keeps `priority_links` a strict subset of `links`.
                 let mut link_prio = false;
                 let ignored = if link_exit {
-                    let unlinking = proc.links_unlinking.contains_key(from.inner());
+                    let unlinking = proc
+                        .rare_opt()
+                        .is_some_and(|r| r.links_unlinking.contains_key(from.inner()));
                     let had_link = proc.links.remove(from.inner());
                     link_prio = proc.priority_links.remove(from.inner());
                     if !had_link || unlinking {
                         // Stale or severed link: the signal has no effect. The
                         // peer is now dead, so no UnlinkAck will ever arrive;
                         // drop the in-flight unlink bookkeeping too.
-                        proc.links_unlinking.remove(from.inner());
+                        if let Some(r) = proc.rare_opt_mut() {
+                            r.links_unlinking.remove(from.inner());
+                        }
                         true
                     } else {
                         false
@@ -23719,7 +23726,9 @@ fn drain_signals(
                     // exit. OTP's execute_request/3 handles `{'DOWN', Mref, _, _,
                     // _} -> {ErrorTag, terminated}` for exactly this case.
                     if let Some(proc) = ctx.table.get_mut(caller_erl_pid)
-                        && let Some(slot) = proc.io_reply_waiters.remove(&ref_id)
+                        && let Some(slot) = proc
+                            .rare_opt_mut()
+                            .and_then(|r| r.io_reply_waiters.remove(&ref_id))
                     {
                         let terminated_atom = Term::atom_indexed(
                             ctx.atom_table
@@ -23915,7 +23924,9 @@ fn drain_signals(
                     // `from` (an in-flight unlink in the opposite direction should
                     // not be cancelled by the target's unlink signal).
                     // OTP: `if (llnk && !((ErtsILink *) llnk)->unlinking)`.
-                    let initiator_unlinking_back = proc.links_unlinking.contains_key(&from_erl_pid);
+                    let initiator_unlinking_back = proc
+                        .rare_opt()
+                        .is_some_and(|r| r.links_unlinking.contains_key(&from_erl_pid));
                     if !initiator_unlinking_back {
                         proc.links.remove(&from_erl_pid);
                         // Clear any EEP-76 priority-link mark with the link.
@@ -23982,10 +23993,14 @@ fn drain_signals(
                 // receiving the ack, so the old ack must not remove the new link.
                 let from_erl_pid = from.inner().clone();
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    let pending_id = proc.links_unlinking.get(&from_erl_pid).copied();
+                    let pending_id = proc
+                        .rare_opt()
+                        .and_then(|r| r.links_unlinking.get(&from_erl_pid).copied());
                     if pending_id == Some(id) {
                         proc.links.remove(&from_erl_pid);
-                        proc.links_unlinking.remove(&from_erl_pid);
+                        if let Some(r) = proc.rare_opt_mut() {
+                            r.links_unlinking.remove(&from_erl_pid);
+                        }
                         // Clear any EEP-76 priority-link mark with the link.
                         proc.priority_links.remove(&from_erl_pid);
                     }
@@ -35448,7 +35463,9 @@ mod tests {
         // (its death walking back over the link).
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.links.insert(sender.inner().clone());
-            proc.links_unlinking.insert(sender.inner().clone(), 1);
+            proc.rare_mut()
+                .links_unlinking
+                .insert(sender.inner().clone(), 1);
             proc.push_signal(Signal::Exit {
                 from: sender.clone(),
                 reason: ExitReason::Kill,
@@ -35499,7 +35516,8 @@ mod tests {
         );
         // The in-flight unlink bookkeeping is cleared (no ack will ever arrive).
         assert!(
-            !proc.links_unlinking.contains_key(sender.inner()),
+            proc.rare_opt()
+                .is_none_or(|r| !r.links_unlinking.contains_key(sender.inner())),
             "the links_unlinking entry must be cleared once the peer is dead"
         );
     }

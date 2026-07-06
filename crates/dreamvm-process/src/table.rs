@@ -3816,7 +3816,7 @@ impl ProcessTable {
         };
         // Origin half: remember that `suspender` is suspending `target`.
         if let Some(origin) = self.processes.get_mut(suspender) {
-            origin.suspending.insert(target.clone());
+            origin.rare_mut().suspending.insert(target.clone());
         }
         total
     }
@@ -3855,8 +3855,11 @@ impl ProcessTable {
             .get(target)
             .map(|p| p.is_suspended_by(suspender))
             .unwrap_or(false);
-        if !still_suspending && let Some(origin) = self.processes.get_mut(suspender) {
-            origin.suspending.remove(target);
+        if !still_suspending
+            && let Some(origin) = self.processes.get_mut(suspender)
+            && let Some(r) = origin.rare_opt_mut()
+        {
+            r.suspending.remove(target);
         }
         // The target became schedulable; ask the scheduler to re-enqueue it.
         // Only when every hold cleared -- a dist-busy park keeps it parked.
@@ -3879,7 +3882,7 @@ impl ProcessTable {
     /// `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
     pub fn release_suspends_by(&mut self, suspender: &ErlPid) {
         let targets: Vec<ErlPid> = match self.processes.get_mut(suspender) {
-            Some(proc) => proc.suspending.drain().collect(),
+            Some(proc) => proc.rare_mut().suspending.drain().collect(),
             None => return,
         };
         for target in targets {
@@ -3905,7 +3908,9 @@ impl ProcessTable {
     /// `erts_proc_exit_handle_monitor` (origin `ERTS_MON_TYPE_SUSPEND` arm).
     pub fn release_suspend_of(&mut self, suspender: &ErlPid, target: &ErlPid) {
         if let Some(tproc) = self.processes.get_mut(target)
-            && tproc.suspenders.remove(suspender).is_some()
+            && tproc
+                .rare_opt_mut()
+                .is_some_and(|r| r.suspenders.remove(suspender).is_some())
             && !tproc.has_suspend_hold()
             && tproc.status == ProcessStatus::Suspended
         {
@@ -3933,7 +3938,7 @@ impl ProcessTable {
     /// byte-identical.
     pub fn release_remote_suspends_by(&mut self, suspender: &ErlPid) {
         let targets: Vec<ErlPid> = match self.processes.get_mut(suspender) {
-            Some(proc) => proc.suspending_remote.drain().collect(),
+            Some(proc) => proc.rare_mut().suspending_remote.drain().collect(),
             None => return,
         };
         for target in targets {
@@ -3979,7 +3984,7 @@ impl ProcessTable {
             let Some(proc) = self.processes.get_mut(sender) else {
                 return;
             };
-            let inserted = proc.dist_busy_ports.insert(dist_port.clone());
+            let inserted = proc.rare_mut().dist_busy_ports.insert(dist_port.clone());
             if inserted
                 && matches!(
                     proc.status,
@@ -4020,7 +4025,9 @@ impl ProcessTable {
         };
         for sender in parked {
             if let Some(proc) = self.processes.get_mut(&sender) {
-                proc.dist_busy_ports.remove(dist_port);
+                if let Some(r) = proc.rare_opt_mut() {
+                    r.dist_busy_ports.remove(dist_port);
+                }
                 if !proc.has_suspend_hold() && proc.status == ProcessStatus::Suspended {
                     proc.status = ProcessStatus::Runnable;
                     self.pending_wakeups.push(sender.clone());
@@ -4038,12 +4045,14 @@ impl ProcessTable {
     /// thereby empties is removed. A dead sender must not linger in a port's
     /// parked set (a later `resume_dist_port` would iterate a dangling pid).
     fn release_dist_parks_of(&mut self, sender: &ErlPid) {
-        let ports: Vec<ErlPort> = match self.processes.get(sender) {
-            Some(proc) if !proc.dist_busy_ports.is_empty() => {
-                proc.dist_busy_ports.iter().cloned().collect()
-            }
-            _ => return,
-        };
+        let ports: Vec<ErlPort> = self
+            .processes
+            .get(sender)
+            .and_then(|proc| proc.rare_opt())
+            .map_or(Vec::new(), |r| r.dist_busy_ports.iter().cloned().collect());
+        if ports.is_empty() {
+            return;
+        }
         for port in ports {
             if let Some(set) = self.dist_port_suspends.get_mut(&port) {
                 set.remove(sender);
@@ -4415,14 +4424,19 @@ impl ProcessTable {
             // must pop it there); DREAM's trap-slot design means the message
             // must reach exactly one destination: either the slot (matched
             // waiter) or the mailbox (unmatched / legacy path).
-            if !proc.io_reply_waiters.is_empty()
+            if proc
+                .rare_opt()
+                .is_some_and(|r| !r.io_reply_waiters.is_empty())
                 && let ReprView::Tuple(fields) = msg.view()
                 && fields.len() == 3
                 && matches!(fields[0].view(), ReprView::Atom(a) if a.atom().as_str() == "io_reply")
                 && let ReprView::Ref(reply_as_ref) = fields[1].view()
             {
                 let erl_ref = localize_reply_ref(reply_as_ref.inner(), &local_node);
-                if let Some(slot) = proc.io_reply_waiters.remove(&erl_ref) {
+                if let Some(slot) = proc
+                    .rare_opt_mut()
+                    .and_then(|r| r.io_reply_waiters.remove(&erl_ref))
+                {
                     // C4 term-escape detach (design section 3 / 9.10 gap 2):
                     // the reply's cons spine is arena-resident in the SENDER's
                     // (io-server's) collectable heap, but it is now handed to a
@@ -5121,7 +5135,9 @@ impl ProcessTable {
             // Suspend monitors, target half: the pids currently suspending the
             // dying process. Captured so we can scrub each suspender's origin
             // `suspending` set after the dying process's record is gone.
-            let suspended_by: Vec<ErlPid> = proc.suspenders.keys().cloned().collect();
+            let suspended_by: Vec<ErlPid> = proc
+                .rare_opt()
+                .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
             let exit_pid_term = proc.pid.clone();
             let is_normal = reason.is_normal();
             (
@@ -5177,8 +5193,10 @@ impl ProcessTable {
         // `resume_dist_port` never iterates a dangling pid.
         self.release_dist_parks_of(pid);
         for suspender_pid in &suspended_by {
-            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
-                suspender_proc.suspending.remove(pid);
+            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid)
+                && let Some(r) = suspender_proc.rare_opt_mut()
+            {
+                r.suspending.remove(pid);
             }
         }
 
@@ -5655,7 +5673,9 @@ impl ProcessTable {
             // We still need to remove this process's monitors_out from each
             // target's monitors_in to avoid stale back-references.
             let monitors_in: Vec<ErlRef> = proc.monitors_in.keys().cloned().collect();
-            let suspended_by: Vec<ErlPid> = proc.suspenders.keys().cloned().collect();
+            let suspended_by: Vec<ErlPid> = proc
+                .rare_opt()
+                .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
             (monitors_out, monitors_in, suspended_by)
         };
 
@@ -5680,8 +5700,10 @@ impl ProcessTable {
         // busy distribution port's parked set (same rationale as `exit_process`).
         self.release_dist_parks_of(pid);
         for suspender_pid in &suspended_by {
-            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid) {
-                suspender_proc.suspending.remove(pid);
+            if let Some(suspender_proc) = self.processes.get_mut(suspender_pid)
+                && let Some(r) = suspender_proc.rare_opt_mut()
+            {
+                r.suspending.remove(pid);
             }
         }
 
@@ -6873,6 +6895,7 @@ mod tests {
         let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
         t.get_mut(&target)
             .unwrap()
+            .rare_mut()
             .io_reply_waiters
             .insert(erl_ref.clone(), Arc::clone(&slot));
 
@@ -6935,7 +6958,8 @@ mod tests {
         );
         // io_reply_waiters is still empty (nothing was registered or removed).
         assert!(
-            proc.io_reply_waiters.is_empty(),
+            proc.rare_opt()
+                .is_none_or(|r| r.io_reply_waiters.is_empty()),
             "no waiter must be created for an unknown ref"
         );
     }

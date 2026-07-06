@@ -566,7 +566,8 @@ fn stdio_default_encoding_atom() -> Term {
 fn caller_output_encoding(caller: &Pid, table: &ProcessTable) -> OutputEncoding {
     let enc = table
         .get(caller.inner())
-        .and_then(|p| p.io_opts.get(&atom_index("encoding")).cloned());
+        .and_then(|p| p.rare_opt())
+        .and_then(|r| r.io_opts.get(&atom_index("encoding")).cloned());
     match enc.as_ref().map(|t| t.view()) {
         Some(ReprView::Atom(a)) if matches!(a.atom().as_str(), "unicode" | "utf8") => {
             OutputEncoding::Unicode
@@ -987,7 +988,8 @@ fn send_io_request_to_pid(
         // path).
         let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
         if let Some(proc) = table.get_mut(caller.inner()) {
-            proc.io_reply_waiters
+            proc.rare_mut()
+                .io_reply_waiters
                 .insert(erl_ref.clone(), Arc::clone(&slot));
         }
 
@@ -1042,7 +1044,8 @@ fn send_io_request_to_pid(
     // Register reply slot keyed by ref; monitor the io_pid for early death.
     let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
     if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.io_reply_waiters
+        proc.rare_mut()
+            .io_reply_waiters
             .insert(erl_ref.clone(), Arc::clone(&slot));
     }
     table.monitor(caller.inner(), &io_erl_pid, erl_ref);
@@ -1816,8 +1819,9 @@ fn forward_getopts_to_gl_or_store(
 fn apply_setopts(caller: &Pid, opts: &Term, table: &mut ProcessTable) -> Result<Term, Exception> {
     let parsed = parse_setopts_list(opts).ok_or_else(Exception::badarg_no_interner)?;
     if let Some(proc) = table.get_mut(caller.inner()) {
+        let io_opts = &mut proc.rare_mut().io_opts;
         for (key, value) in parsed {
-            proc.io_opts.insert(key, value);
+            io_opts.insert(key, value);
         }
     }
     Ok(atom_ok())
@@ -1878,7 +1882,8 @@ fn parse_setopts_list(opts: &Term) -> Option<Vec<(AtomIndex, Term)>> {
 fn build_getopts_reply(caller: &Pid, table: &mut ProcessTable) -> Term {
     let stored = table
         .get(caller.inner())
-        .map(|p| p.io_opts.clone())
+        .and_then(|p| p.rare_opt())
+        .map(|r| r.io_opts.clone())
         .unwrap_or_default();
     let mut entries: Vec<(AtomIndex, Term)> = default_getopts()
         .into_iter()
@@ -2158,7 +2163,9 @@ fn send_input_request(
             // Register the reply-slot.
             let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
             if let Some(proc) = table.get_mut(caller.inner()) {
-                proc.io_reply_waiters.insert(erl_ref, Arc::clone(&slot));
+                proc.rare_mut()
+                    .io_reply_waiters
+                    .insert(erl_ref, Arc::clone(&slot));
             }
 
             let fut: Pin<
@@ -2213,7 +2220,9 @@ fn send_input_request_to_device(
 
         let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
         if let Some(proc) = table.get_mut(caller.inner()) {
-            proc.io_reply_waiters.insert(erl_ref, Arc::clone(&slot));
+            proc.rare_mut()
+                .io_reply_waiters
+                .insert(erl_ref, Arc::clone(&slot));
         }
         let fut: Pin<
             Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
@@ -4028,7 +4037,8 @@ mod gl_routing_tests {
         // One slot must be in io_reply_waiters.
         let waiter_count_before = table
             .get(&caller_erl)
-            .map(|p| p.io_reply_waiters.len())
+            .and_then(|p| p.rare_opt())
+            .map(|r| r.io_reply_waiters.len())
             .unwrap_or(0);
         assert_eq!(
             waiter_count_before, 1,
@@ -4061,7 +4071,8 @@ mod gl_routing_tests {
         // Replicate the drain_signals hook: fill the slot with {error, terminated}.
         let waiter_slot = table
             .get_mut(&caller_erl)
-            .and_then(|p| p.io_reply_waiters.remove(&ref_id));
+            .and_then(|p| p.rare_opt_mut())
+            .and_then(|r| r.io_reply_waiters.remove(&ref_id));
         let slot = waiter_slot.expect("io_reply_waiters slot must exist when DOWN arrives");
         {
             let error_term = Term::tuple(vec![atom("error"), atom("terminated")]);
@@ -4071,7 +4082,8 @@ mod gl_routing_tests {
         // Slot is now removed from io_reply_waiters.
         let waiter_count_after = table
             .get(&caller_erl)
-            .map(|p| p.io_reply_waiters.len())
+            .and_then(|p| p.rare_opt())
+            .map(|r| r.io_reply_waiters.len())
             .unwrap_or(0);
         assert_eq!(
             waiter_count_after, 0,
@@ -4146,7 +4158,8 @@ mod gl_routing_tests {
         assert_eq!(
             table
                 .get(&caller_erl)
-                .map(|p| p.io_reply_waiters.len())
+                .and_then(|p| p.rare_opt())
+                .map(|r| r.io_reply_waiters.len())
                 .unwrap_or(99),
             0,
             "io_reply must consume the reply slot"

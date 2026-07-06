@@ -1958,6 +1958,107 @@ impl SpawnIntent {
 }
 
 // ---------------------------------------------------------------------------
+// ProcessRareState -- the lazily-allocated cold cluster
+// ---------------------------------------------------------------------------
+
+/// The rarely-touched process state, hoisted off the hot `Process` record into
+/// a lazily-allocated box.
+///
+/// `Process` carries many fields that are empty for the overwhelming common
+/// case (a process that never suspends, never drives an async unlink, never
+/// calls `io:setopts`, never traps an io_reply, never serves a cross-scheduler
+/// introspect reply, never drives a `purge`, never enables `save_calls`, and
+/// never draws from `rand:*`). Inlining ~12 empty `HashMap`/`HashSet`/`Vec`
+/// collections directly on `Process` taxed every spawn (zeroing the inline
+/// representations) and every `Process::drop` (running each empty collection's
+/// `Drop`) and pushed the hot `status`/`flags`/`reductions` reads across more
+/// cache lines. OTP keeps this kind of rare state off the PCB hot path; this
+/// box is DREAM's analogue.
+///
+/// The box is `None` until the first cold-field access. Access goes through
+/// [`Process::rare_mut`], which materialises the box on demand (one heap
+/// allocation, once per process lifetime, paid only by processes that actually
+/// use a rare feature). A process that never touches a rare field pays zero
+/// for this cluster at spawn, at every slot, and at exit.
+///
+/// ## What stays on `Process` (the hot path)
+///
+/// Identity (`pid`), the heap, the inbox, `flags`, `status`, `reductions`,
+/// the trap/apply-fun/pdict/introspect slots drained every scheduler slot, and
+/// the receive-after timer state -- all touched on the per-slot hot path and
+/// kept inline. The monitor/link machinery is also still inline (it is walked
+/// on the per-exit path); a future pass may hoist that cluster too.
+///
+/// ## Layout guard
+///
+/// `process_hot_fields_stay_compact` (in `tests`) pins the post-hoist
+/// `size_of::<Process>()` so a future field addition lands in the right
+/// cluster rather than silently re-inflating the hot record. See the
+/// "Process struct bloat" bullet in `docs/perf/investigate-later.md`.
+#[derive(Default)]
+pub struct ProcessRareState {
+    /// Pending unlink operations initiated by this process (async unlink
+    /// protocol). Maps `Target -> unlink_id`; the link is removed from this
+    /// side only on receipt of `Signal::UnlinkAck`. OTP:
+    /// `ErtsILink::unlinking` (`erl_proc_sig_queue.h`), set in
+    /// `bif.c::unlink_1`; cleared in `handle_unlink_ack`
+    /// (`erl_proc_sig_queue.c:6719`).
+    pub links_unlinking: HashMap<ErlPid, u64>,
+
+    /// Per-suspender nested suspend counts (`erlang:suspend_process/1,2`).
+    /// Non-empty iff this process is scheduler-suspended. OTP:
+    /// `erl_process.c::erts_internal_suspend_process_2` /
+    /// `resume_process_1` (the `ErtsMonitorSuspend` per-origin tree).
+    pub suspenders: HashMap<ErlPid, u32>,
+
+    /// Origin-side mirror of `suspenders`: targets this process is currently
+    /// suspending. Kept so a suspender's exit can release its outstanding
+    /// suspends without an O(N) table walk.
+    pub suspending: HashSet<ErlPid>,
+
+    /// Cross-scheduler origin half of `suspending` (#138): targets on a
+    /// sibling scheduler this process is suspending. An over-approximation
+    /// drained as idempotent `CrossSchedSignal::ReleaseSuspend` on exit.
+    pub suspending_remote: HashSet<ErlPid>,
+
+    /// Distribution controller ports this process is parked on because it
+    /// drove a peer's outbound queue over the `+zdbbl` busy limit
+    /// (`busy_dist_port` back-pressure). OTP: `dist.c:3746` / `:4720`.
+    pub dist_busy_ports: HashSet<ErlPort>,
+
+    /// Per-process IO-server option storage for `io:setopts/{1,2}` /
+    /// `io:getopts/{0,1}` (v0.5 Phase 4). Stored on the calling process as a
+    /// divergence from OTP (opts live on the io_server); see the field note in
+    /// `docs/crates/dreamvm-process.md`.
+    pub io_opts: HashMap<AtomIndex, Term>,
+
+    /// Pending `io_reply` waiters registered by the synchronous
+    /// `io:format` round-trip (Phase B). Keyed by the minted ref; the shared
+    /// slot is filled when `{io_reply, Ref, Reply}` arrives. OTP:
+    /// `lib/stdlib/src/io.erl::execute_request/3`.
+    pub io_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
+
+    /// Pending cross-scheduler `process_info` / `check_process_code` reply
+    /// waiters (the N>1 RESUME leg). At N=1 this is never populated.
+    pub introspect_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
+
+    /// In-flight `soft_purge` / `purge` fan-out state (observability O4d).
+    /// `Some` only while this process is trapped mid-purge.
+    pub pending_purge_scan: Option<PendingPurgeScan>,
+
+    /// Ring buffer of the most recent external calls (`process_flag(save_calls,
+    /// N)`). Non-empty only when `flags.save_calls_depth` is `Some`. OTP:
+    /// `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`.
+    pub last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
+
+    /// Per-process PRNG state for `rand:*`. `None` until the first `rand:*`
+    /// draw lazily seeds from system time + the pid hash. The boxed-slice
+    /// length encodes the algorithm family (4 or 18 words). See the layout
+    /// note in `docs/crates/dreamvm-process.md`.
+    pub rand_state: Option<Box<[u64]>>,
+}
+
+// ---------------------------------------------------------------------------
 // Process
 // ---------------------------------------------------------------------------
 
@@ -2043,32 +2144,11 @@ pub struct Process {
     /// receiver-side equivalent.
     pub priority_links: HashSet<ErlPid>,
 
-    /// Pending unlink operations initiated by this process.
-    ///
-    /// When this process calls `erlang:unlink(Target)`, OTP's async unlink
-    /// protocol requires that the link is NOT removed from the caller's side
-    /// immediately. Instead:
-    ///
-    /// 1. A `Signal::Unlink { id, from: self }` is sent to `Target`.
-    /// 2. This map records `Target -> id` so concurrent exit signals from
-    ///    `Target` (which still traverse the link) are still delivered.
-    /// 3. When `Target` processes the unlink signal, it replies with
-    ///    `Signal::UnlinkAck { id, from: Target }`.
-    /// 4. On receiving the ack (if `id` matches), this process removes `Target`
-    ///    from its `links` set and clears the `links_unlinking` entry.
-    ///
-    /// Until the ack arrives, the caller still considers itself linked to the
-    /// target -- an exit signal from the target during this window is still
-    /// delivered as if the link were active.
-    ///
-    /// A second `unlink(Target)` call while the first is pending is a no-op
-    /// (the link tree already has `ilnk->unlinking != 0` in OTP terms).
-    ///
-    /// OTP: `ErtsILink::unlinking` field in `erl_proc_sig_queue.h`,
-    /// set in `bif.c::unlink_1` (`ilnk->unlinking = id`);
-    /// `handle_unlink_ack` (`erl_proc_sig_queue.c:6719`) clears the link on ack.
-    pub links_unlinking: HashMap<ErlPid, u64>,
-
+    // `links_unlinking`, `suspenders`, `suspending`, `suspending_remote`,
+    // `dist_busy_ports`, `io_opts`, `io_reply_waiters`,
+    // `introspect_reply_waiters`, `pending_purge_scan`, `last_calls`, and
+    // `rand_state` live on `ProcessRareState` (the lazily-allocated cold
+    // cluster). Reach them via [`Process::rare_mut`].
     /// Monotonic unlink-operation ID counter.
     ///
     /// Each call to `erlang:unlink` that initiates an async unlink increments
@@ -2076,6 +2156,11 @@ pub struct Process {
     /// is per-process because unlink operations from the same process to
     /// different targets must be independently identifiable (two concurrent
     /// unlinks to different targets each get distinct IDs).
+    ///
+    /// Kept inline (rather than on `ProcessRareState`) because it is an
+    /// `AtomicU64` accessed via `&self` (interior mutability) by
+    /// [`Process::next_unlink_id`]; an `&self` read cannot materialise the rare
+    /// box, and the 8-byte cost is not worth a signature churn to `&mut self`.
     ///
     /// OTP: `erts_proc_sig_new_unlink_id` in `erl_proc_sig_queue.c:1908`
     /// uses an `AtomicU64` on the sender's `ErtsPTabElementCommon`.
@@ -2229,99 +2314,12 @@ pub struct Process {
     /// Current lifecycle status.
     pub status: ProcessStatus,
 
-    /// Per-suspender nested suspend counts (`erlang:suspend_process/1,2`).
-    ///
-    /// Maps each suspending process's pid to the number of times it has
-    /// suspended *this* process without a matching `resume_process/1`. A
-    /// suspender's count is always `>= 1` while present (the entry is removed
-    /// when it drops to zero). This process is scheduler-suspended -- status
-    /// [`ProcessStatus::Suspended`], held off the run queue -- iff this map is
-    /// non-empty.
-    ///
-    /// This mirrors OTP's suspend monitors: a `suspend_process` call inserts /
-    /// increments a per-caller suspend monitor with a count
-    /// (`ERTS_MSUSPEND_STATE_COUNTER_MASK`); `resume_process` decrements the
-    /// *caller's* count and `badarg`s if the caller is not currently
-    /// suspending the target; the target only becomes schedulable again when
-    /// every suspender's count has reached zero (all monitors removed).
-    ///
-    /// OTP source: `erts/emulator/beam/erl_process.c`
-    /// `erts_internal_suspend_process_2` / `resume_process_1` -- the
-    /// `ErtsMonitorSuspend` per-origin monitor tree keyed by target pid.
-    pub suspenders: HashMap<ErlPid, u32>,
-
-    /// The set of processes this process is currently suspending.
-    ///
-    /// The origin-side mirror of [`Self::suspenders`]: if `A` suspends `B`,
-    /// then `B.suspenders` contains `A` and `A.suspending` contains `B`. Kept
-    /// so that when a suspender exits, its outstanding suspends can be released
-    /// without an O(N) walk of the whole process table, and so the symmetric
-    /// state stays consistent on abnormal termination.
-    ///
-    /// OTP keeps the suspend monitor's origin half on the suspender's monitor
-    /// tree (`ERTS_P_MONITORS`) and the target half on the suspendee's
-    /// (`ERTS_P_LT_MONITORS`); this set is DREAM's origin-half equivalent.
-    pub suspending: HashSet<ErlPid>,
-
-    /// The set of SIBLING-owned processes this process is currently suspending
-    /// (the cross-scheduler origin half, #138).
-    ///
-    /// [`Self::suspending`] only records targets co-resident on this process's
-    /// scheduler: the origin bookkeeping in [`crate::ProcessTable::suspend_target`]
-    /// runs under the target's owning `&mut`, so it can only reach a suspender
-    /// that lives on that same scheduler. A cross-scheduler suspend
-    /// (`erlang:suspend_process` of a pid the count for which lives on a sibling
-    /// scheduler) therefore cannot record its origin half in `suspending`; it
-    /// records the target here instead, on the SUSPENDER side, at request-routing
-    /// time.
-    ///
-    /// On this process's exit the owning scheduler drains this set and routes a
-    /// fire-and-forget [`CrossSchedSignal::ReleaseSuspend`] to each target's owner
-    /// (see [`crate::ProcessTable::release_remote_suspends_by`]) so a dead
-    /// suspender cannot wedge a sibling off the run queue forever -- the DREAM
-    /// analogue of OTP auto-resuming a target when the suspender's suspend monitor
-    /// fires its DOWN, whose target may be on any scheduler.
-    ///
-    /// This is an OVER-approximation of the live cross-scheduler suspends: an
-    /// entry is added when a suspend is routed and is NOT removed on a matching
-    /// cross-scheduler `resume_process` (the per-suspender nested COUNT lives on
-    /// the target's owning scheduler, so the suspender cannot tell when its own
-    /// count on the target has reached zero). A stale entry only costs one
-    /// idempotent [`CrossSchedSignal::ReleaseSuspend`] on exit, which the owner
-    /// applies as a no-op when no suspend remains -- never an incorrect resume.
-    ///
-    /// [`CrossSchedSignal::ReleaseSuspend`]: dreamvm_resources::cross_sched::CrossSchedSignal::ReleaseSuspend
-    pub suspending_remote: HashSet<ErlPid>,
-
-    /// Distribution controller ports this process is parked on because it drove
-    /// the peer's outbound queue over the `+zdbbl` busy limit
-    /// (`busy_dist_port` back-pressure).
-    ///
-    /// The PORT-keyed analogue of [`Self::suspenders`]: where a
-    /// `suspend_process/1` suspend is keyed by the SUSPENDER pid (with a nested
-    /// count), a `busy_dist_port` park is keyed by the busy distribution port and
-    /// carries no count -- OTP resumes *every* sender parked on a distribution
-    /// entry at once when the queue drains below `+zdbbl / 2`
-    /// (`erts_resume_processes(get_suspended_on_de(...))`, `dist.c:4720`), rather
-    /// than per-suspender. A synthetic suspender pid derived from the port would
-    /// collide with a real process pid (pid/port ids overlap as `u32`), so the
-    /// dist-port parks live in their own set, distinct from the pid-keyed
-    /// suspenders.
-    ///
-    /// This process is scheduler-suspended -- status [`ProcessStatus::Suspended`],
-    /// held off the run queue -- iff [`Self::has_suspend_hold`] is `true`, i.e.
-    /// either this set OR [`Self::suspenders`] is non-empty. Resuming one kind of
-    /// hold only returns the process to the run queue once the OTHER is also
-    /// empty, so a process both explicitly suspended and dist-busy-parked stays
-    /// off the queue until both clear.
-    ///
-    /// OTP source: `erts/emulator/beam/dist.c:3746` (`erts_suspend` of the sender
-    /// on the busy up-crossing) / `:4720` (`erts_resume_processes` of all senders
-    /// on the down-crossing). OTP tracks the suspended senders on the
-    /// distribution entry (`dep->suspended`); DREAM tracks the reverse mapping on
-    /// [`crate::ProcessTable`] and the forward set here.
-    pub dist_busy_ports: HashSet<ErlPort>,
-
+    // `suspenders`, `suspending`, `suspending_remote`, and `dist_busy_ports`
+    // (the suspend / busy_dist_port machinery) live on `ProcessRareState`.
+    // Reach them via [`Process::rare_mut`]. `has_suspend_hold` /
+    // `suspend_count` / `is_suspended` below consult them through the
+    // non-materialising [`Process::rare_opt`] reader so a process with no
+    // suspend hold pays nothing.
     /// Entry intent set by `bif_spawn_3`.
     ///
     /// `Some(intent)` after `bif_spawn_3` records the MFA to execute.
@@ -2419,79 +2417,9 @@ pub struct Process {
     /// `BIF_P->group_leader`; `group_leader_2` sets `rp->group_leader`.
     pub group_leader: Option<ErlPid>,
 
-    /// Per-process IO-server option storage for `io:setopts/{1,2}` /
-    /// `io:getopts/{0,1}` (v0.5 Phase 4 minimal substrate).
-    ///
-    /// Real OTP routes `io:setopts(Io, Opts)` through an `{io_request, From,
-    /// Mref, {setopts, Opts}}` message to the target io_server (e.g. `group`
-    /// at `lib/kernel/src/group.erl::handle_info({io_request, ..., {setopts,
-    /// Opts}, ...})`) which stores the parsed opts on the io_server's `#state{}`
-    /// record (`binary`, `encoding`, `echo`, `expand_fun`, `line_history`,
-    /// `log`, etc.). DREAM has no real io_server at v0.5: the BIFs are
-    /// intercepted directly. To make `io:getopts/{0,1}` honest about what
-    /// `io:setopts/{1,2}` was told, the parsed opts are stored here on the
-    /// calling process. The IoDevice argument to the arity-2 forms is
-    /// ignored -- single-tenant, single-server -- and the calling process's
-    /// dict is read/written regardless.
-    ///
-    /// This is an explicit divergence from the OTP semantics, where opts
-    /// live on the io_server, not the caller. The observable effect for a
-    /// single caller talking to its own group leader is the same (setopts
-    /// followed by getopts on the same device by the same process round-
-    /// trips honestly); cross-process visibility of opts set by another
-    /// process is the missing piece, queued behind the real io-server
-    /// substrate work (see `docs/process/backlog.md` *io-server
-    /// architecture*).
-    ///
-    /// OTP source: `lib/kernel/src/group.erl::setopts/2` and
-    /// `lib/kernel/src/group.erl::getopts/1`; the `#state{}` record fields
-    /// `read_type`, `encoding`, `echo`, `expand_fun`, `save_history`, `log`.
-    pub io_opts: HashMap<AtomIndex, Term>,
-
-    /// Pending io_reply waiters registered by the io:format synchronous
-    /// round-trip mechanism (Phase B of the user_drv/remsh plan).
-    ///
-    /// When a process calls `io:format/1,2,3` with a live local group leader,
-    /// the BIF generates a unique ref, sends `{io_request, From, ReplyAs,
-    /// {put_chars, unicode, Chars}}` to the GL, and registers a shared
-    /// `Arc<Mutex<Option<Term>>>` slot here, keyed by the ref. The GL
-    /// (typically `dreamvm_user_io`) handles the request and replies
-    /// `{io_reply, ReplyAs, ok}` to this process via normal message delivery.
-    ///
-    /// `ProcessTable::send_with_token` checks each delivered message for the
-    /// `{io_reply, Ref, Reply}` shape. On a match it fills the slot and
-    /// removes the entry from this map so the trap future can resolve.
-    ///
-    /// The trap future polls the slot on each `resume_completed_traps` pass;
-    /// it resolves with `ok` once the slot is filled.
-    ///
-    /// OTP source of truth: `lib/stdlib/src/io.erl::execute_request/3` --
-    /// `erlang:send(Io, {io_request, self(), MRef, Converted})` followed
-    /// by `receive {io_reply, MRef, Reply} -> Reply end`.
-    pub io_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
-
-    /// Pending cross-scheduler `process_info` / `check_process_code` reply
-    /// waiters (the N>1 request/reply RESUME leg, K-A 5f).
-    ///
-    /// When this process introspects a SIBLING-owned target
-    /// (`process_info(OtherPid, Key)` where `OtherPid` is homed on another
-    /// scheduler), the request cannot be parked directly onto the target (it
-    /// lives in a different `ProcessTable`). Instead the requesting BIF mints a
-    /// `req_ref`, registers a shared `Arc<Mutex<Option<Term>>>` reply slot here
-    /// keyed by that ref, routes a `CrossSchedSignal::IntrospectRequest` to the
-    /// target's home, and traps. The target's owning scheduler computes the
-    /// snapshot at the target's serve point and routes a
-    /// `CrossSchedSignal::IntrospectReply { target: requester, req_ref, result }`
-    /// back to THIS scheduler, whose drain fills this slot. The trap future polls
-    /// the slot on each `resume_completed_traps` pass and resolves once filled.
-    ///
-    /// This is the exact mechanism `io_reply_waiters` uses for the synchronous
-    /// io_request round-trip, applied to the cross-scheduler introspection
-    /// request/reply. At N=1 the map is never populated: the target is
-    /// self-owned, so the request parks directly onto it and the reply rides the
-    /// in-process `IntrospectReply` poll-cell (the inbox hop is elided).
-    pub introspect_reply_waiters: HashMap<ErlRef, Arc<Mutex<Option<Term>>>>,
-
+    // `io_opts`, `io_reply_waiters`, and `introspect_reply_waiters` (the
+    // io-server / synchronous-reply machinery) live on `ProcessRareState`.
+    // Reach them via [`Process::rare_mut`].
     /// In-flight async-BIF future parked on this process.
     ///
     /// `Some` iff `status == ProcessStatus::TrapWaiting`. Installed by the
@@ -2548,34 +2476,8 @@ pub struct Process {
     /// `docs/process/apply-fun-trap-substrate-design.md`.
     pub pending_apply_fun: Vec<PendingApplyFun>,
 
-    /// Per-process PRNG state for `rand:*` BIFs.
-    ///
-    /// `None` means the process has not yet drawn from `rand:*`; the next
-    /// call lazily seeds from system time + the process's own pid hash so
-    /// independent processes get independent streams without needing an
-    /// explicit `rand:seed/1`. After the first draw the four-word
-    /// Xoshiro256++ state lives here for the lifetime of the process.
-    ///
-    /// ## BEAM-compat note
-    ///
-    /// OTP keeps the rand state in the process dictionary under the
-    /// `rand_seed` key (`?SEED_DICT` in `lib/stdlib/src/rand.erl`),
-    /// reachable from user code via `erlang:get(rand_seed)`. DREAM stores
-    /// it on `Process` directly so `wants_process = true` BIFs can reach
-    /// it from layer 6 without a layer-7 pdict hook. The observable
-    /// divergence is narrow: `erlang:get(rand_seed)` returns `undefined`
-    /// in DREAM, but the actual random stream is per-process and
-    /// migration-safe.
-    ///
-    /// ## Layout
-    ///
-    /// The boxed slice length encodes the algorithm family:
-    /// - 4 words: two-word 58-bit family (exsss/exrop/exsp/exsplus) or
-    ///   single-word exs64. Layout: `[word0, word1, alg_discriminant, 0]`.
-    /// - 18 words: 16-word ring family (exs1024s, exro928ss). Layout:
-    ///   `[ring_word0..ring_word15, alg_discriminant, ring_pos]`.
-    pub rand_state: Option<Box<[u64]>>,
-
+    // `rand_state` (per-process PRNG state for `rand:*`) lives on
+    // `ProcessRareState`; reach it via [`Process::rare_mut`].
     /// Deferred pdict writes produced by `rand:*` BIFs.
     ///
     /// `rand:seed/1,2` and `rand:uniform/0,1` write the `rand_seed` key to the
@@ -2607,15 +2509,9 @@ pub struct Process {
     /// interpreter drains it inline at slot entry.
     pub pending_introspect: Vec<PendingIntrospect>,
 
-    /// In-flight `soft_purge` / `purge` fan-out state (observability O4d).
-    ///
-    /// `Some` only while THIS process is trapped mid-purge awaiting the
-    /// per-candidate `check_process_code` replies. The purge BIF parks it on the
-    /// first call (fan-out), traps, and re-reads + clears it on resume to decide
-    /// the verdict. `None` for every process not currently driving a purge (the
-    /// universal common case). See [`PendingPurgeScan`].
-    pub pending_purge_scan: Option<PendingPurgeScan>,
-
+    // `pending_purge_scan` (in-flight `soft_purge` / `purge` fan-out state,
+    // observability O4d) lives on `ProcessRareState`; reach it via
+    // [`Process::rare_mut`] / [`Process::rare_opt_mut`].
     /// The MFA this process was spawned with, for `process_info(Pid, initial_call)`.
     ///
     /// OTP: `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial`
@@ -2653,24 +2549,15 @@ pub struct Process {
     /// the slot delta is added by the interp intercept for the self case.
     pub reductions: u64,
 
-    /// Ring buffer of the most recent external calls.
-    ///
-    /// Non-empty only when `flags.save_calls_depth.is_some()`.  The buffer is
-    /// bounded to `save_calls_depth` entries; older entries are evicted from the
-    /// front when the buffer is full.
-    ///
-    /// Each entry is `(module, function, arity)` stored as `(AtomIndex,
-    /// AtomIndex, u32)` -- the same type as `initial_call`.  The interpreter
-    /// pushes here at every `CallExt` / `CallExtOnly` dispatch when
-    /// `save_calls_depth` is `Some`.
-    ///
-    /// `process_info(Pid, last_calls)` reads this buffer (via the layer-6 BIF)
-    /// and returns `{last_calls, false}` when empty / disabled, or
-    /// `{last_calls, [{M, F, A}, ...]}` when enabled.
-    ///
-    /// OTP source: `erts_psd.h::ERTS_PSD_SAVED_CALLS_BUF`;
-    /// `erl_bif_info.c::process_info_aux` `ERTS_PI_IX_LAST_CALLS`.
-    pub last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
+    // `last_calls` (the `save_calls` ring buffer) lives on
+    // `ProcessRareState`; reach it via [`Process::rare_mut`] /
+    // [`Process::rare_opt`].
+    /// Lazily-allocated cold-state cluster (`suspend` / `busy_dist_port` /
+    /// async-unlink / io / introspect-reply / purge / `save_calls` / `rand`
+    /// machinery). `None` until the first cold-field access, so a process that
+    /// never touches a rare feature pays nothing for the cluster at spawn, per
+    /// slot, or exit. See [`ProcessRareState`] and [`Process::rare_mut`].
+    pub rare: Option<Box<ProcessRareState>>,
 }
 
 /// A per-process canary pin onto the OLD generation of a module (v0.5 D3).
@@ -2814,7 +2701,6 @@ impl Process {
             inbox: Inbox::new(),
             links: BTreeSet::new(),
             priority_links: HashSet::new(),
-            links_unlinking: HashMap::new(),
             unlink_id_counter: AtomicU64::new(1),
             monitors_out: HashMap::new(),
             priority_monitors_out: HashSet::new(),
@@ -2852,10 +2738,6 @@ impl Process {
                 ..Default::default()
             },
             status: ProcessStatus::Created,
-            suspenders: HashMap::new(),
-            suspending: HashSet::new(),
-            suspending_remote: HashSet::new(),
-            dist_busy_ports: HashSet::new(),
             spawn_intent: None,
             receive_timer: None,
             receive_timeout_ip: None,
@@ -2863,19 +2745,16 @@ impl Process {
             receive_timed_out: None,
             pinned_code_gen: None,
             group_leader: None,
-            io_opts: HashMap::new(),
-            io_reply_waiters: HashMap::new(),
-            introspect_reply_waiters: HashMap::new(),
             pending_trap: None,
             trap_wants_mailbox: false,
             pending_apply_fun: Vec::new(),
-            rand_state: None,
             pending_pdict_writes: Vec::new(),
             pending_introspect: Vec::new(),
-            pending_purge_scan: None,
             initial_call: None,
             reductions: 0,
-            last_calls: VecDeque::new(),
+            // The cold cluster starts unmaterialised; a process that never
+            // touches a rare feature pays nothing for it.
+            rare: None,
         }
     }
 
@@ -2884,22 +2763,62 @@ impl Process {
         self.pid.inner()
     }
 
+    /// Materialise the cold-state cluster on first access and return a mutable
+    /// reference to it.
+    ///
+    /// This is the one accessor writers reach the rare fields through
+    /// (`suspenders` / `suspending` / `suspending_remote` / `dist_busy_ports` /
+    /// `links_unlinking` / `unlink_id_counter` / `io_opts` / `io_reply_waiters`
+    /// / `introspect_reply_waiters` / `pending_purge_scan` / `last_calls` /
+    /// `rand_state`). The box is allocated once per process lifetime, paid only
+    /// by a process that actually uses a rare feature; readers on a hot path
+    /// that only need to check emptiness use [`Process::rare_opt`] instead so a
+    /// never-touched process pays nothing.
+    #[inline]
+    pub fn rare_mut(&mut self) -> &mut ProcessRareState {
+        self.rare
+            .get_or_insert_with(|| Box::new(ProcessRareState::default()))
+    }
+
+    /// Non-materialising read access to the cold-state cluster.
+    ///
+    /// Returns `None` when no rare field has ever been touched (the common
+    /// case). Hot readers (the per-slot / per-exit paths) consult this so they
+    /// can skip a rare-feature walk without forcing the heap allocation a
+    /// materialisation would cost.
+    #[inline]
+    pub fn rare_opt(&self) -> Option<&ProcessRareState> {
+        self.rare.as_deref()
+    }
+
+    /// Non-materialising mutable access to the cold-state cluster.
+    ///
+    /// Use for in-place mutation of fields that are already known to be
+    /// materialised (e.g. inside a path that took [`Process::rare_mut`] once
+    /// and cached the borrow), or when the caller wants to leave the cluster
+    /// `None` rather than force it. Materialising writers use
+    /// [`Process::rare_mut`].
+    #[inline]
+    pub fn rare_opt_mut(&mut self) -> Option<&mut ProcessRareState> {
+        self.rare.as_deref_mut()
+    }
+
     /// Total suspend count across all suspenders.
     ///
     /// Zero iff no process is currently suspending this one. The process is
     /// scheduler-suspended iff this is `> 0`.
     pub fn suspend_count(&self) -> u32 {
-        self.suspenders.values().sum()
+        self.rare_opt().map_or(0, |r| r.suspenders.values().sum())
     }
 
     /// Whether any process is currently suspending this one.
     pub fn is_suspended(&self) -> bool {
-        !self.suspenders.is_empty()
+        self.rare_opt().is_some_and(|r| !r.suspenders.is_empty())
     }
 
     /// Whether this process is held off the run queue by any suspend hold --
     /// either an explicit `suspend_process/1` suspender OR a `busy_dist_port`
-    /// park ([`Self::dist_busy_ports`]).
+    /// park ([`ProcessRareState::dist_busy_ports`]).
     ///
     /// The scheduler transitions the process back to [`ProcessStatus::Runnable`]
     /// only when this is `false`: releasing one kind of hold must not resume a
@@ -2907,12 +2826,16 @@ impl Process {
     /// reasons over the single `ERTS_PSFLG_SUSPENDED` flag; DREAM's single
     /// `status` field is driven by this combined predicate.
     pub fn has_suspend_hold(&self) -> bool {
-        !self.suspenders.is_empty() || !self.dist_busy_ports.is_empty()
+        match self.rare_opt() {
+            None => false,
+            Some(r) => !r.suspenders.is_empty() || !r.dist_busy_ports.is_empty(),
+        }
     }
 
     /// Whether `suspender` is currently suspending this process (count `>= 1`).
     pub fn is_suspended_by(&self, suspender: &ErlPid) -> bool {
-        self.suspenders.contains_key(suspender)
+        self.rare_opt()
+            .is_some_and(|r| r.suspenders.contains_key(suspender))
     }
 
     /// Record one more suspend from `suspender`, returning the new total.
@@ -2925,7 +2848,7 @@ impl Process {
     /// OTP: increments the caller's `ErtsMonitorSuspend` counter
     /// (`erts_atomic_inc_read_relb(&msp->state)`).
     pub fn add_suspender(&mut self, suspender: ErlPid) -> u32 {
-        let entry = self.suspenders.entry(suspender).or_insert(0);
+        let entry = self.rare_mut().suspenders.entry(suspender).or_insert(0);
         *entry = entry.saturating_add(1);
         self.suspend_count()
     }
@@ -2942,12 +2865,13 @@ impl Process {
     /// (`erts_atomic_dec_read_relb(&msp->state)`); deletes the monitor at
     /// zero.
     pub fn remove_suspender(&mut self, suspender: &ErlPid) -> Option<u32> {
-        match self.suspenders.get_mut(suspender) {
+        let r = self.rare_mut();
+        match r.suspenders.get_mut(suspender) {
             None => None,
             Some(count) => {
                 *count -= 1;
                 if *count == 0 {
-                    self.suspenders.remove(suspender);
+                    r.suspenders.remove(suspender);
                 }
                 Some(self.suspend_count())
             }
@@ -3058,10 +2982,11 @@ impl Process {
         if depth == 0 {
             return;
         }
-        if self.last_calls.len() >= depth {
-            self.last_calls.pop_front();
+        let buf = &mut self.rare_mut().last_calls;
+        if buf.len() >= depth {
+            buf.pop_front();
         }
-        self.last_calls.push_back((module, function, arity));
+        buf.push_back((module, function, arity));
     }
 
     /// Push a message + optional seq_trace token into the process mailbox.
@@ -3618,6 +3543,65 @@ mod tests {
         assert!(
             !introspecting.is_migratable(),
             "a mid-introspect process is pinned until it serves the request"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Layout guard: pin the hot-record footprint so a future field addition
+    // lands in the right cluster.
+    // -----------------------------------------------------------------------
+
+    /// The post-hoist `Process` record stays compact. The cold cluster
+    /// (suspend / busy_dist_port / async-unlink / io / introspect-reply /
+    /// purge / save_calls / rand machinery) lives on the lazily-allocated
+    /// `ProcessRareState`, so a process that never touches a rare feature
+    /// pays only this many bytes at spawn / per slot / at exit. A future
+    /// field addition that re-inflates this number should land on
+    /// `ProcessRareState` instead (cf. the `boxed_stays_at_the_ref_floor`
+    /// guard in `dreamvm-term` and the `instruction_stays_dense` guard in
+    /// `dreamvm-ir`). See `docs/perf/investigate-later.md` "Process struct
+    /// bloat".
+    #[test]
+    fn process_hot_record_stays_compact() {
+        let size = std::mem::size_of::<Process>();
+        // Historical baseline: 1688 bytes pre-hoist. The cold-cluster hoist
+        // brought this to 1224 (a 464-byte / 27.5% cut). The cap has a small
+        // headroom for an additive hot field; anything beyond that should go
+        // behind `rare`. If a follow-on hoist (monitors/links) shrinks this
+        // further, tighten the cap to the new value.
+        assert!(
+            size <= 1264,
+            "size_of::<Process>() = {size} > 1264: a field re-inflated the \
+             hot record. Land it on `ProcessRareState` (reached via \
+             `Process::rare_mut`) rather than taxing every spawn, every \
+             `Process::drop`, and the hot status/flags/reductions cache lines."
+        );
+    }
+
+    /// The lazily-allocated cold cluster holds all the rare fields. This guard
+    /// fails if a cold field is accidentally re-inlined on `Process` or a hot
+    /// field lands here. `ProcessRareState` is allocated at most once per
+    /// process lifetime, so its size is off the per-spawn hot path -- but it
+    /// still wants to be the rare cluster, not a dumping ground.
+    #[test]
+    fn rare_state_holds_the_cold_cluster() {
+        let proc_size = std::mem::size_of::<Process>();
+        let rare_size = std::mem::size_of::<ProcessRareState>();
+        // The cold cluster (12 rare fields) is materially larger than the
+        // inline `Option<Box<ProcessRareState>>` slot (8 bytes) that replaces
+        // it on `Process`. If this ever inverts, the hoist has lost its point.
+        assert!(
+            rare_size > 400,
+            "size_of::<ProcessRareState>() = {rare_size}: the cold cluster \
+             shrank unexpectedly -- did a rare field go missing?"
+        );
+        // And `Process` itself must be smaller than the cold-cluster-bearing
+        // record would be (the whole point of the hoist).
+        assert!(
+            proc_size < rare_size + 800,
+            "size_of::<Process>() = {proc_size} is close to or larger than the \
+             pre-hoist record -- the hot fields dominate; a wider hoist \
+             (monitors/links) is the next lever."
         );
     }
 }

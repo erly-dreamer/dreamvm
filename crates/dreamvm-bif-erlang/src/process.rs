@@ -2567,7 +2567,9 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
             // A pending unlink to the same remote target is superseded by a
             // fresh link (OTP `link_opt` clears `elnk->unlinking`).
             caller_proc.links.insert(target_erl.clone());
-            caller_proc.links_unlinking.remove(&target_erl);
+            if let Some(r) = caller_proc.rare_opt_mut() {
+                r.links_unlinking.remove(&target_erl);
+            }
         }
         table
             .pending_dist_links
@@ -2607,7 +2609,9 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
     }) {
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
             caller_proc.links.insert(target_erl.clone());
-            caller_proc.links_unlinking.remove(&target_erl);
+            if let Some(r) = caller_proc.rare_opt_mut() {
+                r.links_unlinking.remove(&target_erl);
+            }
         }
         inherit_link_trace(table, &caller_erl, &target_erl);
         maybe_emit_proc_event(
@@ -2691,7 +2695,9 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
             // send) so the `link_exit` drain finds an active link and
             // delivers `{'EXIT', Pid, noproc}` instead of dropping it.
             caller_proc.links.insert(target_erl.clone());
-            caller_proc.links_unlinking.remove(&target_erl);
+            if let Some(r) = caller_proc.rare_opt_mut() {
+                r.links_unlinking.remove(&target_erl);
+            }
             caller_proc.push_signal(Signal::Exit {
                 from: target_pid,
                 reason: ExitReason::Abnormal(noproc_reason),
@@ -2900,8 +2906,8 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // OTP `bif.c::unlink_1` line 1227: `if (ilnk && !ilnk->unlinking) { ... }`.
     let already_unlinking = table
         .get(&caller_erl)
-        .map(|p| p.links_unlinking.contains_key(&target_erl))
-        .unwrap_or(false);
+        .and_then(|p| p.rare_opt())
+        .is_some_and(|r| r.links_unlinking.contains_key(&target_erl));
     if already_unlinking {
         return Ok(cached_atom!("true"));
     }
@@ -2929,7 +2935,10 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
             caller_proc.next_unlink_id()
         };
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
-            caller_proc.links_unlinking.insert(target_erl.clone(), id);
+            caller_proc
+                .rare_mut()
+                .links_unlinking
+                .insert(target_erl.clone(), id);
         }
         table
             .pending_dist_unlinks
@@ -2967,7 +2976,10 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
             id,
         }) {
             if let Some(caller_proc) = table.get_mut(&caller_erl) {
-                caller_proc.links_unlinking.insert(target_erl.clone(), id);
+                caller_proc
+                    .rare_mut()
+                    .links_unlinking
+                    .insert(target_erl.clone(), id);
             }
             maybe_emit_proc_event(
                 table,
@@ -2995,7 +3007,9 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
             caller_proc.links.remove(&target_erl);
             // Cleanup `links_unlinking` too in case a previous unlink was pending.
-            caller_proc.links_unlinking.remove(&target_erl);
+            if let Some(r) = caller_proc.rare_opt_mut() {
+                r.links_unlinking.remove(&target_erl);
+            }
         }
         return Ok(cached_atom!("true"));
     }
@@ -3013,7 +3027,10 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // `Process.links` until the ack arrives; `links_unlinking` tracks the
     // in-flight ID so we can match the ack.
     if let Some(caller_proc) = table.get_mut(&caller_erl) {
-        caller_proc.links_unlinking.insert(target_erl.clone(), id);
+        caller_proc
+            .rare_mut()
+            .links_unlinking
+            .insert(target_erl.clone(), id);
     }
 
     // Send the unlink signal to the target. The target will:
@@ -4846,12 +4863,16 @@ fn bif_process_flag(
         let new_depth = n.min(MAX_SAVE_CALLS);
         if new_depth == 0 {
             proc.flags.save_calls_depth = None;
-            proc.last_calls.clear();
+            if let Some(r) = proc.rare_opt_mut() {
+                r.last_calls.clear();
+            }
         } else {
             proc.flags.save_calls_depth = Some(new_depth);
             // Truncate the buffer if the new depth is smaller.
-            while proc.last_calls.len() > new_depth {
-                proc.last_calls.pop_front();
+            if let Some(r) = proc.rare_opt_mut() {
+                while r.last_calls.len() > new_depth {
+                    r.last_calls.pop_front();
+                }
             }
         }
         Ok(Term::from(prev_depth as i64))
@@ -5526,7 +5547,13 @@ fn bif_process_info(
             // The ring buffer is ordered oldest-first (VecDeque front = oldest).
             // OTP returns oldest-first as well.
             let mut list = Term::nil();
-            for (m, f, a) in proc.last_calls.iter().rev() {
+            // Oldest-first clone of the ring buffer (front = oldest); iterate
+            // newest-to-oldest so prepending yields the OTP oldest-first order.
+            let calls: Vec<_> = proc
+                .rare_opt()
+                .map(|r| r.last_calls.iter().cloned().collect())
+                .unwrap_or_default();
+            for (m, f, a) in calls.iter().rev() {
                 let mfa = Term::tuple(vec![
                     Term::atom_indexed(m.clone()),
                     Term::atom_indexed(f.clone()),
@@ -8402,7 +8429,7 @@ fn trap_on_sibling_timer_ack(
 /// [`Process::suspending_remote`](dreamvm_process::Process::suspending_remote).
 fn record_sibling_suspend(caller: &Pid, table: &mut ProcessTable, target: &ErlPid) {
     if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.suspending_remote.insert(target.clone());
+        proc.rare_mut().suspending_remote.insert(target.clone());
     }
 }
 
@@ -8415,15 +8442,18 @@ fn register_sibling_ack_slot(
     let req_ref = Ref::new(fresh_ref());
     let slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
     let proc = table.get_mut(caller.inner())?;
-    proc.introspect_reply_waiters
+    proc.rare_mut()
+        .introspect_reply_waiters
         .insert(req_ref.inner().clone(), Arc::clone(&slot));
     Some((req_ref, slot))
 }
 
 /// Drop a reply slot after a routing failure so the caller can fall back.
 fn deregister_sibling_ack_slot(caller: &Pid, table: &mut ProcessTable, req_ref: &Ref) {
-    if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.introspect_reply_waiters.remove(req_ref.inner());
+    if let Some(proc) = table.get_mut(caller.inner())
+        && let Some(r) = proc.rare_opt_mut()
+    {
+        r.introspect_reply_waiters.remove(req_ref.inner());
     }
 }
 
@@ -9644,11 +9674,15 @@ fn bif_erts_internal_process_flag_3(
     let prev_depth = proc.flags.save_calls_depth.unwrap_or(0);
     if new_depth == 0 {
         proc.flags.save_calls_depth = None;
-        proc.last_calls.clear();
+        if let Some(r) = proc.rare_opt_mut() {
+            r.last_calls.clear();
+        }
     } else {
         proc.flags.save_calls_depth = Some(new_depth);
-        while proc.last_calls.len() > new_depth {
-            proc.last_calls.pop_front();
+        if let Some(r) = proc.rare_opt_mut() {
+            while r.last_calls.len() > new_depth {
+                r.last_calls.pop_front();
+            }
         }
     }
     Ok(Term::from(prev_depth as i64))
@@ -9742,7 +9776,7 @@ fn process_display_backtrace_text(
 
     // `last_calls` is ordered oldest-first (VecDeque front = oldest). The most
     // recent call is the back; that is the program counter analogue.
-    let newest = target.last_calls.back();
+    let newest = target.rare_opt().and_then(|r| r.last_calls.back());
     match newest {
         Some(mfa) => {
             let _ = writeln!(
@@ -9770,7 +9804,11 @@ fn process_display_backtrace_text(
 
     // Older recorded frames as continuation-pointer lines, newest first
     // (skipping the program-counter frame already printed above).
-    for mfa in target.last_calls.iter().rev().skip(1) {
+    let older: Vec<_> = target
+        .rare_opt()
+        .map(|r| r.last_calls.iter().rev().skip(1).cloned().collect())
+        .unwrap_or_default();
+    for mfa in &older {
         let _ = writeln!(
             out,
             "SReturn addr ({})",
@@ -11336,9 +11374,8 @@ mod tests {
         let pending_id = pt
             .get(&a_erl)
             .unwrap()
-            .links_unlinking
-            .get(&remote)
-            .copied();
+            .rare_opt()
+            .and_then(|r| r.links_unlinking.get(&remote).copied());
         assert!(
             pending_id.is_some(),
             "initiator must record the in-flight unlink id"
@@ -11409,7 +11446,10 @@ mod tests {
         );
         // Initiator has a pending unlink entry.
         assert!(
-            pt.get(&a_erl).unwrap().links_unlinking.contains_key(&b_erl),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links_unlinking.contains_key(&b_erl)),
             "initiator must have links_unlinking entry for target"
         );
         // Target has a queued Signal::Unlink.
@@ -11501,7 +11541,10 @@ mod tests {
         );
         // No pending unlink entry.
         assert!(
-            pt.get(&a_erl).unwrap().links_unlinking.is_empty(),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links_unlinking.is_empty()),
             "no links_unlinking entry for dead-target unlink"
         );
     }
@@ -17612,9 +17655,10 @@ mod tests {
             let proc = pt.get_mut(pid.inner()).unwrap();
             proc.flags.save_calls_depth = Some(8);
             // VecDeque is oldest-first; push oldest..newest.
-            proc.last_calls.push_back((gm, gf, 0)); // oldest
-            proc.last_calls.push_back((lm, lf, 3));
-            proc.last_calls.push_back((mm, mf, 2)); // newest
+            let buf = &mut proc.rare_mut().last_calls;
+            buf.push_back((gm, gf, 0)); // oldest
+            buf.push_back((lm, lf, 3));
+            buf.push_back((mm, mf, 2)); // newest
         }
 
         let target = pt.get(pid.inner()).unwrap();

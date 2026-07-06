@@ -1610,11 +1610,15 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
     let proc = table
         .get_mut(caller.inner())
         .expect("rand: caller process must exist");
-    if let Some(ref s) = proc.rand_state {
-        unpack(s)
+    if let Some(state) = proc
+        .rare_opt()
+        .and_then(|r| r.rand_state.as_ref())
+        .map(|s| unpack(s))
+    {
+        state
     } else {
         let words = exsss_seed_int(default_seed_for(caller));
-        proc.rand_state = Some(pack_small(words, Alg::Exsss));
+        proc.rare_mut().rand_state = Some(pack_small(words, Alg::Exsss));
         RandState::Small {
             words,
             alg: Alg::Exsss,
@@ -1625,7 +1629,7 @@ fn read_state(caller: &Pid, table: &mut ProcessTable) -> RandState {
 /// Persist a `RandState` to `Process::rand_state`.
 fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) {
     if let Some(proc) = table.get_mut(caller.inner()) {
-        proc.rand_state = Some(repack(s));
+        proc.rare_mut().rand_state = Some(repack(s));
     }
 }
 
@@ -2335,7 +2339,7 @@ pub fn bif_rand_export_seed_0(caller: &Pid, table: &mut ProcessTable) -> Result<
     let proc = table
         .get_mut(caller.inner())
         .expect("rand: caller process must exist");
-    match proc.rand_state.as_deref() {
+    match proc.rare_opt().and_then(|r| r.rand_state.as_deref()) {
         None => Ok(atom_named("undefined")),
         Some(packed) => {
             let s = unpack(packed);
