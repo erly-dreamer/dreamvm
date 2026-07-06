@@ -128,6 +128,16 @@ pub struct VmRegistries {
     /// value by `setnode/2` (`dist.c:5036`).
     pub node_creation: std::sync::atomic::AtomicU32,
 
+    /// Connected-peer snapshot pushed by the daemon after each `poll_all` cycle
+    /// and read by `erlang:nodes/{0,1,2}` / `disconnect_node/1` / the break-menu
+    /// distribution renderer. Replaces `lifecycle.rs`'s
+    /// `static STORE: OnceLock<RwLock<NodePoolView>>` in `node_pool_store`.
+    ///
+    /// The daemon writes via [`crate::lifecycle::update_node_pool_on`] (off-slot,
+    /// explicit `Arc`); on-slot BIF reads go through `current_or_fallback`. OTP
+    /// analogue: the `connections` ETS table in `net_kernel` that `nodes/1` reads.
+    pub(crate) node_pool: RwLock<crate::lifecycle::NodePoolView>,
+
     // -----------------------------------------------------------------------
     // Scheduler wall-time accumulators (task #120)
     // -----------------------------------------------------------------------
@@ -476,6 +486,7 @@ impl VmRegistries {
             live_node: RwLock::new(None),
             trace: RwLock::new(SessionMap::default()),
             node_creation: std::sync::atomic::AtomicU32::new(0),
+            node_pool: RwLock::new(crate::lifecycle::NodePoolView::default()),
             wall_time_enabled: AtomicBool::new(false),
             active_us: AtomicU64::new(0),
             total_us: AtomicU64::new(0),

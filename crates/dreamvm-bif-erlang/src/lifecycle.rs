@@ -158,19 +158,15 @@ pub fn get_default_cookie_for(vm: &std::sync::Arc<crate::vm_registries::VmRegist
 ///
 /// The daemon pushes an updated snapshot after each `DreamNode::poll_all`
 /// cycle via [`update_node_pool`]. The `nodes/{0,1,2}` BIFs read from here.
+/// Lives per-VM on [`VmRegistries::node_pool`].
 #[derive(Default, Clone)]
-struct NodePoolView {
+pub(crate) struct NodePoolView {
     /// Peers that negotiated `DFLAG_PUBLISHED` (visible in `nodes/0`).
     /// Each entry is `(node_name, connection_id)`.
-    visible: Vec<(String, u64)>,
+    pub visible: Vec<(String, u64)>,
     /// Peers that did NOT negotiate `DFLAG_PUBLISHED` (hidden nodes).
     /// Each entry is `(node_name, connection_id)`.
-    hidden: Vec<(String, u64)>,
-}
-
-fn node_pool_store() -> &'static RwLock<NodePoolView> {
-    static STORE: OnceLock<RwLock<NodePoolView>> = OnceLock::new();
-    STORE.get_or_init(|| RwLock::new(NodePoolView::default()))
+    pub hidden: Vec<(String, u64)>,
 }
 
 /// Push a new connected-peer snapshot from the daemon.
@@ -181,10 +177,33 @@ fn node_pool_store() -> &'static RwLock<NodePoolView> {
 /// (not negotiated), with per-peer `connection_id`s from the physical connection
 /// counter (`erts_find_or_insert_dist_entry` analogue).
 ///
-/// OTP analogue: the `connections` ETS table in `net_kernel` is kept up-to-date
-/// in real time; DREAM approximates this with a ~50ms poll-cycle push.
+/// Routes through [`current_or_fallback`]: the scheduler slot has the daemon's
+/// `Arc<VmRegistries>` installed, so on-slot writes land in the same store BIFs
+/// read. The daemon itself runs off-slot on its own thread (where `CURRENT_VM`
+/// is not installed) and must use [`update_node_pool_on`] with the scheduler's
+/// explicit `Arc` -- otherwise the push lands in the fallback rather than the
+/// scheduler's registries. OTP analogue: the `connections` ETS table in
+/// `net_kernel` is kept up-to-date in real time; DREAM approximates this with a
+/// ~50ms poll-cycle push.
 pub fn update_node_pool(visible: Vec<(String, u64)>, hidden: Vec<(String, u64)>) {
-    if let Ok(mut view) = node_pool_store().write() {
+    update_node_pool_on(&current_or_fallback(), visible, hidden);
+}
+
+/// Per-VM variant for the daemon's off-slot push.
+///
+/// The daemon drives distribution on its own thread where `CURRENT_VM` is not
+/// installed; [`current_or_fallback`] would resolve to the process-wide
+/// fallback rather than the scheduler's registries (a fresh `Arc<VmRegistries>`
+/// owned by the `Scheduler`, distinct from the fallback). Passing the
+/// scheduler's `Arc` explicitly keeps the push and the on-slot BIF reads
+/// consistent. Mirrors the `seed_default_cookie(&Arc<VmRegistries>, ...)`
+/// daemon-seed pattern.
+pub fn update_node_pool_on(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+    visible: Vec<(String, u64)>,
+    hidden: Vec<(String, u64)>,
+) {
+    if let Ok(mut view) = vm.node_pool.write() {
         view.visible = visible;
         view.hidden = hidden;
     }
@@ -192,7 +211,8 @@ pub fn update_node_pool(visible: Vec<(String, u64)>, hidden: Vec<(String, u64)>)
 
 /// Read the current visible-peer snapshot (names only, for use by BIF implementations).
 pub(crate) fn read_visible_peers_bif() -> Vec<String> {
-    node_pool_store()
+    current_or_fallback()
+        .node_pool
         .read()
         .map(|v| v.visible.iter().map(|(n, _)| n.clone()).collect())
         .unwrap_or_default()
@@ -200,7 +220,8 @@ pub(crate) fn read_visible_peers_bif() -> Vec<String> {
 
 /// Read the current hidden-peer snapshot (names only, for use by BIF implementations).
 pub(crate) fn read_hidden_peers_bif() -> Vec<String> {
-    node_pool_store()
+    current_or_fallback()
+        .node_pool
         .read()
         .map(|v| v.hidden.iter().map(|(n, _)| n.clone()).collect())
         .unwrap_or_default()
@@ -222,7 +243,8 @@ pub(crate) fn is_node_connected_bif(node_name: &str) -> bool {
 
 /// Read the current visible-peer snapshot with connection IDs (for `nodes/2`).
 pub(crate) fn read_visible_peers_with_ids_bif() -> Vec<(String, u64)> {
-    node_pool_store()
+    current_or_fallback()
+        .node_pool
         .read()
         .map(|v| v.visible.clone())
         .unwrap_or_default()
@@ -230,7 +252,8 @@ pub(crate) fn read_visible_peers_with_ids_bif() -> Vec<(String, u64)> {
 
 /// Read the current hidden-peer snapshot with connection IDs (for `nodes/2`).
 pub(crate) fn read_hidden_peers_with_ids_bif() -> Vec<(String, u64)> {
-    node_pool_store()
+    current_or_fallback()
+        .node_pool
         .read()
         .map(|v| v.hidden.clone())
         .unwrap_or_default()
@@ -257,16 +280,35 @@ pub struct ConnectedPeers {
 /// for the `d` key: the connected-node / dist-entry table is owned by the
 /// daemon-loop `DreamNode` (`dreamvm-node`, a higher layer the scheduler thread
 /// cannot depend on under ADR 0014 / the layer DAG), but the daemon already
-/// MIRRORS it into this process-global pool store after every `poll_all` cycle
-/// so `erlang:nodes/{0,1,2}` can answer BEAM-side. `dreamvm_sched` (layer 7)
+/// MIRRORS it into this per-VM pool store after every `poll_all` cycle so
+/// `erlang:nodes/{0,1,2}` can answer BEAM-side. `dreamvm_sched` (layer 7)
 /// already depends on this crate (layer 6), so it reads the mirror here rather
 /// than routing a redundant query back to the daemon -- and it is single-sourced
 /// with `nodes/0` by construction. On a non-distributed / escript VM the pool is
 /// empty, so both vectors are empty.
+///
+/// Routes through [`current_or_fallback`]. The break-menu renderer in
+/// `dreamvm-sched` runs on the scheduler thread and may fire outside a normal
+/// dispatch slot (signal interrupt between slots), where `CURRENT_VM` is not
+/// installed; that caller uses [`connected_peers_snapshot_on`] with the
+/// scheduler's own `Arc<VmRegistries>` so it reads the same store the daemon
+/// pushes via [`update_node_pool_on`].
 pub fn connected_peers_snapshot() -> ConnectedPeers {
+    connected_peers_snapshot_on(&current_or_fallback())
+}
+
+/// Per-VM variant for callers that hold an explicit `&Arc<VmRegistries>`,
+/// notably the break-menu renderer in `dreamvm-sched`, which runs on the
+/// scheduler thread outside a dispatch slot (where `CURRENT_VM` is not
+/// installed). Mirrors the `get_system_monitor_snapshot_on` /
+/// `msacc::is_enabled_on` pattern for post-slot per-VM reads.
+pub fn connected_peers_snapshot_on(
+    vm: &std::sync::Arc<crate::vm_registries::VmRegistries>,
+) -> ConnectedPeers {
+    let guard = vm.node_pool.read().unwrap_or_else(|e| e.into_inner());
     ConnectedPeers {
-        visible: read_visible_peers_with_ids_bif(),
-        hidden: read_hidden_peers_with_ids_bif(),
+        visible: guard.visible.clone(),
+        hidden: guard.hidden.clone(),
     }
 }
 

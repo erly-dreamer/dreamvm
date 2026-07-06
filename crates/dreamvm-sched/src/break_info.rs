@@ -239,7 +239,8 @@ impl Scheduler {
             let _ = writeln!(out, "=no_distribution");
             return out;
         }
-        let peers = dreamvm_bif_erlang::connected_peers_snapshot();
+        let peers =
+            dreamvm_bif_erlang::lifecycle::connected_peers_snapshot_on(&self.env.vm_registries);
         for (name, conn_id) in &peers.visible {
             let _ = writeln!(out, "=visible_node:{conn_id}");
             let _ = writeln!(out, "Name: {name}");
@@ -497,12 +498,16 @@ mod tests {
     /// uses, so this proves the layer-clean read hatch is wired end to end.
     #[test]
     fn distribution_renders_connected_peer_entries() {
-        // Seed the daemon-pushed pool mirror: one visible peer, one hidden.
-        dreamvm_bif_erlang::update_node_pool(
+        let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some("dream@host"));
+        // Seed the daemon-pushed pool mirror into THIS scheduler's per-VM
+        // registries (the break render reads via `connected_peers_snapshot_on`,
+        // not the process-wide fallback), so the write and the read see the
+        // same store.
+        dreamvm_bif_erlang::lifecycle::update_node_pool_on(
+            &sched.vm_registries(),
             vec![("visible@host".to_owned(), 7)],
             vec![("hidden@host".to_owned(), 42)],
         );
-        let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some("dream@host"));
         let out = sched.render_break_info(BreakInfoKind::Distribution);
 
         // Local node line, and NOT the non-distributed verdict.
@@ -534,8 +539,10 @@ mod tests {
             "hidden-node block must carry the peer Name:\n{out}"
         );
 
-        // Clean up the process-global pool so it does not leak into other tests.
-        dreamvm_bif_erlang::update_node_pool(vec![], vec![]);
+        // Clean up this scheduler's pool so it does not leak (other tests in
+        // this binary that share the thread-local fallback are unaffected
+        // because the seed above targeted `sched`'s own registries).
+        dreamvm_bif_erlang::lifecycle::update_node_pool_on(&sched.vm_registries(), vec![], vec![]);
     }
 
     /// `D` -- ETS tables. A fresh node may have boot tables; the renderer must

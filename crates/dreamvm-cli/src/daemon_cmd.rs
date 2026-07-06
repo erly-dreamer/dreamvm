@@ -3079,7 +3079,11 @@ async fn run_node(
     // the mandatory peers are connected, so this snapshot is the agreed
     // membership the placement decision must read.
     if !deferred_distributed_apps.is_empty() {
-        dreamvm_bif_erlang::update_node_pool(node.nodes_with_ids(), node.nodes_hidden_with_ids());
+        dreamvm_bif_erlang::lifecycle::update_node_pool_on(
+            &scheduler.vm_registries(),
+            node.nodes_with_ids(),
+            node.nodes_hidden_with_ids(),
+        );
     }
     run_deferred_distributed_apps(&mut scheduler, &deferred_distributed_apps)?;
 
@@ -8314,7 +8318,11 @@ async fn run_until_signal(
         //     can enumerate connected peers without reaching into dreamvm-node.
         //     This is eventually-consistent (one poll cycle ~50ms); exact
         //     consistency requires a per-VM handle seam (multi-scheduler work).
-        dreamvm_bif_erlang::update_node_pool(node.nodes_with_ids(), node.nodes_hidden_with_ids());
+        dreamvm_bif_erlang::lifecycle::update_node_pool_on(
+            &scheduler.vm_registries(),
+            node.nodes_with_ids(),
+            node.nodes_hidden_with_ids(),
+        );
 
         // 3d. BIF-initiated node-flag changes (erlang:set_node_flag/2).
         //     - Hidden(true/false): re-establish visibility on the dialer.
@@ -8820,7 +8828,11 @@ async fn serve_on_demand_dist_step(dist: &mut OnDemandDist, scheduler: &mut Sche
     }
 
     // Update the BIF-layer node pool snapshot for erlang:nodes/0,1,2.
-    dreamvm_bif_erlang::update_node_pool(node.nodes_with_ids(), node.nodes_hidden_with_ids());
+    dreamvm_bif_erlang::lifecycle::update_node_pool_on(
+        &scheduler.vm_registries(),
+        node.nodes_with_ids(),
+        node.nodes_hidden_with_ids(),
+    );
 
     // Reattach the acceptor + fold in the peer once an inbound handshake completes.
     if dist.accept_task.as_ref().is_some_and(|t| t.is_finished()) {
