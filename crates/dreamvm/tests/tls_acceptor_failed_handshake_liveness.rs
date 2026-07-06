@@ -109,7 +109,18 @@ fn tls_acceptor_survives_failed_handshake() {
 
         // ssl:listen / connect spawn async trap tasks via Handle::try_current()
         // inside the BIF body; an entered multi-thread runtime drives them.
+        //
+        // worker_threads(2): the fixture drives exactly two TLS connections
+        // (one failed handshake + one retry), so two tokio workers are enough
+        // for the trap tasks. The default (host CPU count = 32) spawns 32
+        // tokio worker threads, each competing for CPU under full-workspace
+        // parallel load and starving the trap-completion path that this test
+        // is waiting on. Capping at 2 reduces this test's thread footprint
+        // from 33 to 3 (scheduler + 2 workers), giving each worker a larger
+        // CPU share so the trap completions land within the fixture's
+        // wall-clock budgets.
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
             .enable_all()
             .build()
             .expect("tokio runtime");
