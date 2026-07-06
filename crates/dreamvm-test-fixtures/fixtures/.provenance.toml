@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-06T02:46:44Z"
-git_commit       = "60e08a357d0e3643cb70ce0ca7332f27ecd1ce6e"
+generated_at     = "2026-07-06T17:41:53Z"
+git_commit       = "3f79ff4a83983f682af6155ff67bd669d9e4b6ee"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -173,8 +173,10 @@ httpd_modchain_probe = "d52528bf8f6e946dd9b089553ddd461983515ba0620f45fa0f048ae8
 httpd_serve_probe = "a6ba93f9a342063112ff5ba24c3ecc0fd4bb382d9051fcc6bb08cae4fe2a753c"
 inets_probe = "7713bf59700714ce44215ed6e1b4f9659a41074973419bc9fd2214077b704c96"
 inets_with_active_check = "b25b4f1687693c374eff760649fbf364e18d8d8c5a7a3ae655e993491e4491b5"
-jit_callext_a = "fbfb8f2a2dcc99f35cbc39abb572cb79e54b45b457e18761433d9e81d16d0df3"
-jit_callext_b = "8271d53f4c5b4851caa3e7aaaa4175662853a60a49bb3072934a36b47aa81cca"
+jit_callext_a = "60ced2c4289abf31c400c2207a54ddf0a3ae504e7afe1409c19f77f3dc9af8ce"
+jit_callext_b = "fcc1190c5e807239c26e5af4ca4933d0bfc6531f2e0b933bc7fd83b42b63836d"
+jit_callext_native_a = "365c72735050d87397e48ea1a94792174e80d7d91bedec37353b4c51a347b592"
+jit_callext_native_drv = "aa1eb37e3ad246612bc7d62e3959c1a9583661105a282b470131256e8e00ed1d"
 jit_tailchain = "94965868d0a79ec3ae9bc3b8daa027e288a5ce2b91be1f5fa19443237263fbfe"
 json_decode_unicode = "4607d2d9d73db41abc3996ce0244e41931d9387b0d153067df6c7cac35f56750"
 json_differential = "c05050020f9b6ac79d9c69090adf609e07af396d0acdd5cb44721df9a66003f4"

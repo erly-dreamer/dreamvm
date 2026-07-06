@@ -265,10 +265,16 @@ static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
 static REC_MUTUAL_BEAM: &[u8] = include_bytes!("../fixtures/rec_mutual.beam");
 // JIT call-path perf-harness fixtures (crates/dreamvm/benches/jit_call_paths.rs):
 // jit_tailchain -- general (non-self) tail-call chain (S3e); jit_callext_a/_b --
-// cross-module CallExt loop (S7). See each source for the workload rationale.
+// cross-module CallExt loop (the DEOPT-path S7 leg: a recursion-mode body +
+// CallExt cannot coexist); jit_callext_native_drv/_a -- the NATIVE cross-module
+// CallExt lowering (P1/P2) leg: an acyclic caller head making K=4 head-level
+// cross-module CallExts to jit_callext_b:add/2. See each source for rationale.
 static JIT_TAILCHAIN_BEAM: &[u8] = include_bytes!("../fixtures/jit_tailchain.beam");
 static JIT_CALLEXT_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_a.beam");
 static JIT_CALLEXT_B_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b.beam");
+static JIT_CALLEXT_NATIVE_DRV_BEAM: &[u8] =
+    include_bytes!("../fixtures/jit_callext_native_drv.beam");
+static JIT_CALLEXT_NATIVE_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_native_a.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
@@ -1829,6 +1835,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_tailchain" => JIT_TAILCHAIN_BEAM,
         "jit_callext_a" => JIT_CALLEXT_A_BEAM,
         "jit_callext_b" => JIT_CALLEXT_B_BEAM,
+        "jit_callext_native_drv" => JIT_CALLEXT_NATIVE_DRV_BEAM,
+        "jit_callext_native_a" => JIT_CALLEXT_NATIVE_A_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,
