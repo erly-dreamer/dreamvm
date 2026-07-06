@@ -2100,8 +2100,12 @@ impl EtsRegistry {
         opts_term: &Term,
     ) -> Result<Term, EtsError> {
         let arc = self.resolve(tid)?;
-        // Only the owner may call setopts.
-        if &*arc.owner.read().unwrap() != caller {
+        // Only the owner may call setopts. The read guard is held for the
+        // whole call so a concurrent `give_away` (owner.write()) cannot
+        // transfer ownership between this check and the apply below (a
+        // former owner would otherwise mutate the new owner's table).
+        let owner_guard = arc.owner.read().unwrap();
+        if &*owner_guard != caller {
             return Err(EtsError::AccessDenied);
         }
 
