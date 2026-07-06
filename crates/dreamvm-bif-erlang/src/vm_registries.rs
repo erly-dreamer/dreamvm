@@ -306,6 +306,16 @@ pub struct VmRegistries {
     /// `system_profile_2` and read by `system_profile_get`.
     pub system_profile: RwLock<Option<(erly_symbols::Pid, dreamvm_term::Term)>>,
 
+    /// Cheap "is any system_profile target registered" gate mirroring the
+    /// `Option` in [`Self::system_profile`]. The scheduler consults
+    /// `runnable_procs_active` / `emit_scheduler` on EVERY schedule event;
+    /// a relaxed `AtomicBool` load short-circuits the common no-profiler case
+    /// to a single load instead of an `RwLock` read + clone. Written only under
+    /// the `system_profile` write lock (rare: `erlang:system_profile/2`), so it
+    /// never races the `Option` it mirrors. Replaces `trace.rs`'s
+    /// `static SYSTEM_PROFILE_ACTIVE: AtomicBool`.
+    pub system_profile_active: AtomicBool,
+
     // -----------------------------------------------------------------------
     // Microstate accounting (msacc) -- per-scheduler thread-state timing
     // -----------------------------------------------------------------------
@@ -480,6 +490,7 @@ impl VmRegistries {
             system_seq_tracer: RwLock::new(None),
             system_monitor: RwLock::new(None),
             system_profile: RwLock::new(None),
+            system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),
             msacc_counters: std::sync::Mutex::new(HashMap::new()),
             port_tracers: RwLock::new(HashMap::new()),

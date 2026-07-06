@@ -2439,22 +2439,15 @@ pub fn bif_trace_delivered(
 // system_profile/0,2 -- store config, no-op effect
 // ---------------------------------------------------------------------------
 
-/// Cheap "is any system_profile target registered" gate, mirroring the
-/// `Option` in [`system_profile_target`]. The scheduler consults
-/// `runnable_procs_active` / `emit_scheduler` on EVERY schedule event, and each
-/// of those went through `system_profile_target()` -- an `RwLock` read plus a
-/// `pid.clone()` + `opts.clone()` -- just to discover, in the overwhelmingly
-/// common case, that no profiler is attached (the same shared-lock-on-the-hot-
-/// path shape as R6 #31). A relaxed `AtomicBool` load short-circuits that to
-/// nothing. Written only under the `system_profile` write lock (rare:
-/// `erlang:system_profile/2`), so it never races the `Option` it mirrors.
-static SYSTEM_PROFILE_ACTIVE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// Whether a system_profile target is currently registered -- a single relaxed
-/// atomic load, safe to call on the scheduler hot path before any lock.
-pub fn system_profile_is_active() -> bool {
-    SYSTEM_PROFILE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+/// atomic load of the per-VM `system_profile_active` bool.
+///
+/// Scheduler callers that run outside the dispatch slot (schedule-IN/OUT hooks)
+/// pass their explicit `&VmRegistries` so the read does not fall through to the
+/// process-wide fallback. See [`system_profile_is_active_on`].
+pub fn system_profile_is_active_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    vm.system_profile_active
+        .load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// `erlang:system_profile() -> undefined | {ProfilerPid, Options}`.
@@ -2558,7 +2551,8 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
     if clears {
         *guard = None;
         // Mirror the cheap hot-path gate (under the write lock, so consistent).
-        SYSTEM_PROFILE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        vm.system_profile_active
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         return Ok(prev);
     }
     match profiler_pid.view() {
@@ -2576,7 +2570,8 @@ pub fn bif_system_profile_2(profiler_pid: Term, options: Term) -> Result<Term, E
             // No-op-shaped under the Box-RAII flip.
             let canon = canon.copy_into(&mut dreamvm_term::Arena::off_heap());
             *guard = Some((p.inner().clone(), canon));
-            SYSTEM_PROFILE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+            vm.system_profile_active
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         _ => return Err(Exception::badarg_no_interner()),
     }

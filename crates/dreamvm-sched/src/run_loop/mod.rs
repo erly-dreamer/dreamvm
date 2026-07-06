@@ -55,7 +55,9 @@ impl Scheduler {
         scheduler_id: u32,
         active_flag: &mut bool,
     ) {
-        if *active_flag || !dreamvm_bif_erlang::trace::system_profile_is_active() {
+        if *active_flag
+            || !dreamvm_bif_erlang::trace::system_profile_is_active_on(&env.vm_registries)
+        {
             return;
         }
         let no_scheds = env

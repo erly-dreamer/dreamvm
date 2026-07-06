@@ -535,7 +535,7 @@ pub struct Environment {
     /// state, and the reported value is a profiling observable, not a
     /// synchronisation point).
     ///
-    /// Only touched when a profiler is attached (`system_profile_is_active()`
+    /// Only touched when a profiler is attached (`system_profile_is_active_on`
     /// gates the increment); the busy->idle decrement is gated on the per-
     /// scheduler flag alone so an enable/disable cycle mid-active cannot strand a
     /// phantom count. Stays `0` whenever no profiler is attached -- the common

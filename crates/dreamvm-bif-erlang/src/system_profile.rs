@@ -110,7 +110,7 @@ pub fn runnable_procs_active(vm: &VmRegistries) -> bool {
     // Cheap gate first: the common case (no profiler attached) pays one relaxed
     // atomic load instead of an RwLock read + two clones. Called per schedule
     // event, so this is the hot one.
-    if !crate::trace::system_profile_is_active() {
+    if !crate::trace::system_profile_is_active_on(vm) {
         return false;
     }
     crate::trace::system_profile_target_on(vm)
@@ -138,7 +138,7 @@ pub fn emit_runnable_proc(
     activity: &str,
     where_term: Term,
 ) {
-    if !crate::trace::system_profile_is_active() {
+    if !crate::trace::system_profile_is_active_on(vm) {
         return;
     }
     let Some((profiler, options)) = crate::trace::system_profile_target_on(vm) else {
@@ -180,7 +180,7 @@ pub fn emit_scheduler(
     activity: &str,
     active_count: u32,
 ) {
-    if !crate::trace::system_profile_is_active() {
+    if !crate::trace::system_profile_is_active_on(vm) {
         return;
     }
     let Some((profiler, options)) = crate::trace::system_profile_target_on(vm) else {
