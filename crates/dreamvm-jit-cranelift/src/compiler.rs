@@ -118,6 +118,21 @@ pub enum JitError {
     /// would foreclose the optimisation forever), it keeps asking (bounded).
     #[error("cross-module CallExt target not yet compiled")]
     ExtCallerDeferred,
+
+    /// `JITModule::finalize_definitions` panicked. The cranelift-jit x86_64
+    /// backend panics via `unwrap()` when a PC-relative relocation cannot reach
+    /// its target (the JIT'd code and the host symbol land >2 GiB apart under
+    /// ASLR -- `SystemMemoryProvider` lets each function's mmap land anywhere in
+    /// the user address space). That is a runtime placement limitation outside
+    /// DREAM's control, not an invariant violation: the right action is to
+    /// degrade the affected function to interpreter-only and continue, which the
+    /// hook's existing `Err(_) => interpreter_only` arm already does. The
+    /// `message` preserves the original panic payload for diagnosis.
+    #[error("JIT finalization panicked (degrading to interpreter): {message}")]
+    FinalizePanicked {
+        /// The original panic payload (typically a `String` from `unwrap()`).
+        message: String,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -1256,6 +1271,41 @@ fn declare_main(jit_module: &mut JITModule, func_ir: &FunctionIr) -> Result<Func
     Ok(jit_module.declare_function(&func_name_str, Linkage::Local, &main_sig)?)
 }
 
+/// Run `JITModule::finalize_definitions`, converting any backend panic into a
+/// typed [`JitError::FinalizePanicked`].
+///
+/// Cranelift's x86_64 backend panics via `unwrap()` when a PC-relative
+/// relocation cannot reach its target (the JIT'd code and the host symbol it
+/// calls land >2 GiB apart under ASLR). That is a runtime placement limitation
+/// outside DREAM's control, not an invariant violation: a typed error here
+/// lets the JIT hook degrade the affected function to interpreter-only (the
+/// existing `Err(_) => interpreter_only` arm), preserving correctness instead
+/// of crashing the VM. See `JitError::FinalizePanicked` and ADR 0008 (BEAM
+/// behaviour must match C BEAM on the same input).
+///
+/// The `CaughtDispatch` guard (P6) tells the daemon panic hook to stay quiet
+/// for a panic the JIT is about to isolate, the same contract the `#[bif]`
+/// dispatch and `RustProcessHost::drive` catch sites use.
+fn finalize_definitions_checked(jit_module: &mut JITModule) -> Result<(), JitError> {
+    let _guard = dreamvm_resources::CaughtDispatch::new();
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        jit_module.finalize_definitions()
+    })) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(module_err)) => Err(JitError::Module(module_err)),
+        Err(payload) => {
+            let message = payload
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| payload.downcast_ref::<&'static str>().copied())
+                .unwrap_or("<non-string panic payload>");
+            Err(JitError::FinalizePanicked {
+                message: message.to_owned(),
+            })
+        }
+    }
+}
+
 /// Compile ONE non-recursion function (a leaf, or an S3a-inline / S3d-native
 /// region). Recursion (self OR mutual) goes through [`compile_scc`] instead.
 fn compile_one(
@@ -1333,7 +1383,7 @@ fn compile_one_ext(
         func_id,
         bif_table,
     )?;
-    jit_module.finalize_definitions()?;
+    finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
 
     Ok(CompiledFunction {
@@ -1413,7 +1463,7 @@ fn compile_scc(
     }
 
     // 3. Finalize ONCE, then fetch every member's code pointer.
-    jit_module.finalize_definitions()?;
+    finalize_definitions_checked(jit_module)?;
 
     let mut compiled = Vec::with_capacity(members.len());
     for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {

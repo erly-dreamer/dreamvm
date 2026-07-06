@@ -12,6 +12,11 @@ dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
 dreamvm-interp = { path = "../dreamvm-interp" }
+# CaughtDispatch guard around the JIT finalize catch_unwind (P6 contract: a
+# synchronous catch_unwind site -- the daemon panic hook stays quiet for a
+# panic the JIT is about to convert to a typed error + interpreter fall-back).
+# Layer 5 (downward from this layer-8 crate).
+dreamvm-resources = { path = "../dreamvm-resources" }
 cranelift-codegen = { workspace = true }
 cranelift-frontend = { workspace = true }
 cranelift-module = { workspace = true }

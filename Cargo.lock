@@ -1843,6 +1843,7 @@ dependencies = [
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
+ "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",

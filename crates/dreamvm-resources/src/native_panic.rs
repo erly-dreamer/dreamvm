@@ -18,13 +18,17 @@
 //!   hint.
 //!
 //! - **P6** -- [`CaughtDispatch`] / [`in_caught_dispatch`]: a thread-local guard
-//!   the *synchronous* native catch sites (the `RustProcessHost::drive`
-//!   catch_unwind, the `#[bif]` dispatch catch_unwind) hold across the guarded
-//!   region. The daemon's `std::panic::set_hook` runs on the panicking thread
-//!   *before* the stack unwinds into `catch_unwind`, so it can read this flag
-//!   and stay quiet: a panic that is about to be caught + isolated must not
-//!   overwrite the crash dump or spam stderr with a PANIC banner meant for a
-//!   genuine VM crash.
+//!   the *synchronous* catch sites hold across their `catch_unwind`. The
+//!   established sites are: `RustProcessHost::drive` (native-process tier),
+//!   the `#[bif]` dispatch macro, and the cranelift JIT `finalize_definitions`
+//!   catch in `dreamvm-jit-cranelift` (a backend panic there -- typically an
+//!   x86_64 PC-relative relocation overflowing `i32` when ASLR places the
+//!   JIT'd code >2 GiB from a host symbol -- degrades to interpreter-only, it
+//!   is not a VM crash). The daemon's `std::panic::set_hook` runs on the
+//!   panicking thread *before* the stack unwinds into `catch_unwind`, so it
+//!   can read this flag and stay quiet: a panic that is about to be caught +
+//!   isolated must not overwrite the crash dump or spam stderr with a PANIC
+//!   banner meant for a genuine VM crash.
 //!
 //! ## Wiring
 //!
