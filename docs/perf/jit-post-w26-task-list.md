@@ -52,7 +52,12 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   disappeared.
   - Evidence: `jit_pong_2_1` is 38.61% self and `jit_ping_2_0` is 37.32%
     self; the old store shim is gone from the visible top profile.
-  - Next move: investigate raw accumulator propagation across SCC tail-call
+  - Done in this pass: burst sweep confirmed the default 4096 is already best
+    within noise, and guarded-X operand caching for multi-function tail cycles
+    delivered a 1.04x +/- 0.03 `tailchain` win without keeping the broad fib
+    regression.
+  - Run note: `docs/perf/runs/jit-tailcycle-lattice-cache-2026-07-07.md`.
+  - Remaining next move: full raw accumulator propagation across SCC tail-call
     members.
   - Candidate shapes: fused multi-member native loop, or a narrow raw-arg path
     for recursion-mode tail calls.

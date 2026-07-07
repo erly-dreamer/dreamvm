@@ -1088,6 +1088,10 @@ struct RecursionCtx {
     /// slice-relative index `i` maps to the module-level resume ip `base_ip + i`.
     /// Per-member (each member's slice starts at a different module ip).
     base_ip: usize,
+    /// True for a multi-function tail-call cycle. These members repeatedly enter
+    /// with the same fixnum accumulator shape, so guarded X operands are worth
+    /// caching in the segment lattice until the next member edge flush.
+    cache_guarded_x_operands: bool,
 }
 
 /// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
@@ -1612,6 +1616,7 @@ fn compile_scc(
         let rec = RecursionCtx {
             members: Arc::clone(&member_map),
             base_ip: s,
+            cache_guarded_x_operands: m.cache_guarded_x_operands,
         };
         let state = emit_body(
             jit_module,
@@ -1739,6 +1744,10 @@ fn emit_instrs(
         rec.is_some() && !loop_lattice_on && segment_lattice_eligible(instrs, bif_table);
     if leaf_lattice_on || recursion_lattice_on {
         lattice.active = true;
+        lattice.cache_guarded_x_operands = rec
+            .as_ref()
+            .map(|r| r.cache_guarded_x_operands)
+            .unwrap_or(false);
         LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -2285,7 +2294,7 @@ fn emit_instrs(
                         IntCC::Equal,
                         &fa,
                         &fb,
-                        &lattice,
+                        &mut lattice,
                     );
                     block_terminated = false;
                     continue;
@@ -2340,7 +2349,7 @@ fn emit_instrs(
                         IntCC::SignedGreaterThanOrEqual,
                         &fa,
                         &fb,
-                        &lattice,
+                        &mut lattice,
                     );
                     block_terminated = false;
                     continue;
@@ -2394,7 +2403,7 @@ fn emit_instrs(
                         IntCC::SignedLessThan,
                         &fa,
                         &fb,
-                        &lattice,
+                        &mut lattice,
                     );
                     block_terminated = false;
                     continue;
@@ -4380,6 +4389,7 @@ fn module_agnostic_walk(
 struct SccMember {
     func_ir: FunctionIr,
     y_depth: Vec<usize>,
+    cache_guarded_x_operands: bool,
 }
 
 /// Maximum SCC size admitted to recursion mode. Real mutual recursion is 2-3
@@ -4484,6 +4494,8 @@ fn recursion_scc(
     // member `CallOnly` (tail call) as well as a member `Call` (non-tail).
     let members: HashSet<(u32, u32)> = order.iter().map(|f| (f.entry.0, f.arity)).collect();
 
+    let cache_guarded_x_operands = head_on_tail_cycle_multi;
+
     // Admit every member (Tier set + verified Y-depth). Any rejection fails the
     // WHOLE SCC (sound: the interpreter is always a correct executor).
     let mut result = Vec::with_capacity(order.len());
@@ -4493,6 +4505,7 @@ fn recursion_scc(
         result.push(SccMember {
             func_ir: (*f).clone(),
             y_depth,
+            cache_guarded_x_operands,
         });
     }
     Some(result)
@@ -4942,6 +4955,11 @@ struct UnboxedLattice {
     /// (the box is deferred to the backedge flush or a non-lattice read). When
     /// false, the fast path stores through `emit_store_int`.
     active: bool,
+    /// Whether a successful fixnum guard on an X operand may populate `vals`.
+    /// Used only for recursion-mode tail cycles; broad caching regresses
+    /// non-tail recursion by changing more branch-local code shape than it
+    /// saves.
+    cache_guarded_x_operands: bool,
 }
 
 /// Determine whether a self-tail loop body is eligible for the unboxed lattice.
@@ -5281,6 +5299,19 @@ fn flush_lattice_x(
     emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, v, x);
 }
 
+fn record_lattice_operand(
+    lattice: &mut UnboxedLattice,
+    operand: &FixnumOperand,
+    value: cranelift_codegen::ir::Value,
+) {
+    if !lattice.active || !lattice.cache_guarded_x_operands {
+        return;
+    }
+    if let FixnumOperand::XReg(i) = operand {
+        lattice.vals.entry(*i).or_insert(value);
+    }
+}
+
 /// Store a raw integer result into an X slot.
 ///
 /// The hot case is an in-range fixnum overwriting an existing fixnum. Both are
@@ -5533,6 +5564,8 @@ fn emit_fixnum_arith(
 
     // Now on the all-fixnum path (either `fast`, or -- when both operands are
     // literals -- the original current block).
+    record_lattice_operand(lattice, a, va);
+    record_lattice_operand(lattice, b, vb);
     let r = match op {
         // For two freshly-guarded i61 operands the sum/difference cannot
         // overflow i64, so NO overflow check is needed when the lattice is
@@ -5771,7 +5804,7 @@ fn emit_fixnum_cmp(
     cc: IntCC,
     a: &FixnumOperand,
     b: &FixnumOperand,
-    lattice: &UnboxedLattice,
+    lattice: &mut UnboxedLattice,
 ) {
     let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice);
     let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice);
@@ -5792,6 +5825,9 @@ fn emit_fixnum_cmp(
             builder.switch_to_block(next);
         }
     }
+
+    record_lattice_operand(lattice, a, va);
+    record_lattice_operand(lattice, b, vb);
 
     // All-fixnum path: the native comparison decides the guard.
     let held = builder.ins().icmp(cc, va, vb);
