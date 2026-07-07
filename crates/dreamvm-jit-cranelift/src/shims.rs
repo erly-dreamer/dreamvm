@@ -810,6 +810,12 @@ mod shims_impl {
         _unused2: u64,
     ) -> u64 {
         let v = unsafe { decode_operand(frame, src_enc) };
+        // SAFETY: `Term` is repr(transparent) over u64; this only copies the
+        // tagged word and does not transfer ownership.
+        let word = unsafe { ptr::read((&v as *const Term).cast::<u64>()) };
+        if word & TAG_MASK == SMALL_TAG {
+            return 1;
+        }
         if matches!(v.view(), ReprView::Int(_) | ReprView::BigInt(_)) {
             1
         } else {

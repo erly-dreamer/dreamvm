@@ -44,6 +44,12 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     `is_integer` regressed `fib:fib/1 37` 1.236 s -> 1.307 s and
     `rec_mutual:mf/1 36` 792.8 ms -> 808.3 ms. The visible shim self-time did
     not translate to a wall-time win.
+  - Partial result: the shim-local `is_integer` small-int fast path kept the
+    call boundary and avoided `Term::view()` for small integers. `fib:fib/1 37`
+    improved 1.241 s -> 1.214 s in the focused A/B; `rec_mutual:mf/1 36` and
+    `tailchain` were neutral. In the `fib` profile, `tagged::view` moved
+    3.51% -> 0.29% and `shim_is_integer` moved 1.83% -> 1.13%.
+  - Run note: `docs/perf/runs/jit-is-integer-shim-fastpath-2026-07-07.md`.
   - Next move if still hot: extend the same immediate-safe codegen pattern.
 
 - [ ] `fib` / `mutual`: fixed-frame allocate/deallocate still shows up in
@@ -112,6 +118,13 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     Do not resume that ABI shape without first inspecting the generated code
     and proving it does not fall back through the interpreter or a bad tail-call
     convention.
+  - Rejected shape: moving fused-loop accumulator X stores to the cold
+    budget-spent edge preserved focused correctness tests, but made the hot path
+    pathological. A `jit_tailchain:run/1 100000000` A/B did not complete the
+    candidate row in a reasonable window after current tip measured 400.1 ms;
+    a 1000000-step smoke returned correctly but took 1.89 s. Keep the current
+    hot-edge store until the generated code is inspected and the block-argument
+    shape is understood.
   - Candidate shape: broaden the fused raw-block-parameter loop once the
     broader SCC label model is explicit.
 
