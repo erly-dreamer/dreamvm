@@ -259,18 +259,14 @@ export neither):
 ## v0.7 other OTP-parity gaps reclaimed from CONTINGENT (no-surprises)
 
 COMMITTED v0.7 work -- standard/pinned OTP 29 SUCCEEDS here, so the old
-"fix-on-trigger / promote-per-consumer" framing is dropped. One carries an
-engineering-decision flag (not a defer): `re` PCRE2 residue needs a libpcre2
-C-FFI ADR (ADR 0009).
+"fix-on-trigger / promote-per-consumer" framing is dropped. The `re`
+exotic-PCRE2 + newline residues closed under ADR 0027 (the `c-pcre2` feature
+shipped); the remaining items below carry substrate blockers (the erl_debugger
+xreg-saving stack-frame substrate, the custom-epmd advertised-creation seam).
 
 Networking / distribution (OTP 29 esock is default-on; OTP ships ssh) -- `[Network]`:
 
 - **[Dist]** `-epmd_module Mod` residual: the custom-module dispatch (start_link/register_node/port_please/address_please via the native-callback primitive) works for the boot listen/connect path, and the post-boot OUTBOUND-dial scheduler pump is wired (`maybe_pump_dial` at the serve-loop seed dials, reconnect, `wait_sync_nodes` barrier, and post-boot connect requests). SOLE remaining: the inbound-handshake ADVERTISED creation stays at the bind-time placeholder -- adopting the `register_node` creation there needs an erly `DistListenerNoEpmd::set_creation` seam (erly pool).
-
-Stdlib / output fidelity (OTP succeeds; DREAM notsup/badarg or wrong output) -- `[Stdlib]`:
-
-- **[Stdlib]** `re:` exotic-PCRE2 residue (engine is `fancy-regex`) -- the genuinely-C-only remainder for the future feature-gated libpcre2 backend (ADR 0009). Pure-Rust closed what it could: `\R` any-newline (native; the prior notsup label was stale), `bsr_anycrlf`/`bsr_unicode` (honoured), default `$`/`\Z` end-anchor (`(?=\n?\z)` rewrite -- closed a common `Foo$` on `"Foo\n"` gap), and `dollar_endonly` (honoured). Genuinely libpcre2-only, all HONEST failures today (never silent): **PCRE2 recursion `(?R)`/`(?0)` + DEFINE/subroutine calls** (fancy-regex cannot recurse), **`\X` grapheme clusters** (needs UAX #29 segmentation; base+marks approximation would silently diverge on emoji/RI/Hangul), possessive-quantifier edge cases, and **`dupnames`** (accepted-and-discarded; fancy-regex map-shadows duplicate names). None exercised by OTP stdlib / Elixir / Phoenix. **Engineering-decision flag:** close with a fresh C-FFI/libpcre2 ADR (ADR 0009). **DECIDED + LANDED: ADR 0027** (the governing decision; `c-pcre2` feature, default OFF). See `dreamvm-bif-erlang.md`.
-- **[Stdlib]** `re` `{newline, cr|any}`: `lf`/`anycrlf`/`crlf` implemented; the `crlf` strictness residual (bare `\r`/`\n` still anchor, `.` excludes both) + `cr`/`any` are honest `notsup`. A faithful pure-Rust fix needs a flag-aware `.`/`^`/`$` rewrite whose silent-divergence risk (inline `(?m)`/`(?s)` toggles, `.` at CRLF-pair boundaries) outweighs the value for conventions no BEAM consumer exercises -- deferred to the same feature-gated libpcre2 backend (ADR 0009). **DECIDED + LANDED: ADR 0027** (`c-pcre2` feature closes `{newline, cr|any}` and strict `crlf`).
 
 Debugger / coverage completeness:
 

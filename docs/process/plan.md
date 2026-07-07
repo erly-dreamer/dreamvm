@@ -105,19 +105,31 @@ or ADR-decided.)
 
 ## Last completed
 
-**Serving steal-ON flip + integration wave (2026-07-05), origin/main `8daa2e08`.**
-Landed the serving flip (HOP 15: the ~1/36k orphan was a spurious `noproc` DOWN for a
-live migrated `{alias,demonitor}` monitor target -- monitor routing trusted the pure
-`id%N` resolver over the inbox directory; fixed by directory-authoritative monitor
-routing), validated through all three default-flip gates (saturation 5/5, full-workspace
-727/0, acceptance 23/0). Same wave: compare_refs `creation` fix (`f7d92af3`), TLS-dist
-non-blocking parity (`3a0fed1d`, erly `6ab9260e`), the `#NNN` task-ref cleanup across
-the durable docs, and the perf re-measurement -- serving now core-scales (1584 -> 7562
-rt/s at +S4, 4.77x) and the compute + serving ratios were captured with all unsafe
-features + PGO (the honest gap: still 14-24x off C BEAM -- the PERF-PARITY LEDGER in
-`backlog.md`). Follow-ups filed as tasks (compare_pids/ports, dead observer, recv_marker,
-io-strand, +S16 gate). Full serving narrative: `serving-multisched-stall.md`;
-perf run artifact: `docs/perf/runs/serving-scaleout-2026-07-05.md`.
+**v0.7 perf campaign -- four waves of parallel perf levers (2026-07-06).** Drove
+the performance-parity half forward via a PM-orchestrated parallel-subagent
+cadence (crate-disjoint lanes per wave, fresh-eyes review where non-trivial,
+A/B-verified in the quiet inter-batch windows). Headline: the **JIT recursion
+arc CONVERGED** -- every unbounded JIT shape (self-tail, mutual, cross-module
+CallExt, tail cycles) now has a yield-safe native lowering, plus the Tier-2
+cross-op unboxed lattice (~17x JIT-vs-interp on a lattice-active loop). The
+`tailchain` ledger row moved 50.99 -> 26.80 (the native tail-cycle lowering),
+`gen_server` 8.65 -> 5.44, `ring` 34.27 -> 30.87; every measured row a win or
+neutral vs the session-start baseline. Other landed levers: ETS
+`read_concurrency` (hash + ordered_set sharding), `lists` + `maps` borrow-
+streamed iteration, Process struct rare-state hoist (1688 -> 880 B, -48%
+cumulative across two waves), SpawnDefaults lock-free, ProcessBifCtx wakeup-Vec
+reuse, `call_ext` MFA interning, live-pid set sharding. A fresh-eyes review
+caught + closed a silent i64 Add/Sub overflow in the JIT lattice (the prior
+tests were inert -- exercising the slab path, not the lattice) -- the discipline
+working as intended. Behavioral side: the `re` exotic-PCRE2 + newline residues
+were found ALREADY CLOSED (c-pcre2 shipped) -- ADR 0027 formalizes, stale
+backlog entries deleted. The absolute ratios are still far from the 1.5x bar on
+compute-heavy rows (the structural JIT-shim-per-op + dispatch cliff remain); a
+truly-quiet re-measure for `status.md` is owed (host has unavoidable background
+load). Campaign status + open next-wave candidates in `investigate-later.md`
+"v0.7 perf campaign -- status"; the W1+W2 A/B in `runs/wave12-ab-2026-07-06.md`.
+Forward: more JIT Tier-2 breadth, the remaining per-lever follow-ons, the
+non-perf OTP-parity residuals (debugger substrate, custom-epmd creation).
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

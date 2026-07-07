@@ -12,6 +12,75 @@ allocation, ETS keyed-select).
 Promote a candidate to `experiments/<lever>.md` + a `perf/<lever>` branch when we
 decide to scope it. Nothing here is off the table, including the large arcs.
 
+## v0.7 perf campaign -- status (2026-07-06)
+
+Four waves of parallel perf levers landed on main (2026-07-06), each a
+crate-disjoint branch, fresh-eyes-reviewed where non-trivial, and A/B-verified
+(comparative, load-controlled: the host carries unavoidable background load, so
+the A/B is current-vs-baseline back-to-back, not absolute-quiet). The JIT
+recursion arc CONVERGED this campaign: every unbounded JIT shape (self-tail,
+mutual, cross-module CallExt, tail cycles) has a yield-safe native lowering,
+plus the Tier-2 cross-op unboxed lattice.
+
+Landed levers (detail in each bullet's LANDED note below or the experiment doc):
+- **W1**: ETS `read_concurrency` (hash backend, 16-shard, ~1.9x at 32 readers);
+  Process cold-state rare-state hoist (1688 -> 1240 B); `lists` member/keyfind/
+  keysearch/keymember/keytake borrow-streamed (keyfind hit_front -98.5%); JIT
+  CallExt coverage.
+- **W2**: JIT tail-call cycles native (the `tailchain` 50.99 -> 26.80 lever);
+  SpawnDefaults lock-free (ArcSwap, ~40% per-`get` cut); ProcessBifCtx wakeup-
+  Vec reuse (pingpong mallocs 17 -> 15 / round-trip).
+- **W3**: JIT Tier-2 cross-op unboxed lattice (lattice-active loop ~17x JIT-vs-
+  interp); live-pid set sharded (N=8 contains 146 -> 22 ns); ETS `ordered_set`
+  `read_concurrency` (ShardedBTree, keyed 1.34x); `maps` keys/values/to_list/
+  map_next borrow + inline tuple2/tuple3 (-1003 mallocs/to_list at n=1000).
+- **W4**: JIT Tier-2 overflow FIX (a fresh-eyes review caught a silent i64 Add/
+  Sub wrap + inert-lattice-tests; fixed + real lattice-active coverage; SOUND on
+  re-review); `call_ext` MFA intern (ExtFunc::bif_ref cache + SmallVec args,
+  -3 mallocs/call); Process monitor/link cluster hoist (1240 -> 880 B,
+  cumulative -48%); `lists` keydelete/keyreplace/keystore borrow-streamed.
+
+Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
+gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
+absolute ratios are still far from the 1.5x bar on compute-heavy rows (the
+structural JIT-shim-per-op + dispatch-cliff remain); a truly-quiet (load < 1)
+re-measure for the `status.md` compute-microbench table is owed.
+
+Open next-wave candidates (the found-but-not-fixed, routed here):
+- **JIT**: broaden `lattice_eligible` to skip base-case exit paths (a base case
+  writing a non-fixnum to an accumulator currently makes the whole loop
+  ineligible); the intra-iteration lattice for LEAF functions (straight-line
+  fixnum-arith chains, no backedge); the `Bif2` comparison form (`X = A < B`).
+- **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
+  before the cached bif_ref (gate on module atom / perfect hash); the
+  `ProcessBifTable::lookup` still allocates 2 Strings for process-BIF + user-
+  module `call_ext` (cache the process-BIF index too); the `apply`/dynamic path
+  still allocates 2 Strings/call.
+- **lists**: `delete/2` + `subtract/2` still `term_to_vec` (same borrow-stream
+  shape; subtract is harder -- removes one match per L2 element across L1).
+- **process**: `ProcessHeap::with_capacity` + inline collection init is the next
+  spawn-cost lever (SpawnDefaults::get is now ~3% of Process::new).
+- **sched**: the cold Vecs (`spawn_requests`/`loaded_modules`/`deleted_modules`)
+  + the deeper ProcessBifCtx legs (cached handles, generation-stamped snapshots,
+  the armed ArcSwap trigger) remain.
+- **ETS**: the ShardedBTree range-query regression (0.84x -- a k-way merge heap
+  or per-shard lock-release could narrow it); `write_concurrency` / CATree.
+- **live-pid**: epoch-based reclamation or a dense generation-indexed table
+  (follow-on to the 16-shard set).
+- **maps**: HAMT `keys`/`values` pay `as_map` collect+sort for order-stability
+  (OTP allows "any order"; a behavior question, not pure perf).
+- **monlink**: a workspace `.map_or(..)` -> `.is_none_or(..)` clippy sweep
+  (cosmetic; the hoist introduced ~30 new sites).
+
+Other findings (low severity, not yet addressed):
+- Two `.beam` fixtures (`nested_receive_saveptr`, `ref_reply_match`) show non-
+  deterministic `gen-fixtures` churn despite `+deterministic` (likely an erlc
+  line/debug-info corner; provenance tracks source hashes so it is noise, not
+  correctness). Worth a dedicated investigation pass.
+- The release binary emits a `cranelift_jit::backend` INFO log (full CLIF per
+  compiled function) to stderr on every JIT compile (one-time per process;
+  silence it before a quiet-host A/B if the I/O noise matters).
+
 ## Scheduler: compute-parallel scaling regressed past +S4 -- RESOLVED 2026-07-02 (#31)
 
 **Root cause (profiled, not guessed): a shared-`Arc` refcount RMW on the
@@ -424,9 +493,10 @@ section targets (still open).
   stream-heavy dispatch genuinely benefits from the denser stream), factorial5/
   factorial20 neutral (noise-dominated +-2%, tiny loops fit L1 regardless),
   call_resolution scan/cache neutral -- ZERO consistent regressions, plus the
-  systematic -25% loaded-module footprint. MERGE-READY (held on-branch only by
-  the session's batch-merge convention, no longer by an open measurement
-  question). The DEEPER systematic lever underneath is
+  systematic -25% loaded-module footprint. The branch did not survive to main
+  (re-attempt candidate: the win was real on the A/B but never landed; redo as a
+  perf-experiment branch when the dispatch-stream density lever is in scope). The
+  DEEPER systematic lever underneath is
   `AtomIndex` = 24B (`atom_index.rs:57`: a 16B `Atom`/`Arc<str>` + an 8B packed
   index): it sets `ExtFunc` (56B) and every atom-bearing variant, so shrinking it
   (drop the `Arc<str>`, recover via the table; equality already has the packed
