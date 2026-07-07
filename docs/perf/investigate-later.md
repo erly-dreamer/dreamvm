@@ -154,6 +154,15 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   moved `callext_bif_loop:run/2` 714.5ms -> 618.4ms. The integrated full
   throughput oracle matched OTP and reported `callext_bif` 17.91x. Details:
   `docs/perf/runs/callext-bif-nil-rhs-append-2026-07-07.md`.
+- **W22**: Hot type-test and comparison guard opcodes now branch through the
+  dispatcher's loop-local `ip` instead of flushing through
+  `with_canonical_state` on every guard. Small-int exact/comparison guards
+  compare raw `i64` values first, then fall back to the existing `Term` APIs for
+  mixed numeric, boxed, and structural cases. Focused release A/B moved
+  `callext_bif_loop:run/2` 608.5ms -> 559.0ms; adjacent `fib`, `sieve`, and
+  `jit_callext` smokes were neutral or positive. The integrated full
+  throughput oracle matched OTP and reported `callext_bif` 16.81x. Details:
+  `docs/perf/runs/callext-bif-guard-local-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -177,14 +186,17 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   `CallExt` opcode also bypasses the shared MFA-resolution funnel for this
   exact static BIF when debugger and breakpoint reroutes are inactive; and the
   nil-RHS append case validates and returns the original LHS instead of
-  copying it. `callext_bif` remains the largest row at 17.91x on the
-  integrated oracle. The latest visible residual suspects are generic
-  interpreter dispatch, `tagged::view`, `DispatchStep` drop glue, `op_gc_bif2`,
-  `dispatch_cold`, `store_register`, and residual `Term` drop/clone/cmp/eq
-  work. The branch nil-RHS profile removed `Region::bump` and pushed append
-  itself down to minor self-time, so the next `callext_bif` lane should start
-  from a fresh integrated profile rather than older append allocation evidence.
-  The broader
+  copying it. The hot type-test and comparison guards for this row now branch
+  through the loop-local `ip`, removing the old guard-helper/canonical-state
+  flush from the top profile. `callext_bif` remains the largest row at 16.81x
+  on the integrated oracle. The latest visible residual suspects are generic
+  interpreter dispatch (`Dispatcher<P>::run_slot`), `DispatchStep` drop glue,
+  `tagged::view`, direct append dispatch, `store_register`, residual `Term`
+  drop/clone, `op_gc_bif2`, and the remaining trace/TLS gates. The latest
+  profile removed exact guard helpers and `Term::eq` / `Term::cmp` from the top
+  self-time list, so the next `callext_bif` lane should start from the
+  integrated guard-local profile rather than older append allocation or
+  guard-helper evidence. The broader
   `try_intercept_*` string-compare chain still runs for external calls other
   than this static BIF and should only be widened from fresh profile evidence.
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

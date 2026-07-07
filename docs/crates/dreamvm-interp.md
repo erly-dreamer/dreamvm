@@ -1341,6 +1341,39 @@ green (zero behaviour change).
   bypasses this clone on the fib/sieve arithmetic hot path. Borrowing here would
   need a `&[&Term]` dispatch ABI for an unclear win; not the lever.
 
+### Local hot-guard branching (landed)
+
+The residency-local dispatch loop originally kept only the trivial
+straight-line opcodes (`Label`, `Line`, `Move`, `Allocate`, `Deallocate`,
+`TestHeap`) fully local. Type-test and comparison guards still crossed
+`with_canonical_state`, flushing the loop-local `ip` / `fcalls` into
+`ProcessImpl`, calling the shared guard helper, and reloading the fields after
+every guard. The post-append `callext_bif` profile showed that bridge plus the
+exact comparison helpers and `Term::eq` / `Term::cmp` were still visible on the
+hot path.
+
+The hot guard opcodes now branch through the loop-local `ip` directly:
+`IsEqExact`, `IsNeExact`, `IsGe`, `IsLt`, `IsInteger`, `IsNil`, and
+`IsNonemptyList`. They preserve the same `Label::NO_FAIL` and
+`RegisterOutOfBounds` behavior by flushing `process.ip` to the guard site before
+returning an error. Successful fallthrough and branch paths stay local.
+
+For exact and arithmetic comparisons, the helpers first compare raw small ints
+when both operands are small integers, then fall back to the existing `Term`
+APIs for bignums, floats, mixed numeric terms, boxed terms, and structural
+equality. This deliberately avoids tag-bit or layout assumptions so v0.8
+remains free to change the public `Term` representation.
+
+Measured in `docs/perf/runs/callext-bif-guard-local-2026-07-07.md`: focused
+release A/B on `callext_bif_loop:run/2` moved 608.5ms -> 559.0ms, while
+adjacent `fib`, `sieve`, and `jit_callext` smokes were neutral or positive. The
+integrated throughput oracle matched OTP and reported `callext_bif` at 16.81x.
+The fresh residual profile no longer shows exact guard helpers or `Term::eq` /
+`Term::cmp` in the top self-time list; the remaining cost is generic dispatch,
+`DispatchStep` drop glue, `tagged::view`, direct append dispatch,
+`store_register`, residual `Term` drop/clone, `op_gc_bif2`, and the remaining
+trace/TLS gates.
+
 ### Shrink the per-call `ReturnFrame` -- box the rare trace mark (landed)
 
 The next dispatch lever after the C4 flip shipped default-ON, found by sizing the

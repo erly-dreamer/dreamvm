@@ -51,10 +51,10 @@ under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: keep pushing the residual `callext_bif` row, still the largest
-integrated row after the nil-RHS append fast lane. The fresh full oracle
-(REPS=5, 2026-07-07) shows: `callext_bif` 17.91x, `ring` 11.78x,
-`tailchain` 11.05x, `sieve` 10.02x, `mutual` 10.00x, `fib` 8.56x,
-`gen_server` 7.01x, `callext` 6.61x, and `factorial` 0.44x PASS.
+integrated row after local guard dispatch. The fresh full oracle (REPS=5,
+2026-07-07) shows: `callext_bif` 16.81x, `tailchain` 11.74x, `mutual` 10.85x,
+`gen_server` 10.03x, `ring` 9.61x, `fib` 9.34x, `sieve` 9.33x, `callext`
+6.93x, and `factorial` 0.44x PASS.
 
 The post-fix `callext_bif` path has the generic intercept chain,
 `BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
@@ -63,12 +63,14 @@ unconditional no-trace arg array removed. The non-tail `CallExt` opcode also
 bypasses the shared MFA-resolution funnel for this exact static BIF when
 debugger and breakpoint reroutes are inactive. The nil-RHS append case now
 validates and returns the original LHS rather than copying it, following OTP's
-append fast lane. The next lane needs a fresh profile on the integrated tip;
-the latest residual suspects are generic interpreter dispatch, `tagged::view`,
-`DispatchStep` drop glue, `op_gc_bif2`, `dispatch_cold`, `store_register`, and
-residual `Term` drop/clone/cmp/eq work. Avoid re-pulling the borrowed-key /
-cached-miss experiment unless a fresh profile explains its prior static-BIF
-regression.
+append fast lane. The hot type-test and comparison guards now branch through
+the loop-local `ip`, removing the old guard-helper/canonical-state flush from
+the top profile. The next lane needs to start from the integrated guard-local
+profile: generic interpreter dispatch (`Dispatcher<P>::run_slot`),
+`DispatchStep` drop glue, `tagged::view`, direct append dispatch,
+`store_register`, residual `Term` drop/clone, `op_gc_bif2`, and the remaining
+trace/TLS gates. Avoid re-pulling the borrowed-key / cached-miss experiment
+unless a fresh profile explains its prior static-BIF regression.
 
 The residual scheduler candidate is now narrower: the post-fix `ring` profile
 has the direct value scans themselves on top (`pids_with_pending_introspect`,
@@ -91,8 +93,9 @@ lattice, JIT exact small-integer branch / select lowering, the
 `cranelift_jit::backend` release-log suppression, the static `erlang:++/2`
 call_ext early BIF path, the direct static append dispatch path, the combined
 call-profile gate, the direct append single-walk cost path, the direct
-`CallExt` append opcode path, the nil-RHS append fast lane, the JIT fixnum
-store drop skip, and the ring pending-scan scheduler drain fix.
+`CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
+dispatch, the JIT fixnum store drop skip, and the ring pending-scan scheduler
+drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -130,15 +133,15 @@ or ADR-decided.)
 
 ## Last completed
 
-**Integrated nil-RHS append fast lane (2026-07-07).** `erlang:++/2` now
-matches OTP's nil-RHS append shape: validate the LHS, charge the walked-list
-cost, and return the original LHS instead of rebuilding the left spine. The
-borrowed direct helper reports `KeepLeft`, so the non-tail direct `CallExt`
-append path can charge reductions and advance without assigning `X[0]`.
-Focused release A/B moved `callext_bif_loop:run/2` 714.5ms -> 618.4ms.
-Fresh-eyes review found no findings, the suggested unit gaps were added,
-integrated `just gate` passed, and the full throughput oracle matched OTP with
-`callext_bif` still the top row at 17.91x.
+**Integrated local hot-guard dispatch (2026-07-07).** The hot type-test and
+comparison guards now branch through the dispatcher's loop-local `ip` instead
+of flushing through `with_canonical_state` on every guard. Small-int exact and
+arithmetic comparison guards compare raw `i64` values first, then fall back to
+the existing `Term` APIs for mixed numeric, boxed, and structural cases.
+Focused release A/B moved `callext_bif_loop:run/2` 608.5ms -> 559.0ms.
+Fresh-eyes review found no findings, integrated `just gate` passed, and the
+full throughput oracle matched OTP with `callext_bif` still the top row at
+16.81x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
