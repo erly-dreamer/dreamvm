@@ -241,8 +241,8 @@ Follow-up nil-RHS append fast-lane measurement
 BIF body now returns the owned LHS when RHS is nil after validation, and the
 borrowed direct helper returns `KeepLeft` so the interpreter can leave `X[0]`
 unchanged. Focused release A/B moved `callext_bif_loop:run/2` 714.5ms ->
-618.4ms. The branch full throughput oracle matched OTP and reported
-`callext_bif` at 18.16x.
+618.4ms. The integrated main throughput oracle matched OTP and reported
+`callext_bif` at 17.91x.
 
 ### Combined call-profile gate (2026-07-07)
 

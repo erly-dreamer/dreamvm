@@ -146,6 +146,14 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   761.7ms -> 717.7ms. The integrated full throughput oracle matched OTP and
   reported `callext_bif` 21.52x. Details:
   `docs/perf/runs/callext-bif-op-fastpath-2026-07-07.md`.
+- **W21**: `erlang:++/2` now follows OTP's nil-RHS append fast lane. When RHS
+  is nil, the append body validates the LHS, charges the walked-list cost, and
+  returns the original LHS instead of rebuilding the left spine. The borrowed
+  direct helper reports `KeepLeft`, so the direct `CallExt` append path can
+  charge reductions and advance without assigning `X[0]`. Focused release A/B
+  moved `callext_bif_loop:run/2` 714.5ms -> 618.4ms. The integrated full
+  throughput oracle matched OTP and reported `callext_bif` 17.91x. Details:
+  `docs/perf/runs/callext-bif-nil-rhs-append-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -167,12 +175,16 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   gate now uses one registry borrow; the direct append path also avoids the
   generated cost-function walk and no-trace argument array; the non-tail
   `CallExt` opcode also bypasses the shared MFA-resolution funnel for this
-  exact static BIF when debugger and breakpoint reroutes are inactive.
-  `callext_bif` remains the largest row at 21.52x on the integrated oracle.
-  The current residual profile needs a fresh pass on the integrated tip; the
-  latest visible suspects are generic interpreter dispatch, `tagged::view`,
-  `DispatchStep` drop glue, `store_register`, and the real append/list
-  allocation work. The broader
+  exact static BIF when debugger and breakpoint reroutes are inactive; and the
+  nil-RHS append case validates and returns the original LHS instead of
+  copying it. `callext_bif` remains the largest row at 17.91x on the
+  integrated oracle. The latest visible residual suspects are generic
+  interpreter dispatch, `tagged::view`, `DispatchStep` drop glue, `op_gc_bif2`,
+  `dispatch_cold`, `store_register`, and residual `Term` drop/clone/cmp/eq
+  work. The branch nil-RHS profile removed `Region::bump` and pushed append
+  itself down to minor self-time, so the next `callext_bif` lane should start
+  from a fresh integrated profile rather than older append allocation evidence.
+  The broader
   `try_intercept_*` string-compare chain still runs for external calls other
   than this static BIF and should only be widened from fresh profile evidence.
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

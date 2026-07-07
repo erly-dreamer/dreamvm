@@ -51,22 +51,24 @@ under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: keep pushing the residual `callext_bif` row, still the largest
-integrated row after the direct `CallExt` append opcode fast path. The fresh
-full oracle (REPS=5, 2026-07-07) shows: `callext_bif` 21.52x, `sieve` 12.21x,
-`tailchain` 11.72x, `gen_server` 11.53x, `mutual` 11.14x, `fib` 9.45x, `ring`
-6.91x, `callext` 6.78x, and `factorial` 0.44x PASS.
+integrated row after the nil-RHS append fast lane. The fresh full oracle
+(REPS=5, 2026-07-07) shows: `callext_bif` 17.91x, `ring` 11.78x,
+`tailchain` 11.05x, `sieve` 10.02x, `mutual` 10.00x, `fib` 8.56x,
+`gen_server` 7.01x, `callext` 6.61x, and `factorial` 0.44x PASS.
 
 The post-fix `callext_bif` path has the generic intercept chain,
 `BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
 call-profile registry probes, the generated cost-function walk, and the
 unconditional no-trace arg array removed. The non-tail `CallExt` opcode also
 bypasses the shared MFA-resolution funnel for this exact static BIF when
-debugger and breakpoint reroutes are inactive. The next lane needs a fresh
-profile on the integrated tip; the latest residual suspects were generic
-interpreter dispatch, `tagged::view`, `DispatchStep` drop glue,
-`store_register`, and the real append/list allocation work. Avoid re-pulling
-the borrowed-key / cached-miss experiment unless a fresh profile explains its
-prior static-BIF regression.
+debugger and breakpoint reroutes are inactive. The nil-RHS append case now
+validates and returns the original LHS rather than copying it, following OTP's
+append fast lane. The next lane needs a fresh profile on the integrated tip;
+the latest residual suspects are generic interpreter dispatch, `tagged::view`,
+`DispatchStep` drop glue, `op_gc_bif2`, `dispatch_cold`, `store_register`, and
+residual `Term` drop/clone/cmp/eq work. Avoid re-pulling the borrowed-key /
+cached-miss experiment unless a fresh profile explains its prior static-BIF
+regression.
 
 The residual scheduler candidate is now narrower: the post-fix `ring` profile
 has the direct value scans themselves on top (`pids_with_pending_introspect`,
@@ -89,8 +91,8 @@ lattice, JIT exact small-integer branch / select lowering, the
 `cranelift_jit::backend` release-log suppression, the static `erlang:++/2`
 call_ext early BIF path, the direct static append dispatch path, the combined
 call-profile gate, the direct append single-walk cost path, the direct
-`CallExt` append opcode path, the JIT fixnum store drop skip, and the ring
-pending-scan scheduler drain fix.
+`CallExt` append opcode path, the nil-RHS append fast lane, the JIT fixnum
+store drop skip, and the ring pending-scan scheduler drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -128,15 +130,15 @@ or ADR-decided.)
 
 ## Last completed
 
-**Integrated direct `CallExt` append opcode fast path (2026-07-07).** The
-non-tail `CallExt` opcode now recognizes the static `erlang:++/2` BIF after
-`save_calls` and before the shared MFA-resolution funnel when debugger and
-breakpoint reroutes are inactive. Focused release A/B moved
-`callext_bif_loop:run/2` 761.7ms -> 717.7ms. Integrated `just gate` passed,
-and the full throughput oracle matched OTP with `callext_bif` still the top
-row at 21.52x. A fresh-eyes subagent review was unavailable, so local review
-and extra trace/profile tests covered `save_calls`, breakpoint/debugger
-fallback, `CaughtDispatch`, and trace oracle behavior.
+**Integrated nil-RHS append fast lane (2026-07-07).** `erlang:++/2` now
+matches OTP's nil-RHS append shape: validate the LHS, charge the walked-list
+cost, and return the original LHS instead of rebuilding the left spine. The
+borrowed direct helper reports `KeepLeft`, so the non-tail direct `CallExt`
+append path can charge reductions and advance without assigning `X[0]`.
+Focused release A/B moved `callext_bif_loop:run/2` 714.5ms -> 618.4ms.
+Fresh-eyes review found no findings, the suggested unit gaps were added,
+integrated `just gate` passed, and the full throughput oracle matched OTP with
+`callext_bif` still the top row at 17.91x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

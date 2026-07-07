@@ -80,6 +80,33 @@ reported:
 | callext | 6.40x |
 | callext_bif | 18.16x |
 
+## Integrated Main Check
+
+After cherry-picking to main:
+
+```bash
+just gate
+cargo build --release -p dreamvm-cli
+DREAM_BIN=target/release/dreamvm REPS=5 WARMUP=1 scripts/perf-throughput.sh
+```
+
+The integrated throughput oracle matched OTP on every covered workload and
+reported:
+
+| workload | ratio |
+| --- | ---: |
+| ring | 11.78x |
+| sieve | 10.02x |
+| factorial | 0.44x PASS |
+| fib | 8.56x |
+| gen_server | 7.01x |
+| mutual | 10.00x |
+| tailchain | 11.05x |
+| callext | 6.61x |
+| callext_bif | 17.91x |
+
+`callext_bif` remains the largest row after this change.
+
 ## Residual Profile
 
 The branch profile removed `Region::bump` from the hot list and pushed append
@@ -112,6 +139,8 @@ older append allocation evidence.
 - `cargo xtask check-trace-oracle`
 - `cargo build --release -p dreamvm-cli`
 - Branch `just gate`
+- Integrated main `just gate`
+- Integrated main release build and throughput oracle
 
 ## v0.8 Check
 

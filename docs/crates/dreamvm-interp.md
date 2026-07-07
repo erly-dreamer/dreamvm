@@ -1209,8 +1209,8 @@ helper now reports `KeepLeft` when RHS is nil and the LHS validates as a
 proper list. The non-tail `CallExt` append path charges the scaled raw append
 cost and advances without assigning `X[0]`, matching OTP's nil-RHS append
 fast lane while avoiding the copy/allocation work. Focused release A/B moved
-`callext_bif_loop:run/2` 714.5ms -> 618.4ms. The branch full throughput oracle
-matched OTP and reported `callext_bif` at 18.16x.
+`callext_bif_loop:run/2` 714.5ms -> 618.4ms. The integrated main throughput
+oracle matched OTP and reported `callext_bif` at 17.91x.
 
 ### Large `select_val` dense-int dispatch (landed)
 
