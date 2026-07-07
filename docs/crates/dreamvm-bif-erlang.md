@@ -742,8 +742,10 @@ widths, regime-aware) + `tests/dream_erl_lineedit_diff.rs::wide_char_cursor_colu
 
 ## Dependencies
 
-- `dreamvm-atom-table` (workspace dep, added F1). `AtomTable` used in
-  `OnceLock`-based atom index caches for flag/option name comparison.
+- `dreamvm-atom-table` (workspace dep, added F1). `AtomTable` supplies
+  local and remote node-name resolution and process-table setup for process
+  BIFs. Flag and option atom-name comparisons read the canonical `Atom`
+  string carried by `AtomIndex`, without a per-call cache.
 - `dreamvm-term` (workspace dep). `Term`, `Repr`, `BifRef`.
 - `dreamvm-error` (workspace dep). `Exception`, error class taxonomy.
 - `dreamvm-process` (workspace dep, added B3c). `ProcessTable`, `SpawnOpts`,

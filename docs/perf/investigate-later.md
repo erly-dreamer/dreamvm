@@ -598,12 +598,13 @@ section targets (still open).
 
 ## Cheap papercuts (bundle as one low-risk pass, gen_server-throughput A/B)
 
-- **`is_atom_named` / `is_atom_named_idx` near-duplicates, each with its own
-  `OnceLock<Mutex<HashMap>>`** (`bif-erlang/process.rs:8383/8397`, 2026-07-03
-  exit sweep) -- a process-wide lock taken on every atom-name compare;
-  multi-scheduler contention smell + duplication. One cache, or a lock-free
-  read path. (The 2026-07-02 armed-lock retirement measured the atom TABLE
-  flat -- this is a different, bif-local lock it did not cover.)
+- **`is_atom_named` / `is_atom_named_idx` lock-cache papercut is CLOSED in
+  current code.** The helpers now compare through
+  `AtomIndex::atom().as_str()` and share the same `Term` wrapper path,
+  removing the bif-local `OnceLock<Mutex<HashMap>>` and per-name allocation
+  from process option and flag checks. The 2026-07-02 armed-lock retirement
+  measured the atom table flat; this follow-up retired the separate BIF-local
+  lock path.
 
 - Binary construction grows the `Vec` per-segment (`dispatch/binary.rs`
   `create_bin`, `BinaryBuilder::new()`). The opcode's `alloc` operand is NOT a

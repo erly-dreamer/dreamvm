@@ -8842,30 +8842,12 @@ fn parse_heap_spawn_opt(opt: &Term, out: &mut SpawnOpts) -> Result<(), Exception
 
 /// Returns `true` if `term` is an atom with the given name.
 fn is_atom_named(term: &Term, name: &str) -> bool {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, dreamvm_term::AtomIndex>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap();
-    let idx = guard.entry(name.to_string()).or_insert_with(|| {
-        let atom =
-            erly_symbols::Atom::from_utf8(name.as_bytes()).expect("atom intern in is_atom_named");
-        dreamvm_term::AtomIndex::pack(atom, 0, 0)
-    });
-    matches!(term.view(), ReprView::Atom(a) if a == idx)
+    matches!(term.view(), ReprView::Atom(a) if is_atom_named_idx(a, name))
 }
 
 /// Returns `true` if an `AtomIndex` refers to the atom with the given name.
 fn is_atom_named_idx(a: &dreamvm_term::AtomIndex, name: &str) -> bool {
-    static CACHE: OnceLock<std::sync::Mutex<HashMap<String, dreamvm_term::AtomIndex>>> =
-        OnceLock::new();
-    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap();
-    let idx = guard.entry(name.to_string()).or_insert_with(|| {
-        let atom = erly_symbols::Atom::from_utf8(name.as_bytes())
-            .expect("atom intern in is_atom_named_idx");
-        dreamvm_term::AtomIndex::pack(atom, 0, 0)
-    });
-    a == idx
+    a.atom().as_str() == name
 }
 
 // ---------------------------------------------------------------------------
@@ -10484,6 +10466,19 @@ mod tests {
     fn atom_term(table: &Arc<AtomTable>, s: &str) -> Term {
         let idx = table.intern(s).unwrap();
         Term::atom_indexed(idx)
+    }
+
+    #[test]
+    fn atom_name_helpers_compare_canonical_atom_not_packed_bits() {
+        let atom = erly_symbols::Atom::from_utf8(b"ok").unwrap();
+        let idx_a = dreamvm_term::AtomIndex::pack(atom.clone(), 1, 0);
+        let idx_b = dreamvm_term::AtomIndex::pack(atom, 99, 15);
+
+        assert!(is_atom_named_idx(&idx_a, "ok"));
+        assert!(is_atom_named_idx(&idx_b, "ok"));
+        assert!(!is_atom_named_idx(&idx_a, "error"));
+        assert!(is_atom_named(&Term::atom_indexed(idx_a), "ok"));
+        assert!(!is_atom_named(&Term::int(0), "ok"));
     }
 
     /// The collected `PROCESS_BIF_REGISTRY` view and the dispatch table agree:
