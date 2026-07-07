@@ -2040,7 +2040,9 @@ impl SpawnIntent {
 /// case (a process that never suspends, never drives an async unlink, never
 /// calls `io:setopts`, never traps an io_reply, never serves a cross-scheduler
 /// introspect reply, never drives a `purge`, never enables `save_calls`, and
-/// never draws from `rand:*`). Inlining ~11 empty `HashMap`/`HashSet`/`Vec`
+/// never draws from `rand:*`, never parks cross-process introspection, and never
+/// queues a deferred process-dictionary write). Inlining empty
+/// `HashMap`/`HashSet`/`Vec`
 /// collections directly on `Process` taxed every spawn (zeroing the inline
 /// representations) and every `Process::drop` (running each empty collection's
 /// `Drop`) and pushed the hot `status`/`flags`/`reductions` reads across more
@@ -2056,9 +2058,12 @@ impl SpawnIntent {
 /// ## What stays on `Process` (the hot path)
 ///
 /// Identity (`pid`), the heap, the inbox, `flags`, `status`, `reductions`,
-/// the trap/apply-fun/pdict/introspect slots drained every scheduler slot, and
-/// the receive-after timer state -- all touched on the per-slot hot path and
-/// kept inline. The monitor/link machinery lives here too (see the
+/// the trap/apply-fun slots and the receive-after timer state -- all touched
+/// on the per-slot hot path and kept inline. The pdict/introspect bridge queues
+/// do not stay inline; they live on this cold state because they are almost
+/// always empty, and their hot checks use non-materialising helpers so a process
+/// that never uses them still pays nothing. The monitor/link machinery lives
+/// here too (see the
 /// `links` / `monitors_*` fields below): most processes have empty
 /// monitor/link sets, so the box is `None` and the per-exit walk degrades to a
 /// cheap `rare_opt` None-check; a process that actually holds monitors/links
@@ -2179,6 +2184,21 @@ pub struct ProcessRareState {
     /// length encodes the algorithm family (4 or 18 words). See the layout
     /// note in `docs/crates/dreamvm-process.md`.
     pub rand_state: Option<Box<[u64]>>,
+
+    /// Deferred pdict writes produced by `rand:*` BIFs.
+    ///
+    /// Empty at scheduling boundaries and only populated by rare `rand:*`
+    /// calls, so it lives with the cold cluster. The interpreter drains and
+    /// clears it through non-materialising `Process` helpers so the usual
+    /// process-BIF dispatch path does not allocate this box.
+    pub pending_pdict_writes: Vec<(Term, Term)>,
+
+    /// Parked cross-process introspection requests.
+    ///
+    /// Empty for ordinary processes; populated only while a target must serve
+    /// `process_info` / `check_process_code` from its own slot or saved state.
+    /// Kept cold so migration and spawn do not carry an empty `Vec` per process.
+    pub pending_introspect: Vec<PendingIntrospect>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2234,7 +2254,8 @@ pub struct Process {
     // The monitor/link cluster (`links`, `priority_links`, `monitors_out`,
     // `priority_monitors_out`, `alias_monitors_out`, `name_monitors_out`,
     // `monitors_in`, `name_monitors_in`) plus the suspend / busy_dist_port /
-    // async-unlink / io / introspect-reply / purge / save_calls / rand
+    // async-unlink / io / introspect / introspect-reply / purge / save_calls /
+    // rand / deferred-pdict-write
     // machinery live on `ProcessRareState` (the lazily-allocated cold cluster).
     // Reach them via [`Process::rare_mut`] (materialise-on-write) or
     // [`Process::rare_opt`] / [`Process::rare_opt_mut`] (non-materialising). A
@@ -2428,40 +2449,10 @@ pub struct Process {
 
     // `rand_state` (per-process PRNG state for `rand:*`) lives on
     // `ProcessRareState`; reach it via [`Process::rare_mut`].
-    /// Deferred pdict writes produced by `rand:*` BIFs.
-    ///
-    /// `rand:seed/1,2` and `rand:uniform/0,1` write the `rand_seed` key to the
-    /// process dictionary (OTP: `seed_put(?SEED_DICT, ...)` in `rand.erl`).
-    /// The pdict lives in `ProcessImpl` (layer 7) and is not directly accessible
-    /// from `wants_process = true` BIFs (layer 6).  As a thin bridge, these BIFs
-    /// push `(rand_seed_atom, state_tuple)` pairs here; the interpreter drains
-    /// them into `self.pdict` after each successful BIF dispatch.
-    ///
-    /// Invariant: the vec is always empty at scheduling boundaries (the interp
-    /// drains it inline, before the dispatch arm returns).  Allocating a `Vec`
-    /// here is acceptable because seeding is rare; an inline `Option<(Term, Term)>`
-    /// would be cheaper but a `Vec` makes the drain loop uniform without a special
-    /// case at the call site.
-    pub pending_pdict_writes: Vec<(Term, Term)>,
-
-    /// Parked cross-process introspection requests (observability O4a).
-    ///
-    /// `process_info(ThisPid, Key)` issued by *another* process for a snapshot
-    /// key parks a [`PendingIntrospect`] here (directly at N=1, or via the
-    /// `CrossSchedSignal::IntrospectRequest` drain at N>1). The interpreter
-    /// drains this vec at a yield-safe slot point when it next runs THIS
-    /// process, snapshots this process's own `ProcessImpl` execution state, and
-    /// replies to each requester. See [`PendingIntrospect`].
-    ///
-    /// Invariant: empty at scheduling boundaries for processes that are not
-    /// being introspected (the common case allocates nothing -- `Vec::new` is a
-    /// null pointer until first push). Mirrors `pending_pdict_writes`: the
-    /// interpreter drains it inline at slot entry.
-    pub pending_introspect: Vec<PendingIntrospect>,
-
-    // `pending_purge_scan` (in-flight `soft_purge` / `purge` fan-out state,
-    // observability O4d) lives on `ProcessRareState`; reach it via
-    // [`Process::rare_mut`] / [`Process::rare_opt_mut`].
+    // `pending_pdict_writes`, `pending_introspect`, and `pending_purge_scan`
+    // live on `ProcessRareState`; reach them via the non-materialising helper
+    // methods below or, for purge, via [`Process::rare_mut`] /
+    // [`Process::rare_opt_mut`].
     /// The MFA this process was spawned with, for `process_info(Pid, initial_call)`.
     ///
     /// OTP: `erl_bif_info.c` `ERTS_PI_IX_INITIAL_CALL` reads `rp->u.initial`
@@ -2503,7 +2494,8 @@ pub struct Process {
     // `ProcessRareState`; reach it via [`Process::rare_mut`] /
     // [`Process::rare_opt`].
     /// Lazily-allocated cold-state cluster (`suspend` / `busy_dist_port` /
-    /// async-unlink / io / introspect-reply / purge / `save_calls` / `rand`
+    /// async-unlink / io / introspect / introspect-reply / purge /
+    /// `save_calls` / `rand` / deferred-pdict-write
     /// machinery). `None` until the first cold-field access, so a process that
     /// never touches a rare feature pays nothing for the cluster at spawn, per
     /// slot, or exit. See [`ProcessRareState`] and [`Process::rare_mut`].
@@ -2570,7 +2562,7 @@ impl Process {
         !self.flags.system_process
             && !self.flags.migration_pinned
             && self.status != ProcessStatus::TrapWaiting
-            && self.pending_introspect.is_empty()
+            && self.pending_introspect_is_empty()
     }
 
     /// Whether a message / signal / DOWN / timer arrival should wake this
@@ -2690,8 +2682,6 @@ impl Process {
             pending_trap: None,
             trap_wants_mailbox: false,
             pending_apply_fun: Vec::new(),
-            pending_pdict_writes: Vec::new(),
-            pending_introspect: Vec::new(),
             initial_call: None,
             reductions: 0,
             // The cold cluster starts unmaterialised; a process that never
@@ -2743,6 +2733,58 @@ impl Process {
     #[inline]
     pub fn rare_opt_mut(&mut self) -> Option<&mut ProcessRareState> {
         self.rare.as_deref_mut()
+    }
+
+    /// Mutable access to the deferred pdict-write queue, materialising the cold
+    /// cluster on first real producer use (`rand:*`).
+    #[inline]
+    pub fn pending_pdict_writes_mut(&mut self) -> &mut Vec<(Term, Term)> {
+        &mut self.rare_mut().pending_pdict_writes
+    }
+
+    /// Read-only view of deferred pdict writes without materialising the cold
+    /// cluster.
+    #[inline]
+    pub fn pending_pdict_writes(&self) -> &[(Term, Term)] {
+        self.rare_opt()
+            .map_or(&[], |r| r.pending_pdict_writes.as_slice())
+    }
+
+    /// Drain deferred pdict writes without materialising the cold cluster when
+    /// none were ever queued.
+    pub fn drain_pending_pdict_writes(&mut self) -> Vec<(Term, Term)> {
+        self.rare_opt_mut()
+            .map_or_else(Vec::new, |r| r.pending_pdict_writes.drain(..).collect())
+    }
+
+    /// Clear deferred pdict writes without materialising the cold cluster.
+    #[inline]
+    pub fn clear_pending_pdict_writes(&mut self) {
+        if let Some(r) = self.rare_opt_mut() {
+            r.pending_pdict_writes.clear();
+        }
+    }
+
+    /// Mutable access to parked introspection requests, materialising the cold
+    /// cluster only when a request is actually parked.
+    #[inline]
+    pub fn pending_introspect_mut(&mut self) -> &mut Vec<PendingIntrospect> {
+        &mut self.rare_mut().pending_introspect
+    }
+
+    /// Whether no parked introspection request exists, without materialising
+    /// the cold cluster.
+    #[inline]
+    pub fn pending_introspect_is_empty(&self) -> bool {
+        self.rare_opt()
+            .is_none_or(|r| r.pending_introspect.is_empty())
+    }
+
+    /// Drain parked introspection requests without materialising the cold
+    /// cluster when none were ever queued.
+    pub fn drain_pending_introspect(&mut self) -> Vec<PendingIntrospect> {
+        self.rare_opt_mut()
+            .map_or_else(Vec::new, |r| r.pending_introspect.drain(..).collect())
     }
 
     /// Total suspend count across all suspenders.
@@ -3576,7 +3618,7 @@ mod tests {
         // Mid-introspect: pinned until it serves the parked request.
         let mut introspecting = Process::new(make_pid(), SpawnOpts::default());
         introspecting
-            .pending_introspect
+            .pending_introspect_mut()
             .push(crate::PendingIntrospect {
                 requester: make_pid(),
                 req_ref: {
@@ -3600,26 +3642,28 @@ mod tests {
     // -----------------------------------------------------------------------
 
     /// The post-hoist `Process` record stays compact. The cold cluster
-    /// (suspend / busy_dist_port / async-unlink / io / introspect-reply /
-    /// purge / save_calls / rand machinery + the monitor/link cluster) lives
-    /// on the lazily-allocated `ProcessRareState`, so a process that never
-    /// touches a rare feature pays only this many bytes at spawn / per slot /
-    /// at exit. A future field addition that re-inflates this number should
-    /// land on `ProcessRareState` instead (cf. the `boxed_stays_at_the_ref_floor`
-    /// guard in `dreamvm-term` and the `instruction_stays_dense` guard in
-    /// `dreamvm-ir`). See `docs/perf/investigate-later.md` "Process struct
-    /// bloat".
+    /// (suspend / busy_dist_port / async-unlink / io / introspect /
+    /// introspect-reply / purge / save_calls / rand / deferred-pdict-write
+    /// machinery + the monitor/link cluster) lives on the lazily-allocated
+    /// `ProcessRareState`, so a process that never touches a rare feature pays
+    /// only this many bytes at spawn / per slot / at exit. A future field
+    /// addition that re-inflates this number should land on `ProcessRareState`
+    /// instead (cf. the `boxed_stays_at_the_ref_floor` guard in `dreamvm-term`
+    /// and the `instruction_stays_dense` guard in `dreamvm-ir`). See
+    /// `docs/perf/investigate-later.md` "Process struct bloat".
     #[test]
     fn process_hot_record_stays_compact() {
         let size = std::mem::size_of::<Process>();
         // Historical baseline: 1688 bytes pre-hoist. Wave-1 cold-cluster hoist:
         // 1224 (default) / 1240 (unsafe-arena). The monitor/link cluster hoist
         // brought this to 864 (default) / 880 (unsafe-arena) -- a further
-        // ~360-byte cut. The cap has a small headroom for an additive hot
-        // field; anything beyond that should go behind `rare`.
+        // ~360-byte cut. Hoisting the two rare bridge Vecs (`pending_pdict_writes`
+        // and `pending_introspect`) cuts another 48 bytes. The cap has a small
+        // headroom for an additive hot field; anything beyond that should go
+        // behind `rare`.
         assert!(
-            size <= 904,
-            "size_of::<Process>() = {size} > 904: a field re-inflated the \
+            size <= 856,
+            "size_of::<Process>() = {size} > 856: a field re-inflated the \
              hot record. Land it on `ProcessRareState` (reached via \
              `Process::rare_mut`) rather than taxing every spawn, every \
              `Process::drop`, and the hot status/flags/reductions cache lines."
@@ -3635,12 +3679,12 @@ mod tests {
     fn rare_state_holds_the_cold_cluster() {
         let proc_size = std::mem::size_of::<Process>();
         let rare_size = std::mem::size_of::<ProcessRareState>();
-        // The cold cluster (wave-1's 11 rare fields + the 8 monitor/link
-        // fields) is materially larger than the inline `Option<Box<ProcessRareState>>`
-        // slot (8 bytes) that replaces it on `Process`. If this ever inverts,
-        // the hoist has lost its point.
+        // The cold cluster (wave-1's rare fields + the monitor/link fields +
+        // the bridge queues) is materially larger than the inline
+        // `Option<Box<ProcessRareState>>` slot (8 bytes) that replaces it on
+        // `Process`. If this ever inverts, the hoist has lost its point.
         assert!(
-            rare_size > 800,
+            rare_size > 848,
             "size_of::<ProcessRareState>() = {rare_size}: the cold cluster \
              shrank unexpectedly -- did a rare field go missing?"
         );

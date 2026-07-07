@@ -9310,9 +9310,9 @@ fn prepare_apply2_dispatch<P: SchedulingPolicy>(
 /// the process dictionary.
 ///
 /// BIFs such as `rand:uniform/0` push `(key, value)` pairs onto
-/// `Process::pending_pdict_writes` in the process table entry (the layer-6
-/// `Process` struct accessed via `ctx.table`) rather than writing directly,
-/// because they cannot borrow the layer-7 `ProcessImpl`.  After each
+/// the process table entry (the layer-6 `Process` struct accessed via
+/// `ctx.table`) rather than writing directly, because they cannot borrow the
+/// layer-7 `ProcessImpl`.  After each
 /// successful BIF dispatch the interpreter must drain those pairs into
 /// `process.pdict` so that `erlang:get(rand_seed)` observes the post-call
 /// state.  Call this in every `NativeOutcome::Return` arm that follows a
@@ -9332,7 +9332,7 @@ fn drain_pending_pdict_writes<P: SchedulingPolicy>(
     let pending: Vec<(Term, Term)> = ctx
         .table
         .get_mut(caller_id)
-        .map(|p| p.pending_pdict_writes.drain(..).collect())
+        .map(|p| p.drain_pending_pdict_writes())
         .unwrap_or_default();
     for (key, val) in pending {
         process.pdict_put(key, val);
@@ -9358,7 +9358,7 @@ fn discard_pending_pdict_writes<P: SchedulingPolicy>(
 ) {
     let caller_id = process.pid.inner();
     if let Some(p) = ctx.table.get_mut(caller_id) {
-        p.pending_pdict_writes.clear();
+        p.clear_pending_pdict_writes();
     }
 }
 
@@ -13254,7 +13254,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             if let Some(target_proc) = ctx.table.get_mut(&pid) {
                 target_proc
-                    .pending_introspect
+                    .pending_introspect_mut()
                     .push(dreamvm_process::PendingIntrospect {
                         requester: requester.clone(),
                         req_ref,
@@ -15618,10 +15618,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // layer-7 element (`stack_size`).
         let (parked, gc_info, proc_reductions): (Vec<dreamvm_process::PendingIntrospect>, _, u64) =
             match ctx.table.get_mut(&self_erl) {
-                Some(p) if !p.pending_introspect.is_empty() => {
+                Some(p) if !p.pending_introspect_is_empty() => {
                     let gc = p.gc_info_snapshot();
                     let reds = p.reductions;
-                    (p.pending_introspect.drain(..).collect(), gc, reds)
+                    (p.drain_pending_introspect(), gc, reds)
                 }
                 _ => return,
             };
@@ -15914,7 +15914,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let requester = self.process.pid.clone();
             if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
                 target_proc
-                    .pending_introspect
+                    .pending_introspect_mut()
                     .push(dreamvm_process::PendingIntrospect {
                         requester,
                         req_ref,
@@ -16185,7 +16185,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let requester = self.process.pid.clone();
         if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
             target_proc
-                .pending_introspect
+                .pending_introspect_mut()
                 .push(dreamvm_process::PendingIntrospect {
                     requester,
                     req_ref,
@@ -39583,7 +39583,7 @@ mod tests {
                 .get_mut(&caller_erl_pid)
                 .expect("caller process must exist");
             proc_entry
-                .pending_pdict_writes
+                .pending_pdict_writes_mut()
                 .push((stale_key.clone(), stale_val.clone()));
         }
 

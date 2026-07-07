@@ -548,6 +548,36 @@ confirming the change is confined to the `Process` struct. The
 of `scripts/perf-throughput.sh` is the end-to-end spawn+send+receive
 signal and is the orchestrator's batched-verification target.
 
+### rare bridge queue hoist (2026-07-07)
+
+The two remaining inline bridge queues, `pending_pdict_writes` and
+`pending_introspect`, moved onto `ProcessRareState`. Both are empty for
+ordinary processes: `pending_pdict_writes` is only populated by `rand:*`
+before the interpreter drains it into the layer-7 process dictionary, and
+`pending_introspect` is only populated while a target serves cross-process
+`process_info` / `check_process_code` from its own slot or saved state.
+
+The hot interpreter and scheduler checks use non-materialising helpers
+(`drain_pending_pdict_writes`, `clear_pending_pdict_writes`,
+`pending_introspect_is_empty`, `drain_pending_introspect`) so an empty
+process does not allocate the rare-state box merely because a dispatch path
+checked for work. Producers use `pending_pdict_writes_mut` /
+`pending_introspect_mut`, materialising the box only when a real write or
+request is parked.
+
+Struct footprint: `Process` shrank from 880 B to 832 B under
+`--features unsafe-arena` (864 B to 816 B default), while
+`ProcessRareState` grows by the same two empty `Vec` control blocks. The
+layout guard cap tightens to 856 bytes for the hot record.
+
+Measurement (busy shared host, Criterion sample size 20, so directional
+only): pre-change `spawn_footprint` medians were 161.40 ns / 11.071 us /
+44.580 us / 176.45 us for batch_1/64/256/1024. Post-change medians were
+170.57 ns / 10.695 us / 42.889 us / 171.74 us. The larger batches moved
+in the expected direction, batch_1 did not, and every row stayed
+statistically insignificant (`p > 0.05`). Treat the robust result as the
+layout cut itself, not a claimed wall-clock win on this host.
+
 ### ProcessHeap region-box consolidation (2026-07-07)
 
 The follow-on spawn-cost hypothesis split in two under measurement:

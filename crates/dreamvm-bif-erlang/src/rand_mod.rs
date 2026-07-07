@@ -1644,7 +1644,7 @@ fn write_state(caller: &Pid, table: &mut ProcessTable, s: &RandState) {
 fn queue_pdict_rand_seed(caller: &Pid, table: &mut ProcessTable, state_tuple: Term) {
     if let Some(proc) = table.get_mut(caller.inner()) {
         let key = atom_named("rand_seed");
-        proc.pending_pdict_writes.push((key, state_tuple));
+        proc.pending_pdict_writes_mut().push((key, state_tuple));
     }
 }
 
@@ -3671,10 +3671,12 @@ mod tests {
         table
             .get_mut(caller.inner())
             .unwrap()
-            .pending_pdict_writes
-            .clear();
+            .clear_pending_pdict_writes();
         bif_rand_normal_0_inner(&caller, &mut table).unwrap();
-        let writes = &table.get_mut(caller.inner()).unwrap().pending_pdict_writes;
+        let writes = table
+            .get_mut(caller.inner())
+            .unwrap()
+            .pending_pdict_writes();
         assert_eq!(writes.len(), 1, "normal/0 must queue one pdict write");
         let key = atom_named("rand_seed");
         assert!(
@@ -3694,18 +3696,18 @@ mod tests {
         bif_rand_seed_2_inner(&caller, atom_named("exsss"), Term::int(1), &mut table).unwrap();
         let proc = table.get_mut(caller.inner()).unwrap();
         assert_eq!(
-            proc.pending_pdict_writes.len(),
+            proc.pending_pdict_writes().len(),
             1,
             "seed/2 must queue exactly one pdict write"
         );
         let key = atom_named("rand_seed");
         assert!(
-            proc.pending_pdict_writes[0].0.cmp_equiv_eq(&key),
+            proc.pending_pdict_writes()[0].0.cmp_equiv_eq(&key),
             "queued key must be rand_seed atom"
         );
         // The value must be the state tuple shape.
         assert!(
-            matches!(proc.pending_pdict_writes[0].1.view(), ReprView::Tuple(_)),
+            matches!(proc.pending_pdict_writes()[0].1.view(), ReprView::Tuple(_)),
             "queued value must be state tuple"
         );
     }
@@ -3719,12 +3721,11 @@ mod tests {
         table
             .get_mut(caller.inner())
             .unwrap()
-            .pending_pdict_writes
-            .clear();
+            .clear_pending_pdict_writes();
         bif_rand_uniform_0_inner(&caller, &mut table).unwrap();
         let proc = table.get_mut(caller.inner()).unwrap();
         assert_eq!(
-            proc.pending_pdict_writes.len(),
+            proc.pending_pdict_writes().len(),
             1,
             "uniform/0 must queue one pdict write per draw"
         );
@@ -3746,7 +3747,7 @@ mod tests {
         // And the process table should be unaffected.
         let proc = table.get_mut(caller.inner()).unwrap();
         assert!(
-            proc.pending_pdict_writes.is_empty(),
+            proc.pending_pdict_writes().is_empty(),
             "uniform_s/1 must NOT queue pdict writes"
         );
     }

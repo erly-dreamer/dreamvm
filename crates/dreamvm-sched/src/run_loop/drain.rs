@@ -428,11 +428,10 @@ impl Scheduler {
         let Some(proc) = self.table.get_mut(pid) else {
             return;
         };
-        if proc.pending_introspect.is_empty() {
+        if proc.pending_introspect_is_empty() {
             return;
         }
-        let parked: Vec<dreamvm_process::PendingIntrospect> =
-            proc.pending_introspect.drain(..).collect();
+        let parked = proc.drain_pending_introspect();
         for req in parked {
             // K-A 5f: the frame-less fallback is built from constant atoms /
             // empties (heap-independent), so it is safe to route cross-scheduler.
@@ -696,13 +695,13 @@ impl Scheduler {
                 let Some(proc) = self.table.get_mut(&pid) else {
                     continue;
                 };
-                if proc.pending_introspect.is_empty() {
+                if proc.pending_introspect_is_empty() {
                     continue;
                 }
 
                 let mut parked = Vec::new();
                 let mut retained = Vec::new();
-                for req in proc.pending_introspect.drain(..) {
+                for req in proc.drain_pending_introspect() {
                     let serve_here =
                         matches!(req.items, IntrospectItems::CheckProcessCode(_)) || off_slot;
                     if serve_here {
@@ -711,7 +710,7 @@ impl Scheduler {
                         retained.push(req);
                     }
                 }
-                proc.pending_introspect = retained;
+                proc.pending_introspect_mut().extend(retained);
                 parked
             };
 
@@ -1271,13 +1270,14 @@ impl Scheduler {
                             list_items,
                         );
                         if let Some(proc) = self.table.get_mut(&key) {
-                            proc.pending_introspect
-                                .push(dreamvm_process::PendingIntrospect {
+                            proc.pending_introspect_mut().push(
+                                dreamvm_process::PendingIntrospect {
                                     requester,
                                     req_ref,
                                     items: IntrospectItems::KeyList(resolved),
                                     reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                                });
+                                },
+                            );
                             self.table.pending_wakeups.push(key);
                         }
                     }
@@ -1285,13 +1285,14 @@ impl Scheduler {
                     // serve slot, exactly as the local fast path does.
                     items => {
                         if let Some(proc) = self.table.get_mut(&key) {
-                            proc.pending_introspect
-                                .push(dreamvm_process::PendingIntrospect {
+                            proc.pending_introspect_mut().push(
+                                dreamvm_process::PendingIntrospect {
                                     requester,
                                     req_ref,
                                     items,
                                     reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                                });
+                                },
+                            );
                             self.table.pending_wakeups.push(key);
                         }
                     }
@@ -1344,7 +1345,7 @@ impl Scheduler {
             } => {
                 let key = target.into_inner();
                 if let Some(proc) = self.table.get_mut(&key) {
-                    proc.pending_introspect
+                    proc.pending_introspect_mut()
                         .push(dreamvm_process::PendingIntrospect {
                             requester,
                             req_ref,

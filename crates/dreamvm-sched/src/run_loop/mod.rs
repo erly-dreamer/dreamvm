@@ -2236,13 +2236,13 @@ impl Scheduler {
                     for paf in proc.pending_apply_fun.iter_mut() {
                         roots.extend(paf.term_roots_mut());
                     }
-                    for (k, v) in proc.pending_pdict_writes.iter_mut() {
-                        roots.push(k);
-                        roots.push(v);
-                    }
                     // Split-borrow `proc.rare` (a distinct field from the
                     // outstanding `proc_heap = &mut proc.heap` borrow above).
                     if let Some(r) = proc.rare.as_deref_mut() {
+                        for (k, v) in r.pending_pdict_writes.iter_mut() {
+                            roots.push(k);
+                            roots.push(v);
+                        }
                         for v in r.io_opts.values_mut() {
                             roots.push(v);
                         }
@@ -2414,9 +2414,11 @@ impl Scheduler {
                             report(&format!("io_opts[{k:?}]"), v);
                         }
                     }
-                    for (n, (k, v)) in proc.pending_pdict_writes.iter().enumerate() {
-                        report(&format!("pending_pdict_writes[{n}].k"), k);
-                        report(&format!("pending_pdict_writes[{n}].v"), v);
+                    if let Some(r) = proc.rare_opt() {
+                        for (n, (k, v)) in r.pending_pdict_writes.iter().enumerate() {
+                            report(&format!("pending_pdict_writes[{n}].k"), k);
+                            report(&format!("pending_pdict_writes[{n}].v"), v);
+                        }
                     }
                     for (n, paf) in task.interp.pending_apply_fun.iter_mut().enumerate() {
                         for (m, t) in paf.term_roots_mut().enumerate() {

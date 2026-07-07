@@ -538,13 +538,18 @@ section targets (still open).
   regresses LLVM codegen).
 - **`select_val` is a linear scan** (`lib.rs:17895`) where OTP binary-searches /
   jump-tables large switches. **M** on switch-heavy protocol/state-machine code.
-- **`Process` struct bloat** (~40 fields, ~10 empty-but-inline HashMaps,
-  `process.rs:1476-2004`) straddles cache lines on the hot status/flags access +
-  inflates per-spawn zeroing. **M-L** -- hoist the cold cluster into a lazily
-  allocated `Box<ProcessRareState>` (OTP keeps rare state off the PCB hot path).
-- **Inbox signal ops are O(n) scans** over the whole deque (`inbox.rs:446-552`);
-  `signal_len`/`is_empty` run every slot. **S-M** -- cache a `signal_count`
-  (mirror the existing message counter).
+- **`Process` hot-record residuals** are now the true remaining target, not the
+  original all-inline cold cluster. The rare-state waves moved suspend / io /
+  monitor-link / rand / purge / introspect-reply state, then the two bridge
+  queues (`pending_pdict_writes`, `pending_introspect`) onto
+  `ProcessRareState`; `Process` is down to 832 B under `unsafe-arena`. Any
+  follow-up should profile the still-inline trap / apply-fun / receive-timer /
+  group-leader / initial-call fields before another hoist. **M**
+- **Inbox signal-count and signal-floor scans** are CLOSED in current code:
+  `Inbox` carries `signal_count` for O(1) `signal_len` / `signal_is_empty` and
+  `signal_floor` so queued-signal drains skip converted message prefixes. The
+  old O(n) scan note is stale; only new signal work should be backed by a fresh
+  profile.
 - **Per-slot `ProcessBifCtx` wakeup Vecs** LANDED for `wakeups` /
   `signal_wakeups`: a per-scheduler scratch (`Scheduler::wakeups_scratch`
   / `signal_wakeups_scratch`) is seeded into each slot's `ProcessBifCtx`

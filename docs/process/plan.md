@@ -59,6 +59,9 @@ producer work needs an N>1 spawn profile because the inbox directory must still
 publish stable producer handles there. The scheduler context audit also deleted
 the stale `spawn_requests` `ProcessBifCtx` field; the remaining scheduler
 context candidates are loaded/deleted module scratch and snapshot/cache work.
+The process hot-record rare-state follow-up moved the pdict/introspect bridge
+queues out of `Process`; any further process-layout work should be profile-led,
+not a repeat of the original all-inline cold-cluster note.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -96,12 +99,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**ProcessBifCtx stale spawn vector cleanup (2026-07-07).** The scheduler
-context audit confirmed `spawn_requests` was dead plumbing: no live producer
-populated it and no drain consumed it after spawn execution moved to
-`Process::spawn_intent` plus `drain_spawn_intents`. The unused alias, field, and
-initializers were removed; docs now route the remaining context work to
-loaded/deleted module scratch and snapshot/cache attribution.
+**Process rare bridge queue hoist (2026-07-07).** `pending_pdict_writes` and
+`pending_introspect` moved from the hot `Process` record onto the existing
+`ProcessRareState` box, with non-materialising drain / clear / emptiness helpers
+for the hot interpreter and scheduler checks. The hot record shrank by 48 bytes
+under both builds (832 B under `unsafe-arena`). Focused rand, pdict-drain,
+cross-process info, and purge live-frame tests pass; Criterion is noise-bound
+and only the larger batches moved directionally faster.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
