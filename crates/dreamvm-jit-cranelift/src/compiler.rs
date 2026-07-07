@@ -4959,8 +4959,14 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
         | Instruction::CallFun { .. }
         | Instruction::CallFun2 { .. }
         | Instruction::Apply { .. }
-        | Instruction::NifStartBifIntercept { .. }
-        | Instruction::Send => {
+        | Instruction::NifStartBifIntercept { .. } => {
+            // Native non-tail calls run over the caller's shared X bank. Until
+            // eligibility has a callee-clobber summary, a call invalidates every
+            // known X fact. The loop may regain eligibility by rewriting each
+            // accumulator before the backedge.
+            known.clear();
+        }
+        Instruction::Send => {
             known.remove(&0);
         }
         _ => {}
@@ -6992,6 +6998,40 @@ mod tests {
             !lattice_eligible_for(&instrs, 2, 2, &bif_table),
             "a non-fixnum accumulator value that can reach the self-tail \
              backedge must keep the lattice inactive"
+        );
+    }
+
+    #[test]
+    fn lattice_eligible_rejects_call_clobbered_accumulator_at_backedge() {
+        let bif_table = BifTable::new();
+        let instrs = vec![
+            Instruction::Label { n: 2 },
+            Instruction::Call {
+                label: Label(100),
+                arity: 1,
+            },
+            // Rewrite X0 after the call, but leave X1 as whatever the callee
+            // may have put in the shared X bank. The backedge must reject the
+            // lattice because not every accumulator is known fixnum anymore.
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: test_bif(&bif_table, "-"),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::CallOnly {
+                label: Label(2),
+                arity: 2,
+            },
+        ];
+
+        assert!(
+            !lattice_eligible_for(&instrs, 2, 2, &bif_table),
+            "a native non-tail call must invalidate accumulator facts for the \
+             shared X bank unless every accumulator is rewritten before the \
+             self-tail backedge"
         );
     }
 

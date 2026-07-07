@@ -214,7 +214,8 @@ call, pinning the flush-before-S3e-CallOnly fix). The base-case exit-write
 follow-on adds `lattice_allows_nonfixnum_accumulator_write_on_base_case_exit`
 (constructed IR, activation counter proof) plus direct `lattice_eligible`
 unit tests for both sides: exit-only non-fixnum writes are allowed, and
-backedge-reaching non-fixnum accumulator writes are rejected.
+backedge-reaching non-fixnum accumulator writes are rejected. A review-fix test
+also covers the shared-X-bank call-clobber case.
 
 **Measured (`lattice_loop` bench = `lattice_loop:run/2` N=100k, `unsafe-jit`,
 powersave governor, two runs):**
@@ -256,6 +257,14 @@ calls, and deopt-only labels) may write non-fixnum accumulator values because
 those writes cannot feed the loop-header PHI. No fixture update was required:
 `lattice_loop` is already active and does not contain this exit-write shape, so
 the new coverage uses constructed IR.
+
+Fresh-eyes review caught one conservatism gap before integration: non-tail
+native calls run over the caller's shared X bank, so a callee can clobber any
+accumulator, not just `x0`. The scanner now clears all known X facts across
+`Call` / `CallExt` / apply-like non-tail calls. A loop may regain eligibility by
+rewriting every accumulator before the backedge; otherwise the backedge check
+rejects the lattice. A private scanner test pins that call-clobbered accumulator
+shape.
 
 ### Original plan (superseded by the LANDED note above)
 

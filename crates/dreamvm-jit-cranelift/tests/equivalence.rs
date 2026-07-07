@@ -44,13 +44,15 @@
 //! the Cranelift lowering of any of them would have been silent before this
 //! suite existed.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, lattice_activations, run_or_interpret};
 use dreamvm_term::Term;
+
+static LATTICE_ACTIVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 // ---------------------------------------------------------------------------
 // Harness
@@ -3932,6 +3934,9 @@ fn self_tail_loop_with_general_tail_call_stays_in_jit() {
 /// test pins the flush-before-non-self-tail-CallOnly fix.
 #[test]
 fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
+    let _lattice_guard = LATTICE_ACTIVATION_TEST_LOCK
+        .lock()
+        .expect("lattice test lock");
     let atoms = AtomTable::default();
     let bif = BifTable::new();
     let (module, fns) =
@@ -4017,6 +4022,9 @@ fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
 /// the recursive case is still lattice-shaped and should establish the PHI.
 #[test]
 fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
+    let _lattice_guard = LATTICE_ACTIVATION_TEST_LOCK
+        .lock()
+        .expect("lattice test lock");
     let atoms = AtomTable::default();
     let bif = BifTable::new();
     let done = atoms.intern("done").expect("done");
@@ -4071,8 +4079,9 @@ fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
     );
     let after = lattice_activations();
     assert_eq!(r, Term::atom_indexed(done), "f(5,0) must exit with done");
-    assert!(
-        after > before,
+    assert_eq!(
+        after,
+        before + 1,
         "base-case exit write must not keep the recursive backedge lattice-inert \
          (activations {before} -> {after})"
     );
