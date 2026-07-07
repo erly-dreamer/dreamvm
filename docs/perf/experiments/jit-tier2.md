@@ -212,10 +212,10 @@ yields, bignum-range Acc flush, deopt on resume), and
 an `is_lt` header + lattice-propagating Move before a non-self-tail native tail
 call, pinning the flush-before-S3e-CallOnly fix). The base-case exit-write
 follow-on adds `lattice_allows_nonfixnum_accumulator_write_on_base_case_exit`
-(constructed IR, activation counter proof) plus direct `lattice_eligible`
-unit tests for both sides: exit-only non-fixnum writes are allowed, and
-backedge-reaching non-fixnum accumulator writes are rejected. A review-fix test
-also covers the shared-X-bank call-clobber case.
+(constructed IR equivalence) plus direct `lattice_eligible` unit tests for both
+sides: exit-only non-fixnum writes are allowed, and backedge-reaching
+non-fixnum accumulator writes are rejected. A review-fix test also covers the
+shared-X-bank call-clobber case.
 
 **Measured (`lattice_loop` bench = `lattice_loop:run/2` N=100k, `unsafe-jit`,
 powersave governor, two runs):**
@@ -247,8 +247,8 @@ that reaches the self-tail backedge carries fixnum-known accumulators. The
 measure-first diagnostic was a constructed self-tail loop whose base case writes
 the atom `done` to `x0` and returns, while its recursive case updates `x0` and
 `x1` via fixnum arithmetic before the self `CallOnly`. Before the change that
-test compiled but stayed lattice-inert (`lattice_activations` 0 -> 0). After the
-path-sensitive walk it activates and still matches the interpreter.
+shape stayed lattice-inert. After the path-sensitive walk the private scanner
+admits it, and the constructed IR still matches the interpreter.
 
 The scanner remains conservative. A path that writes a non-fixnum accumulator
 and can then reach the self-tail backedge keeps the lattice inactive, pinned by
