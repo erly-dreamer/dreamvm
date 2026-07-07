@@ -270,9 +270,9 @@ pub struct ProcessHeap {
     /// wires `Term::cons` to consult `current_arena`, every cons allocation in
     /// the process's slot bumps THIS region.
     ///
-    /// # Why `Box<Region>` -- the slot-stable-arena prerequisite (S3a', section 8.1)
+    /// # Why the regions live in one `Box`
     ///
-    /// The `Region` is heap-indirected (`Box`) so its address is **stable across
+    /// The regions are heap-indirected so their addresses are **stable across
     /// a `Process` move**. `Process` lives by value, inline, in
     /// `ProcessTable.processes: HashMap<ErlPid, Process>` (ADR 0014's central
     /// invariant). A mid-slot `spawn` inserts into that `HashMap` synchronously
@@ -284,8 +284,8 @@ pub struct ProcessHeap {
     /// survive the `Process` move unchanged -- only the `Box`'s 8-byte pointer is
     /// memcpy'd by the rehash, while the pointee `Region` stays put. This is
     /// option (B) of section 8.1: ADR-0014-preserving (the PCB is still stored
-    /// by value; one field gains a heap box), one allocation per process, a
-    /// single pointer-chase to reach the arena.
+    /// by value; the two regions share one heap box), one allocation per
+    /// process, and a single pointer chase to reach the arena pair.
     ///
     /// The same reasoning covers migration-via-inbox (ADR 0014): a `Process`
     /// migrates between schedulers as a by-value record move at a *slot boundary*,
@@ -297,25 +297,31 @@ pub struct ProcessHeap {
     /// # Inert with the flip OFF (S3a')
     ///
     /// In the pre-flip state the live VM still allocates cons cells via the RAII
-    /// slab pool (`dreamvm-term::cons_pool`); this region is allocated but UNUSED
-    /// -- nothing bumps it, the Cheney scan does not run over it, and the snapshot
-    /// `young`/`old` `Vec<Term>` liveness model above is unchanged. The region
-    /// exists only so the scheduler arena seam has a real, slot-stable address to
-    /// install. The S3b flip moves cons ownership into it and routes
-    /// `gc_minor`/`gc_major` through the Cheney scan over it. Behind `unsafe-arena`
-    /// (default OFF), so the default build carries no extra field and is
-    /// byte-identical.
+    /// slab pool (`dreamvm-term::cons_pool`); these regions are allocated but
+    /// unused. Nothing bumps them, the Cheney scan does not run over them, and
+    /// the snapshot `young`/`old` `Vec<Term>` liveness model above is unchanged.
+    /// The young region exists so the scheduler arena seam has a real,
+    /// slot-stable address to install. The old region is the promotion target for
+    /// minor-GC survivors once S3b is active. Behind `unsafe-arena` (default
+    /// OFF), so the default build carries no extra field and is byte-identical.
     #[cfg(feature = "unsafe-arena")]
-    young_region: Box<Region>,
-    /// C4 copying-collector flip (C2 / SE-8): the per-process OLD cons `Region`,
-    /// the promotion target for minor-GC survivors. A minor GC evacuates the
-    /// young region's live cells into THIS region (the conservative "survived
-    /// one minor GC -> old" rule, mirroring OTP's high-water promotion,
-    /// `erl_gc.c:1662`); a major GC collapses young + old into a fresh old.
-    /// `Box<Region>` for the same slot-stable-address reason as `young_region`
-    /// (S3a' option B). Inert with the flip OFF (the snapshot `Vec` model runs).
-    #[cfg(feature = "unsafe-arena")]
-    old_region: Box<Region>,
+    regions: Box<HeapRegions>,
+}
+
+#[cfg(feature = "unsafe-arena")]
+struct HeapRegions {
+    young: Region,
+    old: Region,
+}
+
+#[cfg(feature = "unsafe-arena")]
+impl HeapRegions {
+    fn new() -> Self {
+        Self {
+            young: Region::new(),
+            old: Region::new(),
+        }
+    }
 }
 
 impl ProcessHeap {
@@ -369,14 +375,12 @@ impl ProcessHeap {
             old_limit: 0,
             minor_gc_count: 0,
             max_minor_gcs: DEFAULT_MAX_MINOR_GCS,
-            // S3a': a fresh, empty young cons Region, heap-boxed for a
-            // slot-stable address (section 8.1, option B). Allocated but inert
-            // with the flip OFF -- nothing bumps it until S3b. Cheap (a `Box`
-            // around an empty `Vec<Slab>`, zero slabs until first use).
+            // S3a': fresh, empty young and old cons Regions, heap-boxed
+            // together for slot-stable addresses (section 8.1, option B).
+            // Allocated but inert with the flip OFF. Nothing bumps them until
+            // S3b, and each region carries zero slabs until first use.
             #[cfg(feature = "unsafe-arena")]
-            young_region: Box::new(Region::new()),
-            #[cfg(feature = "unsafe-arena")]
-            old_region: Box::new(Region::new()),
+            regions: Box::new(HeapRegions::new()),
         }
     }
 
@@ -404,7 +408,7 @@ impl ProcessHeap {
     /// # Slot-stable by construction (S3a', section 8.1 option B)
     ///
     /// The returned pointer addresses the *heap* `Region` the `Box` owns
-    /// (`&raw mut *self.young_region`), NOT an inline field. So it survives a
+    /// (`&raw mut self.regions.young`), NOT an inline field. So it survives a
     /// mid-slot `ProcessTable` rehash or a migration-via-inbox `Process` move:
     /// relocating the `Process` memcpies the `Box`'s 8-byte pointer but leaves the
     /// boxed `Region` exactly where it was allocated. This is the precondition the
@@ -425,11 +429,11 @@ impl ProcessHeap {
     /// re-derived on the S3b deref side, which lives in `dreamvm-gc`.
     #[cfg(feature = "unsafe-arena")]
     pub fn young_region_ptr(&mut self) -> *mut () {
-        // `&raw mut *self.young_region` is the address of the boxed `Region` on
-        // the heap, not the address of the `Box` field inside `ProcessHeap`. The
-        // heap allocation is move-stable across a `Process` relocation, which is
-        // what makes this pointer slot-stable (section 8.1 option B).
-        (&raw mut *self.young_region) as *mut ()
+        // `&raw mut self.regions.young` is the address of the `Region` inside
+        // the boxed pair, not the address of the `Box` field inside
+        // `ProcessHeap`. The heap allocation is move-stable across a `Process`
+        // relocation, which is what makes this pointer slot-stable.
+        (&raw mut self.regions.young) as *mut ()
     }
 
     /// Context-IN: install this process's young cons `Region` as the calling
@@ -456,8 +460,8 @@ impl ProcessHeap {
     /// the scheduler calls it at context-in under `DREAMVM_GC_LEAK_POISON`.
     #[cfg(feature = "unsafe-arena")]
     pub fn record_region_ranges(&self, owner_id: u64) {
-        let mut ranges = self.young_region.slab_ranges();
-        ranges.extend(self.old_region.slab_ranges());
+        let mut ranges = self.regions.young.slab_ranges();
+        ranges.extend(self.regions.old.slab_ranges());
         dreamvm_term::record_owner_ranges(owner_id, &ranges);
     }
 
@@ -470,7 +474,7 @@ impl ProcessHeap {
     /// -- even when the cell is no longer reachable from any current root field.
     #[cfg(feature = "unsafe-arena")]
     pub fn scan_old_for_foreign(&self, self_id: u64) -> Option<(u64, bool, usize)> {
-        crate::collector::scan_region_for_foreign(&self.old_region, self_id)
+        crate::collector::scan_region_for_foreign(&self.regions.old, self_id)
     }
 
     /// Allocate a term in the young generation.
@@ -493,7 +497,7 @@ impl ProcessHeap {
         // occupancy and `process_info` stays lockstep.
         #[cfg(feature = "unsafe-arena")]
         {
-            self.young_region.len() >= self.young_limit
+            self.regions.young.len() >= self.young_limit
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -517,7 +521,7 @@ impl ProcessHeap {
         }
         #[cfg(feature = "unsafe-arena")]
         {
-            self.old_region.len() >= self.old_limit
+            self.regions.old.len() >= self.old_limit
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -531,7 +535,7 @@ impl ProcessHeap {
         // occupancy). Pre-flip: the snapshot `Vec` length.
         #[cfg(feature = "unsafe-arena")]
         {
-            self.young_region.len()
+            self.regions.young.len()
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -543,7 +547,7 @@ impl ProcessHeap {
     pub fn old_len(&self) -> usize {
         #[cfg(feature = "unsafe-arena")]
         {
-            self.old_region.len()
+            self.regions.old.len()
         }
         #[cfg(not(feature = "unsafe-arena"))]
         {
@@ -680,42 +684,43 @@ impl ProcessHeap {
             return stats;
         }
 
-        let young_before = self.young_region.len();
-        let old_before = self.old_region.len();
+        let regions = self.regions.as_mut();
+        let young_before = regions.young.len();
+        let old_before = regions.old.len();
 
         // Young from-space -> old to-space. Only the young region's cells are
         // from-space; cells already in old stay put (scanned in place for
         // interior young pointers). `young_region` (shared) and `old_region`
         // (&mut) are distinct fields, so the borrows do not conflict.
-        let from_regions: [&Region; 1] = [&self.young_region];
+        let from_regions: [&Region; 1] = [&regions.young];
         crate::collector::cheney_collect_regions(
             roots.slots_mut().map(|s| &mut **s),
             &from_regions,
-            &mut self.old_region,
+            &mut regions.old,
         );
 
         // C8 diagnostic: before reclaiming from-space, assert no root's closure
         // still points into the young region the scan just relocated out of
         // (DREAMVM_GC_VERIFY-gated; the inets_probe dangling-pointer tripwire).
-        crate::collector::verify_no_dangling_young(roots.iter(), &self.young_region);
+        crate::collector::verify_no_dangling_young(roots.iter(), &regions.young);
         // Stronger check: scan the ENTIRE old (to-space) region for any cell whose
         // head/tail still points into the freed young region. This catches a cell
         // reachable at runtime from a root the rootset MISSED (the trace never
         // visited it, so its interior young pointer was never rewritten) -- which
         // the root-walk above cannot see.
-        crate::collector::verify_region_has_no_young_pointers(&self.old_region, &self.young_region);
+        crate::collector::verify_region_has_no_young_pointers(&regions.old, &regions.young);
 
         // Dead young cells' boxed heads -> the drop hook (SE-4, strictly after
         // the scan). Then discard from-space wholesale.
-        crate::collector::reclaim_dead(&self.young_region, hook);
-        let old_after = self.old_region.len();
+        crate::collector::reclaim_dead(&regions.young, hook);
+        let old_after = regions.old.len();
         let survivors = old_after.saturating_sub(old_before);
         let dropped = young_before.saturating_sub(survivors);
 
         // Reset the young region to a fresh, empty one (bulk-discard from-space)
         // and RE-INSTALL its pointer as the current arena (SE-3: the region ptr
         // changed, else the next cons UAFs the freed from-space).
-        let dead = std::mem::replace(&mut self.young_region, Box::new(Region::new()));
+        let dead = std::mem::replace(&mut regions.young, Region::new());
         dead.bulk_reclaim();
         self.install_arena();
 
@@ -871,15 +876,16 @@ impl ProcessHeap {
     ) -> GcStats {
         use dreamvm_term::arena_kernel::Region;
 
-        let young_before = self.young_region.len();
-        let old_before = self.old_region.len();
+        let regions = self.regions.as_mut();
+        let young_before = regions.young.len();
+        let old_before = regions.old.len();
 
         // Everything reachable moves into a fresh old region; BOTH young and old
         // are from-space, so all live cons are relocated (off-heap `Box`-RAII
         // literals stay put). `to_space` is a fresh local region, distinct from
         // both from-space fields.
-        let mut to_space = Box::new(Region::new());
-        let from_regions: [&Region; 2] = [&self.young_region, &self.old_region];
+        let mut to_space = Region::new();
+        let from_regions: [&Region; 2] = [&regions.young, &regions.old];
         crate::collector::cheney_collect_regions(
             roots.slots_mut().map(|s| &mut **s),
             &from_regions,
@@ -888,12 +894,12 @@ impl ProcessHeap {
 
         // C8 diagnostic: assert no root closure points into EITHER freed
         // from-space (young or the pre-swap old) after the major scan.
-        crate::collector::verify_no_dangling_young(roots.iter(), &self.young_region);
-        crate::collector::verify_no_dangling_young(roots.iter(), &self.old_region);
+        crate::collector::verify_no_dangling_young(roots.iter(), &regions.young);
+        crate::collector::verify_no_dangling_young(roots.iter(), &regions.old);
 
         // Dead cells in BOTH from-spaces fire the drop hook (SE-4, post-scan).
-        crate::collector::reclaim_dead(&self.young_region, hook);
-        crate::collector::reclaim_dead(&self.old_region, hook);
+        crate::collector::reclaim_dead(&regions.young, hook);
+        crate::collector::reclaim_dead(&regions.old, hook);
         let survivors = to_space.len();
         let young_dropped = young_before.saturating_sub(survivors.min(young_before));
 
@@ -902,8 +908,8 @@ impl ProcessHeap {
         // outright. Install the survivor region as the current arena (SE-3: cons
         // now bumps ABOVE the mature survivors, OTP's post-fullsweep single-heap
         // shape) and bulk-discard both from-spaces.
-        let dead_old = std::mem::replace(&mut self.old_region, Box::new(Region::new()));
-        let dead_young = std::mem::replace(&mut self.young_region, to_space);
+        let dead_old = std::mem::replace(&mut regions.old, Region::new());
+        let dead_young = std::mem::replace(&mut regions.young, to_space);
         dead_old.bulk_reclaim();
         dead_young.bulk_reclaim();
         self.install_arena();
@@ -911,7 +917,7 @@ impl ProcessHeap {
         // Old heap freed (`OLD_HEAP == NULL`): `old_heap_block_size == 0`. Size the
         // young (new) heap to the survivors -- shared with the snapshot major path.
         self.old_limit = 0;
-        self.young_limit = adjust_after_fullsweep(self.young_limit, self.young_region.len());
+        self.young_limit = adjust_after_fullsweep(self.young_limit, self.regions.young.len());
         self.minor_gc_count = 0;
 
         GcStats {
@@ -1049,7 +1055,7 @@ impl ProcessHeap {
         #[cfg(feature = "unsafe-arena")]
         {
             let stats = self.gc_major_arena(roots, hook);
-            self.young_limit = INITIAL_HEAP_SIZE.max(self.young_region.len() + 1);
+            self.young_limit = INITIAL_HEAP_SIZE.max(self.regions.young.len() + 1);
             stats
         }
         #[cfg(not(feature = "unsafe-arena"))]
@@ -1291,6 +1297,21 @@ mod tests {
     fn new_heap_has_beam_default_capacity() {
         let heap = ProcessHeap::new();
         assert_eq!(heap.young_limit, INITIAL_HEAP_SIZE);
+    }
+
+    #[test]
+    fn with_capacity_sets_custom_young_limit_and_empty_old_limit() {
+        let heap = ProcessHeap::with_capacity(512);
+        assert_eq!(
+            heap.young_limit, 512,
+            "custom capacity is the initial young GC trigger limit"
+        );
+        assert_eq!(
+            heap.old_limit, 0,
+            "old generation stays unallocated at spawn"
+        );
+        assert_eq!(heap.young_len(), 0, "fresh heap starts with no young terms");
+        assert_eq!(heap.old_len(), 0, "fresh heap starts with no old terms");
     }
 
     #[test]
@@ -2657,7 +2678,7 @@ mod tests {
         // arena). Clear the arena before re-borrowing the heap field.
         crate::exit_arena();
         assert_eq!(
-            heap.young_region.len(),
+            heap.regions.young.len(),
             2,
             "with the flip ON, a 2-cell spine bumps 2 region cells"
         );

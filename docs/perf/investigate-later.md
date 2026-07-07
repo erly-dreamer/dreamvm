@@ -58,8 +58,18 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   still allocates 2 Strings/call.
 - **lists**: `delete/2` + `subtract/2` still `term_to_vec` (same borrow-stream
   shape; subtract is harder -- removes one match per L2 element across L1).
-- **process**: `ProcessHeap::with_capacity` + inline collection init is the next
-  spawn-cost lever (SpawnDefaults::get is now ~3% of Process::new).
+- **process**: `ProcessHeap::with_capacity` was already live and
+  `Process::new` already resolved `SpawnOpts::min_heap_size` before heap
+  construction, so the eager-heap-capacity hypothesis was false as a fresh
+  lever. The measured follow-on was the `unsafe-arena` region setup:
+  `ProcessHeap` now boxes young+old `Region`s together, removing one real
+  allocation/free per spawn while preserving the slot-stable
+  `young_region_ptr` contract. Local `spawn_new_loop` binary A/B (powersave,
+  busy host) measured `before` 1.203 s +/- 0.345, `after` 0.843 s +/- 0.086,
+  after 1.43x +/- 0.43 faster; Criterion `spawn_footprint` was mixed/noisy
+  across batch sizes, so keep quiet-host verification on the batch ledger.
+  Remaining process-spawn cost is `Inbox::new`/`Inbox` drop plus
+  `Arc<InboxProducer>` setup, not heap `Vec` capacity.
 - **sched**: the cold Vecs (`spawn_requests`/`loaded_modules`/`deleted_modules`)
   + the deeper ProcessBifCtx legs (cached handles, generation-stamped snapshots,
   the armed ArcSwap trigger) remain.

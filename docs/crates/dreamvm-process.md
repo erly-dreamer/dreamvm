@@ -548,6 +548,42 @@ confirming the change is confined to the `Process` struct. The
 of `scripts/perf-throughput.sh` is the end-to-end spawn+send+receive
 signal and is the orchestrator's batched-verification target.
 
+### ProcessHeap region-box consolidation (2026-07-07)
+
+The follow-on spawn-cost hypothesis split in two under measurement:
+`ProcessHeap::with_capacity` was already the live constructor and
+`Process::new` already used it after resolving `SpawnOpts::min_heap_size`
+and VM-wide `SpawnDefaults`. The heap's `young_limit` remained BEAM-visible
+while the snapshot backing `Vec`s started at capacity 0, so there was no
+remaining eager young/old `Vec` allocation to remove.
+
+The remaining heap-side per-spawn allocation was in the `unsafe-arena`
+build: `ProcessHeap::with_capacity` allocated two empty `Region` boxes
+(young and old) only to keep their addresses stable across `Process`
+moves. `dreamvm-gc` now stores both regions in one `Box<HeapRegions>`.
+The scheduler-facing `young_region_ptr` contract is unchanged and both
+region addresses remain stable, but a spawned process pays one heap
+allocation/free for the region pair instead of two.
+
+Measurement (powersave governor, busy shared host): the initial
+`perf-process-spawn-profile.sh` run showed `ProcessHeap::with_capacity`
+at ~3.0% self-time, plus `drop_in_place<Box<Region>>` and allocator
+free/malloc entries in the spawn loop. After the consolidation the
+profile shows a single `drop_in_place<Box<HeapRegions>>` (~0.4%) and
+combined malloc/free self-time around ~1.9%. A binary A/B of the
+`spawn_new_loop` meter (`hyperfine --warmup 3 --runs 10`) measured
+`before` 1.203 s +/- 0.345 and `after` 0.843 s +/- 0.086, so the after
+binary ran 1.43x +/- 0.43 faster locally. Criterion
+`spawn_footprint` remained noise-bound across batch sizes on this host
+(small batches favoured the before run, batch 1024 favoured after), so
+the tight-loop binary is the directional signal and a quiet-host A/B is
+still useful for the wall-clock headline.
+
+Remaining follow-on: the current dominant spawn-loop cost is
+`Inbox::new`/`Inbox` drop and its `Arc<InboxProducer>` setup, not heap
+`Vec` capacity. That is a separate ADR-0022 inbox-directory tradeoff,
+not part of the heap-capacity lever.
+
 ### SpawnDefaults lock-free read path (2026-07-06)
 
 `SpawnDefaults` (the VM-wide spawn defaults: `fullsweep_after`,
