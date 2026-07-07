@@ -45,6 +45,8 @@ fn run_otp_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
         .arg("-noshell")
         .arg("-eval")
         .arg(expr)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .output()
         .expect("spawn OTP erl");
     out.stdout
@@ -58,6 +60,8 @@ fn run_dream_noshell_eval(otp_root: &Path, expr: &str) -> Vec<u8> {
         .arg("-eval")
         .arg(expr)
         .env("DREAM_OTP_ROOT", otp_root)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dream erl");
@@ -93,6 +97,8 @@ fn dream_noshell_ts_latin1_range_downcodes_like_otp() {
 fn run_otp_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
     let out = Command::new(otp_bin(otp_root, "escript"))
         .arg(script)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .output()
         .expect("spawn OTP escript");
     out.stdout
@@ -104,6 +110,8 @@ fn run_dream_escript(otp_root: &Path, script: &Path) -> Vec<u8> {
         .arg("escript")
         .arg(script)
         .env("DREAM_OTP_ROOT", otp_root)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dream escript");
@@ -208,6 +216,8 @@ fn run_otp_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
         .arg("-noshell")
         .arg("-eval")
         .arg(expr)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .output()
         .expect("spawn OTP erl");
     out.stderr
@@ -223,6 +233,8 @@ fn run_dream_noshell_eval_stderr(otp_root: &Path, expr: &str) -> Vec<u8> {
         .arg("-eval")
         .arg(expr)
         .env("DREAM_OTP_ROOT", otp_root)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .env("RUST_LOG", "off")
         .output()
         .expect("spawn dream erl");
