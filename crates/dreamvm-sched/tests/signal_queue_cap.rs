@@ -240,7 +240,7 @@ fn signal_queue_cap_off_is_byte_for_byte_c_beam() {
     // The 40 Link signals all inserted into the links set -- proof the signals
     // were genuinely processed, not silently discarded.
     assert_eq!(
-        proc.links.len(),
+        proc.rare_opt().map_or(0, |r| r.links.len()),
         40,
         "all 40 Link signals must have been applied to the links set"
     );
@@ -274,7 +274,11 @@ fn signal_queue_cap_below_threshold_drains_normally() {
         .get(&pid)
         .expect("under-cap process must survive");
     assert_eq!(proc.inbox.signal_len(), 0, "under-cap signals must drain");
-    assert_eq!(proc.links.len(), 11, "all 11 under-cap signals applied");
+    assert_eq!(
+        proc.rare_opt().map_or(0, |r| r.links.len()),
+        11,
+        "all 11 under-cap signals applied"
+    );
 }
 
 // ---------------------------------------------------------------------------

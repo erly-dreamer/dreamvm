@@ -3579,7 +3579,7 @@ impl ProcessTable {
             // child observe a `Signal::Exit` if the remote parent later dies
             // (delivered via the inbound DistEvent::Exit path).
             if link {
-                proc.links.insert(remote_parent.clone());
+                proc.rare_mut().links.insert(remote_parent.clone());
             }
             // Record the remote requester as a watcher of the child, keyed on
             // the spawn ref. The child's exit walk over `monitors_in` produces
@@ -3590,7 +3590,8 @@ impl ProcessTable {
             // parent_id, p->common.id, ...)` inserted into the child's
             // `ERTS_P_MONITORS` (`erl_process.c:13071-13083`).
             if monitor {
-                proc.monitors_in
+                proc.rare_mut()
+                    .monitors_in
                     .insert(request_ref.clone(), remote_parent.clone());
             }
         }
@@ -3629,7 +3630,7 @@ impl ProcessTable {
 
         if link_to_parent && let Some(ref p_pid) = parent {
             // Add the link from child to parent before inserting.
-            process.links.insert(p_pid.clone());
+            process.rare_mut().links.insert(p_pid.clone());
         }
 
         // Decoupled-delivery (ADR 0022): publish the new process's producer
@@ -3719,7 +3720,7 @@ impl ProcessTable {
             && let Some(ref p_pid) = parent
             && let Some(parent_proc) = self.processes.get_mut(p_pid)
         {
-            parent_proc.links.insert(erl_pid.clone());
+            parent_proc.rare_mut().links.insert(erl_pid.clone());
         }
 
         Ok(erl_pid)
@@ -4463,7 +4464,9 @@ impl ProcessTable {
                     // C BEAM never produces. Capture the monitor target now (the
                     // observer is this `send` target -- the caller awaiting the
                     // reply) and demonitor+flush after the `proc` borrow ends.
-                    let demonitor_target = proc.monitors_out.get(&erl_ref).cloned();
+                    let demonitor_target = proc
+                        .rare_opt()
+                        .and_then(|r| r.monitors_out.get(&erl_ref).cloned());
                     if let Some(mon_target) = demonitor_target {
                         let observer = target.clone();
                         // For a REMOTE io-server monitor (the synchronous remote
@@ -4690,8 +4693,8 @@ impl ProcessTable {
         // correct; v0.3 sharding may revisit this approach.
         if let Some(mut proc_a) = self.processes.remove(&a_pid) {
             if let Some(proc_b) = self.processes.get_mut(&b_pid) {
-                proc_a.links.insert(b_pid.clone());
-                proc_b.links.insert(a_pid.clone());
+                proc_a.rare_mut().links.insert(b_pid.clone());
+                proc_b.rare_mut().links.insert(a_pid.clone());
             }
             self.processes.insert(a_pid, proc_a);
         }
@@ -4711,7 +4714,7 @@ impl ProcessTable {
     /// (`erl_proc_sig_queue.c:4709`). A no-op if `linker` is absent.
     pub fn mark_link_priority(&mut self, linker: &ErlPid, peer: &ErlPid) {
         if let Some(proc) = self.processes.get_mut(linker) {
-            proc.priority_links.insert(peer.clone());
+            proc.rare_mut().priority_links.insert(peer.clone());
         }
     }
 
@@ -4728,7 +4731,7 @@ impl ProcessTable {
     /// absent.
     pub fn mark_monitor_priority(&mut self, observer: &ErlPid, mref: &ErlRef) {
         if let Some(proc) = self.processes.get_mut(observer) {
-            proc.priority_monitors_out.insert(mref.clone());
+            proc.rare_mut().priority_monitors_out.insert(mref.clone());
         }
     }
 
@@ -4743,11 +4746,11 @@ impl ProcessTable {
         let b_pid = b.clone();
         if let Some(mut proc_a) = self.processes.remove(&a_pid) {
             if let Some(proc_b) = self.processes.get_mut(&b_pid) {
-                proc_a.links.remove(&b_pid);
-                proc_b.links.remove(&a_pid);
+                proc_a.rare_mut().links.remove(&b_pid);
+                proc_b.rare_mut().links.remove(&a_pid);
                 // Clear EEP-76 priority-link marks with the link (both halves).
-                proc_a.priority_links.remove(&b_pid);
-                proc_b.priority_links.remove(&a_pid);
+                proc_a.rare_mut().priority_links.remove(&b_pid);
+                proc_b.rare_mut().priority_links.remove(&a_pid);
             }
             self.processes.insert(a_pid, proc_a);
         }
@@ -4800,6 +4803,7 @@ impl ProcessTable {
         // `{Name, node()}` DOWN object.
         if let Some(target_proc) = self.processes.get_mut(&target_pid) {
             target_proc
+                .rare_mut()
                 .name_monitors_in
                 .insert(monitor_ref, name.clone());
         }
@@ -4936,9 +4940,9 @@ impl ProcessTable {
         if obs_pid == tgt_pid {
             let proc = self.processes.get_mut(&obs_pid)?;
             let proc_pid = proc.canonical_pid().clone();
-            proc.monitors_out
-                .insert(monitor_ref.clone(), proc_pid.clone());
-            proc.monitors_in.insert(monitor_ref.clone(), proc_pid);
+            let r = proc.rare_mut();
+            r.monitors_out.insert(monitor_ref.clone(), proc_pid.clone());
+            r.monitors_in.insert(monitor_ref.clone(), proc_pid);
             return Some(MonitorRef(monitor_ref));
         }
         let mref = monitor_ref.clone();
@@ -4996,12 +5000,12 @@ impl ProcessTable {
             // drained at `LoopRec`). Without scrubbing both, `gen_server:call`'s
             // post-reply demonitor can leave a stale DOWN that surfaces as an
             // unexpected message on the observer's next `receive`.
-            observer.monitors_out.remove(&mref.0);
+            observer.rare_mut().monitors_out.remove(&mref.0);
             // Clear any EEP-76 priority-monitor mark alongside the monitor.
-            observer.priority_monitors_out.remove(&mref.0);
+            observer.rare_mut().priority_monitors_out.remove(&mref.0);
             // Clear any demonitor-class alias mark alongside the monitor (the
             // alias itself is removed by the demonitor BIF's `remove_alias`).
-            observer.alias_monitors_out.remove(&mref.0);
+            observer.rare_mut().alias_monitors_out.remove(&mref.0);
             if flush {
                 Self::scrub_down(&mut observer, &mref.0);
             }
@@ -5098,24 +5102,12 @@ impl ProcessTable {
                     captured.detach_label_off_heap();
                     captured
                 });
-            let links: Vec<ErlPid> = proc.links.iter().cloned().collect();
-            // monitors_in is keyed by ref (value = observer PID).
-            let monitors_in: Vec<(ErlRef, ErlPid)> = proc
-                .monitors_in
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            // The name-target override map (ADR 0015 C10 / C5 GAP 2): a ref here
-            // delivers `{Name, node()}` as the DOWN object instead of the pid.
-            // Empty for every pid-target monitor, so the common path is inert.
-            let name_monitors_in: HashMap<ErlRef, AtomIndex> = proc.name_monitors_in.clone();
-            // monitors_out is keyed by ref (value = target PID). Captured so
-            // we can remove the symmetric `monitors_in` entry from each
-            // target before the dying watcher's record is dropped -- without
-            // this, the target retains a stale entry pointing at a dead
-            // observer, and a later exit on the target would walk a
-            // dangling pid that may now be reused by a new child the
-            // supervisor restarted under the same slot.
+            // Capture the monitor/link cluster up front (it lives behind the
+            // lazily-allocated rare box now). A process with no monitors/links
+            // -- the common case -- has `rare_opt() == None` and we collect
+            // empty Vecs without forcing the heap allocation. A process that
+            // holds monitors/links materialised the box on first use; we walk
+            // the live sets here.
             //
             // OTP: `erts_continue_exit_process` (erl_process.c:14559) walks
             // the exiting process's monitor tree and calls
@@ -5123,14 +5115,35 @@ impl ProcessTable {
             // dying process WAS the watcher) it issues a demonitor to the
             // target so both halves come down atomically. We mirror that
             // local half here.
-            let monitors_out: Vec<(ErlRef, ErlPid)> = proc
-                .monitors_out
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
+            // links: ascending-by-pid (BTreeSet) iteration order, matching
+            // C BEAM's `erts_link_tree` (AA-tree).
+            let links: Vec<ErlPid> = proc
+                .rare_opt()
+                .map_or(Vec::new(), |r| r.links.iter().cloned().collect());
+            // monitors_in is keyed by ref (value = observer PID).
+            let monitors_in: Vec<(ErlRef, ErlPid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+                r.monitors_in
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+            // The name-target override map (ADR 0015 C10 / C5 GAP 2): a ref
+            // here delivers `{Name, node()}` as the DOWN object instead of the
+            // pid. Empty for every pid-target monitor.
+            let name_monitors_in: HashMap<ErlRef, AtomIndex> = proc
+                .rare_opt()
+                .map_or(HashMap::new(), |r| r.name_monitors_in.clone());
+            // monitors_out is keyed by ref (value = target PID). Captured so
+            // we can remove the symmetric `monitors_in` entry from each target
+            // before the dying watcher's record is dropped.
+            let monitors_out: Vec<(ErlRef, ErlPid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+                r.monitors_out
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
             // Suspend monitors, target half: the pids currently suspending the
-            // dying process. Captured so we can scrub each suspender's origin
-            // `suspending` set after the dying process's record is gone.
+            // dying process.
             let suspended_by: Vec<ErlPid> = proc
                 .rare_opt()
                 .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
@@ -5158,7 +5171,9 @@ impl ProcessTable {
         // own task -- see backlog "Implement dist monitor signal path").
         for (ref_id, target_pid) in &monitors_out {
             if let Some(target_proc) = self.processes.get_mut(target_pid) {
-                target_proc.monitors_in.remove(ref_id);
+                target_proc
+                    .rare_opt_mut()
+                    .map(|r| r.monitors_in.remove(ref_id));
             }
             // Drop any custom DOWN tag for a monitor the exiting observer held
             // (it can never fire now -- the observer is gone).
@@ -5504,24 +5519,34 @@ impl ProcessTable {
                     // Gate on the monitor still being live (the observer may have
                     // demonitored), mirroring the interp B1 `still_subscribed`
                     // check the pid path applies at LoopRec.
-                    if observer_proc.monitors_out.contains_key(monitor_ref) {
+                    if observer_proc
+                        .rare_opt()
+                        .is_some_and(|r| r.monitors_out.contains_key(monitor_ref))
+                    {
                         // EEP-76: a `[priority]` name-target monitor inserts its
                         // DOWN ahead of ordinary mailbox traffic. The name-target
                         // DOWN is delivered directly (not via `Signal::Down`), so
                         // the priority routing lives here rather than at the interp
                         // conversion the pid-target path takes.
-                        if observer_proc.priority_monitors_out.remove(monitor_ref) {
+                        if observer_proc
+                            .rare_mut()
+                            .priority_monitors_out
+                            .remove(monitor_ref)
+                        {
                             observer_proc.push_priority_msg_token(down, MsgToken::Undefined);
                         } else {
                             observer_proc.push_with_token(down, None);
                         }
-                        observer_proc.monitors_out.remove(monitor_ref);
+                        observer_proc.rare_mut().monitors_out.remove(monitor_ref);
                         // A `{alias, demonitor}` / `{alias, reply_demonitor}`
                         // name-target monitor deactivates its alias on DOWN, exactly
                         // like the pid-target interp-drain path
                         // (`erl_proc_sig_queue.c:6476-6483`). Deferred to after the
                         // process borrow ends (the alias table is a sibling field).
-                        deactivate_alias = observer_proc.alias_monitors_out.remove(monitor_ref);
+                        deactivate_alias = observer_proc
+                            .rare_mut()
+                            .alias_monitors_out
+                            .remove(monitor_ref);
                         if observer_proc.wake_eligible() {
                             observer_proc.status = ProcessStatus::Runnable;
                             self.pending_wakeups.push(observer_pid.clone());
@@ -5657,15 +5682,19 @@ impl ProcessTable {
                 None => return,
             };
             proc.status = ProcessStatus::Exiting(ExitStatusReason { is_normal: true });
-            let monitors_out: Vec<(ErlRef, ErlPid)> = proc
-                .monitors_out
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            // Collect monitors_in (but we will NOT push DOWN signals for them).
-            // We still need to remove this process's monitors_out from each
-            // target's monitors_in to avoid stale back-references.
-            let monitors_in: Vec<ErlRef> = proc.monitors_in.keys().cloned().collect();
+            // The monitor/link cluster lives behind the lazy rare box. A
+            // process with no monitors (common) has `rare_opt() == None` and
+            // we collect empties without forcing the allocation.
+            let monitors_out: Vec<(ErlRef, ErlPid)> = proc.rare_opt().map_or(Vec::new(), |r| {
+                r.monitors_out
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect()
+            });
+            // Collect monitors_in keys (we will NOT push DOWN signals).
+            let monitors_in: Vec<ErlRef> = proc
+                .rare_opt()
+                .map_or(Vec::new(), |r| r.monitors_in.keys().cloned().collect());
             let suspended_by: Vec<ErlPid> = proc
                 .rare_opt()
                 .map_or(Vec::new(), |r| r.suspenders.keys().cloned().collect());
@@ -5677,7 +5706,9 @@ impl ProcessTable {
         // so a later exit on the target does not iterate a stale watcher pid.
         for (ref_id, target_pid) in &monitors_out {
             if let Some(target_proc) = self.processes.get_mut(target_pid) {
-                target_proc.monitors_in.remove(ref_id);
+                target_proc
+                    .rare_opt_mut()
+                    .map(|r| r.monitors_in.remove(ref_id));
             }
             self.monitor_tags.remove(ref_id);
         }
@@ -6586,7 +6617,7 @@ mod tests {
         let mut t = table();
         let pid = t.spawn(SpawnOpts::default());
         let proc = t.get(&pid).unwrap();
-        assert!(proc.links.is_empty());
+        assert!(proc.rare_opt().is_none_or(|r| r.links.is_empty()));
     }
 
     #[test]
@@ -6764,11 +6795,15 @@ mod tests {
         let child_proc = t.get(&child).unwrap();
 
         assert!(
-            parent_proc.links.contains(&child),
+            parent_proc
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&child)),
             "parent must link to child"
         );
         assert!(
-            child_proc.links.contains(&parent),
+            child_proc
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&parent)),
             "child must link to parent"
         );
     }
@@ -6795,11 +6830,17 @@ mod tests {
 
         // The link must already be bidirectional, before the child ran.
         assert!(
-            t.get(&child).unwrap().links.contains(&parent),
+            t.get(&child)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&parent)),
             "child->parent link must exist at spawn time"
         );
         assert!(
-            t.get(&parent).unwrap().links.contains(&child),
+            t.get(&parent)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&child)),
             "parent->child link must exist at spawn time"
         );
 
@@ -7572,8 +7613,18 @@ mod tests {
         let a = t.spawn(SpawnOpts::default());
         let b = t.spawn(SpawnOpts::default());
         t.link(&a, &b);
-        assert!(t.get(&a).unwrap().links.contains(&b));
-        assert!(t.get(&b).unwrap().links.contains(&a));
+        assert!(
+            t.get(&a)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&b))
+        );
+        assert!(
+            t.get(&b)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&a))
+        );
     }
 
     #[test]
@@ -7583,8 +7634,18 @@ mod tests {
         let b = t.spawn(SpawnOpts::default());
         t.link(&a, &b);
         t.unlink(&a, &b);
-        assert!(t.get(&a).unwrap().links.is_empty());
-        assert!(t.get(&b).unwrap().links.is_empty());
+        assert!(
+            t.get(&a)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty())
+        );
+        assert!(
+            t.get(&b)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty())
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -7602,11 +7663,16 @@ mod tests {
         assert!(
             t.get(&observer)
                 .unwrap()
-                .monitors_out
-                .contains_key(mref.inner())
+                .rare_opt()
+                .is_some_and(|r| r.monitors_out.contains_key(mref.inner()))
         );
         // monitors_in is keyed by ref; verify the ref is recorded.
-        assert!(t.get(&target).unwrap().monitors_in.contains_key(&r));
+        assert!(
+            t.get(&target)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|rs| rs.monitors_in.contains_key(&r))
+        );
     }
 
     #[test]
@@ -7618,12 +7684,13 @@ mod tests {
 
         let proc = t.get(&pid).unwrap();
         assert_eq!(
-            proc.monitors_out.get(mref.inner()),
+            proc.rare_opt()
+                .and_then(|rs| rs.monitors_out.get(mref.inner())),
             Some(&pid),
             "self-monitor must record the outgoing half"
         );
         assert_eq!(
-            proc.monitors_in.get(&r),
+            proc.rare_opt().and_then(|rs| rs.monitors_in.get(&r)),
             Some(&pid),
             "self-monitor must record the incoming half"
         );
@@ -7642,12 +7709,13 @@ mod tests {
 
         let proc = t.get(&pid).unwrap();
         assert_eq!(
-            proc.monitors_out.get(mref.inner()),
+            proc.rare_opt()
+                .and_then(|rs| rs.monitors_out.get(mref.inner())),
             Some(&pid),
             "monitor lookup must normalize the observer pid"
         );
         assert_eq!(
-            proc.monitors_in.get(&r),
+            proc.rare_opt().and_then(|rs| rs.monitors_in.get(&r)),
             Some(&pid),
             "monitor lookup must normalize the target pid"
         );
@@ -7676,14 +7744,30 @@ mod tests {
         // Observer's out-table must hold both refs (not clobbered).
         {
             let obs = t.get(&observer).unwrap();
-            assert!(obs.monitors_out.contains_key(&r1), "ref 1 must survive");
-            assert!(obs.monitors_out.contains_key(&r2), "ref 2 must survive");
-            assert_eq!(obs.monitors_out.len(), 2, "two monitors_out entries");
+            assert!(
+                obs.rare_opt()
+                    .is_some_and(|r| r.monitors_out.contains_key(&r1)),
+                "ref 1 must survive"
+            );
+            assert!(
+                obs.rare_opt()
+                    .is_some_and(|r| r.monitors_out.contains_key(&r2)),
+                "ref 2 must survive"
+            );
+            assert_eq!(
+                obs.rare_opt().map_or(0, |r| r.monitors_out.len()),
+                2,
+                "two monitors_out entries"
+            );
         }
         // Target's in-table must hold both refs.
         {
             let tgt = t.get(&target).unwrap();
-            assert_eq!(tgt.monitors_in.len(), 2, "two monitors_in entries");
+            assert_eq!(
+                tgt.rare_opt().map_or(0, |r| r.monitors_in.len()),
+                2,
+                "two monitors_in entries"
+            );
         }
 
         t.exit_process(&target, ExitReason::Normal);
@@ -7715,9 +7799,19 @@ mod tests {
         let mref = t.monitor(&observer, &target, r.clone()).unwrap();
         t.demonitor(&observer, &target, &mref, false);
 
-        assert!(t.get(&observer).unwrap().monitors_out.is_empty());
+        assert!(
+            t.get(&observer)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.monitors_out.is_empty())
+        );
         // monitors_in is keyed by ref; verify the ref was removed.
-        assert!(!t.get(&target).unwrap().monitors_in.contains_key(&r));
+        assert!(
+            !t.get(&target)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|rs| rs.monitors_in.contains_key(&r))
+        );
     }
 
     #[test]
@@ -7756,7 +7850,10 @@ mod tests {
             "demonitor on a live observer must succeed even when target is dead"
         );
         assert!(
-            t.get(&observer).unwrap().monitors_out.is_empty(),
+            t.get(&observer)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.monitors_out.is_empty()),
             "monitors_out must be cleared on the dead-target path"
         );
         assert_eq!(
@@ -7811,7 +7908,7 @@ mod tests {
         {
             let obs = t.get_mut(&observer).unwrap();
             obs.push_with_token(down, None);
-            obs.monitors_out.remove(&r);
+            obs.rare_mut().monitors_out.remove(&r);
         }
         assert_eq!(
             t.get(&observer).unwrap().inbox.message_len(),
@@ -7819,7 +7916,10 @@ mod tests {
             "precondition: the fired monitor's DOWN sits in the observer's mailbox"
         );
         assert!(
-            t.get(&observer).unwrap().monitors_out.is_empty(),
+            t.get(&observer)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.monitors_out.is_empty()),
             "precondition: the fired monitor is already deactivated (one-shot)"
         );
 
@@ -8130,7 +8230,11 @@ mod tests {
         t.monitor(&observer, &target, r.clone());
 
         // Pre-condition: target's monitors_in has the ref + watcher tuple.
-        let in_before = t.get(&target).unwrap().monitors_in.clone();
+        let in_before: HashMap<ErlRef, ErlPid> = t
+            .get(&target)
+            .unwrap()
+            .rare_opt()
+            .map_or(HashMap::new(), |r| r.monitors_in.clone());
         assert_eq!(in_before.len(), 1, "monitor must register on target");
         assert_eq!(in_before.get(&r), Some(&observer));
 
@@ -8138,11 +8242,14 @@ mod tests {
         t.exit_process(&observer, ExitReason::Abnormal(Term::from(1i64)));
 
         // Post-condition: target's monitors_in has the entry cleared.
-        let in_after = &t.get(&target).unwrap().monitors_in;
+        let in_after_len = t
+            .get(&target)
+            .unwrap()
+            .rare_opt()
+            .map_or(0, |r| r.monitors_in.len());
         assert!(
-            in_after.is_empty(),
-            "target's monitors_in must be cleared after observer exits; \
-             got {in_after:?}"
+            in_after_len == 0,
+            "target's monitors_in must be cleared after observer exits"
         );
     }
 
@@ -8547,6 +8654,7 @@ mod tests {
         let remote_linker = ErlPid::new(peer_node, 17, 0, 1);
         t.get_mut(&dying)
             .expect("dying process is alive")
+            .rare_mut()
             .links
             .insert(remote_linker);
 
@@ -8887,7 +8995,7 @@ mod tests {
 
         let proc = t.get(&child).expect("child must be in the table");
         assert!(
-            proc.links.contains(&remote),
+            proc.rare_opt().is_some_and(|r| r.links.contains(&remote)),
             "child's link set must contain the remote parent pid"
         );
         assert!(
@@ -8940,11 +9048,17 @@ mod tests {
             "no-monitor request must report monitor_setup = false"
         );
         assert!(
-            t.get(&child).expect("child present").links.is_empty(),
+            t.get(&child)
+                .expect("child present")
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty()),
             "no-link spawn must leave the child's link set empty"
         );
         assert!(
-            t.get(&child).expect("child present").monitors_in.is_empty(),
+            t.get(&child)
+                .expect("child present")
+                .rare_opt()
+                .is_none_or(|r| r.monitors_in.is_empty()),
             "no-monitor spawn must leave the child's monitors_in empty"
         );
     }
@@ -8999,13 +9113,13 @@ mod tests {
         // spawn ref; the child's exit walk over monitors_in emits the DOWN.
         let proc = t.get(&child).expect("child must be in the table");
         assert_eq!(
-            proc.monitors_in.get(&spawn_ref),
+            proc.rare_opt().and_then(|r| r.monitors_in.get(&spawn_ref)),
             Some(&remote),
             "child's monitors_in must map the spawn ref to the remote watcher"
         );
         // monitor-only must NOT record a link.
         assert!(
-            proc.links.is_empty(),
+            proc.rare_opt().is_none_or(|r| r.links.is_empty()),
             "monitor-only spawn must leave the child's link set empty"
         );
     }
@@ -9046,11 +9160,11 @@ mod tests {
 
         let proc = t.get(&child).expect("child must be in the table");
         assert!(
-            proc.links.contains(&remote),
+            proc.rare_opt().is_some_and(|r| r.links.contains(&remote)),
             "[link, monitor] must record the remote parent in links"
         );
         assert_eq!(
-            proc.monitors_in.get(&spawn_ref),
+            proc.rare_opt().and_then(|r| r.monitors_in.get(&spawn_ref)),
             Some(&remote),
             "[link, monitor] must record the remote watcher in monitors_in"
         );
@@ -9130,8 +9244,8 @@ mod tests {
         assert!(
             t.get(&child)
                 .expect("child present")
-                .links
-                .contains(&remote),
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&remote)),
             "child must hold the remote-parent link before exit"
         );
 

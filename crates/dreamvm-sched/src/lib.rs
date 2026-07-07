@@ -4433,6 +4433,7 @@ mod tests {
             .process_table_mut()
             .get_mut(&target)
             .unwrap()
+            .rare_mut()
             .monitors_in
             .insert(ref_.clone(), watcher);
 
@@ -4446,8 +4447,8 @@ mod tests {
                 .process_table()
                 .get(&target)
                 .unwrap()
-                .monitors_in
-                .contains_key(&ref_),
+                .rare_opt()
+                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
             "DemonitorPName must remove the name-resolved monitors_in entry"
         );
     }
@@ -4488,6 +4489,7 @@ mod tests {
             .process_table_mut()
             .get_mut(&watched)
             .unwrap()
+            .rare_mut()
             .monitors_in
             .insert(ref_.clone(), watcher.clone());
 
@@ -4501,8 +4503,8 @@ mod tests {
                 .process_table()
                 .get(&watched)
                 .unwrap()
-                .monitors_in
-                .contains_key(&ref_),
+                .rare_opt()
+                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
             "DemonitorP must remove the monitors_in entry"
         );
     }

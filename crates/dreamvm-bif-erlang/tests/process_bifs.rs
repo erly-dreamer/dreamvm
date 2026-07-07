@@ -1359,12 +1359,16 @@ fn spawn_monitor_3_returns_pid_ref_tuple_and_records_monitor() {
     // wired at spawn, not lazily.
     let caller_proc = pt.get(caller.inner()).expect("caller in table");
     assert!(
-        caller_proc.monitors_out.contains_key(&mref),
+        caller_proc
+            .rare_opt()
+            .is_some_and(|r| r.monitors_out.contains_key(&mref)),
         "caller must hold the returned ref in monitors_out (atomic monitor)"
     );
     let child_proc = pt.get(&child_pid).expect("child in table");
     assert!(
-        child_proc.monitors_in.contains_key(&mref),
+        child_proc
+            .rare_opt()
+            .is_some_and(|r| r.monitors_in.contains_key(&mref)),
         "child must hold the symmetric monitors_in entry"
     );
 }

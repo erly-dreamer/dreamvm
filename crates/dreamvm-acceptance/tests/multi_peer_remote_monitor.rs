@@ -544,6 +544,7 @@ async fn demonitor_flush_scrubs_already_delivered_remote_down() {
     n1.proc_table
         .get_mut(&watcher)
         .expect("watcher process exists")
+        .rare_mut()
         .monitors_out
         .insert(ref_.clone(), target.clone());
 
@@ -604,8 +605,8 @@ async fn demonitor_flush_scrubs_already_delivered_remote_down() {
         n1.proc_table
             .get(&watcher)
             .expect("watcher process exists")
-            .monitors_out
-            .is_empty(),
+            .rare_opt()
+            .is_none_or(|r| r.monitors_out.is_empty()),
         "monitors_out must be cleared by the dead-target demonitor arm"
     );
     // And a fresh drain confirms no DOWN survives anywhere on the watcher.
@@ -861,13 +862,13 @@ async fn bif_monitor_2_round_trip_delivers_remote_down() {
             .get(&watcher)
             .expect("watcher process must exist");
         assert_eq!(
-            watcher_proc.monitors_out.len(),
+            watcher_proc.rare_opt().map_or(0, |r| r.monitors_out.len()),
             1,
             "bif_monitor_2 must record the ref in the watcher's monitors_out"
         );
         let recorded_target = watcher_proc
-            .monitors_out
-            .get(&monitor_ref)
+            .rare_opt()
+            .and_then(|r| r.monitors_out.get(&monitor_ref))
             .expect("monitors_out must contain the BIF-issued ref");
         assert_eq!(
             *recorded_target, target,
@@ -1177,6 +1178,7 @@ async fn pending_dist_monitor_reconnect_race_no_phantom() {
     n1.proc_table
         .get_mut(&watcher)
         .expect("watcher must exist")
+        .rare_mut()
         .monitors_out
         .insert(ref_.clone(), target.clone());
 

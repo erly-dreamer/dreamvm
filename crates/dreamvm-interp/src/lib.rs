@@ -17334,7 +17334,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let is_alias = ctx
                                 .table
                                 .get(&pid)
-                                .map(|p| p.alias_monitors_out.contains(&alias))
+                                .map(|p| {
+                                    p.rare_opt()
+                                        .is_some_and(|r| r.alias_monitors_out.contains(&alias))
+                                })
                                 .unwrap_or(false);
                             if is_alias {
                                 let mfa = match self.cur_module.function_at_ip(self.process.ip) {
@@ -20490,10 +20493,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 let pid = self.process.pid.inner().clone();
                 if let Some(proc) = ctx.table.get(&pid)
-                    && !proc.alias_monitors_out.is_empty()
+                    && proc
+                        .rare_opt()
+                        .is_some_and(|r| !r.alias_monitors_out.is_empty())
                 {
                     let sp = proc.inbox.save_ptr();
-                    let held = proc.alias_monitors_out.contains(&peeked_ref);
+                    let held = proc
+                        .rare_opt()
+                        .is_some_and(|r| r.alias_monitors_out.contains(&peeked_ref));
                     dreamvm_resources::alias_trace::record_exit_event(
                         "rcv-scan",
                         &peeked_ref,
@@ -20511,13 +20518,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 let pid = self.process.pid.inner().clone();
                 if let Some(proc) = ctx.table.get(&pid)
-                    && !proc.alias_monitors_out.is_empty()
+                    && proc
+                        .rare_opt()
+                        .is_some_and(|r| !r.alias_monitors_out.is_empty())
                 {
                     let sp = proc.inbox.save_ptr();
                     let shape = alias_trace_term_shape(&msg);
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
-                    let held: Vec<erly_symbols::Ref> =
-                        proc.alias_monitors_out.iter().cloned().collect();
+                    let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+                        r.alias_monitors_out.iter().cloned().collect()
+                    });
                     for r in &held {
                         dreamvm_resources::alias_trace::record_exit_event(
                             "rcv-loop",
@@ -20603,7 +20613,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if dreamvm_resources::alias_trace::enabled()
                 && let Some(down_ref) = extract_down_ref(&self.process.x_regs[0])
                 && let Some(proc) = ctx.table.get(&caller_erl_pid)
-                && proc.alias_monitors_out.contains(&down_ref)
+                && proc
+                    .rare_opt()
+                    .is_some_and(|r| r.alias_monitors_out.contains(&down_ref))
             {
                 dreamvm_resources::alias_trace::record_exit_event(
                     "down-msg",
@@ -20620,7 +20632,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // reconstructable.
             if dreamvm_resources::alias_trace::enabled()
                 && let Some(proc) = ctx.table.get(&caller_erl_pid)
-                && !proc.alias_monitors_out.is_empty()
+                && proc
+                    .rare_opt()
+                    .is_some_and(|r| !r.alias_monitors_out.is_empty())
             {
                 let sp = proc.inbox.save_ptr();
                 let shape = match extract_alias_reply_ref(&self.process.x_regs[0]) {
@@ -20633,8 +20647,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ),
                     },
                 };
-                let held: Vec<erly_symbols::Ref> =
-                    proc.alias_monitors_out.iter().cloned().collect();
+                let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+                    r.alias_monitors_out.iter().cloned().collect()
+                });
                 let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
                 for r in &held {
                     dreamvm_resources::alias_trace::record_exit_event(
@@ -20666,8 +20681,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 if matched_shape != remove_shape || matched_is_reply != remove_is_reply {
                     let sp = proc.inbox.save_ptr();
                     let mfa = Self::alias_trace_mfa_at(&self.cur_module, self.process.ip);
-                    let held: Vec<erly_symbols::Ref> =
-                        proc.alias_monitors_out.iter().cloned().collect();
+                    let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+                        r.alias_monitors_out.iter().cloned().collect()
+                    });
                     // Decisive datum: the ref of the DOWN/alias message being
                     // removed. If it EQUALS a held Mref, a do_call DOWN clause
                     // legitimately matched (but should have exited, not re-parked);
@@ -20828,9 +20844,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let pid = self.process.pid.inner().clone();
         if let Some(proc) = ctx.table.get(&pid)
-            && !proc.alias_monitors_out.is_empty()
+            && proc
+                .rare_opt()
+                .is_some_and(|r| !r.alias_monitors_out.is_empty())
         {
-            let held: Vec<erly_symbols::Ref> = proc.alias_monitors_out.iter().cloned().collect();
+            let held: Vec<erly_symbols::Ref> = proc.rare_opt().map_or(Vec::new(), |r| {
+                r.alias_monitors_out.iter().cloned().collect()
+            });
             let mfa = Self::alias_trace_mfa_at(&self.cur_module, ip);
             for r in &held {
                 dreamvm_resources::alias_trace::record_exit_event(
@@ -23652,8 +23672,8 @@ fn drain_signals(
                     let unlinking = proc
                         .rare_opt()
                         .is_some_and(|r| r.links_unlinking.contains_key(from.inner()));
-                    let had_link = proc.links.remove(from.inner());
-                    link_prio = proc.priority_links.remove(from.inner());
+                    let had_link = proc.rare_mut().links.remove(from.inner());
+                    link_prio = proc.rare_mut().priority_links.remove(from.inner());
                     if !had_link || unlinking {
                         // Stale or severed link: the signal has no effect. The
                         // peer is now dead, so no UnlinkAck will ever arrive;
@@ -23750,7 +23770,10 @@ fn drain_signals(
                 let still_subscribed = ctx
                     .table
                     .get(caller_erl_pid)
-                    .map(|proc| proc.monitors_out.contains_key(&ref_id))
+                    .map(|proc| {
+                        proc.rare_opt()
+                            .is_some_and(|r| r.monitors_out.contains_key(&ref_id))
+                    })
                     .unwrap_or(false);
                 if !still_subscribed {
                     // Discard: matches OTP's behaviour after a demonitor
@@ -23794,7 +23817,10 @@ fn drain_signals(
                     let name_object = ctx
                         .table
                         .get(caller_erl_pid)
-                        .and_then(|proc| proc.name_monitors_out.get(&ref_id).cloned())
+                        .and_then(|proc| {
+                            proc.rare_opt()
+                                .and_then(|r| r.name_monitors_out.get(&ref_id).cloned())
+                        })
                         .map(|(name_idx, node_idx)| {
                             Term::tuple(vec![
                                 Term::atom_indexed(name_idx),
@@ -23842,14 +23868,15 @@ fn drain_signals(
                     // has died.
                     let mut deactivate_alias = false;
                     if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
+                        let r = proc.rare_mut();
                         // Down is a one-shot; clear monitors_out (+ the name-target
                         // override) so a later demonitor on the same ref correctly
                         // returns "already cancelled" rather than walking a stale
                         // entry.
-                        proc.monitors_out.remove(&ref_id);
-                        proc.name_monitors_out.remove(&ref_id);
-                        prio = proc.priority_monitors_out.remove(&ref_id);
-                        deactivate_alias = proc.alias_monitors_out.remove(&ref_id);
+                        r.monitors_out.remove(&ref_id);
+                        r.name_monitors_out.remove(&ref_id);
+                        prio = r.priority_monitors_out.remove(&ref_id);
+                        deactivate_alias = r.alias_monitors_out.remove(&ref_id);
                     }
                     if deactivate_alias {
                         ctx.table.remove_alias(&ref_id);
@@ -23919,7 +23946,7 @@ fn drain_signals(
             Signal::Monitor { ref_id, by } => {
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     let observer_erl_pid = by.inner().clone();
-                    proc.monitors_in.insert(ref_id, observer_erl_pid);
+                    proc.rare_mut().monitors_in.insert(ref_id, observer_erl_pid);
                 }
                 DrainOutcome::Discard
             }
@@ -23932,14 +23959,14 @@ fn drain_signals(
                 // same-scheduler direct `monitors_in.remove` (the drain-side of
                 // the old `CrossSchedSignal::Demonitor` arm).
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
-                    proc.monitors_in.remove(&ref_id);
+                    proc.rare_mut().monitors_in.remove(&ref_id);
                 }
                 DrainOutcome::Discard
             }
             Signal::Link { from } => {
                 if let Some(proc) = ctx.table.get_mut(caller_erl_pid) {
                     let from_erl_pid = from.inner().clone();
-                    proc.links.insert(from_erl_pid);
+                    proc.rare_mut().links.insert(from_erl_pid);
                 }
                 DrainOutcome::Discard
             }
@@ -23967,9 +23994,9 @@ fn drain_signals(
                         .rare_opt()
                         .is_some_and(|r| r.links_unlinking.contains_key(&from_erl_pid));
                     if !initiator_unlinking_back {
-                        proc.links.remove(&from_erl_pid);
+                        proc.rare_mut().links.remove(&from_erl_pid);
                         // Clear any EEP-76 priority-link mark with the link.
-                        proc.priority_links.remove(&from_erl_pid);
+                        proc.rare_mut().priority_links.remove(&from_erl_pid);
                     }
                 }
                 // Send the ack back to `from` (the original unlink initiator).
@@ -24036,12 +24063,12 @@ fn drain_signals(
                         .rare_opt()
                         .and_then(|r| r.links_unlinking.get(&from_erl_pid).copied());
                     if pending_id == Some(id) {
-                        proc.links.remove(&from_erl_pid);
+                        proc.rare_mut().links.remove(&from_erl_pid);
                         if let Some(r) = proc.rare_opt_mut() {
                             r.links_unlinking.remove(&from_erl_pid);
                         }
                         // Clear any EEP-76 priority-link mark with the link.
-                        proc.priority_links.remove(&from_erl_pid);
+                        proc.rare_mut().priority_links.remove(&from_erl_pid);
                     }
                     // Else: stale ack (id mismatch or no pending entry); discard.
                 }
@@ -27167,16 +27194,16 @@ mod tests {
             process_table
                 .get(&caller_erl)
                 .unwrap()
-                .links
-                .contains(&target_erl),
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&target_erl)),
             "env.link must route to ProcessTable::link (caller now linked to target)"
         );
         assert!(
             process_table
                 .get(&caller_erl)
                 .unwrap()
-                .monitors_out
-                .contains_key(&mref),
+                .rare_opt()
+                .is_some_and(|r| r.monitors_out.contains_key(&mref)),
             "env.monitor must route to ProcessTable::monitor (monitors_out records the ref)"
         );
     }
@@ -34418,7 +34445,8 @@ mod tests {
         // Down signal survives the gate; in production this record is
         // populated by `monitor/2` at the BIF surface.
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.monitors_out
+            proc.rare_mut()
+                .monitors_out
                 .insert(mon_ref.clone(), sender_pid.inner().clone());
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
@@ -34507,9 +34535,10 @@ mod tests {
             // The BIF records both halves for a remote name monitor: the
             // monitors_out entry (so the Down survives the demonitor gate) and
             // the name_monitors_out override (so the object is `{Name, Node}`).
-            proc.monitors_out
+            let r = proc.rare_mut();
+            r.monitors_out
                 .insert(mon_ref.clone(), resolved_pid.inner().clone());
-            proc.name_monitors_out
+            r.name_monitors_out
                 .insert(mon_ref.clone(), (name_idx.clone(), node_idx.clone()));
             proc.push_signal(Signal::Down {
                 ref_id: mon_ref.clone(),
@@ -34568,11 +34597,15 @@ mod tests {
         // demonitor on the ref is a no-op.
         let proc = process_table.get(&caller_erl_pid).unwrap();
         assert!(
-            !proc.name_monitors_out.contains_key(&mon_ref),
+            !proc
+                .rare_opt()
+                .is_some_and(|r| r.name_monitors_out.contains_key(&mon_ref)),
             "name_monitors_out must be cleared after the DOWN fires"
         );
         assert!(
-            !proc.monitors_out.contains_key(&mon_ref),
+            !proc
+                .rare_opt()
+                .is_some_and(|r| r.monitors_out.contains_key(&mon_ref)),
             "monitors_out must be cleared after the DOWN fires"
         );
     }
@@ -34741,9 +34774,11 @@ mod tests {
             // A prior ORDINARY message already in the mailbox.
             proc.push_with_token(Term::from(1i64), None);
             // Priority monitor: origin record + priority mark, then the DOWN.
-            proc.monitors_out
-                .insert(mref.clone(), target.inner().clone());
-            proc.priority_monitors_out.insert(mref.clone());
+            {
+                let r = proc.rare_mut();
+                r.monitors_out.insert(mref.clone(), target.inner().clone());
+                r.priority_monitors_out.insert(mref.clone());
+            }
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
                 pid: target.clone(),
@@ -34787,7 +34822,8 @@ mod tests {
 
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             proc.push_with_token(Term::from(1i64), None);
-            proc.monitors_out
+            proc.rare_mut()
+                .monitors_out
                 .insert(mref.clone(), target.inner().clone());
             // No priority mark.
             proc.push_signal(Signal::Down {
@@ -34841,9 +34877,11 @@ mod tests {
         // the deactivate-on-DOWN mark.
         process_table.insert_alias(mref.clone(), caller_erl_pid.clone());
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.monitors_out
-                .insert(mref.clone(), target.inner().clone());
-            proc.alias_monitors_out.insert(mref.clone());
+            {
+                let r = proc.rare_mut();
+                r.monitors_out.insert(mref.clone(), target.inner().clone());
+                r.alias_monitors_out.insert(mref.clone());
+            }
             proc.push_signal(Signal::Down {
                 ref_id: mref.clone(),
                 pid: target.clone(),
@@ -34872,8 +34910,8 @@ mod tests {
             !process_table
                 .get(&caller_erl_pid)
                 .unwrap()
-                .alias_monitors_out
-                .contains(&mref),
+                .rare_opt()
+                .is_some_and(|r| r.alias_monitors_out.contains(&mref)),
             "the deactivate-on-DOWN mark must clear with the one-shot DOWN"
         );
     }
@@ -34903,7 +34941,8 @@ mod tests {
         // deactivate-on-DOWN mark.
         process_table.insert_alias(mref.clone(), caller_erl_pid.clone());
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.monitors_out
+            proc.rare_mut()
+                .monitors_out
                 .insert(mref.clone(), target.inner().clone());
             // Deliberately NOT inserted into alias_monitors_out.
             proc.push_signal(Signal::Down {
@@ -34988,9 +35027,11 @@ mod tests {
         process_table.insert_alias(mref.clone(), owner.clone());
         let reply = Term::from(7777i64);
         if let Some(proc) = process_table.get_mut(&owner) {
-            proc.monitors_out
-                .insert(mref.clone(), server.inner().clone());
-            proc.alias_monitors_out.insert(mref.clone());
+            {
+                let r = proc.rare_mut();
+                r.monitors_out.insert(mref.clone(), server.inner().clone());
+                r.alias_monitors_out.insert(mref.clone());
+            }
             // ARRIVAL ORDER = the migration reorder: the DOWN lands AHEAD of the
             // reply in the one shared arrival-ordered queue.
             proc.push_signal(Signal::Down {
@@ -35054,9 +35095,11 @@ mod tests {
         process_table.insert_alias(mref.clone(), owner.clone());
         let reply = Term::from(7777i64);
         if let Some(proc) = process_table.get_mut(&owner) {
-            proc.monitors_out
-                .insert(mref.clone(), server.inner().clone());
-            proc.alias_monitors_out.insert(mref.clone());
+            {
+                let r = proc.rare_mut();
+                r.monitors_out.insert(mref.clone(), server.inner().clone());
+                r.alias_monitors_out.insert(mref.clone());
+            }
             // NORMAL order: the reply arrives BEFORE the DOWN.
             proc.push_signal(Signal::AliasMsg {
                 alias: mref.clone(),
@@ -35106,8 +35149,11 @@ mod tests {
             SignalDispatch::process_flag_trap_exit(proc, true);
             proc.push_with_token(Term::from(1i64), None);
             // Priority link: active link + priority mark, then the link-EXIT.
-            proc.links.insert(peer.inner().clone());
-            proc.priority_links.insert(peer.inner().clone());
+            {
+                let r = proc.rare_mut();
+                r.links.insert(peer.inner().clone());
+                r.priority_links.insert(peer.inner().clone());
+            }
             proc.push_signal(Signal::Exit {
                 from: peer.clone(),
                 reason: ExitReason::Abnormal(Term::from(99i64)),
@@ -35137,7 +35183,9 @@ mod tests {
         );
         // The priority mark is one-shot with the torn-down link.
         assert!(
-            !proc.priority_links.contains(peer.inner()),
+            !proc
+                .rare_opt()
+                .is_some_and(|r| r.priority_links.contains(peer.inner())),
             "priority-link mark must clear with the delivered link-EXIT"
         );
     }
@@ -35256,7 +35304,7 @@ mod tests {
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             SignalDispatch::process_flag_trap_exit(proc, true);
             proc.push_with_token(Term::from(1i64), None);
-            proc.links.insert(peer.inner().clone());
+            proc.rare_mut().links.insert(peer.inner().clone());
             // No priority mark.
             proc.push_signal(Signal::Exit {
                 from: peer.clone(),
@@ -35342,7 +35390,7 @@ mod tests {
 
             if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
                 SignalDispatch::process_flag_trap_exit(proc, true);
-                proc.links.insert(sender.inner().clone());
+                proc.rare_mut().links.insert(sender.inner().clone());
                 proc.push_signal(Signal::Exit {
                     from: sender.clone(),
                     reason: ExitReason::Abnormal(Term::from(7i64)),
@@ -35371,8 +35419,8 @@ mod tests {
             ctx.table
                 .get(&caller_erl_pid)
                 .expect("process alive")
-                .links
-                .contains(sender.inner())
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(sender.inner()))
         };
 
         assert!(
@@ -35419,7 +35467,9 @@ mod tests {
         // not linked. Queue a link-propagated abnormal exit from it.
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
             assert!(
-                !proc.links.contains(sender.inner()),
+                !proc
+                    .rare_opt()
+                    .is_some_and(|r| r.links.contains(sender.inner())),
                 "precondition: sender must not be in the receiver's link set"
             );
             proc.push_signal(Signal::Exit {
@@ -35509,7 +35559,7 @@ mod tests {
         // the async ack is in flight. Queue a link-propagated KILL from sender
         // (its death walking back over the link).
         if let Some(proc) = process_table.get_mut(&caller_erl_pid) {
-            proc.links.insert(sender.inner().clone());
+            proc.rare_mut().links.insert(sender.inner().clone());
             proc.rare_mut()
                 .links_unlinking
                 .insert(sender.inner().clone(), 1);
@@ -35558,7 +35608,9 @@ mod tests {
         );
         // The stale link is cleaned up (the peer is dead).
         assert!(
-            !proc.links.contains(sender.inner()),
+            !proc
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(sender.inner())),
             "the dead peer's link must be removed after the dropped kill"
         );
         // The in-flight unlink bookkeeping is cleared (no ack will ever arrive).
@@ -35771,7 +35823,7 @@ mod tests {
                 // the signal if absent). These cells exercise the active-link
                 // path, so install the link before queuing the signal.
                 if *link_exit {
-                    proc.links.insert(sender.inner().clone());
+                    proc.rare_mut().links.insert(sender.inner().clone());
                 }
                 proc.push_signal(Signal::Exit {
                     from: sender.clone(),
@@ -36055,7 +36107,8 @@ mod tests {
             "signal queue must be drained before parking"
         );
         assert!(
-            proc.links.contains(sender.inner()),
+            proc.rare_opt()
+                .is_some_and(|r| r.links.contains(sender.inner())),
             "Link signal must be applied during the drain"
         );
     }
@@ -36101,7 +36154,8 @@ mod tests {
             "the ingested signal must be drained before parking"
         );
         assert!(
-            proc.links.contains(sender.inner()),
+            proc.rare_opt()
+                .is_some_and(|r| r.links.contains(sender.inner())),
             "a producer-staged Link must be ingested and applied during the drain"
         );
     }

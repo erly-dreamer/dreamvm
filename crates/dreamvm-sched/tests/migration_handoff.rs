@@ -144,8 +144,9 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
         assert!(table.send(&p, Term::from(1i64)), "deliver msg 1 to P on V");
         assert!(table.send(&p, Term::from(2i64)), "deliver msg 2 to P on V");
         let proc = table.get_mut(&p).expect("P lives on V");
-        proc.links.insert(linked_partner.clone());
-        proc.monitors_in.insert(mref.clone(), watcher.clone());
+        let r = proc.rare_mut();
+        r.links.insert(linked_partner.clone());
+        r.monitors_in.insert(mref.clone(), watcher.clone());
     }
 
     // Sanity: P is on V, not on T, before migration.
@@ -240,12 +241,13 @@ fn migrate_process_moves_records_mailbox_links_monitors_and_forwards_on_miss() {
 
     // Link followed the record.
     assert!(
-        proc.links.contains(&linked_partner),
+        proc.rare_opt()
+            .is_some_and(|r| r.links.contains(&linked_partner)),
         "the link must follow the process to its new home"
     );
     // Monitor followed the record.
     assert_eq!(
-        proc.monitors_in.get(&mref),
+        proc.rare_opt().and_then(|r| r.monitors_in.get(&mref)),
         Some(&watcher),
         "the inbound monitor must follow the process to its new home"
     );

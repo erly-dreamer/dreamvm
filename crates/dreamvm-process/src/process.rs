@@ -2058,17 +2058,68 @@ impl SpawnIntent {
 /// Identity (`pid`), the heap, the inbox, `flags`, `status`, `reductions`,
 /// the trap/apply-fun/pdict/introspect slots drained every scheduler slot, and
 /// the receive-after timer state -- all touched on the per-slot hot path and
-/// kept inline. The monitor/link machinery is also still inline (it is walked
-/// on the per-exit path); a future pass may hoist that cluster too.
+/// kept inline. The monitor/link machinery lives here too (see the
+/// `links` / `monitors_*` fields below): most processes have empty
+/// monitor/link sets, so the box is `None` and the per-exit walk degrades to a
+/// cheap `rare_opt` None-check; a process that actually holds monitors/links
+/// materialises the box and the exit walk processes them.
 ///
 /// ## Layout guard
 ///
-/// `process_hot_fields_stay_compact` (in `tests`) pins the post-hoist
+/// `process_hot_record_stays_compact` (in `tests`) pins the post-hoist
 /// `size_of::<Process>()` so a future field addition lands in the right
 /// cluster rather than silently re-inflating the hot record. See the
 /// "Process struct bloat" bullet in `docs/perf/investigate-later.md`.
 #[derive(Default)]
 pub struct ProcessRareState {
+    /// The bidirectional link set: pids this process is linked to. Empty for
+    /// the common (unlinked) process; materialised on the first `link/1` /
+    /// `spawn_link` and walked on exit to propagate exit signals.
+    ///
+    /// `BTreeSet` gives deterministic ascending-by-pid iteration order,
+    /// matching C BEAM's `erts_link_tree` (an AA-tree keyed by pid). See the
+    /// `links` field note on `Process` (now hoisted here) for the full
+    /// ordering rationale.
+    pub links: BTreeSet<ErlPid>,
+
+    /// Peers linked with the EEP-76 `[priority]` option. A pure additive
+    /// overlay on [`Self::links`]; empty for the common path. Hoisted twin of
+    /// the former inline `priority_links`.
+    pub priority_links: HashSet<ErlPid>,
+
+    /// Monitors this process placed on other processes. Keyed by the monitor
+    /// `ErlRef`; value is the target PID (local or remote). Hoisted twin of
+    /// the former inline `monitors_out`. See the `monitors_out` cleanup
+    /// contract (two-half invariant) documented on the former inline field.
+    pub monitors_out: HashMap<ErlRef, ErlPid>,
+
+    /// Monitor refs placed with the `[priority]` option (OTP 28+). A subset of
+    /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
+    /// `priority_monitors_out`.
+    pub priority_monitors_out: HashSet<ErlRef>,
+
+    /// Monitor refs placed with a demonitor-class `{alias, Mode}` option
+    /// (OTP 24+; what `gen:call/3` mints). A subset of
+    /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
+    /// `alias_monitors_out`.
+    pub alias_monitors_out: HashSet<ErlRef>,
+
+    /// Registered-name + node override for the DOWN `Object` of a *remote*
+    /// `monitor(process, {Name, RemoteNode})`. A subset of
+    /// [`Self::monitors_out`]'s keys. Hoisted twin of the former inline
+    /// `name_monitors_out`.
+    pub name_monitors_out: HashMap<ErlRef, (AtomIndex, AtomIndex)>,
+
+    /// Monitors other processes placed on this process. Keyed by the monitor
+    /// ref; walked on exit to deliver DOWN. Hoisted twin of the former inline
+    /// `monitors_in`.
+    pub monitors_in: HashMap<ErlRef, ErlPid>,
+
+    /// Registered-name override for the DOWN `Object` of a name-target monitor
+    /// (ADR 0015 C10 / C5 GAP 2). A subset of [`Self::monitors_in`]'s keys.
+    /// Hoisted twin of the former inline `name_monitors_in`.
+    pub name_monitors_in: HashMap<ErlRef, AtomIndex>,
+
     /// Pending unlink operations initiated by this process (async unlink
     /// protocol). Maps `Target -> unlink_id`; the link is removed from this
     /// side only on receipt of `Signal::UnlinkAck`. OTP:
@@ -2180,47 +2231,16 @@ pub struct Process {
     /// by construction. See [`crate::inbox::Inbox`].
     pub inbox: Inbox,
 
-    /// Bidirectional link set: pids this process is linked to.
-    ///
-    /// When this process exits, each pid in `links` receives an exit signal.
-    /// When a linked process exits, it (or its exit propagation path) calls
-    /// `exit_process` on this process.
-    ///
-    /// BEAM invariant: links are always bidirectional; the partner holds a
-    /// symmetric entry. Self-link is a no-op (not inserted).
-    ///
-    /// ## Iteration order
-    ///
-    /// `BTreeSet` gives deterministic iteration order (ascending by pid),
-    /// matching C BEAM's `erts_link_tree` (an AA-tree keyed by pid).  Using a
-    /// `HashSet` produced hash-randomised propagation order, which is a
-    /// v0.6-IN BEAM-compat divergence (`docs/process/backlog.md`,
-    /// "Exit-propagation iteration order stability").
-    pub links: BTreeSet<ErlPid>,
-
-    /// Peers this process linked to with the EEP-76 `[priority]` option
-    /// (`erlang:link(Peer, [priority])`, OTP 28+). Presence marks THIS
-    /// process's half of the link as priority: when `Peer` dies, the resulting
-    /// `{'EXIT', Peer, Reason}` message (for a `trap_exit` receiver) is inserted
-    /// ahead of ordinary mailbox traffic rather than at the tail.
-    ///
-    /// A pure additive overlay on `links`: an ordinary link is absent from this
-    /// set, so the common (empty-set) path leaves the message hot path
-    /// untouched. Cleared alongside the `links` entry on unlink and when the
-    /// link-EXIT is delivered.
-    ///
-    /// OTP keeps `ERTS_ML_FLG_PRIO_ML` on the receiver's own link
-    /// (`erts_link_opts`, `bif.c:680`); the receive-side gate reads
-    /// `lnk->flags & ERTS_ML_FLG_PRIO_ML` on the link found in the receiver's
-    /// own link tree (`erl_proc_sig_queue.c:4709`). This set is DREAM's
-    /// receiver-side equivalent.
-    pub priority_links: HashSet<ErlPid>,
-
-    // `links_unlinking`, `suspenders`, `suspending`, `suspending_remote`,
-    // `dist_busy_ports`, `io_opts`, `io_reply_waiters`,
-    // `introspect_reply_waiters`, `pending_purge_scan`, `last_calls`, and
-    // `rand_state` live on `ProcessRareState` (the lazily-allocated cold
-    // cluster). Reach them via [`Process::rare_mut`].
+    // The monitor/link cluster (`links`, `priority_links`, `monitors_out`,
+    // `priority_monitors_out`, `alias_monitors_out`, `name_monitors_out`,
+    // `monitors_in`, `name_monitors_in`) plus the suspend / busy_dist_port /
+    // async-unlink / io / introspect-reply / purge / save_calls / rand
+    // machinery live on `ProcessRareState` (the lazily-allocated cold cluster).
+    // Reach them via [`Process::rare_mut`] (materialise-on-write) or
+    // [`Process::rare_opt`] / [`Process::rare_opt_mut`] (non-materialising). A
+    // process with no monitors/links (the common case) keeps the box `None`,
+    // so the per-exit walk degrades to a cheap None-check and per-spawn pays
+    // nothing for the cluster.
     /// Monotonic unlink-operation ID counter.
     ///
     /// Each call to `erlang:unlink` that initiates an async unlink increments
@@ -2237,148 +2257,6 @@ pub struct Process {
     /// OTP: `erts_proc_sig_new_unlink_id` in `erl_proc_sig_queue.c:1908`
     /// uses an `AtomicU64` on the sender's `ErtsPTabElementCommon`.
     pub unlink_id_counter: AtomicU64,
-
-    /// Monitors this process has placed on other processes.
-    ///
-    /// Key: the `ErlRef` issued when the monitor was created.
-    /// Value: the monitored process's canonical PID.  May be a local pid or
-    /// a remote pid -- remote refs are recorded here so `erlang:demonitor`
-    /// can look up the target and queue a `DOP_DEMONITOR_P` for the daemon
-    /// to emit.  Without that record, demonitor on a remote ref would
-    /// silently return "monitor already cancelled" and leave the
-    /// connection's `local_monitors` entry dangling.
-    ///
-    /// Populated by `monitor` (local) and by the `bif_monitor_2` remote-pid
-    /// arm.  Drained by `demonitor` and by `exit_process` (the e4fa562
-    /// fix walks this map to clean `monitors_in` entries on local targets;
-    /// remote targets are handled by the dist-side
-    /// `DistLocalMonitorTable::drain_by_watcher`).
-    ///
-    /// ## Cleanup contract (two-half invariant)
-    ///
-    /// The `monitors_out` table may concurrently hold both local and remote
-    /// refs during the watcher's lifetime; the cleanup pact is split across
-    /// two crates:
-    ///
-    /// 1. **Local-pid refs** -- cleaned by `ProcessTable::exit_process`
-    ///    (this crate). The walk over `monitors_out` performs
-    ///    `monitors_in.remove(ref_id)` on each local target. A `get_mut`
-    ///    on a remote target returns `None`, so this walk silently skips
-    ///    remote refs -- by design.
-    /// 2. **Remote-pid refs** -- cleaned by `DreamNode::exit_local_process`
-    ///    (`dreamvm-node`). On watcher exit, the node coordinator calls
-    ///    `local_monitors.drain_by_watcher(pid)` on every peer connection
-    ///    and emits a `DOP_DEMONITOR_P` per matching ref so the remote
-    ///    target can clear its `monitors_in`.
-    ///
-    /// The two halves are independent: a watcher with monitors on both
-    /// local and remote pids visits both code paths at exit, neither
-    /// duplicating nor losing cleanup. Future maintenance MUST preserve
-    /// this split -- merging the two would either deadlock (the dist-side
-    /// drain awaits transport) or silently leak (local cleanup running
-    /// after dist cleanup loses the symmetry).
-    pub monitors_out: HashMap<ErlRef, ErlPid>,
-
-    /// Monitor refs this process placed with the EEP-76 `[priority]` option
-    /// (`erlang:monitor(process, Target, [priority])`, OTP 28+). A subset of
-    /// `monitors_out`'s keys. Presence marks the monitor's DOWN as priority:
-    /// when `Target` dies, the resulting `{'DOWN', Ref, ...}` message is
-    /// inserted ahead of ordinary mailbox traffic rather than at the tail.
-    ///
-    /// A pure additive overlay on `monitors_out`: an ordinary monitor is absent
-    /// from this set, so the common (empty-set) path leaves the message hot path
-    /// untouched. Cleared alongside the `monitors_out` entry on demonitor and
-    /// when the DOWN is delivered (a monitor DOWN is one-shot).
-    ///
-    /// OTP keeps `ERTS_ML_FLG_PRIO_ML` on the ORIGIN (observer) half of the
-    /// monitor (`erts_monitor_opts`, `bif.c:709`); the DOWN's priority is
-    /// decided by `mdp->origin.flags & ERTS_ML_FLG_PRIO_ML`
-    /// (`erl_proc_sig_queue.c:4874`) / the origin monitor lookup on the
-    /// observer's own tree (`:5178`). This set is DREAM's observer-side
-    /// equivalent.
-    pub priority_monitors_out: HashSet<ErlRef>,
-
-    /// Monitor refs this process placed with a *demonitor-class* `{alias, Mode}`
-    /// option -- `{alias, demonitor}` or `{alias, reply_demonitor}` -- whose
-    /// alias must be DEACTIVATED when the monitor fires its DOWN
-    /// (`erlang:monitor(process, Target, [{alias, demonitor}])`, OTP 24+; this is
-    /// what `gen:call/3` mints). A subset of `monitors_out`'s keys, and each ref
-    /// also has a live `alias_table` entry pointing back to this process.
-    ///
-    /// Presence marks the DOWN as alias-deactivating: when `Target` dies, the
-    /// signal drain removes the ref from the node-global alias table so a send to
-    /// the alias ref AFTER the DOWN is silently dropped, exactly like OTP.
-    ///
-    /// A pure additive overlay on `monitors_out`, mirroring `priority_monitors_
-    /// out`: an ordinary (non-alias) monitor, and an `{alias, explicit_unalias}`
-    /// alias (which stays active past the DOWN until `unalias/1`), are BOTH absent
-    /// from this set. Cleared alongside the `monitors_out` entry when the DOWN is
-    /// delivered (a monitor DOWN is one-shot).
-    ///
-    /// OTP keeps the alias mode in `ERTS_ML_STATE_ALIAS_MASK` on the ORIGIN
-    /// (observer) half of the monitor (`erts_monitor_opts`, `bif.c:718-732`). On
-    /// DOWN, `handle_message_enqueued` reads that mask
-    /// (`erl_proc_sig_queue.c:6458-6484`): `ERTS_ML_STATE_ALIAS_DEMONITOR` and
-    /// `ERTS_ML_STATE_ALIAS_ONCE` (reply_demonitor) fall through to
-    /// `erts_monitor_tree_delete` -- the alias goes with the monitor -- whereas
-    /// `ERTS_ML_STATE_ALIAS_UNALIAS` (explicit_unalias) is REPLACED with a
-    /// standalone `ERTS_MON_TYPE_ALIAS` monitor and survives. This set is DREAM's
-    /// observer-side equivalent of the "deactivate on DOWN" half of that mask.
-    pub alias_monitors_out: HashSet<ErlRef>,
-
-    /// Registered-name + node override for the DOWN `Object` of a *remote*
-    /// `monitor(process, {Name, RemoteNode})` name-target monitor placed by
-    /// THIS process.
-    ///
-    /// Key: the monitor ref (a subset of `monitors_out`'s keys -- only the refs
-    /// whose remote monitor was placed on a `{Name, Node}` form). Value:
-    /// `(Name, Node)` -- the registered name and the remote node it was placed
-    /// on.
-    ///
-    /// When the monitor fires (an inbound `DOP_MONITOR_P_EXIT`, or a
-    /// `noconnection` synthesised on the peer's nodedown), the cross-node DOWN
-    /// delivery consults this map: a ref present here delivers
-    /// `{'DOWN', Ref, process, {Name, Node}, Reason}` (the OTP name-target
-    /// object) instead of the resolved pid. An absent ref is a plain remote
-    /// pid-target monitor and reports the pid.
-    ///
-    /// OTP keeps `ERTS_ML_FLG_NAME` on the origin monitor and `make_down_message`
-    /// (`erl_proc_sig_queue.c`) builds the `{Name, Node}` object for a name
-    /// monitor regardless of whether it resolved to a live pid; this map is
-    /// DREAM's watcher-side equivalent, kept beside `monitors_out` so the common
-    /// pid-target path (an empty map) is untouched. The companion `name_
-    /// monitors_in` carries the same override for the *target* side of a local
-    /// name monitor.
-    pub name_monitors_out: HashMap<ErlRef, (AtomIndex, AtomIndex)>,
-
-    /// Monitors other processes have placed on this process.
-    ///
-    /// Key: the monitor ref issued by the observer.
-    /// Value: the observer's canonical PID.
-    ///
-    /// Keyed by ref so multiple monitors from the same observer are all
-    /// tracked independently (each gets its own DOWN on process exit).
-    /// Matches BEAM: the monitor tree on the target side is keyed by ref.
-    ///
-    /// When this process exits, each entry receives
-    /// `{'DOWN', Ref, process, Pid, Reason}` in its mailbox.
-    pub monitors_in: HashMap<ErlRef, ErlPid>,
-
-    /// Registered-name override for the DOWN `Object` of a name-target monitor
-    /// (ADR 0015 C10 / C5 GAP 2).
-    ///
-    /// Key: the monitor ref (a subset of `monitors_in`'s keys -- only the refs
-    /// whose monitor was placed on a *registered name*). Value: the registered
-    /// name atom the monitor was placed on.
-    ///
-    /// When this process exits, the exit-walk over `monitors_in` consults this
-    /// map: a ref present here delivers `{'DOWN', Ref, process, {Name, node()},
-    /// Reason}` (the OTP name-target object) instead of the default pid object.
-    /// An absent ref is a plain pid-target monitor. OTP keeps the monitored
-    /// name on the target-side monitor (`ErtsMonitorData::u.name`); this map is
-    /// DREAM's equivalent, kept beside `monitors_in` so the common pid-target
-    /// path (an empty map) is untouched.
-    pub name_monitors_in: HashMap<ErlRef, AtomIndex>,
 
     /// Process behavioural flags.
     pub flags: ProcessFlags,
@@ -2771,15 +2649,7 @@ impl Process {
             parent: None,
             heap,
             inbox: Inbox::new(),
-            links: BTreeSet::new(),
-            priority_links: HashSet::new(),
             unlink_id_counter: AtomicU64::new(1),
-            monitors_out: HashMap::new(),
-            priority_monitors_out: HashSet::new(),
-            alias_monitors_out: HashSet::new(),
-            name_monitors_out: HashMap::new(),
-            monitors_in: HashMap::new(),
-            name_monitors_in: HashMap::new(),
             flags: ProcessFlags {
                 min_heap_size: initial_heap,
                 // Per-spawn min_bin_vheap_size takes precedence over VM-wide default.
@@ -3377,19 +3247,21 @@ mod tests {
     #[test]
     fn new_process_has_empty_link_set() {
         let p = Process::new(make_pid(), SpawnOpts::default());
-        assert!(p.links.is_empty(), "fresh process must have empty link set");
+        // A fresh process never touches a monitor/link field, so the rare
+        // cluster stays unmaterialised (`rare_opt() == None`) -- stronger
+        // than "empty", and the per-spawn / per-exit win the hoist targets.
+        assert!(
+            p.rare_opt().is_none(),
+            "fresh process must have no materialised rare state (links live there)"
+        );
     }
 
     #[test]
     fn new_process_has_empty_monitor_tables() {
         let p = Process::new(make_pid(), SpawnOpts::default());
         assert!(
-            p.monitors_out.is_empty(),
-            "fresh process must have empty monitors_out"
-        );
-        assert!(
-            p.monitors_in.is_empty(),
-            "fresh process must have empty monitors_in"
+            p.rare_opt().is_none(),
+            "fresh process must have no materialised rare state (monitors live there)"
         );
     }
 
@@ -3729,25 +3601,25 @@ mod tests {
 
     /// The post-hoist `Process` record stays compact. The cold cluster
     /// (suspend / busy_dist_port / async-unlink / io / introspect-reply /
-    /// purge / save_calls / rand machinery) lives on the lazily-allocated
-    /// `ProcessRareState`, so a process that never touches a rare feature
-    /// pays only this many bytes at spawn / per slot / at exit. A future
-    /// field addition that re-inflates this number should land on
-    /// `ProcessRareState` instead (cf. the `boxed_stays_at_the_ref_floor`
+    /// purge / save_calls / rand machinery + the monitor/link cluster) lives
+    /// on the lazily-allocated `ProcessRareState`, so a process that never
+    /// touches a rare feature pays only this many bytes at spawn / per slot /
+    /// at exit. A future field addition that re-inflates this number should
+    /// land on `ProcessRareState` instead (cf. the `boxed_stays_at_the_ref_floor`
     /// guard in `dreamvm-term` and the `instruction_stays_dense` guard in
     /// `dreamvm-ir`). See `docs/perf/investigate-later.md` "Process struct
     /// bloat".
     #[test]
     fn process_hot_record_stays_compact() {
         let size = std::mem::size_of::<Process>();
-        // Historical baseline: 1688 bytes pre-hoist. The cold-cluster hoist
-        // brought this to 1224 (a 464-byte / 27.5% cut). The cap has a small
-        // headroom for an additive hot field; anything beyond that should go
-        // behind `rare`. If a follow-on hoist (monitors/links) shrinks this
-        // further, tighten the cap to the new value.
+        // Historical baseline: 1688 bytes pre-hoist. Wave-1 cold-cluster hoist:
+        // 1224 (default) / 1240 (unsafe-arena). The monitor/link cluster hoist
+        // brought this to 864 (default) / 880 (unsafe-arena) -- a further
+        // ~360-byte cut. The cap has a small headroom for an additive hot
+        // field; anything beyond that should go behind `rare`.
         assert!(
-            size <= 1264,
-            "size_of::<Process>() = {size} > 1264: a field re-inflated the \
+            size <= 904,
+            "size_of::<Process>() = {size} > 904: a field re-inflated the \
              hot record. Land it on `ProcessRareState` (reached via \
              `Process::rare_mut`) rather than taxing every spawn, every \
              `Process::drop`, and the hot status/flags/reductions cache lines."
@@ -3763,21 +3635,26 @@ mod tests {
     fn rare_state_holds_the_cold_cluster() {
         let proc_size = std::mem::size_of::<Process>();
         let rare_size = std::mem::size_of::<ProcessRareState>();
-        // The cold cluster (11 rare fields) is materially larger than the
-        // inline `Option<Box<ProcessRareState>>` slot (8 bytes) that replaces
-        // it on `Process`. If this ever inverts, the hoist has lost its point.
+        // The cold cluster (wave-1's 11 rare fields + the 8 monitor/link
+        // fields) is materially larger than the inline `Option<Box<ProcessRareState>>`
+        // slot (8 bytes) that replaces it on `Process`. If this ever inverts,
+        // the hoist has lost its point.
         assert!(
-            rare_size > 400,
+            rare_size > 800,
             "size_of::<ProcessRareState>() = {rare_size}: the cold cluster \
              shrank unexpectedly -- did a rare field go missing?"
         );
         // And `Process` itself must be smaller than the cold-cluster-bearing
-        // record would be (the whole point of the hoist).
+        // record would be (the whole point of the hoist): carrying the cold
+        // cluster inline would cost `proc_size + rare_size - 8` (the 8-byte
+        // `Option<Box<..>>` slot is what replaces it). The hot fields
+        // (heap/inbox/flags/...) dominate `Process`, so this is a one-sided
+        // bound, not `proc < rare`.
         assert!(
             proc_size < rare_size + 800,
             "size_of::<Process>() = {proc_size} is close to or larger than the \
-             pre-hoist record -- the hot fields dominate; a wider hoist \
-             (monitors/links) is the next lever."
+             cold-cluster-bearing record (rare = {rare_size}) -- the hoist has \
+             lost its point."
         );
     }
 }

@@ -1700,7 +1700,8 @@ pub fn apply_events_to_table(
                 let key = to.into_inner();
                 if let Some(proc) = table.get_mut(&key) {
                     // `monitors_in` keyed by `erly_symbols::Ref`.
-                    proc.monitors_in.remove(ref_.inner());
+                    proc.rare_opt_mut()
+                        .map(|r| r.monitors_in.remove(ref_.inner()));
                     // Mirrors legacy `RouteOutcome::MonitorRemoved` which
                     // counted as routed.
                     outcome.delivered += 1;
@@ -2039,7 +2040,8 @@ pub fn apply_events_to_table(
                     && monitor
                     && let Some(proc) = table.get_mut(&key)
                 {
-                    proc.monitors_out
+                    proc.rare_mut()
+                        .monitors_out
                         .insert(request_id.inner().clone(), pid.inner().clone());
                 }
 
@@ -2219,7 +2221,8 @@ pub fn apply_events_to_table(
                     continue;
                 };
                 if let Some(proc) = table.get_mut(&target) {
-                    proc.monitors_in.remove(ref_.inner());
+                    proc.rare_opt_mut()
+                        .map(|r| r.monitors_in.remove(ref_.inner()));
                     outcome.delivered += 1;
                 }
             }
@@ -3048,7 +3051,8 @@ pub fn route_message(
                 if let Some(proc) = table.get_mut(&key) {
                     // The wire ref carries the EPMD creation; `monitors_in` keys
                     // on the creation-0 mint shape. Strip before removal.
-                    proc.monitors_in.remove(&strip_ref_creation(&ref_));
+                    proc.rare_opt_mut()
+                        .map(|r| r.monitors_in.remove(&strip_ref_creation(&ref_)));
                     RouteOutcome::MonitorRemoved { to: key }
                 } else {
                     // Target already gone: nothing to remove, nothing to reply
@@ -4354,6 +4358,7 @@ mod tests {
         table
             .get_mut(&watched)
             .unwrap()
+            .rare_mut()
             .monitors_in
             .insert(ref_.clone(), watcher.clone());
 
@@ -4369,7 +4374,11 @@ mod tests {
             "DEMONITOR_P to a live local pid must act, not Skip; got {outcome:?}"
         );
         assert!(
-            !table.get(&watched).unwrap().monitors_in.contains_key(&ref_),
+            !table
+                .get(&watched)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
             "DEMONITOR_P must remove the local monitors_in entry"
         );
     }
@@ -4914,6 +4923,7 @@ mod tests {
         table
             .get_mut(&watched)
             .unwrap()
+            .rare_mut()
             .monitors_in
             .insert(ref_.clone(), watcher);
 
@@ -4925,7 +4935,11 @@ mod tests {
         let outcome = apply_events_to_table(vec![event], &mut table, &at);
         assert_eq!(outcome.delivered, 1, "DemonitorP on live pid counts");
         assert!(
-            !table.get(&watched).unwrap().monitors_in.contains_key(&ref_),
+            !table
+                .get(&watched)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.monitors_in.contains_key(&ref_)),
             "monitor entry must be removed"
         );
     }
@@ -4951,6 +4965,7 @@ mod tests {
         table
             .get_mut(&watched)
             .unwrap()
+            .rare_mut()
             .monitors_in
             .insert(minted_ref.clone(), watcher);
 
@@ -4979,8 +4994,8 @@ mod tests {
             !table
                 .get(&watched)
                 .unwrap()
-                .monitors_in
-                .contains_key(&minted_ref),
+                .rare_opt()
+                .is_some_and(|r| r.monitors_in.contains_key(&minted_ref)),
             "the creation-0 monitor entry must be removed by the wire-ref demonitor"
         );
     }
@@ -6383,7 +6398,8 @@ mod tests {
         // The child carries the remote parent in its local link set.
         let proc = table.get(&child).expect("child must be in the table");
         assert!(
-            proc.links.contains(&remote_parent),
+            proc.rare_opt()
+                .is_some_and(|r| r.links.contains(&remote_parent)),
             "child's link set must contain the remote parent pid"
         );
 
@@ -6459,12 +6475,13 @@ mod tests {
         // spawn ref; the child's exit walk over monitors_in emits the DOWN.
         let proc = table.get(&child).expect("child must be in the table");
         assert_eq!(
-            proc.monitors_in.get(req_ref.inner()),
+            proc.rare_opt()
+                .and_then(|r| r.monitors_in.get(req_ref.inner())),
             Some(&remote_watcher),
             "child's monitors_in must map the spawn ref to the remote watcher"
         );
         assert!(
-            proc.links.is_empty(),
+            proc.rare_opt().is_none_or(|r| r.links.is_empty()),
             "monitor-only spawn must leave the child's link set empty"
         );
 
@@ -6525,11 +6542,12 @@ mod tests {
 
         let proc = table.get(&child).expect("child present");
         assert!(
-            proc.links.contains(&remote),
+            proc.rare_opt().is_some_and(|r| r.links.contains(&remote)),
             "child's link set must contain the remote parent"
         );
         assert_eq!(
-            proc.monitors_in.get(req_ref.inner()),
+            proc.rare_opt()
+                .and_then(|r| r.monitors_in.get(req_ref.inner())),
             Some(&remote),
             "child's monitors_in must map the spawn ref to the remote watcher"
         );
@@ -6589,11 +6607,11 @@ mod tests {
         );
         let proc = table.get(&child).expect("child present");
         assert!(
-            proc.links.is_empty(),
+            proc.rare_opt().is_none_or(|r| r.links.is_empty()),
             "no-link spawn must leave the child's link set empty"
         );
         assert!(
-            proc.monitors_in.is_empty(),
+            proc.rare_opt().is_none_or(|r| r.monitors_in.is_empty()),
             "no-monitor spawn must leave the child's monitors_in empty"
         );
         assert!(
@@ -6718,7 +6736,7 @@ mod tests {
             "error_only suppresses the success"
         );
         assert_eq!(
-            proc.monitors_out.get(&spawn_ref),
+            proc.rare_opt().and_then(|r| r.monitors_out.get(&spawn_ref)),
             Some(&child),
             "the origin monitor must point at the child, keyed by the spawn ref"
         );

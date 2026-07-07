@@ -1099,7 +1099,8 @@ impl Scheduler {
             CrossSchedSignal::Demonitor { target, mref } => {
                 let key = target.into_inner();
                 if let Some(proc) = self.table.get_mut(&key) {
-                    proc.monitors_in.remove(mref.inner());
+                    proc.rare_opt_mut()
+                        .map(|r| r.monitors_in.remove(mref.inner()));
                 }
             }
 
@@ -2882,10 +2883,10 @@ impl Scheduler {
                 });
             return;
         }
-        let target = self
-            .table
-            .get(&from)
-            .and_then(|p| p.monitors_out.get(&ref_).cloned());
+        let target = self.table.get(&from).and_then(|p| {
+            p.rare_opt()
+                .and_then(|r| r.monitors_out.get(&ref_).cloned())
+        });
         if let Some(target_pid) = target {
             // flush = false: the host issues a plain demonitor; the
             // flush-on-down semantics belong to the BEAM `demonitor/2` BIF.
@@ -3052,7 +3053,8 @@ impl Scheduler {
                     let key = to.into_inner();
                     if let Some(proc) = self.table.get_mut(&key) {
                         // `monitors_in` keyed by `erly_symbols::Ref`.
-                        proc.monitors_in.remove(ref_.inner());
+                        proc.rare_opt_mut()
+                            .map(|r| r.monitors_in.remove(ref_.inner()));
                     }
                 }
 
@@ -3072,7 +3074,8 @@ impl Scheduler {
                         continue; // unregistered name or port target: no-op
                     };
                     if let Some(proc) = self.table.get_mut(&target) {
-                        proc.monitors_in.remove(ref_.inner());
+                        proc.rare_opt_mut()
+                            .map(|r| r.monitors_in.remove(ref_.inner()));
                     }
                 }
 
@@ -3534,7 +3537,8 @@ impl Scheduler {
                         && monitor
                         && let Some(proc) = self.table.get_mut(&key)
                     {
-                        proc.monitors_out
+                        proc.rare_mut()
+                            .monitors_out
                             .insert(request_id.inner().clone(), pid.inner().clone());
                     }
 

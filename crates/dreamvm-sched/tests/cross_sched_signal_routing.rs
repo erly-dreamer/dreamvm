@@ -262,7 +262,7 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
             .process_table_mut()
             .get_mut(&p)
             .expect("P on sched 0");
-        p_proc.links.insert(q.clone());
+        p_proc.rare_mut().links.insert(q.clone());
         p_proc.flags.trap_exit = true;
     }
     {
@@ -270,7 +270,7 @@ fn link_exit_cascade_reaches_sibling_scheduler_partner() {
             .process_table_mut()
             .get_mut(&q)
             .expect("Q on sched 1");
-        q_proc.links.insert(p.clone());
+        q_proc.rare_mut().links.insert(p.clone());
     }
 
     // Q crashes (abnormal exit). The cascade runs on scheduler 1's table.
@@ -329,14 +329,20 @@ fn monitor_down_cascade_reaches_sibling_scheduler_watcher() {
             .process_table_mut()
             .get_mut(&p)
             .expect("P on sched 0");
-        p_proc.monitors_out.insert(mref.clone(), q.clone());
+        p_proc
+            .rare_mut()
+            .monitors_out
+            .insert(mref.clone(), q.clone());
     }
     {
         let q_proc = scheds[SCHED_Q]
             .process_table_mut()
             .get_mut(&q)
             .expect("Q on sched 1");
-        q_proc.monitors_in.insert(mref.clone(), p.clone());
+        q_proc
+            .rare_mut()
+            .monitors_in
+            .insert(mref.clone(), p.clone());
     }
 
     // Q exits. The monitor-DOWN cascade runs on scheduler 1's table.

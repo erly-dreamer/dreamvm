@@ -2566,7 +2566,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
             // remote side records its half when it drains the DOP_LINK).
             // A pending unlink to the same remote target is superseded by a
             // fresh link (OTP `link_opt` clears `elnk->unlinking`).
-            caller_proc.links.insert(target_erl.clone());
+            caller_proc.rare_mut().links.insert(target_erl.clone());
             if let Some(r) = caller_proc.rare_opt_mut() {
                 r.links_unlinking.remove(&target_erl);
             }
@@ -2608,7 +2608,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
         from: caller.clone(),
     }) {
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
-            caller_proc.links.insert(target_erl.clone());
+            caller_proc.rare_mut().links.insert(target_erl.clone());
             if let Some(r) = caller_proc.rare_opt_mut() {
                 r.links_unlinking.remove(&target_erl);
             }
@@ -2694,7 +2694,7 @@ fn bif_link(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Term
             // `erts_link_internal_tree_lookup_create` precedes the failing
             // send) so the `link_exit` drain finds an active link and
             // delivers `{'EXIT', Pid, noproc}` instead of dropping it.
-            caller_proc.links.insert(target_erl.clone());
+            caller_proc.rare_mut().links.insert(target_erl.clone());
             if let Some(r) = caller_proc.rare_opt_mut() {
                 r.links_unlinking.remove(&target_erl);
             }
@@ -2896,7 +2896,7 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // and proceeds only if `ilnk && !ilnk->unlinking`.
     let is_linked = table
         .get(&caller_erl)
-        .map(|p| p.links.contains(&target_erl))
+        .map(|p| p.rare_opt().is_some_and(|r| r.links.contains(&target_erl)))
         .unwrap_or(false);
     if !is_linked {
         return Ok(cached_atom!("true"));
@@ -3005,7 +3005,7 @@ fn bif_unlink(caller: &Pid, target: Term, table: &mut ProcessTable) -> Result<Te
     // link set instead.
     if !table.is_alive(&target_erl) {
         if let Some(caller_proc) = table.get_mut(&caller_erl) {
-            caller_proc.links.remove(&target_erl);
+            caller_proc.rare_mut().links.remove(&target_erl);
             // Cleanup `links_unlinking` too in case a previous unlink was pending.
             if let Some(r) = caller_proc.rare_opt_mut() {
                 r.links_unlinking.remove(&target_erl);
@@ -3577,15 +3577,13 @@ fn monitor_setup(
                         watched_name: Some(name_atom),
                     });
                 if let Some(caller_proc) = table.get_mut(&caller_erl) {
+                    let r = caller_proc.rare_mut();
                     // `monitors_out[ref]` lets `demonitor/1,2` find the monitor;
                     // the placeholder pid is the dist-demonitor target_node key.
-                    caller_proc
-                        .monitors_out
-                        .insert(mref.clone(), placeholder_target);
+                    r.monitors_out.insert(mref.clone(), placeholder_target);
                     // The name-override side-channel: the DOWN object is
                     // `{Name, Node}`, not the placeholder pid.
-                    caller_proc
-                        .name_monitors_out
+                    r.name_monitors_out
                         .insert(mref.clone(), (name_idx.clone(), node_idx.clone()));
                 }
                 // Auto-connect: monitoring `{Name, Node}` on a not-yet-connected
@@ -3683,6 +3681,7 @@ fn monitor_setup(
                     });
                 if let Some(caller_proc) = table.get_mut(&caller_erl) {
                     caller_proc
+                        .rare_mut()
                         .monitors_out
                         .insert(mref.clone(), target_erl.clone());
                 }
@@ -3724,6 +3723,7 @@ fn monitor_setup(
                 // `demonitor/{1,2}` and the exit-time DOWN fan-out resolve.
                 if let Some(caller_proc) = table.get_mut(&caller_erl) {
                     caller_proc
+                        .rare_mut()
                         .monitors_out
                         .insert(mref.clone(), target_erl.clone());
                 }
@@ -3750,6 +3750,7 @@ fn monitor_setup(
                 // (directory vs pure resolver).
                 if let Some(caller_proc) = table.get_mut(&caller_erl) {
                     caller_proc
+                        .rare_mut()
                         .monitors_out
                         .insert(mref.clone(), target_erl.clone());
                 }
@@ -3774,6 +3775,7 @@ fn monitor_setup(
                     && let Some(target_proc) = table.get_mut(&target_erl)
                 {
                     target_proc
+                        .rare_mut()
                         .name_monitors_in
                         .insert(mref.clone(), name_idx.clone());
                 }
@@ -3793,6 +3795,7 @@ fn monitor_setup(
                         && let Some(caller_proc) = table.get_mut(&caller_erl)
                     {
                         caller_proc
+                            .rare_mut()
                             .name_monitors_out
                             .insert(mref.clone(), (name_idx.clone(), node_idx));
                     }
@@ -3933,7 +3936,7 @@ fn bif_monitor_3(
             if mode.deactivates_on_down()
                 && let Some(proc) = table.get_mut(caller.inner())
             {
-                proc.alias_monitors_out.insert(alias_ref);
+                proc.rare_mut().alias_monitors_out.insert(alias_ref);
             }
         }
     }
@@ -4160,9 +4163,10 @@ pub fn demonitor_impl(
     let mref = MonitorRef(erl_ref.clone());
 
     // Find the target pid from the caller's monitors_out.
-    let target_erl = table
-        .get(&caller_erl)
-        .and_then(|p| p.monitors_out.get(&erl_ref).cloned());
+    let target_erl = table.get(&caller_erl).and_then(|p| {
+        p.rare_opt()
+            .and_then(|r| r.monitors_out.get(&erl_ref).cloned())
+    });
 
     let was_active = if let Some(tgt) = target_erl {
         // Remote-pid target: queue a `DOP_DEMONITOR_P` for the daemon to
@@ -5185,11 +5189,12 @@ fn bif_process_info(
         let list = terms_to_list(msgs);
         Ok(Term::tuple(vec![key, list]))
     } else if is_atom_named(&key, "links") {
-        let pids: Vec<Term> = proc
-            .links
-            .iter()
-            .map(|p| Term::pid(Pid::new(p.clone())))
-            .collect();
+        let pids: Vec<Term> = proc.rare_opt().map_or(Vec::new(), |r| {
+            r.links
+                .iter()
+                .map(|p| Term::pid(Pid::new(p.clone())))
+                .collect()
+        });
         let list = terms_to_list(pids);
         Ok(Term::tuple(vec![key, list]))
     } else if is_atom_named(&key, "monitors") {
@@ -5203,23 +5208,27 @@ fn bif_process_info(
         //   erlang:monitor(process, init),
         //   erlang:process_info(self(), monitors)
         //   -> {monitors,[{process,{init,nonode@nohost}}]}
-        let mon_list: Vec<Term> = proc
-            .monitors_out
-            .iter()
-            .map(|(ref_id, p)| {
-                let inner = if let Some((name_idx, node_idx)) = proc.name_monitors_out.get(ref_id) {
-                    // Name-target monitor: OTP returns {process, {Name, Node}}.
-                    Term::tuple(vec![
-                        Term::atom_indexed(name_idx.clone()),
-                        Term::atom_indexed(node_idx.clone()),
-                    ])
-                } else {
-                    // Pid-target monitor: OTP returns {process, Pid}.
-                    Term::pid(Pid::new(p.clone()))
-                };
-                Term::tuple(vec![cached_atom!("process"), inner])
-            })
-            .collect();
+        let mon_list: Vec<Term> = if let Some(r) = proc.rare_opt() {
+            r.monitors_out
+                .iter()
+                .map(|(ref_id, p)| {
+                    let inner = if let Some((name_idx, node_idx)) = r.name_monitors_out.get(ref_id)
+                    {
+                        // Name-target monitor: OTP returns {process, {Name, Node}}.
+                        Term::tuple(vec![
+                            Term::atom_indexed(name_idx.clone()),
+                            Term::atom_indexed(node_idx.clone()),
+                        ])
+                    } else {
+                        // Pid-target monitor: OTP returns {process, Pid}.
+                        Term::pid(Pid::new(p.clone()))
+                    };
+                    Term::tuple(vec![cached_atom!("process"), inner])
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let list = terms_to_list(mon_list);
         Ok(Term::tuple(vec![key, list]))
     } else if is_atom_named(&key, "priority") {
@@ -5503,11 +5512,12 @@ fn bif_process_info(
         //
         // OTP source: `erts/emulator/beam/erl_bif_info.c`
         // `process_info_aux` `ERTS_PI_IX_MONITORED_BY`.
-        let pids: Vec<Term> = proc
-            .monitors_in
-            .values()
-            .map(|p| Term::pid(Pid::new(p.clone())))
-            .collect();
+        let pids: Vec<Term> = proc.rare_opt().map_or(Vec::new(), |r| {
+            r.monitors_in
+                .values()
+                .map(|p| Term::pid(Pid::new(p.clone())))
+                .collect()
+        });
         let list = terms_to_list(pids);
         Ok(Term::tuple(vec![key, list]))
     } else if is_atom_named(&key, "backtrace") {
@@ -8053,9 +8063,10 @@ fn bif_spawn_request_abandon_1(
     // confirming-reply monitor) and queue a DOP_DEMONITOR_P for a remote child,
     // mirroring `demonitor/1`. Also drop the custom DOWN tag.
     let had_monitor = {
-        let target = table
-            .get(&caller_erl)
-            .and_then(|p| p.monitors_out.get(&req_ref).cloned());
+        let target = table.get(&caller_erl).and_then(|p| {
+            p.rare_opt()
+                .and_then(|r| r.monitors_out.get(&req_ref).cloned())
+        });
         if let Some(tgt) = target {
             if tgt.node() != table.local_node() {
                 table
@@ -11204,11 +11215,15 @@ mod tests {
         let parent = pt.get(&caller_erl).unwrap();
         let child = pt.get(&child_erl).unwrap();
         assert!(
-            parent.links.contains(&child_erl),
+            parent
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&child_erl)),
             "parent must link to child"
         );
         assert!(
-            child.links.contains(&caller_erl),
+            child
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&caller_erl)),
             "child must link to parent"
         );
     }
@@ -11227,8 +11242,18 @@ mod tests {
 
         bif_link_inner(&a, b_term, &mut pt).unwrap();
 
-        assert!(pt.get(&a_erl).unwrap().links.contains(&b_erl));
-        assert!(pt.get(&b_erl).unwrap().links.contains(&a_erl));
+        assert!(
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&b_erl))
+        );
+        assert!(
+            pt.get(&b_erl)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&a_erl))
+        );
     }
 
     #[test]
@@ -11239,7 +11264,12 @@ mod tests {
         let self_term = Term::pid(a.clone());
         let result = bif_link_inner(&a, self_term, &mut pt).unwrap();
         assert!(is_atom_named(&result, "true"));
-        assert!(pt.get(&a_erl).unwrap().links.is_empty());
+        assert!(
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty())
+        );
     }
 
     #[test]
@@ -11258,12 +11288,18 @@ mod tests {
         bif_link_inner(&a, b_term, &mut pt).unwrap();
 
         assert_eq!(
-            pt.get(&a_erl).unwrap().links.len(),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .map_or(0, |r| r.links.len()),
             1,
             "double link must produce a single entry on the caller"
         );
         assert_eq!(
-            pt.get(&b_erl).unwrap().links.len(),
+            pt.get(&b_erl)
+                .unwrap()
+                .rare_opt()
+                .map_or(0, |r| r.links.len()),
             1,
             "double link must produce a single entry on the target"
         );
@@ -11296,7 +11332,10 @@ mod tests {
 
         // Local link half recorded so an inbound DOP_EXIT propagates.
         assert!(
-            pt.get(&a_erl).unwrap().links.contains(&remote),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&remote)),
             "linker must record the remote pid in its local link set"
         );
 
@@ -11329,7 +11368,10 @@ mod tests {
 
         // exit/2 is not link-propagated: no local bookkeeping.
         assert!(
-            pt.get(&a_erl).unwrap().links.is_empty(),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty()),
             "exit/2 must not create any link entry"
         );
         assert!(
@@ -11368,7 +11410,10 @@ mod tests {
 
         // Async protocol: the link stays until the UNLINK_ID_ACK clears it.
         assert!(
-            pt.get(&a_erl).unwrap().links.contains(&remote),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&remote)),
             "initiator keeps the remote link until the ack arrives"
         );
         let pending_id = pt
@@ -11441,7 +11486,10 @@ mod tests {
         );
         // Initiator (a) still has the link -- waiting for ack.
         assert!(
-            pt.get(&a_erl).unwrap().links.contains(&b_erl),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&b_erl)),
             "initiator must keep link until ack arrives"
         );
         // Initiator has a pending unlink entry.
@@ -11459,7 +11507,10 @@ mod tests {
         );
         // Target's link is not yet removed (still set from its side).
         assert!(
-            pt.get(&b_erl).unwrap().links.contains(&a_erl),
+            pt.get(&b_erl)
+                .unwrap()
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&a_erl)),
             "target link still present until Signal::Unlink is drained"
         );
     }
@@ -11477,8 +11528,18 @@ mod tests {
         let result = bif_unlink_inner(&a, b_term, &mut pt).unwrap();
         assert!(is_atom_named(&result, "true"));
         // Neither linked, so both sets are empty and no pending signal.
-        assert!(pt.get(&a_erl).unwrap().links.is_empty());
-        assert!(pt.get(&b_erl).unwrap().links.is_empty());
+        assert!(
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty())
+        );
+        assert!(
+            pt.get(&b_erl)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty())
+        );
         assert!(
             !pt.get(&a_erl).unwrap().has_pending_signals(),
             "no signal queued for a non-linked unlink"
@@ -11536,7 +11597,10 @@ mod tests {
         assert!(is_atom_named(&result, "true"));
         // Link must be removed immediately on the caller's side.
         assert!(
-            pt.get(&a_erl).unwrap().links.is_empty(),
+            pt.get(&a_erl)
+                .unwrap()
+                .rare_opt()
+                .is_none_or(|r| r.links.is_empty()),
             "caller link must be removed immediately for dead target"
         );
         // No pending unlink entry.
@@ -11588,7 +11652,9 @@ mod tests {
             "trapping caller must have a pending noproc exit signal"
         );
         assert!(
-            caller_proc.links.contains(&dead_erl),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&dead_erl)),
             "the local link half must be active so the drain delivers the exit"
         );
     }
@@ -12053,7 +12119,7 @@ mod tests {
 
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert_eq!(
-            caller_proc.monitors_out.len(),
+            caller_proc.rare_opt().map_or(0, |r| r.monitors_out.len()),
             1,
             "caller must have one monitors_out entry"
         );
@@ -12120,12 +12186,14 @@ mod tests {
         // name-override side-channel (for the {Name, Node} DOWN object).
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert!(
-            caller_proc.monitors_out.contains_key(&ref_id),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.monitors_out.contains_key(&ref_id)),
             "monitors_out must hold the ref so demonitor/1,2 can find it"
         );
         let (name, node) = caller_proc
-            .name_monitors_out
-            .get(&ref_id)
+            .rare_opt()
+            .and_then(|r| r.name_monitors_out.get(&ref_id))
             .expect("name_monitors_out must record the {Name, Node} override");
         assert_eq!(name.atom().as_str(), "some_server");
         assert_eq!(node.atom().as_str(), "n2@127.0.0.1");
@@ -12162,12 +12230,16 @@ mod tests {
             "monitor(process, self()) must not deliver an immediate DOWN"
         );
         assert_eq!(
-            caller_proc.monitors_out.get(&ref_id),
+            caller_proc
+                .rare_opt()
+                .and_then(|r| r.monitors_out.get(&ref_id)),
             Some(&caller_erl),
             "self-monitor must record the outgoing half"
         );
         assert_eq!(
-            caller_proc.monitors_in.get(&ref_id),
+            caller_proc
+                .rare_opt()
+                .and_then(|r| r.monitors_in.get(&ref_id)),
             Some(&caller_erl),
             "self-monitor must record the incoming half"
         );
@@ -12271,11 +12343,16 @@ mod tests {
         // escript differential battery).
         let target_proc = pt.get(&target_erl).unwrap();
         assert_eq!(
-            target_proc.name_monitors_in.len(),
+            target_proc
+                .rare_opt()
+                .map_or(0, |r| r.name_monitors_in.len()),
             1,
             "live-name monitor must record a name override on the target"
         );
-        let recorded = target_proc.name_monitors_in.values().next().unwrap();
+        let recorded = target_proc
+            .rare_opt()
+            .and_then(|r| r.name_monitors_in.values().next())
+            .unwrap();
         assert_eq!(*recorded, name_idx, "recorded name must be `live_name`");
     }
 
@@ -12311,7 +12388,9 @@ mod tests {
 
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert!(
-            caller_proc.monitors_out.is_empty(),
+            caller_proc
+                .rare_opt()
+                .is_none_or(|r| r.monitors_out.is_empty()),
             "monitors_out must be empty after demonitor"
         );
     }
@@ -12756,7 +12835,9 @@ mod tests {
             "trapping caller must have a noproc exit signal pending"
         );
         assert!(
-            caller_proc.links.contains(&target_erl),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&target_erl)),
             "the local link half must be active so the drain delivers the exit"
         );
     }
@@ -15557,8 +15638,8 @@ mod tests {
         assert!(
             pt.get(caller.inner())
                 .unwrap()
-                .alias_monitors_out
-                .contains(&erl_ref),
+                .rare_opt()
+                .is_some_and(|r| r.alias_monitors_out.contains(&erl_ref)),
             "monitor/3 {{alias, demonitor}} must mark the ref deactivate-on-DOWN"
         );
     }
@@ -15596,8 +15677,8 @@ mod tests {
         );
         pt.get(caller.inner())
             .unwrap()
-            .alias_monitors_out
-            .contains(&erl_ref)
+            .rare_opt()
+            .is_some_and(|r| r.alias_monitors_out.contains(&erl_ref))
     }
 
     /// #173: `{alias, reply_demonitor}` (ERTS_ML_STATE_ALIAS_ONCE) deactivates the
@@ -16517,7 +16598,9 @@ mod tests {
         // Bidirectional link must be established.
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert!(
-            caller_proc.links.contains(&target_erl),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&target_erl)),
             "caller must have target in links"
         );
     }
@@ -16540,7 +16623,9 @@ mod tests {
 
         let caller_proc = pt.get(&caller_erl).unwrap();
         assert!(
-            caller_proc.links.contains(&target_erl),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.links.contains(&target_erl)),
             "caller must have target in links after link/2 with priority"
         );
     }
@@ -17211,7 +17296,9 @@ mod tests {
         // `monitors_out` keys on the canonical `erly_symbols::Ref`; unwrap
         // the in-VM `dreamvm_term::Ref` wrapper.
         assert!(
-            caller_proc.monitors_out.contains_key(&req_ref.0),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.monitors_out.contains_key(&req_ref.0)),
             "the `monitor` option must install a monitor keyed on the request ref"
         );
     }
@@ -17348,7 +17435,9 @@ mod tests {
             "{{reply, error_only}} must suppress the success spawn_reply"
         );
         assert!(
-            caller_proc.monitors_out.contains_key(&req_ref.0),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.monitors_out.contains_key(&req_ref.0)),
             "the `monitor` option must install a monitor keyed on the request ref"
         );
     }
@@ -17377,7 +17466,9 @@ mod tests {
         // the spawn ref (the DOWN-build sites consult `monitor_tags`).
         let caller_proc = pt.get(caller.inner()).expect("caller present");
         assert!(
-            caller_proc.monitors_out.contains_key(&req_ref.0),
+            caller_proc
+                .rare_opt()
+                .is_some_and(|r| r.monitors_out.contains_key(&req_ref.0)),
             "the {{monitor, _}} option must install a monitor"
         );
         let recorded = pt

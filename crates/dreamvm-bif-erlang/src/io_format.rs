@@ -1012,7 +1012,8 @@ fn send_io_request_to_pid(
                 watched_name: None,
             });
         if let Some(proc) = table.get_mut(caller.inner()) {
-            proc.monitors_out
+            proc.rare_mut()
+                .monitors_out
                 .insert(erl_ref.clone(), io_erl_pid.clone());
         }
 
@@ -4134,7 +4135,7 @@ mod gl_routing_tests {
         // The monitor is present while the request is outstanding.
         let mons_pending = table
             .get(&caller_erl)
-            .map(|p| p.monitors_out.len())
+            .map(|p| p.rare_opt().map_or(0, |r| r.monitors_out.len()))
             .unwrap_or(0);
         assert_eq!(
             mons_pending, 1,
@@ -4168,7 +4169,7 @@ mod gl_routing_tests {
         // ...AND the monitor on the GL must be gone (OTP demonitor+flush).
         let mons_after = table
             .get(&caller_erl)
-            .map(|p| p.monitors_out.len())
+            .map(|p| p.rare_opt().map_or(99, |r| r.monitors_out.len()))
             .unwrap_or(99);
         assert_eq!(
             mons_after, 0,

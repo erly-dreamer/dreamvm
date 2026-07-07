@@ -294,8 +294,8 @@ impl SignalDispatch {
             return;
         }
         // Idempotent insertion.
-        a.links.insert(b_pid.clone());
-        b.links.insert(a_pid);
+        a.rare_mut().links.insert(b_pid.clone());
+        b.rare_mut().links.insert(a_pid);
     }
 
     /// Remove the link between two processes.
@@ -307,15 +307,15 @@ impl SignalDispatch {
     pub fn unlink(a: &mut Process, b: &mut Process) {
         let a_pid = a.canonical_pid().clone();
         let b_pid = b.canonical_pid().clone();
-        a.links.remove(&b_pid);
-        b.links.remove(&a_pid);
+        a.rare_mut().links.remove(&b_pid);
+        b.rare_mut().links.remove(&a_pid);
         // Clear any EEP-76 priority-link marks alongside the link itself, on
         // both halves. OTP `unlink_1` runs `unlink_clear_prio` on the caller's
         // link flags (`bif.c:1231`); dropping the mark here keeps
         // `priority_links` a strict subset of the live `links` set, so a stale
         // mark can never survive a torn-down link.
-        a.priority_links.remove(&b_pid);
-        b.priority_links.remove(&a_pid);
+        a.rare_mut().priority_links.remove(&b_pid);
+        b.rare_mut().priority_links.remove(&a_pid);
     }
 
     // -----------------------------------------------------------------------
@@ -344,11 +344,15 @@ impl SignalDispatch {
         let observer_pid = observer.canonical_pid().clone();
         // Observer records: ref -> target pid.
         observer
+            .rare_mut()
             .monitors_out
             .insert(monitor_ref.clone(), target_pid);
         // Target records: ref -> observer pid (keyed by ref so the same
         // observer may hold multiple monitors on this process simultaneously).
-        target.monitors_in.insert(monitor_ref.clone(), observer_pid);
+        target
+            .rare_mut()
+            .monitors_in
+            .insert(monitor_ref.clone(), observer_pid);
         MonitorRef(monitor_ref)
     }
 
@@ -366,20 +370,28 @@ impl SignalDispatch {
     pub fn demonitor(observer: &mut Process, target: &mut Process, mref: &MonitorRef, flush: bool) {
         let monitor_ref = &mref.0;
         // Remove from observer's out-table.
-        if observer.monitors_out.remove(monitor_ref).is_some() {
+        if observer
+            .rare_mut()
+            .monitors_out
+            .remove(monitor_ref)
+            .is_some()
+        {
             // Remove the corresponding monitors_in entry from target (keyed by ref).
-            target.monitors_in.remove(monitor_ref);
+            target.rare_mut().monitors_in.remove(monitor_ref);
         }
         // Drop any EEP-76 priority-monitor mark for this ref (OTP `demonitor_2`
         // runs `erts_proc_sig_prio_item_deleted` when clearing a PRIO monitor,
         // `bif.c:1178`). Keeps `priority_monitors_out` a strict subset of the
         // live `monitors_out` keys.
-        observer.priority_monitors_out.remove(monitor_ref);
+        observer
+            .rare_mut()
+            .priority_monitors_out
+            .remove(monitor_ref);
         // Drop any demonitor-class alias mark alongside the monitor. The alias
         // itself is removed from the node-global table by the demonitor BIF's
         // `remove_alias`; this keeps `alias_monitors_out` a strict subset of the
         // live `monitors_out` keys so a later DOWN cannot re-trigger deactivation.
-        observer.alias_monitors_out.remove(monitor_ref);
+        observer.rare_mut().alias_monitors_out.remove(monitor_ref);
 
         if flush {
             // Scrub any pending DOWN from both the mailbox (already converted
@@ -874,8 +886,14 @@ mod tests {
 
         SignalDispatch::link(&mut a, &mut b);
 
-        assert!(a.links.contains(&b_pid), "a must link to b");
-        assert!(b.links.contains(&a_pid), "b must link to a");
+        assert!(
+            a.rare_opt().is_some_and(|r| r.links.contains(&b_pid)),
+            "a must link to b"
+        );
+        assert!(
+            b.rare_opt().is_some_and(|r| r.links.contains(&a_pid)),
+            "b must link to a"
+        );
     }
 
     #[test]
@@ -889,8 +907,14 @@ mod tests {
         let mut a = Process::new(pid.clone(), SpawnOpts::default());
         let mut b = Process::new(pid, SpawnOpts::default()); // same pid
         SignalDispatch::link(&mut a, &mut b);
-        assert!(a.links.is_empty(), "self-link must be no-op");
-        assert!(b.links.is_empty(), "self-link must be no-op");
+        assert!(
+            a.rare_opt().is_none_or(|r| r.links.is_empty()),
+            "self-link must be no-op"
+        );
+        assert!(
+            b.rare_opt().is_none_or(|r| r.links.is_empty()),
+            "self-link must be no-op"
+        );
     }
 
     #[test]
@@ -902,9 +926,17 @@ mod tests {
         SignalDispatch::link(&mut a, &mut b);
         SignalDispatch::link(&mut a, &mut b);
 
-        assert_eq!(a.links.len(), 1, "double-link must produce one entry");
-        assert_eq!(b.links.len(), 1, "double-link must produce one entry");
-        assert!(a.links.contains(&b_pid));
+        assert_eq!(
+            a.rare_opt().map_or(0, |r| r.links.len()),
+            1,
+            "double-link must produce one entry"
+        );
+        assert_eq!(
+            b.rare_opt().map_or(0, |r| r.links.len()),
+            1,
+            "double-link must produce one entry"
+        );
+        assert!(a.rare_opt().is_some_and(|r| r.links.contains(&b_pid)));
     }
 
     #[test]
@@ -914,11 +946,11 @@ mod tests {
         SignalDispatch::link(&mut a, &mut b);
         SignalDispatch::unlink(&mut a, &mut b);
         assert!(
-            a.links.is_empty(),
+            a.rare_opt().is_none_or(|r| r.links.is_empty()),
             "a's link set must be empty after unlink"
         );
         assert!(
-            b.links.is_empty(),
+            b.rare_opt().is_none_or(|r| r.links.is_empty()),
             "b's link set must be empty after unlink"
         );
     }
@@ -930,8 +962,8 @@ mod tests {
         // Unlink without prior link: no-op.
         SignalDispatch::unlink(&mut a, &mut b);
         SignalDispatch::unlink(&mut a, &mut b);
-        assert!(a.links.is_empty());
-        assert!(b.links.is_empty());
+        assert!(a.rare_opt().is_none_or(|r| r.links.is_empty()));
+        assert!(b.rare_opt().is_none_or(|r| r.links.is_empty()));
     }
 
     // -----------------------------------------------------------------------
@@ -946,7 +978,11 @@ mod tests {
 
         let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
 
-        assert!(observer.monitors_out.contains_key(&r));
+        assert!(
+            observer
+                .rare_opt()
+                .is_some_and(|rs| rs.monitors_out.contains_key(&r))
+        );
         assert_eq!(mref.inner(), &r);
     }
 
@@ -960,8 +996,12 @@ mod tests {
         SignalDispatch::monitor(&mut observer, &mut target, r.clone());
 
         // monitors_in is keyed by ref; the value is the observer PID.
-        assert!(target.monitors_in.contains_key(&r));
-        assert_eq!(target.monitors_in[&r], observer_pid);
+        assert!(
+            target
+                .rare_opt()
+                .is_some_and(|r2| r2.monitors_in.contains_key(&r))
+        );
+        assert_eq!(target.rare_opt().unwrap().monitors_in[&r], observer_pid);
     }
 
     #[test]
@@ -972,7 +1012,9 @@ mod tests {
         let r = make_ref(3);
         SignalDispatch::monitor(&mut observer, &mut target, r);
         assert!(
-            target.monitors_out.is_empty(),
+            target
+                .rare_opt()
+                .is_none_or(|rt| rt.monitors_out.is_empty()),
             "target monitors_out must stay empty (monitor is unidirectional)"
         );
     }
@@ -984,7 +1026,11 @@ mod tests {
         let r = make_ref(4);
         let mref = SignalDispatch::monitor(&mut observer, &mut target, r);
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
-        assert!(observer.monitors_out.is_empty());
+        assert!(
+            observer
+                .rare_opt()
+                .is_none_or(|ro| ro.monitors_out.is_empty())
+        );
     }
 
     #[test]
@@ -995,7 +1041,11 @@ mod tests {
         let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
         // monitors_in is keyed by ref; verify the entry was removed.
-        assert!(!target.monitors_in.contains_key(&r));
+        assert!(
+            !target
+                .rare_opt()
+                .is_some_and(|rt| rt.monitors_in.contains_key(&r))
+        );
     }
 
     #[test]
@@ -1007,12 +1057,14 @@ mod tests {
         let mut target = make_process();
         let r = make_ref(7);
         let mref = SignalDispatch::monitor(&mut observer, &mut target, r.clone());
-        observer.priority_monitors_out.insert(r.clone());
+        observer.rare_mut().priority_monitors_out.insert(r.clone());
 
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
 
         assert!(
-            !observer.priority_monitors_out.contains(&r),
+            !observer
+                .rare_opt()
+                .is_some_and(|ro| ro.priority_monitors_out.contains(&r)),
             "priority-monitor mark must clear with the monitor"
         );
     }
@@ -1026,13 +1078,14 @@ mod tests {
         let a_pid = a.canonical_pid().clone();
         let b_pid = b.canonical_pid().clone();
         SignalDispatch::link(&mut a, &mut b);
-        a.priority_links.insert(b_pid.clone());
-        b.priority_links.insert(a_pid.clone());
+        a.rare_mut().priority_links.insert(b_pid.clone());
+        b.rare_mut().priority_links.insert(a_pid.clone());
 
         SignalDispatch::unlink(&mut a, &mut b);
 
         assert!(
-            a.priority_links.is_empty() && b.priority_links.is_empty(),
+            a.rare_opt().is_none_or(|ra| ra.priority_links.is_empty())
+                && b.rare_opt().is_none_or(|rb| rb.priority_links.is_empty()),
             "priority-link marks must clear with the unlink"
         );
     }
@@ -1046,7 +1099,11 @@ mod tests {
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
         // Second demonitor: no panic.
         SignalDispatch::demonitor(&mut observer, &mut target, &mref, false);
-        assert!(observer.monitors_out.is_empty());
+        assert!(
+            observer
+                .rare_opt()
+                .is_none_or(|ro| ro.monitors_out.is_empty())
+        );
     }
 
     // -----------------------------------------------------------------------

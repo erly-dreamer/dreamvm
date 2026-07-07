@@ -203,14 +203,20 @@ fn demonitor_scrubs_sibling_scheduler_target_half() {
             .process_table_mut()
             .get_mut(&p)
             .expect("P on sched 0");
-        p_proc.monitors_out.insert(mref.clone(), q.clone());
+        p_proc
+            .rare_mut()
+            .monitors_out
+            .insert(mref.clone(), q.clone());
     }
     {
         let q_proc = scheds[SCHED_Q]
             .process_table_mut()
             .get_mut(&q)
             .expect("Q on sched 1");
-        q_proc.monitors_in.insert(mref.clone(), p.clone());
+        q_proc
+            .rare_mut()
+            .monitors_in
+            .insert(mref.clone(), p.clone());
     }
 
     // P demonitors. The BIF runs on scheduler 0's table; Q is sibling-owned.
@@ -231,7 +237,9 @@ fn demonitor_scrubs_sibling_scheduler_target_half() {
         .get(&p)
         .expect("P still alive");
     assert!(
-        !p_proc.monitors_out.contains_key(&mref),
+        !p_proc
+            .rare_opt()
+            .is_some_and(|r| r.monitors_out.contains_key(&mref)),
         "demonitor must clear the observer's monitors_out half"
     );
 
@@ -243,7 +251,9 @@ fn demonitor_scrubs_sibling_scheduler_target_half() {
         .get(&q)
         .expect("Q still alive on its scheduler");
     assert!(
-        !q_proc.monitors_in.contains_key(&mref),
+        !q_proc
+            .rare_opt()
+            .is_some_and(|r| r.monitors_in.contains_key(&mref)),
         "demonitor of a sibling-owned target must scrub the target's monitors_in \
          half across schedulers; the cross-scheduler demonitor routing dropped it"
     );

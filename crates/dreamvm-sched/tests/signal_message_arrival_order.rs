@@ -143,7 +143,7 @@ fn nonparked_link_exit_before_later_message() {
         let table = sched.process_table_mut();
         let t_proc = table.get_mut(&t).expect("T in table");
         t_proc.flags.trap_exit = true;
-        t_proc.links.insert(w.clone());
+        t_proc.rare_mut().links.insert(w.clone());
         t_proc.status = ProcessStatus::Runnable;
     }
     // W's half of the link (so exit_process walks W -> T).
@@ -151,6 +151,7 @@ fn nonparked_link_exit_before_later_message() {
         .process_table_mut()
         .get_mut(&w)
         .expect("W in table")
+        .rare_mut()
         .links
         .insert(t.clone());
 

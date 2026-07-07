@@ -219,12 +219,12 @@ impl DreamConformance {
             } => self.apply_down_signal(pid, ref_id, watched, reason),
             Signal::Monitor { ref_id, by } => {
                 if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
-                    p.monitors_in.insert(ref_id, by.inner().clone());
+                    p.rare_mut().monitors_in.insert(ref_id, by.inner().clone());
                 }
             }
             Signal::Link { from } => {
                 if let Some(p) = self.sched.process_table_mut().get_mut(pid) {
-                    p.links.insert(from.inner().clone());
+                    p.rare_mut().links.insert(from.inner().clone());
                 }
             }
             // The remaining signal kinds (Unlink/UnlinkAck/SetGroupLeader/...)
@@ -260,7 +260,7 @@ impl DreamConformance {
             if link_exit
                 && table
                     .get_mut(pid)
-                    .map(|p| !p.links.remove(from.inner()))
+                    .map(|p| !p.rare_mut().links.remove(from.inner()))
                     .unwrap_or(true)
             {
                 // Stale link: no effect (interp `drain_signals` continue arm).
@@ -305,7 +305,10 @@ impl DreamConformance {
             .sched
             .process_table()
             .get(pid)
-            .map(|p| p.monitors_out.contains_key(&ref_id))
+            .map(|p| {
+                p.rare_opt()
+                    .is_some_and(|r| r.monitors_out.contains_key(&ref_id))
+            })
             .unwrap_or(false);
         if !still_subscribed {
             return;
@@ -313,7 +316,7 @@ impl DreamConformance {
         let msg = down_message(&ref_id, &watched, reason, &at);
         if let Some(proc) = self.sched.process_table_mut().get_mut(pid) {
             proc.push_with_token(msg, None);
-            proc.monitors_out.remove(&ref_id);
+            proc.rare_mut().monitors_out.remove(&ref_id);
         }
         // The DOWN is now a mailbox message; `collect_mailbox_messages` folds it
         // into the sink as `Observed::Down` (classify recognizes the
