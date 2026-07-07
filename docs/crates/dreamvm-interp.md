@@ -1191,6 +1191,16 @@ from the default no-trace success path. Focused release A/B moved
 `callext_bif_loop:run/2` 785.2ms -> 744.0ms. The integrated main throughput
 oracle matched OTP and reported `callext_bif` at 22.23x.
 
+Follow-up direct `CallExt` append opcode measurement
+(`docs/perf/runs/callext-bif-op-fastpath-2026-07-07.md`): the non-tail
+`CallExt` opcode now recognizes the static `erlang:++/2` BIF immediately after
+the `save_calls` hook and before entering the shared MFA-resolution funnel. The
+fast path uses the same breakpoint/debugger gate as the generic static-BIF
+preemption, keeps a `CaughtDispatch` guard over the direct append dispatch, and
+then reuses the direct append trace, profile, reduction, and exception path.
+Focused release A/B moved `callext_bif_loop:run/2` 761.7ms -> 717.7ms. The
+branch full throughput oracle matched OTP and reported `callext_bif` at 20.92x.
+
 ### Large `select_val` dense-int dispatch (landed)
 
 `op_select_val` keeps the original linear scan for small tables and for

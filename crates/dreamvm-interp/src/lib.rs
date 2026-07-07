@@ -16916,9 +16916,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Keep this deliberately narrow; pdict, runtime-state, code/file, and
         // Unicode trap shims must still run before their static registrations.
         if let Some(bif_ref) = static_bif_hint
-            && Self::static_bif_preempts_intercepts(module_name, func_name, dest_arity)
-            && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
-            && !dreamvm_bif_erlang::debugger::attached()
+            && Self::static_bif_preempts_intercepts_now(module_name, func_name, dest_arity)
         {
             return Handled(self.dispatch_static_bif_call(
                 bif_ref,
@@ -17500,6 +17498,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         matches!((module_name, func_name, arity), ("erlang", "++", 2))
     }
 
+    fn static_bif_preempts_intercepts_now(module_name: &str, func_name: &str, arity: u32) -> bool {
+        Self::static_bif_preempts_intercepts(module_name, func_name, arity)
+            && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+            && !dreamvm_bif_erlang::debugger::attached()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_static_bif_call(
         &mut self,
@@ -17617,6 +17621,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn dispatch_static_append_call(
         &mut self,
         module_name: &str,
@@ -17872,6 +17877,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if let Some(proc) = ctx.table.get_mut(&cur_pid) {
                 proc.push_last_call(dest.module.clone(), dest.function.clone(), dest_arity);
             }
+        }
+        if dest.bif_ref.is_some()
+            && Self::static_bif_preempts_intercepts_now(module_name, func_name, dest_arity)
+        {
+            let site = DispatchSite::CallExt;
+            let _caught = dreamvm_resources::CaughtDispatch::new();
+            return self.dispatch_static_append_call(
+                module_name,
+                func_name,
+                dest_arity,
+                site.trace_label(),
+                site,
+                false,
+            );
         }
         // Resolve the MFA through the shared dispatch choke-point: the
         // ordered intercept chain + static BIF / process-BIF / HO tables /
