@@ -27,11 +27,11 @@ serde = { workspace = true }
 toml = { workspace = true }
 
 # Perf lever `lists-hot-bifs` (docs/perf/experiments/lists-hot-bifs.md):
-# criterion bench for `member/2` + the keyfind family across realistic list
-# sizes (10/100/1000). Measures per-element scan cost end-to-end through
-# `BifTable::dispatch` (the production call path: includes the shim's
-# per-call args clone, which is constant across A/B and drops out of the
-# delta). Run via `cargo bench -p dreamvm-bif-lists --bench lists_search`.
+# criterion bench for hot list search, delete, subtract, and key-mutation BIFs
+# across realistic list sizes (10/100/1000). Measures per-element scan cost
+# end-to-end through `BifTable::dispatch` (the production call path: includes
+# the shim's per-call args clone, which is constant across A/B and drops out of
+# the delta). Run via `cargo bench -p dreamvm-bif-lists --bench lists_search`.
 [[bench]]
 name = "lists_search"
 harness = false

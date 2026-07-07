@@ -77,6 +77,11 @@ numerically-equal `Int`/`Float` keep OTP's input-order representative.
   without a cycle. A lists-owned differential oracle that drives each HO BIF
   through a real closure is the residual v0.6-IN item; the `gen-lists-oracle`
   xtask spot-checks the HO expected values against pinned OTP in the interim.
+- **Full multi-removal `lists:subtract/2` streaming path** -- empty RHS and
+  singleton RHS now avoid left-list materialisation, but multi-removal keeps
+  the materialised fallback. A naive borrowed drop-plan regressed sparse
+  multi-removal; the remaining win needs an OTP-shaped threshold or multiset
+  path like `erts/emulator/beam/erl_bif_lists.c` `subtract_2`.
 
 ## Definition of done
 
@@ -116,8 +121,14 @@ numerically-equal `Int`/`Float` keep OTP's input-order representative.
 - **Sorting (`lists:sort/1-2`)**: O(n log n) via Rust's stable `sort_by` (OTP
   sort is stable); measure at criterion harness against C BEAM on a
   10k-element list.
-- **Benchmarks**: criterion harness; baselines established as part of the B-chunk
-  implementation.
+- **Hot search and mutation BIFs**: `lists_search` criterion coverage measures
+  `member/2`, `delete/2`, the keyfind/keymutation family, and representative
+  `subtract/2` shapes across sizes 10/100/1000.
+- **Borrowed no-op paths**: `delete/2`, `keydelete/3`, `keyreplace/4`, and the
+  empty/singleton fast paths in `subtract/2` return the original list on a
+  validated no-op instead of rebuilding a value-equal copy.
+- **Benchmarks**: criterion harness; baselines established as part of the
+  B-chunk implementation and extended by the lists hot-BIF perf follow-ons.
 
 ## Test strategy
 
@@ -202,3 +213,9 @@ Verified against live OTP 29.0.1.
 
 - Which exact BIF subset does gen_server require? Enumerate at B-chunk start
   from OTP source (`lib/stdlib/src/gen_server.erl`).
+- `lists:delete/2` invalid-input parity: OTP 29.0.1 `lists.erl` raises
+  `function_clause` for a non-list argument or an improper tail reached by the
+  recursive clauses. The current native implementation raises `badarg` through
+  proper-list validation. The `perf/lists-delete-subtract` lane preserved the
+  existing error class by assignment; route a parity cleanup separately before
+  changing tests.

@@ -47,6 +47,60 @@ dispatched through `BifTable`) is byte-identical, including the
 the C-BIF keyfind family. Workspace `nextest` 9550/9550 green; `just
 gate` clean.
 
+## Follow-on: delete/subtract (implemented on `perf/lists-delete-subtract`)
+
+Follow-on coverage was added to
+`crates/dreamvm-bif-lists/benches/lists_search.rs`:
+
+- `lists:delete/2`: hit_front, hit_back, miss at sizes 10/100/1000.
+- `lists:subtract/2`: empty_rhs, miss, remove_front, remove_back,
+  remove_spread at sizes 10/100/1000.
+
+The retained implementation keeps BEAM-observable behaviour unchanged for
+the current crate:
+
+- `lists:delete/2` does a borrow-only full-list validation and first-match
+  scan. A miss returns the original list. A hit rebuilds only the prefix
+  before the matched cell and reuses the suffix after it.
+- `lists:subtract/2` avoids full left-list materialisation for the empty
+  right-hand side and for singleton right-hand lists. Singleton miss returns
+  the original left list after validation; singleton hit uses the same prefix
+  rebuild and suffix reuse as `delete/2`.
+- Multi-removal `subtract/2` keeps the materialised fallback. A broader
+  drop-plan prototype won empty, miss, and front removal, but regressed
+  sparse multi-removal in the first compare, so it was dropped. A full
+  multi-removal win wants an OTP-shaped multiset or thresholded path, not a
+  naive borrowed pass.
+
+Measurement commands, powersave governor:
+
+```bash
+SAMPLE_SIZE=40 MEASUREMENT_TIME=1 WARM_UP_TIME=1 \
+  /home/devuser/dreamvm-test-perf/scripts/perf-lists-search-ab.sh \
+  save lists-delete-subtract-before
+
+cargo bench -p dreamvm-bif-lists --bench lists_search -- lists_delete_2 \
+  --sample-size 40 --measurement-time 1 --warm-up-time 1 \
+  --baseline-lenient lists-delete-subtract-before
+
+cargo bench -p dreamvm-bif-lists --bench lists_search -- lists_subtract_2 \
+  --sample-size 40 --measurement-time 1 --warm-up-time 1 \
+  --baseline-lenient lists-delete-subtract-before
+```
+
+Clean sequential criterion signal, p<0.05 unless noted:
+
+```
+delete_2/hit_front/1000       -91.5%
+delete_2/hit_back/1000        -1.1%  (p=0.00, within noise threshold)
+delete_2/miss/1000            -76.2%
+subtract_2/empty_rhs/1000     -91.2%
+subtract_2/miss/1000          -75.5%
+subtract_2/remove_front/1000  -86.2%
+subtract_2/remove_back/1000   no change (p=0.14)
+subtract_2/remove_spread/1000 -9.7%
+```
+
 Measured-null / not pursued here: the "exact-match fast paths" lever
 (atom-vs-atom / small-int vs small-int fast paths before falling back
 to full term equality) is left for a separate lever. The streaming-scan

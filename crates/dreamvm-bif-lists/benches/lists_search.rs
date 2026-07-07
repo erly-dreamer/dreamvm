@@ -8,12 +8,16 @@
 //! early-exit cost (which exposes the unnecessary materialization the
 //! streaming-scan lever removes).
 //!
-//! The key-mutation BIFs (`lists:keydelete/3`, `lists:keyreplace/4`,
-//! `lists:keystore/4`) are measured with the same hit_front/hit_back/miss
-//! matrix: `hit_front` exposes the prefix-only rebuild (a front match
-//! rebuilds zero prefix cells and reuses the suffix), `miss` exposes the
-//! no-op return (keydelete/keyreplace return the original list verbatim;
-//! keystore appends so it still materializes).
+//! The mutation BIFs (`lists:delete/2`, `lists:keydelete/3`,
+//! `lists:keyreplace/4`, `lists:keystore/4`) are measured with the same
+//! hit_front/hit_back/miss matrix: `hit_front` exposes the prefix-only rebuild
+//! (a front match rebuilds zero prefix cells and reuses the suffix), `miss`
+//! exposes the no-op return where semantics allow it.
+//!
+//! `lists:subtract/2` adds representative list-difference shapes:
+//! an empty right-hand list, a miss, front/back removals, and a sparse
+//! multi-removal case. These distinguish no-op return, suffix reuse, and
+//! prefix rebuild costs.
 //!
 //! All measurements go through `BifTable::dispatch` -- the production
 //! call path -- so the shim's per-call args clone is folded in. That
@@ -63,6 +67,14 @@ fn atom_term(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("valid atom"))
 }
 
+fn list_from_terms(elems: Vec<Term>) -> Term {
+    let mut tail = Term::nil();
+    for elem in elems.into_iter().rev() {
+        tail = Term::cons(elem, tail);
+    }
+    tail
+}
+
 /// Dispatch `lists:Name/Arity` and panic on anything but a normal return --
 /// the search BIFs never trap and never raise on these well-formed inputs.
 fn dispatch(bif: &BifTable, name: &str, arity: u32, args: &[Term]) -> Term {
@@ -95,6 +107,68 @@ fn bench_member(c: &mut Criterion) {
         });
         group.bench_function(format!("miss/{n}"), |b| {
             b.iter(|| black_box(dispatch(&bif, "member", 2, black_box(&args_miss))));
+        });
+    }
+    group.finish();
+}
+
+fn bench_delete(c: &mut Criterion) {
+    let bif = BifTable::new();
+    let mut group = c.benchmark_group("lists_delete_2");
+    for &n in SIZES {
+        let list = atom_list(n);
+        let elem_front = atom_term("a0");
+        let elem_back = atom_term(&format!("a{}", n - 1));
+        let elem_miss = atom_term("zzz_not_present");
+        let args_front = vec![elem_front.clone(), list.clone()];
+        let args_back = vec![elem_back.clone(), list.clone()];
+        let args_miss = vec![elem_miss.clone(), list.clone()];
+        group.bench_function(format!("hit_front/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "delete", 2, black_box(&args_front))));
+        });
+        group.bench_function(format!("hit_back/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "delete", 2, black_box(&args_back))));
+        });
+        group.bench_function(format!("miss/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "delete", 2, black_box(&args_miss))));
+        });
+    }
+    group.finish();
+}
+
+fn bench_subtract(c: &mut Criterion) {
+    let bif = BifTable::new();
+    let mut group = c.benchmark_group("lists_subtract_2");
+    for &n in SIZES {
+        let lhs = atom_list(n);
+        let rhs_empty = Term::nil();
+        let rhs_miss = list_from_terms(vec![atom_term("zzz_not_present")]);
+        let rhs_front = list_from_terms(vec![atom_term("a0")]);
+        let rhs_back = list_from_terms(vec![atom_term(&format!("a{}", n - 1))]);
+        let rhs_spread = list_from_terms(vec![
+            atom_term("a0"),
+            atom_term(&format!("a{}", n / 2)),
+            atom_term(&format!("a{}", n - 1)),
+        ]);
+        let args_empty = vec![lhs.clone(), rhs_empty];
+        let args_miss = vec![lhs.clone(), rhs_miss];
+        let args_front = vec![lhs.clone(), rhs_front];
+        let args_back = vec![lhs.clone(), rhs_back];
+        let args_spread = vec![lhs.clone(), rhs_spread];
+        group.bench_function(format!("empty_rhs/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "subtract", 2, black_box(&args_empty))));
+        });
+        group.bench_function(format!("miss/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "subtract", 2, black_box(&args_miss))));
+        });
+        group.bench_function(format!("remove_front/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "subtract", 2, black_box(&args_front))));
+        });
+        group.bench_function(format!("remove_back/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "subtract", 2, black_box(&args_back))));
+        });
+        group.bench_function(format!("remove_spread/{n}"), |b| {
+            b.iter(|| black_box(dispatch(&bif, "subtract", 2, black_box(&args_spread))));
         });
     }
     group.finish();
@@ -297,6 +371,8 @@ fn bench_keystore(c: &mut Criterion) {
 criterion_group!(
     benches,
     bench_member,
+    bench_delete,
+    bench_subtract,
     bench_keyfind,
     bench_keysearch,
     bench_keymember,

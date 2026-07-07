@@ -35,6 +35,54 @@ pub(crate) fn term_to_vec(list: &Term) -> Option<Vec<Term>> {
     }
 }
 
+fn validate_proper_list_badarg(list: &Term) -> Result<(), Exception> {
+    let mut cur: &Term = list;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(()),
+            ReprView::Cons(_, tail) => cur = tail,
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
+fn scan_first_exact_match(elem: &Term, list: &Term) -> Result<Option<usize>, Exception> {
+    let mut cur: &Term = list;
+    let mut pos = 0;
+    let mut first_match = None;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(first_match),
+            ReprView::Cons(head, tail) => {
+                if first_match.is_none() && head == elem {
+                    first_match = Some(pos);
+                }
+                pos += 1;
+                cur = tail;
+            }
+            _ => return Err(Exception::badarg_no_interner()),
+        }
+    }
+}
+
+fn split_drop_at_owned_badarg(list: Term, mp: usize) -> Result<(Vec<Term>, Term), Exception> {
+    let mut cur = list;
+    let mut prefix: Vec<Term> = Vec::with_capacity(mp);
+    for _ in 0..mp {
+        let (head, tail) = match cur.into_repr_owned() {
+            ReprOwned::Cons(h, t) => (h, t),
+            _ => return Err(Exception::badarg_no_interner()),
+        };
+        prefix.push(head);
+        cur = tail;
+    }
+    let suffix = match cur.into_repr_owned() {
+        ReprOwned::Cons(_, t) => t,
+        _ => return Err(Exception::badarg_no_interner()),
+    };
+    Ok((prefix, suffix))
+}
+
 /// Build a proper list `Term` from a `Vec<Term>` (head-to-tail order).
 pub(crate) fn vec_to_list(elems: Vec<Term>) -> Term {
     let mut tail = Term::nil();
@@ -707,8 +755,24 @@ pub fn bif_suffix_2(suffix: Term, list: Term) -> Result<Term, Exception> {
     cost = "len(arg1) / 32"
 )]
 pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<Term, Exception> {
-    let mut elems = term_to_vec(&list1).ok_or_else(Exception::badarg_no_interner)?;
     let removals = term_to_vec(&list2).ok_or_else(Exception::badarg_no_interner)?;
+    if removals.is_empty() {
+        validate_proper_list_badarg(&list1)?;
+        return Ok(list1);
+    }
+    if removals.len() == 1 {
+        let Some(pos) = scan_first_exact_match(&removals[0], &list1)? else {
+            return Ok(list1);
+        };
+        let (prefix, suffix) = split_drop_at_owned_badarg(list1, pos)?;
+        let mut rest = suffix;
+        for p in prefix.into_iter().rev() {
+            rest = Term::cons(p, rest);
+        }
+        return Ok(rest);
+    }
+
+    let mut elems = term_to_vec(&list1).ok_or_else(Exception::badarg_no_interner)?;
     for r in removals {
         if let Some(pos) = elems.iter().position(|e| *e == r) {
             elems.remove(pos);
@@ -729,11 +793,15 @@ pub fn bif_subtract_2(list1: Term, list2: Term) -> Result<Term, Exception> {
 /// returns the list unchanged.
 #[dreamvm_bif_macro::bif(module = "lists", name = "delete", arity = 2, cost = 3)]
 pub fn bif_delete_2(elem: Term, list: Term) -> Result<Term, Exception> {
-    let mut elems = term_to_vec(&list).ok_or_else(Exception::badarg_no_interner)?;
-    if let Some(pos) = elems.iter().position(|e| *e == elem) {
-        elems.remove(pos);
+    let Some(pos) = scan_first_exact_match(&elem, &list)? else {
+        return Ok(list);
+    };
+    let (prefix, suffix) = split_drop_at_owned_badarg(list, pos)?;
+    let mut rest = suffix;
+    for p in prefix.into_iter().rev() {
+        rest = Term::cons(p, rest);
     }
-    Ok(vec_to_list(elems))
+    Ok(rest)
 }
 
 // ---------------------------------------------------------------------------
