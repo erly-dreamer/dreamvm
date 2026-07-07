@@ -390,6 +390,23 @@ section targets (still open).
   -> bare `fn`). **M** -- intern the MFA to a cached index on the `ExtFunc`
   operand. Plus the `call_ext` arg list heap-allocs a `Vec<Term>` per call
   (`lib.rs:15562`) -- **S**, SmallVec/stack arrays.
+  - **LANDED (branch `perf/call-ext-mfa-intern`):** `ExtFunc::bif_ref` caches
+    the static-table `BifRef` at IR-lowering time (`BifResolver::resolve_static_bif`,
+    a new trait method that excludes process-BIF sentinels). `dispatch_resolved_mfa`
+    reads the cached index for `call_ext`/`call_ext_only` and skips the per-call
+    `BifTable::lookup` (no String alloc, no HashMap probe); apply/dynamic pass
+    `None` and use the lookup. The two `dispatch_resolved_mfa` hot arms
+    (static-BIF + process-BIF) also build `args` as `SmallVec<[Term; 4]>`
+    (inline for the common arity-0-4 BIF surface), eliminating the per-call
+    `Vec<Term>` heap alloc. Measured via
+    `crates/dreamvm/examples/callext_bif_probe.rs` under LD_PRELOAD
+    `malloc-count.so` (600k BIF call_ext resolutions): 3,608,916 -> 1,808,916
+    mallocs, a delta of exactly 1,800,000 = 3 mallocs per call (2 String keys
+    + 1 args Vec). The criterion `jit_call_paths` `callext_bif` leg is the
+    directional wall-clock signal (~3-13% per-call reduction in `--quick`
+    mode, needs quiet-host A/B); `scripts/perf-throughput.sh` `callext_bif`
+    row is the DREAM-vs-OTP end-to-end ratio. Full workspace tests +
+    differential oracle green.
 - **~26-deep `try_intercept_*` string-compare chain ahead of the BIF table**
   (`lib.rs:15402-15546`) walked on every external call. **M-L** -- gate on the
   module atom first / perfect hash.
