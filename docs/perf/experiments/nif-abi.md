@@ -207,6 +207,18 @@ into an MFA table and reintroduce the bug -- a doc/comment note at the chain
 head, not a dispatch change. No micro-bench gate applies (nothing per-call
 was removed).
 
+2026-07-07 scoped call_ext dispatch follow-on: the dynamic arms above still
+block a broad MFA-table rewrite. The safe local change is narrower:
+direct `CallExt` and `CallExtOnly` sites now distinguish an IR-cached static
+BIF miss from a dynamic apply/call_fun lookup, so a direct cached miss no
+longer probes the static BIF table again. Dynamic apply paths still run the
+same intercept order and still resolve the BIF table at runtime. The
+`BifTable` and `ProcessBifTable` MFA indexes now store the registry's static
+borrowed names, so table lookups no longer allocate owned `String` keys.
+Process-BIF index caching on `ExtFunc` remains a wider IR change, and the
+try_intercept chain remains per-call because of the dynamic exceptions listed
+above.
+
 **C (registration unification) -- decisions made; conversion is its own
 validated chunk.** Two design questions resolved:
 

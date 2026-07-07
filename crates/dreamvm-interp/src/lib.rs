@@ -9469,6 +9469,37 @@ impl DispatchSite {
     }
 }
 
+/// Static-BIF lookup policy for [`Dispatcher::dispatch_resolved_mfa`].
+///
+/// Direct `CallExt` and `CallExtOnly` sites carry the IR-lowered
+/// [`dreamvm_ir::ExtFunc::bif_ref`] cache. For those sites, `None` is a cached
+/// static-table miss, so the static-BIF stage must not probe the table again.
+///
+/// Dynamic sites (`apply`, `call_fun`, and `erlang:apply/{2,3}`) do not have an
+/// `ExtFunc` operand. They must still resolve the current MFA against the static
+/// BIF table at runtime, including the documented dynamic exceptions that run
+/// immediately before and after the lookup.
+#[derive(Clone, Copy)]
+enum StaticBifLookup {
+    DirectCallExt { bif_ref: Option<BifRef> },
+    Dynamic,
+}
+
+impl StaticBifLookup {
+    fn resolve(
+        self,
+        table: &dreamvm_bif_erlang::BifTable,
+        module: &str,
+        function: &str,
+        arity: u32,
+    ) -> Option<BifRef> {
+        match self {
+            StaticBifLookup::DirectCallExt { bif_ref } => bif_ref,
+            StaticBifLookup::Dynamic => table.lookup(module, function, arity),
+        }
+    }
+}
+
 /// Outcome of [`Dispatcher::dispatch_resolved_mfa`].
 ///
 /// `Handled` means the shared chain claimed the MFA (an intercept fired, or it
@@ -15093,7 +15124,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &target_fun_name,
             eff_arity,
             DispatchSite::Apply3 { is_tail },
-            None,
+            StaticBifLookup::Dynamic,
         ) {
             MfaDispatchOutcome::Handled(step) => Some(step),
             MfaDispatchOutcome::FallThrough => {
@@ -15270,7 +15301,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &fun_name,
                     closure.arity,
                     DispatchSite::Apply2 { is_tail },
-                    None,
+                    StaticBifLookup::Dynamic,
                 ) {
                     MfaDispatchOutcome::Handled(step) => return Some(step),
                     MfaDispatchOutcome::FallThrough => {
@@ -16909,19 +16940,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// into the register bank (`install_dynamic_apply_args`) before calling in;
     /// the register layout is identical to a direct `CallExt` of the same MFA.
     ///
-    /// `static_bif_hint` is the cached static-table resolution from the
-    /// [`dreamvm_ir::ExtFunc::bif_ref`] operand field (populated at IR-lowering
-    /// time). When present it replaces the per-call `BifTable::lookup` (two
-    /// `String` allocations + a `HashMap` probe) at the static-BIF point below;
-    /// when `None` the lookup runs as before. Dynamic sites (apply / call_fun)
-    /// have no `ExtFunc` and pass `None`.
+    /// `static_bif_lookup` tells the static-BIF stage whether this MFA came
+    /// from a direct `ExtFunc` operand or from a dynamic apply/call_fun site.
+    /// Direct sites trust the IR-lowered `ExtFunc::bif_ref` cache, including a
+    /// cached miss. Dynamic sites still probe the table at runtime.
     fn dispatch_resolved_mfa(
         &mut self,
         module_name: &str,
         func_name: &str,
         arity: u32,
         site: DispatchSite,
-        static_bif_hint: Option<BifRef>,
+        static_bif_lookup: StaticBifLookup,
     ) -> MfaDispatchOutcome {
         // P6: this is THE MFA-resolution funnel (CallExt / CallExtOnly / apply /
         // call_fun). Hold a `CaughtDispatch` guard across the whole body so every
@@ -17154,14 +17183,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // regular BIF (atom Order only) so the chain falls through to the maps
         // HO fallback (Fallback 2b).
         //
-        // `static_bif_hint` (from `ExtFunc::bif_ref`, populated at lower time)
-        // is the cached resolution: `Some` => dispatch directly by index;
-        // `None` => the MFA is known-absent from the static table (cached miss),
-        // so the lookup is skipped too. Either way no per-call `String`
-        // allocation / `HashMap` probe. Dynamic sites (apply) pass `None` from a
-        // real lookup; the `or_else` keeps their behaviour identical.
+        // Direct sites use the cached `ExtFunc::bif_ref`; a cached miss skips
+        // the static table. Dynamic apply/call_fun sites still perform the
+        // runtime lookup here, after all ordered dynamic intercepts above.
         if let Some(bif_ref) =
-            static_bif_hint.or_else(|| self.bif_table.lookup(module_name, func_name, dest_arity))
+            static_bif_lookup.resolve(self.bif_table, module_name, func_name, dest_arity)
             && !self.is_maps_iterator_fun_order(module_name, func_name, arity)
             && !self.unicode_bif_defers_to_bytecode(module_name, func_name, arity)
         {
@@ -17788,7 +17814,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             func_name,
             dest.arity,
             DispatchSite::CallExt,
-            dest.bif_ref,
+            StaticBifLookup::DirectCallExt {
+                bif_ref: dest.bif_ref,
+            },
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback::<JIT>(dest),
@@ -18231,7 +18259,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             func_name,
             dest.arity,
             DispatchSite::CallExtOnly,
-            dest.bif_ref,
+            StaticBifLookup::DirectCallExt {
+                bif_ref: dest.bif_ref,
+            },
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_only_user_module_fallback(dest),
@@ -21940,7 +21970,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 DispatchSite::CallFun
             };
-            match self.dispatch_resolved_mfa(&mod_name, &fun_name, arity, bif_site, None) {
+            match self.dispatch_resolved_mfa(
+                &mod_name,
+                &fun_name,
+                arity,
+                bif_site,
+                StaticBifLookup::Dynamic,
+            ) {
                 MfaDispatchOutcome::Handled(step) => return step,
                 MfaDispatchOutcome::FallThrough => {
                     // Not a native BIF: dispatch into the user module.
@@ -22214,7 +22250,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &fun_name_str,
             *arity,
             DispatchSite::Apply,
-            None,
+            StaticBifLookup::Dynamic,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
@@ -22393,7 +22429,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &fun_name_str,
             *arity,
             DispatchSite::ApplyLast,
-            None,
+            StaticBifLookup::Dynamic,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
@@ -26268,6 +26304,27 @@ mod tests {
         assert!(
             !dreamvm_resources::in_caught_dispatch(),
             "the guard clears even though the wrapped call unwound (self-healing)"
+        );
+    }
+
+    #[test]
+    fn static_bif_lookup_respects_direct_cached_miss() {
+        let bif_table = BifTable::new();
+        let dynamic = StaticBifLookup::Dynamic.resolve(&bif_table, "erlang", "+", 2);
+        assert!(
+            dynamic.is_some(),
+            "dynamic dispatch must still resolve static BIFs at runtime"
+        );
+        assert_eq!(
+            StaticBifLookup::DirectCallExt { bif_ref: dynamic }
+                .resolve(&bif_table, "erlang", "+", 2,),
+            dynamic,
+            "direct dispatch must use the cached static BIF ref"
+        );
+        assert_eq!(
+            StaticBifLookup::DirectCallExt { bif_ref: None }.resolve(&bif_table, "erlang", "+", 2),
+            None,
+            "a direct cached miss must not probe the static BIF table again"
         );
     }
 

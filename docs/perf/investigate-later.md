@@ -52,10 +52,11 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   ineligible); the intra-iteration lattice for LEAF functions (straight-line
   fixnum-arith chains, no backedge); the `Bif2` comparison form (`X = A < B`).
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
-  before the cached bif_ref (gate on module atom / perfect hash); the
-  `ProcessBifTable::lookup` still allocates 2 Strings for process-BIF + user-
-  module `call_ext` (cache the process-BIF index too); the `apply`/dynamic path
-  still allocates 2 Strings/call.
+  before the cached bif_ref (gate on module atom / perfect hash); process-BIF
+  lookup no longer allocates `String`s but still has no cached `ExtFunc` index
+  (requires an IR-lane change); the `apply`/dynamic path no longer allocates
+  `String` lookup keys but still pays a runtime hash probe and still
+  materializes owned MFA names in the interp fallback/trace setup.
 - **lists**: `delete/2` + `subtract/2` still `term_to_vec` (same borrow-stream
   shape; subtract is harder -- removes one match per L2 element across L1).
 - **process**: `ProcessHeap::with_capacity` was already live and
@@ -463,12 +464,13 @@ section targets (still open).
   NOTE the tid_term UAF lesson (arc-A): anything stored in the process-independent
   registry and cloned by schedulers must be an ATOMIC box. The `read_concurrency`
   work kept that discipline (the tid ref is minted via `with_shared_boxes`).
-- **`call_ext` BIF resolution allocates two `String`s per call** to key a
+- **`call_ext` BIF resolution allocation history and residuals.** The original
+  path allocated two `String`s per call to key a
   `HashMap<(String,String,u32),_>` (`bif-erlang/src/dispatch.rs:493-496`,
-  `process.rs:10743`). The `gc_bif`/`bif` path is already clean (pre-resolved u32
-  -> bare `fn`). **M** -- intern the MFA to a cached index on the `ExtFunc`
+  `process.rs:10743`). The `gc_bif`/`bif` path was already clean (pre-resolved
+  u32 -> bare `fn`). **M**: intern the MFA to a cached index on the `ExtFunc`
   operand. Plus the `call_ext` arg list heap-allocs a `Vec<Term>` per call
-  (`lib.rs:15562`) -- **S**, SmallVec/stack arrays.
+  (`lib.rs:15562`). **S**: SmallVec/stack arrays.
   - **LANDED (branch `perf/call-ext-mfa-intern`):** `ExtFunc::bif_ref` caches
     the static-table `BifRef` at IR-lowering time (`BifResolver::resolve_static_bif`,
     a new trait method that excludes process-BIF sentinels). `dispatch_resolved_mfa`
@@ -486,6 +488,18 @@ section targets (still open).
     mode, needs quiet-host A/B); `scripts/perf-throughput.sh` `callext_bif`
     row is the DREAM-vs-OTP end-to-end ratio. Full workspace tests +
     differential oracle green.
+  - **LANDED (branch `perf/callext-dispatch-fastpath`):** direct
+    `CallExt`/`CallExtOnly` now trust the IR-cached `ExtFunc::bif_ref`,
+    including cached misses, instead of re-running `BifTable::lookup` on
+    `None`. Dynamic `apply`/`call_fun` paths still perform the runtime lookup
+    after the ordered dynamic intercepts. `BifTable` and `ProcessBifTable`
+    now key their MFA indexes by borrowed static registry names, so lookups no
+    longer build owned `String`s per call. Residual work: process-BIF index
+    caching needs an IR change; dynamic paths still pay the hash probe and
+    still allocate owned MFA names before fallback/trace handling; the
+    try_intercept chain is unchanged because `unicode`, `file`,
+    `application_controller`, maps iterator, and encoding-trap arms are
+    value/state dynamic.
 - **~26-deep `try_intercept_*` string-compare chain ahead of the BIF table**
   (`lib.rs:15402-15546`) walked on every external call. **M-L** -- gate on the
   module atom first / perfect hash.

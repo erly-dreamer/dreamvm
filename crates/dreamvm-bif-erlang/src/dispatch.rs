@@ -221,7 +221,7 @@ pub(crate) const PROCESS_BIF_SENTINEL_BASE: u32 = u32::MAX / 2;
 /// resolves handles back to the entry and dispatches function calls.
 #[derive(Clone)]
 pub struct BifTable {
-    by_mfa: HashMap<(String, String, u32), BifRef>,
+    by_mfa: HashMap<(&'static str, &'static str, u32), BifRef>,
     /// All inventory-collected BIF entries. Indexed by BifRef (0..N).
     /// Owned so dispatch is O(1) by index without re-visiting the inventory.
     entries: Vec<BifRegistration>,
@@ -232,7 +232,7 @@ pub struct BifTable {
     /// Not consulted by [`BifTable::lookup`] (runtime dispatch); only by
     /// [`BifTable::resolve_bif`] (IR lowering). Indices are in the sentinel
     /// range starting at [`PROCESS_BIF_SENTINEL_BASE`].
-    process_resolver: HashMap<(String, String, u32), BifRef>,
+    process_resolver: HashMap<(&'static str, &'static str, u32), BifRef>,
     /// Pre-computed set of [`BifRef`] handles for the process-dictionary BIFs.
     ///
     /// Populated at construction time from the inventory-registered pdict
@@ -284,7 +284,7 @@ impl BifTable {
         let mut by_mfa = HashMap::with_capacity(raw.len());
         let mut entries = Vec::with_capacity(raw.len());
         for (idx, reg) in raw.iter().enumerate() {
-            let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
+            let key = (reg.module, reg.function, reg.arity);
             let bif_ref = BifRef::new(idx as u32);
             if by_mfa.insert(key, bif_ref).is_some() {
                 panic!(
@@ -322,8 +322,7 @@ impl BifTable {
         ];
         let mut pdict_bifs = HashSet::with_capacity(pdict_mfas.len());
         for &(module, function, arity) in pdict_mfas {
-            let key = (module.to_string(), function.to_string(), arity);
-            match by_mfa.get(&key) {
+            match by_mfa.get(&(module, function, arity)) {
                 Some(&bif_ref) => {
                     pdict_bifs.insert(bif_ref);
                 }
@@ -462,7 +461,7 @@ impl BifTable {
         >,
     ) {
         for (module, function, arity, cost, func) in entries {
-            let key = (module.to_string(), function.to_string(), arity);
+            let key = (module, function, arity);
             // If already registered (e.g. via inventory), skip silently.
             if self.by_mfa.contains_key(&key) {
                 continue;
@@ -503,7 +502,7 @@ impl BifTable {
     ) {
         for (module, function, arity, cost, func) in entries {
             let idx = self.entries.len() + self.ext.len();
-            let key = (module.to_string(), function.to_string(), arity);
+            let key = (module, function, arity);
             let bif_ref = BifRef::new(idx as u32);
             if self.by_mfa.contains_key(&key) {
                 panic!(
@@ -529,8 +528,7 @@ impl BifTable {
     ///
     /// Returns `Some(BifRef)` if the MFA is registered, `None` otherwise.
     pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<BifRef> {
-        let key = (module.to_string(), function.to_string(), arity);
-        self.by_mfa.get(&key).copied()
+        self.by_mfa.get(&(module, function, arity)).copied()
     }
 
     /// Retrieve the `BifEntry` for a resolved [`BifRef`].
@@ -677,11 +675,7 @@ impl BifTable {
     /// Must be called at most once; panics in debug builds on duplicate MFA.
     pub fn extend_process_bif_resolver(&mut self) {
         for (offset, entry) in crate::process::PROCESS_BIF_REGISTRY.iter().enumerate() {
-            let key = (
-                entry.module.to_string(),
-                entry.function.to_string(),
-                entry.arity,
-            );
+            let key = (entry.module, entry.function, entry.arity);
             let sentinel = BifRef::new(PROCESS_BIF_SENTINEL_BASE + offset as u32);
             assert!(
                 !self.process_resolver.contains_key(&key),
@@ -739,12 +733,9 @@ impl BifResolver for BifTable {
     fn resolve_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
             .or_else(|| {
-                let key = (
-                    module.as_str().to_string(),
-                    function.as_str().to_string(),
-                    arity,
-                );
-                self.process_resolver.get(&key).copied()
+                self.process_resolver
+                    .get(&(module.as_str(), function.as_str(), arity))
+                    .copied()
             })
     }
 

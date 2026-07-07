@@ -10,24 +10,23 @@
 //   mul_tight   -- `erlang:*/2` called in a tight loop. Arith BIFs share the
 //                  same dispatch path; this confirms +/2 is not a special case.
 //
-//   lookup      -- BifTable::lookup(module, function, arity) round-trip.
-//                  Isolates the HashMap lookup cost from the BIF body cost.
-//                  Hot path in the interpreter's CallExt handler.
+//   lookup      -- BifTable::lookup and ProcessBifTable::lookup round-trips.
+//                  Isolates HashMap lookup cost from BIF body cost. Hot path in
+//                  the interpreter's CallExt handler.
 //
 // All workloads use pre-resolved BifRef values where possible to keep the
 // timed region focused on the cost being measured.
 //
 // Performance budget (from `docs/crates/dreamvm-bif-erlang.md`):
 //   Arith BIF dispatch: O(10 ns) per call at v0.2 baseline.
-//   Lookup: O(100 ns) per call (HashMap with owned-String keys; acceptable
-//   at v0.1; a future rewrite to static str keys may improve this).
+//   Lookup: O(20 ns) per call after the static borrowed-MFA key rewrite.
 
 #![allow(missing_docs)]
 
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
-use dreamvm_bif_erlang::BifTable;
+use dreamvm_bif_erlang::{BifTable, ProcessBifTable};
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -92,12 +91,21 @@ fn bench_mul_throughput(c: &mut Criterion) {
 
 fn bench_lookup(c: &mut Criterion) {
     let bif_table = BifTable::new();
+    let process_bif_table = ProcessBifTable::new();
 
     let mut group = c.benchmark_group("bif_dispatch");
 
     group.bench_function("lookup_add", |b| {
         b.iter(|| {
             let r = bif_table.lookup(black_box("erlang"), black_box("+"), black_box(2_u32));
+            black_box(r);
+        });
+    });
+
+    group.bench_function("process_lookup_self", |b| {
+        b.iter(|| {
+            let r =
+                process_bif_table.lookup(black_box("erlang"), black_box("self"), black_box(0_u32));
             black_box(r);
         });
     });
