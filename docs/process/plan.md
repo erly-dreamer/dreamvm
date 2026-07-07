@@ -44,37 +44,29 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign, next-wave batch (2026-07-07).** Continue the
-performance-parity program from the four landed perf waves. Behavioral parity
-is verified closed; the remaining v0.7 half is still performance parity under
-ADR 0023's parity-or-better bar. The measured gap remains structural
-(interpreter dispatch plus Cranelift native-path breadth vs BeamAsm), so this
-batch maximizes measured progress while preserving BEAM-observable behavior.
+**v0.7 perf campaign, next pickup (2026-07-07).** Continue the
+performance-parity program from the completed next-wave batch. Behavioral
+parity is verified closed; the remaining v0.7 half is still performance parity
+under ADR 0023's parity-or-better bar. The measured gap remains structural:
+interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Candidate lanes are crate-disjoint and measure-first:
+Preferred next lane: `dreamvm-jit-cranelift` Tier-2 breadth, starting with the
+`Bif2` comparison form (`X = A < B`) or the straight-line leaf-function lattice.
+Those are behavior-preserving extensions of the now-sound accumulator lattice
+and do not overlap the reverted call_ext experiment.
 
-- `dreamvm-jit-cranelift`: broaden Tier-2 lattice eligibility so base-case
-  exits do not make recursive-case accumulator loops inert.
-- `dreamvm-interp` / `dreamvm-bif-erlang`: narrow `call_ext` dispatch overhead
-  where the existing static BIF hint still falls through costly intercept or
-  process-BIF lookup work.
-- `dreamvm-bif-lists`: borrow-stream `lists:delete/2` and investigate the
-  harder `lists:subtract/2` first-occurrence removal shape.
-- `dreamvm-process`: reduce `Process::new` spawn cost via heap capacity /
-  collection initialization work, gated by the spawn-footprint meters.
+Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
+static-BIF regression is root-caused. The allocation target remains valid, but
+the 2026-07-07 attempt was reverted after `callext_bif` A/B.
 
-Definition of done:
+Definition of done for the next lane:
 
-- Each lane reads its scope docs, performs the v0.8 interop conflict-check,
-  profiles or benchmarks before changing, and either commits a scoped win with
-  local gates green or reports why the lever should be dropped.
-- Non-trivial code changes receive a fresh-eyes review before integration.
-- The batch integrates linearly into main, `just preflight` passes on the
-  integrated result, and the quiet-window comparative A/B is recorded under
-  `docs/perf/runs/`.
-- Landed queue entries are deleted or rewritten as remaining follow-ons, scope
-  docs and experiment docs are current, and found-but-not-fixed observations
-  are routed before the plan returns to a clean pickup point.
+- Measure before changing, preferably with both the focused Criterion row and a
+  release-binary interleaved A/B when the row can affect `perf-throughput`.
+- Keep the change self-contained, fresh-eyes-review non-trivial code, and run
+  the relevant focused tests before integration.
+- Update the matching experiment / scope docs and route found-but-not-fixed
+  items before moving another candidate into *Now*.
 
 ---
 
@@ -99,31 +91,19 @@ or ADR-decided.)
 
 ## Last completed
 
-**v0.7 perf campaign -- four waves of parallel perf levers (2026-07-06).** Drove
-the performance-parity half forward via a PM-orchestrated parallel-subagent
-cadence (crate-disjoint lanes per wave, fresh-eyes review where non-trivial,
-A/B-verified in the quiet inter-batch windows). Headline: the **JIT recursion
-arc CONVERGED** -- every unbounded JIT shape (self-tail, mutual, cross-module
-CallExt, tail cycles) now has a yield-safe native lowering, plus the Tier-2
-cross-op unboxed lattice (~17x JIT-vs-interp on a lattice-active loop). The
-`tailchain` ledger row moved 50.99 -> 26.80 (the native tail-cycle lowering),
-`gen_server` 8.65 -> 5.44, `ring` 34.27 -> 30.87; every measured row a win or
-neutral vs the session-start baseline. Other landed levers: ETS
-`read_concurrency` (hash + ordered_set sharding), `lists` + `maps` borrow-
-streamed iteration, Process struct rare-state hoist (1688 -> 880 B, -48%
-cumulative across two waves), SpawnDefaults lock-free, ProcessBifCtx wakeup-Vec
-reuse, `call_ext` MFA interning, live-pid set sharding. A fresh-eyes review
-caught + closed a silent i64 Add/Sub overflow in the JIT lattice (the prior
-tests were inert -- exercising the slab path, not the lattice) -- the discipline
-working as intended. Behavioral side: the `re` exotic-PCRE2 + newline residues
-were found ALREADY CLOSED (c-pcre2 shipped) -- ADR 0027 formalizes, stale
-backlog entries deleted. The absolute ratios are still far from the 1.5x bar on
-compute-heavy rows (the structural JIT-shim-per-op + dispatch cliff remain); a
-truly-quiet re-measure for `status.md` is owed (host has unavoidable background
-load). Campaign status + open next-wave candidates in `investigate-later.md`
-"v0.7 perf campaign -- status"; the W1+W2 A/B in `runs/wave12-ab-2026-07-06.md`.
-Forward: more JIT Tier-2 breadth, the remaining per-lever follow-ons, the
-non-perf OTP-parity residuals (debugger substrate, custom-epmd creation).
+**v0.7 perf campaign, next-wave batch (2026-07-07).** Integrated three
+measured wins and dropped one regressing lever. Landed: JIT path-sensitive
+lattice eligibility for exit-only accumulator writes, plus the call-clobber
+soundness fix; `lists:delete/2` borrowed full-list validation with suffix reuse
+and empty/singleton `lists:subtract/2` fast paths; `ProcessHeap` young+old
+region co-location in one allocation for the `unsafe-arena` spawn path.
+
+The `call_ext` borrowed-key / cached-miss fastpath was reverted after batch
+A/B pinned a `callext_bif` static-BIF CLI regression. The prior W4
+`ExtFunc::bif_ref` MFA-interning win remains; only the later lookup-key attempt
+was dropped. Batch evidence is recorded in
+`docs/perf/runs/wave5-ab-2026-07-07.md`. Residuals are routed in
+`docs/perf/investigate-later.md`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

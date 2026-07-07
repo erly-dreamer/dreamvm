@@ -12,7 +12,7 @@ allocation, ETS keyed-select).
 Promote a candidate to `experiments/<lever>.md` + a `perf/<lever>` branch when we
 decide to scope it. Nothing here is off the table, including the large arcs.
 
-## v0.7 perf campaign -- status (2026-07-06)
+## v0.7 perf campaign status (2026-07-07)
 
 Four waves of parallel perf levers landed on main (2026-07-06), each a
 crate-disjoint branch, fresh-eyes-reviewed where non-trivial, and A/B-verified
@@ -39,6 +39,12 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   re-review); `call_ext` MFA intern (ExtFunc::bif_ref cache + SmallVec args,
   -3 mallocs/call); Process monitor/link cluster hoist (1240 -> 880 B,
   cumulative -48%); `lists` keydelete/keyreplace/keystore borrow-streamed.
+- **W5**: JIT path-sensitive lattice admission for exit-only accumulator writes
+  plus the call-clobber soundness fix; `lists:delete/2` borrowed scan and
+  suffix reuse plus empty/singleton `lists:subtract/2` fast paths;
+  `ProcessHeap` young+old region co-location for the `unsafe-arena` spawn path.
+  The call_ext borrowed-key / cached-miss fastpath was tried and reverted after
+  a static-BIF `callext_bif` release-binary regression.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -50,12 +56,16 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
 - **JIT**: the intra-iteration lattice for LEAF functions (straight-line
   fixnum-arith chains, no backedge); the `Bif2` comparison form (`X = A < B`).
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
-  before the cached bif_ref (gate on module atom / perfect hash); the
-  `ProcessBifTable::lookup` still allocates 2 Strings for process-BIF + user-
-  module `call_ext` (cache the process-BIF index too); the `apply`/dynamic path
-  still allocates 2 Strings/call.
-- **lists**: `delete/2` + `subtract/2` still `term_to_vec` (same borrow-stream
-  shape; subtract is harder -- removes one match per L2 element across L1).
+  before the cached bif_ref (gate on module atom / perfect hash);
+  `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA
+  strings. A borrowed-key / cached-miss skip attempt looked good in lookup
+  microbenches but regressed the release `callext_bif` static-BIF row
+  (`pre_call_ext` median 1271 ms, post-call_ext 1318 ms in the four-way
+  interleaved run), so it is parked until the codegen or layout cause is
+  understood.
+- **lists**: full multi-removal `lists:subtract/2` still uses the materialized
+  fallback. The retained fast paths cover empty RHS and singleton RHS; a broader
+  borrowed drop-plan prototype regressed sparse multi-removal.
 - **process**: `ProcessHeap::with_capacity` was already live and
   `Process::new` already resolved `SpawnOpts::min_heap_size` before heap
   construction, so the eager-heap-capacity hypothesis was false as a fresh
