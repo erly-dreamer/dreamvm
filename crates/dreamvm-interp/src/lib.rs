@@ -13,6 +13,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
+use smallvec::SmallVec;
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::ProcessBifTable;
 use dreamvm_bif_lists::HoBifTable as ListsHoBifTable;
@@ -17170,7 +17172,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dest_arity,
                 DispatchOutcome::Bif,
             );
-            let args: Vec<Term> = (0..arg_count)
+            // SmallVec<[Term; 4]>: BIF arity is almost always 0-4 (the whole
+            // erlang: arithmetic/comparison/guard surface + lists:reverse/2,
+            // maps:get/2, etc.), so the inline buffer avoids the per-call Vec
+            // heap allocation on the common case. Larger arities spill to the
+            // heap exactly as the Vec did. `&args` coerces to `&[Term]` for
+            // every downstream dispatch/trace/cost call below.
+            let args: SmallVec<[Term; 4]> = (0..arg_count)
                 .map(|i| self.process.x_regs[i].clone())
                 .collect();
             // Chain B (f): call_count + call trace event (unconditional count
@@ -17272,7 +17280,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     arity,
                     DispatchOutcome::ProcessBif,
                 );
-                let args: Vec<Term> = (0..arg_count)
+                let args: SmallVec<[Term; 4]> = (0..arg_count)
                     .map(|i| self.process.x_regs[i].clone())
                     .collect();
                 trace_send_bif(
