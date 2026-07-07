@@ -142,18 +142,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**Lower static append CallExt in the JIT (2026-07-07).** The JIT now admits the
-cached static `erlang:++/2` `CallExt` shape as a local BIF operation inside
-self-tail loops and lowers it through a narrow append shim over X0/X1. Success
-stays native and charges raw append reductions; failure deopts so the
-interpreter raises through the canonical `CallExt` exception path. Self-tail
-loops are excluded from `ext_callable` because they can yield, and the live
-leaf-JIT gateways now step aside for tracing, `save_calls`, global call
-profiles, and breakpoints. Focused release A/B moved
-`callext_bif_loop:run/2` 489.2ms -> 181.0ms at 5M iterations and 940.7ms ->
-349.8ms at 10M iterations; adjacent `fib`, `jit_callext`, and `sieve` smokes
-were neutral. The branch throughput oracle matched OTP with `callext_bif` at
-4.91x.
+**Move full PLT dialyzer check out of default preflight (2026-07-07).** The
+minutes-long `dream_built_plt_matches_otp_analysis` DT-4 check is now ignored in
+the default suite and exposed as `just plt-check` for nightly and
+release-candidate validation. The cheaper DT-3 prebuilt-PLT dialyzer
+differential remains in the normal test suite, so routine preflight still
+covers launcher, PLT read, debug_info -> Core, analysis output, and exit-code
+parity without paying the full DREAM-built PLT cost every run.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

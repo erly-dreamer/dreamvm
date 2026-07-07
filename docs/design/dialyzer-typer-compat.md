@@ -522,15 +522,12 @@ compiler-app (GAP-2) gap surfaced on this path -- CB-1 had already
 brought the `compile:noenv_forms` slice up.
 
 **DT-3 -- MVP differential: analyze against a prebuilt PLT. -- DONE
-(under `--no_indentation`; default-indent wrapping is a documented
-residual).** The differential lives in
-`crates/dreamvm-cli/tests/dream_dialyzer_diff.rs` (`#[ignore]`d: a full
-classic-PLT analysis on DREAM's interpreter takes minutes -- run on
-demand with `--ignored --nocapture`). It compiles a clean module and a
-known-discrepancy module with OTP's `erlc +debug_info`, builds a small
-classic PLT (`--build_plt --apps erts`) on C BEAM, then runs **both** C
-BEAM dialyzer (the oracle) and `dream dialyzer` on the identical inputs
-and asserts byte-equality + exit codes:
+(default test-suite coverage).** The differential lives in
+`crates/dreamvm-cli/tests/dream_dialyzer_diff.rs`. It compiles a clean
+module and a known-discrepancy module with OTP's `erlc +debug_info`,
+builds a small classic PLT (`--build_plt --apps erts`) on C BEAM, then
+runs **both** C BEAM dialyzer (the oracle) and `dream dialyzer` on the
+identical inputs and asserts byte-equality + exit codes:
 
 - clean module -> exit `0`, `done (passed successfully)` -- matches OTP;
 - discrepancy module -> exit `2` (`?RET_DISCREPANCIES`) with the warning
@@ -641,7 +638,9 @@ fan-out. As doctrine predicted, exact-byte PLT equality is **not**
 required (the DREAM single-beam PLT is 508 B vs C BEAM's 507 B -- dict/set
 iteration order inside the compressed term -- but both read back
 correctly); equality is *behavioural* (same warnings). Covered by
-`dream_built_plt_matches_otp_analysis` in `dream_dialyzer_diff.rs`. The
+`dream_built_plt_matches_otp_analysis` in `dream_dialyzer_diff.rs`. That
+test is `#[ignore]`d in the default suite because it takes minutes; run it
+with `just plt-check` for nightly and release-candidate validation. The
 build *cost* (~525x C BEAM on the interpreter) is the DT-6 perf concern,
 not a correctness gap.
 

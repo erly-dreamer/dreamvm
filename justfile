@@ -14,6 +14,8 @@
 #                     check-compat-matrix, check-fixture-provenance). Run
 #                     before push or when in doubt. Delegates to
 #                     `cargo xtask preflight`.
+# `just plt-check`: explicit release/nightly full DREAM-built PLT
+#                     dialyzer check. Too slow for routine preflight.
 # `just check-layers` -- layer rule only.
 # `just fmt`       -- format the workspace.
 # `just fmt-check` -- fmt-check only (subset of `just gate`).
@@ -48,6 +50,13 @@ check: gate
 # Requires cargo-nextest (`cargo install cargo-nextest`); see CLAUDE.md.
 preflight:
     cargo xtask preflight
+
+# Release/nightly dialyzer PLT gate. Builds an erts classic PLT on DREAM,
+# verifies OTP can read it, and compares DREAM-vs-OTP analysis output using
+# that DREAM-built PLT. This takes several minutes and is intentionally ignored
+# by the default nextest/preflight suite.
+plt-check:
+    cargo nextest run -p dreamvm-cli --test dream_dialyzer_diff dream_built_plt_matches_otp_analysis --run-ignored only --test-threads=1
 
 # Layer rule only.
 check-layers:

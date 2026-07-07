@@ -34,17 +34,16 @@
 //! (`dialyzer.erl:sig(Src, false) -> Src`) for a stable assertion; the
 //! `default_indentation_matches` variant proves the wrapped form matches too.
 //!
-//! ## Why `#[ignore]`
+//! ## Default vs release/nightly coverage
 //!
-//! A full classic-PLT analysis on DREAM's interpreter takes minutes (it boots
-//! the kernel, reads an erts-sized PLT, and runs the analysis fan-out). That
-//! is far too heavy for the default `cargo test` gate, so this is an on-demand
-//! differential. The fast, always-run coverage lives in the `phash_oracle`
-//! golden test (the legacy term hash dialyzer's `dict` leans on, pinned to
-//! OTP) and the launcher flag-assembly unit tests in `main.rs`.
+//! The default test suite keeps the DT-3 prebuilt-PLT differential below: it
+//! proves `dream dialyzer` can read a C-BEAM-built classic PLT and produce the
+//! same warnings and exit codes as OTP. The much heavier DT-4 test builds the
+//! PLT on DREAM itself; that takes minutes and is `#[ignore]`d for explicit
+//! nightly / release-candidate runs.
 //!
 //! Run it with:
-//!   cargo test -p dreamvm-cli --test dream_dialyzer_diff -- --ignored --nocapture
+//!   just plt-check
 //!
 //! OTP citations:
 //! - `erts/etc/common/dialyzer.c:254-274` -- the C launcher argv.
@@ -341,8 +340,11 @@ fn build_erts_plt(
 /// full drop-in: build + analyze + matching output, no C BEAM in the loop.
 ///
 /// Heavy: minutes-of-CPU (builds a full erts PLT on DREAM's interpreter).
-/// Right-sized via a scoped slow-timeout override in `.config/nextest.toml`.
+/// Ignored in the default suite; run with `just plt-check` for nightly and
+/// release-candidate validation. Right-sized via a scoped slow-timeout override
+/// in `.config/nextest.toml`.
 #[test]
+#[ignore = "full DREAM-built PLT check is reserved for nightly/release runs"]
 fn dream_built_plt_matches_otp_analysis() {
     let Some(otp_root) = mise_otp_root() else {
         eprintln!("skip: dream_built_plt_matches_otp_analysis requires OTP 29.0.1");

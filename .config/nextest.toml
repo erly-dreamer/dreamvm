@@ -33,16 +33,18 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 # expensive). Scoped by test name so no other test is affected.
 #
 # dream_built_plt_matches_otp_analysis builds a full erts PLT on DREAM's
-# interpreter: ~320s wall-clock in isolation when every JIT compile succeeds,
-# observed 390-520s under full-workspace parallel load. Under ASLR the JIT
-# may relocate-overflow on a host-symbol call (cranelift 0.131 panics via
-# `unwrap()` on i32 PC-rel displacement >2 GiB); the panic is caught
-# (`JitError::FinalizePanicked`), the affected function degrades to
-# interpreter, AND the compiler is poisoned so every subsequent compile on
-# that thread also degrades -- correctness preserved, but the build slows
-# toward the pure-interpreter floor. 60s x 12 = 720s gives comfortable
-# headroom for parallel contention + the worst-case full bail-out without
-# being generous.
+# interpreter. It is ignored in the default suite and run explicitly by
+# `just plt-check` for nightly / release-candidate validation, but it still
+# needs a scoped timeout when invoked with `--run-ignored only`: ~320s
+# wall-clock in isolation when every JIT compile succeeds, observed 390-520s
+# under full-workspace parallel load. Under ASLR the JIT may relocate-overflow
+# on a host-symbol call (cranelift 0.131 panics via `unwrap()` on i32 PC-rel
+# displacement >2 GiB); the panic is caught (`JitError::FinalizePanicked`),
+# the affected function degrades to interpreter, AND the compiler is poisoned
+# so every subsequent compile on that thread also degrades -- correctness
+# preserved, but the build slows toward the pure-interpreter floor. 60s x 12 =
+# 720s gives comfortable headroom for parallel contention + the worst-case full
+# bail-out without being generous.
 [[profile.default.overrides]]
 filter = 'test(dream_built_plt_matches_otp_analysis)'
 slow-timeout = { period = "60s", terminate-after = 12 }
