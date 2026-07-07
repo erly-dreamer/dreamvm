@@ -1680,16 +1680,19 @@ fn emit_instrs(
     let mut block_terminated = false;
 
     // Tier-2 cross-op unboxed lattice: carries raw i64 accumulator values
-    // across the S3b self-tail-loop backedge, or across a straight-line leaf
-    // arithmetic chain, so the body operates on raw registers instead of
-    // tagged Terms. The self-tail mode establishes PHI params at the loop
-    // header; the leaf mode starts empty and lazily records fast-path results.
+    // across the S3b self-tail-loop backedge, across a straight-line leaf
+    // arithmetic chain, or across straight-line segments inside recursion-mode
+    // bodies. The self-tail mode establishes PHI params at the loop header; the
+    // leaf and recursion-segment modes start empty and lazily record fast-path
+    // results, flushing before calls or any slab-observing shim.
     let mut lattice = UnboxedLattice::default();
     let loop_lattice_on =
         inst_id == 0 && rec.is_none() && lattice_eligible(instrs, self_loop, bif_table);
     let leaf_lattice_on =
         rec.is_none() && !loop_lattice_on && leaf_lattice_eligible(instrs, bif_table);
-    if leaf_lattice_on {
+    let recursion_lattice_on =
+        rec.is_some() && !loop_lattice_on && segment_lattice_eligible(instrs, bif_table);
+    if leaf_lattice_on || recursion_lattice_on {
         lattice.active = true;
         LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1719,8 +1722,9 @@ fn emit_instrs(
         // register has a STALE boxed occupant. The fixnum-arith / fixnum-cmp /
         // Move arms manage their own lattice interaction; the catch-all below
         // covers every other instruction (Return, guards like IsEqExact, data
-        // access, Bif1, Allocate, etc.). Line / TestHeap / Label / CallOnly are
-        // excluded (no-ops, control flow, or handled by their own arm).
+        // access, Bif1, etc.). Line / TestHeap / Label / Allocate /
+        // Deallocate / CallOnly are excluded (no-ops, control flow, or handled
+        // by their own arm).
         if lattice.active
             && !matches!(
                 instr,
@@ -1732,6 +1736,8 @@ fn emit_instrs(
                     | Instruction::Line { .. }
                     | Instruction::TestHeap { .. }
                     | Instruction::Label { .. }
+                    | Instruction::Allocate { .. }
+                    | Instruction::Deallocate { .. }
                     | Instruction::CallOnly { .. }
             )
         {
@@ -1926,17 +1932,23 @@ fn emit_instrs(
                         block_terminated = false;
                         continue;
                     }
-                    // dst is Y: the shim reads the src from the slab, which may
-                    // be stale (a lattice-held value not yet flushed).
-                    flush_lattice(
-                        builder,
-                        jit_module,
-                        shim_ids,
-                        frame_ptr,
-                        ctx_ptr,
-                        zero,
-                        &mut lattice,
-                    );
+                    // dst is Y: only an X source is read from the X slab, and
+                    // only that source slot must be coherent. Do not flush
+                    // unrelated raw X facts: recursion bodies commonly compute
+                    // an argument in X1, save X0 to Y0, then move X1 to X0
+                    // before the recursive call.
+                    if let Operand::Register(Register::X(s)) = src {
+                        flush_lattice_x(
+                            builder,
+                            jit_module,
+                            shim_ids,
+                            frame_ptr,
+                            ctx_ptr,
+                            zero,
+                            &lattice,
+                            *s as usize,
+                        );
+                    }
                 }
                 emit_move(
                     builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, src, *dst,
@@ -1958,9 +1970,24 @@ fn emit_instrs(
                     zero,
                     zero
                 );
-                // If allocate returns nonzero: deopt.
+                // If allocate returns nonzero: deopt. Keep the lattice live on
+                // the success path: `shim_allocate` only touches the Y stack and
+                // does not observe X. The deopt path flushes first because the
+                // interpreter resumes at the allocate instruction and expects
+                // prior X writes to be present in the slab.
                 let cont = builder.create_block();
-                builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                if lattice.active {
+                    let fail = builder.create_block();
+                    builder.ins().brif(ret, fail, &[], cont, &[]);
+                    builder.seal_block(fail);
+                    builder.switch_to_block(fail);
+                    store_lattice_values(
+                        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, &lattice,
+                    );
+                    builder.ins().jump(deopt_block, &[]);
+                } else {
+                    builder.ins().brif(ret, deopt_block, &[], cont, &[]);
+                }
                 builder.seal_block(cont);
                 builder.switch_to_block(cont);
                 block_terminated = false;
@@ -3444,6 +3471,17 @@ fn emit_instrs(
                         *arity == member_arity,
                         "a member tail call's arity must match the member's arity"
                     );
+                    if lattice.active {
+                        flush_lattice(
+                            builder,
+                            jit_module,
+                            shim_ids,
+                            frame_ptr,
+                            ctx_ptr,
+                            zero,
+                            &mut lattice,
+                        );
+                    }
                     let fc = builder
                         .ins()
                         .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
@@ -4820,6 +4858,15 @@ fn leaf_lattice_move_eligible(src: &Operand, dst: Register) -> bool {
         }
 }
 
+fn segment_lattice_eligible(instrs: &[Instruction], bif_table: &BifTable) -> bool {
+    instrs.iter().any(|instr| match instr {
+        Instruction::GcBif2 { bif, a, b, dst, .. } | Instruction::Bif2 { bif, a, b, dst, .. } => {
+            fixnum_arith_write(*bif, a, b, *dst, bif_table)
+        }
+        _ => false,
+    })
+}
+
 fn fixnum_arith_write(
     bif: dreamvm_term::BifRef,
     a: &Operand,
@@ -5061,6 +5108,20 @@ fn flush_lattice(
     zero: cranelift_codegen::ir::Value,
     lattice: &mut UnboxedLattice,
 ) {
+    store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
+    lattice.vals.clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_lattice_values(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    lattice: &UnboxedLattice,
+) {
     for (&i, &v) in lattice.vals.iter() {
         let dst_v = builder.ins().iconst(I64, i as i64);
         call_shim!(
@@ -5074,7 +5135,33 @@ fn flush_lattice(
             zero
         );
     }
-    lattice.vals.clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_lattice_x(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    lattice: &UnboxedLattice,
+    x: usize,
+) {
+    let Some(&v) = lattice.vals.get(&x) else {
+        return;
+    };
+    let dst_v = builder.ins().iconst(I64, x as i64);
+    call_shim!(
+        builder,
+        jit_module,
+        ids.store_int,
+        frame_ptr,
+        ctx_ptr,
+        v,
+        dst_v,
+        zero
+    );
 }
 
 // ---------------------------------------------------------------------------

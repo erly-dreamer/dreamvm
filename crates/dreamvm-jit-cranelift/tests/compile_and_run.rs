@@ -238,6 +238,142 @@ fn recursion_mode_fib_matches_interpreter_across_depths() {
     }
 }
 
+/// The recursion-mode segment lattice should activate for `fib/1`: the body has
+/// fixnum arithmetic around native recursive calls, so the compiler can carry
+/// raw X values across straight-line segments and flush at call / unwind
+/// boundaries.
+#[test]
+fn recursion_mode_fib_activates_segment_lattice() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("fib");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let fib = atom_table.intern("fib").expect("intern fib");
+
+    let before = lattice_activations();
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        fib.clone(),
+        1,
+        &[Term::int(12)],
+        bif_table.as_ref(),
+    )
+    .expect("JIT fib(12) must run");
+    let after = lattice_activations();
+
+    assert_eq!(jit, Term::int(144), "fib(12) sanity check");
+    assert!(
+        cache.get_compiled(&module.name, &fib, 1).is_some(),
+        "fib/1 must compile in recursion mode"
+    );
+    assert!(
+        after > before,
+        "fib/1 recursion compile must activate the segment lattice"
+    );
+}
+
+/// If `Allocate` fails after the recursion segment lattice has recorded a raw
+/// X value, the unwind edge must store that raw value before the interpreter
+/// resumes at the allocate instruction. Otherwise the resumed interpreter would
+/// read stale `X1` for the following `Move X1 -> X0`.
+#[test]
+fn recursion_segment_lattice_flushes_before_allocate_deopt() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table
+        .intern("alloc_deopt_lattice")
+        .expect("intern module");
+    let f = atom_table.intern("f").expect("intern f");
+    let minus = bif_table
+        .lookup("erlang", "-", 2)
+        .expect("erlang:-/2 must be present in BifTable");
+
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: f.clone(),
+            arity: 1,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::IsEqExact {
+            fail: Label(3),
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Term::int(0)),
+        },
+        Instruction::Return,
+        Instruction::Label { n: 3 },
+        Instruction::GcBif2 {
+            fail: Label(0),
+            live: 1,
+            bif: minus,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Literal(Term::int(1)),
+            dst: Register::X(1),
+        },
+        // The JIT scratch Y stack has 256 slots, so this forces
+        // `shim_allocate` to take its deopt edge while raw X1 is pending.
+        Instruction::Allocate {
+            stack_need: 300,
+            live: 2,
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        },
+        Instruction::Call {
+            label: Label(2),
+            arity: 1,
+        },
+        Instruction::Deallocate { n: 300 },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    label_offsets.insert(Label(3), 5);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: f.clone(),
+            arity: 1,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+
+    let args = [Term::int(3)];
+    let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must complete");
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        f.clone(),
+        1,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("JIT must unwind and complete through the interpreter");
+
+    assert_eq!(interp, Term::int(0), "test sanity");
+    assert_eq!(
+        jit, interp,
+        "allocate-deopt must flush raw X values before interpreter resume"
+    );
+    assert!(
+        cache.get_compiled(&module.name, &f, 1).is_some(),
+        "the recursion function should compile before taking the allocate deopt"
+    );
+}
+
 /// `rec_raise:r/2` -- a non-tail self-recursion that RAISES `badarith` deep in
 /// the tree. The JIT recursion must UNWIND the raise and re-raise the identical
 /// exception class + reason as the pure interpreter (checked standalone here;

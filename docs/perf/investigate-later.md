@@ -67,6 +67,12 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   chunks; `dreamvm-bif-erlang` atom-name helpers compare canonical atom names
   without a BIF-local cache lock; ETS tables maintain atomic object counts so
   `info(size)` no longer walks materialized storage.
+- **W11**: JIT Tier-2 recursion-mode segment lattice now carries raw fixnum
+  results across straight-line segments inside recursion bodies, with coherent
+  slab flushes at native calls, recursion tail calls, allocate-deopt edges, and
+  slab-observing shims. Focused `jit_recursion` local Criterion moved
+  `fib_n30` JIT about 72.75ms -> 65.66ms and `fib_n32` about 189.78ms ->
+  176.48ms; mutual recursion stayed neutral.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -75,13 +81,12 @@ structural JIT-shim-per-op + dispatch-cliff remain); a truly-quiet (load < 1)
 re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
-- **JIT**: broaden the Tier-2 unboxed lattice across the recursive compute
-  shapes that remain lattice-inert. The current lattice activates on the
-  purpose-built self-tail loop, but `fib` / `mutual`-style `case` /
-  `select_val` headers still flush every iteration. This is the highest-impact
-  current lane because it targets the compute cliff directly. v0.8 check:
-  aligns with the native typed JIT direction and does not freeze public `Term`
-  layout or touch BIF fast-entry codegen.
+- **JIT**: continue broadening the Tier-2 unboxed lattice where it targets the
+  compute cliff directly. The recursion-mode segment lattice now moves `fib`,
+  but self-tail loops with `is_eq_exact` / `select_val` headers can still flush
+  at the header and lose the loop-PHI win. Candidate follow-on: lattice-aware
+  exact small-int branch / select lowering, with focused `count_loop` and
+  `jit_recursion` measurements.
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
   before the cached bif_ref (gate on module atom / perfect hash);
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

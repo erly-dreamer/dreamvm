@@ -212,7 +212,11 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   still rejects any path where a non-fixnum accumulator value can reach the
   self-tail backedge. Coverage lives in `tests/equivalence.rs` (constructed IR
   activation proof) and private compiler unit tests for the allowed and rejected
-  scanner cases.
+  scanner cases. The lattice also has a recursion-mode segment form for
+  non-tail recursion bodies: raw fixnum results are carried across straight-line
+  segments and flushed before native calls / unwind edges. The real `fib/1`
+  fixture activates that path, moving the focused `jit_recursion` JIT row by
+  about 7-10% locally.
 - **S3b (loops + recursion) -- the coverage gap.** Increment 1 LANDED: SELF-TAIL
   recursion compiles as a native loop with a reduction-yield backedge (the head's
   entry-label block is the loop header; the loop body charges reductions PER BLOCK

@@ -331,6 +331,56 @@ This is a narrower win than the loop lattice because the fixed JIT entry cost
 dominates short leaf calls, but it removes the remaining per-op box/unbox slope
 for long straight-line arithmetic leaves.
 
+## Increment 8 (2026-07-07): recursion-mode segment lattice, LANDED + MEASURED
+
+Recursion-mode bodies now activate the unboxed lattice for straight-line
+segments that contain fixnum arithmetic. This is deliberately narrower than the
+self-tail loop PHI lattice: recursive calls and unwind points still require a
+coherent X slab, so the segment lattice starts empty, records raw fixnum results
+inside a basic segment, and flushes before calls or any shim that observes X.
+
+The motivating fixture is `fib:fib/1`. Its recursive-case shape computes the
+next argument into `X1`, saves the old `X0` to `Y0`, moves `X1` into `X0`, and
+then calls recursively. The old lattice stayed disabled in recursion mode, so
+the fast arithmetic wrote boxed `X1` immediately and the subsequent move cloned
+that boxed value. The new segment lattice carries the raw `X1` value through the
+intervening `Move X0 -> Y0` and writes only the actual call argument when the
+native call boundary needs the slab coherent.
+
+Two call-boundary details are load-bearing:
+
+- `Move X -> Y` now flushes only the X source it reads, not every raw X fact.
+  This preserves unrelated raw arguments across save-to-Y moves in recursive
+  bodies.
+- `Allocate` keeps raw X values across the success path because its shim touches
+  only the Y stack. Its failure edge emits the lattice stores before deopting, so
+  the interpreter resume at the allocate instruction sees the prior X writes.
+  Recursion-mode member `CallOnly` flushes before both the budget-unwind check
+  and the native tail call.
+
+**Correctness (`unsafe-jit`):**
+`recursion_mode_fib_activates_segment_lattice` proves the real `fib` fixture
+compiles with the segment lattice active. The full `compile_and_run`,
+`equivalence`, recursion-live, recursion-fairness, and reduction-accounting
+JIT test slices pass. The equivalence suite specifically caught the missing
+recursion-mode `CallOnly` flush for tail cycles before integration.
+`recursion_segment_lattice_flushes_before_allocate_deopt` pins the allocate
+failure edge: raw X values are stored before the interpreter resumes at the
+allocate instruction.
+
+**Measured (`dreamvm` `jit_call_paths` `jit_recursion`, `unsafe-jit`, busy
+powersave host, sample size 10):**
+
+- `fib_n30` JIT estimate **72.75ms -> 65.66ms** (about 9.7% faster).
+- `fib_n32` JIT estimate **189.78ms -> 176.48ms** (about 7.0% faster).
+- `mutual_ev` is effectively neutral: `ev_n1000` **115.89us -> 116.16us**,
+  `ev_n4000` **296.46us -> 294.36us**.
+
+The interpreter rows moved a few percent between adjacent runs on this host, so
+these are focused local signals, not a quiet-host status-table update. The fib
+JIT win is larger than the observed noise and targets the documented recursive
+compute cliff directly.
+
 ### Original plan (superseded by the LANDED note above)
 
 Post-S3a/S3b the JIT forms real regions (loop-free leaves via S3a, self-tail LOOPS
