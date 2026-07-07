@@ -50,11 +50,12 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: keep pushing the residual `callext_bif` row, still the largest
-integrated row after the append-local-state split. The latest branch oracle
-(REPS=5, 2026-07-07) shows: `callext_bif` 14.24x, `tailchain` 11.72x,
-`mutual` 11.14x, `fib` 10.25x, `ring` 8.97x, `gen_server` 7.09x, `callext`
-6.57x, `sieve` 4.72x, and `factorial` 0.43x PASS.
+Current lane: refresh the profiles for the remaining compute-heavy native rows
+before choosing the next JIT lever. The static-BIF append lane is no longer the
+largest integrated row after the JIT static `erlang:++/2` `CallExt` lowering.
+The latest branch oracle (REPS=5, 2026-07-07) shows: `tailchain` 10.94x,
+`mutual` 10.89x, `fib` 9.29x, `ring` 7.30x, `callext` 6.63x, `gen_server`
+6.41x, `sieve` 5.98x, `callext_bif` 4.91x, and `factorial` 0.39x PASS.
 
 The post-fix `callext_bif` path has the generic intercept chain,
 `BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
@@ -69,12 +70,15 @@ the top profile. The hot successful dispatch path now returns `Ok(())` instead
 of materialising `DispatchStep::Continue`, moving same-run drop glue from 10.16%
 to 1.05% self time. The untraced, no-`save_calls` static append opcode path now
 also stays on loop-local `ip` and `fcalls`, removing the canonical bridge from
-that hot call. The next lane needs to start from a fresh post-append-local
-profile: generic interpreter dispatch (`Dispatcher<P>::run_slot`),
-`tagged::view`, `store_register`, residual `Term` drop/clone, `op_gc_bif2`,
-and the remaining trace/TLS gates. Avoid re-pulling the borrowed-key /
-cached-miss experiment unless a fresh profile explains its prior static-BIF
-regression.
+that hot call. The JIT now treats the cached static append `CallExt` as a local
+BIF-shaped opcode inside self-tail loops, lowering it through a narrow native
+append shim and deopting on failure so the canonical `CallExt` exception path
+still owns errors. The next lane should profile the post-W25 compute rows before
+changing code; plausible suspects remain Tier-2 coverage holes, slab-observing
+shims, residual `Term` drop/clone, native recursion/tail-cycle call overhead, or
+dense select lowering if fresh evidence puts those paths on top. Avoid
+re-pulling the borrowed-key / cached-miss experiment unless a fresh profile
+explains its prior static-BIF regression.
 
 The residual scheduler candidate is now narrower: the post-fix `ring` profile
 has the direct value scans themselves on top (`pids_with_pending_introspect`,
@@ -99,7 +103,8 @@ call_ext early BIF path, the direct static append dispatch path, the combined
 call-profile gate, the direct append single-walk cost path, the direct
 `CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
 dispatch, the hot continue return-channel split, the append local-state split,
-the JIT fixnum store drop skip, and the ring pending-scan scheduler drain fix.
+the JIT static append `CallExt` lowering, the JIT fixnum store drop skip, and
+the ring pending-scan scheduler drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -137,16 +142,18 @@ or ADR-decided.)
 
 ## Last completed
 
-**Keep static append on local dispatch state (2026-07-07).** The untraced,
-no-`save_calls` static `erlang:++/2` `CallExt` path now charges reductions
-against the loop-local `fcalls` and advances the loop-local `ip`, avoiding the
-canonical `with_canonical_dispatch` bridge on the hottest `callext_bif` call.
-Debugger, breakpoint, tracing, `save_calls`, dynamic BIF, process-BIF,
-user-module, and autoload paths still use the canonical handler. Focused
-release A/B moved `callext_bif_loop:run/2` 516.6ms -> 474.0ms at 5M iterations
-and 1.016s -> 949.7ms at 10M iterations; adjacent `fib`, `jit_callext`, and
-`sieve` smokes were neutral. Fresh-eyes review found no findings, and the
-branch throughput oracle matched OTP with `callext_bif` at 14.24x.
+**Lower static append CallExt in the JIT (2026-07-07).** The JIT now admits the
+cached static `erlang:++/2` `CallExt` shape as a local BIF operation inside
+self-tail loops and lowers it through a narrow append shim over X0/X1. Success
+stays native and charges raw append reductions; failure deopts so the
+interpreter raises through the canonical `CallExt` exception path. Self-tail
+loops are excluded from `ext_callable` because they can yield, and the live
+leaf-JIT gateways now step aside for tracing, `save_calls`, global call
+profiles, and breakpoints. Focused release A/B moved
+`callext_bif_loop:run/2` 489.2ms -> 181.0ms at 5M iterations and 940.7ms ->
+349.8ms at 10M iterations; adjacent `fib`, `jit_callext`, and `sieve` smokes
+were neutral. The branch throughput oracle matched OTP with `callext_bif` at
+4.91x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

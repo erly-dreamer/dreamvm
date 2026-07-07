@@ -12881,8 +12881,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `func`/`arity` via the per-thread leaf JIT. Used at the user-module
     /// fallback (where the target is confirmed NOT a BIF/intercept). The target
     /// `func` atom is known directly (from the `ExtFunc`), so no IP lookup is
-    /// needed. Same breakpoint guard + fail-safe as the local path: `None` ->
-    /// the normal cross-module dispatch runs the body.
+    /// needed. Same observability / breakpoint guard + fail-safe as the local
+    /// path: `None` -> the normal cross-module dispatch runs the body.
     #[cfg(feature = "unsafe-jit")]
     fn try_jit_ext_leaf(
         &mut self,
@@ -12890,6 +12890,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         func: &AtomIndex,
         arity: u32,
     ) -> LeafJitOutcome {
+        if self.process.trace_flags != 0
+            || self.process.save_calls_depth.is_some()
+            || dreamvm_bif_erlang::trace::any_call_profile_active()
+        {
+            return LeafJitOutcome::NotCompiled;
+        }
         if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
             return LeafJitOutcome::NotCompiled;
         }
@@ -13023,17 +13029,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// it returns `None`, so a miss is at worst a missed optimisation.
     #[cfg(feature = "unsafe-jit")]
     fn try_jit_local_leaf(&mut self, target_ip: usize, arity: u32) -> LeafJitOutcome {
-        // Tracing/breakpoint guard: the JIT path skips the callee's body (and so
-        // the `local_call_trace` seam), so when any breakpoint is set the JIT
-        // must STEP ASIDE and let the interpreter run the body, or a `[local]`
-        // trace / `int` breakpoint on a JIT'd leaf would silently not fire. A
-        // global "any breakpoint" atomic, so the common no-trace path pays one
-        // relaxed load. Transient (breakpoints clear) -> `NotCompiled`, never a
-        // permanent skip. (KNOWN GAP, documented in the jit-tier2 experiment:
-        // fine-grained call_count/call_time/call_memory profiling of a JIT'd
-        // leaf is still under-counted; close before `unsafe-jit` graduates from
-        // opt-in.)
-        if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
+        // Tracing / save_calls / call-profile / breakpoint guard: the JIT path
+        // skips the callee's body and the local-call trace seam, so
+        // observability-enabled processes must step aside and let the
+        // interpreter record the call. Breakpoint and call-profile state are
+        // global relaxed loads; trace and save_calls are slot-local caches
+        // synced from the PCB at scheduler entry.
+        if self.process.trace_flags != 0
+            || self.process.save_calls_depth.is_some()
+            || dreamvm_bif_erlang::trace::any_call_profile_active()
+            || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+        {
             return LeafJitOutcome::NotCompiled;
         }
         let Some(func) = self.cur_module.function_at_ip(target_ip) else {

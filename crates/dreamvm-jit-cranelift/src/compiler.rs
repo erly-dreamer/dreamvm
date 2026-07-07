@@ -66,17 +66,17 @@ use dreamvm_term::{AtomIndex, Term};
 
 use crate::frame::{JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_UNWIND, JITFRAME_YIELD};
 use crate::shims::{
-    shim_allocate, shim_bif1, shim_bif2, shim_code_load_epoch, shim_deallocate, shim_get_hd,
-    shim_get_list, shim_get_map_elements, shim_get_record_elements, shim_get_record_field,
-    shim_get_tl, shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record,
-    shim_is_atom, shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact,
-    shim_is_float, shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list,
-    shim_is_lt, shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list,
-    shim_is_number, shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference,
-    shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
-    shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc, shim_put_map_exact,
-    shim_put_record, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
-    shim_store_bool, shim_store_int, shim_test_arity,
+    shim_allocate, shim_append_call_ext, shim_bif1, shim_bif2, shim_code_load_epoch,
+    shim_deallocate, shim_get_hd, shim_get_list, shim_get_map_elements, shim_get_record_elements,
+    shim_get_record_field, shim_get_tl, shim_get_tuple_element, shim_has_map_fields,
+    shim_is_any_native_record, shim_is_atom, shim_is_binary, shim_is_bitstring, shim_is_boolean,
+    shim_is_eq_exact, shim_is_float, shim_is_function, shim_is_function2, shim_is_ge,
+    shim_is_integer, shim_is_list, shim_is_lt, shim_is_map, shim_is_native_record, shim_is_nil,
+    shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_record_accessible,
+    shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
+    shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc,
+    shim_put_map_exact, shim_put_record, shim_put_tuple, shim_select_tuple_arity, shim_select_val,
+    shim_spill_frame, shim_store_bool, shim_store_int, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -226,12 +226,14 @@ pub struct CompiledFunction {
     /// True when this function is a safe target for a native cross-module
     /// `CallExt` from ANOTHER module's compiled body (P2). Requires: NOT recursive
     /// (recursion-mode functions unwind, not return a value); makes NO cross-module
-    /// call itself (`!has_ext_calls`, bounding foreign-`ShimCtx` reasoning); and
-    /// its whole transitive same-module tree is MODULE-AGNOSTIC -- no native-record
-    /// opcode, because those shims read `ShimCtx.module` (the CALLER's module when
-    /// invoked over the caller's shared frame), which would resolve records against
-    /// the wrong module. A module-agnostic leaf runs correctly over any caller's
-    /// frame (its literals are pinned raw pointers, its BIF table is process-global).
+    /// call itself (`!has_ext_calls`, bounding foreign-`ShimCtx` reasoning); is
+    /// NOT an S3b self-tail loop (it can yield and needs an interpreter call-site
+    /// continuation to resume); and its whole transitive same-module tree is
+    /// MODULE-AGNOSTIC -- no native-record opcode, because those shims read
+    /// `ShimCtx.module` (the CALLER's module when invoked over the caller's shared
+    /// frame), which would resolve records against the wrong module. A module-
+    /// agnostic leaf runs correctly over any caller's frame (its literals are
+    /// pinned raw pointers, its BIF table is process-global).
     pub ext_callable: bool,
 }
 
@@ -301,6 +303,18 @@ static EXT_CALLER_LOWERINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// cross-module `CallExt`/`CallExtOnly` this process.
 pub fn ext_caller_lowerings() -> u64 {
     EXT_CALLER_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Count of static BIF `CallExt` sites lowered directly in native code.
+///
+/// The first admitted case is `erlang:++/2`, used by ordinary list append and
+/// by the `callext_bif` perf row. Diagnostic only, `Relaxed`.
+static STATIC_BIF_CALLEXT_LOWERINGS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Read [`STATIC_BIF_CALLEXT_LOWERINGS`].
+pub fn static_bif_callext_lowerings() -> u64 {
+    STATIC_BIF_CALLEXT_LOWERINGS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Monotonic counter of recursion-SCC batch compiles (self-recursion, mutual
@@ -464,6 +478,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_move_lit_y", shim_move_lit_y as *const u8);
         jit_builder.symbol("shim_allocate", shim_allocate as *const u8);
         jit_builder.symbol("shim_deallocate", shim_deallocate as *const u8);
+        jit_builder.symbol("shim_append_call_ext", shim_append_call_ext as *const u8);
         jit_builder.symbol("shim_bif2", shim_bif2 as *const u8);
         jit_builder.symbol("shim_bif1", shim_bif1 as *const u8);
         jit_builder.symbol("shim_is_eq_exact", shim_is_eq_exact as *const u8);
@@ -640,7 +655,7 @@ impl JitCompiler {
             matches!(
                 i,
                 Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
-            )
+            ) && !is_static_append_call_ext(i)
         });
         if head_has_ext {
             match plan_ext_caller(instrs, ext_view, self.bif_table.as_ref()) {
@@ -720,8 +735,13 @@ impl JitCompiler {
         // native-call from another module's compiled body iff it is non-recursive,
         // makes no cross-module call itself, and its whole transitive tree is
         // module-agnostic (no native-record opcode, which reads `ShimCtx.module`).
+        // S3b self-tail loops are excluded even though they are not marked
+        // `recursive`: they can return `JITFRAME_YIELD`, which the live
+        // interpreter seam can resume at a call site but an in-native ext caller
+        // cannot resume without spilling its continuation.
         compiled.ext_callable = !compiled.recursive
             && !compiled.has_ext_calls
+            && !has_self_tail_backedge(module, &func_ir)
             && region_module_agnostic(module, &func_ir);
         Ok(compiled)
     }
@@ -1167,6 +1187,7 @@ fn emit_body(
         move_lit_y: declare_shim(jit_module, "shim_move_lit_y", &sig)?,
         allocate: declare_shim(jit_module, "shim_allocate", &sig)?,
         deallocate: declare_shim(jit_module, "shim_deallocate", &sig)?,
+        append_call_ext: declare_shim(jit_module, "shim_append_call_ext", &sig)?,
         bif2: declare_shim(jit_module, "shim_bif2", &sig)?,
         bif1: declare_shim(jit_module, "shim_bif1", &sig)?,
         is_eq_exact: declare_shim(jit_module, "shim_is_eq_exact", &sig)?,
@@ -1424,6 +1445,29 @@ fn finalize_definitions_checked(jit_module: &mut JITModule) -> Result<(), JitErr
             })
         }
     }
+}
+
+/// True iff this is the narrow static BIF call shape the JIT can lower directly.
+fn is_static_append_call_ext(instr: &Instruction) -> bool {
+    let Instruction::CallExt { arity, dest } = instr else {
+        return false;
+    };
+    *arity == 2
+        && dest.arity == 2
+        && dest.bif_ref.is_some()
+        && dest.module.atom().as_str() == "erlang"
+        && dest.function.atom().as_str() == "++"
+}
+
+fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {
+    let (s, e) = function_instruction_range(module, func_ir);
+    module.instructions[s..e].iter().any(|instr| {
+        matches!(
+            instr,
+            Instruction::CallOnly { label, arity }
+                if label.0 == func_ir.entry.0 && *arity == func_ir.arity
+        )
+    })
 }
 
 /// Compile ONE non-recursion function (a leaf, or an S3a-inline / S3d-native
@@ -3715,6 +3759,34 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                if is_static_append_call_ext(instr) {
+                    flush_lattice(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        &mut lattice,
+                    );
+                    STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let ret = call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.append_call_ext,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        zero,
+                        zero
+                    );
+                    let cont_block = builder.create_block();
+                    builder.ins().brif(ret, deopt_block, &[], cont_block, &[]);
+                    builder.switch_to_block(cont_block);
+                    builder.seal_block(cont_block);
+                    block_terminated = false;
+                    continue;
+                }
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
                 let Some(&callee_fid) = ext.fids.get(&key) else {
                     // Admission guarantees membership; the `None` arm is defensive.
@@ -3976,6 +4048,11 @@ fn region_inlinable(
             } else {
                 return Err("CallOnly");
             }
+        } else if is_static_append_call_ext(instr) {
+            // Static `erlang:++/2` is a BIF call_ext shape, not a user-module
+            // cross-module call. The emitter lowers it through the dedicated
+            // append shim and deopts on error to preserve canonical CallExt
+            // exception frames.
         } else if matches!(
             instr,
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
@@ -4209,6 +4286,7 @@ fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTa
     let mut deferred = false;
     for instr in instrs {
         match instr {
+            instr if is_static_append_call_ext(instr) => {}
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
                 match ext_view.get(&key) {
@@ -4280,10 +4358,11 @@ fn module_agnostic_walk(
     let mut ok = true;
     for instr in &module.instructions[s..e] {
         if is_native_record_op(instr)
-            || matches!(
-                instr,
-                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
-            )
+            || (!is_static_append_call_ext(instr)
+                && matches!(
+                    instr,
+                    Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+                ))
         {
             ok = false;
             break;
@@ -4620,6 +4699,7 @@ struct ShimIds {
     move_lit_y: FuncId,
     allocate: FuncId,
     deallocate: FuncId,
+    append_call_ext: FuncId,
     bif2: FuncId,
     bif1: FuncId,
     is_eq_exact: FuncId,
@@ -5085,6 +5165,9 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
                     known.remove(&i);
                 }
             }
+        }
+        instr if is_static_append_call_ext(instr) => {
+            known.remove(&0);
         }
         Instruction::GcBif1 { dst, .. }
         | Instruction::Bif1 { dst, .. }
@@ -6199,6 +6282,7 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // Unsupported: deopt to interpreter.
         Instruction::Call { .. } => Some("Call"),
         Instruction::CallOnly { .. } => Some("CallOnly"),
+        instr if is_static_append_call_ext(instr) => None,
         Instruction::CallExt { .. } => Some("CallExt"),
         Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
         Instruction::Send => Some("Send"),

@@ -182,6 +182,18 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   smokes were neutral. The branch throughput oracle matched OTP and reported
   `callext_bif` 14.24x. Details:
   `docs/perf/runs/callext-bif-append-local-2026-07-07.md`.
+- **W25**: The JIT now admits the cached static `erlang:++/2` `CallExt` shape
+  as a local BIF operation inside self-tail loops and lowers it through a narrow
+  append shim over X0/X1. Success stays native, preserves nil-RHS `KeepLeft`,
+  and charges the append body's raw reduction cost; failure deopts so the
+  interpreter raises through the canonical `CallExt` exception path. Self-tail
+  loops are excluded from `ext_callable` because they can yield, and the live
+  leaf-JIT gateways now step aside for tracing, `save_calls`, global call
+  profiles, and breakpoints. Focused release A/B moved `callext_bif_loop:run/2`
+  489.2ms -> 181.0ms at 5M iterations and 940.7ms -> 349.8ms at 10M
+  iterations; adjacent `fib`, `jit_callext`, and `sieve` smokes were neutral.
+  The branch throughput oracle matched OTP and reported `callext_bif` 4.91x.
+  Details: `docs/perf/runs/jit-static-append-callext-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -191,12 +203,14 @@ re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
 - **JIT**: the direct compute-cliff header work now covers `is_lt` / `is_ge`,
-  `is_eq_exact`, and small integer `select_val`; the store-int shim now skips
-  drops for fixnum-over-fixnum writes. Next JIT work should come from fresh
-  release-binary profile evidence. Plausible follow-ons are a native large
-  dense `select_val` path if a JIT workload shows that shim hot, or additional
-  Tier-2 opcodes if a profile shows slab-observing shims dominating a hot
-  compiled region.
+  `is_eq_exact`, small integer `select_val`, and the static append `CallExt`
+  shape inside self-tail loops; the store-int shim now skips drops for
+  fixnum-over-fixnum writes. After W25 the highest integrated residuals are
+  again compute-heavy native rows (`tailchain`, `mutual`, `fib`) rather than the
+  static-BIF append row. Next JIT work should come from fresh release-binary
+  profile evidence. Plausible follow-ons are a native large dense `select_val`
+  path if a JIT workload shows that shim hot, or additional Tier-2 opcodes if a
+  profile shows slab-observing shims dominating a hot compiled region.
 - **call_ext**: the worst static-BIF case (`erlang:++/2`, the
   `callext_bif` row) is now routed around the generic intercept chain and, for
   that one static BIF, around `BifTable::dispatch`; its default-off call-profile
@@ -210,13 +224,11 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   flush from the top profile. The hot successful dispatch path also avoids
   materialising `DispatchStep::Continue`, moving the measured `DispatchStep`
   drop glue out of the top profile. The untraced static append opcode path now
-  also charges and advances through loop-local state. `callext_bif` remains the
-  largest row at 14.24x on the branch oracle. The latest visible residual
-  suspects are generic interpreter dispatch (`Dispatcher<P>::run_slot`),
-  `tagged::view`, `store_register`, residual `Term` drop/clone, `op_gc_bif2`,
-  and the remaining trace/TLS gates. The next `callext_bif` lane should start
-  from a fresh post-append-local profile rather than older append allocation,
-  guard-helper, or drop-glue evidence. The broader
+  also charges and advances through loop-local state. The JIT now lowers this
+  same static append `CallExt` inside the self-tail loop, moving `callext_bif`
+  to 4.91x on the branch oracle. Further `callext_bif` work should start from a
+  fresh post-JIT profile rather than older append allocation, guard-helper,
+  dispatch-return, or canonical-state evidence. The broader
   `try_intercept_*` string-compare chain still runs for external calls other
   than this static BIF and should only be widened from fresh profile evidence.
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

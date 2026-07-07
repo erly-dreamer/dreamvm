@@ -661,6 +661,62 @@ mod shims_impl {
         }
     }
 
+    /// Static `call_ext erlang:++/2` over X0 and X1, writing the result to X0.
+    ///
+    /// This is the JIT analogue of the interpreter's direct static append path.
+    /// Success stays native and charges the append body's raw reduction cost.
+    /// Failure deopts instead of manufacturing a native exception so the
+    /// interpreter re-run raises through the canonical `CallExt` stacktrace path.
+    pub extern "C" fn shim_append_call_ext(
+        frame: *mut JitFrame,
+        _ctx_ptr: u64,
+        _unused0: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let result = unsafe {
+            let x_ptr = (*frame).x_regs;
+            let left = &*x_ptr.add(0);
+            let right = &*x_ptr.add(1);
+            dreamvm_bif_erlang::dispatch_append_op_direct(left, right)
+        };
+
+        match result {
+            Ok((dreamvm_bif_erlang::AppendOpDirectResult::KeepLeft, raw_cost)) => {
+                unsafe { charge_raw_reductions(frame, raw_cost) };
+                0
+            }
+            Ok((dreamvm_bif_erlang::AppendOpDirectResult::Value(term), raw_cost)) => {
+                unsafe {
+                    charge_raw_reductions(frame, raw_cost);
+                    x_write(frame, 0, term);
+                }
+                0
+            }
+            Err((_exc, _raw_cost)) => {
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
+            }
+        }
+    }
+
+    /// Subtract a raw StandardCost-compatible BIF charge from the live frame.
+    ///
+    /// The JIT currently runs with `StandardCost` only, whose BIF cost multiplier
+    /// is 1:1. Clamp to `i32::MAX` so pathological BIF reports saturate the same
+    /// direction as an over-spent interpreter budget.
+    unsafe fn charge_raw_reductions(frame: *mut JitFrame, raw_cost: u32) {
+        if raw_cost == 0 {
+            return;
+        }
+        let cost = raw_cost.min(i32::MAX as u32) as i32;
+        unsafe {
+            (*frame).fcalls = (*frame).fcalls.saturating_sub(cost);
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Shim: Comparison
     // -----------------------------------------------------------------------
@@ -1738,6 +1794,7 @@ mod shims_impl {
     // -----------------------------------------------------------------------
 
     pub use shim_allocate as shim_allocate_impl;
+    pub use shim_append_call_ext as shim_append_call_ext_impl;
     pub use shim_bif1 as shim_bif1_impl;
     pub use shim_bif2 as shim_bif2_impl;
     pub use shim_code_load_epoch as shim_code_load_epoch_impl;
@@ -1834,6 +1891,7 @@ mod shims_safe {
     safe_stub!(shim_move_lit_y_impl);
     safe_stub!(shim_allocate_impl);
     safe_stub!(shim_deallocate_impl);
+    safe_stub!(shim_append_call_ext_impl);
     safe_stub!(shim_bif2_impl);
     safe_stub!(shim_bif1_impl);
     safe_stub!(shim_get_tuple_element_impl);
@@ -1888,7 +1946,8 @@ mod shims_safe {
 
 #[cfg(feature = "unsafe-jit")]
 pub use shims_impl::{
-    shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
+    shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
+    shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_code_load_epoch_impl as shim_code_load_epoch, shim_deallocate_impl as shim_deallocate,
     shim_get_hd_impl as shim_get_hd, shim_get_list_impl as shim_get_list,
     shim_get_map_elements_impl as shim_get_map_elements,
@@ -1921,7 +1980,8 @@ pub use shims_impl::{
 
 #[cfg(not(feature = "unsafe-jit"))]
 pub use shims_safe::{
-    shim_allocate_impl as shim_allocate, shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
+    shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
+    shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
     shim_code_load_epoch_impl as shim_code_load_epoch, shim_deallocate_impl as shim_deallocate,
     shim_get_hd_impl as shim_get_hd, shim_get_list_impl as shim_get_list,
     shim_get_map_elements_impl as shim_get_map_elements,

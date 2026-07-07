@@ -301,11 +301,14 @@ the hook's cache (P2). What lands:
   + `ext_callable` native-lowers to that `FuncId` (same shared `JITModule`, reusing
   the S3d ABI: `declare_func_in_func` + shared `frame_ptr`/`ctx_ptr`).
 - **`ext_callable` (P2 target admission).** A function is a safe cross-module
-  target iff non-recursive, makes no cross-module call itself, and its whole
-  transitive same-module tree is MODULE-AGNOSTIC (no native-record opcode -- those
-  shims read `ShimCtx.module`, which is the CALLER's module over the shared frame).
-  `region_module_agnostic` computes this at compile time; stored on
-  `CompiledFunction`.
+  target iff non-recursive, makes no cross-module call itself, is not an S3b
+  self-tail loop, and its whole transitive same-module tree is MODULE-AGNOSTIC
+  (no native-record opcode, because those shims read `ShimCtx.module`, which is
+  the CALLER's module over the shared frame). The self-tail exclusion is
+  load-bearing: S3b loops can return `JITFRAME_YIELD`, and a native ext caller
+  has no interpreter call-site continuation to resume without spilling itself.
+  `region_module_agnostic` plus the self-tail backedge scan compute this at
+  compile time; stored on `CompiledFunction`.
 - **Deopt is a REINTERPRET for a cross-module caller (`has_ext_calls`).** The
   epoch-guard deopt (and any Tier-2 spec-miss / raise) must re-run in the
   interpreter WITH the process `module_table` so the `CallExt` re-resolves the
@@ -384,6 +387,36 @@ the interpreter running an equivalent same-module program (the harness has no
 `module_table`, so the cross-module caller is not directly interp-runnable; the
 same-module equivalent is the oracle). The real-`.beam` hot-swap oracle remains
 `crates/dreamvm/tests/jit_callext_reload.rs`.
+
+### Static `erlang:++/2` `CallExt` as a native BIF op (2026-07-07)
+
+OTP emits ordinary list append as a static `call_ext erlang:++/2` site. That is
+not a foreign user-module call, but it used to make the JIT reject the whole
+self-tail loop because `CallExt` was classified only as cross-module control
+flow. The JIT now recognizes the narrow cached static BIF form:
+
+- opcode is non-tail `Instruction::CallExt`;
+- opcode arity and destination arity are both 2;
+- `dest.bif_ref` is populated by lowering; and
+- destination MFA is exactly `erlang:++/2`.
+
+That shape is admitted by `region_inlinable`, ignored by `plan_ext_caller`, and
+left module-agnostic because it runs through the process-global BIF semantics,
+not through a callee module's code. The emitter flushes any live Tier-2 lattice
+state, increments `static_bif_callext_lowerings()`, and calls
+`shim_append_call_ext`. The shim borrows X0 and X1, delegates to
+`dreamvm_bif_erlang::dispatch_append_op_direct`, writes X0 on value-producing
+success, preserves X0 for the nil-RHS `KeepLeft` lane, and subtracts the raw
+append reduction cost from `JitFrame::fcalls`.
+
+Errors deliberately deopt instead of constructing a native exception. Re-running
+the original bytecode lets the interpreter's canonical `CallExt` path own
+exception wrapping and stacktrace shape, matching the non-JIT path. The
+activation test is the real `.beam` fixture
+`static_append_callext_self_tail_loop_jit_compiles`: it asserts the loop compiles,
+the static-BIF lowering counter increments, interpreter and JIT results match,
+the badarg append case is preserved, and the compiled self-tail loop is not
+`ext_callable`.
 
 ### Tail-call cycles (mutual / cyclic TAIL recursion) -- NATIVE LOWERING LANDED (2026-07-06)
 

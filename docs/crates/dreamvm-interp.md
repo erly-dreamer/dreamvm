@@ -129,6 +129,25 @@ above. No separate action item.
 > path it leans on) specifically. Still NOT a qlc-engine bug; no new action item
 > beyond the dispatch work above.
 
+## Unsafe-JIT call observability guard
+
+The live leaf-JIT gateways in the interpreter are an optimization boundary, not
+a semantic boundary. `try_jit_local_leaf` and `try_jit_ext_leaf` step aside
+whenever the call would need interpreter-owned observability state:
+
+- per-process trace flags;
+- `save_calls`;
+- global call-profile sessions (`call_count`, `call_time`, `call_memory`); or
+- interpreted-module breakpoints.
+
+When any of those gates is active, the helpers return `NotCompiled` and the
+canonical interpreter path records the call through `local_call_trace` or the
+cross-module user-call fallback. This keeps native leaf execution from silently
+skipping call-count profiling, trace events, `save_calls`, or breakpoints. The
+static-BIF append path is separate: it calls `call_profile_enter` directly and
+falls back through the canonical `CallExt` path for traced or `save_calls`
+cases.
+
 ## v0.5 K1 -- blocking-I/O BIF trapping + reduction charging
 
 - **`InterpError::Trapped { resume_ip }`.** A new dispatch outcome alongside
@@ -1435,6 +1454,10 @@ Residuals after this lane need a fresh profile before the next change. The
 likely remaining suspects are generic dispatch in `Dispatcher<P>::run_slot`,
 `tagged::view`, `store_register`, `op_gc_bif2`, residual `Term` drop/clone,
 and the remaining trace/TLS gates.
+
+Follow-up: the next lane moved the static append self-tail loop into the JIT
+itself. See `docs/perf/runs/jit-static-append-callext-2026-07-07.md` and the
+`dreamvm-jit-cranelift` scope doc for the current residual.
 
 ### Shrink the per-call `ReturnFrame` -- box the rare trace mark (landed)
 

@@ -40,6 +40,7 @@ use dreamvm_ir::{
 };
 use dreamvm_jit_cranelift::{
     JitCache, JitCompiler, JitError, lattice_activations, run_or_interpret,
+    static_bif_callext_lowerings,
 };
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
@@ -1828,6 +1829,80 @@ fn s3b_self_tail_loop_jit_compiles_and_matches_interpreter() {
     assert_eq!(
         jit, interp,
         "S3b self-tail native-loop result must equal the interpreter result"
+    );
+}
+
+/// Static `erlang:++/2` is emitted by OTP as `call_ext`, even in ordinary list
+/// append loops. The JIT must treat that cached static BIF as a supported BIF
+/// operation, not as a foreign user-module call that waits for a native callee
+/// `FuncId`. This keeps the `callext_bif_loop` self-tail body native-eligible.
+#[test]
+fn static_append_callext_self_tail_loop_jit_compiles() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("callext_bif_loop");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    let args = [Term::int(10_000), Term::cons(Term::int(0), Term::nil())];
+    let interp = dreamvm_interp::call_function(&module, run.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must compute callext_bif_loop:run/2");
+
+    let before = static_bif_callext_lowerings();
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute callext_bif_loop:run/2");
+    let after = static_bif_callext_lowerings();
+
+    assert!(
+        cache.get_compiled(&module.name, &run, 2).is_some(),
+        "static append call_ext loop must JIT-compile"
+    );
+    assert!(
+        !cache
+            .get_compiled(&module.name, &run, 2)
+            .expect("compiled static append loop")
+            .ext_callable,
+        "self-tail loops may yield, so they must not be native CallExt targets"
+    );
+    assert!(
+        after > before,
+        "static_bif_callext_lowerings must increase ({} -> {}): the append \
+         call_ext site was lowered natively",
+        before,
+        after
+    );
+    assert_eq!(
+        jit, interp,
+        "static append call_ext native loop must equal the interpreter"
+    );
+
+    let bad_args = [Term::int(1), Term::int(0)];
+    assert!(
+        dreamvm_interp::call_function(&module, run.clone(), &bad_args, bif_table.as_ref()).is_err(),
+        "interpreter must reject a non-list append lhs"
+    );
+    assert!(
+        run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            run,
+            2,
+            &bad_args,
+            bif_table.as_ref(),
+        )
+        .is_err(),
+        "static append JIT path must deopt and preserve the canonical error"
     );
 }
 
