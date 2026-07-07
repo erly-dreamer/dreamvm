@@ -63,6 +63,10 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   dispatch bench moved hit-last x1000 478.99us -> 299.76us and miss x1000
   508.54us -> 338.63us. `ProcessBifCtx` now also reuses the cold code-change
   output Vecs (`loaded_modules` / `deleted_modules`) from scheduler scratch.
+- **W10**: Binary match fast paths reuse u64 readers for small equality and byte
+  chunks; `dreamvm-bif-erlang` atom-name helpers compare canonical atom names
+  without a BIF-local cache lock; ETS tables maintain atomic object counts so
+  `info(size)` no longer walks materialized storage.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -71,6 +75,13 @@ structural JIT-shim-per-op + dispatch-cliff remain); a truly-quiet (load < 1)
 re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
+- **JIT**: broaden the Tier-2 unboxed lattice across the recursive compute
+  shapes that remain lattice-inert. The current lattice activates on the
+  purpose-built self-tail loop, but `fib` / `mutual`-style `case` /
+  `select_val` headers still flush every iteration. This is the highest-impact
+  current lane because it targets the compute cliff directly. v0.8 check:
+  aligns with the native typed JIT direction and does not freeze public `Term`
+  layout or touch BIF fast-entry codegen.
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
   before the cached bif_ref (gate on module atom / perfect hash);
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

@@ -50,18 +50,23 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Preferred next lane: choose the next measured item from
-`docs/perf/investigate-later.md`. The local `dreamvm-jit-cranelift` Tier-2
-breadth queue that was open on 2026-07-07 is now clear: the `Bif2` comparison
-form and the straight-line leaf lattice both landed. The single-scheduler
-`dreamvm-process` inbox-producer spawn lever is also closed; any remaining
-producer work needs an N>1 spawn profile because the inbox directory must still
-publish stable producer handles there. The scheduler context audit also deleted
-the stale `spawn_requests` `ProcessBifCtx` field; the remaining scheduler
-context candidates are loaded/deleted module scratch and snapshot/cache work.
-The process hot-record rare-state follow-up moved the pdict/introspect bridge
-queues out of `Process`; any further process-layout work should be profile-led,
-not a repeat of the original all-inline cold-cluster note.
+Current lane: broaden the `dreamvm-jit-cranelift` Tier-2 unboxed lattice across
+the highest-impact recursive compute shapes. The existing lattice wins hard on
+the purpose-built self-tail loop but remains inert for `fib` / `mutual`-style
+control flow where `case` / `select_val` headers force per-iteration flushing.
+This is the top perf-campaign candidate because it attacks the compute cliff
+directly instead of low-severity cleanup.
+
+The v0.8 conflict check is clear for this lane: it aligns with the native typed
+JIT direction, does not freeze the public `Term` representation, does not touch
+`#[bif]` fast-entry codegen, and does not expand `ProcessBifCtx` or
+`BifReturn` surfaces. Any change still needs focused JIT equivalence coverage,
+the existing Tier-2 activation proof, and a measured JIT-vs-interpreter row.
+
+Recently closed perf lanes that should not be re-picked: large dense
+small-integer `select_val` indexing, scheduler code-change Vec reuse,
+binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
+and ETS table object counts for `info(size)`.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -99,13 +104,11 @@ or ADR-decided.)
 
 ## Last completed
 
-**Process rare bridge queue hoist (2026-07-07).** `pending_pdict_writes` and
-`pending_introspect` moved from the hot `Process` record onto the existing
-`ProcessRareState` box, with non-materialising drain / clear / emptiness helpers
-for the hot interpreter and scheduler checks. The hot record shrank by 48 bytes
-under both builds (832 B under `unsafe-arena`). Focused rand, pdict-drain,
-cross-process info, and purge live-frame tests pass; Criterion is noise-bound
-and only the larger batches moved directionally faster.
+**ETS maintained object counts (2026-07-07).** ETS tables now maintain an
+atomic object count across insert, delete, select-delete, match-delete, and
+clear paths, so `info(size)` is a load instead of a materialized storage walk
+for all table types. Focused `item_count` / `select_delete` tests, the
+`dreamvm-ets` crate test suite, clippy, and `just gate` passed.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
