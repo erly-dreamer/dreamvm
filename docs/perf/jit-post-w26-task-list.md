@@ -125,6 +125,14 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     a 1000000-step smoke returned correctly but took 1.89 s. Keep the current
     hot-edge store until the generated code is inspected and the block-argument
     shape is understood.
+  - Rejected shape: relaxing fused-tail admission from exactly two members to
+    any same-arity N-member cycle passed the existing 2-member, 3-member, and
+    heap-in-tail-cycle focused tests, but did not improve the measured
+    three-member cycle. A temporary OTP-compiled `jit_tailcycle3:run/1
+    100000000` row moved 423.8 ms -> 429.7 ms, while the existing 2-member
+    `jit_tailchain:run/1 100000000` guardrail stayed flat at 395.3 ms ->
+    395.0 ms. Keep the 2-member gate until generated code inspection explains
+    how to avoid duplicating too much member-body cost.
   - Candidate shape: broaden the fused raw-block-parameter loop once the
     broader SCC label model is explicit.
 
@@ -132,6 +140,28 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   semantics.
   - Evidence: JIT bodies dominate, but clone/drop and frame movement remain
     visible around recursive call boundaries.
+  - Rejected shape: internal recursion bodies returning a packed raw-result word
+    (tagged fixnum for OK fixnum, zero for OK non-fixnum, status code for
+    non-OK), with public wrappers decoding tagged success back to `JITFRAME_OK`,
+    passed the focused compile-and-run suite but regressed `fib:fib/1 37`
+    1.145 s -> 1.205 s. `rec_mutual:mf/1 36` stayed neutral at 788.2 ms ->
+    791.3 ms, and `jit_tailchain:run/1 100000000` stayed neutral at
+    396.0 ms -> 397.7 ms. Do not resume this return-packing shape without a
+    generated-code inspection that shows the added return decode and wrapper
+    branch are gone from the hot path.
+  - Rejected shape: caching raw Y-register facts for recursion-mode fixnum
+    arithmetic, while still writing boxed Y slots for unwind/GC coherence,
+    passed the focused unsafe-JIT compile-and-run suite, tail-cycle equivalence,
+    and tailchain activation checks. Wall time did not improve:
+    `fib:fib/1 37` moved 1.174 s -> 1.203 s, `rec_mutual:mf/1 36` stayed flat
+    at 796.1 ms -> 793.3 ms, and `jit_tailchain:run/1 100000000` moved
+    394.8 ms -> 401.2 ms. The call-stack profile explains why: on `fib`,
+    `shim_move_x_y` stayed flat at 4.30% -> 4.32%, while generated-body self
+    time grew `jit_fib_1_0` 42.42% -> 50.00%. Hardware counters agreed:
+    retired instructions were essentially unchanged, about 23.212B both ways,
+    while cycles grew 5.723B -> 6.043B. Do not resume this raw-Y fact-cache
+    shape without first proving it removes actual shim calls or reduces generated
+    body cycles.
   - Next move: investigate a raw return-value ABI for recursion-mode member
     calls when the value is proven fixnum.
   - Fallback: keep exception, unwind, and bignum promotion paths on the existing
@@ -146,6 +176,15 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     4096 1.240 s, 8192 1.238 s, 16384 1.248 s; `rec_mutual:mf/1 36` 4096
     795.0 ms, 8192 794.2 ms; `jit_tailchain:run/1 100000000` 4096 430.2 ms,
     8192 431.8 ms. Keep the default at 4096.
+  - Rejected shape: collapsing `JitCache` probes into a single precomputed
+    `CacheKey` lookup for `run_or_interpret` and `CraneliftLeafJit::try_call`
+    passed the focused unsafe-JIT compile-and-run suite, tail-cycle
+    equivalence, and tailchain activation checks, but wall time stayed flat.
+    Against `/tmp/dreamvm-current-tip`, `fib:fib/1 37` moved 1.168 s ->
+    1.151 s inside noise, `rec_mutual:mf/1 36` moved 793.8 ms -> 797.3 ms,
+    and `jit_tailchain:run/1 100000000` moved 396.1 ms -> 396.3 ms. Do not
+    prioritize cache probe cleanup until a fresh profile shows cache lookup rows
+    above generated-body and frame costs.
 
 - [ ] `call_ext`: do not resume without fresh evidence.
   - Current state: the static `erlang:++/2` path has already been cut to a much
