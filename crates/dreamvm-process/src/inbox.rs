@@ -48,7 +48,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dreamvm_term::Term;
 
@@ -360,9 +360,10 @@ pub struct Inbox {
     signal_floor: usize,
     /// The thread-safe outer staging buffer (ADR 0022): any sender on any
     /// scheduler stages into this; the owning scheduler folds it into `entries`
-    /// via [`Inbox::ingest`] before each scan. STABLE across migration -- the
-    /// `Arc` moves with the process, so producer handles stay valid.
-    producer: Arc<InboxProducer>,
+    /// via [`Inbox::ingest`] before each scan. STABLE across migration once
+    /// created, and created lazily because `+S 1` never publishes producer
+    /// handles into the cross-scheduler inbox directory.
+    producer: OnceLock<Arc<InboxProducer>>,
 }
 
 impl Inbox {
@@ -376,7 +377,7 @@ impl Inbox {
             message_count: 0,
             signal_count: 0,
             signal_floor: 0,
-            producer: InboxProducer::new(),
+            producer: OnceLock::new(),
         }
     }
 
@@ -388,7 +389,7 @@ impl Inbox {
     /// moves with the process). The sharded `pid -> Arc<InboxProducer>`
     /// addressing directory (a later sub-chunk) hands these out at spawn.
     pub fn producer(&self) -> Arc<InboxProducer> {
-        Arc::clone(&self.producer)
+        Arc::clone(self.producer.get_or_init(InboxProducer::new))
     }
 
     /// Take this inbox's staged cross-scheduler entries (FIFO), leaving the
@@ -401,7 +402,9 @@ impl Inbox {
     /// staged fast path returns an empty un-allocated `Vec` after one relaxed
     /// atomic load (see [`InboxProducer::take_staged`]).
     pub fn take_staged(&self) -> Vec<StagedEntry> {
-        self.producer.take_staged()
+        self.producer
+            .get()
+            .map_or_else(Vec::new, |producer| producer.take_staged())
     }
 
     /// Push a single already-taken staged entry into the inner arrival-ordered
@@ -445,10 +448,9 @@ impl Inbox {
     /// already-scanned-or-parked position -- exactly the invariant a direct
     /// `push_message` between receives relies on (BEAM's `m_buf` optimisation).
     pub fn ingest(&mut self) {
-        // One lock acquisition: take the whole staged buffer, then route it
-        // lock-free. On the empty (N=1) path this is a single lock + a
-        // non-allocating header swap, then the loop runs zero times.
-        for entry in self.producer.take_staged() {
+        // With no published producer (`+S 1`), this is a no-op. Once a producer
+        // exists, take the whole staged buffer, then route it lock-free.
+        for entry in self.take_staged() {
             match entry {
                 StagedEntry::Message {
                     term,
@@ -1827,6 +1829,33 @@ mod tests {
     }
 
     // -- producer / ingest: the ADR-0022 outer/inner delivery split ---------
+
+    #[test]
+    fn fresh_inbox_allocates_producer_on_first_request() {
+        let mut ib = Inbox::new();
+        assert!(
+            ib.producer.get().is_none(),
+            "fresh +S1-style inboxes do not need producer storage"
+        );
+        assert!(
+            ib.take_staged().is_empty(),
+            "no producer means no staged entries can exist"
+        );
+        ib.ingest();
+        assert!(
+            ib.producer.get().is_none(),
+            "empty ingest must not materialise a producer"
+        );
+
+        let producer = ib.producer();
+        assert!(
+            ib.producer.get().is_some(),
+            "requesting the producer materialises the stable Arc handle"
+        );
+        producer.stage_message(int(1), None);
+        ib.ingest();
+        assert_eq!(ib.try_receive(any), RecvResult::Consumed(int(1)));
+    }
 
     #[test]
     fn ingest_folds_staged_messages_in_arrival_order() {

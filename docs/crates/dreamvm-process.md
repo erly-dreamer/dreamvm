@@ -579,10 +579,48 @@ binary ran 1.43x +/- 0.43 faster locally. Criterion
 the tight-loop binary is the directional signal and a quiet-host A/B is
 still useful for the wall-clock headline.
 
-Remaining follow-on: the current dominant spawn-loop cost is
-`Inbox::new`/`Inbox` drop and its `Arc<InboxProducer>` setup, not heap
-`Vec` capacity. That is a separate ADR-0022 inbox-directory tradeoff,
-not part of the heap-capacity lever.
+The next follow-on, `InboxProducer` setup in `Inbox::new`, is covered
+below. It is a separate ADR-0022 inbox-directory tradeoff, not part of
+the heap-capacity lever.
+
+### Inbox producer lazy allocation (2026-07-07)
+
+ADR 0022 gives each process a migration-stable `Arc<InboxProducer>` so
+cross-scheduler senders can stage messages/signals into the owning
+process's inbox without `&mut ProcessTable`. That handle is required
+once a process is published in the N>1 inbox directory, but at `+S1`
+the directory is not installed and no sender can ever obtain the
+producer. The old `Inbox::new` still allocated the `Arc<InboxProducer>`
+for every process, so the single-scheduler and standalone
+`Process::new` path paid for a producer that was never used.
+
+`Inbox` now stores `OnceLock<Arc<InboxProducer>>` and materialises the
+producer only on `Inbox::producer()`. Existing callers keep the same
+API and still receive a cloneable stable `Arc` once publication asks for
+one. `take_staged` and `ingest` return an empty `Vec` / no-op when the
+producer has never existed; that is sound because no staged entries can
+exist before some caller has received the producer handle. At N>1,
+`ProcessTable::spawn_impl` and `install_migrated` still call
+`process.inbox.producer()` when publishing to the directory, so the
+cross-scheduler delivery contract and migration stability are unchanged.
+
+Measurement (powersave governor, busy shared host): the
+`perf-process-spawn-profile.sh` tight loop moved `Inbox::new` out of
+the flat self-time table and cut `drop_in_place<Inbox>` from 18.6% to
+0.4%. A binary A/B of `spawn_new_loop` measured `before` 718 ms +/- 8.5
+and `after` 578 ms +/- 7.7 across 10 runs, so the after binary ran
+1.24x +/- 0.02 faster locally. Criterion `spawn_footprint` moved in
+the same direction across batch sizes (batch_1 median 180 ns -> 164 ns,
+batch_1024 median 197 us -> 177 us) but remained statistically
+inconclusive on this host, so the tight-loop binary is the directional
+signal and quiet-host verification remains useful for the wall-clock
+headline.
+
+Remaining process-spawn cost after this lever is no longer `+S1`
+producer setup. The next producer-specific question is N>1 publication
+cost, where a handle is semantically required for every live process
+published into the inbox directory; measure that with a multi-scheduler
+spawn profile rather than the sans-io `Process::new` loop.
 
 ### SpawnDefaults lock-free read path (2026-07-06)
 

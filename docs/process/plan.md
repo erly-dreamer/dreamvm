@@ -53,7 +53,10 @@ interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 Preferred next lane: choose the next measured item from
 `docs/perf/investigate-later.md`. The local `dreamvm-jit-cranelift` Tier-2
 breadth queue that was open on 2026-07-07 is now clear: the `Bif2` comparison
-form and the straight-line leaf lattice both landed.
+form and the straight-line leaf lattice both landed. The single-scheduler
+`dreamvm-process` inbox-producer spawn lever is also closed; any remaining
+producer work needs an N>1 spawn profile because the inbox directory must still
+publish stable producer handles there.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -91,12 +94,12 @@ or ADR-decided.)
 
 ## Last completed
 
-**JIT Tier-2 leaf lattice (2026-07-07).** Straight-line fixnum-arithmetic leaf
-chains now keep raw i64 values across `GcBif2`/`Bif2` ops and flush once before
-`Return` or another slab-observing instruction. The focused `chain_add` row
-improved at n64 (JIT median 3.25us -> 3.07us, 10% faster); n4/n16 stayed within
-noise. Correctness is covered by a leaf-lattice activation test that flushes a
-bignum-range raw result plus the full JIT crate test suite.
+**Process inbox producer lazy allocation (2026-07-07).** Fresh `+S1` inboxes no
+longer allocate/drop an `Arc<InboxProducer>` unless the cross-scheduler inbox
+directory asks for a stable handle. The tight `spawn_new_loop` binary A/B moved
+718 ms -> 578 ms (1.24x faster); Criterion moved in the same direction but
+stayed noise-bound. Correctness is covered by the lazy-producer unit test plus
+the existing process and scheduler inbox-directory suites.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

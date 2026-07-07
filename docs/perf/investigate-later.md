@@ -52,6 +52,12 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
 - **W7**: JIT Tier-2 straight-line leaf lattice now keeps raw fixnum values
   across arithmetic BIF chains and flushes once at `Return`; `chain_add` n64
   JIT median 3.25us -> 3.07us (10% faster), with a bignum-range flush test.
+- **W8**: `dreamvm-process` now materialises each `InboxProducer` lazily.
+  Fresh `+S1` inboxes and standalone `Process::new` no longer allocate or drop
+  an `Arc<InboxProducer>` unless the cross-scheduler inbox directory asks for a
+  stable handle. The tight `spawn_new_loop` binary A/B measured 718 ms -> 578 ms
+  (after 1.24x faster), and the profile moved `drop_in_place<Inbox>` from 18.6%
+  to 0.4%.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -74,15 +80,14 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
 - **process**: `ProcessHeap::with_capacity` was already live and
   `Process::new` already resolved `SpawnOpts::min_heap_size` before heap
   construction, so the eager-heap-capacity hypothesis was false as a fresh
-  lever. The measured follow-on was the `unsafe-arena` region setup:
-  `ProcessHeap` now boxes young+old `Region`s together, removing one real
-  allocation/free per spawn while preserving the slot-stable
-  `young_region_ptr` contract. Local `spawn_new_loop` binary A/B (powersave,
-  busy host) measured `before` 1.203 s +/- 0.345, `after` 0.843 s +/- 0.086,
-  after 1.43x +/- 0.43 faster; Criterion `spawn_footprint` was mixed/noisy
-  across batch sizes, so keep quiet-host verification on the batch ledger.
-  Remaining process-spawn cost is `Inbox::new`/`Inbox` drop plus
-  `Arc<InboxProducer>` setup, not heap `Vec` capacity.
+  lever. The measured follow-ons landed: `ProcessHeap` boxes young+old
+  `Region`s together under `unsafe-arena`, and `Inbox` now allocates its
+  `Arc<InboxProducer>` lazily. Local `spawn_new_loop` binary A/B for the inbox
+  producer lever measured `before` 718 ms, `after` 578 ms, after 1.24x faster.
+  The `+S1`/standalone `Process::new` producer allocation is closed; at N>1 the
+  directory still must publish a stable producer handle for every live process,
+  so any remaining producer work needs a multi-scheduler spawn profile rather
+  than the sans-io `Process::new` loop.
 - **sched**: the cold Vecs (`spawn_requests`/`loaded_modules`/`deleted_modules`)
   + the deeper ProcessBifCtx legs (cached handles, generation-stamped snapshots,
   the armed ArcSwap trigger) remain.
