@@ -128,6 +128,19 @@ fn build_callext_native_vm() -> Vm {
     vm
 }
 
+fn build_callext_bif_vm() -> Vm {
+    let mut vm = Vm::new();
+    // `callext_bif_loop:run/2` is a self-tail loop whose body makes one
+    // `call_ext erlang:++/2` (a BIF, NOT a gc_bif) per iteration. This is the
+    // workload that exercises the per-call BIF-resolution path the
+    // `ExtFunc::bif_ref` cache targets: unlike the user-module `callext` leg
+    // (which falls through the static table), here `bif_table.lookup` would HIT
+    // and (pre-cache) allocate two Strings + probe the HashMap every iteration.
+    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("callext_bif_loop"))
+        .expect("callext_bif_loop.beam must load");
+    vm
+}
+
 // ---------------------------------------------------------------------------
 // Per-workload benches. `mode` is the group-id suffix ("interp" / "jit").
 // ---------------------------------------------------------------------------
@@ -260,6 +273,37 @@ fn bench_callext_native(c: &mut Criterion, mode: &str, vm: &Vm) {
     group.finish();
 }
 
+fn bench_callext_bif(c: &mut Criterion, mode: &str, vm: &Vm) {
+    let mut group = c.benchmark_group(format!("jit_callext_bif/{mode}"));
+
+    // run(N, [0]) loops N times; each iteration is one `call_ext erlang:++/2`
+    // (a BIF resolved through the static BifTable, the path the
+    // `ExtFunc::bif_ref` cache targets). The list stays single-cell
+    // (`Acc ++ []` is identity), so the per-iteration cost is dominated by the
+    // call_ext BIF-resolution + the trivial `++` body, not list work.
+    for &(n, label) in &[(100_000_i64, "n100k"), (1_000_000, "n1m")] {
+        let args = [Term::from(n), Term::cons(Term::from(0_i64), Term::nil())];
+        group.bench_with_input(BenchmarkId::new("run", label), label, |b, _| {
+            b.iter_batched(
+                || (),
+                |_| {
+                    let r = vm
+                        .call(
+                            black_box("callext_bif_loop"),
+                            black_box("run"),
+                            black_box(&args),
+                        )
+                        .expect("callext_bif_loop:run/2 must not fail");
+                    black_box(r);
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
 // Single-arg slice helper (mirrors the fib bench's `slice::from_ref`).
 fn slice(t: &Term) -> &[Term] {
     std::slice::from_ref(t)
@@ -274,12 +318,14 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     let tailchain_vm = build_tailchain_vm();
     let callext_vm = build_callext_vm();
     let callext_native_vm = build_callext_native_vm();
+    let callext_bif_vm = build_callext_bif_vm();
 
     // ---- Phase 1: interpreter (no JIT factory registered) --------------------
     bench_recursion(c, "interp", &recursion_vm);
     bench_tailchain(c, "interp", &tailchain_vm);
     bench_callext(c, "interp", &callext_vm);
     bench_callext_native(c, "interp", &callext_native_vm);
+    bench_callext_bif(c, "interp", &callext_bif_vm);
 
     // ---- Register the process-wide Cranelift leaf-JIT (permanent) ------------
     // Only under `--features unsafe-jit`; without it the JIT phase re-runs the
@@ -293,6 +339,7 @@ fn bench_jit_call_paths(c: &mut Criterion) {
     bench_tailchain(c, "jit", &tailchain_vm);
     bench_callext(c, "jit", &callext_vm);
     bench_callext_native(c, "jit", &callext_native_vm);
+    bench_callext_bif(c, "jit", &callext_bif_vm);
 }
 
 criterion_group!(benches, bench_jit_call_paths);
