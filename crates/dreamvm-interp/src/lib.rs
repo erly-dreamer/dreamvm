@@ -1629,6 +1629,12 @@ pub enum DispatchStep {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
+enum DispatchStop {
+    Step(DispatchStep),
+    Error(InterpError),
+}
+
 // ---------------------------------------------------------------------------
 // ReturnFrame
 // ---------------------------------------------------------------------------
@@ -9988,7 +9994,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             let module: &DreamModule = &module_arc;
             match self.dispatch_instr::<JIT>(instr, module, &mut ip, &mut fcalls) {
-                Ok(DispatchStep::Continue) => {
+                Ok(()) => {
                     // Immediate-yield-on-self-GC: if the instruction just run was
                     // an explicit `erlang:garbage_collect/{0,1}` (self) /
                     // `erts_internal:garbage_collect/1`, the BIF armed the
@@ -10055,7 +10061,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     continue;
                 }
-                Ok(step) => {
+                Err(DispatchStop::Step(step)) => {
                     // Boundary: a terminal step leaves the loop. The handler set
                     // any `resume_ip` it needs inside `step`; flush the locals so
                     // the canonical fields match before `finalize_step`.
@@ -10063,7 +10069,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls;
                     return self.finalize_step(step);
                 }
-                Err(InterpError::Exception(exc)) => {
+                Err(DispatchStop::Error(InterpError::Exception(exc))) => {
                     // Boundary: `raise_exception` unwinds against `self.process.ip`
                     // / y_top / call_stack, so flush the live position first.
                     self.process.ip = ip;
@@ -10100,7 +10106,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // resume the closure body against the wrong module's instruction
                 // stream (out-of-range ip / wrong function). Leave the
                 // setup_closure_entry-set `dispatch_module` intact.
-                Err(e @ InterpError::ApplyFunRequested { .. }) => {
+                Err(DispatchStop::Error(e @ InterpError::ApplyFunRequested { .. })) => {
                     // Boundary: the apply handler already set `self.process.ip` to
                     // the closure entry directly; flush `fcalls` so the budget is
                     // accurate for the next slot. (`ip` is owned by the handler
@@ -10108,7 +10114,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls;
                     return Err(e);
                 }
-                Err(e) => {
+                Err(DispatchStop::Error(e)) => {
                     // Boundary: a cold/call handler that returns an Err may have
                     // set `self.process.ip` itself (cross-module resume targets).
                     // Flush only `fcalls`; leave the handler's `self.process.ip`.
@@ -10758,7 +10764,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
         ip: &mut usize,
         fcalls: &mut i32,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         // The opcode arms access self.process / self.proc_ctx / self.bif_table /
         // self.cur_module directly. Rust's disjoint-field-borrow rule keeps the
         // simultaneous &mut self.process + &self.cur_module patterns working in
@@ -10796,7 +10802,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::Label { .. } => {
                 let _ = module;
                 *ip += 1;
-                Ok(DispatchStep::Continue)
+                Ok(())
             }
 
             // `line` markers are trivial `*ip += 1` UNLESS a debugger is
@@ -10816,18 +10822,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::TestHeap { live, .. } => self.op_test_heap_local(live, ip),
 
             // --- handlers that touch canonical `self.process.ip` ---
-            Instruction::Return => self.with_canonical_state(ip, fcalls, |s| s.op_return(module)),
+            Instruction::Return => {
+                self.with_canonical_dispatch(ip, fcalls, |s| s.op_return(module))
+            }
 
             Instruction::Call { arity, label } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_call::<JIT>(arity, label, module))
+                self.with_canonical_dispatch(ip, fcalls, |s| s.op_call::<JIT>(arity, label, module))
             }
 
-            Instruction::CallOnly { arity, label } => self
-                .with_canonical_state(ip, fcalls, |s| s.op_call_only::<JIT>(arity, label, module)),
-
-            Instruction::CallExt { arity, dest } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module))
+            Instruction::CallOnly { arity, label } => {
+                self.with_canonical_dispatch(ip, fcalls, |s| {
+                    s.op_call_only::<JIT>(arity, label, module)
+                })
             }
+
+            Instruction::CallExt { arity, dest } => self
+                .with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module)),
 
             // --- guard handlers: branch by updating loop-local `ip` ---
             Instruction::IsEqExact { fail, a, b } => {
@@ -10857,23 +10867,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 a,
                 b,
                 dst,
-            } => self.with_canonical_state(ip, fcalls, |s| {
+            } => self.with_canonical_dispatch(ip, fcalls, |s| {
                 s.op_gc_bif2(fail, live, bif, a, b, dst, module)
             }),
 
             Instruction::SelectVal { src, fail, cases } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_select_val(src, fail, cases, module))
+                self.with_canonical_dispatch(ip, fcalls, |s| {
+                    s.op_select_val(src, fail, cases, module)
+                })
             }
 
             Instruction::GetList { src, hd, tl } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_get_list(src, hd, tl, module))
+                self.with_canonical_dispatch(ip, fcalls, |s| s.op_get_list(src, hd, tl, module))
             }
 
             Instruction::PutList { head, tail, dst } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_put_list(head, tail, dst, module))
+                self.with_canonical_dispatch(ip, fcalls, |s| s.op_put_list(head, tail, dst, module))
             }
 
-            _ => self.with_canonical_state(ip, fcalls, |s| s.dispatch_cold(instr, module)),
+            _ => self.with_canonical_dispatch(ip, fcalls, |s| s.dispatch_cold(instr, module)),
         }
     }
 
@@ -10901,24 +10913,45 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[inline(always)]
+    fn with_canonical_dispatch(
+        &mut self,
+        ip: &mut usize,
+        fcalls: &mut i32,
+        f: impl FnOnce(&mut Self) -> Result<DispatchStep, InterpError>,
+    ) -> Result<(), DispatchStop> {
+        let step = self
+            .with_canonical_state(ip, fcalls, f)
+            .map_err(DispatchStop::Error)?;
+        Self::continue_or_stop(step)
+    }
+
+    #[inline(always)]
+    fn continue_or_stop(step: DispatchStep) -> Result<(), DispatchStop> {
+        match step {
+            DispatchStep::Continue => Ok(()),
+            step => Err(DispatchStop::Step(step)),
+        }
+    }
+
+    #[inline(always)]
     fn branch_guard_local(
         &mut self,
         module: &DreamModule,
         fail: &Label,
         passed: bool,
         ip: &mut usize,
-    ) -> Result<(), InterpError> {
+    ) -> Result<(), DispatchStop> {
         if passed {
             *ip += 1;
         } else if *fail == Label::NO_FAIL {
             self.process.ip = *ip;
-            return Err(InterpError::GuardFailedNoBranch);
+            return Err(DispatchStop::Error(InterpError::GuardFailedNoBranch));
         } else {
             *ip = match resolve_label(module, *fail) {
                 Ok(target) => target,
                 Err(err) => {
                     self.process.ip = *ip;
-                    return Err(err);
+                    return Err(DispatchStop::Error(err));
                 }
             };
         }
@@ -10933,7 +10966,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         let passed = match (
             peek_int_operand(a, self.process),
             peek_int_operand(b, self.process),
@@ -10944,21 +10977,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 let right = match peek_operand(b, self.process) {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 left == right
             }
         };
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     #[inline(always)]
@@ -10969,7 +11002,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         let passed = match (
             peek_int_operand(a, self.process),
             peek_int_operand(b, self.process),
@@ -10980,21 +11013,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 let right = match peek_operand(b, self.process) {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 left != right
             }
         };
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     #[inline(always)]
@@ -11005,7 +11038,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         let passed = match (
             peek_int_operand(a, self.process),
             peek_int_operand(b, self.process),
@@ -11016,21 +11049,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 let right = match peek_operand(b, self.process) {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 left.cmp_arith(right) != std::cmp::Ordering::Less
             }
         };
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     #[inline(always)]
@@ -11041,7 +11074,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         b: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         let passed = match (
             peek_int_operand(a, self.process),
             peek_int_operand(b, self.process),
@@ -11052,21 +11085,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 let right = match peek_operand(b, self.process) {
                     Ok(term) => term,
                     Err(err) => {
                         self.process.ip = *ip;
-                        return Err(err);
+                        return Err(DispatchStop::Error(err));
                     }
                 };
                 left.cmp_arith(right) == std::cmp::Ordering::Less
             }
         };
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     #[inline(always)]
@@ -11076,7 +11109,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         src: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         let passed = if peek_int_operand(src, self.process).is_some() {
             true
         } else {
@@ -11084,12 +11117,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Ok(term) => term.is_integer(),
                 Err(err) => {
                     self.process.ip = *ip;
-                    return Err(err);
+                    return Err(DispatchStop::Error(err));
                 }
             }
         };
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     #[inline(always)]
@@ -11099,17 +11132,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         src: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         let term = match peek_operand(src, self.process) {
             Ok(term) => term,
             Err(err) => {
                 self.process.ip = *ip;
-                return Err(err);
+                return Err(DispatchStop::Error(err));
             }
         };
         let passed = matches!(term.view(), ReprView::Nil);
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     #[inline(always)]
@@ -11119,17 +11152,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         src: &Operand,
         module: &DreamModule,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         let term = match peek_operand(src, self.process) {
             Ok(term) => term,
             Err(err) => {
                 self.process.ip = *ip;
-                return Err(err);
+                return Err(DispatchStop::Error(err));
             }
         };
         let passed = matches!(term.view(), ReprView::Cons(_, _));
         self.branch_guard_local(module, fail, passed, ip)?;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     /// `move` straight-line handler, residency-local variant: advance `*ip`
@@ -11140,11 +11173,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         src: &Operand,
         dst: &Register,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
-        let v = eval_operand(src, self.process)?;
-        store_register(*dst, v, self.process)?;
+    ) -> Result<(), DispatchStop> {
+        let v = eval_operand(src, self.process).map_err(DispatchStop::Error)?;
+        store_register(*dst, v, self.process).map_err(DispatchStop::Error)?;
         *ip += 1;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     /// `allocate` straight-line handler, residency-local variant. Body identical
@@ -11155,7 +11188,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         stack_need: &u16,
         live: &u16,
         ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<(), DispatchStop> {
         self.process.record_gc_live(*live as u32);
         let need = *stack_need as usize;
         let new_top = self.process.y_top + need;
@@ -11168,33 +11201,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         self.process.y_top = new_top;
         *ip += 1;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     /// `deallocate` straight-line handler, residency-local variant. Body identical
     /// to [`Self::op_deallocate`] except the advance writes the loop-local `*ip`.
     #[inline(always)]
-    fn op_deallocate_local(
-        &mut self,
-        n: &u16,
-        ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    fn op_deallocate_local(&mut self, n: &u16, ip: &mut usize) -> Result<(), DispatchStop> {
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
         *ip += 1;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     /// `test_heap` straight-line handler, residency-local variant. Body identical
     /// to [`Self::op_test_heap`] except the advance writes the loop-local `*ip`.
     #[inline(always)]
-    fn op_test_heap_local(
-        &mut self,
-        live: &u32,
-        ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    fn op_test_heap_local(&mut self, live: &u32, ip: &mut usize) -> Result<(), DispatchStop> {
         self.process.record_gc_live(*live);
         *ip += 1;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
@@ -16776,11 +16801,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// OTP source: `erts/emulator/beam/emu/instrs.tab`
     /// `i_enabled_line_breakpoint`; `erts/emulator/beam/beam_bp.c`
     /// `erts_line_breakpoint_hit__prepare_call`.
-    fn op_line_marker(
-        &mut self,
-        module: &DreamModule,
-        ip: &mut usize,
-    ) -> Result<DispatchStep, InterpError> {
+    fn op_line_marker(&mut self, module: &DreamModule, ip: &mut usize) -> Result<(), DispatchStop> {
         if dreamvm_bif_erlang::debugger::attached()
             && dreamvm_bif_erlang::debugger::any_line_breakpoint()
             && let Some(loc) = module.location_at_ip(*ip)
@@ -16799,7 +16820,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // function body); fall through without suspending.
                     None => {
                         *ip += 1;
-                        return Ok(DispatchStep::Continue);
+                        return Ok(());
                     }
                 };
                 let line_term = Term::int(loc.line as i64);
@@ -16808,12 +16829,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // the loop's post-step boundary matches.
                 self.process.ip = *ip;
                 if let Some(step) = self.deliver_breakpoint_hit(mfa, line_term, *ip + 1) {
-                    return Ok(step);
+                    return Err(DispatchStop::Step(step));
                 }
             }
         }
         *ip += 1;
-        Ok(DispatchStep::Continue)
+        Ok(())
     }
 
     /// `erl_debugger:breakpoint/3` error-taxonomy intercept: return
