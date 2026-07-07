@@ -706,10 +706,10 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
         }));
     }
 
-    // Readers: keyed lookup (verify key matches) + a first/next walk (verify
-    // ascending) on every iteration. Both paths cross every shard under
-    // ShardedBTree, so a torn merge or a routing bug surfaces as a panic or an
-    // assertion failure.
+    // Readers: keyed lookup (verify key aliases under ETS ordered_set
+    // comparison) + a first/next walk (verify ascending) on every iteration.
+    // Both paths cross every shard under ShardedBTree, so a torn merge or a
+    // routing bug surfaces as a panic or an assertion failure.
     for r in 0..NUM_READERS {
         let reg = Arc::clone(&reg);
         let tid = tid.clone();
@@ -728,9 +728,12 @@ fn stress_ordered_set_read_concurrency_multi_reader() {
                     "ordered_set keyed lookup must return exactly 1 row for key {key:?}"
                 );
                 if let ReprView::Tuple(elems) = rows[0].view() {
-                    assert_eq!(
-                        elems[0], key,
-                        "oset rwc: returned row key must match the lookup key"
+                    assert!(
+                        elems[0].cmp_equiv_eq(&key),
+                        "oset rwc: returned row key must alias the lookup key under ETS comparison, \
+                         got {:?} for {:?}",
+                        elems[0],
+                        key
                     );
                 } else {
                     panic!("oset rwc: lookup returned a non-tuple row");
