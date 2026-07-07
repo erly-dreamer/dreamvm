@@ -1141,17 +1141,16 @@ Options weighed:
   lookaround / backreference constructs. Supports exactly the PCRE
   constructs OTP code in the wild exercises. Bounded backtracking via
   `backtrack_limit` (a correctness bound per the resilience axis).
-- **(b) `pcre2` / `pcre2-sys`** -- bit-exact PCRE2 semantics, but a C
-  build dependency plus `unsafe` FFI. Under ADR 0009 that `unsafe`
-  would need a per-crate Cargo feature gate (default off) with
-  criterion evidence of a >=20% win on a realistic workload. There is
-  no such win to claim here: the fidelity gap option (a) leaves open
-  (PCRE2 recursion / DEFINE subroutines, `\X` grapheme clusters, and the
-  `{newline, cr|any}` conventions -- see the pure-Rust closure sweep
-  below) is not exercised by OTP stdlib, Elixir, or Phoenix. The
-  ADR 0009 cost is real; the fidelity benefit is theoretical. Declined.
-  The genuinely-C-only remainder is the trigger list for the future
-  feature-gated libpcre2 backend (backlog #95).
+- **(b) `pcre2` / `pcre2-sys`** -- bit-exact PCRE2 semantics via a C
+  build dependency. The fidelity gap option (a) leaves open (PCRE2
+  recursion / DEFINE subroutines, `\X` grapheme clusters, the
+  `{newline, cr|any}` conventions, `dupnames` -- see the pure-Rust
+  closure sweep below) is not exercised by OTP stdlib, Elixir, or
+  Phoenix, so `pcre2`-as-default was declined (the default stays
+  `fancy-regex`). The genuinely-C-only remainder is instead closed by
+  the opt-in feature-gated `c-pcre2` backend (ADR 0027, DEFAULT OFF),
+  which routes exactly that tail to libpcre2 via the safe `pcre2` crate
+  -- see the *c-pcre2 backend* section below.
 - **(c) hand-rolled hybrid** (keep `regex`, fall back to a second
   engine on PCRE-only constructs) -- this is what `fancy-regex` already
   *is*, done by maintainers who specialise in it. Re-implementing the
