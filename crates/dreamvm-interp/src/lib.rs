@@ -11466,6 +11466,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .unwrap_or(0)
     }
 
+    fn scale_bif_cost(raw: u32) -> u32 {
+        raw.saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+    }
+
     /// Drain and charge the post-hoc (body-computed) reduction cost a BIF body
     /// recorded for a whole-term traversal it just performed (K3 Gap B
     /// residual: `phash2/1,2`). Called immediately after `bif_table.dispatch`
@@ -17511,7 +17517,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         debug_assert!(!self.unicode_bif_defers_to_bytecode(module_name, func_name, arity));
         if module_name == "erlang" && func_name == "++" && dest_arity == 2 && arity == 2 {
             return self.dispatch_static_append_call(
-                bif_ref,
                 module_name,
                 func_name,
                 dest_arity,
@@ -17614,7 +17619,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[allow(clippy::too_many_arguments)]
     fn dispatch_static_append_call(
         &mut self,
-        bif_ref: BifRef,
         module_name: &str,
         func_name: &str,
         dest_arity: u32,
@@ -17629,10 +17633,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest_arity,
             DispatchOutcome::Bif,
         );
-        let args = [
-            self.process.x_regs[0].clone(),
-            self.process.x_regs[1].clone(),
-        ];
         dreamvm_bif_erlang::trace::call_profile_enter(
             self.process.pid.inner(),
             self.process.trace_flags,
@@ -17644,6 +17644,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if self.process.trace_flags != 0
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
+            let args = [
+                self.process.x_regs[0].clone(),
+                self.process.x_regs[1].clone(),
+            ];
             let cur_pid = self.process.pid.inner().clone();
             let trace_ctx = TraceCallerContext {
                 cur_module: &self.cur_module,
@@ -17660,21 +17664,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 trace_ctx,
             );
         }
-        let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
-        self.process.charge_reductions(scaled_cost);
-        let dispatch_result =
-            dreamvm_bif_erlang::dispatch_append_op_direct(args[0].clone(), args[1].clone());
-        self.charge_post_hoc_bif_reductions();
+        let dispatch_result = dreamvm_bif_erlang::dispatch_append_op_direct(
+            &self.process.x_regs[0],
+            &self.process.x_regs[1],
+        );
         match dispatch_result {
-            NativeOutcome::Return(result) => {
+            Ok((result, raw_cost)) => {
+                self.process
+                    .charge_reductions(Self::scale_bif_cost(raw_cost));
                 self.process.x_regs[0] = result;
                 self.advance_after_intercept(is_tail)
             }
-            NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
-            NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
-            NativeOutcome::Except(exc) => Err(InterpError::Exception(
-                Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
-            )),
+            Err((exc, raw_cost)) => {
+                self.process
+                    .charge_reductions(Self::scale_bif_cost(raw_cost));
+                let args = [
+                    self.process.x_regs[0].clone(),
+                    self.process.x_regs[1].clone(),
+                ];
+                Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
+                    site,
+                    exc,
+                    module_name,
+                    func_name,
+                    &args,
+                )))
+            }
         }
     }
 

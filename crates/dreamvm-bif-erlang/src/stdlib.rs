@@ -3048,26 +3048,56 @@ fn is_atom_named_val(term: &Term, name: &str) -> bool {
 /// `arg2` is shared by reference and not walked. Proportional-without-trap per
 /// Gap C.
 pub fn append_lists(list1: Term, list2: Term) -> Result<Term, Exception> {
+    append_lists_metered(&list1, list2)
+        .map(|(term, _raw_cost)| term)
+        .map_err(|(exc, _raw_cost)| exc)
+}
+
+fn append_raw_cost(len: u32) -> u32 {
+    len / 32
+}
+
+fn append_initial_non_list_raw_cost(term: &Term) -> Option<u32> {
+    let len = match term.view() {
+        ReprView::Nil | ReprView::Cons(_, _) => return None,
+        ReprView::Binary(bytes) => bytes.len().min(u32::MAX as usize) as u32,
+        ReprView::Tuple(elems) => elems.len().min(u32::MAX as usize) as u32,
+        ReprView::Map(map) => map.len().min(u32::MAX as usize) as u32,
+        ReprView::HamtMap(map) => map.len().min(u32::MAX as usize) as u32,
+        _ => 1,
+    };
+    Some(append_raw_cost(len))
+}
+
+pub(crate) fn append_lists_metered(
+    list1: &Term,
+    list2: Term,
+) -> Result<(Term, u32), (Exception, u32)> {
     const INLINE_PREFIX: usize = 4;
+
+    if let Some(raw_cost) = append_initial_non_list_raw_cost(list1) {
+        return Err((Exception::badarg_no_interner(), raw_cost));
+    }
 
     let mut inline: [Option<Term>; INLINE_PREFIX] = std::array::from_fn(|_| None);
     let mut inline_len = 0usize;
     let mut spill: Vec<Term> = Vec::new();
-    let mut cur = list1.clone();
+    let mut copied_len = 0u32;
+    let mut cur = list1;
     loop {
-        match cur.into_repr_owned() {
-            ReprOwned::Nil => break,
-            ReprOwned::Cons(pair_h, pair_t) => {
-                let (h, t) = (pair_h, pair_t);
+        match cur.view() {
+            ReprView::Nil => break,
+            ReprView::Cons(pair_h, pair_t) => {
+                copied_len = copied_len.saturating_add(1);
                 if inline_len < INLINE_PREFIX {
-                    inline[inline_len] = Some(h);
+                    inline[inline_len] = Some(pair_h.clone());
                     inline_len += 1;
                 } else {
-                    spill.push(h);
+                    spill.push(pair_h.clone());
                 }
-                cur = t;
+                cur = pair_t;
             }
-            _ => return Err(Exception::badarg_no_interner()),
+            _ => return Err((Exception::badarg_no_interner(), append_raw_cost(copied_len))),
         }
     }
     let mut acc = list2;
@@ -3078,7 +3108,7 @@ pub fn append_lists(list1: Term, list2: Term) -> Result<Term, Exception> {
         let elem = elem.take().expect("inline append prefix slot is filled");
         acc = Term::cons(elem, acc);
     }
-    Ok(acc)
+    Ok((acc, append_raw_cost(copied_len)))
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = "len(arg1) / 32")]
@@ -9620,6 +9650,41 @@ mod phase4_iter_tests {
     fn append_lists_improper_left_is_badarg() {
         let improper = Term::cons(Term::int(1), Term::int(2));
         assert!(append_lists(improper, Term::nil()).is_err());
+    }
+
+    #[test]
+    fn append_lists_metered_reports_len_cost_on_success() {
+        let left = (0..33)
+            .rev()
+            .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc));
+        let (result, raw_cost) = append_lists_metered(&left, Term::nil()).unwrap();
+        assert_eq!(raw_cost, 1);
+        assert_eq!(
+            result,
+            (0..33)
+                .rev()
+                .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc))
+        );
+    }
+
+    #[test]
+    fn append_lists_metered_reports_walked_prefix_cost_on_improper_list() {
+        let left = (0..33)
+            .rev()
+            .fold(Term::int(99), |acc, n| Term::cons(Term::int(n), acc));
+        let Err((_exc, raw_cost)) = append_lists_metered(&left, Term::nil()) else {
+            panic!("improper append left operand must fail");
+        };
+        assert_eq!(raw_cost, 1);
+    }
+
+    #[test]
+    fn append_lists_metered_preserves_non_list_len_cost() {
+        let left = Term::binary(vec![0; 64]);
+        let Err((_exc, raw_cost)) = append_lists_metered(&left, Term::nil()) else {
+            panic!("binary append left operand must fail");
+        };
+        assert_eq!(raw_cost, 2);
     }
 
     // ---- erlang:'--'/2 element equality is `=:=`, not `==` ----

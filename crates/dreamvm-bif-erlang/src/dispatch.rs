@@ -17,7 +17,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-use dreamvm_error::{BifRegistration, Exception, NativeOutcome};
+use dreamvm_error::{BifRegistration, Exception};
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
@@ -52,22 +52,26 @@ pub(crate) fn rust_panic_exception() -> Exception {
 
 /// Direct isolated entry for the `erlang:++/2` call_ext fast path.
 ///
-/// The interpreter owns trace emission and reduction charging before calling
-/// this helper. Keeping the panic catch and `NativeOutcome` folding here makes
-/// the direct path match [`BifTable::dispatch`] without routing through the
-/// generic registry table.
-pub fn dispatch_append_op_direct(list1: Term, list2: Term) -> NativeOutcome {
+/// The interpreter owns trace emission and policy scaling around this helper.
+/// The helper returns the raw `len(arg1) / 32` reduction cost computed during
+/// the append walk, so the direct path avoids the generic pre-dispatch
+/// cost-function walk without changing the charge. Keeping the panic catch here
+/// makes the direct path match [`BifTable::dispatch`] without routing through
+/// the generic registry table.
+pub fn dispatch_append_op_direct(
+    list1: &Term,
+    list2: &Term,
+) -> Result<(Term, u32), (Exception, u32)> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::stdlib::append_lists(list1, list2)
+        crate::stdlib::append_lists_metered(list1, list2.clone())
     })) {
-        Ok(Ok(term)) => NativeOutcome::Return(term),
-        Ok(Err(exc)) => NativeOutcome::Except(exc),
+        Ok(result) => result,
         Err(_payload) => {
             tracing::error!(
                 "BIF body panicked during direct erlang:++/2 dispatch; isolated to \
                  error:rust_panic so the scheduler thread and VM survive."
             );
-            NativeOutcome::Except(rust_panic_exception())
+            Err((rust_panic_exception(), 0))
         }
     }
 }

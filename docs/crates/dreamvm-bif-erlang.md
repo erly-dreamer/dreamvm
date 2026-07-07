@@ -212,8 +212,8 @@ OTP lowers ordinary list append to `call_ext erlang:++/2`, so DREAM's
 `callext_bif` row stresses this crate's append body through the interpreter's
 static-BIF dispatch path. `dispatch_append_op_direct` is a narrow direct entry
 for that one MFA: the interpreter still owns tracing and reduction charging,
-while the helper preserves panic isolation and `NativeOutcome` folding without
-the generic `BifTable::dispatch` hop.
+while the helper preserves panic isolation without the generic
+`BifTable::dispatch` hop.
 
 The append body itself uses `append_lists`, which keeps a short copied-left
 prefix in a fixed local buffer and spills to `Vec` only for longer left
@@ -224,6 +224,16 @@ removing the per-call heap allocation for small left operands such as
 Focused release A/B for `callext_bif_loop:run/2 5000000 [0]` moved 965.3ms ->
 913.8ms. The full throughput oracle moved `callext_bif` from 27.46x to 24.67x.
 Details: `docs/perf/runs/callext-bif-direct-append-2026-07-07.md`.
+
+Follow-up single-walk direct append measurement
+(`docs/perf/runs/callext-bif-single-walk-2026-07-07.md`): the direct helper now
+returns the raw `len(arg1) / 32` reduction cost computed during the append walk.
+The interpreter borrows the X-register operands, builds the trace/error args
+only when needed, and policy-scales that raw cost directly. This removes the
+generic pre-dispatch cost-function walk and the unconditional two-term arg
+array on the default no-trace success path. Focused release A/B moved
+`callext_bif_loop:run/2` 785.2ms -> 744.0ms; the follow-up full throughput
+oracle matched OTP and moved `callext_bif` to 21.98x.
 
 ### Combined call-profile gate (2026-07-07)
 

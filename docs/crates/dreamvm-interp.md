@@ -1155,10 +1155,10 @@ runs call-count/time/memory hooks, emits call trace when the process is traced,
 charges declared and post-hoc reductions, and preserves the existing
 tail/trap/apply-fun handling. For this one MFA it now calls
 `dreamvm_bif_erlang::dispatch_append_op_direct`, which preserves panic
-isolation and `NativeOutcome` folding while bypassing `BifTable::dispatch`.
-Other static BIFs continue through the generic BIF table. The early path is
-disabled while an interpreted-module breakpoint or debugger is active, so
-diagnostic reroutes keep the conservative generic chain.
+isolation while bypassing `BifTable::dispatch`. Other static BIFs continue
+through the generic BIF table. The early path is disabled while a debugger or
+interpreted module breakpoint is active, so diagnostic reroutes keep the
+conservative generic chain.
 
 Measured on the dev host with interleaved release binaries
 (`docs/perf/runs/callext-bif-fastpath-2026-07-07.md`):
@@ -1181,6 +1181,15 @@ registry borrow. `call_count` remains process-trace independent; `call_time`
 and `call_memory` still require per-process `TRACE_CALLS`. Focused release A/B
 moved `callext_bif_loop:run/2` 941.7ms -> 820.8ms. The follow-up full
 throughput oracle matched OTP and moved `callext_bif` to 23.37x.
+
+Follow-up direct append single-walk measurement
+(`docs/perf/runs/callext-bif-single-walk-2026-07-07.md`): direct append now
+borrows `X[0]` / `X[1]`, builds trace/error argument arrays only when needed,
+and receives the raw `len(arg1) / 32` cost from the append walk itself. This
+removes the generic cost-function walk and the unconditional two-term arg array
+from the default no-trace success path. Focused release A/B moved
+`callext_bif_loop:run/2` 785.2ms -> 744.0ms. The follow-up full throughput
+oracle matched OTP and moved `callext_bif` to 21.98x.
 
 ### Large `select_val` dense-int dispatch (landed)
 
