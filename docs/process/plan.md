@@ -51,10 +51,12 @@ under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: keep pushing the residual `callext_bif` row, still the largest
-integrated row after local guard dispatch. The fresh full oracle (REPS=5,
-2026-07-07) shows: `callext_bif` 16.81x, `tailchain` 11.74x, `mutual` 10.85x,
-`gen_server` 10.03x, `ring` 9.61x, `fib` 9.34x, `sieve` 9.33x, `callext`
-6.93x, and `factorial` 0.44x PASS.
+integrated row after local guard dispatch. The latest branch oracle (REPS=5,
+2026-07-07) after splitting the hot continue return channel shows:
+`callext_bif` 15.51x, `tailchain` 10.62x, `mutual` 10.52x, `fib` 10.06x,
+`callext` 6.56x, `ring` 5.15x, `gen_server` 4.69x, `sieve` 4.00x, and
+`factorial` 0.42x PASS. Re-run on integrated main before treating these as the
+new durable status numbers.
 
 The post-fix `callext_bif` path has the generic intercept chain,
 `BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
@@ -65,12 +67,14 @@ debugger and breakpoint reroutes are inactive. The nil-RHS append case now
 validates and returns the original LHS rather than copying it, following OTP's
 append fast lane. The hot type-test and comparison guards now branch through
 the loop-local `ip`, removing the old guard-helper/canonical-state flush from
-the top profile. The next lane needs to start from the integrated guard-local
+the top profile. The hot successful dispatch path now returns `Ok(())` instead
+of materialising `DispatchStep::Continue`, moving same-run drop glue from 10.16%
+to 1.05% self time. The next lane needs to start from the dispatch-continue
 profile: generic interpreter dispatch (`Dispatcher<P>::run_slot`),
-`DispatchStep` drop glue, `tagged::view`, direct append dispatch,
-`store_register`, residual `Term` drop/clone, `op_gc_bif2`, and the remaining
-trace/TLS gates. Avoid re-pulling the borrowed-key / cached-miss experiment
-unless a fresh profile explains its prior static-BIF regression.
+`tagged::view`, `store_register`, residual `Term` drop/clone, `op_gc_bif2`,
+direct append dispatch, and the remaining trace/TLS gates. Avoid re-pulling the
+borrowed-key / cached-miss experiment unless a fresh profile explains its prior
+static-BIF regression.
 
 The residual scheduler candidate is now narrower: the post-fix `ring` profile
 has the direct value scans themselves on top (`pids_with_pending_introspect`,
@@ -94,8 +98,8 @@ lattice, JIT exact small-integer branch / select lowering, the
 call_ext early BIF path, the direct static append dispatch path, the combined
 call-profile gate, the direct append single-walk cost path, the direct
 `CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
-dispatch, the JIT fixnum store drop skip, and the ring pending-scan scheduler
-drain fix.
+dispatch, the hot continue return-channel split, the JIT fixnum store drop
+skip, and the ring pending-scan scheduler drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -133,15 +137,16 @@ or ADR-decided.)
 
 ## Last completed
 
-**Integrated local hot-guard dispatch (2026-07-07).** The hot type-test and
-comparison guards now branch through the dispatcher's loop-local `ip` instead
-of flushing through `with_canonical_state` on every guard. Small-int exact and
-arithmetic comparison guards compare raw `i64` values first, then fall back to
-the existing `Term` APIs for mixed numeric, boxed, and structural cases.
-Focused release A/B moved `callext_bif_loop:run/2` 608.5ms -> 559.0ms.
-Fresh-eyes review found no findings, integrated `just gate` passed, and the
-full throughput oracle matched OTP with `callext_bif` still the top row at
-16.81x.
+**Split hot dispatch continue (2026-07-07).** The hot successful interpreter
+dispatch path now returns `Ok(())` instead of materialising and dropping
+`DispatchStep::Continue` for every local opcode. Terminal steps and interpreter
+errors leave through a private stop enum, preserving the existing boundary
+flushing and finalize behavior. Focused release A/B moved
+`callext_bif_loop:run/2` 546.4ms -> 531.9ms at 5M iterations and 1.104s ->
+1.054s at 10M iterations; same-run profiles moved `DispatchStep` drop glue from
+10.16% self time to 1.05%. Fresh-eyes review found no findings, branch
+`just gate` passed, and the branch throughput oracle matched OTP with
+`callext_bif` at 15.51x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

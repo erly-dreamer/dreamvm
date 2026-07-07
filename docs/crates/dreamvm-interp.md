@@ -971,15 +971,18 @@ in `dreamvm-cli/tests/integration.rs` for the canonical regression.
 
 ### DispatchStep
 
-Opcode handlers return `Result<DispatchStep, InterpError>`. `DispatchStep` is
-the dispatch-loop control-flow signal: `Continue` (fetch the next instruction),
-`Halt(term)` (the process exited with `term`), and the park/reschedule variants
-(`Yield`, `Wait`, `WaitTimeout`, `Hibernate`, `ModuleNotLoaded`) that
-`finalize_step` maps onto the matching `InterpError` so the scheduler can park
-and resume the process. The `APPLY_FUN_RETURN_SENTINEL` constant marks the
-return-stack barrier `apply_fun` pushes so a closure body's final `Return`
-exits the nested dispatch loop cleanly instead of falling through into the
-caller's bytecode.
+Canonical opcode handlers return `Result<DispatchStep, InterpError>`.
+`DispatchStep` is the dispatch-loop control-flow signal: `Continue` (fetch the
+next instruction), `Halt(term)` (the process exited with `term`), and the
+park/reschedule variants (`Yield`, `Wait`, `WaitTimeout`, `Hibernate`,
+`ModuleNotLoaded`) that `finalize_step` maps onto the matching `InterpError` so
+the scheduler can park and resume the process. The residency-local
+`dispatch_instr` wrapper converts the hot `Continue` case to `Ok(())` and uses a
+private stop channel only for terminal `DispatchStep`s or `InterpError`s, so the
+successful local opcode path does not materialise a `DispatchStep::Continue`.
+The `APPLY_FUN_RETURN_SENTINEL` constant marks the return-stack barrier
+`apply_fun` pushes so a closure body's final `Return` exits the nested dispatch
+loop cleanly instead of falling through into the caller's bytecode.
 
 ### Exception propagation
 
@@ -1374,6 +1377,37 @@ The fresh residual profile no longer shows exact guard helpers or `Term::eq` /
 `store_register`, residual `Term` drop/clone, `op_gc_bif2`, and the remaining
 trace/TLS gates.
 
+### Hot continue return channel (landed)
+
+After local hot-guard branching, the residual `callext_bif` profile still showed
+`DispatchStep` drop glue near the top of self time. The successful local opcode
+path now returns `Ok(())` from `dispatch_instr` instead of constructing
+`DispatchStep::Continue` for every local instruction and dropping it in the loop
+match.
+
+Terminal steps and errors remain explicit: canonical handlers still produce
+`DispatchStep`, `with_canonical_dispatch` maps `Continue` to `Ok(())`, and all
+non-continue outcomes leave through a private `DispatchStop` channel. The run
+loop keeps the old boundary rules: terminal steps flush loop-local `ip` and
+`fcalls` before `finalize_step`; exceptions flush before `raise_exception`;
+`ApplyFunRequested` preserves the handler-owned `process.ip`; and generic errors
+leave handler-owned `process.ip` intact. Line-breakpoint delivery uses the same
+terminal-step route, so breakpoint wait/resume semantics stay aligned with the
+old `Ok(step)` path.
+
+Measured in
+`docs/perf/runs/callext-bif-dispatch-continue-2026-07-07.md`: focused release
+A/B on `callext_bif_loop:run/2` moved 546.4ms -> 531.9ms at 5M iterations and
+1.104s -> 1.054s at 10M iterations. Same-run profiles moved
+`drop_in_place<DispatchStep>` from 10.16% self time to 1.05%. Adjacent
+`jit_callext` was neutral, `sieve` was positive, and `fib` had a small noisy
+negative consistent with code-layout sensitivity. The branch throughput oracle
+matched OTP and reported `callext_bif` at 15.51x.
+
+Residuals after this lane: generic dispatch in `Dispatcher<P>::run_slot`,
+`tagged::view`, `store_register`, `op_gc_bif2`, residual `Term` drop/clone,
+direct append dispatch, and the remaining trace/TLS gates.
+
 ### Shrink the per-call `ReturnFrame` -- box the rare trace mark (landed)
 
 The next dispatch lever after the C4 flip shipped default-ON, found by sizing the
@@ -1454,8 +1488,9 @@ including the cross-module + gen_server oracles), and the `dreamvm` crate suite
 **Tried and dropped (no-win, per the C13/eval_operand discipline):**
 
 - **Boxing the dispatch error (`Result<DispatchStep, Box<InterpError>>`).** A
-  `size_of` probe showed the per-instruction `Result<DispatchStep, InterpError>`
-  was 80 B, dominated by the inline `Exception` in `InterpError::Exception`.
+  `size_of` probe showed the then-current per-instruction
+  `Result<DispatchStep, InterpError>` was 80 B, dominated by the inline
+  `Exception` in `InterpError::Exception`.
   Boxing it to shrink the hot return ABI **regressed** `fib28` ~35% and
   `list_walk` ~33%: `dispatch_instr` is inlined into `run`'s ~70 KB hot loop,
   and the extra `.map_err(Box::new)` landing pad perturbed its codegen layout --
