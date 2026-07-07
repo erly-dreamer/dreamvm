@@ -1203,6 +1203,15 @@ branch full throughput oracle matched OTP and reported `callext_bif` at 20.92x.
 The integrated main throughput oracle matched OTP and reported `callext_bif`
 at 21.52x.
 
+Follow-up nil-RHS append fast-lane measurement
+(`docs/perf/runs/callext-bif-nil-rhs-append-2026-07-07.md`): the direct append
+helper now reports `KeepLeft` when RHS is nil and the LHS validates as a
+proper list. The non-tail `CallExt` append path charges the scaled raw append
+cost and advances without assigning `X[0]`, matching OTP's nil-RHS append
+fast lane while avoiding the copy/allocation work. Focused release A/B moved
+`callext_bif_loop:run/2` 714.5ms -> 618.4ms. The branch full throughput oracle
+matched OTP and reported `callext_bif` at 18.16x.
+
 ### Large `select_val` dense-int dispatch (landed)
 
 `op_select_val` keeps the original linear scan for small tables and for

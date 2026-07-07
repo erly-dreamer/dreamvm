@@ -95,7 +95,8 @@ mod zlib_deflate_ffi;
 mod zlib_mod;
 
 pub use dispatch::{
-    BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry, dispatch_append_op_direct,
+    AppendOpDirectResult, BIF_REGISTRY, BifEntry, BifEntryView, BifFn, BifTable, ExtBifEntry,
+    dispatch_append_op_direct,
 };
 pub use export_registry::ExportRegistry;
 pub use int_fast::IntFastOp;

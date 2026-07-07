@@ -3048,7 +3048,7 @@ fn is_atom_named_val(term: &Term, name: &str) -> bool {
 /// `arg2` is shared by reference and not walked. Proportional-without-trap per
 /// Gap C.
 pub fn append_lists(list1: Term, list2: Term) -> Result<Term, Exception> {
-    append_lists_metered(&list1, list2)
+    append_lists_metered_owned(list1, list2)
         .map(|(term, _raw_cost)| term)
         .map_err(|(exc, _raw_cost)| exc)
 }
@@ -3067,6 +3067,59 @@ fn append_initial_non_list_raw_cost(term: &Term) -> Option<u32> {
         _ => 1,
     };
     Some(append_raw_cost(len))
+}
+
+fn append_validate_nil_rhs(list1: &Term) -> Result<u32, (Exception, u32)> {
+    let mut copied_len = 0u32;
+    let mut cur = list1;
+    loop {
+        match cur.view() {
+            ReprView::Nil => return Ok(append_raw_cost(copied_len)),
+            ReprView::Cons(_, pair_t) => {
+                copied_len = copied_len.saturating_add(1);
+                cur = pair_t;
+            }
+            _ => return Err((Exception::badarg_no_interner(), append_raw_cost(copied_len))),
+        }
+    }
+}
+
+pub(crate) fn append_lists_metered_owned(
+    list1: Term,
+    list2: Term,
+) -> Result<(Term, u32), (Exception, u32)> {
+    if let Some(raw_cost) = append_initial_non_list_raw_cost(&list1) {
+        return Err((Exception::badarg_no_interner(), raw_cost));
+    }
+
+    if matches!(list2.view(), ReprView::Nil) {
+        let raw_cost = append_validate_nil_rhs(&list1)?;
+        return Ok((list1, raw_cost));
+    }
+
+    append_lists_metered(&list1, list2)
+}
+
+pub(crate) enum AppendBorrowedResult {
+    KeepLeft,
+    Value(Term),
+}
+
+pub(crate) fn append_lists_metered_borrowed(
+    list1: &Term,
+    list2: &Term,
+) -> Result<(AppendBorrowedResult, u32), (Exception, u32)> {
+    if let Some(raw_cost) = append_initial_non_list_raw_cost(list1) {
+        return Err((Exception::badarg_no_interner(), raw_cost));
+    }
+
+    if matches!(list2.view(), ReprView::Nil) {
+        let raw_cost = append_validate_nil_rhs(list1)?;
+        return Ok((AppendBorrowedResult::KeepLeft, raw_cost));
+    }
+
+    append_lists_metered(list1, list2.clone())
+        .map(|(term, raw_cost)| (AppendBorrowedResult::Value(term), raw_cost))
 }
 
 pub(crate) fn append_lists_metered(
@@ -9668,11 +9721,69 @@ mod phase4_iter_tests {
     }
 
     #[test]
+    fn append_lists_metered_owned_returns_left_for_nil_rhs() {
+        let left = list_of(&[Term::int(1), Term::int(2), Term::int(3)]);
+        let (result, raw_cost) = append_lists_metered_owned(left.clone(), Term::nil()).unwrap();
+        assert_eq!(raw_cost, 0);
+        assert_eq!(result, left);
+    }
+
+    #[test]
+    fn append_lists_metered_owned_charges_nil_rhs_walk_cost() {
+        let left = (0..33)
+            .rev()
+            .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc));
+        let (result, raw_cost) = append_lists_metered_owned(left.clone(), Term::nil()).unwrap();
+        assert_eq!(raw_cost, 1);
+        assert_eq!(result, left);
+    }
+
+    #[test]
+    fn append_lists_metered_borrowed_keeps_left_for_nil_rhs() {
+        let left = list_of(&[Term::int(1), Term::int(2), Term::int(3)]);
+        let (result, raw_cost) = append_lists_metered_borrowed(&left, &Term::nil()).unwrap();
+        assert_eq!(raw_cost, 0);
+        assert!(matches!(result, AppendBorrowedResult::KeepLeft));
+    }
+
+    #[test]
+    fn append_lists_metered_borrowed_charges_nil_rhs_walk_cost() {
+        let left = (0..33)
+            .rev()
+            .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc));
+        let (result, raw_cost) = append_lists_metered_borrowed(&left, &Term::nil()).unwrap();
+        assert_eq!(raw_cost, 1);
+        assert!(matches!(result, AppendBorrowedResult::KeepLeft));
+    }
+
+    #[test]
     fn append_lists_metered_reports_walked_prefix_cost_on_improper_list() {
         let left = (0..33)
             .rev()
             .fold(Term::int(99), |acc, n| Term::cons(Term::int(n), acc));
         let Err((_exc, raw_cost)) = append_lists_metered(&left, Term::nil()) else {
+            panic!("improper append left operand must fail");
+        };
+        assert_eq!(raw_cost, 1);
+    }
+
+    #[test]
+    fn append_lists_metered_owned_reports_walked_prefix_cost_on_nil_rhs_improper_list() {
+        let left = (0..33)
+            .rev()
+            .fold(Term::int(99), |acc, n| Term::cons(Term::int(n), acc));
+        let Err((_exc, raw_cost)) = append_lists_metered_owned(left, Term::nil()) else {
+            panic!("improper append left operand must fail");
+        };
+        assert_eq!(raw_cost, 1);
+    }
+
+    #[test]
+    fn append_lists_metered_borrowed_reports_walked_prefix_cost_on_nil_rhs_improper_list() {
+        let left = (0..33)
+            .rev()
+            .fold(Term::int(99), |acc, n| Term::cons(Term::int(n), acc));
+        let Err((_exc, raw_cost)) = append_lists_metered_borrowed(&left, &Term::nil()) else {
             panic!("improper append left operand must fail");
         };
         assert_eq!(raw_cost, 1);

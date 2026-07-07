@@ -17677,7 +17677,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Ok((result, raw_cost)) => {
                 self.process
                     .charge_reductions(Self::scale_bif_cost(raw_cost));
-                self.process.x_regs[0] = result;
+                match result {
+                    dreamvm_bif_erlang::AppendOpDirectResult::KeepLeft => {}
+                    dreamvm_bif_erlang::AppendOpDirectResult::Value(result) => {
+                        self.process.x_regs[0] = result;
+                    }
+                }
                 self.advance_after_intercept(is_tail)
             }
             Err((exc, raw_cost)) => {

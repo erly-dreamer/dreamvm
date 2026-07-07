@@ -217,9 +217,10 @@ while the helper preserves panic isolation without the generic
 
 The append body itself uses `append_lists`, which keeps a short copied-left
 prefix in a fixed local buffer and spills to `Vec` only for longer left
-operands. This preserves proper-list validation and copy semantics while
-removing the per-call heap allocation for small left operands such as
-`Acc ++ []`.
+operands. Non-nil RHS appends preserve proper-list validation and copy
+semantics while removing the per-call heap allocation for small left operands.
+Nil-RHS appends follow OTP's `erl_bif_lists.c` shape: validate the LHS, charge
+the walked-list cost, and return the original LHS instead of copying it.
 
 Focused release A/B for `callext_bif_loop:run/2 5000000 [0]` moved 965.3ms ->
 913.8ms. The full throughput oracle moved `callext_bif` from 27.46x to 24.67x.
@@ -234,6 +235,14 @@ generic pre-dispatch cost-function walk and the unconditional two-term arg
 array on the default no-trace success path. Focused release A/B moved
 `callext_bif_loop:run/2` 785.2ms -> 744.0ms; the integrated main throughput
 oracle matched OTP and reported `callext_bif` at 22.23x.
+
+Follow-up nil-RHS append fast-lane measurement
+(`docs/perf/runs/callext-bif-nil-rhs-append-2026-07-07.md`): the owned append
+BIF body now returns the owned LHS when RHS is nil after validation, and the
+borrowed direct helper returns `KeepLeft` so the interpreter can leave `X[0]`
+unchanged. Focused release A/B moved `callext_bif_loop:run/2` 714.5ms ->
+618.4ms. The branch full throughput oracle matched OTP and reported
+`callext_bif` at 18.16x.
 
 ### Combined call-profile gate (2026-07-07)
 

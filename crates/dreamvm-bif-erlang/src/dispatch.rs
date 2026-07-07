@@ -21,6 +21,14 @@ use dreamvm_error::{BifRegistration, Exception};
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
 
+/// Result value for the narrow direct `erlang:++/2` dispatch helper.
+pub enum AppendOpDirectResult {
+    /// The append result is the left operand already stored in `X[0]`.
+    KeepLeft,
+    /// The append result is a newly-built term that must be written to `X[0]`.
+    Value(Term),
+}
+
 use crate::int_fast::IntFastOp;
 
 // No per-shim imports needed: shims are submitted to inventory by the #[bif]
@@ -61,11 +69,19 @@ pub(crate) fn rust_panic_exception() -> Exception {
 pub fn dispatch_append_op_direct(
     list1: &Term,
     list2: &Term,
-) -> Result<(Term, u32), (Exception, u32)> {
+) -> Result<(AppendOpDirectResult, u32), (Exception, u32)> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        crate::stdlib::append_lists_metered(list1, list2.clone())
+        crate::stdlib::append_lists_metered_borrowed(list1, list2)
     })) {
-        Ok(result) => result,
+        Ok(result) => result.map(|(result, raw_cost)| {
+            let result = match result {
+                crate::stdlib::AppendBorrowedResult::KeepLeft => AppendOpDirectResult::KeepLeft,
+                crate::stdlib::AppendBorrowedResult::Value(term) => {
+                    AppendOpDirectResult::Value(term)
+                }
+            };
+            (result, raw_cost)
+        }),
         Err(_payload) => {
             tracing::error!(
                 "BIF body panicked during direct erlang:++/2 dispatch; isolated to \
