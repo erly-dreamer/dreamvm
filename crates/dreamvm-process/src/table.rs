@@ -1188,6 +1188,35 @@ impl LocalPidMap {
             .map(|p| p.pid.inner().clone())
             .collect()
     }
+
+    /// The pids of processes that currently carry parked introspection work.
+    ///
+    /// The scheduler's off-slot introspection drain runs every slot, but pending
+    /// introspection is rare and cold. Scan process values directly so the
+    /// steady-state path reads the cold-cluster presence without cloning every
+    /// pid or re-looking it up, then clone only matching pids.
+    fn pids_with_pending_introspect(&self) -> Vec<ErlPid> {
+        self.inner
+            .values()
+            .filter(|p| !p.pending_introspect_is_empty())
+            .map(|p| p.pid.inner().clone())
+            .collect()
+    }
+
+    /// The pids of processes parked on an in-flight async-BIF trap.
+    ///
+    /// `resume_completed_traps` runs every scheduler slot. The old form
+    /// collected every pid and then looked each one up again to find the
+    /// usually-empty `TrapWaiting` + `pending_trap` set. This mirrors
+    /// `pids_with_spawn_intents`: scan values directly and clone only the
+    /// matching pids.
+    fn pids_with_pending_traps(&self) -> Vec<ErlPid> {
+        self.inner
+            .values()
+            .filter(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
+            .map(|p| p.pid.inner().clone())
+            .collect()
+    }
 }
 
 /// The process registry for a single DREAM node.
@@ -4179,6 +4208,23 @@ impl ProcessTable {
     /// (usually zero) pids that carry one. See [`LocalPidMap::pids_with_spawn_intents`].
     pub fn pids_with_spawn_intents(&self) -> Vec<ErlPid> {
         self.processes.pids_with_spawn_intents()
+    }
+
+    /// The pids of processes that currently carry parked introspection requests.
+    ///
+    /// Used by the scheduler's off-slot introspection drain to avoid cloning and
+    /// re-looking-up every live pid on slots with no parked requests. See
+    /// [`LocalPidMap::pids_with_pending_introspect`].
+    pub fn pids_with_pending_introspect(&self) -> Vec<ErlPid> {
+        self.processes.pids_with_pending_introspect()
+    }
+
+    /// The pids of processes parked on an in-flight async-BIF trap.
+    ///
+    /// Used by `resume_completed_traps` to avoid an all-pid collection on the
+    /// common no-trap slot. See [`LocalPidMap::pids_with_pending_traps`].
+    pub fn pids_with_pending_traps(&self) -> Vec<ErlPid> {
+        self.processes.pids_with_pending_traps()
     }
 
     /// Returns `true` if the table is empty.
@@ -10022,6 +10068,66 @@ mod tests {
             proc.status,
             ProcessStatus::TrapWaiting,
             "the trap-parked status is untouched by the refused pack"
+        );
+    }
+
+    #[test]
+    fn pids_with_pending_introspect_returns_only_parked_requests() {
+        let mut table = table();
+        let requester = table.spawn(SpawnOpts::default());
+        let empty = table.spawn(SpawnOpts::default());
+        let parked = table.spawn(SpawnOpts::default());
+
+        table
+            .get_mut(&parked)
+            .expect("parked process")
+            .pending_introspect_mut()
+            .push(crate::PendingIntrospect {
+                requester: Pid::new(requester),
+                req_ref: dreamvm_term::Ref::new(make_ref(101)),
+                items: dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace,
+                reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+            });
+
+        let pids = table.pids_with_pending_introspect();
+        assert_eq!(pids, vec![parked]);
+        assert!(
+            !pids.contains(&empty),
+            "processes with an unmaterialised rare state must not be reported"
+        );
+    }
+
+    #[test]
+    fn pids_with_pending_traps_requires_trap_waiting_and_future() {
+        let mut table = table();
+        let trap_ready = table.spawn(SpawnOpts::default());
+        let trap_without_future = table.spawn(SpawnOpts::default());
+        let runnable_with_future = table.spawn(SpawnOpts::default());
+
+        {
+            let proc = table.get_mut(&trap_ready).expect("trap process");
+            proc.status = ProcessStatus::TrapWaiting;
+            proc.pending_trap = Some(Box::pin(async { Ok(Term::nil()) }));
+        }
+        {
+            let proc = table
+                .get_mut(&trap_without_future)
+                .expect("trap without future");
+            proc.status = ProcessStatus::TrapWaiting;
+        }
+        {
+            let proc = table
+                .get_mut(&runnable_with_future)
+                .expect("runnable with future");
+            proc.status = ProcessStatus::Runnable;
+            proc.pending_trap = Some(Box::pin(async { Ok(Term::nil()) }));
+        }
+
+        let pids = table.pids_with_pending_traps();
+        assert_eq!(pids, vec![trap_ready]);
+        assert!(
+            !pids.contains(&trap_without_future) && !pids.contains(&runnable_with_future),
+            "both TrapWaiting status and a live pending_trap are required"
         );
     }
 

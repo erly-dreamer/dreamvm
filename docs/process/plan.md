@@ -50,26 +50,37 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: profile the remaining largest throughput row, `ring`, after the
-JIT header and static `erlang:++/2` call_ext wins. The full oracle now shows
-`ring` at the top of the gap (`32.99x`), then `callext_bif` (`27.16x`),
-`tailchain` (`14.14x`), `mutual` (`12.57x`), and `fib` (`10.76x`). Choose the
-next structural lever from fresh profile evidence on the ring fixture rather
-than carrying forward stale call_ext assumptions.
+Current lane: profile the current largest throughput row, `callext_bif`, after
+the ring pending-scan fix moved `ring` out of the top slot. The fresh full
+oracle (REPS=5, 2026-07-07) shows: `callext_bif` 27.46x, `tailchain` 13.76x,
+`mutual` 11.26x, `fib` 11.22x, `ring` 7.38x, `gen_server` 7.31x,
+`callext` 6.90x, `sieve` 4.83x, and `factorial` 0.35x PASS.
 
-The v0.8 conflict check for the completed call_ext chunk is clear: it stays in
-interpreter dispatch, does not freeze the public `Term` representation, does
-not touch `#[bif]` fast-entry codegen, and does not expand `ProcessBifCtx` or
-`BifReturn` surfaces. Re-run the check for the ring lane after the profile
-identifies the owner crate and mechanism.
+Do not reuse the pre-fastpath `callext_bif` diagnosis blindly. The static
+`erlang:++/2` path already bypasses the generic intercept chain when no
+debugger or interpreted-module breakpoint is active, so the next step is a
+fresh release profile of the current `callext_bif` row. Avoid re-pulling the
+borrowed-key / cached-miss experiment unless the new profile explains its
+prior static-BIF regression.
+
+The residual scheduler candidate is now narrower: the post-fix `ring` profile
+has the direct value scans themselves on top (`pids_with_pending_introspect`,
+`pids_with_pending_traps`, and `pids_with_spawn_intents`). A pending-work index
+or counter could skip those scans entirely on no-op slots, but it needs a
+mutation-site audit before implementation.
+
+The v0.8 conflict check for the ring pending-scan chunk is clear: it stays
+inside `dreamvm-process` / `dreamvm-sched`, does not freeze the public `Term`
+representation, does not touch `#[bif]` fast-entry codegen, and does not
+expand `ProcessBifCtx` or `BifReturn` surfaces.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
 binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
 ETS table object counts for `info(size)`, the JIT recursion-mode segment
-lattice, JIT exact small-integer branch / select lowering, and the
-`cranelift_jit::backend` release-log suppression, and the static
-`erlang:++/2` call_ext early BIF path.
+lattice, JIT exact small-integer branch / select lowering, the
+`cranelift_jit::backend` release-log suppression, the static `erlang:++/2`
+call_ext early BIF path, and the ring pending-scan scheduler drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -107,17 +118,16 @@ or ADR-decided.)
 
 ## Last completed
 
-**Static `erlang:++/2` call_ext BIF fast path (2026-07-07).** The
-`callext_bif` profile showed the generic call_ext intercept chain and
-`try_intercept_runtime_bif` arg collection ahead of an already-cached static
-BIF. `erlang:++/2` call_ext sites now jump to the shared static-BIF dispatch
-helper before that chain when no debugger or interpreted-module breakpoint is
-active; `maybe_increment_call_count` also uses the borrowed VM-registry
-fast-zero gate. Focused release A/B moved `callext_bif_loop:run/2` median
-1335ms -> 913ms while adjacent user-module `callext` stayed neutral at 222ms.
-Full throughput moved `callext_bif` ratio 40.29x -> 27.16x. Focused tests,
-clippy, and `just gate` passed; `just preflight` found one host-load-sensitive
-Elixir consolidation differential failure that passed when rerun alone.
+**Ring pending-scan scheduler drain fix (2026-07-07).** The fresh
+frame-pointer `ring` profile mapped the hot `Vec::from_iter` frames to two
+per-slot drains that collected every live pid and re-looked each one up:
+parked `check_process_code` introspection and async-BIF trap completion.
+`ProcessTable` now scans process values directly and clones only pids with
+pending introspection or pending trap futures. Focused release A/B on
+`ring:run/2 1000 50000` moved 1.562s -> 259.5ms, a 6.02x speedup. Focused
+process and scheduler tests passed, and `just gate` passed. The follow-up full
+throughput oracle moved `ring` to 7.38x; `callext_bif` is now the top row at
+27.46x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

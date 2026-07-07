@@ -94,6 +94,15 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   user-module `callext` row stayed neutral at 222ms median. The full throughput
   oracle moved `callext_bif` ratio 40.29 -> 27.16. Details:
   `docs/perf/runs/callext-bif-fastpath-2026-07-07.md`.
+- **W15**: The `ring` profile found two per-slot scheduler drains cloning every
+  live pid and re-looking each one up to find rare parked work:
+  `serve_parked_check_process_code_requests` and `resume_completed_traps`.
+  `ProcessTable` now scans process values directly and clones only pids with
+  pending introspection or pending trap futures. Focused release A/B on
+  `ring:run/2 1000 50000` moved 1.562s -> 259.5ms, a 6.02x speedup. The next
+  full throughput oracle moved `ring` out of the top slot at 7.38x; the current
+  highest row is `callext_bif` at 27.46x. Details:
+  `docs/perf/runs/ring-pending-scan-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -136,7 +145,12 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   generation-stamped snapshots, and the armed ArcSwap trigger. The old
   `spawn_requests` Vec was dead context plumbing and was deleted after a
   live-reference audit; the `loaded_modules` / `deleted_modules` cold Vecs now
-  reuse scheduler scratch like `wakeups` / `signal_wakeups`.
+  reuse scheduler scratch like `wakeups` / `signal_wakeups`. After W15, the
+  remaining `ring` slot-drain profile is the value scans themselves
+  (`pids_with_pending_introspect`, `pids_with_pending_traps`, and
+  `pids_with_spawn_intents`). A pending-work index or counter could skip those
+  scans entirely on no-op slots, but it needs a mutation-site audit before it
+  is safe to implement.
 - **ETS**: the ShardedBTree range-query regression (0.84x -- a k-way merge heap
   or per-shard lock-release could narrow it); `write_concurrency` / CATree.
 - **live-pid**: epoch-based reclamation or a dense generation-indexed table

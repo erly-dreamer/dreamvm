@@ -1210,8 +1210,8 @@ by file, not test-by-test.
 - `enqueue_front_places_pid_ahead_of_existing_normal_entry` -- front
   enqueue jumps the PID ahead of queued Normal entries.
 - `enqueue_front_multiple_children_precede_existing_entry` -- multiple
-  front enqueues preserve their relative order ahead of the existing
-  entry.
+  front enqueues use LIFO order among the front-enqueued children, and all
+  precede the existing entry.
 - `enqueue_front_works_for_high_priority` -- front enqueue is honoured
   in the High lane.
 
@@ -1547,21 +1547,25 @@ reduction-accounting cluster (see the K3 deferral below).
   semantics. A receive-parked process must wake on any message; a trap-parked
   process must NOT (its IP is past the call, X[0] is a placeholder, so a
   message/signal/DOWN arriving mid-trap would resume it with the placeholder
-  `trap` atom instead of the real `{ok, _}` -- a silent corruption squarely on
+  `trap` atom instead of the real `{ok, _}`, a silent corruption squarely on
   the G1b path). Every Waiting -> Runnable wake (the message/signal-wakeup
   drains, `drain_table_signal_wakeups`, `deliver_to_mailbox`, and the
   `dreamvm-process` link/monitor/exit paths) gates on `== Waiting`, so
-  `TrapWaiting` is skipped structurally -- the message is still DELIVERED to the
+  `TrapWaiting` is skipped structurally. The message is still DELIVERED to the
   mailbox, only the premature wake is suppressed. The SOLE exit is
   `resume_completed_traps()`, run at the top of each slot (beside
-  `deliver_async_io_messages`): it first **reaps** traps whose owner is no
-  longer `TrapWaiting` (`async_bif::retain`) -- a process that exited via any
-  path (signal kill, table exit, node sweep) whose driver task may never
-  complete, so no phantom pending trap lingers (which would keep the node loop
-  active-yielding) -- then drains `async_bif::drain()` and, for every trap whose
-  driver task finished AND owner is still `TrapWaiting`, writes the result into
-  `X[0]` and transitions it Runnable (the A4 contract). `set_current_pid` /
-  `clear_current_pid` bracket the per-slot dispatch so a trapping BIF body can
+  `deliver_async_io_messages`): it scans process values through
+  `ProcessTable::pids_with_pending_traps` and clones only owners that are both
+  `TrapWaiting` and carrying a `pending_trap`, rather than collecting every live
+  pid and re-looking each one up on no-op slots. It first **reaps** traps whose
+  owner is no longer `TrapWaiting` (`async_bif::retain`). A process may have
+  exited via any path (signal kill, table exit, node sweep) and its driver task
+  may never complete, so this prevents a phantom pending trap from keeping the
+  node loop active-yielding. It then drains `async_bif::drain()` and, for every
+  trap whose driver task finished AND owner is still `TrapWaiting`, writes the
+  result into `X[0]` and transitions it Runnable (the A4 contract).
+  `set_current_pid` / `clear_current_pid` bracket the per-slot dispatch so a
+  trapping BIF body can
   recover its own pid to arm its trap. An abnormal kill still terminates a
   trap-parked process (the kill path sets `Exiting`; the dispatch's reduction-
   boundary signal drain fires the kill at resume before the placeholder matters)
@@ -1717,6 +1721,17 @@ code. See `docs/perf/status.md`
 ("ring lever localisation"). The per-slot `RwLock` reads remain a real
 (if currently immaterial) N>1 contention point; revisit them only with a
 multi-scheduler contention measurement, not a single-thread perf goal.
+
+2026-07-07 amendment: the amortisation conclusion was true for the
+`ProcessBifCtx` rebuild and lock reads, but a fresh amplified `ring` profile
+found two unrelated per-slot drains with work proportional to the live process
+count: parked `check_process_code` introspection and async-BIF trap completion.
+Both now use `ProcessTable` value-scan helpers (`pids_with_pending_introspect`
+and `pids_with_pending_traps`) so no-op slots clone only matching pids. Focused
+release A/B on `ring:run/2 1000 50000` moved 1.562s -> 259.5ms. The post-fix
+profile still shows the value scans themselves on top, so an index or counter
+for pending slot work is the follow-on candidate if the full throughput row
+keeps `ring` at the top.
 
 ## Runtime stance
 

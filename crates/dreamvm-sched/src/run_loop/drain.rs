@@ -675,8 +675,7 @@ impl Scheduler {
     pub(super) fn serve_parked_check_process_code_requests(&mut self) {
         use dreamvm_resources::cross_sched::IntrospectItems;
 
-        let pids: Vec<ErlPid> = self.table.iter_pids().collect();
-        for pid in pids {
+        for pid in self.table.pids_with_pending_introspect() {
             // Read the target's status to decide which non-CPC introspect
             // requests are served off-slot here vs. left for its own slot. Only
             // the off-slot statuses (which never reach a dispatch slot) are
@@ -3949,20 +3948,7 @@ impl Scheduler {
         let noop_waker = futures_util::task::noop_waker_ref();
         let mut noop_cx = std::task::Context::from_waker(noop_waker);
 
-        // Collect TrapWaiting pids that have a pending_trap future.
-        // iter_pids() yields owned ErlPid values; no .cloned() needed.
-        let trap_pids: Vec<ErlPid> = self
-            .table
-            .iter_pids()
-            .filter(|pid| {
-                self.table
-                    .get(pid)
-                    .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
-                    .unwrap_or(false)
-            })
-            .collect();
-
-        for pid in trap_pids {
+        for pid in self.table.pids_with_pending_traps() {
             let Some(proc) = self.table.get_mut(&pid) else {
                 continue;
             };
