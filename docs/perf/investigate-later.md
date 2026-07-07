@@ -14,13 +14,13 @@ decide to scope it. Nothing here is off the table, including the large arcs.
 
 ## v0.7 perf campaign status (2026-07-07)
 
-Four waves of parallel perf levers landed on main (2026-07-06), each a
-crate-disjoint branch, fresh-eyes-reviewed where non-trivial, and A/B-verified
-(comparative, load-controlled: the host carries unavoidable background load, so
-the A/B is current-vs-baseline back-to-back, not absolute-quiet). The JIT
-recursion arc CONVERGED this campaign: every unbounded JIT shape (self-tail,
-mutual, cross-module CallExt, tail cycles) has a yield-safe native lowering,
-plus the Tier-2 cross-op unboxed lattice.
+The campaign has landed a sequence of crate-scoped perf levers on main, each
+fresh-eyes-reviewed where non-trivial and A/B-verified (comparative,
+load-controlled: the host carries unavoidable background load, so the A/B is
+current-vs-baseline back-to-back, not absolute-quiet). The JIT recursion arc
+CONVERGED this campaign: every unbounded JIT shape (self-tail, mutual,
+cross-module CallExt, tail cycles) has a yield-safe native lowering, plus the
+Tier-2 cross-op unboxed lattice.
 
 Landed levers (detail in each bullet's LANDED note below or the experiment doc):
 - **W1**: ETS `read_concurrency` (hash backend, 16-shard, ~1.9x at 32 readers);
@@ -129,6 +129,14 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   12.29x, `fib` 9.97x, `mutual` 11.16x, and `callext_bif` 23.61x. Details:
   `docs/perf/runs/jit-store-int-fastpath-2026-07-07.md` and
   `docs/perf/runs/perf-batch-callext-jit-2026-07-07.md`.
+- **W19**: Direct static `erlang:++/2` dispatch now gets the raw
+  `len(arg1) / 32` cost from the append walk itself and borrows the X-register
+  operands until trace or error handling needs an argument array. That removes
+  the generated cost-function walk and the unconditional two-term arg array
+  from the no-trace success path. Focused release A/B moved
+  `callext_bif_loop:run/2` 785.2ms -> 744.0ms. The integrated full throughput
+  oracle matched OTP and reported `callext_bif` 22.23x. Details:
+  `docs/perf/runs/callext-bif-single-walk-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -147,20 +155,22 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
 - **call_ext**: the worst static-BIF case (`erlang:++/2`, the
   `callext_bif` row) is now routed around the generic intercept chain and, for
   that one static BIF, around `BifTable::dispatch`; its default-off call-profile
-  gate now uses one registry borrow. `callext_bif` remains the largest row at
-  23.61x on the integrated oracle. The current residual profile needs a fresh
-  pass on the integrated tip; prior suspects were generic interpreter dispatch,
-  `op_gc_bif2`, `BifTable::entry_view` for dynamic cost, and real cons
-  allocation. The broader `try_intercept_*` string-compare chain still runs for
-  external calls other than this static BIF and should only be widened from
-  fresh profile evidence. `ProcessBifTable::lookup` and apply/dynamic lookup
-  still allocate owned MFA strings. A borrowed-key / cached-miss skip attempt
-  looked good in lookup microbenches but regressed the release `callext_bif`
-  static-BIF row, so it stays parked unless the codegen or layout cause is
-  understood. Review of the call-profile gate also found that direct process-BIF
-  dispatch and bytecode `Apply` / `ApplyLast` user-module fallbacks do not route
-  through the call-profile entry hook; that is a separate trace-coverage follow-up
-  and needs an oracle before any perf reshaping.
+  gate now uses one registry borrow; the direct append path also avoids the
+  generated cost-function walk and no-trace argument array. `callext_bif`
+  remains the largest row at 22.23x on the integrated oracle. The current
+  residual profile needs a fresh pass on the integrated tip; the latest visible
+  suspects are generic interpreter dispatch, `DispatchStep` drop glue,
+  `store_register`, and the real append/list allocation work. The broader
+  `try_intercept_*` string-compare chain still runs for external calls other
+  than this static BIF and should only be widened from fresh profile evidence.
+  `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA
+  strings. A borrowed-key / cached-miss skip attempt looked good in lookup
+  microbenches but regressed the release `callext_bif` static-BIF row, so it
+  stays parked unless the codegen or layout cause is understood. Review of the
+  call-profile gate also found that direct process-BIF dispatch and bytecode
+  `Apply` / `ApplyLast` user-module fallbacks do not route through the
+  call-profile entry hook; that is a separate trace-coverage follow-up and needs
+  an oracle before any perf reshaping.
 - **lists**: full multi-removal `lists:subtract/2` still uses the materialized
   fallback. The retained fast paths cover empty RHS and singleton RHS; a broader
   borrowed drop-plan prototype regressed sparse multi-removal.

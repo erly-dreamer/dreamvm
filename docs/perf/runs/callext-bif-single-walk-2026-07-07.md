@@ -59,11 +59,25 @@ The full throughput oracle matched OTP on every covered workload. In that run,
 `callext_bif` moved to 21.98x. Other rows were load-sensitive and are not the
 headline evidence for this narrow change.
 
+Integrated main check after cherry-pick:
+
+```bash
+DREAM_BIN=target/release/dreamvm REPS=5 WARMUP=1 scripts/perf-throughput.sh
+```
+
+That run also matched OTP on every covered workload and reported
+`callext_bif` at 22.23x.
+
 ## Checks
 
 - `cargo fmt --all`
+- `cargo fmt --all --check`
 - `cargo check -p dreamvm-bif-erlang -p dreamvm-interp`
 - `cargo test -p dreamvm-bif-erlang append_lists_ --lib`
+- `cargo test -p dreamvm --test bif_reduction_cost -- --nocapture`
+- fresh-eyes review: no correctness findings
+- integrated main `just gate`
+- integrated main `cargo build --release -p dreamvm-cli`
 
 ## v0.8 Check
 

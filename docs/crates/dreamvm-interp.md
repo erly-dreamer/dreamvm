@@ -1188,8 +1188,8 @@ borrows `X[0]` / `X[1]`, builds trace/error argument arrays only when needed,
 and receives the raw `len(arg1) / 32` cost from the append walk itself. This
 removes the generic cost-function walk and the unconditional two-term arg array
 from the default no-trace success path. Focused release A/B moved
-`callext_bif_loop:run/2` 785.2ms -> 744.0ms. The follow-up full throughput
-oracle matched OTP and moved `callext_bif` to 21.98x.
+`callext_bif_loop:run/2` 785.2ms -> 744.0ms. The integrated main throughput
+oracle matched OTP and reported `callext_bif` at 22.23x.
 
 ### Large `select_val` dense-int dispatch (landed)
 

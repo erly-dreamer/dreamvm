@@ -51,18 +51,19 @@ under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: keep pushing the residual `callext_bif` row, still the largest
-integrated row after the combined call-profile gate and JIT store-int batch.
-The fresh full oracle (REPS=5, 2026-07-07) shows: `callext_bif` 23.61x,
-`tailchain` 12.29x, `sieve` 11.98x, `mutual` 11.16x, `fib` 9.97x,
-`gen_server` 9.05x, `ring` 8.50x, `callext` 6.66x, and `factorial` 0.37x PASS.
+integrated row after the direct append single-walk cost change. The fresh full
+oracle (REPS=5, 2026-07-07) shows: `callext_bif` 22.23x, `sieve` 13.68x,
+`tailchain` 10.94x, `mutual` 10.82x, `fib` 10.18x, `callext` 6.91x, `ring`
+6.78x, `gen_server` 6.50x, and `factorial` 0.36x PASS.
 
 The post-fix `callext_bif` path has the generic intercept chain,
-`BifTable::dispatch`, the short-list append `Vec` allocation, and the repeated
-call-profile registry probes removed. The next lane needs a fresh profile on
-the integrated tip; prior residual suspects were generic interpreter dispatch,
-`op_gc_bif2`, `BifTable::entry_view` for `++/2` dynamic cost, and the real cons
-allocation in `append_lists`. Avoid re-pulling the borrowed-key / cached-miss
-experiment unless a fresh profile explains its prior static-BIF regression.
+`BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
+call-profile registry probes, the generated cost-function walk, and the
+unconditional no-trace arg array removed. The next lane needs a fresh profile
+on the integrated tip; the latest residual suspects were generic interpreter
+dispatch, `DispatchStep` drop glue, `store_register`, and the real append/list
+allocation work. Avoid re-pulling the borrowed-key / cached-miss experiment
+unless a fresh profile explains its prior static-BIF regression.
 
 The residual scheduler candidate is now narrower: the post-fix `ring` profile
 has the direct value scans themselves on top (`pids_with_pending_introspect`,
@@ -72,10 +73,10 @@ mutation-site audit before implementation. A conservative counter prototype
 exists in a side worktree, but it is not landed and should not be counted until
 it has release A/B, docs, and gate evidence.
 
-The v0.8 conflict check for the ring pending-scan chunk is clear: it stays
-inside `dreamvm-process` / `dreamvm-sched`, does not freeze the public `Term`
-representation, does not touch `#[bif]` fast-entry codegen, and does not
-expand `ProcessBifCtx` or `BifReturn` surfaces.
+The v0.8 conflict check for the current callext work remains clear: the landed
+changes stay inside interpreter/direct BIF dispatch, do not freeze the public
+`Term` representation, do not touch `#[bif]` macro codegen, and do not expand
+`ProcessBifCtx` or `BifReturn` surfaces.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -84,8 +85,8 @@ ETS table object counts for `info(size)`, the JIT recursion-mode segment
 lattice, JIT exact small-integer branch / select lowering, the
 `cranelift_jit::backend` release-log suppression, the static `erlang:++/2`
 call_ext early BIF path, the direct static append dispatch path, the combined
-call-profile gate, the JIT fixnum store drop skip, and the ring pending-scan
-scheduler drain fix.
+call-profile gate, the direct append single-walk cost path, the JIT fixnum
+store drop skip, and the ring pending-scan scheduler drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -123,14 +124,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**Integrated callext/JIT perf batch (2026-07-07).** The call-profile gate now
-collapses default-off call-count, call-time, and call-memory activity checks
-into one slot-scoped registry borrow, moving `callext_bif_loop:run/2` 941.7ms
--> 820.8ms in focused release A/B. The JIT store-int shim now skips the generic
-drop path for fixnum-over-fixnum writes, moving amplified `tailchain` 1539ms ->
-1210ms median and `fib(35)` 583ms -> 526ms median. Integrated `just gate`
-passed; the full throughput oracle matched OTP and left `callext_bif` as the
-top row at 23.61x.
+**Integrated direct append single-walk cost (2026-07-07).** Direct static
+`erlang:++/2` dispatch now gets the raw `len(arg1) / 32` cost from the append
+walk itself and borrows X-register operands until trace or error handling needs
+an argument array. Focused release A/B moved `callext_bif_loop:run/2` 785.2ms
+-> 744.0ms. Fresh-eyes review found no correctness issues; integrated
+`just gate` passed, and the full throughput oracle matched OTP with
+`callext_bif` still the top row at 22.23x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
