@@ -1005,8 +1005,8 @@ impl Scheduler {
             result,
             mut wakeups,
             mut signal_wakeups,
-            loaded_modules,
-            deleted_modules,
+            mut loaded_modules,
+            mut deleted_modules,
             slot_elapsed,
         ) = {
             // Snapshot the init_args for this slot (Chunk 7 per-op-locking
@@ -1050,8 +1050,8 @@ impl Scheduler {
                 )),
                 code_server: Some(Arc::clone(&self.env.code_server)),
                 code_path: Some(Arc::clone(&self.env.code_path)),
-                loaded_modules: Vec::new(),
-                deleted_modules: Vec::new(),
+                loaded_modules: std::mem::take(&mut self.loaded_modules_scratch),
+                deleted_modules: std::mem::take(&mut self.deleted_modules_scratch),
                 init_args: Some(init_args_arc),
                 // Port BIF dispatch: wire the port table so open_port/2,
                 // port_command/2, port_close/1, port_connect/2, and
@@ -1229,14 +1229,16 @@ impl Scheduler {
             } else {
                 loaded_modules.iter().map(|dm| dm.name.clone()).collect()
             };
-        for dm in loaded_modules {
+        for dm in loaded_modules.drain(..) {
             self.register_module(dm);
         }
-        for name in deleted_modules {
+        for name in deleted_modules.drain(..) {
             if !reloaded.contains(&name) {
                 self.unregister_module(&name);
             }
         }
+        self.loaded_modules_scratch = loaded_modules;
+        self.deleted_modules_scratch = deleted_modules;
 
         // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
         // bracketed by `slot_start`/`slot_start.elapsed()` above) is time

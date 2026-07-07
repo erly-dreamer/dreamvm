@@ -58,6 +58,11 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   stable handle. The tight `spawn_new_loop` binary A/B measured 718 ms -> 578 ms
   (after 1.24x faster), and the profile moved `drop_in_place<Inbox>` from 18.6%
   to 0.4%.
+- **W9**: Large dense-small-integer `select_val` tables now use an IR-side
+  dense index while small and sparse tables keep the linear scan; the 64-case
+  dispatch bench moved hit-last x1000 478.99us -> 299.76us and miss x1000
+  508.54us -> 338.63us. `ProcessBifCtx` now also reuses the cold code-change
+  output Vecs (`loaded_modules` / `deleted_modules`) from scheduler scratch.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -88,10 +93,11 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   directory still must publish a stable producer handle for every live process,
   so any remaining producer work needs a multi-scheduler spawn profile rather
   than the sans-io `Process::new` loop.
-- **sched**: the cold Vecs (`loaded_modules`/`deleted_modules`) + the deeper
-  ProcessBifCtx legs (cached handles, generation-stamped snapshots, the armed
-  ArcSwap trigger) remain. The old `spawn_requests` Vec was dead context
-  plumbing and was deleted after a live-reference audit.
+- **sched**: the deeper ProcessBifCtx legs remain: cached handles,
+  generation-stamped snapshots, and the armed ArcSwap trigger. The old
+  `spawn_requests` Vec was dead context plumbing and was deleted after a
+  live-reference audit; the `loaded_modules` / `deleted_modules` cold Vecs now
+  reuse scheduler scratch like `wakeups` / `signal_wakeups`.
 - **ETS**: the ShardedBTree range-query regression (0.84x -- a k-way merge heap
   or per-shard lock-release could narrow it); `write_concurrency` / CATree.
 - **live-pid**: epoch-based reclamation or a dense generation-indexed table
@@ -556,21 +562,22 @@ section targets (still open).
   `signal_floor` so queued-signal drains skip converted message prefixes. The
   old O(n) scan note is stale; only new signal work should be backed by a fresh
   profile.
-- **Per-slot `ProcessBifCtx` wakeup Vecs** LANDED for `wakeups` /
-  `signal_wakeups`: a per-scheduler scratch (`Scheduler::wakeups_scratch`
-  / `signal_wakeups_scratch`) is seeded into each slot's `ProcessBifCtx`
-  via `mem::take` and handed back after the post-dispatch wakeup loops
-  drain it with `.drain(..)` (capacity reused, order byte-identical).
-  See `experiments/process-bif-context-setup.md` (Result). Measured via
-  malloc-count slope: pingpong 17.0 -> 15.0 / round-trip (exactly -2),
-  gs_pingpong 120 -> 118 (same -2 buried in noise); wall-clock needs a
-  quiet host. REMAINING legs in the same family still open: the
-  `loaded_modules` / `deleted_modules` Vecs (cold; only pushed on code load /
-  delete), the per-slot module-registry and `init_args` lock reads + `Arc`
-  clones (the generation-stamped-snapshot / cached-handles /
-  lazy-rare-context legs of the experiment doc), and the `ArcSwap` trigger
-  armed for the module snapshot. The old `spawn_requests` Vec was dead context
-  plumbing and has been deleted. **S-M (remaining).**
+- **Per-slot `ProcessBifCtx` output Vecs** LANDED for `wakeups` /
+  `signal_wakeups` and the cold code-change queues
+  (`loaded_modules` / `deleted_modules`): per-scheduler scratch buffers are
+  seeded into each slot's `ProcessBifCtx` via `mem::take` and handed back after
+  the post-dispatch loops drain them with `.drain(..)` (capacity reused, order
+  byte-identical). See `experiments/process-bif-context-setup.md` (Result).
+  Measured wakeup leg via malloc-count slope: pingpong 17.0 -> 15.0 /
+  round-trip (exactly -2), gs_pingpong 120 -> 118 (same -2 buried in noise);
+  wall-clock needs a quiet host. The code-change leg is correctness-validated
+  through the sched code-loading and purge suites, but is too cold for the
+  pingpong malloc slope. REMAINING legs in the same family still open: the
+  per-slot module-registry and `init_args` lock reads + `Arc` clones (the
+  generation-stamped-snapshot / cached-handles / lazy-rare-context legs of the
+  experiment doc), and the `ArcSwap` trigger armed for the module snapshot. The
+  old `spawn_requests` Vec was dead context plumbing and has been deleted.
+  **S-M (remaining).**
 - **Cross-scheduler inbox is a single `Arc<Mutex<Vec>>` per destination**
   (`cross_sched.rs:787-797`) -- all-producers-to-one-lock funnel once +S scales.
   **M-L** -- lock-free MPSC. (Distinct from the migration-FIFO decoupled-delivery

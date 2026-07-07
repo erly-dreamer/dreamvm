@@ -478,6 +478,17 @@ pub struct Scheduler {
     /// versa). Empty in slots with no signal traffic (e.g. plain pingpong).
     signal_wakeups_scratch: Vec<ErlPid>,
 
+    /// Per-scheduler scratch backing `ProcessBifCtx.loaded_modules`.
+    /// Code-loading BIFs populate it only on rare load paths; ordinary slots
+    /// keep the buffer empty and reuse any capacity from a prior load-heavy
+    /// slot.
+    loaded_modules_scratch: Vec<Arc<DreamModule>>,
+
+    /// Per-scheduler scratch backing `ProcessBifCtx.deleted_modules`.
+    /// Symmetric with `loaded_modules_scratch`, but carries module atoms queued
+    /// by `code:delete/1`.
+    deleted_modules_scratch: Vec<AtomIndex>,
+
     /// Whether this scheduler thread currently counts as *active* for
     /// `system_profile(_, [scheduler])` -- i.e. it has emitted an unmatched
     /// `active` edge and not yet its paired `inactive`.
@@ -818,6 +829,8 @@ impl Scheduler {
             // retains its capacity across slots (clear-don't-realloc).
             wakeups_scratch: Vec::new(),
             signal_wakeups_scratch: Vec::new(),
+            loaded_modules_scratch: Vec::new(),
+            deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,
@@ -916,6 +929,8 @@ impl Scheduler {
             // never crosses a sibling's table.
             wakeups_scratch: Vec::new(),
             signal_wakeups_scratch: Vec::new(),
+            loaded_modules_scratch: Vec::new(),
+            deleted_modules_scratch: Vec::new(),
             sched_profile_active: false,
             #[cfg(debug_assertions)]
             wedge_detections: 0,

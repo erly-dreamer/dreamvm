@@ -16,14 +16,15 @@ leg against the prologue.
 
 ## Status
 
-The wakeups + signal_wakeups leg LANDED (per-scheduler scratch reuse;
-see "Result" below). A 2026-07-07 live audit found `spawn_requests` was
-dead context plumbing: no producer populated it and no drain consumed it
-after the spawn path moved to `Process::spawn_intent` plus
-`drain_spawn_intents`. That field was deleted rather than given scratch
-storage. The remaining legs (loaded_modules / deleted_modules scratch,
-cached immutable handles, generation-stamped module / init-arg snapshots,
-lazy rare-subsystem context) are still research candidates.
+The output-Vec scratch leg LANDED in two slices. First, `wakeups` and
+`signal_wakeups` moved to per-scheduler scratch. Second, the cold
+code-change queues (`loaded_modules` / `deleted_modules`) took the same
+shape. A 2026-07-07 live audit found `spawn_requests` was dead context
+plumbing: no producer populated it and no drain consumed it after the
+spawn path moved to `Process::spawn_intent` plus `drain_spawn_intents`.
+That field was deleted rather than given scratch storage. The remaining
+legs (cached immutable handles, generation-stamped module / init-arg
+snapshots, lazy rare-subsystem context) are still research candidates.
 
 This doc covers the per-slot cost of constructing `ProcessBifCtx`,
 before the interpreter executes the first instruction in the slot.
@@ -67,7 +68,26 @@ restructuring its layout, so it is orthogonal to the v0.8 table +
 services split. The full `dreamvm-sched` suite (incl. the fairness /
 ordering / migration oracles) stays green.
 
-## Current shape (pre-landed)
+## Result (loaded_modules + deleted_modules reuse, landed)
+
+Moved the code-change output queues into matching per-scheduler scratch
+storage (`Scheduler::loaded_modules_scratch` /
+`deleted_modules_scratch`). Each slot seeds the preserved buffers into
+`ProcessBifCtx`; after dispatch, the scheduler builds the same reload set,
+drains loaded modules into `register_module`, drains deleted
+module names into `unregister_module`, and stores the emptied buffers
+back on the scheduler.
+
+The behavior contract is unchanged: loads still register before deletes,
+a same-slot reload still wins over a delete, and no module name or
+module `Arc` survives into the next slot because both vectors are drained
+before being restored. This leg is intentionally a cold-path cleanup. The
+pingpong malloc slope is not expected to move because these queues are
+only populated by code loading and deletion; validation comes from the
+`dreamvm-sched` code-loading, on-load, purge, and registry snapshot
+tests.
+
+## Current shape
 
 Every scheduler slot builds a fresh `ProcessBifCtx`
 (`crates/dreamvm-sched/src/run_loop/mod.rs:806`). That setup currently:
@@ -76,9 +96,8 @@ Every scheduler slot builds a fresh `ProcessBifCtx`
   (`crates/dreamvm-sched/src/run_loop/mod.rs:812`).
 - loads scheduler count for `system_info` replies
   (`crates/dreamvm-sched/src/run_loop/mod.rs:818`).
-- creates fresh `wakeups`, `signal_wakeups`, `loaded_modules`, and
-  `deleted_modules` vectors
-  (`crates/dreamvm-sched/src/run_loop/mod.rs:826`).
+- seeds `wakeups`, `signal_wakeups`, `loaded_modules`, and
+  `deleted_modules` from per-scheduler scratch via `mem::take`.
 - clones the ETS registry, code server, code path, persistent-term table, and
   other `Arc` handles (`crates/dreamvm-sched/src/run_loop/mod.rs:832`).
 - reads the module registry lock to clone the dispatch-table snapshot
@@ -118,20 +137,17 @@ Risk: low if counters are gated and sampled.
 
 ### Per-scheduler slot scratch
 
-Move the output queues into per-scheduler scratch storage:
+Landed for the four live output queues:
 
-- clear and reuse `wakeups`
-- clear and reuse `signal_wakeups`
-- clear and reuse `loaded_modules`
-- clear and reuse `deleted_modules`
-- hand temporary ownership to the dispatcher, then drain and return capacity to
-  the scheduler
+- `wakeups`
+- `signal_wakeups`
+- `loaded_modules`
+- `deleted_modules`
 
-Expected upside: low to medium for ordinary slots, higher for fanout slots that
-grow these queues.
-
-Risk: medium. The current value-return pattern is simple. Reusing capacity must
-not preserve stale pids, module names, or spawn requests across slots.
+Any future `ProcessBifCtx` output queue should follow the same ownership shape:
+hand temporary ownership to the dispatcher, drain at the existing scheduler
+site, then return the capacity to scheduler scratch. Reusing capacity must not
+preserve stale pids, module names, or module handles across slots.
 
 ### Cached environment handles
 
