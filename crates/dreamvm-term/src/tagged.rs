@@ -488,9 +488,10 @@ pub(crate) fn cons_alloc(head: Term, tail: Term) -> u64 {
         // head/tail words are MOVED in (`into_raw_forget`), so the cell owns
         // them and neither double-frees.
         // SAFETY: `arena` is a live, slot-stable `*mut Region` the scheduler
-        // installed at context-IN (`ProcessHeap::young_region_ptr` over a
-        // `Box<Region>`, move-stable per S3a'); the running scheduler thread
-        // holds the only `&mut` to it (`ProcessHeap` is `Send + !Sync`).
+        // installed at context-IN (`ProcessHeap::young_region_ptr` to the
+        // young field inside the boxed region pair, move-stable per S3a'); the
+        // running scheduler thread holds the only `&mut` to it (`ProcessHeap`
+        // is `Send + !Sync`).
         let cp = unsafe {
             crate::arena_kernel::region_bump(arena, head.into_raw_forget(), tail.into_raw_forget())
         };
@@ -1255,10 +1256,10 @@ pub(crate) fn first_foreign_cons(t: &Term, self_id: u64) -> Option<(u64, bool, u
 /// ETS / `persistent_term` write must uphold (via `copy_into(off_heap)`).
 ///
 /// Two signals make a cell collectable: it is owned by the currently-installed
-/// process arena ([`crate::arena::addr_in_current_arena`] -- the registry-free
+/// process arena ([`crate::arena::addr_in_current_arena`], the registry-free
 /// signal that arms the checker in every debug/test build), or it falls in a
 /// range the `DREAMVM_GC_LEAK_POISON` cross-process registry recorded
-/// ([`crate::arena::addr_in_registered_region`] -- which also catches a foreign /
+/// ([`crate::arena::addr_in_registered_region`], which also catches a foreign or
 /// already-freed region under the diagnostic). The walk never runs on the cons
 /// hot path: callers gate on `cfg!(debug_assertions) || leak_poison_enabled()`.
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]

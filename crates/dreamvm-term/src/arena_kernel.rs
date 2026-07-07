@@ -791,13 +791,13 @@ impl Region {
     /// of live cells (now copied to to-space) are discarded with them.
     ///
     /// This consumes the region. After it, no `ConsPtr` into this from-space is
-    /// valid -- which is sound because the Cheney scan has already rewritten
-    /// every live reference to point into to-space.
+    /// valid. That is sound because the Cheney scan has already rewritten every
+    /// live reference to point into to-space.
     pub fn bulk_reclaim(self) {
         // Dropping `self` drops each `Slab`, whose `Drop` frees the backing
-        // allocation as raw memory (no per-cell `Term::Drop` -- the words are
-        // forwarding marks or dead words the collector has accounted; design
-        // section 2.3). Explicit for intent.
+        // allocation as raw memory. There is no per-cell `Term::Drop`: the
+        // words are forwarding marks or dead words the collector has accounted
+        // for (design section 2.3). Explicit for intent.
         drop(self);
     }
 }
@@ -820,18 +820,19 @@ impl Default for Region {
 ///
 /// `arena` MUST be a live `*mut Region` minted by
 /// `ProcessHeap::young_region_ptr` for a `ProcessHeap` that is still alive. The
-/// boxed `Region` pointee is move-stable across a `Process` relocation (S3a',
-/// section 8.1 option B), so a pointer captured at context-IN stays valid for
-/// the whole slot even across a mid-slot `ProcessTable` rehash. The running
-/// scheduler thread holds the only `&mut` to that process this slot
-/// (`ProcessHeap` is `Send + !Sync`), so the `&mut Region` taken here does not
-/// alias a live borrow.
+/// `Region` pointee is the `young` field inside the boxed `HeapRegions` pair
+/// and is move-stable across a `Process` relocation (S3a', section 8.1 option
+/// B), so a pointer captured at context-IN stays valid for the whole slot even
+/// across a mid-slot `ProcessTable` rehash. The running scheduler thread holds
+/// the only `&mut` to that process this slot (`ProcessHeap` is `Send + !Sync`),
+/// so the `&mut Region` taken here does not alias a live borrow.
 #[inline]
 pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> ConsPtr {
     debug_assert!(!arena.is_null(), "region_bump on a null arena pointer");
-    // SAFETY: by the contract `arena` addresses a live, move-stable boxed
-    // `Region` and the caller (the running scheduler thread) holds the only
-    // `&mut` to the owning process, so this exclusive borrow does not alias.
+    // SAFETY: by the contract `arena` addresses a live, move-stable `Region`
+    // inside the boxed region pair and the caller (the running scheduler
+    // thread) holds the only `&mut` to the owning process, so this exclusive
+    // borrow does not alias.
     let region: &mut Region = unsafe { &mut *(arena as *mut Region) };
     region.bump(head_word, tail_word)
 }
@@ -853,16 +854,17 @@ pub unsafe fn region_bump(arena: *mut (), head_word: u64, tail_word: u64) -> Con
 /// # Safety / contract
 ///
 /// `ptr` MUST be a pointer returned by `ProcessHeap::young_region_ptr` for a
-/// `ProcessHeap` that is still alive (the boxed `Region` has not been dropped).
-/// The boxed `Region`'s heap address is stable across a `Process` move, so a
-/// pointer captured before a table rehash is still valid after it -- which is
-/// the property this function exists to check. The caller holds the only `&mut`
-/// to that process this slot (`ProcessHeap` is `Send + !Sync`), so the shared
-/// borrow taken here does not alias a live `&mut Region`.
+/// `ProcessHeap` that is still alive (the boxed region pair has not been
+/// dropped). The `young` field's heap address is stable across a `Process`
+/// move, so a pointer captured before a table rehash is still valid after it.
+/// This is the property this function exists to check. The caller holds the
+/// only `&mut` to that process this slot (`ProcessHeap` is `Send + !Sync`), so
+/// the shared borrow taken here does not alias a live `&mut Region`.
 pub fn region_is_empty_via_ptr(ptr: *mut ()) -> bool {
     assert!(!ptr.is_null(), "arena pointer must be non-null");
-    // SAFETY: by the contract `ptr` addresses a live, boxed `Region` minted by
-    // `ProcessHeap::young_region_ptr`; the boxed allocation is move-stable, so
+    // SAFETY: by the contract `ptr` addresses a live `Region` inside the boxed
+    // region pair minted by `ProcessHeap::young_region_ptr`; the boxed
+    // allocation is move-stable, so
     // the pointer is valid here. We take a shared borrow for a read-only query
     // and do not retain it past the call.
     let region: &Region = unsafe { &*(ptr as *const Region) };

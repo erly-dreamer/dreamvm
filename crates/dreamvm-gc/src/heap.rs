@@ -705,9 +705,9 @@ impl ProcessHeap {
         crate::collector::verify_no_dangling_young(roots.iter(), &regions.young);
         // Stronger check: scan the ENTIRE old (to-space) region for any cell whose
         // head/tail still points into the freed young region. This catches a cell
-        // reachable at runtime from a root the rootset MISSED (the trace never
-        // visited it, so its interior young pointer was never rewritten) -- which
-        // the root-walk above cannot see.
+        // reachable at runtime from a root the rootset MISSED. If the trace
+        // never visited it, its interior young pointer was never rewritten, so
+        // the root-walk above cannot see it.
         crate::collector::verify_region_has_no_young_pointers(&regions.old, &regions.young);
 
         // Dead young cells' boxed heads -> the drop hook (SE-4, strictly after
@@ -717,9 +717,10 @@ impl ProcessHeap {
         let survivors = old_after.saturating_sub(old_before);
         let dropped = young_before.saturating_sub(survivors);
 
-        // Reset the young region to a fresh, empty one (bulk-discard from-space)
-        // and RE-INSTALL its pointer as the current arena (SE-3: the region ptr
-        // changed, else the next cons UAFs the freed from-space).
+        // Reset the young region to a fresh, empty value (bulk-discard
+        // from-space) and re-install it as the current arena. The boxed pair
+        // keeps the field address stable, but the arena TLS should name the
+        // freshly reset region value before the next allocation.
         let dead = std::mem::replace(&mut regions.young, Region::new());
         dead.bulk_reclaim();
         self.install_arena();
