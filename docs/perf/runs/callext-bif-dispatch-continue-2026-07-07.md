@@ -72,13 +72,13 @@ and broader interpreter dispatch in `sieve` is positive.
 
 ## Throughput Oracle
 
-Command:
+Branch command:
 
 ```bash
 DREAM_BIN=/tmp/dreamvm-dispatch-unit-fast REPS=5 scripts/perf-throughput.sh
 ```
 
-Result: all covered workloads matched OTP 29.0.1.
+Branch result: all covered workloads matched OTP 29.0.1.
 
 | workload | ratio |
 |----------|------:|
@@ -91,6 +91,26 @@ Result: all covered workloads matched OTP 29.0.1.
 | tailchain | 10.62x |
 | callext | 6.56x |
 | callext_bif | 15.51x |
+
+Integrated main command:
+
+```bash
+REPS=5 scripts/perf-throughput.sh
+```
+
+Integrated result: all covered workloads matched OTP 29.0.1.
+
+| workload | ratio |
+|----------|------:|
+| ring | 7.20x |
+| sieve | 9.28x |
+| factorial | 0.44x PASS |
+| fib | 9.85x |
+| gen_server | 10.87x |
+| mutual | 10.68x |
+| tailchain | 11.08x |
+| callext | 6.59x |
+| callext_bif | 16.17x |
 
 ## Profile Check
 

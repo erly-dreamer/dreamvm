@@ -51,12 +51,10 @@ under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: keep pushing the residual `callext_bif` row, still the largest
-integrated row after local guard dispatch. The latest branch oracle (REPS=5,
-2026-07-07) after splitting the hot continue return channel shows:
-`callext_bif` 15.51x, `tailchain` 10.62x, `mutual` 10.52x, `fib` 10.06x,
-`callext` 6.56x, `ring` 5.15x, `gen_server` 4.69x, `sieve` 4.00x, and
-`factorial` 0.42x PASS. Re-run on integrated main before treating these as the
-new durable status numbers.
+integrated row after the hot continue return-channel split. The latest
+integrated oracle (REPS=5, 2026-07-07) shows: `callext_bif` 16.17x,
+`tailchain` 11.08x, `gen_server` 10.87x, `mutual` 10.68x, `fib` 9.85x,
+`sieve` 9.28x, `ring` 7.20x, `callext` 6.59x, and `factorial` 0.44x PASS.
 
 The post-fix `callext_bif` path has the generic intercept chain,
 `BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
@@ -144,9 +142,9 @@ errors leave through a private stop enum, preserving the existing boundary
 flushing and finalize behavior. Focused release A/B moved
 `callext_bif_loop:run/2` 546.4ms -> 531.9ms at 5M iterations and 1.104s ->
 1.054s at 10M iterations; same-run profiles moved `DispatchStep` drop glue from
-10.16% self time to 1.05%. Fresh-eyes review found no findings, branch
-`just gate` passed, and the branch throughput oracle matched OTP with
-`callext_bif` at 15.51x.
+10.16% self time to 1.05%. Fresh-eyes review found no findings, integrated
+`just gate` passed, and the integrated throughput oracle matched OTP with
+`callext_bif` at 16.17x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

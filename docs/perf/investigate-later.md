@@ -169,8 +169,8 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   enum, preserving the existing boundary flushing and finalize behavior.
   Focused release A/B moved `callext_bif_loop:run/2` 546.4ms -> 531.9ms at 5M
   iterations and 1.104s -> 1.054s at 10M iterations. Same-run profiles moved
-  `drop_in_place<DispatchStep>` from 10.16% self time to 1.05%. The branch
-  throughput oracle matched OTP and reported `callext_bif` 15.51x. Details:
+  `drop_in_place<DispatchStep>` from 10.16% self time to 1.05%. The integrated
+  throughput oracle matched OTP and reported `callext_bif` 16.17x. Details:
   `docs/perf/runs/callext-bif-dispatch-continue-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
@@ -200,7 +200,7 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   flush from the top profile. The hot successful dispatch path also avoids
   materialising `DispatchStep::Continue`, moving the measured `DispatchStep`
   drop glue out of the top profile. `callext_bif` remains the largest row at
-  15.51x on the branch oracle. The latest visible residual suspects are generic
+  16.17x on the integrated oracle. The latest visible residual suspects are generic
   interpreter dispatch (`Dispatcher<P>::run_slot`), `tagged::view`,
   `store_register`, residual `Term` drop/clone, `op_gc_bif2`, direct append
   dispatch, and the remaining trace/TLS gates. The latest profile removed exact
