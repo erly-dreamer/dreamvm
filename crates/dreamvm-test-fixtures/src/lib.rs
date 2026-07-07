@@ -280,6 +280,7 @@ static JIT_CALLEXT_B_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b.bea
 static JIT_CALLEXT_NATIVE_DRV_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_callext_native_drv.beam");
 static JIT_CALLEXT_NATIVE_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_native_a.beam");
+static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
@@ -1843,6 +1844,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_callext_b" => JIT_CALLEXT_B_BEAM,
         "jit_callext_native_drv" => JIT_CALLEXT_NATIVE_DRV_BEAM,
         "jit_callext_native_a" => JIT_CALLEXT_NATIVE_A_BEAM,
+        "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         // Multi-scheduler M3 + M4 scheduler-fairness fixtures.
         "fairness_balanced" => FAIRNESS_BALANCED_BEAM,

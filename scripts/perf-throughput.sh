@@ -235,6 +235,7 @@ GENSERVER_N=1000               # 1000 ping-pong rounds; clears DREAM's ~4ms floo
 MUTUAL_N=32                    # rec_mutual:mf(32)=2178309; fib-like MUTUAL (SCC) recursion (S3d)
 TAILCHAIN_N=5000000            # jit_tailchain:run/1; 2-function mutual TAIL cycle (native tail-cycle SCC)
 CALLEXT_N=5000000              # jit_callext_a:run/2; cross-module call_ext per iteration (S7)
+CALLEXT_BIF_N=5000000          # callext_bif_loop:run/2; BIF call_ext (erlang:++/2) per iteration
 
 dream_ring()  { "$DREAM_BIN" run "$FIXTURES/ring.beam" 'ring:run/2' "$RING_N" "$RING_K"; }
 erl_ring()    { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
@@ -334,6 +335,22 @@ dream_callext() { "$DREAM_BIN" run "$FIXTURES/jit_callext_a.beam" 'jit_callext_a
 erl_callext()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
   T1 = erlang:monotonic_time(microsecond),
   R  = jit_callext_a:run($CALLEXT_N, 0),
+  T2 = erlang:monotonic_time(microsecond),
+  io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
+  halt()."; }
+
+# BIF call_ext resolution loop: callext_bif_loop:run/2 -- a self-tail loop
+# whose body makes ONE call_ext erlang:++/2 (a BIF emitted as call_ext, not
+# gc_bif) per iteration. Unlike the `callext` row (which resolves to a USER
+# module and falls through the static BifTable), this row's MFA HITS the
+# static BifTable, so it is the end-to-end signal for the per-call BIF-
+# resolution cost the ExtFunc::bif_ref cache targets. Acc stays single-cell
+# (Acc ++ [] is identity), so the body is trivial.
+dream_callext_bif() { "$DREAM_BIN" run "$FIXTURES/callext_bif_loop.beam" \
+                        'callext_bif_loop:run/2' "$CALLEXT_BIF_N" "[0]"; }
+erl_callext_bif()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
+  T1 = erlang:monotonic_time(microsecond),
+  R  = callext_bif_loop:run($CALLEXT_BIF_N, [0]),
   T2 = erlang:monotonic_time(microsecond),
   io:format(\"result: ~p~ncompute_us: ~p~n\", [R, T2 - T1]),
   halt()."; }
@@ -465,7 +482,7 @@ echo "  reps       : $REPS timed (median), $WARMUP warm-up; bar = ${BAR}x (on CO
 echo "  host       : $(uname -sm), $(nproc) CPUs"
 echo "  DREAM floor: $(ns_to_ms "$DREAM_FLOOR_NS") ms (subtracted from D-cmp); erl uses in-process timer (erl floor not subtracted)"
 echo "  sizes      : ring($RING_N,$RING_K)  sieve($SIEVE_N)  factorial($FACT_BIG)  fib($FIB_N)  gen_server($GENSERVER_N)"
-echo "             : mutual($MUTUAL_N)  tailchain($TAILCHAIN_N)  callext($CALLEXT_N)"
+echo "             : mutual($MUTUAL_N)  tailchain($TAILCHAIN_N)  callext($CALLEXT_N)  callext_bif($CALLEXT_BIF_N)"
 echo
 
 run_workload "ring"       dream_ring      erl_ring
@@ -476,6 +493,7 @@ run_workload "gen_server" dream_genserver erl_genserver
 run_workload "mutual"     dream_mutual    erl_mutual
 run_workload "tailchain"  dream_tailchain erl_tailchain
 run_workload "callext"    dream_callext   erl_callext
+run_workload "callext_bif" dream_callext_bif erl_callext_bif
 
 echo "workload    | D-raw ms | C-raw ms | D-cmp ms | C-cmp ms | ratio   | within-${BAR}x?"
 echo "------------+----------+----------+----------+----------+---------+----------------"
