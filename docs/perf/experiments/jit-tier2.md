@@ -233,10 +233,9 @@ powersave governor, two runs):**
   delta: JIT 0.76ms (active) vs JIT 2.23ms (inert) = **2.9x** from the lattice
   alone.
 
-**What remains for the next Tier-2 increment:**
-
-- The intra-iteration lattice for LEAF functions (non-loop fixnum-arith chains
-  that would benefit from deferred boxing within a straight-line body).
+**Remaining local Tier-2 breadth from this list:** none after increments 6 and
+7. Choose the next JIT item from fresh profile evidence or the broader perf
+queue.
 
 ## Increment 5 (2026-07-07): path-sensitive lattice eligibility, LANDED
 
@@ -297,6 +296,40 @@ The interpreter rows were unchanged within noise (`n4` ~29us, `n16` ~46us,
 `n64` ~48us). The benefit scales with the number of boolean-returning
 comparison BIFs because each specialized op skips the generic `shim_bif2`
 dispatch and BIF argument materialization.
+
+## Increment 7 (2026-07-07): straight-line leaf lattice, LANDED + MEASURED
+
+The unboxed lattice now has a conservative leaf mode for straight-line
+fixnum-arithmetic chains. The self-tail-loop lattice still owns the loop-header
+PHI path. Leaf mode activates only for regions made of labels/prologue,
+`Line`/`TestHeap`, lattice-propagating X moves, fixnum-arithmetic `GcBif2` /
+`Bif2` writes to X, and `Return`. Branchy regions, data-access ops, calls, Y
+writes, and generic BIFs stay on the pre-existing path.
+
+Leaf mode starts with an empty lattice. The first fast arithmetic op still
+loads and guards its slab operands, but records the raw i64 result instead of
+calling `shim_store_int`. Later ops reading that X register consume the raw SSA
+value directly. The existing catch-all lattice flush runs before `Return` or
+any slab-observing shim, so the X bank is coherent before control leaves the
+native region.
+
+**Correctness (`unsafe-jit` and default-safe builds):**
+`leaf_lattice_activates_and_flushes_bignum_range_result` constructs a
+straight-line `+/2` chain, proves the leaf lattice activates, and drives a
+bignum-range raw result through the return-time flush. The focused Tier-2 tests
+and the full `dreamvm-jit-cranelift` test suite pass in both `unsafe-jit` and
+default-safe modes.
+
+**Measured (`arith_jit` `chain_add` bench, `unsafe-jit`, Criterion comparison
+against the saved post-Increment-6 baseline):**
+
+- `n4`: JIT median **3.05us -> 2.99us**, within noise.
+- `n16`: JIT median **3.14us -> 3.12us**, no significant change.
+- `n64`: JIT median **3.25us -> 3.07us** (10.1% faster).
+
+This is a narrower win than the loop lattice because the fixed JIT entry cost
+dominates short leaf calls, but it removes the remaining per-op box/unbox slope
+for long straight-line arithmetic leaves.
 
 ### Original plan (superseded by the LANDED note above)
 

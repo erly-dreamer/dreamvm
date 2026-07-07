@@ -49,6 +49,9 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   lower to guarded native `icmp` plus a boolean store shim; `bif_cmp_chain` n64
   JIT median 6.02us -> 4.16us (29% faster), with float operands deopting to
   the interpreter.
+- **W7**: JIT Tier-2 straight-line leaf lattice now keeps raw fixnum values
+  across arithmetic BIF chains and flushes once at `Return`; `chain_add` n64
+  JIT median 3.25us -> 3.07us (10% faster), with a bignum-range flush test.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -57,8 +60,6 @@ structural JIT-shim-per-op + dispatch-cliff remain); a truly-quiet (load < 1)
 re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
-- **JIT**: the intra-iteration lattice for LEAF functions (straight-line
-  fixnum-arith chains, no backedge).
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
   before the cached bif_ref (gate on module atom / perfect hash);
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

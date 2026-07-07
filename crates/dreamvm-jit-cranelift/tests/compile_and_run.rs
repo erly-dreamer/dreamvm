@@ -38,9 +38,9 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
     AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
 };
-#[cfg(feature = "unsafe-jit")]
-use dreamvm_jit_cranelift::lattice_activations;
-use dreamvm_jit_cranelift::{JitCache, JitCompiler, JitError, run_or_interpret};
+use dreamvm_jit_cranelift::{
+    JitCache, JitCompiler, JitError, lattice_activations, run_or_interpret,
+};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
@@ -1797,6 +1797,99 @@ fn assert_arith_leaf_matches_interp(func: &str, a: i64, b: i64) -> Term {
         "JIT fixnum fast path must equal the interpreter for {func}({a}, {b})"
     );
     interp
+}
+
+fn chain_add_module(
+    atom_table: &AtomTable,
+    plus: dreamvm_term::BifRef,
+    n_ops: usize,
+) -> (DreamModule, AtomIndex) {
+    let module_atom = atom_table.intern("leaf_chain_test").expect("intern module");
+    let function_atom = atom_table.intern("chain").expect("intern function");
+    let mut instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: function_atom.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+    ];
+    for _ in 0..n_ops {
+        instrs.push(Instruction::GcBif2 {
+            fail: Label(0),
+            live: 2,
+            bif: plus,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        });
+    }
+    instrs.push(Instruction::Return);
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: function_atom.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    (module, function_atom)
+}
+
+/// The straight-line leaf lattice should activate for a simple arithmetic
+/// chain and flush a bignum-range raw result before `Return`.
+#[test]
+fn leaf_lattice_activates_and_flushes_bignum_range_result() {
+    use dreamvm_term::fixnum::FIXNUM_MAX;
+
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let plus = bif_table
+        .lookup("erlang", "+", 2)
+        .expect("erlang:+/2 must be present in BifTable");
+    let (module, chain) = chain_add_module(&atom_table, plus, 2);
+    let args = [Term::int(FIXNUM_MAX), Term::int(FIXNUM_MAX)];
+
+    let interp = dreamvm_interp::call_function(&module, chain.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must compute the chain");
+    assert!(
+        interp.as_int().is_none(),
+        "two chained adds should produce a bignum-range result"
+    );
+
+    let before = lattice_activations();
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        chain.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute the chain");
+    let after = lattice_activations();
+
+    assert!(
+        after > before,
+        "the straight-line arithmetic chain must activate the leaf lattice"
+    );
+    assert!(
+        cache.get_compiled(&module.name, &chain, 2).is_some(),
+        "chain/2 must JIT-compile so the leaf lattice is exercised"
+    );
+    assert_eq!(
+        jit, interp,
+        "the leaf lattice flush at Return must preserve the bignum-range result"
+    );
 }
 
 /// Tier-2 increment 1: the fixnum `Add`/`Sub` fast path must be byte-identical to

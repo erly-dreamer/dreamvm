@@ -340,10 +340,11 @@ arithmetic fast path (`imul` + `smulhi` overflow detection -> deopt to the inter
 bignum on i64 overflow); the cross-op unboxed lattice keeps self-tail-loop
 accumulators raw across the backedge (~17x on `lattice_loop`); and the
 boolean-returning `Bif2` comparison form (`X = A < B`) now skips generic
-`shim_bif2` dispatch (`bif_cmp_chain` n64 6.02us -> 4.16us, 29% faster). Still to
-come: the straight-line LEAF-function lattice for non-loop fixnum-arith chains
-and S3b increments 2+ (mutual/general recursion via the S3d native-call stack;
-loop-carried Y frames).
+`shim_bif2` dispatch (`bif_cmp_chain` n64 6.02us -> 4.16us, 29% faster). The
+straight-line LEAF-function lattice also landed for non-loop fixnum-arith
+chains (`chain_add` n64 3.25us -> 3.07us, 10% faster). Still to come: S3b
+increments 2+ (mutual/general recursion via the S3d native-call stack;
+loop-carried Y frames) or the next item chosen from fresh profile evidence.
 
 ## Memory -- per-process resident floor (`perf-spawn-rss.sh`)
 

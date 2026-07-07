@@ -317,14 +317,14 @@ pub fn recursive_scc_lowerings() -> u64 {
 }
 
 /// Monotonic counter of Tier-2 unboxed-lattice activations. Incremented once
-/// per self-tail loop whose loop-header PHI is established (the lattice
-/// carries raw i64 accumulators across the backedge). Read by activation tests
-/// to prove a loop really did take the lattice path (vs. an immediate
-/// catch-all flush that leaves it inert). Diagnostic only, `Relaxed`.
+/// per self-tail loop whose loop-header PHI is established, and once per
+/// straight-line leaf region that keeps raw fixnum values between BIF ops.
+/// Read by activation tests to prove a workload really did take the lattice
+/// path. Diagnostic only, `Relaxed`.
 static LATTICE_ACTIVATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Read [`LATTICE_ACTIVATIONS`]: how many self-tail loops have had the
-/// unboxed-lattice PHI established this process.
+/// Read [`LATTICE_ACTIVATIONS`]: how many regions have activated the
+/// unboxed lattice this process.
 pub fn lattice_activations() -> u64 {
     LATTICE_ACTIVATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -1680,13 +1680,19 @@ fn emit_instrs(
     let mut block_terminated = false;
 
     // Tier-2 cross-op unboxed lattice: carries raw i64 accumulator values
-    // across the S3b self-tail-loop backedge so the loop body operates on raw
-    // registers, not tagged Terms. Eligible only for the head instance of a
-    // non-recursion self-tail loop whose body produces every accumulator via
-    // fixnum arithmetic or a lattice-propagating Move (`lattice_eligible`).
+    // across the S3b self-tail-loop backedge, or across a straight-line leaf
+    // arithmetic chain, so the body operates on raw registers instead of
+    // tagged Terms. The self-tail mode establishes PHI params at the loop
+    // header; the leaf mode starts empty and lazily records fast-path results.
     let mut lattice = UnboxedLattice::default();
-    let lattice_on =
+    let loop_lattice_on =
         inst_id == 0 && rec.is_none() && lattice_eligible(instrs, self_loop, bif_table);
+    let leaf_lattice_on =
+        rec.is_none() && !loop_lattice_on && leaf_lattice_eligible(instrs, bif_table);
+    if leaf_lattice_on {
+        lattice.active = true;
+        LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 
     for (idx, instr) in instrs.iter().enumerate() {
         // Recursion mode: shadow the shared `deopt_block` with a per-instruction
@@ -1763,7 +1769,7 @@ fn emit_instrs(
                 let new_block = state.label_blocks[&(inst_id, *n)];
                 let is_loop_header = loop_header_key == Some((inst_id, *n));
                 if !block_terminated {
-                    if is_loop_header && lattice_on {
+                    if is_loop_header && loop_lattice_on {
                         // Loop-header PHI: one i64 block param per accumulator.
                         // The entry edge guards each accumulator is fixnum
                         // (deopt otherwise: a non-fixnum accumulator at loop
@@ -1827,7 +1833,7 @@ fn emit_instrs(
                 // Populate the lattice from the PHI params (the raw SSA values
                 // for x[0..arity] at the loop header). Subsequent fixnum-arith
                 // ops read these directly, eliding load + guard + extract.
-                if is_loop_header && lattice_on {
+                if is_loop_header && loop_lattice_on {
                     lattice.active = true;
                     LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let params = builder.block_params(new_block);
@@ -4783,6 +4789,53 @@ fn lattice_eligible(instrs: &[Instruction], self_loop: SelfLoop, bif_table: &Bif
     lattice_eligible_for(instrs, self_loop.label, self_loop.arity, bif_table)
 }
 
+fn leaf_lattice_eligible(instrs: &[Instruction], bif_table: &BifTable) -> bool {
+    let mut saw_fast_arith = false;
+    for instr in instrs {
+        match instr {
+            Instruction::Label { .. }
+            | Instruction::FuncInfo { .. }
+            | Instruction::Line { .. }
+            | Instruction::TestHeap { .. }
+            | Instruction::Return => {}
+            Instruction::Move { src, dst } if leaf_lattice_move_eligible(src, *dst) => {}
+            Instruction::GcBif2 { bif, a, b, dst, .. }
+            | Instruction::Bif2 { bif, a, b, dst, .. }
+                if fixnum_arith_write(*bif, a, b, *dst, bif_table) =>
+            {
+                saw_fast_arith = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_fast_arith
+}
+
+fn leaf_lattice_move_eligible(src: &Operand, dst: Register) -> bool {
+    matches!(dst, Register::X(_))
+        && match src {
+            Operand::Register(Register::X(_)) => true,
+            Operand::Literal(t) => t.as_int().is_some(),
+            _ => false,
+        }
+}
+
+fn fixnum_arith_write(
+    bif: dreamvm_term::BifRef,
+    a: &Operand,
+    b: &Operand,
+    dst: Register,
+    bif_table: &BifTable,
+) -> bool {
+    matches!(dst, Register::X(_))
+        && bif_table
+            .int_fast_op(bif)
+            .map(|op| matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul))
+            .unwrap_or(false)
+        && classify_fixnum_operand(a).is_some()
+        && classify_fixnum_operand(b).is_some()
+}
+
 fn lattice_eligible_for(
     instrs: &[Instruction],
     loop_label: u32,
@@ -4899,12 +4952,7 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
         Instruction::GcBif2 { bif, a, b, dst, .. } | Instruction::Bif2 { bif, a, b, dst, .. } => {
             if let Register::X(i) = dst {
                 let i = *i as usize;
-                let fast = bif_table
-                    .int_fast_op(*bif)
-                    .map(|op| matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul))
-                    .unwrap_or(false)
-                    && classify_fixnum_operand(a).is_some()
-                    && classify_fixnum_operand(b).is_some();
+                let fast = fixnum_arith_write(*bif, a, b, *dst, bif_table);
                 if fast {
                     known.insert(i);
                 } else {

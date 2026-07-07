@@ -50,10 +50,10 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Preferred next lane: `dreamvm-jit-cranelift` Tier-2 breadth, starting with the
-straight-line leaf-function lattice. The `Bif2` comparison form (`X = A < B`)
-landed on 2026-07-07; what remains on this lane is carrying raw fixnum values
-within non-loop leaf chains before boxing at the next slab-observing boundary.
+Preferred next lane: choose the next measured item from
+`docs/perf/investigate-later.md`. The local `dreamvm-jit-cranelift` Tier-2
+breadth queue that was open on 2026-07-07 is now clear: the `Bif2` comparison
+form and the straight-line leaf lattice both landed.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -91,13 +91,12 @@ or ADR-decided.)
 
 ## Last completed
 
-**JIT Tier-2 Bif2 comparison form (2026-07-07).** Boolean-returning
-`GcBif2`/`Bif2` comparisons now lower to guarded native `icmp` plus a
-drop-safe boolean store shim when both operands are fixnums and the destination
-is an X register. The focused `bif_cmp_chain` Criterion row improved with op
-count (`n64` JIT median 6.02us -> 4.16us, 29% faster). Correctness is covered
-by all comparison BIFs plus a float-operand deopt test in
-`dreamvm-jit-cranelift`.
+**JIT Tier-2 leaf lattice (2026-07-07).** Straight-line fixnum-arithmetic leaf
+chains now keep raw i64 values across `GcBif2`/`Bif2` ops and flush once before
+`Return` or another slab-observing instruction. The focused `chain_add` row
+improved at n64 (JIT median 3.25us -> 3.07us, 10% faster); n4/n16 stayed within
+noise. Correctness is covered by a leaf-lattice activation test that flushes a
+bignum-range raw result plus the full JIT crate test suite.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
