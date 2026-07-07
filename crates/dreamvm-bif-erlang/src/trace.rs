@@ -2999,7 +2999,7 @@ fn covering_call_count_keys(concrete: &MfaKey) -> [MfaKey; 4] {
 /// [`maybe_increment_call_count`] checks internally, exposed so the *caller*
 /// can avoid the work too, not just the callee's body.
 ///
-/// One relaxed atomic load (through the slot-scoped `trace_vm()` Arc); the
+/// One relaxed atomic load through the slot-scoped VM registry borrow; the
 /// per-process trace-flag check stays the caller's responsibility.
 #[inline]
 pub fn any_call_count_active() -> bool {
@@ -3028,10 +3028,10 @@ pub fn any_call_count_active() -> bool {
 ///
 /// OTP source: `erts/emulator/beam/beam_bp.c` -- `erts_atomic_inc_nob(&bp->count->acount)`.
 pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
-    // Fast-path: no session has call_count tracking active.
-    // Reads the per-VM counter; returns immediately when zero without acquiring
-    // the SessionMap write lock.
-    if trace_vm().sessions_with_call_count.load(Ordering::Relaxed) == 0 {
+    // Fast-path: no session has call_count tracking active. Borrow the current
+    // VM registry for the zero check so an untraced call site does not clone the
+    // slot-scoped Arc on every dispatch.
+    if !any_call_count_active() {
         return;
     }
 
@@ -3071,7 +3071,7 @@ pub fn maybe_increment_call_count(module: &str, function: &str, arity: u32) {
 ///
 /// The `call_memory` analogue of [`any_call_count_active`]. The interpreter's
 /// call-enter hook reads this (one relaxed atomic load through the slot-scoped
-/// `trace_vm()` Arc) to skip the per-pid count bookkeeping when no `tprof`
+/// VM registry borrow) to skip the per-pid count bookkeeping when no `tprof`
 /// `call_memory` session is profiling.
 #[inline]
 pub fn any_call_memory_active() -> bool {
@@ -3251,7 +3251,7 @@ pub fn call_memory_return(pid: &ErlPid, now_words: u64, caller: Option<(&str, &s
 ///
 /// The `call_time` analogue of [`any_call_count_active`]. The interpreter's
 /// call-enter and `return_to` hooks read this (one relaxed atomic load through
-/// the slot-scoped `trace_vm()` Arc) to skip all per-pid cursor bookkeeping
+/// the slot-scoped VM registry borrow) to skip all per-pid cursor bookkeeping
 /// when no eprof-style session is profiling.
 #[inline]
 pub fn any_call_time_active() -> bool {

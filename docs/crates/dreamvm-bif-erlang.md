@@ -2196,7 +2196,12 @@ ordering + scheduler in/out shape, probed against OTP 29.0.1).
   `TraceRegistry` gains `call_count_enabled: HashSet<MfaKey>` and
   `call_counts: HashMap<MfaKey, u64>`; `emit_call_event` increments on match;
   `trace_info({M,F,A}, call_count)` returns `{call_count, N}` or
-  `{call_count, false}`.
+  `{call_count, false}`. Perf follow-up (2026-07-07): the zero-session
+  fast path in `maybe_increment_call_count` now reuses the borrowed
+  `any_call_count_active` VM-registry gate instead of cloning the slot
+  `Arc<VmRegistries>`. Active call-count sessions still take the same registry
+  write path; the common unprofiled dispatch path avoids the residual refcount
+  operation that `callext_bif` profiling exposed.
 - **`call_time` per-MFA accumulator** (`:eprof` substrate): same shape as
   `call_count`; deferred. Engineering reason: no v0.6 acceptance path requires
   `:eprof` today.

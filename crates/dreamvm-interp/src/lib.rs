@@ -16925,6 +16925,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let trace_label = site.trace_label();
         use MfaDispatchOutcome::{FallThrough, Handled};
 
+        // Some call_ext targets are statically-known plain BIFs with no
+        // interpreter intercept ahead of them. `erlang:++/2` is the hot one:
+        // OTP emits ordinary list append as `call_ext erlang:++/2`, and the
+        // generic intercept chain otherwise allocates args in
+        // `try_intercept_runtime_bif` before discovering it has nothing to do.
+        // Keep this deliberately narrow; pdict, runtime-state, code/file, and
+        // Unicode trap shims must still run before their static registrations.
+        if let Some(bif_ref) = static_bif_hint
+            && Self::static_bif_preempts_intercepts(module_name, func_name, dest_arity)
+            && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+            && !dreamvm_bif_erlang::debugger::attached()
+        {
+            return Handled(self.dispatch_static_bif_call(
+                bif_ref,
+                module_name,
+                func_name,
+                dest_arity,
+                arity,
+                arg_count,
+                trace_label,
+                site,
+                is_tail,
+            ));
+        }
+
         // --- Debugger breakpoint reroute (int/debugger interpret path) ---
         // When a module is marked interpreted via
         // `erts_debug:breakpoint({Mod,'_','_'}, true)`, every call into it is
@@ -17146,109 +17171,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && !self.is_maps_iterator_fun_order(module_name, func_name, arity)
             && !self.unicode_bif_defers_to_bytecode(module_name, func_name, arity)
         {
-            trace_dispatch(
-                trace_label,
+            return Handled(self.dispatch_static_bif_call(
+                bif_ref,
                 module_name,
                 func_name,
                 dest_arity,
-                DispatchOutcome::Bif,
-            );
-            // SmallVec<[Term; 4]>: BIF arity is almost always 0-4 (the whole
-            // erlang: arithmetic/comparison/guard surface + lists:reverse/2,
-            // maps:get/2, etc.), so the inline buffer avoids the per-call Vec
-            // heap allocation on the common case. Larger arities spill to the
-            // heap exactly as the Vec did. `&args` coerces to `&[Term]` for
-            // every downstream dispatch/trace/cost call below.
-            let args: SmallVec<[Term; 4]> = (0..arg_count)
-                .map(|i| self.process.x_regs[i].clone())
-                .collect();
-            // Chain B (f): call_count + call trace event (unconditional count
-            // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
-            {
-                use dreamvm_bif_erlang::trace::{
-                    call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
-                };
-                let proc_trace_flags = self.process.trace_flags;
-                maybe_increment_call_count(module_name, func_name, dest_arity);
-                call_time_enter(
-                    self.process.pid.inner(),
-                    proc_trace_flags,
-                    module_name,
-                    func_name,
-                    dest_arity,
-                );
-                maybe_increment_call_memory(
-                    self.process.pid.inner(),
-                    proc_trace_flags,
-                    self.process.alloc_words,
-                    module_name,
-                    func_name,
-                    dest_arity,
-                );
-            }
-            if self.process.trace_flags != 0
-                && let Some(ctx) = self.proc_ctx.as_deref_mut()
-            {
-                let cur_pid = self.process.pid.inner().clone();
-                let trace_ctx = TraceCallerContext {
-                    cur_module: &self.cur_module,
-                    cur_ip: self.process.ip,
-                    call_stack: &self.process.call_stack,
-                };
-                let _ = maybe_emit_call_trace(
-                    ctx.table,
-                    &cur_pid,
-                    module_name,
-                    func_name,
-                    dest_arity,
-                    &args,
-                    trace_ctx,
-                );
-            }
-            // K3: charge the BIF's declared (and size-proportional) reduction
-            // cost before the result match -- OTP BUMP_REDS charges whether the
-            // BIF succeeds or raises.
-            let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
-            self.process.charge_reductions(scaled_cost);
-            let dispatch_result = self.bif_table.dispatch(bif_ref, &args);
-            // Charge any post-hoc body-computed reductions (deep-term-walk BIFs
-            // like phash2) the body just recorded -- the work it actually did,
-            // not a pre-dispatch re-walk. Drain on every outcome.
-            self.charge_post_hoc_bif_reductions();
-            return Handled(match dispatch_result {
-                NativeOutcome::Return(result) => {
-                    self.process.x_regs[0] = result;
-                    // A.3: erlang:yield/0 forces a reschedule by zeroing fcalls
-                    // (fcalls lives here, not in bif-erlang). OTP bif.c yield_0.
-                    if module_name == "erlang" && func_name == "yield" && dest_arity == 0 {
-                        self.process.fcalls = 0;
-                    }
-                    // Sync trace_flags immediately after erts_internal:trace/{3,4}
-                    // when the target is the current process.  OTP stores trace
-                    // flags directly on the PCB so mutations are visible at the
-                    // next call site without a slot-boundary sync; DREAM caches
-                    // them in `self.process.trace_flags` (synced from the process
-                    // table at slot entry).  Without this sync, a within-slot
-                    // `erlang:trace(self(), true, [call])` would not take effect
-                    // until the next slot, causing call_time / call_memory to miss
-                    // counts for the rest of the current slot.
-                    if module_name == "erts_internal"
-                        && func_name == "trace"
-                        && let Some(ctx) = self.proc_ctx.as_deref_mut()
-                    {
-                        let cur = self.process.pid.inner();
-                        if let Some(p) = ctx.table.get(cur) {
-                            self.process.trace_flags = p.flags.trace_flags;
-                        }
-                    }
-                    self.advance_after_intercept(is_tail)
-                }
-                NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
-                NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
-                NativeOutcome::Except(exc) => Err(InterpError::Exception(
-                    Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
-                )),
-            });
+                arity,
+                arg_count,
+                trace_label,
+                site,
+                is_tail,
+            ));
         }
 
         // --- Process-BIF / HO tables / ETS (require proc_ctx) ---
@@ -17578,6 +17511,130 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // above; the process-BIF / HO / ETS arms need a ctx. Everything that
         // remains is user-module / autoload, which differs per site.
         FallThrough
+    }
+
+    fn static_bif_preempts_intercepts(module_name: &str, func_name: &str, arity: u32) -> bool {
+        matches!((module_name, func_name, arity), ("erlang", "++", 2))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_static_bif_call(
+        &mut self,
+        bif_ref: BifRef,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        arity: u32,
+        arg_count: usize,
+        trace_label: &'static str,
+        site: DispatchSite,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        debug_assert!(!self.is_maps_iterator_fun_order(module_name, func_name, arity));
+        debug_assert!(!self.unicode_bif_defers_to_bytecode(module_name, func_name, arity));
+        trace_dispatch(
+            trace_label,
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Bif,
+        );
+        // SmallVec<[Term; 4]>: BIF arity is almost always 0-4 (the whole
+        // erlang: arithmetic/comparison/guard surface + lists:reverse/2,
+        // maps:get/2, etc.), so the inline buffer avoids the per-call Vec
+        // heap allocation on the common case. Larger arities spill to the
+        // heap exactly as the Vec did. `&args` coerces to `&[Term]` for
+        // every downstream dispatch/trace/cost call below.
+        let args: SmallVec<[Term; 4]> = (0..arg_count)
+            .map(|i| self.process.x_regs[i].clone())
+            .collect();
+        // Chain B (f): call_count + call trace event (unconditional count
+        // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
+        {
+            use dreamvm_bif_erlang::trace::{
+                call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
+            };
+            let proc_trace_flags = self.process.trace_flags;
+            maybe_increment_call_count(module_name, func_name, dest_arity);
+            call_time_enter(
+                self.process.pid.inner(),
+                proc_trace_flags,
+                module_name,
+                func_name,
+                dest_arity,
+            );
+            maybe_increment_call_memory(
+                self.process.pid.inner(),
+                proc_trace_flags,
+                self.process.alloc_words,
+                module_name,
+                func_name,
+                dest_arity,
+            );
+        }
+        if self.process.trace_flags != 0
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            let cur_pid = self.process.pid.inner().clone();
+            let trace_ctx = TraceCallerContext {
+                cur_module: &self.cur_module,
+                cur_ip: self.process.ip,
+                call_stack: &self.process.call_stack,
+            };
+            let _ = maybe_emit_call_trace(
+                ctx.table,
+                &cur_pid,
+                module_name,
+                func_name,
+                dest_arity,
+                &args,
+                trace_ctx,
+            );
+        }
+        // K3: charge the BIF's declared (and size-proportional) reduction
+        // cost before the result match. OTP BUMP_REDS charges whether the BIF
+        // succeeds or raises.
+        let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
+        self.process.charge_reductions(scaled_cost);
+        let dispatch_result = self.bif_table.dispatch(bif_ref, &args);
+        // Charge any post-hoc body-computed reductions (deep-term-walk BIFs
+        // like phash2) the body just recorded: the work it actually did, not a
+        // pre-dispatch re-walk. Drain on every outcome.
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
+            NativeOutcome::Return(result) => {
+                self.process.x_regs[0] = result;
+                // A.3: erlang:yield/0 forces a reschedule by zeroing fcalls
+                // (fcalls lives here, not in bif-erlang). OTP bif.c yield_0.
+                if module_name == "erlang" && func_name == "yield" && dest_arity == 0 {
+                    self.process.fcalls = 0;
+                }
+                // Sync trace_flags immediately after erts_internal:trace/{3,4}
+                // when the target is the current process. OTP stores trace
+                // flags directly on the PCB so mutations are visible at the
+                // next call site without a slot-boundary sync; DREAM caches
+                // them in `self.process.trace_flags` (synced from the process
+                // table at slot entry). Without this sync, a within-slot
+                // `erlang:trace(self(), true, [call])` would not take effect
+                // until the next slot, causing call_time / call_memory to miss
+                // counts for the rest of the current slot.
+                if module_name == "erts_internal"
+                    && func_name == "trace"
+                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                {
+                    let cur = self.process.pid.inner();
+                    if let Some(p) = ctx.table.get(cur) {
+                        self.process.trace_flags = p.flags.trace_flags;
+                    }
+                }
+                self.advance_after_intercept(is_tail)
+            }
+            NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+            NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
+            NativeOutcome::Except(exc) => Err(InterpError::Exception(
+                Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
+            )),
+        }
     }
 
     /// IP-advance for an intercept / BIF that produced a value (non-trap):

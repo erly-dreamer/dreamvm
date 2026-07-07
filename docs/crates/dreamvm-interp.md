@@ -1139,6 +1139,31 @@ here), still ~5x. The unconditional per-call `target_module` / `target_function`
 the not-dispatched (autoload / undef) path -- the dispatched fast path now pays
 no clone.
 
+### Static `erlang:++/2` call_ext fast path (landed)
+
+OTP emits ordinary list append as `call_ext erlang:++/2`, not as the
+pre-resolved `bif2` / `gc_bif` opcode shape. DREAM already caches the static
+`BifRef` on the `ExtFunc`, but the shared `dispatch_resolved_mfa` path still
+walked the generic intercept chain first. On the `callext_bif` row that meant
+every iteration paid for module/function string checks and the
+`try_intercept_runtime_bif` argument collection before dispatching a known
+static BIF.
+
+`dispatch_resolved_mfa` now lets statically-safe `erlang:++/2` call sites jump
+directly from the cached `BifRef` to the shared static-BIF dispatch helper. The
+helper is the same code path the normal static-BIF arm uses: it builds the
+inline `SmallVec` args, runs call-count/time/memory hooks, emits call trace when
+the process is traced, charges declared and post-hoc reductions, dispatches via
+`BifTable::dispatch`, and preserves the existing tail/trap/apply-fun handling.
+The early path is disabled while an interpreted-module breakpoint or debugger is
+active, so diagnostic reroutes keep the conservative generic chain.
+
+Measured on the dev host with interleaved release binaries
+(`docs/perf/runs/callext-bif-fastpath-2026-07-07.md`):
+`callext_bif_loop:run/2` median 1335ms -> 913ms. The adjacent user-module
+`callext` row stayed neutral at 222ms median. The full throughput oracle moved
+`callext_bif` ratio 40.29x -> 27.16x.
+
 ### Large `select_val` dense-int dispatch (landed)
 
 `op_select_val` keeps the original linear scan for small tables and for

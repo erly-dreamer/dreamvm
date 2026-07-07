@@ -86,6 +86,14 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   the operator explicitly sets `DREAM_LOG` / `RUST_LOG`. The release binary no
   longer emits full CLIF at INFO for each JIT compile, keeping `dream run`
   stderr quiet and removing that cold-run measurement noise.
+- **W14**: Static `erlang:++/2` `call_ext` sites now take an early
+  static-BIF path before the generic intercept chain when no debugger or
+  interpreted-module breakpoint is active; `maybe_increment_call_count` also
+  uses the borrowed VM-registry fast-zero gate. Focused release A/B moved
+  `callext_bif_loop:run/2` median 1335ms -> 913ms while the adjacent
+  user-module `callext` row stayed neutral at 222ms median. The full throughput
+  oracle moved `callext_bif` ratio 40.29 -> 27.16. Details:
+  `docs/perf/runs/callext-bif-fastpath-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -100,13 +108,15 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   dense `select_val` path if a JIT workload shows that shim hot, or additional
   Tier-2 opcodes if a profile shows slab-observing shims dominating a hot
   compiled region.
-- **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
-  before the cached bif_ref (gate on module atom / perfect hash);
+- **call_ext**: the worst static-BIF case (`erlang:++/2`, the
+  `callext_bif` row) is now routed around the generic intercept chain. The
+  broader ~26-deep `try_intercept_*` string-compare chain still runs for other
+  external calls and should only be widened from fresh profile evidence.
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA
   strings. A borrowed-key / cached-miss skip attempt looked good in lookup
   microbenches but regressed the release `callext_bif` static-BIF row
   (`pre_call_ext` median 1271 ms, post-call_ext 1318 ms in the four-way
-  interleaved run), so it is parked until the codegen or layout cause is
+  interleaved run), so it stays parked unless the codegen or layout cause is
   understood.
 - **lists**: full multi-removal `lists:subtract/2` still uses the materialized
   fallback. The retained fast paths cover empty RHS and singleton RHS; a broader
@@ -537,9 +547,19 @@ section targets (still open).
     mode, needs quiet-host A/B); `scripts/perf-throughput.sh` `callext_bif`
     row is the DREAM-vs-OTP end-to-end ratio. Full workspace tests +
     differential oracle green.
-- **~26-deep `try_intercept_*` string-compare chain ahead of the BIF table**
-  (`lib.rs:15402-15546`) walked on every external call. **M-L** -- gate on the
-  module atom first / perfect hash.
+  - **LANDED (static `erlang:++/2` early path, 2026-07-07):** the hot
+    `callext_bif` static-BIF row now jumps from the cached `BifRef` to the
+    shared static-BIF dispatch helper before the generic intercept chain, unless
+    a debugger or interpreted-module breakpoint is active. The trace
+    call-count fast-zero path also borrows the slot VM registry instead of
+    cloning its `Arc`. Focused release A/B: `callext_bif_loop:run/2` median
+    1335ms -> 913ms; adjacent user-module `callext` 222ms -> 222ms. Full
+    throughput ratio: 40.29 -> 27.16.
+- **Residual `try_intercept_*` string-compare chain ahead of the BIF table**
+  (`lib.rs:15402-15546`) still runs for external calls other than the
+  statically-safe `erlang:++/2` path. **M-L**. Any broader module gate or
+  perfect-hash split needs fresh profile evidence now that the largest static
+  BIF case is closed.
 - **Instruction enum was 96B wide** (`dreamvm-ir/src/lib.rs:239`, 592 variants;
   measured 2026-06-30). Root-caused: the SOLE 96B variant was `MakeFun3` (a `fun`
   expression: two `AtomIndex` at 24B each + an env `Vec`); the next tier is the
