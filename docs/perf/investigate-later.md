@@ -113,6 +113,22 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   speedup; the next full throughput oracle moved `callext_bif` 27.46x ->
   24.67x. Details:
   `docs/perf/runs/callext-bif-direct-append-2026-07-07.md`.
+- **W17**: The residual `callext_bif` profile still showed default-off
+  call-profile gates on the hot path. The trace helper now reads call-count,
+  call-time, and call-memory activity through one slot-scoped registry borrow
+  and then delegates to the existing detailed helpers only for active classes.
+  Focused release A/B moved `callext_bif_loop:run/2` 941.7ms -> 820.8ms; the
+  branch full throughput oracle matched OTP and moved `callext_bif` to 23.37x.
+  Details: `docs/perf/runs/callext-profile-gates-2026-07-07.md`.
+- **W18**: The JIT integer store shim now skips the generic `Term` drop path
+  when both the previous slot and the new result are fixnum immediates. Heap
+  slots and bignum promotions still use the existing assignment path. Focused
+  release A/B moved amplified `tailchain` 1539ms -> 1210ms median, `fib(35)`
+  583ms -> 526ms median, and `rec_mutual:mf(32)` 149ms -> 144ms median. The
+  integrated full throughput oracle matched OTP and reported `tailchain`
+  12.29x, `fib` 9.97x, `mutual` 11.16x, and `callext_bif` 23.61x. Details:
+  `docs/perf/runs/jit-store-int-fastpath-2026-07-07.md` and
+  `docs/perf/runs/perf-batch-callext-jit-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -122,23 +138,29 @@ re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
 - **JIT**: the direct compute-cliff header work now covers `is_lt` / `is_ge`,
-  `is_eq_exact`, and small integer `select_val`. Next JIT work should come from
-  fresh release-binary profile evidence. Plausible follow-ons are a native large
+  `is_eq_exact`, and small integer `select_val`; the store-int shim now skips
+  drops for fixnum-over-fixnum writes. Next JIT work should come from fresh
+  release-binary profile evidence. Plausible follow-ons are a native large
   dense `select_val` path if a JIT workload shows that shim hot, or additional
   Tier-2 opcodes if a profile shows slab-observing shims dominating a hot
   compiled region.
 - **call_ext**: the worst static-BIF case (`erlang:++/2`, the
   `callext_bif` row) is now routed around the generic intercept chain and, for
-  that one static BIF, around `BifTable::dispatch`. `callext_bif` remains the
-  largest row at 24.67x. The current residual profile is generic interpreter
-  dispatch, `op_gc_bif2`, trace gates, `BifTable::entry_view` for dynamic cost,
-  and real cons allocation. The broader `try_intercept_*` string-compare chain
-  still runs for external calls other than this static BIF and should only be
-  widened from fresh profile evidence. `ProcessBifTable::lookup` and
-  apply/dynamic lookup still allocate owned MFA strings. A borrowed-key /
-  cached-miss skip attempt looked good in lookup microbenches but regressed the
-  release `callext_bif` static-BIF row, so it stays parked unless the codegen or
-  layout cause is understood.
+  that one static BIF, around `BifTable::dispatch`; its default-off call-profile
+  gate now uses one registry borrow. `callext_bif` remains the largest row at
+  23.61x on the integrated oracle. The current residual profile needs a fresh
+  pass on the integrated tip; prior suspects were generic interpreter dispatch,
+  `op_gc_bif2`, `BifTable::entry_view` for dynamic cost, and real cons
+  allocation. The broader `try_intercept_*` string-compare chain still runs for
+  external calls other than this static BIF and should only be widened from
+  fresh profile evidence. `ProcessBifTable::lookup` and apply/dynamic lookup
+  still allocate owned MFA strings. A borrowed-key / cached-miss skip attempt
+  looked good in lookup microbenches but regressed the release `callext_bif`
+  static-BIF row, so it stays parked unless the codegen or layout cause is
+  understood. Review of the call-profile gate also found that direct process-BIF
+  dispatch and bytecode `Apply` / `ApplyLast` user-module fallbacks do not route
+  through the call-profile entry hook; that is a separate trace-coverage follow-up
+  and needs an oracle before any perf reshaping.
 - **lists**: full multi-removal `lists:subtract/2` still uses the materialized
   fallback. The retained fast paths cover empty RHS and singleton RHS; a broader
   borrowed drop-plan prototype regressed sparse multi-removal.
@@ -162,7 +184,8 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   (`pids_with_pending_introspect`, `pids_with_pending_traps`, and
   `pids_with_spawn_intents`). A pending-work index or counter could skip those
   scans entirely on no-op slots, but it needs a mutation-site audit before it
-  is safe to implement.
+  is safe to implement. A conservative counter prototype is unintegrated until
+  it has a complete spawn-intent audit, release A/B, docs, and gate evidence.
 - **ETS**: the ShardedBTree range-query regression (0.84x -- a k-way merge heap
   or per-shard lock-release could narrow it); `write_concurrency` / CATree.
 - **live-pid**: epoch-based reclamation or a dense generation-indexed table
