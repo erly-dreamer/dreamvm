@@ -35,6 +35,15 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   shims after `Move X -> Y` is fixed.
   - Evidence to collect after the first fix: profiles for `Move Y -> X`,
     `Move X -> X`, and literal-to-X/Y move shims.
+  - Rejected shape: generated inline `Move X -> Y` with an
+    immediate-over-immediate fast path regressed `fib:fib/1 37`
+    1.243 s -> 1.281 s and was neutral on `rec_mutual:mf/1 36`
+    793.5 ms -> 791.2 ms. Keep the current shim-local fast path unless a
+    different generated shape has fresh evidence.
+  - Rejected adjacent shape: an inline small-integer fast path for
+    `is_integer` regressed `fib:fib/1 37` 1.236 s -> 1.307 s and
+    `rec_mutual:mf/1 36` 792.8 ms -> 808.3 ms. The visible shim self-time did
+    not translate to a wall-time win.
   - Next move if still hot: extend the same immediate-safe codegen pattern.
 
 - [ ] `fib` / `mutual`: fixed-frame allocate/deallocate still shows up in
@@ -79,8 +88,14 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     `docs/perf/runs/jit-tailcycle-return-call-2026-07-07.md`.
   - Remaining next move: full raw accumulator propagation across SCC tail-call
     members.
-  - Candidate shapes: fused multi-member native loop, or a narrow raw-arg path
-    for recursion-mode tail calls.
+  - Rejected shape: a narrow raw-arg path for hidden tail-cycle bodies was
+    correct under the focused JIT tests after tightening heap-accumulator
+    admission, but it was a catastrophic perf loss. `jit_tailchain:run/1`
+    at 1000000 slowed from 26 ms to 2.515 s, and 10000000 timed out at 10 s.
+    Do not resume that ABI shape without first inspecting the generated code
+    and proving it does not fall back through the interpreter or a bad tail-call
+    convention.
+  - Candidate shape: fused multi-member native loop.
 
 - [ ] `fib` / `mutual`: recursive native calls still return through boxed X0
   semantics.
@@ -96,6 +111,10 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Confirm whether `tailchain` remains pure generated-body cost.
   - Use the fresh profile, not the old suspected symbol list, to pick the next
     issue.
+  - Burst sweep on the current return-call tip was neutral: `fib:fib/1 37`
+    4096 1.240 s, 8192 1.238 s, 16384 1.248 s; `rec_mutual:mf/1 36` 4096
+    795.0 ms, 8192 794.2 ms; `jit_tailchain:run/1 100000000` 4096 430.2 ms,
+    8192 431.8 ms. Keep the default at 4096.
 
 - [ ] `call_ext`: do not resume without fresh evidence.
   - Current state: the static `erlang:++/2` path has already been cut to a much
