@@ -50,18 +50,18 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: profile the current largest throughput row, `callext_bif`, after
-the ring pending-scan fix moved `ring` out of the top slot. The fresh full
-oracle (REPS=5, 2026-07-07) shows: `callext_bif` 27.46x, `tailchain` 13.76x,
-`mutual` 11.26x, `fib` 11.22x, `ring` 7.38x, `gen_server` 7.31x,
-`callext` 6.90x, `sieve` 4.83x, and `factorial` 0.35x PASS.
+Current lane: profile the residual `callext_bif` row after the direct static
+append chunk. The fresh full oracle (REPS=5, 2026-07-07) shows:
+`callext_bif` 24.67x, `tailchain` 14.17x, `mutual` 11.48x, `fib` 11.13x,
+`gen_server` 9.23x, `callext` 6.99x, `ring` 6.45x, `sieve` 10.90x
+(noisy small row), and `factorial` 0.36x PASS.
 
-Do not reuse the pre-fastpath `callext_bif` diagnosis blindly. The static
-`erlang:++/2` path already bypasses the generic intercept chain when no
-debugger or interpreted-module breakpoint is active, so the next step is a
-fresh release profile of the current `callext_bif` row. Avoid re-pulling the
-borrowed-key / cached-miss experiment unless the new profile explains its
-prior static-BIF regression.
+The post-fix `callext_bif` profile has the generic intercept chain,
+`BifTable::dispatch`, and the short-list append `Vec` allocation removed. The
+remaining suspects are generic interpreter dispatch, `op_gc_bif2`, trace gates,
+`BifTable::entry_view` for `++/2` dynamic cost, and the real cons allocation in
+`append_lists`. Avoid re-pulling the borrowed-key / cached-miss experiment
+unless a fresh profile explains its prior static-BIF regression.
 
 The residual scheduler candidate is now narrower: the post-fix `ring` profile
 has the direct value scans themselves on top (`pids_with_pending_introspect`,
@@ -80,7 +80,8 @@ binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
 ETS table object counts for `info(size)`, the JIT recursion-mode segment
 lattice, JIT exact small-integer branch / select lowering, the
 `cranelift_jit::backend` release-log suppression, the static `erlang:++/2`
-call_ext early BIF path, and the ring pending-scan scheduler drain fix.
+call_ext early BIF path, the direct static append dispatch path, and the ring
+pending-scan scheduler drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -118,16 +119,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**Ring pending-scan scheduler drain fix (2026-07-07).** The fresh
-frame-pointer `ring` profile mapped the hot `Vec::from_iter` frames to two
-per-slot drains that collected every live pid and re-looked each one up:
-parked `check_process_code` introspection and async-BIF trap completion.
-`ProcessTable` now scans process values directly and clones only pids with
-pending introspection or pending trap futures. Focused release A/B on
-`ring:run/2 1000 50000` moved 1.562s -> 259.5ms, a 6.02x speedup. Focused
-process and scheduler tests passed, and `just gate` passed. The follow-up full
-throughput oracle moved `ring` to 7.38x; `callext_bif` is now the top row at
-27.46x.
+**Direct static append dispatch (2026-07-07).** The current `callext_bif`
+profile showed the old intercept chain gone and the cost moved to static BIF
+dispatch itself. The statically-safe `erlang:++/2` call_ext path now bypasses
+`BifTable::dispatch` after preserving trace and reduction semantics, and the
+append body avoids a heap-allocated copied-left buffer for short lists. Focused
+release A/B moved `callext_bif_loop:run/2` 965.3ms -> 913.8ms; full throughput
+moved `callext_bif` 27.46x -> 24.67x. Focused tests and `just gate` passed.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

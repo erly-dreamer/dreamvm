@@ -103,6 +103,16 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   full throughput oracle moved `ring` out of the top slot at 7.38x; the current
   highest row is `callext_bif` at 27.46x. Details:
   `docs/perf/runs/ring-pending-scan-2026-07-07.md`.
+- **W16**: The post-fastpath `callext_bif` profile showed the intercept chain
+  gone and the cost moved to static BIF dispatch itself. The statically-safe
+  `erlang:++/2` call_ext path now calls a narrow direct append helper after
+  preserving trace and reduction semantics, bypassing `BifTable::dispatch` for
+  that one static BIF. `erlang:++/2` also keeps short copied-left prefixes in a
+  local buffer and spills to `Vec` only for longer left operands. Focused
+  release A/B moved `callext_bif_loop:run/2` 965.3ms -> 913.8ms, a 1.06x
+  speedup; the next full throughput oracle moved `callext_bif` 27.46x ->
+  24.67x. Details:
+  `docs/perf/runs/callext-bif-direct-append-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -118,15 +128,17 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   Tier-2 opcodes if a profile shows slab-observing shims dominating a hot
   compiled region.
 - **call_ext**: the worst static-BIF case (`erlang:++/2`, the
-  `callext_bif` row) is now routed around the generic intercept chain. The
-  broader ~26-deep `try_intercept_*` string-compare chain still runs for other
-  external calls and should only be widened from fresh profile evidence.
-  `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA
-  strings. A borrowed-key / cached-miss skip attempt looked good in lookup
-  microbenches but regressed the release `callext_bif` static-BIF row
-  (`pre_call_ext` median 1271 ms, post-call_ext 1318 ms in the four-way
-  interleaved run), so it stays parked unless the codegen or layout cause is
-  understood.
+  `callext_bif` row) is now routed around the generic intercept chain and, for
+  that one static BIF, around `BifTable::dispatch`. `callext_bif` remains the
+  largest row at 24.67x. The current residual profile is generic interpreter
+  dispatch, `op_gc_bif2`, trace gates, `BifTable::entry_view` for dynamic cost,
+  and real cons allocation. The broader `try_intercept_*` string-compare chain
+  still runs for external calls other than this static BIF and should only be
+  widened from fresh profile evidence. `ProcessBifTable::lookup` and
+  apply/dynamic lookup still allocate owned MFA strings. A borrowed-key /
+  cached-miss skip attempt looked good in lookup microbenches but regressed the
+  release `callext_bif` static-BIF row, so it stays parked unless the codegen or
+  layout cause is understood.
 - **lists**: full multi-removal `lists:subtract/2` still uses the materialized
   fallback. The retained fast paths cover empty RHS and singleton RHS; a broader
   borrowed drop-plan prototype regressed sparse multi-removal.
@@ -569,6 +581,14 @@ section targets (still open).
     cloning its `Arc`. Focused release A/B: `callext_bif_loop:run/2` median
     1335ms -> 913ms; adjacent user-module `callext` 222ms -> 222ms. Full
     throughput ratio: 40.29 -> 27.16.
+  - **LANDED (direct static append dispatch, 2026-07-07):** the same
+    statically-safe `erlang:++/2` call_ext path now bypasses
+    `BifTable::dispatch` and calls a narrow direct helper after the trace gates
+    and reduction charge. The helper preserves panic isolation and
+    `NativeOutcome` folding. The append body also avoids heap-allocating the
+    copied-left buffer for short lists. Focused release A/B:
+    `callext_bif_loop:run/2` 965.3ms -> 913.8ms. Full throughput ratio:
+    27.46 -> 24.67.
 - **Residual `try_intercept_*` string-compare chain ahead of the BIF table**
   (`lib.rs:15402-15546`) still runs for external calls other than the
   statically-safe `erlang:++/2` path. **M-L**. Any broader module gate or

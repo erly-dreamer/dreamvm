@@ -1150,19 +1150,27 @@ every iteration paid for module/function string checks and the
 static BIF.
 
 `dispatch_resolved_mfa` now lets statically-safe `erlang:++/2` call sites jump
-directly from the cached `BifRef` to the shared static-BIF dispatch helper. The
-helper is the same code path the normal static-BIF arm uses: it builds the
-inline `SmallVec` args, runs call-count/time/memory hooks, emits call trace when
-the process is traced, charges declared and post-hoc reductions, dispatches via
-`BifTable::dispatch`, and preserves the existing tail/trap/apply-fun handling.
-The early path is disabled while an interpreted-module breakpoint or debugger is
-active, so diagnostic reroutes keep the conservative generic chain.
+directly from the cached `BifRef` to the static-BIF helper. The helper still
+runs call-count/time/memory hooks, emits call trace when the process is traced,
+charges declared and post-hoc reductions, and preserves the existing
+tail/trap/apply-fun handling. For this one MFA it now calls
+`dreamvm_bif_erlang::dispatch_append_op_direct`, which preserves panic
+isolation and `NativeOutcome` folding while bypassing `BifTable::dispatch`.
+Other static BIFs continue through the generic BIF table. The early path is
+disabled while an interpreted-module breakpoint or debugger is active, so
+diagnostic reroutes keep the conservative generic chain.
 
 Measured on the dev host with interleaved release binaries
 (`docs/perf/runs/callext-bif-fastpath-2026-07-07.md`):
 `callext_bif_loop:run/2` median 1335ms -> 913ms. The adjacent user-module
 `callext` row stayed neutral at 222ms median. The full throughput oracle moved
 `callext_bif` ratio 40.29x -> 27.16x.
+
+Follow-up direct append dispatch measurement
+(`docs/perf/runs/callext-bif-direct-append-2026-07-07.md`):
+`callext_bif_loop:run/2` moved 965.3ms -> 913.8ms on frame-pointer release
+binaries, and the full throughput ratio moved 27.46x -> 24.67x. The post-fix
+profile no longer shows `BifTable::dispatch` in the hot list for this row.
 
 ### Large `select_val` dense-int dispatch (landed)
 

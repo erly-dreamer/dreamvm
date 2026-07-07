@@ -206,6 +206,25 @@ dispatch shape (per ADR 0003) and a baseline is worth pinning. The
 v0.1 numeric targets above are projections from the table-lookup +
 function-pointer-call cost; they are not measured budgets.
 
+### `erlang:++/2` call_ext hot path (2026-07-07)
+
+OTP lowers ordinary list append to `call_ext erlang:++/2`, so DREAM's
+`callext_bif` row stresses this crate's append body through the interpreter's
+static-BIF dispatch path. `dispatch_append_op_direct` is a narrow direct entry
+for that one MFA: the interpreter still owns tracing and reduction charging,
+while the helper preserves panic isolation and `NativeOutcome` folding without
+the generic `BifTable::dispatch` hop.
+
+The append body itself uses `append_lists`, which keeps a short copied-left
+prefix in a fixed local buffer and spills to `Vec` only for longer left
+operands. This preserves proper-list validation and copy semantics while
+removing the per-call heap allocation for small left operands such as
+`Acc ++ []`.
+
+Focused release A/B for `callext_bif_loop:run/2 5000000 [0]` moved 965.3ms ->
+913.8ms. The full throughput oracle moved `callext_bif` from 27.46x to 24.67x.
+Details: `docs/perf/runs/callext-bif-direct-append-2026-07-07.md`.
+
 ## Test strategy
 
 - **Real `.beam` fixtures** from `dreamvm-test-fixtures`: one Erlang

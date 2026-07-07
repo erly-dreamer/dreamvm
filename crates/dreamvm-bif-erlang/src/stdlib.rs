@@ -3047,27 +3047,43 @@ fn is_atom_named_val(term: &Term, name: &str) -> bool {
 /// DSL `len(arg1) / 32` reproduces that growth over `arg1` (the copied LHS);
 /// `arg2` is shared by reference and not walked. Proportional-without-trap per
 /// Gap C.
-#[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = "len(arg1) / 32")]
-pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
-    // Collect list1 into a Vec then prepend it to list2.
-    let mut elems: Vec<Term> = Vec::new();
+pub fn append_lists(list1: Term, list2: Term) -> Result<Term, Exception> {
+    const INLINE_PREFIX: usize = 4;
+
+    let mut inline: [Option<Term>; INLINE_PREFIX] = std::array::from_fn(|_| None);
+    let mut inline_len = 0usize;
+    let mut spill: Vec<Term> = Vec::new();
     let mut cur = list1.clone();
     loop {
         match cur.into_repr_owned() {
             ReprOwned::Nil => break,
             ReprOwned::Cons(pair_h, pair_t) => {
                 let (h, t) = (pair_h, pair_t);
-                elems.push(h);
+                if inline_len < INLINE_PREFIX {
+                    inline[inline_len] = Some(h);
+                    inline_len += 1;
+                } else {
+                    spill.push(h);
+                }
                 cur = t;
             }
             _ => return Err(Exception::badarg_no_interner()),
         }
     }
     let mut acc = list2;
-    for elem in elems.into_iter().rev() {
+    for elem in spill.into_iter().rev() {
+        acc = Term::cons(elem, acc);
+    }
+    for elem in inline[..inline_len].iter_mut().rev() {
+        let elem = elem.take().expect("inline append prefix slot is filled");
         acc = Term::cons(elem, acc);
     }
     Ok(acc)
+}
+
+#[dreamvm_bif_macro::bif(module = "erlang", name = "++", arity = 2, cost = "len(arg1) / 32")]
+pub fn bif_append_op(list1: Term, list2: Term) -> Result<Term, Exception> {
+    append_lists(list1, list2)
 }
 
 /// `erlang:--/2` -- list subtraction operator.
@@ -9560,6 +9576,50 @@ mod phase4_iter_tests {
         let input = list_of_ints(&"3.e1".chars().map(|c| c as i64).collect::<Vec<_>>());
         let r = bif_string_list_to_float_1_inner(input).unwrap();
         assert_eq!(r, Term::tuple(vec![atom("error"), atom("no_float")]));
+    }
+
+    // erlang:'++'/2 helper preserves concat semantics.
+
+    #[test]
+    fn append_lists_short_left_preserves_order() {
+        let r = append_lists(
+            list_of(&[Term::int(1), Term::int(2)]),
+            list_of(&[Term::int(3)]),
+        )
+        .unwrap();
+        assert_eq!(r, list_of(&[Term::int(1), Term::int(2), Term::int(3)]));
+    }
+
+    #[test]
+    fn append_lists_spill_left_preserves_order() {
+        let r = append_lists(
+            list_of(&[
+                Term::int(1),
+                Term::int(2),
+                Term::int(3),
+                Term::int(4),
+                Term::int(5),
+            ]),
+            list_of(&[Term::int(6)]),
+        )
+        .unwrap();
+        assert_eq!(
+            r,
+            list_of(&[
+                Term::int(1),
+                Term::int(2),
+                Term::int(3),
+                Term::int(4),
+                Term::int(5),
+                Term::int(6),
+            ])
+        );
+    }
+
+    #[test]
+    fn append_lists_improper_left_is_badarg() {
+        let improper = Term::cons(Term::int(1), Term::int(2));
+        assert!(append_lists(improper, Term::nil()).is_err());
     }
 
     // ---- erlang:'--'/2 element equality is `=:=`, not `==` ----

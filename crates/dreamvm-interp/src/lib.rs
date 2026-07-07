@@ -17532,6 +17532,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         debug_assert!(!self.is_maps_iterator_fun_order(module_name, func_name, arity));
         debug_assert!(!self.unicode_bif_defers_to_bytecode(module_name, func_name, arity));
+        if module_name == "erlang" && func_name == "++" && dest_arity == 2 && arity == 2 {
+            return self.dispatch_static_append_call(
+                bif_ref,
+                module_name,
+                func_name,
+                dest_arity,
+                trace_label,
+                site,
+                is_tail,
+            );
+        }
         trace_dispatch(
             trace_label,
             module_name,
@@ -17627,6 +17638,87 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         self.process.trace_flags = p.flags.trace_flags;
                     }
                 }
+                self.advance_after_intercept(is_tail)
+            }
+            NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
+            NativeOutcome::ApplyFunCall { cont } => self.bif_apply_fun_call_step(cont, is_tail),
+            NativeOutcome::Except(exc) => Err(InterpError::Exception(
+                Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
+            )),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_static_append_call(
+        &mut self,
+        bif_ref: BifRef,
+        module_name: &str,
+        func_name: &str,
+        dest_arity: u32,
+        trace_label: &'static str,
+        site: DispatchSite,
+        is_tail: bool,
+    ) -> Result<DispatchStep, InterpError> {
+        trace_dispatch(
+            trace_label,
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Bif,
+        );
+        let args = [
+            self.process.x_regs[0].clone(),
+            self.process.x_regs[1].clone(),
+        ];
+        {
+            use dreamvm_bif_erlang::trace::{
+                call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
+            };
+            let proc_trace_flags = self.process.trace_flags;
+            maybe_increment_call_count(module_name, func_name, dest_arity);
+            call_time_enter(
+                self.process.pid.inner(),
+                proc_trace_flags,
+                module_name,
+                func_name,
+                dest_arity,
+            );
+            maybe_increment_call_memory(
+                self.process.pid.inner(),
+                proc_trace_flags,
+                self.process.alloc_words,
+                module_name,
+                func_name,
+                dest_arity,
+            );
+        }
+        if self.process.trace_flags != 0
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+        {
+            let cur_pid = self.process.pid.inner().clone();
+            let trace_ctx = TraceCallerContext {
+                cur_module: &self.cur_module,
+                cur_ip: self.process.ip,
+                call_stack: &self.process.call_stack,
+            };
+            let _ = maybe_emit_call_trace(
+                ctx.table,
+                &cur_pid,
+                module_name,
+                func_name,
+                dest_arity,
+                &args,
+                trace_ctx,
+            );
+        }
+        let scaled_cost = self.bif_scaled_cost(bif_ref, &args);
+        self.process.charge_reductions(scaled_cost);
+        let dispatch_result =
+            dreamvm_bif_erlang::dispatch_append_op_direct(args[0].clone(), args[1].clone());
+        self.charge_post_hoc_bif_reductions();
+        match dispatch_result {
+            NativeOutcome::Return(result) => {
+                self.process.x_regs[0] = result;
                 self.advance_after_intercept(is_tail)
             }
             NativeOutcome::Trap(future) => self.bif_trap_step(future, is_tail),
