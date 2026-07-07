@@ -730,7 +730,11 @@ constructors, and the projection shims) are step 4's fix list.
   Integer extraction is bit-exact against `erts_bs_get_integer_2`
   (`erl_bits.c:170`): MSB-first bit order, big-endian byte assembly,
   little-endian byte reversal, two's-complement sign extension, and
-  promotion to `Repr::BigInt` for results outside `i64`.
+  promotion to `Repr::BigInt` for results outside `i64`. Fields `<=64`
+  bits read through a `u64` register; the per-bit BigInt reader remains
+  the reference and the path for wider integer fields. The same u64 reader
+  backs float bit extraction, `match_eq` for `<=64`-bit literals, and
+  `match_bytes` chunk compares.
 
 ### Binary builder (v0.5 A2)
 

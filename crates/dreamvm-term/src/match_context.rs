@@ -793,8 +793,7 @@ impl BinaryMatchContext {
             }
             return Ok(false);
         }
-        // Slow path: bit-by-bit compare via the existing big-endian reader.
-        // Read up to 64 bits at a time to amortise the per-bit cost.
+        // Slow path: compare up to 64 bits at a time through the u64 reader.
         let mut consumed = 0usize;
         let mut byte_idx = 0usize;
         let mut tmp_pos = start;
@@ -804,10 +803,10 @@ impl BinaryMatchContext {
             // We use a local pos shift so we can rewind on mismatch.
             // The match_context reader walks bit_pos; we temporarily set it.
             self.bit_pos = tmp_pos;
-            let got = self.read_big_endian(chunk);
+            let got = self.read_big_endian_u64(chunk);
             tmp_pos += chunk;
             // Build the expected integer from `string` bytes.
-            let mut expected: u128 = 0;
+            let mut expected: u64 = 0;
             let mut bits_left = chunk;
             while bits_left > 0 {
                 let take = bits_left.min(8);
@@ -817,9 +816,9 @@ impl BinaryMatchContext {
                     0
                 };
                 let masked = if take == 8 {
-                    byte as u128
+                    byte as u64
                 } else {
-                    ((byte >> (8 - take)) & ((1u8 << take) - 1)) as u128
+                    ((byte >> (8 - take)) & ((1u8 << take) - 1)) as u64
                 };
                 expected = (expected << take) | masked;
                 bits_left -= take;
@@ -828,9 +827,7 @@ impl BinaryMatchContext {
                 // exits right after via `bits_left`).
                 byte_idx += 1;
             }
-            // Compare. `got` is BigInt; convert expected to BigInt too.
-            let exp_big: NumBigInt = expected.into();
-            if got != exp_big {
+            if got != expected {
                 // Restore original position; no advance.
                 self.bit_pos = start;
                 return Ok(false);
@@ -851,19 +848,40 @@ impl BinaryMatchContext {
         if self.bits_remaining() < num_bits {
             return Err(BitExtractError::NotEnoughBits);
         }
-        let got = self.read_big_endian(num_bits);
-        let expected = if value < 0 {
-            // Two's-complement representation within num_bits.
-            (NumBigInt::from(1u8) << num_bits) + NumBigInt::from(value)
+        let matched = if num_bits <= 64 {
+            let got = if num_bits == 0 {
+                0
+            } else {
+                self.read_big_endian_u64(num_bits)
+            };
+            Self::match_eq_expected_u64(num_bits, value) == Some(got)
         } else {
-            NumBigInt::from(value)
+            let got = self.read_big_endian(num_bits);
+            let expected = if value < 0 {
+                // Two's-complement representation within num_bits.
+                (NumBigInt::from(1u8) << num_bits) + NumBigInt::from(value)
+            } else {
+                NumBigInt::from(value)
+            };
+            got == expected
         };
-        if got == expected {
+        if matched {
             self.bit_pos += num_bits;
             Ok(true)
         } else {
             Ok(false)
         }
+    }
+
+    #[inline]
+    fn match_eq_expected_u64(num_bits: usize, value: i64) -> Option<u64> {
+        debug_assert!(num_bits <= 64);
+        let expected = if value < 0 {
+            (1i128 << num_bits) + i128::from(value)
+        } else {
+            i128::from(value)
+        };
+        u64::try_from(expected).ok()
     }
 
     /// Build a bitstring term viewing `[start_bit, start_bit + num_bits)` of
@@ -945,6 +963,16 @@ mod tests {
 
     fn ctx(bytes: &[u8]) -> BinaryMatchContext {
         BinaryMatchContext::from_bytes(Arc::from(bytes.to_vec()))
+    }
+
+    fn pack_bits(bytes: &[u8], start_bit: usize, num_bits: usize) -> Vec<u8> {
+        let mut out = vec![0u8; num_bits.div_ceil(8)];
+        for i in 0..num_bits {
+            let src = start_bit + i;
+            let bit = (bytes[src / 8] >> (7 - (src % 8))) & 1;
+            out[i / 8] |= bit << (7 - (i % 8));
+        }
+        out
     }
 
     #[test]
@@ -1191,6 +1219,41 @@ mod tests {
         let mut c = ctx(&[0x47, 0x45]);
         assert!(!c.match_eq(16, 0x0000).unwrap());
         assert_eq!(c.bit_pos(), 0);
+    }
+
+    #[test]
+    fn match_eq_64_bit_all_ones_uses_unsigned_magnitude() {
+        let mut c = ctx(&[0xFF; 8]);
+        assert!(c.match_eq(64, -1).unwrap());
+        assert_eq!(c.bit_pos(), 64);
+    }
+
+    #[test]
+    fn match_eq_unaligned_64_bit_all_ones() {
+        let mut bytes = [0xFF; 9];
+        bytes[0] = 0x7F;
+        let mut c = ctx(&bytes);
+        c.skip(1).unwrap();
+        assert!(c.match_eq(64, -1).unwrap());
+        assert_eq!(c.bit_pos(), 65);
+    }
+
+    #[test]
+    fn match_bytes_unaligned_multi_chunk_compare() {
+        let bytes = [0xA5, 0x5A, 0xC3, 0x3C, 0xF0, 0x0F, 0x96, 0x69, 0x81, 0x18];
+        let expected = pack_bits(&bytes, 3, 70);
+
+        let mut c = ctx(&bytes);
+        c.skip(3).unwrap();
+        assert!(c.match_bytes(70, &expected).unwrap());
+        assert_eq!(c.bit_pos(), 73);
+
+        let mut mismatched = expected;
+        mismatched[4] ^= 0x08;
+        let mut c = ctx(&bytes);
+        c.skip(3).unwrap();
+        assert!(!c.match_bytes(70, &mismatched).unwrap());
+        assert_eq!(c.bit_pos(), 3);
     }
 
     // -----------------------------------------------------------------------

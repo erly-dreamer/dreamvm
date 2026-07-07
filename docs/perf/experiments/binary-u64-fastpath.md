@@ -18,6 +18,11 @@
     so the modular reduction and per-bit push collapse to a `u64` mask plus
     byte pushes. A bignum value (rare in a `<=64`-bit field) or a wider field
     falls through to `push_integer_bigint` (the retained reference).
+  - Adjacent match readers now reuse the same `u64` kernel: `get_float` reads
+    its 16/32/64-bit IEEE payload without BigInt, `match_eq` compares `<=64`-bit
+    literals as `u64` magnitudes, and unaligned `match_bytes` compares 64-bit
+    chunks as `u64`. BigInt remains for integer fields wider than 64 bits and
+    as the differential reference.
 - **Hypothesis**: `<<X:8/16/32/64>>`-shaped fields dominate protocol parsing,
   ETF, and distribution, and each formerly cost one heap allocation + one
   bignum op PER BIT. A `u64` register removes all of it for the common case.
