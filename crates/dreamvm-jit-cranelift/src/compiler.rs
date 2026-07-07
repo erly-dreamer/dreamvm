@@ -76,7 +76,7 @@ use crate::shims::{
     shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x,
     shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc, shim_put_map_exact,
     shim_put_record, shim_put_tuple, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
-    shim_store_int, shim_test_arity,
+    shim_store_bool, shim_store_int, shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -521,6 +521,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_put_map_exact", shim_put_map_exact as *const u8);
         jit_builder.symbol("shim_put_record", shim_put_record as *const u8);
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
+        jit_builder.symbol("shim_store_bool", shim_store_bool as *const u8);
         jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
         jit_builder.symbol("shim_spill_frame", shim_spill_frame as *const u8);
         jit_builder.symbol("shim_code_load_epoch", shim_code_load_epoch as *const u8);
@@ -1207,6 +1208,7 @@ fn emit_body(
         put_map_exact: declare_shim(jit_module, "shim_put_map_exact", &sig)?,
         put_record: declare_shim(jit_module, "shim_put_record", &sig)?,
         put_tuple: declare_shim(jit_module, "shim_put_tuple", &sig)?,
+        store_bool: declare_shim(jit_module, "shim_store_bool", &sig)?,
         store_int: declare_shim(jit_module, "shim_store_int", &sig)?,
         spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
         code_load_epoch: declare_shim(jit_module, "shim_code_load_epoch", &sig)?,
@@ -2039,6 +2041,29 @@ fn emit_instrs(
                         zero,
                         deopt_block,
                         op,
+                        &fa,
+                        &fb,
+                        *dst_x as usize,
+                        &mut lattice,
+                    );
+                    block_terminated = false;
+                    continue;
+                }
+                if let Register::X(dst_x) = dst
+                    && let Some(op) = bif_table.int_fast_op(*bif)
+                    && let Some(cc) = fixnum_cmp_cc(op)
+                    && let (Some(fa), Some(fb)) =
+                        (classify_fixnum_operand(a), classify_fixnum_operand(b))
+                {
+                    emit_fixnum_cmp_bool(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        deopt_block,
+                        cc,
                         &fa,
                         &fb,
                         *dst_x as usize,
@@ -4531,6 +4556,7 @@ struct ShimIds {
     put_map_exact: FuncId,
     put_record: FuncId,
     put_tuple: FuncId,
+    store_bool: FuncId,
     store_int: FuncId,
     spill_frame: FuncId,
     /// The cross-module `CallExt` hot-swap epoch guard (P1). Reads
@@ -5256,6 +5282,98 @@ fn emit_fixnum_arith(
             zero
         );
     }
+}
+
+fn fixnum_cmp_cc(op: IntFastOp) -> Option<IntCC> {
+    match op {
+        IntFastOp::Lt => Some(IntCC::SignedLessThan),
+        IntFastOp::Gt => Some(IntCC::SignedGreaterThan),
+        IntFastOp::Le => Some(IntCC::SignedLessThanOrEqual),
+        IntFastOp::Ge => Some(IntCC::SignedGreaterThanOrEqual),
+        IntFastOp::Eq | IntFastOp::ExactEq => Some(IntCC::Equal),
+        IntFastOp::Ne | IntFastOp::ExactNe => Some(IntCC::NotEqual),
+        _ => None,
+    }
+}
+
+/// Emit the boolean-returning fixnum comparison BIF fast path.
+///
+/// For two fixnums, BEAM comparison BIFs reduce to a native signed integer
+/// comparison. A non-fixnum operand is a specialization miss, so the region
+/// deopts and the interpreter runs the full term-ordering or numeric-coercing
+/// BIF. The result is a boolean atom stored into `X[dst]`, so any raw lattice
+/// fact for that register is invalidated.
+fn emit_fixnum_cmp_bool(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    cc: IntCC,
+    a: &FixnumOperand,
+    b: &FixnumOperand,
+    dst_x: usize,
+    lattice: &mut UnboxedLattice,
+) {
+    let (va, ga) = fixnum_operand_value(builder, frame_ptr, deopt_block, a, lattice);
+    let (vb, gb) = fixnum_operand_value(builder, frame_ptr, deopt_block, b, lattice);
+    let guards: Vec<cranelift_codegen::ir::Value> = [ga, gb].into_iter().flatten().collect();
+
+    if !guards.is_empty() {
+        let ok = builder.create_block();
+        for (idx, g) in guards.iter().enumerate() {
+            let next = if idx + 1 < guards.len() {
+                builder.create_block()
+            } else {
+                ok
+            };
+            builder.ins().brif(*g, next, &[], deopt_block, &[]);
+            builder.seal_block(next);
+            builder.switch_to_block(next);
+        }
+    }
+
+    let held = builder.ins().icmp(cc, va, vb);
+    let true_block = builder.create_block();
+    let false_block = builder.create_block();
+    let cont = builder.create_block();
+    let dst_v = builder.ins().iconst(I64, dst_x as i64);
+    builder.ins().brif(held, true_block, &[], false_block, &[]);
+    builder.seal_block(true_block);
+    builder.seal_block(false_block);
+
+    builder.switch_to_block(true_block);
+    let one = builder.ins().iconst(I64, 1);
+    call_shim!(
+        builder,
+        jit_module,
+        ids.store_bool,
+        frame_ptr,
+        ctx_ptr,
+        one,
+        dst_v,
+        zero
+    );
+    builder.ins().jump(cont, &[]);
+
+    builder.switch_to_block(false_block);
+    call_shim!(
+        builder,
+        jit_module,
+        ids.store_bool,
+        frame_ptr,
+        ctx_ptr,
+        zero,
+        dst_v,
+        zero
+    );
+    builder.ins().jump(cont, &[]);
+
+    builder.seal_block(cont);
+    builder.switch_to_block(cont);
+    lattice.vals.remove(&dst_x);
 }
 
 /// Emit the fixnum comparison-guard fast path (`IsLt`/`IsGe`) in place of a

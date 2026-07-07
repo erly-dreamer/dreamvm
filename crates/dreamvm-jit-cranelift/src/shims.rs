@@ -66,7 +66,7 @@ mod shims_impl {
 
     #![allow(unsafe_code)]
 
-    use std::ptr;
+    use std::{ptr, sync::OnceLock};
 
     use dreamvm_error::NativeOutcome;
     use dreamvm_term::{BifRef, ReprView, Term};
@@ -208,6 +208,31 @@ mod shims_impl {
     ) -> u64 {
         // SAFETY: frame is a valid JitFrame pointer.
         unsafe { x_write(frame, dst as usize, Term::int(result as i64)) };
+        0
+    }
+
+    /// Store a boolean comparison result into `X[dst]`, drop-safe.
+    pub extern "C" fn shim_store_bool(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        result: u64,
+        dst: u64,
+        _unused: u64,
+    ) -> u64 {
+        static TRUE_TERM: OnceLock<Term> = OnceLock::new();
+        static FALSE_TERM: OnceLock<Term> = OnceLock::new();
+
+        let term = if result != 0 {
+            TRUE_TERM
+                .get_or_init(|| Term::atom("true".parse().expect("valid boolean atom")))
+                .clone()
+        } else {
+            FALSE_TERM
+                .get_or_init(|| Term::atom("false".parse().expect("valid boolean atom")))
+                .clone()
+        };
+        // SAFETY: frame is a valid JitFrame pointer.
+        unsafe { x_write(frame, dst as usize, term) };
         0
     }
 
@@ -1720,6 +1745,7 @@ mod shims_impl {
     pub use shim_select_tuple_arity as shim_select_tuple_arity_impl;
     pub use shim_select_val as shim_select_val_impl;
     pub use shim_spill_frame as shim_spill_frame_impl;
+    pub use shim_store_bool as shim_store_bool_impl;
     pub use shim_store_int as shim_store_int_impl;
     pub use shim_test_arity as shim_test_arity_impl;
 }
@@ -1809,6 +1835,7 @@ mod shims_safe {
     safe_stub!(shim_select_tuple_arity_impl);
     safe_stub!(shim_select_val_impl);
     safe_stub!(shim_spill_frame_impl);
+    safe_stub!(shim_store_bool_impl);
     safe_stub!(shim_store_int_impl);
     safe_stub!(shim_code_load_epoch_impl);
 }
@@ -1846,8 +1873,8 @@ pub use shims_impl::{
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
     shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
-    shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
-    take_frame_exception,
+    shim_store_bool_impl as shim_store_bool, shim_store_int_impl as shim_store_int,
+    shim_test_arity_impl as shim_test_arity, take_frame_exception,
 };
 
 #[cfg(not(feature = "unsafe-jit"))]
@@ -1879,5 +1906,6 @@ pub use shims_safe::{
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
     shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
-    shim_store_int_impl as shim_store_int, shim_test_arity_impl as shim_test_arity,
+    shim_store_bool_impl as shim_store_bool, shim_store_int_impl as shim_store_int,
+    shim_test_arity_impl as shim_test_arity,
 };

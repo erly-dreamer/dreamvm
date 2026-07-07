@@ -38,9 +38,9 @@ use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
     AtomLowerer, DreamModule, FunctionIr, Instruction, Label, Operand, Register, lower,
 };
-use dreamvm_jit_cranelift::{
-    JitCache, JitCompiler, JitError, lattice_activations, run_or_interpret,
-};
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_jit_cranelift::lattice_activations;
+use dreamvm_jit_cranelift::{JitCache, JitCompiler, JitError, run_or_interpret};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 
@@ -2011,6 +2011,151 @@ fn tier2_fixnum_is_lt_deopts_on_a_float_operand() {
         jit, interp,
         "a float operand must deopt the is_lt fast path to the interpreter, not \
          branch to the fail label"
+    );
+}
+
+fn bool_term(value: bool) -> Term {
+    let name = if value { "true" } else { "false" };
+    Term::atom(name.parse().expect("valid boolean atom"))
+}
+
+fn bif2_cmp_module(
+    atom_table: &AtomTable,
+    bif_table: &BifTable,
+    bif_name: &str,
+    function_name: &str,
+) -> (DreamModule, AtomIndex) {
+    let module_atom = atom_table.intern("bif2_cmp_test").expect("intern module");
+    let function_atom = atom_table.intern(function_name).expect("intern function");
+    let bif = bif_table
+        .lookup("erlang", bif_name, 2)
+        .expect("comparison BIF must be present");
+    let instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: function_atom.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+        Instruction::Bif2 {
+            fail: Label(0),
+            bif,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+            dst: Register::X(2),
+        },
+        Instruction::Move {
+            src: Operand::Register(Register::X(2)),
+            dst: Register::X(0),
+        },
+        Instruction::Return,
+    ];
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    label_offsets.insert(Label(1), 0);
+    label_offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        module_atom,
+        vec![FunctionIr {
+            name: function_atom.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        label_offsets,
+    );
+    (module, function_atom)
+}
+
+/// Tier-2 comparison BIF form: `Bif2` operators that return a boolean term
+/// must match the interpreter for small integers. The fast path stores `true`
+/// or `false` directly into the destination X register, so this covers both
+/// boolean results across the full comparison family.
+#[test]
+fn tier2_fixnum_bif2_comparisons_return_booleans() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let cases = [
+        ("<", "lt", true),
+        (">", "gt", false),
+        ("=<", "le", true),
+        (">=", "ge", false),
+        ("==", "eq", false),
+        ("=:=", "exact_eq", false),
+        ("/=", "ne", true),
+        ("=/=", "exact_ne", true),
+    ];
+
+    for (bif_name, function_name, expected_bool) in cases {
+        let (module, f) = bif2_cmp_module(&atom_table, bif_table.as_ref(), bif_name, function_name);
+        let args = [Term::int(3), Term::int(4)];
+        let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
+            .expect("interpreter must compute comparison BIF");
+        assert_eq!(
+            interp,
+            bool_term(expected_bool),
+            "test premise for erlang:{bif_name}/2"
+        );
+
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let jit = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            f.clone(),
+            2,
+            &args,
+            bif_table.as_ref(),
+        )
+        .expect("run_or_interpret must compute comparison BIF");
+
+        assert!(
+            cache.get_compiled(&module.name, &f, 2).is_some(),
+            "{function_name}/2 must JIT-compile so the Bif2 comparison fast path is exercised"
+        );
+        assert_eq!(
+            jit, interp,
+            "Bif2 comparison fast path must equal the interpreter for erlang:{bif_name}/2"
+        );
+    }
+}
+
+/// A non-fixnum operand to the Bif2 comparison fast path is a specialization
+/// miss. Under `unsafe-jit` it must deopt and let the interpreter run the
+/// numeric comparison; in the default build the compiled function is still
+/// present but execution stays in the interpreter.
+#[test]
+fn tier2_fixnum_bif2_comparison_deopts_on_float_operand() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let (module, f) = bif2_cmp_module(&atom_table, bif_table.as_ref(), "<", "lt_float");
+    let args = [Term::int(1), Term::float(2.5)];
+
+    let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
+        .expect("interpreter must compute mixed numeric comparison");
+    assert_eq!(interp, bool_term(true), "1 < 2.5 must be true");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        f.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret must compute mixed numeric comparison");
+
+    assert!(
+        cache.get_compiled(&module.name, &f, 2).is_some(),
+        "lt_float/2 must JIT-compile so the runtime specialization miss is exercised"
+    );
+    assert_eq!(
+        jit, interp,
+        "a float operand must deopt the Bif2 comparison fast path to the interpreter"
     );
 }
 

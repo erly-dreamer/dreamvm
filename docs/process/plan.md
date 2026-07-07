@@ -51,9 +51,9 @@ under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Preferred next lane: `dreamvm-jit-cranelift` Tier-2 breadth, starting with the
-`Bif2` comparison form (`X = A < B`) or the straight-line leaf-function lattice.
-Those are behavior-preserving extensions of the now-sound accumulator lattice
-and do not overlap the reverted call_ext experiment.
+straight-line leaf-function lattice. The `Bif2` comparison form (`X = A < B`)
+landed on 2026-07-07; what remains on this lane is carrying raw fixnum values
+within non-loop leaf chains before boxing at the next slab-observing boundary.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -91,19 +91,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**v0.7 perf campaign, next-wave batch (2026-07-07).** Integrated three
-measured wins and dropped one regressing lever. Landed: JIT path-sensitive
-lattice eligibility for exit-only accumulator writes, plus the call-clobber
-soundness fix; `lists:delete/2` borrowed full-list validation with suffix reuse
-and empty/singleton `lists:subtract/2` fast paths; `ProcessHeap` young+old
-region co-location in one allocation for the `unsafe-arena` spawn path.
-
-The `call_ext` borrowed-key / cached-miss fastpath was reverted after batch
-A/B pinned a `callext_bif` static-BIF CLI regression. The prior W4
-`ExtFunc::bif_ref` MFA-interning win remains; only the later lookup-key attempt
-was dropped. Batch evidence is recorded in
-`docs/perf/runs/wave5-ab-2026-07-07.md`. Residuals are routed in
-`docs/perf/investigate-later.md`.
+**JIT Tier-2 Bif2 comparison form (2026-07-07).** Boolean-returning
+`GcBif2`/`Bif2` comparisons now lower to guarded native `icmp` plus a
+drop-safe boolean store shim when both operands are fixnums and the destination
+is an X register. The focused `bif_cmp_chain` Criterion row improved with op
+count (`n64` JIT median 6.02us -> 4.16us, 29% faster). Correctness is covered
+by all comparison BIFs plus a float-operand deopt test in
+`dreamvm-jit-cranelift`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

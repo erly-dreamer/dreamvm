@@ -45,6 +45,10 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   `ProcessHeap` young+old region co-location for the `unsafe-arena` spawn path.
   The call_ext borrowed-key / cached-miss fastpath was tried and reverted after
   a static-BIF `callext_bif` release-binary regression.
+- **W6**: JIT Tier-2 boolean-returning `Bif2` comparisons (`X = A < B`) now
+  lower to guarded native `icmp` plus a boolean store shim; `bif_cmp_chain` n64
+  JIT median 6.02us -> 4.16us (29% faster), with float operands deopting to
+  the interpreter.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -54,7 +58,7 @@ re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
 - **JIT**: the intra-iteration lattice for LEAF functions (straight-line
-  fixnum-arith chains, no backedge); the `Bif2` comparison form (`X = A < B`).
+  fixnum-arith chains, no backedge).
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
   before the cached bif_ref (gate on module atom / perfect hash);
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

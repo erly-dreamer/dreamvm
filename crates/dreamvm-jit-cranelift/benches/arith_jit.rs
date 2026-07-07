@@ -327,6 +327,124 @@ fn bench_cmp_chain(c: &mut Criterion) {
     group.finish();
 }
 
+/// Build `bif_cmp_chain/2`: `Label; FuncInfo; Label;
+/// (Bif2 erlang:'<'/2 X0,X1 -> X2) * n; Move X2 -> X0; Return`.
+///
+/// This isolates the boolean-returning comparison BIF form. X0 and X1 remain
+/// small integers across the repeated operations, and the final move returns
+/// the last boolean result.
+fn bif_cmp_chain_module(
+    atom_table: &AtomTable,
+    lt: BifRef,
+    n_ops: usize,
+) -> (DreamModule, AtomIndex) {
+    let modname = atom_table.intern("bifcmpchainmod").expect("intern module");
+    let cmp = atom_table
+        .intern("bif_cmp_chain")
+        .expect("intern bif_cmp_chain");
+    let mut instrs = vec![
+        Instruction::Label { n: 1 },
+        Instruction::FuncInfo {
+            module: modname.clone(),
+            function: cmp.clone(),
+            arity: 2,
+        },
+        Instruction::Label { n: 2 },
+    ];
+    for _ in 0..n_ops {
+        instrs.push(Instruction::Bif2 {
+            fail: Label(0),
+            bif: lt,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+            dst: Register::X(2),
+        });
+    }
+    instrs.push(Instruction::Move {
+        src: Operand::Register(Register::X(2)),
+        dst: Register::X(0),
+    });
+    instrs.push(Instruction::Return);
+    let mut offsets = LabelOffsets::new();
+    offsets.insert(Label(1), 0);
+    offsets.insert(Label(2), 2);
+    let module = DreamModule::with_defaults(
+        modname,
+        vec![FunctionIr {
+            name: cmp.clone(),
+            arity: 2,
+            entry: Label(2),
+        }],
+        instrs,
+        offsets,
+    );
+    (module, cmp)
+}
+
+fn bool_atom(value: bool) -> Term {
+    let name: &[u8] = if value { b"true" } else { b"false" };
+    Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid boolean atom"))
+}
+
+fn bench_bif_cmp_chain(c: &mut Criterion) {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let lt = bif_table
+        .lookup("erlang", "<", 2)
+        .expect("erlang:</2 must be present in BifTable");
+
+    let mut group = c.benchmark_group("bif_cmp_chain");
+    for &n in &[4usize, 16, 64] {
+        let (module, cmp) = bif_cmp_chain_module(&atom_table, lt, n);
+        let args = [Term::int(3), Term::int(4)];
+        let expected = bool_atom(true);
+
+        group.bench_function(format!("n{n}/interp"), |b| {
+            b.iter(|| {
+                let r = dreamvm_interp::call_function(
+                    &module,
+                    cmp.clone(),
+                    black_box(&args),
+                    &bif_table,
+                );
+                debug_assert_eq!(r.unwrap(), expected);
+            });
+        });
+
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let _ = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            cmp.clone(),
+            2,
+            &args,
+            &bif_table,
+        );
+        assert!(
+            cache.get_compiled(&module.name, &cmp, 2).is_some()
+                && !cache.is_interpreter_only(&module.name, &cmp, 2),
+            "bif_cmp_chain/2 (n={n}) must be JIT-compiled, not interpreter-only"
+        );
+        group.bench_function(format!("n{n}/jit"), |b| {
+            b.iter(|| {
+                let r = run_or_interpret(
+                    &mut cache,
+                    &mut compiler,
+                    &module,
+                    cmp.clone(),
+                    2,
+                    black_box(&args),
+                    &bif_table,
+                );
+                debug_assert_eq!(r.unwrap(), expected);
+            });
+        });
+    }
+    group.finish();
+}
+
 fn bench_chain(c: &mut Criterion) {
     let (arith_module, bif_table, atom_table) = setup();
     let plus = plus_bif_ref(&arith_module);
@@ -525,6 +643,7 @@ criterion_group!(
     bench_arith_add_jit,
     bench_chain,
     bench_cmp_chain,
+    bench_bif_cmp_chain,
     bench_count_loop,
     bench_lattice_loop
 );

@@ -235,8 +235,6 @@ powersave governor, two runs):**
 
 **What remains for the next Tier-2 increment:**
 
-- The `Bif2` comparison FORM (`X = A < B` writing a bool, distinct from the
-  guard/test instructions increment 2 handled).
 - The intra-iteration lattice for LEAF functions (non-loop fixnum-arith chains
   that would benefit from deferred boxing within a straight-line body).
 
@@ -265,6 +263,40 @@ accumulator, not just `x0`. The scanner now clears all known X facts across
 rewriting every accumulator before the backedge; otherwise the backedge check
 rejects the lattice. A private scanner test pins that call-clobbered accumulator
 shape.
+
+## Increment 6 (2026-07-07): boolean-returning Bif2 comparisons, LANDED + MEASURED
+
+The `GcBif2`/`Bif2` comparison form now specializes when both operands are
+fixnum-classified and the destination is an X register. This is distinct from
+Increment 2's guard/test opcodes: it writes the boolean result of `X = A < B`
+into an X register. The fast path covers the comparison members of
+`IntFastOp`: `<`, `>`, `=<`, `>=`, `==`, `=:=`, `/=`, and `=/=`.
+
+For two fixnums the comparison lowers to a native signed `icmp`. The result
+branches to one of two tiny store blocks and calls `shim_store_bool`, which
+stores cached `true` or `false` terms drop-safely into the destination. A
+non-fixnum operand remains a specialization miss, not a BIF failure: the region
+deopts and the interpreter runs the full numeric-coercing or term-ordering BIF.
+If the unboxed lattice is active, writing a boolean invalidates any raw i64 fact
+for the destination register.
+
+**Correctness (`unsafe-jit` and default-safe builds):**
+`tier2_fixnum_bif2_comparisons_return_booleans` constructs focused IR for every
+comparison BIF above and checks the JIT result against the interpreter for both
+true and false outcomes. `tier2_fixnum_bif2_comparison_deopts_on_float_operand`
+uses `1 < 2.5` to pin the non-fixnum deopt path.
+
+**Measured (`arith_jit` `bif_cmp_chain` bench, `unsafe-jit`, Criterion
+comparison against the saved generic-shim baseline):**
+
+- `n4`: JIT median **3.46us -> 3.24us** (7.8% faster).
+- `n16`: JIT median **4.09us -> 3.35us** (18.7% faster).
+- `n64`: JIT median **6.02us -> 4.16us** (29.4% faster).
+
+The interpreter rows were unchanged within noise (`n4` ~29us, `n16` ~46us,
+`n64` ~48us). The benefit scales with the number of boolean-returning
+comparison BIFs because each specialized op skips the generic `shim_bif2`
+dispatch and BIF argument materialization.
 
 ### Original plan (superseded by the LANDED note above)
 
