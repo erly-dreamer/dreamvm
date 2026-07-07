@@ -579,19 +579,6 @@ impl InitArgs {
 // ProcessBifCtx
 // ---------------------------------------------------------------------------
 
-/// A pending spawn request recorded by `bif_spawn_3`.
-///
-/// The scheduler drains this list after each slot and creates a `Task<P>` for
-/// each pending spawn. Carrying the spawn intent here avoids a layer violation
-/// (the `EntryPoint` type lives in `dreamvm-sched`, which is above this crate).
-///
-/// Fields: (child_pid, function_atom, args_vec).
-pub type SpawnRequest = (
-    dreamvm_term::Pid,
-    dreamvm_term::AtomIndex,
-    Vec<dreamvm_term::Term>,
-);
-
 /// Context required by process-aware BIFs (spawn/send/self).
 ///
 /// Carries a mutable reference to the `ProcessTable` and the calling
@@ -621,11 +608,6 @@ pub struct ProcessBifCtx<'a> {
     /// Reason}`). Carried here rather than as a separate parameter so the
     /// `dispatch_loop` signature stays stable.
     pub atom_table: &'a AtomTable,
-    /// Pending spawn requests from `bif_spawn_3`.
-    ///
-    /// The scheduler drains this after each `run_one` slot, creating a
-    /// `Task<P>` for each entry so the spawned process actually executes.
-    pub spawn_requests: Vec<SpawnRequest>,
     /// PIDs of processes that were sent a message this slot.
     ///
     /// The scheduler drains this after each `run_one` slot and calls
@@ -805,7 +787,7 @@ pub struct ProcessBifCtx<'a> {
     /// the freshly-loaded module would miss `Scheduler::module_table`,
     /// trigger the auto-load hook, observe the code server already has the
     /// module, splice it -- an extra roundtrip per cross-slot first
-    /// reference. Same drain pattern `spawn_requests` and `wakeups` use.
+    /// reference. Same drain pattern `wakeups` uses.
     pub loaded_modules: Vec<Arc<DreamModule>>,
     /// Modules whose *current* code generation was removed this slot by
     /// `code:delete/1` (the `curr` -> `old` promotion that empties `curr`).
@@ -961,7 +943,6 @@ impl<'a> ProcessBifCtx<'a> {
             table,
             process_bif_table,
             atom_table,
-            spawn_requests: Vec::new(),
             wakeups: Vec::new(),
             signal_wakeups: Vec::new(),
             lists_ho_bif_table: None,

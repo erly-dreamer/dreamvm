@@ -1465,7 +1465,6 @@ ETS / port / code-server / higher-order-BIF surfaces landed. Current fields:
 - `process_bif_table: &'a ProcessBifTable` -- the process BIF dispatch table.
 - `atom_table: &'a AtomTable` -- for EXIT/DOWN message construction in the
   signal drain.
-- `spawn_requests: Vec<SpawnRequest>` -- pending spawn requests.
 - `wakeups: Vec<Pid>` -- PIDs woken by message arrival.
 - `signal_wakeups: Vec<Pid>` -- PIDs woken by signal arrival.
 - `lists_ho_bif_table` / `maps_ho_bif_table` / `ets_ho_bif_table:

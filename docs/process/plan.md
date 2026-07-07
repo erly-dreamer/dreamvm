@@ -56,7 +56,9 @@ breadth queue that was open on 2026-07-07 is now clear: the `Bif2` comparison
 form and the straight-line leaf lattice both landed. The single-scheduler
 `dreamvm-process` inbox-producer spawn lever is also closed; any remaining
 producer work needs an N>1 spawn profile because the inbox directory must still
-publish stable producer handles there.
+publish stable producer handles there. The scheduler context audit also deleted
+the stale `spawn_requests` `ProcessBifCtx` field; the remaining scheduler
+context candidates are loaded/deleted module scratch and snapshot/cache work.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -94,12 +96,12 @@ or ADR-decided.)
 
 ## Last completed
 
-**Process inbox producer lazy allocation (2026-07-07).** Fresh `+S1` inboxes no
-longer allocate/drop an `Arc<InboxProducer>` unless the cross-scheduler inbox
-directory asks for a stable handle. The tight `spawn_new_loop` binary A/B moved
-718 ms -> 578 ms (1.24x faster); Criterion moved in the same direction but
-stayed noise-bound. Correctness is covered by the lazy-producer unit test plus
-the existing process and scheduler inbox-directory suites.
+**ProcessBifCtx stale spawn vector cleanup (2026-07-07).** The scheduler
+context audit confirmed `spawn_requests` was dead plumbing: no live producer
+populated it and no drain consumed it after spawn execution moved to
+`Process::spawn_intent` plus `drain_spawn_intents`. The unused alias, field, and
+initializers were removed; docs now route the remaining context work to
+loaded/deleted module scratch and snapshot/cache attribution.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

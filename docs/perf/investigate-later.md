@@ -88,9 +88,10 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   directory still must publish a stable producer handle for every live process,
   so any remaining producer work needs a multi-scheduler spawn profile rather
   than the sans-io `Process::new` loop.
-- **sched**: the cold Vecs (`spawn_requests`/`loaded_modules`/`deleted_modules`)
-  + the deeper ProcessBifCtx legs (cached handles, generation-stamped snapshots,
-  the armed ArcSwap trigger) remain.
+- **sched**: the cold Vecs (`loaded_modules`/`deleted_modules`) + the deeper
+  ProcessBifCtx legs (cached handles, generation-stamped snapshots, the armed
+  ArcSwap trigger) remain. The old `spawn_requests` Vec was dead context
+  plumbing and was deleted after a live-reference audit.
 - **ETS**: the ShardedBTree range-query regression (0.84x -- a k-way merge heap
   or per-shard lock-release could narrow it); `write_concurrency` / CATree.
 - **live-pid**: epoch-based reclamation or a dense generation-indexed table
@@ -553,11 +554,12 @@ section targets (still open).
   malloc-count slope: pingpong 17.0 -> 15.0 / round-trip (exactly -2),
   gs_pingpong 120 -> 118 (same -2 buried in noise); wall-clock needs a
   quiet host. REMAINING legs in the same family still open: the
-  `spawn_requests` / `loaded_modules` / `deleted_modules` Vecs (cold;
-  only pushed on spawn / code load), the per-slot module-registry and
-  `init_args` lock reads + `Arc` clones (the generation-stamped-snapshot
-  / cached-handles / lazy-rare-context legs of the experiment doc), and
-  the `ArcSwap` trigger armed for the module snapshot. **S-M (remaining).**
+  `loaded_modules` / `deleted_modules` Vecs (cold; only pushed on code load /
+  delete), the per-slot module-registry and `init_args` lock reads + `Arc`
+  clones (the generation-stamped-snapshot / cached-handles /
+  lazy-rare-context legs of the experiment doc), and the `ArcSwap` trigger
+  armed for the module snapshot. The old `spawn_requests` Vec was dead context
+  plumbing and has been deleted. **S-M (remaining).**
 - **Cross-scheduler inbox is a single `Arc<Mutex<Vec>>` per destination**
   (`cross_sched.rs:787-797`) -- all-producers-to-one-lock funnel once +S scales.
   **M-L** -- lock-free MPSC. (Distinct from the migration-FIFO decoupled-delivery

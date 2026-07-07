@@ -1028,7 +1028,6 @@ impl Scheduler {
                 table: &mut self.table,
                 process_bif_table: &self.env.bifs.process_bif_table,
                 atom_table: &self.env.atom_table,
-                spawn_requests: Vec::new(),
                 // Seed from the per-scheduler scratch (mem::take leaves an empty
                 // Vec in its place) so the slot reuses the prior slot's capacity
                 // instead of reallocating from zero. The drained buffer is handed

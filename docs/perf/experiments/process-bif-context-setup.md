@@ -17,10 +17,13 @@ leg against the prologue.
 ## Status
 
 The wakeups + signal_wakeups leg LANDED (per-scheduler scratch reuse;
-see "Result" below). The remaining legs (spawn_requests / loaded_modules
-/ deleted_modules scratch, cached immutable handles, generation-stamped
-module / init-arg snapshots, lazy rare-subsystem context) are still
-research candidates.
+see "Result" below). A 2026-07-07 live audit found `spawn_requests` was
+dead context plumbing: no producer populated it and no drain consumed it
+after the spawn path moved to `Process::spawn_intent` plus
+`drain_spawn_intents`. That field was deleted rather than given scratch
+storage. The remaining legs (loaded_modules / deleted_modules scratch,
+cached immutable handles, generation-stamped module / init-arg snapshots,
+lazy rare-subsystem context) are still research candidates.
 
 This doc covers the per-slot cost of constructing `ProcessBifCtx`,
 before the interpreter executes the first instruction in the slot.
@@ -73,8 +76,8 @@ Every scheduler slot builds a fresh `ProcessBifCtx`
   (`crates/dreamvm-sched/src/run_loop/mod.rs:812`).
 - loads scheduler count for `system_info` replies
   (`crates/dreamvm-sched/src/run_loop/mod.rs:818`).
-- creates fresh `spawn_requests`, `wakeups`, `signal_wakeups`,
-  `loaded_modules`, and `deleted_modules` vectors
+- creates fresh `wakeups`, `signal_wakeups`, `loaded_modules`, and
+  `deleted_modules` vectors
   (`crates/dreamvm-sched/src/run_loop/mod.rs:826`).
 - clones the ETS registry, code server, code path, persistent-term table, and
   other `Arc` handles (`crates/dreamvm-sched/src/run_loop/mod.rs:832`).
@@ -117,7 +120,6 @@ Risk: low if counters are gated and sampled.
 
 Move the output queues into per-scheduler scratch storage:
 
-- clear and reuse `spawn_requests`
 - clear and reuse `wakeups`
 - clear and reuse `signal_wakeups`
 - clear and reuse `loaded_modules`
