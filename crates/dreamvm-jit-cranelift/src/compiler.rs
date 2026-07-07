@@ -1114,6 +1114,10 @@ struct RecursionCtx {
     /// function. Member `CallOnly` edges can then lower to Cranelift
     /// `return_call`, while a normal-ABI wrapper remains the public JIT entry.
     tail_return_calls: bool,
+    /// Member entry labels for a fused multi-function tail cycle. When present,
+    /// a member `CallOnly` to one of these labels lowers to a checked in-function
+    /// jump instead of a native member call.
+    fused_tail_labels: Arc<HashSet<u32>>,
 }
 
 /// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
@@ -1197,6 +1201,7 @@ fn emit_body(
     func_id: FuncId,
     bif_table: &BifTable,
     call_conv: Option<CallConv>,
+    source_ips: Option<&[usize]>,
 ) -> Result<State, JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
@@ -1368,6 +1373,7 @@ fn emit_body(
         zero,
         deopt_block,
         instrs,
+        source_ips,
         None,
         0,
         &mut next_inst_id,
@@ -1617,6 +1623,7 @@ fn compile_one_ext(
         func_id,
         bif_table,
         None,
+        None,
     )?;
     finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
@@ -1656,6 +1663,9 @@ fn compile_scc(
     // Diagnostic: count one batch compile per SCC (self / mutual / tail-cycle).
     RECURSIVE_SCC_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tail_return_calls = members.iter().all(|m| m.cache_guarded_x_operands);
+    if tail_return_calls && fused_tail_cycle_admitted(module, members) {
+        return compile_fused_tail_scc(jit_module, module, members, bif_table);
+    }
     // 1. Declare every member's `FuncId` first (so a cross-member call has a
     //    target to reference) and build the shared member map used by every
     //    member's recursion codegen: entry label -> (FuncId, arity).
@@ -1701,6 +1711,7 @@ fn compile_scc(
             base_ip: s,
             cache_guarded_x_operands: m.cache_guarded_x_operands,
             tail_return_calls,
+            fused_tail_labels: Arc::new(HashSet::new()),
         };
         let state = emit_body(
             jit_module,
@@ -1714,6 +1725,7 @@ fn compile_scc(
             fid,
             bif_table,
             tail_return_calls.then_some(CallConv::Tail),
+            None,
         )?;
         states.push(state);
     }
@@ -1751,6 +1763,160 @@ fn compile_scc(
     Ok(compiled)
 }
 
+fn fused_tail_cycle_admitted(module: &DreamModule, members: &[SccMember]) -> bool {
+    if members.len() != 2 {
+        return false;
+    }
+
+    let label_arities: HashMap<u32, u32> = members
+        .iter()
+        .map(|m| (m.func_ir.entry.0, m.func_ir.arity))
+        .collect();
+    let common_arity = members[0].func_ir.arity;
+    if members.iter().any(|m| m.func_ir.arity != common_arity) {
+        return false;
+    }
+
+    let mut seen_labels = HashSet::new();
+    for m in members {
+        let (s, e) = function_instruction_range(module, &m.func_ir);
+        if !matches!(
+            module.instructions.get(s),
+            Some(Instruction::Label { n }) if *n == m.func_ir.entry.0
+        ) {
+            return false;
+        }
+        let mut saw_member_tail = false;
+        for instr in &module.instructions[s..e] {
+            match instr {
+                Instruction::Label { n } => {
+                    if !seen_labels.insert(*n) {
+                        return false;
+                    }
+                }
+                Instruction::Call { .. } => return false,
+                Instruction::CallOnly { label, arity } => {
+                    if label_arities.get(&label.0).copied() != Some(*arity) {
+                        return false;
+                    }
+                    saw_member_tail = true;
+                }
+                _ => {}
+            }
+        }
+        if !saw_member_tail {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn compile_fused_tail_scc(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    members: &[SccMember],
+    bif_table: &BifTable,
+) -> Result<Vec<CompiledFunction>, JitError> {
+    let mut func_ids = Vec::with_capacity(members.len());
+    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    for m in members {
+        let fid = declare_main_with_call_conv(jit_module, &m.func_ir, Some("fused"), None)?;
+        func_ids.push(fid);
+        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
+    }
+    let member_map = Arc::new(member_map);
+    let fused_tail_labels: Arc<HashSet<u32>> =
+        Arc::new(members.iter().map(|m| m.func_ir.entry.0).collect());
+    let scc_group: Vec<(AtomIndex, u32)> = members
+        .iter()
+        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
+        .collect();
+    let empty_native: HashMap<u32, FuncId> = HashMap::new();
+    let empty_ext = ExtCallCtx::default();
+
+    let mut states = Vec::with_capacity(members.len());
+    for (entry_idx, (m, &fid)) in members.iter().zip(func_ids.iter()).enumerate() {
+        let (instrs, source_ips, y_depth) = fused_tail_body_inputs(module, members, entry_idx);
+        let rec = RecursionCtx {
+            members: Arc::clone(&member_map),
+            base_ip: source_ips.first().copied().unwrap_or(0),
+            cache_guarded_x_operands: m.cache_guarded_x_operands,
+            tail_return_calls: false,
+            fused_tail_labels: Arc::clone(&fused_tail_labels),
+        };
+        let state = emit_body(
+            jit_module,
+            module,
+            &m.func_ir,
+            &instrs,
+            &empty_native,
+            &empty_ext,
+            Some(rec),
+            &y_depth,
+            fid,
+            bif_table,
+            None,
+            Some(&source_ips),
+        )?;
+        states.push(state);
+    }
+
+    finalize_definitions_checked(jit_module)?;
+
+    let mut compiled = Vec::with_capacity(members.len());
+    for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {
+        let code_ptr = jit_module.get_finalized_function(fid);
+        compiled.push(CompiledFunction {
+            code_ptr,
+            func_id: fid,
+            name: m.func_ir.name.clone(),
+            arity: m.func_ir.arity,
+            _pinned_literals: state.pinned_literals,
+            _pinned_cases: state.pinned_cases,
+            _pinned_encodings: state.pinned_encodings,
+            _native_callees: Vec::new(),
+            recursive: true,
+            scc_group: scc_group.clone(),
+            has_ext_calls: false,
+            ext_callable: false,
+        });
+    }
+    Ok(compiled)
+}
+
+fn fused_tail_body_inputs(
+    module: &DreamModule,
+    members: &[SccMember],
+    entry_idx: usize,
+) -> (Vec<Instruction>, Vec<usize>, Vec<usize>) {
+    let mut order = Vec::with_capacity(members.len());
+    order.push(entry_idx);
+    order.extend((0..members.len()).filter(|&i| i != entry_idx));
+
+    let total_len = order
+        .iter()
+        .map(|&i| {
+            let (s, e) = function_instruction_range(module, &members[i].func_ir);
+            e - s
+        })
+        .sum();
+    let mut instrs = Vec::with_capacity(total_len);
+    let mut source_ips = Vec::with_capacity(total_len);
+    let mut y_depth = Vec::with_capacity(total_len);
+
+    for i in order {
+        let (s, e) = function_instruction_range(module, &members[i].func_ir);
+        instrs.extend(module.instructions[s..e].iter().cloned());
+        source_ips.extend(s..e);
+        y_depth.extend_from_slice(&members[i].y_depth);
+    }
+
+    debug_assert_eq!(instrs.len(), source_ips.len());
+    debug_assert_eq!(instrs.len(), y_depth.len());
+    (instrs, source_ips, y_depth)
+}
+
 /// Emit one region instance's instructions into the current Cranelift block.
 ///
 /// Re-entrant: at a local `Call` to an inlinable callee it recurses on the
@@ -1780,6 +1946,7 @@ fn emit_instrs(
     zero: cranelift_codegen::ir::Value,
     deopt_block: Block,
     instrs: &[Instruction],
+    source_ips: Option<&[usize]>,
     cont: Option<Block>,
     inst_id: u32,
     next_inst_id: &mut u32,
@@ -1812,11 +1979,28 @@ fn emit_instrs(
                 .or_insert_with(|| builder.create_block());
         }
     }
+    if let Some(rec) = rec.as_ref()
+        && !rec.fused_tail_labels.is_empty()
+    {
+        for (&label, &(_, arity)) in rec.members.iter() {
+            if !rec.fused_tail_labels.contains(&label) {
+                continue;
+            }
+            let Some(&block) = state.label_blocks.get(&(inst_id, label)) else {
+                continue;
+            };
+            for _ in 0..arity {
+                builder.append_block_param(block, I64);
+            }
+        }
+    }
 
     // S3b: the head's own entry-label block is the self-tail loop header. It must
     // NOT be sealed on first encounter (the Label handler below) because the
     // backedge adds a second predecessor later; `seal_all_blocks` seals it once the
-    // whole region is emitted. Only the head instance (inst_id 0) can loop.
+    // whole region is emitted. Only the head instance (inst_id 0) can loop. Fused
+    // tail-cycle member labels use the same delayed seal because member jumps can
+    // add predecessors after the target label's textual block was emitted.
     let loop_header_key = (inst_id == 0).then_some((0u32, self_loop.label));
 
     // `block_terminated`: true when the current block has a terminator
@@ -1857,7 +2041,7 @@ fn emit_instrs(
         // block (deopt re-run) untouched.
         let deopt_block = if let Some(rec) = rec.as_ref() {
             let ub = builder.create_block();
-            let resume_ip = (rec.base_ip + idx) as i64;
+            let resume_ip = rec_source_ip(rec, idx, source_ips) as i64;
             let len = y_depth.get(idx).copied().unwrap_or(0) as i64;
             unwind_blocks.push((ub, resume_ip, len));
             ub
@@ -1924,8 +2108,25 @@ fn emit_instrs(
             Instruction::Label { n } => {
                 let new_block = state.label_blocks[&(inst_id, *n)];
                 let is_loop_header = loop_header_key == Some((inst_id, *n));
+                let is_fused_tail_target = rec
+                    .as_ref()
+                    .is_some_and(|r| r.fused_tail_labels.contains(n));
+                let is_fused_tail_body = rec
+                    .as_ref()
+                    .is_some_and(|r| !r.fused_tail_labels.is_empty());
+                let delay_seal = is_loop_header || is_fused_tail_target || is_fused_tail_body;
+                let fused_tail_arity = rec.as_ref().and_then(|r| {
+                    is_fused_tail_target
+                        .then(|| r.members.get(n).map(|(_, arity)| *arity as usize))
+                        .flatten()
+                });
+                let raw_label_arity = if is_loop_header && loop_lattice_on {
+                    Some(self_loop.arity as usize)
+                } else {
+                    fused_tail_arity
+                };
                 if !block_terminated {
-                    if is_loop_header && loop_lattice_on {
+                    if let Some(arity) = raw_label_arity {
                         // Loop-header PHI: one i64 block param per accumulator.
                         // The entry edge guards each accumulator is fixnum
                         // (deopt otherwise: a non-fixnum accumulator at loop
@@ -1933,35 +2134,21 @@ fn emit_instrs(
                         // supplies the raw value from the lattice. Both feed
                         // the same block params, so the body sees a uniform raw
                         // SSA value for each accumulator on every iteration.
-                        let arity = self_loop.arity as usize;
-                        for _ in 0..arity {
-                            builder.append_block_param(new_block, I64);
+                        if is_loop_header && loop_lattice_on {
+                            for _ in 0..arity {
+                                builder.append_block_param(new_block, I64);
+                            }
                         }
                         // Entry-edge guard chain: load each X[i], fixnum-guard
                         // (branch to deopt on miss), extract the raw i61 value.
                         let mut entry_vals = Vec::with_capacity(arity);
                         for i in 0..arity {
-                            let x_base = builder.ins().load(
-                                I64,
-                                MemFlags::trusted(),
+                            entry_vals.push(emit_guarded_x_fixnum_value(
+                                builder,
                                 frame_ptr,
-                                X_REGS_OFFSET,
-                            );
-                            let word = builder.ins().load(
-                                I64,
-                                MemFlags::trusted(),
-                                x_base,
-                                (i * 8) as i32,
-                            );
-                            let tag = builder.ins().band_imm(word, TAG_MASK as i64);
-                            let is_fix =
-                                builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
-                            let ok = builder.create_block();
-                            builder.ins().brif(is_fix, ok, &[], deopt_block, &[]);
-                            builder.seal_block(ok);
-                            builder.switch_to_block(ok);
-                            let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
-                            entry_vals.push(val);
+                                deopt_block,
+                                i,
+                            ));
                         }
                         let entry_args: Vec<BlockArg> =
                             entry_vals.into_iter().map(BlockArg::from).collect();
@@ -1972,8 +2159,9 @@ fn emit_instrs(
                 }
                 builder.switch_to_block(new_block);
                 // Defer sealing the self-tail loop header (the backedge adds a
-                // second predecessor later); `seal_all_blocks` seals it at the end.
-                if !is_loop_header {
+                // second predecessor later) and fused tail-cycle labels;
+                // `seal_all_blocks` seals them at the end.
+                if !delay_seal {
                     builder.seal_block(new_block);
                 }
                 // #207 EXACT: charge the label's own dispatch cost into ITS block
@@ -1989,11 +2177,11 @@ fn emit_instrs(
                 // Populate the lattice from the PHI params (the raw SSA values
                 // for x[0..arity] at the loop header). Subsequent fixnum-arith
                 // ops read these directly, eliding load + guard + extract.
-                if is_loop_header && loop_lattice_on {
+                if let Some(arity) = raw_label_arity {
                     lattice.active = true;
                     LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let params = builder.block_params(new_block);
-                    for (i, &param) in params.iter().enumerate() {
+                    for (i, &param) in params.iter().take(arity).enumerate() {
                         lattice.vals.insert(i, param);
                     }
                 }
@@ -3531,7 +3719,7 @@ fn emit_instrs(
                     let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
                     // Budget-spent unwind: spill at the call ip (re-execute it).
                     let spent_blk = builder.create_block();
-                    let spent_ip = (rec.base_ip + idx) as i64;
+                    let spent_ip = rec_source_ip(rec, idx, source_ips) as i64;
                     let spent_len = y_depth.get(idx).copied().unwrap_or(0) as i64;
                     unwind_blocks.push((spent_blk, spent_ip, spent_len));
                     let do_call = builder.create_block();
@@ -3545,7 +3733,7 @@ fn emit_instrs(
                     // Callee unwound (status != OK): spill OUR frame, continuing
                     // past the call when the eventual return threads back through.
                     let prop_blk = builder.create_block();
-                    let prop_ip = (rec.base_ip + idx + 1) as i64;
+                    let prop_ip = rec_source_ip_after(rec, idx, source_ips) as i64;
                     let prop_len =
                         y_depth.get(idx + 1).copied().unwrap_or(spent_len as usize) as i64;
                     unwind_blocks.push((prop_blk, prop_ip, prop_len));
@@ -3594,6 +3782,7 @@ fn emit_instrs(
                                 zero,
                                 deopt_block,
                                 callee_slice,
+                                None,
                                 Some(cont_block),
                                 callee_id,
                                 next_inst_id,
@@ -3680,7 +3869,28 @@ fn emit_instrs(
                         *arity == member_arity,
                         "a member tail call's arity must match the member's arity"
                     );
-                    if lattice.active {
+                    let fused_tail = rec.fused_tail_labels.contains(&label.0);
+                    let mut fused_jump_values = Vec::new();
+                    if fused_tail {
+                        let arity = member_arity as usize;
+                        fused_jump_values.reserve(arity);
+                        for i in 0..arity {
+                            if let Some(&v) = lattice.vals.get(&i) {
+                                emit_store_int(
+                                    builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, v, i,
+                                );
+                                fused_jump_values.push(v);
+                            } else {
+                                fused_jump_values.push(emit_guarded_x_fixnum_value(
+                                    builder,
+                                    frame_ptr,
+                                    deopt_block,
+                                    i,
+                                ));
+                            }
+                        }
+                        lattice.vals.clear();
+                    } else if lattice.active {
                         flush_lattice(
                             builder,
                             jit_module,
@@ -3699,12 +3909,23 @@ fn emit_instrs(
                     // call); resume at the callonly ip so the interp re-executes
                     // the tail call.
                     let spent_blk = builder.create_block();
-                    let spent_ip = (rec.base_ip + idx) as i64;
+                    let spent_ip = rec_source_ip(rec, idx, source_ips) as i64;
                     unwind_blocks.push((spent_blk, spent_ip, 0));
                     let do_call = builder.create_block();
                     builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
                     builder.seal_block(do_call);
                     builder.switch_to_block(do_call);
+                    if fused_tail {
+                        let target = *state
+                            .label_blocks
+                            .get(&(inst_id, label.0))
+                            .expect("fused tail target label must be in this body");
+                        let target_args: Vec<BlockArg> =
+                            fused_jump_values.into_iter().map(BlockArg::from).collect();
+                        builder.ins().jump(target, &target_args);
+                        block_terminated = true;
+                        continue;
+                    }
                     let fref = jit_module.declare_func_in_func(member_fid, builder.func);
                     if rec.tail_return_calls {
                         // Hidden tail-cycle bodies use Cranelift's `tail`
@@ -5402,6 +5623,27 @@ fn flush_lattice_x(
     emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, v, x);
 }
 
+fn emit_guarded_x_fixnum_value(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    x: usize,
+) -> cranelift_codegen::ir::Value {
+    let x_base = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+    let word = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), x_base, (x * 8) as i32);
+    let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+    let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+    let ok = builder.create_block();
+    builder.ins().brif(is_fix, ok, &[], deopt_block, &[]);
+    builder.seal_block(ok);
+    builder.switch_to_block(ok);
+    builder.ins().sshr_imm(word, TAG_SHIFT as i64)
+}
+
 fn record_lattice_operand(
     lattice: &mut UnboxedLattice,
     operand: &FixnumOperand,
@@ -6096,6 +6338,18 @@ fn label_or_deopt(state: &State, label: Label, inst_id: u32, deopt: Block) -> Bl
             .get(&(inst_id, label.0))
             .unwrap_or(&deopt)
     }
+}
+
+fn rec_source_ip(rec: &RecursionCtx, idx: usize, source_ips: Option<&[usize]>) -> usize {
+    source_ips
+        .and_then(|ips| ips.get(idx).copied())
+        .unwrap_or(rec.base_ip + idx)
+}
+
+fn rec_source_ip_after(rec: &RecursionCtx, idx: usize, source_ips: Option<&[usize]>) -> usize {
+    source_ips
+        .and_then(|ips| ips.get(idx + 1).copied())
+        .unwrap_or_else(|| rec_source_ip(rec, idx, source_ips) + 1)
 }
 
 // ---------------------------------------------------------------------------

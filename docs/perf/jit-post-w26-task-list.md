@@ -90,11 +90,21 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Follow-up: the return-call pass cut wall time by about half, but the fresh
     profile still shows `jit_pong_2_tail_2` at 29.70% and `jit_ping_2_tail_0`
     at 27.27%.
+  - Partial result: a narrow fused two-member lowered-label tail-cycle path
+    compiles both member bodies into one generated function per public entry.
+    Member `CallOnly` keeps the existing budget-spent unwind check, then jumps
+    to the target member label with raw accumulator block parameters on the
+    non-spent edge. `jit_tailchain:run/1 100000000` improved
+    431.0 ms -> 398.5 ms, about 1.08x +/- 0.04, while `fib:fib/1 37` and
+    `rec_mutual:mf/1 36` were neutral.
   - Run notes:
     `docs/perf/runs/jit-tailcycle-lattice-cache-2026-07-07.md`,
-    `docs/perf/runs/jit-tailcycle-return-call-2026-07-07.md`.
+    `docs/perf/runs/jit-tailcycle-return-call-2026-07-07.md`,
+    `docs/perf/runs/jit-tailcycle-fused-loop-2026-07-07.md`.
   - Remaining next move: full raw accumulator propagation across SCC tail-call
-    members.
+    members for the broader tail-cycle shapes. Keep the broad cases on the
+    existing hidden-body `return_call` path until their label and block-shape
+    constraints are modeled explicitly.
   - Rejected shape: a narrow raw-arg path for hidden tail-cycle bodies was
     correct under the focused JIT tests after tightening heap-accumulator
     admission, but it was a catastrophic perf loss. `jit_tailchain:run/1`
@@ -102,7 +112,8 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     Do not resume that ABI shape without first inspecting the generated code
     and proving it does not fall back through the interpreter or a bad tail-call
     convention.
-  - Candidate shape: fused multi-member native loop.
+  - Candidate shape: broaden the fused raw-block-parameter loop once the
+    broader SCC label model is explicit.
 
 - [ ] `fib` / `mutual`: recursive native calls still return through boxed X0
   semantics.
