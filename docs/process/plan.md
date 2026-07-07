@@ -50,11 +50,12 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: verify the just-landed `dreamvm-jit-cranelift` exact small-int
-branch / select lowering at release-binary scope, then choose the next lane from
-fresh profile evidence. The focused rows moved strongly (`count_loop`,
-`jit_recursion`), but the PM decision needs the throughput rows before moving to
-another structural lever.
+Current lane: run the full DREAM-vs-OTP throughput oracle with the JIT header
+win and the cleaned release logging, then choose the next structural lever from
+fresh evidence. The focused rows and parent/current release A/B moved strongly;
+the next PM decision should come from the ratios that still dominate after this
+batch, likely `call_ext` or another profile-proven dispatch path unless the
+oracle points elsewhere.
 
 The v0.8 conflict check is clear for this lane: it aligns with the native typed
 JIT direction, does not freeze the public `Term` representation, does not touch
@@ -66,7 +67,8 @@ Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
 binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
 ETS table object counts for `info(size)`, the JIT recursion-mode segment
-lattice, and JIT exact small-integer branch / select lowering.
+lattice, JIT exact small-integer branch / select lowering, and the
+`cranelift_jit::backend` release-log suppression.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -104,14 +106,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**JIT exact small-int branch / select lowering (2026-07-07).** The Tier-2
-unboxed lattice now stays live across exact small-integer equality and small
-integer `select_val` headers. Focused Criterion moved `count_loop` JIT about
-2.06ms -> 0.82ms, `fib_n30` about 65.66ms -> 41.45ms, `fib_n32` about
-176.48ms -> 109.10ms, and mutual recursion about 116.16us -> 103.90us
-(`n1000`) / 294.36us -> 247.83us (`n4000`). Focused compile-and-run and
-equivalence JIT slices pass under `unsafe-jit`; `just gate` passed before
-commit.
+**Release-scope JIT header verification and log cleanup (2026-07-07).**
+Parent/current release A/B confirmed the exact small-int branch / select win at
+CLI scope: `fib(35)` median 925ms -> 580ms, `rec_mutual:mf(32)` 238ms ->
+154ms, and an amplified `gc_stress:run/2` count loop 46ms -> 32ms. Default
+logging now caps `cranelift_jit::backend` at `warn`, so `dream run` no longer
+emits full CLIF at INFO for each JIT compile. Focused logging tests pass; full
+`just gate` passed before commit.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

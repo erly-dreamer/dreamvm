@@ -202,9 +202,30 @@ fn build_filter(default_directive: &str) -> EnvFilter {
         return f;
     }
     let directive = otp_level_directive(default_directive).unwrap_or(default_directive);
+    let directive = default_filter_directive(directive);
     EnvFilter::try_from_default_env()
-        .or_else(|_| EnvFilter::try_new(directive))
+        .or_else(|_| EnvFilter::try_new(&directive))
         .unwrap_or_else(|_| EnvFilter::new("info"))
+}
+
+/// Add default target filters for noisy third-party internals.
+///
+/// The default VM level is an OTP level such as `notice`, which maps to tracing
+/// `info`. That is correct for DREAM and OTP logger events, but Cranelift's JIT
+/// backend logs the full CLIF body at INFO for every compiled function. That
+/// is diagnostic compiler chatter, not an operator notice, and it pollutes
+/// `dream run` stderr and cold-run timing. Keep the default quiet while leaving
+/// `DREAM_LOG` / `RUST_LOG` explicit overrides untouched.
+fn default_filter_directive(directive: &str) -> String {
+    let lower = directive.to_ascii_lowercase();
+    if lower == "off" || lower.contains("cranelift_jit::backend") {
+        return directive.to_owned();
+    }
+    let global = lower.split(',').next().unwrap_or("").trim();
+    if !matches!(global, "info" | "debug" | "trace") {
+        return directive.to_owned();
+    }
+    format!("{directive},cranelift_jit::backend=warn")
 }
 
 /// Map an OTP logger level name to the tracing level directive it means.
@@ -263,6 +284,21 @@ mod tests {
         // only assert it constructs without panicking; EnvFilter has no public
         // accessor for the parsed directives.
         let _ = build_filter("warn");
+    }
+
+    #[test]
+    fn default_filter_suppresses_cranelift_backend_info() {
+        assert_eq!(
+            default_filter_directive("info"),
+            "info,cranelift_jit::backend=warn"
+        );
+        assert_eq!(
+            default_filter_directive("info,cranelift_jit::backend=trace"),
+            "info,cranelift_jit::backend=trace"
+        );
+        assert_eq!(default_filter_directive("warn"), "warn");
+        assert_eq!(default_filter_directive("error"), "error");
+        assert_eq!(default_filter_directive("off"), "off");
     }
 
     /// The config default level is the OTP name "notice". EnvFilter parses a

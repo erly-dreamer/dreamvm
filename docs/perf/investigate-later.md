@@ -78,7 +78,14 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   loop headers. Focused local Criterion moved `count_loop` JIT about 2.06ms ->
   0.82ms, `fib_n30` JIT about 65.66ms -> 41.45ms, `fib_n32` about 176.48ms ->
   109.10ms, and mutual recursion about 116.16us -> 103.90us (`n1000`) /
-  294.36us -> 247.83us (`n4000`).
+  294.36us -> 247.83us (`n4000`). A release-binary parent/current A/B also
+  confirmed the win at CLI scope: `fib(35)` median 925ms -> 580ms,
+  `rec_mutual:mf(32)` 238ms -> 154ms, and an amplified `gc_stress:run/2`
+  count loop 46ms -> 32ms.
+- **W13**: Default logging now caps `cranelift_jit::backend` at `warn` unless
+  the operator explicitly sets `DREAM_LOG` / `RUST_LOG`. The release binary no
+  longer emits full CLIF at INFO for each JIT compile, keeping `dream run`
+  stderr quiet and removing that cold-run measurement noise.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -134,9 +141,6 @@ Other findings (low severity, not yet addressed):
   deterministic `gen-fixtures` churn despite `+deterministic` (likely an erlc
   line/debug-info corner; provenance tracks source hashes so it is noise, not
   correctness). Worth a dedicated investigation pass.
-- The release binary emits a `cranelift_jit::backend` INFO log (full CLIF per
-  compiled function) to stderr on every JIT compile (one-time per process;
-  silence it before a quiet-host A/B if the I/O noise matters).
 
 ## Scheduler: compute-parallel scaling regressed past +S4 -- RESOLVED 2026-07-02 (#31)
 

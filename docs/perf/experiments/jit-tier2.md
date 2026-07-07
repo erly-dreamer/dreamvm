@@ -424,6 +424,17 @@ signals, not a quiet-host status-table update. The JIT rows moved far beyond
 the observed noise and close the documented header barrier for the recursive
 compute fixtures.
 
+**Release-binary parent/current A/B (`perf-ab-interleaved.sh`, 7 rounds):**
+
+- `fib(35)`: median **925ms to 580ms**.
+- `rec_mutual:mf(32)`: median **238ms to 154ms**.
+- `gc_stress:run(1_000_000, 0)`: median **46ms to 32ms**.
+
+The first A/B also exposed the `cranelift_jit::backend` INFO CLIF dump on
+stderr. That measurement hygiene issue is now closed in `dreamvm-logging` by
+capping the Cranelift backend target at `warn` for default filters; explicit
+`DREAM_LOG` / `RUST_LOG` directives still recover it.
+
 ### Original plan (superseded by the LANDED note above)
 
 Post-S3a/S3b the JIT forms real regions (loop-free leaves via S3a, self-tail LOOPS

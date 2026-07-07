@@ -116,6 +116,11 @@ The original OTP severity is preserved as a `tracing` field
   `DREAM_LOG_FILE` alone; `init_with_target(format, default_directive, file)`
   takes a resolved `FileTarget` (the CLI builds it from `VmConfig`, so the
   `dream.toml [logging] file` rung is honoured, not just the env var).
+  Default filters cap `cranelift_jit::backend` at `warn` when the VM's default
+  level would otherwise admit INFO. Cranelift logs the full CLIF body at INFO
+  for every JIT-compiled function; that is compiler diagnostic chatter, not an
+  operator notice. Explicit `DREAM_LOG` / `RUST_LOG` settings remain untouched,
+  so `DREAM_LOG=info,cranelift_jit::backend=info` still recovers the stream.
   - **File target.** `DREAM_LOG_FILE=<path>` (env rung) or `[logging] file`
     (file rung) routes the fmt layer to a file (append-or-create, matching OTP
     `logger_std_h`'s default `[raw,append,delayed_write]` modes; no ANSI);
