@@ -1172,6 +1172,16 @@ Follow-up direct append dispatch measurement
 binaries, and the full throughput ratio moved 27.46x -> 24.67x. The post-fix
 profile no longer shows `BifTable::dispatch` in the hot list for this row.
 
+Follow-up call-profile gate measurement
+(`docs/perf/runs/callext-profile-gates-2026-07-07.md`): the existing local-call,
+apply-intercept, static-BIF, and direct append call-profile hooks now use the
+combined `trace::call_profile_enter` helper, so the default no-profile path
+probes call-count, call-time, and call-memory activity through one slot-scoped
+registry borrow. `call_count` remains process-trace independent; `call_time`
+and `call_memory` still require per-process `TRACE_CALLS`. Focused release A/B
+moved `callext_bif_loop:run/2` 941.7ms -> 820.8ms. The follow-up full
+throughput oracle matched OTP and moved `callext_bif` to 23.37x.
+
 ### Large `select_val` dense-int dispatch (landed)
 
 `op_select_val` keeps the original linear scan for small tables and for

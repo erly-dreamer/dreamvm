@@ -225,6 +225,23 @@ Focused release A/B for `callext_bif_loop:run/2 5000000 [0]` moved 965.3ms ->
 913.8ms. The full throughput oracle moved `callext_bif` from 27.46x to 24.67x.
 Details: `docs/perf/runs/callext-bif-direct-append-2026-07-07.md`.
 
+### Combined call-profile gate (2026-07-07)
+
+The interpreter's existing call-enter profile hooks need call-count,
+call-time, and call-memory checks at local calls, apply intercept entry,
+static BIF dispatch, and the direct append fast path. The default no-profile
+path used to probe the three session counters separately, paying three
+slot-scoped VM-registry lookups before all three returned false.
+
+`trace::call_profile_enter` now reads the three counters through one registry
+borrow and then delegates to the existing detailed helpers only for active
+classes. This preserves OTP semantics: `call_count` is independent of
+per-process `TRACE_CALLS`, while `call_time` and `call_memory` still require
+that flag. Focused release A/B for `callext_bif_loop:run/2 5000000 [0]` moved
+941.7ms -> 820.8ms; the follow-up full throughput oracle matched OTP and moved
+`callext_bif` to 23.37x. Details:
+`docs/perf/runs/callext-profile-gates-2026-07-07.md`.
+
 ## Test strategy
 
 - **Real `.beam` fixtures** from `dreamvm-test-fixtures`: one Erlang

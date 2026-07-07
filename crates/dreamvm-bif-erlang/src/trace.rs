@@ -3011,6 +3011,81 @@ pub fn any_call_count_active() -> bool {
     })
 }
 
+/// Active call-profile classes for the current VM.
+///
+/// The interpreter's call-enter path needs three independent probes:
+/// `call_count`, `call_time`, and `call_memory`. Reading them through one
+/// slot-scoped VM-registry borrow keeps the default no-profile path to one
+/// thread-local lookup and three relaxed loads.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct CallProfileActivity {
+    /// At least one trace session has call-count profiling active.
+    pub call_count: bool,
+    /// At least one trace session has call-time profiling active.
+    pub call_time: bool,
+    /// At least one trace session has call-memory profiling active.
+    pub call_memory: bool,
+}
+
+impl CallProfileActivity {
+    /// Return true when any call-profile class has an active session.
+    #[inline]
+    pub fn any(self) -> bool {
+        self.call_count || self.call_time || self.call_memory
+    }
+}
+
+/// Return which call-profile hooks have any active session in this VM.
+#[inline]
+pub fn call_profile_activity() -> CallProfileActivity {
+    crate::vm_registries::with_current_or_fallback(|vm| CallProfileActivity {
+        call_count: vm.sessions_with_call_count.load(Ordering::Relaxed) != 0,
+        call_time: vm.sessions_with_call_time.load(Ordering::Relaxed) != 0,
+        call_memory: vm.sessions_with_call_memory.load(Ordering::Relaxed) != 0,
+    })
+}
+
+/// Whether any call-profile hook has an active session in this VM.
+#[inline]
+pub fn any_call_profile_active() -> bool {
+    call_profile_activity().any()
+}
+
+/// Fire call-profile enter hooks for a dispatched call.
+///
+/// `call_count` is process-independent and must fire even when the caller does
+/// not have `TRACE_CALLS`. `call_time` and `call_memory` keep OTP's per-process
+/// `TRACE_CALLS` gate. The common no-profile path returns after one combined
+/// activity probe, avoiding three separate registry lookups at every call site.
+#[inline]
+pub fn call_profile_enter(
+    pid: &ErlPid,
+    process_trace_flags: u32,
+    now_words: u64,
+    module: &str,
+    function: &str,
+    arity: u32,
+) {
+    let active = call_profile_activity();
+    if !active.any() {
+        return;
+    }
+
+    if active.call_count {
+        maybe_increment_call_count(module, function, arity);
+    }
+
+    if process_trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0 {
+        return;
+    }
+    if active.call_time {
+        call_time_enter(pid, process_trace_flags, module, function, arity);
+    }
+    if active.call_memory {
+        maybe_increment_call_memory(pid, process_trace_flags, now_words, module, function, arity);
+    }
+}
+
 /// Unconditionally increment the per-MFA call_count counter for every session
 /// that has call_count tracking enabled for `(module, function, arity)`.
 ///
@@ -4890,6 +4965,40 @@ mod tests {
         assert!(
             matches!(val.view(), ReprView::Int(3)),
             "call_count must be 3 after three maybe_increment_call_counts, got {val:?}"
+        );
+    }
+
+    /// `call_profile_enter` keeps call_count independent of per-process
+    /// `TRACE_CALLS` while collapsing the no-active fast path for dispatch.
+    #[test]
+    fn call_profile_enter_counts_without_trace_flags() {
+        let _vm = VmGuard::new();
+        let mfa = mfa_tuple("cc_mod_profile_enter", "fun_profile_enter", 2);
+        apply_trace_pattern_body(&mfa, &atom("true"), &call_count_list(), SESSION_DEFAULT).unwrap();
+
+        let (_table, tracee, _tracer) = make_table_with_two_pids();
+        for _ in 0..2 {
+            call_profile_enter(
+                &tracee,
+                0,
+                0,
+                "cc_mod_profile_enter",
+                "fun_profile_enter",
+                2,
+            );
+        }
+
+        let info_target = Term::tuple(vec![
+            atom("cc_mod_profile_enter"),
+            atom("fun_profile_enter"),
+            Term::int(2),
+        ]);
+        let result =
+            trace_info_body(None, &info_target, &atom("call_count"), SESSION_DEFAULT).unwrap();
+        let val = tuple_value(&result);
+        assert!(
+            matches!(val.view(), ReprView::Int(2)),
+            "call_count must be 2 after two call_profile_enter calls, got {val:?}"
         );
     }
 

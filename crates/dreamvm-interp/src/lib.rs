@@ -12456,33 +12456,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// recursion spine pays nothing. OTP gets this free from its per-code
     /// breakpoint bit; DREAM gates on the VM-level counters.
     fn local_call_trace(&mut self, target_ip: usize) -> Option<Box<ReturnTraceMark>> {
-        if !(dreamvm_bif_erlang::trace::any_call_count_active()
-            || dreamvm_bif_erlang::trace::any_call_time_active()
-            || dreamvm_bif_erlang::trace::any_call_memory_active()
-            || self.process.trace_flags != 0)
+        if !(dreamvm_bif_erlang::trace::any_call_profile_active() || self.process.trace_flags != 0)
         {
             return None;
         }
 
-        use dreamvm_bif_erlang::trace::{
-            call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
-        };
         let mod_name = self.cur_module.name.atom().as_str().to_string();
         let fi = self.cur_module.function_at_ip(target_ip)?;
         let func_name = fi.name.atom().as_str().to_string();
         let callee_arity = fi.arity;
-        let proc_trace_flags = self.process.trace_flags;
-        maybe_increment_call_count(&mod_name, &func_name, callee_arity);
-        call_time_enter(
+        dreamvm_bif_erlang::trace::call_profile_enter(
             self.process.pid.inner(),
-            proc_trace_flags,
-            &mod_name,
-            &func_name,
-            callee_arity,
-        );
-        maybe_increment_call_memory(
-            self.process.pid.inner(),
-            proc_trace_flags,
+            self.process.trace_flags,
             self.process.alloc_words,
             &mod_name,
             &func_name,
@@ -14953,26 +14938,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// hook DREAM's call_count/call_time were short by exactly that one entry
     /// (e.g. `tprof_driver:go/1` reported 20 calls vs OTP's 21).
     ///
-    /// Both helpers are themselves fast-path gated (one relaxed atomic load
-    /// each) and return immediately when no trace session is active, so a
-    /// non-profiled `apply` pays only those two loads. Mirrors the
-    /// `maybe_increment_call_count` + `call_time_enter` pair at the static
-    /// `CallExt` user-module dispatch site.
+    /// The helper is itself fast-path gated and returns immediately when no
+    /// trace session is active, so a non-profiled `apply` pays only one
+    /// slot-scoped registry borrow. Mirrors the call-profile entry hook at
+    /// the static `CallExt` user-module dispatch site.
     ///
     /// OTP source: `erts/emulator/beam/beam_bp.c` (the breakpoint fires on
     /// callee entry); `erts/emulator/beam/erl_bif_trace.c` (the call_count /
     /// call_time / call_memory breakpoint share the same entry trap).
     fn count_apply_call_entry(&self, module_name: &str, func_name: &str, arity: u32) {
-        use dreamvm_bif_erlang::trace::{
-            call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
-        };
-        let pid = self.process.pid.inner();
-        let proc_trace_flags = self.process.trace_flags;
-        maybe_increment_call_count(module_name, func_name, arity);
-        call_time_enter(pid, proc_trace_flags, module_name, func_name, arity);
-        maybe_increment_call_memory(
-            pid,
-            proc_trace_flags,
+        dreamvm_bif_erlang::trace::call_profile_enter(
+            self.process.pid.inner(),
+            self.process.trace_flags,
             self.process.alloc_words,
             module_name,
             func_name,
@@ -17561,28 +17538,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .collect();
         // Chain B (f): call_count + call trace event (unconditional count
         // per OTP's code-pointer breakpoint model; emit gated on TRACE_CALLS).
-        {
-            use dreamvm_bif_erlang::trace::{
-                call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
-            };
-            let proc_trace_flags = self.process.trace_flags;
-            maybe_increment_call_count(module_name, func_name, dest_arity);
-            call_time_enter(
-                self.process.pid.inner(),
-                proc_trace_flags,
-                module_name,
-                func_name,
-                dest_arity,
-            );
-            maybe_increment_call_memory(
-                self.process.pid.inner(),
-                proc_trace_flags,
-                self.process.alloc_words,
-                module_name,
-                func_name,
-                dest_arity,
-            );
-        }
+        dreamvm_bif_erlang::trace::call_profile_enter(
+            self.process.pid.inner(),
+            self.process.trace_flags,
+            self.process.alloc_words,
+            module_name,
+            func_name,
+            dest_arity,
+        );
         if self.process.trace_flags != 0
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
@@ -17670,28 +17633,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.process.x_regs[0].clone(),
             self.process.x_regs[1].clone(),
         ];
-        {
-            use dreamvm_bif_erlang::trace::{
-                call_time_enter, maybe_increment_call_count, maybe_increment_call_memory,
-            };
-            let proc_trace_flags = self.process.trace_flags;
-            maybe_increment_call_count(module_name, func_name, dest_arity);
-            call_time_enter(
-                self.process.pid.inner(),
-                proc_trace_flags,
-                module_name,
-                func_name,
-                dest_arity,
-            );
-            maybe_increment_call_memory(
-                self.process.pid.inner(),
-                proc_trace_flags,
-                self.process.alloc_words,
-                module_name,
-                func_name,
-                dest_arity,
-            );
-        }
+        dreamvm_bif_erlang::trace::call_profile_enter(
+            self.process.pid.inner(),
+            self.process.trace_flags,
+            self.process.alloc_words,
+            module_name,
+            func_name,
+            dest_arity,
+        );
         if self.process.trace_flags != 0
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
         {
@@ -18068,29 +18017,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // call_time/call_memory gated on TRACE_CALLS
                             // (OTP beam_bp.c::do_session_breakpoint);
                             // emit_call_event gated on TRACE_CALLS.
-                            {
-                                use dreamvm_bif_erlang::trace::{
-                                    call_time_enter, maybe_increment_call_count,
-                                    maybe_increment_call_memory,
-                                };
-                                let proc_trace_flags = self.process.trace_flags;
-                                maybe_increment_call_count(module_name, func_name, dest_arity);
-                                call_time_enter(
-                                    self.process.pid.inner(),
-                                    proc_trace_flags,
-                                    module_name,
-                                    func_name,
-                                    dest_arity,
-                                );
-                                maybe_increment_call_memory(
-                                    self.process.pid.inner(),
-                                    proc_trace_flags,
-                                    self.process.alloc_words,
-                                    module_name,
-                                    func_name,
-                                    dest_arity,
-                                );
-                            }
+                            dreamvm_bif_erlang::trace::call_profile_enter(
+                                self.process.pid.inner(),
+                                self.process.trace_flags,
+                                self.process.alloc_words,
+                                module_name,
+                                func_name,
+                                dest_arity,
+                            );
                             // Match-spec decision for the
                             // call about to be made; arms
                             // `return_from` on the pushed
@@ -18416,29 +18350,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             // `call` event (OTP delivers it). call_count fires
                             // unconditionally (OTP beam_bp.c model);
                             // call_time/call_memory and emit gated on TRACE_CALLS.
-                            {
-                                use dreamvm_bif_erlang::trace::{
-                                    call_time_enter, maybe_increment_call_count,
-                                    maybe_increment_call_memory,
-                                };
-                                let proc_trace_flags = self.process.trace_flags;
-                                maybe_increment_call_count(module_name, func_name, dest_arity);
-                                call_time_enter(
-                                    self.process.pid.inner(),
-                                    proc_trace_flags,
-                                    module_name,
-                                    func_name,
-                                    dest_arity,
-                                );
-                                maybe_increment_call_memory(
-                                    self.process.pid.inner(),
-                                    proc_trace_flags,
-                                    self.process.alloc_words,
-                                    module_name,
-                                    func_name,
-                                    dest_arity,
-                                );
-                            }
+                            dreamvm_bif_erlang::trace::call_profile_enter(
+                                self.process.pid.inner(),
+                                self.process.trace_flags,
+                                self.process.alloc_words,
+                                module_name,
+                                func_name,
+                                dest_arity,
+                            );
                             let mut return_trace_mark = None;
                             if self.process.trace_flags != 0 {
                                 let call_args: Vec<Term> = (0..dest.arity as usize)
