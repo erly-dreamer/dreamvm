@@ -9915,10 +9915,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         //     handlers, which advance/branch it IN THE LOCAL instead of through
         //     `[self.process + off]`. At every BOUNDARY where control leaves the
         //     loop or enters code that reads the canonical field (the cold
-        //     dispatch fallthrough, the guard helpers, the exception/apply/yield
-        //     paths, every return out of `run`), the local is flushed to
-        //     `self.process.ip` first and reloaded after if that path may have
-        //     moved it.
+        //     dispatch fallthrough, exception/apply/yield paths, every return
+        //     out of `run`), the local is flushed to `self.process.ip` first and
+        //     reloaded after if that path may have moved it. Hot guards branch in
+        //     the local and flush only before their error paths.
         //   - `fcalls` is never touched by the TRIVIAL straight-line handlers
         //     (Label/Line/Move/Allocate/Deallocate/TestHeap), so across those --
         //     the hottest opcodes -- it stays a pure local, removing a guaranteed
@@ -10779,8 +10779,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // helper) and may charge BIF reductions into `self.process.fcalls`
         // (`charge_reductions`), so for those we flush BOTH locals into the
         // canonical fields, run the unchanged handler, and reload them via
-        // [`Self::with_canonical_state`]. The complex handlers are colder than the
-        // trivial ones, so the flush/reload they pay is off the hottest path.
+        // [`Self::with_canonical_state`]. The guard helpers now branch through the
+        // loop-local `ip` directly; they still borrow operands through the same
+        // term APIs as the canonical helpers. The complex handlers are colder
+        // than the trivial/guard path, so the flush/reload they pay is off the
+        // hottest path.
 
         // HOT opcode set. The dynamic profile of the v0.6 compute-bound bar
         // workloads (fib: Label/Line/Move/GcBif2/SelectVal/Return/Call/IsInteger/
@@ -10826,28 +10829,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.with_canonical_state(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module))
             }
 
-            Instruction::IsGe { fail, a, b } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_is_ge(fail, a, b, module))
+            // --- guard handlers: branch by updating loop-local `ip` ---
+            Instruction::IsEqExact { fail, a, b } => {
+                self.op_is_eq_exact_local(fail, a, b, module, ip)
             }
 
-            Instruction::IsLt { fail, a, b } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_is_lt(fail, a, b, module))
-            }
+            Instruction::IsGe { fail, a, b } => self.op_is_ge_local(fail, a, b, module, ip),
 
-            Instruction::IsInteger { fail, src } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_is_integer(fail, src, module))
-            }
+            Instruction::IsLt { fail, a, b } => self.op_is_lt_local(fail, a, b, module, ip),
 
-            Instruction::IsNil { fail, src } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_is_nil(fail, src, module))
-            }
+            Instruction::IsInteger { fail, src } => self.op_is_integer_local(fail, src, module, ip),
+
+            Instruction::IsNil { fail, src } => self.op_is_nil_local(fail, src, module, ip),
 
             Instruction::IsNonemptyList { fail, src } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_is_nonempty_list(fail, src, module))
+                self.op_is_nonempty_list_local(fail, src, module, ip)
             }
 
             Instruction::IsNeExact { fail, a, b } => {
-                self.with_canonical_state(ip, fcalls, |s| s.op_is_ne_exact(fail, a, b, module))
+                self.op_is_ne_exact_local(fail, a, b, module, ip)
             }
 
             Instruction::GcBif2 {
@@ -10898,6 +10898,238 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         *ip = self.process.ip;
         *fcalls = self.process.fcalls;
         r
+    }
+
+    #[inline(always)]
+    fn branch_guard_local(
+        &mut self,
+        module: &DreamModule,
+        fail: &Label,
+        passed: bool,
+        ip: &mut usize,
+    ) -> Result<(), InterpError> {
+        if passed {
+            *ip += 1;
+        } else if *fail == Label::NO_FAIL {
+            self.process.ip = *ip;
+            return Err(InterpError::GuardFailedNoBranch);
+        } else {
+            *ip = match resolve_label(module, *fail) {
+                Ok(target) => target,
+                Err(err) => {
+                    self.process.ip = *ip;
+                    return Err(err);
+                }
+            };
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn op_is_eq_exact_local(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let passed = match (
+            peek_int_operand(a, self.process),
+            peek_int_operand(b, self.process),
+        ) {
+            (Some(left), Some(right)) => left == right,
+            _ => {
+                let left = match peek_operand(a, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                let right = match peek_operand(b, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                left == right
+            }
+        };
+        self.branch_guard_local(module, fail, passed, ip)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    #[inline(always)]
+    fn op_is_ne_exact_local(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let passed = match (
+            peek_int_operand(a, self.process),
+            peek_int_operand(b, self.process),
+        ) {
+            (Some(left), Some(right)) => left != right,
+            _ => {
+                let left = match peek_operand(a, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                let right = match peek_operand(b, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                left != right
+            }
+        };
+        self.branch_guard_local(module, fail, passed, ip)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    #[inline(always)]
+    fn op_is_ge_local(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let passed = match (
+            peek_int_operand(a, self.process),
+            peek_int_operand(b, self.process),
+        ) {
+            (Some(left), Some(right)) => left >= right,
+            _ => {
+                let left = match peek_operand(a, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                let right = match peek_operand(b, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                left.cmp_arith(right) != std::cmp::Ordering::Less
+            }
+        };
+        self.branch_guard_local(module, fail, passed, ip)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    #[inline(always)]
+    fn op_is_lt_local(
+        &mut self,
+        fail: &Label,
+        a: &Operand,
+        b: &Operand,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let passed = match (
+            peek_int_operand(a, self.process),
+            peek_int_operand(b, self.process),
+        ) {
+            (Some(left), Some(right)) => left < right,
+            _ => {
+                let left = match peek_operand(a, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                let right = match peek_operand(b, self.process) {
+                    Ok(term) => term,
+                    Err(err) => {
+                        self.process.ip = *ip;
+                        return Err(err);
+                    }
+                };
+                left.cmp_arith(right) == std::cmp::Ordering::Less
+            }
+        };
+        self.branch_guard_local(module, fail, passed, ip)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    #[inline(always)]
+    fn op_is_integer_local(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let passed = if peek_int_operand(src, self.process).is_some() {
+            true
+        } else {
+            match peek_operand(src, self.process) {
+                Ok(term) => term.is_integer(),
+                Err(err) => {
+                    self.process.ip = *ip;
+                    return Err(err);
+                }
+            }
+        };
+        self.branch_guard_local(module, fail, passed, ip)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    #[inline(always)]
+    fn op_is_nil_local(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let term = match peek_operand(src, self.process) {
+            Ok(term) => term,
+            Err(err) => {
+                self.process.ip = *ip;
+                return Err(err);
+            }
+        };
+        let passed = matches!(term.view(), ReprView::Nil);
+        self.branch_guard_local(module, fail, passed, ip)?;
+        Ok(DispatchStep::Continue)
+    }
+
+    #[inline(always)]
+    fn op_is_nonempty_list_local(
+        &mut self,
+        fail: &Label,
+        src: &Operand,
+        module: &DreamModule,
+        ip: &mut usize,
+    ) -> Result<DispatchStep, InterpError> {
+        let term = match peek_operand(src, self.process) {
+            Ok(term) => term,
+            Err(err) => {
+                self.process.ip = *ip;
+                return Err(err);
+            }
+        };
+        let passed = matches!(term.view(), ReprView::Cons(_, _));
+        self.branch_guard_local(module, fail, passed, ip)?;
+        Ok(DispatchStep::Continue)
     }
 
     /// `move` straight-line handler, residency-local variant: advance `*ip`
@@ -28525,6 +28757,47 @@ mod tests {
         process.ip = 0;
         let err = run(&mut process, &module, &bif_table, None).unwrap_err();
         assert!(matches!(err, InterpError::GuardFailedNoBranch));
+        assert_eq!(
+            process.ip, 0,
+            "guard failure without a branch target must preserve the guard ip"
+        );
+    }
+
+    #[test]
+    fn is_eq_exact_unwritten_high_x_matches_nil() {
+        let _atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+
+        let module = minimal_module(vec![
+            Instruction::IsEqExact {
+                fail: Label(1),
+                a: Operand::Register(Register::X(900)),
+                b: Operand::Literal(Term::nil()),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(1i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(0i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        assert!(
+            process.x_regs.len() < 901,
+            "the test needs X[900] to be within the logical file but unwritten"
+        );
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(
+            result,
+            Term::from(1i64),
+            "unwritten X[900] reads as nil in exact-equality guards"
+        );
     }
 
     // GcBif2: success path
