@@ -52,10 +52,14 @@ interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: refresh the profiles for the remaining compute-heavy native rows
 before choosing the next JIT lever. The static-BIF append lane is no longer the
-largest integrated row after the JIT static `erlang:++/2` `CallExt` lowering.
-The latest branch oracle (REPS=5, 2026-07-07) shows: `tailchain` 10.94x,
-`mutual` 10.89x, `fib` 9.29x, `ring` 7.30x, `callext` 6.63x, `gen_server`
-6.41x, `sieve` 5.98x, `callext_bif` 4.91x, and `factorial` 0.39x PASS.
+largest integrated row after the JIT static `erlang:++/2` `CallExt` lowering,
+and the next `tailchain` profile closed the old `shim_store_int` top symbol.
+The latest branch oracle before W26 (REPS=5, 2026-07-07) showed: `tailchain`
+10.94x, `mutual` 10.89x, `fib` 9.29x, `ring` 7.30x, `callext` 6.63x,
+`gen_server` 6.41x, `sieve` 5.98x, `callext_bif` 4.91x, and `factorial` 0.39x
+PASS. The W26 normal release oracle matched OTP on every covered workload; its
+small OTP compute timings were noisy, so the focused frame-pointer A/B is the
+performance evidence for that chunk.
 
 The post-fix `callext_bif` path has the generic intercept chain,
 `BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
@@ -73,12 +77,14 @@ also stays on loop-local `ip` and `fcalls`, removing the canonical bridge from
 that hot call. The JIT now treats the cached static append `CallExt` as a local
 BIF-shaped opcode inside self-tail loops, lowering it through a narrow native
 append shim and deopting on failure so the canonical `CallExt` exception path
-still owns errors. The next lane should profile the post-W25 compute rows before
-changing code; plausible suspects remain Tier-2 coverage holes, slab-observing
-shims, residual `Term` drop/clone, native recursion/tail-cycle call overhead, or
-dense select lowering if fresh evidence puts those paths on top. Avoid
-re-pulling the borrowed-key / cached-miss experiment unless a fresh profile
-explains its prior static-BIF regression.
+still owns errors. Raw integer stores now inline the hot fixnum-over-fixnum case
+and fall back to `shim_store_int` only for bignum promotion or heap-slot
+replacement. The next lane should profile the post-W26 compute rows before
+changing code; plausible suspects remain native tail-cycle accumulator
+propagation across SCC members, Tier-2 coverage holes, slab-observing shims,
+residual `Term` drop/clone, or dense select lowering if fresh evidence puts
+those paths on top. Avoid re-pulling the borrowed-key / cached-miss experiment
+unless a fresh profile explains its prior static-BIF regression.
 
 The residual scheduler candidate is now narrower: the post-fix `ring` profile
 has the direct value scans themselves on top (`pids_with_pending_introspect`,
@@ -88,10 +94,10 @@ mutation-site audit before implementation. A conservative counter prototype
 exists in a side worktree, but it is not landed and should not be counted until
 it has release A/B, docs, and gate evidence.
 
-The v0.8 conflict check for the current callext work remains clear: the landed
-changes stay inside interpreter/direct BIF dispatch, do not freeze the public
-`Term` representation, do not touch `#[bif]` macro codegen, and do not expand
-`ProcessBifCtx` or `BifReturn` surfaces.
+The v0.8 conflict check for the current JIT store work remains clear: the landed
+change uses the already-public `dreamvm_term::fixnum` constants, does not freeze
+new `Term` layout details, does not touch `#[bif]` macro codegen, and does not
+expand `ProcessBifCtx` or `BifReturn` surfaces.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -104,7 +110,7 @@ call-profile gate, the direct append single-walk cost path, the direct
 `CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
 dispatch, the hot continue return-channel split, the append local-state split,
 the JIT static append `CallExt` lowering, the JIT fixnum store drop skip, and
-the ring pending-scan scheduler drain fix.
+the JIT inline fixnum store, and the ring pending-scan scheduler drain fix.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -142,13 +148,14 @@ or ADR-decided.)
 
 ## Last completed
 
-**Move full PLT dialyzer check out of default preflight (2026-07-07).** The
-minutes-long `dream_built_plt_matches_otp_analysis` DT-4 check is now ignored in
-the default suite and exposed as `just plt-check` for nightly and
-release-candidate validation. The cheaper DT-3 prebuilt-PLT dialyzer
-differential remains in the normal test suite, so routine preflight still
-covers launcher, PLT read, debug_info -> Core, analysis output, and exit-code
-parity without paying the full DREAM-built PLT cost every run.
+**Inline JIT fixnum stores (2026-07-07).** The post-W25 `tailchain` profile put
+`shim_store_int` at 33.50% self time. Tier-2 raw integer stores now range-check
+the result, verify the old X slot is a fixnum, and write the tagged word inline;
+bignum promotion and heap-slot replacement still fall back to the existing
+drop-safe shim. Focused frame-pointer release A/B moved
+`jit_tailchain:run/1 100000000` 1.215s -> 982.6ms, a 1.24x speedup, with `fib`
+and `rec_mutual` positive and `ring` neutral. The normal release throughput
+oracle matched OTP on every covered workload.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

@@ -61,7 +61,7 @@ use cranelift_module::{FuncId, Linkage, Module};
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
 use dreamvm_interp::{CostModel, InterpError, StandardCost, call_function};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_term::fixnum::{SMALL_TAG, TAG_MASK, TAG_SHIFT};
+use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, SMALL_TAG, TAG_MASK, TAG_SHIFT};
 use dreamvm_term::{AtomIndex, Term};
 
 use crate::frame::{JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_UNWIND, JITFRAME_YIELD};
@@ -2098,10 +2098,10 @@ fn emit_instrs(
                 }
                 // Tier-2 fixnum fast path: `erlang:+`/`erlang:-`/`erlang:*` with
                 // an X-register destination become inline fixnum-guarded native
-                // `iadd`/`isub`/`imul` + a cheap drop-safe store shim, skipping
-                // the `shim_bif2` BIF dispatch. A guard miss deopts the whole
-                // region (a non-fixnum operand is a specialization miss, not a
-                // BEAM guard failure); `Mul` also deopts when the product
+                // `iadd`/`isub`/`imul` + an inline fixnum store fast path,
+                // skipping the `shim_bif2` BIF dispatch. A guard miss deopts the
+                // whole region (a non-fixnum operand is a specialization miss,
+                // not a BEAM guard failure); `Mul` also deopts when the product
                 // overflows i64 (the interp builds the bignum). Div/Rem stay on
                 // the generic path (they raise on a 0 divisor). When the unboxed
                 // lattice is active (self-tail loop body), the result is kept
@@ -3657,15 +3657,15 @@ fn emit_instrs(
                 // whole-body charge over-billed the un-taken arm each iteration.
                 //
                 // When the unboxed lattice is active, the backedge ALSO: (a) flushes
-                // each accumulator's raw lattice value to the X slab via
-                // `shim_store_int` (yield coherence: on a budget-yield the loop
-                // state must be live in the boxed X bank for the interpreter
-                // resume), and (b) passes the raw values as PHI back-edge args so
-                // the next iteration reads them directly (no load + guard +
-                // extract). An accumulator not in the lattice (flushed mid-body by
-                // a non-lattice op and not re-written) is loaded + guarded from the
-                // slab; a non-fixnum (e.g. bignum overflow since the last flush)
-                // deopts to the interpreter.
+                // each accumulator's raw lattice value to the X slab via the
+                // inline fixnum store fast path (yield coherence: on a
+                // budget-yield the loop state must be live in the boxed X bank
+                // for the interpreter resume), and (b) passes the raw values as
+                // PHI back-edge args so the next iteration reads them directly
+                // (no load + guard + extract). An accumulator not in the lattice
+                // (flushed mid-body by a non-lattice op and not re-written) is
+                // loaded + guarded from the slab; a non-fixnum (e.g. bignum
+                // overflow since the last flush) deopts to the interpreter.
                 let header = state.label_blocks[&(0, self_loop.label)];
                 let mut backedge_args: Vec<cranelift_codegen::ir::Value> = Vec::new();
                 if lattice.active {
@@ -3674,16 +3674,8 @@ fn emit_instrs(
                     for i in 0..arity {
                         if let Some(&v) = lattice.vals.get(&i) {
                             backedge_args.push(v);
-                            let dst_v = builder.ins().iconst(I64, i as i64);
-                            call_shim!(
-                                builder,
-                                jit_module,
-                                shim_ids.store_int,
-                                frame_ptr,
-                                ctx_ptr,
-                                v,
-                                dst_v,
-                                zero
+                            emit_store_int(
+                                builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, v, i,
                             );
                         } else {
                             let x_base = builder.ins().load(
@@ -4931,8 +4923,8 @@ fn emit_move(
 ///      lattice may have a STALE boxed occupant in the slab (the body wrote the
 ///      raw SSA value to the lattice, not the slab). Before the backedge (for
 ///      yield coherence) or before any shim that reads the slab, the lattice
-///      must be FLUSHED: `shim_store_int` writes the boxed value so the slab is
-///      coherent again.
+///      must be FLUSHED: `emit_store_int` writes the boxed value so the slab is
+///      coherent again, using the inline fixnum store before the shim fallback.
 ///   2. **PHI correctness**: the loop-header PHI has one i64 block param per
 ///      accumulator. The entry edge guards each accumulator is fixnum at loop
 ///      entry (deopt otherwise); the backedge edge supplies the raw value from
@@ -4946,9 +4938,9 @@ struct UnboxedLattice {
     /// value is a known fixnum available as a raw SSA value.
     vals: HashMap<usize, cranelift_codegen::ir::Value>,
     /// Whether the loop-header PHI is established. When true, the fixnum-arith
-    /// fast path records its raw result in `vals` and SKIPS `shim_store_int`
+    /// fast path records its raw result in `vals` and skips the X-slab store
     /// (the box is deferred to the backedge flush or a non-lattice read). When
-    /// false, the fast path calls `shim_store_int` (the pre-lattice behavior).
+    /// false, the fast path stores through `emit_store_int`.
     active: bool,
 }
 
@@ -5239,10 +5231,10 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
     }
 }
 
-/// Box every lattice value back into the X slab via `shim_store_int`, then clear
-/// the lattice. Called before the backedge (yield coherence: on a budget-yield
-/// the loop state must be live in X), and before any shim that reads the slab
-/// directly (a non-lattice op reading a register whose boxed occupant is stale).
+/// Box every lattice value back into the X slab, then clear the lattice. Called
+/// before the backedge (yield coherence: on a budget-yield the loop state must
+/// be live in X), and before any shim that reads the slab directly (a
+/// non-lattice op reading a register whose boxed occupant is stale).
 #[allow(clippy::too_many_arguments)]
 fn flush_lattice(
     builder: &mut FunctionBuilder<'_>,
@@ -5268,17 +5260,7 @@ fn store_lattice_values(
     lattice: &UnboxedLattice,
 ) {
     for (&i, &v) in lattice.vals.iter() {
-        let dst_v = builder.ins().iconst(I64, i as i64);
-        call_shim!(
-            builder,
-            jit_module,
-            ids.store_int,
-            frame_ptr,
-            ctx_ptr,
-            v,
-            dst_v,
-            zero
-        );
+        emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, v, i);
     }
 }
 
@@ -5296,17 +5278,86 @@ fn flush_lattice_x(
     let Some(&v) = lattice.vals.get(&x) else {
         return;
     };
-    let dst_v = builder.ins().iconst(I64, x as i64);
+    emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, v, x);
+}
+
+/// Store a raw integer result into an X slot.
+///
+/// The hot case is an in-range fixnum overwriting an existing fixnum. Both are
+/// immediates, so codegen can write the tagged word directly without calling a
+/// Rust shim or running a destructor. If the result needs bignum promotion or
+/// the old slot owns heap data, branch to `shim_store_int`, which performs the
+/// existing drop-safe store.
+#[allow(clippy::too_many_arguments)]
+fn emit_store_int(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    value: cranelift_codegen::ir::Value,
+    dst_x: usize,
+) {
+    let low_ok = builder
+        .ins()
+        .icmp_imm(IntCC::SignedGreaterThanOrEqual, value, FIXNUM_MIN);
+    let high_check = builder.create_block();
+    let slow = builder.create_block();
+    let old_check = builder.create_block();
+    let fast = builder.create_block();
+    let done = builder.create_block();
+
+    builder.ins().brif(low_ok, high_check, &[], slow, &[]);
+
+    builder.seal_block(high_check);
+    builder.switch_to_block(high_check);
+    let high_ok = builder
+        .ins()
+        .icmp_imm(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX);
+    builder.ins().brif(high_ok, old_check, &[], slow, &[]);
+
+    builder.seal_block(old_check);
+    builder.switch_to_block(old_check);
+    let x_base = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+    let slot_offset = (dst_x * 8) as i32;
+    let old_word = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), x_base, slot_offset);
+    let old_tag = builder.ins().band_imm(old_word, TAG_MASK as i64);
+    let old_is_fixnum = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, old_tag, SMALL_TAG as i64);
+    builder.ins().brif(old_is_fixnum, fast, &[], slow, &[]);
+
+    builder.seal_block(fast);
+    builder.switch_to_block(fast);
+    let shifted = builder.ins().ishl_imm(value, TAG_SHIFT as i64);
+    let tagged = builder.ins().bor_imm(shifted, SMALL_TAG as i64);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), tagged, x_base, slot_offset);
+    builder.ins().jump(done, &[]);
+
+    builder.seal_block(slow);
+    builder.switch_to_block(slow);
+    let dst_v = builder.ins().iconst(I64, dst_x as i64);
     call_shim!(
         builder,
         jit_module,
         ids.store_int,
         frame_ptr,
         ctx_ptr,
-        v,
+        value,
         dst_v,
         zero
     );
+    builder.ins().jump(done, &[]);
+
+    builder.seal_block(done);
+    builder.switch_to_block(done);
 }
 
 // ---------------------------------------------------------------------------
@@ -5436,13 +5487,15 @@ fn fixnum_operand_value(
 /// carries raw i64 accumulators across the S3b backedge, so when the lattice is
 /// ACTIVE an operand may have grown beyond i61 and `Add`/`Sub` must detect
 /// signed i64 overflow and deopt (the interpreter then builds the bignum). `Mul`
-/// can overflow `i64` even for two i61 values, so it always deopts on overflow. When the lattice is INACTIVE, the drop-safe
-/// `shim_store_int` boxes the result (fixnum or bignum, via `Term::int`) into
-/// `X[dst]`, matching `IntFastOp::eval`. When the lattice is ACTIVE, the raw
-/// result is recorded in the lattice and the box is DEFERRED to the backedge
-/// flush (or a non-lattice read), so a chained fixnum-arith op reads it with no
-/// load/guard/extract. On return the builder is positioned on the fall-through
-/// (all-fixnum, non-overflowing) block, not terminated.
+/// can overflow `i64` even for two i61 values, so it always deopts on overflow.
+/// When the lattice is INACTIVE, `emit_store_int` writes an in-range fixnum
+/// directly over an old fixnum slot and falls back to `shim_store_int` for
+/// bignum promotion or heap-slot replacement, matching `IntFastOp::eval`. When
+/// the lattice is ACTIVE, the raw result is recorded in the lattice and the box
+/// is DEFERRED to the backedge flush (or a non-lattice read), so a chained
+/// fixnum-arith op reads it with no load/guard/extract. On return the builder is
+/// positioned on the fall-through (all-fixnum, non-overflowing) block, not
+/// terminated.
 fn emit_fixnum_arith(
     builder: &mut FunctionBuilder<'_>,
     jit_module: &mut JITModule,
@@ -5550,17 +5603,7 @@ fn emit_fixnum_arith(
         // eliding the load + guard + extract + store roundtrip.
         lattice.vals.insert(dst_x, r);
     } else {
-        let dst_v = builder.ins().iconst(I64, dst_x as i64);
-        call_shim!(
-            builder,
-            jit_module,
-            ids.store_int,
-            frame_ptr,
-            ctx_ptr,
-            r,
-            dst_v,
-            zero
-        );
+        emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, r, dst_x);
     }
 }
 

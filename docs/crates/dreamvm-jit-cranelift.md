@@ -219,12 +219,13 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   bodies: raw fixnum results are carried across straight-line segments and
   flushed before native calls / unwind edges. The real `fib/1` fixture
   activates that path, and the follow-on exact/select header lowering moves the
-  focused `jit_recursion` JIT rows by about 10-38% locally. The store-int shim
-  now has a profile-backed immediate overwrite fast path: when a raw integer
-  flush stores an in-range fixnum over an existing fixnum X slot, it writes the
-  tagged word directly and avoids the generic `Term::drop` path. Heap occupants
-  and bignum promotions still use the drop-safe store path. Evidence:
-  `docs/perf/runs/jit-store-int-fastpath-2026-07-07.md`.
+  focused `jit_recursion` JIT rows by about 10-38% locally. Raw integer stores
+  have two profile-backed fast paths: the `shim_store_int` slow path skips the
+  generic `Term::drop` when a fixnum overwrites a fixnum, and codegen now inlines
+  that same no-ownership case so hot arithmetic stores do not cross the Rust shim
+  boundary at all. Heap occupants and bignum promotions still use the drop-safe
+  shim path. Evidence: `docs/perf/runs/jit-store-int-fastpath-2026-07-07.md` and
+  `docs/perf/runs/jit-inline-fixnum-store-2026-07-07.md`.
 - **S3b (loops + recursion) -- the coverage gap.** Increment 1 LANDED: SELF-TAIL
   recursion compiles as a native loop with a reduction-yield backedge (the head's
   entry-label block is the loop header; the loop body charges reductions PER BLOCK

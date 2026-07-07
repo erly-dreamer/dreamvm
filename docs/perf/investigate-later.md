@@ -194,6 +194,15 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   iterations; adjacent `fib`, `jit_callext`, and `sieve` smokes were neutral.
   The branch throughput oracle matched OTP and reported `callext_bif` 4.91x.
   Details: `docs/perf/runs/jit-static-append-callext-2026-07-07.md`.
+- **W26**: Tier-2 raw integer stores now inline the hot fixnum-over-fixnum case
+  instead of always calling `shim_store_int`. Codegen range-checks the raw result
+  and checks the old X slot's tag; if both are fixnums it writes the tagged word
+  directly, otherwise it falls back to `shim_store_int` for bignum promotion or
+  heap-slot replacement. Focused frame-pointer release A/B moved
+  `jit_tailchain:run/1 100000000` 1.215s -> 982.6ms, a 1.24x speedup; `fib` and
+  `rec_mutual` smokes were positive and `ring` was neutral. The normal release
+  throughput oracle matched OTP on every covered workload. Details:
+  `docs/perf/runs/jit-inline-fixnum-store-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -204,13 +213,16 @@ re-measure for the `status.md` compute-microbench table is owed.
 Open next-wave candidates (the found-but-not-fixed, routed here):
 - **JIT**: the direct compute-cliff header work now covers `is_lt` / `is_ge`,
   `is_eq_exact`, small integer `select_val`, and the static append `CallExt`
-  shape inside self-tail loops; the store-int shim now skips drops for
-  fixnum-over-fixnum writes. After W25 the highest integrated residuals are
-  again compute-heavy native rows (`tailchain`, `mutual`, `fib`) rather than the
-  static-BIF append row. Next JIT work should come from fresh release-binary
-  profile evidence. Plausible follow-ons are a native large dense `select_val`
-  path if a JIT workload shows that shim hot, or additional Tier-2 opcodes if a
-  profile shows slab-observing shims dominating a hot compiled region.
+  shape inside self-tail loops; raw integer stores now inline the
+  fixnum-over-fixnum case and keep `shim_store_int` only as the slow path. After
+  W26 the highest integrated residuals remain compute-heavy native rows
+  (`tailchain`, `mutual`, `fib`) rather than the static-BIF append row, but the
+  old store shim is no longer the top tailchain symbol. Next JIT work should
+  come from fresh release-binary profile evidence. Plausible follow-ons are
+  native tail-cycle accumulator propagation across SCC members, a native large
+  dense `select_val` path if a JIT workload shows that shim hot, or additional
+  Tier-2 opcodes if a profile shows slab-observing shims dominating a hot
+  compiled region.
 - **call_ext**: the worst static-BIF case (`erlang:++/2`, the
   `callext_bif` row) is now routed around the generic intercept chain and, for
   that one static BIF, around `BifTable::dispatch`; its default-off call-profile
