@@ -157,13 +157,15 @@ What lands:
   GcBif2/Bif2 and IsLt/IsGe arms manage their own flush (only before the
   generic shim path, not the fast path).
 
-- **Eligibility (`lattice_eligible`).** A conservative forward abstract
-  interpretation verifies every accumulator write is via fixnum arith or a
-  lattice-propagating Move. A non-fixnum write to an accumulator (e.g. a
-  `Move atom(done) -> x0` in the base case, or a `GetTl` producing a cons)
-  makes the loop ineligible; it falls back to the pre-lattice per-op behavior.
-  This prevents regressions: a loop with a non-fixnum accumulator is NOT
-  deopted at the entry guard (the lattice is simply not activated).
+- **Eligibility (`lattice_eligible`).** A conservative path-sensitive abstract
+  interpretation walks the reachable paths to the self-tail backedge. Every
+  accumulator must be known fixnum at the backedge, via fixnum arith or a
+  lattice-propagating Move. A non-fixnum accumulator write on a terminal exit
+  path is allowed because it cannot feed the loop-header PHI; a non-fixnum
+  accumulator write that can still reach the backedge keeps the loop ineligible.
+  This prevents regressions: a loop with a non-fixnum accumulator reaching the
+  recursive case is NOT deopted at the entry guard (the lattice is simply not
+  activated).
 
 **Soundness (deopt paths, each re-runs the whole region in the interpreter,
 matching the existing Tier-2 guard discipline):**
@@ -190,10 +192,11 @@ matching the existing Tier-2 guard discipline):**
   otherwise leave a stale boxed occupant).
 
 **Correctness (`unsafe-jit`, 5 tests in `tests/compile_and_run.rs` on the
-`lattice_loop` fixture + 1 constructed-IR test in `tests/equivalence.rs`):**
+`lattice_loop` fixture, 2 constructed-IR tests in `tests/equivalence.rs`, plus
+2 private scanner unit tests):**
 the 3 original tests used the `gc_stress` fixture, whose loop-header `is_eq_exact`
 triggers the catch-all flush every iteration (the lattice is INERT for gc_stress
--- the PHI values are immediately re-boxed, so the raw-across-backedge path was
+because the PHI values are immediately re-boxed, so the raw-across-backedge path was
 never exercised). They are replaced by tests on `lattice_loop` (a fixture whose
 `is_ge` loop header is in the catch-all EXCLUSION set, so the lattice stays
 active): `lattice_activates_for_lattice_loop_run` (activation counter proof),
@@ -207,8 +210,11 @@ test can ONLY pass if the lattice carried the raw value across the backedge),
 yields, bignum-range Acc flush, deopt on resume), and
 `lattice_active_self_tail_loop_flushes_before_native_tail_exit` (constructed IR:
 an `is_lt` header + lattice-propagating Move before a non-self-tail native tail
-call -- pins the flush-before-S3e-CallOnly fix). The full 130-test JIT suite
-passes.
+call, pinning the flush-before-S3e-CallOnly fix). The base-case exit-write
+follow-on adds `lattice_allows_nonfixnum_accumulator_write_on_base_case_exit`
+(constructed IR, activation counter proof) plus direct `lattice_eligible`
+unit tests for both sides: exit-only non-fixnum writes are allowed, and
+backedge-reaching non-fixnum accumulator writes are rejected.
 
 **Measured (`lattice_loop` bench = `lattice_loop:run/2` N=100k, `unsafe-jit`,
 powersave governor, two runs):**
@@ -230,11 +236,26 @@ powersave governor, two runs):**
 
 - The `Bif2` comparison FORM (`X = A < B` writing a bool, distinct from the
   guard/test instructions increment 2 handled).
-- Broadening the eligibility scan to skip the base-case exit path (a base case
-  that writes a non-fixnum to an accumulator currently makes the loop
-  ineligible, even though the recursive case is lattice-shaped).
 - The intra-iteration lattice for LEAF functions (non-loop fixnum-arith chains
   that would benefit from deferred boxing within a straight-line body).
+
+## Increment 5 (2026-07-07): path-sensitive lattice eligibility, LANDED
+
+`lattice_eligible` now answers the actual safety question: whether every path
+that reaches the self-tail backedge carries fixnum-known accumulators. The
+measure-first diagnostic was a constructed self-tail loop whose base case writes
+the atom `done` to `x0` and returns, while its recursive case updates `x0` and
+`x1` via fixnum arithmetic before the self `CallOnly`. Before the change that
+test compiled but stayed lattice-inert (`lattice_activations` 0 -> 0). After the
+path-sensitive walk it activates and still matches the interpreter.
+
+The scanner remains conservative. A path that writes a non-fixnum accumulator
+and can then reach the self-tail backedge keeps the lattice inactive, pinned by
+a private `lattice_eligible` unit test. Exit paths (`Return`, non-self tail
+calls, and deopt-only labels) may write non-fixnum accumulator values because
+those writes cannot feed the loop-header PHI. No fixture update was required:
+`lattice_loop` is already active and does not contain this exit-write shape, so
+the new coverage uses constructed IR.
 
 ### Original plan (superseded by the LANDED note above)
 

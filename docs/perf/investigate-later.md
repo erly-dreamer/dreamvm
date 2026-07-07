@@ -47,9 +47,7 @@ structural JIT-shim-per-op + dispatch-cliff remain); a truly-quiet (load < 1)
 re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
-- **JIT**: broaden `lattice_eligible` to skip base-case exit paths (a base case
-  writing a non-fixnum to an accumulator currently makes the whole loop
-  ineligible); the intra-iteration lattice for LEAF functions (straight-line
+- **JIT**: the intra-iteration lattice for LEAF functions (straight-line
   fixnum-arith chains, no backedge); the `Bif2` comparison form (`X = A < B`).
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
   before the cached bif_ref (gate on module atom / perfect hash); process-BIF

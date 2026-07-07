@@ -49,7 +49,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
+use dreamvm_jit_cranelift::{JitCache, JitCompiler, lattice_activations, run_or_interpret};
 use dreamvm_term::Term;
 
 // ---------------------------------------------------------------------------
@@ -4009,6 +4009,73 @@ fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
         &bif,
     );
     assert_eq!(r, Term::int(10), "f(5,0) loops to Acc=5 then finish(5)=10");
+}
+
+/// A SELF-tail accumulator loop whose base-case exit writes a non-fixnum into
+/// an accumulator before returning: `f(N, Acc) -> done` when `N < 1`, otherwise
+/// `f(N - 1, Acc + 1)`. The exit write cannot reach the self-tail backedge, so
+/// the recursive case is still lattice-shaped and should establish the PHI.
+#[test]
+fn lattice_allows_nonfixnum_accumulator_write_on_base_case_exit() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let done = atoms.intern("done").expect("done");
+    let (module, fns) = build_multi_module(&atoms, "tc_lattice_exit", &[("f", 2)], |_entry| {
+        vec![vec![
+            // if N (X0) >= 1, jump to the loop body. is_lt(X0, 1):
+            // N < 1 -> fall through to exit; N >= 1 -> fail -> loop body.
+            Instruction::IsLt {
+                fail: Label(100),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+            },
+            // Base-case exit: write a non-fixnum to an accumulator and return.
+            // This path cannot reach the self-tail backedge.
+            Instruction::Move {
+                src: Operand::Literal(Term::atom_indexed(done.clone())),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            // Recursive case: N = N-1, Acc = Acc+1, self-tail-call f.
+            Instruction::Label { n: 100 },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: minus(&bif),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: plus(&bif),
+                a: Operand::Register(Register::X(1)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(1),
+            },
+            Instruction::CallOnly {
+                label: Label(2),
+                arity: 2,
+            },
+        ]]
+    });
+
+    let before = lattice_activations();
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(5), Term::int(0)],
+        &bif,
+    );
+    let after = lattice_activations();
+    assert_eq!(r, Term::atom_indexed(done), "f(5,0) must exit with done");
+    assert!(
+        after > before,
+        "base-case exit write must not keep the recursive backedge lattice-inert \
+         (activations {before} -> {after})"
+    );
 }
 
 /// Terminating MUTUAL tail recursion `p(N,Acc) -> q(N-1,Acc+1)` /

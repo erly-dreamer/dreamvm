@@ -206,6 +206,13 @@ on every microbench. `unsafe-jit` is DEFAULT-ON (ADR 0024). PGO adds ~11-22%
   type-guarded code paths / eliminate the shim calls S3d proved are the wall.
   `dreamvm-types` gets its first live consumer. Seed:
   `docs/perf/experiments/jit-tier2.md`.
+  **Cross-op accumulator lattice status (2026-07-07):** the lattice now admits
+  self-tail loops when non-fixnum accumulator writes are confined to terminal
+  exit paths. `lattice_eligible` is path-sensitive over the function slice and
+  still rejects any path where a non-fixnum accumulator value can reach the
+  self-tail backedge. Coverage lives in `tests/equivalence.rs` (constructed IR
+  activation proof) and private compiler unit tests for the allowed and rejected
+  scanner cases.
 - **S3b (loops + recursion) -- the coverage gap.** Increment 1 LANDED: SELF-TAIL
   recursion compiles as a native loop with a reduction-yield backedge (the head's
   entry-label block is the loop header; the loop body charges reductions PER BLOCK

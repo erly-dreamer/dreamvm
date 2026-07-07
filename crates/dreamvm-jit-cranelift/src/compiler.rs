@@ -45,7 +45,7 @@
 // of Cranelift's builder API split.
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use cranelift_codegen::Context;
@@ -4742,114 +4742,229 @@ struct UnboxedLattice {
 
 /// Determine whether a self-tail loop body is eligible for the unboxed lattice.
 ///
-/// The check is a conservative forward abstract interpretation: it tracks which
-/// X-registers are "known fixnum" (in the lattice), starting with the
-/// accumulators `x[0..arity]`. A register enters the lattice when written by a
-/// fixnum-arith op (`+`/`-`/`*` with classifiable operands, X-reg dst) or a
-/// `Move` from another lattice register / fixnum literal. Any other write to an
-/// ACCUMULATOR (`x[i]` where `i < arity`) makes the loop ineligible: that
-/// accumulator cannot be represented as a raw i64 at the backedge, so the PHI
-/// would be unsound. Non-accumulator writes simply invalidate that register
-/// from the lattice (handled at runtime, not here).
+/// The check is a conservative path-sensitive abstract interpretation: it
+/// tracks which X-registers are "known fixnum" (in the lattice), starting with
+/// the accumulators `x[0..arity]`. A register enters the lattice when written
+/// by a fixnum-arith op (`+`/`-`/`*` with classifiable operands, X-reg dst) or a
+/// `Move` from another lattice register / fixnum literal. Any other write
+/// removes that X-register from the lattice.
 ///
-/// The scan is conservative: it does not distinguish the loop-body path from
-/// the base-case exit path, so a base case that writes a non-fixnum to an
-/// accumulator (e.g. `foo(0) -> done`) makes the loop ineligible even though
-/// the recursive case is perfectly lattice-shaped. This is a missed
-/// optimization, never a correctness risk; the loop falls back to the existing
-/// per-op box/unbox behavior.
+/// The load-bearing check is at the self-tail backedge: every accumulator must
+/// be known fixnum on every path that reaches the backedge. Exit paths
+/// (`Return`, non-self tail calls, deopt-only labels) may write non-fixnum
+/// accumulator values because those values cannot feed the loop-header PHI.
 fn lattice_eligible(instrs: &[Instruction], self_loop: SelfLoop, bif_table: &BifTable) -> bool {
-    let arity = self_loop.arity as usize;
+    lattice_eligible_for(instrs, self_loop.label, self_loop.arity, bif_table)
+}
 
-    // Must contain a self-tail backedge (a CallOnly to the head's own label
-    // with matching arity). Without it, there is no loop to carry values
-    // across.
-    let has_backedge = instrs.iter().any(|i| {
-        matches!(i, Instruction::CallOnly { label, arity: a }
-            if label.0 == self_loop.label && *a == self_loop.arity)
-    });
-    if !has_backedge {
-        return false;
-    }
-
-    // Forward abstract interpretation: track which X-regs are known fixnum.
-    let mut known: HashSet<usize> = (0..arity).collect();
-    for instr in instrs {
-        match instr {
-            Instruction::GcBif2 { bif, a, b, dst, .. }
-            | Instruction::Bif2 { bif, a, b, dst, .. } => {
-                if let Register::X(i) = dst {
-                    let i = *i as usize;
-                    let fast = bif_table
-                        .int_fast_op(*bif)
-                        .map(|op| matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul))
-                        .unwrap_or(false)
-                        && classify_fixnum_operand(a).is_some()
-                        && classify_fixnum_operand(b).is_some();
-                    if fast {
-                        known.insert(i);
-                    } else {
-                        known.remove(&i);
-                        if i < arity {
-                            return false;
-                        }
-                    }
-                }
-            }
-            Instruction::Move {
-                src,
-                dst: Register::X(i),
-            } => {
-                let i = *i as usize;
-                match src {
-                    Operand::Register(Register::X(j)) => {
-                        if known.contains(&(*j as usize)) {
-                            known.insert(i);
-                        } else {
-                            known.remove(&i);
-                            if i < arity {
-                                return false;
-                            }
-                        }
-                    }
-                    Operand::Literal(t) => {
-                        if t.as_int().is_some() {
-                            known.insert(i);
-                        } else {
-                            known.remove(&i);
-                            if i < arity {
-                                return false;
-                            }
-                        }
-                    }
-                    Operand::Register(Register::Y(_)) => {
-                        known.remove(&i);
-                        if i < arity {
-                            return false;
-                        }
-                    }
-                }
-            }
-            // GcBif1 / Bif1 write an X dst via a generic shim (not fixnum-arith).
-            Instruction::GcBif1 { dst, .. } | Instruction::Bif1 { dst, .. } => {
-                if let Register::X(i) = dst {
-                    let i = *i as usize;
-                    known.remove(&i);
-                    if i < arity {
-                        return false;
-                    }
-                }
-            }
-            // Instructions that do not write X registers: safe (no lattice
-            // effect). This covers Label, Line, TestHeap, the guard/test cohort
-            // (IsEqExact, IsLt, IsGe, IsInteger, ...), Allocate, Deallocate,
-            // InitYregs, Return, FuncInfo, CallOnly (the backedge itself), and
-            // any instruction the JIT does not lower (rejected by the pre-scan).
-            _ => {}
+fn lattice_eligible_for(
+    instrs: &[Instruction],
+    loop_label: u32,
+    loop_arity: u32,
+    bif_table: &BifTable,
+) -> bool {
+    let arity = loop_arity as usize;
+    let mut labels = HashMap::new();
+    for (idx, instr) in instrs.iter().enumerate() {
+        if let Instruction::Label { n } = instr {
+            labels.insert(*n, idx);
         }
     }
-    // Every accumulator must still be in the lattice at the backedge.
-    (0..arity).all(|i| known.contains(&i))
+
+    let mut work = VecDeque::new();
+    work.push_back((0usize, (0..arity).collect::<HashSet<usize>>()));
+    let mut seen: HashSet<(usize, Vec<usize>)> = HashSet::new();
+    let mut reached_backedge = false;
+
+    while let Some((idx, mut known)) = work.pop_front() {
+        if idx >= instrs.len() {
+            continue;
+        }
+        let mut key_known: Vec<usize> = known.iter().copied().collect();
+        key_known.sort_unstable();
+        if !seen.insert((idx, key_known)) {
+            continue;
+        }
+
+        let instr = &instrs[idx];
+        let known_before = known.clone();
+        lattice_transfer(instr, &mut known, bif_table);
+        let branch_known = lattice_branch_known(instr, &known_before, &known);
+
+        if matches!(instr, Instruction::CallOnly { label, arity: a }
+            if label.0 == loop_label && *a == loop_arity)
+        {
+            reached_backedge = true;
+            if !(0..arity).all(|i| known.contains(&i)) {
+                return false;
+            }
+            continue;
+        }
+
+        match instr {
+            Instruction::Return
+            | Instruction::FuncInfo { .. }
+            | Instruction::CallOnly { .. }
+            | Instruction::CallExtOnly { .. }
+            | Instruction::CallFunLast { .. }
+            | Instruction::CallFun2Last { .. }
+            | Instruction::ApplyLast { .. } => {}
+            Instruction::Jump { label } => {
+                push_lattice_label(&labels, &mut work, label.0, &known);
+            }
+            Instruction::SelectVal { .. } | Instruction::SelectTupleArity { .. } => {
+                for label in branch_target_labels(instr) {
+                    push_lattice_label(&labels, &mut work, label, branch_known);
+                }
+            }
+            _ => {
+                for label in branch_target_labels(instr) {
+                    push_lattice_label(&labels, &mut work, label, branch_known);
+                }
+                work.push_back((idx + 1, known));
+            }
+        }
+    }
+
+    reached_backedge
+}
+
+fn push_lattice_label(
+    labels: &HashMap<u32, usize>,
+    work: &mut VecDeque<(usize, HashSet<usize>)>,
+    label: u32,
+    known: &HashSet<usize>,
+) {
+    if label == 0 {
+        return;
+    }
+    if let Some(&target) = labels.get(&label) {
+        work.push_back((target, known.clone()));
+    }
+}
+
+fn lattice_branch_known<'a>(
+    instr: &Instruction,
+    before: &'a HashSet<usize>,
+    after: &'a HashSet<usize>,
+) -> &'a HashSet<usize> {
+    match instr {
+        Instruction::GcBif2 { .. }
+        | Instruction::Bif2 { .. }
+        | Instruction::GcBif1 { .. }
+        | Instruction::Bif1 { .. }
+        | Instruction::GcBif3 { .. }
+        | Instruction::Bif3 { .. }
+        | Instruction::GetMapElements { .. }
+        | Instruction::GetRecordElements { .. }
+        | Instruction::GetRecordField { .. } => before,
+        _ => after,
+    }
+}
+
+fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: &BifTable) {
+    let invalidate = |reg: Register, known: &mut HashSet<usize>| {
+        if let Register::X(i) = reg {
+            known.remove(&(i as usize));
+        }
+    };
+
+    match instr {
+        Instruction::GcBif2 { bif, a, b, dst, .. } | Instruction::Bif2 { bif, a, b, dst, .. } => {
+            if let Register::X(i) = dst {
+                let i = *i as usize;
+                let fast = bif_table
+                    .int_fast_op(*bif)
+                    .map(|op| matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul))
+                    .unwrap_or(false)
+                    && classify_fixnum_operand(a).is_some()
+                    && classify_fixnum_operand(b).is_some();
+                if fast {
+                    known.insert(i);
+                } else {
+                    known.remove(&i);
+                }
+            }
+        }
+        Instruction::Move {
+            src,
+            dst: Register::X(i),
+        } => {
+            let i = *i as usize;
+            match src {
+                Operand::Register(Register::X(j)) if known.contains(&(*j as usize)) => {
+                    known.insert(i);
+                }
+                Operand::Literal(t) if t.as_int().is_some() => {
+                    known.insert(i);
+                }
+                _ => {
+                    known.remove(&i);
+                }
+            }
+        }
+        Instruction::GcBif1 { dst, .. }
+        | Instruction::Bif1 { dst, .. }
+        | Instruction::GcBif3 { dst, .. }
+        | Instruction::Bif3 { dst, .. }
+        | Instruction::Bif0 { dst, .. }
+        | Instruction::GetTupleElement { dst, .. }
+        | Instruction::GetHd { dst, .. }
+        | Instruction::GetTl { dst, .. }
+        | Instruction::PutList { dst, .. }
+        | Instruction::PutTuple { dst, .. }
+        | Instruction::PutMapAssoc { dst, .. }
+        | Instruction::PutMapExact { dst, .. }
+        | Instruction::GetRecordField { dst, .. }
+        | Instruction::PutRecord { dst, .. }
+        | Instruction::LoopRec { dst, .. }
+        | Instruction::RecvMarkerReserve { dst } => invalidate(*dst, known),
+        Instruction::GetList { hd, tl, .. } => {
+            invalidate(*hd, known);
+            invalidate(*tl, known);
+        }
+        Instruction::GetMapElements { pairs, .. } => {
+            for (_, dst) in pairs {
+                invalidate(*dst, known);
+            }
+        }
+        Instruction::GetRecordElements { elements, .. } => {
+            for (_, dst) in elements {
+                invalidate(*dst, known);
+            }
+        }
+        Instruction::Swap {
+            a: Register::X(a),
+            b: Register::X(b),
+        } => {
+            let a = *a as usize;
+            let b = *b as usize;
+            let a_known = known.contains(&a);
+            let b_known = known.contains(&b);
+            match (a_known, b_known) {
+                (true, true) => {}
+                (true, false) => {
+                    known.remove(&a);
+                    known.insert(b);
+                }
+                (false, true) => {
+                    known.insert(a);
+                    known.remove(&b);
+                }
+                (false, false) => {}
+            }
+        }
+        Instruction::Call { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::CallFun { .. }
+        | Instruction::CallFun2 { .. }
+        | Instruction::Apply { .. }
+        | Instruction::NifStartBifIntercept { .. }
+        | Instruction::Send => {
+            known.remove(&0);
+        }
+        _ => {}
+    }
 }
 
 /// Box every lattice value back into the X slab via `shim_store_int`, then clear
@@ -6786,6 +6901,99 @@ mod s3d_spike {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_bif(bif_table: &BifTable, name: &str) -> dreamvm_term::BifRef {
+        bif_table
+            .lookup("erlang", name, 2)
+            .unwrap_or_else(|| panic!("erlang:{name}/2 must be registered"))
+    }
+
+    fn atom_lit(name: &str) -> Term {
+        let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
+        Term::atom_indexed(AtomIndex::pack(atom, 1, 0))
+    }
+
+    #[test]
+    fn lattice_eligible_allows_nonfixnum_base_case_exit_write() {
+        let bif_table = BifTable::new();
+        let instrs = vec![
+            Instruction::Label { n: 2 },
+            Instruction::IsLt {
+                fail: Label(100),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+            },
+            Instruction::Move {
+                src: Operand::Literal(atom_lit("done")),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 100 },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: test_bif(&bif_table, "-"),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: test_bif(&bif_table, "+"),
+                a: Operand::Register(Register::X(1)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(1),
+            },
+            Instruction::CallOnly {
+                label: Label(2),
+                arity: 2,
+            },
+        ];
+
+        assert!(
+            lattice_eligible_for(&instrs, 2, 2, &bif_table),
+            "an exit-only non-fixnum accumulator write must not poison the \
+             recursive backedge"
+        );
+    }
+
+    #[test]
+    fn lattice_eligible_rejects_nonfixnum_accumulator_write_reaching_backedge() {
+        let bif_table = BifTable::new();
+        let instrs = vec![
+            Instruction::Label { n: 2 },
+            Instruction::IsLt {
+                fail: Label(100),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 100 },
+            Instruction::Move {
+                src: Operand::Literal(atom_lit("done")),
+                dst: Register::X(1),
+            },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: test_bif(&bif_table, "-"),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Literal(Term::int(1)),
+                dst: Register::X(0),
+            },
+            Instruction::CallOnly {
+                label: Label(2),
+                arity: 2,
+            },
+        ];
+
+        assert!(
+            !lattice_eligible_for(&instrs, 2, 2, &bif_table),
+            "a non-fixnum accumulator value that can reach the self-tail \
+             backedge must keep the lattice inactive"
+        );
+    }
 
     /// Two `AtomIndex` values wrapping the same canonical atom but carrying
     /// different packed bits (different table index and generation) must
