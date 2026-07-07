@@ -902,7 +902,9 @@ For the v0.1 opcode set (cross-reference `docs/crates/dreamvm-ir.md`):
 - `IsGe { fail, a, b }` -- greater-or-equal guard.
 - `IsInteger { fail, src }` -- type-test guard.
 - `IsAtom { fail, src }` -- atom type-test guard.
-- `SelectVal { src, fail, cases }` -- linear case dispatch.
+- `SelectVal { src, fail, cases }` - case dispatch. Small or non-indexed
+  tables scan linearly; large dense small-integer tables use the precomputed
+  `DreamModule` direct index.
 - `Call { arity, label }` -- push return frame, jump.
 - `CallOnly { arity, label }` -- tail call: reuse frame, jump.
 - `CallExt { arity, dest }` -- non-tail external BIF call. BIF dispatch is
@@ -1136,6 +1138,28 @@ here), still ~5x. The unconditional per-call `target_module` / `target_function`
 `AtomIndex` clones in `op_call_ext` / `op_call_ext_only` were also deferred to
 the not-dispatched (autoload / undef) path -- the dispatched fast path now pays
 no clone.
+
+### Large `select_val` dense-int dispatch (landed)
+
+`op_select_val` keeps the original linear scan for small tables and for
+non-indexed case shapes. `DreamModule` now precomputes a compact direct index
+only when a `select_val` table has at least 16 cases, every case value is a
+small integer, and the integer span is bounded. The direct index stores the
+first label for each value, so malformed bytecode with duplicate case values
+keeps the same first-match behavior as the linear scan.
+
+Generic `HashMap<Term, Label>` indexing was measured and rejected: hashing a
+full `Term` was slower than scanning 64 small integers. The landed shape uses a
+per-module slot vector from instruction offset to compact dense-int index, so
+the large-table path pays array indexing rather than hashing.
+
+**Measured** (`cargo bench -p dreamvm-interp --features unsafe-arena --bench
+dispatch select_val_64_cases -- --sample-size 20`, 1000 selections per
+iteration, 64 cases): hit-last improved from ~479 us to ~300 us, miss improved
+from ~509 us to ~339 us. Small-table dispatch rows stayed noise-bound on
+repeat (`factorial20` ~32.7 us, `factorial5` ~47.3 us, `list_walk` no
+significant change; `fib28` was within about 1% of the pre-change baseline on
+the repeat run).
 
 ### Intra-module throughput -- cons-spine clone elimination (landed)
 

@@ -2836,6 +2836,17 @@ pub struct DreamModule {
     /// per-module FunT keying without threading the MD5 through every entry.
     /// See [`DreamModule::resolve_lambda`].
     lambda_index: std::sync::OnceLock<std::collections::HashMap<(u32, u32), (AtomIndex, u32)>>,
+    /// Per-instruction slots for large `select_val` indexes.
+    ///
+    /// Small `select_val` tables stay linear because the branch and indexed
+    /// lookup overhead can dominate a handful of comparisons. For larger dense
+    /// small-integer tables, this maps instruction offset to an entry in
+    /// `select_val_indices`. Empty means the module has no indexed select.
+    select_val_index_slots: Vec<u32>,
+    /// Compact storage for large `select_val` indexes. Each index stores the
+    /// first label for a value, preserving the linear scan's first-match
+    /// behavior if malformed bytecode repeats a case value.
+    select_val_indices: Vec<SelectValIndex>,
     /// Lazily-built export-gated `(name, arity) -> entry_ip` resolution map.
     ///
     /// The cross-module dispatch family (`call_ext`, `call_ext_only`,
@@ -2900,7 +2911,83 @@ pub struct RecordFieldDef {
     pub default: Option<Term>,
 }
 
+#[derive(Debug, Clone)]
+enum SelectValIndex {
+    DenseInt {
+        min: i64,
+        labels: Vec<Option<Label>>,
+    },
+}
+
+const SELECT_VAL_INDEX_NONE: u32 = u32::MAX;
+
+impl SelectValIndex {
+    #[inline]
+    fn lookup(&self, value: &Term) -> Option<Label> {
+        match self {
+            SelectValIndex::DenseInt { min, labels } => {
+                let n = value.as_int()?;
+                let offset = n.checked_sub(*min)? as usize;
+                labels.get(offset).copied().flatten()
+            }
+        }
+    }
+}
+
+fn build_select_val_indices(instructions: &[Instruction]) -> (Vec<u32>, Vec<SelectValIndex>) {
+    let mut slots = Vec::new();
+    let mut indices = Vec::new();
+    for (ip, instr) in instructions.iter().enumerate() {
+        let Instruction::SelectVal { cases, .. } = instr else {
+            continue;
+        };
+        if cases.len() < DreamModule::SELECT_VAL_INDEX_MIN_CASES {
+            continue;
+        }
+
+        if let Some(index) = build_dense_int_select_val_index(cases) {
+            if slots.is_empty() {
+                slots = vec![SELECT_VAL_INDEX_NONE; instructions.len()];
+            }
+            slots[ip] = indices.len() as u32;
+            indices.push(index);
+        }
+    }
+    (slots, indices)
+}
+
+fn build_dense_int_select_val_index(cases: &[(Term, Label)]) -> Option<SelectValIndex> {
+    let mut min = i64::MAX;
+    let mut max = i64::MIN;
+    for (case, _) in cases {
+        let n = case.as_int()?;
+        min = min.min(n);
+        max = max.max(n);
+    }
+
+    let span = (i128::from(max) - i128::from(min) + 1) as usize;
+    let max_span = cases.len().saturating_mul(4).min(4096);
+    if span > max_span {
+        return None;
+    }
+
+    let mut labels = vec![None; span];
+    for (case, label) in cases {
+        let n = case.as_int().expect("checked above");
+        let offset = n.checked_sub(min)? as usize;
+        let slot = &mut labels[offset];
+        if slot.is_none() {
+            *slot = Some(*label);
+        }
+    }
+
+    Some(SelectValIndex::DenseInt { min, labels })
+}
+
 impl DreamModule {
+    /// Minimum case-table length where `select_val` considers an index.
+    pub const SELECT_VAL_INDEX_MIN_CASES: usize = 16;
+
     /// Build a [`DreamModule`] with default (empty) reflection metadata.
     ///
     /// Convenience constructor for hand-synthesised test modules that do
@@ -2921,10 +3008,13 @@ impl DreamModule {
         instructions: Vec<Instruction>,
         label_offsets: LabelOffsets,
     ) -> Self {
+        let (select_val_index_slots, select_val_indices) = build_select_val_indices(&instructions);
         DreamModule {
             name,
             functions,
             instructions,
+            select_val_index_slots,
+            select_val_indices,
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
@@ -2934,6 +3024,25 @@ impl DreamModule {
             jit_skip: std::sync::OnceLock::new(),
             records: Vec::new(),
         }
+    }
+
+    /// Lookup a large `select_val` case table through the lazy per-module index.
+    ///
+    /// Returns:
+    ///
+    /// - `Some(Some(label))` when `value` matched a case.
+    /// - `Some(None)` when the instruction has an index and `value` missed.
+    /// - `None` when `ip` has no index, so the caller should keep the linear
+    ///   fallback.
+    #[inline]
+    pub fn select_val_index_lookup(&self, ip: usize, value: &Term) -> Option<Option<Label>> {
+        let slot = *self.select_val_index_slots.get(ip)?;
+        if slot == SELECT_VAL_INDEX_NONE {
+            return None;
+        }
+        self.select_val_indices
+            .get(slot as usize)
+            .map(|index| index.lookup(value))
     }
 
     /// Has the leaf-JIT permanently marked the call site at instruction

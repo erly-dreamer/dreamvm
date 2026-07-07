@@ -19571,7 +19571,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         cases: &Vec<(Term, Label)>,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
-        let _ = module;
         // Read-only scrutinee: borrow it, never clone. `select_val` only
         // compares the value against each case literal and picks a branch
         // (no store), so cloning a boxed scrutinee (a tagged tuple / atom-keyed
@@ -19608,13 +19607,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 );
             }
         }
-        let target = cases
-            .iter()
-            .find(|(case_val, _)| case_val == v)
-            .map(|(_, label)| *label)
-            .unwrap_or(*fail);
+        let target = if cases.len() < DreamModule::SELECT_VAL_INDEX_MIN_CASES {
+            Self::select_val_linear_target(cases, v, *fail)
+        } else {
+            self.select_val_large_target(module, self.process.ip, v, *fail, cases)
+        };
         self.process.ip = resolve_label(&self.cur_module, target)?;
         Ok(DispatchStep::Continue)
+    }
+
+    #[inline(never)]
+    fn select_val_large_target(
+        &self,
+        module: &DreamModule,
+        ip: usize,
+        value: &Term,
+        fail: Label,
+        cases: &[(Term, Label)],
+    ) -> Label {
+        match module.select_val_index_lookup(ip, value) {
+            Some(Some(label)) => label,
+            Some(None) => fail,
+            None => Self::select_val_linear_target(cases, value, fail),
+        }
+    }
+
+    #[inline(always)]
+    fn select_val_linear_target(cases: &[(Term, Label)], value: &Term, fail: Label) -> Label {
+        cases
+            .iter()
+            .find(|(case_val, _)| case_val == value)
+            .map(|(_, label)| *label)
+            .unwrap_or(fail)
     }
 
     /// put_list {head, tail, dst} -- build [head | tail]
@@ -28543,6 +28567,46 @@ mod tests {
         process.ip = 0;
         let result = run(&mut process, &module, &bif_table, None).unwrap();
         assert_eq!(result, Term::from(20i64));
+    }
+
+    #[test]
+    fn select_val_large_index_preserves_first_duplicate_case() {
+        let _atom_table = make_atom_table();
+        let bif_table = BifTable::new();
+
+        let mut cases = Vec::new();
+        cases.push((Term::from(7i64), Label(1)));
+        for n in 0..DreamModule::SELECT_VAL_INDEX_MIN_CASES {
+            cases.push((Term::from(n as i64), Label(2)));
+        }
+
+        let module = minimal_module(vec![
+            Instruction::Move {
+                src: Operand::Literal(Term::from(7i64)),
+                dst: Register::X(0),
+            },
+            Instruction::SelectVal {
+                src: Operand::Register(Register::X(0)),
+                fail: Label(99),
+                cases,
+            },
+            Instruction::Label { n: 1 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(10i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Move {
+                src: Operand::Literal(Term::from(20i64)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ]);
+        let mut process = make_process();
+        process.ip = 0;
+        let result = run(&mut process, &module, &bif_table, None).unwrap();
+        assert_eq!(result, Term::from(10i64));
     }
 
     // SelectVal: no match falls through to fail label

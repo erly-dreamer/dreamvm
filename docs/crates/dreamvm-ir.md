@@ -154,6 +154,16 @@ directly.
     module (see `docs/crates/dreamvm-interp.md`, "Performance budget").
     First-wins on duplicate `(name, arity)`, matching the prior
     `Iterator::find` semantics.
+  - **`pub fn select_val_index_lookup(&self, ip: usize, value: &Term) ->
+    Option<Option<Label>>`**, looks up a large `select_val` through the
+    module's compact dense-small-integer index when one exists. The index is
+    built during `DreamModule` construction only for case tables with at
+    least 16 small-integer cases and a bounded integer span; small,
+    non-integer, or sparse tables keep the interpreter's linear scan. The
+    outer `Option` distinguishes "no index for this instruction" from "index
+    exists but value missed", so the interpreter preserves the old fallback
+    and fail-label semantics. Duplicate case values keep first-match
+    behavior because the index stores only the first label for each value.
   - **`pub fn jit_skip_get(&self, ip: usize) -> bool` / `pub fn
     jit_skip_mark(&self, ip: usize)`** -- the per-module JIT skip bitmap
     (a private `jit_skip: OnceLock<Arc<[AtomicBool]>>` field, one bit per
@@ -390,12 +400,13 @@ directly.
   `ProcessImpl<P>`, which has the process-lifetime context. The decision-
   deck #4 `RegisterFile` struct was never extracted as a separate type;
   the fields live inline on `ProcessImpl<P>`.
-- **`SelectVal` case table as `Box<[(Term, Label)]>`.** Currently uses
-  `Vec<(Term, Label)>` because the case count is variable. The
-  fixed-size constraint is bent here: `SelectVal` carries a heap
-  allocation. *Engineering reason:* picking between inline storage,
-  boxed slice, or a separately-stored case table requires representative
-  workloads to measure dispatch cost. v0.6-IN (simplicity / perf).
+- **`SelectVal` case table storage.** The IR still stores the source case
+  list as `Vec<(Term, Label)>` because the case count is variable. A
+  separate dense-small-integer dispatch index now exists for large bounded
+  tables, so the old "separately stored table" question is resolved for that
+  measured shape. Remaining storage questions are narrower: boxed slice or
+  inline-small storage for the source list, and a non-integer / sparse-table
+  strategy if a real workload proves linear scan is hot there.
 - **`deallocate` / `call_*_last` reduction cost.** OTP charges a single
   reduction for `i_call_last` (`DISPATCH_REL` decrements `FCALLS` once;
   `instrs.tab` `deallocate` adjusts only the stack pointer and never

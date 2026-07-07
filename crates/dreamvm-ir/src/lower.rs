@@ -276,11 +276,15 @@ pub fn lower(
     // process-independent) and to share into a process-heap record instance at
     // creation without a process GC ever freeing it (arc-A discipline).
     let records = lower_record_defs(&module.records, atom_table)?;
+    let (select_val_index_slots, select_val_indices) =
+        crate::build_select_val_indices(&instructions);
 
     Ok(DreamModule {
         name,
         functions,
         instructions,
+        select_val_index_slots,
+        select_val_indices,
         label_offsets,
         metadata,
         line_map,

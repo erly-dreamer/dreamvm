@@ -25,7 +25,10 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_interp::{LatencyPolicy, call_function_with_policy};
-use dreamvm_ir::{AtomLowerer, DreamModule, FunctionIr, Label, LabelOffsets, lower};
+use dreamvm_ir::{
+    AtomLowerer, DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
+    lower,
+};
 use dreamvm_loader::parse_beam;
 use dreamvm_term::{AtomIndex, Term};
 use erly_symbols::Atom;
@@ -219,6 +222,116 @@ fn bench_list_walk(c: &mut Criterion) {
 }
 
 // ---------------------------------------------------------------------------
+// Benchmark: select_val with a large case list
+// ---------------------------------------------------------------------------
+//
+// OTP uses specialized switch machinery for large `select_val` tables. DREAM's
+// interpreter currently linearly scans the `(Term, Label)` vector. This
+// synthetic module keeps the dispatch loop in one scheduler slot while running
+// 1000 identical 64-case selections, making the case-table lookup cost visible
+// above `call_function_with_policy` setup.
+
+const SELECT_VAL_CASES: usize = 64;
+const SELECT_VAL_REPETITIONS: usize = 1000;
+
+struct SelectValFixture {
+    module: DreamModule,
+    bif_table: BifTable,
+    entry_atom: AtomIndex,
+}
+
+impl SelectValFixture {
+    fn new(value: i64) -> Self {
+        let atom_table = AtomTable::default();
+        let module_name = atom_table.intern("select_val_big").expect("intern module");
+        let entry_atom = atom_table.intern("run").expect("intern function");
+        let entry_label = Label(1);
+
+        let mut instructions = Vec::with_capacity(2 + SELECT_VAL_REPETITIONS.saturating_mul(2) + 1);
+        let mut label_offsets = LabelOffsets::new();
+        label_offsets.insert(entry_label, 0);
+        instructions.push(Instruction::Label { n: entry_label.0 });
+        instructions.push(Instruction::Move {
+            src: Operand::Literal(Term::from(value)),
+            dst: Register::X(0),
+        });
+
+        for i in 0..SELECT_VAL_REPETITIONS {
+            let after = Label(2 + i as u32);
+            let cases = (0..SELECT_VAL_CASES)
+                .map(|case| (Term::from(case as i64), after))
+                .collect();
+            instructions.push(Instruction::SelectVal {
+                src: Operand::Register(Register::X(0)),
+                fail: after,
+                cases,
+            });
+            label_offsets.insert(after, instructions.len());
+            instructions.push(Instruction::Label { n: after.0 });
+        }
+
+        instructions.push(Instruction::Return);
+
+        let functions = vec![FunctionIr {
+            name: entry_atom.clone(),
+            arity: 0,
+            entry: entry_label,
+        }];
+        let module =
+            DreamModule::with_defaults(module_name, functions, instructions, label_offsets);
+
+        Self {
+            module,
+            bif_table: BifTable::new(),
+            entry_atom,
+        }
+    }
+}
+
+fn bench_select_val(c: &mut Criterion) {
+    let hit_last = SelectValFixture::new((SELECT_VAL_CASES - 1) as i64);
+    let miss = SelectValFixture::new(-1);
+
+    let mut group = c.benchmark_group("select_val_64_cases");
+
+    group.bench_function("hit_last_x1000/latency_policy", |b| {
+        b.iter_batched(
+            || hit_last.entry_atom.clone(),
+            |atom| {
+                let result = call_function_with_policy::<LatencyPolicy>(
+                    black_box(&hit_last.module),
+                    atom,
+                    black_box(&[]),
+                    &hit_last.bif_table,
+                )
+                .expect("select_val hit workload must not fail");
+                black_box(result);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.bench_function("miss_x1000/latency_policy", |b| {
+        b.iter_batched(
+            || miss.entry_atom.clone(),
+            |atom| {
+                let result = call_function_with_policy::<LatencyPolicy>(
+                    black_box(&miss.module),
+                    atom,
+                    black_box(&[]),
+                    &miss.bif_table,
+                )
+                .expect("select_val miss workload must not fail");
+                black_box(result);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+
+    group.finish();
+}
+
+// ---------------------------------------------------------------------------
 // Benchmark: cross-module call resolution -- O(n) scan vs O(1) cache
 // ---------------------------------------------------------------------------
 //
@@ -334,6 +447,7 @@ criterion_group!(
     bench_interp,
     bench_fib,
     bench_list_walk,
+    bench_select_val,
     bench_call_resolution
 );
 criterion_main!(benches);

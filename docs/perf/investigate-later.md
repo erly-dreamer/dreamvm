@@ -533,11 +533,17 @@ section targets (still open).
   but that touches the `erly-symbols` identity wrapper (ADR 0004 territory).
   Interning `Operand` literals to u32 is the other sub-lever.
 - **Per-instruction `CostModel::cost()` is a second full 592-variant match** on
-  the hot path (`lib.rs:9177`) -- fold the reduction charge into each dispatch
-  arm. **M** (careful A/B -- the C12-C16 lesson: perturbing the match layout
-  regresses LLVM codegen).
-- **`select_val` is a linear scan** (`lib.rs:17895`) where OTP binary-searches /
-  jump-tables large switches. **M** on switch-heavy protocol/state-machine code.
+  the hot path. Two non-invasive variants were measured and rejected:
+  a precomputed sidecar cost vector improved `fib28` but regressed
+  `list_walk` and call-resolution cache rows, while a hot/cold cost split
+  regressed `fib28`. Still open only if the reduction charge is folded into
+  dispatch arms without perturbing the hot match layout. **M-L**
+- **`select_val` large dense-small-integer tables are INDEXED in current
+  code.** The linear scan remains for small, sparse, and non-integer tables.
+  Generic `HashMap<Term, Label>` indexing was measured and rejected; `Term`
+  hashing was slower than scanning 64 small integers. Remaining opportunity:
+  a measured sparse/non-integer strategy, if protocol/state-machine code shows
+  it hot. **M**
 - **`Process` hot-record residuals** are now the true remaining target, not the
   original all-inline cold cluster. The rare-state waves moved suspend / io /
   monitor-link / rand / purge / introspect-reply state, then the two bridge
