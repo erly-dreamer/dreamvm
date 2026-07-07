@@ -809,6 +809,8 @@ Under flip-OFF `copy_into == clone`, so the discipline is byte-identical there.
 - **Lookup (`set`)**: O(1) amortised via `HashMap`; must match C BEAM within
   2x on a 100k-row table.
 - **Lookup (`ordered_set`)**: O(log n) via BTreeMap.
+- **`ets:info(T, size)`**: O(1) via the maintained per-table object counter
+  (`Table::object_count`), including `bag` and `duplicate_bag`.
 - **`ets:select` with match-spec**: O(n * cost-per-row); measure against C BEAM
   on a 10k-row filtered scan.
 - **Benchmarks**: criterion harness at B-chunk; baseline vs. C BEAM.

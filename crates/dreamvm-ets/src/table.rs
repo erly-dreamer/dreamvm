@@ -51,7 +51,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::BuildHasherDefault;
 use std::ops::Bound;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 
 use rustc_hash::FxHasher;
@@ -340,9 +340,8 @@ pub struct TableOptions {
     /// It reduces write contention on insert-heavy workloads at the cost of
     /// slower `ets:info(T, size)` reads.
     ///
-    /// DREAM has a single-scheduler model at v0.6: all counters are implicit
-    /// over the backing map (`HashMap::values().map(|v| v.len()).sum()`), so
-    /// this option has no structural effect.  Stored for honest read-back via
+    /// DREAM keeps a single exact table object counter. This option has no
+    /// structural effect yet, but it is stored for honest read-back via
     /// `ets:info/2`.
     ///
     /// v0.7-CONTINGENT: real sharded counters require the multi-scheduler
@@ -1112,6 +1111,13 @@ pub struct Table {
     /// `db_lock_take(tb, LCK_READ)` or `db_lock_take(tb, LCK_WRITE)`.
     pub(crate) storage: TableBackend,
 
+    /// Exact number of live objects in the table.
+    ///
+    /// Maintained by every cardinality-changing mutation so `ets:info(T, size)`
+    /// and registry snapshots do not scan object vectors on bag and
+    /// duplicate_bag tables.
+    pub(crate) object_count: AtomicU64,
+
     /// Logical `safe_fixtable/2` fixation state.
     ///
     /// DREAM's `select`/`match`/`foldl` traversals snapshot up front, so they
@@ -1257,6 +1263,7 @@ impl Table {
             access,
             heir,
             storage,
+            object_count: AtomicU64::new(0),
             fixation: Mutex::new(Fixation::default()),
         }
     }
@@ -1268,6 +1275,18 @@ impl Table {
     /// table-wide lock to set it.
     pub(crate) fn set_tid_ref(&self, r: Term) {
         *self.tid_ref.write().unwrap() = Some(r);
+    }
+
+    fn record_inserted(&self, count: u64) {
+        if count != 0 {
+            self.object_count.fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    fn record_deleted(&self, count: u64) {
+        if count != 0 {
+            self.object_count.fetch_sub(count, Ordering::Relaxed);
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1394,6 +1413,7 @@ impl Table {
                     }
                     TableType::OrderedSet => unreachable!("BTreeMap backend"),
                 });
+            self.record_inserted(delta as u64);
             Ok(delta)
         } else {
             // ordered_set semantics: unique key under ETS comparison.
@@ -1412,6 +1432,7 @@ impl Table {
                 map.insert(okey, vec![stored]);
                 if existed { 0 } else { 1 }
             });
+            self.record_inserted(delta as u64);
             Ok(delta)
         }
     }
@@ -1527,7 +1548,7 @@ impl Table {
     /// - `erl_db_hash.c::db_erase_hash` (lines 1000-1050).
     /// - `erl_db_tree.c::db_erase_tree` (lines 750-800).
     pub(crate) fn delete_key(&self, key: &Term) -> i64 {
-        if self.storage.is_hash() {
+        let removed = if self.storage.is_hash() {
             self.storage.with_keyed_hash_write(key, |map| {
                 map.remove(key).map(|v| v.len() as i64).unwrap_or(0)
             })
@@ -1537,7 +1558,9 @@ impl Table {
                     .map(|v| v.len() as i64)
                     .unwrap_or(0)
             })
-        }
+        };
+        self.record_deleted(removed as u64);
+        removed
     }
 
     // -----------------------------------------------------------------------
@@ -1552,26 +1575,37 @@ impl Table {
     /// OTP source: `erl_db_hash.c::db_erase_object_hash` (lines 1050-1100).
     pub(crate) fn delete_object(&self, obj: &Term) -> Result<(), EtsError> {
         let key = self.extract_key(obj)?.clone();
-        if self.storage.is_hash() {
+        let removed = if self.storage.is_hash() {
             self.storage.with_keyed_hash_write(&key, |map| {
                 if let Some(entries) = map.get_mut(&key) {
+                    let before = entries.len();
                     entries.retain(|e| e != obj);
+                    let removed = before - entries.len();
                     if entries.is_empty() {
                         map.remove(&key);
                     }
+                    removed
+                } else {
+                    0
                 }
-            });
+            })
         } else {
             self.storage.with_keyed_btree_write(&key, |map| {
                 let okey = OrderedKey(key.clone());
                 if let Some(entries) = map.get_mut(&okey) {
+                    let before = entries.len();
                     entries.retain(|e| e != obj);
+                    let removed = before - entries.len();
                     if entries.is_empty() {
                         map.remove(&okey);
                     }
+                    removed
+                } else {
+                    0
                 }
-            });
-        }
+            })
+        };
+        self.record_deleted(removed as u64);
         Ok(())
     }
 
@@ -1788,23 +1822,42 @@ impl Table {
     /// OTP source: `erl_db.c::ets_internal_delete_all_2` -> per-backend
     /// `db_delete_all_objects` (`erl_db_hash.c` / `erl_db_tree.c`).
     pub(crate) fn clear(&self) {
-        match &self.storage {
-            TableBackend::Hash(l) => l.write().unwrap().clear(),
+        let removed = match &self.storage {
+            TableBackend::Hash(l) => {
+                let mut map = l.write().unwrap();
+                let removed = map.values().map(|v| v.len() as u64).sum();
+                map.clear();
+                removed
+            }
             TableBackend::ShardedHash(s) => {
+                let mut removed = 0;
                 for shard in s.shards.iter() {
-                    shard.write().unwrap().clear();
+                    let mut map = shard.write().unwrap();
+                    removed += map.values().map(|v| v.len() as u64).sum::<u64>();
+                    map.clear();
                 }
+                removed
             }
             // ordered_set (BTree + ShardedBTree): clear every map under its own
             // write lock. No ordering need (the whole table empties atomically
             // w.r.t. each shard's lock).
-            TableBackend::BTree(l) => l.write().unwrap().clear(),
-            TableBackend::ShardedBTree(s) => {
-                for shard in s.shards.iter() {
-                    shard.write().unwrap().clear();
-                }
+            TableBackend::BTree(l) => {
+                let mut map = l.write().unwrap();
+                let removed = map.values().map(|v| v.len() as u64).sum();
+                map.clear();
+                removed
             }
-        }
+            TableBackend::ShardedBTree(s) => {
+                let mut removed = 0;
+                for shard in s.shards.iter() {
+                    let mut map = shard.write().unwrap();
+                    removed += map.values().map(|v| v.len() as u64).sum::<u64>();
+                    map.clear();
+                }
+                removed
+            }
+        };
+        self.record_deleted(removed);
     }
 
     // -----------------------------------------------------------------------
@@ -1901,8 +1954,8 @@ impl Table {
         let mut deleted: i64 = 0;
         // Bound-key fast path (see `MatchSpec::bound_key`): a key-pinned spec can
         // only delete from the one bucket, so drain just it instead of walking
-        // every key. Prune the key when its last object goes -- the
-        // empty-key-pruned invariant the O(1) item_count relies on.
+        // every key. Prune the key when its last object goes so iteration and
+        // lookup never observe empty buckets.
         if let Some(key) = ms.bound_key(self.options.keypos) {
             if self.storage.is_hash() {
                 self.storage.with_keyed_hash_write(&key, |map| {
@@ -1924,6 +1977,7 @@ impl Table {
                     }
                 });
             }
+            self.record_deleted(deleted as u64);
             return deleted;
         }
         // Full scan. For ShardedHash / ShardedBTree this walks every shard under
@@ -1944,6 +1998,7 @@ impl Table {
                 });
             });
         }
+        self.record_deleted(deleted as u64);
         deleted
     }
 
@@ -2225,68 +2280,11 @@ impl Table {
 
     /// Return the number of objects in the table.
     ///
-    /// `set` / `ordered_set` hold exactly one object per key, and every delete
-    /// path prunes a key once its object list empties (a key is present iff it
-    /// has >= 1 object), so the distinct-key count IS the object count -- read
-    /// O(1) off the backing map's cached `len()`. Only `bag` / `duplicate_bag`
-    /// (a key may hold several objects) need the O(keys) sum. `ets:info(size)`
-    /// is hot on large tables (Phoenix.Registry / mnesia), so the common case
-    /// must not be O(n) -- arc D in `docs/perf/investigate-later.md`.
+    /// Mutations maintain an exact count, so this is O(1) for every table type.
+    /// `ets:info(size)` is hot on large tables (Phoenix.Registry / mnesia), so
+    /// reads must not scan object vectors.
     pub(crate) fn item_count(&self) -> u64 {
-        // set / ordered_set: one object per key + empty-key-pruned, so the
-        // distinct-key count is the object count. For ShardedHash that is the
-        // sum of the per-shard `len()`s -- O(shard count = 16), independent of
-        // table size, so `ets:info(T,size)` stays cheap on large read-
-        // concurrency tables (arc D).
-        if !self.options.table_type.is_bag() {
-            return match &self.storage {
-                TableBackend::Hash(l) => l.read().unwrap().len() as u64,
-                TableBackend::ShardedHash(s) => s
-                    .shards
-                    .iter()
-                    .map(|sh| sh.read().unwrap().len() as u64)
-                    .sum(),
-                TableBackend::BTree(l) => l.read().unwrap().len() as u64,
-                // ordered_set + read_concurrency: sum of per-shard `len()`s,
-                // O(shard count = 16), independent of table size.
-                TableBackend::ShardedBTree(s) => s
-                    .shards
-                    .iter()
-                    .map(|sh| sh.read().unwrap().len() as u64)
-                    .sum(),
-            };
-        }
-        // bag / duplicate_bag: sum the per-key object vec lengths. (ShardedBTree
-        // is ordered_set-only, so its arm is unreachable here but kept for
-        // exhaustiveness.)
-        match &self.storage {
-            TableBackend::Hash(l) => l.read().unwrap().values().map(|v| v.len() as u64).sum(),
-            TableBackend::ShardedHash(s) => {
-                let mut total: u64 = 0;
-                for sh in s.shards.iter() {
-                    total += sh
-                        .read()
-                        .unwrap()
-                        .values()
-                        .map(|v| v.len() as u64)
-                        .sum::<u64>();
-                }
-                total
-            }
-            TableBackend::BTree(l) => l.read().unwrap().values().map(|v| v.len() as u64).sum(),
-            TableBackend::ShardedBTree(s) => {
-                let mut total: u64 = 0;
-                for sh in s.shards.iter() {
-                    total += sh
-                        .read()
-                        .unwrap()
-                        .values()
-                        .map(|v| v.len() as u64)
-                        .sum::<u64>();
-                }
-                total
-            }
-        }
+        self.object_count.load(Ordering::Relaxed)
     }
 
     // -----------------------------------------------------------------------
@@ -2943,11 +2941,9 @@ mod tests {
         assert_eq!(results.len(), 2);
     }
 
-    /// `item_count` reads O(1) off the map length for set/ordered_set; this
-    /// proves that fast path (and the bag sum path) tracks the GROUND TRUTH
-    /// object count -- `tab2list().len()` -- across a mix of mutations,
-    /// including the empty-key-prune invariant the O(1) path relies on. A drift
-    /// between the count and the materialized list fails here.
+    /// `item_count` reads the maintained object counter. This proves it tracks
+    /// the ground-truth object count (`tab2list().len()`) across a mix of
+    /// mutations, including bag deduplication and empty-key pruning.
     #[test]
     fn item_count_matches_materialized_count_across_types() {
         for ttype in [
@@ -2982,14 +2978,20 @@ mod tests {
             t.insert_one(tuple_obj(1, 11)).unwrap();
             check(&t, "second value under an existing key");
 
-            // delete_object prunes the key when its last object goes (the
-            // invariant the O(1) map.len() relies on for non-bags).
+            // delete_object prunes the key when its last object goes.
             t.delete_object(&tuple_obj(2, 20)).unwrap();
             check(&t, "delete_object");
 
             // delete_key removes the whole key.
             t.delete_key(&key(3));
             check(&t, "delete_key");
+
+            t.insert_one(tuple_obj(4, 40)).unwrap();
+            t.insert_one(tuple_obj(4, 41)).unwrap();
+            check(&t, "post-delete insert");
+
+            t.clear();
+            check(&t, "clear");
         }
     }
 
@@ -3538,8 +3540,7 @@ mod tests {
         assert!(t.lookup(&key(3)).is_empty());
         t.delete_key(&key(11));
         assert!(!t.member(&key(11)));
-        // Empty-key-pruned: item_count must equal materialized count (the O(1)
-        // fast path the sharded item_count sums across shards).
+        // Empty-key-pruned: item_count must equal the materialized count.
         assert_eq!(t.item_count() as usize, t.tab2list().len());
     }
 
@@ -3669,9 +3670,8 @@ mod tests {
         }
     }
 
-    /// A `read_concurrency` `bag` table dedups and sums object counts across
-    /// shards (exercises the bag `item_count` O(keys) path on the sharded
-    /// backend, plus insert/lookup dedup).
+    /// A `read_concurrency` `bag` table dedups and tracks object counts across
+    /// shards, plus insert/lookup dedup.
     #[test]
     fn rwc_bag_dedup_and_count_across_shards() {
         let t = make_table_rwc(TableType::Bag);

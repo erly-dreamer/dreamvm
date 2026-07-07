@@ -618,8 +618,11 @@ section targets (still open).
   as a real pre-scan, not the `alloc` misread.
 - Double-clone of BIF args (interp -> slice, then `#[bif]` shim -> inner params,
   `bif-macro/src/lib.rs:763`). **M** -- inner fns take `&Term`.
-- ETS `info(size)` is O(n) per call (`table.rs:1597`); cursor `next`/`prev` is
-  O(n) -> O(n^2) walk (`table.rs:1077`). **S-M** -- a size counter + ordered cursor.
+- ETS `info(size)` counter work is CLOSED in current code. `Table` now
+  maintains an exact object count on insert, delete, select-delete, and clear,
+  so `item_count` is an atomic load for every table type. Cursor `next`/`prev`
+  still needs a separate pass: hash-backed traversal is O(n) per step, which
+  becomes O(n^2) for a full walk. **S-M** for the ordered cursor half.
 - Reusable per-scheduler GC scratch: `reclaim_dead` scans every dead young cell +
   materializes 2 Terms/cell (`collector.rs`); the rootset Vec is rebuilt per GC
   (`run_loop/mod.rs`). **S** -- thread-local clear-don't-free scratch. (The
