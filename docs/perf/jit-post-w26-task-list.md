@@ -17,6 +17,12 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   `jit_fib_1_0` 42.66%, `Term::drop` 5.60%, `shim_move_x_y` 4.43%,
   `Term::clone` 4.22%, `shim_deallocate` 2.47%, `shim_is_integer` 1.82%,
   and `shim_allocate` 1.16%.
+- Hardware counters are available on this dev box and are a useful A/B signal
+  when wall-time rows are noisy. Use `perf stat -r 5 -e
+  task-clock:u,cycles:u,instructions:u,branches:u,branch-misses:u` alongside
+  hyperfine: wall time remains the user-visible gate, while retired
+  instructions, cycles, and branch misses help decide whether a candidate really
+  removed work or merely shifted samples inside a busy-host run.
 
 ## Issues
 
@@ -185,6 +191,19 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     and `jit_tailchain:run/1 100000000` moved 396.1 ms -> 396.3 ms. Do not
     prioritize cache probe cleanup until a fresh profile shows cache lookup rows
     above generated-body and frame costs.
+  - Rejected shape: aggregating reduction charges across straight-line emitted
+    blocks, while flushing before labels, branches, budget checks, returns, and
+    unwinds, passed compile-and-run, reduction-accounting, tail-cycle
+    equivalence, and tailchain activation tests. Wall time did not clearly move:
+    `fib:fib/1 37` moved 1.185 s -> 1.159 s inside noise,
+    `rec_mutual:mf/1 36` stayed flat at 786.8 ms -> 786.5 ms, and
+    `jit_tailchain:run/1 100000000` stayed flat at 399.7 ms -> 394.8 ms.
+    Hardware counters did not show removed work. On `fib`, retired
+    instructions rose 23.2114B -> 23.2141B and branches rose 4.0216B ->
+    4.0221B. On `rec_mutual`, retired instructions rose 13.9458B -> 13.9482B
+    and branches rose 2.3696B -> 2.3704B. Do not resume this charge aggregation
+    shape unless the generated code shows fewer `fcalls` memory operations
+    without increasing branch/body instruction count.
 
 - [ ] `call_ext`: do not resume without fresh evidence.
   - Current state: the static `erlang:++/2` path has already been cut to a much
