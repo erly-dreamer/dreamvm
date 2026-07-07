@@ -44,43 +44,37 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**(No active work -- clean point, 2026-07-05, origin/main `8daa2e08`.)** v0.7's
-BEHAVIORAL half + the deep substrate + the serving flip are done; the PERFORMANCE
-half (parity-or-better) is the defining remaining work.
+**v0.7 perf campaign, next-wave batch (2026-07-07).** Continue the
+performance-parity program from the four landed perf waves. Behavioral parity
+is verified closed; the remaining v0.7 half is still performance parity under
+ADR 0023's parity-or-better bar. The measured gap remains structural
+(interpreter dispatch plus Cranelift native-path breadth vs BeamAsm), so this
+batch maximizes measured progress while preserving BEAM-observable behavior.
 
-**v0.7 = FULL OTP PARITY, "NO SURPRISES" BAR**: anything a standard OTP 29 build
-does, DREAM does too -- no `notsup`/`badarg`/stub where the reference succeeds;
-behavioral parity AND performance parity.
+Candidate lanes are crate-disjoint and measure-first:
 
-- **Behavioral-parity surface VERIFIED-CLOSED**: `bif-gap-sweep` ZERO, a latent-gap
-  sweep found no hidden gaps, the 3 it surfaced resolved (dist_exit_link, both ssh
-  gaps via the general active-mode framing fix, rolling_upgrade re-classified NORTHSTAR). NIF
-  surface complete; exotic crypto is ADR 0026 (`pure-Rust OR +C`, sole residual
-  SLH-DSA on the stable crate); `re` PCRE2-exotic is ADR 0009 (libpcre2 feature).
-- **Deep substrate SHIPPED**: off_heap message fragments, mid-run JIT preemption,
-  `+stbt` real affinity + full topology parity, multi-scheduler `statistics` keys,
-  `schedulers_online` surplus-thread parking, busy_dist_port TRUE process-suspend
-  (plaintext + TLS non-blocking producer), the never-reading-peer serve-loop fix.
-- **Serving steal-ON core-scale flip -- DONE (`f2fa70a7`).** After 15 hops the ~1/36k
-  orphan was root-caused: a spurious `noproc` DOWN for a live migrated `{alias,demonitor}`
-  monitor target (monitor routing trusted the pure `id%N` resolver over the inbox
-  directory); fixed by directory-authoritative monitor routing. `serving_steal_enabled()`
-  defaults ON; serving core-scales (1584 -> 7562 rt/s at +S4, 4.77x). Validated:
-  saturation gate 5/5, full-workspace 727/0, acceptance 23/0. Also landed: compare_refs
-  creation (`f7d92af3`), TLS-dist non-blocking (`3a0fed1d`). Full narrative:
-  `docs/perf/experiments/serving-multisched-stall.md`.
-- **THE REMAINING v0.7 HALF -- PERFORMANCE PARITY (a large program, well off the bar).**
-  Measured 2026-07-05 with all unsafe features (`unsafe-jit`+`unsafe-arena`) + PGO: even
-  the best build is ~14-37x off C BEAM on compute (fib/mutual ~14x JIT-native, `tailchain`
-  37.5x = general tail-call still interpreter-only) and 14-24x on serving (the `handle_in`
-  dispatch cliff). The gap is structural: the interpreter dispatch + Cranelift leaf-JIT
-  are far behind BeamAsm. Levers in the backlog `# v0.7` PERF-PARITY LEDGER + the JIT
-  entries. This is where v0.7 goes from here.
+- `dreamvm-jit-cranelift`: broaden Tier-2 lattice eligibility so base-case
+  exits do not make recursive-case accumulator loops inert.
+- `dreamvm-interp` / `dreamvm-bif-erlang`: narrow `call_ext` dispatch overhead
+  where the existing static BIF hint still falls through costly intercept or
+  process-BIF lookup work.
+- `dreamvm-bif-lists`: borrow-stream `lists:delete/2` and investigate the
+  harder `lists:subtract/2` first-occurrence removal shape.
+- `dreamvm-process`: reduce `Process::new` spawn cost via heap capacity /
+  collection initialization work, gated by the spawn-footprint meters.
 
-Small open follow-ups (backlog + task list): compare_pids/ports creation, the dead dist
-observer path, the recv_marker/Mailbox-O(n) perf lever, the io-strand re-verify, the
-+S16 serving gate. The forward queue is
-`backlog.md`; per-crate detail in `docs/crates/`.
+Definition of done:
+
+- Each lane reads its scope docs, performs the v0.8 interop conflict-check,
+  profiles or benchmarks before changing, and either commits a scoped win with
+  local gates green or reports why the lever should be dropped.
+- Non-trivial code changes receive a fresh-eyes review before integration.
+- The batch integrates linearly into main, `just preflight` passes on the
+  integrated result, and the quiet-window comparative A/B is recorded under
+  `docs/perf/runs/`.
+- Landed queue entries are deleted or rewritten as remaining follow-ons, scope
+  docs and experiment docs are current, and found-but-not-fixed observations
+  are routed before the plan returns to a clean pickup point.
 
 ---
 
