@@ -435,6 +435,39 @@ stderr. That measurement hygiene issue is now closed in `dreamvm-logging` by
 capping the Cranelift backend target at `warn` for default filters; explicit
 `DREAM_LOG` / `RUST_LOG` directives still recover it.
 
+## Increment 10 (2026-07-07): store-int immediate overwrite, LANDED + MEASURED
+
+Fresh release profiling of `jit_tailchain:run/1` after the header work showed
+the residual inside `shim_store_int`: the shim itself was 32.93% flat, and the
+generic `Term::drop` path under the store was another 18.62% flat. The workload
+flushes raw loop values back to the X slab at every tail-cycle call boundary,
+so this is the remaining lattice store cost rather than an admission issue.
+
+`shim_store_int` now has a conservative fast path for the immediate-only case.
+If the integer result is in the fixnum range and the old X slot is already a
+fixnum, the shim writes the tagged word directly and skips `Term::drop`.
+If the result must promote to bignum, or if the old slot is heap-owned, the shim
+falls back to the existing drop-safe assignment path. This keeps BEAM ownership
+and deopt semantics unchanged: only terms with no heap payload bypass `Drop`.
+
+Correctness coverage lives in `shims.rs` unit tests for fixnum-over-fixnum,
+heap-slot overwrite, and bignum promotion, plus the existing unsafe-JIT
+equivalence, recursion, fairness, and reduction-accounting suites.
+
+**Profile evidence:** after the change, the same amplified tailchain profile
+captured 1197 samples and `Term::drop` disappeared from the hot flat profile.
+The task-clock sample event count moved from 1.489s to 1.198s. The remaining
+top flat symbols are `shim_store_int` and the generated `jit_ping` / `jit_pong`
+functions.
+
+**Release-binary parent/current A/B (`perf-ab-interleaved.sh`, 9 rounds):**
+
+- `jit_tailchain:run(100000000)`: median **1539ms to 1210ms**.
+- `fib:fib(35)`: median **583ms to 526ms**.
+- `rec_mutual:mf(32)`: median **149ms to 144ms**.
+
+Full artifact: `docs/perf/runs/jit-store-int-fastpath-2026-07-07.md`.
+
 ### Original plan (superseded by the LANDED note above)
 
 Post-S3a/S3b the JIT forms real regions (loop-free leaves via S3a, self-tail LOOPS

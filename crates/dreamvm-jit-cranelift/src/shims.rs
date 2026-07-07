@@ -69,7 +69,10 @@ mod shims_impl {
     use std::{ptr, sync::OnceLock};
 
     use dreamvm_error::NativeOutcome;
-    use dreamvm_term::{BifRef, ReprView, Term};
+    use dreamvm_term::{
+        BifRef, ReprView, Term,
+        fixnum::{FIXNUM_MAX, FIXNUM_MIN, SMALL_TAG, TAG_MASK, TAG_SHIFT},
+    };
 
     use crate::frame::{JITFRAME_DEOPT, JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
     use crate::shims::ShimCtx;
@@ -118,6 +121,45 @@ mod shims_impl {
         // assignment drops the old value rather than overwriting blindly.
         unsafe {
             *x_ptr.add(idx) = value;
+        }
+    }
+
+    /// Write an integer result to X, eliding the generic `Term::drop` path when
+    /// both the old and new values are fixnums.
+    ///
+    /// `Term` is `#[repr(transparent)]` over the tagged word, and the JIT
+    /// already relies on that contract for native fixnum loads. This helper uses
+    /// the same contract only in the no-ownership case: a fixnum slot owns no
+    /// heap payload, and an in-range integer result encodes as a fixnum. If the
+    /// old slot is not a fixnum, or the result must promote to bignum, we fall
+    /// back to `x_write` so the previous occupant is dropped correctly.
+    ///
+    /// # Safety
+    ///
+    /// Same as `x_write`.
+    unsafe fn x_write_int(frame: *mut JitFrame, idx: usize, result: i64) {
+        if idx >= X_REG_COUNT {
+            return;
+        }
+
+        if !(FIXNUM_MIN..=FIXNUM_MAX).contains(&result) {
+            // SAFETY: frame is valid by the caller contract.
+            unsafe { x_write(frame, idx, Term::int(result)) };
+            return;
+        }
+
+        let x_ptr = unsafe { (*frame).x_regs.add(idx) };
+        let word_ptr = x_ptr.cast::<u64>();
+        // SAFETY: `Term` is repr(transparent) over u64; idx was bounds-checked.
+        let old_word = unsafe { ptr::read(word_ptr) };
+        if old_word & TAG_MASK == SMALL_TAG {
+            let new_word = ((result as u64) << TAG_SHIFT) | SMALL_TAG;
+            // SAFETY: old and new are fixnum immediates, so no destructor is
+            // required for the overwritten occupant.
+            unsafe { ptr::write(word_ptr, new_word) };
+        } else {
+            // SAFETY: frame is valid by the caller contract.
+            unsafe { x_write(frame, idx, Term::int(result)) };
         }
     }
 
@@ -207,7 +249,7 @@ mod shims_impl {
         _unused: u64,
     ) -> u64 {
         // SAFETY: frame is a valid JitFrame pointer.
-        unsafe { x_write(frame, dst as usize, Term::int(result as i64)) };
+        unsafe { x_write_int(frame, dst as usize, result as i64) };
         0
     }
 
@@ -1909,3 +1951,61 @@ pub use shims_safe::{
     shim_store_bool_impl as shim_store_bool, shim_store_int_impl as shim_store_int,
     shim_test_arity_impl as shim_test_arity,
 };
+
+#[cfg(all(test, feature = "unsafe-jit"))]
+mod tests {
+    use std::ptr;
+
+    use dreamvm_term::{Term, fixnum::FIXNUM_MAX};
+
+    use crate::frame::{JITFRAME_OK, JitFrame, X_REG_COUNT};
+
+    use super::shim_store_int;
+
+    fn frame_for(x_regs: &mut [Term]) -> JitFrame {
+        JitFrame {
+            x_regs: x_regs.as_mut_ptr(),
+            y_regs: ptr::null_mut(),
+            y_len: 0,
+            y_cap: 0,
+            fcalls: 4000,
+            status: JITFRAME_OK,
+            exception_ptr: ptr::null_mut(),
+        }
+    }
+
+    #[test]
+    fn store_int_overwrites_fixnum_slot() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::int(1);
+        let mut frame = frame_for(&mut x);
+
+        shim_store_int(&mut frame, 0, 42, 0, 0);
+
+        assert_eq!(x[0], Term::int(42));
+    }
+
+    #[test]
+    fn store_int_overwrites_heap_slot_drop_safely() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::cons(Term::int(1), Term::nil());
+        let mut frame = frame_for(&mut x);
+
+        shim_store_int(&mut frame, 0, 42, 0, 0);
+
+        assert_eq!(x[0], Term::int(42));
+    }
+
+    #[test]
+    fn store_int_promotes_out_of_fixnum_range() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::int(1);
+        let mut frame = frame_for(&mut x);
+        let promoted = FIXNUM_MAX + 1;
+
+        shim_store_int(&mut frame, 0, promoted as u64, 0, 0);
+
+        assert_eq!(x[0], Term::int(promoted));
+        assert!(x[0].is_bigint());
+    }
+}
