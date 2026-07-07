@@ -70,6 +70,31 @@ DREAM_BIN=/tmp/dreamvm-append-op-fast REPS=5 WARMUP=1 scripts/perf-throughput.sh
 The full throughput oracle matched OTP on every covered workload. In that run,
 `callext_bif` reported 20.92x.
 
+## Integrated Main Check
+
+After cherry-picking to main:
+
+```bash
+just gate
+cargo build --release -p dreamvm-cli
+DREAM_BIN=target/release/dreamvm REPS=5 WARMUP=1 scripts/perf-throughput.sh
+```
+
+The integrated throughput oracle matched OTP on every covered workload and
+reported:
+
+| workload | ratio |
+| --- | ---: |
+| ring | 6.91x |
+| sieve | 12.21x |
+| factorial | 0.44x PASS |
+| fib | 9.45x |
+| gen_server | 11.53x |
+| mutual | 11.14x |
+| tailchain | 11.72x |
+| callext | 6.78x |
+| callext_bif | 21.52x |
+
 ## Checks
 
 - `cargo fmt --all`
@@ -77,7 +102,11 @@ The full throughput oracle matched OTP on every covered workload. In that run,
 - `cargo check -p dreamvm-interp`
 - `cargo xtask check-trace-oracle`
 - `cargo test -p dreamvm --test bif_reduction_cost -- --nocapture`
+- `cargo test -p dreamvm --test tprof_probe -- --nocapture`
+- `cargo test -p dreamvm --test tprof_differential_probe -- --nocapture`
+- `cargo test -p dreamvm-sched trace_oracle -- --nocapture`
 - `cargo build --release -p dreamvm-cli`
+- Integrated main `just gate`
 
 ## v0.8 Check
 

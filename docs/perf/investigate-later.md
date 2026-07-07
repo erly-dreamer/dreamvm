@@ -137,6 +137,15 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   `callext_bif_loop:run/2` 785.2ms -> 744.0ms. The integrated full throughput
   oracle matched OTP and reported `callext_bif` 22.23x. Details:
   `docs/perf/runs/callext-bif-single-walk-2026-07-07.md`.
+- **W20**: The non-tail `CallExt` opcode now recognizes the static
+  `erlang:++/2` BIF immediately after `save_calls` and before entering the
+  shared MFA-resolution funnel when no debugger or interpreted-module
+  breakpoint reroute is active. The path preserves the `CaughtDispatch` guard
+  and reuses the existing direct append trace, profile, reduction, and
+  exception handling. Focused release A/B moved `callext_bif_loop:run/2`
+  761.7ms -> 717.7ms. The integrated full throughput oracle matched OTP and
+  reported `callext_bif` 21.52x. Details:
+  `docs/perf/runs/callext-bif-op-fastpath-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -156,11 +165,14 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   `callext_bif` row) is now routed around the generic intercept chain and, for
   that one static BIF, around `BifTable::dispatch`; its default-off call-profile
   gate now uses one registry borrow; the direct append path also avoids the
-  generated cost-function walk and no-trace argument array. `callext_bif`
-  remains the largest row at 22.23x on the integrated oracle. The current
-  residual profile needs a fresh pass on the integrated tip; the latest visible
-  suspects are generic interpreter dispatch, `DispatchStep` drop glue,
-  `store_register`, and the real append/list allocation work. The broader
+  generated cost-function walk and no-trace argument array; the non-tail
+  `CallExt` opcode also bypasses the shared MFA-resolution funnel for this
+  exact static BIF when debugger and breakpoint reroutes are inactive.
+  `callext_bif` remains the largest row at 21.52x on the integrated oracle.
+  The current residual profile needs a fresh pass on the integrated tip; the
+  latest visible suspects are generic interpreter dispatch, `tagged::view`,
+  `DispatchStep` drop glue, `store_register`, and the real append/list
+  allocation work. The broader
   `try_intercept_*` string-compare chain still runs for external calls other
   than this static BIF and should only be widened from fresh profile evidence.
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

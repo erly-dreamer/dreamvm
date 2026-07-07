@@ -1200,6 +1200,8 @@ preemption, keeps a `CaughtDispatch` guard over the direct append dispatch, and
 then reuses the direct append trace, profile, reduction, and exception path.
 Focused release A/B moved `callext_bif_loop:run/2` 761.7ms -> 717.7ms. The
 branch full throughput oracle matched OTP and reported `callext_bif` at 20.92x.
+The integrated main throughput oracle matched OTP and reported `callext_bif`
+at 21.52x.
 
 ### Large `select_val` dense-int dispatch (landed)
 
