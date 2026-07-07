@@ -1,0 +1,86 @@
+# JIT post-W26 perf issues
+
+This is the working issue list from the fresh post-W26 frame-pointer profiles
+captured on 2026-07-07. It records the concrete perf problems to work through;
+individual landed fixes still get their own run notes under `docs/perf/runs/`.
+
+## Profile facts
+
+- `tailchain` is now almost entirely inside generated code:
+  `jit_pong_2_1` 38.61% self and `jit_ping_2_0` 37.32% self. The old
+  `shim_store_int` symbol is gone from the visible top profile.
+- `mutual` is mixed generated-code plus frame/Y movement cost:
+  `jit_mf_1_0` 26.27%, `jit_mg_1_1` 17.67%, `Term::drop` 5.66%,
+  `shim_move_x_y` 4.98%, `Term::clone` 3.96%, `shim_deallocate` 2.94%,
+  and `shim_allocate` 2.60%.
+- `fib` shows the same non-tail recursion shape:
+  `jit_fib_1_0` 42.66%, `Term::drop` 5.60%, `shim_move_x_y` 4.43%,
+  `Term::clone` 4.22%, `shim_deallocate` 2.47%, `shim_is_integer` 1.82%,
+  and `shim_allocate` 1.16%.
+
+## Issues
+
+- [x] `fib` / `mutual`: `Move X -> Y` still crosses a Rust shim for fixnum
+  saved intermediates.
+  - Evidence: `shim_move_x_y` is 4.98% self in `mutual` and 4.43% self in
+    `fib`; adjacent `Term::clone` / `Term::drop` cost is also visible.
+  - Result: generated-code inline attempts regressed, so the landed fix keeps
+    the call boundary and fast-paths immediate-over-immediate copies inside
+    `shim_move_x_y`.
+  - Post-change `fib:fib/1 37`: `Term::drop` fell from 5.60% to 2.33%, and
+    `Term::clone` fell from 4.22% to 2.11%.
+  - Run note: `docs/perf/runs/jit-shim-move-xy-fastpath-2026-07-07.md`.
+
+- [ ] `fib` / `mutual`: other immediate moves may still pay generic move
+  shims after `Move X -> Y` is fixed.
+  - Evidence to collect after the first fix: profiles for `Move Y -> X`,
+    `Move X -> X`, and literal-to-X/Y move shims.
+  - Next move if still hot: extend the same immediate-safe codegen pattern.
+
+- [ ] `fib` / `mutual`: fixed-frame allocate/deallocate still shows up in
+  non-tail recursion.
+  - Evidence: `shim_deallocate` is 2.94% self in `mutual` and 2.47% self in
+    `fib`; `shim_allocate` is 2.60% self in `mutual` and 1.16% self in `fib`.
+  - Rejected shape: generated inline allocate/deallocate paths regressed
+    `fib:fib/1 35`; allocate-only still lost roughly 6%.
+  - Next move: only revisit with a different shape, not unrolled generated
+    frame code.
+  - Guardrail: preserve unwind, Y-root, slab-full, and collector-facing
+    behavior.
+
+- [ ] `tailchain`: generated ping/pong bodies dominate after `shim_store_int`
+  disappeared.
+  - Evidence: `jit_pong_2_1` is 38.61% self and `jit_ping_2_0` is 37.32%
+    self; the old store shim is gone from the visible top profile.
+  - Next move: investigate raw accumulator propagation across SCC tail-call
+    members.
+  - Candidate shapes: fused multi-member native loop, or a narrow raw-arg path
+    for recursion-mode tail calls.
+
+- [ ] `fib` / `mutual`: recursive native calls still return through boxed X0
+  semantics.
+  - Evidence: JIT bodies dominate, but clone/drop and frame movement remain
+    visible around recursive call boundaries.
+  - Next move: investigate a raw return-value ABI for recursion-mode member
+    calls when the value is proven fixnum.
+  - Fallback: keep exception, unwind, and bignum promotion paths on the existing
+    boxed path.
+
+- [ ] Reprofile the compute rows after each fix.
+  - Confirm whether `shim_move_x_y`, `Term::clone`, and `Term::drop` move down.
+  - Confirm whether `tailchain` remains pure generated-body cost.
+  - Use the fresh profile, not the old suspected symbol list, to pick the next
+    issue.
+
+- [ ] `call_ext`: do not resume without fresh evidence.
+  - Current state: the static `erlang:++/2` path has already been cut to a much
+    smaller row.
+  - Trigger to reopen: a fresh post-JIT profile puts `call_ext` back above the
+    compute rows.
+
+- [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
+  worked down further.
+  - Current state: a counter/index may still help `ring`, but it needs a
+    mutation-site audit.
+  - Trigger to reopen: compute rows stop dominating the perf queue, or a fresh
+    `ring` profile shows the scans back on top.

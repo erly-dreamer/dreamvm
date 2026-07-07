@@ -94,6 +94,10 @@ mod term;
 /// `n` in `[FIXNUM_MIN, FIXNUM_MAX]` boxes as `((n as u64) << TAG_SHIFT) | SMALL_TAG`
 /// (a value outside that range must promote to a heap bignum).
 pub mod fixnum {
+    /// Highest primary tag that owns heap payload (`boxed` = 0, `cons` = 1).
+    /// A valid term with `word & TAG_MASK > HEAP_TAG_MAX` is immediate and can
+    /// be word-copied without running clone/drop machinery.
+    pub const HEAP_TAG_MAX: u64 = crate::tagged::TAG_CONS;
     /// A word is a fixnum iff `word & TAG_MASK == SMALL_TAG`.
     pub const SMALL_TAG: u64 = crate::tagged::TAG_SMALL;
     /// Mask selecting the primary tag.

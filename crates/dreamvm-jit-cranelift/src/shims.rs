@@ -71,7 +71,7 @@ mod shims_impl {
     use dreamvm_error::NativeOutcome;
     use dreamvm_term::{
         BifRef, ReprView, Term,
-        fixnum::{FIXNUM_MAX, FIXNUM_MIN, SMALL_TAG, TAG_MASK, TAG_SHIFT},
+        fixnum::{FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, SMALL_TAG, TAG_MASK, TAG_SHIFT},
     };
 
     use crate::frame::{JITFRAME_DEOPT, JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
@@ -161,6 +161,11 @@ mod shims_impl {
             // SAFETY: frame is valid by the caller contract.
             unsafe { x_write(frame, idx, Term::int(result)) };
         }
+    }
+
+    #[inline]
+    fn is_immediate_word(word: u64) -> bool {
+        word & TAG_MASK > HEAP_TAG_MAX
     }
 
     /// Read (clone) Y-register `idx` (Y(0) = y_stack[y_len - 1]).
@@ -346,8 +351,28 @@ mod shims_impl {
     ) -> u64 {
         // SAFETY: frame is valid.
         unsafe {
-            let v = x_read(frame, src as usize);
-            y_write(frame, dst as usize, v);
+            let src = src as usize;
+            if src >= X_REG_COUNT {
+                return 0;
+            }
+            let dst = dst as usize;
+            let y_len = (*frame).y_len;
+            if dst >= y_len {
+                return 0;
+            }
+
+            let x_slot = (*frame).x_regs.add(src);
+            let y_slot = (*frame).y_regs.add(y_len - 1 - dst);
+            let x_word = x_slot.cast::<u64>();
+            let y_word = y_slot.cast::<u64>();
+            let src_word = ptr::read(x_word);
+            let old_word = ptr::read(y_word);
+
+            if is_immediate_word(src_word) && is_immediate_word(old_word) {
+                ptr::write(y_word, src_word);
+            } else {
+                *y_slot = (*x_slot).clone();
+            }
         }
         0
     }
