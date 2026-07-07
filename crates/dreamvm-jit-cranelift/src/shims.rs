@@ -413,7 +413,7 @@ mod shims_impl {
     // Shim: Allocate / Deallocate
     // -----------------------------------------------------------------------
 
-    /// Allocate `n` Y-register slots (push nil into each).
+    /// Allocate `n` Y-register slots.
     ///
     /// Returns 0 on success, 1 if insufficient pre-allocated capacity
     /// (triggers deopt in the JIT).
@@ -431,10 +431,11 @@ mod shims_impl {
             if new_len > (*frame).y_cap {
                 return 1; // deopt: caller pre-allocates 256 slots; if exceeded, deopt.
             }
-            let y_ptr = (*frame).y_regs;
-            for i in (*frame).y_len..new_len {
-                ptr::write(y_ptr.add(i), Term::nil());
-            }
+            // The scratch stack invariant keeps every slot beyond y_len nil.
+            // Deallocate and spill restore nil before shrinking the live range,
+            // and execute_jit cleans any remaining live slots before recycling
+            // the buffer. Allocation can therefore expose those initialized nil
+            // slots by bumping y_len without writing them again.
             (*frame).y_len = new_len;
         }
         0
@@ -455,7 +456,11 @@ mod shims_impl {
             let new_len = cur_len.saturating_sub(count);
             let y_ptr = (*frame).y_regs;
             for i in (new_len..cur_len).rev() {
-                ptr::drop_in_place(y_ptr.add(i));
+                let slot = y_ptr.add(i);
+                let word = ptr::read(slot.cast::<u64>());
+                if !is_immediate_word(word) {
+                    ptr::drop_in_place(slot);
+                }
                 ptr::write(y_ptr.add(i), Term::nil());
             }
             (*frame).y_len = new_len;

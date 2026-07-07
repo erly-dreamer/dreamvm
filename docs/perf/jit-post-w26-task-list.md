@@ -50,6 +50,13 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   non-tail recursion.
   - Evidence: `shim_deallocate` is 2.94% self in `mutual` and 2.47% self in
     `fib`; `shim_allocate` is 2.60% self in `mutual` and 1.16% self in `fib`.
+  - Partial result: shim-local frame cleanup keeps the call boundary but removes
+    redundant nil writes on allocate and skips destructor work for immediate
+    terms on deallocate. `fib:fib/1 37` improved 1.239 s -> 1.193 s in the
+    focused A/B, while `rec_mutual:mf/1 36` and `tailchain` were neutral.
+    `rec_mutual:mf/1 36` profile moved `shim_deallocate` 3.02% -> 1.95% and
+    `shim_allocate` 2.11% -> 0.82%.
+  - Run note: `docs/perf/runs/jit-frame-shim-fastpath-2026-07-07.md`.
   - Rejected shape: generated inline allocate/deallocate paths regressed
     `fib:fib/1 35`; allocate-only still lost roughly 6%.
   - Next move: only revisit with a different shape, not unrolled generated
