@@ -49,6 +49,8 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_jit_cranelift::lattice_activations;
 use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
 use dreamvm_term::Term;
 
@@ -4009,6 +4011,94 @@ fn lattice_active_self_tail_loop_flushes_before_native_tail_exit() {
         &bif,
     );
     assert_eq!(r, Term::int(10), "f(5,0) loops to Acc=5 then finish(5)=10");
+}
+
+/// A SELF-tail loop with a small integer `select_val` loop-header test. The
+/// selector sends `N == 0` to the exit clause and all other integer values to
+/// the recursive case. The header must stay lattice-transparent, otherwise the
+/// raw accumulator is flushed and reloaded every iteration.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn lattice_active_self_tail_loop_with_small_int_select_header() {
+    let atoms = AtomTable::default();
+    let bif = BifTable::new();
+    let (module, fns) = build_multi_module(
+        &atoms,
+        "tc_select_lattice",
+        &[("f", 2), ("finish", 1)],
+        |entry| {
+            vec![
+                vec![
+                    // N == 0 -> exit; any other integer value -> loop body.
+                    Instruction::SelectVal {
+                        src: Operand::Register(Register::X(0)),
+                        fail: Label(100),
+                        cases: vec![(Term::int(0), Label(101))],
+                    },
+                    // Exit: X0 = Acc (X1), then tail-call finish(Acc). The Move
+                    // propagates the lattice raw value; the tail call must flush.
+                    Instruction::Label { n: 101 },
+                    Instruction::Move {
+                        src: Operand::Register(Register::X(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::CallOnly {
+                        label: entry(1),
+                        arity: 1,
+                    },
+                    // Loop body: N = N-1, Acc = Acc+1, self-tail-call f.
+                    Instruction::Label { n: 100 },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: minus(&bif),
+                        a: Operand::Register(Register::X(0)),
+                        b: Operand::Literal(Term::int(1)),
+                        dst: Register::X(0),
+                    },
+                    Instruction::GcBif2 {
+                        fail: Label(0),
+                        live: 2,
+                        bif: plus(&bif),
+                        a: Operand::Register(Register::X(1)),
+                        b: Operand::Literal(Term::int(1)),
+                        dst: Register::X(1),
+                    },
+                    Instruction::CallOnly {
+                        label: entry(0),
+                        arity: 2,
+                    },
+                ],
+                vec![arith_x0(times(&bif), 2), Instruction::Return],
+            ]
+        },
+    );
+
+    let before = lattice_activations();
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(0), Term::int(9)],
+        &bif,
+    );
+    assert_eq!(r, Term::int(18), "f(0,9) exits through finish");
+    let after = lattice_activations();
+    assert!(
+        after > before,
+        "small-int select_val loop header must activate the lattice ({} -> {})",
+        before,
+        after
+    );
+
+    let r = assert_jit_matches_interp(
+        &module,
+        fns[0].clone(),
+        2,
+        &[Term::int(5), Term::int(0)],
+        &bif,
+    );
+    assert_eq!(r, Term::int(10), "f(5,0) loops to Acc=5 then finish(5)");
 }
 
 /// A SELF-tail accumulator loop whose base-case exit writes a non-fixnum into

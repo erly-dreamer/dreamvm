@@ -61,13 +61,15 @@
 //! - `Allocate`, `Deallocate` (shim: y-stack push/pop)
 //! - `Return` (call-stack pop / top-level return)
 //! - `GcBif2`, `GcBif1`, `Bif2`, `Bif1` (BIF dispatch via shim, X-reg operands only)
-//! - `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom` (comparison shims + branch,
-//!   X-reg and literal operands only; Y-reg operands trigger deopt)
+//! - `IsEqExact`, `IsGe`, `IsLt`, `IsInteger`, `IsAtom` (comparison shims or
+//!   Tier-2 integer branches, X-reg and literal operands only; Y-reg operands
+//!   trigger deopt)
 //! - `IsPid`, `IsList`, `IsNil`, `IsNonemptyList`, `IsTuple`, `IsMap`, `IsFloat`,
 //!   `IsNumber`, `IsBinary` (single-operand type-test predicate shims + branch;
 //!   each mirrors the interpreter's `dispatch::guards::is_*` semantics exactly;
 //!   X-reg and literal src only, Y-reg src triggers deopt)
-//! - `SelectVal` (linear scan shim, X-reg and literal src only)
+//! - `SelectVal` (linear scan shim, with a Tier-2 small integer branch chain,
+//!   X-reg and literal src only)
 //! - `Swap` (X-reg pairs only; Y-reg pairs trigger deopt)
 //!
 //! Deopt-to-interpreter (whole-function fallback when any unsupported opcode or

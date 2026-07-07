@@ -73,6 +73,12 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   slab-observing shims. Focused `jit_recursion` local Criterion moved
   `fib_n30` JIT about 72.75ms -> 65.66ms and `fib_n32` about 189.78ms ->
   176.48ms; mutual recursion stayed neutral.
+- **W12**: JIT Tier-2 exact small-integer branch and select lowering now keeps
+  the unboxed lattice live across `is_eq_exact` and small integer `select_val`
+  loop headers. Focused local Criterion moved `count_loop` JIT about 2.06ms ->
+  0.82ms, `fib_n30` JIT about 65.66ms -> 41.45ms, `fib_n32` about 176.48ms ->
+  109.10ms, and mutual recursion about 116.16us -> 103.90us (`n1000`) /
+  294.36us -> 247.83us (`n4000`).
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -81,12 +87,12 @@ structural JIT-shim-per-op + dispatch-cliff remain); a truly-quiet (load < 1)
 re-measure for the `status.md` compute-microbench table is owed.
 
 Open next-wave candidates (the found-but-not-fixed, routed here):
-- **JIT**: continue broadening the Tier-2 unboxed lattice where it targets the
-  compute cliff directly. The recursion-mode segment lattice now moves `fib`,
-  but self-tail loops with `is_eq_exact` / `select_val` headers can still flush
-  at the header and lose the loop-PHI win. Candidate follow-on: lattice-aware
-  exact small-int branch / select lowering, with focused `count_loop` and
-  `jit_recursion` measurements.
+- **JIT**: the direct compute-cliff header work now covers `is_lt` / `is_ge`,
+  `is_eq_exact`, and small integer `select_val`. Next JIT work should come from
+  fresh release-binary profile evidence. Plausible follow-ons are a native large
+  dense `select_val` path if a JIT workload shows that shim hot, or additional
+  Tier-2 opcodes if a profile shows slab-observing shims dominating a hot
+  compiled region.
 - **call_ext**: the ~26-deep `try_intercept_*` string-compare chain still runs
   before the cached bif_ref (gate on module atom / perfect hash);
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

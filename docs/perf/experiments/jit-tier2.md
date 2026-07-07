@@ -233,9 +233,9 @@ powersave governor, two runs):**
   delta: JIT 0.76ms (active) vs JIT 2.23ms (inert) = **2.9x** from the lattice
   alone.
 
-**Remaining local Tier-2 breadth from this list:** none after increments 6 and
-7. Choose the next JIT item from fresh profile evidence or the broader perf
-queue.
+**Remaining local Tier-2 breadth from this list:** superseded by the later
+recursion and header-broadening increments below. Choose the next JIT item from
+fresh profile evidence or the broader perf queue.
 
 ## Increment 5 (2026-07-07): path-sensitive lattice eligibility, LANDED
 
@@ -380,6 +380,49 @@ The interpreter rows moved a few percent between adjacent runs on this host, so
 these are focused local signals, not a quiet-host status-table update. The fib
 JIT win is larger than the observed noise and targets the documented recursive
 compute cliff directly.
+
+## Increment 9 (2026-07-07): exact small-int branch / select headers, LANDED + MEASURED
+
+The unboxed lattice now stays live across the two header shapes that were still
+forcing hot recursive and self-tail loops back through the boxed slab:
+`is_eq_exact` and small integer `select_val`.
+
+`IsEqExact` uses the existing fixnum operand classifier. When both operands are
+integer-classified, the JIT compares their raw signed i64 values and branches
+directly. A non-fixnum slab operand is a specialization miss, so the native
+region deopts rather than taking the fail edge. That preserves exact equality
+for floats, atoms, and heap terms while allowing headers such as `N =:= 0` to
+keep loop-PHI values raw.
+
+`SelectVal` now has a small integer path for tables below
+`DreamModule::SELECT_VAL_INDEX_MIN_CASES`. The path emits a direct comparison
+chain in source order, preserving first-match behavior for malformed duplicate
+cases. Non-integer scrutinees deopt to the interpreter. Large integer tables
+remain on the existing shim path for now because the interpreter already has a
+separate dense-index policy there, and broad JIT code expansion needs fresh
+profile evidence before it earns the size trade.
+
+**Correctness (`unsafe-jit`):**
+`lattice_activates_for_gc_stress_is_eq_exact_header` proves the real
+`gc_stress:run/2` count loop now activates the loop lattice. The existing
+`is_eq_exact_equivalence` differential pins exact integer match, integer
+mismatch, and integer-vs-float behavior. A constructed
+`lattice_active_self_tail_loop_with_small_int_select_header` pins the native
+small integer `select_val` path, including the exit tail-call flush after a
+lattice-propagating move.
+
+**Measured (`unsafe-jit`, busy powersave host, sample size 10):**
+
+- `count_loop` JIT: about **2.06ms to 0.82ms** (about 60% faster).
+- `jit_recursion` `fib_n30` JIT: about **65.66ms to 41.45ms**.
+- `jit_recursion` `fib_n32` JIT: about **176.48ms to 109.10ms**.
+- `jit_recursion` `mutual_ev n1000` JIT: about **116.16us to 103.90us**.
+- `jit_recursion` `mutual_ev n4000` JIT: about **294.36us to 247.83us**.
+
+The interpreter rows were noisy on the same host. These are focused local
+signals, not a quiet-host status-table update. The JIT rows moved far beyond
+the observed noise and close the documented header barrier for the recursive
+compute fixtures.
 
 ### Original plan (superseded by the LANDED note above)
 

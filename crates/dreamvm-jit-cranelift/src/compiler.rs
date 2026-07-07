@@ -1005,6 +1005,7 @@ fn force_inline_only() -> bool {
 // value from a prior BIF.
 const BIF_Y_SCRATCH_BASE: usize = 1008;
 const BIF_Y_SCRATCH_SLOTS: usize = 10; // 1008..=1017
+const JIT_SMALL_INT_SELECT_MAX_CASES: usize = DreamModule::SELECT_VAL_INDEX_MIN_CASES - 1;
 
 /// Encode an operand for the comparison shims.
 ///
@@ -1720,18 +1721,20 @@ fn emit_instrs(
         // slab through a shim (NOT through the fixnum fast path / Move lattice
         // propagation) needs the lattice flushed first, because a lattice-held
         // register has a STALE boxed occupant. The fixnum-arith / fixnum-cmp /
-        // Move arms manage their own lattice interaction; the catch-all below
-        // covers every other instruction (Return, guards like IsEqExact, data
-        // access, Bif1, etc.). Line / TestHeap / Label / Allocate /
-        // Deallocate / CallOnly are excluded (no-ops, control flow, or handled
-        // by their own arm).
+        // exact-fixnum-compare / Move arms manage their own lattice
+        // interaction; the catch-all below covers every other instruction
+        // (Return, data access, Bif1, etc.). Line / TestHeap / Label /
+        // Allocate / Deallocate / CallOnly are excluded (no-ops, control flow,
+        // or handled by their own arm).
         if lattice.active
             && !matches!(
                 instr,
                 Instruction::GcBif2 { .. }
                     | Instruction::Bif2 { .. }
+                    | Instruction::IsEqExact { .. }
                     | Instruction::IsGe { .. }
                     | Instruction::IsLt { .. }
+                    | Instruction::SelectVal { .. }
                     | Instruction::Move { .. }
                     | Instruction::Line { .. }
                     | Instruction::TestHeap { .. }
@@ -2219,6 +2222,39 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                // Tier-2 exact integer equality: two classifiable integer
+                // operands compare as raw signed i64 values. A non-fixnum slab
+                // operand is a specialization miss, so deopt rather than
+                // branching to the fail label; exact equality over atoms, floats,
+                // and heap terms stays on the interpreter path. This lets
+                // self-tail loop headers like `N =:= 0` keep the raw lattice
+                // values live instead of flushing every iteration.
+                if let (Some(fa), Some(fb)) =
+                    (classify_fixnum_operand(a), classify_fixnum_operand(b))
+                {
+                    let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                    emit_fixnum_cmp(
+                        builder,
+                        frame_ptr,
+                        deopt_block,
+                        fail_block,
+                        IntCC::Equal,
+                        &fa,
+                        &fb,
+                        &lattice,
+                    );
+                    block_terminated = false;
+                    continue;
+                }
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
                 let ae = encode_cmp_operand(state, a);
                 let be = encode_cmp_operand(state, b);
                 let av = builder.ins().iconst(I64, ae as i64);
@@ -3154,6 +3190,32 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                if let Some(select_cases) = small_int_select_cases(cases)
+                    && let Some(src) = classify_fixnum_operand(src)
+                {
+                    emit_small_int_select_val(
+                        builder,
+                        frame_ptr,
+                        deopt_block,
+                        &*state,
+                        inst_id,
+                        fail,
+                        &select_cases,
+                        &src,
+                        &lattice,
+                    );
+                    block_terminated = true;
+                    continue;
+                }
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
                 let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let case_pairs: Vec<(Term, u32)> =
@@ -5431,6 +5493,57 @@ fn fixnum_cmp_cc(op: IntFastOp) -> Option<IntCC> {
     }
 }
 
+fn small_int_select_cases(cases: &[(Term, Label)]) -> Option<Vec<(i64, Label)>> {
+    if cases.is_empty() || cases.len() > JIT_SMALL_INT_SELECT_MAX_CASES {
+        return None;
+    }
+    cases
+        .iter()
+        .map(|(case, label)| case.as_int().map(|n| (n, *label)))
+        .collect()
+}
+
+/// Emit a small integer `select_val` as a direct native comparison chain.
+///
+/// This is limited to the small-table tier where the interpreter intentionally
+/// stays linear. Large dense integer tables have a separate indexing policy in
+/// `DreamModule`; a native branch chain there would trade one shim call for
+/// larger generated code. A non-integer scrutinee is a specialization miss and
+/// deopts to the interpreter, which preserves exact `select_val` semantics for
+/// floats, atoms, and heap terms.
+fn emit_small_int_select_val(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    state: &State,
+    inst_id: u32,
+    fail: &Label,
+    cases: &[(i64, Label)],
+    src: &FixnumOperand,
+    lattice: &UnboxedLattice,
+) {
+    let (value, guard) = fixnum_operand_value(builder, frame_ptr, deopt_block, src, lattice);
+    if let Some(guard) = guard {
+        let ok = builder.create_block();
+        builder.ins().brif(guard, ok, &[], deopt_block, &[]);
+        builder.seal_block(ok);
+        builder.switch_to_block(ok);
+    }
+
+    for &(case_value, label) in cases {
+        let case_v = builder.ins().iconst(I64, case_value);
+        let eq = builder.ins().icmp(IntCC::Equal, value, case_v);
+        let target = label_or_deopt(state, label, inst_id, deopt_block);
+        let next = builder.create_block();
+        builder.ins().brif(eq, target, &[], next, &[]);
+        builder.seal_block(next);
+        builder.switch_to_block(next);
+    }
+
+    let fail_block = label_or_deopt(state, *fail, inst_id, deopt_block);
+    builder.ins().jump(fail_block, &[]);
+}
+
 /// Emit the boolean-returning fixnum comparison BIF fast path.
 ///
 /// For two fixnums, BEAM comparison BIFs reduce to a native signed integer
@@ -5511,19 +5624,19 @@ fn emit_fixnum_cmp_bool(
     lattice.vals.remove(&dst_x);
 }
 
-/// Emit the fixnum comparison-guard fast path (`IsLt`/`IsGe`) in place of a
-/// `shim_is_lt`/`shim_is_ge` call.
+/// Emit the fixnum comparison-guard fast path (`IsLt`/`IsGe`/integer
+/// `IsEqExact`) in place of a shim call.
 ///
 /// Both operands' i61 values are extracted (X-registers loaded + fixnum-guarded,
 /// literals folded); each guard chains to `deopt_block` on a miss. On the
 /// all-fixnum path a native signed `icmp` (`cc`) decides the guard: for two
 /// fixnums BEAM term order IS numeric order, so `SignedLessThan` /
-/// `SignedGreaterThanOrEqual` on the extracted i64s reproduce `IsLt`/`IsGe`
-/// exactly. The comparison branches straight to `fail_block` (guard did not hold)
-/// or falls through to a fresh continuation. A non-fixnum operand deopts the
-/// whole region -- a float/mixed/term comparison is valid, not a BEAM failure, so
-/// the interpreter must run the real (numeric-coercing / term-ordering)
-/// comparison. On return the builder is positioned on the (sealed) continuation.
+/// `SignedGreaterThanOrEqual` reproduce `IsLt`/`IsGe`, and `Equal` reproduces
+/// integer exact equality. The comparison branches straight to `fail_block`
+/// (guard did not hold) or falls through to a fresh continuation. A non-fixnum
+/// operand deopts the whole region -- a float/mixed/term comparison is valid,
+/// not a BEAM failure, so the interpreter must run the real comparison. On
+/// return the builder is positioned on the (sealed) continuation.
 fn emit_fixnum_cmp(
     builder: &mut FunctionBuilder<'_>,
     frame_ptr: cranelift_codegen::ir::Value,

@@ -2454,13 +2454,11 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
 // Tier-2 cross-op unboxed lattice (carry raw i64 accumulators across the S3b
 // self-tail-loop backedge)
 // ---------------------------------------------------------------------------
-// `lattice_loop` is the LATTICE-ACTIVE fixture: its loop-header test is
-// `is_ge` (in the catch-all EXCLUSION set), so the lattice PHI stays populated
-// across iterations and raw i64 values are carried across the backedge. The
-// `gc_stress` fixture's `run/2` has an `is_eq_exact(N, 0)` base-case test at
-// its loop header which triggers the catch-all flush every iteration, leaving
-// the lattice inert (flush-and-reload each iteration, never carrying raw
-// values across the backedge).
+// `lattice_loop` was the original LATTICE-ACTIVE fixture: its loop-header test
+// is `is_ge`, so the lattice PHI stays populated across iterations and raw i64
+// values are carried across the backedge. `gc_stress:run/2` has the production
+// `is_eq_exact(N, 0)` base-case header; it activates the same loop lattice now
+// that exact small-integer equality is lowered without a slab-observing shim.
 
 /// The lattice activates for `lattice_loop:run/2` (the loop-header PHI is
 /// established). Proved via the `lattice_activations()` counter: it increases
@@ -2502,6 +2500,47 @@ fn lattice_activates_for_lattice_loop_run() {
         dreamvm_interp::call_function(&module, run, &args, bif_table.as_ref())
             .expect("interp lattice_loop:run/2"),
         "lattice_loop:run/2 JIT must equal the interpreter"
+    );
+}
+
+/// The real `gc_stress:run/2` count loop has an `is_eq_exact(N, 0)` header.
+/// Exact small-integer equality must not flush the lattice, otherwise this hot
+/// fixture falls back to the older flush-and-reload loop body.
+#[cfg(feature = "unsafe-jit")]
+#[test]
+fn lattice_activates_for_gc_stress_is_eq_exact_header() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("gc_stress");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let run = atom_table.intern("run").expect("intern run");
+
+    let before = lattice_activations();
+    let args = [Term::int(10), Term::int(0)];
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        &module,
+        run.clone(),
+        2,
+        &args,
+        bif_table.as_ref(),
+    )
+    .expect("run_or_interpret gc_stress:run/2");
+    let after = lattice_activations();
+    assert!(
+        after > before,
+        "lattice_activations must increase for the is_eq_exact loop header ({} -> {})",
+        before,
+        after
+    );
+    assert_eq!(
+        jit,
+        dreamvm_interp::call_function(&module, run, &args, bif_table.as_ref())
+            .expect("interp gc_stress:run/2"),
+        "gc_stress:run/2 JIT must equal the interpreter"
     );
 }
 

@@ -568,12 +568,9 @@ fn bench_count_loop(c: &mut Criterion) {
 
 // LATTICE-ACTIVE self-tail count loop (`lattice_loop:run/2`). Same arithmetic
 // workload as gc_stress:run/2 (N*3+3 per iteration), but the loop-header test
-// is is_ge (NOT is_eq_exact), so the Tier-2 unboxed lattice STAYS active across
-// iterations: raw i64 accumulators are carried across the backedge via the
-// loop-header PHI, eliminating per-op box/unbox. The gc_stress count_loop bench
-// above has an is_eq_exact header that triggers the catch-all flush every
-// iteration (the lattice is inert there). This bench measures the REAL lattice
-// win on a lattice-active loop.
+// is is_ge. The gc_stress count_loop bench above has the production
+// is_eq_exact(N, 0) header; both headers now keep the Tier-2 unboxed lattice
+// active, so this row remains a second fixture rather than the only active one.
 fn bench_lattice_loop(c: &mut Criterion) {
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());

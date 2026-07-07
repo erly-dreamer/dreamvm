@@ -50,12 +50,11 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the `dreamvm-jit-cranelift` Tier-2 breadth work against
-the recursive compute cliff. The recursion-mode segment lattice now landed and
-improves the focused fib JIT row, but self-tail loops with `is_eq_exact` /
-`select_val` headers can still flush at the header and lose the loop-PHI win.
-The next high-impact JIT follow-on is lattice-aware exact small-int branch /
-select lowering, measured against `count_loop` and the `jit_recursion` rows.
+Current lane: verify the just-landed `dreamvm-jit-cranelift` exact small-int
+branch / select lowering at release-binary scope, then choose the next lane from
+fresh profile evidence. The focused rows moved strongly (`count_loop`,
+`jit_recursion`), but the PM decision needs the throughput rows before moving to
+another structural lever.
 
 The v0.8 conflict check is clear for this lane: it aligns with the native typed
 JIT direction, does not freeze the public `Term` representation, does not touch
@@ -66,8 +65,8 @@ the existing Tier-2 activation proof, and a measured JIT-vs-interpreter row.
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
 binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
-ETS table object counts for `info(size)`, and the JIT recursion-mode segment
-lattice.
+ETS table object counts for `info(size)`, the JIT recursion-mode segment
+lattice, and JIT exact small-integer branch / select lowering.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -105,13 +104,14 @@ or ADR-decided.)
 
 ## Last completed
 
-**JIT recursion-mode segment lattice (2026-07-07).** Recursion-mode native
-bodies now keep raw fixnum results across straight-line segments and flush them
-only at call / unwind / slab-observing boundaries. The focused
-`jit_recursion` Criterion row moved `fib_n30` JIT about 72.75ms -> 65.66ms and
-`fib_n32` about 189.78ms -> 176.48ms on the busy host; mutual recursion stayed
-neutral. `compile_and_run`, `equivalence`, recursion-live, recursion-fairness,
-and reduction-accounting JIT slices pass under `unsafe-jit`.
+**JIT exact small-int branch / select lowering (2026-07-07).** The Tier-2
+unboxed lattice now stays live across exact small-integer equality and small
+integer `select_val` headers. Focused Criterion moved `count_loop` JIT about
+2.06ms -> 0.82ms, `fib_n30` about 65.66ms -> 41.45ms, `fib_n32` about
+176.48ms -> 109.10ms, and mutual recursion about 116.16us -> 103.90us
+(`n1000`) / 294.36us -> 247.83us (`n4000`). Focused compile-and-run and
+equivalence JIT slices pass under `unsafe-jit`; `just gate` passed before
+commit.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
