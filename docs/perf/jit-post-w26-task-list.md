@@ -48,15 +48,35 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Guardrail: preserve unwind, Y-root, slab-full, and collector-facing
     behavior.
 
-- [ ] `tailchain`: generated ping/pong bodies dominate after `shim_store_int`
-  disappeared.
+- [x] `tailchain`: cross-member `CallOnly` still used a native call plus
+  return between SCC members.
+  - Evidence: after guarded-X caching, `jit_tailchain:run/1 300000000` still
+    spent 40.86% in `jit_ping_2_0` and 38.84% in `jit_pong_2_1`; the generated
+    bodies still included a real native call/return at every member edge.
+  - Result: admitted multi-function tail cycles now compile hidden Cranelift
+    `tail`-ABI bodies behind normal-ABI wrappers. Recursion-mode member
+    `CallOnly` lowers to `return_call`, discarding the current native frame on
+    every ping/pong hop.
+  - Cost paid: Cranelift x86_64 requires `preserve_frame_pointers=true` for
+    `return_call`; A/B checks found `fib` and `rec_mutual` neutral within noise.
+  - Post-change `jit_tailchain:run/1 100000000`: 929.9 ms -> 436.4 ms,
+    `tail` 2.13x +/- 0.10 faster than the previous tail-cycle cache build.
+  - Run note: `docs/perf/runs/jit-tailcycle-return-call-2026-07-07.md`.
+
+- [ ] `tailchain`: generated ping/pong bodies still dominate after the member
+  edge starts using `return_call`.
   - Evidence: `jit_pong_2_1` is 38.61% self and `jit_ping_2_0` is 37.32%
     self; the old store shim is gone from the visible top profile.
   - Done in this pass: burst sweep confirmed the default 4096 is already best
     within noise, and guarded-X operand caching for multi-function tail cycles
     delivered a 1.04x +/- 0.03 `tailchain` win without keeping the broad fib
     regression.
-  - Run note: `docs/perf/runs/jit-tailcycle-lattice-cache-2026-07-07.md`.
+  - Follow-up: the return-call pass cut wall time by about half, but the fresh
+    profile still shows `jit_pong_2_tail_2` at 29.70% and `jit_ping_2_tail_0`
+    at 27.27%.
+  - Run notes:
+    `docs/perf/runs/jit-tailcycle-lattice-cache-2026-07-07.md`,
+    `docs/perf/runs/jit-tailcycle-return-call-2026-07-07.md`.
   - Remaining next move: full raw accumulator propagation across SCC tail-call
     members.
   - Candidate shapes: fused multi-member native loop, or a narrow raw-arg path

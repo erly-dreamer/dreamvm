@@ -54,6 +54,7 @@ use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, Function, InstBuilder, MemFlags, UserFuncName,
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
@@ -468,7 +469,13 @@ impl JitCompiler {
     /// integer specialisation); execution threads the process's own table through
     /// `ShimCtx`.
     pub fn new(bif_table: Arc<BifTable>) -> Result<Self, JitError> {
-        let mut jit_builder = JITBuilder::new(cranelift_module::default_libcall_names())?;
+        // Cranelift's x86_64 `return_call` lowering requires frame pointers.
+        // Tail-cycle SCCs use `return_call`; release A/B keeps fib and mutual
+        // recursion neutral while cutting `jit_tailchain` roughly in half.
+        let mut jit_builder = JITBuilder::with_flags(
+            &[("preserve_frame_pointers", "true")],
+            cranelift_module::default_libcall_names(),
+        )?;
 
         // Register all shim symbols.
         jit_builder.symbol("shim_move_x_x", shim_move_x_x as *const u8);
@@ -898,6 +905,17 @@ fn shim_sig(m: &JITModule) -> cranelift_codegen::ir::Signature {
     sig
 }
 
+fn main_sig(m: &JITModule, call_conv: Option<CallConv>) -> cranelift_codegen::ir::Signature {
+    let mut sig = m.make_signature();
+    if let Some(call_conv) = call_conv {
+        sig.call_conv = call_conv;
+    }
+    sig.params.push(AbiParam::new(I64)); // frame_ptr
+    sig.params.push(AbiParam::new(I64)); // ctx_ptr
+    sig.returns.push(AbiParam::new(I64)); // status
+    sig
+}
+
 fn declare_shim(
     m: &mut JITModule,
     name: &str,
@@ -1092,6 +1110,10 @@ struct RecursionCtx {
     /// with the same fixnum accumulator shape, so guarded X operands are worth
     /// caching in the segment lattice until the next member edge flush.
     cache_guarded_x_operands: bool,
+    /// True when this recursion body is an internal `tail` calling-convention
+    /// function. Member `CallOnly` edges can then lower to Cranelift
+    /// `return_call`, while a normal-ABI wrapper remains the public JIT entry.
+    tail_return_calls: bool,
 }
 
 /// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
@@ -1174,6 +1196,7 @@ fn emit_body(
     y_depth: &[usize],
     func_id: FuncId,
     bif_table: &BifTable,
+    call_conv: Option<CallConv>,
 ) -> Result<State, JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
@@ -1242,10 +1265,7 @@ fn emit_body(
 
     // Rebuild the (deterministic) main signature for this Context. The function
     // is already declared by the caller under `func_id` with this same signature.
-    let mut main_sig = jit_module.make_signature();
-    main_sig.params.push(AbiParam::new(I64)); // frame_ptr
-    main_sig.params.push(AbiParam::new(I64)); // ctx_ptr
-    main_sig.returns.push(AbiParam::new(I64)); // status
+    let main_sig = main_sig(jit_module, call_conv);
 
     let mut ctx = Context::new();
     ctx.func = Function::with_name_signature(UserFuncName::user(0, func_id.as_u32()), main_sig);
@@ -1402,18 +1422,64 @@ static JIT_FUNC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// return its `FuncId`. Split from `emit_body` so a batch can declare every
 /// member BEFORE any body is defined (cross-member calls resolve). The name
 /// carries a unique suffix so a recompile (post-reload) never collides.
-fn declare_main(jit_module: &mut JITModule, func_ir: &FunctionIr) -> Result<FuncId, JitError> {
+fn declare_main_with_call_conv(
+    jit_module: &mut JITModule,
+    func_ir: &FunctionIr,
+    name_role: Option<&str>,
+    call_conv: Option<CallConv>,
+) -> Result<FuncId, JitError> {
     let seq = JIT_FUNC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let func_name_str = format!(
-        "jit_{}_{}_{seq}",
-        func_ir.name.atom().as_str(),
-        func_ir.arity
-    );
-    let mut main_sig = jit_module.make_signature();
-    main_sig.params.push(AbiParam::new(I64)); // frame_ptr
-    main_sig.params.push(AbiParam::new(I64)); // ctx_ptr
-    main_sig.returns.push(AbiParam::new(I64)); // status
+    let func_name_str = if let Some(role) = name_role {
+        format!(
+            "jit_{}_{}_{}_{seq}",
+            func_ir.name.atom().as_str(),
+            func_ir.arity,
+            role
+        )
+    } else {
+        format!(
+            "jit_{}_{}_{seq}",
+            func_ir.name.atom().as_str(),
+            func_ir.arity
+        )
+    };
+    let main_sig = main_sig(jit_module, call_conv);
     Ok(jit_module.declare_function(&func_name_str, Linkage::Local, &main_sig)?)
+}
+
+fn declare_main(jit_module: &mut JITModule, func_ir: &FunctionIr) -> Result<FuncId, JitError> {
+    declare_main_with_call_conv(jit_module, func_ir, None, None)
+}
+
+fn emit_main_wrapper(
+    jit_module: &mut JITModule,
+    wrapper_id: FuncId,
+    body_id: FuncId,
+) -> Result<(), JitError> {
+    let main_sig = main_sig(jit_module, None);
+
+    let mut ctx = Context::new();
+    ctx.func = Function::with_name_signature(UserFuncName::user(0, wrapper_id.as_u32()), main_sig);
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let entry_block = builder.create_block();
+    builder.append_block_params_for_function_params(entry_block);
+
+    builder.switch_to_block(entry_block);
+    builder.seal_block(entry_block);
+
+    let frame_ptr = builder.block_params(entry_block)[0];
+    let ctx_ptr = builder.block_params(entry_block)[1];
+    let fref = jit_module.declare_func_in_func(body_id, builder.func);
+    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+    let status = builder.inst_results(call)[0];
+    builder.ins().return_(&[status]);
+    builder.finalize();
+
+    jit_module.define_function(wrapper_id, &mut ctx)?;
+    jit_module.clear_context(&mut ctx);
+    Ok(())
 }
 
 /// Run `JITModule::finalize_definitions`, converting any backend panic into a
@@ -1550,6 +1616,7 @@ fn compile_one_ext(
         &[],
         func_id,
         bif_table,
+        None,
     )?;
     finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
@@ -1588,15 +1655,31 @@ fn compile_scc(
 ) -> Result<Vec<CompiledFunction>, JitError> {
     // Diagnostic: count one batch compile per SCC (self / mutual / tail-cycle).
     RECURSIVE_SCC_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tail_return_calls = members.iter().all(|m| m.cache_guarded_x_operands);
     // 1. Declare every member's `FuncId` first (so a cross-member call has a
     //    target to reference) and build the shared member map used by every
     //    member's recursion codegen: entry label -> (FuncId, arity).
     let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
-    let mut func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
+    let mut entry_func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
+    let mut body_func_ids: Vec<FuncId> = Vec::with_capacity(members.len());
     for m in members {
-        let fid = declare_main(jit_module, &m.func_ir)?;
-        func_ids.push(fid);
-        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
+        let (entry_fid, body_fid) = if tail_return_calls {
+            let body_fid = declare_main_with_call_conv(
+                jit_module,
+                &m.func_ir,
+                Some("tail"),
+                Some(CallConv::Tail),
+            )?;
+            let entry_fid =
+                declare_main_with_call_conv(jit_module, &m.func_ir, Some("entry"), None)?;
+            (entry_fid, body_fid)
+        } else {
+            let fid = declare_main(jit_module, &m.func_ir)?;
+            (fid, fid)
+        };
+        entry_func_ids.push(entry_fid);
+        body_func_ids.push(body_fid);
+        member_map.insert(m.func_ir.entry.0, (body_fid, m.func_ir.arity));
     }
     let member_map = Arc::new(member_map);
     let empty_native: HashMap<u32, FuncId> = HashMap::new();
@@ -1610,13 +1693,14 @@ fn compile_scc(
 
     // 2. Define each member body against the shared member map.
     let mut states: Vec<State> = Vec::with_capacity(members.len());
-    for (m, &fid) in members.iter().zip(func_ids.iter()) {
+    for (m, &fid) in members.iter().zip(body_func_ids.iter()) {
         let (s, e) = function_instruction_range(module, &m.func_ir);
         let instrs = &module.instructions[s..e];
         let rec = RecursionCtx {
             members: Arc::clone(&member_map),
             base_ip: s,
             cache_guarded_x_operands: m.cache_guarded_x_operands,
+            tail_return_calls,
         };
         let state = emit_body(
             jit_module,
@@ -1629,15 +1713,25 @@ fn compile_scc(
             &m.y_depth,
             fid,
             bif_table,
+            tail_return_calls.then_some(CallConv::Tail),
         )?;
         states.push(state);
+    }
+    if tail_return_calls {
+        for (&entry_fid, &body_fid) in entry_func_ids.iter().zip(body_func_ids.iter()) {
+            emit_main_wrapper(jit_module, entry_fid, body_fid)?;
+        }
     }
 
     // 3. Finalize ONCE, then fetch every member's code pointer.
     finalize_definitions_checked(jit_module)?;
 
     let mut compiled = Vec::with_capacity(members.len());
-    for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {
+    for ((m, &fid), state) in members
+        .iter()
+        .zip(entry_func_ids.iter())
+        .zip(states.into_iter())
+    {
         let code_ptr = jit_module.get_finalized_function(fid);
         compiled.push(CompiledFunction {
             code_ptr,
@@ -3611,14 +3705,23 @@ fn emit_instrs(
                     builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
                     builder.seal_block(do_call);
                     builder.switch_to_block(do_call);
-                    // Native tail call to the member over the shared frame; the
-                    // callee has written the tail result to X0 on OK, or returns
-                    // UNWIND on a propagated unwind. Either way, return the
-                    // status directly (no continuation, no own-frame spill).
                     let fref = jit_module.declare_func_in_func(member_fid, builder.func);
-                    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
-                    let status = builder.inst_results(call)[0];
-                    builder.ins().return_(&[status]);
+                    if rec.tail_return_calls {
+                        // Hidden tail-cycle bodies use Cranelift's `tail`
+                        // convention, so this edge can discard the current
+                        // machine frame instead of growing one native frame per
+                        // member hop.
+                        builder.ins().return_call(fref, &[frame_ptr, ctx_ptr]);
+                    } else {
+                        // Native tail call to the member over the shared frame;
+                        // the callee has written the tail result to X0 on OK, or
+                        // returns UNWIND on a propagated unwind. Either way,
+                        // return the status directly (no continuation, no
+                        // own-frame spill).
+                        let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                        let status = builder.inst_results(call)[0];
+                        builder.ins().return_(&[status]);
+                    }
                     block_terminated = true;
                     continue;
                 }
