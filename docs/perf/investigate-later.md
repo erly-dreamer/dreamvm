@@ -172,6 +172,16 @@ Landed levers (detail in each bullet's LANDED note below or the experiment doc):
   `drop_in_place<DispatchStep>` from 10.16% self time to 1.05%. The integrated
   throughput oracle matched OTP and reported `callext_bif` 16.17x. Details:
   `docs/perf/runs/callext-bif-dispatch-continue-2026-07-07.md`.
+- **W24**: The untraced, no-`save_calls` static `erlang:++/2` `CallExt` path
+  now stays on the dispatcher's loop-local `ip` and `fcalls` state instead of
+  flushing through `with_canonical_dispatch` for every append call. Debugger,
+  breakpoint, tracing, `save_calls`, dynamic BIF, process-BIF, user-module, and
+  autoload cases still route through the canonical handler. Focused release A/B
+  moved `callext_bif_loop:run/2` 516.6ms -> 474.0ms at 5M iterations and 1.016s
+  -> 949.7ms at 10M iterations; adjacent `fib`, `jit_callext`, and `sieve`
+  smokes were neutral. The branch throughput oracle matched OTP and reported
+  `callext_bif` 14.24x. Details:
+  `docs/perf/runs/callext-bif-append-local-2026-07-07.md`.
 
 Headline A/B (W1+W2, runs/wave12-ab-2026-07-06.md): tailchain 50.99 -> 26.80,
 gen_server 8.65 -> 5.44, ring 34.27 -> 30.87, every row a win or neutral. The
@@ -199,15 +209,14 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   through the loop-local `ip`, removing the old guard-helper/canonical-state
   flush from the top profile. The hot successful dispatch path also avoids
   materialising `DispatchStep::Continue`, moving the measured `DispatchStep`
-  drop glue out of the top profile. `callext_bif` remains the largest row at
-  16.17x on the integrated oracle. The latest visible residual suspects are generic
-  interpreter dispatch (`Dispatcher<P>::run_slot`), `tagged::view`,
-  `store_register`, residual `Term` drop/clone, `op_gc_bif2`, direct append
-  dispatch, and the remaining trace/TLS gates. The latest profile removed exact
-  guard helpers, `Term::eq` / `Term::cmp`, and `DispatchStep` drop glue from
-  the top self-time list, so the next `callext_bif` lane should start from the
-  dispatch-continue profile rather than older append allocation, guard-helper,
-  or drop-glue evidence. The broader
+  drop glue out of the top profile. The untraced static append opcode path now
+  also charges and advances through loop-local state. `callext_bif` remains the
+  largest row at 14.24x on the branch oracle. The latest visible residual
+  suspects are generic interpreter dispatch (`Dispatcher<P>::run_slot`),
+  `tagged::view`, `store_register`, residual `Term` drop/clone, `op_gc_bif2`,
+  and the remaining trace/TLS gates. The next `callext_bif` lane should start
+  from a fresh post-append-local profile rather than older append allocation,
+  guard-helper, or drop-glue evidence. The broader
   `try_intercept_*` string-compare chain still runs for external calls other
   than this static BIF and should only be widened from fresh profile evidence.
   `ProcessBifTable::lookup` and apply/dynamic lookup still allocate owned MFA

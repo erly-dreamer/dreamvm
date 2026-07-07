@@ -1408,6 +1408,34 @@ Residuals after this lane: generic dispatch in `Dispatcher<P>::run_slot`,
 `tagged::view`, `store_register`, `op_gc_bif2`, residual `Term` drop/clone,
 direct append dispatch, and the remaining trace/TLS gates.
 
+### Static append local-state split (landed)
+
+After the hot continue return-channel split, the `callext_bif` row still paid
+the canonical-state bridge around every non-tail static `erlang:++/2`
+`CallExt`. That bridge flushes loop-local `ip` and `fcalls` into
+`ProcessImpl`, calls the canonical handler, then reloads them after the helper
+charges reductions and advances the instruction pointer.
+
+The untraced, no-`save_calls` static append path now stays on the loop-local
+state directly. It still uses the same debugger and breakpoint gate, caught
+dispatch guard, dispatch trace marker, call-count profile entry, direct append
+helper, scaled reduction charge, and BIF-frame exception wrapping. The
+observable paths that need canonical state remain on the old handler:
+debugger, breakpoint, tracing, `save_calls`, dynamic BIF, process-BIF,
+user-module, and autoload.
+
+Measured in
+`docs/perf/runs/callext-bif-append-local-2026-07-07.md`: focused release A/B on
+`callext_bif_loop:run/2` moved 516.6ms -> 474.0ms at 5M iterations and 1.016s
+-> 949.7ms at 10M iterations. Adjacent `fib`, `jit_callext`, and `sieve`
+smokes were neutral. The branch throughput oracle matched OTP and reported
+`callext_bif` at 14.24x.
+
+Residuals after this lane need a fresh profile before the next change. The
+likely remaining suspects are generic dispatch in `Dispatcher<P>::run_slot`,
+`tagged::view`, `store_register`, `op_gc_bif2`, residual `Term` drop/clone,
+and the remaining trace/TLS gates.
+
 ### Shrink the per-call `ReturnFrame` -- box the rare trace mark (landed)
 
 The next dispatch lever after the C4 flip shipped default-ON, found by sizing the

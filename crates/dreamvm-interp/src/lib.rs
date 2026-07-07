@@ -10836,8 +10836,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             }
 
-            Instruction::CallExt { arity, dest } => self
-                .with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext::<JIT>(arity, dest, module)),
+            Instruction::CallExt { arity, dest } => {
+                self.op_call_ext_local::<JIT>(arity, dest, module, ip, fcalls)
+            }
 
             // --- guard handlers: branch by updating loop-local `ip` ---
             Instruction::IsEqExact { fail, a, b } => {
@@ -11220,6 +11221,91 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.record_gc_live(*live);
         *ip += 1;
         Ok(())
+    }
+
+    /// `call_ext` local-state variant for the hottest statically-known BIF
+    /// shape. Everything except an untraced `erlang:++/2` site falls back to
+    /// the canonical handler so debugger, trace, `save_calls`, dynamic BIF,
+    /// process-BIF, user-module, and autoload behavior stays in one place.
+    #[inline(always)]
+    fn op_call_ext_local<const JIT: bool>(
+        &mut self,
+        arity: &u32,
+        dest: &ExtFunc,
+        module: &DreamModule,
+        ip: &mut usize,
+        fcalls: &mut i32,
+    ) -> Result<(), DispatchStop> {
+        let Some(_bif_ref) = dest.bif_ref else {
+            return self.with_canonical_dispatch(ip, fcalls, |s| {
+                s.op_call_ext::<JIT>(arity, dest, module)
+            });
+        };
+
+        if self.process.save_calls_depth.is_some() || self.process.trace_flags != 0 {
+            return self.with_canonical_dispatch(ip, fcalls, |s| {
+                s.op_call_ext::<JIT>(arity, dest, module)
+            });
+        }
+
+        debug_assert_eq!(*arity, dest.arity);
+        let module_name = dest.module.atom().as_str();
+        let func_name = dest.function.atom().as_str();
+        let dest_arity = dest.arity;
+        if !Self::static_bif_preempts_intercepts_now(module_name, func_name, dest_arity) {
+            return self.with_canonical_dispatch(ip, fcalls, |s| {
+                s.op_call_ext::<JIT>(arity, dest, module)
+            });
+        }
+
+        let _caught = dreamvm_resources::CaughtDispatch::new();
+        let site = DispatchSite::CallExt;
+        let trace_label = site.trace_label();
+        trace_dispatch(
+            trace_label,
+            module_name,
+            func_name,
+            dest_arity,
+            DispatchOutcome::Bif,
+        );
+        dreamvm_bif_erlang::trace::call_profile_enter(
+            self.process.pid.inner(),
+            0,
+            self.process.alloc_words,
+            module_name,
+            func_name,
+            dest_arity,
+        );
+
+        let dispatch_result = dreamvm_bif_erlang::dispatch_append_op_direct(
+            &self.process.x_regs[0],
+            &self.process.x_regs[1],
+        );
+        match dispatch_result {
+            Ok((result, raw_cost)) => {
+                let scaled = Self::scale_bif_cost(raw_cost);
+                *fcalls = (*fcalls).saturating_sub(scaled as i32);
+                match result {
+                    dreamvm_bif_erlang::AppendOpDirectResult::KeepLeft => {}
+                    dreamvm_bif_erlang::AppendOpDirectResult::Value(result) => {
+                        self.process.x_regs[0] = result;
+                    }
+                }
+                *ip += 1;
+                Ok(())
+            }
+            Err((exc, raw_cost)) => {
+                let scaled = Self::scale_bif_cost(raw_cost);
+                *fcalls = (*fcalls).saturating_sub(scaled as i32);
+                let args = [
+                    self.process.x_regs[0].clone(),
+                    self.process.x_regs[1].clone(),
+                ];
+                Err(DispatchStop::Error(InterpError::Exception(
+                    Self::maybe_wrap_apply_top_frame(site, exc, module_name, func_name, &args),
+                )))
+            }
+        }
     }
 
     /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
