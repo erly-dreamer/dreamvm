@@ -507,6 +507,47 @@ tests pin the post-hoist size so a future field addition lands in the
 right cluster. See the "Process struct bloat" bullet in
 `docs/perf/investigate-later.md`.
 
+### monitor/link cluster hoist (2026-07-07)
+
+Wave-1 left the monitor/link cluster inline on the hot record: `links`,
+`priority_links`, `monitors_out`, `priority_monitors_out`,
+`alias_monitors_out`, `name_monitors_out`, `monitors_in`,
+`name_monitors_in` (eight collection control blocks, ~360 B). Most
+processes have empty monitor/link sets, so this was per-spawn zeroing
+cost and per-exit walk cache-line bloat for usually-empty state.
+
+The eight fields move onto the SAME `Box<ProcessRareState>` wave-1
+introduced (one allocation, one accessor set, no second box). A process
+with no monitors/links keeps the box `None`, so the per-exit walk
+degrades to a cheap `rare_opt` None-check and per-spawn pays nothing for
+the cluster; a process that actually holds monitors/links materialises
+the box on first use and the exit walk processes them. The per-exit
+capture in `ProcessTable::exit_process` and `remove_process_halted`
+reads each field through `rare_opt().map_or(empty, walk)` so `None` is
+the fast path; writers (link / unlink / monitor / demonitor / the signal
+drain) go through `rare_mut` as before.
+
+Struct footprint: `Process` shrank from 1240 B to 880 B under
+`--features unsafe-arena` (864 B default), a further 360 B / ~29% cut on
+top of wave-1 (1688 -> 880 is a 48% cut from the original pre-hoist
+baseline). `ProcessRareState` grows from 472 B to 832 B, paid only by
+processes that touch a rare feature. The
+`process_hot_record_stays_compact` cap tightens to 904 and
+`rare_state_holds_the_cold_cluster`'s cold-cluster floor rises to 800 to
+pin the post-hoist layout.
+
+Measurement (powersave governor, busy shared host, so relative
+directional only, needs quiet-host A/B): the `spawn_footprint` Criterion
+bench shows a directional improvement across batch_1/64/256/1024 (the
+field-zeroing + empty-collection-Drop cut is real), but the magnitude is
+inflated by host load and the powersave governor; the isolated
+`spawn_defaults_get/read` control is unchanged (5.7 -> 5.6 ns),
+confirming the change is confined to the `Process` struct. The
+`scripts/perf-process-spawn-footprint-ab.sh` driver (in
+`~/dreamvm-test-perf/scripts/`) runs the quiet-host A/B. The `ring` row
+of `scripts/perf-throughput.sh` is the end-to-end spawn+send+receive
+signal and is the orchestrator's batched-verification target.
+
 ### SpawnDefaults lock-free read path (2026-07-06)
 
 `SpawnDefaults` (the VM-wide spawn defaults: `fullsweep_after`,
