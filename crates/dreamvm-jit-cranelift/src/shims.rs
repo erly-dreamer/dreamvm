@@ -51,6 +51,8 @@ pub struct ShimCtx {
     /// reconstructs its call stack from it. Owned by the `execute_jit` entry;
     /// null / unused for a non-recursion (leaf) region.
     pub unwind: *mut Vec<dreamvm_interp::UnwoundFrame>,
+    /// Optional process-aware BIF context for process-op regions.
+    pub process_ctx: *mut std::ffi::c_void,
 }
 
 // ---------------------------------------------------------------------------
@@ -75,7 +77,9 @@ mod shims_impl {
     };
 
     use crate::frame::{
-        JITFRAME_DEOPT, JITFRAME_EXCEPTION, JITFRAME_UNWIND, JitFrame, X_REG_COUNT,
+        JITFRAME_DEOPT, JITFRAME_EXCEPTION, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_CONTINUE,
+        JITFRAME_PROCESS_STEP_WAIT, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT, JITFRAME_UNWIND, JitFrame,
+        X_REG_COUNT,
     };
     use crate::shims::ShimCtx;
 
@@ -665,6 +669,85 @@ mod shims_impl {
             spill_frame_to_unwind(frame, ctx_ptr, resume_ip, 0);
         }
         u64::from(JITFRAME_UNWIND)
+    }
+
+    unsafe fn spill_process_exit(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        packed: u64,
+        step_tag: u32,
+        timeout_ip: usize,
+        timeout_ms: u64,
+    ) {
+        let resume_ip = (packed >> 32) as usize;
+        let y_len = (packed & 0xffff_ffff) as usize;
+        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        unsafe {
+            (*frame).process_resume_ip = resume_ip;
+            (*frame).process_step_tag = step_tag;
+            (*frame).process_timeout_ip = timeout_ip;
+            (*frame).process_timeout_ms = timeout_ms;
+            spill_frame_to_unwind(frame, ctx_ptr, resume_ip, y_len);
+        }
+    }
+
+    /// Spill the current activation and resume in the interpreter.
+    ///
+    /// `packed` stores `(resume_ip << 32) | y_len`.
+    pub extern "C" fn shim_process_exit_continue(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        packed: u64,
+        _unused0: u64,
+        _unused1: u64,
+    ) -> u64 {
+        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        unsafe {
+            spill_process_exit(frame, ctx_ptr, packed, JITFRAME_PROCESS_STEP_CONTINUE, 0, 0);
+        }
+        u64::from(JITFRAME_PROCESS_EXIT)
+    }
+
+    /// Spill the current activation and park on receive.
+    ///
+    /// `packed` stores `(resume_ip << 32) | y_len`.
+    pub extern "C" fn shim_process_exit_wait(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        packed: u64,
+        _unused0: u64,
+        _unused1: u64,
+    ) -> u64 {
+        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        unsafe {
+            spill_process_exit(frame, ctx_ptr, packed, JITFRAME_PROCESS_STEP_WAIT, 0, 0);
+        }
+        u64::from(JITFRAME_PROCESS_EXIT)
+    }
+
+    /// Spill the current activation and park on receive with a finite timeout.
+    ///
+    /// `packed` stores `(resume_ip << 32) | y_len`; `timeout_ip` is the
+    /// module-level timeout instruction and `timeout_ms` is relative.
+    pub extern "C" fn shim_process_exit_wait_timeout(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        packed: u64,
+        timeout_ip: u64,
+        timeout_ms: u64,
+    ) -> u64 {
+        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        unsafe {
+            spill_process_exit(
+                frame,
+                ctx_ptr,
+                packed,
+                JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
+                timeout_ip as usize,
+                timeout_ms,
+            );
+        }
+        u64::from(JITFRAME_PROCESS_EXIT)
     }
 
     // -----------------------------------------------------------------------
@@ -2121,6 +2204,9 @@ mod shims_impl {
     pub use shim_move_x_x as shim_move_x_x_impl;
     pub use shim_move_x_y as shim_move_x_y_impl;
     pub use shim_move_y_x as shim_move_y_x_impl;
+    pub use shim_process_exit_continue as shim_process_exit_continue_impl;
+    pub use shim_process_exit_wait as shim_process_exit_wait_impl;
+    pub use shim_process_exit_wait_timeout as shim_process_exit_wait_timeout_impl;
     pub use shim_put_list as shim_put_list_impl;
     pub use shim_put_map_assoc as shim_put_map_assoc_impl;
     pub use shim_put_map_exact as shim_put_map_exact_impl;
@@ -2225,6 +2311,9 @@ mod shims_safe {
     safe_stub!(shim_select_val_impl);
     safe_stub!(shim_spill_frame_impl);
     safe_stub!(shim_raw_tail_unwind_impl);
+    safe_stub!(shim_process_exit_continue_impl);
+    safe_stub!(shim_process_exit_wait_impl);
+    safe_stub!(shim_process_exit_wait_timeout_impl);
     safe_stub!(shim_store_bool_impl);
     safe_stub!(shim_store_int_impl);
     safe_stub!(shim_typed_current_spill_impl);
@@ -2262,6 +2351,9 @@ pub use shims_impl::{
     shim_is_tuple_impl as shim_is_tuple, shim_move_lit_x_impl as shim_move_lit_x,
     shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
+    shim_process_exit_continue_impl as shim_process_exit_continue,
+    shim_process_exit_wait_impl as shim_process_exit_wait,
+    shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
     shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
@@ -2299,6 +2391,9 @@ pub use shims_safe::{
     shim_is_tuple_impl as shim_is_tuple, shim_move_lit_x_impl as shim_move_lit_x,
     shim_move_lit_y_impl as shim_move_lit_y, shim_move_x_x_impl as shim_move_x_x,
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
+    shim_process_exit_continue_impl as shim_process_exit_continue,
+    shim_process_exit_wait_impl as shim_process_exit_wait,
+    shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
     shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
@@ -2315,9 +2410,12 @@ mod tests {
 
     use dreamvm_term::{Term, fixnum::FIXNUM_MAX};
 
-    use crate::frame::{JITFRAME_OK, JitFrame, X_REG_COUNT};
+    use crate::frame::{
+        JITFRAME_OK, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT, JitFrame,
+        X_REG_COUNT,
+    };
 
-    use super::shim_store_int;
+    use super::{ShimCtx, shim_process_exit_wait_timeout, shim_store_int};
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
         JitFrame {
@@ -2336,6 +2434,10 @@ mod tests {
             native_resume_y0: 0,
             native_resume_y_len: 0,
             native_resume_ip: 0,
+            process_resume_ip: 0,
+            process_step_tag: 0,
+            process_timeout_ip: 0,
+            process_timeout_ms: 0,
             append_nil_cache_src: 0,
             append_nil_cache_word: 0,
             append_nil_cache_raw_cost: 0,
@@ -2366,6 +2468,38 @@ mod tests {
         shim_store_int(&mut frame, 0, 42, 0, 0);
 
         assert_eq!(x[0], Term::int(42));
+    }
+
+    #[test]
+    fn process_exit_wait_timeout_spills_frame_and_sets_step() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        let mut frame = frame_for(&mut x);
+        let mut unwind = Vec::new();
+        let ctx = ShimCtx {
+            bif_table: ptr::null(),
+            module: ptr::null(),
+            call_stack: ptr::null_mut(),
+            unwind: &mut unwind,
+            process_ctx: ptr::null_mut(),
+        };
+
+        let packed = 123_u64 << 32;
+        let status = shim_process_exit_wait_timeout(
+            &mut frame,
+            &ctx as *const ShimCtx as u64,
+            packed,
+            456,
+            789,
+        );
+
+        assert_eq!(status, u64::from(JITFRAME_PROCESS_EXIT));
+        assert_eq!(frame.process_resume_ip, 123);
+        assert_eq!(frame.process_step_tag, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT);
+        assert_eq!(frame.process_timeout_ip, 456);
+        assert_eq!(frame.process_timeout_ms, 789);
+        assert_eq!(unwind.len(), 1);
+        assert_eq!(unwind[0].resume_ip, 123);
+        assert!(unwind[0].y_frame.is_empty());
     }
 
     #[test]

@@ -1965,6 +1965,9 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             dreamvm_interp::LeafJitOutcome::NativeRecursionYield { .. } => {
                 panic!("native recursion yield is disabled for this hook test")
             }
+            dreamvm_interp::LeafJitOutcome::ProcessExit { .. } => {
+                panic!("a non-leaf (never compiled) must never take a process exit")
+            }
         }
     }
     assert!(
@@ -4652,6 +4655,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 false,
                 None,
                 None,
+                None,
             );
             slots += 1;
             total_reds += (slot_budget - fcalls) as i64;
@@ -4670,6 +4674,9 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 }
                 dreamvm_interp::LeafJitOutcome::NativeRecursionYield { .. } => {
                     panic!("native recursion yield is disabled for this standalone run")
+                }
+                dreamvm_interp::LeafJitOutcome::ProcessExit { .. } => {
+                    panic!("a standalone self-tail loop must never take a process exit")
                 }
             }
         }
@@ -4975,6 +4982,7 @@ mod callext_native {
                 false,
                 None,
                 None,
+                None,
             );
             let jit = match out {
                 dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,
@@ -5094,6 +5102,7 @@ mod callext_native {
                 &mut fcalls,
                 true,
                 false,
+                None,
                 None,
                 None,
             );
@@ -5273,6 +5282,7 @@ mod callext_native {
                 &mut fcalls,
                 true,
                 false,
+                None,
                 None,
                 None,
             );

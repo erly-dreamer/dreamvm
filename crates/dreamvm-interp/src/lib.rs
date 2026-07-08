@@ -9647,6 +9647,20 @@ pub enum LeafJitOutcome {
         /// Captured raw state from the typed fused-recursion body.
         state: NativeRecursionYieldState,
     },
+    /// A process-aware native region exited at an interpreter boundary after
+    /// spilling its live activation frames. Unlike pure-function deopt, the
+    /// interpreter must not re-run the function from its original args: process
+    /// opcodes such as `remove_message` and `send` may already have executed.
+    /// The call-site handler rebuilds the ordinary interpreter frames, then
+    /// returns `step` to the dispatch trampoline or scheduler.
+    #[cfg(feature = "unsafe-jit")]
+    ProcessExit {
+        /// In-flight activations, innermost first, as for recursion unwind.
+        frames: Vec<UnwoundFrame>,
+        /// Scheduler-facing result for the instruction boundary that stopped
+        /// the native region.
+        step: DispatchStep,
+    },
 }
 
 /// One in-flight native recursion activation spilled to the interpreter on an
@@ -9806,6 +9820,34 @@ pub trait LeafJitHook {
     ) -> LeafJitOutcome {
         let _ = (module, state, x_regs, bif_table, fcalls, allow_native_yield);
         LeafJitOutcome::NotCompiled
+    }
+
+    /// Run a process-aware local callee. This is separate from [`Self::try_call`]
+    /// because process opcodes cannot use whole-function deopt after an
+    /// observable mailbox or send effect. The default delegates to the pure
+    /// entry so existing hooks keep their current behaviour.
+    #[allow(clippy::too_many_arguments)]
+    fn try_process_call(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+        x_regs: &mut Vec<Term>,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        proc_ctx: &mut ProcessBifCtx<'_>,
+        fcalls: &mut i32,
+        allow_native_yield: bool,
+    ) -> LeafJitOutcome {
+        let _ = proc_ctx;
+        self.try_call(
+            module,
+            func,
+            arity,
+            x_regs,
+            bif_table,
+            fcalls,
+            allow_native_yield,
+        )
     }
 }
 
@@ -13246,6 +13288,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     #[cfg(feature = "unsafe-jit")]
+    fn reconstruct_process_jit_exit(
+        &mut self,
+        frames: Vec<UnwoundFrame>,
+        entry: UnwindEntry,
+        step: DispatchStep,
+    ) -> Result<DispatchStep, InterpError> {
+        self.reconstruct_unwind_frames(frames, entry);
+        if matches!(
+            step,
+            DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. }
+        ) {
+            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+        }
+        Ok(step)
+    }
+
+    #[cfg(feature = "unsafe-jit")]
     fn native_y_frame(y_len: usize, y0: i64) -> Vec<Term> {
         let mut y_frame = vec![Term::nil(); y_len];
         if y_len > 0 {
@@ -13375,6 +13434,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 | LeafJitOutcome::Yielded
                 | LeafJitOutcome::Unwound { .. }
                 | LeafJitOutcome::NativeRecursionYield { .. }
+                | LeafJitOutcome::ProcessExit { .. }
         ) {
             self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
         }
@@ -13406,6 +13466,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
                 Err(InterpError::Yielded { resume_ip })
             }
+            LeafJitOutcome::ProcessExit { frames, step } => self
+                .reconstruct_process_jit_exit(
+                    frames,
+                    match entry {
+                        NativeRecursionEntry::Call { return_ip } => UnwindEntry::Call { return_ip },
+                        NativeRecursionEntry::TailCall => UnwindEntry::TailCall,
+                    },
+                    step,
+                )
+                .map(Some),
             LeafJitOutcome::InterpreterOnly | LeafJitOutcome::NotCompiled => {
                 self.materialize_native_recursion(cont);
                 Ok(Some(DispatchStep::Continue))
@@ -13449,18 +13519,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
         let allow_native_yield = self.preemptible;
-        with_leaf_jit_hook(|hook| {
-            hook.try_call(
-                &module,
-                &name,
-                arity,
-                x_regs,
-                bif,
-                fcalls,
-                allow_native_yield,
-            )
-        })
-        .unwrap_or(LeafJitOutcome::NotCompiled)
+        if let Some(proc_ctx) = self.proc_ctx.as_deref_mut() {
+            with_leaf_jit_hook(|hook| {
+                hook.try_process_call(
+                    &module,
+                    &name,
+                    arity,
+                    x_regs,
+                    bif,
+                    proc_ctx,
+                    fcalls,
+                    allow_native_yield,
+                )
+            })
+            .unwrap_or(LeafJitOutcome::NotCompiled)
+        } else {
+            with_leaf_jit_hook(|hook| {
+                hook.try_call(
+                    &module,
+                    &name,
+                    arity,
+                    x_regs,
+                    bif,
+                    fcalls,
+                    allow_native_yield,
+                )
+            })
+            .unwrap_or(LeafJitOutcome::NotCompiled)
+        }
     }
 
     fn op_call<const JIT: bool>(
@@ -13496,6 +13582,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | LeafJitOutcome::Yielded
                     | LeafJitOutcome::Unwound { .. }
                     | LeafJitOutcome::NativeRecursionYield { .. }
+                    | LeafJitOutcome::ProcessExit { .. }
             ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
@@ -13537,6 +13624,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         state,
                     });
                     return Err(InterpError::Yielded { resume_ip });
+                }
+                LeafJitOutcome::ProcessExit { frames, step } => {
+                    return self.reconstruct_process_jit_exit(
+                        frames,
+                        UnwindEntry::Call {
+                            return_ip: self.process.ip + 1,
+                        },
+                        step,
+                    );
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     self.cur_module.jit_skip_mark(target_ip);
@@ -13639,6 +13735,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     | LeafJitOutcome::Yielded
                     | LeafJitOutcome::Unwound { .. }
                     | LeafJitOutcome::NativeRecursionYield { .. }
+                    | LeafJitOutcome::ProcessExit { .. }
             ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
@@ -13672,6 +13769,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         state,
                     });
                     return Err(InterpError::Yielded { resume_ip });
+                }
+                LeafJitOutcome::ProcessExit { frames, step } => {
+                    return self.reconstruct_process_jit_exit(frames, UnwindEntry::TailCall, step);
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     self.cur_module.jit_skip_mark(target_ip);
@@ -18755,7 +18855,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let outcome = self.try_jit_ext_leaf(&target_mod, &dest.function, dest.arity);
             if matches!(
                 &outcome,
-                LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded | LeafJitOutcome::Unwound { .. }
+                LeafJitOutcome::Ran(_)
+                    | LeafJitOutcome::Yielded
+                    | LeafJitOutcome::Unwound { .. }
+                    | LeafJitOutcome::ProcessExit { .. }
             ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
@@ -18787,6 +18890,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return_ip,
                             return_module,
                         },
+                    );
+                }
+                LeafJitOutcome::ProcessExit { frames, step } => {
+                    let return_module = Arc::clone(&self.cur_module);
+                    let return_ip = self.process.ip + 1;
+                    self.cur_module = Arc::clone(&target_mod);
+                    return self.reconstruct_process_jit_exit(
+                        frames,
+                        UnwindEntry::CallExt {
+                            return_ip,
+                            return_module,
+                        },
+                        step,
                     );
                 }
                 LeafJitOutcome::InterpreterOnly => {

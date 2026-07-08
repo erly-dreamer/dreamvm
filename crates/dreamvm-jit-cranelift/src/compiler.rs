@@ -61,13 +61,13 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
+#[cfg(feature = "unsafe-jit")]
 use smallvec::SmallVec;
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
-use dreamvm_interp::{
-    CostModel, InterpError, NativeRecursionSite, NativeRecursionYieldState, StandardCost,
-    call_function,
-};
+use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
+#[cfg(feature = "unsafe-jit")]
+use dreamvm_interp::{DispatchStep, NativeRecursionYieldState};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
@@ -77,6 +77,11 @@ use dreamvm_term::{AtomIndex, Term};
 use crate::frame::{
     JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_NATIVE_RECURSION_YIELD, JITFRAME_OK, JITFRAME_UNWIND,
     JITFRAME_YIELD,
+};
+#[cfg(feature = "unsafe-jit")]
+use crate::frame::{
+    JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_CONTINUE, JITFRAME_PROCESS_STEP_WAIT,
+    JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
 };
 use crate::shims::{
     shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
@@ -88,6 +93,7 @@ use crate::shims::{
     shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
     shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
+    shim_process_exit_continue, shim_process_exit_wait, shim_process_exit_wait_timeout,
     shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_record, shim_put_tuple,
     shim_raw_tail_unwind, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
     shim_store_bool, shim_store_int, shim_test_arity, shim_typed_current_spill,
@@ -251,6 +257,7 @@ pub struct CompiledFunction {
     pub ext_callable: bool,
     /// Internal summary for simple ext-call targets that can run as raw integer
     /// code in the caller. `None` for every general target.
+    #[allow(dead_code)]
     pub(crate) raw_ext_fixnum: Option<ExtRawFixnumOp>,
     /// Shared fused-recursion body entry used to resume a typed native
     /// continuation. `None` for ordinary leaves and non-typed recursion.
@@ -420,7 +427,7 @@ pub struct JitCache {
 }
 
 enum JitCacheLookup<'a> {
-    Compiled(&'a CompiledFunction),
+    Compiled(#[allow(dead_code)] &'a CompiledFunction),
     InterpreterOnly,
     Unknown,
 }
@@ -624,6 +631,18 @@ impl JitCompiler {
             shim_typed_current_spill as *const u8,
         );
         jit_builder.symbol("shim_raw_tail_unwind", shim_raw_tail_unwind as *const u8);
+        jit_builder.symbol(
+            "shim_process_exit_continue",
+            shim_process_exit_continue as *const u8,
+        );
+        jit_builder.symbol(
+            "shim_process_exit_wait",
+            shim_process_exit_wait as *const u8,
+        );
+        jit_builder.symbol(
+            "shim_process_exit_wait_timeout",
+            shim_process_exit_wait_timeout as *const u8,
+        );
         jit_builder.symbol("shim_code_load_epoch", shim_code_load_epoch as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -10239,6 +10258,7 @@ pub fn run_or_interpret(
                     false,
                     None,
                     None,
+                    None,
                 ) {
                     LeafJitOutcome::Ran(r) => return r,
                     LeafJitOutcome::Yielded => continue,
@@ -10645,6 +10665,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 allow_native_yield && native_resume_code_ptr.is_some(),
                 None,
                 native_recursion_sites.as_ref(),
+                None,
             );
             let consumed = burst - burst_fcalls; // >= 0
             *fcalls = real - consumed;
@@ -10712,6 +10733,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // `call_function` re-run cannot. Restores args + returns `NotCompiled`.
             has_ext_calls,
             false,
+            None,
             None,
             None,
         );
@@ -10785,6 +10807,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             allow_native_yield,
             Some(state),
             Some(&state.sites),
+            None,
         );
         let consumed = burst - burst_fcalls;
         *fcalls = real - consumed;
@@ -10914,6 +10937,7 @@ pub fn execute_jit(
     native_yield_allowed: bool,
     native_resume: Option<&NativeRecursionYieldState>,
     native_sites: Option<&Arc<[NativeRecursionSite]>>,
+    process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
 ) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
     // register file (`x_regs`), which already holds the args at `[0..arity]` and
@@ -10974,6 +10998,9 @@ pub fn execute_jit(
         module: module as *const DreamModule,
         call_stack: &mut scratch.call_stack as *mut Vec<usize>,
         unwind: &mut scratch.unwind as *mut Vec<dreamvm_interp::UnwoundFrame>,
+        process_ctx: process_ctx
+            .map(|ctx| ctx as *mut dreamvm_interp::ProcessBifCtx<'_> as *mut std::ffi::c_void)
+            .unwrap_or(std::ptr::null_mut()),
     };
 
     let mut frame = JitFrame {
@@ -10992,6 +11019,10 @@ pub fn execute_jit(
         native_resume_y0: 0,
         native_resume_y_len: 0,
         native_resume_ip: 0,
+        process_resume_ip: 0,
+        process_step_tag: 0,
+        process_timeout_ip: 0,
+        process_timeout_ms: 0,
         append_nil_cache_src: 0,
         append_nil_cache_word: 0,
         append_nil_cache_raw_cost: 0,
@@ -11084,6 +11115,29 @@ pub fn execute_jit(
                     ),
                 },
             }
+        }
+        JITFRAME_PROCESS_EXIT => {
+            if !frame.exception_ptr.is_null() {
+                // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+                unsafe {
+                    let _ = take_frame_exception(&mut frame);
+                }
+            }
+            *fcalls = frame.fcalls;
+            let frames = std::mem::take(&mut scratch.unwind);
+            let step = match frame.process_step_tag {
+                JITFRAME_PROCESS_STEP_CONTINUE => DispatchStep::Continue,
+                JITFRAME_PROCESS_STEP_WAIT => DispatchStep::Wait {
+                    resume_ip: frame.process_resume_ip,
+                },
+                JITFRAME_PROCESS_STEP_WAIT_TIMEOUT => DispatchStep::WaitTimeout {
+                    resume_ip: frame.process_resume_ip,
+                    timeout_ip: frame.process_timeout_ip,
+                    timeout_ms: frame.process_timeout_ms,
+                },
+                _ => DispatchStep::Continue,
+            };
+            LeafJitOutcome::ProcessExit { frames, step }
         }
         JITFRAME_BAIL => {
             // Defensive never-taken path (a recursion-mode end-of-function

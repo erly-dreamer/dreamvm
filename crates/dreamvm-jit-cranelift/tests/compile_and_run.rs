@@ -1964,6 +1964,9 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             LeafJitOutcome::NativeRecursionYield { .. } => {
                 panic!("native recursion yield is disabled for this hook test")
             }
+            LeafJitOutcome::ProcessExit { .. } => {
+                panic!("a self-tail loop must never take a process exit")
+            }
         }
     }
     assert!(
@@ -2526,6 +2529,9 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
             }
             LeafJitOutcome::NativeRecursionYield { .. } => {
                 panic!("native recursion yield is disabled for this hook test")
+            }
+            LeafJitOutcome::ProcessExit { .. } => {
+                panic!("a non-recursive leaf must never take a process exit")
             }
         }
     }

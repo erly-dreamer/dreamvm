@@ -68,6 +68,14 @@ pub struct JitFrame {
     pub native_resume_y_len: usize,
     /// Module-level ip of the current pending-call instruction.
     pub native_resume_ip: usize,
+    /// Module-level ip to store on a process-aware native exit.
+    pub process_resume_ip: usize,
+    /// Process-aware dispatch step tag.
+    pub process_step_tag: u32,
+    /// Module-level timeout ip for a process-aware wait-timeout exit.
+    pub process_timeout_ip: usize,
+    /// Relative timeout in milliseconds for a process-aware wait-timeout exit.
+    pub process_timeout_ms: u64,
     /// Source X register for the nil-RHS append validation cache.
     pub append_nil_cache_src: usize,
     /// Raw `Term` word validated for the nil-RHS append cache.
@@ -136,6 +144,19 @@ pub const JITFRAME_UNWIND: u32 = 5;
 pub const JITFRAME_BAIL: u32 = 6;
 /// Status: typed fused recursion suspended as process-owned native state.
 pub const JITFRAME_NATIVE_RECURSION_YIELD: u32 = 7;
+/// Status: process-aware native region exited to the interpreter.
+#[cfg(feature = "unsafe-jit")]
+pub const JITFRAME_PROCESS_EXIT: u32 = 8;
+
+/// Process exit step: continue in the interpreter.
+#[cfg(feature = "unsafe-jit")]
+pub const JITFRAME_PROCESS_STEP_CONTINUE: u32 = 0;
+/// Process exit step: park on receive.
+#[cfg(feature = "unsafe-jit")]
+pub const JITFRAME_PROCESS_STEP_WAIT: u32 = 1;
+/// Process exit step: park on receive with a finite timeout.
+#[cfg(feature = "unsafe-jit")]
+pub const JITFRAME_PROCESS_STEP_WAIT_TIMEOUT: u32 = 2;
 
 /// Number of X-register slots in the JIT register file.
 #[cfg(feature = "unsafe-jit")]
