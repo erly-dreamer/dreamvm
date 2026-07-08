@@ -351,6 +351,16 @@ through the loop branch label and simple `jit_callext_b:add/2`, with boxed
 state materialized only at visibility and cold miss boundaries. Details:
 `docs/perf/runs/jit-raw-callext-hot-state-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after static append nil-RHS peephole:** the
+static-BIF `CallExt` row moved. Interleaved release A/B against the raw
+`CallExt` baseline moved `callext_bif_loop:run/2 5M` median 169 ms -> 119 ms.
+Hardware counters moved cycles 0.748B -> 0.557B, instructions 3.072B ->
+2.451B, and branches 0.647B -> 0.477B. The user-module `jit_callext_a:run/2`
+control row stayed retired-work neutral. The remaining `callext_bif_loop`
+problem is boxed loop state around allocation, append failure, yield coherence,
+and final visibility. Details:
+`docs/perf/runs/jit-static-append-nil-peephole-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

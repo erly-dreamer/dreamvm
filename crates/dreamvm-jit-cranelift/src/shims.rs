@@ -757,6 +757,52 @@ mod shims_impl {
         }
     }
 
+    /// Static `call_ext erlang:++/2` with a known nil RHS and unchanged
+    /// accumulator register.
+    ///
+    /// Validates `X[src] ++ []`, charges the append walk cost, and leaves the
+    /// source register unchanged on the usual keep-left result. Failure deopts so
+    /// the interpreter re-run raises through the canonical `CallExt` path.
+    pub extern "C" fn shim_append_nil_rhs_x(
+        frame: *mut JitFrame,
+        _ctx_ptr: u64,
+        src_x: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let result = unsafe {
+            let src = src_x as usize;
+            if src >= X_REG_COUNT {
+                (*frame).status = JITFRAME_DEOPT;
+                return 1;
+            }
+            let x_ptr = (*frame).x_regs;
+            let left = &*x_ptr.add(src);
+            let right = Term::nil();
+            dreamvm_bif_erlang::dispatch_append_op_direct(left, &right)
+        };
+
+        match result {
+            Ok((dreamvm_bif_erlang::AppendOpDirectResult::KeepLeft, raw_cost)) => {
+                unsafe { charge_raw_reductions(frame, raw_cost) };
+                0
+            }
+            Ok((dreamvm_bif_erlang::AppendOpDirectResult::Value(term), raw_cost)) => {
+                unsafe {
+                    charge_raw_reductions(frame, raw_cost);
+                    x_write(frame, src_x as usize, term);
+                }
+                0
+            }
+            Err((_exc, _raw_cost)) => {
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
+            }
+        }
+    }
+
     /// Subtract a raw StandardCost-compatible BIF charge from the live frame.
     ///
     /// The JIT currently runs with `StandardCost` only, whose BIF cost multiplier
@@ -1856,6 +1902,7 @@ mod shims_impl {
 
     pub use shim_allocate as shim_allocate_impl;
     pub use shim_append_call_ext as shim_append_call_ext_impl;
+    pub use shim_append_nil_rhs_x as shim_append_nil_rhs_x_impl;
     pub use shim_bif1 as shim_bif1_impl;
     pub use shim_bif2 as shim_bif2_impl;
     pub use shim_code_load_epoch as shim_code_load_epoch_impl;
@@ -1953,6 +2000,7 @@ mod shims_safe {
     safe_stub!(shim_allocate_impl);
     safe_stub!(shim_deallocate_impl);
     safe_stub!(shim_append_call_ext_impl);
+    safe_stub!(shim_append_nil_rhs_x_impl);
     safe_stub!(shim_bif2_impl);
     safe_stub!(shim_bif1_impl);
     safe_stub!(shim_get_tuple_element_impl);
@@ -2008,10 +2056,10 @@ mod shims_safe {
 #[cfg(feature = "unsafe-jit")]
 pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
-    shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
-    shim_code_load_epoch_impl as shim_code_load_epoch, shim_deallocate_impl as shim_deallocate,
-    shim_get_hd_impl as shim_get_hd, shim_get_list_impl as shim_get_list,
-    shim_get_map_elements_impl as shim_get_map_elements,
+    shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
+    shim_bif2_impl as shim_bif2, shim_code_load_epoch_impl as shim_code_load_epoch,
+    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
+    shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,
@@ -2042,10 +2090,10 @@ pub use shims_impl::{
 #[cfg(not(feature = "unsafe-jit"))]
 pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
-    shim_bif1_impl as shim_bif1, shim_bif2_impl as shim_bif2,
-    shim_code_load_epoch_impl as shim_code_load_epoch, shim_deallocate_impl as shim_deallocate,
-    shim_get_hd_impl as shim_get_hd, shim_get_list_impl as shim_get_list,
-    shim_get_map_elements_impl as shim_get_map_elements,
+    shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
+    shim_bif2_impl as shim_bif2, shim_code_load_epoch_impl as shim_code_load_epoch,
+    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
+    shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
     shim_get_tuple_element_impl as shim_get_tuple_element,

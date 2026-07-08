@@ -78,17 +78,18 @@ use crate::frame::{
     JITFRAME_YIELD,
 };
 use crate::shims::{
-    shim_allocate, shim_append_call_ext, shim_bif1, shim_bif2, shim_code_load_epoch,
-    shim_deallocate, shim_get_hd, shim_get_list, shim_get_map_elements, shim_get_record_elements,
-    shim_get_record_field, shim_get_tl, shim_get_tuple_element, shim_has_map_fields,
-    shim_is_any_native_record, shim_is_atom, shim_is_binary, shim_is_bitstring, shim_is_boolean,
-    shim_is_eq_exact, shim_is_float, shim_is_function, shim_is_function2, shim_is_ge,
-    shim_is_integer, shim_is_list, shim_is_lt, shim_is_map, shim_is_native_record, shim_is_nil,
-    shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_record_accessible,
-    shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
-    shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_put_list, shim_put_map_assoc,
-    shim_put_map_exact, shim_put_record, shim_put_tuple, shim_select_tuple_arity, shim_select_val,
-    shim_spill_frame, shim_store_bool, shim_store_int, shim_test_arity,
+    shim_allocate, shim_append_call_ext, shim_append_nil_rhs_x, shim_bif1, shim_bif2,
+    shim_code_load_epoch, shim_deallocate, shim_get_hd, shim_get_list, shim_get_map_elements,
+    shim_get_record_elements, shim_get_record_field, shim_get_tl, shim_get_tuple_element,
+    shim_has_map_fields, shim_is_any_native_record, shim_is_atom, shim_is_binary,
+    shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
+    shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
+    shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid,
+    shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
+    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
+    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_record, shim_put_tuple,
+    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
+    shim_test_arity,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -552,6 +553,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_allocate", shim_allocate as *const u8);
         jit_builder.symbol("shim_deallocate", shim_deallocate as *const u8);
         jit_builder.symbol("shim_append_call_ext", shim_append_call_ext as *const u8);
+        jit_builder.symbol("shim_append_nil_rhs_x", shim_append_nil_rhs_x as *const u8);
         jit_builder.symbol("shim_bif2", shim_bif2 as *const u8);
         jit_builder.symbol("shim_bif1", shim_bif1 as *const u8);
         jit_builder.symbol("shim_is_eq_exact", shim_is_eq_exact as *const u8);
@@ -1930,6 +1932,7 @@ fn emit_body(
         allocate: declare_shim(jit_module, "shim_allocate", &sig)?,
         deallocate: declare_shim(jit_module, "shim_deallocate", &sig)?,
         append_call_ext: declare_shim(jit_module, "shim_append_call_ext", &sig)?,
+        append_nil_rhs_x: declare_shim(jit_module, "shim_append_nil_rhs_x", &sig)?,
         bif2: declare_shim(jit_module, "shim_bif2", &sig)?,
         bif1: declare_shim(jit_module, "shim_bif1", &sig)?,
         is_eq_exact: declare_shim(jit_module, "shim_is_eq_exact", &sig)?,
@@ -2475,6 +2478,38 @@ fn is_static_append_call_ext(instr: &Instruction) -> bool {
         && dest.bif_ref.is_some()
         && dest.module.atom().as_str() == "erlang"
         && dest.function.atom().as_str() == "++"
+}
+
+fn static_append_nil_rhs_window(instrs: &[Instruction], idx: usize) -> Option<usize> {
+    let end = idx.checked_add(4)?;
+    let Instruction::Move {
+        src: Operand::Register(Register::Y(_)),
+        dst: Register::X(0),
+    } = instrs.get(end)?
+    else {
+        return None;
+    };
+
+    let [
+        Instruction::Move {
+            src: Operand::Register(Register::X(src_x)),
+            dst: Register::X(0),
+        },
+        Instruction::Move {
+            src: Operand::Literal(rhs),
+            dst: Register::X(1),
+        },
+        append,
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::X(dst_x),
+        },
+    ] = instrs.get(idx..end)?
+    else {
+        return None;
+    };
+
+    (src_x == dst_x && rhs.is_nil() && is_static_append_call_ext(append)).then_some(*src_x as usize)
 }
 
 fn summarize_ext_raw_fixnum(
@@ -3605,8 +3640,12 @@ fn emit_instrs(
             .is_some_and(|r| !r.fused_call_labels.is_empty());
     let mut typed_fcalls = typed_initial_fcalls;
     let mut typed_cont_len = typed_initial_cont_len;
+    let mut skip_until = 0usize;
 
     for (idx, instr) in instrs.iter().enumerate() {
+        if idx < skip_until {
+            continue;
+        }
         // Recursion mode: shadow the shared `deopt_block` with a per-instruction
         // cold UNWIND block. Any arm that would branch to `deopt_block` (a fixnum
         // guard miss, an unguarded BIF raise, a data-access shape mismatch, a
@@ -3634,6 +3673,46 @@ fn emit_instrs(
         } else {
             deopt_block
         };
+
+        if let Some(src_x) = static_append_nil_rhs_window(instrs, idx) {
+            if block_terminated {
+                continue;
+            }
+            flush_lattice_x(
+                builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, &lattice, src_x,
+            );
+            if charge {
+                let cost = instrs[idx..idx + 4]
+                    .iter()
+                    .map(StandardCost::cost)
+                    .sum::<u32>() as i32;
+                if typed_hot_state {
+                    typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+                } else {
+                    charge_reductions(builder, frame_ptr, cost);
+                }
+            }
+            STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let src_v = builder.ins().iconst(I64, src_x as i64);
+            let ret = call_shim!(
+                builder,
+                jit_module,
+                shim_ids.append_nil_rhs_x,
+                frame_ptr,
+                ctx_ptr,
+                src_v,
+                zero,
+                zero
+            );
+            let cont_block = builder.create_block();
+            builder.ins().brif(ret, deopt_block, &[], cont_block, &[]);
+            builder.switch_to_block(cont_block);
+            builder.seal_block(cont_block);
+            skip_until = idx + 4;
+            block_terminated = false;
+            continue;
+        }
+
         // Tier-2 lattice coherence: any instruction that reads or writes the X
         // slab through a shim (NOT through the fixnum fast path / Move lattice
         // propagation) needs the lattice flushed first, because a lattice-held
@@ -7286,6 +7365,7 @@ struct ShimIds {
     allocate: FuncId,
     deallocate: FuncId,
     append_call_ext: FuncId,
+    append_nil_rhs_x: FuncId,
     bif2: FuncId,
     bif1: FuncId,
     is_eq_exact: FuncId,

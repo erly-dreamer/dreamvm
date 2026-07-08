@@ -449,6 +449,27 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-raw-callext-hot-state-2026-07-08.md`.
 
+- [x] static-BIF `CallExt`: collapse the `Acc ++ []` append setup.
+  - Previous state: after raw user-module `CallExt` hot state,
+    `callext_bif_loop:run/2 5M` still retired about 3.07B instructions and
+    0.647B branches. The profile was dominated by boxed register traffic around
+    the static `erlang:++/2` call: tag viewing, clone/drop, `move_x_x`,
+    `move_y_x`, allocation, literal moves, generic append dispatch, and integer
+    guards.
+  - Landed follow-up: the JIT recognizes the exact `move Xsrc -> X0`, `move []
+    -> X1`, static `erlang:++/2`, `move X0 -> Xsrc` window when the following
+    instruction immediately restores `X0` from Y state. The new shim validates
+    `Xsrc ++ []`, charges the append walk cost, leaves the source unchanged on
+    the keep-left result, and deopts to the canonical interpreter path on
+    failure.
+  - Result: interleaved release A/B moved `callext_bif_loop:run/2 5M` median
+    169 ms -> 119 ms against the raw `CallExt` baseline. Hardware counters
+    moved cycles 0.748B -> 0.557B, instructions 3.072B -> 2.451B, and branches
+    0.647B -> 0.477B. The user-module `jit_callext_a:run/2` control row stayed
+    retired-work neutral.
+  - Run note:
+    `docs/perf/runs/jit-static-append-nil-peephole-2026-07-08.md`.
+
 - [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
   worked down further.
   - Current state: a counter/index may still help `ring`, but it needs a
