@@ -475,6 +475,16 @@ What lands, per component (all `dreamvm-jit-cranelift`):
   without a heap `Vec` on those entries. The change is a small measured seam
   win, not a new dominant lever; see
   `docs/perf/runs/jit-native-recursion-seam-state-2026-07-08.md`.
+- **Fused cold-exit outliner (2026-07-08 follow-up).** Typed fused
+  non-tail exits now use `shim_typed_current_spill` to materialize raw X0/Y0
+  and spill the current frame before the shared continuation drain. Arity-1
+  and arity-2 raw tail-cycle budget exits use `shim_raw_tail_unwind` to rebox
+  raw args and return `JITFRAME_UNWIND` from the cold boundary. This removes
+  duplicated generated cold-exit materialization while leaving the hot typed
+  state path in generated code. The change reduces generated IR and is a
+  modest counter win on `fib`, with `rec_mutual` and `tailchain` instruction
+  wins but cycle-neutral profiles; see
+  `docs/perf/runs/jit-fused-cold-exit-outliner-2026-07-08.md`.
 - **Stack + scheduler fairness.** The burst clamp (`recursive` ->
   `min(fcalls, JIT_RECURSION_BURST)` in `try_call`) bounds the native
   machine-stack depth (each native tail call charges >= 1, so depth <= burst).

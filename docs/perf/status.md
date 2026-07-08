@@ -260,8 +260,9 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status run on the main release
-binary (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via
+divergence). **Numbers below are the 2026-07-08 status run after fused cold-exit
+outlining on the main release binary (`unsafe-jit` DEFAULT-ON,
+`REPS=5 WARMUP=1` via
 `perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
 noisy because their C-BEAM compute is sub-2ms; the DREAM D-cmp ms is the more
 stable signal. This is the plain release build, not the PGO build
@@ -269,15 +270,23 @@ stable signal. This is the plain release build, not the PGO build
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 16.77 | 1.89 | **8.89x** | FAIL | spawn/scheduler + per-proc footprint |
-| sieve | 6.61 | 0.49 | **13.38x** | FAIL | list recursion |
-| factorial | 226.35 | 642.85 | **0.35x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 154.22 | 50.45 | **3.06x** | FAIL | fused recursion + scheduler seam |
-| gen_server | 12.41 | 1.82 | **6.83x** | FAIL | mailbox + spawn |
-| mutual | 35.23 | 11.13 | **3.17x** | FAIL | fused mutual recursion |
-| tailchain | 20.00 | 5.37 | **3.72x** | FAIL | tail-call chain + scheduler seam |
-| callext | 43.30 | 29.09 | **1.49x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 41.65 | 32.47 | **1.28x** | PASS | static nil append path |
+| ring | 18.53 | 1.91 | **9.70x** | FAIL | spawn/scheduler + per-proc footprint |
+| sieve | 4.11 | 0.50 | **8.16x** | FAIL | list recursion |
+| factorial | 227.05 | 537.90 | **0.42x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 135.02 | 49.78 | **2.71x** | FAIL | fused recursion + scheduler seam |
+| gen_server | 8.77 | 1.70 | **5.17x** | FAIL | mailbox + spawn |
+| mutual | 28.54 | 11.61 | **2.46x** | FAIL | fused mutual recursion |
+| tailchain | 11.51 | 5.37 | **2.15x** | FAIL | tail-call chain + scheduler seam |
+| callext | 39.21 | 29.03 | **1.35x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 39.75 | 33.43 | **1.19x** | PASS | static nil append path |
+
+**Status re-measure 2026-07-08 after fused cold-exit outlining
+(`REPS=5 WARMUP=1`, correctness all-PASS):** the integrated release binary is
+still correctness-clean. The recursion rows in this run are `fib` 2.71x,
+`mutual` 2.46x, and `tailchain` 2.15x. On this busy host, the direct hardware
+counter A/B is the better signal for this change; the status table is the
+whole-suite trend and correctness check. Details:
+`docs/perf/runs/jit-fused-cold-exit-outliner-2026-07-08.md`.
 
 **Status re-measure 2026-07-08 after static append frame elision
 (`REPS=11 WARMUP=1`, correctness all-PASS):** `callext` and `callext_bif`

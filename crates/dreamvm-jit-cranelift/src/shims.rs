@@ -74,7 +74,9 @@ mod shims_impl {
         fixnum::{FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, SMALL_TAG, TAG_MASK, TAG_SHIFT},
     };
 
-    use crate::frame::{JITFRAME_DEOPT, JITFRAME_EXCEPTION, JitFrame, X_REG_COUNT};
+    use crate::frame::{
+        JITFRAME_DEOPT, JITFRAME_EXCEPTION, JITFRAME_UNWIND, JitFrame, X_REG_COUNT,
+    };
     use crate::shims::ShimCtx;
 
     // -----------------------------------------------------------------------
@@ -171,6 +173,80 @@ mod shims_impl {
             // SAFETY: frame is valid by the caller contract.
             unsafe { x_write(frame, idx, Term::int(result)) };
         }
+    }
+
+    /// Write an integer result to Y, eliding drops when both values are
+    /// immediates.
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be valid and `y_regs` must point at initialized `Term`
+    /// slots through `y_len`.
+    unsafe fn y_write_int(frame: *mut JitFrame, idx: usize, result: i64) {
+        let y_len = unsafe { (*frame).y_len };
+        if idx >= y_len {
+            return;
+        }
+
+        let y_ptr = unsafe { (*frame).y_regs.add(y_len - 1 - idx) };
+        if !(FIXNUM_MIN..=FIXNUM_MAX).contains(&result) {
+            // SAFETY: frame and slot are valid by the caller contract.
+            unsafe {
+                *y_ptr = Term::int(result);
+            }
+            return;
+        }
+
+        let word_ptr = y_ptr.cast::<u64>();
+        // SAFETY: `Term` is repr(transparent) over u64; idx was bounds-checked.
+        let old_word = unsafe { ptr::read(word_ptr) };
+        if old_word & TAG_MASK == SMALL_TAG {
+            let new_word = ((result as u64) << TAG_SHIFT) | SMALL_TAG;
+            // SAFETY: old and new are fixnum immediates, so no destructor is
+            // required for the overwritten occupant.
+            unsafe { ptr::write(word_ptr, new_word) };
+        } else {
+            // SAFETY: frame and slot are valid by the caller contract.
+            unsafe {
+                *y_ptr = Term::int(result);
+            }
+        }
+    }
+
+    /// Move the current Y frame into the unwind buffer.
+    ///
+    /// # Safety
+    ///
+    /// `frame` and `ctx_ptr` must be valid for the duration of the JIT call.
+    unsafe fn spill_frame_to_unwind(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        resume_ip: usize,
+        len: usize,
+    ) {
+        // SAFETY: ctx_ptr is a valid *const ShimCtx for the duration of JIT
+        // execution; `unwind` points at the `execute_jit`-owned Vec.
+        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
+        // SAFETY: frame is valid; y_regs points at a live Vec<Term> buffer.
+        let (y_ptr, y_len) = unsafe { ((*frame).y_regs, (*frame).y_len) };
+        let base = y_len.saturating_sub(len);
+        let mut y_frame: Vec<Term> = Vec::with_capacity(len);
+        for i in base..y_len {
+            // SAFETY: i < y_len <= y_cap; the slot holds an initialized Term.
+            unsafe {
+                let t = ptr::read(y_ptr.add(i));
+                ptr::write(y_ptr.add(i), Term::nil());
+                y_frame.push(t);
+            }
+        }
+        // SAFETY: frame is valid.
+        unsafe {
+            (*frame).y_len = base;
+        }
+        // SAFETY: ctx.unwind points at the execute_jit-owned Vec, valid for the
+        // duration of the call.
+        let unwind = unsafe { &mut *ctx.unwind };
+        unwind.push(dreamvm_interp::UnwoundFrame { resume_ip, y_frame });
     }
 
     #[inline]
@@ -532,37 +608,63 @@ mod shims_impl {
         len: u64,
         _unused: u64,
     ) -> u64 {
-        let len = len as usize;
-        // SAFETY: ctx_ptr is a valid *const ShimCtx for the duration of JIT
-        // execution; `unwind` points at the `execute_jit`-owned Vec.
-        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
-        // SAFETY: frame is valid; y_regs points at a live Vec<Term> buffer.
-        let (y_ptr, y_len) = unsafe { ((*frame).y_regs, (*frame).y_len) };
-        let base = y_len.saturating_sub(len);
-        let mut y_frame: Vec<Term> = Vec::with_capacity(len);
-        for i in base..y_len {
-            // SAFETY: i < y_len <= y_cap; the slot holds an initialized Term.
-            // `ptr::read` MOVES ownership out; write nil back so the slot stays
-            // a valid (droppable, non-aliased) Term and the cleanup pass does
-            // not free the moved term a second time.
-            unsafe {
-                let t = ptr::read(y_ptr.add(i));
-                ptr::write(y_ptr.add(i), Term::nil());
-                y_frame.push(t);
-            }
-        }
-        // SAFETY: frame is valid.
-        unsafe {
-            (*frame).y_len = base;
-        }
-        // SAFETY: ctx.unwind points at the execute_jit-owned Vec, valid for the
-        // duration of the call.
-        let unwind = unsafe { &mut *ctx.unwind };
-        unwind.push(dreamvm_interp::UnwoundFrame {
-            resume_ip: resume_ip as usize,
-            y_frame,
-        });
+        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        unsafe { spill_frame_to_unwind(frame, ctx_ptr, resume_ip as usize, len as usize) };
         0
+    }
+
+    /// Cold typed-recursion unwind helper.
+    ///
+    /// `packed` stores `(resume_ip << 32) | y_len`. The caller stores the live
+    /// `fcalls` and continuation length before calling this shim. This helper
+    /// materializes raw X0/Y0 payloads into the normal frame and spills the
+    /// current activation, leaving continuation draining to generated code.
+    pub extern "C" fn shim_typed_current_spill(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        x0: u64,
+        y0: u64,
+        packed: u64,
+    ) -> u64 {
+        let resume_ip = (packed >> 32) as usize;
+        let y_len = (packed & 0xffff_ffff) as usize;
+        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        unsafe {
+            x_write_int(frame, 0, x0 as i64);
+            (*frame).y_len = y_len;
+            if y_len > 0 {
+                y_write_int(frame, 0, y0 as i64);
+            }
+            spill_frame_to_unwind(frame, ctx_ptr, resume_ip, y_len);
+        }
+        0
+    }
+
+    /// Cold fused-tail unwind helper for the arity-1/2 raw tail-cycle shapes.
+    ///
+    /// `packed` stores `(resume_ip << 32) | arity`. Tail-cycle unwind frames
+    /// have an empty Y frame, so this helper materializes the raw X args, spills
+    /// the frame-less continuation, and returns `JITFRAME_UNWIND` directly.
+    pub extern "C" fn shim_raw_tail_unwind(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        raw0: u64,
+        raw1: u64,
+        packed: u64,
+    ) -> u64 {
+        let resume_ip = (packed >> 32) as usize;
+        let arity = (packed & 0xffff_ffff) as usize;
+        // SAFETY: frame and ctx_ptr are valid by the shim ABI.
+        unsafe {
+            if arity > 0 {
+                x_write_int(frame, 0, raw0 as i64);
+            }
+            if arity > 1 {
+                x_write_int(frame, 1, raw1 as i64);
+            }
+            spill_frame_to_unwind(frame, ctx_ptr, resume_ip, 0);
+        }
+        u64::from(JITFRAME_UNWIND)
     }
 
     // -----------------------------------------------------------------------
@@ -2024,12 +2126,14 @@ mod shims_impl {
     pub use shim_put_map_exact as shim_put_map_exact_impl;
     pub use shim_put_record as shim_put_record_impl;
     pub use shim_put_tuple as shim_put_tuple_impl;
+    pub use shim_raw_tail_unwind as shim_raw_tail_unwind_impl;
     pub use shim_select_tuple_arity as shim_select_tuple_arity_impl;
     pub use shim_select_val as shim_select_val_impl;
     pub use shim_spill_frame as shim_spill_frame_impl;
     pub use shim_store_bool as shim_store_bool_impl;
     pub use shim_store_int as shim_store_int_impl;
     pub use shim_test_arity as shim_test_arity_impl;
+    pub use shim_typed_current_spill as shim_typed_current_spill_impl;
 }
 
 // ---------------------------------------------------------------------------
@@ -2120,8 +2224,10 @@ mod shims_safe {
     safe_stub!(shim_select_tuple_arity_impl);
     safe_stub!(shim_select_val_impl);
     safe_stub!(shim_spill_frame_impl);
+    safe_stub!(shim_raw_tail_unwind_impl);
     safe_stub!(shim_store_bool_impl);
     safe_stub!(shim_store_int_impl);
+    safe_stub!(shim_typed_current_spill_impl);
     safe_stub!(shim_code_load_epoch_impl);
 }
 
@@ -2158,10 +2264,12 @@ pub use shims_impl::{
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
-    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
+    shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_bool_impl as shim_store_bool, shim_store_int_impl as shim_store_int,
-    shim_test_arity_impl as shim_test_arity, take_frame_exception,
+    shim_test_arity_impl as shim_test_arity,
+    shim_typed_current_spill_impl as shim_typed_current_spill, take_frame_exception,
 };
 
 #[cfg(not(feature = "unsafe-jit"))]
@@ -2193,10 +2301,12 @@ pub use shims_safe::{
     shim_move_x_y_impl as shim_move_x_y, shim_move_y_x_impl as shim_move_y_x,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
-    shim_put_tuple_impl as shim_put_tuple, shim_select_tuple_arity_impl as shim_select_tuple_arity,
+    shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
+    shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_bool_impl as shim_store_bool, shim_store_int_impl as shim_store_int,
     shim_test_arity_impl as shim_test_arity,
+    shim_typed_current_spill_impl as shim_typed_current_spill,
 };
 
 #[cfg(all(test, feature = "unsafe-jit"))]

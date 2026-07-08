@@ -617,6 +617,33 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-native-recursion-seam-state-2026-07-08.md`.
 
+- [x] Fused recursion cold exits: outline typed reboxing and raw-tail unwind.
+  - Previous state: after native recursion seam state sharing, generated fused
+    bodies were still the first profile row and carried duplicated cold-exit
+    materialization in the CLIF. The hot rows were no longer blocked by boxed
+    frame state on every recursive edge, but cold budget and miss exits still
+    enlarged the generated bodies.
+  - Landed follow-up: typed-current reboxing and arity-1/arity-2 raw-tail
+    budget unwinds now go through cold shims. Generated code keeps the hot
+    typed state path, writes live `fcalls` and continuation length before the
+    cold shim, then jumps to the shared continuation drain. Raw tail-cycle
+    exits rebox raw args only at the cold budget-spent boundary.
+  - Result: generated shape moved materially. `fib` CLIF dropped 16377 ->
+    11750 bytes, the `rec_mutual` shared body dropped 31237 -> 21782 CLIF
+    bytes and 8192 -> 4096 mapped bytes, and tailchain ping/pong CLIF dropped
+    about 16%. Hardware counters against the native recursion seam baseline
+    moved `fib:fib/1 37` cycles 1.8521B -> 1.8022B and instructions 6.5436B
+    -> 6.4620B; `rec_mutual:mf/1 36` stayed cycle-neutral but instructions
+    fell 4.3020B -> 4.2214B; tailchain stayed cycle-neutral while
+    instructions fell 5.3537B -> 5.2008B.
+  - Interpretation: keep the change, but do not make the next step another
+    cold-exit cleanup. Current profiles still put generated fused bodies first
+    and scheduler `run_one` second. Use fresh profiles to choose between
+    reducing remaining generated-body control-flow cost and attacking the
+    scheduler handoff if `run_one` remains above roughly 15%.
+  - Run note:
+    `docs/perf/runs/jit-fused-cold-exit-outliner-2026-07-08.md`.
+
 - [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
   worked down further.
   - Current state: a counter/index may still help `ring`, but it needs a

@@ -89,8 +89,8 @@ use crate::shims::{
     shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
     shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_record, shim_put_tuple,
-    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
-    shim_test_arity,
+    shim_raw_tail_unwind, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
+    shim_store_bool, shim_store_int, shim_test_arity, shim_typed_current_spill,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -619,6 +619,11 @@ impl JitCompiler {
         jit_builder.symbol("shim_store_bool", shim_store_bool as *const u8);
         jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
         jit_builder.symbol("shim_spill_frame", shim_spill_frame as *const u8);
+        jit_builder.symbol(
+            "shim_typed_current_spill",
+            shim_typed_current_spill as *const u8,
+        );
+        jit_builder.symbol("shim_raw_tail_unwind", shim_raw_tail_unwind as *const u8);
         jit_builder.symbol("shim_code_load_epoch", shim_code_load_epoch as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -1353,6 +1358,12 @@ fn emit_store_typed_cont_len(
         .store(MemFlags::trusted(), cont_len, frame_ptr, CONT_LEN_OFFSET);
 }
 
+fn pack_resume_and_len(resume_ip: i64, len: i64) -> i64 {
+    debug_assert!(resume_ip >= 0);
+    debug_assert!(len >= 0);
+    (((resume_ip as u64) << 32) | (len as u64 & 0xffff_ffff)) as i64
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_native_recursion_yield_return(
     builder: &mut FunctionBuilder<'_>,
@@ -1985,6 +1996,8 @@ fn emit_body(
         store_bool: declare_shim(jit_module, "shim_store_bool", &sig)?,
         store_int: declare_shim(jit_module, "shim_store_int", &sig)?,
         spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
+        typed_current_spill: declare_shim(jit_module, "shim_typed_current_spill", &sig)?,
+        raw_tail_unwind: declare_shim(jit_module, "shim_raw_tail_unwind", &sig)?,
         code_load_epoch: declare_shim(jit_module, "shim_code_load_epoch", &sig)?,
     };
 
@@ -6590,15 +6603,16 @@ fn emit_instrs(
         }
     }
 
-    let fused_unwind_block = rec
+    let fused_drain_block = rec
         .as_ref()
         .is_some_and(|r| !r.fused_call_labels.is_empty())
-        .then(|| {
-            let block = builder.create_block();
-            builder.append_block_param(block, I64);
-            builder.append_block_param(block, I64);
-            block
-        });
+        .then(|| builder.create_block());
+    let fused_unwind_block = fused_drain_block.map(|_| {
+        let block = builder.create_block();
+        builder.append_block_param(block, I64);
+        builder.append_block_param(block, I64);
+        block
+    });
 
     // Recursion mode: fill every per-instruction / self-call unwind block. In
     // ordinary recursion each block spills the current activation directly. In
@@ -6662,6 +6676,25 @@ fn emit_instrs(
             UnwindMaterialization::Boxed => {}
             UnwindMaterialization::RawTailArgs { arity } => {
                 let params = builder.block_params(pending.block).to_vec();
+                if arity <= 2 && fused_unwind_block.is_none() {
+                    let raw0 = params.first().copied().unwrap_or(zero);
+                    let raw1 = params.get(1).copied().unwrap_or(zero);
+                    let packed = builder
+                        .ins()
+                        .iconst(I64, pack_resume_and_len(pending.resume_ip, arity as i64));
+                    let status = call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.raw_tail_unwind,
+                        frame_ptr,
+                        ctx_ptr,
+                        raw0,
+                        raw1,
+                        packed
+                    );
+                    builder.ins().return_(&[status]);
+                    continue;
+                }
                 for (idx, raw) in params.into_iter().take(arity).enumerate() {
                     emit_store_int(
                         builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, raw, idx,
@@ -6676,6 +6709,24 @@ fn emit_instrs(
                 let cont_len = params[2 + usize::from(pending.y_len > 0)];
                 emit_store_typed_fcalls(builder, frame_ptr, fcalls);
                 emit_store_typed_cont_len(builder, frame_ptr, cont_len);
+                if let Some(drain) = fused_drain_block {
+                    let y0 = y0.unwrap_or(zero);
+                    let packed = builder
+                        .ins()
+                        .iconst(I64, pack_resume_and_len(pending.resume_ip, pending.y_len));
+                    call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.typed_current_spill,
+                        frame_ptr,
+                        ctx_ptr,
+                        x0,
+                        y0,
+                        packed
+                    );
+                    builder.ins().jump(drain, &[]);
+                    continue;
+                }
                 emit_materialize_typed_current_frame(
                     builder,
                     shim_ids,
@@ -6726,6 +6777,12 @@ fn emit_instrs(
             lenv,
             zero
         );
+        let drain = fused_drain_block.expect("fused unwind block requires a drain block");
+        builder.ins().jump(drain, &[]);
+    }
+
+    if let Some(drain) = fused_drain_block {
+        builder.switch_to_block(drain);
         if typed_hot_state {
             emit_typed_unwind_continuation_drain(
                 builder,
@@ -7624,6 +7681,8 @@ struct ShimIds {
     store_bool: FuncId,
     store_int: FuncId,
     spill_frame: FuncId,
+    typed_current_spill: FuncId,
+    raw_tail_unwind: FuncId,
     /// The cross-module `CallExt` hot-swap epoch guard (P1). Reads
     /// `dreamvm_interp::code_load_epoch()` (Acquire); the emitted guard compares
     /// it to the compile-time snapshot and deopts on a reload.
