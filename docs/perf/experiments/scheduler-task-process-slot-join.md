@@ -35,6 +35,15 @@ empty slot-prologue cost for single-runnable recursive JIT rows while leaving
 the broader `RunningSlot` join open. See
 `docs/perf/runs/scheduler-same-process-continuation-2026-07-08.md`.
 
+Additional partial landed 2026-07-08: `ProcessBifCtx` now carries
+`RunningSlotContext`, sampled while the scheduler already owns the process table
+entry. The dispatcher uses it for parked introspection and parked purge scan
+entry decisions, the GC prepass collapses repeated same-pid task/table probes,
+and same-process continuation bursts retain the async-BIF pid attribution slot
+until the burst guard drops. This removed the visible
+`async_bif::clear_current_slot` and purge no-work rows from the focused `fib`
+profile. See `docs/perf/runs/scheduler-running-slot-state-2026-07-08.md`.
+
 ## Current shape
 
 The split is clean and correctness-friendly:

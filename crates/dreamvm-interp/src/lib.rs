@@ -579,12 +579,37 @@ impl InitArgs {
 // ProcessBifCtx
 // ---------------------------------------------------------------------------
 
-/// Context required by process-aware BIFs (spawn/send/self).
+/// Scheduler-provided facts about the process currently running this slot.
 ///
-/// Carries a mutable reference to the `ProcessTable` and the calling
-/// process's `Pid`. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>`
-/// so callers that do not need process BIFs (e.g. unit tests, `call_function`)
-/// can pass `None` and pay no overhead.
+/// These are sampled once at schedule-in while the scheduler already holds the
+/// process table entry. The dispatcher can then take the ordinary no-work path
+/// without cloning its pid and reprobing `ProcessTable` at slot entry. `None`
+/// on `ProcessBifCtx` means "constructed/non-scheduler context"; in that case
+/// the dispatcher falls back to the table lookup for test and direct-call paths.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunningSlotContext {
+    /// Whether this process had parked cross-process introspection work at
+    /// schedule-in.
+    pub pending_introspect: bool,
+    /// Whether this process was resuming a parked `code:purge` / `soft_purge`
+    /// live-frame scan at schedule-in.
+    pub pending_purge_scan: bool,
+}
+
+impl RunningSlotContext {
+    /// Whether any scheduler-entry rare work is pending for this slot.
+    #[inline]
+    pub fn has_rare_entry_work(self) -> bool {
+        self.pending_introspect || self.pending_purge_scan
+    }
+}
+
+/// Scheduler-owned context threaded into process-aware BIF dispatch.
+///
+/// Carries a mutable reference to the `ProcessTable` and the calling process's
+/// slot services. Passed into `dispatch_loop` as `Option<&mut ProcessBifCtx>`
+/// so callers that do not need process BIFs (e.g. unit tests,
+/// `call_function`) can pass `None` and pay no overhead.
 ///
 /// ## v0.2 design note
 ///
@@ -599,6 +624,8 @@ impl InitArgs {
 pub struct ProcessBifCtx<'a> {
     /// The `ProcessTable` for the current scheduler.
     pub table: &'a mut ProcessTable,
+    /// Slot-local facts about the currently running process.
+    pub running_slot: Option<RunningSlotContext>,
     /// Table of process-aware BIF bodies.
     pub process_bif_table: &'a ProcessBifTable,
     /// Atom table shared between the scheduler and the process table.
@@ -941,6 +968,7 @@ impl<'a> ProcessBifCtx<'a> {
     ) -> Self {
         ProcessBifCtx {
             table,
+            running_slot: None,
             process_bif_table,
             atom_table,
             wakeups: Vec::new(),
@@ -9886,9 +9914,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `JIT = false` (or without `unsafe-jit`) every `if JIT` hook block folds to
     /// dead code, so the hot loop is identical to the plain interpreter's.
     fn run_slot<const JIT: bool>(mut self) -> Result<Term, InterpError> {
+        let pending_introspect = self.has_pending_introspect();
+        let pending_purge_scan = self.has_pending_purge_scan();
+
         #[cfg(feature = "unsafe-jit")]
         if self.process.native_recursion.is_some()
-            && (self.process.exception.is_some() || self.has_pending_introspect())
+            && (self.process.exception.is_some() || pending_introspect)
             && let Some(cont) = self.process.native_recursion.take()
         {
             self.materialize_native_recursion(cont);
@@ -9902,7 +9933,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // signal at the next reduction with a consistent stack". The reply is
         // delivered to the requester's trap cell; the requester resumes at its
         // next slot.
-        if self.has_pending_introspect() {
+        if pending_introspect {
             self.serve_pending_introspect();
         }
 
@@ -9914,7 +9945,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `X[0]`, at the post-call IP the trap convention left us at, before any
         // slot instruction runs -- so the resumed `code:purge` call observes its
         // own return value. A near-free `is_none` probe on every other slot.
-        self.maybe_finish_purge_scan();
+        if pending_purge_scan {
+            self.finish_pending_purge_scan();
+        }
 
         // Clear the hibernate-parked marker the instant before the resumed MFA
         // executes: a same-slot introspect was already served above WITH the
@@ -13190,10 +13223,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return false;
         };
+        if let Some(running) = ctx.running_slot {
+            return running.pending_introspect;
+        }
         let self_erl = self.process.pid.inner();
         ctx.table
             .get(self_erl)
             .is_some_and(|p| !p.pending_introspect_is_empty())
+    }
+
+    fn has_pending_purge_scan(&self) -> bool {
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return false;
+        };
+        if let Some(running) = ctx.running_slot {
+            return running.pending_purge_scan;
+        }
+        let self_erl = self.process.pid.inner();
+        ctx.table
+            .get(self_erl)
+            .is_some_and(|p| p.rare_opt().is_some_and(|r| r.pending_purge_scan.is_some()))
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -13835,7 +13884,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
 
         // Pass 2 (collect verdicts + act) does NOT run here. It is driven at slot
-        // entry by `maybe_finish_purge_scan`, once the trap future has gated the
+        // entry by `finish_pending_purge_scan`, once the trap future has gated the
         // resume on every cross-process reply cell being delivered. Driving pass 2
         // from the slot-entry finisher -- rather than re-dispatching THIS call
         // instruction -- is what makes it robust across dispatch sites: a
@@ -13954,7 +14003,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // process resumes at the POST-call IP. That IP is correct for a direct
         // `call_ext` AND for `erlang:apply/3` (erl_eval / the shell), whose call
         // site is the apply trampoline -- the same convention every other trapping
-        // BIF uses. The slot-entry finisher (`maybe_finish_purge_scan`) then
+        // BIF uses. The slot-entry finisher (`finish_pending_purge_scan`) then
         // collects the verdicts and writes the result to X[0], exactly as a
         // trapping BIF delivers its result. (The previous "resume_ip =
         // self.process.ip, re-dispatch this call" convention only held for
@@ -13966,7 +14015,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Pass 2 of the purge orchestration: collect the per-process verdicts and
     /// act (observability O4d). See [`Self::try_purge_orchestrate`].
     ///
-    /// Called from the slot-entry finisher [`Self::maybe_finish_purge_scan`] once
+    /// Called from the slot-entry finisher [`Self::finish_pending_purge_scan`] once
     /// the trap future has gated the resume on every cross-process reply cell
     /// being delivered, so the verdicts are in hand. Returns the `code:purge` /
     /// `soft_purge` return value (the shaped boolean / `{WasOld, DidKill}` tuple);
@@ -14105,19 +14154,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// into `X[0]`. Runs BEFORE the slot body in [`Self::run`] so the resumed
     /// `code:purge` call observes its own result at the post-call IP.
     ///
-    /// A no-op for the overwhelming majority of slots: a single field probe
-    /// (`pending_purge_scan.is_none()`) and return. Only a process resuming from a
-    /// purge trap carries the scan.
-    fn maybe_finish_purge_scan(&mut self) {
-        let self_erl = self.process.pid.inner().clone();
-        let has_scan = self
-            .proc_ctx
-            .as_deref()
-            .and_then(|ctx| ctx.table.get(&self_erl))
-            .is_some_and(|p| p.rare_opt().is_some_and(|r| r.pending_purge_scan.is_some()));
-        if !has_scan {
-            return;
-        }
+    /// Called only when the slot-entry snapshot says a scan is present. Only a
+    /// process resuming from a purge trap carries the scan.
+    fn finish_pending_purge_scan(&mut self) {
         let value = self.apply_purge_scan_verdict();
         self.process.x_regs[0] = value;
     }

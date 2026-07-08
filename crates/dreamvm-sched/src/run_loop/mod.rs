@@ -14,8 +14,8 @@ use dreamvm_config::BootMode;
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{
-    Dispatcher, InterpError, LatencyPolicy, ProcessBifCtx, ProcessImpl, SchedulerInfo,
-    SchedulingPolicy,
+    Dispatcher, InterpError, LatencyPolicy, ProcessBifCtx, ProcessImpl, RunningSlotContext,
+    SchedulerInfo, SchedulingPolicy,
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, SpawnOpts};
@@ -41,6 +41,28 @@ use helpers::{
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SAME_PROCESS_CONTINUATION_BURST: u32 = 32;
 
+struct RunningGcSnapshot {
+    mailbox_roots_len: usize,
+    heap_before_gc: usize,
+    young_limit: usize,
+    gc_requested: bool,
+    trace_flags: u32,
+    tracer: Option<ErlPid>,
+}
+
+impl Default for RunningGcSnapshot {
+    fn default() -> Self {
+        Self {
+            mailbox_roots_len: 0,
+            heap_before_gc: 0,
+            young_limit: usize::MAX,
+            gc_requested: false,
+            trace_flags: 0,
+            tracer: None,
+        }
+    }
+}
+
 fn clear_slot_vm_ambient_registries() {
     socket_delivery::clear_current_registry();
     resource_registry::clear_current_registry();
@@ -51,6 +73,7 @@ fn clear_slot_vm_ambient_registries() {
 fn clear_slot_vm_ambient_context() {
     clear_slot_vm_ambient_registries();
     dreamvm_node_substrate::clear_current_native_callback_handle();
+    async_bif::clear_current_slot();
 }
 
 struct SlotVmAmbientGuard {
@@ -947,12 +970,17 @@ impl Scheduler {
                 .load(std::sync::atomic::Ordering::Relaxed);
             let mut signal_queue_len = 0usize;
             let mut sigq_over_cap = false;
+            let mut running_slot = RunningSlotContext::default();
             if let Some(proc) = self.table.get_mut(&erl_pid) {
                 proc.status = ProcessStatus::Running;
                 if sig_cap > 0 {
                     signal_queue_len = proc.inbox.signal_len();
                     sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
                 }
+                running_slot.pending_introspect = !proc.pending_introspect_is_empty();
+                running_slot.pending_purge_scan = proc
+                    .rare_opt()
+                    .is_some_and(|rare| rare.pending_purge_scan.is_some());
                 task.interp.trace_flags = proc.flags.trace_flags;
                 task.interp.save_calls_depth = proc.flags.save_calls_depth;
             } else {
@@ -1179,6 +1207,7 @@ impl Scheduler {
                     // halt site; the interp intercept consumes it within the slot.
                     halt_caller: false,
                     persistent_term_table: Some(Arc::clone(&self.env.persistent_term_table)),
+                    running_slot: Some(running_slot),
                     scheduler_info: Some(SchedulerInfo {
                         // R5: the scheduler count is sourced from the runtime
                         // `Environment::scheduler_count` (=1 at v0.6) rather than a
@@ -1221,19 +1250,21 @@ impl Scheduler {
                             .load(std::sync::atomic::Ordering::Relaxed),
                     }),
                 };
-                // K1: publish the running pid so a blocking-I/O BIF can attribute
-                // newly created socket/TLS resources to their owner process. Set
-                // before the dispatch, cleared after, so a BIF reads exactly the pid
-                // of the process executing it.
-                //
                 // Wall-clock the dispatch slot only when an enabled observability
                 // feature consumes the span.
                 let slot_start = slot_timing_on.then(std::time::Instant::now);
-                async_bif::set_current_slot(
-                    Arc::clone(&self.async_bif_vm_state),
-                    dreamvm_term::Pid::new(erl_pid.clone()),
-                );
                 if !vm_ambient.is_active() {
+                    // K1: publish the running pid so blocking-I/O and resource BIFs
+                    // can attribute newly created socket/TLS/resource handles to
+                    // their owner process. Plain `run_one` clears this after each
+                    // dispatch; same-process continuation bursts keep it installed
+                    // until the helper returns because the scheduler thread keeps
+                    // running the same pid and no other BEAM process observes the
+                    // attribution slot between continuation dispatches.
+                    async_bif::set_current_slot(
+                        Arc::clone(&self.async_bif_vm_state),
+                        dreamvm_term::Pid::new(erl_pid.clone()),
+                    );
                     // Native-callback-into-BEAM (Blocker A): install this scheduler's
                     // handle so an on-slot BIF (`ssl:listen/2` capturing a `sni_fun`
                     // listener, `ssl:transport_accept/1` driving it) can grab a handle
@@ -1299,10 +1330,8 @@ impl Scheduler {
                 .run();
                 if !reuse_vm_ambient {
                     clear_slot_vm_ambient_registries();
-                }
-                async_bif::clear_current_slot();
-                if !reuse_vm_ambient {
                     dreamvm_node_substrate::clear_current_native_callback_handle();
+                    async_bif::clear_current_slot();
                 }
                 // Store elapsed as Duration for sub-ms precision comparison.
                 let slot_elapsed = slot_start.map(|start| start.elapsed());
@@ -2015,7 +2044,7 @@ impl Scheduler {
                 #[cfg(feature = "unsafe-arena")]
                 let slot_yielded = matches!(result, Err(InterpError::Yielded { .. }));
 
-                let x_root_extent: usize = self
+                let (x_root_extent, y_gc_extent, interp_roots_len): (usize, usize, usize) = self
                     .pool
                     .get_task_mut(&erl_pid)
                     .map(|task| {
@@ -2065,21 +2094,16 @@ impl Scheduler {
                         };
                         #[cfg(not(feature = "unsafe-arena"))]
                         let effective_hint = live_hint;
-                        crate::gc_x_root_extent(effective_hint, task.interp.x_regs.len())
-                    })
-                    .unwrap_or(0);
+                        let x_root_extent =
+                            crate::gc_x_root_extent(effective_hint, task.interp.x_regs.len());
 
-                // Compute the live extent of y_stack: up to max(y_top,
-                // deepest_catch_depth).  Slots in y_stack[..extent] are live
-                // (either currently addressed by y_top or latent -- preserved
-                // across an inner-catch shrink so a future raise_exception can
-                // lift y_top back over them).  Slots above extent can never be
-                // reached by any active catch frame, so they are safe to
-                // truncate once GC is done.
-                let y_gc_extent: usize = self
-                    .pool
-                    .get_task_mut(&erl_pid)
-                    .map(|task| {
+                        // Compute the live extent of y_stack: up to max(y_top,
+                        // deepest-catch depth). Slots in y_stack[..extent] are live
+                        // (either currently addressed by y_top or latent, preserved
+                        // across an inner-catch shrink so a future raise_exception can
+                        // lift y_top back over them). Slots above extent can never be
+                        // reached by any active catch frame, so they are safe to
+                        // truncate once GC is done.
                         let catch_depth = task
                             .interp
                             .catch_stack
@@ -2114,9 +2138,16 @@ impl Scheduler {
                         // shipped default build is byte-identical.
                         #[cfg(feature = "unsafe-arena")]
                         let extent = task.interp.y_stack.len();
-                        extent.min(task.interp.y_stack.len())
+                        let y_gc_extent = extent.min(task.interp.y_stack.len());
+
+                        let interp_roots_len = x_root_extent
+                            + y_gc_extent
+                            + task.interp.pdict.len() * 2
+                            // caught_stacktrace (ftrace analogue): one slot.
+                            + 1;
+                        (x_root_extent, y_gc_extent, interp_roots_len)
                     })
-                    .unwrap_or(0);
+                    .unwrap_or((0, 0, 0));
 
                 // Root-set count (C4 S0). The GC reaches roots as in-place-
                 // rewritable `&mut Term` slots built at the collection point below
@@ -2136,22 +2167,18 @@ impl Scheduler {
                 // but in DREAM they are identity values (`SeqTraceToken`,
                 // `Option<ErlPid>`), not heap-bearing `Term`s, so they carry no
                 // collectable cons spine and are not term roots.
-                let interp_roots_len: usize = self
-                    .pool
-                    .get_task_mut(&erl_pid)
-                    .map(|task| {
-                        x_root_extent
-                        + y_gc_extent
-                        + task.interp.pdict.len() * 2
-                        // caught_stacktrace (ftrace analogue): one slot.
-                        + 1
-                    })
-                    .unwrap_or(0);
-                let mailbox_roots_len: usize = self
+                let gc_snapshot: RunningGcSnapshot = self
                     .table
                     .get(&erl_pid)
-                    .map(|p| p.inbox.message_len())
-                    .unwrap_or(0);
+                    .map(|p| RunningGcSnapshot {
+                        mailbox_roots_len: p.inbox.message_len(),
+                        heap_before_gc: p.heap.young_len(),
+                        young_limit: p.heap.young_limit(),
+                        gc_requested: p.flags.gc_requested,
+                        trace_flags: p.flags.trace_flags,
+                        tracer: p.flags.tracer.clone(),
+                    })
+                    .unwrap_or_default();
                 // Table-global outbound-dist queue terms parked across this GC (the
                 // dist-churn UAF fix). Counted so `with_capacity` and the `will_gc`
                 // young-fullness prediction stay exact -- under the flip-OFF
@@ -2161,7 +2188,7 @@ impl Scheduler {
                 let pending_dist_roots_len: usize =
                     self.table.pending_dist_term_roots_mut().count();
                 let roots_len: usize =
-                    interp_roots_len + mailbox_roots_len + pending_dist_roots_len;
+                    interp_roots_len + gc_snapshot.mailbox_roots_len + pending_dist_roots_len;
 
                 // Chain B trace + system_monitor hooks both need state from inside
                 // the `proc` borrow but consumed OUTSIDE it (since `emit_gc_event`
@@ -2169,16 +2196,13 @@ impl Scheduler {
                 // Read trace state before, and use a Cell + plain mutables to
                 // surface GC results after the block.
                 let (gc_tracer, heap_before_gc) = {
-                    use dreamvm_bif_erlang::trace::process_trace_pair;
                     use dreamvm_trace::flags::TRACE_GC;
-                    let (tf, tracer) = process_trace_pair(&self.table, &erl_pid);
-                    let tracer = if tf & TRACE_GC != 0 { tracer } else { None };
-                    let heap_before = self
-                        .table
-                        .get(&erl_pid)
-                        .map(|p| p.heap.young_len())
-                        .unwrap_or(0);
-                    (tracer, heap_before)
+                    let tracer = if gc_snapshot.trace_flags & TRACE_GC != 0 {
+                        gc_snapshot.tracer.clone()
+                    } else {
+                        None
+                    };
+                    (tracer, gc_snapshot.heap_before_gc)
                 };
 
                 // OTP: `trace_gc(p, am_gc_minor_start, ...)` fires BEFORE the GC
@@ -2200,14 +2224,8 @@ impl Scheduler {
                 // young_len + roots.len() is the post-push occupancy; comparing it
                 // to young_limit mirrors `ProcessHeap::young_full()` evaluated after
                 // the root push.
-                let will_gc = {
-                    let snap = self.table.get(&erl_pid);
-                    let gc_requested = snap.as_ref().map(|p| p.flags.gc_requested).unwrap_or(false);
-                    let young_will_be_full = snap
-                        .map(|p| p.heap.young_len() + roots_len >= p.heap.young_limit())
-                        .unwrap_or(false);
-                    young_will_be_full || gc_requested
-                };
+                let will_gc = gc_snapshot.gc_requested
+                    || gc_snapshot.heap_before_gc + roots_len >= gc_snapshot.young_limit;
                 if will_gc && let Some(tracer_pid) = &gc_tracer {
                     use dreamvm_bif_erlang::trace::emit_gc_event;
                     emit_gc_event(

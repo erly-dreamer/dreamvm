@@ -519,6 +519,18 @@ top rows; `async_bif::clear_current_slot` remains because pid attribution still
 clears per dispatch. Details:
 `docs/perf/runs/scheduler-continuation-ambient-context-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after scheduler running slot state:** the
+continuation helper moved again once the pid-bearing async attribution slot
+joined the burst guard and slot-entry rare work became sampled scheduler state.
+Interleaved release A/B moved `fib:fib/1 37` median 247 ms -> 240 ms,
+`rec_mutual:mf/1 36` 168 ms -> 160 ms, and
+`jit_tailchain:run/1 100000000` 162 ms -> 156 ms. Hardware counters moved with
+wall time: fib cycles 1.1911B -> 1.1311B, mutual cycles 0.8004B -> 0.7782B,
+and tailchain cycles 0.7516B -> 0.7255B. The fresh `fib` profile no longer
+shows `async_bif::clear_current_slot` or the purge no-work row in the visible
+top set. Details:
+`docs/perf/runs/scheduler-running-slot-state-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

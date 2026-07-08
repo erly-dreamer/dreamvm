@@ -722,3 +722,29 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     handoff, and per-dispatch pid slot cleanup.
   - Run note:
     `docs/perf/runs/scheduler-continuation-ambient-context-2026-07-08.md`.
+
+- [x] Scheduler running slot state: carry rare-entry facts and async
+  attribution across continuation bursts.
+  - Previous state: after ambient-context reuse, the profile still showed
+    `Dispatcher::maybe_finish_purge_scan`, `ProcessTable::get_mut`, and
+    `async_bif::clear_current_slot` in or near the hot set. OTP keeps the
+    current process directly in scheduler state, so the next pass should carry
+    the facts the scheduler already has rather than rediscovering them by pid.
+  - Landed follow-up: `ProcessBifCtx` now carries `RunningSlotContext`, sampled
+    at schedule-in for parked introspection and parked purge scans. The
+    dispatcher consumes those facts for native-recursion materialization and
+    purge finishing. The GC prepass now uses one task root-size tuple and one
+    process GC snapshot instead of repeated same-pid task/table lookups. The
+    async-BIF pid attribution slot is also retained across same-pid
+    continuation bursts and cleared when the burst guard drops.
+  - Result: interleaved release A/B moved `fib:fib/1 37` median 247 ms ->
+    240 ms, `rec_mutual:mf/1 36` 168 ms -> 160 ms, and
+    `jit_tailchain:run/1 100000000` 162 ms -> 156 ms. Hardware counters moved
+    with wall time: fib cycles 1.1911B -> 1.1311B, mutual cycles 0.8004B ->
+    0.7782B, and tailchain cycles 0.7516B -> 0.7255B.
+  - Fresh profile: `async_bif::clear_current_slot` and
+    `Dispatcher::maybe_finish_purge_scan` are gone from the visible top rows.
+    The remaining visible split is generated fused body first, then scheduler
+    helper, native-recursion resume, and `Dispatcher::run_slot`.
+  - Run note:
+    `docs/perf/runs/scheduler-running-slot-state-2026-07-08.md`.
