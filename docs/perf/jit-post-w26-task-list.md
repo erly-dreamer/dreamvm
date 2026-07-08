@@ -862,6 +862,13 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     at 4.03x, `sieve` at 11.19x, `fib` at 1.50x, and `mutual` at 1.90x.
   - Run note:
     `docs/perf/runs/scheduler-current-pid-send-2026-07-08.md`.
+  - Rejected follow-up: passing the caller seq-trace-token-present bit from
+    `op_send` and using the target `LocalPidKey` inside
+    `try_deliver_local_pid_user_fast` was correctness-clean but counter-negative.
+    `ring:run/2 1000 50000` stayed flat by timing, while hardware counters
+    regressed from 299.364M -> 304.433M cycles and 770.577M -> 809.193M
+    instructions. Do not re-pick that local-send-key shape without generated or
+    assembly-level evidence that the extra interpreter-side work is gone.
 
 - [x] Resident local monitor/demonitor disjoint table access.
   - Previous state: fresh `gen_server` profiles still showed
