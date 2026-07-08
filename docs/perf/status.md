@@ -292,6 +292,20 @@ immediate-root filtering idea was rejected after it raised `fib` instructions
 to 6.0396B. Details:
 `docs/perf/runs/scheduler-continuation-timing-gates-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after scheduler continuation cache gates:**
+same-process continuation bursts now retain `Running` status, reuse entry
+trace/save-calls caches only when the process-table state still matches, and
+skip diagnostics already proved disabled by the prior yield predicate. Focused
+hardware counters moved across the compute recursion rows: `fib:fib/1 37`
+cycles fell 1.0159B -> 0.9881B and instructions fell 4.7685B -> 4.6835B,
+`rec_mutual:mf/1 36` cycles fell 0.6951B -> 0.6791B and instructions fell
+3.2621B -> 3.2071B, and `jit_tailchain:run/1 100000000` cycles fell 0.6010B
+-> 0.5872B and instructions fell 2.6524B -> 2.6052B. Post-change profiles
+still put generated bodies first and scheduler continuation second, so the
+next pass should reprofile before choosing generated-body control flow or the
+larger scheduler slot join. Details:
+`docs/perf/runs/scheduler-continuation-cache-gates-2026-07-08.md`.
+
 **Status re-measure 2026-07-08 after JIT lower-bound subtract overflow cleanup
 (`REPS=11 WARMUP=1`, correctness all-PASS):** `fib` moved from 2.04x in the
 previous 11-rep status snapshot to 1.55x, with DREAM compute time moving from

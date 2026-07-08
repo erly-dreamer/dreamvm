@@ -798,3 +798,25 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     different generated shape and a counter proof.
   - Run note:
     `docs/perf/runs/scheduler-continuation-timing-gates-2026-07-08.md`.
+
+- [x] Scheduler continuation cache gates.
+  - Previous state: after the timing-gate pass, fresh release profiles still
+    had generated bodies first and scheduler
+    `run_one_with_same_process_continuation` second: `fib` 47.79% / 19.54%,
+    `rec_mutual` 44.39% / 29.36%, and `tailchain` 49.44% / 22.62%.
+  - Landed follow-up: same-process continuation bursts retain `Running`
+    status, reuse slot-entry trace/save-calls caches only when the process
+    table still matches the task cache and no rare entry work is parked, guard
+    scheduler trace hooks on the slot-local trace cache, and skip diagnostics
+    already proved disabled by the continuation predicate.
+  - Result: focused counters moved across all three compute recursion rows.
+    `fib:fib/1 37` instructions fell 4.7685B -> 4.6835B,
+    `rec_mutual:mf/1 36` fell 3.2621B -> 3.2071B, and
+    `jit_tailchain:run/1 100000000` fell 2.6524B -> 2.6052B. Cycles fell
+    1.0159B -> 0.9881B, 0.6951B -> 0.6791B, and 0.6010B -> 0.5872B
+    respectively.
+  - Profile check: generated bodies remain first and scheduler continuation
+    second. The post-change rows are `fib` 47.69% / 22.18%, `rec_mutual`
+    48.12% / 20.89%, and `tailchain` 46.89% / 20.15%.
+  - Run note:
+    `docs/perf/runs/scheduler-continuation-cache-gates-2026-07-08.md`.

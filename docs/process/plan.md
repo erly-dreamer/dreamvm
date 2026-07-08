@@ -50,25 +50,25 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the post-budget-aggregation perf pass. The latest
-scheduler pass removes default-disabled continuation timing work and raises the
-same-process continuation burst cap after the gate checks had already been
-made explicit. The latest status run has `fib` just outside the bar at 1.51x,
-`tailchain` inside the bar at 0.77x, and `mutual` noisy at 2.01x despite
-positive focused counters. The remaining misses are now split by shape:
-generated recursion bodies plus the scheduler seam for `fib`/`mutual`,
-scheduler/mailbox work for `ring` and `gen_server`, and native list recursion
-for `sieve`.
+Current lane: continue the post-budget-aggregation perf pass. The latest full
+status run has `fib` just outside the bar at 1.51x, `tailchain` inside the bar
+at 0.77x, and `mutual` noisy at 2.01x despite positive focused counters. The
+latest focused scheduler pass removed more same-process continuation seam work:
+`fib:fib/1 37` cycles fell 1.0159B -> 0.9881B, `rec_mutual:mf/1 36` fell
+0.6951B -> 0.6791B, and `jit_tailchain:run/1 100000000` fell 0.6010B ->
+0.5872B. The remaining misses are still split by shape: generated recursion
+bodies plus the scheduler seam for `fib`/`mutual`, scheduler/mailbox work for
+`ring` and `gen_server`, and native list recursion for `sieve`.
 
 Next pickup: reprofile the current release binary and choose from evidence.
-Fresh `fib` profiles after the scheduler timing pass still put the generated
-fused body first and `run_one_with_same_process_continuation` second. Continue
-inside generated fused-body control flow if a specific hot-offset proof is
-visible. Otherwise, take the next scheduler process-main collapse if the helper
-stays above roughly 15%. Do not re-pull raw tail `fcalls` threading,
-branch-table continuation dispatch, cached-miss `CallExt` probes, or immediate
-GC-root filtering unless a fresh profile explains the earlier negative or
-neutral A/B.
+Post-cache-gate profiles still put generated bodies first and scheduler
+continuation second: `fib` 47.69% / 22.18%, `rec_mutual` 48.12% / 20.89%, and
+`tailchain` 46.89% / 20.15%. Continue inside generated fused-body control flow
+only if a specific hot-offset proof is visible. Otherwise, take the larger
+scheduler slot join rather than another isolated diagnostic gate. Do not
+re-pull raw tail `fcalls` threading, branch-table continuation dispatch,
+cached-miss `CallExt` probes, or immediate GC-root filtering unless a fresh
+profile explains the earlier negative or neutral A/B.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -83,8 +83,9 @@ call-profile gate, the direct append single-walk cost path, the direct
 `CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
 dispatch, the hot continue return-channel split, the append local-state split,
 the JIT static append `CallExt` lowering, the JIT fixnum store drop skip, and
-the JIT inline fixnum store, the ring pending-scan scheduler drain fix, and the
-scheduler continuation timing gate pass.
+the JIT inline fixnum store, the ring pending-scan scheduler drain fix, the
+scheduler continuation timing gate pass, and the scheduler continuation cache
+gate pass.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -122,16 +123,15 @@ or ADR-decided.)
 
 ## Last completed
 
-**Scheduler continuation timing gates (2026-07-08).** The continuation helper
-now uses one system-monitor feature-mask check, stamps GC timing only when a
-predicted collection has a timing consumer, and allows a 512-slot same-process
-continuation burst while preserving the existing boundary checks. Focused
+**Scheduler continuation cache gates (2026-07-08).** Same-process continuation
+bursts now retain `Running` status, reuse trace/save-calls entry caches only
+when the process table still matches the task cache and no rare entry work is
+parked, guard scheduler trace hooks on the slot-local trace cache, and skip
+diagnostics already proved disabled by the prior yield predicate. Focused
 counters moved across all three compute rows: `fib:fib/1 37` instructions
-4.8285B -> 4.7705B, `rec_mutual:mf/1 36` 3.2987B -> 3.2621B, and
-`jit_tailchain:run/1 100000000` 2.6826B -> 2.6509B. The integrated status run
-is correctness-clean, with `fib` at 1.51x, `tailchain` at 0.77x, and `mutual`
-noisy at 2.01x. An adjacent immediate-root filtering idea was rejected after it
-raised `fib` instructions to 6.0396B.
+4.7685B -> 4.6835B, `rec_mutual:mf/1 36` 3.2621B -> 3.2071B, and
+`jit_tailchain:run/1 100000000` 2.6524B -> 2.6052B. Generated bodies remain
+first and scheduler continuation remains second in the post-change profiles.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

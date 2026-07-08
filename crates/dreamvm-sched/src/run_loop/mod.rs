@@ -23,6 +23,7 @@ use dreamvm_resources::{
     async_bif, inet_async_inbox, os_signal_inbox, resource_registry, socket_delivery,
 };
 use dreamvm_term::{ReprView, Term};
+use dreamvm_trace::flags::{TRACE_SCHED, TRACE_SCHED_EXIT};
 use erly_symbols::Pid as ErlPid;
 
 use crate::{EntryPoint, Priority, RunResult, Scheduler, Task};
@@ -40,6 +41,7 @@ use helpers::{
 /// while leaving generous room for a deep io fan-out.
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SAME_PROCESS_CONTINUATION_BURST: u32 = 512;
+const SCHED_TRACE_FLAGS: u32 = TRACE_SCHED | TRACE_SCHED_EXIT;
 
 struct RunningGcSnapshot {
     mailbox_roots_len: usize,
@@ -527,6 +529,21 @@ impl Scheduler {
         true
     }
 
+    fn can_reuse_same_process_entry_cache(&self, pid: &ErlPid) -> bool {
+        let Some(task) = self.pool.get_task(pid) else {
+            return false;
+        };
+        let Some(proc) = self.table.get(pid) else {
+            return false;
+        };
+        proc.flags.trace_flags == task.interp.trace_flags
+            && proc.flags.save_calls_depth == task.interp.save_calls_depth
+            && proc.pending_introspect_is_empty()
+            && proc
+                .rare_opt()
+                .is_none_or(|rare| rare.pending_purge_scan.is_none())
+    }
+
     /// Picks the highest-priority runnable process, runs it for one
     /// scheduler slot, and returns the outcome. Returns `RunResult::Drained`
     /// if no runnable processes remain.
@@ -575,7 +592,8 @@ impl Scheduler {
             // Disabled is one `Relaxed` bool load with no further work -- OTP's
             // zero-cost-when-disabled contract. The `aux` span (the pre-dispatch
             // drains) is timed from `msacc_aux_start` below.
-            let msacc_on = dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries);
+            let msacc_on = !continuation_slot
+                && dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries);
             let msacc_aux_start = if msacc_on && !continuation_slot {
                 let now = std::time::Instant::now();
                 if let Some(start) = self.msacc_cycle_start.take() {
@@ -967,21 +985,30 @@ impl Scheduler {
             let mut signal_queue_len = 0usize;
             let mut sigq_over_cap = false;
             let mut running_slot = RunningSlotContext::default();
-            if let Some(proc) = self.table.get_mut(&erl_pid) {
-                proc.status = ProcessStatus::Running;
-                if sig_cap > 0 {
-                    signal_queue_len = proc.inbox.signal_len();
-                    sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
+            if !continuation_slot || sig_cap > 0 {
+                if let Some(proc) = self.table.get_mut(&erl_pid) {
+                    if !continuation_slot {
+                        proc.status = ProcessStatus::Running;
+                    }
+                    if sig_cap > 0 {
+                        signal_queue_len = proc.inbox.signal_len();
+                        sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
+                    }
+                    running_slot.pending_introspect = !proc.pending_introspect_is_empty();
+                    running_slot.pending_purge_scan = proc
+                        .rare_opt()
+                        .is_some_and(|rare| rare.pending_purge_scan.is_some());
+                    task.interp.trace_flags = proc.flags.trace_flags;
+                    task.interp.save_calls_depth = proc.flags.save_calls_depth;
+                } else if !continuation_slot {
+                    task.interp.trace_flags = 0;
+                    task.interp.save_calls_depth = None;
                 }
-                running_slot.pending_introspect = !proc.pending_introspect_is_empty();
-                running_slot.pending_purge_scan = proc
-                    .rare_opt()
-                    .is_some_and(|rare| rare.pending_purge_scan.is_some());
-                task.interp.trace_flags = proc.flags.trace_flags;
-                task.interp.save_calls_depth = proc.flags.save_calls_depth;
             } else {
-                task.interp.trace_flags = 0;
-                task.interp.save_calls_depth = None;
+                // A same-process continuation kept the process Running and proved
+                // the slot-entry caches current at the prior yield. Avoid the
+                // process-table probe here; a trace/save_calls change or rare
+                // entry request disables continuation before reaching this path.
             }
             if sigq_over_cap {
                 tracing::warn!(
@@ -1034,7 +1061,11 @@ impl Scheduler {
             // R3 owns this run loop's restructure -- if the slot-boundary shape
             // moves, keep these two emit points at the true schedule-in /
             // schedule-out edges. This is the MINIMAL hook the O2 design calls for.
-            let sched_hook = sched_trace_hook(&self.table, &erl_pid, &task.module, task.interp.ip);
+            let sched_hook = if task.interp.trace_flags & SCHED_TRACE_FLAGS != 0 {
+                sched_trace_hook(&self.table, &erl_pid, &task.module, task.interp.ip)
+            } else {
+                None
+            };
             if let Some((tracer, exiting, mfa)) = sched_hook {
                 let what = if exiting { "in_exiting" } else { "in" };
                 dreamvm_bif_erlang::trace::emit_sched_event(
@@ -1071,7 +1102,10 @@ impl Scheduler {
             // (mirroring OTP, where the state is tracked and only the message is
             // dropped at delivery), so the paired schedule-OUT `inactive` is likewise
             // suppressed for the profiler and never leaks a self-message.
-            if dreamvm_bif_erlang::system_profile::runnable_procs_active(&self.env.vm_registries)
+            if !continuation_slot
+                && dreamvm_bif_erlang::system_profile::runnable_procs_active(
+                    &self.env.vm_registries,
+                )
                 && !task.profile_runnable
                 && !Self::is_system_profiler(&erl_pid, &self.env.vm_registries)
             {
@@ -1095,12 +1129,14 @@ impl Scheduler {
             // (OTP `sched_active`, `erl_process.c:2946`) -- a scheduler running many
             // back-to-back slots stays active and emits nothing until it next parks.
             // The paired `inactive` fires at the Drained park above.
-            Self::profile_scheduler_busy_edge(
-                &mut self.table,
-                &self.env,
-                self.id.get(),
-                &mut self.sched_profile_active,
-            );
+            if !continuation_slot {
+                Self::profile_scheduler_busy_edge(
+                    &mut self.table,
+                    &self.env,
+                    self.id.get(),
+                    &mut self.sched_profile_active,
+                );
+            }
 
             // C4 copying-collector S3a -- context-IN: install the running process's
             // young cons `Region` as this scheduler thread's `current_arena`, so
@@ -1135,10 +1171,12 @@ impl Scheduler {
                 }
             }
 
-            let sched_wall_time_on =
-                dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries);
-            let long_schedule_timing_on =
-                dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(&self.env.vm_registries);
+            let sched_wall_time_on = !continuation_slot
+                && dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries);
+            let long_schedule_timing_on = !continuation_slot
+                && dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(
+                    &self.env.vm_registries,
+                );
             let slot_timing_on = msacc_on || sched_wall_time_on || long_schedule_timing_on;
 
             // Drive the process for one slot via the dispatcher.
@@ -1447,7 +1485,9 @@ impl Scheduler {
             // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
             // (`erl_trace.c:703`). Keep this at the true schedule-out edge if R3
             // restructures the loop.
-            if let Some(task) = self.pool.get_task_mut(&erl_pid) {
+            if let Some(task) = self.pool.get_task_mut(&erl_pid)
+                && task.interp.trace_flags & SCHED_TRACE_FLAGS != 0
+            {
                 let module = Arc::clone(&task.module);
                 let ip = task.interp.ip;
                 if let Some((tracer, exiting, mfa)) =
@@ -1487,7 +1527,10 @@ impl Scheduler {
             // Self-drop (OTP `from == receiver`): the registered profiler never
             // receives an `inactive` about itself. The flag is still cleared so a
             // later re-activation edge is detected cleanly, but no message is built.
-            if dreamvm_bif_erlang::system_profile::runnable_procs_active(&self.env.vm_registries)
+            if !continuation_slot
+                && dreamvm_bif_erlang::system_profile::runnable_procs_active(
+                    &self.env.vm_registries,
+                )
                 && !Self::is_system_profiler(&erl_pid, &self.env.vm_registries)
             {
                 let stays_runnable = matches!(result, Err(InterpError::Yielded { .. }));
@@ -2994,17 +3037,20 @@ impl Scheduler {
                     //
                     // OTP: `erts_schedule` re-adds the process to its run queue when
                     // `fcalls` goes non-positive (`erl_process.c`).
-                    if let Some(proc) = self.table.get_mut(&erl_pid) {
-                        proc.status = ProcessStatus::Runnable;
-                    }
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                         task.interp.ip = resume_ip;
                     }
-                    // Pick up any priority change made during the slot.
-                    self.sync_task_priority(&erl_pid);
                     same_process_continue = allow_same_process_continuation
                         && self.can_continue_same_process_after_yield(continuation_slots);
+                    if same_process_continue {
+                        same_process_continue = self.can_reuse_same_process_entry_cache(&erl_pid);
+                    }
                     if !same_process_continue {
+                        if let Some(proc) = self.table.get_mut(&erl_pid) {
+                            proc.status = ProcessStatus::Runnable;
+                        }
+                        // Pick up any priority change made during the slot.
+                        self.sync_task_priority(&erl_pid);
                         self.pool.reenqueue(erl_pid.clone());
                     }
                     RunResult::Yielded(erl_pid)

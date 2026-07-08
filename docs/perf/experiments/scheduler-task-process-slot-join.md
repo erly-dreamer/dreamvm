@@ -44,6 +44,15 @@ until the burst guard drops. This removed the visible
 `async_bif::clear_current_slot` and purge no-work rows from the focused `fib`
 profile. See `docs/perf/runs/scheduler-running-slot-state-2026-07-08.md`.
 
+Additional partial landed 2026-07-08: same-process continuation bursts now
+retain `Running` status and reuse the slot-entry trace/save-calls caches when
+the process table still matches the task cache and no rare entry work is
+parked. Scheduler trace hooks are also guarded by the slot-local trace cache,
+and default-disabled diagnostic probes are skipped inside an admitted
+continuation burst. This removes more same-pid slot-boundary work but leaves
+the broader post-dispatch lifecycle and GC-borrow join open. See
+`docs/perf/runs/scheduler-continuation-cache-gates-2026-07-08.md`.
+
 ## Current shape
 
 The split is clean and correctness-friendly:
