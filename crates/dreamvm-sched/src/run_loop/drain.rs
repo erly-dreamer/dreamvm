@@ -3809,41 +3809,43 @@ impl Scheduler {
         }
 
         // --- Ports (fix: drain_port_messages was never called) ---
-        let port_msgs = self.io.port_table.drain_port_messages();
-        for (port, owner_pid, msg) in port_msgs {
-            // Skip if the owner has already exited.
-            if self.table.get(&owner_pid).is_none() {
-                // The port may still be lingering after a natural EOF whose
-                // owner has since died; drop its table entry so it does not
-                // leak. (`close_ports_for_owner` already ran on owner exit for
-                // ports that were still open then, but an EOF event can arrive
-                // a slot later.)
-                if matches!(msg, PortMessage::Exit(_)) {
-                    self.io.port_table.remove_port(port.id());
+        if self.io.port_table.has_pending_messages() {
+            let port_msgs = self.io.port_table.drain_port_messages();
+            for (port, owner_pid, msg) in port_msgs {
+                // Skip if the owner has already exited.
+                if self.table.get(&owner_pid).is_none() {
+                    // The port may still be lingering after a natural EOF whose
+                    // owner has since died; drop its table entry so it does not
+                    // leak. (`close_ports_for_owner` already ran on owner exit for
+                    // ports that were still open then, but an EOF event can arrive
+                    // a slot later.)
+                    if matches!(msg, PortMessage::Exit(_)) {
+                        self.io.port_table.remove_port(port.id());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            match msg {
-                // Natural child EOF without the `eof` option: the port
-                // terminates and the owner receives a port-exit *signal*, not a
-                // mailbox tuple. OTP: `erts_deliver_port_exit(prt,
-                // prt->common.id, am_normal, 0, 0)` (`io.c`).
-                PortMessage::Exit(reason) => {
-                    self.deliver_port_exit_signal(&port, &owner_pid, reason);
-                    // The terminated port leaves the table (OTP `terminate_port`).
-                    self.io.port_table.remove_port(port.id());
-                }
-                other => {
-                    let binary_mode = self
-                        .io
-                        .port_table
-                        .get(port.id())
-                        .map(|p| p.binary_mode)
-                        .or_else(|| self.io.port_table.ram_file_binary_mode(port.id()))
-                        .unwrap_or(false);
-                    let port_term = Term::port(dreamvm_term::Port::new(port));
-                    let msg_term = self.port_message_term(&port_term, &other, binary_mode);
-                    self.deliver_to_mailbox(&owner_pid, msg_term);
+                match msg {
+                    // Natural child EOF without the `eof` option: the port
+                    // terminates and the owner receives a port-exit *signal*, not a
+                    // mailbox tuple. OTP: `erts_deliver_port_exit(prt,
+                    // prt->common.id, am_normal, 0, 0)` (`io.c`).
+                    PortMessage::Exit(reason) => {
+                        self.deliver_port_exit_signal(&port, &owner_pid, reason);
+                        // The terminated port leaves the table (OTP `terminate_port`).
+                        self.io.port_table.remove_port(port.id());
+                    }
+                    other => {
+                        let binary_mode = self
+                            .io
+                            .port_table
+                            .get(port.id())
+                            .map(|p| p.binary_mode)
+                            .or_else(|| self.io.port_table.ram_file_binary_mode(port.id()))
+                            .unwrap_or(false);
+                        let port_term = Term::port(dreamvm_term::Port::new(port));
+                        let msg_term = self.port_message_term(&port_term, &other, binary_mode);
+                        self.deliver_to_mailbox(&owner_pid, msg_term);
+                    }
                 }
             }
         }
@@ -3862,33 +3864,35 @@ impl Scheduler {
         // If `erl_signal_server` is not yet registered (early boot or no kernel
         // app), the messages are silently dropped -- matching OTP's own guard
         // in `signal_notify_requested` (`erts_whereis_name_to_id` check).
-        for event in os_signal_inbox::drain() {
-            // Intern the signal atom name (e.g. "sigwinch") into the VM atom table.
-            let signal_atom_idx = match self.env.atom_table.by_name(&event.signal_name) {
-                Some(idx) => idx,
-                None => {
-                    let Ok(idx) = self.env.atom_table.intern(&event.signal_name) else {
-                        continue; // atom table full; drop silently
-                    };
-                    idx
-                }
-            };
-            // Resolve `erl_signal_server` by name. The process is registered
-            // during kernel app startup; drop silently if not yet up.
-            let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server") else {
-                continue;
-            };
-            let Some(dreamvm_process::RegName::Pid(server_pid)) =
-                self.table.whereis_name(&server_name_idx)
-            else {
-                continue;
-            };
-            // Deliver `{notify, SignalAtom}` -- matches OTP's `{notify, type}` shape.
-            let msg = Term::tuple(vec![
-                self.intern_atom("notify"),
-                Term::atom_indexed(signal_atom_idx),
-            ]);
-            self.deliver_to_mailbox(&server_pid, msg);
+        if os_signal_inbox::has_pending() {
+            for event in os_signal_inbox::drain() {
+                // Intern the signal atom name (e.g. "sigwinch") into the VM atom table.
+                let signal_atom_idx = match self.env.atom_table.by_name(&event.signal_name) {
+                    Some(idx) => idx,
+                    None => {
+                        let Ok(idx) = self.env.atom_table.intern(&event.signal_name) else {
+                            continue; // atom table full; drop silently
+                        };
+                        idx
+                    }
+                };
+                // Resolve `erl_signal_server` by name. The process is registered
+                // during kernel app startup; drop silently if not yet up.
+                let Some(server_name_idx) = self.env.atom_table.by_name("erl_signal_server") else {
+                    continue;
+                };
+                let Some(dreamvm_process::RegName::Pid(server_pid)) =
+                    self.table.whereis_name(&server_name_idx)
+                else {
+                    continue;
+                };
+                // Deliver `{notify, SignalAtom}` - matches OTP's `{notify, type}` shape.
+                let msg = Term::tuple(vec![
+                    self.intern_atom("notify"),
+                    Term::atom_indexed(signal_atom_idx),
+                ]);
+                self.deliver_to_mailbox(&server_pid, msg);
+            }
         }
 
         // --- IP-tracer ports (observability O9) ---

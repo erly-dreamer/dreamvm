@@ -33,6 +33,7 @@
 
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One OS-signal delivery event pending routing to `erl_signal_server`.
 #[derive(Debug, Clone)]
@@ -51,16 +52,23 @@ fn inbox() -> &'static Mutex<Vec<OsSignalEvent>> {
     INBOX.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+fn queued() -> &'static AtomicUsize {
+    static QUEUED: AtomicUsize = AtomicUsize::new(0);
+    &QUEUED
+}
+
 /// Push one OS-signal event.
 ///
 /// Called from a tokio watcher task (in `dreamvm-bif-erlang`) after the OS
 /// signal fires. Never blocks beyond the time to acquire the mutex (no I/O,
 /// no `.await`).
 pub fn push(signal_name: String) {
-    inbox()
-        .lock()
-        .expect("os_signal_inbox poisoned")
-        .push(OsSignalEvent { signal_name });
+    let depth = {
+        let mut inbox = inbox().lock().expect("os_signal_inbox poisoned");
+        inbox.push(OsSignalEvent { signal_name });
+        inbox.len()
+    };
+    queued().store(depth, Ordering::Relaxed);
 }
 
 /// Drain all pending OS-signal events in one lock acquisition.
@@ -68,5 +76,17 @@ pub fn push(signal_name: String) {
 /// Returns the full buffer (empty `Vec` if nothing is queued). Called by
 /// the scheduler at slot entry, never in async context.
 pub fn drain() -> Vec<OsSignalEvent> {
-    std::mem::take(&mut inbox().lock().expect("os_signal_inbox poisoned"))
+    if queued().load(Ordering::Relaxed) == 0 {
+        return Vec::new();
+    }
+    let mut inbox = inbox().lock().expect("os_signal_inbox poisoned");
+    let drained = std::mem::take(&mut *inbox);
+    queued().store(inbox.len(), Ordering::Relaxed);
+    drained
+}
+
+/// Whether an OS-signal event is queued for delivery.
+#[inline]
+pub fn has_pending() -> bool {
+    queued().load(Ordering::Relaxed) != 0
 }

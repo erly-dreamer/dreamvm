@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use erly_symbols::{Pid as ErlPid, Port as ErlPort};
@@ -35,7 +36,7 @@ use tokio::sync::Notify;
 use dreamvm_term::{OffHeapTerm, Term};
 
 use crate::ip_tracer::IpTracerPort;
-use crate::port::{Port, PortConfig, PortMessage};
+use crate::port::{Port, PortConfig, PortDeliverySignals, PortMessage};
 use crate::port_id::PortIdGenerator;
 use crate::ram_file::RamFilePort;
 
@@ -108,6 +109,12 @@ pub struct PortTable {
     /// `:687` (`port_set_data_2`), `:734` (`port_get_data_1`).
     port_data: HashMap<u64, OffHeapTerm>,
     id_gen: PortIdGenerator,
+    /// Pending owner-delivery messages across OS and linked-in ports.
+    ///
+    /// Reader tasks increment this after queueing an OS-port message; ram-file
+    /// commands increment it when they queue a reply. The scheduler slot uses a
+    /// relaxed read as the default-empty fast gate before it scans port maps.
+    pending_messages: Arc<AtomicUsize>,
     /// Shared wakeup notifier fired by port reader tasks on every data arrival.
     ///
     /// Exposed via [`Self::data_notify`] so the scheduler can await it when
@@ -199,6 +206,7 @@ impl PortTable {
             ram_files: HashMap::new(),
             port_data: HashMap::new(),
             id_gen: PortIdGenerator::local(),
+            pending_messages: Arc::new(AtomicUsize::new(0)),
             data_notify: Arc::new(Notify::new()),
             max_ports: Self::DEFAULT_MAX_PORTS,
             busy_suspends: Vec::new(),
@@ -336,7 +344,10 @@ impl PortTable {
     ) -> Result<ErlPort, std::io::Error> {
         let id = self.id_gen.next();
         let notify = Arc::clone(&self.data_notify);
-        let port = Port::spawn(config, id.clone(), owner_pid, handle, notify)?;
+        let pending = Arc::clone(&self.pending_messages);
+        let signals = PortDeliverySignals::shared(notify, pending);
+        let port =
+            Port::spawn_with_pending_counter(config, id.clone(), owner_pid, handle, signals)?;
         let key = id.id();
         self.ports.insert(key, port);
         Ok(id)
@@ -363,7 +374,17 @@ impl PortTable {
     ) -> Result<ErlPort, std::io::Error> {
         let id = self.id_gen.next();
         let notify = Arc::clone(&self.data_notify);
-        let port = Port::open_fd(in_fd, out_fd, config, id.clone(), owner_pid, handle, notify)?;
+        let pending = Arc::clone(&self.pending_messages);
+        let signals = PortDeliverySignals::shared(notify, pending);
+        let port = Port::open_fd_with_pending_counter(
+            in_fd,
+            out_fd,
+            config,
+            id.clone(),
+            owner_pid,
+            handle,
+            signals,
+        )?;
         let key = id.id();
         self.ports.insert(key, port);
         Ok(id)
@@ -495,7 +516,9 @@ impl PortTable {
         // next drain as `{Port, {data, Reply}}`.
         if let Some((ram, _, _)) = self.ram_files.get_mut(&port_id) {
             crate::io_accounting::record_output(data.len());
-            ram.command(data);
+            if ram.command(data) {
+                self.pending_messages.fetch_add(1, Ordering::Relaxed);
+            }
             let true_atom =
                 Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("static atom"));
             return Ok(NativeOutcome::Return(true_atom));
@@ -545,10 +568,12 @@ impl PortTable {
         // `ll_close` calls `port_close/1` then expects the owner to receive
         // `{Port, closed}` (caller-delivered, as for spawn ports).
         self.port_data.remove(&port_id);
-        if let Some((_, id, owner)) = self.ram_files.remove(&port_id) {
+        if let Some((ram, id, owner)) = self.ram_files.remove(&port_id) {
+            subtract_pending_messages(&self.pending_messages, ram.pending_len());
             return Some((id, owner));
         }
         let mut port = self.ports.remove(&port_id)?;
+        subtract_pending_messages(&self.pending_messages, port.pending_message_count());
         port.close(handle);
         Some((port.id, port.owner_pid))
     }
@@ -581,6 +606,7 @@ impl PortTable {
         for key in owned {
             self.port_data.remove(&key);
             if let Some(mut port) = self.ports.remove(&key) {
+                subtract_pending_messages(&self.pending_messages, port.pending_message_count());
                 port.close(handle);
                 closed.push((port.id, port.owner_pid.clone()));
             }
@@ -596,7 +622,8 @@ impl PortTable {
             .collect();
         for key in ram_owned {
             self.port_data.remove(&key);
-            if let Some((_, id, o)) = self.ram_files.remove(&key) {
+            if let Some((ram, id, o)) = self.ram_files.remove(&key) {
+                subtract_pending_messages(&self.pending_messages, ram.pending_len());
                 closed.push((id, o));
             }
         }
@@ -643,9 +670,14 @@ impl PortTable {
     ///
     /// Called once per scheduler loop tick to flush buffered stdout data.
     pub fn drain_port_messages(&mut self) -> Vec<(ErlPort, ErlPid, PortMessage)> {
+        if self.pending_messages.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+
         let mut out = Vec::new();
         for port in self.ports.values_mut() {
             let msgs = port.drain_messages();
+            let msg_count = msgs.len();
             for msg in msgs {
                 // Node-wide `statistics(io)` input accounting: bytes entering
                 // the VM from an external program, counted once at the single
@@ -662,16 +694,20 @@ impl PortTable {
                 }
                 out.push((port.id.clone(), port.owner_pid.clone(), msg));
             }
+            subtract_pending_messages(&self.pending_messages, msg_count);
         }
         // ram_file_drv replies: each queued reply is delivered to the owner as
         // `{Port, {data, Reply}}`. The reply payload byte count is the input
         // accounting (data entering the VM from the in-memory "device").
         for (ram, id, owner) in self.ram_files.values_mut() {
-            for reply in ram.take_pending() {
+            let replies = ram.take_pending();
+            let reply_count = replies.len();
+            for reply in replies {
                 let n = reply.head.len() + reply.binary_tail.as_ref().map_or(0, |t| t.len());
                 crate::io_accounting::record_input(n);
                 out.push((id.clone(), owner.clone(), PortMessage::RamReply(reply)));
             }
+            subtract_pending_messages(&self.pending_messages, reply_count);
         }
         out
     }
@@ -691,7 +727,15 @@ impl PortTable {
     /// `erts_deliver_port_exit` -> `terminate_port` (`erts/emulator/beam/io.c`).
     pub fn remove_port(&mut self, port_id: u64) -> bool {
         self.port_data.remove(&port_id);
-        self.ports.remove(&port_id).is_some() || self.ram_files.remove(&port_id).is_some()
+        if let Some(port) = self.ports.remove(&port_id) {
+            subtract_pending_messages(&self.pending_messages, port.pending_message_count());
+            return true;
+        }
+        if let Some((ram, _, _)) = self.ram_files.remove(&port_id) {
+            subtract_pending_messages(&self.pending_messages, ram.pending_len());
+            return true;
+        }
+        false
     }
 
     /// `true` if the numeric ID names any live port (spawn, ram_file, or IP
@@ -769,6 +813,21 @@ impl PortTable {
     pub fn is_empty(&self) -> bool {
         self.ports.is_empty() && self.ram_files.is_empty()
     }
+
+    /// Whether any port message is queued for owner delivery.
+    #[inline]
+    pub fn has_pending_messages(&self) -> bool {
+        self.pending_messages.load(Ordering::Relaxed) != 0
+    }
+}
+
+fn subtract_pending_messages(pending_messages: &AtomicUsize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    let _ = pending_messages.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        Some(current.saturating_sub(count))
+    });
 }
 
 impl Default for PortTable {

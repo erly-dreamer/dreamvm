@@ -118,8 +118,8 @@ pub use arena::{
 };
 #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
 pub use arena::{
-    FREED_OWNER, addr_foreign_owner, clear_freeing_owner, record_freed_range, record_owner_ranges,
-    set_freeing_owner,
+    FREED_OWNER, addr_foreign_owner, clear_freeing_owner, leak_poison_enabled, record_freed_range,
+    record_owner_ranges, set_freeing_owner,
 };
 pub use atom_index::AtomIndex;
 pub use bif_ref::{BifRef, BifResolver};

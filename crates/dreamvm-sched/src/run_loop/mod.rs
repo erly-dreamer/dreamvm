@@ -990,7 +990,7 @@ impl Scheduler {
             // dangling cons pointer to the producing process. Gated behind the
             // poison env so the live VM is byte-identical when it is unset.
             #[cfg(feature = "unsafe-arena")]
-            if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+            if dreamvm_term::leak_poison_enabled() {
                 let owner = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
                 proc.heap.record_region_ranges(owner);
             }
@@ -2303,7 +2303,7 @@ impl Scheduler {
                         // the reclaimed region to its freeing owner.
                         #[cfg(feature = "unsafe-arena")]
                         let _restore_owner = {
-                            if std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+                            if dreamvm_term::leak_poison_enabled() {
                                 let owner = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
                                 dreamvm_term::set_freeing_owner(owner);
                             }
@@ -2387,7 +2387,7 @@ impl Scheduler {
                 // is invisible to it -- this scan checks the full field set and
                 // names the omitted root. Gated behind the poison env.
                 #[cfg(feature = "unsafe-arena")]
-                if should_gc && std::env::var_os("DREAMVM_GC_LEAK_POISON").is_some() {
+                if should_gc && dreamvm_term::leak_poison_enabled() {
                     let self_id = ((erl_pid.id() as u64) << 32) | erl_pid.serial() as u64;
                     let report = |field: &str, t: &Term| {
                         if let Some((o, freed, addr)) = t.first_foreign_cons(self_id) {

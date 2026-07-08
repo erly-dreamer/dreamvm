@@ -108,6 +108,11 @@ pub struct InetAsyncCompletion {
 #[derive(Default)]
 pub struct InetAsyncInbox {
     buf: Mutex<Vec<InetAsyncCompletion>>,
+    /// Current queued completion count.
+    ///
+    /// Mirrors `buf.len()` so scheduler slot drains can skip the mutex on the
+    /// common no-completion path.
+    queued: AtomicUsize,
     /// Highest queued depth ever observed (monotonic gauge, item #203).
     high_water: AtomicUsize,
     /// Count of pushes that landed while the inbox was at or over
@@ -136,6 +141,7 @@ impl InetAsyncInbox {
             buf.push(InetAsyncCompletion { to, msg });
             buf.len()
         };
+        self.queued.store(depth, Ordering::Relaxed);
         self.high_water.fetch_max(depth, Ordering::Relaxed);
         if depth >= INET_ASYNC_SOFT_CAP {
             self.soft_cap_hits.fetch_add(1, Ordering::Relaxed);
@@ -145,7 +151,7 @@ impl InetAsyncInbox {
     /// Current number of undrained completions -- the live inbox depth
     /// (resilience metric, item #203).
     pub fn len(&self) -> usize {
-        self.buf.lock().expect("inet_async_inbox poisoned").len()
+        self.queued.load(Ordering::Relaxed)
     }
 
     /// Whether the inbox currently holds no completions.
@@ -169,13 +175,23 @@ impl InetAsyncInbox {
 
     /// Drain all pending completions in one lock acquisition.
     pub fn drain(&self) -> Vec<InetAsyncCompletion> {
-        std::mem::take(&mut self.buf.lock().expect("inet_async_inbox poisoned"))
+        if self.queued.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+        let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
+        let drained = std::mem::take(&mut *buf);
+        self.queued.store(buf.len(), Ordering::Relaxed);
+        drained
     }
 
     /// Drain only the completions whose destination satisfies `keep`, leaving
     /// the rest queued for another scheduler's slot. See the [`drain_where`]
     /// free function for the multi-scheduler rationale.
     pub fn drain_where(&self, keep: impl Fn(&Pid) -> bool) -> Vec<InetAsyncCompletion> {
+        if self.queued.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+
         let mut buf = self.buf.lock().expect("inet_async_inbox poisoned");
         // Partition in place: matching completions move to `taken`, the rest
         // stay (order-preserving for both, so per-destination FIFO holds).
@@ -189,6 +205,7 @@ impl InetAsyncInbox {
             }
         }
         *buf = remain;
+        self.queued.store(buf.len(), Ordering::Relaxed);
         taken
     }
 }

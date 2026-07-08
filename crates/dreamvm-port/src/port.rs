@@ -41,7 +41,7 @@
 
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_process::ExitReason;
@@ -375,6 +375,29 @@ pub enum PortMessage {
     Exit(ExitReason),
 }
 
+/// Shared delivery-side signals for a port reader.
+#[derive(Clone)]
+pub(crate) struct PortDeliverySignals {
+    data_notify: Arc<Notify>,
+    pending_messages: Arc<AtomicUsize>,
+}
+
+impl PortDeliverySignals {
+    pub(crate) fn shared(data_notify: Arc<Notify>, pending_messages: Arc<AtomicUsize>) -> Self {
+        Self {
+            data_notify,
+            pending_messages,
+        }
+    }
+
+    fn isolated(data_notify: Arc<Notify>) -> Self {
+        Self {
+            data_notify,
+            pending_messages: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Port
 // ---------------------------------------------------------------------------
@@ -529,6 +552,23 @@ impl Port {
         handle: &tokio::runtime::Handle,
         data_notify: Arc<Notify>,
     ) -> Result<Self, std::io::Error> {
+        Self::spawn_with_pending_counter(
+            config,
+            id,
+            owner_pid,
+            handle,
+            PortDeliverySignals::isolated(data_notify),
+        )
+    }
+
+    /// Spawn a child process, sharing a table-level pending-message counter.
+    pub(crate) fn spawn_with_pending_counter(
+        config: &PortConfig,
+        id: ErlPort,
+        owner_pid: ErlPid,
+        handle: &tokio::runtime::Handle,
+        signals: PortDeliverySignals,
+    ) -> Result<Self, std::io::Error> {
         use tokio::process::Command;
 
         // Build the tokio command.
@@ -655,10 +695,11 @@ impl Port {
         // path still drives child reaping and exit/eof emission.
         if let Some(stderr) = stderr {
             let tx_err = tx.clone();
-            let notify_err = Arc::clone(&data_notify);
+            let notify_err = Arc::clone(&signals.data_notify);
             let bytes_in_err = Arc::clone(&bytes_in);
+            let pending_err = Arc::clone(&signals.pending_messages);
             handle.spawn(async move {
-                read_stderr_raw(stderr, &tx_err, &notify_err, &bytes_in_err).await;
+                read_stderr_raw(stderr, &tx_err, &notify_err, &bytes_in_err, &pending_err).await;
             });
         }
 
@@ -685,8 +726,9 @@ impl Port {
             // already None (taken by the reader task after natural exit).
             // We move the child into the task; self.child is set to None here.
             let mut child_for_task = child;
-            let notify_for_task = Arc::clone(&data_notify);
+            let notify_for_task = Arc::clone(&signals.data_notify);
             let bytes_in_for_task = Arc::clone(&bytes_in);
+            let pending_for_task = Arc::clone(&signals.pending_messages);
             handle.spawn(async move {
                 let eof = read_stdout_framed(
                     stdout,
@@ -694,6 +736,7 @@ impl Port {
                     &tx,
                     &notify_for_task,
                     &bytes_in_for_task,
+                    &pending_for_task,
                 )
                 .await;
                 if eof {
@@ -705,7 +748,7 @@ impl Port {
                     };
                     if want_exit_status && tx.send(PortMessage::ExitStatus(exit_code)).await.is_ok()
                     {
-                        notify_for_task.notify_one();
+                        note_message_pending(&pending_for_task, &notify_for_task);
                     }
                     if want_eof {
                         // `eof` (soft-eof) option: deliver the `{Port, eof}`
@@ -714,7 +757,7 @@ impl Port {
                         // delivers `am_eof` and does *not* call
                         // `erts_deliver_port_exit` (`io.c` line 3955).
                         if tx.send(PortMessage::Eof).await.is_ok() {
-                            notify_for_task.notify_one();
+                            note_message_pending(&pending_for_task, &notify_for_task);
                         }
                     } else {
                         // No `eof` option: the port terminates on EOF and the
@@ -726,7 +769,7 @@ impl Port {
                         // 1)` -> `erts_deliver_port_exit(prt, prt->common.id,
                         // am_normal, 0, 0)` (`io.c` lines 7213, 7268).
                         if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
-                            notify_for_task.notify_one();
+                            note_message_pending(&pending_for_task, &notify_for_task);
                         }
                     }
                 }
@@ -803,6 +846,30 @@ impl Port {
     where
         R: AsyncRead + Unpin + Send + 'static,
     {
+        Self::open_fd_streams_with_pending_counter(
+            read,
+            write,
+            config,
+            id,
+            owner_pid,
+            handle,
+            PortDeliverySignals::isolated(data_notify),
+        )
+    }
+
+    /// Open an already-backed fd port, sharing a table-level pending counter.
+    pub(crate) fn open_fd_streams_with_pending_counter<R>(
+        read: R,
+        write: Box<dyn AsyncWrite + Send + Unpin>,
+        config: &PortConfig,
+        id: ErlPort,
+        owner_pid: ErlPid,
+        handle: &tokio::runtime::Handle,
+        signals: PortDeliverySignals,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
         let (tx, rx) = mpsc::channel::<PortMessage>(64);
         let bytes_in = Arc::new(AtomicU64::new(0));
         let bytes_out = Arc::new(AtomicU64::new(0));
@@ -817,19 +884,26 @@ impl Port {
         // and the `exit_status` message (an fd port has no process exit code).
         let want_eof = config.eof;
         let packet_mode = config.packet;
-        let notify_for_task = Arc::clone(&data_notify);
+        let notify_for_task = Arc::clone(&signals.data_notify);
         let bytes_in_for_task = Arc::clone(&bytes_in);
+        let pending_for_task = Arc::clone(&signals.pending_messages);
         handle.spawn(async move {
-            let eof =
-                read_stdout_framed(read, packet_mode, &tx, &notify_for_task, &bytes_in_for_task)
-                    .await;
+            let eof = read_stdout_framed(
+                read,
+                packet_mode,
+                &tx,
+                &notify_for_task,
+                &bytes_in_for_task,
+                &pending_for_task,
+            )
+            .await;
             if eof {
                 if want_eof {
                     if tx.send(PortMessage::Eof).await.is_ok() {
-                        notify_for_task.notify_one();
+                        note_message_pending(&pending_for_task, &notify_for_task);
                     }
                 } else if tx.send(PortMessage::Exit(ExitReason::Normal)).await.is_ok() {
-                    notify_for_task.notify_one();
+                    note_message_pending(&pending_for_task, &notify_for_task);
                 }
             }
         });
@@ -878,6 +952,27 @@ impl Port {
         handle: &tokio::runtime::Handle,
         data_notify: Arc<Notify>,
     ) -> Result<Self, std::io::Error> {
+        Self::open_fd_with_pending_counter(
+            in_fd,
+            out_fd,
+            config,
+            id,
+            owner_pid,
+            handle,
+            PortDeliverySignals::isolated(data_notify),
+        )
+    }
+
+    /// Resolve fd descriptors and share a table-level pending-message counter.
+    pub(crate) fn open_fd_with_pending_counter(
+        in_fd: i64,
+        out_fd: i64,
+        config: &PortConfig,
+        id: ErlPort,
+        owner_pid: ErlPid,
+        handle: &tokio::runtime::Handle,
+        signals: PortDeliverySignals,
+    ) -> Result<Self, std::io::Error> {
         use std::io::{Error, ErrorKind};
 
         if in_fd != 0 {
@@ -898,14 +993,14 @@ impl Port {
                 ));
             }
         };
-        Ok(Self::open_fd_streams(
+        Ok(Self::open_fd_streams_with_pending_counter(
             tokio::io::stdin(),
             write,
             config,
             id,
             owner_pid,
             handle,
-            data_notify,
+            signals,
         ))
     }
 
@@ -1152,6 +1247,11 @@ impl Port {
         }
         out
     }
+
+    /// Number of queued messages currently buffered on the receiver.
+    pub fn pending_message_count(&self) -> usize {
+        self.messages.len()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1217,13 +1317,22 @@ async fn read_stdout_framed<R: AsyncRead + Unpin>(
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
+    pending_messages: &AtomicUsize,
 ) -> bool {
     match mode {
-        PacketMode::Raw => read_raw(stdout, tx, notify, bytes_in).await,
-        PacketMode::N1 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 1).await,
-        PacketMode::N2 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 2).await,
-        PacketMode::N4 => read_n_byte_prefix(stdout, tx, notify, bytes_in, 4).await,
-        PacketMode::Line(max) => read_lines(stdout, tx, notify, bytes_in, max).await,
+        PacketMode::Raw => read_raw(stdout, tx, notify, bytes_in, pending_messages).await,
+        PacketMode::N1 => {
+            read_n_byte_prefix(stdout, tx, notify, bytes_in, pending_messages, 1).await
+        }
+        PacketMode::N2 => {
+            read_n_byte_prefix(stdout, tx, notify, bytes_in, pending_messages, 2).await
+        }
+        PacketMode::N4 => {
+            read_n_byte_prefix(stdout, tx, notify, bytes_in, pending_messages, 4).await
+        }
+        PacketMode::Line(max) => {
+            read_lines(stdout, tx, notify, bytes_in, pending_messages, max).await
+        }
     }
 }
 
@@ -1239,6 +1348,7 @@ async fn read_raw<R: AsyncRead + Unpin>(
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
+    pending_messages: &AtomicUsize,
 ) -> bool {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -1249,7 +1359,7 @@ async fn read_raw<R: AsyncRead + Unpin>(
                     return false; // receiver dropped
                 }
                 bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                notify.notify_one();
+                note_message_pending(pending_messages, notify);
             }
             Err(_) => return true, // read error -- treat as EOF
         }
@@ -1270,6 +1380,7 @@ async fn read_stderr_raw(
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
+    pending_messages: &AtomicUsize,
 ) {
     let mut buf = vec![0u8; 4096];
     loop {
@@ -1280,7 +1391,7 @@ async fn read_stderr_raw(
                     return; // receiver dropped
                 }
                 bytes_in.fetch_add(n as u64, Ordering::Relaxed);
-                notify.notify_one();
+                note_message_pending(pending_messages, notify);
             }
             Err(_) => return,
         }
@@ -1300,6 +1411,7 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
+    pending_messages: &AtomicUsize,
     prefix_bytes: usize,
 ) -> bool {
     let mut hdr = vec![0u8; prefix_bytes];
@@ -1329,7 +1441,7 @@ async fn read_n_byte_prefix<R: AsyncRead + Unpin>(
             return false;
         }
         bytes_in.fetch_add(len as u64, Ordering::Relaxed);
-        notify.notify_one();
+        note_message_pending(pending_messages, notify);
     }
 }
 
@@ -1360,6 +1472,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
     tx: &mpsc::Sender<PortMessage>,
     notify: &Notify,
     bytes_in: &AtomicU64,
+    pending_messages: &AtomicUsize,
     max: usize,
 ) -> bool {
     // `pending` accumulates bytes of the current (not-yet-terminated) line.
@@ -1376,6 +1489,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
         tx: &mpsc::Sender<PortMessage>,
         notify: &Notify,
         bytes_in: &AtomicU64,
+        pending_messages: &AtomicUsize,
         bytes: Vec<u8>,
         eol: bool,
     ) -> bool {
@@ -1384,7 +1498,7 @@ async fn read_lines<R: AsyncRead + Unpin>(
             return false;
         }
         bytes_in.fetch_add(len as u64, Ordering::Relaxed);
-        notify.notify_one();
+        note_message_pending(pending_messages, notify);
         true
     }
 
@@ -1400,7 +1514,15 @@ async fn read_lines<R: AsyncRead + Unpin>(
                 // when non-empty: a stream that ends exactly on a newline leaves
                 // `pending` empty and OTP emits nothing further.
                 if !pending.is_empty()
-                    && !emit(tx, notify, bytes_in, std::mem::take(&mut pending), false).await
+                    && !emit(
+                        tx,
+                        notify,
+                        bytes_in,
+                        pending_messages,
+                        std::mem::take(&mut pending),
+                        false,
+                    )
+                    .await
                 {
                     return false;
                 }
@@ -1419,7 +1541,16 @@ async fn read_lines<R: AsyncRead + Unpin>(
                 // checks for the newline at the top of `read_linebuf` *before* the
                 // FULL->NOEOL transition, so a line of exactly `max` bytes followed
                 // by `\n` is `{eol, Line}`, not `{noeol, Line}` + `{eol, <<>>}`.
-                if !emit(tx, notify, bytes_in, std::mem::take(&mut pending), true).await {
+                if !emit(
+                    tx,
+                    notify,
+                    bytes_in,
+                    pending_messages,
+                    std::mem::take(&mut pending),
+                    true,
+                )
+                .await
+                {
                     return false;
                 }
                 continue;
@@ -1430,7 +1561,15 @@ async fn read_lines<R: AsyncRead + Unpin>(
             if cr_held {
                 cr_held = false;
                 if pending.len() == max
-                    && !emit(tx, notify, bytes_in, std::mem::take(&mut pending), false).await
+                    && !emit(
+                        tx,
+                        notify,
+                        bytes_in,
+                        pending_messages,
+                        std::mem::take(&mut pending),
+                        false,
+                    )
+                    .await
                 {
                     return false;
                 }
@@ -1449,13 +1588,26 @@ async fn read_lines<R: AsyncRead + Unpin>(
             // past the cap (`read_linebuf` LINEBUF_FULL arm), so the split lands
             // one byte later than a naive `len >= max` flush.
             if pending.len() == max
-                && !emit(tx, notify, bytes_in, std::mem::take(&mut pending), false).await
+                && !emit(
+                    tx,
+                    notify,
+                    bytes_in,
+                    pending_messages,
+                    std::mem::take(&mut pending),
+                    false,
+                )
+                .await
             {
                 return false;
             }
             pending.push(b);
         }
     }
+}
+
+fn note_message_pending(pending_messages: &AtomicUsize, notify: &Notify) {
+    pending_messages.fetch_add(1, Ordering::Relaxed);
+    notify.notify_one();
 }
 
 // ---------------------------------------------------------------------------

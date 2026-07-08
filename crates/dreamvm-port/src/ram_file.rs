@@ -181,9 +181,9 @@ impl RamFilePort {
     /// `receive` would block, which is the same observable behaviour.
     ///
     /// OTP: `erts/emulator/beam/drivers/common/ram_file_drv.c` `rfile_command`.
-    pub fn command(&mut self, cmd: &[u8]) {
+    pub fn command(&mut self, cmd: &[u8]) -> bool {
         let Some((&op, args)) = cmd.split_first() else {
-            return; // empty command: C driver does `count--` then reads garbage
+            return false; // empty command: C driver does `count--` then reads garbage
         };
         let reply = match op {
             RAM_FILE_OPEN => self.op_open(args),
@@ -197,9 +197,10 @@ impl RamFilePort {
             RAM_FILE_SIZE => RamReply::number(self.end as i64),
             RAM_FILE_FSYNC | RAM_FILE_FDATASYNC => self.op_sync(),
             RAM_FILE_ADVISE | RAM_FILE_ALLOCATE => self.op_advise_allocate(),
-            _ => return, // unknown op: no reply (C driver hangs the caller)
+            _ => return false, // unknown op: no reply (C driver hangs the caller)
         };
         self.pending.push(reply);
+        true
     }
 
     /// `RAM_FILE_OPEN`: `<<Mode:32, Data/binary>>`. Installs the initial buffer
@@ -367,6 +368,11 @@ impl RamFilePort {
     /// Whether this port has queued replies awaiting delivery.
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Number of replies queued for delivery.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
     }
 }
 

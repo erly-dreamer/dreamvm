@@ -444,6 +444,25 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     default drains, and other clocks.
   - Run note:
     `docs/perf/runs/scheduler-observability-gate-2026-07-08.md`.
+  - Landed follow-up: default-empty scheduler diagnostics and drains now use
+    explicit hot gates. `DREAMVM_GC_LEAK_POISON` reads reuse the cached term
+    gate; socket delivery, inet async completions, OS signals, and port
+    owner-delivery messages keep relaxed pending counts; the scheduler skips
+    port and OS-signal drain calls when their pending counts are zero.
+  - Default-empty-drain result: `fib:fib/1 37` moved 399 ms -> 387 ms median,
+    `rec_mutual:mf/1 36` moved 240 ms -> 234 ms, and
+    `jit_tailchain:run/1 100000000` moved 379 ms -> 372 ms. Counters moved with
+    wall time: fib cycles 1.9778B -> 1.9024B, mutual cycles 1.1743B -> 1.1530B,
+    and tailchain cycles 1.8925B -> 1.8551B.
+  - Profile check after the empty-drain gates: `getenv` / `CStr`,
+    `PortTable::drain_port_messages`, and `os_signal_inbox::drain` are gone
+    from the visible tailchain top rows. `SocketDeliveryRegistry::drain_where`
+    is down to 0.17%, and `InetAsyncInbox::drain_where` is down to 0.10%.
+    Remaining slot-boundary work is generated-code handoff, scheduler
+    `run_one`, thread-local registry setup and cleanup, dist/cross-scheduler
+    drains, and clocks.
+  - Run note:
+    `docs/perf/runs/scheduler-default-empty-drain-gates-2026-07-08.md`.
 
 - [x] `call_ext`: remove immediate move ownership traffic from the boxed
   boundary.

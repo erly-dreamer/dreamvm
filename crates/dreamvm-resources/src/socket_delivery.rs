@@ -323,6 +323,13 @@ impl SocketDeliveryWaker {
 /// entirely on the hot path.
 pub struct SocketDeliveryRegistry {
     inner: Mutex<RegistryInner>,
+    /// Number of registered sockets.
+    ///
+    /// This mirrors `inner.sockets.len()` so scheduler slot drains can skip the
+    /// registry lock entirely on compute workloads that never registered a
+    /// socket. Mutations still happen under `inner`; the atomic is only the
+    /// disabled-default fast gate.
+    registered_count: AtomicUsize,
     /// Scheduler wakeup callbacks fired by a reader task after each push so a
     /// parked scheduler drains the delivery promptly (the active-mode delivery
     /// wakeup seam). Empty until a scheduler installs one via
@@ -351,6 +358,7 @@ impl SocketDeliveryRegistry {
                 next_id: 1,
                 sockets: HashMap::new(),
             }),
+            registered_count: AtomicUsize::new(0),
             wakers: Arc::new(Mutex::new(Vec::new())),
             delivered_total: AtomicU64::new(0),
             drain_burst_high_water: AtomicUsize::new(0),
@@ -418,6 +426,8 @@ impl SocketDeliveryRegistry {
                 finished: false,
             },
         );
+        self.registered_count
+            .store(reg.sockets.len(), Ordering::Relaxed);
         id
     }
 
@@ -481,7 +491,10 @@ impl SocketDeliveryRegistry {
     /// Remove a socket from the registry (on close / owner exit).
     pub fn deregister(&self, id: u64) {
         let mut reg = self.inner.lock().expect("socket registry poisoned");
-        reg.sockets.remove(&id);
+        if reg.sockets.remove(&id).is_some() {
+            self.registered_count
+                .store(reg.sockets.len(), Ordering::Relaxed);
+        }
     }
 
     /// Drain all pending socket messages across every armed registration,
@@ -510,6 +523,10 @@ impl SocketDeliveryRegistry {
     /// site passes `|_| true` (every local pid is self-owned), so the behaviour
     /// is byte-identical to the pre-multi-scheduler drain.
     pub fn drain_where(&self, owner_keep: impl Fn(&Pid) -> bool) -> Vec<PendingDelivery> {
+        if self.registered_count.load(Ordering::Relaxed) == 0 {
+            return Vec::new();
+        }
+
         let mut out = Vec::new();
         let mut reg = self.inner.lock().expect("socket registry poisoned");
 
