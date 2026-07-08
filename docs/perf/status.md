@@ -260,8 +260,8 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status rerun after resident
-local monitor/demonitor disjoint table access (`unsafe-jit` DEFAULT-ON,
+divergence). **Numbers below are the 2026-07-08 status rerun after process-op
+JIT admission was gated default-off (`unsafe-jit` DEFAULT-ON,
 `REPS=11 WARMUP=1` via `perf-throughput.sh` on this 32-core box).** `ring` and
 `gen_server` ratios are noisy because their C-BEAM compute is sub-2ms; focused
 A/B counters are the better change signal for process-row tweaks. This is the
@@ -270,15 +270,15 @@ plain release build, not the PGO build
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 3.93 | 1.57 | **2.51x** | FAIL | scheduler + mailbox |
-| sieve | 5.00 | 0.51 | **9.80x** | FAIL | list recursion |
-| factorial | 231.72 | 635.16 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 73.48 | 50.16 | **1.46x** | PASS | fused recursion + scheduler seam |
-| gen_server | 16.22 | 1.74 | **9.31x** | FAIL | monitor/send/receive + term clone/drop |
-| mutual | 18.89 | 10.94 | **1.73x** | FAIL | fused mutual recursion |
-| tailchain | 5.99 | 5.40 | **1.11x** | PASS | tail-call chain inside bar |
-| callext | 33.13 | 28.31 | **1.17x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 33.21 | 32.34 | **1.03x** | PASS | static nil append path |
+| ring | 4.78 | 1.89 | **2.53x** | FAIL | scheduler + mailbox |
+| sieve | 4.54 | 0.52 | **8.78x** | FAIL | list recursion |
+| factorial | 231.33 | 639.85 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 74.55 | 49.40 | **1.51x** | FAIL | fused recursion + scheduler seam |
+| gen_server | 12.22 | 1.74 | **7.02x** | FAIL | monitor/send/receive + term clone/drop |
+| mutual | 20.60 | 11.39 | **1.81x** | FAIL | fused mutual recursion |
+| tailchain | 4.57 | 5.34 | **0.85x** | PASS | tail-call chain inside bar |
+| callext | 33.68 | 28.41 | **1.19x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 35.39 | 32.45 | **1.09x** | PASS | static nil append path |
 
 **Focused re-measure 2026-07-08 after resident local monitor/demonitor
 disjoint access:** OTP's `gen:call` path creates an alias monitor, sends the
@@ -318,6 +318,14 @@ gate restores the normal leaf JIT path: gated `ring` measured 65 ms min,
 next process-row attempt needs native current-process slot state or typed/raw
 receive state, not just C-ABI process shims. Details:
 `docs/perf/runs/jit-process-receive-loop-gated-2026-07-08.md`.
+
+**Status re-measure 2026-07-08 after process-op JIT gating
+(`REPS=11 WARMUP=1`, correctness all-PASS):** `ring` is back at the recent
+process/scheduler floor, 2.53x in this run. `gen_server` remains a process row
+at 7.02x. `tailchain`, `callext`, and `callext_bif` are inside the bar, while
+`fib` is barely outside at 1.51x and `mutual` remains outside at 1.81x.
+Details:
+`docs/perf/runs/status-throughput-process-jit-gated-2026-07-08.md`.
 
 **Focused re-measure 2026-07-08 after current-process keyed receive paths and
 resident local-pid USER send:** the change follows OTP's `c_p` receive shape and
