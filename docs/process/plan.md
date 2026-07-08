@@ -62,14 +62,17 @@ list recursion for `sieve`, and generated recursion body work if `mutual` falls
 back outside the bar on reruns.
 
 Next pickup: reprofile the current release binary and choose from evidence.
-Post-slot-join profiles still put generated bodies first and scheduler
-continuation second. Continue inside generated fused-body control flow only if a
-specific hot-offset proof is visible. Otherwise, continue the larger scheduler
-slot join or shift to the scheduler/mailbox rows for `ring` and `gen_server`
-rather than another isolated diagnostic gate. Do not re-pull raw tail `fcalls`
-threading, branch-table continuation dispatch, cached-miss `CallExt` probes, or
-immediate GC-root filtering unless a fresh profile explains the earlier
-negative or neutral A/B.
+The latest reverted batch narrows the useful choices: standalone JIT list/rem
+admission did not move `sieve` counters, and standalone receive markers hurt
+`gen_server` counters because the reserve opcode still reprobes `ProcessTable`
+just to discover the common empty-mailbox result. Continue the larger
+scheduler/current-process join if profiles still show the slot or mailbox seam.
+Continue inside generated fused-body control flow only if a specific hot-offset
+proof is visible. Revisit `sieve` with a whole native list-loop plan, not more
+single-op admission. Do not re-pull raw tail `fcalls` threading, branch-table
+continuation dispatch, cached-miss `CallExt` probes, receive markers, list/rem
+admission, or immediate GC-root filtering unless a fresh profile explains the
+earlier negative or neutral A/B.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -87,8 +90,9 @@ the JIT static append `CallExt` lowering, the JIT fixnum store drop skip, and
 the JIT inline fixnum store, the ring pending-scan scheduler drain fix, the
 scheduler continuation timing gate pass, the scheduler continuation cache gate
 pass, the scheduler post-dispatch slot join pass, process-BIF call-site hints
-with HO dispatch gates, and the internal FxHash plus borrowed process-BIF args
-pass, and the static export call-site cache pass.
+with HO dispatch gates, the internal FxHash plus borrowed process-BIF args
+pass, the static export call-site cache pass, standalone JIT list/rem
+admission, and standalone receive markers.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but

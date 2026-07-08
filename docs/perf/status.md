@@ -289,6 +289,19 @@ median. Hardware counters were clearer: instructions 11.206863B -> 11.038259B
 2.271M (-17.8%). `jit_callext_a:run/2` and `rec_mutual:mf/1` controls were
 neutral. Details: `docs/perf/runs/export-call-cache-2026-07-08.md`.
 
+**Rejected standalone lanes 2026-07-08:** the isolated JIT list/rem admission
+attempt and the standalone receive-marker mailbox implementation were both
+reverted after A/B. The list/rem branch admitted native fixnum `rem`, integer
+not-equal tests, cold `erlang:error/1`, and Y-sourced `put_list`, but
+`sieve:run/1` counters regressed despite noisy wall-time movement. The
+receive-marker branch was correctness-clean and lazy-allocated marker maps, but
+`ping_pong_bench:run/1 100000` counters moved cycles 3.870843B -> 3.956323B
+and instructions 11.041829B -> 11.057015B because the reserve opcode still
+probed `ProcessTable` to learn the common mailbox-empty result. Revisit receive
+markers only with the RunningSlot/current-process inbox join, and revisit
+`sieve` with a whole native list-loop proof. Details:
+`docs/perf/runs/jit-list-rem-recv-marker-negative-2026-07-08.md`.
+
 **Focused re-measure 2026-07-08 after internal FxHash indexes and borrowed
 process-BIF args:** paired A/B against the immediately previous process-BIF
 call-site-hint binary moved `ping_pong_bench:run/1 100000` 843.849 ms ->
