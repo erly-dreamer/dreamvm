@@ -1942,6 +1942,7 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             &mut x_regs,
             bif_table.as_ref(),
             &mut fcalls,
+            false,
         ) {
             LeafJitOutcome::Yielded => {
                 assert!(fcalls <= 0, "a yield must leave the spent budget (<= 0)");
@@ -1957,6 +1958,9 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             LeafJitOutcome::NotCompiled | LeafJitOutcome::InterpreterOnly => {}
             LeafJitOutcome::Unwound { .. } => {
                 panic!("a self-tail loop must yield, not unwind (non-tail recursion path)")
+            }
+            LeafJitOutcome::NativeRecursionYield { .. } => {
+                panic!("native recursion yield is disabled for this hook test")
             }
         }
     }
@@ -2501,6 +2505,7 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
             &mut x_regs,
             bif_table.as_ref(),
             &mut fcalls,
+            false,
         ) {
             LeafJitOutcome::InterpreterOnly => {
                 demoted = true;
@@ -2516,6 +2521,9 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
             LeafJitOutcome::NotCompiled | LeafJitOutcome::Yielded => {}
             LeafJitOutcome::Unwound { .. } => {
                 panic!("a non-recursive leaf must never unwind")
+            }
+            LeafJitOutcome::NativeRecursionYield { .. } => {
+                panic!("native recursion yield is disabled for this hook test")
             }
         }
     }

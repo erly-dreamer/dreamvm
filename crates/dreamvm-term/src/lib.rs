@@ -98,6 +98,8 @@ pub mod fixnum {
     /// A valid term with `word & TAG_MASK > HEAP_TAG_MAX` is immediate and can
     /// be word-copied without running clone/drop machinery.
     pub const HEAP_TAG_MAX: u64 = crate::tagged::TAG_CONS;
+    /// The empty-list immediate word, exposed for JIT Y-stack cleanup stores.
+    pub const NIL_WORD: u64 = crate::tagged::NIL_WORD;
     /// A word is a fixnum iff `word & TAG_MASK == SMALL_TAG`.
     pub const SMALL_TAG: u64 = crate::tagged::TAG_SMALL;
     /// Mask selecting the primary tag.

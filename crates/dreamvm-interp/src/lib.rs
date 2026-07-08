@@ -2321,6 +2321,12 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// disabled slot; re-arm fires at 0. See [`JIT_REARM_SLOTS`].
     #[cfg(feature = "unsafe-jit")]
     pub jit_rearm_countdown: u16,
+    /// Suspended typed fused-recursion state owned by this process across a
+    /// scheduler yield. It contains only raw fixnum payloads and logical code
+    /// identity; the next slot either resumes through the JIT hook or materializes
+    /// ordinary interpreter frames before serving an observability boundary.
+    #[cfg(feature = "unsafe-jit")]
+    pub native_recursion: Option<NativeRecursionContinuation>,
 
     /// Zero-sized policy marker. No runtime cost.
     _policy: std::marker::PhantomData<P>,
@@ -7322,6 +7328,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             jit_idle_slots: 0,
             #[cfg(feature = "unsafe-jit")]
             jit_rearm_countdown: 0,
+            #[cfg(feature = "unsafe-jit")]
+            native_recursion: None,
             _policy: std::marker::PhantomData,
         }
     }
@@ -9529,6 +9537,16 @@ pub enum LeafJitOutcome {
         /// outermost -> innermost, the order the interpreter stack is rebuilt in.
         frames: Vec<UnwoundFrame>,
     },
+    /// A typed fused-recursion region spent the scheduler budget at a member-call
+    /// boundary and suspended as raw process-owned state. The call-site handler
+    /// wraps this with the local entry continuation and parks it on the process;
+    /// the next slot asks the hook to resume it, or materializes it into ordinary
+    /// interpreter frames if a visibility boundary needs a BEAM-shaped stack.
+    #[cfg(feature = "unsafe-jit")]
+    NativeRecursionYield {
+        /// Captured raw state from the typed fused-recursion body.
+        state: NativeRecursionYieldState,
+    },
 }
 
 /// One in-flight native recursion activation spilled to the interpreter on an
@@ -9551,6 +9569,65 @@ pub struct UnwoundFrame {
     /// slice copy is register-correct. Moved out of the native Y-stack (no clone),
     /// so the terms are owned and rooted in the process heap once reconstructed.
     pub y_frame: Vec<Term>,
+}
+
+/// Local call shape that entered a native recursion continuation.
+#[derive(Debug, Clone, Copy)]
+pub enum NativeRecursionEntry {
+    /// A non-tail local call whose result returns to `return_ip`.
+    Call {
+        /// Module-level ip after the local call that entered the JIT.
+        return_ip: usize,
+    },
+    /// A local tail call whose result returns through the existing caller frame.
+    TailCall,
+}
+
+/// Metadata for one typed fused-recursion continuation id.
+#[derive(Debug, Clone)]
+pub struct NativeRecursionSite {
+    /// Continuation id stored in the raw continuation stack.
+    pub id: usize,
+    /// Module-level ip where this continuation resumes after its callee returns.
+    pub resume_ip: usize,
+    /// Live Y-frame depth at `resume_ip`.
+    pub y_len: usize,
+}
+
+/// Raw state captured by the JIT at a typed fused-recursion budget boundary.
+#[derive(Debug, Clone)]
+pub struct NativeRecursionYieldState {
+    /// Function atom for the compiled recursion entry.
+    pub function: AtomIndex,
+    /// Arity for the compiled recursion entry.
+    pub arity: u32,
+    /// Fused member label to enter when the continuation resumes.
+    pub target_label: u32,
+    /// Continuation id to push before entering `target_label`.
+    pub pending_cont_id: usize,
+    /// Raw fixnum X0 for the pending callee call.
+    pub current_x0: i64,
+    /// Raw fixnum Y0 payload saved by the pending continuation.
+    pub current_y0: i64,
+    /// Live Y-frame depth of the current pending-call frame.
+    pub current_y_len: usize,
+    /// Module-level ip of the current pending-call instruction.
+    pub current_resume_ip: usize,
+    /// Raw continuation stack words, stored as id/payload pairs.
+    pub cont_stack: Vec<usize>,
+    /// Metadata for all continuation ids in `cont_stack`.
+    pub sites: Vec<NativeRecursionSite>,
+}
+
+/// Process-owned suspended typed fused-recursion state.
+#[derive(Debug)]
+pub struct NativeRecursionContinuation {
+    /// Module whose code the native recursion is executing.
+    pub module: Arc<DreamModule>,
+    /// Local call shape that entered the native recursion.
+    pub entry: NativeRecursionEntry,
+    /// Raw captured state owned by the process until resume or materialization.
+    pub state: NativeRecursionYieldState,
 }
 
 /// How the interpreter entered the JIT for a recursion, so the unwind
@@ -9603,6 +9680,7 @@ pub trait LeafJitHook {
     /// it and writes back what remains (a self-tail loop decrements it per iteration
     /// and returns [`LeafJitOutcome::Yielded`] when it hits zero). A leaf that does
     /// not loop leaves it unchanged. The caller charges `budget_before - *fcalls`.
+    #[allow(clippy::too_many_arguments)]
     fn try_call(
         &self,
         module: &DreamModule,
@@ -9611,7 +9689,24 @@ pub trait LeafJitHook {
         x_regs: &mut Vec<Term>,
         bif_table: &dreamvm_bif_erlang::BifTable,
         fcalls: &mut i32,
+        allow_native_yield: bool,
     ) -> LeafJitOutcome;
+
+    /// Resume a process-owned typed fused-recursion continuation. The default
+    /// keeps non-Cranelift test hooks object-safe without teaching them this path.
+    #[allow(clippy::too_many_arguments)]
+    fn resume_native_recursion(
+        &self,
+        module: &DreamModule,
+        state: &NativeRecursionYieldState,
+        x_regs: &mut Vec<Term>,
+        bif_table: &dreamvm_bif_erlang::BifTable,
+        fcalls: &mut i32,
+        allow_native_yield: bool,
+    ) -> LeafJitOutcome {
+        let _ = (module, state, x_regs, bif_table, fcalls, allow_native_yield);
+        LeafJitOutcome::NotCompiled
+    }
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -9791,6 +9886,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// `JIT = false` (or without `unsafe-jit`) every `if JIT` hook block folds to
     /// dead code, so the hot loop is identical to the plain interpreter's.
     fn run_slot<const JIT: bool>(mut self) -> Result<Term, InterpError> {
+        #[cfg(feature = "unsafe-jit")]
+        if self.process.native_recursion.is_some()
+            && (self.process.exception.is_some() || self.has_pending_introspect())
+            && let Some(cont) = self.process.native_recursion.take()
+        {
+            self.materialize_native_recursion(cont);
+        }
+
         // Serve any parked cross-process introspection requests (observability
         // O4a) before running the slot body. This is the yield-safe serve point:
         // the target's live `call_stack` / `pdict` / `ip` are in hand here (the
@@ -9896,6 +9999,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // resume_ip set): fall through into the dispatch loop.
                 }
                 other => return self.finalize_step(other),
+            }
+        }
+        #[cfg(feature = "unsafe-jit")]
+        if self.process.native_recursion.is_some() {
+            match self.resume_native_recursion::<JIT>()? {
+                Some(DispatchStep::Continue) | None => {}
+                Some(other) => return self.finalize_step(other),
             }
         }
         // Hold the active module's `Arc` in a loop-local, detached from the
@@ -12913,7 +13023,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
-        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif, fcalls))
+        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif, fcalls, false))
             .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
@@ -12936,11 +13046,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// construction. Every frame MUST be consumed: dropping one loses that
     /// activation's computation (its X registers were clobbered by the native run).
     #[cfg(feature = "unsafe-jit")]
-    fn reconstruct_unwind_and_resume(
-        &mut self,
-        frames: Vec<UnwoundFrame>,
-        entry: UnwindEntry,
-    ) -> Result<DispatchStep, InterpError> {
+    fn reconstruct_unwind_frames(&mut self, frames: Vec<UnwoundFrame>, entry: UnwindEntry) {
         debug_assert!(
             !frames.is_empty(),
             "an unwind always spills at least the innermost activation"
@@ -13004,6 +13110,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             }
         }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn reconstruct_unwind_and_resume(
+        &mut self,
+        frames: Vec<UnwoundFrame>,
+        entry: UnwindEntry,
+    ) -> Result<DispatchStep, InterpError> {
+        self.reconstruct_unwind_frames(frames, entry);
 
         // Budget-driven resume: on a PREEMPTIBLE slot a real reduction-budget
         // exhaustion yields the process (the scheduler re-dispatches at `ip`); a
@@ -13019,6 +13134,159 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             })
         } else {
             Ok(DispatchStep::Continue)
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn native_y_frame(y_len: usize, y0: i64) -> Vec<Term> {
+        let mut y_frame = vec![Term::nil(); y_len];
+        if y_len > 0 {
+            y_frame[y_len - 1] = Term::int(y0);
+        }
+        y_frame
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn materialize_native_recursion(&mut self, cont: NativeRecursionContinuation) {
+        self.cur_module = Arc::clone(&cont.module);
+        self.process.x_regs[0] = Term::int(cont.state.current_x0);
+
+        let mut frames = Vec::with_capacity(1 + cont.state.cont_stack.len() / 2);
+        frames.push(UnwoundFrame {
+            resume_ip: cont.state.current_resume_ip,
+            y_frame: Self::native_y_frame(cont.state.current_y_len, cont.state.current_y0),
+        });
+
+        let mut chunks = cont.state.cont_stack.chunks_exact(2);
+        debug_assert!(
+            chunks.remainder().is_empty(),
+            "typed continuation stack is id/payload pairs"
+        );
+        for pair in chunks.by_ref().rev() {
+            let id = pair[0];
+            let payload = pair[1] as i64;
+            let site = cont
+                .state
+                .sites
+                .iter()
+                .find(|site| site.id == id)
+                .expect("native recursion continuation id must have metadata");
+            frames.push(UnwoundFrame {
+                resume_ip: site.resume_ip,
+                y_frame: Self::native_y_frame(site.y_len, payload),
+            });
+        }
+
+        let entry = match cont.entry {
+            NativeRecursionEntry::Call { return_ip } => UnwindEntry::Call { return_ip },
+            NativeRecursionEntry::TailCall => UnwindEntry::TailCall,
+        };
+        self.reconstruct_unwind_frames(frames, entry);
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn has_pending_introspect(&self) -> bool {
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return false;
+        };
+        let self_erl = self.process.pid.inner();
+        ctx.table
+            .get(self_erl)
+            .is_some_and(|p| !p.pending_introspect_is_empty())
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn finish_native_recursion_entry(
+        &mut self,
+        entry: NativeRecursionEntry,
+        result: Result<Term, InterpError>,
+    ) -> Result<DispatchStep, InterpError> {
+        self.process.x_regs[0] = result?;
+        match entry {
+            NativeRecursionEntry::Call { return_ip } => {
+                self.process.ip = return_ip;
+                Ok(DispatchStep::Continue)
+            }
+            NativeRecursionEntry::TailCall => {
+                let module = Arc::clone(&self.cur_module);
+                self.op_return(&module)
+            }
+        }
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    fn resume_native_recursion<const JIT: bool>(
+        &mut self,
+    ) -> Result<Option<DispatchStep>, InterpError> {
+        let Some(cont) = self.process.native_recursion.take() else {
+            return Ok(None);
+        };
+
+        if !JIT {
+            self.materialize_native_recursion(cont);
+            return Ok(Some(DispatchStep::Continue));
+        }
+
+        self.cur_module = Arc::clone(&cont.module);
+        let entry = cont.entry;
+        let module = Arc::clone(&cont.module);
+        let bif = self.bif_table;
+        let x_regs = &mut self.process.x_regs;
+        let fcalls = &mut self.process.fcalls;
+        let allow_native_yield = self.preemptible;
+        let outcome = with_leaf_jit_hook(|hook| {
+            hook.resume_native_recursion(
+                &module,
+                &cont.state,
+                x_regs,
+                bif,
+                fcalls,
+                allow_native_yield,
+            )
+        })
+        .unwrap_or(LeafJitOutcome::NotCompiled);
+
+        if matches!(
+            &outcome,
+            LeafJitOutcome::Ran(_)
+                | LeafJitOutcome::Yielded
+                | LeafJitOutcome::Unwound { .. }
+                | LeafJitOutcome::NativeRecursionYield { .. }
+        ) {
+            self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
+        }
+
+        match outcome {
+            LeafJitOutcome::Ran(result) => {
+                self.finish_native_recursion_entry(entry, result).map(Some)
+            }
+            LeafJitOutcome::Yielded => Err(InterpError::Yielded {
+                resume_ip: self.process.ip,
+            }),
+            LeafJitOutcome::Unwound { frames } => self
+                .reconstruct_unwind_and_resume(
+                    frames,
+                    match entry {
+                        NativeRecursionEntry::Call { return_ip } => UnwindEntry::Call { return_ip },
+                        NativeRecursionEntry::TailCall => UnwindEntry::TailCall,
+                    },
+                )
+                .map(Some),
+            LeafJitOutcome::NativeRecursionYield { state } => {
+                let resume_ip = state.current_resume_ip;
+                self.process.ip = resume_ip;
+                self.process.native_recursion = Some(NativeRecursionContinuation {
+                    module,
+                    entry,
+                    state,
+                });
+                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                Err(InterpError::Yielded { resume_ip })
+            }
+            LeafJitOutcome::InterpreterOnly | LeafJitOutcome::NotCompiled => {
+                self.materialize_native_recursion(cont);
+                Ok(Some(DispatchStep::Continue))
+            }
         }
     }
 
@@ -13057,8 +13325,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
-        with_leaf_jit_hook(|hook| hook.try_call(&module, &name, arity, x_regs, bif, fcalls))
-            .unwrap_or(LeafJitOutcome::NotCompiled)
+        let allow_native_yield = self.preemptible;
+        with_leaf_jit_hook(|hook| {
+            hook.try_call(
+                &module,
+                &name,
+                arity,
+                x_regs,
+                bif,
+                fcalls,
+                allow_native_yield,
+            )
+        })
+        .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
     fn op_call<const JIT: bool>(
@@ -13090,7 +13369,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
             if matches!(
                 &outcome,
-                LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded | LeafJitOutcome::Unwound { .. }
+                LeafJitOutcome::Ran(_)
+                    | LeafJitOutcome::Yielded
+                    | LeafJitOutcome::Unwound { .. }
+                    | LeafJitOutcome::NativeRecursionYield { .. }
             ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
@@ -13121,6 +13403,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return_ip: self.process.ip + 1,
                         },
                     );
+                }
+                LeafJitOutcome::NativeRecursionYield { state } => {
+                    let return_ip = self.process.ip + 1;
+                    let resume_ip = state.current_resume_ip;
+                    self.process.ip = resume_ip;
+                    self.process.native_recursion = Some(NativeRecursionContinuation {
+                        module: Arc::clone(&self.cur_module),
+                        entry: NativeRecursionEntry::Call { return_ip },
+                        state,
+                    });
+                    return Err(InterpError::Yielded { resume_ip });
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     self.cur_module.jit_skip_mark(target_ip);
@@ -13219,7 +13512,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let outcome = self.try_jit_local_leaf(target_ip, *arity);
             if matches!(
                 &outcome,
-                LeafJitOutcome::Ran(_) | LeafJitOutcome::Yielded | LeafJitOutcome::Unwound { .. }
+                LeafJitOutcome::Ran(_)
+                    | LeafJitOutcome::Yielded
+                    | LeafJitOutcome::Unwound { .. }
+                    | LeafJitOutcome::NativeRecursionYield { .. }
             ) {
                 self.process.jit_native_runs = self.process.jit_native_runs.saturating_add(1);
             }
@@ -13243,6 +13539,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // outermost activation returns through the pre-existing
                     // caller frame (no entry frame pushed).
                     return self.reconstruct_unwind_and_resume(frames, UnwindEntry::TailCall);
+                }
+                LeafJitOutcome::NativeRecursionYield { state } => {
+                    let resume_ip = state.current_resume_ip;
+                    self.process.ip = resume_ip;
+                    self.process.native_recursion = Some(NativeRecursionContinuation {
+                        module: Arc::clone(&self.cur_module),
+                        entry: NativeRecursionEntry::TailCall,
+                        state,
+                    });
+                    return Err(InterpError::Yielded { resume_ip });
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     self.cur_module.jit_skip_mark(target_ip);
@@ -18350,6 +18656,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // Never JIT-able here -- stop paying the prelude every call.
                     self.cur_module.jit_skip_mark(ext_callsite_ip);
                 }
+                LeafJitOutcome::NativeRecursionYield { .. } => {}
                 LeafJitOutcome::NotCompiled => {}
             }
         }
@@ -29888,6 +30195,7 @@ mod tests {
             _x_regs: &mut Vec<Term>,
             _bif_table: &BifTable,
             _fcalls: &mut i32,
+            _allow_native_yield: bool,
         ) -> LeafJitOutcome {
             // Intercept only the uniquely-named test leaves; `NotCompiled` for
             // everything else so the registered factory is harmless to the rest

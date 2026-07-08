@@ -46,6 +46,28 @@ pub struct JitFrame {
     pub y_len: usize,
     /// Allocated capacity of the Y-stack (total slots available).
     pub y_cap: usize,
+    /// Pointer to the continuation stack used by fused recursion SCCs.
+    pub cont_stack: *mut usize,
+    /// Logical length of the continuation stack.
+    pub cont_len: usize,
+    /// Allocated continuation-stack capacity.
+    pub cont_cap: usize,
+    /// Entry label selected by a fused-recursion public wrapper.
+    pub entry_label: usize,
+    /// Whether typed fused recursion may suspend as process-owned native state.
+    pub native_yield_allowed: u32,
+    /// Label to enter when resuming a typed fused recursion continuation.
+    pub native_resume_label: usize,
+    /// Continuation id to push before entering `native_resume_label`.
+    pub native_resume_cont_id: usize,
+    /// Raw fixnum X0 for the pending callee call.
+    pub native_resume_x0: i64,
+    /// Raw fixnum Y0 payload saved by the pending continuation.
+    pub native_resume_y0: i64,
+    /// Live Y depth of the current pending-call frame.
+    pub native_resume_y_len: usize,
+    /// Module-level ip of the current pending-call instruction.
+    pub native_resume_ip: usize,
     /// Reduction counter. Decremented at each JIT call boundary.
     pub fcalls: i32,
     /// Status flag set by shims to signal deopt or exception.
@@ -104,6 +126,8 @@ pub const JITFRAME_UNWIND: u32 = 5;
 /// from the saved args in the interpreter (sound: the region is pure). Distinct
 /// from UNWIND so a genuine bail can never be mistaken for an in-flight unwind.
 pub const JITFRAME_BAIL: u32 = 6;
+/// Status: typed fused recursion suspended as process-owned native state.
+pub const JITFRAME_NATIVE_RECURSION_YIELD: u32 = 7;
 
 /// Number of X-register slots in the JIT register file.
 #[cfg(feature = "unsafe-jit")]

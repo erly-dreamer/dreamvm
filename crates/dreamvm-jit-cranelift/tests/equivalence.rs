@@ -1867,16 +1867,30 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     // must start returning the JIT'd result.
     assert!(
         matches!(
-            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif, &mut fcalls),
+            jit.try_call(
+                &konst_module,
+                &konst,
+                0,
+                &mut x_regs,
+                &bif,
+                &mut fcalls,
+                false,
+            ),
             dreamvm_interp::LeafJitOutcome::NotCompiled
         ),
         "the hotness gate must not compile a cold leaf on its first call (NotCompiled)"
     );
     let mut hot_result = None;
     for _ in 0..64 {
-        if let dreamvm_interp::LeafJitOutcome::Ran(r) =
-            jit.try_call(&konst_module, &konst, 0, &mut x_regs, &bif, &mut fcalls)
-        {
+        if let dreamvm_interp::LeafJitOutcome::Ran(r) = jit.try_call(
+            &konst_module,
+            &konst,
+            0,
+            &mut x_regs,
+            &bif,
+            &mut fcalls,
+            false,
+        ) {
             hot_result = Some(r);
             break;
         }
@@ -1925,7 +1939,15 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
     // signal the interpreter caches to stop re-asking. It must NEVER run natively.
     let mut became_interp_only = false;
     for _ in 0..64 {
-        match jit.try_call(&caller_module, &caller, 0, &mut x_regs, &bif, &mut fcalls) {
+        match jit.try_call(
+            &caller_module,
+            &caller,
+            0,
+            &mut x_regs,
+            &bif,
+            &mut fcalls,
+            false,
+        ) {
             dreamvm_interp::LeafJitOutcome::Ran(_) => {
                 panic!("a non-leaf must never run natively")
             }
@@ -1939,6 +1961,9 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             }
             dreamvm_interp::LeafJitOutcome::Unwound { .. } => {
                 panic!("a non-recursive non-leaf must never unwind")
+            }
+            dreamvm_interp::LeafJitOutcome::NativeRecursionYield { .. } => {
+                panic!("native recursion yield is disabled for this hook test")
             }
         }
     }
@@ -4623,6 +4648,9 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 bif,
                 &mut fcalls,
                 false,
+                false,
+                None,
+                &[],
             );
             slots += 1;
             total_reds += (slot_budget - fcalls) as i64;
@@ -4638,6 +4666,9 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 dreamvm_interp::LeafJitOutcome::NotCompiled
                 | dreamvm_interp::LeafJitOutcome::InterpreterOnly => {
                     panic!("a compiled self-tail loop must run natively")
+                }
+                dreamvm_interp::LeafJitOutcome::NativeRecursionYield { .. } => {
+                    panic!("native recursion yield is disabled for this standalone run")
                 }
             }
         }
@@ -4936,6 +4967,9 @@ mod callext_native {
                 &bif,
                 &mut fcalls,
                 true,
+                false,
+                None,
+                &[],
             );
             let jit = match out {
                 dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,
@@ -5053,6 +5087,9 @@ mod callext_native {
                 &bif,
                 &mut fcalls,
                 true,
+                false,
+                None,
+                &[],
             );
             let jit = match out {
                 dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,
@@ -5225,6 +5262,9 @@ mod callext_native {
                 &bif,
                 &mut fcalls,
                 true,
+                false,
+                None,
+                &[],
             );
             let jit = match out {
                 dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,

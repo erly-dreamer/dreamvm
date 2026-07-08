@@ -260,9 +260,9 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are a FRESH re-measurement on the FINAL main
-binary (2026-07-03, `unsafe-jit` DEFAULT-ON, recursion increments 1+2 native,
-7-rep median via `perf-throughput.sh` on this 32-core box).** ring/gen_server
+divergence). **Numbers below are a 2026-07-03 snapshot on the FINAL main
+binary (`unsafe-jit` DEFAULT-ON, recursion increments 1+2 native, 7-rep median
+via `perf-throughput.sh` on this 32-core box).** ring/gen_server
 ratios are noisy because their C-BEAM compute is sub-2ms (the DREAM D-cmp ms is
 the stable signal); this is the plain release, NOT the PGO build (which is
 another ~11-22% on top -- `experiments/pgo-release-build.md`).
@@ -290,6 +290,45 @@ features on, the JIT-native paths (fib/mutual ~14x) sit ~14x off C BEAM, and `ta
 37.5x shows general (non-self) tail-call chains are still interpreter-only -- performance
 parity is a substantial remaining program (the Cranelift leaf-JIT vs BeamAsm gap). Backlog:
 `# v0.7` PERF-PARITY LEDGER.
+
+**Re-measure 2026-07-07 after fused-recursion typed hot state
+(`REPS=5 WARMUP=1`, correctness all-PASS):** ring **7.04x**, sieve **3.24x**,
+factorial **0.36x**, fib **5.88x**, gen_server **5.63x**, mutual **7.65x**,
+tailchain **3.46x**, callext **5.68x**, callext_bif **4.48x**. The status-table
+recursion rows moved materially: fib D-cmp is 289.50 ms and mutual D-cmp is
+87.03 ms. Hardware counters confirm the `fib(37)` work reduction
+(4.8898B -> 3.9193B cycles). The deeper `rec_mutual:mf(36)` instruction count
+fell hard, but cycles stayed near 3.1B, so the next mutual target is branch
+layout / shared-body dispatch, not more X/Y boxing cleanup.
+
+**Re-measure 2026-07-07 after typed hot-frame SSA
+(`REPS=5 WARMUP=1`, correctness all-PASS):** fib **4.98x**, mutual **5.41x**,
+tailchain **4.07x**, callext **5.91x**, callext_bif **4.51x**. The recursive
+status-table rows moved again: fib D-cmp is 244.63 ms and mutual D-cmp is
+60.32 ms. Focused counters show `fib(37)` at 3.2804B cycles and
+`rec_mutual:mf(36)` at 1.9317B cycles. The next fused-recursion target is
+branch/control-flow layout, not frame-budget traffic.
+
+**Re-measure 2026-07-08 after JIT cache lookup collapse
+(`REPS=5 WARMUP=1`, correctness all-PASS):** fib **4.49x**, mutual **4.40x**,
+tailchain **3.87x**, callext **6.11x**, callext_bif **4.24x**. The recursive
+status-table rows moved again: fib D-cmp is 224.75 ms and mutual D-cmp is
+48.51 ms. Focused counters show `fib(37)` at 3.0199B cycles and
+`rec_mutual:mf(36)` at 1.7844B cycles. The branch-table continuation-dispatch
+attempt was rejected because it raised retired instructions. The next
+fused-recursion target is the broader native-entry and scheduler resume seam,
+not another isolated cache probe.
+
+**Re-measure 2026-07-08 after JIT native recursion yield
+(`REPS=5 WARMUP=1`, correctness all-PASS):** fib **2.75x**, mutual **2.99x**,
+tailchain **3.48x**, callext **6.50x**, callext_bif **4.33x**. The recursive
+status-table rows moved again: fib D-cmp is 147.05 ms and mutual D-cmp is
+33.05 ms. Focused counters show `fib(37)` at 2.0185B cycles and 6.8764B
+instructions, and `rec_mutual:mf(36)` at 1.2016B cycles and 4.5155B
+instructions. Fresh profiles no longer show boxed reconstruction in the top
+rows. Generated fused bodies are now 45-50% of samples, with scheduler/slot
+boundary cost next and `resume_native_recursion` visible at 1.26% on `fib`
+and 3.11% on `rec_mutual`.
 
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B

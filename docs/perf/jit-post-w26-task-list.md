@@ -76,6 +76,62 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Guardrail: preserve unwind, Y-root, slab-full, and collector-facing
     behavior.
 
+- [ ] `fib` / `mutual`: fused non-tail recursion still stores suspended
+  activations in the boxed Y stack.
+  - Fresh post-continuation profile result: `fib:fib/1 37` is now 972.8 ms
+    with 4.9115B cycles and 22.2000B instructions; `rec_mutual:mf/1 36` is
+    620.1 ms with 3.1051B cycles and 13.4271B instructions. The top symbols
+    are no longer recursive native-call status checks, but generated bodies
+    plus boxed-frame traffic.
+  - Flat profile: `fib` has `jit_fib_1_fusedcall_0` 28.57%,
+    `shim_move_x_y` 7.07%, `Term::drop` 4.08%, `shim_deallocate` 3.45%,
+    `Term::clone` 2.40%, and `shim_is_integer` 2.40%. `mutual` has
+    `jit_mf_1_fusedbody_0` 36.86%, `shim_move_x_y` 6.96%,
+    `shim_deallocate` 4.49%, `Term::drop` 3.68%, `Term::clone` 2.74%, and
+    `shim_is_integer` 2.26%.
+  - Interpretation: explicit continuations removed the native recursive call,
+    but each suspended BEAM activation still pays boxed Y-frame semantics for
+    values that are immediate on these rows. A typed continuation-payload stack
+    for admitted immediate/fixnum recursion shapes could push the continuation
+    ID plus saved immediate Y values together, bypassing `Allocate`,
+    `Move X -> Y`, `Deallocate`, and most `Term` clone/drop work on the hot
+    path. Cold unwind would re-box those payloads into `UnwoundFrame`s.
+  - Guardrail: reject or fall back for any member whose Y payload may contain a
+    heap term, and keep the current boxed path for exception, bignum promotion,
+    GC-visible Y frames, and shape misses. The existing heap-in-Y recursion
+    tests are the backstop.
+  - Partial result: fused non-tail recursion now has a generated immediate
+    Y-frame path for `Allocate 1`, `Move X -> Y`, and `Deallocate 1`. It keeps
+    the real Y stack as the unwind source, but bypasses the hot Rust shims when
+    the saved slot is immediate. Heap and bignum cases fall back to the existing
+    boxed path.
+  - Post-change timing: `fib:fib/1 37` moved 972.8 ms -> 930.3 ms,
+    `rec_mutual:mf/1 36` moved 620.1 ms -> 546.2 ms, and
+    `jit_tailchain:run/1 100000000` stayed neutral at 392.9 ms -> 397.2 ms.
+    Hardware counters show the real work reduction: `fib` instructions fell
+    22.2000B -> 19.3313B and `rec_mutual` instructions fell 13.4271B ->
+    11.6543B.
+  - Post-change flat profiles no longer show `shim_move_x_y` or
+    `shim_deallocate` in the visible top set for either `fib` or `rec_mutual`.
+    The remaining rows are generated fused-body code, scheduler/seam/cache
+    overhead, `shim_is_integer`, and unwind spill machinery.
+  - Remaining shape: a full typed continuation-payload stack would still remove
+    the boxed Y slab as the suspended-activation store, but it must now beat the
+    generated immediate Y-frame baseline and carry a cold unwind reboxing design.
+  - Follow-up result: fused recursion unwind edges now route through one shared
+    cold spill/drain block instead of duplicating `shim_spill_frame` plus
+    continuation draining at every miss site. This is mainly a code-layout win:
+    `fib` CLIF shrank 44.7KB -> 17.5KB and external calls dropped 82 -> 13;
+    the `rec_mutual` shared body shrank 122.8KB -> 35.1KB and external calls
+    dropped 260 -> 25. Hardware counters moved modestly but in the right
+    direction: `fib` cycles 4.6600B -> 4.5931B and `rec_mutual` cycles
+    2.7709B -> 2.7391B.
+  - Run notes:
+    `docs/perf/runs/jit-post-continuation-reprofile-2026-07-07.md`.
+    `docs/perf/runs/jit-inline-immediate-y-frame-2026-07-07.md`.
+    `docs/perf/runs/jit-fused-unwind-shared-cold-block-2026-07-07.md`.
+    `docs/perf/runs/jit-native-recursion-yield-2026-07-08.md`.
+
 - [x] `tailchain`: cross-member `CallOnly` still used a native call plus
   return between SCC members.
   - Evidence: after guarded-X caching, `jit_tailchain:run/1 300000000` still
@@ -142,10 +198,24 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Candidate shape: broaden the fused raw-block-parameter loop once the
     broader SCC label model is explicit.
 
-- [ ] `fib` / `mutual`: recursive native calls still return through boxed X0
+- [x] `fib` / `mutual`: recursive native calls still return through boxed X0
   semantics.
-  - Evidence: JIT bodies dominate, but clone/drop and frame movement remain
-    visible around recursive call boundaries.
+  - Evidence: JIT bodies dominate, and generated-code inspection now pins the
+    hottest samples to recursion member-call return/status checks. See
+    `docs/perf/runs/jit-generated-code-inspection-2026-07-07.md`.
+  - Fresh dump/profile result: `fib:fib/1 37` generated a `0x868` byte body.
+    Its hottest generated offsets were `jit_fib_1_0+0x30c` and
+    `jit_fib_1_0+0x49b`, immediately after the first and second recursive
+    self-calls. `rec_mutual:mf/1 36` showed the same shape at
+    `jit_mf_1_0+0x30b`, `jit_mf_1_0+0x49e`, `jit_mg_1_1+0x2a8`, and
+    `jit_mg_1_1+0x43c`.
+  - Interpretation: member calls still use the public `(frame, ctx) -> status`
+    ABI and success values still cross through boxed X/Y-register frame
+    semantics. Local OTP inspection showed the BEAM JIT uses ordinary machine
+    calls for non-tail local calls, branches for tail calls, and keeps the
+    reduction decrement in return/module code. The reference shape avoids a
+    public status-return check on every successful local call; it does not point
+    at broad non-tail recursive body duplication as the main answer.
   - Rejected shape: internal recursion bodies returning a packed raw-result word
     (tagged fixnum for OK fixnum, zero for OK non-fixnum, status code for
     non-OK), with public wrappers decoding tagged success back to `JITFRAME_OK`,
@@ -155,6 +225,32 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     396.0 ms -> 397.7 ms. Do not resume this return-packing shape without a
     generated-code inspection that shows the added return decode and wrapper
     branch are gone from the hot path.
+  - Rejected shape: internal recursion bodies returning a distinct raw-fixnum
+    success word, public status wrappers, and member callers merging raw
+    continuations through a Cranelift block parameter passed the focused
+    compile-and-run, reduction-accounting, tail-cycle equivalence, and tailchain
+    activation checks. It regressed wall time against `/tmp/dreamvm-current-tip`:
+    `fib:fib/1 37` 1.134 s -> 1.300 s, `rec_mutual:mf/1 36` 791.0 ms ->
+    812.3 ms. `jit_tailchain:run/1 100000000` stayed inside noise at
+    398.1 ms -> 391.2 ms. Do not resume raw-success member returns unless the
+    generated code removes the per-edge wrapper, branch, and X0 store.
+  - Rejected shape: hidden non-tail recursion bodies using Cranelift's `Winch`
+    calling convention behind public SystemV wrappers passed the same focused
+    correctness checks, but did not improve the affected rows:
+    `fib:fib/1 37` 1.177 s -> 1.261 s, `rec_mutual:mf/1 36` 780.6 ms ->
+    783.8 ms, and `jit_tailchain:run/1 100000000` stayed inside noise at
+    391.2 ms -> 387.0 ms. Do not resume a call-convention-only member ABI.
+  - Rejected shape: one-level same-SCC non-tail member inlining, with callee
+    unwinds threaded through the caller propagation block, passed the focused
+    compile-and-run, reduction-accounting, tail-cycle equivalence, and tailchain
+    activation checks. Wall time regressed:
+    `fib:fib/1 37` 1.196 s -> 1.319 s and `rec_mutual:mf/1 36` 791.4 ms ->
+    821.1 ms; `jit_tailchain:run/1 100000000` stayed neutral at 395.4 ms ->
+    396.8 ms. Hardware counters showed the trap: the candidate retired fewer
+    instructions on fib and mutual, but cycles rose. The generated executable
+    mapping doubled from `0x1000` to `0x2000` for fib, mf, and mg. Do not resume
+    full member-body duplication without a code-layout plan that reduces cycles,
+    not only instruction count.
   - Rejected shape: caching raw Y-register facts for recursion-mode fixnum
     arithmetic, while still writing boxed Y slots for unwind/GC coherence,
     passed the focused unsafe-JIT compile-and-run suite, tail-cycle equivalence,
@@ -168,29 +264,69 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     while cycles grew 5.723B -> 6.043B. Do not resume this raw-Y fact-cache
     shape without first proving it removes actual shim calls or reduces generated
     body cycles.
-  - Next move: investigate a raw return-value ABI for recursion-mode member
-    calls when the value is proven fixnum.
+  - Landed shape: fused non-tail recursion SCCs now use an explicit
+    continuation stack. A member `Call` pushes a compact continuation ID into
+    the JIT frame continuation stack and jumps to the callee label. `Return`
+    pops and dispatches to the saved continuation; cold unwind drains the same
+    stack into `UnwoundFrame`s. This removes the recursive native call and hot
+    post-call status branch without duplicating callee bodies at each edge.
+  - A/B result: against the diagnostic-only baseline,
+    `fib:fib/1 37` improved 1.179 s -> 978.0 ms and
+    `rec_mutual:mf/1 36` improved 797.3 ms -> 626.4 ms.
+    `jit_tailchain:run/1 100000000` stayed neutral at 407.4 ms -> 388.8 ms.
+    Hardware counters agreed: fib cycles 5.9546B -> 4.8898B, mutual cycles
+    3.9931B -> 3.1385B, tailchain cycles 1.9483B -> 1.9375B. Keep this path.
+  - Shared-body follow-up: one-member SCCs keep the direct body, so `fib` stays
+    unchanged. Multi-member non-tail SCCs now compile one shared fused body and
+    public wrappers that store `JitFrame.entry_label` before entering it. Against
+    the per-entry fused-body candidate, `rec_mutual:mf/1 36` stayed neutral to
+    slightly better at 621.1 ms -> 617.9 ms; cycles improved 3.1877B ->
+    3.1028B and retired instructions improved 13.4847B -> 13.4276B. Dumped
+    code now shows one `rec_mutual` shared body at 12288 bytes plus two wrapper
+    entries of about 4KB each, instead of one full fused body per public entry.
   - Fallback: keep exception, unwind, and bignum promotion paths on the existing
     boxed path.
+  - Native-yield follow-up: budget-spent typed fused recursion now suspends as a
+    process-owned native continuation instead of reconstructing boxed
+    interpreter frames just to re-enter the same fused region on the next slot.
+    The continuation stores logical MFA identity, raw fixnum hot state, raw
+    continuation words, target member label, and the pending continuation ID.
+    It stores no raw JIT code pointer; resume rechecks the current compiled
+    entry, and introspection, exception, code-load, and defensive bail cases
+    materialize through the existing boxed unwind path.
+  - Native-yield result: focused `fib:fib/1 37` moved 613 ms -> 428 ms median
+    from the cache-collapse baseline, and `rec_mutual:mf/1 36` moved
+    363 ms -> 252 ms. Hardware counters moved with the wall-time rows:
+    `fib` cycles 3.0199B -> 2.0185B and instructions 10.6811B -> 6.8764B;
+    `rec_mutual` cycles 1.7844B -> 1.2016B and instructions 6.5874B ->
+    4.5155B.
+  - Native-yield profile: the old reconstruction path is no longer visible in
+    the top rows. `fib` is now `jit_fib_1_fusedcall_0` 45.49%,
+    scheduler `run_one` 18.50%, `execute_jit` 1.88%, `run_slot` 1.84%, and
+    `resume_native_recursion` 1.26%. `rec_mutual` is
+    `jit_mf_1_fusedbody_0` 49.73%, scheduler `run_one` 11.92%,
+    `resume_native_recursion` 3.11%, `ProcessTable::get` 1.95%,
+    `execute_jit` 1.61%, and `run_slot` 1.37%.
 
 - [ ] Reprofile the compute rows after each fix.
   - Confirm whether `shim_move_x_y`, `Term::clone`, and `Term::drop` move down.
   - Confirm whether `tailchain` remains pure generated-body cost.
   - Use the fresh profile, not the old suspected symbol list, to pick the next
     issue.
+  - Fresh post-continuation result: `fib` and `mutual` still show boxed
+    Y-frame traffic after the recursive edge removal, while `tailchain` remains
+    generated-body dominated (`jit_pong_2_fused_1` 27.30% and
+    `jit_ping_2_fused_0` 25.31%) with scheduler overhead next. The next
+    implementation should target typed continuation payloads for non-tail
+    recursion before returning to tailchain raw-accumulator experiments.
   - Burst sweep on the current return-call tip was neutral: `fib:fib/1 37`
     4096 1.240 s, 8192 1.238 s, 16384 1.248 s; `rec_mutual:mf/1 36` 4096
     795.0 ms, 8192 794.2 ms; `jit_tailchain:run/1 100000000` 4096 430.2 ms,
     8192 431.8 ms. Keep the default at 4096.
-  - Rejected shape: collapsing `JitCache` probes into a single precomputed
-    `CacheKey` lookup for `run_or_interpret` and `CraneliftLeafJit::try_call`
-    passed the focused unsafe-JIT compile-and-run suite, tail-cycle
-    equivalence, and tailchain activation checks, but wall time stayed flat.
-    Against `/tmp/dreamvm-current-tip`, `fib:fib/1 37` moved 1.168 s ->
-    1.151 s inside noise, `rec_mutual:mf/1 36` moved 793.8 ms -> 797.3 ms,
-    and `jit_tailchain:run/1 100000000` moved 396.1 ms -> 396.3 ms. Do not
-    prioritize cache probe cleanup until a fresh profile shows cache lookup rows
-    above generated-body and frame costs.
+  - Superseded rejection: collapsing `JitCache` probes into a single
+    precomputed `CacheKey` lookup was neutral before typed hot state and
+    hot-frame SSA, because generated-body and boxed-frame costs dominated. The
+    shape became valuable once those blockers moved down.
   - Rejected shape: aggregating reduction charges across straight-line emitted
     blocks, while flushing before labels, branches, budget checks, returns, and
     unwinds, passed compile-and-run, reduction-accounting, tail-cycle
@@ -204,6 +340,78 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     and branches rose 2.3696B -> 2.3704B. Do not resume this charge aggregation
     shape unless the generated code shows fewer `fcalls` memory operations
     without increasing branch/body instruction count.
+  - Landed shape: fused non-tail recursion now has typed hot state for admitted
+    arity-1 fixnum SCCs. Member labels, local branch labels, and continuation
+    blocks carry raw `X0` plus raw `Y0` where needed; boxed X/Y state is
+    materialized only at final return, budget unwind, bignum/shape miss, or
+    interpreter boundary. The live-hook regression that caught stale boxed X
+    reloads is pinned by `recursion_live`.
+  - Fresh profile after typed hot state: `fib(35)` in `perf-throughput.sh`
+    improved to 289.50 ms compute and 5.88x vs OTP; focused raw wall time is
+    318 ms median, down from the prior store-int artifact's 526 ms. `fib(37)`
+    moved from the post-continuation 978 ms class to 783 ms, with cycles
+    4.8898B -> 3.9193B. `rec_mutual:mf(32)` moved 144 ms -> 113 ms in the
+    focused raw wall check. The deeper `rec_mutual:mf(36)` row stayed neutral
+    on wall time at about 615 ms, but retired instructions fell from the
+    13.4276B class to 7.3351B, while cycles stayed near 3.1B. That says typed
+    state removed boxed work, and the remaining mutual bottleneck is now branch
+    layout, code size, or continuation dispatch rather than X/Y boxing.
+  - Next target from the fresh evidence: keep working inside the fused generated
+    body. For `fib`, reduce reduction-counter memory traffic and continuation
+    stack traffic without weakening exact reduction accounting. For
+    `rec_mutual`, inspect branch layout and shared-body dispatch because the
+    instruction count moved but cycles did not. Keep tailchain parked unless a
+    fresh profile puts it back above the recursion rows.
+  - Landed follow-up: typed fused recursion now carries `fcalls` and
+    continuation-stack length as raw SSA values through member labels,
+    continuations, returns, and budget-unwind blocks. The frame is written back
+    only at final return and before cold unwind draining. This keeps exact
+    reduction accounting while removing hot frame-budget load/store traffic.
+  - Fresh profile after hot-frame SSA: `fib:fib/1 37` moved 783 ms -> 673 ms
+    and cycles 3.9193B -> 3.2804B. `rec_mutual:mf/1 36` moved 615 ms ->
+    404 ms and cycles 3.0931B -> 1.9317B. The status-table rows now show
+    `fib(35)` at 244.63 ms compute / 4.98x vs OTP and `rec_mutual:mf(32)` at
+    60.32 ms compute / 5.41x vs OTP. CLIF inspection shows `fcalls` references
+    down from 40 to 4 in `fib` and 82 to 6 in the mutual shared body.
+  - Rejected follow-up: typed continuation ID dispatch as a guarded Cranelift
+    `br_table` replaced the fib two-way compare chain and the mutual four-way
+    compare chain, but raised retired instructions and did not improve cycles.
+    Against the hot-frame SSA baseline, the candidate measured `fib:fib/1 37`
+    at 658 ms with 3.2938B cycles and 11.8140B instructions, and
+    `rec_mutual:mf/1 36` at 405 ms with 1.9942B cycles and 7.1654B
+    instructions. Keep the linear compare dispatch for now.
+  - Landed follow-up: cache lookups on local JIT entry and same-SCC recursive
+    entry collapsed to one precomputed `CacheKey` per probe. This moved the
+    status-table rows before native yield to `fib` 4.49x and `mutual` 4.40x,
+    with focused `fib(37)` at 3.0199B cycles and `rec_mutual:mf(36)` at
+    1.7844B cycles.
+  - Landed follow-up: native recursion yield/resume removes the boxed
+    unwind/re-enter seam on budget-spent typed fused recursion. The fresh
+    status-table rows are `fib` 2.75x, `mutual` 2.99x, `tailchain` 3.48x,
+    `callext` 6.50x, and `callext_bif` 4.33x. The profile has moved the next
+    useful recursion target into generated control flow and the scheduler slot
+    boundary. For `rec_mutual`, the direct resume seam is still larger than
+    `fib` and deserves inspection, but it is now a smaller target than the
+    generated fused body itself.
+  - Landed follow-up: the live JIT hook now resolves cache state with one
+    `JitCacheLookup` over a precomputed MFA key. The compiled hot path no
+    longer pays separate `is_interpreter_only`, `is_known`, and `get_compiled`
+    hash probes before every native entry.
+  - Fresh profile after cache lookup collapse: `fib:fib/1 37` moved 673 ms ->
+    613 ms and cycles 3.2804B -> 3.0199B. `rec_mutual:mf/1 36` moved 404 ms ->
+    363 ms and cycles 1.9317B -> 1.7844B. The status-table rows now show
+    `fib(35)` at 224.75 ms compute / 4.49x vs OTP and `rec_mutual:mf(32)` at
+    48.51 ms compute / 4.40x vs OTP. The remaining `JitCache::lookup` sample is
+    only 0.28% in fib and 0.59% in mutual.
+  - Run note:
+    `docs/perf/runs/jit-cache-lookup-collapse-2026-07-08.md`.
+  - Next target from the cache-collapse evidence: the broad native-entry and
+    scheduler seam, not another isolated cache probe. `try_call`,
+    `try_jit_local_leaf`, `run_slot`, and scheduler accounting together now
+    outweigh any individual cache lookup row. The likely high-impact shape is a
+    faster recursion resume path that avoids reconstructing to a normal BEAM
+    call only to immediately ask the JIT hook for the same compiled recursion
+    region on the next slot.
 
 - [ ] `call_ext`: do not resume without fresh evidence.
   - Current state: the static `erlang:++/2` path has already been cut to a much

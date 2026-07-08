@@ -46,6 +46,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(feature = "unsafe-jit")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use cranelift_codegen::Context;
@@ -60,12 +63,20 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
-use dreamvm_interp::{CostModel, InterpError, StandardCost, call_function};
+use dreamvm_interp::{
+    CostModel, InterpError, NativeRecursionSite, NativeRecursionYieldState, StandardCost,
+    call_function,
+};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, SMALL_TAG, TAG_MASK, TAG_SHIFT};
+use dreamvm_term::fixnum::{
+    FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
+};
 use dreamvm_term::{AtomIndex, Term};
 
-use crate::frame::{JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_UNWIND, JITFRAME_YIELD};
+use crate::frame::{
+    JITFRAME_BAIL, JITFRAME_DEOPT, JITFRAME_NATIVE_RECURSION_YIELD, JITFRAME_OK, JITFRAME_UNWIND,
+    JITFRAME_YIELD,
+};
 use crate::shims::{
     shim_allocate, shim_append_call_ext, shim_bif1, shim_bif2, shim_code_load_epoch,
     shim_deallocate, shim_get_hd, shim_get_list, shim_get_map_elements, shim_get_record_elements,
@@ -236,6 +247,12 @@ pub struct CompiledFunction {
     /// agnostic leaf runs correctly over any caller's frame (its literals are
     /// pinned raw pointers, its BIF table is process-global).
     pub ext_callable: bool,
+    /// Shared fused-recursion body entry used to resume a typed native
+    /// continuation. `None` for ordinary leaves and non-typed recursion.
+    pub native_resume_code_ptr: Option<*const u8>,
+    /// Continuation id metadata needed to materialize a parked typed native
+    /// recursion state at an observability boundary.
+    pub native_recursion_sites: Vec<NativeRecursionSite>,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -367,6 +384,12 @@ pub struct JitCache {
     retired: Vec<CompiledFunction>,
 }
 
+enum JitCacheLookup<'a> {
+    Compiled(&'a CompiledFunction),
+    InterpreterOnly,
+    Unknown,
+}
+
 impl JitCache {
     /// Create an empty cache.
     pub fn new() -> Self {
@@ -384,6 +407,16 @@ impl JitCache {
     pub fn retire(&mut self, key: &CacheKey) {
         if let Some(c) = self.compiled.remove(key) {
             self.retired.push(c);
+        }
+    }
+
+    fn lookup(&self, key: &CacheKey) -> JitCacheLookup<'_> {
+        if let Some(compiled) = self.compiled.get(key) {
+            JitCacheLookup::Compiled(compiled)
+        } else if self.interpreter_only.contains_key(key) {
+            JitCacheLookup::InterpreterOnly
+        } else {
+            JitCacheLookup::Unknown
         }
     }
 
@@ -946,6 +979,7 @@ struct State {
     /// head (id 0) and each inlined body on disjoint blocks. A plain leaf compile
     /// only ever uses instance id 0.
     label_blocks: HashMap<(u32, u32), Block>,
+    native_recursion_sites: Vec<NativeRecursionSite>,
 }
 
 impl State {
@@ -955,6 +989,7 @@ impl State {
             pinned_cases: Vec::new(),
             pinned_encodings: Vec::new(),
             label_blocks: HashMap::new(),
+            native_recursion_sites: Vec::new(),
         }
     }
 
@@ -1118,6 +1153,52 @@ struct RecursionCtx {
     /// a member `CallOnly` to one of these labels lowers to a checked in-function
     /// jump instead of a native member call.
     fused_tail_labels: Arc<HashSet<u32>>,
+    /// Member entry labels for a fused NON-tail recursion SCC. When present, a
+    /// member `Call` pushes a continuation ID into `JitFrame.cont_stack` and
+    /// jumps to the callee label inside this native body. `Return` pops and
+    /// dispatches to the saved continuation block.
+    fused_call_labels: Arc<HashSet<u32>>,
+    /// Public entry labels carried by a shared fused NON-tail SCC body. Public
+    /// wrappers store one label in `JitFrame.entry_label`; the shared body
+    /// dispatches to that member before running the concatenated SCC graph.
+    fused_entry_labels: Arc<Vec<u32>>,
+    /// True for the admitted arity-1 fixnum non-tail SCC shape where the hot
+    /// recursive state is carried as raw i64 block parameters and continuation
+    /// payloads. Shape misses bail back to the interpreter; budget unwinds
+    /// materialize the current raw state before spilling.
+    typed_hot_state: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ContinuationSite {
+    id: i64,
+    block: Block,
+    resume_ip: i64,
+    y_len: i64,
+}
+
+#[derive(Clone, Copy)]
+enum UnwindMaterialization {
+    Boxed,
+    TypedCurrent,
+}
+
+#[derive(Clone, Copy)]
+struct PendingUnwindBlock {
+    block: Block,
+    resume_ip: i64,
+    y_len: i64,
+    materialization: UnwindMaterialization,
+}
+
+#[derive(Clone, Copy)]
+struct PendingNativeYieldBlock {
+    block: Block,
+    fallback_block: Block,
+    target_label: i64,
+    cont_id: i64,
+    resume_ip: i64,
+    y_len: i64,
 }
 
 /// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
@@ -1141,6 +1222,24 @@ struct ExtCallCtx {
 /// `#[repr(C)]` makes the layout stable; `offset_of!` keeps this honest if a field
 /// is ever reordered.
 const FCALLS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, fcalls) as i32;
+const CONT_STACK_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_stack) as i32;
+const CONT_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_len) as i32;
+const CONT_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, cont_cap) as i32;
+const ENTRY_LABEL_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, entry_label) as i32;
+const NATIVE_YIELD_ALLOWED_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, native_yield_allowed) as i32;
+const NATIVE_RESUME_LABEL_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, native_resume_label) as i32;
+const NATIVE_RESUME_CONT_ID_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, native_resume_cont_id) as i32;
+const NATIVE_RESUME_X0_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, native_resume_x0) as i32;
+const NATIVE_RESUME_Y0_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, native_resume_y0) as i32;
+const NATIVE_RESUME_Y_LEN_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, native_resume_y_len) as i32;
+const NATIVE_RESUME_IP_OFFSET: i32 =
+    std::mem::offset_of!(crate::frame::JitFrame, native_resume_ip) as i32;
 
 /// Emit `frame.fcalls -= cost` into the CURRENT Cranelift block -- the #207
 /// CFG-aware per-block reduction charge. Called once per emitted instruction
@@ -1168,6 +1267,582 @@ fn charge_reductions(
         .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
 }
 
+fn typed_hot_charge_reductions(
+    builder: &mut FunctionBuilder<'_>,
+    fcalls: &mut Option<cranelift_codegen::ir::Value>,
+    cost: i32,
+) {
+    if cost == 0 {
+        return;
+    }
+    let fc = fcalls.expect("typed hot-state block must carry raw fcalls");
+    *fcalls = Some(builder.ins().iadd_imm(fc, i64::from(-cost)));
+}
+
+fn typed_hot_fcalls_value(
+    fcalls: Option<cranelift_codegen::ir::Value>,
+) -> cranelift_codegen::ir::Value {
+    fcalls.expect("typed hot-state edge must carry raw fcalls")
+}
+
+fn typed_hot_cont_len_value(
+    cont_len: Option<cranelift_codegen::ir::Value>,
+) -> cranelift_codegen::ir::Value {
+    cont_len.expect("typed hot-state edge must carry raw continuation length")
+}
+
+fn emit_store_typed_fcalls(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    fcalls: cranelift_codegen::ir::Value,
+) {
+    builder
+        .ins()
+        .store(MemFlags::trusted(), fcalls, frame_ptr, FCALLS_OFFSET);
+}
+
+fn emit_store_typed_cont_len(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    cont_len: cranelift_codegen::ir::Value,
+) {
+    builder
+        .ins()
+        .store(MemFlags::trusted(), cont_len, frame_ptr, CONT_LEN_OFFSET);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_native_recursion_yield_return(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    target_label: i64,
+    cont_id: i64,
+    resume_ip: i64,
+    y_len: i64,
+    x0: cranelift_codegen::ir::Value,
+    y0: Option<cranelift_codegen::ir::Value>,
+    fcalls: cranelift_codegen::ir::Value,
+    cont_len: cranelift_codegen::ir::Value,
+) {
+    emit_store_typed_fcalls(builder, frame_ptr, fcalls);
+    emit_store_typed_cont_len(builder, frame_ptr, cont_len);
+    let label = builder.ins().iconst(I64, target_label);
+    builder.ins().store(
+        MemFlags::trusted(),
+        label,
+        frame_ptr,
+        NATIVE_RESUME_LABEL_OFFSET,
+    );
+    let id = builder.ins().iconst(I64, cont_id);
+    builder.ins().store(
+        MemFlags::trusted(),
+        id,
+        frame_ptr,
+        NATIVE_RESUME_CONT_ID_OFFSET,
+    );
+    builder
+        .ins()
+        .store(MemFlags::trusted(), x0, frame_ptr, NATIVE_RESUME_X0_OFFSET);
+    let y0 = y0.unwrap_or_else(|| builder.ins().iconst(I64, 0));
+    builder
+        .ins()
+        .store(MemFlags::trusted(), y0, frame_ptr, NATIVE_RESUME_Y0_OFFSET);
+    let y_len = builder.ins().iconst(I64, y_len);
+    builder.ins().store(
+        MemFlags::trusted(),
+        y_len,
+        frame_ptr,
+        NATIVE_RESUME_Y_LEN_OFFSET,
+    );
+    let rip = builder.ins().iconst(I64, resume_ip);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), rip, frame_ptr, NATIVE_RESUME_IP_OFFSET);
+    let status = builder
+        .ins()
+        .iconst(I64, JITFRAME_NATIVE_RECURSION_YIELD as i64);
+    builder.ins().return_(&[status]);
+}
+
+fn emit_cont_push(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    cont_id: i64,
+    overflow_block: Block,
+) {
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+    let cap = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_CAP_OFFSET);
+    let has_space = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    let push_block = builder.create_block();
+    builder
+        .ins()
+        .brif(has_space, push_block, &[], overflow_block, &[]);
+    builder.seal_block(push_block);
+    builder.switch_to_block(push_block);
+
+    let stack = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let offset = builder.ins().imul_imm(len, 8);
+    let slot = builder.ins().iadd(stack, offset);
+    let id = builder.ins().iconst(I64, cont_id);
+    builder.ins().store(MemFlags::trusted(), id, slot, 0);
+    let next_len = builder.ins().iadd_imm(len, 1);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), next_len, frame_ptr, CONT_LEN_OFFSET);
+}
+
+fn emit_typed_cont_push(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    cont_id: i64,
+    payload: cranelift_codegen::ir::Value,
+    len: cranelift_codegen::ir::Value,
+    overflow_block: Block,
+) -> cranelift_codegen::ir::Value {
+    let cap = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_CAP_OFFSET);
+    let next_len = builder.ins().iadd_imm(len, 2);
+    let has_space = builder
+        .ins()
+        .icmp(IntCC::UnsignedLessThanOrEqual, next_len, cap);
+    let push_block = builder.create_block();
+    builder
+        .ins()
+        .brif(has_space, push_block, &[], overflow_block, &[]);
+    builder.seal_block(push_block);
+    builder.switch_to_block(push_block);
+
+    let stack = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let offset = builder.ins().imul_imm(len, 8);
+    let id_slot = builder.ins().iadd(stack, offset);
+    let payload_slot = builder.ins().iadd_imm(id_slot, 8);
+    let id = builder.ins().iconst(I64, cont_id);
+    builder.ins().store(MemFlags::trusted(), id, id_slot, 0);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), payload, payload_slot, 0);
+    next_len
+}
+
+fn emit_cont_pop_dispatch(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    continuations: &[ContinuationSite],
+) {
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+    let empty = builder.ins().icmp_imm(IntCC::Equal, len, 0);
+    let ok_block = builder.create_block();
+    let pop_block = builder.create_block();
+    builder.ins().brif(empty, ok_block, &[], pop_block, &[]);
+
+    builder.switch_to_block(ok_block);
+    builder.seal_block(ok_block);
+    let ok = builder.ins().iconst(I64, JITFRAME_OK as i64);
+    builder.ins().return_(&[ok]);
+
+    builder.switch_to_block(pop_block);
+    builder.seal_block(pop_block);
+    let new_len = builder.ins().iadd_imm(len, -1);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
+    let stack = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let offset = builder.ins().imul_imm(new_len, 8);
+    let slot = builder.ins().iadd(stack, offset);
+    let id = builder.ins().load(I64, MemFlags::trusted(), slot, 0);
+    emit_cont_id_dispatch(builder, id, continuations, JITFRAME_BAIL as i64);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_typed_cont_pop_dispatch(
+    builder: &mut FunctionBuilder<'_>,
+    shim_ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    continuations: &[ContinuationSite],
+    return_value: cranelift_codegen::ir::Value,
+    fcalls: cranelift_codegen::ir::Value,
+    cont_len: cranelift_codegen::ir::Value,
+) {
+    let empty = builder.ins().icmp_imm(IntCC::Equal, cont_len, 0);
+    let ok_block = builder.create_block();
+    let pop_block = builder.create_block();
+    builder.ins().brif(empty, ok_block, &[], pop_block, &[]);
+
+    builder.switch_to_block(ok_block);
+    builder.seal_block(ok_block);
+    emit_store_int(
+        builder,
+        jit_module,
+        shim_ids,
+        frame_ptr,
+        ctx_ptr,
+        zero,
+        return_value,
+        0,
+    );
+    emit_store_typed_fcalls(builder, frame_ptr, fcalls);
+    emit_store_typed_cont_len(builder, frame_ptr, cont_len);
+    let ok = builder.ins().iconst(I64, JITFRAME_OK as i64);
+    builder.ins().return_(&[ok]);
+
+    builder.switch_to_block(pop_block);
+    builder.seal_block(pop_block);
+    let new_len = builder.ins().iadd_imm(cont_len, -2);
+    let stack = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let offset = builder.ins().imul_imm(new_len, 8);
+    let id_slot = builder.ins().iadd(stack, offset);
+    let payload_slot = builder.ins().iadd_imm(id_slot, 8);
+    let id = builder.ins().load(I64, MemFlags::trusted(), id_slot, 0);
+    let payload = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), payload_slot, 0);
+    emit_typed_cont_id_dispatch(
+        builder,
+        id,
+        return_value,
+        payload,
+        fcalls,
+        new_len,
+        continuations,
+    );
+}
+
+fn emit_cont_id_dispatch(
+    builder: &mut FunctionBuilder<'_>,
+    id: cranelift_codegen::ir::Value,
+    continuations: &[ContinuationSite],
+    default_status: i64,
+) {
+    for site in continuations {
+        let next = builder.create_block();
+        let is_site = builder.ins().icmp_imm(IntCC::Equal, id, site.id);
+        builder.ins().brif(is_site, site.block, &[], next, &[]);
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+    }
+    let status = builder.ins().iconst(I64, default_status);
+    builder.ins().return_(&[status]);
+}
+
+fn emit_typed_cont_id_dispatch(
+    builder: &mut FunctionBuilder<'_>,
+    id: cranelift_codegen::ir::Value,
+    return_value: cranelift_codegen::ir::Value,
+    payload: cranelift_codegen::ir::Value,
+    fcalls: cranelift_codegen::ir::Value,
+    cont_len: cranelift_codegen::ir::Value,
+    continuations: &[ContinuationSite],
+) {
+    for site in continuations {
+        let next = builder.create_block();
+        let is_site = builder.ins().icmp_imm(IntCC::Equal, id, site.id);
+        builder.ins().brif(
+            is_site,
+            site.block,
+            &[
+                BlockArg::from(return_value),
+                BlockArg::from(payload),
+                BlockArg::from(fcalls),
+                BlockArg::from(cont_len),
+            ],
+            next,
+            &[],
+        );
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+    }
+    let status = builder.ins().iconst(I64, JITFRAME_BAIL as i64);
+    builder.ins().return_(&[status]);
+}
+
+fn emit_fused_entry_dispatch(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    entry_labels: &[u32],
+    label_blocks: &HashMap<(u32, u32), Block>,
+    inst_id: u32,
+    raw_arity: Option<usize>,
+    typed_fcalls: Option<cranelift_codegen::ir::Value>,
+    typed_cont_len: Option<cranelift_codegen::ir::Value>,
+    miss_block: Option<Block>,
+) {
+    let selected = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, ENTRY_LABEL_OFFSET);
+    for &label in entry_labels {
+        let target = *label_blocks
+            .get(&(inst_id, label))
+            .expect("fused entry label must exist in the shared body");
+        let next = builder.create_block();
+        let is_entry = builder
+            .ins()
+            .icmp_imm(IntCC::Equal, selected, i64::from(label));
+        let mut args = Vec::new();
+        if let Some(arity) = raw_arity {
+            let miss = miss_block.expect("typed fused entry dispatch needs a miss block");
+            args.reserve(
+                arity + usize::from(typed_fcalls.is_some()) + usize::from(typed_cont_len.is_some()),
+            );
+            for i in 0..arity {
+                args.push(emit_guarded_x_fixnum_value(builder, frame_ptr, miss, i));
+            }
+            if let Some(fcalls) = typed_fcalls {
+                args.push(fcalls);
+            }
+            if let Some(cont_len) = typed_cont_len {
+                args.push(cont_len);
+            }
+        }
+        let block_args: Vec<BlockArg> = args.into_iter().map(BlockArg::from).collect();
+        builder.ins().brif(is_entry, target, &block_args, next, &[]);
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+    }
+    let status = builder.ins().iconst(I64, JITFRAME_BAIL as i64);
+    builder.ins().return_(&[status]);
+}
+
+fn emit_unwind_continuation_drain(
+    builder: &mut FunctionBuilder<'_>,
+    shim_ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    continuations: &[ContinuationSite],
+) {
+    if continuations.is_empty() {
+        let uv = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
+        builder.ins().return_(&[uv]);
+        return;
+    }
+
+    let loop_block = builder.create_block();
+    builder.ins().jump(loop_block, &[]);
+    builder.switch_to_block(loop_block);
+
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+    let empty = builder.ins().icmp_imm(IntCC::Equal, len, 0);
+    let done = builder.create_block();
+    let pop = builder.create_block();
+    builder.ins().brif(empty, done, &[], pop, &[]);
+
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    let uv = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
+    builder.ins().return_(&[uv]);
+
+    builder.switch_to_block(pop);
+    builder.seal_block(pop);
+    let new_len = builder.ins().iadd_imm(len, -1);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
+    let stack = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let offset = builder.ins().imul_imm(new_len, 8);
+    let slot = builder.ins().iadd(stack, offset);
+    let id = builder.ins().load(I64, MemFlags::trusted(), slot, 0);
+
+    for site in continuations {
+        let next = builder.create_block();
+        let spill_block = builder.create_block();
+        let is_site = builder.ins().icmp_imm(IntCC::Equal, id, site.id);
+        builder.ins().brif(is_site, spill_block, &[], next, &[]);
+
+        builder.switch_to_block(spill_block);
+        builder.seal_block(spill_block);
+        let rip = builder.ins().iconst(I64, site.resume_ip);
+        let lenv = builder.ins().iconst(I64, site.y_len);
+        let fref = jit_module.declare_func_in_func(shim_ids.spill_frame, builder.func);
+        builder
+            .ins()
+            .call(fref, &[frame_ptr, ctx_ptr, rip, lenv, zero]);
+        builder.ins().jump(loop_block, &[]);
+
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+    }
+
+    let bv = builder.ins().iconst(I64, JITFRAME_BAIL as i64);
+    builder.ins().return_(&[bv]);
+}
+
+fn emit_typed_unwind_continuation_drain(
+    builder: &mut FunctionBuilder<'_>,
+    shim_ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    continuations: &[ContinuationSite],
+) {
+    if continuations.is_empty() {
+        let uv = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
+        builder.ins().return_(&[uv]);
+        return;
+    }
+
+    let loop_block = builder.create_block();
+    builder.ins().jump(loop_block, &[]);
+    builder.switch_to_block(loop_block);
+
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+    let empty = builder.ins().icmp_imm(IntCC::Equal, len, 0);
+    let done = builder.create_block();
+    let pop = builder.create_block();
+    builder.ins().brif(empty, done, &[], pop, &[]);
+
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    let uv = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
+    builder.ins().return_(&[uv]);
+
+    builder.switch_to_block(pop);
+    builder.seal_block(pop);
+    let new_len = builder.ins().iadd_imm(len, -2);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
+    let stack = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let offset = builder.ins().imul_imm(new_len, 8);
+    let id_slot = builder.ins().iadd(stack, offset);
+    let payload_slot = builder.ins().iadd_imm(id_slot, 8);
+    let id = builder.ins().load(I64, MemFlags::trusted(), id_slot, 0);
+    let payload = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), payload_slot, 0);
+
+    for site in continuations {
+        let next = builder.create_block();
+        let spill_block = builder.create_block();
+        let is_site = builder.ins().icmp_imm(IntCC::Equal, id, site.id);
+        builder.ins().brif(is_site, spill_block, &[], next, &[]);
+
+        builder.switch_to_block(spill_block);
+        builder.seal_block(spill_block);
+        emit_materialize_typed_y_frame(
+            builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, payload, site.y_len,
+        );
+        let rip = builder.ins().iconst(I64, site.resume_ip);
+        let lenv = builder.ins().iconst(I64, site.y_len);
+        let fref = jit_module.declare_func_in_func(shim_ids.spill_frame, builder.func);
+        builder
+            .ins()
+            .call(fref, &[frame_ptr, ctx_ptr, rip, lenv, zero]);
+        builder.ins().jump(loop_block, &[]);
+
+        builder.switch_to_block(next);
+        builder.seal_block(next);
+    }
+
+    let bv = builder.ins().iconst(I64, JITFRAME_BAIL as i64);
+    builder.ins().return_(&[bv]);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_materialize_typed_current_frame(
+    builder: &mut FunctionBuilder<'_>,
+    shim_ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    x0: cranelift_codegen::ir::Value,
+    y0: Option<cranelift_codegen::ir::Value>,
+    y_len: i64,
+) {
+    emit_store_int(
+        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, x0, 0,
+    );
+    if let Some(y0) = y0 {
+        emit_materialize_typed_y_frame(
+            builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero, y0, y_len,
+        );
+    } else {
+        let lenv = builder.ins().iconst(I64, y_len);
+        builder
+            .ins()
+            .store(MemFlags::trusted(), lenv, frame_ptr, Y_LEN_OFFSET);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_materialize_typed_y_frame(
+    builder: &mut FunctionBuilder<'_>,
+    shim_ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    y0: cranelift_codegen::ir::Value,
+    y_len: i64,
+) {
+    let lenv = builder.ins().iconst(I64, y_len);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), lenv, frame_ptr, Y_LEN_OFFSET);
+    if y_len == 0 {
+        return;
+    }
+    emit_store_int(
+        builder,
+        jit_module,
+        shim_ids,
+        frame_ptr,
+        ctx_ptr,
+        zero,
+        y0,
+        BIF_Y_SCRATCH_BASE,
+    );
+    emit_move_x_y_shim(
+        builder,
+        shim_ids,
+        jit_module,
+        frame_ptr,
+        ctx_ptr,
+        zero,
+        BIF_Y_SCRATCH_BASE,
+        0,
+    );
+    let cleanup = builder.ins().iconst(I64, 0);
+    emit_store_int(
+        builder,
+        jit_module,
+        shim_ids,
+        frame_ptr,
+        ctx_ptr,
+        zero,
+        cleanup,
+        BIF_Y_SCRATCH_BASE,
+    );
+}
+
 /// Byte offset of `JitFrame.x_regs` (the `*mut Term` X-register slab base), for
 /// the Tier-2 fixnum fast path to load an operand's tagged word inline (no shim).
 /// `#[repr(C)]` on the frame + `#[repr(transparent)]` on `Term` make the resulting
@@ -1179,6 +1854,7 @@ const X_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, x_regs) 
 /// top-relative convention the shims and the interpreter share).
 const Y_REGS_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_regs) as i32;
 const Y_LEN_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_len) as i32;
+const Y_CAP_OFFSET: i32 = std::mem::offset_of!(crate::frame::JitFrame, y_cap) as i32;
 
 /// Emit and DEFINE one function body into the shared `JITModule` under a
 /// PRE-DECLARED `func_id`, returning its `State` (the pinned literals that must
@@ -1408,10 +2084,206 @@ fn emit_body(
 
     // Define the body into the module (finalize + code-ptr fetch are the
     // caller's job so a batch finalizes once for the whole SCC).
+    maybe_dump_clif(module, func_ir, func_id, &ctx.func);
     jit_module.define_function(func_id, &mut ctx)?;
     jit_module.clear_context(&mut ctx);
 
     Ok(state)
+}
+
+const JIT_DUMP_ENV: &str = "DREAM_JIT_DUMP_DIR";
+#[cfg(feature = "unsafe-jit")]
+const JIT_DUMP_FALLBACK_MAX: usize = 64 * 1024;
+
+fn jit_dump_dir() -> Option<PathBuf> {
+    std::env::var_os(JIT_DUMP_ENV).map(PathBuf::from)
+}
+
+fn sanitize_dump_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let ch = byte as char;
+        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        "anon".to_owned()
+    } else {
+        out
+    }
+}
+
+fn dump_base_name(module: &DreamModule, func_ir: &FunctionIr, func_id: FuncId) -> String {
+    format!(
+        "jit_{}_{}_{}_f{}",
+        sanitize_dump_component(module.name.atom().as_str()),
+        sanitize_dump_component(func_ir.name.atom().as_str()),
+        func_ir.arity,
+        func_id.as_u32()
+    )
+}
+
+fn maybe_dump_clif(module: &DreamModule, func_ir: &FunctionIr, func_id: FuncId, func: &Function) {
+    let Some(dir) = jit_dump_dir() else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let base = dump_base_name(module, func_ir, func_id);
+    let path = dir.join(format!("{base}.clif"));
+    let text = format!(
+        "; DREAM JIT CLIF dump\n; module={}\n; function={}/{}\n; func_id={}\n{}\n",
+        module.name.atom().as_str(),
+        func_ir.name.atom().as_str(),
+        func_ir.arity,
+        func_id.as_u32(),
+        func.display()
+    );
+    let _ = std::fs::write(path, text);
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[derive(Debug)]
+struct JitDumpCodeInfo {
+    addr: usize,
+    size: usize,
+    source: &'static str,
+    symbol: Option<String>,
+    truncated: bool,
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn perf_map_path() -> PathBuf {
+    PathBuf::from(format!("/tmp/perf-{}.map", std::process::id()))
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn perf_map_entry_for_addr(addr: usize) -> Option<(usize, usize, String)> {
+    let contents = std::fs::read_to_string(perf_map_path()).ok()?;
+    for line in contents.lines() {
+        let mut parts = line.split_whitespace();
+        let start = usize::from_str_radix(parts.next()?, 16).ok()?;
+        let size = usize::from_str_radix(parts.next()?, 16).ok()?;
+        let name = parts.next().unwrap_or("").to_owned();
+        if addr >= start && addr < start.saturating_add(size) {
+            return Some((start, size, name));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn executable_mapping_remaining(addr: usize) -> Option<usize> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    for line in maps.lines() {
+        let mut fields = line.split_whitespace();
+        let range = fields.next()?;
+        let perms = fields.next().unwrap_or("");
+        if !perms.contains('x') {
+            continue;
+        }
+        let (start_hex, end_hex) = range.split_once('-')?;
+        let start = usize::from_str_radix(start_hex, 16).ok()?;
+        let end = usize::from_str_radix(end_hex, 16).ok()?;
+        if addr >= start && addr < end {
+            return Some(end.saturating_sub(addr));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn finalized_code_info(addr: usize) -> Option<JitDumpCodeInfo> {
+    if let Some((start, size, symbol)) = perf_map_entry_for_addr(addr) {
+        let offset = addr.saturating_sub(start);
+        return Some(JitDumpCodeInfo {
+            addr,
+            size: size.saturating_sub(offset),
+            source: "perf-map",
+            symbol: Some(symbol),
+            truncated: false,
+        });
+    }
+
+    let remaining = executable_mapping_remaining(addr)?;
+    Some(JitDumpCodeInfo {
+        addr,
+        size: remaining.min(JIT_DUMP_FALLBACK_MAX),
+        source: "proc-maps",
+        symbol: None,
+        truncated: remaining > JIT_DUMP_FALLBACK_MAX,
+    })
+}
+
+#[cfg(feature = "unsafe-jit")]
+fn dump_code_metadata(
+    path: &Path,
+    bin_path: &Path,
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    func_id: FuncId,
+    info: &JitDumpCodeInfo,
+) {
+    let symbol = info.symbol.as_deref().unwrap_or("");
+    let text = format!(
+        "module: {}\nfunction: {}\narity: {}\nfunc_id: {}\naddress_hex: {:#x}\nsize_hex: {:#x}\nsize_decimal: {}\nsize_source: {}\nperf_symbol: {}\ntruncated: {}\ndisassemble: objdump -D -b binary -m i386:x86-64 -M intel {}\n",
+        module.name.atom().as_str(),
+        func_ir.name.atom().as_str(),
+        func_ir.arity,
+        func_id.as_u32(),
+        info.addr,
+        info.size,
+        info.size,
+        info.source,
+        symbol,
+        info.truncated,
+        bin_path.display()
+    );
+    let _ = std::fs::write(path, text);
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
+fn maybe_dump_finalized_code(
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    func_id: FuncId,
+    code_ptr: *const u8,
+) {
+    let Some(dir) = jit_dump_dir() else {
+        return;
+    };
+    let Some(info) = finalized_code_info(code_ptr as usize) else {
+        return;
+    };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let base = dump_base_name(module, func_ir, func_id);
+    let bin_path = dir.join(format!("{base}.bin"));
+    let meta_path = dir.join(format!("{base}.meta"));
+    let bytes = unsafe {
+        // SAFETY: `code_ptr` is a finalized Cranelift entry point owned by the
+        // live JIT module. `finalized_code_info` bounds the diagnostic read by
+        // Cranelift's perf-map size when present, otherwise by the executable
+        // VMA remaining length capped to `JIT_DUMP_FALLBACK_MAX`.
+        std::slice::from_raw_parts(code_ptr, info.size)
+    };
+    let _ = std::fs::write(&bin_path, bytes);
+    dump_code_metadata(&meta_path, &bin_path, module, func_ir, func_id, &info);
+}
+
+#[cfg(not(feature = "unsafe-jit"))]
+fn maybe_dump_finalized_code(
+    _module: &DreamModule,
+    _func_ir: &FunctionIr,
+    _func_id: FuncId,
+    _code_ptr: *const u8,
+) {
 }
 
 /// Process-global monotonic suffix for JIT function names. The `JITModule`
@@ -1477,6 +2349,42 @@ fn emit_main_wrapper(
 
     let frame_ptr = builder.block_params(entry_block)[0];
     let ctx_ptr = builder.block_params(entry_block)[1];
+    let fref = jit_module.declare_func_in_func(body_id, builder.func);
+    let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+    let status = builder.inst_results(call)[0];
+    builder.ins().return_(&[status]);
+    builder.finalize();
+
+    jit_module.define_function(wrapper_id, &mut ctx)?;
+    jit_module.clear_context(&mut ctx);
+    Ok(())
+}
+
+fn emit_entry_label_wrapper(
+    jit_module: &mut JITModule,
+    wrapper_id: FuncId,
+    body_id: FuncId,
+    entry_label: u32,
+) -> Result<(), JitError> {
+    let main_sig = main_sig(jit_module, None);
+
+    let mut ctx = Context::new();
+    ctx.func = Function::with_name_signature(UserFuncName::user(0, wrapper_id.as_u32()), main_sig);
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let entry_block = builder.create_block();
+    builder.append_block_params_for_function_params(entry_block);
+
+    builder.switch_to_block(entry_block);
+    builder.seal_block(entry_block);
+
+    let frame_ptr = builder.block_params(entry_block)[0];
+    let ctx_ptr = builder.block_params(entry_block)[1];
+    let selected = builder.ins().iconst(I64, i64::from(entry_label));
+    builder
+        .ins()
+        .store(MemFlags::trusted(), selected, frame_ptr, ENTRY_LABEL_OFFSET);
     let fref = jit_module.declare_func_in_func(body_id, builder.func);
     let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
     let status = builder.inst_results(call)[0];
@@ -1627,6 +2535,7 @@ fn compile_one_ext(
     )?;
     finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
+    maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
 
     Ok(CompiledFunction {
         code_ptr,
@@ -1641,6 +2550,8 @@ fn compile_one_ext(
         scc_group: Vec::new(),
         has_ext_calls: !ext.fids.is_empty(),
         ext_callable: false,
+        native_resume_code_ptr: None,
+        native_recursion_sites: Vec::new(),
     })
 }
 
@@ -1665,6 +2576,9 @@ fn compile_scc(
     let tail_return_calls = members.iter().all(|m| m.cache_guarded_x_operands);
     if tail_return_calls && fused_tail_cycle_admitted(module, members) {
         return compile_fused_tail_scc(jit_module, module, members, bif_table);
+    }
+    if !tail_return_calls && fused_non_tail_scc_admitted(module, members) {
+        return compile_fused_non_tail_scc(jit_module, module, members, bif_table);
     }
     // 1. Declare every member's `FuncId` first (so a cross-member call has a
     //    target to reference) and build the shared member map used by every
@@ -1712,6 +2626,9 @@ fn compile_scc(
             cache_guarded_x_operands: m.cache_guarded_x_operands,
             tail_return_calls,
             fused_tail_labels: Arc::new(HashSet::new()),
+            fused_call_labels: Arc::new(HashSet::new()),
+            fused_entry_labels: Arc::new(Vec::new()),
+            typed_hot_state: false,
         };
         let state = emit_body(
             jit_module,
@@ -1738,6 +2655,17 @@ fn compile_scc(
     // 3. Finalize ONCE, then fetch every member's code pointer.
     finalize_definitions_checked(jit_module)?;
 
+    for ((m, &entry_fid), &fid) in members
+        .iter()
+        .zip(entry_func_ids.iter())
+        .zip(body_func_ids.iter())
+    {
+        if entry_fid != fid {
+            let code_ptr = jit_module.get_finalized_function(fid);
+            maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
+        }
+    }
+
     let mut compiled = Vec::with_capacity(members.len());
     for ((m, &fid), state) in members
         .iter()
@@ -1745,6 +2673,7 @@ fn compile_scc(
         .zip(states.into_iter())
     {
         let code_ptr = jit_module.get_finalized_function(fid);
+        maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
         compiled.push(CompiledFunction {
             code_ptr,
             func_id: fid,
@@ -1758,6 +2687,8 @@ fn compile_scc(
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
+            native_resume_code_ptr: None,
+            native_recursion_sites: Vec::new(),
         });
     }
     Ok(compiled)
@@ -1812,6 +2743,397 @@ fn fused_tail_cycle_admitted(module: &DreamModule, members: &[SccMember]) -> boo
     true
 }
 
+fn fused_non_tail_scc_admitted(module: &DreamModule, members: &[SccMember]) -> bool {
+    let member_labels: HashSet<u32> = members.iter().map(|m| m.func_ir.entry.0).collect();
+    let mut saw_member_call = false;
+
+    for m in members {
+        let (s, e) = function_instruction_range(module, &m.func_ir);
+        if !matches!(
+            module.instructions.get(s),
+            Some(Instruction::Label { n }) if *n == m.func_ir.entry.0
+        ) {
+            return false;
+        }
+        for instr in &module.instructions[s..e] {
+            match instr {
+                Instruction::Call { label, .. } if member_labels.contains(&label.0) => {
+                    saw_member_call = true;
+                }
+                Instruction::CallOnly { label, .. } if member_labels.contains(&label.0) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    saw_member_call
+}
+
+fn fused_non_tail_typed_hot_admitted(
+    module: &DreamModule,
+    members: &[SccMember],
+    bif_table: &BifTable,
+) -> bool {
+    if members.iter().any(|m| m.func_ir.arity != 1) {
+        return false;
+    }
+
+    let member_labels: HashSet<u32> = members.iter().map(|m| m.func_ir.entry.0).collect();
+    let mut saw_member_call = false;
+
+    for m in members {
+        let (s, e) = function_instruction_range(module, &m.func_ir);
+        for (local_idx, instr) in module.instructions[s..e].iter().enumerate() {
+            match instr {
+                Instruction::Label { .. }
+                | Instruction::Line { .. }
+                | Instruction::TestHeap { .. }
+                | Instruction::Return => {}
+                Instruction::SelectVal { src, cases, .. } => {
+                    if !matches!(src, Operand::Register(Register::X(0)))
+                        || small_int_select_cases(cases).is_none()
+                    {
+                        return false;
+                    }
+                }
+                Instruction::IsInteger { src, .. } => {
+                    if !matches!(src, Operand::Register(Register::X(0))) {
+                        return false;
+                    }
+                }
+                Instruction::IsEqExact { a, b, .. }
+                | Instruction::IsGe { a, b, .. }
+                | Instruction::IsLt { a, b, .. } => {
+                    if !typed_hot_fixnum_guard_operand(a) || !typed_hot_fixnum_guard_operand(b) {
+                        return false;
+                    }
+                }
+                Instruction::GcBif2 { bif, a, b, dst, .. }
+                | Instruction::Bif2 { bif, a, b, dst, .. } => {
+                    if !matches!(*dst, Register::X(0) | Register::X(1))
+                        || !matches!(
+                            bif_table.int_fast_op(*bif),
+                            Some(IntFastOp::Add | IntFastOp::Sub)
+                        )
+                        || !typed_hot_arith_operand(a)
+                        || !typed_hot_arith_operand(b)
+                    {
+                        return false;
+                    }
+                }
+                Instruction::Allocate { stack_need, .. } if *stack_need == 1 => {}
+                Instruction::Deallocate { n } if *n == 1 => {}
+                Instruction::Move { src, dst } => {
+                    if !typed_hot_move_admitted(src, *dst) {
+                        return false;
+                    }
+                }
+                Instruction::Call { label, arity } => {
+                    if *arity != 1 || !member_labels.contains(&label.0) {
+                        return false;
+                    }
+                    let y_len = m
+                        .y_depth
+                        .get(local_idx)
+                        .copied()
+                        .or_else(|| m.y_depth.get(local_idx + 1).copied())
+                        .unwrap_or(0);
+                    if y_len != 1 {
+                        return false;
+                    }
+                    saw_member_call = true;
+                }
+                Instruction::FuncInfo { .. } => return false,
+                _ => return false,
+            }
+        }
+    }
+
+    saw_member_call
+}
+
+fn typed_hot_fixnum_guard_operand(op: &Operand) -> bool {
+    matches!(
+        op,
+        Operand::Register(Register::X(0) | Register::X(1))
+            | Operand::Register(Register::Y(0))
+            | Operand::Literal(_)
+    ) && classify_fixnum_operand(op).is_some()
+}
+
+fn typed_hot_arith_operand(op: &Operand) -> bool {
+    typed_hot_fixnum_guard_operand(op)
+}
+
+fn typed_hot_move_admitted(src: &Operand, dst: Register) -> bool {
+    match (src, dst) {
+        (Operand::Register(Register::X(0) | Register::X(1)), Register::X(0) | Register::X(1)) => {
+            true
+        }
+        (Operand::Register(Register::X(0)), Register::Y(0)) => true,
+        (Operand::Literal(t), Register::X(0) | Register::X(1)) => t.as_int().is_some(),
+        _ => false,
+    }
+}
+
+fn compile_fused_non_tail_scc(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    members: &[SccMember],
+    bif_table: &BifTable,
+) -> Result<Vec<CompiledFunction>, JitError> {
+    if members.len() == 1 {
+        return compile_fused_non_tail_direct_scc(jit_module, module, members, bif_table);
+    }
+
+    compile_fused_non_tail_shared_scc(jit_module, module, members, bif_table)
+}
+
+fn compile_fused_non_tail_direct_scc(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    members: &[SccMember],
+    bif_table: &BifTable,
+) -> Result<Vec<CompiledFunction>, JitError> {
+    let mut func_ids = Vec::with_capacity(members.len());
+    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    for m in members {
+        let fid = declare_main_with_call_conv(jit_module, &m.func_ir, Some("fusedcall"), None)?;
+        func_ids.push(fid);
+        member_map.insert(m.func_ir.entry.0, (fid, m.func_ir.arity));
+    }
+    let member_map = Arc::new(member_map);
+    let fused_call_labels: Arc<HashSet<u32>> =
+        Arc::new(members.iter().map(|m| m.func_ir.entry.0).collect());
+    let typed_hot_state = fused_non_tail_typed_hot_admitted(module, members, bif_table);
+    let scc_group: Vec<(AtomIndex, u32)> = members
+        .iter()
+        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
+        .collect();
+    let empty_native: HashMap<u32, FuncId> = HashMap::new();
+    let empty_ext = ExtCallCtx::default();
+
+    let mut states = Vec::with_capacity(members.len());
+    for (entry_idx, (m, &fid)) in members.iter().zip(func_ids.iter()).enumerate() {
+        let (instrs, source_ips, y_depth) =
+            fused_non_tail_entry_body_inputs(module, members, entry_idx);
+        let rec = RecursionCtx {
+            members: Arc::clone(&member_map),
+            base_ip: source_ips.first().copied().unwrap_or(0),
+            cache_guarded_x_operands: m.cache_guarded_x_operands,
+            tail_return_calls: false,
+            fused_tail_labels: Arc::new(HashSet::new()),
+            fused_call_labels: Arc::clone(&fused_call_labels),
+            fused_entry_labels: Arc::new(Vec::new()),
+            typed_hot_state,
+        };
+        let state = emit_body(
+            jit_module,
+            module,
+            &m.func_ir,
+            &instrs,
+            &empty_native,
+            &empty_ext,
+            Some(rec),
+            &y_depth,
+            fid,
+            bif_table,
+            None,
+            Some(&source_ips),
+        )?;
+        states.push(state);
+    }
+
+    finalize_definitions_checked(jit_module)?;
+
+    let mut compiled = Vec::with_capacity(members.len());
+    for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {
+        let code_ptr = jit_module.get_finalized_function(fid);
+        maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
+        compiled.push(CompiledFunction {
+            code_ptr,
+            func_id: fid,
+            name: m.func_ir.name.clone(),
+            arity: m.func_ir.arity,
+            _pinned_literals: state.pinned_literals,
+            _pinned_cases: state.pinned_cases,
+            _pinned_encodings: state.pinned_encodings,
+            _native_callees: Vec::new(),
+            recursive: true,
+            scc_group: scc_group.clone(),
+            has_ext_calls: false,
+            ext_callable: false,
+            native_resume_code_ptr: typed_hot_state.then_some(code_ptr),
+            native_recursion_sites: state.native_recursion_sites,
+        });
+    }
+    Ok(compiled)
+}
+
+fn compile_fused_non_tail_shared_scc(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    members: &[SccMember],
+    bif_table: &BifTable,
+) -> Result<Vec<CompiledFunction>, JitError> {
+    let body_fid =
+        declare_main_with_call_conv(jit_module, &members[0].func_ir, Some("fusedbody"), None)?;
+    let mut entry_func_ids = Vec::with_capacity(members.len());
+    let mut member_map: HashMap<u32, (FuncId, u32)> = HashMap::new();
+    for m in members {
+        let entry_fid =
+            declare_main_with_call_conv(jit_module, &m.func_ir, Some("fusedentry"), None)?;
+        entry_func_ids.push(entry_fid);
+        member_map.insert(m.func_ir.entry.0, (body_fid, m.func_ir.arity));
+    }
+    let member_map = Arc::new(member_map);
+    let entry_labels: Arc<Vec<u32>> = Arc::new(members.iter().map(|m| m.func_ir.entry.0).collect());
+    let fused_call_labels: Arc<HashSet<u32>> = Arc::new(entry_labels.iter().copied().collect());
+    let typed_hot_state = fused_non_tail_typed_hot_admitted(module, members, bif_table);
+    let scc_group: Vec<(AtomIndex, u32)> = members
+        .iter()
+        .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
+        .collect();
+    let empty_native: HashMap<u32, FuncId> = HashMap::new();
+    let empty_ext = ExtCallCtx::default();
+    let (instrs, source_ips, y_depth) = fused_non_tail_shared_body_inputs(module, members);
+    let rec = RecursionCtx {
+        members: Arc::clone(&member_map),
+        base_ip: source_ips.first().copied().unwrap_or(0),
+        cache_guarded_x_operands: members[0].cache_guarded_x_operands,
+        tail_return_calls: false,
+        fused_tail_labels: Arc::new(HashSet::new()),
+        fused_call_labels: Arc::clone(&fused_call_labels),
+        fused_entry_labels: Arc::clone(&entry_labels),
+        typed_hot_state,
+    };
+    let body_state = emit_body(
+        jit_module,
+        module,
+        &members[0].func_ir,
+        &instrs,
+        &empty_native,
+        &empty_ext,
+        Some(rec),
+        &y_depth,
+        body_fid,
+        bif_table,
+        None,
+        Some(&source_ips),
+    )?;
+
+    for (m, &entry_fid) in members.iter().zip(entry_func_ids.iter()) {
+        emit_entry_label_wrapper(jit_module, entry_fid, body_fid, m.func_ir.entry.0)?;
+    }
+
+    finalize_definitions_checked(jit_module)?;
+
+    let body_code_ptr = jit_module.get_finalized_function(body_fid);
+    maybe_dump_finalized_code(module, &members[0].func_ir, body_fid, body_code_ptr);
+
+    let shared_native_sites = body_state.native_recursion_sites.clone();
+    let mut body_state = Some(body_state);
+    let mut compiled = Vec::with_capacity(members.len());
+    for (idx, (m, &fid)) in members.iter().zip(entry_func_ids.iter()).enumerate() {
+        let code_ptr = jit_module.get_finalized_function(fid);
+        maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
+        let state = if idx == 0 {
+            body_state
+                .take()
+                .expect("shared fused body state is attached once")
+        } else {
+            State::new()
+        };
+        compiled.push(CompiledFunction {
+            code_ptr,
+            func_id: fid,
+            name: m.func_ir.name.clone(),
+            arity: m.func_ir.arity,
+            _pinned_literals: state.pinned_literals,
+            _pinned_cases: state.pinned_cases,
+            _pinned_encodings: state.pinned_encodings,
+            _native_callees: Vec::new(),
+            recursive: true,
+            scc_group: scc_group.clone(),
+            has_ext_calls: false,
+            ext_callable: false,
+            native_resume_code_ptr: typed_hot_state.then_some(body_code_ptr),
+            native_recursion_sites: if typed_hot_state {
+                shared_native_sites.clone()
+            } else {
+                Vec::new()
+            },
+        });
+    }
+    Ok(compiled)
+}
+
+fn fused_non_tail_entry_body_inputs(
+    module: &DreamModule,
+    members: &[SccMember],
+    entry_idx: usize,
+) -> (Vec<Instruction>, Vec<usize>, Vec<usize>) {
+    let mut order = Vec::with_capacity(members.len());
+    order.push(entry_idx);
+    for idx in 0..members.len() {
+        if idx != entry_idx {
+            order.push(idx);
+        }
+    }
+
+    let total_len: usize = order
+        .iter()
+        .map(|&idx| {
+            let (s, e) = function_instruction_range(module, &members[idx].func_ir);
+            e - s
+        })
+        .sum();
+    let mut instrs = Vec::with_capacity(total_len);
+    let mut source_ips = Vec::with_capacity(total_len);
+    let mut y_depth = Vec::with_capacity(total_len);
+
+    for idx in order {
+        let member = &members[idx];
+        let (s, e) = function_instruction_range(module, &member.func_ir);
+        for (local_idx, instr) in module.instructions[s..e].iter().enumerate() {
+            instrs.push(instr.clone());
+            source_ips.push(s + local_idx);
+            y_depth.push(member.y_depth[local_idx]);
+        }
+    }
+
+    (instrs, source_ips, y_depth)
+}
+
+fn fused_non_tail_shared_body_inputs(
+    module: &DreamModule,
+    members: &[SccMember],
+) -> (Vec<Instruction>, Vec<usize>, Vec<usize>) {
+    let total_len: usize = members
+        .iter()
+        .map(|m| {
+            let (s, e) = function_instruction_range(module, &m.func_ir);
+            e - s
+        })
+        .sum();
+    let mut instrs = Vec::with_capacity(total_len);
+    let mut source_ips = Vec::with_capacity(total_len);
+    let mut y_depth = Vec::with_capacity(total_len);
+
+    for member in members {
+        let (s, e) = function_instruction_range(module, &member.func_ir);
+        for (local_idx, instr) in module.instructions[s..e].iter().enumerate() {
+            instrs.push(instr.clone());
+            source_ips.push(s + local_idx);
+            y_depth.push(member.y_depth[local_idx]);
+        }
+    }
+
+    (instrs, source_ips, y_depth)
+}
+
 fn compile_fused_tail_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
@@ -1844,6 +3166,9 @@ fn compile_fused_tail_scc(
             cache_guarded_x_operands: m.cache_guarded_x_operands,
             tail_return_calls: false,
             fused_tail_labels: Arc::clone(&fused_tail_labels),
+            fused_call_labels: Arc::new(HashSet::new()),
+            fused_entry_labels: Arc::new(Vec::new()),
+            typed_hot_state: false,
         };
         let state = emit_body(
             jit_module,
@@ -1867,6 +3192,7 @@ fn compile_fused_tail_scc(
     let mut compiled = Vec::with_capacity(members.len());
     for ((m, &fid), state) in members.iter().zip(func_ids.iter()).zip(states.into_iter()) {
         let code_ptr = jit_module.get_finalized_function(fid);
+        maybe_dump_finalized_code(module, &m.func_ir, fid, code_ptr);
         compiled.push(CompiledFunction {
             code_ptr,
             func_id: fid,
@@ -1880,6 +3206,8 @@ fn compile_fused_tail_scc(
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
+            native_resume_code_ptr: None,
+            native_recursion_sites: Vec::new(),
         });
     }
     Ok(compiled)
@@ -1966,7 +3294,20 @@ fn emit_instrs(
     // `resume_ip` + `len`) and returns `JITFRAME_UNWIND`. Collected here (rather
     // than filled inline) so the emitter never has to switch away from the block
     // it is building. Empty (and unused) outside recursion mode.
-    let mut unwind_blocks: Vec<(Block, i64, i64)> = Vec::new();
+    let mut unwind_blocks: Vec<PendingUnwindBlock> = Vec::new();
+    let mut native_yield_blocks: Vec<PendingNativeYieldBlock> = Vec::new();
+    let typed_hot_state = rec.as_ref().is_some_and(|r| r.typed_hot_state);
+    let typed_bail_block = typed_hot_state.then(|| builder.create_block());
+    let typed_initial_fcalls = typed_hot_state.then(|| {
+        builder
+            .ins()
+            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+    });
+    let typed_initial_cont_len = typed_hot_state.then(|| {
+        builder
+            .ins()
+            .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET)
+    });
 
     // Create this instance's label-target blocks up front so forward branches
     // (fail labels, select dispatch) resolve. Namespaced by `inst_id` so a
@@ -1979,6 +3320,77 @@ fn emit_instrs(
                 .or_insert_with(|| builder.create_block());
         }
     }
+    let mut typed_label_y_lens: HashMap<u32, usize> = HashMap::new();
+    if typed_hot_state {
+        for (idx, instr) in instrs.iter().enumerate() {
+            let Instruction::Label { n } = instr else {
+                continue;
+            };
+            let y_len = y_depth.get(idx).copied().unwrap_or(0);
+            typed_label_y_lens.insert(*n, y_len);
+            let block = state.label_blocks[&(inst_id, *n)];
+            builder.append_block_param(block, I64);
+            if y_len > 0 {
+                builder.append_block_param(block, I64);
+            }
+            builder.append_block_param(block, I32);
+            builder.append_block_param(block, I64);
+        }
+    }
+    let mut continuation_sites: HashMap<usize, ContinuationSite> = HashMap::new();
+    let mut continuation_dispatch: Vec<ContinuationSite> = Vec::new();
+    if let Some(rec) = rec.as_ref()
+        && !rec.fused_call_labels.is_empty()
+    {
+        for (idx, instr) in instrs.iter().enumerate() {
+            let Instruction::Call { label, .. } = instr else {
+                continue;
+            };
+            if !rec.fused_call_labels.contains(&label.0) {
+                continue;
+            }
+            let site = ContinuationSite {
+                id: (continuation_dispatch.len() + 1) as i64,
+                block: builder.create_block(),
+                resume_ip: rec_source_ip_after(rec, idx, source_ips) as i64,
+                y_len: y_depth
+                    .get(idx + 1)
+                    .copied()
+                    .unwrap_or_else(|| y_depth.get(idx).copied().unwrap_or(0))
+                    as i64,
+            };
+            if typed_hot_state {
+                builder.append_block_param(site.block, I64);
+                builder.append_block_param(site.block, I64);
+                builder.append_block_param(site.block, I32);
+                builder.append_block_param(site.block, I64);
+            }
+            continuation_sites.insert(idx, site);
+            continuation_dispatch.push(site);
+        }
+    }
+    if typed_hot_state {
+        state.native_recursion_sites = continuation_dispatch
+            .iter()
+            .map(|site| NativeRecursionSite {
+                id: site.id as usize,
+                resume_ip: site.resume_ip as usize,
+                y_len: site.y_len as usize,
+            })
+            .collect();
+    }
+    let fused_return_block = rec
+        .as_ref()
+        .is_some_and(|r| !r.fused_call_labels.is_empty())
+        .then(|| {
+            let block = builder.create_block();
+            if typed_hot_state {
+                builder.append_block_param(block, I64);
+                builder.append_block_param(block, I32);
+                builder.append_block_param(block, I64);
+            }
+            block
+        });
     if let Some(rec) = rec.as_ref()
         && !rec.fused_tail_labels.is_empty()
     {
@@ -1989,6 +3401,24 @@ fn emit_instrs(
             let Some(&block) = state.label_blocks.get(&(inst_id, label)) else {
                 continue;
             };
+            for _ in 0..arity {
+                builder.append_block_param(block, I64);
+            }
+        }
+    }
+    if let Some(rec) = rec.as_ref()
+        && typed_hot_state
+    {
+        for (&label, &(_, arity)) in rec.members.iter() {
+            if !rec.fused_call_labels.contains(&label) {
+                continue;
+            }
+            let Some(&block) = state.label_blocks.get(&(inst_id, label)) else {
+                continue;
+            };
+            if typed_label_y_lens.contains_key(&label) {
+                continue;
+            }
             for _ in 0..arity {
                 builder.append_block_param(block, I64);
             }
@@ -2005,7 +3435,26 @@ fn emit_instrs(
 
     // `block_terminated`: true when the current block has a terminator
     // (return, jump, brif). New instructions should not be added.
-    let mut block_terminated = false;
+    let fused_entry_dispatched = if let Some(rec) = rec.as_ref()
+        && inst_id == 0
+        && !rec.fused_entry_labels.is_empty()
+    {
+        emit_fused_entry_dispatch(
+            builder,
+            frame_ptr,
+            &rec.fused_entry_labels,
+            &state.label_blocks,
+            inst_id,
+            typed_hot_state.then_some(1),
+            typed_initial_fcalls,
+            typed_initial_cont_len,
+            typed_bail_block,
+        );
+        true
+    } else {
+        false
+    };
+    let mut block_terminated = fused_entry_dispatched;
 
     // Tier-2 cross-op unboxed lattice: carries raw i64 accumulator values
     // across the S3b self-tail-loop backedge, across a straight-line leaf
@@ -2028,6 +3477,11 @@ fn emit_instrs(
             .unwrap_or(false);
         LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let inline_immediate_y_frame = rec
+        .as_ref()
+        .is_some_and(|r| !r.fused_call_labels.is_empty());
+    let mut typed_fcalls = typed_initial_fcalls;
+    let mut typed_cont_len = typed_initial_cont_len;
 
     for (idx, instr) in instrs.iter().enumerate() {
         // Recursion mode: shadow the shared `deopt_block` with a per-instruction
@@ -2040,11 +3494,20 @@ fn emit_instrs(
         // block no arm branches to is dead and DCE'd. Leaf mode keeps the shared
         // block (deopt re-run) untouched.
         let deopt_block = if let Some(rec) = rec.as_ref() {
-            let ub = builder.create_block();
-            let resume_ip = rec_source_ip(rec, idx, source_ips) as i64;
-            let len = y_depth.get(idx).copied().unwrap_or(0) as i64;
-            unwind_blocks.push((ub, resume_ip, len));
-            ub
+            if let Some(tb) = typed_bail_block {
+                tb
+            } else {
+                let ub = builder.create_block();
+                let resume_ip = rec_source_ip(rec, idx, source_ips) as i64;
+                let len = y_depth.get(idx).copied().unwrap_or(0) as i64;
+                unwind_blocks.push(PendingUnwindBlock {
+                    block: ub,
+                    resume_ip,
+                    y_len: len,
+                    materialization: UnwindMaterialization::Boxed,
+                });
+                ub
+            }
         } else {
             deopt_block
         };
@@ -2057,7 +3520,13 @@ fn emit_instrs(
         // (Return, data access, Bif1, etc.). Line / TestHeap / Label /
         // Allocate / Deallocate / CallOnly are excluded (no-ops, control flow,
         // or handled by their own arm).
+        let typed_keeps_raw_state = typed_hot_state
+            && matches!(
+                instr,
+                Instruction::Call { .. } | Instruction::Return | Instruction::IsInteger { .. }
+            );
         if lattice.active
+            && !typed_keeps_raw_state
             && !matches!(
                 instr,
                 Instruction::GcBif2 { .. }
@@ -2097,7 +3566,12 @@ fn emit_instrs(
         // (`block_terminated`) and when `charge` is off (S3b / recursion). The
         // decrement is a no-op for a zero-cost guard/comparison op.
         if charge && !block_terminated && !matches!(instr, Instruction::Label { .. }) {
-            charge_reductions(builder, frame_ptr, StandardCost::cost(instr) as i32);
+            let cost = StandardCost::cost(instr) as i32;
+            if typed_hot_state {
+                typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+            } else {
+                charge_reductions(builder, frame_ptr, cost);
+            }
         }
         match instr {
             // No-ops. (`Trim` is NOT here: it renumbers Y registers in the
@@ -2114,19 +3588,46 @@ fn emit_instrs(
                 let is_fused_tail_body = rec
                     .as_ref()
                     .is_some_and(|r| !r.fused_tail_labels.is_empty());
-                let delay_seal = is_loop_header || is_fused_tail_target || is_fused_tail_body;
+                let is_fused_call_target = rec
+                    .as_ref()
+                    .is_some_and(|r| r.fused_call_labels.contains(n));
+                let is_fused_call_body = rec
+                    .as_ref()
+                    .is_some_and(|r| !r.fused_call_labels.is_empty());
+                let delay_seal = is_loop_header
+                    || is_fused_tail_target
+                    || is_fused_tail_body
+                    || is_fused_call_target
+                    || is_fused_call_body;
                 let fused_tail_arity = rec.as_ref().and_then(|r| {
                     is_fused_tail_target
                         .then(|| r.members.get(n).map(|(_, arity)| *arity as usize))
                         .flatten()
                 });
-                let raw_label_arity = if is_loop_header && loop_lattice_on {
+                let typed_label_y_len = typed_label_y_lens.get(n).copied();
+                let raw_label_arity = if typed_hot_state {
+                    None
+                } else if is_loop_header && loop_lattice_on {
                     Some(self_loop.arity as usize)
                 } else {
                     fused_tail_arity
                 };
                 if !block_terminated {
-                    if let Some(arity) = raw_label_arity {
+                    if let Some(y_len) = typed_label_y_len {
+                        let mut args = Vec::with_capacity(3 + usize::from(y_len > 0));
+                        args.push(BlockArg::from(typed_hot_x0_value(
+                            builder,
+                            frame_ptr,
+                            deopt_block,
+                            &lattice,
+                        )));
+                        if y_len > 0 {
+                            args.push(BlockArg::from(typed_hot_y0_value(&lattice)));
+                        }
+                        args.push(BlockArg::from(typed_hot_fcalls_value(typed_fcalls)));
+                        args.push(BlockArg::from(typed_hot_cont_len_value(typed_cont_len)));
+                        builder.ins().jump(new_block, &args);
+                    } else if let Some(arity) = raw_label_arity {
                         // Loop-header PHI: one i64 block param per accumulator.
                         // The entry edge guards each accumulator is fixnum
                         // (deopt otherwise: a non-fixnum accumulator at loop
@@ -2164,6 +3665,11 @@ fn emit_instrs(
                 if !delay_seal {
                     builder.seal_block(new_block);
                 }
+                if let Some(y_len) = typed_label_y_len {
+                    let params = builder.block_params(new_block);
+                    typed_fcalls = Some(params[1 + usize::from(y_len > 0)]);
+                    typed_cont_len = Some(params[2 + usize::from(y_len > 0)]);
+                }
                 // #207 EXACT: charge the label's own dispatch cost into ITS block
                 // (control has just landed here), so a label reached on only one arm
                 // is charged only on that arm and a merge label is charged once per
@@ -2171,15 +3677,32 @@ fn emit_instrs(
                 // it. Unconditional: a reached label always executes (a dead label
                 // block is DCE'd along with its charge). Off in S3b / recursion.
                 if charge {
-                    charge_reductions(builder, frame_ptr, StandardCost::cost(instr) as i32);
+                    let cost = StandardCost::cost(instr) as i32;
+                    if typed_hot_state {
+                        typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+                    } else {
+                        charge_reductions(builder, frame_ptr, cost);
+                    }
                 }
                 block_terminated = false;
                 // Populate the lattice from the PHI params (the raw SSA values
                 // for x[0..arity] at the loop header). Subsequent fixnum-arith
                 // ops read these directly, eliding load + guard + extract.
-                if let Some(arity) = raw_label_arity {
+                if let Some(y_len) = typed_label_y_len {
                     lattice.active = true;
                     LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lattice.vals.clear();
+                    lattice.y_vals.clear();
+                    let params = builder.block_params(new_block);
+                    lattice.vals.insert(0, params[0]);
+                    if y_len > 0 {
+                        lattice.y_vals.insert(0, params[1]);
+                    }
+                } else if let Some(arity) = raw_label_arity {
+                    lattice.active = true;
+                    LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    lattice.vals.clear();
+                    lattice.y_vals.clear();
                     let params = builder.block_params(new_block);
                     for (i, &param) in params.iter().take(arity).enumerate() {
                         lattice.vals.insert(i, param);
@@ -2207,16 +3730,38 @@ fn emit_instrs(
 
             Instruction::Return => {
                 if !block_terminated {
-                    match cont {
-                        // Head region: a real return from the whole native body.
-                        None => {
-                            let v = builder.ins().iconst(I64, JITFRAME_OK as i64);
-                            builder.ins().return_(&[v]);
+                    if let Some(return_block) = fused_return_block {
+                        if typed_hot_state {
+                            let raw = lattice.vals.get(&0).copied().unwrap_or_else(|| {
+                                emit_guarded_x_fixnum_value(builder, frame_ptr, deopt_block, 0)
+                            });
+                            let fcalls = typed_hot_fcalls_value(typed_fcalls);
+                            let cont_len = typed_hot_cont_len_value(typed_cont_len);
+                            builder.ins().jump(
+                                return_block,
+                                &[
+                                    BlockArg::from(raw),
+                                    BlockArg::from(fcalls),
+                                    BlockArg::from(cont_len),
+                                ],
+                            );
+                            lattice.vals.clear();
+                            lattice.y_vals.clear();
+                        } else {
+                            builder.ins().jump(return_block, &[]);
                         }
-                        // Inlined callee (S3a): jump to the caller's post-call
-                        // continuation block instead of returning natively.
-                        Some(cont_block) => {
-                            builder.ins().jump(cont_block, &[]);
+                    } else {
+                        match cont {
+                            // Head region: a real return from the whole native body.
+                            None => {
+                                let v = builder.ins().iconst(I64, JITFRAME_OK as i64);
+                                builder.ins().return_(&[v]);
+                            }
+                            // Inlined callee (S3a): jump to the caller's post-call
+                            // continuation block instead of returning natively.
+                            Some(cont_block) => {
+                                builder.ins().jump(cont_block, &[]);
+                            }
                         }
                     }
                     block_terminated = true;
@@ -2225,6 +3770,42 @@ fn emit_instrs(
 
             Instruction::Move { src, dst } => {
                 if block_terminated {
+                    continue;
+                }
+                if typed_hot_state
+                    && let (Operand::Register(Register::X(src_x)), Register::Y(0)) = (src, *dst)
+                {
+                    let raw = lattice
+                        .vals
+                        .get(&(*src_x as usize))
+                        .copied()
+                        .unwrap_or_else(|| {
+                            emit_guarded_x_fixnum_value(
+                                builder,
+                                frame_ptr,
+                                deopt_block,
+                                *src_x as usize,
+                            )
+                        });
+                    lattice.y_vals.insert(0, raw);
+                    block_terminated = false;
+                    continue;
+                }
+                if inline_immediate_y_frame
+                    && let (Operand::Register(Register::X(src_x)), Register::Y(dst_y)) = (src, *dst)
+                {
+                    emit_inline_move_x_y_immediate(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        *src_x as usize,
+                        dst_y as usize,
+                        &lattice,
+                    );
+                    block_terminated = false;
                     continue;
                 }
                 // Lattice propagation: when the lattice is active, a Move
@@ -2297,6 +3878,24 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                if typed_hot_state && *stack_need == 1 {
+                    block_terminated = false;
+                    continue;
+                }
+                if inline_immediate_y_frame && *stack_need == 1 {
+                    emit_inline_allocate_one(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        deopt_block,
+                        &lattice,
+                    );
+                    block_terminated = false;
+                    continue;
+                }
                 let n = builder.ins().iconst(I64, *stack_need as i64);
                 let ret = call_shim!(
                     builder,
@@ -2333,6 +3932,18 @@ fn emit_instrs(
 
             Instruction::Deallocate { n } => {
                 if block_terminated {
+                    continue;
+                }
+                if typed_hot_state && *n == 1 {
+                    lattice.y_vals.clear();
+                    block_terminated = false;
+                    continue;
+                }
+                if inline_immediate_y_frame && *n == 1 {
+                    emit_inline_deallocate_one(
+                        builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero,
+                    );
+                    block_terminated = false;
                     continue;
                 }
                 let nv = builder.ins().iconst(I64, *n as i64);
@@ -2568,11 +4179,26 @@ fn emit_instrs(
                     (classify_fixnum_operand(a), classify_fixnum_operand(b))
                 {
                     let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                    let fail_args = if typed_hot_state {
+                        typed_hot_label_branch_args(
+                            builder,
+                            frame_ptr,
+                            deopt_block,
+                            *fail,
+                            &typed_label_y_lens,
+                            &lattice,
+                            typed_fcalls,
+                            typed_cont_len,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     emit_fixnum_cmp(
                         builder,
                         frame_ptr,
                         deopt_block,
                         fail_block,
+                        &fail_args,
                         IntCC::Equal,
                         &fa,
                         &fb,
@@ -2623,11 +4249,26 @@ fn emit_instrs(
                     (classify_fixnum_operand(a), classify_fixnum_operand(b))
                 {
                     let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                    let fail_args = if typed_hot_state {
+                        typed_hot_label_branch_args(
+                            builder,
+                            frame_ptr,
+                            deopt_block,
+                            *fail,
+                            &typed_label_y_lens,
+                            &lattice,
+                            typed_fcalls,
+                            typed_cont_len,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     emit_fixnum_cmp(
                         builder,
                         frame_ptr,
                         deopt_block,
                         fail_block,
+                        &fail_args,
                         IntCC::SignedGreaterThanOrEqual,
                         &fa,
                         &fb,
@@ -2677,11 +4318,26 @@ fn emit_instrs(
                     (classify_fixnum_operand(a), classify_fixnum_operand(b))
                 {
                     let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                    let fail_args = if typed_hot_state {
+                        typed_hot_label_branch_args(
+                            builder,
+                            frame_ptr,
+                            deopt_block,
+                            *fail,
+                            &typed_label_y_lens,
+                            &lattice,
+                            typed_fcalls,
+                            typed_cont_len,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     emit_fixnum_cmp(
                         builder,
                         frame_ptr,
                         deopt_block,
                         fail_block,
+                        &fail_args,
                         IntCC::SignedLessThan,
                         &fa,
                         &fb,
@@ -2724,6 +4380,19 @@ fn emit_instrs(
             Instruction::IsInteger { fail, src } => {
                 if block_terminated {
                     continue;
+                }
+                if typed_hot_state {
+                    match classify_fixnum_operand(src) {
+                        Some(FixnumOperand::XReg(i)) if lattice.vals.contains_key(&i) => {
+                            block_terminated = false;
+                            continue;
+                        }
+                        Some(FixnumOperand::YReg(i)) if lattice.y_vals.contains_key(&i) => {
+                            block_terminated = false;
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 let e = encode_cmp_operand(state, src);
                 let v = builder.ins().iconst(I64, e as i64);
@@ -3538,6 +5207,9 @@ fn emit_instrs(
                         &select_cases,
                         &src,
                         &lattice,
+                        typed_hot_state.then_some(&typed_label_y_lens),
+                        typed_fcalls,
+                        typed_cont_len,
                     );
                     block_terminated = true;
                     continue;
@@ -3713,19 +5385,147 @@ fn emit_instrs(
                     // multi-call / branchy body, diverging the JIT's reduction count
                     // from the interpreter's; every activation still charges >= 1 (the
                     // call's own cost), so the budget bounds the recursion depth.
-                    let fc = builder
-                        .ins()
-                        .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                    let typed_fused_call =
+                        typed_hot_state && rec.fused_call_labels.contains(&label.0);
+                    let fused_site = rec.fused_call_labels.contains(&label.0).then(|| {
+                        continuation_sites
+                            .get(&idx)
+                            .copied()
+                            .expect("fused call pre-scan must allocate a continuation")
+                    });
+                    let typed_arg = typed_fused_call.then(|| {
+                        lattice.vals.get(&0).copied().unwrap_or_else(|| {
+                            emit_guarded_x_fixnum_value(builder, frame_ptr, deopt_block, 0)
+                        })
+                    });
+                    let typed_payload = typed_fused_call.then(|| {
+                        *lattice
+                            .y_vals
+                            .get(&0)
+                            .expect("typed fused call must have saved Y0 payload")
+                    });
+                    let fc = if typed_fused_call {
+                        typed_hot_fcalls_value(typed_fcalls)
+                    } else {
+                        builder
+                            .ins()
+                            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+                    };
                     let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
                     // Budget-spent unwind: spill at the call ip (re-execute it).
                     let spent_blk = builder.create_block();
                     let spent_ip = rec_source_ip(rec, idx, source_ips) as i64;
                     let spent_len = y_depth.get(idx).copied().unwrap_or(0) as i64;
-                    unwind_blocks.push((spent_blk, spent_ip, spent_len));
+                    let native_spent_blk = typed_fused_call.then(|| {
+                        let block = builder.create_block();
+                        builder.append_block_param(block, I64);
+                        if spent_len > 0 {
+                            builder.append_block_param(block, I64);
+                        }
+                        builder.append_block_param(block, I32);
+                        builder.append_block_param(block, I64);
+                        let site = fused_site.expect("typed fused call must have continuation");
+                        native_yield_blocks.push(PendingNativeYieldBlock {
+                            block,
+                            fallback_block: spent_blk,
+                            target_label: i64::from(label.0),
+                            cont_id: site.id,
+                            resume_ip: spent_ip,
+                            y_len: spent_len,
+                        });
+                        block
+                    });
+                    if typed_fused_call {
+                        builder.append_block_param(spent_blk, I64);
+                        if spent_len > 0 {
+                            builder.append_block_param(spent_blk, I64);
+                        }
+                        builder.append_block_param(spent_blk, I32);
+                        builder.append_block_param(spent_blk, I64);
+                        unwind_blocks.push(PendingUnwindBlock {
+                            block: spent_blk,
+                            resume_ip: spent_ip,
+                            y_len: spent_len,
+                            materialization: UnwindMaterialization::TypedCurrent,
+                        });
+                    } else {
+                        unwind_blocks.push(PendingUnwindBlock {
+                            block: spent_blk,
+                            resume_ip: spent_ip,
+                            y_len: spent_len,
+                            materialization: UnwindMaterialization::Boxed,
+                        });
+                    }
                     let do_call = builder.create_block();
-                    builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
+                    let spent_args: Vec<BlockArg> = if typed_fused_call {
+                        let mut args = vec![BlockArg::from(
+                            typed_arg.expect("typed fused call must have raw arg"),
+                        )];
+                        if spent_len > 0 {
+                            args.push(BlockArg::from(
+                                typed_payload.expect("typed fused call must have raw payload"),
+                            ));
+                        }
+                        args.push(BlockArg::from(typed_hot_fcalls_value(typed_fcalls)));
+                        args.push(BlockArg::from(typed_hot_cont_len_value(typed_cont_len)));
+                        args
+                    } else {
+                        Vec::new()
+                    };
+                    let spent_target = native_spent_blk.unwrap_or(spent_blk);
+                    builder
+                        .ins()
+                        .brif(spent, spent_target, &spent_args, do_call, &[]);
                     builder.seal_block(do_call);
                     builder.switch_to_block(do_call);
+                    if rec.fused_call_labels.contains(&label.0) {
+                        let site = fused_site.expect("fused call must have continuation");
+                        if typed_fused_call {
+                            let arg = typed_arg.expect("typed fused call must have raw arg");
+                            let payload =
+                                typed_payload.expect("typed fused call must have raw payload");
+                            let pushed_cont_len = emit_typed_cont_push(
+                                builder,
+                                frame_ptr,
+                                site.id,
+                                payload,
+                                typed_hot_cont_len_value(typed_cont_len),
+                                typed_bail_block.expect("typed fused calls must have a bail block"),
+                            );
+                            let target = *state
+                                .label_blocks
+                                .get(&(inst_id, label.0))
+                                .expect("fused call target label must be in this body");
+                            builder.ins().jump(
+                                target,
+                                &[
+                                    BlockArg::from(arg),
+                                    BlockArg::from(typed_hot_fcalls_value(typed_fcalls)),
+                                    BlockArg::from(pushed_cont_len),
+                                ],
+                            );
+                            builder.switch_to_block(site.block);
+                            lattice.vals.clear();
+                            lattice.y_vals.clear();
+                            lattice.active = true;
+                            let params = builder.block_params(site.block);
+                            lattice.vals.insert(0, params[0]);
+                            lattice.y_vals.insert(0, params[1]);
+                            typed_fcalls = Some(params[2]);
+                            typed_cont_len = Some(params[3]);
+                            block_terminated = false;
+                            continue;
+                        }
+                        emit_cont_push(builder, frame_ptr, site.id, spent_blk);
+                        let target = *state
+                            .label_blocks
+                            .get(&(inst_id, label.0))
+                            .expect("fused call target label must be in this body");
+                        builder.ins().jump(target, &[]);
+                        builder.switch_to_block(site.block);
+                        block_terminated = false;
+                        continue;
+                    }
                     // Native call to the member over the shared frame.
                     let fref = jit_module.declare_func_in_func(member_fid, builder.func);
                     let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
@@ -3736,7 +5536,12 @@ fn emit_instrs(
                     let prop_ip = rec_source_ip_after(rec, idx, source_ips) as i64;
                     let prop_len =
                         y_depth.get(idx + 1).copied().unwrap_or(spent_len as usize) as i64;
-                    unwind_blocks.push((prop_blk, prop_ip, prop_len));
+                    unwind_blocks.push(PendingUnwindBlock {
+                        block: prop_blk,
+                        resume_ip: prop_ip,
+                        y_len: prop_len,
+                        materialization: UnwindMaterialization::Boxed,
+                    });
                     let cont_block = builder.create_block();
                     builder.ins().brif(status, prop_blk, &[], cont_block, &[]);
                     builder.seal_block(cont_block);
@@ -3910,7 +5715,12 @@ fn emit_instrs(
                     // the tail call.
                     let spent_blk = builder.create_block();
                     let spent_ip = rec_source_ip(rec, idx, source_ips) as i64;
-                    unwind_blocks.push((spent_blk, spent_ip, 0));
+                    unwind_blocks.push(PendingUnwindBlock {
+                        block: spent_blk,
+                        resume_ip: spent_ip,
+                        y_len: 0,
+                        materialization: UnwindMaterialization::Boxed,
+                    });
                     let do_call = builder.create_block();
                     builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
                     builder.seal_block(do_call);
@@ -4195,14 +6005,126 @@ fn emit_instrs(
         }
     }
 
-    // Recursion mode: fill every per-instruction / self-call unwind block. Each
-    // spills the current activation's live Y frame (`resume_ip` + `len` constants)
-    // and returns `JITFRAME_UNWIND`. Filled here so the emitter never switched
-    // away from the block it was building; dead ones are DCE'd.
-    for (blk, resume_ip, len) in unwind_blocks {
-        builder.switch_to_block(blk);
-        let rip = builder.ins().iconst(I64, resume_ip);
-        let lenv = builder.ins().iconst(I64, len);
+    if let Some(return_block) = fused_return_block {
+        builder.switch_to_block(return_block);
+        if typed_hot_state {
+            let params = builder.block_params(return_block);
+            let return_value = params[0];
+            let fcalls = params[1];
+            let cont_len = params[2];
+            emit_typed_cont_pop_dispatch(
+                builder,
+                shim_ids,
+                jit_module,
+                frame_ptr,
+                ctx_ptr,
+                zero,
+                &continuation_dispatch,
+                return_value,
+                fcalls,
+                cont_len,
+            );
+        } else {
+            emit_cont_pop_dispatch(builder, frame_ptr, &continuation_dispatch);
+        }
+    }
+
+    let fused_unwind_block = rec
+        .as_ref()
+        .is_some_and(|r| !r.fused_call_labels.is_empty())
+        .then(|| {
+            let block = builder.create_block();
+            builder.append_block_param(block, I64);
+            builder.append_block_param(block, I64);
+            block
+        });
+
+    // Recursion mode: fill every per-instruction / self-call unwind block. In
+    // ordinary recursion each block spills the current activation directly. In
+    // fused non-tail recursion, many sites need the same spill-plus-continuation
+    // drain sequence; route them through one shared cold block so the generated
+    // hot body does not carry a duplicate drain loop at every miss edge.
+    if let Some(tb) = typed_bail_block {
+        builder.switch_to_block(tb);
+        let bv = builder.ins().iconst(I64, JITFRAME_BAIL as i64);
+        builder.ins().return_(&[bv]);
+    }
+
+    for pending in native_yield_blocks {
+        builder.switch_to_block(pending.block);
+        let params = builder.block_params(pending.block);
+        let x0 = params[0];
+        let y0 = (pending.y_len > 0).then_some(params[1]);
+        let fcalls = params[1 + usize::from(pending.y_len > 0)];
+        let cont_len = params[2 + usize::from(pending.y_len > 0)];
+        let allowed = builder.ins().load(
+            I32,
+            MemFlags::trusted(),
+            frame_ptr,
+            NATIVE_YIELD_ALLOWED_OFFSET,
+        );
+        let allowed = builder.ins().icmp_imm(IntCC::NotEqual, allowed, 0);
+        let do_native = builder.create_block();
+        let mut fallback_args = vec![BlockArg::from(x0)];
+        if let Some(y0) = y0 {
+            fallback_args.push(BlockArg::from(y0));
+        }
+        fallback_args.push(BlockArg::from(fcalls));
+        fallback_args.push(BlockArg::from(cont_len));
+        builder.ins().brif(
+            allowed,
+            do_native,
+            &[],
+            pending.fallback_block,
+            &fallback_args,
+        );
+
+        builder.switch_to_block(do_native);
+        builder.seal_block(do_native);
+        emit_native_recursion_yield_return(
+            builder,
+            frame_ptr,
+            pending.target_label,
+            pending.cont_id,
+            pending.resume_ip,
+            pending.y_len,
+            x0,
+            y0,
+            fcalls,
+            cont_len,
+        );
+    }
+
+    for pending in unwind_blocks {
+        builder.switch_to_block(pending.block);
+        if matches!(pending.materialization, UnwindMaterialization::TypedCurrent) {
+            let params = builder.block_params(pending.block);
+            let x0 = params[0];
+            let y0 = (pending.y_len > 0).then_some(params[1]);
+            let fcalls = params[1 + usize::from(pending.y_len > 0)];
+            let cont_len = params[2 + usize::from(pending.y_len > 0)];
+            emit_store_typed_fcalls(builder, frame_ptr, fcalls);
+            emit_store_typed_cont_len(builder, frame_ptr, cont_len);
+            emit_materialize_typed_current_frame(
+                builder,
+                shim_ids,
+                jit_module,
+                frame_ptr,
+                ctx_ptr,
+                zero,
+                x0,
+                y0,
+                pending.y_len,
+            );
+        }
+        let rip = builder.ins().iconst(I64, pending.resume_ip);
+        let lenv = builder.ins().iconst(I64, pending.y_len);
+        if let Some(shared) = fused_unwind_block {
+            builder
+                .ins()
+                .jump(shared, &[BlockArg::from(rip), BlockArg::from(lenv)]);
+            continue;
+        }
         call_shim!(
             builder,
             jit_module,
@@ -4215,6 +6137,44 @@ fn emit_instrs(
         );
         let uv = builder.ins().iconst(I64, JITFRAME_UNWIND as i64);
         builder.ins().return_(&[uv]);
+    }
+
+    if let Some(shared) = fused_unwind_block {
+        builder.switch_to_block(shared);
+        let params = builder.block_params(shared);
+        let rip = params[0];
+        let lenv = params[1];
+        call_shim!(
+            builder,
+            jit_module,
+            shim_ids.spill_frame,
+            frame_ptr,
+            ctx_ptr,
+            rip,
+            lenv,
+            zero
+        );
+        if typed_hot_state {
+            emit_typed_unwind_continuation_drain(
+                builder,
+                shim_ids,
+                jit_module,
+                frame_ptr,
+                ctx_ptr,
+                zero,
+                &continuation_dispatch,
+            );
+        } else {
+            emit_unwind_continuation_drain(
+                builder,
+                shim_ids,
+                jit_module,
+                frame_ptr,
+                ctx_ptr,
+                zero,
+                &continuation_dispatch,
+            );
+        }
     }
 
     Ok(())
@@ -5245,6 +7205,233 @@ fn emit_move(
     }
 }
 
+fn emit_move_x_y_shim(
+    builder: &mut FunctionBuilder<'_>,
+    ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    src_x: usize,
+    dst_y: usize,
+) {
+    let sv = builder.ins().iconst(I64, src_x as i64);
+    let dv = builder.ins().iconst(I64, dst_y as i64);
+    call_shim!(
+        builder,
+        jit_module,
+        ids.move_x_y,
+        frame_ptr,
+        ctx_ptr,
+        sv,
+        dv,
+        zero
+    );
+}
+
+fn emit_inline_allocate_one(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    lattice: &UnboxedLattice,
+) {
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+    let cap = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, Y_CAP_OFFSET);
+    let has_space = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+    let ok = builder.create_block();
+
+    if lattice.active {
+        let fail = builder.create_block();
+        builder.ins().brif(has_space, ok, &[], fail, &[]);
+        builder.seal_block(fail);
+        builder.switch_to_block(fail);
+        store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
+        builder.ins().jump(deopt_block, &[]);
+    } else {
+        builder.ins().brif(has_space, ok, &[], deopt_block, &[]);
+    }
+
+    builder.seal_block(ok);
+    builder.switch_to_block(ok);
+    let next = builder.ins().iadd_imm(len, 1);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), next, frame_ptr, Y_LEN_OFFSET);
+}
+
+fn emit_inline_deallocate_one(
+    builder: &mut FunctionBuilder<'_>,
+    ids: &ShimIds,
+    jit_module: &mut JITModule,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+) {
+    let done = builder.create_block();
+    let check = builder.create_block();
+    let len = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+    let has_live = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, len, 0);
+    builder.ins().brif(has_live, check, &[], done, &[]);
+
+    builder.seal_block(check);
+    builder.switch_to_block(check);
+    let new_len = builder.ins().iadd_imm(len, -1);
+    let y_base = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, Y_REGS_OFFSET);
+    let offset = builder.ins().ishl_imm(new_len, 3);
+    let slot = builder.ins().iadd(y_base, offset);
+    let word = builder.ins().load(I64, MemFlags::trusted(), slot, 0);
+    let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+    let is_immediate = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThan, tag, HEAP_TAG_MAX as i64);
+    let fast = builder.create_block();
+    let slow = builder.create_block();
+    builder.ins().brif(is_immediate, fast, &[], slow, &[]);
+
+    builder.seal_block(fast);
+    builder.switch_to_block(fast);
+    let nil = builder.ins().iconst(I64, NIL_WORD as i64);
+    builder.ins().store(MemFlags::trusted(), nil, slot, 0);
+    builder
+        .ins()
+        .store(MemFlags::trusted(), new_len, frame_ptr, Y_LEN_OFFSET);
+    builder.ins().jump(done, &[]);
+
+    builder.seal_block(slow);
+    builder.switch_to_block(slow);
+    let one = builder.ins().iconst(I64, 1);
+    call_shim!(
+        builder,
+        jit_module,
+        ids.deallocate,
+        frame_ptr,
+        ctx_ptr,
+        one,
+        zero,
+        zero
+    );
+    builder.ins().jump(done, &[]);
+
+    builder.seal_block(done);
+    builder.switch_to_block(done);
+}
+
+fn emit_inline_move_x_y_immediate(
+    builder: &mut FunctionBuilder<'_>,
+    jit_module: &mut JITModule,
+    ids: &ShimIds,
+    frame_ptr: cranelift_codegen::ir::Value,
+    ctx_ptr: cranelift_codegen::ir::Value,
+    zero: cranelift_codegen::ir::Value,
+    src_x: usize,
+    dst_y: usize,
+    lattice: &UnboxedLattice,
+) {
+    let done = builder.create_block();
+    let in_bounds_block = builder.create_block();
+    let y_len = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+    let in_bounds = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedGreaterThan, y_len, dst_y as i64);
+    builder
+        .ins()
+        .brif(in_bounds, in_bounds_block, &[], done, &[]);
+
+    builder.seal_block(in_bounds_block);
+    builder.switch_to_block(in_bounds_block);
+    let y_base = builder
+        .ins()
+        .load(I64, MemFlags::trusted(), frame_ptr, Y_REGS_OFFSET);
+    let slot_index = builder.ins().iadd_imm(y_len, -1 - dst_y as i64);
+    let offset = builder.ins().ishl_imm(slot_index, 3);
+    let y_slot = builder.ins().iadd(y_base, offset);
+    let old_word = builder.ins().load(I64, MemFlags::trusted(), y_slot, 0);
+    let old_tag = builder.ins().band_imm(old_word, TAG_MASK as i64);
+    let old_immediate =
+        builder
+            .ins()
+            .icmp_imm(IntCC::UnsignedGreaterThan, old_tag, HEAP_TAG_MAX as i64);
+
+    let old_ok = builder.create_block();
+    let slow = builder.create_block();
+    builder.ins().brif(old_immediate, old_ok, &[], slow, &[]);
+
+    builder.seal_block(old_ok);
+    builder.switch_to_block(old_ok);
+    if let Some(&raw) = lattice.vals.get(&src_x) {
+        let high_check = builder.create_block();
+        let fast = builder.create_block();
+        let low_ok = builder
+            .ins()
+            .icmp_imm(IntCC::SignedGreaterThanOrEqual, raw, FIXNUM_MIN);
+        builder.ins().brif(low_ok, high_check, &[], slow, &[]);
+
+        builder.seal_block(high_check);
+        builder.switch_to_block(high_check);
+        let high_ok = builder
+            .ins()
+            .icmp_imm(IntCC::SignedLessThanOrEqual, raw, FIXNUM_MAX);
+        builder.ins().brif(high_ok, fast, &[], slow, &[]);
+
+        builder.seal_block(fast);
+        builder.switch_to_block(fast);
+        let shifted = builder.ins().ishl_imm(raw, TAG_SHIFT as i64);
+        let tagged = builder.ins().bor_imm(shifted, SMALL_TAG as i64);
+        builder.ins().store(MemFlags::trusted(), tagged, y_slot, 0);
+        builder.ins().jump(done, &[]);
+    } else {
+        let x_base = builder
+            .ins()
+            .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+        let src_word = builder
+            .ins()
+            .load(I64, MemFlags::trusted(), x_base, (src_x * 8) as i32);
+        let src_tag = builder.ins().band_imm(src_word, TAG_MASK as i64);
+        let src_immediate =
+            builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedGreaterThan, src_tag, HEAP_TAG_MAX as i64);
+        let fast = builder.create_block();
+        builder.ins().brif(src_immediate, fast, &[], slow, &[]);
+
+        builder.seal_block(fast);
+        builder.switch_to_block(fast);
+        builder
+            .ins()
+            .store(MemFlags::trusted(), src_word, y_slot, 0);
+        builder.ins().jump(done, &[]);
+    }
+
+    builder.seal_block(slow);
+    builder.switch_to_block(slow);
+    if let Some(&raw) = lattice.vals.get(&src_x) {
+        emit_store_int(
+            builder, jit_module, ids, frame_ptr, ctx_ptr, zero, raw, src_x,
+        );
+    }
+    emit_move_x_y_shim(
+        builder, ids, jit_module, frame_ptr, ctx_ptr, zero, src_x, dst_y,
+    );
+    builder.ins().jump(done, &[]);
+
+    builder.seal_block(done);
+    builder.switch_to_block(done);
+}
+
 // ---------------------------------------------------------------------------
 // Tier-2 cross-op unboxed lattice (carry raw i61 accumulators across the S3b
 // self-tail-loop backedge so the body operates on raw values, not tagged Terms)
@@ -5274,6 +7461,10 @@ struct UnboxedLattice {
     /// X-register index -> raw i64 SSA value. Present iff the register's current
     /// value is a known fixnum available as a raw SSA value.
     vals: HashMap<usize, cranelift_codegen::ir::Value>,
+    /// Y-register index -> raw i64 SSA value. Used by the typed fused-recursion
+    /// path for the single saved continuation payload, avoiding a hot boxed
+    /// Y-stack store/load pair.
+    y_vals: HashMap<usize, cranelift_codegen::ir::Value>,
     /// Whether the loop-header PHI is established. When true, the fixnum-arith
     /// fast path records its raw result in `vals` and skips the X-slab store
     /// (the box is deferred to the backedge flush or a non-lattice read). When
@@ -5589,6 +7780,7 @@ fn flush_lattice(
 ) {
     store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
     lattice.vals.clear();
+    lattice.y_vals.clear();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5821,6 +8013,11 @@ fn fixnum_operand_value(
             (val, Some(is_fix))
         }
         FixnumOperand::YReg(i) => {
+            if lattice.active
+                && let Some(&v) = lattice.y_vals.get(i)
+            {
+                return (v, None);
+            }
             let y_len = builder
                 .ins()
                 .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
@@ -6007,6 +8204,54 @@ fn small_int_select_cases(cases: &[(Term, Label)]) -> Option<Vec<(i64, Label)>> 
         .collect()
 }
 
+fn typed_hot_x0_value(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    lattice: &UnboxedLattice,
+) -> cranelift_codegen::ir::Value {
+    lattice
+        .vals
+        .get(&0)
+        .copied()
+        .unwrap_or_else(|| emit_guarded_x_fixnum_value(builder, frame_ptr, deopt_block, 0))
+}
+
+fn typed_hot_y0_value(lattice: &UnboxedLattice) -> cranelift_codegen::ir::Value {
+    *lattice
+        .y_vals
+        .get(&0)
+        .expect("typed hot-state branch with live Y0 must carry a raw Y0 payload")
+}
+
+fn typed_hot_label_branch_args(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    label: Label,
+    typed_label_y_lens: &HashMap<u32, usize>,
+    lattice: &UnboxedLattice,
+    fcalls: Option<cranelift_codegen::ir::Value>,
+    cont_len: Option<cranelift_codegen::ir::Value>,
+) -> Vec<BlockArg> {
+    let Some(&y_len) = typed_label_y_lens.get(&label.0) else {
+        return Vec::new();
+    };
+    let mut args = Vec::with_capacity(3 + usize::from(y_len > 0));
+    args.push(BlockArg::from(typed_hot_x0_value(
+        builder,
+        frame_ptr,
+        deopt_block,
+        lattice,
+    )));
+    if y_len > 0 {
+        args.push(BlockArg::from(typed_hot_y0_value(lattice)));
+    }
+    args.push(BlockArg::from(typed_hot_fcalls_value(fcalls)));
+    args.push(BlockArg::from(typed_hot_cont_len_value(cont_len)));
+    args
+}
+
 /// Emit a small integer `select_val` as a direct native comparison chain.
 ///
 /// This is limited to the small-table tier where the interpreter intentionally
@@ -6025,6 +8270,9 @@ fn emit_small_int_select_val(
     cases: &[(i64, Label)],
     src: &FixnumOperand,
     lattice: &UnboxedLattice,
+    typed_label_y_lens: Option<&HashMap<u32, usize>>,
+    typed_fcalls: Option<cranelift_codegen::ir::Value>,
+    typed_cont_len: Option<cranelift_codegen::ir::Value>,
 ) {
     let (value, guard) = fixnum_operand_value(builder, frame_ptr, deopt_block, src, lattice);
     if let Some(guard) = guard {
@@ -6039,13 +8287,41 @@ fn emit_small_int_select_val(
         let eq = builder.ins().icmp(IntCC::Equal, value, case_v);
         let target = label_or_deopt(state, label, inst_id, deopt_block);
         let next = builder.create_block();
-        builder.ins().brif(eq, target, &[], next, &[]);
+        let target_args = typed_label_y_lens
+            .map(|lens| {
+                typed_hot_label_branch_args(
+                    builder,
+                    frame_ptr,
+                    deopt_block,
+                    label,
+                    lens,
+                    lattice,
+                    typed_fcalls,
+                    typed_cont_len,
+                )
+            })
+            .unwrap_or_default();
+        builder.ins().brif(eq, target, &target_args, next, &[]);
         builder.seal_block(next);
         builder.switch_to_block(next);
     }
 
     let fail_block = label_or_deopt(state, *fail, inst_id, deopt_block);
-    builder.ins().jump(fail_block, &[]);
+    let fail_args = typed_label_y_lens
+        .map(|lens| {
+            typed_hot_label_branch_args(
+                builder,
+                frame_ptr,
+                deopt_block,
+                *fail,
+                lens,
+                lattice,
+                typed_fcalls,
+                typed_cont_len,
+            )
+        })
+        .unwrap_or_default();
+    builder.ins().jump(fail_block, &fail_args);
 }
 
 /// Emit the boolean-returning fixnum comparison BIF fast path.
@@ -6146,6 +8422,7 @@ fn emit_fixnum_cmp(
     frame_ptr: cranelift_codegen::ir::Value,
     deopt_block: Block,
     fail_block: Block,
+    fail_args: &[BlockArg],
     cc: IntCC,
     a: &FixnumOperand,
     b: &FixnumOperand,
@@ -6177,7 +8454,7 @@ fn emit_fixnum_cmp(
     // All-fixnum path: the native comparison decides the guard.
     let held = builder.ins().icmp(cc, va, vb);
     let cont = builder.create_block();
-    builder.ins().brif(held, cont, &[], fail_block, &[]);
+    builder.ins().brif(held, cont, &[], fail_block, fail_args);
     builder.seal_block(cont);
     builder.switch_to_block(cont);
 }
@@ -6810,18 +9087,19 @@ pub fn run_or_interpret(
     args: &[Term],
     bif_table: &BifTable,
 ) -> Result<Term, InterpError> {
-    if cache.is_interpreter_only(&module.name, &function, arity) {
-        return call_function(module, function, args, bif_table);
-    }
-
-    if !cache.is_known(&module.name, &function, arity) {
-        match compiler.compile_function(module, function.clone(), arity) {
-            Ok(compiled) => {
-                insert_compiled_with_siblings(cache, &module.name, &function, arity, compiled);
-            }
-            Err(_) => {
-                cache.mark_interpreter_only(&module.name, &function, arity);
-                return call_function(module, function, args, bif_table);
+    let key = cache_key(&module.name, &function, arity);
+    match cache.lookup(&key) {
+        JitCacheLookup::Compiled(_) => {}
+        JitCacheLookup::InterpreterOnly => return call_function(module, function, args, bif_table),
+        JitCacheLookup::Unknown => {
+            match compiler.compile_function(module, function.clone(), arity) {
+                Ok(compiled) => {
+                    insert_compiled_with_siblings(cache, &module.name, &function, arity, compiled);
+                }
+                Err(_) => {
+                    cache.mark_interpreter_only(&module.name, &function, arity);
+                    return call_function(module, function, args, bif_table);
+                }
             }
         }
     }
@@ -6829,10 +9107,7 @@ pub fn run_or_interpret(
     #[cfg(feature = "unsafe-jit")]
     {
         // Get the code pointer without holding a borrow into the cache.
-        if let Some(code_ptr) = cache
-            .get_compiled(&module.name, &function, arity)
-            .map(|c| c.code_ptr)
-        {
+        if let Some(code_ptr) = cache.compiled.get(&key).map(|c| c.code_ptr) {
             // Standalone entry (no live process): `execute_jit` now runs over a
             // caller-owned X bank, so allocate one here, seed the args, and run.
             // (The LIVE seam reuses the process bank -- that is the frame-reuse
@@ -6861,6 +9136,9 @@ pub fn run_or_interpret(
                     // Standalone path: `compile_function` uses an empty ext view,
                     // so a cross-module caller never compiles here -- no reinterpret.
                     false,
+                    false,
+                    None,
+                    &[],
                 ) {
                     LeafJitOutcome::Ran(r) => return r,
                     LeafJitOutcome::Yielded => continue,
@@ -7058,6 +9336,7 @@ use dreamvm_interp::LeafJitOutcome;
 
 #[cfg(feature = "unsafe-jit")]
 impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
+    #[allow(clippy::too_many_arguments)]
     fn try_call(
         &self,
         module: &DreamModule,
@@ -7066,6 +9345,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         x_regs: &mut Vec<Term>,
         bif_table: &BifTable,
         fcalls: &mut i32,
+        allow_native_yield: bool,
     ) -> LeafJitOutcome {
         // Hot-reload invalidation FIRST (before any cache borrow): if a code load
         // has landed since this cache was synced, drop the whole stale cache so a
@@ -7082,91 +9362,110 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // there; only a leaf that actually compiled runs here. The cache / compiler
         // borrows are released before `execute_jit` so a deopt's re-entrant
         // `call_function` cannot double-borrow.
-        let (code_ptr, recursive, scc_group, has_ext_calls) = {
+        let key = cache_key(&module.name, func, arity);
+        let (
+            code_ptr,
+            recursive,
+            scc_group,
+            has_ext_calls,
+            native_resume_code_ptr,
+            native_recursion_sites,
+        ) = {
             let mut cache = self.cache.borrow_mut();
-            if cache.is_interpreter_only(&module.name, func, arity) {
-                return LeafJitOutcome::InterpreterOnly;
-            }
-            if !cache.is_known(&module.name, func, arity) {
-                // Hotness gate: count the call; run it in the interpreter until it
-                // has been seen `JIT_HOTNESS_THRESHOLD` times, then compile. Avoids
-                // spending Cranelift time on cold leaves. Cold -> `NotCompiled`
-                // (keep asking); it may still become hot.
-                let key = cache_key(&module.name, func, arity);
-                let hot = {
-                    let mut counts = self.call_counts.borrow_mut();
-                    let c = counts.entry(key.clone()).or_insert(0);
-                    *c += 1;
-                    *c >= JIT_HOTNESS_THRESHOLD
-                };
-                if !hot {
-                    return LeafJitOutcome::NotCompiled;
-                }
-                // Cross-module `CallExt` target view (P2): every ALREADY-COMPILED
-                // callee -> `(FuncId, is_ext_callable)`. `compile_function_with_ext`
-                // native-lowers a `CallExt` whose target is present + ext_callable
-                // (epoch-guarded), and defers otherwise. The epoch was just synced
-                // (`sync_epoch` at the top), so `code_load_epoch` snapshotted inside
-                // the compile matches these FuncIds' generation.
-                let ext_view: ExtView = cache
-                    .compiled
-                    .iter()
-                    .map(|(k, c)| (k.clone(), (c.func_id, c.ext_callable)))
-                    .collect();
-                let mut compiler = self.compiler.borrow_mut();
-                match compiler.compile_function_with_ext(module, func.clone(), arity, &ext_view) {
-                    Ok(compiled) => {
-                        // A mutual-recursion compile also registers the SCC
-                        // siblings under their own keys (each owns its literals),
-                        // so a direct sibling call finds compiled code.
-                        insert_compiled_with_siblings(
-                            &mut cache,
-                            &module.name,
-                            func,
-                            arity,
-                            compiled,
-                        );
-                    }
-                    Err(JitError::ExtCallerDeferred) => {
-                        // A cross-module `CallExt` caller whose callee is not yet
-                        // compiled + ext_callable. Do NOT foreclose it as
-                        // interpreter_only -- keep asking so it native-lowers once
-                        // the callee warms up (OTP late-binding). Bound the retries:
-                        // once the hotness count passes the defer limit the callee is
-                        // effectively never going to warm here, so settle to the
-                        // interpreter. `*c` was just incremented in the hotness gate.
-                        let over_limit = self
-                            .call_counts
-                            .borrow()
-                            .get(&key)
-                            .is_some_and(|c| *c >= JIT_HOTNESS_THRESHOLD + JIT_EXT_DEFER_LIMIT);
-                        if over_limit {
-                            cache.mark_interpreter_only(&module.name, func, arity);
-                            return LeafJitOutcome::InterpreterOnly;
-                        }
-                        return LeafJitOutcome::NotCompiled;
-                    }
-                    Err(_) => {
-                        // Not a JIT-able leaf (recursion / unsupported/looping op)
-                        // -> permanently interpreter-only; tell the caller to stop
-                        // asking.
-                        cache.mark_interpreter_only(&module.name, func, arity);
-                        return LeafJitOutcome::InterpreterOnly;
-                    }
-                }
-            }
-            match cache.get_compiled(&module.name, func, arity) {
-                // A recursive member also carries its SCC's `scc_group` (empty for
-                // a leaf or `|S|=1` self-recursion) so the burst branch can key the
-                // deopt backstop on the entry and demote the whole set together.
-                Some(c) => (
+            match cache.lookup(&key) {
+                JitCacheLookup::Compiled(c) => (
                     c.code_ptr,
                     c.recursive,
                     c.scc_group.clone(),
                     c.has_ext_calls,
+                    c.native_resume_code_ptr,
+                    c.native_recursion_sites.clone(),
                 ),
-                // Should not happen (just inserted), but be safe: retry next call.
-                None => return LeafJitOutcome::NotCompiled,
+                JitCacheLookup::InterpreterOnly => return LeafJitOutcome::InterpreterOnly,
+                JitCacheLookup::Unknown => {
+                    // Hotness gate: count the call; run it in the interpreter until it
+                    // has been seen `JIT_HOTNESS_THRESHOLD` times, then compile. Avoids
+                    // spending Cranelift time on cold leaves. Cold -> `NotCompiled`
+                    // (keep asking); it may still become hot.
+                    let hot = {
+                        let mut counts = self.call_counts.borrow_mut();
+                        let c = counts.entry(key.clone()).or_insert(0);
+                        *c += 1;
+                        *c >= JIT_HOTNESS_THRESHOLD
+                    };
+                    if !hot {
+                        return LeafJitOutcome::NotCompiled;
+                    }
+                    // Cross-module `CallExt` target view (P2): every ALREADY-COMPILED
+                    // callee -> `(FuncId, is_ext_callable)`. `compile_function_with_ext`
+                    // native-lowers a `CallExt` whose target is present + ext_callable
+                    // (epoch-guarded), and defers otherwise. The epoch was just synced
+                    // (`sync_epoch` at the top), so `code_load_epoch` snapshotted inside
+                    // the compile matches these FuncIds' generation.
+                    let ext_view: ExtView = cache
+                        .compiled
+                        .iter()
+                        .map(|(k, c)| (k.clone(), (c.func_id, c.ext_callable)))
+                        .collect();
+                    let mut compiler = self.compiler.borrow_mut();
+                    match compiler.compile_function_with_ext(module, func.clone(), arity, &ext_view)
+                    {
+                        Ok(compiled) => {
+                            // A mutual-recursion compile also registers the SCC
+                            // siblings under their own keys (each owns its literals),
+                            // so a direct sibling call finds compiled code.
+                            insert_compiled_with_siblings(
+                                &mut cache,
+                                &module.name,
+                                func,
+                                arity,
+                                compiled,
+                            );
+                        }
+                        Err(JitError::ExtCallerDeferred) => {
+                            // A cross-module `CallExt` caller whose callee is not yet
+                            // compiled + ext_callable. Do NOT foreclose it as
+                            // interpreter_only -- keep asking so it native-lowers once
+                            // the callee warms up (OTP late-binding). Bound the retries:
+                            // once the hotness count passes the defer limit the callee is
+                            // effectively never going to warm here, so settle to the
+                            // interpreter. `*c` was just incremented in the hotness gate.
+                            let over_limit =
+                                self.call_counts.borrow().get(&key).is_some_and(|c| {
+                                    *c >= JIT_HOTNESS_THRESHOLD + JIT_EXT_DEFER_LIMIT
+                                });
+                            if over_limit {
+                                cache.mark_interpreter_only(&module.name, func, arity);
+                                return LeafJitOutcome::InterpreterOnly;
+                            }
+                            return LeafJitOutcome::NotCompiled;
+                        }
+                        Err(_) => {
+                            // Not a JIT-able leaf (recursion / unsupported/looping op)
+                            // -> permanently interpreter-only; tell the caller to stop
+                            // asking.
+                            cache.mark_interpreter_only(&module.name, func, arity);
+                            return LeafJitOutcome::InterpreterOnly;
+                        }
+                    }
+                    match cache.compiled.get(&key) {
+                        // A recursive member also carries its SCC's `scc_group`
+                        // (empty for a leaf or `|S|=1` self-recursion) so the
+                        // burst branch can key the deopt backstop on the entry and
+                        // demote the whole set together.
+                        Some(c) => (
+                            c.code_ptr,
+                            c.recursive,
+                            c.scc_group.clone(),
+                            c.has_ext_calls,
+                            c.native_resume_code_ptr,
+                            c.native_recursion_sites.clone(),
+                        ),
+                        // Should not happen (just inserted), but be safe: retry
+                        // next call.
+                        None => return LeafJitOutcome::NotCompiled,
+                    }
+                }
             }
         };
 
@@ -7215,6 +9514,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 // Recursion-mode regions make no cross-module call; they unwind
                 // to the interpreter, never take the reinterpret path.
                 false,
+                allow_native_yield && native_resume_code_ptr.is_some(),
+                None,
+                &native_recursion_sites,
             );
             let consumed = burst - burst_fcalls; // >= 0
             *fcalls = real - consumed;
@@ -7281,6 +9583,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // re-resolves via the live `module_table`; the context-free
             // `call_function` re-run cannot. Restores args + returns `NotCompiled`.
             has_ext_calls,
+            false,
+            None,
+            &[],
         );
         // Deopt backstop: if this run re-ran in the interpreter (a specialization
         // miss the compiled leaf can never satisfy), count it; once a leaf has
@@ -7305,6 +9610,98 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         }
         outcome
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_native_recursion(
+        &self,
+        module: &DreamModule,
+        state: &NativeRecursionYieldState,
+        x_regs: &mut Vec<Term>,
+        bif_table: &BifTable,
+        fcalls: &mut i32,
+        allow_native_yield: bool,
+    ) -> LeafJitOutcome {
+        self.sync_epoch();
+        let key = cache_key(&module.name, &state.function, state.arity);
+        let (code_ptr, scc_group, native_sites) = {
+            let cache = self.cache.borrow();
+            let JitCacheLookup::Compiled(c) = cache.lookup(&key) else {
+                return LeafJitOutcome::NotCompiled;
+            };
+            let Some(code_ptr) = c.native_resume_code_ptr else {
+                return LeafJitOutcome::NotCompiled;
+            };
+            (
+                code_ptr,
+                c.scc_group.clone(),
+                c.native_recursion_sites.clone(),
+            )
+        };
+
+        if x_regs.len() < X_REG_COUNT {
+            x_regs.resize(X_REG_COUNT, Term::nil());
+        }
+
+        let real = *fcalls;
+        let burst = if real > 0 {
+            real.min(jit_recursion_burst()).max(1)
+        } else {
+            jit_recursion_burst()
+        };
+        let mut burst_fcalls = burst.saturating_sub(1);
+        let outcome = execute_jit(
+            code_ptr,
+            state.function.clone(),
+            state.arity,
+            module,
+            x_regs,
+            bif_table,
+            &mut burst_fcalls,
+            false,
+            allow_native_yield,
+            Some(state),
+            &native_sites,
+        );
+        let consumed = burst - burst_fcalls;
+        *fcalls = real - consumed;
+
+        if LAST_RUN_BAILED.with(|b| b.get()) {
+            let mut cache = self.cache.borrow_mut();
+            demote_recursion_set(
+                &mut cache,
+                &module.name,
+                &state.function,
+                state.arity,
+                &scc_group,
+            );
+            return LeafJitOutcome::NotCompiled;
+        }
+
+        if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
+            let counter_key = match scc_group.first() {
+                Some((n, a)) => cache_key(&module.name, n, *a),
+                None => cache_key(&module.name, &state.function, state.arity),
+            };
+            let demote = {
+                let mut counts = self.deopt_counts.borrow_mut();
+                let c = counts.entry(counter_key).or_insert(0);
+                *c += 1;
+                *c >= JIT_DEOPT_DEMOTE_THRESHOLD
+            };
+            if demote {
+                let mut cache = self.cache.borrow_mut();
+                demote_recursion_set(
+                    &mut cache,
+                    &module.name,
+                    &state.function,
+                    state.arity,
+                    &scc_group,
+                );
+            }
+        }
+
+        outcome
+    }
 }
 
 /// The factory the top-level VM registers via
@@ -7320,6 +9717,8 @@ pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
 /// rather than growing past this, so it is both the slab length and `y_cap`.
 #[cfg(feature = "unsafe-jit")]
 const JIT_Y_STACK_SLOTS: usize = 256;
+#[cfg(feature = "unsafe-jit")]
+const JIT_CONT_STACK_SLOTS: usize = (JIT_RECURSION_BURST as usize) * 2;
 
 /// A recycled per-entry scratch buffer for [`execute_jit`]: the region-local
 /// Y-stack (`JIT_Y_STACK_SLOTS` slots, all nil at rest) plus the reserved
@@ -7342,7 +9741,7 @@ impl JitScratch {
     fn new() -> Self {
         Self {
             y_stack: vec![Term::nil(); JIT_Y_STACK_SLOTS],
-            call_stack: Vec::new(),
+            call_stack: Vec::with_capacity(JIT_CONT_STACK_SLOTS),
             unwind: Vec::new(),
         }
     }
@@ -7373,6 +9772,7 @@ thread_local! {
 /// (per ADR 0009: unsafe code requires a feature gate + benchmark evidence).
 #[cfg(feature = "unsafe-jit")]
 #[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
 // `code_ptr` is a raw JIT code pointer; its validity is the caller's contract
 // (documented in the `# Safety` section) and it is only ever produced by
 // `JitCompiler` + invoked behind the `unsafe-jit` gate. Making the fn `unsafe`
@@ -7387,6 +9787,9 @@ pub fn execute_jit(
     bif_table: &BifTable,
     fcalls: &mut i32,
     reinterpret_on_deopt: bool,
+    native_yield_allowed: bool,
+    native_resume: Option<&NativeRecursionYieldState>,
+    native_sites: &[NativeRecursionSite],
 ) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
     // register file (`x_regs`), which already holds the args at `[0..arity]` and
@@ -7399,6 +9802,10 @@ pub fn execute_jit(
         x_regs.len() >= X_REG_COUNT,
         "JIT frame needs the full X bank"
     );
+    if let Some(resume) = native_resume {
+        x_regs[0] = Term::int(resume.current_x0);
+    }
+
     // Save the args for the deopt re-run: `JITFRAME_DEOPT` re-runs the whole
     // leaf in the interpreter from the ORIGINAL args, but the JIT may have
     // clobbered `x_regs[0..arity]` by the time it deopts. Saving `arity` terms
@@ -7423,6 +9830,20 @@ pub fn execute_jit(
         .with(|p| p.borrow_mut().pop())
         .unwrap_or_else(JitScratch::new);
     debug_assert_eq!(scratch.y_stack.len(), JIT_Y_STACK_SLOTS);
+    let (entry_label, cont_len) = if let Some(resume) = native_resume {
+        scratch.call_stack.clear();
+        let needed = resume.cont_stack.len() + 2;
+        if needed > scratch.call_stack.capacity() {
+            JIT_SCRATCH_POOL.with(|p| p.borrow_mut().push(scratch));
+            return LeafJitOutcome::NotCompiled;
+        }
+        scratch.call_stack.extend_from_slice(&resume.cont_stack);
+        scratch.call_stack.push(resume.pending_cont_id);
+        scratch.call_stack.push(resume.current_y0 as usize);
+        (resume.target_label as usize, scratch.call_stack.len())
+    } else {
+        (0, 0)
+    };
 
     let ctx = ShimCtx {
         bif_table: bif_table as *const BifTable,
@@ -7436,6 +9857,17 @@ pub fn execute_jit(
         y_regs: scratch.y_stack.as_mut_ptr(),
         y_len: 0,
         y_cap: JIT_Y_STACK_SLOTS,
+        cont_stack: scratch.call_stack.as_mut_ptr(),
+        cont_len,
+        cont_cap: scratch.call_stack.capacity(),
+        entry_label,
+        native_yield_allowed: u32::from(native_yield_allowed),
+        native_resume_label: 0,
+        native_resume_cont_id: 0,
+        native_resume_x0: 0,
+        native_resume_y0: 0,
+        native_resume_y_len: 0,
+        native_resume_ip: 0,
         // The process's live reduction budget: a self-tail loop decrements it per
         // iteration and yields at zero (S3b); a non-looping leaf leaves it as-is.
         fcalls: *fcalls,
@@ -7492,6 +9924,36 @@ pub fn execute_jit(
             let frames = std::mem::take(&mut scratch.unwind);
             LeafJitOutcome::Unwound { frames }
         }
+        JITFRAME_NATIVE_RECURSION_YIELD => {
+            if !frame.exception_ptr.is_null() {
+                // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+                unsafe {
+                    let _ = take_frame_exception(&mut frame);
+                }
+            }
+            *fcalls = frame.fcalls;
+            let cont_stack = if frame.cont_len == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: `cont_stack` points at the scratch Vec allocation and
+                // generated code initialized every word below `frame.cont_len`.
+                unsafe { std::slice::from_raw_parts(frame.cont_stack, frame.cont_len).to_vec() }
+            };
+            LeafJitOutcome::NativeRecursionYield {
+                state: NativeRecursionYieldState {
+                    function: name.clone(),
+                    arity,
+                    target_label: frame.native_resume_label as u32,
+                    pending_cont_id: frame.native_resume_cont_id,
+                    current_x0: frame.native_resume_x0,
+                    current_y0: frame.native_resume_y0,
+                    current_y_len: frame.native_resume_y_len,
+                    current_resume_ip: frame.native_resume_ip,
+                    cont_stack,
+                    sites: native_sites.to_vec(),
+                },
+            }
+        }
         JITFRAME_BAIL => {
             // Defensive never-taken path (a recursion-mode end-of-function
             // fall-through). The hook marks the function interpreter_only FIRST
@@ -7530,7 +9992,12 @@ pub fn execute_jit(
             // Signal the deopt backstop (the live hook counts these and demotes a
             // persistently-deopting function to interpreter_only).
             LAST_RUN_DEOPTED.with(|d| d.set(true));
-            if reinterpret_on_deopt {
+            if native_resume.is_some() {
+                for (i, a) in saved_args.iter().enumerate() {
+                    x_regs[i] = a.clone();
+                }
+                LeafJitOutcome::NotCompiled
+            } else if reinterpret_on_deopt {
                 // CROSS-MODULE CALLER (P1/P2): the context-free `call_function`
                 // re-run seeds NO `module_table`, so a `CallExt` in the re-run
                 // would raise `undef`. Instead, RESTORE the original args into
