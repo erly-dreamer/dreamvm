@@ -41,6 +41,49 @@ use helpers::{
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
 const SAME_PROCESS_CONTINUATION_BURST: u32 = 32;
 
+fn clear_slot_vm_ambient_registries() {
+    socket_delivery::clear_current_registry();
+    resource_registry::clear_current_registry();
+    inet_async_inbox::clear_current_inbox();
+    dreamvm_bif_erlang::clear_current_vm();
+}
+
+fn clear_slot_vm_ambient_context() {
+    clear_slot_vm_ambient_registries();
+    dreamvm_node_substrate::clear_current_native_callback_handle();
+}
+
+struct SlotVmAmbientGuard {
+    active: bool,
+}
+
+impl SlotVmAmbientGuard {
+    fn new() -> Self {
+        Self { active: false }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn mark_active(&mut self) {
+        self.active = true;
+    }
+
+    fn clear_now(&mut self) {
+        if self.active {
+            clear_slot_vm_ambient_context();
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for SlotVmAmbientGuard {
+    fn drop(&mut self) {
+        self.clear_now();
+    }
+}
+
 impl Scheduler {
     /// `system_profile(_, [scheduler])` busy edge: this scheduler thread is
     /// about to dispatch a process after being idle. Emit a
@@ -492,6 +535,8 @@ impl Scheduler {
     ) -> RunResult {
         let mut continuation_pid: Option<ErlPid> = None;
         let mut continuation_slots = 0u32;
+        let reuse_vm_ambient = allow_same_process_continuation;
+        let mut vm_ambient = SlotVmAmbientGuard::new();
 
         loop {
             let continuation_slot = continuation_pid.is_some();
@@ -1188,39 +1233,44 @@ impl Scheduler {
                     Arc::clone(&self.async_bif_vm_state),
                     dreamvm_term::Pid::new(erl_pid.clone()),
                 );
-                // Native-callback-into-BEAM (Blocker A): install this scheduler's
-                // handle so an on-slot BIF (`ssl:listen/2` capturing a `sni_fun`
-                // listener, `ssl:transport_accept/1` driving it) can grab a handle
-                // to apply an Erlang fun on the VM -- WITHOUT a layer edge from
-                // `dreamvm-bif-ssl` up to `dreamvm-sched`. Shares this scheduler's
-                // token counter + pending map (alloc-free clone); cleared after the
-                // slot so two schedulers sharing a thread never cross handles.
-                // Constructed inline from disjoint fields (`self.io` / `self.env`)
-                // rather than via `self.native_callback_handle()`: `task` holds a
-                // `&mut self.pool` borrow across this point, so a whole-`&self`
-                // method call would not borrow-check. Same wiring the method builds.
-                dreamvm_node_substrate::set_current_native_callback_handle(
-                    dreamvm_node_substrate::NativeCallbackHandle::new(
-                        self.io.host_op_tx.clone(),
-                        Arc::clone(&self.io.native_apply_pending),
-                        Arc::clone(&self.env.atom_table),
-                        Arc::clone(&self.io.native_apply_token),
-                    ),
-                );
-                // Task #39: install this VM's lifecycle + trace registries for
-                // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
-                // *this* Scheduler's state rather than a process-wide global.
-                // Paired with `clear_current_vm` after dispatch so cross-VM
-                // contamination is impossible when two Schedulers run on the
-                // same thread sequentially.
-                dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
-                socket_delivery::set_current_registry(Arc::clone(
-                    &self.env.socket_delivery_registry,
-                ));
-                resource_registry::set_current_registry(Arc::clone(
-                    &self.env.resource_owner_registry,
-                ));
-                inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
+                if !vm_ambient.is_active() {
+                    // Native-callback-into-BEAM (Blocker A): install this scheduler's
+                    // handle so an on-slot BIF (`ssl:listen/2` capturing a `sni_fun`
+                    // listener, `ssl:transport_accept/1` driving it) can grab a handle
+                    // to apply an Erlang fun on the VM without a layer edge from
+                    // `dreamvm-bif-ssl` up to `dreamvm-sched`. Shares this scheduler's
+                    // token counter + pending map (alloc-free clone). Continuation
+                    // bursts keep it installed until the helper returns because the
+                    // scheduler and VM do not change while the same pid is retained.
+                    // Constructed inline from disjoint fields (`self.io` / `self.env`)
+                    // rather than via `self.native_callback_handle()`: `task` holds a
+                    // `&mut self.pool` borrow across this point, so a whole-`&self`
+                    // method call would not borrow-check. Same wiring the method builds.
+                    dreamvm_node_substrate::set_current_native_callback_handle(
+                        dreamvm_node_substrate::NativeCallbackHandle::new(
+                            self.io.host_op_tx.clone(),
+                            Arc::clone(&self.io.native_apply_pending),
+                            Arc::clone(&self.env.atom_table),
+                            Arc::clone(&self.io.native_apply_token),
+                        ),
+                    );
+                    // Task #39: install this VM's lifecycle + trace registries for
+                    // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
+                    // this Scheduler's state rather than a process-wide global. Plain
+                    // `run_one` clears at dispatch exit; continuation bursts reuse the
+                    // VM-scoped handles until the helper returns.
+                    dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+                    socket_delivery::set_current_registry(Arc::clone(
+                        &self.env.socket_delivery_registry,
+                    ));
+                    resource_registry::set_current_registry(Arc::clone(
+                        &self.env.resource_owner_registry,
+                    ));
+                    inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
+                    if reuse_vm_ambient {
+                        vm_ambient.mark_active();
+                    }
+                }
                 // Pre-seed `dispatch_module` with the task's Arc on the first slot
                 // so `Dispatcher::new` takes the `Some(saved)` path and reuses the
                 // shared Arc instead of creating a new one via `Arc::new(module.clone())`.
@@ -1247,12 +1297,13 @@ impl Scheduler {
                     Some(&mut proc_ctx),
                 )
                 .run();
-                socket_delivery::clear_current_registry();
-                resource_registry::clear_current_registry();
-                inet_async_inbox::clear_current_inbox();
-                dreamvm_bif_erlang::clear_current_vm();
+                if !reuse_vm_ambient {
+                    clear_slot_vm_ambient_registries();
+                }
                 async_bif::clear_current_slot();
-                dreamvm_node_substrate::clear_current_native_callback_handle();
+                if !reuse_vm_ambient {
+                    dreamvm_node_substrate::clear_current_native_callback_handle();
+                }
                 // Store elapsed as Duration for sub-ms precision comparison.
                 let slot_elapsed = slot_start.map(|start| start.elapsed());
                 let wakeups = proc_ctx.wakeups;

@@ -506,6 +506,19 @@ flushes in the visible top rows, and the remaining clock samples are scheduler
 accounting rather than timer polling. Details:
 `docs/perf/runs/scheduler-slot-no-work-gates-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after scheduler continuation ambient context:**
+the same-process continuation helper moved again. `run()` and `run_entry()` now
+reuse VM-scoped ambient state across a same-pid continuation burst while keeping
+pid-bearing async slot state per dispatch. Interleaved release A/B moved
+`fib:fib/1 37` median 265 ms -> 247 ms, `rec_mutual:mf/1 36` 189 ms -> 177 ms,
+and `jit_tailchain:run/1 100000000` 173 ms -> 164 ms. Hardware counters moved
+with wall time: fib cycles 1.2835B -> 1.1770B, mutual cycles 0.8435B ->
+0.7831B, and tailchain cycles 0.8053B -> 0.7553B. The fresh `fib` profile no
+longer shows inet inbox cleanup or native callback handle drop in the visible
+top rows; `async_bif::clear_current_slot` remains because pid attribution still
+clears per dispatch. Details:
+`docs/perf/runs/scheduler-continuation-ambient-context-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

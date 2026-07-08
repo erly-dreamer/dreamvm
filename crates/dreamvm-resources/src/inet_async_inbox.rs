@@ -156,10 +156,7 @@ impl InetAsyncInbox {
 
     /// Whether the inbox currently holds no completions.
     pub fn is_empty(&self) -> bool {
-        self.buf
-            .lock()
-            .expect("inet_async_inbox poisoned")
-            .is_empty()
+        self.queued.load(Ordering::Relaxed) == 0
     }
 
     /// Highest depth ever observed on this inbox (monotonic gauge).

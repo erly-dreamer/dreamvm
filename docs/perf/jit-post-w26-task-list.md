@@ -695,3 +695,30 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     median, and instructions fell from about 3.23B to 0.84B.
   - Run note:
     `docs/perf/runs/scheduler-pending-work-index-2026-07-08.md`.
+
+- [x] Scheduler continuation ambient context: reuse VM-scoped slot state across
+  same-process bursts.
+  - Previous state: same-process continuation avoided most empty slot prologues,
+    but the helper still reinstalled and cleared VM-scoped thread-local state on
+    every logical slot. The fresh `fib` profile showed scheduler
+    `run_one_with_same_process_continuation` at 18.24%, with inet inbox cleanup
+    and native callback handle drop still visible.
+  - Landed follow-up: the continuation helper now keeps the native callback
+    handle, VM registries, socket delivery registry, resource owner registry,
+    and inet async inbox installed until the helper returns. The pid-bearing
+    async slot context still sets and clears per dispatch, and public
+    `run_one()` still clears VM-scoped state per slot.
+  - Gate cleanup: `InetAsyncInbox::is_empty()` now reads the queued-count
+    atomic, so the same-process continuation predicate remains lock-free while
+    satisfying clippy's preference for `is_empty()`.
+  - Result: interleaved release A/B moved `fib:fib/1 37` median 265 ms ->
+    247 ms, `rec_mutual:mf/1 36` 189 ms -> 177 ms, and
+    `jit_tailchain:run/1 100000000` 173 ms -> 164 ms. Hardware counters moved
+    with wall time: fib cycles 1.2835B -> 1.1770B, mutual cycles 0.8435B ->
+    0.7831B, and tailchain cycles 0.8053B -> 0.7553B.
+  - Fresh profile: inet inbox cleanup and native callback handle drop are no
+    longer visible in the `fib` top rows. The remaining scheduler seam is
+    pending-introspection serving, process-table lookups, generated-code
+    handoff, and per-dispatch pid slot cleanup.
+  - Run note:
+    `docs/perf/runs/scheduler-continuation-ambient-context-2026-07-08.md`.
