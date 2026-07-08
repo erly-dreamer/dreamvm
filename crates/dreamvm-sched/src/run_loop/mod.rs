@@ -18,7 +18,7 @@ use dreamvm_interp::{
     SchedulerInfo, SchedulingPolicy,
 };
 use dreamvm_ir::DreamModule;
-use dreamvm_process::{ExitReason, PendingApplyFun, ProcessStatus, SpawnOpts};
+use dreamvm_process::{ExitReason, PendingApplyFun, Process, ProcessStatus, SpawnOpts};
 use dreamvm_resources::{
     async_bif, inet_async_inbox, os_signal_inbox, resource_registry, socket_delivery,
 };
@@ -529,13 +529,7 @@ impl Scheduler {
         true
     }
 
-    fn can_reuse_same_process_entry_cache(&self, pid: &ErlPid) -> bool {
-        let Some(task) = self.pool.get_task(pid) else {
-            return false;
-        };
-        let Some(proc) = self.table.get(pid) else {
-            return false;
-        };
+    fn entry_cache_matches_process(task: &Task<LatencyPolicy>, proc: &Process) -> bool {
         proc.flags.trace_flags == task.interp.trace_flags
             && proc.flags.save_calls_depth == task.interp.save_calls_depth
             && proc.pending_introspect_is_empty()
@@ -1392,6 +1386,13 @@ impl Scheduler {
                     slot_elapsed,
                 )
             };
+            let post_slot_fcalls = task.interp.fcalls;
+            let post_slot_trace_flags = task.interp.trace_flags;
+            let post_slot_ip = task.interp.ip;
+            let post_sched_trace_module =
+                (post_slot_trace_flags & SCHED_TRACE_FLAGS != 0).then(|| Arc::clone(&task.module));
+            let post_long_schedule_module = long_schedule_timing_on
+                .then(|| Arc::clone(task.interp.dispatch_module.as_ref().unwrap_or(&task.module)));
             // C4 copying-collector S3a -- context-OUT: clear `current_arena` now the
             // dispatch block has released its `&mut self.table` borrow. The
             // process's `Region` pointer must not outlive the slot; the no-arena
@@ -1464,15 +1465,12 @@ impl Scheduler {
             // `reds = context_reds`), exactly as DREAM resets `fcalls = SLOT_BUDGET`
             // at slot entry. The reset is OTP-correct and stays; the clamp was the
             // sole divergence.
-            if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                // `i64` so a negative `fcalls` (overshoot) widens the spend past
-                // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
-                // because `fcalls` only reaches < 0 after consuming the full budget.
-                let spent =
-                    (LatencyPolicy::SLOT_BUDGET as i64 - task.interp.fcalls as i64).max(0) as u64;
-                if let Some(proc) = self.table.get_mut(&erl_pid) {
-                    proc.reductions = proc.reductions.saturating_add(spent);
-                }
+            // `i64` so a negative `fcalls` (overshoot) widens the spend past
+            // `SLOT_BUDGET` rather than wrapping; the result is always >= 0
+            // because `fcalls` only reaches < 0 after consuming the full budget.
+            let spent = (LatencyPolicy::SLOT_BUDGET as i64 - post_slot_fcalls as i64).max(0) as u64;
+            if let Some(proc) = self.table.get_mut(&erl_pid) {
+                proc.reductions = proc.reductions.saturating_add(spent);
             }
 
             // --- R3 RECONCILE: scheduler `running` trace hook (out) (O2) ---
@@ -1485,23 +1483,18 @@ impl Scheduler {
             // OTP: `trace_sched(p, ..., am_out, ...)` at context-out
             // (`erl_trace.c:703`). Keep this at the true schedule-out edge if R3
             // restructures the loop.
-            if let Some(task) = self.pool.get_task_mut(&erl_pid)
-                && task.interp.trace_flags & SCHED_TRACE_FLAGS != 0
+            if let Some(module) = post_sched_trace_module.as_ref()
+                && let Some((tracer, exiting, mfa)) =
+                    sched_trace_hook(&self.table, &erl_pid, module, post_slot_ip)
             {
-                let module = Arc::clone(&task.module);
-                let ip = task.interp.ip;
-                if let Some((tracer, exiting, mfa)) =
-                    sched_trace_hook(&self.table, &erl_pid, &module, ip)
-                {
-                    let what = if exiting { "out_exiting" } else { "out" };
-                    dreamvm_bif_erlang::trace::emit_sched_event(
-                        &mut self.table,
-                        &erl_pid,
-                        &tracer,
-                        what,
-                        mfa,
-                    );
-                }
+                let what = if exiting { "out_exiting" } else { "out" };
+                dreamvm_bif_erlang::trace::emit_sched_event(
+                    &mut self.table,
+                    &erl_pid,
+                    &tracer,
+                    what,
+                    mfa,
+                );
             }
 
             // system_profile(runnable_procs / scheduler) schedule-OUT hook.
@@ -1640,16 +1633,12 @@ impl Scheduler {
                     if snap.long_schedule_ms == 0 && !slot_elapsed.is_zero()
                         || snap.long_schedule_ms > 0 && slot_elapsed > threshold
                     {
-                        let in_mfa_term = if let Some(task) = self.pool.get_task_mut(&erl_pid) {
-                            let module = task
-                                .interp
-                                .dispatch_module
-                                .as_deref()
-                                .unwrap_or(&*task.module);
-                            mfa_term_at_ip(module, task.interp.ip, &self.env.atom_table)
-                        } else {
-                            atom_undefined_from_table(&self.env.atom_table)
-                        };
+                        let in_mfa_term = post_long_schedule_module
+                            .as_deref()
+                            .map(|module| {
+                                mfa_term_at_ip(module, post_slot_ip, &self.env.atom_table)
+                            })
+                            .unwrap_or_else(|| atom_undefined_from_table(&self.env.atom_table));
                         let elapsed_ms = slot_elapsed.as_millis() as u64;
                         let pid_term = Term::pid(dreamvm_term::Pid::new(erl_pid.clone()));
                         // OTP emits {in, InMfa} for the entry mfa and {out,
@@ -3037,20 +3026,23 @@ impl Scheduler {
                     //
                     // OTP: `erts_schedule` re-adds the process to its run queue when
                     // `fcalls` goes non-positive (`erl_process.c`).
+                    let mut entry_cache_current = false;
                     if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                         task.interp.ip = resume_ip;
+                        if let Some(proc) = self.table.get(&erl_pid) {
+                            task.priority = Priority::from_process_priority(proc.flags.priority);
+                            entry_cache_current = Self::entry_cache_matches_process(task, proc);
+                        }
                     }
                     same_process_continue = allow_same_process_continuation
                         && self.can_continue_same_process_after_yield(continuation_slots);
                     if same_process_continue {
-                        same_process_continue = self.can_reuse_same_process_entry_cache(&erl_pid);
+                        same_process_continue = entry_cache_current;
                     }
                     if !same_process_continue {
                         if let Some(proc) = self.table.get_mut(&erl_pid) {
                             proc.status = ProcessStatus::Runnable;
                         }
-                        // Pick up any priority change made during the slot.
-                        self.sync_task_priority(&erl_pid);
                         self.pool.reenqueue(erl_pid.clone());
                     }
                     RunResult::Yielded(erl_pid)

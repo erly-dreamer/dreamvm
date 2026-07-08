@@ -306,6 +306,17 @@ next pass should reprofile before choosing generated-body control flow or the
 larger scheduler slot join. Details:
 `docs/perf/runs/scheduler-continuation-cache-gates-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after scheduler post-dispatch slot join:**
+the scheduler now carries post-dispatch task facts through the slot epilogue
+and combines yield resume-IP update, priority sync, and continuation cache
+proof into one pool touch. Focused counters moved again on the compute
+recursion rows: `fib:fib/1 37` cycles fell 0.9842B -> 0.9766B and
+instructions fell 4.6845B -> 4.6684B, `rec_mutual:mf/1 36` cycles fell
+0.6774B -> 0.6753B and instructions fell 3.2071B -> 3.1989B, and
+`jit_tailchain:run/1 100000000` cycles fell 0.5859B -> 0.5783B and
+instructions fell 2.6052B -> 2.5983B. Details:
+`docs/perf/runs/scheduler-post-dispatch-slot-join-2026-07-08.md`.
+
 **Status re-measure 2026-07-08 after JIT lower-bound subtract overflow cleanup
 (`REPS=11 WARMUP=1`, correctness all-PASS):** `fib` moved from 2.04x in the
 previous 11-rep status snapshot to 1.55x, with DREAM compute time moving from

@@ -53,6 +53,15 @@ continuation burst. This removes more same-pid slot-boundary work but leaves
 the broader post-dispatch lifecycle and GC-borrow join open. See
 `docs/perf/runs/scheduler-continuation-cache-gates-2026-07-08.md`.
 
+Additional partial landed 2026-07-08: the post-dispatch epilogue now snapshots
+`fcalls`, trace flags, IP, and rare diagnostic MFA module from the already
+dequeued task instead of re-probing the pool for those facts. The reduction-yield
+arm also combines resume-IP update, scheduler-side priority sync, and
+same-process entry-cache proof into one pool touch. This removes another
+slice of same-pid slot-boundary work while leaving the full post-dispatch
+lifecycle and GC-borrow join open. See
+`docs/perf/runs/scheduler-post-dispatch-slot-join-2026-07-08.md`.
+
 ## Current shape
 
 The split is clean and correctness-friendly:

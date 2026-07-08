@@ -820,3 +820,25 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     48.12% / 20.89%, and `tailchain` 46.89% / 20.15%.
   - Run note:
     `docs/perf/runs/scheduler-continuation-cache-gates-2026-07-08.md`.
+
+- [x] Scheduler post-dispatch slot join.
+  - Previous state: after continuation cache gates, fresh profiles still had
+    generated bodies first and scheduler continuation second: `fib` 49.96% /
+    22.52%, `rec_mutual` 50.55% / 20.79%, and `tailchain` 45.51% / 20.08%.
+    The dumped CLIF did not expose a shared generated-body target for `fib` and
+    `rec_mutual`; the concrete tailchain return-materialization smell is lower
+    priority because tailchain is already inside the bar.
+  - Landed follow-up: the scheduler snapshots post-dispatch task facts from
+    the already-dequeued task, charges reductions and builds rare diagnostic
+    MFA terms from those snapshots, and combines reduction-yield resume-IP
+    update, priority sync, and continuation cache proof into one pool touch.
+  - Result: focused counters moved across all three compute recursion rows.
+    `fib:fib/1 37` instructions fell 4.6845B -> 4.6684B,
+    `rec_mutual:mf/1 36` fell 3.2071B -> 3.1989B, and
+    `jit_tailchain:run/1 100000000` fell 2.6052B -> 2.5983B. Cycles fell
+    0.9842B -> 0.9766B, 0.6774B -> 0.6753B, and 0.5859B -> 0.5783B
+    respectively.
+  - Profile check: generated bodies remain first, and scheduler continuation
+    remains a shared second row.
+  - Run note:
+    `docs/perf/runs/scheduler-post-dispatch-slot-join-2026-07-08.md`.
