@@ -1225,7 +1225,7 @@ struct ContinuationSite {
 #[derive(Clone, Copy)]
 enum UnwindMaterialization {
     Boxed,
-    RawTailArgs { arity: usize },
+    RawTailArgs { arity: usize, carries_fcalls: bool },
     TypedCurrent,
 }
 
@@ -1314,12 +1314,12 @@ fn charge_reductions(
         .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
 }
 
-struct TypedHotBudget {
+struct HotBudget {
     fcalls: Option<Value>,
     pending: i32,
 }
 
-impl TypedHotBudget {
+impl HotBudget {
     fn new(fcalls: Option<Value>) -> Self {
         Self { fcalls, pending: 0 }
     }
@@ -1332,8 +1332,7 @@ impl TypedHotBudget {
 
     fn value(&mut self, builder: &mut FunctionBuilder<'_>) -> Value {
         self.flush(builder);
-        self.fcalls
-            .expect("typed hot-state edge must carry raw fcalls")
+        self.fcalls.expect("hot-state edge must carry raw fcalls")
     }
 
     fn set(&mut self, fcalls: Option<Value>) {
@@ -1345,9 +1344,7 @@ impl TypedHotBudget {
         if self.pending == 0 {
             return;
         }
-        let fc = self
-            .fcalls
-            .expect("typed hot-state block must carry raw fcalls");
+        let fc = self.fcalls.expect("hot-state block must carry raw fcalls");
         self.fcalls = Some(builder.ins().iadd_imm(fc, i64::from(-self.pending)));
         self.pending = 0;
     }
@@ -1359,7 +1356,7 @@ fn typed_hot_cont_len_value(
     cont_len.expect("typed hot-state edge must carry raw continuation length")
 }
 
-fn emit_store_typed_fcalls(
+fn emit_store_fcalls(
     builder: &mut FunctionBuilder<'_>,
     frame_ptr: cranelift_codegen::ir::Value,
     fcalls: cranelift_codegen::ir::Value,
@@ -1398,7 +1395,7 @@ fn emit_native_recursion_yield_return(
     fcalls: cranelift_codegen::ir::Value,
     cont_len: cranelift_codegen::ir::Value,
 ) {
-    emit_store_typed_fcalls(builder, frame_ptr, fcalls);
+    emit_store_fcalls(builder, frame_ptr, fcalls);
     emit_store_typed_cont_len(builder, frame_ptr, cont_len);
     let label = builder.ins().iconst(I64, target_label);
     builder.ins().store(
@@ -1570,7 +1567,7 @@ fn emit_typed_cont_pop_dispatch(
         return_value,
         0,
     );
-    emit_store_typed_fcalls(builder, frame_ptr, fcalls);
+    emit_store_fcalls(builder, frame_ptr, fcalls);
     emit_store_typed_cont_len(builder, frame_ptr, cont_len);
     let ok = builder.ins().iconst(I64, JITFRAME_OK as i64);
     builder.ins().return_(&[ok]);
@@ -3632,6 +3629,12 @@ fn emit_instrs(
             r.members.values().next().map(|(_, arity)| *arity as usize)
         }
     });
+    let raw_tail_budget_state = !typed_hot_state && fused_tail_label_arity.is_some();
+    let raw_tail_initial_fcalls = raw_tail_budget_state.then(|| {
+        builder
+            .ins()
+            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+    });
     let raw_lattice_label_arity = loop_lattice_on
         .then_some(self_loop.arity as usize)
         .or(fused_tail_label_arity);
@@ -3670,8 +3673,12 @@ fn emit_instrs(
         let Some(&block) = state.label_blocks.get(&(inst_id, label)) else {
             continue;
         };
-        for _ in 0..self_loop.arity {
+        let arity = raw_lattice_label_arity.expect("raw lattice labels require an arity");
+        for _ in 0..arity {
             builder.append_block_param(block, I64);
+        }
+        if raw_tail_budget_state {
+            builder.append_block_param(block, I32);
         }
     }
     let mut continuation_sites: HashMap<usize, ContinuationSite> = HashMap::new();
@@ -3741,6 +3748,9 @@ fn emit_instrs(
             for _ in 0..arity {
                 builder.append_block_param(block, I64);
             }
+            if raw_tail_budget_state {
+                builder.append_block_param(block, I32);
+            }
         }
     }
     if let Some(rec) = rec.as_ref()
@@ -3774,10 +3784,24 @@ fn emit_instrs(
             &rec.fused_entry_labels,
             &state.label_blocks,
             inst_id,
-            typed_hot_state.then_some(1),
-            typed_initial_fcalls,
+            if typed_hot_state {
+                Some(1)
+            } else {
+                fused_tail_label_arity
+            },
+            if typed_hot_state {
+                typed_initial_fcalls
+            } else {
+                raw_tail_initial_fcalls
+            },
             typed_initial_cont_len,
-            typed_bail_block,
+            if typed_hot_state {
+                typed_bail_block
+            } else if raw_tail_budget_state {
+                Some(deopt_block)
+            } else {
+                None
+            },
         );
         true
     } else {
@@ -3808,7 +3832,8 @@ fn emit_instrs(
         || rec
             .as_ref()
             .is_some_and(|r| !r.fused_call_labels.is_empty());
-    let mut typed_budget = TypedHotBudget::new(typed_initial_fcalls);
+    let mut typed_budget = HotBudget::new(typed_initial_fcalls);
+    let mut raw_tail_budget = HotBudget::new(raw_tail_initial_fcalls);
     let mut typed_cont_len = typed_initial_cont_len;
     let mut skip_until = 0usize;
 
@@ -3861,6 +3886,8 @@ fn emit_instrs(
                     .sum::<u32>() as i32;
                 if typed_hot_state {
                     typed_budget.charge(cost);
+                } else if raw_tail_budget_state {
+                    raw_tail_budget.charge(cost);
                 } else {
                     charge_reductions(builder, frame_ptr, cost);
                 }
@@ -3901,6 +3928,8 @@ fn emit_instrs(
                     .sum::<u32>() as i32;
                 if typed_hot_state {
                     typed_budget.charge(cost);
+                } else if raw_tail_budget_state {
+                    raw_tail_budget.charge(cost);
                 } else {
                     charge_reductions(builder, frame_ptr, cost);
                 }
@@ -3993,6 +4022,8 @@ fn emit_instrs(
             let cost = StandardCost::cost(instr) as i32;
             if typed_hot_state {
                 typed_budget.charge(cost);
+            } else if raw_tail_budget_state {
+                raw_tail_budget.charge(cost);
             } else {
                 charge_reductions(builder, frame_ptr, cost);
             }
@@ -4075,13 +4106,16 @@ fn emit_instrs(
                                 entry_vals.into_iter().map(BlockArg::from).collect();
                             builder.ins().jump(new_block, &entry_args);
                         } else {
-                            let args = raw_lattice_x_branch_args(
+                            let mut args = raw_lattice_x_branch_args(
                                 builder,
                                 frame_ptr,
                                 deopt_block,
                                 arity,
                                 &lattice,
                             );
+                            if raw_tail_budget_state {
+                                args.push(BlockArg::from(raw_tail_budget.value(builder)));
+                            }
                             builder.ins().jump(new_block, &args);
                         }
                     } else {
@@ -4110,6 +4144,8 @@ fn emit_instrs(
                     let cost = StandardCost::cost(instr) as i32;
                     if typed_hot_state {
                         typed_budget.charge(cost);
+                    } else if raw_tail_budget_state {
+                        raw_tail_budget.charge(cost);
                     } else {
                         charge_reductions(builder, frame_ptr, cost);
                     }
@@ -4136,6 +4172,9 @@ fn emit_instrs(
                     let params = builder.block_params(new_block);
                     for (i, &param) in params.iter().take(arity).enumerate() {
                         lattice.vals.insert(i, param);
+                    }
+                    if raw_tail_budget_state {
+                        raw_tail_budget.set(Some(params[arity]));
                     }
                 }
             }
@@ -4184,6 +4223,10 @@ fn emit_instrs(
                         match cont {
                             // Head region: a real return from the whole native body.
                             None => {
+                                if raw_tail_budget_state {
+                                    let fcalls = raw_tail_budget.value(builder);
+                                    emit_store_fcalls(builder, frame_ptr, fcalls);
+                                }
                                 let v = builder.ins().iconst(I64, JITFRAME_OK as i64);
                                 builder.ins().return_(&[v]);
                             }
@@ -4682,6 +4725,11 @@ fn emit_instrs(
                             &raw_lattice_labels,
                             arity,
                             &lattice,
+                            if raw_tail_budget_state {
+                                Some(&mut raw_tail_budget)
+                            } else {
+                                None
+                            },
                         )
                     } else {
                         Vec::new()
@@ -4762,6 +4810,11 @@ fn emit_instrs(
                             &raw_lattice_labels,
                             arity,
                             &lattice,
+                            if raw_tail_budget_state {
+                                Some(&mut raw_tail_budget)
+                            } else {
+                                None
+                            },
                         )
                     } else {
                         Vec::new()
@@ -4841,6 +4894,11 @@ fn emit_instrs(
                             &raw_lattice_labels,
                             arity,
                             &lattice,
+                            if raw_tail_budget_state {
+                                Some(&mut raw_tail_budget)
+                            } else {
+                                None
+                            },
                         )
                     } else {
                         Vec::new()
@@ -6251,9 +6309,13 @@ fn emit_instrs(
                             &mut lattice,
                         );
                     }
-                    let fc = builder
-                        .ins()
-                        .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                    let fc = if fused_tail && raw_tail_budget_state {
+                        raw_tail_budget.value(builder)
+                    } else {
+                        builder
+                            .ins()
+                            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+                    };
                     let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
                     // Budget-spent unwind: spill length 0 (y_open == 0 at a tail
                     // call); resume at the callonly ip so the interp re-executes
@@ -6268,8 +6330,12 @@ fn emit_instrs(
                             for _ in 0..member_arity {
                                 builder.append_block_param(spent_blk, I64);
                             }
+                            if raw_tail_budget_state {
+                                builder.append_block_param(spent_blk, I32);
+                            }
                             UnwindMaterialization::RawTailArgs {
                                 arity: member_arity as usize,
+                                carries_fcalls: raw_tail_budget_state,
                             }
                         } else {
                             UnwindMaterialization::Boxed
@@ -6277,11 +6343,15 @@ fn emit_instrs(
                     });
                     let do_call = builder.create_block();
                     let spent_args = if fused_tail {
-                        fused_jump_values
+                        let mut args = fused_jump_values
                             .iter()
                             .copied()
                             .map(BlockArg::from)
-                            .collect::<Vec<_>>()
+                            .collect::<Vec<_>>();
+                        if raw_tail_budget_state {
+                            args.push(BlockArg::from(fc));
+                        }
+                        args
                     } else {
                         Vec::new()
                     };
@@ -6295,8 +6365,11 @@ fn emit_instrs(
                             .label_blocks
                             .get(&(inst_id, label.0))
                             .expect("fused tail target label must be in this body");
-                        let target_args: Vec<BlockArg> =
+                        let mut target_args: Vec<BlockArg> =
                             fused_jump_values.into_iter().map(BlockArg::from).collect();
+                        if raw_tail_budget_state {
+                            target_args.push(BlockArg::from(fc));
+                        }
                         builder.ins().jump(target, &target_args);
                         block_terminated = true;
                         continue;
@@ -6696,8 +6769,15 @@ fn emit_instrs(
         builder.switch_to_block(pending.block);
         match pending.materialization {
             UnwindMaterialization::Boxed => {}
-            UnwindMaterialization::RawTailArgs { arity } => {
+            UnwindMaterialization::RawTailArgs {
+                arity,
+                carries_fcalls,
+            } => {
                 let params = builder.block_params(pending.block).to_vec();
+                if carries_fcalls {
+                    let fcalls = params[arity];
+                    emit_store_fcalls(builder, frame_ptr, fcalls);
+                }
                 if arity <= 2 && fused_unwind_block.is_none() {
                     let raw0 = params.first().copied().unwrap_or(zero);
                     let raw1 = params.get(1).copied().unwrap_or(zero);
@@ -6729,7 +6809,7 @@ fn emit_instrs(
                 let y0 = (pending.y_len > 0).then_some(params[1]);
                 let fcalls = params[1 + usize::from(pending.y_len > 0)];
                 let cont_len = params[2 + usize::from(pending.y_len > 0)];
-                emit_store_typed_fcalls(builder, frame_ptr, fcalls);
+                emit_store_fcalls(builder, frame_ptr, fcalls);
                 emit_store_typed_cont_len(builder, frame_ptr, cont_len);
                 if let Some(drain) = fused_drain_block {
                     let y0 = y0.unwrap_or(zero);
@@ -8986,7 +9066,7 @@ fn typed_hot_label_branch_args(
     label: Label,
     typed_label_y_lens: &HashMap<u32, usize>,
     lattice: &UnboxedLattice,
-    typed_budget: &mut TypedHotBudget,
+    typed_budget: &mut HotBudget,
     cont_len: Option<Value>,
 ) -> Vec<BlockArg> {
     let Some(&y_len) = typed_label_y_lens.get(&label.0) else {
@@ -9054,11 +9134,16 @@ fn raw_lattice_label_branch_args(
     raw_lattice_labels: &HashSet<u32>,
     arity: usize,
     lattice: &UnboxedLattice,
+    raw_tail_budget: Option<&mut HotBudget>,
 ) -> Vec<BlockArg> {
     if !raw_lattice_labels.contains(&label.0) {
         return Vec::new();
     }
-    raw_lattice_x_branch_args(builder, frame_ptr, deopt_block, arity, lattice)
+    let mut args = raw_lattice_x_branch_args(builder, frame_ptr, deopt_block, arity, lattice);
+    if let Some(budget) = raw_tail_budget {
+        args.push(BlockArg::from(budget.value(builder)));
+    }
+    args
 }
 
 fn raw_lattice_x_branch_args(
@@ -9099,7 +9184,7 @@ fn emit_small_int_select_val(
     src: &FixnumOperand,
     lattice: &UnboxedLattice,
     typed_label_y_lens: Option<&HashMap<u32, usize>>,
-    typed_budget: &mut TypedHotBudget,
+    typed_budget: &mut HotBudget,
     typed_cont_len: Option<Value>,
 ) {
     let (value, guard) = fixnum_operand_value(builder, frame_ptr, deopt_block, src, lattice);

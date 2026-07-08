@@ -666,6 +666,29 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-typed-fused-budget-aggregation-2026-07-08.md`.
 
+- [x] Raw tail-cycle budget SSA.
+  - Previous state: typed fused recursion budget aggregation moved `fib` and
+    `mutual`, but `tailchain` still carried hot per-instruction
+    `frame.fcalls` traffic. The fused ping/pong CLIF each had 22 budget loads,
+    20 budget stores, and 20 `iadd_imm` operations.
+  - Landed follow-up: fused raw tail-cycle member labels and raw branch labels
+    now carry the hot reduction budget as an `i32` block parameter. The emitter
+    accumulates charges during codegen and flushes the budget only at member
+    jumps, budget-spent unwind, and final return.
+  - Result: focused hardware counters moved materially.
+    `jit_tailchain:run/1 100000000` elapsed 271.66 ms -> 176.45 ms, cycles
+    1.2831B -> 0.8336B, and instructions 5.0742B -> 3.8560B. `fib` stayed
+    neutral and `rec_mutual` stayed cycle-neutral, which is the expected
+    guardrail shape.
+  - Generated shape: `jit_tailchain` ping CLIF dropped 14276 -> 12487 bytes,
+    with `fcalls` loads 22 -> 1 and stores 20 -> 4. Pong dropped 14703 ->
+    12927 bytes with the same budget load/store reduction.
+  - Status run: the integrated `REPS=11 WARMUP=1` status run stayed
+    correctness-clean. `tailchain` moved 2.35x -> 1.64x and is now just outside
+    the 1.5x bar.
+  - Run note:
+    `docs/perf/runs/jit-raw-tail-budget-ssa-2026-07-08.md`.
+
 - [x] Scheduler pending-work scans: replace process-table discovery with a
   mutation-site index.
   - Result: `ring:run/2 1000 50000` moved from 0.238s median to 0.100s
