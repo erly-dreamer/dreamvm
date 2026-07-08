@@ -488,6 +488,16 @@ impl SocketDeliveryRegistry {
             .len()
     }
 
+    /// Return whether any socket is currently registered.
+    ///
+    /// This is the default-empty fast gate for scheduler paths that only need to
+    /// know if a socket drain could do work. The exact count still comes from
+    /// [`Self::registration_count`] for diagnostics.
+    #[inline]
+    pub fn has_registrations(&self) -> bool {
+        self.registered_count.load(Ordering::Relaxed) != 0
+    }
+
     /// Remove a socket from the registry (on close / owner exit).
     pub fn deregister(&self, id: u64) {
         let mut reg = self.inner.lock().expect("socket registry poisoned");

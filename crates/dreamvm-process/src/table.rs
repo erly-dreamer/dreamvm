@@ -1187,6 +1187,10 @@ impl PendingPidIndex {
         }
     }
 
+    fn is_empty(&self) -> bool {
+        self.order.is_empty()
+    }
+
     fn drain(&mut self) -> Vec<ErlPid> {
         self.seen.clear();
         std::mem::take(&mut self.order)
@@ -4261,6 +4265,15 @@ impl ProcessTable {
     /// Published candidates whose processes may carry an in-flight async trap.
     pub fn pids_with_pending_traps(&mut self) -> Vec<ErlPid> {
         self.pending_work.traps.drain()
+    }
+
+    /// Whether any trap candidate is currently published.
+    ///
+    /// Callers that only need a no-work fast gate can use this without
+    /// draining the publication index. The eventual trap drain still validates
+    /// each candidate because stale publications are possible.
+    pub fn has_pending_trap_candidates(&self) -> bool {
+        !self.pending_work.traps.is_empty()
     }
 
     /// Returns `true` if the table is empty.

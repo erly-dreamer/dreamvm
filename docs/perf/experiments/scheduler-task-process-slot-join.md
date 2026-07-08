@@ -2,13 +2,13 @@
 
 ## Triage note (2026-07-02 pull)
 
-Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier -- full
+Pulled 2026-07-02 from `origin/zeek/perf-ideas` (reviewed, PULL tier; full
 record: `docs/perf/runs/zeek-triage-2026-07-02.md`). Targets the NUMBER of
 same-pid lookups in the `run_one` slot boundary (~5 across `Pool.tasks` +
-`ProcessTable`) -- the ~11% prologue residual that the shipped local-pid keying
+`ProcessTable`), the ~11% prologue residual that the shipped local-pid keying
 made cheap-per-lookup but did not reduce in count. SEQUENCING: the cheap leg
 ("~5x table.get -> one get_mut") is already in the in-flight papercut bundle;
-this doc is the principled follow-on -- scope it as "after the papercut lands,
+this doc is the principled follow-on. Scope it as "after the papercut lands,
 does a RunningSlot snapshot remove the residual?" Fold in the per-slot
 thread-local current-context installs + the `RwLock<Option<Pid>>` current-pid
 write (zeek's slot-current-context.md) as the same-boundary companion. The
@@ -27,6 +27,13 @@ transition, signal-cap check, and trace/save-calls cache sync. The larger
 `RunningSlot` shape, especially post-dispatch lifecycle and GC-borrow
 consolidation, remains open. See
 `docs/perf/runs/scheduler-slot-context-cache-2026-07-08.md`.
+
+Additional partial landed 2026-07-08: the drive-until-done loops can continue a
+single yielded process directly when no other runnable work or boundary event is
+pending. Public `run_one()` remains a one-slot inspection API. This cuts the
+empty slot-prologue cost for single-runnable recursive JIT rows while leaving
+the broader `RunningSlot` join open. See
+`docs/perf/runs/scheduler-same-process-continuation-2026-07-08.md`.
 
 ## Current shape
 
