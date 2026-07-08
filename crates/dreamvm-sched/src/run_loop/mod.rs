@@ -996,6 +996,12 @@ impl Scheduler {
             }
         }
 
+        let sched_wall_time_on =
+            dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries);
+        let long_schedule_timing_on =
+            dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(&self.env.vm_registries);
+        let slot_timing_on = msacc_on || sched_wall_time_on || long_schedule_timing_on;
+
         // Drive the process for one slot via the dispatcher.
         // Wire the ProcessBifCtx so that spawn/send/self BIFs can reach the
         // process table. The block scope ensures `proc_ctx` (and thus the
@@ -1109,10 +1115,9 @@ impl Scheduler {
             // before the dispatch, cleared after, so a BIF reads exactly the pid
             // of the process executing it.
             //
-            // system_monitor({long_schedule, N}) timing: wall-clock the dispatch
-            // slot.  OTP: `check_monitor_long_schedule` in `beam_common.c:347`
-            // checks `erts_system_monitor_long_schedule` after each context-out.
-            let slot_start = std::time::Instant::now();
+            // Wall-clock the dispatch slot only when an enabled observability
+            // feature consumes the span.
+            let slot_start = slot_timing_on.then(std::time::Instant::now);
             async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
             async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
             // Native-callback-into-BEAM (Blocker A): install this scheduler's
@@ -1178,7 +1183,7 @@ impl Scheduler {
             async_bif::clear_current_pid();
             dreamvm_node_substrate::clear_current_native_callback_handle();
             // Store elapsed as Duration for sub-ms precision comparison.
-            let slot_elapsed = slot_start.elapsed();
+            let slot_elapsed = slot_start.map(|start| start.elapsed());
             let wakeups = proc_ctx.wakeups;
             let signal_wakeups = proc_ctx.signal_wakeups;
             // Drain any modules that the `code:ensure_loaded` / `code:load_file`
@@ -1243,7 +1248,7 @@ impl Scheduler {
         // msacc: the dispatch span (`slot_elapsed`, the `Dispatcher::run` call
         // bracketed by `slot_start`/`slot_start.elapsed()` above) is time
         // running BEAM code -- the `emulator` state.
-        if msacc_on {
+        if msacc_on && let Some(slot_elapsed) = slot_elapsed {
             self.msacc_acc.record(
                 dreamvm_bif_erlang::msacc::MsaccState::Emulator,
                 slot_elapsed.as_nanos() as u64,
@@ -1385,7 +1390,7 @@ impl Scheduler {
         // process context-switch.
         //
         // OTP source: `erts/emulator/beam/erl_process.c` (`sched_wall_time`).
-        if dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries) {
+        if sched_wall_time_on && let Some(slot_elapsed) = slot_elapsed {
             use std::sync::atomic::Ordering;
             let elapsed_us = slot_elapsed.as_micros() as u64;
             dreamvm_bif_erlang::scheduler_wall_time::record_active(
@@ -1432,7 +1437,7 @@ impl Scheduler {
         // `erts_system_monitor_long_schedule` after each process context-out.
         // The `in_fp` / `out_fp` MFA pointers are used for `{in,...}/{out,...}`;
         // DREAM approximates with the module/function at the current IP.
-        {
+        if long_schedule_timing_on && let Some(slot_elapsed) = slot_elapsed {
             // Check long_schedule threshold.
             // Uses sub-ms precision: `slot_elapsed` is a `Duration`; threshold
             // is stored in ms. OTP fires when `diff > threshold`; with
@@ -1506,7 +1511,7 @@ impl Scheduler {
         //
         // OTP: `erts_chk_sys_mon_long_msgq_on` / `_off`
         // (`erl_proc_sig_queue.h:1979-1993`).
-        {
+        if dreamvm_bif_erlang::trace::system_monitor_long_msgq_on(&self.env.vm_registries) {
             let snap =
                 dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(&self.env.vm_registries);
             if let Some(mon_pid) = snap.pid.as_ref()
@@ -1547,7 +1552,9 @@ impl Scheduler {
         // `erts_system_monitor_busy_port_cnt` guard.
         {
             let suspends = self.io.port_table.take_busy_suspends();
-            if !suspends.is_empty() {
+            if !suspends.is_empty()
+                && dreamvm_bif_erlang::trace::system_monitor_busy_port_on(&self.env.vm_registries)
+            {
                 let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
                     &self.env.vm_registries,
                 );
@@ -2549,7 +2556,9 @@ impl Scheduler {
             //
             // OTP: `erl_gc.c:873-888` -- checked unconditionally after every
             // GC sweep: `erts_system_monitor_long_gc` + `erts_system_monitor_large_heap`.
-            if gc_did_run {
+            if gc_did_run
+                && dreamvm_bif_erlang::trace::system_monitor_gc_on(&self.env.vm_registries)
+            {
                 let snap = dreamvm_bif_erlang::trace::get_system_monitor_snapshot_on(
                     &self.env.vm_registries,
                 );

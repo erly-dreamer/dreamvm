@@ -358,6 +358,15 @@ pub struct VmRegistries {
     /// scheduler probe sites.
     pub system_monitor: RwLock<Option<(erly_symbols::Pid, dreamvm_term::Term)>>,
 
+    /// Parsed feature bits for the active system monitor options.
+    ///
+    /// Scheduler hook sites read this relaxed atomic before taking the
+    /// `system_monitor` lock. The disabled default and monitors with no option
+    /// relevant to a hook stay on one cheap load; the full snapshot remains the
+    /// authority when a bit is set. Written only while changing
+    /// [`Self::system_monitor`].
+    pub system_monitor_features: AtomicUsize,
+
     /// The registered system profiler target: `(ProfilerPid, Options)`.
     ///
     /// Set by `erlang:system_profile/2` (via `bif_system_profile_2`) and read by
@@ -564,6 +573,7 @@ impl VmRegistries {
             sessions_with_call_memory: AtomicU64::new(0),
             system_seq_tracer: RwLock::new(None),
             system_monitor: RwLock::new(None),
+            system_monitor_features: AtomicUsize::new(0),
             system_profile: RwLock::new(None),
             system_profile_active: AtomicBool::new(false),
             msacc_enabled: AtomicBool::new(false),

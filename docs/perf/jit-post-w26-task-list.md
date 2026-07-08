@@ -307,6 +307,17 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     `jit_mf_1_fusedbody_0` 49.73%, scheduler `run_one` 11.92%,
     `resume_native_recursion` 3.11%, `ProcessTable::get` 1.95%,
     `execute_jit` 1.61%, and `run_slot` 1.37%.
+  - Rejected follow-up: packing the typed continuation id and raw payload into
+    one native word passed focused correctness checks, but did not improve the
+    measured rows. `fib:fib/1 37` stayed neutral at 414 ms -> 413 ms median,
+    `rec_mutual:mf/1 36` regressed 256 ms -> 268 ms, and
+    `jit_tailchain:run/1 100000000` was noisy-slower at 389 ms -> 402 ms.
+    Hardware counters showed why: `rec_mutual` retired instructions rose
+    4.5224B -> 4.8148B. Do not resume this packed-continuation-word shape
+    unless generated-code inspection proves the pack and unpack work moved cold.
+  - Run notes:
+    `docs/perf/runs/jit-native-recursion-yield-2026-07-08.md`.
+    `docs/perf/runs/jit-packed-continuation-negative-2026-07-08.md`.
 
 - [ ] Reprofile the compute rows after each fix.
   - Confirm whether `shim_move_x_y`, `Term::clone`, and `Term::drop` move down.
@@ -412,6 +423,27 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     faster recursion resume path that avoids reconstructing to a normal BEAM
     call only to immediately ask the JIT hook for the same compiled recursion
     region on the next slot.
+  - Current-tip profile after native recursion yield and before the scheduler
+    gate put scheduler `run_one` back as the shared second row: `fib` had
+    generated body 49.20% and `run_one` 18.94%; `rec_mutual` had generated
+    body 47.34% and `run_one` 13.77%; `tailchain` split generated bodies at
+    29.93% / 29.65% with `run_one` 13.69%.
+  - Landed follow-up: default-disabled system-monitor hooks now use parsed
+    per-VM feature bits before taking the monitor snapshot lock, and dispatch
+    slot timing is skipped unless msacc, scheduler wall time, or
+    `long_schedule` monitoring is active. This also prevents a monitor armed
+    only for another option from acting like `long_schedule` threshold `0`.
+  - Scheduler-gate result: `fib:fib/1 37` moved 410 ms -> 399 ms median,
+    `rec_mutual:mf/1 36` moved 257 ms -> 244 ms, and
+    `jit_tailchain:run/1 100000000` moved 397 ms -> 390 ms. Counters moved
+    with wall time: fib cycles 2.0185B -> 1.9571B, mutual cycles 1.2095B ->
+    1.1769B, and tailchain cycles 1.9312B -> 1.8833B.
+  - Profile check after the scheduler gate: `get_system_monitor_snapshot_on` is
+    gone from the visible `fib` top profile, and scheduler `run_one` is down to
+    14.51%. Remaining slot-boundary work is registry/thread-local setup,
+    default drains, and other clocks.
+  - Run note:
+    `docs/perf/runs/scheduler-observability-gate-2026-07-08.md`.
 
 - [x] `call_ext`: remove immediate move ownership traffic from the boxed
   boundary.

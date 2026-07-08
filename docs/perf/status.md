@@ -395,6 +395,16 @@ loop code, scheduler seam, result clone/drop visibility, and the cached append
 shim. Details:
 `docs/perf/runs/jit-static-append-frame-elision-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after scheduler observability gates:** the
+shared slot-boundary row moved. Interleaved release A/B moved
+`fib:fib/1 37` median 410 ms -> 399 ms, `rec_mutual:mf/1 36` 257 ms ->
+244 ms, and `jit_tailchain:run/1 100000000` 397 ms -> 390 ms. Hardware
+counters moved with wall time: fib cycles 2.0185B -> 1.9571B, mutual cycles
+1.2095B -> 1.1769B, and tailchain cycles 1.9312B -> 1.8833B. The current
+`fib` profile no longer shows `get_system_monitor_snapshot_on` in the visible
+top rows, and scheduler `run_one` is down to 14.51%. Details:
+`docs/perf/runs/scheduler-observability-gate-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

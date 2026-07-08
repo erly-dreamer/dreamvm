@@ -2607,6 +2607,13 @@ pub fn system_profile_target_on(vm: &crate::vm_registries::VmRegistries) -> Opti
 // system_monitor/0,1,2 -- store config, no-op effect + parsed snapshot
 // ---------------------------------------------------------------------------
 
+const SYSMON_LARGE_HEAP: usize = 1 << 0;
+const SYSMON_LONG_GC: usize = 1 << 1;
+const SYSMON_LONG_SCHEDULE: usize = 1 << 2;
+const SYSMON_LONG_MSGQ: usize = 1 << 3;
+const SYSMON_BUSY_PORT: usize = 1 << 4;
+const SYSMON_BUSY_DIST_PORT: usize = 1 << 5;
+
 /// Common implementation for setting/reading the system monitor.
 ///
 /// Called directly by `erts_internal::bif_erts_internal_system_monitor_1`.
@@ -2617,8 +2624,11 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
         None => atom_undefined(),
         Some((p, o)) => Term::tuple(vec![Term::pid(DreamPid::new(p.clone())), o.clone()]),
     };
-    match pid {
-        None => *guard = None,
+    let feature_mask = match pid {
+        None => {
+            *guard = None;
+            0
+        }
         // Detach off-heap before storing in the per-VM system_monitor slot: the
         // setter's next major GC frees the arena a raw process-heap term points
         // into (heap-use-after-free -- exactly what `large_heap` monitoring
@@ -2626,8 +2636,15 @@ pub fn set_system_monitor(pid: Option<ErlPid>, opts: Term) -> Term {
         // concurrently under the RwLock read lock (a non-atomic `Rc` refcount
         // race). Off-heap is heap-independent + atomic, like ETS /
         // persistent_term / the timer wheel. No-op-shaped under the Box-RAII flip.
-        Some(p) => *guard = Some((p, opts.copy_into(&mut dreamvm_term::Arena::off_heap()))),
-    }
+        Some(p) => {
+            let stored_opts = opts.copy_into(&mut dreamvm_term::Arena::off_heap());
+            let feature_mask = system_monitor_feature_mask(&stored_opts);
+            *guard = Some((p, stored_opts));
+            feature_mask
+        }
+    };
+    vm.system_monitor_features
+        .store(feature_mask, Ordering::Relaxed);
     prev
 }
 
@@ -2726,6 +2743,87 @@ pub fn get_system_monitor_snapshot_on(
         cur = tail.clone();
     }
     snap
+}
+
+fn system_monitor_feature_mask(opts: &Term) -> usize {
+    let mut mask = 0;
+    let mut cur = opts.clone();
+    while let ReprView::Cons(boxed_h, boxed_t) = cur.view() {
+        let (head, tail) = (boxed_h, boxed_t);
+        match head.view() {
+            ReprView::Atom(a) => match a.atom().as_str() {
+                "busy_port" => mask |= SYSMON_BUSY_PORT,
+                "busy_dist_port" => mask |= SYSMON_BUSY_DIST_PORT,
+                _ => {}
+            },
+            ReprView::Tuple(elems) if elems.len() == 2 => {
+                if let ReprView::Atom(tag) = elems[0].view() {
+                    match tag.atom().as_str() {
+                        "large_heap" if term_as_u64(&elems[1]).is_some() => {
+                            mask |= SYSMON_LARGE_HEAP;
+                        }
+                        "long_gc" if term_as_u64(&elems[1]).is_some() => {
+                            mask |= SYSMON_LONG_GC;
+                        }
+                        "long_schedule" if term_as_u64(&elems[1]).is_some() => {
+                            mask |= SYSMON_LONG_SCHEDULE;
+                        }
+                        "long_message_queue" => {
+                            if let ReprView::Tuple(pair) = elems[1].view()
+                                && pair.len() == 2
+                                && term_as_u64(&pair[1]).is_some_and(|on| on > 0)
+                            {
+                                mask |= SYSMON_LONG_MSGQ;
+                            }
+                        }
+                        "busy_port" if system_monitor_bool_enabled(&elems[1]) => {
+                            mask |= SYSMON_BUSY_PORT;
+                        }
+                        "busy_dist_port" if system_monitor_bool_enabled(&elems[1]) => {
+                            mask |= SYSMON_BUSY_DIST_PORT;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        cur = tail.clone();
+    }
+    mask
+}
+
+fn system_monitor_bool_enabled(term: &Term) -> bool {
+    matches!(term.view(), ReprView::Atom(a) if a.atom().as_str() == "true")
+}
+
+fn system_monitor_features_on(vm: &crate::vm_registries::VmRegistries) -> usize {
+    vm.system_monitor_features.load(Ordering::Relaxed)
+}
+
+/// Whether this VM has a `long_schedule` system monitor hook armed.
+pub fn system_monitor_long_schedule_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    system_monitor_features_on(vm) & SYSMON_LONG_SCHEDULE != 0
+}
+
+/// Whether this VM has a `long_message_queue` system monitor hook armed.
+pub fn system_monitor_long_msgq_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    system_monitor_features_on(vm) & SYSMON_LONG_MSGQ != 0
+}
+
+/// Whether this VM has a `busy_port` system monitor hook armed.
+pub fn system_monitor_busy_port_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    system_monitor_features_on(vm) & SYSMON_BUSY_PORT != 0
+}
+
+/// Whether this VM has a `busy_dist_port` system monitor hook armed.
+pub fn system_monitor_busy_dist_port_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    system_monitor_features_on(vm) & SYSMON_BUSY_DIST_PORT != 0
+}
+
+/// Whether this VM has a GC-related system monitor hook armed.
+pub fn system_monitor_gc_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    system_monitor_features_on(vm) & (SYSMON_LARGE_HEAP | SYSMON_LONG_GC) != 0
 }
 
 /// Decode a non-negative integer term into a `u64`, saturating an out-of-range
@@ -6378,6 +6476,48 @@ mod tests {
         // A non-boolean busy flag value is also badarg.
         let bad_bool = Term::cons(Term::tuple(vec![atom("busy_port"), Term::int(1)]), nil());
         assert!(canonicalize_system_monitor_opts(&bad_bool).is_err());
+    }
+
+    #[test]
+    fn system_monitor_feature_bits_follow_canonical_options() {
+        let _vm = VmGuard::new();
+        let pid = test_pid(42);
+
+        let busy_only = canonicalize_system_monitor_opts(&Term::cons(atom("busy_port"), nil()))
+            .expect("busy_port canonicalizes");
+        set_system_monitor(Some(pid.clone()), busy_only);
+
+        let vm = trace_vm();
+        assert!(system_monitor_busy_port_on(&vm));
+        assert!(!system_monitor_busy_dist_port_on(&vm));
+        assert!(!system_monitor_long_schedule_on(&vm));
+        assert!(!system_monitor_long_msgq_on(&vm));
+        assert!(!system_monitor_gc_on(&vm));
+
+        let long_opts = Term::cons(
+            Term::tuple(vec![atom("long_schedule"), Term::int(5)]),
+            Term::cons(
+                Term::tuple(vec![
+                    atom("long_message_queue"),
+                    Term::tuple(vec![Term::int(2), Term::int(5)]),
+                ]),
+                nil(),
+            ),
+        );
+        let long_canon =
+            canonicalize_system_monitor_opts(&long_opts).expect("long options canonicalize");
+        set_system_monitor(Some(pid), long_canon);
+
+        assert!(!system_monitor_busy_port_on(&vm));
+        assert!(system_monitor_long_schedule_on(&vm));
+        assert!(system_monitor_long_msgq_on(&vm));
+        assert!(!system_monitor_gc_on(&vm));
+
+        set_system_monitor(None, nil());
+        assert!(!system_monitor_busy_port_on(&vm));
+        assert!(!system_monitor_long_schedule_on(&vm));
+        assert!(!system_monitor_long_msgq_on(&vm));
+        assert!(!system_monitor_gc_on(&vm));
     }
 
     /// `system_profile` settings come back in OTP's FIXED order
