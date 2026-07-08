@@ -260,34 +260,47 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are a 2026-07-03 snapshot on the FINAL main
-binary (`unsafe-jit` DEFAULT-ON, recursion increments 1+2 native, 7-rep median
-via `perf-throughput.sh` on this 32-core box).** ring/gen_server
-ratios are noisy because their C-BEAM compute is sub-2ms (the DREAM D-cmp ms is
-the stable signal); this is the plain release, NOT the PGO build (which is
-another ~11-22% on top -- `experiments/pgo-release-build.md`).
+divergence). **Numbers below are the 2026-07-08 status run on the main release
+binary (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via
+`perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
+noisy because their C-BEAM compute is sub-2ms; the DREAM D-cmp ms is the more
+stable signal. This is the plain release build, not the PGO build
+(`experiments/pgo-release-build.md`).
 
-| Workload   | D-cmp ms | C-cmp ms | ratio (2026-07-05) | vs prior | Dominant cost |
-|------------|----------|----------|--------------------|----------|---------------|
-| factorial  | 230      | 638      | **0.36x** PASS | = | bignum-dominated (DREAM faster) |
-| sieve      | 4.7      | 0.52     | **9.07x**      | =~8.1x (harness parse-fix: ~p-wrapped list) | list recursion (native) |
-| gen_server | 14.7     | 1.82     | **8.04x**      | =~11x (noisy sub-2ms C; alias-reply cost within noise) | mailbox + spawn (JIT can't touch) |
-| fib        | 872      | 54.2     | **16.11x**     | was 19.3x (better) | pure recursion -- JIT-NATIVE (Shape-1) |
-| ring       | 55.6     | 1.49     | **37.26x**     | was 42x | spawn/scheduler + per-proc footprint |
+| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
+| --- | ---: | ---: | ---: | --- | --- |
+| ring | 16.77 | 1.89 | **8.89x** | FAIL | spawn/scheduler + per-proc footprint |
+| sieve | 6.61 | 0.49 | **13.38x** | FAIL | list recursion |
+| factorial | 226.35 | 642.85 | **0.35x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 154.22 | 50.45 | **3.06x** | FAIL | fused recursion + scheduler seam |
+| gen_server | 12.41 | 1.82 | **6.83x** | FAIL | mailbox + spawn |
+| mutual | 35.23 | 11.13 | **3.17x** | FAIL | fused mutual recursion |
+| tailchain | 20.00 | 5.37 | **3.72x** | FAIL | tail-call chain + scheduler seam |
+| callext | 43.30 | 29.09 | **1.49x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 41.65 | 32.47 | **1.28x** | PASS | static nil append path |
+
+**Status re-measure 2026-07-08 after static append frame elision
+(`REPS=11 WARMUP=1`, correctness all-PASS):** `callext` and `callext_bif`
+are now inside the 1.5x bar, which confirms the raw `CallExt` hot-state work
+and static nil append series moved the integrated release binary, not just the
+focused A/B rows. The remaining JIT-shaped misses are `fib`, `mutual`, and
+`tailchain`; `ring` and `gen_server` are process/scheduler work, and `sieve`
+is native list recursion. Details:
+`docs/perf/runs/status-throughput-2026-07-08.md`.
 
 **Re-measure 2026-07-05 (`f2fa70a7`, post serving-flip; 11 reps):** no compute
 regression -- the serving fix is monitor-routing, not compute. Correctness guard
-**all-PASS** (DREAM == `erl` on every workload). The table above is the prior snapshot;
-this run's ratios (same `powersave` governor -- this box has always been powersave, so
-the ratios are directly comparable, NOT a throwaway): ring **29.6x**, sieve **10.0x**,
+**all-PASS** (DREAM == `erl` on every workload). That run's ratios
+(same `powersave` governor, this box has always been powersave, so the ratios
+are directly comparable, not a throwaway): ring **29.6x**, sieve **10.0x**,
 factorial **0.36x**, fib **15.6x**, gen_server **6.3x**, and the JIT-lever rows `mutual`
 **17.9x**, `tailchain` **58.5x**, `callext` **8.1x**. **PGO variant (`just release-pgo`,
 all unsafe features + profile-guided, the best build):** ring 29.9x, sieve **6.6x**,
 factorial 0.37x, fib **14.3x**, gen_server 6.4x, mutual **14.3x**, tailchain **37.5x**,
-callext **7.5x** -- PGO buys 7-36% (biggest on the loop-heavy tailchain/sieve/mutual),
+callext **7.5x**. PGO buys 7-36% (biggest on the loop-heavy tailchain/sieve/mutual),
 correctness all-PASS. THE HONEST v0.7 GAP: even at the PGO best-case with all unsafe
 features on, the JIT-native paths (fib/mutual ~14x) sit ~14x off C BEAM, and `tailchain`
-37.5x shows general (non-self) tail-call chains are still interpreter-only -- performance
+37.5x shows general (non-self) tail-call chains are still interpreter-only. Performance
 parity is a substantial remaining program (the Cranelift leaf-JIT vs BeamAsm gap). Backlog:
 `# v0.7` PERF-PARITY LEDGER.
 
