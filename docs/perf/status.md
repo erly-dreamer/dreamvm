@@ -260,9 +260,9 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status run after fused cold-exit
-outlining on the main release binary (`unsafe-jit` DEFAULT-ON,
-`REPS=5 WARMUP=1` via
+divergence). **Numbers below are the 2026-07-08 status run after the scheduler
+pending-work index on the main release binary (`unsafe-jit` DEFAULT-ON,
+`REPS=11 WARMUP=1` via
 `perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
 noisy because their C-BEAM compute is sub-2ms; the DREAM D-cmp ms is the more
 stable signal. This is the plain release build, not the PGO build
@@ -270,15 +270,23 @@ stable signal. This is the plain release build, not the PGO build
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 18.53 | 1.91 | **9.70x** | FAIL | spawn/scheduler + per-proc footprint |
-| sieve | 4.11 | 0.50 | **8.16x** | FAIL | list recursion |
-| factorial | 227.05 | 537.90 | **0.42x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 135.02 | 49.78 | **2.71x** | FAIL | fused recursion + scheduler seam |
-| gen_server | 8.77 | 1.70 | **5.17x** | FAIL | mailbox + spawn |
-| mutual | 28.54 | 11.61 | **2.46x** | FAIL | fused mutual recursion |
-| tailchain | 11.51 | 5.37 | **2.15x** | FAIL | tail-call chain + scheduler seam |
-| callext | 39.21 | 29.03 | **1.35x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 39.75 | 33.43 | **1.19x** | PASS | static nil append path |
+| ring | 4.34 | 1.38 | **3.14x** | FAIL | scheduler + mailbox |
+| sieve | 2.51 | 0.50 | **5.03x** | FAIL | list recursion |
+| factorial | 229.36 | 527.07 | **0.44x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 127.26 | 53.62 | **2.37x** | FAIL | fused recursion + scheduler seam |
+| gen_server | 11.97 | 1.75 | **6.86x** | FAIL | mailbox + spawn |
+| mutual | 28.24 | 11.18 | **2.53x** | FAIL | fused mutual recursion |
+| tailchain | 11.44 | 5.31 | **2.16x** | FAIL | tail-call chain + scheduler seam |
+| callext | 37.07 | 28.43 | **1.30x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 36.70 | 32.45 | **1.13x** | PASS | static nil append path |
+
+**Status re-measure 2026-07-08 after scheduler pending-work indexing
+(`REPS=11 WARMUP=1`, correctness all-PASS):** `ring` moved from 8.89x in
+the previous 11-rep status snapshot to 3.14x, with DREAM compute time moving
+from 16.77 ms to 4.34 ms. `callext` and `callext_bif` remain inside the
+1.5x bar. The remaining misses are recursion, tail-chain, native-list, and
+`gen_server` scheduler/mailbox work. Details:
+`docs/perf/runs/status-throughput-pending-index-2026-07-08.md`.
 
 **Status re-measure 2026-07-08 after fused cold-exit outlining
 (`REPS=5 WARMUP=1`, correctness all-PASS):** the integrated release binary is
