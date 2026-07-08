@@ -862,3 +862,28 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     at 4.03x, `sieve` at 11.19x, `fib` at 1.50x, and `mutual` at 1.90x.
   - Run note:
     `docs/perf/runs/scheduler-current-pid-send-2026-07-08.md`.
+
+- [x] Resident local monitor/demonitor disjoint table access.
+  - Previous state: fresh `gen_server` profiles still showed
+    `SignalDispatch::demonitor`, `process::demonitor_impl`, and monitor setup
+    work. OTP's `gen:call` path really does create an alias monitor, receive
+    the alias reply, then call `erlang:demonitor(Ref, [flush])`, so this is on
+    every request.
+  - Landed follow-up: `LocalPidMap` exposes a disjoint mutable lookup for two
+    packed local pid keys. `ProcessTable::monitor` and `ProcessTable::demonitor`
+    use it for distinct resident local processes, keep observer-only cleanup
+    for dead or remote targets, and handle self-monitor demonitor explicitly.
+  - Correctness result: focused process monitor/demonitor tests and BIF-level
+    demonitor tests pass. A new self-monitor demonitor test verifies that both
+    `monitors_out` and `monitors_in` are cleared.
+  - Perf result: `ping_pong_bench:run/1 100000` median moved 796 ms -> 784 ms,
+    and `ping_pong_bench:run/1 300000` median moved 2375 ms -> 2305 ms.
+    Hardware counters on the 100000 row fell 3.952793B -> 3.888825B cycles,
+    11.504170B -> 11.415046B instructions, and 2.139M -> 1.940M branch misses.
+  - Control: `ring:run/2 1000 50000` timing was noisy-positive, but counters
+    were mixed. Treat this as a `gen_server` path win, not a ring fix.
+  - Current status run: correctness-clean, with `ring` at 2.51x, `sieve` at
+    9.80x, `fib` at 1.46x, `gen_server` at 9.31x, and `mutual` at 1.73x. The
+    `gen_server(1000)` status row remains startup-subtraction sensitive.
+  - Run note:
+    `docs/perf/runs/process-monitor-demonitor-disjoint-2026-07-08.md`.

@@ -1160,6 +1160,12 @@ impl LocalPidMap {
         self.inner.get_mut(&key.0)
     }
 
+    #[inline]
+    fn get_disjoint_mut(&mut self, a: LocalPidKey, b: LocalPidKey) -> [Option<&mut Process>; 2] {
+        debug_assert_ne!(a, b, "duplicate LocalPidKey must use get_mut_by_key");
+        self.inner.get_disjoint_mut([&a.0, &b.0])
+    }
+
     fn insert(&mut self, pid: ErlPid, proc: Process) -> Option<Process> {
         self.inner.insert(Self::key(&pid), proc)
     }
@@ -5152,31 +5158,23 @@ impl ProcessTable {
         target_pid: &ErlPid,
         monitor_ref: ErlRef,
     ) -> Option<MonitorRef> {
-        let obs_pid = self.localize_pid_for_lookup(observer_pid).into_owned();
-        let tgt_pid = self.localize_pid_for_lookup(target_pid).into_owned();
-        if !self.processes.contains_key(&obs_pid) || !self.processes.contains_key(&tgt_pid) {
-            return None;
-        }
+        let observer_key = self.local_pid_key(observer_pid)?;
+        let target_key = self.local_pid_key(target_pid)?;
 
-        if obs_pid == tgt_pid {
-            let proc = self.processes.get_mut(&obs_pid)?;
+        if observer_key == target_key {
+            let proc = self.processes.get_mut_by_key(observer_key)?;
             let proc_pid = proc.canonical_pid().clone();
             let r = proc.rare_mut();
             r.monitors_out.insert(monitor_ref.clone(), proc_pid.clone());
             r.monitors_in.insert(monitor_ref.clone(), proc_pid);
             return Some(MonitorRef(monitor_ref));
         }
-        let mref = monitor_ref.clone();
 
-        if let Some(mut observer) = self.processes.remove(&obs_pid) {
-            if let Some(target) = self.processes.get_mut(&tgt_pid) {
-                let result = SignalDispatch::monitor(&mut observer, target, mref);
-                self.processes.insert(obs_pid, observer);
-                return Some(result);
-            }
-            self.processes.insert(obs_pid, observer);
-        }
-        None
+        let [observer, target] = self.processes.get_disjoint_mut(observer_key, target_key);
+        let (Some(observer), Some(target)) = (observer, target) else {
+            return None;
+        };
+        Some(SignalDispatch::monitor(observer, target, monitor_ref))
     }
 
     /// Cancel a monitor from `observer_pid`.
@@ -5200,18 +5198,37 @@ impl ProcessTable {
         mref: &MonitorRef,
         flush: bool,
     ) -> bool {
-        if !self.processes.contains_key(observer_pid) {
-            return false;
-        }
-        let obs_pid = observer_pid.clone();
-        let tgt_pid = target_pid.clone();
-
-        let Some(mut observer) = self.processes.remove(&obs_pid) else {
+        let Some(observer_key) = self.local_pid_key(observer_pid) else {
             return false;
         };
-        if let Some(target) = self.processes.get_mut(&tgt_pid) {
+
+        let Some(target_key) = self.local_pid_key(target_pid) else {
+            let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
+                return false;
+            };
+            Self::clear_observer_monitor(observer, mref, flush);
+            self.monitor_tags.remove(&mref.0);
+            return true;
+        };
+
+        if observer_key == target_key {
+            let Some(observer) = self.processes.get_mut_by_key(observer_key) else {
+                return false;
+            };
+            if Self::clear_observer_monitor(observer, mref, flush) {
+                observer.rare_mut().monitors_in.remove(&mref.0);
+            }
+            self.monitor_tags.remove(&mref.0);
+            return true;
+        }
+
+        let [observer, target] = self.processes.get_disjoint_mut(observer_key, target_key);
+        let Some(observer) = observer else {
+            return false;
+        };
+        if let Some(target) = target {
             // Live-target path: clear both sides + flush.
-            SignalDispatch::demonitor(&mut observer, target, mref, flush);
+            SignalDispatch::demonitor(observer, target, mref, flush);
         } else {
             // Dead-target path: observer-side cleanup only. Removes the
             // stale `monitors_out[ref]` entry and, if `flush = true`,
@@ -5221,20 +5238,29 @@ impl ProcessTable {
             // drained at `LoopRec`). Without scrubbing both, `gen_server:call`'s
             // post-reply demonitor can leave a stale DOWN that surfaces as an
             // unexpected message on the observer's next `receive`.
-            observer.rare_mut().monitors_out.remove(&mref.0);
-            // Clear any EEP-76 priority-monitor mark alongside the monitor.
-            observer.rare_mut().priority_monitors_out.remove(&mref.0);
-            // Clear any demonitor-class alias mark alongside the monitor (the
-            // alias itself is removed by the demonitor BIF's `remove_alias`).
-            observer.rare_mut().alias_monitors_out.remove(&mref.0);
-            if flush {
-                Self::scrub_down(&mut observer, &mref.0);
-            }
+            Self::clear_observer_monitor(observer, mref, flush);
         }
-        self.processes.insert(obs_pid, observer);
         // Drop any custom DOWN tag for this monitor (it will never fire now).
         self.monitor_tags.remove(&mref.0);
         true
+    }
+
+    fn clear_observer_monitor(observer: &mut Process, mref: &MonitorRef, flush: bool) -> bool {
+        let monitor_ref = &mref.0;
+        let removed = {
+            let r = observer.rare_mut();
+            let removed = r.monitors_out.remove(monitor_ref).is_some();
+            // Clear any EEP-76 priority-monitor mark alongside the monitor.
+            r.priority_monitors_out.remove(monitor_ref);
+            // Clear any demonitor-class alias mark alongside the monitor (the
+            // alias itself is removed by the demonitor BIF's `remove_alias`).
+            r.alias_monitors_out.remove(monitor_ref);
+            removed
+        };
+        if flush {
+            Self::scrub_down(observer, monitor_ref);
+        }
+        removed
     }
 
     /// Scrub a monitor ref's DOWN from `observer`'s mailbox AND signal
@@ -8119,6 +8145,40 @@ mod tests {
                 .unwrap()
                 .rare_opt()
                 .is_some_and(|rs| rs.monitors_in.contains_key(&r))
+        );
+    }
+
+    #[test]
+    fn table_demonitor_self_clears_both_tables() {
+        let mut t = table();
+        let pid = t.spawn(SpawnOpts::default());
+        let r = make_ref(22);
+        let mref = t.monitor(&pid, &pid, r.clone()).unwrap();
+
+        assert!(t.demonitor(&pid, &pid, &mref, true));
+
+        let proc = t.get(&pid).unwrap();
+        assert!(
+            !proc
+                .rare_opt()
+                .is_some_and(|rs| rs.monitors_out.contains_key(&r)),
+            "self demonitor must remove the outgoing half"
+        );
+        assert!(
+            !proc
+                .rare_opt()
+                .is_some_and(|rs| rs.monitors_in.contains_key(&r)),
+            "self demonitor must remove the incoming half"
+        );
+        assert_eq!(
+            proc.inbox.signal_len(),
+            0,
+            "self demonitor must not leave queued DOWN signals"
+        );
+        assert_eq!(
+            proc.inbox.message_len(),
+            0,
+            "self demonitor must not leave queued DOWN messages"
         );
     }
 

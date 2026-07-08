@@ -260,25 +260,39 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status rerun after
-current-process keyed receive paths and the guarded resident local-pid USER send
-lane (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via `perf-throughput.sh` on
-this 32-core box).** `ring` and `gen_server` ratios are noisy because their
-C-BEAM compute is sub-2ms; focused A/B counters are the better change signal for
-process-row tweaks. This is the plain release build, not the PGO build
+divergence). **Numbers below are the 2026-07-08 status rerun after resident
+local monitor/demonitor disjoint table access (`unsafe-jit` DEFAULT-ON,
+`REPS=11 WARMUP=1` via `perf-throughput.sh` on this 32-core box).** `ring` and
+`gen_server` ratios are noisy because their C-BEAM compute is sub-2ms; focused
+A/B counters are the better change signal for process-row tweaks. This is the
+plain release build, not the PGO build
 (`experiments/pgo-release-build.md`).
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 6.87 | 1.71 | **4.03x** | FAIL | scheduler + mailbox |
-| sieve | 5.70 | 0.51 | **11.19x** | FAIL | list recursion |
-| factorial | 230.02 | 633.62 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 75.95 | 50.52 | **1.50x** | FAIL | fused recursion + scheduler seam |
-| gen_server | 9.93 | 1.71 | **5.81x** | FAIL | dispatch + term clone/drop |
-| mutual | 21.25 | 11.18 | **1.90x** | FAIL | fused mutual recursion |
-| tailchain | 5.22 | 5.36 | **0.97x** | PASS | tail-call chain inside bar |
-| callext | 39.29 | 28.72 | **1.37x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 37.74 | 32.79 | **1.15x** | PASS | static nil append path |
+| ring | 3.93 | 1.57 | **2.51x** | FAIL | scheduler + mailbox |
+| sieve | 5.00 | 0.51 | **9.80x** | FAIL | list recursion |
+| factorial | 231.72 | 635.16 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 73.48 | 50.16 | **1.46x** | PASS | fused recursion + scheduler seam |
+| gen_server | 16.22 | 1.74 | **9.31x** | FAIL | monitor/send/receive + term clone/drop |
+| mutual | 18.89 | 10.94 | **1.73x** | FAIL | fused mutual recursion |
+| tailchain | 5.99 | 5.40 | **1.11x** | PASS | tail-call chain inside bar |
+| callext | 33.13 | 28.31 | **1.17x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 33.21 | 32.34 | **1.03x** | PASS | static nil append path |
+
+**Focused re-measure 2026-07-08 after resident local monitor/demonitor
+disjoint access:** OTP's `gen:call` path creates an alias monitor, sends the
+request, receives the alias reply, and then calls `erlang:demonitor(Ref,
+[flush])`. DREAM now uses the packed local-pid keys plus `HashMap` disjoint
+mutable lookup for resident local `monitor` and `demonitor` instead of removing
+and reinserting the observer process. Paired A/B against the saved pre-change
+release binary moved `ping_pong_bench:run/1 100000` median 796 ms -> 784 ms
+and `ping_pong_bench:run/1 300000` median 2375 ms -> 2305 ms. Hardware counters
+on the 100000 row moved cycles 3.952793B -> 3.888825B, instructions 11.504170B
+-> 11.415046B, branches 1.995140B -> 1.983452B, and branch misses 2.139M ->
+1.940M. The status-sized `gen_server(1000)` row stayed neutral in focused A/B
+and remains startup-subtraction sensitive. Details:
+`docs/perf/runs/process-monitor-demonitor-disjoint-2026-07-08.md`.
 
 **Focused re-measure 2026-07-08 after current-process keyed receive paths and
 resident local-pid USER send:** the change follows OTP's `c_p` receive shape and
