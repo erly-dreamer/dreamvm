@@ -1219,6 +1219,7 @@ struct ContinuationSite {
 #[derive(Clone, Copy)]
 enum UnwindMaterialization {
     Boxed,
+    RawTailArgs { arity: usize },
     TypedCurrent,
 }
 
@@ -3588,8 +3589,17 @@ fn emit_instrs(
     let loop_header_key = (inst_id == 0).then_some((0u32, self_loop.label));
     let loop_lattice_on =
         inst_id == 0 && rec.is_none() && lattice_eligible(instrs, self_loop, bif_table, ext);
-    let raw_lattice_label_arity = loop_lattice_on.then_some(self_loop.arity as usize);
-    let raw_lattice_labels = if loop_lattice_on {
+    let fused_tail_label_arity = rec.as_ref().and_then(|r| {
+        if r.fused_tail_labels.is_empty() {
+            None
+        } else {
+            r.members.values().next().map(|(_, arity)| *arity as usize)
+        }
+    });
+    let raw_lattice_label_arity = loop_lattice_on
+        .then_some(self_loop.arity as usize)
+        .or(fused_tail_label_arity);
+    let raw_lattice_labels = if loop_lattice_on || fused_tail_label_arity.is_some() {
         raw_lattice_branch_param_labels(instrs, &state.label_blocks, inst_id)
     } else {
         HashSet::new()
@@ -3613,6 +3623,12 @@ fn emit_instrs(
     }
     for &label in &raw_lattice_labels {
         if loop_header_key == Some((inst_id, label)) {
+            continue;
+        }
+        if rec
+            .as_ref()
+            .is_some_and(|r| r.fused_tail_labels.contains(&label))
+        {
             continue;
         }
         let Some(&block) = state.label_blocks.get(&(inst_id, label)) else {
@@ -6176,9 +6192,6 @@ fn emit_instrs(
                         fused_jump_values.reserve(arity);
                         for i in 0..arity {
                             if let Some(&v) = lattice.vals.get(&i) {
-                                emit_store_int(
-                                    builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, v, i,
-                                );
                                 fused_jump_values.push(v);
                             } else {
                                 fused_jump_values.push(emit_guarded_x_fixnum_value(
@@ -6214,10 +6227,30 @@ fn emit_instrs(
                         block: spent_blk,
                         resume_ip: spent_ip,
                         y_len: 0,
-                        materialization: UnwindMaterialization::Boxed,
+                        materialization: if fused_tail {
+                            for _ in 0..member_arity {
+                                builder.append_block_param(spent_blk, I64);
+                            }
+                            UnwindMaterialization::RawTailArgs {
+                                arity: member_arity as usize,
+                            }
+                        } else {
+                            UnwindMaterialization::Boxed
+                        },
                     });
                     let do_call = builder.create_block();
-                    builder.ins().brif(spent, spent_blk, &[], do_call, &[]);
+                    let spent_args = if fused_tail {
+                        fused_jump_values
+                            .iter()
+                            .copied()
+                            .map(BlockArg::from)
+                            .collect::<Vec<_>>()
+                    } else {
+                        Vec::new()
+                    };
+                    builder
+                        .ins()
+                        .brif(spent, spent_blk, &spent_args, do_call, &[]);
                     builder.seal_block(do_call);
                     builder.switch_to_block(do_call);
                     if fused_tail {
@@ -6623,25 +6656,36 @@ fn emit_instrs(
 
     for pending in unwind_blocks {
         builder.switch_to_block(pending.block);
-        if matches!(pending.materialization, UnwindMaterialization::TypedCurrent) {
-            let params = builder.block_params(pending.block);
-            let x0 = params[0];
-            let y0 = (pending.y_len > 0).then_some(params[1]);
-            let fcalls = params[1 + usize::from(pending.y_len > 0)];
-            let cont_len = params[2 + usize::from(pending.y_len > 0)];
-            emit_store_typed_fcalls(builder, frame_ptr, fcalls);
-            emit_store_typed_cont_len(builder, frame_ptr, cont_len);
-            emit_materialize_typed_current_frame(
-                builder,
-                shim_ids,
-                jit_module,
-                frame_ptr,
-                ctx_ptr,
-                zero,
-                x0,
-                y0,
-                pending.y_len,
-            );
+        match pending.materialization {
+            UnwindMaterialization::Boxed => {}
+            UnwindMaterialization::RawTailArgs { arity } => {
+                let params = builder.block_params(pending.block).to_vec();
+                for (idx, raw) in params.into_iter().take(arity).enumerate() {
+                    emit_store_int(
+                        builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, raw, idx,
+                    );
+                }
+            }
+            UnwindMaterialization::TypedCurrent => {
+                let params = builder.block_params(pending.block);
+                let x0 = params[0];
+                let y0 = (pending.y_len > 0).then_some(params[1]);
+                let fcalls = params[1 + usize::from(pending.y_len > 0)];
+                let cont_len = params[2 + usize::from(pending.y_len > 0)];
+                emit_store_typed_fcalls(builder, frame_ptr, fcalls);
+                emit_store_typed_cont_len(builder, frame_ptr, cont_len);
+                emit_materialize_typed_current_frame(
+                    builder,
+                    shim_ids,
+                    jit_module,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    x0,
+                    y0,
+                    pending.y_len,
+                );
+            }
         }
         let rip = builder.ins().iconst(I64, pending.resume_ip);
         let lenv = builder.ins().iconst(I64, pending.y_len);

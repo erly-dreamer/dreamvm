@@ -123,12 +123,15 @@ entry + the native cycle (the bulk).
 
 ## Perf discipline note
 
-This is structural; the burst cadence (the default `DREAM_JIT_RECURSION_BURST`
-= 4096, swept for fib's non-tail recursion) has NOT been re-swept for the
-tail-cycle shape. A tail cycle has a cheaper per-iteration body (typically a
-few arithmetic shims + the tail call) than fib's non-tail recursion, so the
-optimal burst may differ. The quiet-host A/B + a burst sweep is the
-orchestrator's batched pass.
+The initial structural tail-cycle landing was followed by the focused
+tailchain passes in `docs/perf/runs/jit-tailcycle-lattice-cache-2026-07-07.md`,
+`docs/perf/runs/jit-tailcycle-fused-loop-2026-07-07.md`, and
+`docs/perf/runs/jit-tailcycle-cold-rebox-2026-07-08.md`. The burst sweep kept
+the default `DREAM_JIT_RECURSION_BURST=4096`, and the latest fused two-member
+path keeps raw `(N, Acc)` on the hot member edge while reboxing only in the
+cold budget-spent block. That focused A/B moved
+`jit_tailchain:run/1 100000000` 360.6 ms -> 275.5 ms and cut retired
+instructions 9.8484B -> 5.3748B.
 
 ## v0.8 conflict check
 

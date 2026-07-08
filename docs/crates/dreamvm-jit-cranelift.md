@@ -456,6 +456,15 @@ What lands, per component (all `dreamvm-jit-cranelift`):
   record. The shared per-block CFG-exact reduction charge (already ON for
   recursion) bills each member's body exactly, so JIT reductions == interpreter
   reductions.
+- **Fused two-member hot state (2026-07-08 follow-up).** The lowered
+  two-member `jit_tailchain` shape now keeps raw `(N, Acc)` state across fused
+  member labels and supported internal guard labels. The hot non-spent member
+  edge no longer stores the raw args back into the X slab before the budget
+  check. Instead, the spent block receives the raw args, materializes
+  `X[0..arity]`, and then uses the same frame-less unwind path. This preserves
+  interpreter resume at `callonly_ip` without putting cold reboxing work on
+  every ping/pong hop. The focused A/B is
+  `docs/perf/runs/jit-tailcycle-cold-rebox-2026-07-08.md`.
 - **Stack + scheduler fairness.** The burst clamp (`recursive` ->
   `min(fcalls, JIT_RECURSION_BURST)` in `try_call`) bounds the native
   machine-stack depth (each native tail call charges >= 1, so depth <= burst).

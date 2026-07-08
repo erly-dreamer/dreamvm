@@ -165,10 +165,21 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     non-spent edge. `jit_tailchain:run/1 100000000` improved
     431.0 ms -> 398.5 ms, about 1.08x +/- 0.04, while `fib:fib/1 37` and
     `rec_mutual:mf/1 36` were neutral.
+  - Landed follow-up: the fused two-member path no longer stores raw
+    accumulator values back into `X[0]` and `X[1]` before every member budget
+    check. The hot non-spent edge jumps with raw `(N, Acc)` params only; the
+    spent block receives those params, reboxes them into X slots, and then uses
+    the existing frame-less tail-call unwind path. Internal supported guard
+    labels also carry raw params, so clause fallthroughs no longer depend on
+    stale X-slot state. `jit_tailchain:run/1 100000000` improved
+    360.6 ms -> 275.5 ms, about 1.31x +/- 0.04; counters moved
+    1.8191B -> 1.3726B cycles and 9.8484B -> 5.3748B instructions. `fib` was
+    counter-neutral and `rec_mutual` was slightly positive.
   - Run notes:
     `docs/perf/runs/jit-tailcycle-lattice-cache-2026-07-07.md`,
     `docs/perf/runs/jit-tailcycle-return-call-2026-07-07.md`,
-    `docs/perf/runs/jit-tailcycle-fused-loop-2026-07-07.md`.
+    `docs/perf/runs/jit-tailcycle-fused-loop-2026-07-07.md`,
+    `docs/perf/runs/jit-tailcycle-cold-rebox-2026-07-08.md`.
   - Remaining next move: full raw accumulator propagation across SCC tail-call
     members for the broader tail-cycle shapes. Keep the broad cases on the
     existing hidden-body `return_call` path until their label and block-shape
@@ -180,13 +191,13 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     Do not resume that ABI shape without first inspecting the generated code
     and proving it does not fall back through the interpreter or a bad tail-call
     convention.
-  - Rejected shape: moving fused-loop accumulator X stores to the cold
-    budget-spent edge preserved focused correctness tests, but made the hot path
-    pathological. A `jit_tailchain:run/1 100000000` A/B did not complete the
-    candidate row in a reasonable window after current tip measured 400.1 ms;
-    a 1000000-step smoke returned correctly but took 1.89 s. Keep the current
-    hot-edge store until the generated code is inspected and the block-argument
-    shape is understood.
+  - Intermediate failure: moving fused-loop accumulator X stores to the cold
+    budget-spent edge before internal labels carried raw params preserved
+    focused correctness tests, but made the hot path pathological. The
+    generated code still reloaded stale X slots after guard-fail branches inside
+    a member. The landed cold-rebox pass fixes that by extending the raw
+    block-argument shape to supported internal guard labels as well as member
+    entry labels.
   - Rejected shape: relaxing fused-tail admission from exactly two members to
     any same-arity N-member cycle passed the existing 2-member, 3-member, and
     heap-in-tail-cycle focused tests, but did not improve the measured

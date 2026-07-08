@@ -426,6 +426,18 @@ shows `DistInboxReceiver::drain` in the visible top rows, and scheduler
 `run_one` is 13.52%. Details:
 `docs/perf/runs/scheduler-slot-context-cache-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after fused tail-cycle cold reboxing:**
+tailchain's generated-body row moved hard. The fused two-member tail-cycle path
+now keeps raw `(N, Acc)` state on the hot non-spent member edge and reboxes into
+X slots only in the cold budget-spent block. Interleaved release A/B moved
+`jit_tailchain:run/1 100000000` 360.6 ms -> 275.5 ms, 1.31x +/- 0.04 faster.
+Hardware counters moved with it: cycles 1.8191B -> 1.3726B, instructions
+9.8484B -> 5.3748B, and branches 1.6441B -> 0.8444B. Guardrails were clean:
+`fib:fib/1 37` was counter-neutral and `rec_mutual:mf/1 36` was slightly
+positive. The fresh tailchain profile has generated ping/pong at 46.08%
+combined and scheduler `run_one` at 20.74%. Details:
+`docs/perf/runs/jit-tailcycle-cold-rebox-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7
