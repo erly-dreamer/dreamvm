@@ -371,6 +371,17 @@ gone from the top rows; generated loop code, scheduler `run_one`, deallocate,
 and Y-frame moves are now the visible static-BIF work. Details:
 `docs/perf/runs/jit-static-append-nil-cache-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after static append frame elision:** the
+static-BIF row moved a third time. Interleaved release A/B against the
+cached-append baseline moved `callext_bif_loop:run/2 5M` median 77 ms -> 63 ms.
+Hardware counters moved cycles 0.341B -> 0.264B, instructions 1.534B ->
+0.889B, and branches 0.302B -> 0.197B. The user-module `jit_callext_a:run/2`
+control row stayed retired-work neutral. The generated code no longer carries
+the local Y frame around the append site; remaining visible work is generated
+loop code, scheduler seam, result clone/drop visibility, and the cached append
+shim. Details:
+`docs/perf/runs/jit-static-append-frame-elision-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

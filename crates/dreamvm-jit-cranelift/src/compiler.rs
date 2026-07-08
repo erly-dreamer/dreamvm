@@ -2491,6 +2491,12 @@ struct StaticAppendNilRhsWindow {
     cacheable: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StaticAppendNilRhsFrameWindow {
+    append_src_x: usize,
+    end: usize,
+}
+
 fn static_append_nil_rhs_window(
     instrs: &[Instruction],
     idx: usize,
@@ -2532,6 +2538,49 @@ fn static_append_nil_rhs_window(
         src_x,
         cacheable: append_nil_rhs_source_invariant(instrs, idx, end, src_x),
     })
+}
+
+fn static_append_nil_rhs_frame_window(
+    instrs: &[Instruction],
+    idx: usize,
+    self_loop_label: u32,
+    self_loop_arity: u32,
+) -> Option<StaticAppendNilRhsFrameWindow> {
+    let append_idx = idx.checked_add(2)?;
+    let restore_idx = idx.checked_add(6)?;
+    let deallocate_idx = idx.checked_add(7)?;
+    let call_idx = idx.checked_add(8)?;
+    let [
+        Instruction::Allocate { stack_need: 1, .. },
+        Instruction::Move {
+            src: Operand::Register(Register::X(0)),
+            dst: Register::Y(0),
+        },
+    ] = instrs.get(idx..append_idx)?
+    else {
+        return None;
+    };
+    let append = static_append_nil_rhs_window(instrs, append_idx)?;
+    let Instruction::Move {
+        src: Operand::Register(Register::Y(0)),
+        dst: Register::X(0),
+    } = instrs.get(restore_idx)?
+    else {
+        return None;
+    };
+    let Instruction::Deallocate { n: 1 } = instrs.get(deallocate_idx)? else {
+        return None;
+    };
+    let Instruction::CallOnly { arity, label } = instrs.get(call_idx)? else {
+        return None;
+    };
+
+    (append.cacheable && *arity == self_loop_arity && label.0 == self_loop_label).then_some(
+        StaticAppendNilRhsFrameWindow {
+            append_src_x: append.src_x,
+            end: call_idx,
+        },
+    )
 }
 
 fn append_nil_rhs_source_invariant(
@@ -3742,6 +3791,48 @@ fn emit_instrs(
         } else {
             deopt_block
         };
+
+        if let Some(window) =
+            static_append_nil_rhs_frame_window(instrs, idx, self_loop.label, self_loop.arity)
+        {
+            if block_terminated {
+                continue;
+            }
+            let src_x = window.append_src_x;
+            flush_lattice_x(
+                builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, &lattice, src_x,
+            );
+            if charge {
+                let cost = instrs[idx..window.end]
+                    .iter()
+                    .map(StandardCost::cost)
+                    .sum::<u32>() as i32;
+                if typed_hot_state {
+                    typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+                } else {
+                    charge_reductions(builder, frame_ptr, cost);
+                }
+            }
+            STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let src_v = builder.ins().iconst(I64, src_x as i64);
+            let ret = call_shim!(
+                builder,
+                jit_module,
+                shim_ids.append_nil_rhs_cached_x,
+                frame_ptr,
+                ctx_ptr,
+                src_v,
+                zero,
+                zero
+            );
+            let cont_block = builder.create_block();
+            builder.ins().brif(ret, deopt_block, &[], cont_block, &[]);
+            builder.switch_to_block(cont_block);
+            builder.seal_block(cont_block);
+            skip_until = window.end;
+            block_terminated = false;
+            continue;
+        }
 
         if let Some(window) = static_append_nil_rhs_window(instrs, idx) {
             if block_terminated {
@@ -10955,6 +11046,45 @@ mod tests {
         instrs
     }
 
+    fn append_nil_frame_window_instrs(tail_label: u32) -> Vec<Instruction> {
+        vec![
+            Instruction::Label { n: 2 },
+            Instruction::Allocate {
+                stack_need: 1,
+                live: 2,
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(0)),
+                dst: Register::Y(0),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::nil()),
+                dst: Register::X(1),
+            },
+            Instruction::CallExt {
+                arity: 2,
+                dest: static_append_ext(),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(0)),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::CallOnly {
+                label: Label(tail_label),
+                arity: 2,
+            },
+        ]
+    }
+
     #[test]
     fn append_nil_rhs_window_is_cacheable_when_source_is_invariant() {
         let instrs = append_nil_window_instrs(Vec::new());
@@ -10980,6 +11110,26 @@ mod tests {
         assert!(
             !window.cacheable,
             "a source write outside the skipped window must keep validation uncached"
+        );
+    }
+
+    #[test]
+    fn append_nil_rhs_frame_window_matches_self_tail_save_restore() {
+        let instrs = append_nil_frame_window_instrs(2);
+        let window = static_append_nil_rhs_frame_window(&instrs, 1, 2, 2)
+            .expect("self-tail append frame window should match");
+
+        assert_eq!(window.append_src_x, 1);
+        assert_eq!(window.end, 9);
+    }
+
+    #[test]
+    fn append_nil_rhs_frame_window_requires_self_tail_backedge() {
+        let instrs = append_nil_frame_window_instrs(99);
+
+        assert!(
+            static_append_nil_rhs_frame_window(&instrs, 1, 2, 2).is_none(),
+            "frame elision is only valid for the self-tail loop backedge"
         );
     }
 

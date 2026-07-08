@@ -493,6 +493,27 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-static-append-nil-cache-2026-07-08.md`.
 
+- [x] static-BIF `CallExt`: elide the now-unneeded save/restore frame.
+  - Previous state: after nil-RHS append caching, `callext_bif_loop` still had
+    `allocate 1`, `move X0 -> Y0`, `move Y0 -> X0`, and `deallocate 1` around
+    the append site. That frame protected `X0` from the original `call_ext`
+    clobber, but the cached native append path no longer clobbers `X0`.
+  - Landed follow-up: the JIT recognizes the exact self-tail append frame and
+    emits a single aggregate reduction charge plus the cached append-validation
+    shim before the existing self-tail backedge. The matcher requires the
+    following `call_only` to be the current self-tail loop target.
+  - Result: interleaved release A/B moved `callext_bif_loop:run/2 5M` median
+    77 ms -> 63 ms against the cached-append baseline. Hardware counters moved
+    cycles 0.341B -> 0.264B, instructions 1.534B -> 0.889B, and branches
+    0.302B -> 0.197B. The user-module `jit_callext_a:run/2` control row stayed
+    retired-work neutral.
+  - Fresh profile: the allocate, move X-to-Y, move Y-to-X, and deallocate shims
+    are gone from the hot rows. The remaining static-BIF row is generated loop
+    code, scheduler seam, result clone/drop visibility, and the cached append
+    shim.
+  - Run note:
+    `docs/perf/runs/jit-static-append-frame-elision-2026-07-08.md`.
+
 - [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
   worked down further.
   - Current state: a counter/index may still help `ring`, but it needs a
