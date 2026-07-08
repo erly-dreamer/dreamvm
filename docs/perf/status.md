@@ -260,25 +260,35 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status rerun after process-op
-JIT admission was gated default-off (`unsafe-jit` DEFAULT-ON,
-`REPS=11 WARMUP=1` via `perf-throughput.sh` on this 32-core box).** `ring` and
-`gen_server` ratios are noisy because their C-BEAM compute is sub-2ms; focused
-A/B counters are the better change signal for process-row tweaks. This is the
-plain release build, not the PGO build
+divergence). **Numbers below are the 2026-07-08 status rerun after the native
+sieve list-filter helper (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via
+`perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
+noisy because their C-BEAM compute is sub-3ms; focused A/B counters are the
+better change signal for process-row tweaks. This is the plain release build,
+not the PGO build
 (`experiments/pgo-release-build.md`).
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 4.78 | 1.89 | **2.53x** | FAIL | scheduler + mailbox |
-| sieve | 4.54 | 0.52 | **8.78x** | FAIL | list recursion |
-| factorial | 231.33 | 639.85 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 74.55 | 49.40 | **1.51x** | FAIL | fused recursion + scheduler seam |
-| gen_server | 12.22 | 1.74 | **7.02x** | FAIL | monitor/send/receive + term clone/drop |
-| mutual | 20.60 | 11.39 | **1.81x** | FAIL | fused mutual recursion |
-| tailchain | 4.57 | 5.34 | **0.85x** | PASS | tail-call chain inside bar |
-| callext | 33.68 | 28.41 | **1.19x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 35.39 | 32.45 | **1.09x** | PASS | static nil append path |
+| ring | 2.55 | 1.68 | **1.52x** | FAIL | scheduler + mailbox |
+| sieve | 0.68 | 0.48 | **1.42x** | PASS | native list-filter helper |
+| factorial | 227.06 | 619.30 | **0.37x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 72.84 | 52.10 | **1.40x** | PASS | fused recursion inside bar |
+| gen_server | 11.93 | 2.36 | **5.05x** | FAIL | monitor/send/receive + term clone/drop |
+| mutual | 17.43 | 11.09 | **1.57x** | FAIL | fused mutual recursion |
+| tailchain | 2.57 | 5.37 | **0.48x** | PASS | tail-call chain inside bar |
+| callext | 31.32 | 28.24 | **1.11x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 34.40 | 32.72 | **1.05x** | PASS | static nil append path |
+
+**Native sieve list-filter helper 2026-07-08:** OTP BeamAsm fuses common
+list-match pairs and lowers `rem` through native arithmetic with generic
+fallback; DREAM now recognizes the exact compiler-generated helper for
+`[X || X <- Rest, X rem P =/= 0]` and runs proper fixnum lists in one native
+helper. Focused A/B moved `sieve:run/1 2000` median 30 ms -> 26 ms and
+`sieve:run/1 8000` median 73 ms -> 37 ms. Hardware counters on the status-sized
+row moved cycles 76.002M -> 62.001M and instructions 231.414M -> 140.767M.
+The full status run moved `sieve` from 8.78x FAIL to 1.42x PASS. Details:
+`docs/perf/runs/jit-list-filter-rem-loop-2026-07-08.md`.
 
 **Focused re-measure 2026-07-08 after resident local monitor/demonitor
 disjoint access:** OTP's `gen:call` path creates an alias monitor, sends the
@@ -324,7 +334,7 @@ receive state, not just C-ABI process shims. Details:
 process/scheduler floor, 2.53x in this run. `gen_server` remains a process row
 at 7.02x. `tailchain`, `callext`, and `callext_bif` are inside the bar, while
 `fib` is barely outside at 1.51x and `mutual` remains outside at 1.81x.
-Details:
+Superseded by the native sieve list-filter status run above. Details:
 `docs/perf/runs/status-throughput-process-jit-gated-2026-07-08.md`.
 
 **Focused re-measure 2026-07-08 after current-process keyed receive paths and

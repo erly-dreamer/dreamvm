@@ -85,20 +85,21 @@ use crate::frame::{
 };
 use crate::shims::{
     shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
-    shim_bif1, shim_bif2, shim_code_load_epoch, shim_deallocate, shim_get_hd, shim_get_list,
-    shim_get_map_elements, shim_get_record_elements, shim_get_record_field, shim_get_tl,
-    shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record, shim_is_atom,
-    shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
-    shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
-    shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
-    shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
-    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
-    shim_process_exit_continue, shim_process_exit_wait, shim_process_exit_wait_timeout,
-    shim_process_loop_rec_end, shim_process_loop_rec_peek, shim_process_remove_message,
-    shim_process_send, shim_process_wait_drain, shim_put_list, shim_put_map_assoc,
-    shim_put_map_exact, shim_put_record, shim_put_tuple, shim_raw_tail_unwind,
-    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
-    shim_test_arity, shim_typed_current_spill,
+    shim_bif1, shim_bif2, shim_code_load_epoch, shim_deallocate, shim_filter_rem_ne_zero,
+    shim_get_hd, shim_get_list, shim_get_map_elements, shim_get_record_elements,
+    shim_get_record_field, shim_get_tl, shim_get_tuple_element, shim_has_map_fields,
+    shim_is_any_native_record, shim_is_atom, shim_is_binary, shim_is_bitstring, shim_is_boolean,
+    shim_is_eq_exact, shim_is_float, shim_is_function, shim_is_function2, shim_is_ge,
+    shim_is_integer, shim_is_list, shim_is_lt, shim_is_map, shim_is_native_record, shim_is_nil,
+    shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_record_accessible,
+    shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
+    shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_process_exit_continue,
+    shim_process_exit_wait, shim_process_exit_wait_timeout, shim_process_loop_rec_end,
+    shim_process_loop_rec_peek, shim_process_remove_message, shim_process_send,
+    shim_process_wait_drain, shim_put_list, shim_put_map_assoc, shim_put_map_exact,
+    shim_put_record, shim_put_tuple, shim_raw_tail_unwind, shim_select_tuple_arity,
+    shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int, shim_test_arity,
+    shim_typed_current_spill,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -631,6 +632,10 @@ impl JitCompiler {
         jit_builder.symbol("shim_put_tuple", shim_put_tuple as *const u8);
         jit_builder.symbol("shim_store_bool", shim_store_bool as *const u8);
         jit_builder.symbol("shim_store_int", shim_store_int as *const u8);
+        jit_builder.symbol(
+            "shim_filter_rem_ne_zero",
+            shim_filter_rem_ne_zero as *const u8,
+        );
         jit_builder.symbol("shim_spill_frame", shim_spill_frame as *const u8);
         jit_builder.symbol(
             "shim_typed_current_spill",
@@ -867,6 +872,11 @@ impl JitCompiler {
                 }
             }
             // Reject falls through: the normal path rejects the CallExt.
+        }
+
+        if let Some(plan) = list_filter_rem_ne_zero_plan(&func_ir, instrs, self.bif_table.as_ref())
+        {
+            return compile_list_filter_rem_ne_zero(&mut self.jit_module, module, &func_ir, plan);
         }
 
         // RECURSION MODE (Shape-1 non-tail recursion, self OR mutual). If the head
@@ -2913,6 +2923,196 @@ fn fixnum_x_operand(op: &Operand) -> Option<usize> {
         FixnumOperand::XReg(i) => Some(i),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ListFilterRemNeZeroPlan {
+    cost_pack: u64,
+}
+
+fn list_filter_rem_ne_zero_plan(
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    bif_table: &BifTable,
+) -> Option<ListFilterRemNeZeroPlan> {
+    if instrs.len() < 17 {
+        return None;
+    }
+
+    let loop_label = match instrs.first()? {
+        Instruction::Label { n } if *n == func_ir.entry.0 => *n,
+        _ => return None,
+    };
+
+    let (fail_to_nil, fail_to_skip) = match (
+        instrs.get(1)?,
+        instrs.get(2)?,
+        instrs.get(3)?,
+        instrs.get(4)?,
+    ) {
+        (
+            Instruction::IsNonemptyList {
+                fail,
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::GetList {
+                src: Operand::Register(Register::X(0)),
+                hd: Register::X(2),
+                tl: Register::X(0),
+            },
+            Instruction::GcBif2 {
+                fail: rem_fail,
+                bif,
+                a: Operand::Register(Register::X(2)),
+                b: Operand::Register(Register::X(1)),
+                dst: Register::X(3),
+                ..
+            },
+            Instruction::IsNeExact {
+                fail: ne_fail,
+                a: Operand::Register(Register::X(3)),
+                b: Operand::Literal(zero),
+            },
+        ) if zero == &Term::int(0)
+            && *rem_fail == *ne_fail
+            && matches!(bif_table.int_fast_op(*bif), Some(IntFastOp::Rem)) =>
+        {
+            (*fail, *ne_fail)
+        }
+        _ => return None,
+    };
+
+    match (
+        instrs.get(5)?,
+        instrs.get(6)?,
+        instrs.get(7)?,
+        instrs.get(8)?,
+        instrs.get(9)?,
+        instrs.get(10)?,
+        instrs.get(11)?,
+    ) {
+        (
+            Instruction::Allocate { stack_need: 1, .. },
+            Instruction::Move {
+                src: Operand::Register(Register::X(2)),
+                dst: Register::Y(0),
+            },
+            Instruction::Call { arity: 2, label },
+            Instruction::TestHeap {
+                heap_need: 2,
+                live: 1,
+            },
+            Instruction::PutList {
+                head: Operand::Register(Register::Y(0)),
+                tail: Operand::Register(Register::X(0)),
+                dst: Register::X(0),
+            },
+            Instruction::Deallocate { n: 1 },
+            Instruction::Return,
+        ) if label.0 == loop_label => {}
+        _ => return None,
+    }
+
+    match (instrs.get(12)?, instrs.get(13)?) {
+        (Instruction::Label { n }, Instruction::CallOnly { arity: 2, label })
+            if *n == fail_to_skip.0 && label.0 == loop_label => {}
+        _ => return None,
+    }
+
+    match (instrs.get(14)?, instrs.get(15)?, instrs.get(16)?) {
+        (
+            Instruction::Label { n },
+            Instruction::IsNil {
+                fail: _,
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::Return,
+        ) if *n == fail_to_nil.0 => {}
+        _ => return None,
+    }
+
+    Some(ListFilterRemNeZeroPlan {
+        cost_pack: pack_list_filter_costs(instrs)?,
+    })
+}
+
+fn pack_list_filter_costs(instrs: &[Instruction]) -> Option<u64> {
+    fn sum_cost(instrs: &[Instruction]) -> Option<u16> {
+        let total: u32 = instrs.iter().map(StandardCost::cost).sum();
+        u16::try_from(total).ok()
+    }
+
+    let prefix = sum_cost(instrs.get(0..5)?)?;
+    let kept_tail = sum_cost(instrs.get(5..12)?)?;
+    let skip_tail = sum_cost(instrs.get(12..14)?)?;
+    let nil = sum_cost(instrs.get(14..17)?)?;
+
+    Some(
+        u64::from(prefix)
+            | (u64::from(kept_tail) << 16)
+            | (u64::from(skip_tail) << 32)
+            | (u64::from(nil) << 48),
+    )
+}
+
+fn compile_list_filter_rem_ne_zero(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    plan: ListFilterRemNeZeroPlan,
+) -> Result<CompiledFunction, JitError> {
+    let func_id = declare_main(jit_module, func_ir)?;
+    let sig = shim_sig(jit_module);
+    let shim_id = declare_shim(jit_module, "shim_filter_rem_ne_zero", &sig)?;
+    let main_sig = main_sig(jit_module, None);
+
+    let mut ctx = Context::new();
+    ctx.func = Function::with_name_signature(UserFuncName::user(0, func_id.as_u32()), main_sig);
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let entry_block = builder.create_block();
+    builder.append_block_params_for_function_params(entry_block);
+    builder.switch_to_block(entry_block);
+    builder.seal_block(entry_block);
+
+    let frame_ptr = builder.block_params(entry_block)[0];
+    let ctx_ptr = builder.block_params(entry_block)[1];
+    let list_x = builder.ins().iconst(I64, 0);
+    let divisor_x = builder.ins().iconst(I64, 1);
+    let cost_pack = builder.ins().iconst(I64, plan.cost_pack as i64);
+    let fref = jit_module.declare_func_in_func(shim_id, builder.func);
+    let call = builder
+        .ins()
+        .call(fref, &[frame_ptr, ctx_ptr, list_x, divisor_x, cost_pack]);
+    let status = builder.inst_results(call)[0];
+    builder.ins().return_(&[status]);
+    builder.finalize();
+
+    jit_module.define_function(func_id, &mut ctx)?;
+    jit_module.clear_context(&mut ctx);
+    finalize_definitions_checked(jit_module)?;
+    let code_ptr = jit_module.get_finalized_function(func_id);
+    maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
+
+    Ok(CompiledFunction {
+        code_ptr,
+        func_id,
+        name: func_ir.name.clone(),
+        arity: func_ir.arity,
+        _pinned_literals: Vec::new(),
+        _pinned_cases: Vec::new(),
+        _pinned_encodings: Vec::new(),
+        _native_callees: Vec::new(),
+        recursive: false,
+        process_aware: false,
+        scc_group: Vec::new(),
+        has_ext_calls: false,
+        ext_callable: false,
+        raw_ext_fixnum: None,
+        native_resume_code_ptr: None,
+        native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+    })
 }
 
 fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {

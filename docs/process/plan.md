@@ -50,13 +50,13 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: move the remaining process FAIL rows with a coherent process-op
-context change. The latest full status rerun after resident local
-monitor/demonitor disjoint access has `fib`, `tailchain`, `callext`, and
-`callext_bif` inside the bar, with `ring`, `sieve`, `gen_server`, and `mutual`
-still failing. The status-sized `gen_server(1000)` row is
-startup-subtraction sensitive on this busy box, so use longer focused A/B plus
-hardware counters for process-row changes.
+Current lane: close the remaining perf FAIL rows with profile-backed changes,
+using focused wall time plus hardware counters before trusting status-sized
+rows. The latest full status rerun after the native sieve list-filter helper
+has `sieve`, `factorial`, `fib`, `tailchain`, `callext`, and `callext_bif`
+inside the bar, with `ring`, `gen_server`, and `mutual` still failing. `ring`
+and `mutual` are now barely outside the bar in this run; `gen_server` remains
+the large process-row miss.
 
 Post-change profiles split the remaining misses by shape:
 
@@ -65,21 +65,18 @@ Post-change profiles split the remaining misses by shape:
   boxed tuple send-copy cost.
 - `gen_server`: dispatch plus term clone/drop and tuple/data ops; monitor and
   demonitor are no longer a single obvious map-churn target.
-- `sieve`: interpreter dispatch, `tagged::view`, `store_register`, GC BIF, and
-  `put_list`/`get_list`; still wants a whole native list-loop proof, not more
-  isolated `rem` or list-op admission.
+- `sieve`: whole native list-filter helper landed and moved the row to PASS.
 - `mutual`: generated fused body first and scheduler continuation second. Do
   not pick another generated-body ABI experiment without a hot-offset proof.
 
-Next pickup: design the process-op JIT or equivalent process-slot context join
-for `ring` and `gen_server`. OTP's receive and send paths operate from the
-current process state, while DREAM still keeps `Send`, `LoopRec`,
-`RemoveMessage`, `Wait`, and `WaitTimeout` outside the JIT and across the
-interpreter process-op seam. The next profitable shape should carry the process
-context those opcodes need, admit a send/receive subset together, and preserve
-selective-receive miss/restore semantics, save-pointer stability across signal
-drains, signal priority, receive-timer cancellation, trace/seq-trace ordering,
-and alias demonitor ordering.
+Next pickup: reprofile the current remaining FAIL rows and choose the strongest
+measured lever. `gen_server` still points at process-slot context or typed/raw
+receive state, because OTP's receive and send paths operate from current
+process state while DREAM crosses the interpreter process-op seam for `Send`,
+`LoopRec`, `RemoveMessage`, `Wait`, and `WaitTimeout`. `mutual` needs generated
+hot-offset inspection before another fused-body change. `ring` is close enough
+to the bar that a scheduler-seam cleanup may finish it, but do not assume that
+without focused counters.
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same
@@ -87,8 +84,8 @@ batch rejected borrowed local-pid send, a scheduler VM ambient split, an alias
 active fast check, and a zero/one same-label `select_val` fold. The common
 lesson is that a local process-row tweak can reduce one visible symbol while
 adding enough branch, layout, or ownership work to lose runtime. If the
-process-op context design is not ready, switch to the `sieve` whole-list-loop
-proof or perform generated-code hot-offset inspection for `mutual`.
+process-op context design is not ready, perform generated-code hot-offset
+inspection for `mutual` or a focused scheduler-seam pass for `ring`.
 
 Do not re-pull raw tail `fcalls` threading, branch-table continuation dispatch,
 cached-miss `CallExt` probes, receive markers, standalone list/rem admission,
@@ -116,7 +113,8 @@ pass, the scheduler post-dispatch slot join pass, process-BIF call-site hints
 with HO dispatch gates, the internal FxHash plus borrowed process-BIF args
 pass, the static export call-site cache pass, current-process receive/send
 plumbing, resident local monitor/demonitor disjoint access, standalone JIT
-list/rem admission, and standalone receive markers.
+list/rem admission, native sieve list-filter helper admission, and standalone
+receive markers.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but

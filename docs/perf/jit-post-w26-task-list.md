@@ -954,3 +954,29 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     that lower instructions can still lose cycles and runtime.
   - Run note:
     `docs/perf/runs/jit-process-receive-loop-gated-2026-07-08.md`.
+
+- [x] `sieve`: whole list-comprehension helper still ran as interpreted
+  list/rem recursion.
+  - Evidence: after process-op JIT gating, full status still had `sieve` at
+    8.78x, and the focused `sieve:run/1 8000` profile was dominated by
+    interpreter dispatch, `tagged::view`, `op_gc_bif2`, `Term::clone`/drop,
+    `store_register`, `get_list`, and `put_list` work rather than generated
+    body time.
+  - OTP comparison: BeamAsm fuses common `is_nonempty_list` plus `get_list`
+    pairs, lowers list construction natively, and lowers `erlang:rem/2` through
+    native arithmetic with generic fallback.
+  - Landed result: `dreamvm-jit-cranelift` recognizes the exact private helper
+    shape for `[X || X <- Rest, X rem P =/= 0]` and compiles it to one native
+    helper call. The shim admits only proper fixnum lists with a nonzero fixnum
+    divisor, charges reductions from the admitted IR costs, builds the output
+    list after the scan succeeds, and deopts every other case to the existing
+    interpreter path.
+  - Focused A/B: `sieve:run/1 2000` median moved 30 ms -> 26 ms, and
+    `sieve:run/1 8000` median moved 73 ms -> 37 ms. Hardware counters on the
+    status-sized row moved cycles 76.002M -> 62.001M and instructions
+    231.414M -> 140.767M.
+  - Current status run: correctness-clean, with `sieve` now at 1.42x PASS.
+    The remaining FAIL rows are `ring` at 1.52x, `gen_server` at 5.05x, and
+    `mutual` at 1.57x.
+  - Run note:
+    `docs/perf/runs/jit-list-filter-rem-loop-2026-07-08.md`.

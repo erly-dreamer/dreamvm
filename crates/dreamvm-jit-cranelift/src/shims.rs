@@ -1821,6 +1821,75 @@ mod shims_impl {
         0
     }
 
+    const FILTER_REM_NE_ZERO_MAX_CELLS: usize = 8192;
+
+    /// Native body for the compiler-generated list comprehension helper:
+    /// `[X || X <- List, X rem P =/= 0]`.
+    pub extern "C" fn shim_filter_rem_ne_zero(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        list_idx: u64,
+        divisor_idx: u64,
+        cost_pack: u64,
+    ) -> u64 {
+        let list = unsafe { decode_operand(frame, list_idx) };
+        let divisor = unsafe { decode_operand(frame, divisor_idx) };
+        let divisor = match divisor.view() {
+            ReprView::Int(v) if v != 0 => v,
+            _ => return u64::from(JITFRAME_DEOPT),
+        };
+
+        let mut cur = list;
+        let mut kept = Vec::new();
+        let mut scanned = 0usize;
+        while let ReprView::Cons(head, tail) = cur.view() {
+            scanned = scanned.saturating_add(1);
+            if scanned > FILTER_REM_NE_ZERO_MAX_CELLS {
+                return u64::from(JITFRAME_DEOPT);
+            }
+
+            let head_term = head.clone();
+            let tail_term = tail.clone();
+            let head_int = match head_term.view() {
+                ReprView::Int(v) => v,
+                _ => return u64::from(JITFRAME_DEOPT),
+            };
+            let rem = match head_int.checked_rem(divisor) {
+                Some(v) => v,
+                None => return u64::from(JITFRAME_DEOPT),
+            };
+            if rem != 0 {
+                kept.push(head_term);
+            }
+            cur = tail_term;
+        }
+
+        if !matches!(cur.view(), ReprView::Nil) {
+            return u64::from(JITFRAME_DEOPT);
+        }
+
+        let prefix = (cost_pack & 0xffff) as i32;
+        let kept_tail = ((cost_pack >> 16) & 0xffff) as i32;
+        let skip_tail = ((cost_pack >> 32) & 0xffff) as i32;
+        let nil = ((cost_pack >> 48) & 0xffff) as i32;
+        let kept_count = kept.len() as i32;
+        let skip_count = scanned as i32 - kept_count;
+        let charge = nil
+            .saturating_add(kept_count.saturating_mul(prefix.saturating_add(kept_tail)))
+            .saturating_add(skip_count.saturating_mul(prefix.saturating_add(skip_tail)));
+
+        let mut out = Term::nil();
+        for head in kept.into_iter().rev() {
+            out = Term::cons(head, out);
+        }
+
+        unsafe {
+            (*frame).fcalls = (*frame).fcalls.saturating_sub(charge);
+            x_write(frame, 0, out);
+        }
+        0
+    }
+
     /// `put_tuple {dst, elements}` -- allocate a tuple of the given elements into
     /// the arena and write it to `dst`. The element operand encodings are pinned
     /// as a `&[u64]` slice (one per element); the shim decodes each from the
@@ -2374,6 +2443,7 @@ mod shims_impl {
     pub use shim_bif2 as shim_bif2_impl;
     pub use shim_code_load_epoch as shim_code_load_epoch_impl;
     pub use shim_deallocate as shim_deallocate_impl;
+    pub use shim_filter_rem_ne_zero as shim_filter_rem_ne_zero_impl;
     pub use shim_get_hd as shim_get_hd_impl;
     pub use shim_get_list as shim_get_list_impl;
     pub use shim_get_map_elements as shim_get_map_elements_impl;
@@ -2485,6 +2555,7 @@ mod shims_safe {
     safe_stub!(shim_get_hd_impl);
     safe_stub!(shim_get_tl_impl);
     safe_stub!(shim_get_list_impl);
+    safe_stub!(shim_filter_rem_ne_zero_impl);
     safe_stub!(shim_get_map_elements_impl);
     safe_stub!(shim_has_map_fields_impl);
     safe_stub!(shim_is_any_native_record_impl);
@@ -2547,7 +2618,8 @@ pub use shims_impl::{
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
     shim_bif2_impl as shim_bif2, shim_code_load_epoch_impl as shim_code_load_epoch,
-    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
+    shim_deallocate_impl as shim_deallocate,
+    shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
@@ -2592,7 +2664,8 @@ pub use shims_safe::{
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
     shim_bif2_impl as shim_bif2, shim_code_load_epoch_impl as shim_code_load_epoch,
-    shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
+    shim_deallocate_impl as shim_deallocate,
+    shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
     shim_get_record_field_impl as shim_get_record_field, shim_get_tl_impl as shim_get_tl,
@@ -2638,11 +2711,11 @@ mod tests {
     use dreamvm_term::{Term, fixnum::FIXNUM_MAX};
 
     use crate::frame::{
-        JITFRAME_OK, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT, JitFrame,
-        X_REG_COUNT,
+        JITFRAME_DEOPT, JITFRAME_OK, JITFRAME_PROCESS_EXIT, JITFRAME_PROCESS_STEP_WAIT_TIMEOUT,
+        JitFrame, X_REG_COUNT,
     };
 
-    use super::{ShimCtx, shim_process_exit_wait_timeout, shim_store_int};
+    use super::{ShimCtx, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_int};
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
         JitFrame {
@@ -2695,6 +2768,44 @@ mod tests {
         shim_store_int(&mut frame, 0, 42, 0, 0);
 
         assert_eq!(x[0], Term::int(42));
+    }
+
+    #[test]
+    fn filter_rem_ne_zero_builds_filtered_list_and_charges() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        x[0] = Term::cons(
+            Term::int(2),
+            Term::cons(
+                Term::int(3),
+                Term::cons(Term::int(4), Term::cons(Term::int(5), Term::nil())),
+            ),
+        );
+        x[1] = Term::int(2);
+        let mut frame = frame_for(&mut x);
+        let cost_pack = 1_u64 | (2_u64 << 16) | (3_u64 << 32) | (4_u64 << 48);
+
+        let status = shim_filter_rem_ne_zero(&mut frame, 0, 0, 1, cost_pack);
+
+        assert_eq!(status, 0);
+        assert_eq!(
+            x[0],
+            Term::cons(Term::int(3), Term::cons(Term::int(5), Term::nil()))
+        );
+        assert_eq!(frame.fcalls, 3982);
+    }
+
+    #[test]
+    fn filter_rem_ne_zero_deopts_on_zero_divisor() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        let original = Term::cons(Term::int(2), Term::nil());
+        x[0] = original.clone();
+        x[1] = Term::int(0);
+        let mut frame = frame_for(&mut x);
+
+        let status = shim_filter_rem_ne_zero(&mut frame, 0, 0, 1, 0);
+
+        assert_eq!(status, u64::from(JITFRAME_DEOPT));
+        assert_eq!(x[0], original);
     }
 
     #[test]
