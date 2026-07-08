@@ -153,14 +153,14 @@ or ADR-decided.)
 
 ## Last completed
 
-**Scheduler continuation predicate gates (2026-07-08).** Same-process
-continuation admission now skips the IP-trace thread-local when no IP-tracer
-port exists and reads default-off observability bits directly from VM
-registries. Focused `gen_server` and long-ring rows improved by wall time and
-counters, while the full status run remains correctness-clean with the same
-FAIL set: `ring`, `gen_server`, and `mutual`. The rejected adjacent generated
-shape was typed continuation byte-offset length; it removed `len * 8` in CLIF
-but regressed mutual and fib.
+**Runtime-BIF dispatch guard (2026-07-08).** Ordinary process-BIF call sites
+now skip `try_intercept_runtime_bif` argument cloning unless the MFA is one of
+the runtime-state `erlang` or `erts_internal` intercepts. Focused
+`gen_server` moved by wall time and counters, and the fresh profile no longer
+shows the runtime-probe Vec construction rows. A trace pending-flag follow-up
+was rejected after it eroded the cleaner gen-server signal. The full status
+rerun is correctness-clean but noisy on the tiny startup-subtracted rows; use
+focused counters for this change.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

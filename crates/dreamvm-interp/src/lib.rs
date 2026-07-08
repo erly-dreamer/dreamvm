@@ -6923,6 +6923,52 @@ fn lib_dir_outcome(ctx: &ProcessBifCtx<'_>, app_term: &Term, sub: Option<&str>) 
 /// lower a freshly-parsed `ModuleRepr` to a `DreamModule` -- the same lowering
 /// `dispatch_code_bif` performs for `code:ensure_loaded`. The resolver is
 /// always the scheduler's `BifTable`, threaded in from the call sites.
+fn runtime_bif_may_intercept(module_name: &str, func_name: &str, arity: u32) -> bool {
+    match module_name {
+        "erts_internal" => matches!(
+            (func_name, arity),
+            ("erase_persistent_terms", 0)
+                | ("scheduler_wall_time", 1)
+                | ("purge_module", 2)
+                | ("ets_raw_first", 1)
+                | ("ets_raw_next", 2)
+                | ("notify_breakpoint_hit", 3)
+        ),
+        "erlang" => matches!(
+            (func_name, arity),
+            ("alias", 0)
+                | ("alias", 1)
+                | ("unalias", 1)
+                | ("spawn_request_abandon", 1)
+                | ("module_loaded", 1)
+                | ("loaded", 0)
+                | ("get_module_info", 1)
+                | ("get_module_info", 2)
+                | ("finish_loading", 1)
+                | ("finish_after_on_load", 2)
+                | ("load_nif", 2)
+                | ("check_old_code", 1)
+                | ("delete_module", 1)
+                | ("call_on_load_function", 1)
+                | ("list_to_atom", 1)
+                | ("list_to_existing_atom", 1)
+                | ("binary_to_atom", 1)
+                | ("binary_to_atom", 2)
+                | ("binary_to_existing_atom", 1)
+                | ("binary_to_existing_atom", 2)
+                | ("system_info", 1)
+                | ("memory", 0)
+                | ("memory", 1)
+                | ("statistics", 1)
+                | ("match_spec_test", 3)
+                | ("halt", 0)
+                | ("halt", 1)
+                | ("halt", 2)
+        ),
+        _ => false,
+    }
+}
+
 fn dispatch_runtime_bif(
     module_name: &str,
     func_name: &str,
@@ -15301,6 +15347,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         is_tail: bool,
     ) -> Option<Result<DispatchStep, InterpError>> {
         if module_name != "erlang" && module_name != "erts_internal" {
+            return None;
+        }
+        if !runtime_bif_may_intercept(module_name, func_name, arity) {
             return None;
         }
         let args: Vec<Term> = (0..arity as usize)
@@ -27364,6 +27413,22 @@ mod tests {
     // -----------------------------------------------------------------------
     // P6 -- interp dispatch guard (`with_caught_dispatch`)
     // -----------------------------------------------------------------------
+
+    #[test]
+    fn runtime_bif_guard_only_admits_runtime_intercepts() {
+        assert!(runtime_bif_may_intercept("erlang", "system_info", 1));
+        assert!(runtime_bif_may_intercept("erlang", "module_loaded", 1));
+        assert!(runtime_bif_may_intercept(
+            "erts_internal",
+            "scheduler_wall_time",
+            1
+        ));
+
+        assert!(!runtime_bif_may_intercept("erlang", "self", 0));
+        assert!(!runtime_bif_may_intercept("erlang", "monitor", 2));
+        assert!(!runtime_bif_may_intercept("erlang", "demonitor", 2));
+        assert!(!runtime_bif_may_intercept("lists", "reverse", 2));
+    }
 
     /// The interp wraps every `#[bif]` dispatch that bypasses the
     /// `dispatch_resolved_mfa` funnel in [`with_caught_dispatch`]. The guard must

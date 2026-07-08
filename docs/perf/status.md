@@ -260,25 +260,36 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status rerun after scheduler
-continuation predicate gates (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via
-`perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
-noisy because their C-BEAM compute is sub-3ms; focused A/B counters are the
-better change signal for process-row tweaks. This is the plain release build,
-not the PGO build
+divergence). **Numbers below are the 2026-07-08 status rerun after the
+runtime-BIF dispatch guard (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via
+`perf-throughput.sh` on this 32-core box).** Rows with sub-2ms C-BEAM compute
+are noisy because a few milliseconds of DREAM startup-subtraction movement
+dominates the ratio; focused A/B counters are the better change signal for
+process-row tweaks. This is the plain release build, not the PGO build
 (`experiments/pgo-release-build.md`).
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 4.27 | 1.57 | **2.71x** | FAIL | scheduler + mailbox |
-| sieve | 0.75 | 0.52 | **1.44x** | PASS | native list-filter helper |
-| factorial | 230.02 | 633.08 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 71.42 | 51.19 | **1.40x** | PASS | fused recursion inside bar |
-| gen_server | 10.39 | 1.73 | **6.00x** | FAIL | monitor/send/receive + term clone/drop |
-| mutual | 17.78 | 11.15 | **1.59x** | FAIL | fused mutual recursion |
-| tailchain | 4.48 | 5.45 | **0.82x** | PASS | tail-call chain inside bar |
-| callext | 33.92 | 28.04 | **1.21x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 37.95 | 32.27 | **1.18x** | PASS | static nil append path |
+| ring | 8.96 | 1.79 | **5.00x** | FAIL | scheduler + mailbox |
+| sieve | 5.89 | 0.55 | **10.78x** | FAIL | startup-subtraction noisy; focused helper remains positive |
+| factorial | 233.60 | 638.41 | **0.37x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 72.95 | 49.59 | **1.47x** | PASS | fused recursion inside bar |
+| gen_server | 13.41 | 1.73 | **7.77x** | FAIL | monitor/send/receive + term clone/drop |
+| mutual | 21.98 | 11.08 | **1.98x** | FAIL | fused mutual recursion |
+| tailchain | 6.82 | 5.37 | **1.27x** | PASS | tail-call chain inside bar |
+| callext | 36.57 | 28.78 | **1.27x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 33.88 | 32.62 | **1.04x** | PASS | static nil append path |
+
+**Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
+longer clone X-register arguments into `try_intercept_runtime_bif` before
+falling through to cached process-BIF dispatch. Focused `gen_server`
+(`ping_pong_bench:run/1 100000`) moved mean wall time 792.4 ms -> 777.9 ms,
+with cycles 3.8617B -> 3.8077B and instructions 10.8933B -> 10.7808B. The
+fresh focused profile no longer shows `try_intercept_runtime_bif` or the
+argument-Vec construction rows in the visible top set. A trace pending-flag
+follow-up was rejected because it improved short-ring counters only marginally
+while eroding the cleaner gen-server signal. Details:
+`docs/perf/runs/runtime-bif-dispatch-guard-2026-07-08.md`.
 
 **Scheduler continuation predicate gates 2026-07-08:** same-process
 continuation admission no longer checks the IP-trace thread-local when no

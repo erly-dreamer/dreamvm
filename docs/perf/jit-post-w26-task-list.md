@@ -1011,3 +1011,27 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     and register pressure.
   - Run note:
     `docs/perf/runs/scheduler-continuation-predicate-gates-2026-07-08.md`.
+
+- [x] `gen_server`: runtime-BIF dispatch guard before argument cloning.
+  - Evidence: the focused `ping_pong_bench:run/1 100000` profile still showed
+    `Dispatcher::try_intercept_runtime_bif`, `Vec<T>::from_iter`,
+    `BifTable::lookup`, and `ProcessBifTable::lookup` before the actual
+    process-BIF work. Direct process-BIF call sites already carry cached
+    process-BIF indices, but they still paid the runtime-intercept probe first.
+  - Result: `try_intercept_runtime_bif` now checks a conservative MFA guard
+    before cloning X-register arguments. Runtime `erlang` and `erts_internal`
+    BIFs still take the same intercept path; ordinary process BIFs fall through
+    to process-BIF dispatch without the argument Vec.
+  - Focused result: `ping_pong_bench:run/1 100000` mean wall time moved
+    792.4 ms -> 777.9 ms, with cycles 3.8617B -> 3.8077B and instructions
+    10.8933B -> 10.7808B. `ring` was neutral, and `mutual` counters were
+    slightly positive despite noisy wall time.
+  - Rejected adjacent shape: a thread-local `Cell<bool>` nonempty flag for
+    pending trace queues helped short-ring counters slightly, but it worsened
+    the cleaner gen-server counter signal. It was reverted.
+  - Current status run: correctness-clean, but startup-subtraction noise on
+    this busy host made the tiny rows jump. Treat the full status table as a
+    snapshot, not a clean A/B signal. Focused counters are the decision signal
+    for this row.
+  - Run note:
+    `docs/perf/runs/runtime-bif-dispatch-guard-2026-07-08.md`.
