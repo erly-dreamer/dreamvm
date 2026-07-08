@@ -1191,6 +1191,7 @@ impl Scheduler {
                 // module/init-args read locks entirely.
                 let init_args_arc = self.slot_context_cache.init_args(&self.env);
                 let module_table = self.slot_context_cache.module_table(&self.env);
+                let current_pid_key = self.table.local_pid_key(&erl_pid);
                 // R5: snapshot the runtime scheduler count for this slot's
                 // `system_info` replies (Relaxed: set once at boot, never races a
                 // reader). Bound before `proc_ctx` so the `&mut self.io`/`&mut
@@ -1202,6 +1203,7 @@ impl Scheduler {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let mut proc_ctx = ProcessBifCtx {
                     table: &mut self.table,
+                    current_pid_key,
                     process_bif_table: &self.env.bifs.process_bif_table,
                     atom_table: &self.env.atom_table,
                     // Seed from the per-scheduler scratch (mem::take leaves an empty

@@ -23,9 +23,9 @@ homes:
 > means DREAM is 46x slower. All numbers are verbatim from the committed rigs
 > (`scripts/perf-throughput.sh`, `-spawn-rss.sh`, `-cold-start.sh`,
 > `-dist-throughput.sh`, `-phoenix-liveview-load.sh`); no fabricated numbers.
-> The dev box has no `perf` (attribution is portable in-VM counters). The
-> application-latency aggregate run owed by earlier revisions of this doc has now been
-> taken on the (steward-cleared) dev box -- see `## Application-latency aggregate gate`.
+> The application-latency aggregate run owed by earlier revisions of this doc
+> has now been taken on the steward-cleared dev box. See
+> `## Application-latency aggregate gate`.
 >
 > **`perf` works in-sandbox (updated 2026-07-08):** user-space sampling and
 > hardware counters are available. Use `perf stat -r 5 -e
@@ -260,24 +260,37 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status rerun after internal
-FxHash indexes and borrowed process-BIF args on the main release binary
-(`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via `perf-throughput.sh` on this
-32-core box).** `ring` and `gen_server` ratios are noisy because their C-BEAM
-compute is sub-2ms; the DREAM D-cmp ms is the more stable signal. This is the
-plain release build, not the PGO build (`experiments/pgo-release-build.md`).
+divergence). **Numbers below are the 2026-07-08 status rerun after
+current-process keyed receive paths and the guarded resident local-pid USER send
+lane (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via `perf-throughput.sh` on
+this 32-core box).** `ring` and `gen_server` ratios are noisy because their
+C-BEAM compute is sub-2ms; focused A/B counters are the better change signal for
+process-row tweaks. This is the plain release build, not the PGO build
+(`experiments/pgo-release-build.md`).
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 2.98 | 1.35 | **2.20x** | FAIL | scheduler + mailbox |
-| sieve | 4.65 | 0.51 | **9.05x** | FAIL | list recursion |
-| factorial | 225.03 | 578.51 | **0.39x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 74.47 | 51.36 | **1.45x** | PASS | fused recursion + scheduler seam |
-| gen_server | 10.85 | 1.70 | **6.40x** | FAIL | dispatch + term clone/drop |
-| mutual | 15.88 | 11.05 | **1.44x** | PASS | fused mutual recursion |
-| tailchain | 2.58 | 5.29 | **0.49x** | PASS | tail-call chain inside bar |
-| callext | 33.76 | 28.29 | **1.19x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 30.99 | 32.24 | **0.96x** | PASS | static nil append path |
+| ring | 6.87 | 1.71 | **4.03x** | FAIL | scheduler + mailbox |
+| sieve | 5.70 | 0.51 | **11.19x** | FAIL | list recursion |
+| factorial | 230.02 | 633.62 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 75.95 | 50.52 | **1.50x** | FAIL | fused recursion + scheduler seam |
+| gen_server | 9.93 | 1.71 | **5.81x** | FAIL | dispatch + term clone/drop |
+| mutual | 21.25 | 11.18 | **1.90x** | FAIL | fused mutual recursion |
+| tailchain | 5.22 | 5.36 | **0.97x** | PASS | tail-call chain inside bar |
+| callext | 39.29 | 28.72 | **1.37x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 37.74 | 32.79 | **1.15x** | PASS | static nil append path |
+
+**Focused re-measure 2026-07-08 after current-process keyed receive paths and
+resident local-pid USER send:** the change follows OTP's `c_p` receive shape and
+its direct local process send path. Paired A/B against the saved pre-change
+release binary moved the `ping_pong_bench:run/1 100000` minimum 794 ms -> 786 ms
+with a flat 805 ms median. Hardware counters gave the decision signal: cycles
+fell 3.943980B -> 3.921725B, while instructions stayed flat. `ring:run/2 1000
+50000` counters moved harder: cycles 310.342M -> 307.467M, instructions
+824.824M -> 811.916M, and branches 140.143M -> 138.424M. Branch misses rose
+slightly on both rows, so this is a modest retained process-row move, not a
+bar-crossing event. Details:
+`docs/perf/runs/scheduler-current-pid-send-2026-07-08.md`.
 
 **Focused re-measure 2026-07-08 after export call-site caching:** static
 external user-code callsites now cache the resolved target module generation and

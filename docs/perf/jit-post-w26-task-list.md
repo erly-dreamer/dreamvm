@@ -842,3 +842,23 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     remains a shared second row.
   - Run note:
     `docs/perf/runs/scheduler-post-dispatch-slot-join-2026-07-08.md`.
+
+- [x] Current-process receive key and resident local-pid send lane.
+  - Previous state: the standalone receive-marker implementation was
+    correctness-clean but counter-negative because the reserve opcode still
+    rediscovered the current process through `ProcessTable`. OTP's receive
+    opcodes operate on `c_p`, and local pid send looks up the target process
+    once before `erts_send_message`.
+  - Landed follow-up: `ProcessBifCtx` carries a cached `LocalPidKey` for the
+    running process, receive hot paths use that key for ingest, peek,
+    save-pointer movement, token consume, timer cancellation, wait timeout, and
+    signal drain, and `op_send` has a guarded resident local-pid USER send lane.
+  - Result: this is a modest retained process-row move, not a bar-crossing
+    event. `ring:run/2 1000 50000` counters fell 310.342M -> 307.467M cycles
+    and 824.824M -> 811.916M instructions. `ping_pong_bench:run/1 100000`
+    cycles fell 3.943980B -> 3.921725B with flat instructions and flat median
+    wall time.
+  - Current status run: correctness-clean, with `gen_server` at 5.81x, `ring`
+    at 4.03x, `sieve` at 11.19x, `fib` at 1.50x, and `mutual` at 1.90x.
+  - Run note:
+    `docs/perf/runs/scheduler-current-pid-send-2026-07-08.md`.

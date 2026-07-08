@@ -1090,6 +1090,14 @@ impl std::hash::Hasher for LocalPidHasher {
     }
 }
 
+/// Packed key for a process known to live on this node.
+///
+/// The key is intentionally opaque outside `dreamvm-process`; callers can cache
+/// it for repeated current-process table access, but construction remains behind
+/// the local-node check in [`ProcessTable::local_pid_key`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct LocalPidKey(u64);
+
 /// The live-process map, keyed by a packed local-pid `u64` instead of the full
 /// `erly_symbols::Pid`.
 ///
@@ -1123,6 +1131,11 @@ impl LocalPidMap {
         (pid.id() as u64) | ((pid.serial() as u64) << 32)
     }
 
+    #[inline]
+    fn local_key(pid: &ErlPid) -> LocalPidKey {
+        LocalPidKey(Self::key(pid))
+    }
+
     fn new() -> Self {
         Self::default()
     }
@@ -1135,6 +1148,16 @@ impl LocalPidMap {
     #[inline]
     fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
         self.inner.get_mut(&Self::key(pid))
+    }
+
+    #[inline]
+    fn get_by_key(&self, key: LocalPidKey) -> Option<&Process> {
+        self.inner.get(&key.0)
+    }
+
+    #[inline]
+    fn get_mut_by_key(&mut self, key: LocalPidKey) -> Option<&mut Process> {
+        self.inner.get_mut(&key.0)
     }
 
     fn insert(&mut self, pid: ErlPid, proc: Process) -> Option<Process> {
@@ -2154,6 +2177,53 @@ impl ProcessTable {
         wake_target_on_success: bool,
     ) -> Result<Option<ErlPid>, SendError> {
         self.deliver_send_prio(caller, to, msg, wake_target_on_success, false)
+    }
+
+    /// Fast lane for the common `Pid ! Msg` resident-local USER send.
+    ///
+    /// Returns `None` when the caller must use [`Self::deliver_send`] because a
+    /// less common semantic is in play: cross-scheduler routing, migration
+    /// directory routing, an active sender seq-trace token, a remote target, or
+    /// an io-reply waiter that needs the trap-slot intercept. Returns
+    /// `Some(None)` for a local dead pid (BEAM silent drop) and
+    /// `Some(Some(pid))` when the message was delivered locally.
+    pub fn try_deliver_local_pid_user_fast(
+        &mut self,
+        caller: &ErlPid,
+        target: &ErlPid,
+        msg: Term,
+    ) -> Option<Option<ErlPid>> {
+        if self.cross_sched.is_some() || self.inbox_directory.is_some() {
+            return None;
+        }
+        if caller.node() != self.local_node() || target.node() != self.local_node() {
+            return None;
+        }
+        if self
+            .processes
+            .get(caller)
+            .and_then(|p| p.flags.seq_trace_token.as_ref())
+            .is_some()
+        {
+            return None;
+        }
+
+        let target_local = self.localize_pid_for_lookup(target);
+        let target: &ErlPid = &target_local;
+        if target.node() != self.local_node() {
+            return None;
+        }
+        let Some(proc) = self.processes.get_mut(target) else {
+            return Some(None);
+        };
+        if proc
+            .rare_opt()
+            .is_some_and(|r| !r.io_reply_waiters.is_empty())
+        {
+            return None;
+        }
+        proc.push_msg_token(msg, MsgToken::from_user_send(None));
+        Some(Some(target.clone()))
     }
 
     /// Priority-aware form of [`Self::deliver_send`] (EEP-76). `priority` carries
@@ -3230,6 +3300,40 @@ impl ProcessTable {
         }
     }
 
+    /// Ingest staged cross-scheduler entries for a cached local process key.
+    ///
+    /// This is the current-process receive fast lane. Empty ingests avoid the
+    /// `ErlPid` node check and full-key recomputation while preserving the same
+    /// routed message semantics as [`Self::ingest`] whenever staged work exists.
+    pub fn ingest_by_local_key(&mut self, key: LocalPidKey) {
+        let (pid, staged) = match self.processes.get_by_key(key) {
+            Some(proc) => {
+                let staged = proc.inbox.take_staged();
+                if staged.is_empty() {
+                    return;
+                }
+                (proc.pid.inner().clone(), staged)
+            }
+            None => return,
+        };
+        for entry in staged {
+            match entry {
+                StagedEntry::Message {
+                    term,
+                    token,
+                    priority,
+                } => {
+                    self.send_msg_token_prio(&pid, term, token, priority);
+                }
+                StagedEntry::Signal(signal) => {
+                    if let Some(proc) = self.processes.get_mut_by_key(key) {
+                        proc.inbox.push_signal(*signal);
+                    }
+                }
+            }
+        }
+    }
+
     /// Deliver a computed introspection reply to `requester`, choosing the local
     /// poll-cell or the cross-scheduler reply route (the N>1 request/reply RESUME
     /// leg, K-A 5f).
@@ -3784,6 +3888,23 @@ impl ProcessTable {
         self.processes.get(pid)
     }
 
+    /// Return the packed key for a local-node pid.
+    ///
+    /// The node check stays here so users of [`LocalPidKey`] can rely on the key
+    /// addressing only this table's local process namespace.
+    pub fn local_pid_key(&self, pid: &ErlPid) -> Option<LocalPidKey> {
+        if pid.node() == self.local_node() {
+            Some(LocalPidMap::local_key(pid))
+        } else {
+            None
+        }
+    }
+
+    /// Look up a process by a cached local pid key.
+    pub fn get_by_local_key(&self, key: LocalPidKey) -> Option<&Process> {
+        self.processes.get_by_key(key)
+    }
+
     /// Mutable lookup. Foreign-node pids miss; local pids are creation-agnostic.
     /// See [`Self::get`].
     pub fn get_mut(&mut self, pid: &ErlPid) -> Option<&mut Process> {
@@ -3791,6 +3912,11 @@ impl ProcessTable {
             return None;
         }
         self.processes.get_mut(pid)
+    }
+
+    /// Mutable lookup by a cached local pid key.
+    pub fn get_mut_by_local_key(&mut self, key: LocalPidKey) -> Option<&mut Process> {
+        self.processes.get_mut_by_key(key)
     }
 
     /// Whether a PID is registered in the table. Foreign-node pids are not.
@@ -6378,6 +6504,22 @@ impl ProcessTable {
         }
     }
 
+    /// Cancel the receive-after timer for a cached local pid key.
+    pub fn cancel_receive_timer_by_local_key(&mut self, key: LocalPidKey) {
+        let armed_ref = match self.processes.get_mut_by_key(key) {
+            Some(proc) => {
+                proc.receive_timeout_ip = None;
+                proc.receive_timed_out = None;
+                proc.receive_timeout_deadline = None;
+                proc.receive_timer.take()
+            }
+            None => None,
+        };
+        if let Some(r) = armed_ref {
+            self.timers.cancel(&r, 0);
+        }
+    }
+
     /// Take the post-receive resume IP recorded when a receive-after timer
     /// fired, clearing it (A4).
     ///
@@ -6705,6 +6847,77 @@ mod tests {
         let pid = t.spawn(SpawnOpts::default());
         let proc = t.get(&pid).unwrap();
         assert!(proc.inbox.message_is_empty());
+    }
+
+    #[test]
+    fn local_pid_user_fast_delivers_tokenless_user_send() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+
+        assert_eq!(delivered, Some(Some(target.clone())));
+        let proc = t.get_mut(&target).expect("target remains live");
+        assert_eq!(proc.inbox.peek_current(), Some(&Term::from(7i64)));
+        assert_eq!(proc.consume_current_msg_token(), MsgToken::Nil);
+    }
+
+    #[test]
+    fn local_pid_user_fast_silent_drops_dead_local_pid() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.exit_process(&target, ExitReason::Normal);
+
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+
+        assert_eq!(delivered, Some(None));
+    }
+
+    #[test]
+    fn local_pid_user_fast_defers_when_sender_has_seq_trace_token() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.get_mut(&caller)
+            .expect("caller remains live")
+            .flags
+            .seq_trace_token = Some(SeqTraceToken::default());
+
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+
+        assert_eq!(delivered, None);
+        assert!(
+            t.get(&target)
+                .expect("target remains live")
+                .inbox
+                .message_is_empty()
+        );
+    }
+
+    #[test]
+    fn local_pid_user_fast_defers_when_io_reply_waiter_is_present() {
+        use std::sync::Mutex;
+
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        t.get_mut(&target)
+            .expect("target remains live")
+            .rare_mut()
+            .io_reply_waiters
+            .insert(make_ref(99), Arc::new(Mutex::new(None)));
+
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+
+        assert_eq!(delivered, None);
+        assert!(
+            t.get(&target)
+                .expect("target remains live")
+                .inbox
+                .message_is_empty()
+        );
     }
 
     #[test]
