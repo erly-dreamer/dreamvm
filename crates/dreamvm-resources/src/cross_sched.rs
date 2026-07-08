@@ -1000,16 +1000,22 @@ impl std::fmt::Debug for MigrationOverride {
 // Channel<T> -- the MPSC transport the per-scheduler inbox (R2) is built on.
 // ---------------------------------------------------------------------------
 
-type Inner<T> = Arc<Mutex<Vec<T>>>;
+struct ChannelInner<T> {
+    queue: Mutex<Vec<T>>,
+    queued: AtomicUsize,
+}
+
+type Inner<T> = Arc<ChannelInner<T>>;
 
 /// A minimal multi-producer / single-consumer FIFO channel.
 ///
 /// This is the transport the per-scheduler cross-scheduler inbox (R2) is built
 /// on. It generalises the proven [`crate::dist_inbox::DistInbox`] pattern: an
-/// `Arc<Mutex<Vec<T>>>` split into a cloneable [`Sender`] (producers push) and a
-/// single [`Receiver`] (the owning scheduler drains the whole buffer at a slot
-/// boundary). The whole-buffer drain keeps the lock all-but-uncontended (one
-/// `Vec::push` per producer, one `mem::take` per consumer).
+/// `Arc<Mutex<Vec<T>>>` plus a pending count, split into a cloneable [`Sender`]
+/// (producers push) and a single [`Receiver`] (the owning scheduler drains the
+/// whole buffer at a slot boundary). The whole-buffer drain keeps the lock
+/// all-but-uncontended (one `Vec::push` per producer, one `mem::take` per
+/// consumer), and the pending count lets empty scheduler slots skip the lock.
 ///
 /// Landed in R1 -- ahead of the R2 inbox wiring -- so loom harness #1 can model
 /// FIFO + no-loss of [`CrossSchedSignal`] values across concurrent producers
@@ -1043,7 +1049,10 @@ impl<T> Channel<T> {
     /// [`Sender::send`]; the single consumer calls [`Receiver::drain`].
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> (Sender<T>, Receiver<T>) {
-        let inner: Inner<T> = Arc::new(Mutex::new(Vec::new()));
+        let inner: Inner<T> = Arc::new(ChannelInner {
+            queue: Mutex::new(Vec::new()),
+            queued: AtomicUsize::new(0),
+        });
         (Sender(Arc::clone(&inner)), Receiver(inner))
     }
 }
@@ -1052,26 +1061,27 @@ impl<T> Sender<T> {
     /// Enqueue one value. Never blocks beyond acquiring the lock for a single
     /// `Vec::push`.
     pub fn send(&self, value: T) {
-        self.0
-            .lock()
-            .expect("cross-sched inbox poisoned")
-            .push(value);
+        let mut guard = self.0.queue.lock().expect("cross-sched inbox poisoned");
+        guard.push(value);
+        self.0.queued.fetch_add(1, Ordering::Release);
     }
 }
 
 impl<T> Receiver<T> {
     /// Drain the whole buffer, returning queued values in FIFO order.
     pub fn drain(&self) -> Vec<T> {
-        let mut guard = self.0.lock().expect("cross-sched inbox poisoned");
-        std::mem::take(&mut *guard)
+        if self.0.queued.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut guard = self.0.queue.lock().expect("cross-sched inbox poisoned");
+        let drained = std::mem::take(&mut *guard);
+        self.0.queued.store(0, Ordering::Release);
+        drained
     }
 
     /// `true` if no value is currently queued.
     pub fn is_empty(&self) -> bool {
-        self.0
-            .lock()
-            .expect("cross-sched inbox poisoned")
-            .is_empty()
+        self.0.queued.load(Ordering::Acquire) == 0
     }
 }
 

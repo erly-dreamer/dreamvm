@@ -18,9 +18,11 @@
 //! [`SocketDeliveryRegistry`] arcs (Phase 1.5 / Phase 2 of the per-VM chain).
 //!
 //! Cross-VM isolation contract: two Schedulers in the same process each carry
-//! their own `Arc<AsyncBifVmState>` and install distinct arcs per slot. An
-//! `owning_pid_attribution()` read inside a slot always returns the pid the
-//! Scheduler that owns *that* slot stamped, never a pid from a sibling VM.
+//! their own `Arc<AsyncBifVmState>` and install distinct arcs per slot. The
+//! scheduler hot path publishes the current pid in a slot-local thread cell and
+//! marks the owning `AsyncBifVmState` as executing. An
+//! `owning_pid_attribution()` read inside a slot returns the pid stamped for
+//! that slot, never a pid from a sibling VM.
 //!
 //! # Attribution-only contract
 //!
@@ -44,7 +46,10 @@
 //! loop in `Scheduler::resume_completed_traps` are the surviving substrate.
 
 use std::cell::RefCell;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 use dreamvm_term::Pid;
 
@@ -59,7 +64,18 @@ pub struct AsyncBifVmState {
     /// or `None` outside a slot. Written by
     /// [`set_current_pid`]/[`clear_current_pid`], read by
     /// [`owning_pid_attribution`].
+    ///
+    /// The scheduler slot fast path uses `CURRENT_SLOT_PID` instead of this
+    /// lock. This field remains the direct-state API for off-slot tests and
+    /// callers that explicitly manipulate an `AsyncBifVmState`.
     current_pid: RwLock<Option<Pid>>,
+
+    /// Whether this scheduler is currently executing a process slot.
+    ///
+    /// Run-queue observers only need the executing bit, not the pid payload, so
+    /// the scheduler hot path updates this atomically instead of taking the
+    /// `current_pid` lock every slot.
+    executing: AtomicBool,
 }
 
 impl AsyncBifVmState {
@@ -67,6 +83,7 @@ impl AsyncBifVmState {
     pub fn new() -> Self {
         Self {
             current_pid: RwLock::new(None),
+            executing: AtomicBool::new(false),
         }
     }
 
@@ -76,6 +93,7 @@ impl AsyncBifVmState {
         if let Ok(mut slot) = self.current_pid.write() {
             *slot = Some(pid);
         }
+        self.mark_executing();
     }
 
     /// Clear the current-slot pid in this VM's state.  Called by the
@@ -84,12 +102,26 @@ impl AsyncBifVmState {
         if let Ok(mut slot) = self.current_pid.write() {
             *slot = None;
         }
+        self.clear_executing();
     }
 
     /// Read the current-slot pid.  `None` if no slot is active or the lock
     /// is poisoned.
     pub fn current_pid(&self) -> Option<Pid> {
         self.current_pid.read().ok().and_then(|g| g.clone())
+    }
+
+    /// `true` while the owning scheduler is executing a process slot.
+    pub fn is_executing(&self) -> bool {
+        self.executing.load(Ordering::Relaxed)
+    }
+
+    fn mark_executing(&self) {
+        self.executing.store(true, Ordering::Relaxed);
+    }
+
+    fn clear_executing(&self) {
+        self.executing.store(false, Ordering::Relaxed);
     }
 }
 
@@ -107,6 +139,14 @@ thread_local! {
     /// Scheduler keep working.
     static CURRENT_VM_STATE: RefCell<Option<Arc<AsyncBifVmState>>> =
         const { RefCell::new(None) };
+
+    /// Current process pid for the active scheduler slot on this OS thread.
+    ///
+    /// This is the hot attribution payload read by socket, port, and native BIF
+    /// paths. The per-VM state above still supplies cross-VM identity and the
+    /// run-queue executing bit, but reading the pid itself does not need an
+    /// `RwLock` on the scheduler thread.
+    static CURRENT_SLOT_PID: RefCell<Option<Pid>> = const { RefCell::new(None) };
 }
 
 /// Install `state` as the per-VM async-BIF state for the running scheduler
@@ -115,11 +155,19 @@ thread_local! {
 /// install discipline.
 pub fn set_current_vm_state(state: Arc<AsyncBifVmState>) {
     CURRENT_VM_STATE.with(|c| *c.borrow_mut() = Some(state));
+    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
 }
 
 /// Remove the per-VM async-BIF state from the slot-scoped thread-local.
 pub fn clear_current_vm_state() {
-    CURRENT_VM_STATE.with(|c| *c.borrow_mut() = None);
+    CURRENT_VM_STATE.with(|c| {
+        let mut slot = c.borrow_mut();
+        if let Some(state) = slot.as_ref() {
+            state.clear_executing();
+        }
+        *slot = None;
+    });
+    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
 }
 
 /// The slot-scoped per-VM async-BIF state, if a scheduler slot is currently
@@ -154,6 +202,30 @@ pub fn current_or_fallback() -> Arc<AsyncBifVmState> {
     current_vm_state().unwrap_or_else(fallback_vm_state)
 }
 
+/// Install the scheduler slot's attribution state and pid in one hot-path step.
+///
+/// This is the scheduler-facing variant of `set_current_vm_state` plus
+/// `set_current_pid`. It preserves the per-VM executing bit for scheduler
+/// statistics while keeping the pid payload in thread-local storage, avoiding a
+/// lock write on every compute slot.
+pub fn set_current_slot(state: Arc<AsyncBifVmState>, pid: Pid) {
+    state.mark_executing();
+    CURRENT_VM_STATE.with(|c| *c.borrow_mut() = Some(state));
+    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = Some(pid));
+}
+
+/// Clear the scheduler slot installed by [`set_current_slot`].
+pub fn clear_current_slot() {
+    CURRENT_VM_STATE.with(|c| {
+        let mut slot = c.borrow_mut();
+        if let Some(state) = slot.as_ref() {
+            state.clear_executing();
+        }
+        *slot = None;
+    });
+    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
+}
+
 /// Record the pid of the process about to run a scheduler slot.
 ///
 /// The scheduler calls this immediately before driving the process and
@@ -161,12 +233,22 @@ pub fn current_or_fallback() -> Arc<AsyncBifVmState> {
 /// slot-installed `Arc<AsyncBifVmState>` (or the fallback off-slot), so two
 /// Schedulers each see only the pid they themselves stamped.
 pub fn set_current_pid(pid: Pid) {
-    current_or_fallback().set_current_pid(pid);
+    if let Some(state) = current_vm_state() {
+        CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = Some(pid.clone()));
+        state.set_current_pid(pid);
+    } else {
+        fallback_vm_state().set_current_pid(pid);
+    }
 }
 
 /// Clear the current-process pid after a scheduler slot ends.
 pub fn clear_current_pid() {
-    current_or_fallback().clear_current_pid();
+    if let Some(state) = current_vm_state() {
+        CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
+        state.clear_current_pid();
+    } else {
+        fallback_vm_state().clear_current_pid();
+    }
 }
 
 /// The pid of the process currently running on this scheduler slot, if any.
@@ -175,7 +257,9 @@ pub fn clear_current_pid() {
 /// [`owning_pid_attribution`] at use sites where the attribution-only intent
 /// should be explicit.
 pub fn current_pid() -> Option<Pid> {
-    current_or_fallback().current_pid()
+    CURRENT_SLOT_PID
+        .with(|c| c.borrow().clone())
+        .or_else(|| current_or_fallback().current_pid())
 }
 
 /// The pid of the process whose socket resources are being attributed.
@@ -188,7 +272,7 @@ pub fn current_pid() -> Option<Pid> {
 /// (unit tests, HO-BIF re-entries), in which case resource attribution is
 /// skipped.
 pub fn owning_pid_attribution() -> Option<Pid> {
-    current_or_fallback().current_pid()
+    current_pid()
 }
 
 #[cfg(test)]
@@ -247,5 +331,24 @@ mod tests {
         // After clearing, vm_a still holds its original stamp.
         assert_eq!(vm_a.current_pid(), Some(pid(10)));
         assert_eq!(vm_b.current_pid(), Some(pid(11)));
+    }
+
+    #[test]
+    fn scheduler_slot_uses_thread_local_pid_and_executing_bit() {
+        let vm = Arc::new(AsyncBifVmState::new());
+        let p = pid(42);
+
+        set_current_slot(Arc::clone(&vm), p.clone());
+        assert_eq!(owning_pid_attribution(), Some(p));
+        assert!(vm.is_executing());
+        assert_eq!(
+            vm.current_pid(),
+            None,
+            "the scheduler hot path keeps the pid in CURRENT_SLOT_PID"
+        );
+
+        clear_current_slot();
+        assert_eq!(owning_pid_attribution(), None);
+        assert!(!vm.is_executing());
     }
 }

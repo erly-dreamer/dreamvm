@@ -76,14 +76,16 @@ becomes a priority.
   schedulers. See below.
 - `cross_sched` module (multi-scheduler R1, v0.6): the cross-scheduler signal
   payload `CrossSchedSignal` (the transport envelope for a send/signal to a
-  process owned by another scheduler -- `Send`, `Link`, `Unlink`, `Monitor`,
+  process owned by another scheduler: `Send`, `Link`, `Unlink`, `Monitor`,
   `Demonitor`, `MonitorDown`, `Exit`, `GroupLeader`) plus the generic
   `Channel<T>` MPSC transport (`Sender` / `Receiver`) the per-scheduler inbox
-  (R2) is built on. Same layer-5 sans-io placement as `dist_inbox`: the
-  producers (BIFs at L6, the scheduler at L7, tokio I/O tasks) and the single
-  consumer (the owning scheduler) all reach down here, and the tokio-free home
-  keeps the inbox loom harness buildable (`dreamvm-sched` cannot compile under
-  `--cfg loom` because `tokio::net` is `#![cfg(not(loom))]`). The
+  (R2) is built on. `Channel<T>` carries a pending count next to its `Mutex<Vec>`
+  so empty scheduler slots skip the inbox lock. Same layer-5 sans-io placement
+  as `dist_inbox`: the producers (BIFs at L6, the scheduler at L7, tokio I/O
+  tasks) and the single consumer (the owning scheduler) all reach down here, and
+  the tokio-free home keeps the inbox loom harness buildable (`dreamvm-sched`
+  cannot compile under `--cfg loom` because `tokio::net` is
+  `#![cfg(not(loom))]`). The
   scheduler-layer routing function (`home_scheduler`) lives in `dreamvm-sched`,
   which re-exports these types. See ADR 0014 /
   `docs/design/multi-scheduler-runtime.md` (R1). Observability O4a (ADR 0016)
@@ -190,22 +192,24 @@ current-pid attribution slot.
 When a blocking BIF constructs a socket/TLS resource it stamps the resource
 with the pid of the process currently being driven, read via
 `owning_pid_attribution()`, so that `close_owned_sockets_for_owner` can clean
-up handles on process exit. The pid lives on a per-VM `AsyncBifVmState` that
-each `Scheduler` owns in an `Arc` and installs into a slot-scoped thread-local
-(`set_current_vm_state` / `clear_current_vm_state`), mirroring the
-`socket_delivery` install discipline; off-slot callers (unit tests without a
-Scheduler) fall back to a per-OS-thread default. Two Schedulers each carry a
-distinct `Arc`, so an attribution read inside a slot returns only the pid that
-slot's owning Scheduler stamped.
+up handles on process exit. The scheduler installs a per-scheduler
+`AsyncBifVmState` plus the current pid with `set_current_slot`; the state
+tracks the executing bit used by scheduler statistics, while the pid payload
+lives in a slot-local thread cell so the compute hot path does not take an
+`RwLock` every slot. Off-slot callers (unit tests without a Scheduler) fall
+back to a per-OS-thread default. Two Schedulers each carry a distinct `Arc`, so
+an attribution read inside a slot returns only the pid that slot's owning
+Scheduler stamped.
 
 Public surface: `AsyncBifVmState` (`new`, `set_current_pid`,
-`clear_current_pid`, `current_pid`), the install pair
+`clear_current_pid`, `current_pid`, `is_executing`), the scheduler install pair
+`set_current_slot` / `clear_current_slot`, the compatibility install pair
 `set_current_vm_state` / `clear_current_vm_state`, the readers
 `current_vm_state` / `fallback_vm_state` / `current_or_fallback`, the free
 helpers `set_current_pid` / `clear_current_pid` / `current_pid`, and the
-intent-named `owning_pid_attribution`. Sans-IO: only `Arc`, `RwLock`, and a
-thread-local. This module depends on `erly-symbols` for `Pid`; it does not
-depend on `dreamvm-error`.
+intent-named `owning_pid_attribution`. Sans-IO: only `Arc`, `RwLock`, atomics,
+and thread-local storage. This module depends on `erly-symbols` for `Pid`; it
+does not depend on `dreamvm-error`.
 
 ## `cancel` -- cooperative cancellation for dirty closures (NIF-4)
 

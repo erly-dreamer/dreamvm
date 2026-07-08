@@ -50,16 +50,16 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: refresh the profiles for the remaining compute-heavy native rows
-before choosing the next JIT lever. The static-BIF append lane is no longer the
-largest integrated row after the JIT static `erlang:++/2` `CallExt` lowering,
-and the next `tailchain` profile closed the old `shim_store_int` top symbol.
-The latest branch oracle before W26 (REPS=5, 2026-07-07) showed: `tailchain`
-10.94x, `mutual` 10.89x, `fib` 9.29x, `ring` 7.30x, `callext` 6.63x,
-`gen_server` 6.41x, `sieve` 5.98x, `callext_bif` 4.91x, and `factorial` 0.39x
-PASS. The W26 normal release oracle matched OTP on every covered workload; its
-small OTP compute timings were noisy, so the focused frame-pointer A/B is the
-performance evidence for that chunk.
+Current lane: continue the post-slot-ambient-state perf pass. The latest
+landed scheduler batch removed the current-pid lock traffic from the slot hot
+path and added an empty cross-scheduler inbox gate. Hardware counters moved
+down across `fib`, `rec_mutual`, and `tailchain`; wall time was neutral to
+positive on the busy host. The next pickup should reprofile the current release
+binary and choose between remaining scheduler slot costs (clock calls,
+registry cleanup, pending-introspection scans, empty host/query polls) and
+generated-body work guided by native hot offsets. Do not re-pull raw tail
+`fcalls` threading without a new proof: the tried variants improved some
+branch-shaped signals but failed actual runtime and counter A/B.
 
 The post-fix `callext_bif` path has the generic intercept chain,
 `BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
@@ -102,10 +102,10 @@ expand `ProcessBifCtx` or `BifReturn` surfaces.
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
 binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
-ETS table object counts for `info(size)`, the JIT recursion-mode segment
-lattice, JIT exact small-integer branch / select lowering, the
-`cranelift_jit::backend` release-log suppression, the static `erlang:++/2`
-call_ext early BIF path, the direct static append dispatch path, the combined
+ETS table object counts for `info(size)`, the scheduler ambient slot-state
+batch, the JIT recursion-mode segment lattice, JIT exact small-integer branch
+and select lowering, the `cranelift_jit::backend` release-log suppression, the
+static `erlang:++/2` call_ext early BIF path, the direct static append dispatch path, the combined
 call-profile gate, the direct append single-walk cost path, the direct
 `CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
 dispatch, the hot continue return-channel split, the append local-state split,
@@ -148,14 +148,12 @@ or ADR-decided.)
 
 ## Last completed
 
-**Inline JIT fixnum stores (2026-07-07).** The post-W25 `tailchain` profile put
-`shim_store_int` at 33.50% self time. Tier-2 raw integer stores now range-check
-the result, verify the old X slot is a fixnum, and write the tagged word inline;
-bignum promotion and heap-slot replacement still fall back to the existing
-drop-safe shim. Focused frame-pointer release A/B moved
-`jit_tailchain:run/1 100000000` 1.215s -> 982.6ms, a 1.24x speedup, with `fib`
-and `rec_mutual` positive and `ring` neutral. The normal release throughput
-oracle matched OTP on every covered workload.
+**Scheduler ambient slot state (2026-07-08).** The slot hot path now publishes
+the current pid through a thread-local slot payload and uses
+`AsyncBifVmState::is_executing()` for run-queue observers, avoiding the
+per-slot current-pid `RwLock` write/read pair. The cross-scheduler inbox now
+has a pending-count empty gate. Focused release A/B was wall-time neutral to
+positive and moved cycles down on `fib`, `rec_mutual`, and `tailchain`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

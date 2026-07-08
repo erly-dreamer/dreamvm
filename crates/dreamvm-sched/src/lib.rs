@@ -689,11 +689,11 @@ pub struct Scheduler {
 
     /// Per-scheduler async-BIF attribution slot (K-A chunk 5g).
     ///
-    /// Holds the pid of the process THIS scheduler is driving in the current
-    /// slot, installed into the slot-scoped thread-local
-    /// (`async_bif::set_current_vm_state`) at the top of every dispatch step and
-    /// read by socket/TLS BIFs via `async_bif::owning_pid_attribution()` to
-    /// attribute a newly-created (or transferred) socket to its owner.
+    /// Holds this scheduler's slot-attribution state. The scheduler installs it
+    /// with the current pid via `async_bif::set_current_slot` at the top of
+    /// every dispatch step; socket/TLS BIFs read the pid via
+    /// `async_bif::owning_pid_attribution()` to attribute a newly-created (or
+    /// transferred) socket to its owner.
     ///
     /// This is **per-scheduler**, NOT node-global: "which process is running on
     /// MY slot right now" is inherently a per-scheduler fact. Sharing one cell
@@ -702,9 +702,8 @@ pub struct Scheduler {
     /// `current_pid`, so a `controlling_process/2` owner-gate on scheduler A read
     /// scheduler B's running pid as the caller and spuriously returned
     /// `{error, not_owner}` at N>1 (the ssh known_hosts reverify flake). Each
-    /// sibling now owns a distinct `AsyncBifVmState`, so the
-    /// `AsyncBifVmState`-level isolation contract (its module doc) holds at the
-    /// Scheduler level too. Contrast the node-global registries
+    /// sibling now owns a distinct `AsyncBifVmState`, so the scheduler-level
+    /// isolation contract holds. Contrast the node-global registries
     /// (`socket_delivery_registry`, `inet_async_inbox`): those route by a
     /// node-global id/pid and are correctly shared via `Environment`.
     async_bif_vm_state: Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
@@ -1098,10 +1097,11 @@ impl Scheduler {
     ///     running `statistics/1` observes every sibling's live queue depth. The
     ///     currently-executing process has been popped off the queue, so this is
     ///     OTP's `rq->len` (waiting, not running).
-    ///   - `executing` = whether that scheduler's `AsyncBifVmState` has a
-    ///     current pid installed -- set at the top of every dispatch step and
-    ///     cleared at slot end -- the OTP `ERTS_RUNQ_FLG_EXEC` analogue that
-    ///     `active_tasks` adds on top of `run_queue_len`.
+    ///   - `executing` = whether that scheduler's `AsyncBifVmState` says a
+    ///     process slot is active. The scheduler sets this at the top of every
+    ///     dispatch step and clears it at slot end. This is the OTP
+    ///     `ERTS_RUNQ_FLG_EXEC` analogue that `active_tasks` adds on top of
+    ///     `run_queue_len`.
     ///
     /// Called once at pool build; a re-install replaces the prior observer.
     pub fn install_run_queue_observer(
@@ -1117,7 +1117,7 @@ impl Scheduler {
                 .map(|(stealers, vm_state)| {
                     let len =
                         (stealers.max.len() + stealers.high.len() + stealers.normal.len()) as u64;
-                    let executing = vm_state.current_pid().is_some();
+                    let executing = vm_state.is_executing();
                     (len, executing)
                 })
                 .collect()

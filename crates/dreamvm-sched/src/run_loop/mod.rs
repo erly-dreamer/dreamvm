@@ -1089,8 +1089,10 @@ impl Scheduler {
             // Wall-clock the dispatch slot only when an enabled observability
             // feature consumes the span.
             let slot_start = slot_timing_on.then(std::time::Instant::now);
-            async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
-            async_bif::set_current_pid(dreamvm_term::Pid::new(erl_pid.clone()));
+            async_bif::set_current_slot(
+                Arc::clone(&self.async_bif_vm_state),
+                dreamvm_term::Pid::new(erl_pid.clone()),
+            );
             // Native-callback-into-BEAM (Blocker A): install this scheduler's
             // handle so an on-slot BIF (`ssl:listen/2` capturing a `sni_fun`
             // listener, `ssl:transport_accept/1` driving it) can grab a handle
@@ -1150,8 +1152,7 @@ impl Scheduler {
             resource_registry::clear_current_registry();
             inet_async_inbox::clear_current_inbox();
             dreamvm_bif_erlang::clear_current_vm();
-            async_bif::clear_current_vm_state();
-            async_bif::clear_current_pid();
+            async_bif::clear_current_slot();
             dreamvm_node_substrate::clear_current_native_callback_handle();
             // Store elapsed as Duration for sub-ms precision comparison.
             let slot_elapsed = slot_start.map(|start| start.elapsed());
