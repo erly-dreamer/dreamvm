@@ -94,9 +94,10 @@ use crate::shims::{
     shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
     shim_process_exit_continue, shim_process_exit_wait, shim_process_exit_wait_timeout,
-    shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_record, shim_put_tuple,
-    shim_raw_tail_unwind, shim_select_tuple_arity, shim_select_val, shim_spill_frame,
-    shim_store_bool, shim_store_int, shim_test_arity, shim_typed_current_spill,
+    shim_process_loop_rec_end, shim_process_loop_rec_peek, shim_put_list, shim_put_map_assoc,
+    shim_put_map_exact, shim_put_record, shim_put_tuple, shim_raw_tail_unwind,
+    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
+    shim_test_arity, shim_typed_current_spill,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -642,6 +643,14 @@ impl JitCompiler {
         jit_builder.symbol(
             "shim_process_exit_wait_timeout",
             shim_process_exit_wait_timeout as *const u8,
+        );
+        jit_builder.symbol(
+            "shim_process_loop_rec_peek",
+            shim_process_loop_rec_peek as *const u8,
+        );
+        jit_builder.symbol(
+            "shim_process_loop_rec_end",
+            shim_process_loop_rec_end as *const u8,
         );
         jit_builder.symbol("shim_code_load_epoch", shim_code_load_epoch as *const u8);
 

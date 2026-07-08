@@ -750,6 +750,100 @@ mod shims_impl {
         u64::from(JITFRAME_PROCESS_EXIT)
     }
 
+    unsafe fn process_ctx_from_shim<'a>(
+        ctx_ptr: u64,
+    ) -> Option<&'a mut dreamvm_interp::ProcessBifCtx<'a>> {
+        // SAFETY: ctx_ptr is a valid *const ShimCtx for the duration of JIT execution.
+        let ctx = unsafe { &*(ctx_ptr as *const ShimCtx) };
+        if ctx.process_ctx.is_null() {
+            return None;
+        }
+        // SAFETY: process_ctx is installed by execute_jit for the duration of
+        // the native call and points at the scheduler-owned ProcessBifCtx.
+        Some(unsafe { &mut *(ctx.process_ctx as *mut dreamvm_interp::ProcessBifCtx<'a>) })
+    }
+
+    unsafe fn set_frame_interp_error(frame: *mut JitFrame, err: dreamvm_interp::InterpError) {
+        match err {
+            dreamvm_interp::InterpError::Exception(exc) => {
+                let boxed = Box::new(exc);
+                let raw = Box::into_raw(boxed) as *mut u8;
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe {
+                    (*frame).exception_ptr = raw;
+                    (*frame).status = JITFRAME_EXCEPTION;
+                }
+            }
+            _ => {
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+            }
+        }
+    }
+
+    /// Process-aware `loop_rec` helper.
+    ///
+    /// Returns 1 when a message was written to `dst`, 0 when the mailbox scan is
+    /// empty, and 2 when `frame.status` was set to exception or deopt.
+    pub extern "C" fn shim_process_loop_rec_peek(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        dst: u64,
+        _unused0: u64,
+        _unused1: u64,
+    ) -> u64 {
+        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+            unsafe {
+                (*frame).status = JITFRAME_DEOPT;
+            }
+            return 2;
+        };
+        match dreamvm_interp::process_jit_loop_rec_peek(proc_ctx) {
+            Ok(Some(msg)) => {
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe { x_write(frame, dst as usize, msg) };
+                1
+            }
+            Ok(None) => 0,
+            Err(err) => {
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe { set_frame_interp_error(frame, err) };
+                2
+            }
+        }
+    }
+
+    /// Process-aware `loop_rec_end` helper.
+    ///
+    /// Returns 0 on success and 2 when `frame.status` was set to exception or
+    /// deopt. Reduction charging stays in generated code.
+    pub extern "C" fn shim_process_loop_rec_end(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        _unused0: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+            unsafe {
+                (*frame).status = JITFRAME_DEOPT;
+            }
+            return 2;
+        };
+        match dreamvm_interp::process_jit_loop_rec_end(proc_ctx) {
+            Ok(()) => 0,
+            Err(err) => {
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe { set_frame_interp_error(frame, err) };
+                2
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Shim: BIF dispatch
     // -----------------------------------------------------------------------
@@ -2207,6 +2301,8 @@ mod shims_impl {
     pub use shim_process_exit_continue as shim_process_exit_continue_impl;
     pub use shim_process_exit_wait as shim_process_exit_wait_impl;
     pub use shim_process_exit_wait_timeout as shim_process_exit_wait_timeout_impl;
+    pub use shim_process_loop_rec_end as shim_process_loop_rec_end_impl;
+    pub use shim_process_loop_rec_peek as shim_process_loop_rec_peek_impl;
     pub use shim_put_list as shim_put_list_impl;
     pub use shim_put_map_assoc as shim_put_map_assoc_impl;
     pub use shim_put_map_exact as shim_put_map_exact_impl;
@@ -2311,6 +2407,8 @@ mod shims_safe {
     safe_stub!(shim_select_val_impl);
     safe_stub!(shim_spill_frame_impl);
     safe_stub!(shim_raw_tail_unwind_impl);
+    safe_stub!(shim_process_loop_rec_peek_impl);
+    safe_stub!(shim_process_loop_rec_end_impl);
     safe_stub!(shim_process_exit_continue_impl);
     safe_stub!(shim_process_exit_wait_impl);
     safe_stub!(shim_process_exit_wait_timeout_impl);
@@ -2354,6 +2452,8 @@ pub use shims_impl::{
     shim_process_exit_continue_impl as shim_process_exit_continue,
     shim_process_exit_wait_impl as shim_process_exit_wait,
     shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
+    shim_process_loop_rec_end_impl as shim_process_loop_rec_end,
+    shim_process_loop_rec_peek_impl as shim_process_loop_rec_peek,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
     shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
@@ -2394,6 +2494,8 @@ pub use shims_safe::{
     shim_process_exit_continue_impl as shim_process_exit_continue,
     shim_process_exit_wait_impl as shim_process_exit_wait,
     shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
+    shim_process_loop_rec_end_impl as shim_process_loop_rec_end,
+    shim_process_loop_rec_peek_impl as shim_process_loop_rec_peek,
     shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
     shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
     shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,

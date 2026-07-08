@@ -990,6 +990,52 @@ impl ProcessBifCtx<'_> {
     }
 }
 
+/// Return the scheduler-current pid carried by a process-aware JIT context.
+///
+/// Process JIT entry is only valid from the scheduler slot path, where
+/// `current_pid_key` is installed. A missing key means the caller is using the
+/// process-JIT shims from an entry context that cannot name the running process.
+#[cfg(feature = "unsafe-jit")]
+pub fn process_jit_current_pid(ctx: &ProcessBifCtx<'_>) -> Option<erly_symbols::Pid> {
+    ctx.current_pid_key
+        .and_then(|key| ctx.table.get_by_local_key(key))
+        .map(|proc| proc.pid.inner().clone())
+}
+
+/// Drain pending signals and peek the current receive candidate.
+///
+/// Mirrors the side-effecting part of `loop_rec`: staged cross-scheduler
+/// arrivals are ingested, signals are drained, and the message at the current
+/// save pointer is cloned without consuming it. Pattern tests remain in the
+/// generated body; `remove_message` or `loop_rec_end` settles the slot later.
+#[cfg(feature = "unsafe-jit")]
+pub fn process_jit_loop_rec_peek(ctx: &mut ProcessBifCtx<'_>) -> Result<Option<Term>, InterpError> {
+    let caller = process_jit_current_pid(ctx).ok_or(InterpError::UnsupportedInstruction {
+        opcode: 0,
+        name: "process-jit-loop-rec-no-current-pid",
+    })?;
+    drain_signals(ctx, &caller)?;
+    Ok(ctx
+        .current_process_mut_or(&caller)
+        .and_then(|proc| proc.inbox.peek_current().cloned()))
+}
+
+/// Advance the receive save pointer after a non-matching message.
+///
+/// This is the mailbox side of `loop_rec_end`. Reduction charging stays with
+/// generated code because native regions own their own `fcalls` accounting.
+#[cfg(feature = "unsafe-jit")]
+pub fn process_jit_loop_rec_end(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
+    let caller = process_jit_current_pid(ctx).ok_or(InterpError::UnsupportedInstruction {
+        opcode: 0,
+        name: "process-jit-loop-rec-end-no-current-pid",
+    })?;
+    if let Some(proc) = ctx.current_process_mut_or(&caller) {
+        proc.inbox.advance_save();
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Test-only ProcessBifCtx constructor
 // ---------------------------------------------------------------------------
@@ -27241,6 +27287,47 @@ mod tests {
         assert!(
             !dreamvm_resources::in_caught_dispatch(),
             "the guard clears even though the wrapped call unwound (self-healing)"
+        );
+    }
+
+    #[cfg(feature = "unsafe-jit")]
+    #[test]
+    fn process_jit_loop_rec_peek_uses_current_key_and_advances_save_pointer() {
+        use std::sync::Arc;
+
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_process::{MsgToken, ProcessTable, SpawnOpts};
+
+        let atom_table = Arc::new(make_atom_table());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+        let caller = process_table.spawn(SpawnOpts::default());
+        let caller_key = process_table
+            .local_pid_key(&caller)
+            .expect("spawned pid must have a local key");
+        {
+            let proc = process_table.get_mut(&caller).expect("spawned process");
+            proc.inbox.push_message(Term::int(10), MsgToken::Undefined);
+            proc.inbox.push_message(Term::int(20), MsgToken::Undefined);
+        }
+
+        let process_bif_table = ProcessBifTable::new();
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.current_pid_key = Some(caller_key);
+
+        assert_eq!(process_jit_current_pid(&ctx), Some(caller.clone()));
+        assert_eq!(
+            process_jit_loop_rec_peek(&mut ctx).expect("first peek"),
+            Some(Term::int(10))
+        );
+        assert_eq!(
+            process_jit_loop_rec_peek(&mut ctx).expect("peek does not consume"),
+            Some(Term::int(10))
+        );
+
+        process_jit_loop_rec_end(&mut ctx).expect("advance save pointer");
+        assert_eq!(
+            process_jit_loop_rec_peek(&mut ctx).expect("second peek"),
+            Some(Term::int(20))
         );
     }
 
