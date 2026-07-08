@@ -1002,6 +1002,31 @@ pub fn process_jit_current_pid(ctx: &ProcessBifCtx<'_>) -> Option<erly_symbols::
         .map(|proc| proc.pid.inner().clone())
 }
 
+#[cfg(feature = "unsafe-jit")]
+fn process_jit_unsupported(name: &'static str) -> InterpError {
+    InterpError::UnsupportedInstruction { opcode: 0, name }
+}
+
+/// Return true when the current scheduler slot can run process-aware JIT code.
+///
+/// The generated process regions skip the interpreter's tracing, save-calls,
+/// breakpoint and alias-diagnostic hooks. When any such observability feature is
+/// active, the caller must run the ordinary interpreter path instead.
+#[cfg(feature = "unsafe-jit")]
+pub fn process_jit_context_admitted(ctx: &ProcessBifCtx<'_>) -> bool {
+    if dreamvm_resources::alias_trace::enabled()
+        || dreamvm_bif_erlang::trace::any_call_profile_active()
+        || dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+    {
+        return false;
+    }
+    let Some(caller) = process_jit_current_pid(ctx) else {
+        return false;
+    };
+    ctx.current_process_or(&caller)
+        .is_some_and(|proc| proc.flags.trace_flags == 0 && proc.flags.save_calls_depth.is_none())
+}
+
 /// Drain pending signals and peek the current receive candidate.
 ///
 /// Mirrors the side-effecting part of `loop_rec`: staged cross-scheduler
@@ -1034,6 +1059,110 @@ pub fn process_jit_loop_rec_end(ctx: &mut ProcessBifCtx<'_>) -> Result<(), Inter
         proc.inbox.advance_save();
     }
     Ok(())
+}
+
+/// Fast process-aware `send` helper for the local-pid no-observability path.
+///
+/// All richer `do_send` cases return `UnsupportedInstruction` before side
+/// effects so the generated region can exit at the `Send` ip and let the
+/// interpreter execute the full opcode.
+#[cfg(feature = "unsafe-jit")]
+pub fn process_jit_send(
+    ctx: &mut ProcessBifCtx<'_>,
+    x_regs: &mut [Term],
+) -> Result<(), InterpError> {
+    let caller = process_jit_current_pid(ctx)
+        .ok_or_else(|| process_jit_unsupported("process-jit-send-no-current-pid"))?;
+    if !process_jit_context_admitted(ctx) {
+        return Err(process_jit_unsupported("process-jit-send-observed"));
+    }
+    let to_term = x_regs
+        .first()
+        .cloned()
+        .ok_or(InterpError::RegisterOutOfBounds {
+            reg: Register::X(0),
+        })?;
+    let msg_term = x_regs
+        .get(1)
+        .cloned()
+        .ok_or(InterpError::RegisterOutOfBounds {
+            reg: Register::X(1),
+        })?;
+
+    trace_send("Send", u64::from(caller.id()), &to_term, &msg_term);
+
+    let ReprView::Pid(target_pid) = to_term.view() else {
+        return Err(process_jit_unsupported("process-jit-send-non-pid"));
+    };
+    let Some(delivered) =
+        ctx.table
+            .try_deliver_local_pid_user_fast(&caller, target_pid.inner(), msg_term.clone())
+    else {
+        return Err(process_jit_unsupported("process-jit-send-full-path"));
+    };
+    if let Some(target_pid) = delivered {
+        ctx.wakeups.push(target_pid);
+    }
+    x_regs[0] = msg_term;
+    Ok(())
+}
+
+/// Fast process-aware `remove_message` helper.
+///
+/// This keeps the exact receive token and timer side effects for the normal
+/// untraced path. Trace and alias diagnostic modes fall back before consuming.
+#[cfg(feature = "unsafe-jit")]
+pub fn process_jit_remove_message(
+    ctx: &mut ProcessBifCtx<'_>,
+    matched_msg: &Term,
+) -> Result<(), InterpError> {
+    let caller = process_jit_current_pid(ctx)
+        .ok_or_else(|| process_jit_unsupported("process-jit-remove-message-no-current-pid"))?;
+    if !process_jit_context_admitted(ctx) {
+        return Err(process_jit_unsupported(
+            "process-jit-remove-message-observed",
+        ));
+    }
+    let arrived_token = if let Some(proc) = ctx.current_process_mut_or(&caller) {
+        match proc.consume_current_msg_token() {
+            dreamvm_process::MsgToken::Undefined => None,
+            dreamvm_process::MsgToken::Nil => {
+                proc.reset_seq_trace_token();
+                None
+            }
+            dreamvm_process::MsgToken::Token(token) => {
+                let arrived = (*token).clone();
+                proc.apply_inbound_seq_trace_token(*token);
+                Some(arrived)
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(token) = arrived_token {
+        dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
+            ctx.table,
+            &token,
+            &caller,
+            matched_msg.clone(),
+        );
+    }
+    ctx.cancel_receive_timer_current_or(&caller);
+    Ok(())
+}
+
+/// Fast process-aware `wait` prelude.
+///
+/// Drains signals exactly like `op_wait`. Alias diagnostics fall back so the
+/// interpreter can emit the receive-park event.
+#[cfg(feature = "unsafe-jit")]
+pub fn process_jit_wait(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> {
+    if dreamvm_resources::alias_trace::enabled() {
+        return Err(process_jit_unsupported("process-jit-wait-alias-trace"));
+    }
+    let caller = process_jit_current_pid(ctx)
+        .ok_or_else(|| process_jit_unsupported("process-jit-wait-no-current-pid"))?;
+    drain_signals(ctx, &caller)
 }
 
 // ---------------------------------------------------------------------------
@@ -9703,9 +9832,9 @@ pub enum LeafJitOutcome {
     ProcessExit {
         /// In-flight activations, innermost first, as for recursion unwind.
         frames: Vec<UnwoundFrame>,
-        /// Scheduler-facing result for the instruction boundary that stopped
-        /// the native region.
-        step: DispatchStep,
+        /// Scheduler-facing result or error for the instruction boundary that
+        /// stopped the native region.
+        result: Result<DispatchStep, InterpError>,
     },
 }
 
@@ -13338,16 +13467,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         frames: Vec<UnwoundFrame>,
         entry: UnwindEntry,
-        step: DispatchStep,
+        result: Result<DispatchStep, InterpError>,
     ) -> Result<DispatchStep, InterpError> {
         self.reconstruct_unwind_frames(frames, entry);
         if matches!(
-            step,
-            DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. }
+            result.as_ref().ok(),
+            Some(DispatchStep::Wait { .. } | DispatchStep::WaitTimeout { .. })
         ) {
             self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
         }
-        Ok(step)
+        result
     }
 
     #[cfg(feature = "unsafe-jit")]
@@ -13512,14 +13641,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
                 Err(InterpError::Yielded { resume_ip })
             }
-            LeafJitOutcome::ProcessExit { frames, step } => self
+            LeafJitOutcome::ProcessExit { frames, result } => self
                 .reconstruct_process_jit_exit(
                     frames,
                     match entry {
                         NativeRecursionEntry::Call { return_ip } => UnwindEntry::Call { return_ip },
                         NativeRecursionEntry::TailCall => UnwindEntry::TailCall,
                     },
-                    step,
+                    result,
                 )
                 .map(Some),
             LeafJitOutcome::InterpreterOnly | LeafJitOutcome::NotCompiled => {
@@ -13671,13 +13800,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                     return Err(InterpError::Yielded { resume_ip });
                 }
-                LeafJitOutcome::ProcessExit { frames, step } => {
+                LeafJitOutcome::ProcessExit { frames, result } => {
                     return self.reconstruct_process_jit_exit(
                         frames,
                         UnwindEntry::Call {
                             return_ip: self.process.ip + 1,
                         },
-                        step,
+                        result,
                     );
                 }
                 LeafJitOutcome::InterpreterOnly => {
@@ -13816,8 +13945,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     });
                     return Err(InterpError::Yielded { resume_ip });
                 }
-                LeafJitOutcome::ProcessExit { frames, step } => {
-                    return self.reconstruct_process_jit_exit(frames, UnwindEntry::TailCall, step);
+                LeafJitOutcome::ProcessExit { frames, result } => {
+                    return self.reconstruct_process_jit_exit(
+                        frames,
+                        UnwindEntry::TailCall,
+                        result,
+                    );
                 }
                 LeafJitOutcome::InterpreterOnly => {
                     self.cur_module.jit_skip_mark(target_ip);
@@ -18938,7 +19071,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         },
                     );
                 }
-                LeafJitOutcome::ProcessExit { frames, step } => {
+                LeafJitOutcome::ProcessExit { frames, result } => {
                     let return_module = Arc::clone(&self.cur_module);
                     let return_ip = self.process.ip + 1;
                     self.cur_module = Arc::clone(&target_mod);
@@ -18948,7 +19081,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return_ip,
                             return_module,
                         },
-                        step,
+                        result,
                     );
                 }
                 LeafJitOutcome::InterpreterOnly => {

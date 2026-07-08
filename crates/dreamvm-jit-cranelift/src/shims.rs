@@ -109,6 +109,23 @@ mod shims_impl {
         unsafe { (*x_ptr.add(idx)).clone() }
     }
 
+    /// Read (clone) Y-register `idx` from the current frame.
+    ///
+    /// Y registers are addressed top-relative, matching interpreter indexing.
+    ///
+    /// # Safety
+    ///
+    /// Same as `x_read`, and `y_regs` must point at live slots through `y_len`.
+    unsafe fn y_read(frame: *mut JitFrame, idx: usize) -> Term {
+        let y_len = unsafe { (*frame).y_len };
+        if idx >= y_len {
+            return Term::nil();
+        }
+        let y_ptr = unsafe { (*frame).y_regs.add(y_len - 1 - idx) };
+        // SAFETY: idx < y_len; the slot holds an initialized Term.
+        unsafe { (*y_ptr).clone() }
+    }
+
     /// Write `value` to X-register `idx`, dropping the previous occupant.
     ///
     /// The slot already holds an initialized `Term`; assigning through the
@@ -266,6 +283,7 @@ mod shims_impl {
     /// `*const Term` pointer to a literal value (pinned on the compiler's heap).
     /// Otherwise the value is an X-register index.
     const LIT_FLAG: u64 = 1u64 << 63;
+    const Y_REG_FLAG: u64 = 1u64 << 62;
 
     /// Decode an operand argument: register index or literal pointer.
     ///
@@ -277,6 +295,9 @@ mod shims_impl {
             let ptr = (enc & !LIT_FLAG) as *const Term;
             // SAFETY: caller guarantees ptr is valid.
             unsafe { (*ptr).clone() }
+        } else if enc & Y_REG_FLAG != 0 {
+            // SAFETY: frame is valid.
+            unsafe { y_read(frame, (enc & !Y_REG_FLAG) as usize) }
         } else {
             // SAFETY: frame is valid.
             unsafe { x_read(frame, enc as usize) }
@@ -835,6 +856,98 @@ mod shims_impl {
             return 2;
         };
         match dreamvm_interp::process_jit_loop_rec_end(proc_ctx) {
+            Ok(()) => 0,
+            Err(err) => {
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe { set_frame_interp_error(frame, err) };
+                2
+            }
+        }
+    }
+
+    /// Process-aware local-pid `send` helper.
+    ///
+    /// Returns 0 on success and 2 when `frame.status` was set to exception or
+    /// deopt. Unsupported dynamic send shapes are surfaced as deopt so generated
+    /// code exits at the current instruction and the interpreter executes `Send`.
+    pub extern "C" fn shim_process_send(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        _unused0: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+            unsafe {
+                (*frame).status = JITFRAME_DEOPT;
+            }
+            return 2;
+        };
+        // SAFETY: frame.x_regs points at the execute_jit-owned X slab.
+        let x_regs = unsafe { std::slice::from_raw_parts_mut((*frame).x_regs, X_REG_COUNT) };
+        match dreamvm_interp::process_jit_send(proc_ctx, x_regs) {
+            Ok(()) => 0,
+            Err(err) => {
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe { set_frame_interp_error(frame, err) };
+                2
+            }
+        }
+    }
+
+    /// Process-aware `remove_message` helper.
+    ///
+    /// Returns 0 on success and 2 when `frame.status` was set to exception or
+    /// deopt. The matched message is read from X0 before the helper consumes the
+    /// mailbox slot so seq-trace RECEIVE events see the same term as the
+    /// interpreter path.
+    pub extern "C" fn shim_process_remove_message(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        _unused0: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+            unsafe {
+                (*frame).status = JITFRAME_DEOPT;
+            }
+            return 2;
+        };
+        // SAFETY: frame is valid by the shim ABI.
+        let matched = unsafe { x_read(frame, 0) };
+        match dreamvm_interp::process_jit_remove_message(proc_ctx, &matched) {
+            Ok(()) => 0,
+            Err(err) => {
+                // SAFETY: frame is valid by the shim ABI.
+                unsafe { set_frame_interp_error(frame, err) };
+                2
+            }
+        }
+    }
+
+    /// Process-aware `wait` signal-drain helper.
+    ///
+    /// Returns 0 on success and 2 when `frame.status` was set to exception or
+    /// deopt. Generated code emits the actual process-exit wait status after this
+    /// prelude succeeds.
+    pub extern "C" fn shim_process_wait_drain(
+        frame: *mut JitFrame,
+        ctx_ptr: u64,
+        _unused0: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        // SAFETY: ctx_ptr and frame are valid by the shim ABI.
+        let Some(proc_ctx) = (unsafe { process_ctx_from_shim(ctx_ptr) }) else {
+            unsafe {
+                (*frame).status = JITFRAME_DEOPT;
+            }
+            return 2;
+        };
+        match dreamvm_interp::process_jit_wait(proc_ctx) {
             Ok(()) => 0,
             Err(err) => {
                 // SAFETY: frame is valid by the shim ABI.
@@ -2303,6 +2416,9 @@ mod shims_impl {
     pub use shim_process_exit_wait_timeout as shim_process_exit_wait_timeout_impl;
     pub use shim_process_loop_rec_end as shim_process_loop_rec_end_impl;
     pub use shim_process_loop_rec_peek as shim_process_loop_rec_peek_impl;
+    pub use shim_process_remove_message as shim_process_remove_message_impl;
+    pub use shim_process_send as shim_process_send_impl;
+    pub use shim_process_wait_drain as shim_process_wait_drain_impl;
     pub use shim_put_list as shim_put_list_impl;
     pub use shim_put_map_assoc as shim_put_map_assoc_impl;
     pub use shim_put_map_exact as shim_put_map_exact_impl;
@@ -2412,6 +2528,9 @@ mod shims_safe {
     safe_stub!(shim_process_exit_continue_impl);
     safe_stub!(shim_process_exit_wait_impl);
     safe_stub!(shim_process_exit_wait_timeout_impl);
+    safe_stub!(shim_process_send_impl);
+    safe_stub!(shim_process_remove_message_impl);
+    safe_stub!(shim_process_wait_drain_impl);
     safe_stub!(shim_store_bool_impl);
     safe_stub!(shim_store_int_impl);
     safe_stub!(shim_typed_current_spill_impl);
@@ -2454,9 +2573,12 @@ pub use shims_impl::{
     shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
     shim_process_loop_rec_end_impl as shim_process_loop_rec_end,
     shim_process_loop_rec_peek_impl as shim_process_loop_rec_peek,
-    shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
-    shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
-    shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
+    shim_process_remove_message_impl as shim_process_remove_message,
+    shim_process_send_impl as shim_process_send,
+    shim_process_wait_drain_impl as shim_process_wait_drain, shim_put_list_impl as shim_put_list,
+    shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
+    shim_put_record_impl as shim_put_record, shim_put_tuple_impl as shim_put_tuple,
+    shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
     shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_bool_impl as shim_store_bool, shim_store_int_impl as shim_store_int,
@@ -2496,9 +2618,12 @@ pub use shims_safe::{
     shim_process_exit_wait_timeout_impl as shim_process_exit_wait_timeout,
     shim_process_loop_rec_end_impl as shim_process_loop_rec_end,
     shim_process_loop_rec_peek_impl as shim_process_loop_rec_peek,
-    shim_put_list_impl as shim_put_list, shim_put_map_assoc_impl as shim_put_map_assoc,
-    shim_put_map_exact_impl as shim_put_map_exact, shim_put_record_impl as shim_put_record,
-    shim_put_tuple_impl as shim_put_tuple, shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
+    shim_process_remove_message_impl as shim_process_remove_message,
+    shim_process_send_impl as shim_process_send,
+    shim_process_wait_drain_impl as shim_process_wait_drain, shim_put_list_impl as shim_put_list,
+    shim_put_map_assoc_impl as shim_put_map_assoc, shim_put_map_exact_impl as shim_put_map_exact,
+    shim_put_record_impl as shim_put_record, shim_put_tuple_impl as shim_put_tuple,
+    shim_raw_tail_unwind_impl as shim_raw_tail_unwind,
     shim_select_tuple_arity_impl as shim_select_tuple_arity,
     shim_select_val_impl as shim_select_val, shim_spill_frame_impl as shim_spill_frame,
     shim_store_bool_impl as shim_store_bool, shim_store_int_impl as shim_store_int,

@@ -94,7 +94,8 @@ use crate::shims::{
     shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
     shim_process_exit_continue, shim_process_exit_wait, shim_process_exit_wait_timeout,
-    shim_process_loop_rec_end, shim_process_loop_rec_peek, shim_put_list, shim_put_map_assoc,
+    shim_process_loop_rec_end, shim_process_loop_rec_peek, shim_process_remove_message,
+    shim_process_send, shim_process_wait_drain, shim_put_list, shim_put_map_assoc,
     shim_put_map_exact, shim_put_record, shim_put_tuple, shim_raw_tail_unwind,
     shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
     shim_test_arity, shim_typed_current_spill,
@@ -227,6 +228,10 @@ pub struct CompiledFunction {
     /// machine-stack depth) and treats an `Unwound` outcome as a resume, not a
     /// re-run. A leaf function is `false` and keeps the shipped deopt-re-run model.
     pub recursive: bool,
+    /// True when this function was compiled through the scheduled-process entry.
+    /// Such bodies may execute mailbox or send effects, so runtime misses exit
+    /// through `JITFRAME_PROCESS_EXIT` with a precise interpreter resume point.
+    pub process_aware: bool,
     /// For a MUTUAL-recursion member (increment 2): the `(name, arity)` of every
     /// member of the batch-compiled recursion SCC, entry-first (all share the
     /// same module). Empty for a leaf or a `|S|=1` self-recursion (which use the
@@ -652,6 +657,15 @@ impl JitCompiler {
             "shim_process_loop_rec_end",
             shim_process_loop_rec_end as *const u8,
         );
+        jit_builder.symbol("shim_process_send", shim_process_send as *const u8);
+        jit_builder.symbol(
+            "shim_process_remove_message",
+            shim_process_remove_message as *const u8,
+        );
+        jit_builder.symbol(
+            "shim_process_wait_drain",
+            shim_process_wait_drain as *const u8,
+        );
         jit_builder.symbol("shim_code_load_epoch", shim_code_load_epoch as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
@@ -719,6 +733,57 @@ impl JitCompiler {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Compile one function for execution from a scheduled process context.
+    ///
+    /// Process-aware bodies may lower receive and send opcodes. Runtime misses
+    /// therefore exit through process resume records instead of pure deopt retry.
+    pub fn compile_process_function(
+        &mut self,
+        module: &DreamModule,
+        name: AtomIndex,
+        arity: u32,
+    ) -> Result<CompiledFunction, JitError> {
+        if self.poisoned {
+            return Err(JitError::CompilerPoisoned);
+        }
+        match self.compile_process_function_inner(module, name, arity) {
+            Ok(compiled) => Ok(compiled),
+            Err(JitError::FinalizePanicked { message }) => {
+                self.poisoned = true;
+                Err(JitError::FinalizePanicked { message })
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn compile_process_function_inner(
+        &mut self,
+        module: &DreamModule,
+        name: AtomIndex,
+        arity: u32,
+    ) -> Result<CompiledFunction, JitError> {
+        let func_ir = module
+            .functions
+            .iter()
+            .find(|f| f.name == name && f.arity == arity)
+            .ok_or_else(|| JitError::FunctionNotFound {
+                name: name.clone(),
+                arity,
+            })?
+            .clone();
+        let (start_ip, end_ip) = function_instruction_range(module, &func_ir);
+        let instrs = &module.instructions[start_ip..end_ip];
+        let bif_table = Arc::clone(&self.bif_table);
+        compile_process_one(
+            &mut self.jit_module,
+            module,
+            &func_ir,
+            start_ip,
+            instrs,
+            &bif_table,
+        )
     }
 
     fn compile_function_with_ext_inner(
@@ -1094,6 +1159,7 @@ impl State {
 
 /// LIT_FLAG: high bit set means the u64 is a pointer to a `Term`.
 const LIT_FLAG: u64 = 1 << 63;
+const Y_REG_FLAG: u64 = 1 << 62;
 
 /// S3a inline budget: the maximum total IR-instruction count that may be spliced
 /// into one region (the head plus the transitive closure of its inlined callees).
@@ -1171,6 +1237,14 @@ fn encode_cmp_operand(state: &mut State, op: &Operand) -> u64 {
             // somehow reached; the function should have been rejected earlier.
             state.pin_literal(Term::nil()) | LIT_FLAG
         }
+        Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
+    }
+}
+
+fn encode_process_operand(state: &mut State, op: &Operand) -> u64 {
+    match op {
+        Operand::Register(Register::X(i)) => *i as u64,
+        Operand::Register(Register::Y(i)) => Y_REG_FLAG | u64::from(*i),
         Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
     }
 }
@@ -1273,6 +1347,20 @@ struct PendingNativeYieldBlock {
     cont_id: i64,
     resume_ip: i64,
     y_len: i64,
+}
+
+#[derive(Clone, Copy)]
+struct PendingProcessExitBlock {
+    block: Block,
+    resume_ip: i64,
+    y_len: i64,
+    step: ProcessExitStep,
+}
+
+#[derive(Clone, Copy)]
+enum ProcessExitStep {
+    Continue,
+    Wait,
 }
 
 /// Cross-module `CallExt`/`CallExtOnly` native-lowering context (P1/P2).
@@ -1408,6 +1496,66 @@ fn pack_resume_and_len(resume_ip: i64, len: i64) -> i64 {
     debug_assert!(resume_ip >= 0);
     debug_assert!(len >= 0);
     (((resume_ip as u64) << 32) | (len as u64 & 0xffff_ffff)) as i64
+}
+
+fn process_source_ip(source_ips: Option<&[usize]>, idx: usize) -> usize {
+    source_ips
+        .and_then(|ips| ips.get(idx).copied())
+        .unwrap_or(idx)
+}
+
+fn process_y_len(y_depth: &[usize], idx: usize) -> usize {
+    y_depth.get(idx).copied().unwrap_or(0)
+}
+
+fn push_process_exit_block(
+    builder: &mut FunctionBuilder<'_>,
+    pending: &mut Vec<PendingProcessExitBlock>,
+    resume_ip: usize,
+    y_len: usize,
+    step: ProcessExitStep,
+) -> Block {
+    let block = builder.create_block();
+    pending.push(PendingProcessExitBlock {
+        block,
+        resume_ip: resume_ip as i64,
+        y_len: y_len as i64,
+        step,
+    });
+    block
+}
+
+fn process_exit_block(
+    builder: &mut FunctionBuilder<'_>,
+    pending: &mut Vec<PendingProcessExitBlock>,
+    source_ips: Option<&[usize]>,
+    y_depth: &[usize],
+    idx: usize,
+) -> Block {
+    push_process_exit_block(
+        builder,
+        pending,
+        process_source_ip(source_ips, idx),
+        process_y_len(y_depth, idx),
+        ProcessExitStep::Continue,
+    )
+}
+
+fn process_label_resume(
+    instrs: &[Instruction],
+    source_ips: Option<&[usize]>,
+    y_depth: &[usize],
+    label: Label,
+) -> Option<(usize, usize)> {
+    instrs
+        .iter()
+        .position(|instr| matches!(instr, Instruction::Label { n } if *n == label.0))
+        .map(|idx| {
+            (
+                process_source_ip(source_ips, idx),
+                process_y_len(y_depth, idx),
+            )
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1977,6 +2125,7 @@ fn emit_body(
     bif_table: &BifTable,
     call_conv: Option<CallConv>,
     source_ips: Option<&[usize]>,
+    process_mode: bool,
 ) -> Result<State, JitError> {
     // Per-module reverse map: a callee's entry label -> its `FunctionIr`. S3a
     // resolves a local `Call { label }` to the callee IR through this so the
@@ -2044,6 +2193,13 @@ fn emit_body(
         spill_frame: declare_shim(jit_module, "shim_spill_frame", &sig)?,
         typed_current_spill: declare_shim(jit_module, "shim_typed_current_spill", &sig)?,
         raw_tail_unwind: declare_shim(jit_module, "shim_raw_tail_unwind", &sig)?,
+        process_exit_continue: declare_shim(jit_module, "shim_process_exit_continue", &sig)?,
+        process_exit_wait: declare_shim(jit_module, "shim_process_exit_wait", &sig)?,
+        process_loop_rec_peek: declare_shim(jit_module, "shim_process_loop_rec_peek", &sig)?,
+        process_loop_rec_end: declare_shim(jit_module, "shim_process_loop_rec_end", &sig)?,
+        process_send: declare_shim(jit_module, "shim_process_send", &sig)?,
+        process_remove_message: declare_shim(jit_module, "shim_process_remove_message", &sig)?,
+        process_wait_drain: declare_shim(jit_module, "shim_process_wait_drain", &sig)?,
         code_load_epoch: declare_shim(jit_module, "shim_code_load_epoch", &sig)?,
     };
 
@@ -2162,6 +2318,7 @@ fn emit_body(
         y_depth,
         bif_table,
         charge,
+        process_mode,
     )?;
 
     // Deopt block.
@@ -2785,6 +2942,59 @@ fn compile_one(
     )
 }
 
+fn compile_process_one(
+    jit_module: &mut JITModule,
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+    start_ip: usize,
+    instrs: &[Instruction],
+    bif_table: &BifTable,
+) -> Result<CompiledFunction, JitError> {
+    let y_depth = process_region_admit(func_ir, instrs, bif_table)
+        .map_err(|name| JitError::UnsupportedOpcode { name })?;
+    let source_ips: Vec<usize> = (start_ip..start_ip + instrs.len()).collect();
+    let empty_native: HashMap<u32, FuncId> = HashMap::new();
+    let empty_ext = ExtCallCtx::default();
+    let func_id = declare_main(jit_module, func_ir)?;
+    let state = emit_body(
+        jit_module,
+        module,
+        func_ir,
+        instrs,
+        &empty_native,
+        &empty_ext,
+        None,
+        &y_depth,
+        func_id,
+        bif_table,
+        None,
+        Some(&source_ips),
+        true,
+    )?;
+    finalize_definitions_checked(jit_module)?;
+    let code_ptr = jit_module.get_finalized_function(func_id);
+    maybe_dump_finalized_code(module, func_ir, func_id, code_ptr);
+
+    Ok(CompiledFunction {
+        code_ptr,
+        func_id,
+        name: func_ir.name.clone(),
+        arity: func_ir.arity,
+        _pinned_literals: state.pinned_literals,
+        _pinned_cases: state.pinned_cases,
+        _pinned_encodings: state.pinned_encodings,
+        _native_callees: Vec::new(),
+        recursive: false,
+        process_aware: true,
+        scc_group: Vec::new(),
+        has_ext_calls: false,
+        ext_callable: false,
+        raw_ext_fixnum: None,
+        native_resume_code_ptr: None,
+        native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
+    })
+}
+
 /// Compile ONE non-recursion function, threading a cross-module `ext` context.
 ///
 /// Generalises [`compile_one`]: `ext_caller = true` (a mixed / pure-leaf
@@ -2847,6 +3057,7 @@ fn compile_one_ext(
         bif_table,
         None,
         None,
+        false,
     )?;
     finalize_definitions_checked(jit_module)?;
     let code_ptr = jit_module.get_finalized_function(func_id);
@@ -2862,6 +3073,7 @@ fn compile_one_ext(
         _pinned_encodings: state.pinned_encodings,
         _native_callees: Vec::new(),
         recursive: false,
+        process_aware: false,
         scc_group: Vec::new(),
         has_ext_calls: !ext.fids.is_empty(),
         ext_callable: false,
@@ -2959,6 +3171,7 @@ fn compile_scc(
             bif_table,
             tail_return_calls.then_some(CallConv::Tail),
             None,
+            false,
         )?;
         states.push(state);
     }
@@ -3000,6 +3213,7 @@ fn compile_scc(
             _pinned_encodings: state.pinned_encodings,
             _native_callees: Vec::new(),
             recursive: true,
+            process_aware: false,
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
@@ -3259,6 +3473,7 @@ fn compile_fused_non_tail_direct_scc(
             bif_table,
             None,
             Some(&source_ips),
+            false,
         )?;
         states.push(state);
     }
@@ -3279,6 +3494,7 @@ fn compile_fused_non_tail_direct_scc(
             _pinned_encodings: state.pinned_encodings,
             _native_callees: Vec::new(),
             recursive: true,
+            process_aware: false,
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
@@ -3340,6 +3556,7 @@ fn compile_fused_non_tail_shared_scc(
         bif_table,
         None,
         Some(&source_ips),
+        false,
     )?;
 
     for (m, &entry_fid) in members.iter().zip(entry_func_ids.iter()) {
@@ -3375,6 +3592,7 @@ fn compile_fused_non_tail_shared_scc(
             _pinned_encodings: state.pinned_encodings,
             _native_callees: Vec::new(),
             recursive: true,
+            process_aware: false,
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
@@ -3503,6 +3721,7 @@ fn compile_fused_tail_scc(
             bif_table,
             None,
             Some(&source_ips),
+            false,
         )?;
         states.push(state);
     }
@@ -3523,6 +3742,7 @@ fn compile_fused_tail_scc(
             _pinned_encodings: state.pinned_encodings,
             _native_callees: Vec::new(),
             recursive: true,
+            process_aware: false,
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
@@ -3609,6 +3829,7 @@ fn emit_instrs(
     // self-tail loop bodies + recursion-mode regions (they charge via their
     // backedge / burst driver); inherited into inlined callees. See `emit_body`.
     charge: bool,
+    process_mode: bool,
 ) -> Result<(), JitError> {
     // Recursion-mode unwind blocks to fill after the main emission: each spills
     // the live activation frame (`shim_spill_frame` with a compile-time
@@ -3617,6 +3838,7 @@ fn emit_instrs(
     // it is building. Empty (and unused) outside recursion mode.
     let mut unwind_blocks: Vec<PendingUnwindBlock> = Vec::new();
     let mut native_yield_blocks: Vec<PendingNativeYieldBlock> = Vec::new();
+    let mut process_exit_blocks: Vec<PendingProcessExitBlock> = Vec::new();
     let typed_hot_state = rec.as_ref().is_some_and(|r| r.typed_hot_state);
     let typed_bail_block = typed_hot_state.then(|| builder.create_block());
     let typed_initial_fcalls = typed_hot_state.then(|| {
@@ -3893,6 +4115,8 @@ fn emit_instrs(
                 });
                 ub
             }
+        } else if process_mode {
+            process_exit_block(builder, &mut process_exit_blocks, source_ips, y_depth, idx)
         } else {
             deopt_block
         };
@@ -4213,7 +4437,7 @@ fn emit_instrs(
                 // FuncInfo never actually appears in a head slice (the slice ends
                 // before the next prologue), so this is defensive either way.
                 if !block_terminated {
-                    if rec.is_some() {
+                    if rec.is_some() || process_mode {
                         builder.ins().jump(deopt_block, &[]);
                     } else {
                         let v = builder.ins().iconst(I64, JITFRAME_DEOPT as i64);
@@ -5582,7 +5806,13 @@ fn emit_instrs(
                 };
                 let encs: Vec<u64> = elements
                     .iter()
-                    .map(|e| encode_cmp_operand(state, e))
+                    .map(|e| {
+                        if process_mode {
+                            encode_process_operand(state, e)
+                        } else {
+                            encode_cmp_operand(state, e)
+                        }
+                    })
                     .collect();
                 let count = encs.len() as u64;
                 let eptr = state.pin_encodings(encs);
@@ -5599,6 +5829,165 @@ fn emit_instrs(
                     pv,
                     zero
                 );
+            }
+
+            Instruction::LoopRec { fail, dst } => {
+                if block_terminated {
+                    continue;
+                }
+                let Register::X(dst_x) = dst else {
+                    unreachable!("process pre-scan deopts LoopRec Y dst")
+                };
+                let dst_v = builder.ins().iconst(I64, i64::from(*dst_x));
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.process_loop_rec_peek,
+                    frame_ptr,
+                    ctx_ptr,
+                    dst_v,
+                    zero,
+                    zero
+                );
+                let after_err = builder.create_block();
+                let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
+                builder.ins().brif(is_err, deopt_block, &[], after_err, &[]);
+                builder.switch_to_block(after_err);
+                builder.seal_block(after_err);
+
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                let is_empty = builder.ins().icmp_imm(IntCC::Equal, ret, 0);
+                builder.ins().brif(is_empty, fail_block, &[], cont, &[]);
+                builder.switch_to_block(cont);
+                builder.seal_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::LoopRecEnd { start } => {
+                if block_terminated {
+                    continue;
+                }
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.process_loop_rec_end,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    zero,
+                    zero
+                );
+                let after_err = builder.create_block();
+                let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
+                builder.ins().brif(is_err, deopt_block, &[], after_err, &[]);
+                builder.switch_to_block(after_err);
+                builder.seal_block(after_err);
+
+                charge_reductions(builder, frame_ptr, 1);
+                let fc = builder
+                    .ins()
+                    .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
+                let Some((resume_ip, resume_y_len)) =
+                    process_label_resume(instrs, source_ips, y_depth, *start)
+                else {
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                    continue;
+                };
+                let spent_block = push_process_exit_block(
+                    builder,
+                    &mut process_exit_blocks,
+                    resume_ip,
+                    resume_y_len,
+                    ProcessExitStep::Continue,
+                );
+                let loop_block = label_or_deopt(&*state, *start, inst_id, deopt_block);
+                builder.ins().brif(spent, spent_block, &[], loop_block, &[]);
+                block_terminated = true;
+            }
+
+            Instruction::RemoveMessage => {
+                if block_terminated {
+                    continue;
+                }
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.process_remove_message,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    zero,
+                    zero
+                );
+                let cont = builder.create_block();
+                let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
+                builder.ins().brif(is_err, deopt_block, &[], cont, &[]);
+                builder.switch_to_block(cont);
+                builder.seal_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::Send => {
+                if block_terminated {
+                    continue;
+                }
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.process_send,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    zero,
+                    zero
+                );
+                let cont = builder.create_block();
+                let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
+                builder.ins().brif(is_err, deopt_block, &[], cont, &[]);
+                builder.switch_to_block(cont);
+                builder.seal_block(cont);
+                block_terminated = false;
+            }
+
+            Instruction::Wait { start } => {
+                if block_terminated {
+                    continue;
+                }
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.process_wait_drain,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    zero,
+                    zero
+                );
+                let after_err = builder.create_block();
+                let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
+                builder.ins().brif(is_err, deopt_block, &[], after_err, &[]);
+                builder.switch_to_block(after_err);
+                builder.seal_block(after_err);
+
+                let Some((resume_ip, _)) =
+                    process_label_resume(instrs, source_ips, y_depth, *start)
+                else {
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                    continue;
+                };
+                let wait_block = push_process_exit_block(
+                    builder,
+                    &mut process_exit_blocks,
+                    resume_ip,
+                    process_y_len(y_depth, idx),
+                    ProcessExitStep::Wait,
+                );
+                builder.ins().jump(wait_block, &[]);
+                block_terminated = true;
             }
 
             // `put_map_assoc` / `put_map_exact {fail, src, dst, [(key, val)]}` --
@@ -6245,6 +6634,7 @@ fn emit_instrs(
                                 // inlines a callee keeps S3b's per-iteration
                                 // `iter_cost` (charge off), untouched by #207.
                                 charge,
+                                false,
                             )?;
                             builder.switch_to_block(cont_block);
                             builder.seal_block(cont_block);
@@ -6704,6 +7094,11 @@ fn emit_instrs(
         if rec.is_some() {
             let bv = builder.ins().iconst(I64, JITFRAME_BAIL as i64);
             builder.ins().return_(&[bv]);
+        } else if process_mode {
+            let idx = instrs.len().saturating_sub(1);
+            let exit =
+                process_exit_block(builder, &mut process_exit_blocks, source_ips, y_depth, idx);
+            builder.ins().jump(exit, &[]);
         } else {
             builder.ins().jump(deopt_block, &[]);
         }
@@ -6941,6 +7336,21 @@ fn emit_instrs(
                 &continuation_dispatch,
             );
         }
+    }
+
+    for pending in process_exit_blocks {
+        builder.switch_to_block(pending.block);
+        let packed = builder
+            .ins()
+            .iconst(I64, pack_resume_and_len(pending.resume_ip, pending.y_len));
+        let shim = match pending.step {
+            ProcessExitStep::Continue => shim_ids.process_exit_continue,
+            ProcessExitStep::Wait => shim_ids.process_exit_wait,
+        };
+        let status = call_shim!(
+            builder, jit_module, shim, frame_ptr, ctx_ptr, packed, zero, zero
+        );
+        builder.ins().return_(&[status]);
     }
 
     Ok(())
@@ -7758,6 +8168,139 @@ fn recursion_admit(
     Ok(depth)
 }
 
+fn process_branch_target_labels(instr: &Instruction) -> Vec<u32> {
+    let mut labels = branch_target_labels(instr);
+    match instr {
+        Instruction::LoopRec { fail, .. } => labels.push(fail.0),
+        Instruction::LoopRecEnd { start } | Instruction::Wait { start } => labels.push(start.0),
+        _ => {}
+    }
+    labels
+}
+
+fn process_terminates_block(instr: &Instruction) -> bool {
+    matches!(
+        instr,
+        Instruction::Return
+            | Instruction::FuncInfo { .. }
+            | Instruction::CallOnly { .. }
+            | Instruction::LoopRecEnd { .. }
+            | Instruction::Wait { .. }
+            | Instruction::SelectVal { .. }
+            | Instruction::SelectTupleArity { .. }
+            | Instruction::IsAnyNativeRecord { .. }
+            | Instruction::IsNativeRecord { .. }
+            | Instruction::GetRecordElements { .. }
+            | Instruction::IsRecordAccessible { .. }
+            | Instruction::GetRecordField { .. }
+    )
+}
+
+fn process_unsupported_name(
+    func_ir: &FunctionIr,
+    instr: &Instruction,
+    bif_table: &BifTable,
+    y_open: usize,
+) -> Option<&'static str> {
+    match instr {
+        Instruction::LoopRec { dst, .. } => {
+            if reg_is_y(*dst) {
+                Some("process-LoopRec-YReg")
+            } else {
+                None
+            }
+        }
+        Instruction::LoopRecEnd { .. }
+        | Instruction::RemoveMessage
+        | Instruction::Send
+        | Instruction::Wait { .. } => None,
+        Instruction::PutTuple { dst, .. } => {
+            if reg_is_y(*dst) {
+                Some("process-PutTuple-YDst")
+            } else {
+                None
+            }
+        }
+        Instruction::CallOnly { label, arity } => {
+            if label.0 == func_ir.entry.0 && *arity == func_ir.arity && y_open == 0 {
+                None
+            } else {
+                Some("process-CallOnly")
+            }
+        }
+        Instruction::WaitTimeout { .. } => Some("process-WaitTimeout"),
+        Instruction::Timeout => Some("process-Timeout"),
+        other => unsupported_name(other, bif_table),
+    }
+}
+
+fn process_region_admit(
+    func_ir: &FunctionIr,
+    instrs: &[Instruction],
+    bif_table: &BifTable,
+) -> Result<Vec<usize>, &'static str> {
+    let n = instrs.len();
+    let mut depth = vec![0usize; n];
+    let mut label_depth: HashMap<u32, usize> = HashMap::new();
+    let mut y_open: usize = 0;
+    let mut reachable = true;
+
+    for (idx, instr) in instrs.iter().enumerate() {
+        if let Instruction::Label { n: ln } = instr {
+            match label_depth.get(ln) {
+                Some(&d) => {
+                    if reachable && y_open != d {
+                        return Err("process-y-depth-join");
+                    }
+                    y_open = d;
+                }
+                None => {
+                    label_depth.insert(*ln, y_open);
+                }
+            }
+            depth[idx] = y_open;
+            reachable = true;
+            continue;
+        }
+
+        depth[idx] = y_open;
+
+        if let Some(name) = process_unsupported_name(func_ir, instr, bif_table, y_open) {
+            return Err(name);
+        }
+
+        match instr {
+            Instruction::Allocate { stack_need, .. } => {
+                y_open += *stack_need as usize;
+            }
+            Instruction::Deallocate { n } => {
+                y_open = y_open.saturating_sub(*n as usize);
+            }
+            _ => {}
+        }
+
+        for tgt in process_branch_target_labels(instr) {
+            if tgt == 0 {
+                continue;
+            }
+            match label_depth.get(&tgt) {
+                Some(&d) => {
+                    if d != y_open {
+                        return Err("process-y-depth-branch");
+                    }
+                }
+                None => {
+                    label_depth.insert(tgt, y_open);
+                }
+            }
+        }
+
+        reachable = !process_terminates_block(instr);
+    }
+
+    Ok(depth)
+}
+
 // ---------------------------------------------------------------------------
 // Shim IDs bundle
 // ---------------------------------------------------------------------------
@@ -7820,6 +8363,13 @@ struct ShimIds {
     spill_frame: FuncId,
     typed_current_spill: FuncId,
     raw_tail_unwind: FuncId,
+    process_exit_continue: FuncId,
+    process_exit_wait: FuncId,
+    process_loop_rec_peek: FuncId,
+    process_loop_rec_end: FuncId,
+    process_send: FuncId,
+    process_remove_message: FuncId,
+    process_wait_drain: FuncId,
     /// The cross-module `CallExt` hot-swap epoch guard (P1). Reads
     /// `dreamvm_interp::code_load_epoch()` (Acquire); the emitted guard compares
     /// it to the compile-time snapshot and deopts on a reload.
@@ -10235,7 +10785,14 @@ pub fn run_or_interpret(
     #[cfg(feature = "unsafe-jit")]
     {
         // Get the code pointer without holding a borrow into the cache.
-        if let Some(code_ptr) = cache.compiled.get(&key).map(|c| c.code_ptr) {
+        if let Some((code_ptr, process_aware)) = cache
+            .compiled
+            .get(&key)
+            .map(|c| (c.code_ptr, c.process_aware))
+        {
+            if process_aware {
+                return call_function(module, function, args, bif_table);
+            }
             // Standalone entry (no live process): `execute_jit` now runs over a
             // caller-owned X bank, so allocate one here, seed the args, and run.
             // (The LIVE seam reuses the process bank -- that is the frame-reuse
@@ -10503,6 +11060,9 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             let mut cache = self.cache.borrow_mut();
             match cache.lookup(&key) {
                 JitCacheLookup::Compiled(c) => {
+                    if c.process_aware {
+                        return LeafJitOutcome::NotCompiled;
+                    }
                     let native_resume_code_ptr = c.native_resume_code_ptr;
                     let native_recursion_sites =
                         if allow_native_yield && native_resume_code_ptr.is_some() {
@@ -10767,6 +11327,119 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 cache.mark_interpreter_only(&module.name, func, arity);
             }
         }
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_process_call(
+        &self,
+        module: &DreamModule,
+        func: &AtomIndex,
+        arity: u32,
+        x_regs: &mut Vec<Term>,
+        bif_table: &BifTable,
+        proc_ctx: &mut dreamvm_interp::ProcessBifCtx<'_>,
+        fcalls: &mut i32,
+        allow_native_yield: bool,
+    ) -> LeafJitOutcome {
+        let _ = allow_native_yield;
+        self.sync_epoch();
+
+        if !dreamvm_interp::process_jit_context_admitted(proc_ctx) {
+            return LeafJitOutcome::NotCompiled;
+        }
+
+        enum ProcessCallPlan {
+            RunProcess(*const u8),
+            RunPure,
+            Finish(LeafJitOutcome),
+        }
+
+        let key = cache_key(&module.name, func, arity);
+        let plan = {
+            let mut cache = self.cache.borrow_mut();
+            match cache.lookup(&key) {
+                JitCacheLookup::Compiled(c) => {
+                    if c.process_aware {
+                        ProcessCallPlan::RunProcess(c.code_ptr)
+                    } else {
+                        ProcessCallPlan::RunPure
+                    }
+                }
+                JitCacheLookup::InterpreterOnly => {
+                    ProcessCallPlan::Finish(LeafJitOutcome::InterpreterOnly)
+                }
+                JitCacheLookup::Unknown => {
+                    let hot = {
+                        let mut counts = self.call_counts.borrow_mut();
+                        let c = counts.entry(key.clone()).or_insert(0);
+                        *c += 1;
+                        *c >= JIT_HOTNESS_THRESHOLD
+                    };
+                    if !hot {
+                        return LeafJitOutcome::NotCompiled;
+                    }
+
+                    let compiled = {
+                        let mut compiler = self.compiler.borrow_mut();
+                        compiler.compile_process_function(module, func.clone(), arity)
+                    };
+                    match compiled {
+                        Ok(compiled) => {
+                            insert_compiled_with_siblings(
+                                &mut cache,
+                                &module.name,
+                                func,
+                                arity,
+                                compiled,
+                            );
+                            match cache.compiled.get(&key) {
+                                Some(c) if c.process_aware => {
+                                    ProcessCallPlan::RunProcess(c.code_ptr)
+                                }
+                                Some(_) => ProcessCallPlan::RunPure,
+                                None => ProcessCallPlan::Finish(LeafJitOutcome::NotCompiled),
+                            }
+                        }
+                        Err(_) => ProcessCallPlan::RunPure,
+                    }
+                }
+            }
+        };
+
+        let code_ptr = match plan {
+            ProcessCallPlan::RunProcess(code_ptr) => code_ptr,
+            ProcessCallPlan::RunPure => {
+                return self.try_call(module, func, arity, x_regs, bif_table, fcalls, false);
+            }
+            ProcessCallPlan::Finish(outcome) => return outcome,
+        };
+
+        if x_regs.len() < X_REG_COUNT {
+            x_regs.resize(X_REG_COUNT, Term::nil());
+        }
+
+        let outcome = execute_jit(
+            code_ptr,
+            func.clone(),
+            arity,
+            module,
+            x_regs,
+            bif_table,
+            fcalls,
+            true,
+            false,
+            None,
+            None,
+            Some(proc_ctx),
+        );
+
+        if LAST_RUN_DEOPTED.with(|d| d.get()) {
+            let mut cache = self.cache.borrow_mut();
+            cache.retire(&key);
+            cache.mark_interpreter_only(&module.name, func, arity);
+        }
+
         outcome
     }
 
@@ -11126,27 +11799,28 @@ pub fn execute_jit(
             }
         }
         JITFRAME_PROCESS_EXIT => {
-            if !frame.exception_ptr.is_null() {
-                // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
-                unsafe {
-                    let _ = take_frame_exception(&mut frame);
-                }
-            }
             *fcalls = frame.fcalls;
             let frames = std::mem::take(&mut scratch.unwind);
-            let step = match frame.process_step_tag {
-                JITFRAME_PROCESS_STEP_CONTINUE => DispatchStep::Continue,
-                JITFRAME_PROCESS_STEP_WAIT => DispatchStep::Wait {
-                    resume_ip: frame.process_resume_ip,
-                },
-                JITFRAME_PROCESS_STEP_WAIT_TIMEOUT => DispatchStep::WaitTimeout {
-                    resume_ip: frame.process_resume_ip,
-                    timeout_ip: frame.process_timeout_ip,
-                    timeout_ms: frame.process_timeout_ms,
-                },
-                _ => DispatchStep::Continue,
+            let result = if !frame.exception_ptr.is_null() {
+                // SAFETY: exception_ptr was produced by Box::into_raw in a shim.
+                let exc = unsafe { take_frame_exception(&mut frame) }
+                    .expect("non-null exception pointer must decode");
+                Err(InterpError::Exception(exc))
+            } else {
+                Ok(match frame.process_step_tag {
+                    JITFRAME_PROCESS_STEP_CONTINUE => DispatchStep::Continue,
+                    JITFRAME_PROCESS_STEP_WAIT => DispatchStep::Wait {
+                        resume_ip: frame.process_resume_ip,
+                    },
+                    JITFRAME_PROCESS_STEP_WAIT_TIMEOUT => DispatchStep::WaitTimeout {
+                        resume_ip: frame.process_resume_ip,
+                        timeout_ip: frame.process_timeout_ip,
+                        timeout_ms: frame.process_timeout_ms,
+                    },
+                    _ => DispatchStep::Continue,
+                })
             };
-            LeafJitOutcome::ProcessExit { frames, step }
+            LeafJitOutcome::ProcessExit { frames, result }
         }
         JITFRAME_BAIL => {
             // Defensive never-taken path (a recursion-mode end-of-function
