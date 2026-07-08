@@ -932,13 +932,25 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     table access. OTP's receive/send paths operate from current process state,
     while DREAM crosses the interpreter process-op seam for every message path
     operation.
+  - First process-op JIT result: a coherent first receive/send subset now
+    exists as a lab path behind `DREAM_JIT_PROCESS_OPS`, but it is default-off.
+    With the path enabled, `ring:run/2 1000 50000` regressed from a 70 ms
+    median to 90 ms and hardware counters rose from 771M to 1.077B
+    instructions. `gen_server` stayed roughly neutral on instructions but lost
+    branch misses and runtime stability. The generated path still exits through
+    process reconstruction often, pays C-ABI shims, and leaves interpreter
+    receive rows visible.
   - Candidate shape: extend native execution with the process context needed
-    by these opcodes, then admit a real send/receive subset together. Do not
-    land `Send` alone if it cannot share wakeups, receive state, signal drain,
-    and timer semantics with the receive opcodes.
+    by these opcodes, then admit a real send/receive subset together. The next
+    attempt should be a native current-process slot or typed/raw receive-state
+    path, not another shim-only lowering. Do not land `Send` alone if it cannot
+    share wakeups, receive state, signal drain, and timer semantics with the
+    receive opcodes.
   - Guardrails: preserve signal priority, selective-receive miss/restore
     semantics, save-pointer stability, receive-timer cancellation,
     trace/seq-trace ordering, and `{alias, demonitor}` deactivation behavior.
   - Measurement plan: use longer `ring` and `ping_pong_bench` focused rows,
     hardware counters, and interleaved wall time. The negative batch showed
     that lower instructions can still lose cycles and runtime.
+  - Run note:
+    `docs/perf/runs/jit-process-receive-loop-gated-2026-07-08.md`.

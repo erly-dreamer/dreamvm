@@ -10929,6 +10929,13 @@ fn jit_recursion_burst() -> i32 {
 }
 
 #[cfg(feature = "unsafe-jit")]
+fn process_jit_ops_enabled() -> bool {
+    use std::sync::OnceLock;
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("DREAM_JIT_PROCESS_OPS").is_some())
+}
+
+#[cfg(feature = "unsafe-jit")]
 thread_local! {
     /// Set by [`execute_jit`] to signal whether the just-completed run RE-RAN in
     /// the interpreter (a `JITFRAME_DEOPT` -- a type-specialization miss, or an
@@ -11342,8 +11349,19 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         fcalls: &mut i32,
         allow_native_yield: bool,
     ) -> LeafJitOutcome {
-        let _ = allow_native_yield;
         self.sync_epoch();
+
+        if !process_jit_ops_enabled() {
+            return self.try_call(
+                module,
+                func,
+                arity,
+                x_regs,
+                bif_table,
+                fcalls,
+                allow_native_yield,
+            );
+        }
 
         if !dreamvm_interp::process_jit_context_admitted(proc_ctx) {
             return LeafJitOutcome::NotCompiled;

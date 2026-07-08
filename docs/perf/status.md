@@ -307,6 +307,18 @@ join covering `Send`, `LoopRec`, `RemoveMessage`, `Wait`, and `WaitTimeout`
 together, with OTP receive semantics as the correctness guardrail. Details:
 `docs/perf/runs/process-row-negative-probes-2026-07-08.md`.
 
+**Process-op JIT admission gated 2026-07-08:** the first coherent generated
+receive/send subset now exists as a lab path behind `DREAM_JIT_PROCESS_OPS`,
+covering `Send`, `LoopRec`, `LoopRecEnd`, `RemoveMessage`, and `Wait`.
+Enabled, it regressed `ring:run/2 1000 50000` from a 70 ms median to 90 ms,
+and hardware counters rose from 771M to 1.077B instructions. The default-off
+gate restores the normal leaf JIT path: gated `ring` measured 65 ms min,
+68 ms median, and 771M instructions, while gated `gen_server` stayed at
+760 ms min, 782 ms median, and 10.889B instructions. The lesson is that the
+next process-row attempt needs native current-process slot state or typed/raw
+receive state, not just C-ABI process shims. Details:
+`docs/perf/runs/jit-process-receive-loop-gated-2026-07-08.md`.
+
 **Focused re-measure 2026-07-08 after current-process keyed receive paths and
 resident local-pid USER send:** the change follows OTP's `c_p` receive shape and
 its direct local process send path. Paired A/B against the saved pre-change
