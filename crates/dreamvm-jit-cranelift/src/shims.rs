@@ -168,43 +168,6 @@ mod shims_impl {
         word & TAG_MASK > HEAP_TAG_MAX
     }
 
-    /// Read (clone) Y-register `idx` (Y(0) = y_stack[y_len - 1]).
-    ///
-    /// Clone-on-read, as for `x_read`: returns a clone so the slot retains its
-    /// value and ownership is not duplicated.
-    ///
-    /// # Safety
-    ///
-    /// `frame` must be a valid `*mut JitFrame`.
-    unsafe fn y_read(frame: *mut JitFrame, idx: usize) -> Term {
-        let (y_ptr, y_len) = unsafe { ((*frame).y_regs, (*frame).y_len) };
-        if idx >= y_len {
-            return Term::nil();
-        }
-        let slot = y_len - 1 - idx;
-        // SAFETY: slot < y_len; y_ptr points to a valid Vec<Term> buffer with
-        // an initialized Term at `slot`.
-        unsafe { (*y_ptr.add(slot)).clone() }
-    }
-
-    /// Write `value` to Y-register `idx`, dropping the previous occupant.
-    ///
-    /// # Safety
-    ///
-    /// Same as `y_read`.
-    unsafe fn y_write(frame: *mut JitFrame, idx: usize, value: Term) {
-        let (y_ptr, y_len) = unsafe { ((*frame).y_regs, (*frame).y_len) };
-        if idx >= y_len {
-            return;
-        }
-        let slot = y_len - 1 - idx;
-        // SAFETY: slot < y_len; the slot holds an initialized Term, so
-        // assignment drops the old value.
-        unsafe {
-            *y_ptr.add(slot) = value;
-        }
-    }
-
     // -----------------------------------------------------------------------
     // LIT_FLAG encoding for comparison shims
     // -----------------------------------------------------------------------
@@ -317,10 +280,27 @@ mod shims_impl {
         dst: u64,
         _unused: u64,
     ) -> u64 {
-        // SAFETY: frame is a valid JitFrame pointer.
+        // SAFETY: frame is valid.
         unsafe {
-            let v = x_read(frame, src as usize);
-            x_write(frame, dst as usize, v);
+            let src = src as usize;
+            if src >= X_REG_COUNT {
+                return 0;
+            }
+            let dst = dst as usize;
+            if dst >= X_REG_COUNT || src == dst {
+                return 0;
+            }
+
+            let src_slot = (*frame).x_regs.add(src);
+            let dst_slot = (*frame).x_regs.add(dst);
+            let src_word = ptr::read(src_slot.cast::<u64>());
+            let old_word = ptr::read(dst_slot.cast::<u64>());
+
+            if is_immediate_word(src_word) && is_immediate_word(old_word) {
+                ptr::write(dst_slot.cast::<u64>(), src_word);
+            } else {
+                *dst_slot = (*src_slot).clone();
+            }
         }
         0
     }
@@ -335,8 +315,21 @@ mod shims_impl {
     ) -> u64 {
         // SAFETY: term_ptr is a valid *const Term (pinned by compiler).
         unsafe {
-            let v = (*(term_ptr as *const Term)).clone();
-            x_write(frame, dst as usize, v);
+            let dst = dst as usize;
+            if dst >= X_REG_COUNT {
+                return 0;
+            }
+
+            let src_slot = term_ptr as *const Term;
+            let dst_slot = (*frame).x_regs.add(dst);
+            let src_word = ptr::read(src_slot.cast::<u64>());
+            let old_word = ptr::read(dst_slot.cast::<u64>());
+
+            if is_immediate_word(src_word) && is_immediate_word(old_word) {
+                ptr::write(dst_slot.cast::<u64>(), src_word);
+            } else {
+                *dst_slot = (*src_slot).clone();
+            }
         }
         0
     }
@@ -387,8 +380,26 @@ mod shims_impl {
     ) -> u64 {
         // SAFETY: frame is valid.
         unsafe {
-            let v = y_read(frame, src as usize);
-            x_write(frame, dst as usize, v);
+            let src = src as usize;
+            let y_len = (*frame).y_len;
+            if src >= y_len {
+                return 0;
+            }
+            let dst = dst as usize;
+            if dst >= X_REG_COUNT {
+                return 0;
+            }
+
+            let src_slot = (*frame).y_regs.add(y_len - 1 - src);
+            let dst_slot = (*frame).x_regs.add(dst);
+            let src_word = ptr::read(src_slot.cast::<u64>());
+            let old_word = ptr::read(dst_slot.cast::<u64>());
+
+            if is_immediate_word(src_word) && is_immediate_word(old_word) {
+                ptr::write(dst_slot.cast::<u64>(), src_word);
+            } else {
+                *dst_slot = (*src_slot).clone();
+            }
         }
         0
     }
@@ -403,8 +414,22 @@ mod shims_impl {
     ) -> u64 {
         // SAFETY: term_ptr is valid.
         unsafe {
-            let v = (*(term_ptr as *const Term)).clone();
-            y_write(frame, dst as usize, v);
+            let dst = dst as usize;
+            let y_len = (*frame).y_len;
+            if dst >= y_len {
+                return 0;
+            }
+
+            let src_slot = term_ptr as *const Term;
+            let dst_slot = (*frame).y_regs.add(y_len - 1 - dst);
+            let src_word = ptr::read(src_slot.cast::<u64>());
+            let old_word = ptr::read(dst_slot.cast::<u64>());
+
+            if is_immediate_word(src_word) && is_immediate_word(old_word) {
+                ptr::write(dst_slot.cast::<u64>(), src_word);
+            } else {
+                *dst_slot = (*src_slot).clone();
+            }
         }
         0
     }

@@ -413,11 +413,29 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     call only to immediately ask the JIT hook for the same compiled recursion
     region on the next slot.
 
-- [ ] `call_ext`: do not resume without fresh evidence.
-  - Current state: the static `erlang:++/2` path has already been cut to a much
-    smaller row.
-  - Trigger to reopen: a fresh post-JIT profile puts `call_ext` back above the
-    compute rows.
+- [x] `call_ext`: remove immediate move ownership traffic from the boxed
+  boundary.
+  - Fresh evidence after native recursion yield put user-module `CallExt` back
+    above the recursion rows. `jit_callext_a:run/2 5M` was 6.50x vs OTP in the
+    status table, and the profile had `shim_move_x_x` at 16.34%, `Term::clone`
+    at 13.72%, and `Term::drop` at 10.98%.
+  - Landed follow-up: `X -> X`, literal -> `X`, literal -> `Y`, and `Y -> X`
+    now write immediate tagged words directly when both source and destination
+    are immediates, while heap terms stay on normal clone/drop assignment.
+  - Result: interleaved release A/B moved `jit_callext_a:run/2 5M` median
+    193 ms -> 132 ms. Hardware counters moved cycles 0.922B -> 0.601B and
+    instructions 3.046B -> 2.771B. `callext_bif_loop:run/2` was neutral.
+  - Run note:
+    `docs/perf/runs/jit-immediate-move-shims-2026-07-08.md`.
+
+- [ ] `call_ext`: carry typed raw hot state across admitted simple callees.
+  - Current state: after immediate move cleanup, `jit_callext_a:run/2` still
+    spends visible time in generated caller/callee bodies, `shim_move_x_x`,
+    `shim_is_integer`, `shim_move_x_y`, clone/drop, and the epoch guard.
+  - Next shape: recognize simple fixnum user-module callees such as
+    `jit_callext_b:add/2`, keep the caller loop's hot args/results as raw
+    values across the `CallExt`, and rebox only on guard miss, overflow, reload,
+    or external visibility boundaries.
 
 - [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
   worked down further.

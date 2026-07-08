@@ -330,6 +330,17 @@ rows. Generated fused bodies are now 45-50% of samples, with scheduler/slot
 boundary cost next and `resume_native_recursion` visible at 1.26% on `fib`
 and 3.11% on `rec_mutual`.
 
+**Focused re-measure 2026-07-08 after immediate move shims:** user-module
+`CallExt` moved materially while static-BIF `CallExt` stayed neutral.
+Interleaved release A/B moved `jit_callext_a:run/2 5M` median 193 ms -> 132 ms.
+Hardware counters moved cycles 0.922B -> 0.601B and instructions
+3.046B -> 2.771B. `callext_bif_loop:run/2 5M` was neutral at 166 ms -> 163 ms,
+with counters also neutral. The current `callext` profile is now generated
+caller/callee body, move shims, integer guards, clone/drop, and epoch guard,
+which points at typed raw hot state across simple user-module `CallExt` as the
+next lane. Details:
+`docs/perf/runs/jit-immediate-move-shims-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7
