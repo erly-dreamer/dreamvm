@@ -247,6 +247,9 @@ pub struct CompiledFunction {
     /// agnostic leaf runs correctly over any caller's frame (its literals are
     /// pinned raw pointers, its BIF table is process-global).
     pub ext_callable: bool,
+    /// Internal summary for simple ext-call targets that can run as raw integer
+    /// code in the caller. `None` for every general target.
+    pub(crate) raw_ext_fixnum: Option<ExtRawFixnumOp>,
     /// Shared fused-recursion body entry used to resume a typed native
     /// continuation. `None` for ordinary leaves and non-typed recursion.
     pub native_resume_code_ptr: Option<*const u8>,
@@ -299,8 +302,38 @@ fn cache_key(module: &AtomIndex, name: &AtomIndex, arity: u32) -> CacheKey {
     (module.clone(), name.clone(), arity)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ExtRawFixnumOp {
+    op: IntFastOp,
+    a_x: usize,
+    b_x: usize,
+    dst_x: usize,
+    reduction_cost: i32,
+}
+
+/// Cross-module `CallExt` target descriptor visible to a caller compile.
+#[derive(Clone, Copy)]
+pub struct ExtTargetView {
+    /// Already-compiled Cranelift function id for the callee.
+    pub func_id: FuncId,
+    /// Whether the callee is safe to call from another module's native body.
+    pub ext_callable: bool,
+    raw_fixnum: Option<ExtRawFixnumOp>,
+}
+
+impl ExtTargetView {
+    /// Build a normal cross-module target descriptor.
+    pub fn new(func_id: FuncId, ext_callable: bool) -> Self {
+        Self {
+            func_id,
+            ext_callable,
+            raw_fixnum: None,
+        }
+    }
+}
+
 /// Cross-module `CallExt` target view (P2): a callee `(module, func, arity)` ->
-/// `(its already-compiled Cranelift `FuncId`, whether it is `ext_callable`)`.
+/// its already-compiled target descriptor.
 ///
 /// Built by the leaf-JIT hook from its `JitCache` and threaded into
 /// [`JitCompiler::compile_function_with_ext`]: a `CallExt`/`CallExtOnly` whose
@@ -308,7 +341,7 @@ fn cache_key(module: &AtomIndex, name: &AtomIndex, arity: u32) -> CacheKey {
 /// that `FuncId`; every other `CallExt` stays on the deopt path. The `FuncId`
 /// lives in the SAME shared `JITModule` as the caller (one per per-thread hook),
 /// so `declare_func_in_func` can reference it.
-pub type ExtView = HashMap<CacheKey, (FuncId, bool)>;
+pub type ExtView = HashMap<CacheKey, ExtTargetView>;
 
 /// Count of functions that took the cross-module `CallExt` native-lowering path
 /// (P1/P2), across every thread's compiler. Observability for tests + the perf
@@ -1214,6 +1247,7 @@ struct PendingNativeYieldBlock {
 #[derive(Default)]
 struct ExtCallCtx {
     fids: HashMap<CacheKey, FuncId>,
+    raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp>,
     epoch0: u64,
 }
 
@@ -2443,6 +2477,73 @@ fn is_static_append_call_ext(instr: &Instruction) -> bool {
         && dest.function.atom().as_str() == "++"
 }
 
+fn summarize_ext_raw_fixnum(
+    instrs: &[Instruction],
+    bif_table: &BifTable,
+) -> Option<ExtRawFixnumOp> {
+    let mut raw = None;
+    let mut returned = false;
+    let mut reduction_cost = 0u32;
+
+    for instr in instrs {
+        if returned {
+            match instr {
+                Instruction::Label { .. }
+                | Instruction::Line { .. }
+                | Instruction::TestHeap { .. } => {
+                    continue;
+                }
+                _ => return None,
+            }
+        }
+        reduction_cost += StandardCost::cost(instr);
+
+        match instr {
+            Instruction::Label { .. }
+            | Instruction::Line { .. }
+            | Instruction::TestHeap { .. }
+            | Instruction::IsInteger { .. } => {}
+            Instruction::GcBif2 { bif, a, b, dst, .. }
+            | Instruction::Bif2 { bif, a, b, dst, .. } => {
+                if raw.is_some() {
+                    return None;
+                }
+                let op = bif_table.int_fast_op(*bif)?;
+                if !matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul) {
+                    return None;
+                }
+                let a_x = fixnum_x_operand(a)?;
+                let b_x = fixnum_x_operand(b)?;
+                let Register::X(dst_x) = dst else {
+                    return None;
+                };
+                raw = Some(ExtRawFixnumOp {
+                    op,
+                    a_x,
+                    b_x,
+                    dst_x: *dst_x as usize,
+                    reduction_cost: 0,
+                });
+            }
+            Instruction::Return => {
+                returned = true;
+            }
+            _ => return None,
+        }
+    }
+
+    let mut raw = returned.then_some(raw).flatten()?;
+    raw.reduction_cost = reduction_cost.try_into().ok()?;
+    Some(raw)
+}
+
+fn fixnum_x_operand(op: &Operand) -> Option<usize> {
+    match classify_fixnum_operand(op)? {
+        FixnumOperand::XReg(i) => Some(i),
+        _ => None,
+    }
+}
+
 fn has_self_tail_backedge(module: &DreamModule, func_ir: &FunctionIr) -> bool {
     let (s, e) = function_instruction_range(module, func_ir);
     module.instructions[s..e].iter().any(|instr| {
@@ -2550,6 +2651,7 @@ fn compile_one_ext(
         scc_group: Vec::new(),
         has_ext_calls: !ext.fids.is_empty(),
         ext_callable: false,
+        raw_ext_fixnum: summarize_ext_raw_fixnum(instrs, bif_table),
         native_resume_code_ptr: None,
         native_recursion_sites: Vec::new(),
     })
@@ -2687,6 +2789,7 @@ fn compile_scc(
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
+            raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Vec::new(),
         });
@@ -2965,6 +3068,7 @@ fn compile_fused_non_tail_direct_scc(
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
+            raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(code_ptr),
             native_recursion_sites: state.native_recursion_sites,
         });
@@ -3059,6 +3163,7 @@ fn compile_fused_non_tail_shared_scc(
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
+            raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(body_code_ptr),
             native_recursion_sites: if typed_hot_state {
                 shared_native_sites.clone()
@@ -3206,6 +3311,7 @@ fn compile_fused_tail_scc(
             scc_group: scc_group.clone(),
             has_ext_calls: false,
             ext_callable: false,
+            raw_ext_fixnum: None,
             native_resume_code_ptr: None,
             native_recursion_sites: Vec::new(),
         });
@@ -3320,6 +3426,21 @@ fn emit_instrs(
                 .or_insert_with(|| builder.create_block());
         }
     }
+    // S3b: the head's own entry-label block is the self-tail loop header. It must
+    // NOT be sealed on first encounter (the Label handler below) because the
+    // backedge adds a second predecessor later; `seal_all_blocks` seals it once the
+    // whole region is emitted. Only the head instance (inst_id 0) can loop. Fused
+    // tail-cycle member labels use the same delayed seal because member jumps can
+    // add predecessors after the target label's textual block was emitted.
+    let loop_header_key = (inst_id == 0).then_some((0u32, self_loop.label));
+    let loop_lattice_on =
+        inst_id == 0 && rec.is_none() && lattice_eligible(instrs, self_loop, bif_table, ext);
+    let raw_lattice_label_arity = loop_lattice_on.then_some(self_loop.arity as usize);
+    let raw_lattice_labels = if loop_lattice_on {
+        raw_lattice_branch_param_labels(instrs, &state.label_blocks, inst_id)
+    } else {
+        HashSet::new()
+    };
     let mut typed_label_y_lens: HashMap<u32, usize> = HashMap::new();
     if typed_hot_state {
         for (idx, instr) in instrs.iter().enumerate() {
@@ -3334,6 +3455,17 @@ fn emit_instrs(
                 builder.append_block_param(block, I64);
             }
             builder.append_block_param(block, I32);
+            builder.append_block_param(block, I64);
+        }
+    }
+    for &label in &raw_lattice_labels {
+        if loop_header_key == Some((inst_id, label)) {
+            continue;
+        }
+        let Some(&block) = state.label_blocks.get(&(inst_id, label)) else {
+            continue;
+        };
+        for _ in 0..self_loop.arity {
             builder.append_block_param(block, I64);
         }
     }
@@ -3425,14 +3557,6 @@ fn emit_instrs(
         }
     }
 
-    // S3b: the head's own entry-label block is the self-tail loop header. It must
-    // NOT be sealed on first encounter (the Label handler below) because the
-    // backedge adds a second predecessor later; `seal_all_blocks` seals it once the
-    // whole region is emitted. Only the head instance (inst_id 0) can loop. Fused
-    // tail-cycle member labels use the same delayed seal because member jumps can
-    // add predecessors after the target label's textual block was emitted.
-    let loop_header_key = (inst_id == 0).then_some((0u32, self_loop.label));
-
     // `block_terminated`: true when the current block has a terminator
     // (return, jump, brif). New instructions should not be added.
     let fused_entry_dispatched = if let Some(rec) = rec.as_ref()
@@ -3463,8 +3587,6 @@ fn emit_instrs(
     // leaf and recursion-segment modes start empty and lazily record fast-path
     // results, flushing before calls or any slab-observing shim.
     let mut lattice = UnboxedLattice::default();
-    let loop_lattice_on =
-        inst_id == 0 && rec.is_none() && lattice_eligible(instrs, self_loop, bif_table);
     let leaf_lattice_on =
         rec.is_none() && !loop_lattice_on && leaf_lattice_eligible(instrs, bif_table);
     let recursion_lattice_on =
@@ -3477,9 +3599,10 @@ fn emit_instrs(
             .unwrap_or(false);
         LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let inline_immediate_y_frame = rec
-        .as_ref()
-        .is_some_and(|r| !r.fused_call_labels.is_empty());
+    let inline_immediate_y_frame = loop_lattice_on
+        || rec
+            .as_ref()
+            .is_some_and(|r| !r.fused_call_labels.is_empty());
     let mut typed_fcalls = typed_initial_fcalls;
     let mut typed_cont_len = typed_initial_cont_len;
 
@@ -3525,8 +3648,10 @@ fn emit_instrs(
                 instr,
                 Instruction::Call { .. } | Instruction::Return | Instruction::IsInteger { .. }
             );
+        let raw_ext_keeps_lattice = raw_ext_fixnum_for_instr(ext, instr).is_some();
         if lattice.active
             && !typed_keeps_raw_state
+            && !raw_ext_keeps_lattice
             && !matches!(
                 instr,
                 Instruction::GcBif2 { .. }
@@ -3534,8 +3659,10 @@ fn emit_instrs(
                     | Instruction::IsEqExact { .. }
                     | Instruction::IsGe { .. }
                     | Instruction::IsLt { .. }
+                    | Instruction::IsInteger { .. }
                     | Instruction::SelectVal { .. }
                     | Instruction::Move { .. }
+                    | Instruction::Swap { .. }
                     | Instruction::Line { .. }
                     | Instruction::TestHeap { .. }
                     | Instruction::Label { .. }
@@ -3609,6 +3736,8 @@ fn emit_instrs(
                     None
                 } else if is_loop_header && loop_lattice_on {
                     Some(self_loop.arity as usize)
+                } else if raw_lattice_labels.contains(n) {
+                    raw_lattice_label_arity
                 } else {
                     fused_tail_arity
                 };
@@ -3628,32 +3757,36 @@ fn emit_instrs(
                         args.push(BlockArg::from(typed_hot_cont_len_value(typed_cont_len)));
                         builder.ins().jump(new_block, &args);
                     } else if let Some(arity) = raw_label_arity {
-                        // Loop-header PHI: one i64 block param per accumulator.
-                        // The entry edge guards each accumulator is fixnum
-                        // (deopt otherwise: a non-fixnum accumulator at loop
-                        // entry re-runs in the interpreter); the backedge edge
-                        // supplies the raw value from the lattice. Both feed
-                        // the same block params, so the body sees a uniform raw
-                        // SSA value for each accumulator on every iteration.
                         if is_loop_header && loop_lattice_on {
+                            // Loop-header PHI: one i64 block param per
+                            // accumulator. The entry edge guards each
+                            // accumulator is fixnum; the backedge edge supplies
+                            // the raw value from the lattice.
                             for _ in 0..arity {
                                 builder.append_block_param(new_block, I64);
                             }
-                        }
-                        // Entry-edge guard chain: load each X[i], fixnum-guard
-                        // (branch to deopt on miss), extract the raw i61 value.
-                        let mut entry_vals = Vec::with_capacity(arity);
-                        for i in 0..arity {
-                            entry_vals.push(emit_guarded_x_fixnum_value(
+                            let mut entry_vals = Vec::with_capacity(arity);
+                            for i in 0..arity {
+                                entry_vals.push(emit_guarded_x_fixnum_value(
+                                    builder,
+                                    frame_ptr,
+                                    deopt_block,
+                                    i,
+                                ));
+                            }
+                            let entry_args: Vec<BlockArg> =
+                                entry_vals.into_iter().map(BlockArg::from).collect();
+                            builder.ins().jump(new_block, &entry_args);
+                        } else {
+                            let args = raw_lattice_x_branch_args(
                                 builder,
                                 frame_ptr,
                                 deopt_block,
-                                i,
-                            ));
+                                arity,
+                                &lattice,
+                            );
+                            builder.ins().jump(new_block, &args);
                         }
-                        let entry_args: Vec<BlockArg> =
-                            entry_vals.into_iter().map(BlockArg::from).collect();
-                        builder.ins().jump(new_block, &entry_args);
                     } else {
                         builder.ins().jump(new_block, &[]);
                     }
@@ -3794,6 +3927,7 @@ fn emit_instrs(
                 if inline_immediate_y_frame
                     && let (Operand::Register(Register::X(src_x)), Register::Y(dst_y)) = (src, *dst)
                 {
+                    let raw = lattice.vals.get(&(*src_x as usize)).copied();
                     emit_inline_move_x_y_immediate(
                         builder,
                         jit_module,
@@ -3805,6 +3939,11 @@ fn emit_instrs(
                         dst_y as usize,
                         &lattice,
                     );
+                    if let Some(raw) = raw {
+                        lattice.y_vals.insert(dst_y as usize, raw);
+                    } else {
+                        lattice.y_vals.remove(&(dst_y as usize));
+                    }
                     block_terminated = false;
                     continue;
                 }
@@ -3823,11 +3962,15 @@ fn emit_instrs(
                                     lattice.vals.insert(d, v);
                                 })
                             }
+                            Operand::Register(Register::Y(s)) => {
+                                lattice.y_vals.get(&(*s as usize)).copied().map(|v| {
+                                    lattice.vals.insert(d, v);
+                                })
+                            }
                             Operand::Literal(t) => t.as_int().map(|n| {
                                 let v = builder.ins().iconst(I64, n);
                                 lattice.vals.insert(d, v);
                             }),
-                            _ => None,
                         };
                         if propagated.is_some() {
                             block_terminated = false;
@@ -3851,11 +3994,49 @@ fn emit_instrs(
                         block_terminated = false;
                         continue;
                     }
-                    // dst is Y: only an X source is read from the X slab, and
-                    // only that source slot must be coherent. Do not flush
-                    // unrelated raw X facts: recursion bodies commonly compute
-                    // an argument in X1, save X0 to Y0, then move X1 to X0
-                    // before the recursive call.
+                    if let Register::Y(d) = *dst {
+                        let d = d as usize;
+                        if let Operand::Register(Register::X(s)) = src
+                            && let Some(&raw) = lattice.vals.get(&(*s as usize))
+                        {
+                            emit_inline_move_x_y_immediate(
+                                builder,
+                                jit_module,
+                                shim_ids,
+                                frame_ptr,
+                                ctx_ptr,
+                                zero,
+                                *s as usize,
+                                d,
+                                &lattice,
+                            );
+                            lattice.y_vals.insert(d, raw);
+                            block_terminated = false;
+                            continue;
+                        }
+                        if let Operand::Register(Register::Y(s)) = src
+                            && let Some(&raw) = lattice.y_vals.get(&(*s as usize))
+                        {
+                            lattice.y_vals.insert(d, raw);
+                            block_terminated = false;
+                            continue;
+                        }
+                        if let Operand::Literal(t) = src
+                            && let Some(n) = t.as_int()
+                        {
+                            let raw = builder.ins().iconst(I64, n);
+                            lattice.y_vals.insert(d, raw);
+                            emit_move(
+                                builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero,
+                                src, *dst,
+                            );
+                            block_terminated = false;
+                            continue;
+                        }
+                    }
+                    // dst is Y with a non-raw source: only an X source is read
+                    // from the X slab, and only that source slot must be
+                    // coherent. Do not flush unrelated raw X facts.
                     if let Operand::Register(Register::X(s)) = src {
                         flush_lattice_x(
                             builder,
@@ -3881,6 +4062,9 @@ fn emit_instrs(
                 if typed_hot_state && *stack_need == 1 {
                     block_terminated = false;
                     continue;
+                }
+                if lattice.active {
+                    lattice.y_vals.clear();
                 }
                 if inline_immediate_y_frame && *stack_need == 1 {
                     emit_inline_allocate_one(
@@ -3943,6 +4127,7 @@ fn emit_instrs(
                     emit_inline_deallocate_one(
                         builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero,
                     );
+                    lattice.y_vals.clear();
                     block_terminated = false;
                     continue;
                 }
@@ -3957,6 +4142,7 @@ fn emit_instrs(
                     zero,
                     zero
                 );
+                lattice.y_vals.clear();
             }
 
             Instruction::InitYregs { regs } => {
@@ -4190,6 +4376,16 @@ fn emit_instrs(
                             typed_fcalls,
                             typed_cont_len,
                         )
+                    } else if let Some(arity) = raw_lattice_label_arity {
+                        raw_lattice_label_branch_args(
+                            builder,
+                            frame_ptr,
+                            deopt_block,
+                            *fail,
+                            &raw_lattice_labels,
+                            arity,
+                            &lattice,
+                        )
                     } else {
                         Vec::new()
                     };
@@ -4260,6 +4456,16 @@ fn emit_instrs(
                             typed_fcalls,
                             typed_cont_len,
                         )
+                    } else if let Some(arity) = raw_lattice_label_arity {
+                        raw_lattice_label_branch_args(
+                            builder,
+                            frame_ptr,
+                            deopt_block,
+                            *fail,
+                            &raw_lattice_labels,
+                            arity,
+                            &lattice,
+                        )
                     } else {
                         Vec::new()
                     };
@@ -4329,6 +4535,16 @@ fn emit_instrs(
                             typed_fcalls,
                             typed_cont_len,
                         )
+                    } else if let Some(arity) = raw_lattice_label_arity {
+                        raw_lattice_label_branch_args(
+                            builder,
+                            frame_ptr,
+                            deopt_block,
+                            *fail,
+                            &raw_lattice_labels,
+                            arity,
+                            &lattice,
+                        )
                     } else {
                         Vec::new()
                     };
@@ -4381,7 +4597,7 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                if typed_hot_state {
+                if lattice.active {
                     match classify_fixnum_operand(src) {
                         Some(FixnumOperand::XReg(i)) if lattice.vals.contains_key(&i) => {
                             block_terminated = false;
@@ -4391,8 +4607,21 @@ fn emit_instrs(
                             block_terminated = false;
                             continue;
                         }
+                        Some(FixnumOperand::LitValue(_)) => {
+                            block_terminated = false;
+                            continue;
+                        }
                         _ => {}
                     }
+                    flush_lattice(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        &mut lattice,
+                    );
                 }
                 let e = encode_cmp_operand(state, src);
                 let v = builder.ins().iconst(I64, e as i64);
@@ -5281,6 +5510,27 @@ fn emit_instrs(
                 }
                 match (a, b) {
                     (Register::X(ai), Register::X(bi)) => {
+                        if lattice.active {
+                            let ai = *ai as usize;
+                            let bi = *bi as usize;
+                            if let (Some(&av), Some(&bv)) =
+                                (lattice.vals.get(&ai), lattice.vals.get(&bi))
+                            {
+                                lattice.vals.insert(ai, bv);
+                                lattice.vals.insert(bi, av);
+                                block_terminated = false;
+                                continue;
+                            }
+                            flush_lattice(
+                                builder,
+                                jit_module,
+                                shim_ids,
+                                frame_ptr,
+                                ctx_ptr,
+                                zero,
+                                &mut lattice,
+                            );
+                        }
                         let av = builder.ins().iconst(I64, *ai as i64);
                         let bv = builder.ins().iconst(I64, *bi as i64);
                         let tmp = builder.ins().iconst(I64, 1019i64);
@@ -5929,6 +6179,37 @@ fn emit_instrs(
                     block_terminated = true;
                     continue;
                 };
+                if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
+                    emit_ext_epoch_guard(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        ext.epoch0,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        deopt_block,
+                    );
+                    if charge {
+                        charge_reductions(builder, frame_ptr, raw.reduction_cost);
+                    }
+                    emit_fixnum_arith(
+                        builder,
+                        jit_module,
+                        shim_ids,
+                        frame_ptr,
+                        ctx_ptr,
+                        zero,
+                        deopt_block,
+                        raw.op,
+                        &FixnumOperand::XReg(raw.a_x),
+                        &FixnumOperand::XReg(raw.b_x),
+                        raw.dst_x,
+                        &mut lattice,
+                    );
+                    block_terminated = false;
+                    continue;
+                }
                 emit_ext_epoch_guard(
                     builder,
                     jit_module,
@@ -6568,6 +6849,7 @@ enum ExtPlan {
 /// after compile time.
 fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTable) -> ExtPlan {
     let mut fids: HashMap<CacheKey, FuncId> = HashMap::new();
+    let mut raw_fixnum: HashMap<CacheKey, ExtRawFixnumOp> = HashMap::new();
     let mut deferred = false;
     for instr in instrs {
         match instr {
@@ -6575,11 +6857,14 @@ fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTa
             Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => {
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
                 match ext_view.get(&key) {
-                    Some(&(fid, true)) => {
-                        fids.insert(key, fid);
+                    Some(target) if target.ext_callable => {
+                        fids.insert(key.clone(), target.func_id);
+                        if let Some(raw) = target.raw_fixnum {
+                            raw_fixnum.insert(key, raw);
+                        }
                     }
                     // Cached but not ext_callable -> a permanent non-target.
-                    Some(&(_, false)) => return ExtPlan::Reject,
+                    Some(_) => return ExtPlan::Reject,
                     // Not in the cache yet -> transient; may warm up later.
                     None => deferred = true,
                 }
@@ -6606,8 +6891,20 @@ fn plan_ext_caller(instrs: &[Instruction], ext_view: &ExtView, bif_table: &BifTa
     }
     ExtPlan::Admitted(ExtCallCtx {
         fids,
+        raw_fixnum,
         epoch0: dreamvm_interp::code_load_epoch(),
     })
+}
+
+fn raw_ext_fixnum_for_instr<'a>(
+    ext: &'a ExtCallCtx,
+    instr: &Instruction,
+) -> Option<&'a ExtRawFixnumOp> {
+    let Instruction::CallExt { dest, .. } = instr else {
+        return None;
+    };
+    let key = cache_key(&dest.module, &dest.function, dest.arity);
+    ext.raw_fixnum.get(&key)
 }
 
 /// True iff `func_ir` and its whole transitive SAME-MODULE `Call`/`CallOnly`
@@ -7490,8 +7787,13 @@ struct UnboxedLattice {
 /// be known fixnum on every path that reaches the backedge. Exit paths
 /// (`Return`, non-self tail calls, deopt-only labels) may write non-fixnum
 /// accumulator values because those values cannot feed the loop-header PHI.
-fn lattice_eligible(instrs: &[Instruction], self_loop: SelfLoop, bif_table: &BifTable) -> bool {
-    lattice_eligible_for(instrs, self_loop.label, self_loop.arity, bif_table)
+fn lattice_eligible(
+    instrs: &[Instruction],
+    self_loop: SelfLoop,
+    bif_table: &BifTable,
+    ext: &ExtCallCtx,
+) -> bool {
+    lattice_eligible_for_ext(instrs, self_loop.label, self_loop.arity, bif_table, ext)
 }
 
 fn leaf_lattice_eligible(instrs: &[Instruction], bif_table: &BifTable) -> bool {
@@ -7550,11 +7852,34 @@ fn fixnum_arith_write(
         && classify_fixnum_operand(b).is_some()
 }
 
+#[cfg(test)]
 fn lattice_eligible_for(
     instrs: &[Instruction],
     loop_label: u32,
     loop_arity: u32,
     bif_table: &BifTable,
+) -> bool {
+    lattice_eligible_for_ext(
+        instrs,
+        loop_label,
+        loop_arity,
+        bif_table,
+        &ExtCallCtx::default(),
+    )
+}
+
+#[derive(Clone, Default)]
+struct LatticeFacts {
+    x: HashSet<usize>,
+    y: HashSet<usize>,
+}
+
+fn lattice_eligible_for_ext(
+    instrs: &[Instruction],
+    loop_label: u32,
+    loop_arity: u32,
+    bif_table: &BifTable,
+    ext: &ExtCallCtx,
 ) -> bool {
     let arity = loop_arity as usize;
     let mut labels = HashMap::new();
@@ -7565,30 +7890,38 @@ fn lattice_eligible_for(
     }
 
     let mut work = VecDeque::new();
-    work.push_back((0usize, (0..arity).collect::<HashSet<usize>>()));
-    let mut seen: HashSet<(usize, Vec<usize>)> = HashSet::new();
+    work.push_back((
+        0usize,
+        LatticeFacts {
+            x: (0..arity).collect::<HashSet<usize>>(),
+            y: HashSet::new(),
+        },
+    ));
+    let mut seen: HashSet<(usize, Vec<usize>, Vec<usize>)> = HashSet::new();
     let mut reached_backedge = false;
 
-    while let Some((idx, mut known)) = work.pop_front() {
+    while let Some((idx, mut facts)) = work.pop_front() {
         if idx >= instrs.len() {
             continue;
         }
-        let mut key_known: Vec<usize> = known.iter().copied().collect();
-        key_known.sort_unstable();
-        if !seen.insert((idx, key_known)) {
+        let mut key_x: Vec<usize> = facts.x.iter().copied().collect();
+        let mut key_y: Vec<usize> = facts.y.iter().copied().collect();
+        key_x.sort_unstable();
+        key_y.sort_unstable();
+        if !seen.insert((idx, key_x, key_y)) {
             continue;
         }
 
         let instr = &instrs[idx];
-        let known_before = known.clone();
-        lattice_transfer(instr, &mut known, bif_table);
-        let branch_known = lattice_branch_known(instr, &known_before, &known);
+        let before = facts.clone();
+        lattice_transfer(instr, &mut facts, bif_table, ext);
+        let branch_facts = lattice_branch_known(instr, &before, &facts);
 
         if matches!(instr, Instruction::CallOnly { label, arity: a }
             if label.0 == loop_label && *a == loop_arity)
         {
             reached_backedge = true;
-            if !(0..arity).all(|i| known.contains(&i)) {
+            if !(0..arity).all(|i| facts.x.contains(&i)) {
                 return false;
             }
             continue;
@@ -7603,18 +7936,18 @@ fn lattice_eligible_for(
             | Instruction::CallFun2Last { .. }
             | Instruction::ApplyLast { .. } => {}
             Instruction::Jump { label } => {
-                push_lattice_label(&labels, &mut work, label.0, &known);
+                push_lattice_label(&labels, &mut work, label.0, &facts);
             }
             Instruction::SelectVal { .. } | Instruction::SelectTupleArity { .. } => {
                 for label in branch_target_labels(instr) {
-                    push_lattice_label(&labels, &mut work, label, branch_known);
+                    push_lattice_label(&labels, &mut work, label, branch_facts);
                 }
             }
             _ => {
                 for label in branch_target_labels(instr) {
-                    push_lattice_label(&labels, &mut work, label, branch_known);
+                    push_lattice_label(&labels, &mut work, label, branch_facts);
                 }
-                work.push_back((idx + 1, known));
+                work.push_back((idx + 1, facts));
             }
         }
     }
@@ -7624,23 +7957,23 @@ fn lattice_eligible_for(
 
 fn push_lattice_label(
     labels: &HashMap<u32, usize>,
-    work: &mut VecDeque<(usize, HashSet<usize>)>,
+    work: &mut VecDeque<(usize, LatticeFacts)>,
     label: u32,
-    known: &HashSet<usize>,
+    facts: &LatticeFacts,
 ) {
     if label == 0 {
         return;
     }
     if let Some(&target) = labels.get(&label) {
-        work.push_back((target, known.clone()));
+        work.push_back((target, facts.clone()));
     }
 }
 
 fn lattice_branch_known<'a>(
     instr: &Instruction,
-    before: &'a HashSet<usize>,
-    after: &'a HashSet<usize>,
-) -> &'a HashSet<usize> {
+    before: &'a LatticeFacts,
+    after: &'a LatticeFacts,
+) -> &'a LatticeFacts {
     match instr {
         Instruction::GcBif2 { .. }
         | Instruction::Bif2 { .. }
@@ -7655,10 +7988,20 @@ fn lattice_branch_known<'a>(
     }
 }
 
-fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: &BifTable) {
-    let invalidate = |reg: Register, known: &mut HashSet<usize>| {
+fn lattice_transfer(
+    instr: &Instruction,
+    facts: &mut LatticeFacts,
+    bif_table: &BifTable,
+    ext: &ExtCallCtx,
+) {
+    let invalidate_x = |reg: Register, facts: &mut LatticeFacts| {
         if let Register::X(i) = reg {
-            known.remove(&(i as usize));
+            facts.x.remove(&(i as usize));
+        }
+    };
+    let invalidate_y = |reg: Register, facts: &mut LatticeFacts| {
+        if let Register::Y(i) = reg {
+            facts.y.remove(&(i as usize));
         }
     };
 
@@ -7668,9 +8011,9 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
                 let i = *i as usize;
                 let fast = fixnum_arith_write(*bif, a, b, *dst, bif_table);
                 if fast {
-                    known.insert(i);
+                    facts.x.insert(i);
                 } else {
-                    known.remove(&i);
+                    facts.x.remove(&i);
                 }
             }
         }
@@ -7680,19 +8023,49 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
         } => {
             let i = *i as usize;
             match src {
-                Operand::Register(Register::X(j)) if known.contains(&(*j as usize)) => {
-                    known.insert(i);
+                Operand::Register(Register::X(j)) if facts.x.contains(&(*j as usize)) => {
+                    facts.x.insert(i);
+                }
+                Operand::Register(Register::Y(j)) if facts.y.contains(&(*j as usize)) => {
+                    facts.x.insert(i);
                 }
                 Operand::Literal(t) if t.as_int().is_some() => {
-                    known.insert(i);
+                    facts.x.insert(i);
                 }
                 _ => {
-                    known.remove(&i);
+                    facts.x.remove(&i);
                 }
             }
         }
+        Instruction::Move {
+            src,
+            dst: Register::Y(i),
+        } => {
+            let i = *i as usize;
+            match src {
+                Operand::Register(Register::X(j)) if facts.x.contains(&(*j as usize)) => {
+                    facts.y.insert(i);
+                }
+                Operand::Register(Register::Y(j)) if facts.y.contains(&(*j as usize)) => {
+                    facts.y.insert(i);
+                }
+                Operand::Literal(t) if t.as_int().is_some() => {
+                    facts.y.insert(i);
+                }
+                _ => {
+                    facts.y.remove(&i);
+                }
+            }
+        }
+        Instruction::Allocate { .. } | Instruction::Deallocate { .. } => {
+            facts.y.clear();
+        }
         instr if is_static_append_call_ext(instr) => {
-            known.remove(&0);
+            facts.x.remove(&0);
+        }
+        Instruction::CallExt { .. } if raw_ext_fixnum_for_instr(ext, instr).is_some() => {
+            let raw = raw_ext_fixnum_for_instr(ext, instr).expect("checked above");
+            facts.x.insert(raw.dst_x);
         }
         Instruction::GcBif1 { dst, .. }
         | Instruction::Bif1 { dst, .. }
@@ -7709,19 +8082,26 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
         | Instruction::GetRecordField { dst, .. }
         | Instruction::PutRecord { dst, .. }
         | Instruction::LoopRec { dst, .. }
-        | Instruction::RecvMarkerReserve { dst } => invalidate(*dst, known),
+        | Instruction::RecvMarkerReserve { dst } => {
+            invalidate_x(*dst, facts);
+            invalidate_y(*dst, facts);
+        }
         Instruction::GetList { hd, tl, .. } => {
-            invalidate(*hd, known);
-            invalidate(*tl, known);
+            invalidate_x(*hd, facts);
+            invalidate_y(*hd, facts);
+            invalidate_x(*tl, facts);
+            invalidate_y(*tl, facts);
         }
         Instruction::GetMapElements { pairs, .. } => {
             for (_, dst) in pairs {
-                invalidate(*dst, known);
+                invalidate_x(*dst, facts);
+                invalidate_y(*dst, facts);
             }
         }
         Instruction::GetRecordElements { elements, .. } => {
             for (_, dst) in elements {
-                invalidate(*dst, known);
+                invalidate_x(*dst, facts);
+                invalidate_y(*dst, facts);
             }
         }
         Instruction::Swap {
@@ -7730,17 +8110,17 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
         } => {
             let a = *a as usize;
             let b = *b as usize;
-            let a_known = known.contains(&a);
-            let b_known = known.contains(&b);
+            let a_known = facts.x.contains(&a);
+            let b_known = facts.x.contains(&b);
             match (a_known, b_known) {
                 (true, true) => {}
                 (true, false) => {
-                    known.remove(&a);
-                    known.insert(b);
+                    facts.x.remove(&a);
+                    facts.x.insert(b);
                 }
                 (false, true) => {
-                    known.insert(a);
-                    known.remove(&b);
+                    facts.x.insert(a);
+                    facts.x.remove(&b);
                 }
                 (false, false) => {}
             }
@@ -7755,10 +8135,11 @@ fn lattice_transfer(instr: &Instruction, known: &mut HashSet<usize>, bif_table: 
             // eligibility has a callee-clobber summary, a call invalidates every
             // known X fact. The loop may regain eligibility by rewriting each
             // accumulator before the backedge.
-            known.clear();
+            facts.x.clear();
+            facts.y.clear();
         }
         Instruction::Send => {
-            known.remove(&0);
+            facts.x.remove(&0);
         }
         _ => {}
     }
@@ -8249,6 +8630,79 @@ fn typed_hot_label_branch_args(
     }
     args.push(BlockArg::from(typed_hot_fcalls_value(fcalls)));
     args.push(BlockArg::from(typed_hot_cont_len_value(cont_len)));
+    args
+}
+
+fn raw_lattice_branch_param_labels(
+    instrs: &[Instruction],
+    label_blocks: &HashMap<(u32, u32), Block>,
+    inst_id: u32,
+) -> HashSet<u32> {
+    let mut supported = HashSet::new();
+    let mut unsupported = HashSet::new();
+
+    for instr in instrs {
+        let is_supported = raw_lattice_supported_label_branch(instr);
+        for label in branch_target_labels(instr) {
+            if label == 0 || !label_blocks.contains_key(&(inst_id, label)) {
+                continue;
+            }
+            if is_supported {
+                supported.insert(label);
+            } else {
+                unsupported.insert(label);
+            }
+        }
+    }
+
+    supported
+        .difference(&unsupported)
+        .copied()
+        .collect::<HashSet<u32>>()
+}
+
+fn raw_lattice_supported_label_branch(instr: &Instruction) -> bool {
+    match instr {
+        Instruction::IsEqExact { a, b, .. }
+        | Instruction::IsGe { a, b, .. }
+        | Instruction::IsLt { a, b, .. } => {
+            classify_fixnum_operand(a).is_some() && classify_fixnum_operand(b).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn raw_lattice_label_branch_args(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    label: Label,
+    raw_lattice_labels: &HashSet<u32>,
+    arity: usize,
+    lattice: &UnboxedLattice,
+) -> Vec<BlockArg> {
+    if !raw_lattice_labels.contains(&label.0) {
+        return Vec::new();
+    }
+    raw_lattice_x_branch_args(builder, frame_ptr, deopt_block, arity, lattice)
+}
+
+fn raw_lattice_x_branch_args(
+    builder: &mut FunctionBuilder<'_>,
+    frame_ptr: cranelift_codegen::ir::Value,
+    deopt_block: Block,
+    arity: usize,
+    lattice: &UnboxedLattice,
+) -> Vec<BlockArg> {
+    let mut args = Vec::with_capacity(arity);
+    for i in 0..arity {
+        let value = lattice
+            .vals
+            .get(&i)
+            .copied()
+            .unwrap_or_else(|| emit_guarded_x_fixnum_value(builder, frame_ptr, deopt_block, i));
+        args.push(BlockArg::from(value));
+    }
     args
 }
 
@@ -9405,7 +9859,16 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     let ext_view: ExtView = cache
                         .compiled
                         .iter()
-                        .map(|(k, c)| (k.clone(), (c.func_id, c.ext_callable)))
+                        .map(|(k, c)| {
+                            (
+                                k.clone(),
+                                ExtTargetView {
+                                    func_id: c.func_id,
+                                    ext_callable: c.ext_callable,
+                                    raw_fixnum: c.raw_ext_fixnum,
+                                },
+                            )
+                        })
                         .collect();
                     let mut compiler = self.compiler.borrow_mut();
                     match compiler.compile_function_with_ext(module, func.clone(), arity, &ext_view)
@@ -10260,6 +10723,19 @@ mod s3d_spike {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_ir::{AtomLowerer, lower};
+    use dreamvm_loader::parse_beam;
+
+    struct TableLowerer<'a>(&'a AtomTable);
+
+    impl AtomLowerer for TableLowerer<'_> {
+        fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+            self.0.intern(atom.as_str()).expect("intern must succeed")
+        }
+    }
 
     fn test_bif(bif_table: &BifTable, name: &str) -> dreamvm_term::BifRef {
         bif_table
@@ -10270,6 +10746,64 @@ mod tests {
     fn atom_lit(name: &str) -> Term {
         let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
         Term::atom_indexed(AtomIndex::pack(atom, 1, 0))
+    }
+
+    #[test]
+    fn raw_ext_fixnum_summary_detects_simple_add_leaf() {
+        let bif_table = BifTable::new();
+        let instrs = vec![
+            Instruction::Label { n: 2 },
+            Instruction::IsInteger {
+                fail: Label(1),
+                src: Operand::Register(Register::X(0)),
+            },
+            Instruction::IsInteger {
+                fail: Label(1),
+                src: Operand::Register(Register::X(1)),
+            },
+            Instruction::GcBif2 {
+                fail: Label(0),
+                live: 2,
+                bif: test_bif(&bif_table, "+"),
+                a: Operand::Register(Register::X(0)),
+                b: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+        ];
+
+        let raw = summarize_ext_raw_fixnum(&instrs, &bif_table)
+            .expect("simple add leaf should get a raw ext summary");
+
+        assert!(matches!(raw.op, IntFastOp::Add));
+        assert_eq!(raw.a_x, 0);
+        assert_eq!(raw.b_x, 1);
+        assert_eq!(raw.dst_x, 0);
+        assert_eq!(raw.reduction_cost, 3);
+    }
+
+    #[test]
+    fn raw_ext_fixnum_summary_attaches_to_callext_fixture_add() {
+        let atoms = AtomTable::default();
+        let bif = Arc::new(BifTable::new());
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_callext_b"))
+            .expect("parse jit_callext_b");
+        let module =
+            lower(&repr, &TableLowerer(&atoms), bif.as_ref()).expect("lower jit_callext_b");
+        let add = atoms.intern("add").expect("intern add");
+        let mut compiler = JitCompiler::new(Arc::clone(&bif)).expect("create JitCompiler");
+
+        let compiled = compiler
+            .compile_function(&module, add, 2)
+            .expect("compile jit_callext_b:add/2");
+        let raw = compiled
+            .raw_ext_fixnum
+            .expect("jit_callext_b:add/2 should carry a raw ext summary");
+
+        assert!(matches!(raw.op, IntFastOp::Add));
+        assert_eq!(raw.a_x, 0);
+        assert_eq!(raw.b_x, 1);
+        assert_eq!(raw.dst_x, 0);
     }
 
     #[test]

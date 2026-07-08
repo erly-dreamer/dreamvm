@@ -4766,7 +4766,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
 mod callext_native {
     use super::{AtomTable, BifTable, Label, Operand, Register, Term, offsets_by_scan};
     use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction};
-    use dreamvm_jit_cranelift::{ExtView, JitCompiler, execute_jit};
+    use dreamvm_jit_cranelift::{ExtTargetView, ExtView, JitCompiler, execute_jit};
     use dreamvm_term::BifRef;
     use std::sync::Arc;
 
@@ -4874,7 +4874,10 @@ mod callext_native {
         assert!(b_compiled.ext_callable, "b:inc/1 must be ext_callable");
 
         let mut ext_view = ExtView::new();
-        ext_view.insert((b_name.clone(), inc.clone(), 1), (b_compiled.func_id, true));
+        ext_view.insert(
+            (b_name.clone(), inc.clone(), 1),
+            ExtTargetView::new(b_compiled.func_id, true),
+        );
 
         // The cross-module caller: a:hot(X) -> b:inc(X) + 1000.
         let (amod, _a_name, hot) = leaf_module(
@@ -5018,7 +5021,7 @@ mod callext_native {
         let mut ext_view = ExtView::new();
         ext_view.insert(
             (b_name.clone(), double.clone(), 1),
-            (b_compiled.func_id, true),
+            ExtTargetView::new(b_compiled.func_id, true),
         );
 
         let (amod, _a_name, hot) = leaf_module(
@@ -5139,7 +5142,10 @@ mod callext_native {
         assert!(b_compiled.ext_callable);
 
         let mut ext_view = ExtView::new();
-        ext_view.insert((b_name.clone(), add.clone(), 2), (b_compiled.func_id, true));
+        ext_view.insert(
+            (b_name.clone(), add.clone(), 2),
+            ExtTargetView::new(b_compiled.func_id, true),
+        );
 
         let dest = || ExtFunc {
             module: b_name.clone(),

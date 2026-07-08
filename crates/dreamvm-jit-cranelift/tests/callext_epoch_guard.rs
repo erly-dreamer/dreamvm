@@ -24,7 +24,7 @@ use std::sync::Arc;
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, ExtFunc, FunctionIr, Instruction, Label, Operand, Register};
-use dreamvm_jit_cranelift::{ExtView, JitCompiler, execute_jit};
+use dreamvm_jit_cranelift::{ExtTargetView, ExtView, JitCompiler, execute_jit};
 use dreamvm_term::{AtomIndex, ReprView, Term};
 
 /// `code_load_epoch` is a PROCESS-GLOBAL atomic. Both tests in this binary
@@ -217,7 +217,7 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
     let mut ext_view = ExtView::new();
     ext_view.insert(
         (bmod_name.clone(), bval.clone(), 0),
-        (b_compiled.func_id, true),
+        ExtTargetView::new(b_compiled.func_id, true),
     );
 
     // Compile the MIXED head with the ext view.
@@ -307,7 +307,7 @@ fn callext_epoch_guard_deopts_on_code_load() {
     let mut ext_view = ExtView::new();
     ext_view.insert(
         (bmod_name.clone(), bval.clone(), 0),
-        (b_compiled.func_id, true),
+        ExtTargetView::new(b_compiled.func_id, true),
     );
 
     // Compile the caller with the ext view: its CallExtOnly native-lowers to an

@@ -428,14 +428,26 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-immediate-move-shims-2026-07-08.md`.
 
-- [ ] `call_ext`: carry typed raw hot state across admitted simple callees.
-  - Current state: after immediate move cleanup, `jit_callext_a:run/2` still
-    spends visible time in generated caller/callee bodies, `shim_move_x_x`,
+- [x] `call_ext`: carry typed raw hot state across admitted simple callees.
+  - Previous state: after immediate move cleanup, `jit_callext_a:run/2` still
+    spent visible time in generated caller/callee bodies, `shim_move_x_x`,
     `shim_is_integer`, `shim_move_x_y`, clone/drop, and the epoch guard.
-  - Next shape: recognize simple fixnum user-module callees such as
-    `jit_callext_b:add/2`, keep the caller loop's hot args/results as raw
-    values across the `CallExt`, and rebox only on guard miss, overflow, reload,
-    or external visibility boundaries.
+  - Landed follow-up: compiled ext-call targets now expose an internal summary
+    for simple fixnum leaf callees. The caller keeps loop X/Y state as raw SSA
+    values across the `CallExt`, executes the callee arithmetic inline after
+    the epoch guard, and reboxes only on guard miss, overflow, reload, yield
+    coherence, or final external visibility. Branch labels inside the admitted
+    self-tail loop also carry raw X block parameters so the base-case fail edge
+    does not collapse back to boxed frame state.
+  - Result: interleaved release A/B moved `jit_callext_a:run/2 5M` median
+    129 ms -> 65 ms against the immediate-move baseline. Hardware counters
+    moved cycles 0.603B -> 0.263B, instructions 2.771B -> 1.020B, and branches
+    0.567B -> 0.173B. The `callext_bif_loop:run/2` control row was neutral.
+  - Dump check: the hot path branches to `block4(v5, v6)`, runs the raw
+    cross-module add as `iadd.i64`, has no X1021 scratch swap sequence, and no
+    hot `move_y_x` restore.
+  - Run note:
+    `docs/perf/runs/jit-raw-callext-hot-state-2026-07-08.md`.
 
 - [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
   worked down further.

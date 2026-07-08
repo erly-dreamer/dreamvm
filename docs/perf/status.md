@@ -341,6 +341,16 @@ which points at typed raw hot state across simple user-module `CallExt` as the
 next lane. Details:
 `docs/perf/runs/jit-immediate-move-shims-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after raw `CallExt` hot state:** the simple
+user-module callee path moved again. Interleaved release A/B against the
+immediate-move baseline moved `jit_callext_a:run/2 5M` median 129 ms -> 65 ms.
+Hardware counters moved cycles 0.603B -> 0.263B, instructions 2.771B ->
+1.020B, and branches 0.567B -> 0.173B. The `callext_bif_loop:run/2 5M`
+control row stayed retired-work neutral. The hot path now keeps raw X/Y state
+through the loop branch label and simple `jit_callext_b:add/2`, with boxed
+state materialized only at visibility and cold miss boundaries. Details:
+`docs/perf/runs/jit-raw-callext-hot-state-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7
