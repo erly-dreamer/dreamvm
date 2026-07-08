@@ -6527,13 +6527,14 @@ mod tests {
         // models the state after `bif_spawn_link` returns but before the
         // scheduler has drained the intent into a Task.
         let child_pid = sched.process_table_mut().spawn(SpawnOpts::default());
-        if let Some(proc) = sched.process_table_mut().get_mut(&child_pid) {
-            proc.spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
+        sched.process_table_mut().set_spawn_intent(
+            &child_pid,
+            dreamvm_process::SpawnIntent::Mfa {
                 module: child_mod_name_idx.clone(),
                 function: child_fn_idx.clone(),
                 args: vec![],
-            });
-        }
+            },
+        );
 
         // Slot 1: observer_a runs and exits.  At slot-end, drain_spawn_intents
         // fires: it finds `child` with a pending intent and enqueues it.
@@ -6653,13 +6654,14 @@ mod tests {
         let mut child_pids: Vec<ErlPid> = Vec::with_capacity(10);
         for _ in 0..10 {
             let pid = sched.process_table_mut().spawn(SpawnOpts::default());
-            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
-                proc.spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
+            sched.process_table_mut().set_spawn_intent(
+                &pid,
+                dreamvm_process::SpawnIntent::Mfa {
                     module: child_mod_name_idx.clone(),
                     function: child_fn_idx.clone(),
                     args: vec![],
-                });
-            }
+                },
+            );
             child_pids.push(pid);
         }
 
@@ -6707,13 +6709,14 @@ mod tests {
         let mut d_child_pids: Vec<ErlPid> = Vec::with_capacity(10);
         for _ in 0..10 {
             let pid = sched.process_table_mut().spawn(SpawnOpts::default());
-            if let Some(proc) = sched.process_table_mut().get_mut(&pid) {
-                proc.spawn_intent = Some(dreamvm_process::SpawnIntent::Mfa {
+            sched.process_table_mut().set_spawn_intent(
+                &pid,
+                dreamvm_process::SpawnIntent::Mfa {
                     module: d_mod_name_idx.clone(),
                     function: d_fn_idx.clone(),
                     args: vec![],
-                });
-            }
+                },
+            );
             d_child_pids.push(pid);
         }
 

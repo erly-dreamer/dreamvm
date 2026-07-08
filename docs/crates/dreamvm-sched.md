@@ -1554,11 +1554,12 @@ reduction-accounting cluster (see the K3 deferral below).
   `TrapWaiting` is skipped structurally. The message is still DELIVERED to the
   mailbox, only the premature wake is suppressed. The SOLE exit is
   `resume_completed_traps()`, run at the top of each slot (beside
-  `deliver_async_io_messages`): it scans process values through
-  `ProcessTable::pids_with_pending_traps` and clones only owners that are both
-  `TrapWaiting` and carrying a `pending_trap`, rather than collecting every live
-  pid and re-looking each one up on no-op slots. It first **reaps** traps whose
-  owner is no longer `TrapWaiting` (`async_bif::retain`). A process may have
+  `deliver_async_io_messages`): it consumes trap candidates published by
+  `ProcessTable::install_pending_trap`, validates that the owner is still
+  `TrapWaiting` and carrying a `pending_trap`, and re-publishes futures that
+  return `Poll::Pending`. It no longer scans every live process on no-op slots.
+  It first **reaps** traps whose owner is no longer `TrapWaiting`
+  (`async_bif::retain`). A process may have
   exited via any path (signal kill, table exit, node sweep) and its driver task
   may never complete, so this prevents a phantom pending trap from keeping the
   node loop active-yielding. It then drains `async_bif::drain()` and, for every
@@ -1732,6 +1733,14 @@ release A/B on `ring:run/2 1000 50000` moved 1.562s -> 259.5ms. The post-fix
 profile still shows the value scans themselves on top, so an index or counter
 for pending slot work is the follow-on candidate if the full throughput row
 keeps `ring` at the top.
+
+2026-07-08 amendment: the pending-work index landed. Spawn intents,
+introspection requests, and async traps publish PIDs at mutation time, and the
+scheduler drains those candidate queues instead of scanning the process table.
+Focused release A/B on `ring:run/2 1000 50000` moved the previous committed tip
+from 0.238s median to 0.100s median. Hardware counters dropped instructions
+from about 3.23B to 0.84B. See
+`docs/perf/runs/scheduler-pending-work-index-2026-07-08.md`.
 
 ## Runtime stance
 

@@ -94,7 +94,8 @@ use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, MsgToken, Process, ProcessStatus, SeqTraceToken, SpawnOpts,
+    ExitStatusReason, MsgToken, PendingIntrospect, Process, ProcessStatus, SeqTraceToken,
+    SpawnIntent, SpawnOpts, TrapFuture,
 };
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
@@ -1171,52 +1172,32 @@ impl LocalPidMap {
     fn iter(&self) -> impl Iterator<Item = (ErlPid, &Process)> + '_ {
         self.inner.values().map(|p| (p.pid.inner().clone(), p))
     }
+}
 
-    /// The pids of processes that currently carry a pending spawn intent.
-    ///
-    /// The slot-tail `drain_spawn_intents` runs EVERY slot; the old form
-    /// (`iter_pids().filter(|pid| get(pid).spawn_intent.is_some())`) cloned every
-    /// pid AND re-looked-each-up per slot, even in steady state when nothing has
-    /// an intent (~11%+10% of a message-passing workload). This scans `values`
-    /// directly -- a bare `Option::is_some` field read per process, no clone, no
-    /// re-lookup -- and clones only the (usually zero) pids that actually carry an
-    /// intent.
-    fn pids_with_spawn_intents(&self) -> Vec<ErlPid> {
-        self.inner
-            .values()
-            .filter(|p| p.spawn_intent.is_some())
-            .map(|p| p.pid.inner().clone())
-            .collect()
+#[derive(Default)]
+struct PendingPidIndex {
+    order: Vec<ErlPid>,
+    seen: HashSet<u64, std::hash::BuildHasherDefault<LocalPidHasher>>,
+}
+
+impl PendingPidIndex {
+    fn publish(&mut self, pid: &ErlPid) {
+        if self.seen.insert(LocalPidMap::key(pid)) {
+            self.order.push(pid.clone());
+        }
     }
 
-    /// The pids of processes that currently carry parked introspection work.
-    ///
-    /// The scheduler's off-slot introspection drain runs every slot, but pending
-    /// introspection is rare and cold. Scan process values directly so the
-    /// steady-state path reads the cold-cluster presence without cloning every
-    /// pid or re-looking it up, then clone only matching pids.
-    fn pids_with_pending_introspect(&self) -> Vec<ErlPid> {
-        self.inner
-            .values()
-            .filter(|p| !p.pending_introspect_is_empty())
-            .map(|p| p.pid.inner().clone())
-            .collect()
+    fn drain(&mut self) -> Vec<ErlPid> {
+        self.seen.clear();
+        std::mem::take(&mut self.order)
     }
+}
 
-    /// The pids of processes parked on an in-flight async-BIF trap.
-    ///
-    /// `resume_completed_traps` runs every scheduler slot. The old form
-    /// collected every pid and then looked each one up again to find the
-    /// usually-empty `TrapWaiting` + `pending_trap` set. This mirrors
-    /// `pids_with_spawn_intents`: scan values directly and clone only the
-    /// matching pids.
-    fn pids_with_pending_traps(&self) -> Vec<ErlPid> {
-        self.inner
-            .values()
-            .filter(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
-            .map(|p| p.pid.inner().clone())
-            .collect()
-    }
+#[derive(Default)]
+struct PendingWorkIndex {
+    spawn_intents: PendingPidIndex,
+    introspect: PendingPidIndex,
+    traps: PendingPidIndex,
 }
 
 /// The process registry for a single DREAM node.
@@ -1263,6 +1244,14 @@ pub struct ProcessTable {
     /// wake a Waiting process. We approximate this by stashing the PID here so
     /// the scheduler can call `pool.wake(pid)` at the end of the time-slot.
     pub pending_wakeups: Vec<ErlPid>,
+
+    /// PIDs that may have scheduler-side pending work.
+    ///
+    /// OTP wakes schedulers by publishing process signals at the mutation site;
+    /// it does not rediscover rare work by scanning every process each slice.
+    /// This index gives DREAM the same shape for spawn intents, async traps,
+    /// and parked introspection requests.
+    pending_work: PendingWorkIndex,
 
     /// Reverse index of `busy_dist_port` parks: distribution controller port ->
     /// the set of local senders currently parked on it (`Process::dist_busy_ports`
@@ -1669,6 +1658,7 @@ impl ProcessTable {
             pid_gen: Arc::new(PidGenerator::local()),
             atom_table,
             pending_wakeups: Vec::new(),
+            pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
             pending_self_signal_drain: false,
@@ -1720,6 +1710,7 @@ impl ProcessTable {
             pid_gen,
             atom_table,
             pending_wakeups: Vec::new(),
+            pending_work: PendingWorkIndex::default(),
             dist_port_suspends: HashMap::new(),
             pending_self_gc: false,
             pending_self_signal_drain: false,
@@ -3592,9 +3583,6 @@ impl ProcessTable {
         };
 
         if let Some(proc) = self.processes.get_mut(&child) {
-            // Detach the args off-heap (see `SpawnIntent::mfa`): the child runs
-            // them on its first slot, after this process's GC may have run.
-            proc.spawn_intent = Some(crate::process::SpawnIntent::mfa(module, function, args));
             // The wire frame carries the requester's group leader; the child
             // runs under it, same as a local spawn inheriting the parent's GL.
             // OTP: `dist.c` SPAWN_REQUEST sets `so.group_leader = gl`;
@@ -3624,6 +3612,12 @@ impl ProcessTable {
                     .insert(request_ref.clone(), remote_parent.clone());
             }
         }
+        // Detach the args off-heap (see `SpawnIntent::mfa`): the child runs
+        // them on its first slot, after this process's GC may have run.
+        self.set_spawn_intent(
+            &child,
+            crate::process::SpawnIntent::mfa(module, function, args),
+        );
 
         self.pending_wakeups.push(child.clone());
 
@@ -4202,29 +4196,71 @@ impl ProcessTable {
         self.processes.pids()
     }
 
-    /// The pids of processes that currently carry a pending spawn intent -- the
-    /// slot-tail `drain_spawn_intents` fast path. Scans process values for the
-    /// `spawn_intent` field (no per-pid clone or re-lookup) and returns only the
-    /// (usually zero) pids that carry one. See [`LocalPidMap::pids_with_spawn_intents`].
-    pub fn pids_with_spawn_intents(&self) -> Vec<ErlPid> {
-        self.processes.pids_with_spawn_intents()
+    /// Install a child process's spawn intent and publish it to the scheduler.
+    pub fn set_spawn_intent(&mut self, pid: &ErlPid, intent: SpawnIntent) -> bool {
+        let Some(proc) = self.processes.get_mut(pid) else {
+            return false;
+        };
+        proc.spawn_intent = Some(intent);
+        self.pending_work.spawn_intents.publish(pid);
+        true
     }
 
-    /// The pids of processes that currently carry parked introspection requests.
-    ///
-    /// Used by the scheduler's off-slot introspection drain to avoid cloning and
-    /// re-looking-up every live pid on slots with no parked requests. See
-    /// [`LocalPidMap::pids_with_pending_introspect`].
-    pub fn pids_with_pending_introspect(&self) -> Vec<ErlPid> {
-        self.processes.pids_with_pending_introspect()
+    /// Re-publish a still-pending spawn intent that could not be consumed yet.
+    pub fn publish_spawn_intent(&mut self, pid: &ErlPid) {
+        self.pending_work.spawn_intents.publish(pid);
     }
 
-    /// The pids of processes parked on an in-flight async-BIF trap.
+    /// Take a spawn intent from a published candidate, if one is still present.
+    pub fn take_spawn_intent(&mut self, pid: &ErlPid) -> Option<SpawnIntent> {
+        self.processes
+            .get_mut(pid)
+            .and_then(|proc| proc.spawn_intent.take())
+    }
+
+    /// Published candidates whose processes may carry a pending spawn intent.
     ///
-    /// Used by `resume_completed_traps` to avoid an all-pid collection on the
-    /// common no-trap slot. See [`LocalPidMap::pids_with_pending_traps`].
-    pub fn pids_with_pending_traps(&self) -> Vec<ErlPid> {
-        self.processes.pids_with_pending_traps()
+    /// This drains the publication index. Callers must still validate the
+    /// process state because stale candidates are possible when work is served
+    /// by another path before the scheduler consumes the index.
+    pub fn pids_with_spawn_intents(&mut self) -> Vec<ErlPid> {
+        self.pending_work.spawn_intents.drain()
+    }
+
+    /// Queue a parked introspection request and publish the target PID.
+    pub fn push_pending_introspect(&mut self, pid: &ErlPid, request: PendingIntrospect) -> bool {
+        let Some(proc) = self.processes.get_mut(pid) else {
+            return false;
+        };
+        proc.pending_introspect_mut().push(request);
+        self.pending_work.introspect.publish(pid);
+        true
+    }
+
+    /// Published candidates whose processes may carry parked introspection work.
+    pub fn pids_with_pending_introspect(&mut self) -> Vec<ErlPid> {
+        self.pending_work.introspect.drain()
+    }
+
+    /// Park a process on an async BIF trap and publish it to the scheduler.
+    pub fn install_pending_trap(&mut self, pid: &ErlPid, future: TrapFuture) -> bool {
+        let Some(proc) = self.processes.get_mut(pid) else {
+            return false;
+        };
+        proc.status = ProcessStatus::TrapWaiting;
+        proc.pending_trap = Some(future);
+        self.pending_work.traps.publish(pid);
+        true
+    }
+
+    /// Re-publish a trap future that returned `Poll::Pending`.
+    pub fn publish_pending_trap(&mut self, pid: &ErlPid) {
+        self.pending_work.traps.publish(pid);
+    }
+
+    /// Published candidates whose processes may carry an in-flight async trap.
+    pub fn pids_with_pending_traps(&mut self) -> Vec<ErlPid> {
+        self.pending_work.traps.drain()
     }
 
     /// Returns `true` if the table is empty.
@@ -10044,12 +10080,8 @@ mod tests {
         // Park the process on an in-flight async-BIF trap: status TrapWaiting +
         // a real (unpolled) future in `pending_trap`, exactly the shape the
         // scheduler installs on `InterpError::Trapped { future }`.
-        {
-            let proc = table.get_mut(&p).unwrap();
-            proc.status = ProcessStatus::TrapWaiting;
-            let fut: crate::process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
-            proc.pending_trap = Some(fut);
-        }
+        let fut: crate::process::TrapFuture = Box::pin(async { Ok(Term::nil()) });
+        assert!(table.install_pending_trap(&p, fut));
 
         // The pack seam refuses it: the record -- and its trap future -- stay put.
         assert!(
@@ -10078,16 +10110,15 @@ mod tests {
         let empty = table.spawn(SpawnOpts::default());
         let parked = table.spawn(SpawnOpts::default());
 
-        table
-            .get_mut(&parked)
-            .expect("parked process")
-            .pending_introspect_mut()
-            .push(crate::PendingIntrospect {
+        assert!(table.push_pending_introspect(
+            &parked,
+            crate::PendingIntrospect {
                 requester: Pid::new(requester),
                 req_ref: dreamvm_term::Ref::new(make_ref(101)),
                 items: dreamvm_resources::cross_sched::IntrospectItems::CurrentStacktrace,
                 reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-            });
+            }
+        ));
 
         let pids = table.pids_with_pending_introspect();
         assert_eq!(pids, vec![parked]);
@@ -10098,36 +10129,17 @@ mod tests {
     }
 
     #[test]
-    fn pids_with_pending_traps_requires_trap_waiting_and_future() {
+    fn pids_with_pending_traps_drains_published_candidates_once() {
         let mut table = table();
         let trap_ready = table.spawn(SpawnOpts::default());
-        let trap_without_future = table.spawn(SpawnOpts::default());
-        let runnable_with_future = table.spawn(SpawnOpts::default());
 
-        {
-            let proc = table.get_mut(&trap_ready).expect("trap process");
-            proc.status = ProcessStatus::TrapWaiting;
-            proc.pending_trap = Some(Box::pin(async { Ok(Term::nil()) }));
-        }
-        {
-            let proc = table
-                .get_mut(&trap_without_future)
-                .expect("trap without future");
-            proc.status = ProcessStatus::TrapWaiting;
-        }
-        {
-            let proc = table
-                .get_mut(&runnable_with_future)
-                .expect("runnable with future");
-            proc.status = ProcessStatus::Runnable;
-            proc.pending_trap = Some(Box::pin(async { Ok(Term::nil()) }));
-        }
+        assert!(table.install_pending_trap(&trap_ready, Box::pin(async { Ok(Term::nil()) })));
 
         let pids = table.pids_with_pending_traps();
         assert_eq!(pids, vec![trap_ready]);
         assert!(
-            !pids.contains(&trap_without_future) && !pids.contains(&runnable_with_future),
-            "both TrapWaiting status and a live pending_trap are required"
+            table.pids_with_pending_traps().is_empty(),
+            "published trap candidates are drained once"
         );
     }
 

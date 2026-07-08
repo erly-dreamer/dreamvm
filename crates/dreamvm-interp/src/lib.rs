@@ -9894,15 +9894,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.materialize_native_recursion(cont);
         }
 
-        // Serve any parked cross-process introspection requests (observability
-        // O4a) before running the slot body. This is the yield-safe serve point:
-        // the target's live `call_stack` / `pdict` / `ip` are in hand here (the
-        // self-intercept reads the same fields), and it runs once per slot entry
-        // BEFORE any reduction executes -- so the snapshot reflects the target's
-        // resume position, matching OTP's "serve the process-info signal at the
-        // next reduction with a consistent stack". The reply is delivered to the
-        // requester's trap cell; the requester resumes at its next slot.
-        self.serve_pending_introspect();
+        // Serve parked cross-process introspection requests (observability O4a)
+        // before running the slot body. This is the yield-safe serve point: the
+        // target's live `call_stack` / `pdict` / `ip` are in hand here (the
+        // self-intercept reads the same fields), and the snapshot reflects the
+        // target's resume position, matching OTP's "serve the process-info
+        // signal at the next reduction with a consistent stack". The reply is
+        // delivered to the requester's trap cell; the requester resumes at its
+        // next slot.
+        if self.has_pending_introspect() {
+            self.serve_pending_introspect();
+        }
 
         // Finish a parked `code:purge` / `soft_purge` live-frame scan whose
         // cross-process verdicts have now all been collected (observability O4d).
@@ -13184,7 +13186,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.reconstruct_unwind_frames(frames, entry);
     }
 
-    #[cfg(feature = "unsafe-jit")]
     fn has_pending_introspect(&self) -> bool {
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return false;
@@ -13898,15 +13899,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .expect("3-word ids array is a valid ref");
                 dreamvm_term::Ref::new(r)
             };
-            if let Some(target_proc) = ctx.table.get_mut(&pid) {
-                target_proc
-                    .pending_introspect_mut()
-                    .push(dreamvm_process::PendingIntrospect {
-                        requester: requester.clone(),
-                        req_ref,
-                        items: IntrospectItems::CheckProcessCode(module_term.clone()),
-                        reply: reply.clone(),
-                    });
+            if ctx.table.push_pending_introspect(
+                &pid,
+                dreamvm_process::PendingIntrospect {
+                    requester: requester.clone(),
+                    req_ref,
+                    items: IntrospectItems::CheckProcessCode(module_term.clone()),
+                    reply: reply.clone(),
+                },
+            ) {
                 ctx.wakeups.push(pid.clone());
                 replies.push((dreamvm_term::Pid::new(pid), reply));
             }
@@ -16550,15 +16551,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let req_ref = mint_introspect_ref(&self.process.pid);
             let reply = dreamvm_resources::cross_sched::IntrospectReply::new();
             let requester = self.process.pid.clone();
-            if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
-                target_proc
-                    .pending_introspect_mut()
-                    .push(dreamvm_process::PendingIntrospect {
-                        requester,
-                        req_ref,
-                        items,
-                        reply: reply.clone(),
-                    });
+            if ctx.table.push_pending_introspect(
+                &target_erl,
+                dreamvm_process::PendingIntrospect {
+                    requester,
+                    req_ref,
+                    items,
+                    reply: reply.clone(),
+                },
+            ) {
                 ctx.wakeups.push(target_erl);
             } else {
                 // Lost the race (alive a moment ago, gone now): no trap, fall
@@ -16821,15 +16822,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         };
         let reply = IntrospectReply::new();
         let requester = self.process.pid.clone();
-        if let Some(target_proc) = ctx.table.get_mut(&target_erl) {
-            target_proc
-                .pending_introspect_mut()
-                .push(dreamvm_process::PendingIntrospect {
-                    requester,
-                    req_ref,
-                    items: IntrospectItems::CheckProcessCode(module_term),
-                    reply: reply.clone(),
-                });
+        if ctx.table.push_pending_introspect(
+            &target_erl,
+            dreamvm_process::PendingIntrospect {
+                requester,
+                req_ref,
+                items: IntrospectItems::CheckProcessCode(module_term),
+                reply: reply.clone(),
+            },
+        ) {
             ctx.wakeups.push(target_erl);
         } else {
             // Lost the race (alive a moment ago, gone now): false, matching the

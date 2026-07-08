@@ -1464,9 +1464,7 @@ fn bif_spawn_1(caller: &Pid, fun_or_mf: Term, table: &mut ProcessTable) -> Resul
         Err(SpawnLimitError) => return Err(Exception::system_limit_no_interner()),
     };
     let child_pid_term = Term::pid(Pid::new(child_erl.clone()));
-    if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(intent);
-    }
+    table.set_spawn_intent(&child_erl, intent);
     // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
     seed_fun_initial_call(table, &child_erl);
 
@@ -1726,9 +1724,7 @@ fn bif_spawn_link_1(
     let child_pid_term = Term::pid(Pid::new(child_erl.clone()));
 
     // Record the spawn intent: dispatch the closure body with its captured env.
-    if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(SpawnIntent::mfa(mod_idx, fun_idx, env));
-    }
+    table.set_spawn_intent(&child_erl, SpawnIntent::mfa(mod_idx, fun_idx, env));
     // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
     seed_fun_initial_call(table, &child_erl);
 
@@ -1822,13 +1818,10 @@ fn spawn_mfa(
     };
 
     // Record the spawn intent.
-    if let Some(proc) = table.get_mut(&erl_pid) {
-        proc.spawn_intent = Some(SpawnIntent::mfa(
-            module_idx.clone(),
-            func_idx.clone(),
-            spawn_args.clone(),
-        ));
-    }
+    table.set_spawn_intent(
+        &erl_pid,
+        SpawnIntent::mfa(module_idx.clone(), func_idx.clone(), spawn_args.clone()),
+    );
 
     // set_on_spawn / set_on_first_spawn (+ set_on_link / set_on_first_link when
     // this spawn links): propagate the parent's trace flags + tracer to the
@@ -1929,8 +1922,8 @@ fn bif_erts_internal_spawn_system_process(
     // Set the system_process flag and record the spawn intent.
     if let Some(proc) = table.get_mut(&erl_pid) {
         proc.flags.system_process = true;
-        proc.spawn_intent = Some(SpawnIntent::mfa(module_idx, func_idx, spawn_args));
     }
+    table.set_spawn_intent(&erl_pid, SpawnIntent::mfa(module_idx, func_idx, spawn_args));
 
     // Chain B: emit spawn trace if the parent has TRACE_PROCS set. A system
     // process is never linked, so no paired parent `link` event.
@@ -2109,9 +2102,10 @@ fn bif_spawn_opt_4(
     };
     let spawn_args = collect_list(&args_term);
 
-    if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(SpawnIntent::mfa(module_idx, func_idx, spawn_args));
-    }
+    table.set_spawn_intent(
+        &child_erl,
+        SpawnIntent::mfa(module_idx, func_idx, spawn_args),
+    );
 
     let child_pid_term = Term::pid(Pid::new(child_erl.clone()));
 
@@ -2296,9 +2290,7 @@ fn bif_spawn_opt_2(
         None
     };
 
-    if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(intent);
-    }
+    table.set_spawn_intent(&child_erl, intent);
     // OTP records `{erlang, apply, 2}` as the initial_call for a fun spawn.
     seed_fun_initial_call(table, &child_erl);
 
@@ -8265,13 +8257,14 @@ fn bif_erts_internal_spawn_request_4(
     };
 
     let spawn_args = collect_list(&args_term);
-    if let Some(proc) = table.get_mut(&child_erl) {
-        proc.spawn_intent = Some(SpawnIntent::Mfa {
+    table.set_spawn_intent(
+        &child_erl,
+        SpawnIntent::Mfa {
             module: module_idx,
             function: func_idx,
             args: spawn_args,
-        });
-    }
+        },
+    );
 
     // Propagate parent trace flags + emit the spawn trace event (same as the
     // other spawn paths).

@@ -644,9 +644,9 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-fused-cold-exit-outliner-2026-07-08.md`.
 
-- [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
-  worked down further.
-  - Current state: a counter/index may still help `ring`, but it needs a
-    mutation-site audit.
-  - Trigger to reopen: compute rows stop dominating the perf queue, or a fresh
-    `ring` profile shows the scans back on top.
+- [x] Scheduler pending-work scans: replace process-table discovery with a
+  mutation-site index.
+  - Result: `ring:run/2 1000 50000` moved from 0.238s median to 0.100s
+    median, and instructions fell from about 3.23B to 0.84B.
+  - Run note:
+    `docs/perf/runs/scheduler-pending-work-index-2026-07-08.md`.

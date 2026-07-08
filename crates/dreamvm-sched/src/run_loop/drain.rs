@@ -1268,30 +1268,30 @@ impl Scheduler {
                             &target_pid_term,
                             list_items,
                         );
-                        if let Some(proc) = self.table.get_mut(&key) {
-                            proc.pending_introspect_mut().push(
-                                dreamvm_process::PendingIntrospect {
-                                    requester,
-                                    req_ref,
-                                    items: IntrospectItems::KeyList(resolved),
-                                    reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                                },
-                            );
+                        if self.table.push_pending_introspect(
+                            &key,
+                            dreamvm_process::PendingIntrospect {
+                                requester,
+                                req_ref,
+                                items: IntrospectItems::KeyList(resolved),
+                                reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                            },
+                        ) {
                             self.table.pending_wakeups.push(key);
                         }
                     }
                     // Pure layer-7 snapshot key (single form): park for the target's
                     // serve slot, exactly as the local fast path does.
                     items => {
-                        if let Some(proc) = self.table.get_mut(&key) {
-                            proc.pending_introspect_mut().push(
-                                dreamvm_process::PendingIntrospect {
-                                    requester,
-                                    req_ref,
-                                    items,
-                                    reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
-                                },
-                            );
+                        if self.table.push_pending_introspect(
+                            &key,
+                            dreamvm_process::PendingIntrospect {
+                                requester,
+                                req_ref,
+                                items,
+                                reply: dreamvm_resources::cross_sched::IntrospectReply::new(),
+                            },
+                        ) {
                             self.table.pending_wakeups.push(key);
                         }
                     }
@@ -3972,7 +3972,10 @@ impl Scheduler {
             // `Pin<&mut dyn Future>`, which implements `Future::poll`.
             let poll_result = fut.as_mut().poll(&mut noop_cx);
             match poll_result {
-                std::task::Poll::Pending => continue,
+                std::task::Poll::Pending => {
+                    self.table.publish_pending_trap(&pid);
+                    continue;
+                }
                 std::task::Poll::Ready(Ok(result)) => {
                     proc.pending_trap = None;
                     proc.status = ProcessStatus::Runnable;
@@ -4222,18 +4225,9 @@ impl Scheduler {
     /// Called after each `run_one` slot and on `Drained` to ensure no orphaned
     /// spawn intents remain.
     pub(super) fn drain_spawn_intents(&mut self) {
-        // PIDs with pending spawn intents (avoid borrow conflict). Runs every
-        // slot, so the source scan reads the `spawn_intent` field over process
-        // values directly rather than cloning + re-looking-up every pid -- in
-        // steady state (no pending intents) it returns an empty Vec without any
-        // pid clone or table lookup (the old form was ~11%+10% of a
-        // message-passing workload).
-        let pids_with_intents: Vec<ErlPid> = self
-            .table
-            .pids_with_spawn_intents()
-            .into_iter()
-            .filter(|pid| !self.pool.has_task(pid))
-            .collect();
+        // Published candidates with pending spawn intents. The index is
+        // mutation-driven, so the empty slot path does not scan every process.
+        let pids_with_intents: Vec<ErlPid> = self.table.pids_with_spawn_intents();
 
         // Multi-scheduler M3: the children this drain freshly enqueues onto the
         // local run queue. After the drain, a child whose pid-id home resolves to
@@ -4243,13 +4237,20 @@ impl Scheduler {
         let mut freshly_spawned: Vec<ErlPid> = Vec::new();
 
         for pid in pids_with_intents {
+            if self.pool.has_task(&pid) {
+                if self
+                    .table
+                    .get(&pid)
+                    .is_some_and(|proc| proc.spawn_intent.is_some())
+                {
+                    self.table.publish_spawn_intent(&pid);
+                }
+                continue;
+            }
+
             // Take the intent, clearing it from the process.
-            let intent = match self.table.get_mut(&pid) {
-                Some(proc) => proc.spawn_intent.take(),
-                None => continue,
-            };
-            let intent = match intent {
-                Some(i) => i,
+            let intent = match self.table.take_spawn_intent(&pid) {
+                Some(intent) => intent,
                 None => continue,
             };
 

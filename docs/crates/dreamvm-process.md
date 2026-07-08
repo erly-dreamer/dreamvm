@@ -570,12 +570,12 @@ Struct footprint: `Process` shrank from 880 B to 832 B under
 `ProcessRareState` grows by the same two empty `Vec` control blocks. The
 layout guard cap tightens to 856 bytes for the hot record.
 
-The scheduler's no-op slot drains use table-level value-scan helpers for the
-same reason: `ProcessTable::pids_with_pending_introspect` and
-`ProcessTable::pids_with_pending_traps` scan live process values and clone only
-matching pids, instead of collecting every pid and re-looking each one up.
-This keeps the scan-based truth source, so direct state mutations and exit
-cleanup remain coherent without an extra index.
+The scheduler's no-op slot drains now use `ProcessTable`'s pending-work index
+instead of scanning live process values. Producers must install work through
+`set_spawn_intent`, `push_pending_introspect`, or `install_pending_trap`; those
+mutators publish the target PID into the table's candidate queues. Scheduler
+drains consume the candidates and validate the live process state, so stale
+entries are harmless while the empty-slot path avoids an all-process scan.
 
 Measurement (busy shared host, Criterion sample size 20, so directional
 only): pre-change `spawn_footprint` medians were 161.40 ns / 11.071 us /

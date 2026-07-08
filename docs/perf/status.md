@@ -27,12 +27,12 @@ homes:
 > application-latency aggregate run owed by earlier revisions of this doc has now been
 > taken on the (steward-cleared) dev box -- see `## Application-latency aggregate gate`.
 >
-> **`perf` NOW WORKS in-sandbox (2026-07-02):** user-space `task-clock:u` sampling
-> (seccomp:unconfined + `CAP_PERFMON`; kernel/hardware still gated -- see
-> `investigate-later.md`). Frame-pointer attribution
-> (`RUSTFLAGS=-Cforce-frame-pointers=yes` + `perf --call-graph fp`) is now the
-> primary way to locate hot allocations/`from_iter`; the "portable in-VM counters"
-> note above is superseded for CPU attribution.
+> **`perf` works in-sandbox (updated 2026-07-08):** user-space sampling and
+> hardware counters are available. Use `perf stat -r 5 -e
+> cycles,instructions,branches,branch-misses` for A/B validation on the busy dev
+> box, then use sampled profiles for attribution. Frame-pointer attribution
+> (`RUSTFLAGS=-Cforce-frame-pointers=yes` plus perf call graphs) remains the
+> primary way to locate hot allocations and `from_iter` rows.
 
 ## v0.7 status -- OTP-parity progress (2026-07-05)
 
@@ -164,8 +164,8 @@ single scheduler -- pure dispatch + send + mailbox + process-table cost) profile
 and cut **2.75x** this session: **4686ms -> ~1700ms (28x -> 10.4x off OTP's 167ms)**.
 The `perf`-attributed wins: the trace-gate Arc RMW, ProcessTable + pool
 pid-keying (node-`Atom` SipHash was ~45% of CPU), the run-queue scrub gate, the
-system_profile per-schedule gate, `drain_spawn_intents` (scan values, not
-clone-every-pid-per-slot), inline small-tuples (`Boxed::Tuple(SmallVec<[Term;4]>)`),
+system_profile per-schedule gate, indexed pending-work drains, inline
+small-tuples (`Boxed::Tuple(SmallVec<[Term;4]>)`),
 and the `which()` loader fix. The `pending_dist_link_exits` single-node leak is
 **FIXED** (accumulated on the escript/boot_executor path; gated on the node being
 distributed) -- this also closed the `get_mut_with_pending_dist_roots` per-slot

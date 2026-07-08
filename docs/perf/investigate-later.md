@@ -269,13 +269,11 @@ Open next-wave candidates (the found-but-not-fixed, routed here):
   generation-stamped snapshots, and the armed ArcSwap trigger. The old
   `spawn_requests` Vec was dead context plumbing and was deleted after a
   live-reference audit; the `loaded_modules` / `deleted_modules` cold Vecs now
-  reuse scheduler scratch like `wakeups` / `signal_wakeups`. After W15, the
-  remaining `ring` slot-drain profile is the value scans themselves
-  (`pids_with_pending_introspect`, `pids_with_pending_traps`, and
-  `pids_with_spawn_intents`). A pending-work index or counter could skip those
-  scans entirely on no-op slots, but it needs a mutation-site audit before it
-  is safe to implement. A conservative counter prototype is unintegrated until
-  it has a complete spawn-intent audit, release A/B, docs, and gate evidence.
+  reuse scheduler scratch like `wakeups` / `signal_wakeups`. The pending-work
+  index shipped on 2026-07-08 and removed the remaining `ring` value scans for
+  spawn intents, introspection, and traps. Follow-up scheduler work should use
+  the new post-index profile, where slot machinery, clock reads, queue work,
+  and same-pid context reuse are the visible candidates.
 - **ETS**: the ShardedBTree range-query regression (0.84x -- a k-way merge heap
   or per-shard lock-release could narrow it); `write_concurrency` / CATree.
 - **live-pid**: epoch-based reclamation or a dense generation-indexed table

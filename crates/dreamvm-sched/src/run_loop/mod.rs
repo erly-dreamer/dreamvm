@@ -2841,10 +2841,7 @@ impl Scheduler {
                 // holds a placeholder, so a message/signal/monitor-DOWN
                 // arriving mid-trap must NOT wake it prematurely. The SOLE
                 // exit from trap-park is `resume_completed_traps`.
-                if let Some(proc) = self.table.get_mut(&erl_pid) {
-                    proc.status = ProcessStatus::TrapWaiting;
-                    proc.pending_trap = Some(future.0);
-                }
+                self.table.install_pending_trap(&erl_pid, future.0);
                 if let Some(task) = self.pool.get_task_mut(&erl_pid) {
                     task.interp.ip = resume_ip;
                 }
