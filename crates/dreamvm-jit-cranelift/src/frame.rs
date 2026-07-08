@@ -68,6 +68,14 @@ pub struct JitFrame {
     pub native_resume_y_len: usize,
     /// Module-level ip of the current pending-call instruction.
     pub native_resume_ip: usize,
+    /// Source X register for the nil-RHS append validation cache.
+    pub append_nil_cache_src: usize,
+    /// Raw `Term` word validated for the nil-RHS append cache.
+    pub append_nil_cache_word: u64,
+    /// Raw append reduction cost for the cached source term.
+    pub append_nil_cache_raw_cost: u32,
+    /// Nonzero when the nil-RHS append cache fields are valid.
+    pub append_nil_cache_valid: u32,
     /// Reduction counter. Decremented at each JIT call boundary.
     pub fcalls: i32,
     /// Status flag set by shims to signal deopt or exception.

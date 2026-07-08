@@ -361,6 +361,16 @@ problem is boxed loop state around allocation, append failure, yield coherence,
 and final visibility. Details:
 `docs/perf/runs/jit-static-append-nil-peephole-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after static append nil-RHS validation cache:**
+the same static-BIF row moved again. Interleaved release A/B against the
+append-peephole baseline moved `callext_bif_loop:run/2 5M` median 131 ms ->
+82 ms. Hardware counters moved cycles 0.569B -> 0.342B, instructions 2.451B
+-> 1.534B, and branches 0.477B -> 0.302B. The user-module `jit_callext_a:run/2`
+control row stayed retired-work neutral. Fresh profile shows the append walk is
+gone from the top rows; generated loop code, scheduler `run_one`, deallocate,
+and Y-frame moves are now the visible static-BIF work. Details:
+`docs/perf/runs/jit-static-append-nil-cache-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

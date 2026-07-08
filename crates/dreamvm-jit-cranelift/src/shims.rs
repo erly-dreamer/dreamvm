@@ -124,6 +124,16 @@ mod shims_impl {
         }
     }
 
+    /// Read a `Term`'s tagged word without changing ownership.
+    ///
+    /// `Term` is `#[repr(transparent)]` over `u64`. This does not duplicate a
+    /// heap term because it only copies the representation word for comparison.
+    #[inline]
+    unsafe fn term_raw_word(term: &Term) -> u64 {
+        // SAFETY: `Term` is repr(transparent) over u64.
+        unsafe { ptr::read((term as *const Term).cast::<u64>()) }
+    }
+
     /// Write an integer result to X, eliding the generic `Term::drop` path when
     /// both the old and new values are fixnums.
     ///
@@ -791,6 +801,70 @@ mod shims_impl {
                 unsafe {
                     charge_raw_reductions(frame, raw_cost);
                     x_write(frame, src_x as usize, term);
+                }
+                0
+            }
+            Err((_exc, _raw_cost)) => {
+                unsafe {
+                    (*frame).status = JITFRAME_DEOPT;
+                }
+                1
+            }
+        }
+    }
+
+    /// Static nil-RHS append with per-frame validation caching.
+    ///
+    /// The compiler emits this only when it proves the source X register is not
+    /// overwritten outside the keep-left append window. The raw-word key is an
+    /// extra guard against unexpected register changes inside the same frame.
+    pub extern "C" fn shim_append_nil_rhs_cached_x(
+        frame: *mut JitFrame,
+        _ctx_ptr: u64,
+        src_x: u64,
+        _unused1: u64,
+        _unused2: u64,
+    ) -> u64 {
+        let result = unsafe {
+            let src = src_x as usize;
+            if src >= X_REG_COUNT {
+                (*frame).status = JITFRAME_DEOPT;
+                return 1;
+            }
+            let x_ptr = (*frame).x_regs;
+            let left = &*x_ptr.add(src);
+            let left_word = term_raw_word(left);
+
+            if (*frame).append_nil_cache_valid != 0
+                && (*frame).append_nil_cache_src == src
+                && (*frame).append_nil_cache_word == left_word
+            {
+                charge_raw_reductions(frame, (*frame).append_nil_cache_raw_cost);
+                return 0;
+            }
+
+            let right = Term::nil();
+            let result = dreamvm_bif_erlang::dispatch_append_op_direct(left, &right);
+            (src, left_word, result)
+        };
+
+        let (src, left_word, result) = result;
+        match result {
+            Ok((dreamvm_bif_erlang::AppendOpDirectResult::KeepLeft, raw_cost)) => {
+                unsafe {
+                    charge_raw_reductions(frame, raw_cost);
+                    (*frame).append_nil_cache_src = src;
+                    (*frame).append_nil_cache_word = left_word;
+                    (*frame).append_nil_cache_raw_cost = raw_cost;
+                    (*frame).append_nil_cache_valid = 1;
+                }
+                0
+            }
+            Ok((dreamvm_bif_erlang::AppendOpDirectResult::Value(term), raw_cost)) => {
+                unsafe {
+                    charge_raw_reductions(frame, raw_cost);
+                    (*frame).append_nil_cache_valid = 0;
+                    x_write(frame, src, term);
                 }
                 0
             }
@@ -1902,6 +1976,7 @@ mod shims_impl {
 
     pub use shim_allocate as shim_allocate_impl;
     pub use shim_append_call_ext as shim_append_call_ext_impl;
+    pub use shim_append_nil_rhs_cached_x as shim_append_nil_rhs_cached_x_impl;
     pub use shim_append_nil_rhs_x as shim_append_nil_rhs_x_impl;
     pub use shim_bif1 as shim_bif1_impl;
     pub use shim_bif2 as shim_bif2_impl;
@@ -2000,6 +2075,7 @@ mod shims_safe {
     safe_stub!(shim_allocate_impl);
     safe_stub!(shim_deallocate_impl);
     safe_stub!(shim_append_call_ext_impl);
+    safe_stub!(shim_append_nil_rhs_cached_x_impl);
     safe_stub!(shim_append_nil_rhs_x_impl);
     safe_stub!(shim_bif2_impl);
     safe_stub!(shim_bif1_impl);
@@ -2056,6 +2132,7 @@ mod shims_safe {
 #[cfg(feature = "unsafe-jit")]
 pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
+    shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
     shim_bif2_impl as shim_bif2, shim_code_load_epoch_impl as shim_code_load_epoch,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
@@ -2090,6 +2167,7 @@ pub use shims_impl::{
 #[cfg(not(feature = "unsafe-jit"))]
 pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
+    shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
     shim_bif2_impl as shim_bif2, shim_code_load_epoch_impl as shim_code_load_epoch,
     shim_deallocate_impl as shim_deallocate, shim_get_hd_impl as shim_get_hd,
@@ -2148,6 +2226,10 @@ mod tests {
             native_resume_y0: 0,
             native_resume_y_len: 0,
             native_resume_ip: 0,
+            append_nil_cache_src: 0,
+            append_nil_cache_word: 0,
+            append_nil_cache_raw_cost: 0,
+            append_nil_cache_valid: 0,
             fcalls: 4000,
             status: JITFRAME_OK,
             exception_ptr: ptr::null_mut(),

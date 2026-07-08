@@ -78,14 +78,14 @@ use crate::frame::{
     JITFRAME_YIELD,
 };
 use crate::shims::{
-    shim_allocate, shim_append_call_ext, shim_append_nil_rhs_x, shim_bif1, shim_bif2,
-    shim_code_load_epoch, shim_deallocate, shim_get_hd, shim_get_list, shim_get_map_elements,
-    shim_get_record_elements, shim_get_record_field, shim_get_tl, shim_get_tuple_element,
-    shim_has_map_fields, shim_is_any_native_record, shim_is_atom, shim_is_binary,
-    shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
-    shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
-    shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid,
-    shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
+    shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
+    shim_bif1, shim_bif2, shim_code_load_epoch, shim_deallocate, shim_get_hd, shim_get_list,
+    shim_get_map_elements, shim_get_record_elements, shim_get_record_field, shim_get_tl,
+    shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record, shim_is_atom,
+    shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
+    shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
+    shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
+    shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
     shim_put_list, shim_put_map_assoc, shim_put_map_exact, shim_put_record, shim_put_tuple,
     shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
@@ -553,6 +553,10 @@ impl JitCompiler {
         jit_builder.symbol("shim_allocate", shim_allocate as *const u8);
         jit_builder.symbol("shim_deallocate", shim_deallocate as *const u8);
         jit_builder.symbol("shim_append_call_ext", shim_append_call_ext as *const u8);
+        jit_builder.symbol(
+            "shim_append_nil_rhs_cached_x",
+            shim_append_nil_rhs_cached_x as *const u8,
+        );
         jit_builder.symbol("shim_append_nil_rhs_x", shim_append_nil_rhs_x as *const u8);
         jit_builder.symbol("shim_bif2", shim_bif2 as *const u8);
         jit_builder.symbol("shim_bif1", shim_bif1 as *const u8);
@@ -1932,6 +1936,7 @@ fn emit_body(
         allocate: declare_shim(jit_module, "shim_allocate", &sig)?,
         deallocate: declare_shim(jit_module, "shim_deallocate", &sig)?,
         append_call_ext: declare_shim(jit_module, "shim_append_call_ext", &sig)?,
+        append_nil_rhs_cached_x: declare_shim(jit_module, "shim_append_nil_rhs_cached_x", &sig)?,
         append_nil_rhs_x: declare_shim(jit_module, "shim_append_nil_rhs_x", &sig)?,
         bif2: declare_shim(jit_module, "shim_bif2", &sig)?,
         bif1: declare_shim(jit_module, "shim_bif1", &sig)?,
@@ -2480,7 +2485,16 @@ fn is_static_append_call_ext(instr: &Instruction) -> bool {
         && dest.function.atom().as_str() == "++"
 }
 
-fn static_append_nil_rhs_window(instrs: &[Instruction], idx: usize) -> Option<usize> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct StaticAppendNilRhsWindow {
+    src_x: usize,
+    cacheable: bool,
+}
+
+fn static_append_nil_rhs_window(
+    instrs: &[Instruction],
+    idx: usize,
+) -> Option<StaticAppendNilRhsWindow> {
     let end = idx.checked_add(4)?;
     let Instruction::Move {
         src: Operand::Register(Register::Y(_)),
@@ -2509,7 +2523,62 @@ fn static_append_nil_rhs_window(instrs: &[Instruction], idx: usize) -> Option<us
         return None;
     };
 
-    (src_x == dst_x && rhs.is_nil() && is_static_append_call_ext(append)).then_some(*src_x as usize)
+    if src_x != dst_x || !rhs.is_nil() || !is_static_append_call_ext(append) {
+        return None;
+    }
+
+    let src_x = *src_x as usize;
+    Some(StaticAppendNilRhsWindow {
+        src_x,
+        cacheable: append_nil_rhs_source_invariant(instrs, idx, end, src_x),
+    })
+}
+
+fn append_nil_rhs_source_invariant(
+    instrs: &[Instruction],
+    window_start: usize,
+    window_end: usize,
+    src_x: usize,
+) -> bool {
+    if src_x == 0 {
+        return false;
+    }
+
+    instrs.iter().enumerate().all(|(idx, instr)| {
+        (idx >= window_start && idx < window_end) || !instruction_writes_x(instr, src_x)
+    })
+}
+
+fn instruction_writes_x(instr: &Instruction, x: usize) -> bool {
+    fn reg_is_x(reg: &Register, x: usize) -> bool {
+        matches!(reg, Register::X(n) if *n as usize == x)
+    }
+
+    match instr {
+        Instruction::Move { dst, .. }
+        | Instruction::GcBif2 { dst, .. }
+        | Instruction::GcBif1 { dst, .. }
+        | Instruction::GcBif3 { dst, .. }
+        | Instruction::Bif2 { dst, .. }
+        | Instruction::Bif1 { dst, .. }
+        | Instruction::Bif3 { dst, .. }
+        | Instruction::Bif0 { dst, .. }
+        | Instruction::PutList { dst, .. }
+        | Instruction::PutTuple { dst, .. }
+        | Instruction::GetTupleElement { dst, .. }
+        | Instruction::GetRecordField { dst, .. }
+        | Instruction::PutRecord { dst, .. }
+        | Instruction::LoopRec { dst, .. } => reg_is_x(dst, x),
+        Instruction::GetRecordElements { elements, .. } => {
+            elements.iter().any(|(_, dst)| reg_is_x(dst, x))
+        }
+        Instruction::Swap { a, b } => reg_is_x(a, x) || reg_is_x(b, x),
+        Instruction::Call { .. }
+        | Instruction::CallExt { .. }
+        | Instruction::NifStartBifIntercept { .. }
+        | Instruction::Send => true,
+        _ => false,
+    }
 }
 
 fn summarize_ext_raw_fixnum(
@@ -3674,10 +3743,11 @@ fn emit_instrs(
             deopt_block
         };
 
-        if let Some(src_x) = static_append_nil_rhs_window(instrs, idx) {
+        if let Some(window) = static_append_nil_rhs_window(instrs, idx) {
             if block_terminated {
                 continue;
             }
+            let src_x = window.src_x;
             flush_lattice_x(
                 builder, jit_module, shim_ids, frame_ptr, ctx_ptr, zero, &lattice, src_x,
             );
@@ -3694,10 +3764,15 @@ fn emit_instrs(
             }
             STATIC_BIF_CALLEXT_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let src_v = builder.ins().iconst(I64, src_x as i64);
+            let append_shim = if window.cacheable {
+                shim_ids.append_nil_rhs_cached_x
+            } else {
+                shim_ids.append_nil_rhs_x
+            };
             let ret = call_shim!(
                 builder,
                 jit_module,
-                shim_ids.append_nil_rhs_x,
+                append_shim,
                 frame_ptr,
                 ctx_ptr,
                 src_v,
@@ -7365,6 +7440,7 @@ struct ShimIds {
     allocate: FuncId,
     deallocate: FuncId,
     append_call_ext: FuncId,
+    append_nil_rhs_cached_x: FuncId,
     append_nil_rhs_x: FuncId,
     bif2: FuncId,
     bif1: FuncId,
@@ -10411,6 +10487,10 @@ pub fn execute_jit(
         native_resume_y0: 0,
         native_resume_y_len: 0,
         native_resume_ip: 0,
+        append_nil_cache_src: 0,
+        append_nil_cache_word: 0,
+        append_nil_cache_raw_cost: 0,
+        append_nil_cache_valid: 0,
         // The process's live reduction budget: a self-tail loop decrements it per
         // iteration and yields at zero (S3b); a non-looping leaf leaves it as-is.
         fcalls: *fcalls,
@@ -10826,6 +10906,81 @@ mod tests {
     fn atom_lit(name: &str) -> Term {
         let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
         Term::atom_indexed(AtomIndex::pack(atom, 1, 0))
+    }
+
+    fn atom_index(name: &str) -> AtomIndex {
+        let atom = name.parse::<erly_symbols::Atom>().expect("valid atom");
+        AtomIndex::pack(atom, 1, 0)
+    }
+
+    fn static_append_ext() -> dreamvm_ir::ExtFunc {
+        let bif_table = BifTable::new();
+        dreamvm_ir::ExtFunc {
+            module: atom_index("erlang"),
+            function: atom_index("++"),
+            arity: 2,
+            bif_ref: bif_table.lookup("erlang", "++", 2),
+        }
+    }
+
+    fn append_nil_window_instrs(extra_after_restore: Vec<Instruction>) -> Vec<Instruction> {
+        let mut instrs = vec![
+            Instruction::Label { n: 2 },
+            Instruction::Move {
+                src: Operand::Register(Register::X(1)),
+                dst: Register::X(0),
+            },
+            Instruction::Move {
+                src: Operand::Literal(Term::nil()),
+                dst: Register::X(1),
+            },
+            Instruction::CallExt {
+                arity: 2,
+                dest: static_append_ext(),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::X(0)),
+                dst: Register::X(1),
+            },
+            Instruction::Move {
+                src: Operand::Register(Register::Y(0)),
+                dst: Register::X(0),
+            },
+        ];
+        instrs.extend(extra_after_restore);
+        instrs.push(Instruction::CallOnly {
+            label: Label(2),
+            arity: 2,
+        });
+        instrs
+    }
+
+    #[test]
+    fn append_nil_rhs_window_is_cacheable_when_source_is_invariant() {
+        let instrs = append_nil_window_instrs(Vec::new());
+        let window =
+            static_append_nil_rhs_window(&instrs, 1).expect("append nil window should match");
+
+        assert_eq!(window.src_x, 1);
+        assert!(
+            window.cacheable,
+            "source X register is only clobbered inside the skipped append window"
+        );
+    }
+
+    #[test]
+    fn append_nil_rhs_window_rejects_cache_when_source_is_written_later() {
+        let instrs = append_nil_window_instrs(vec![Instruction::Move {
+            src: Operand::Literal(atom_lit("changed")),
+            dst: Register::X(1),
+        }]);
+        let window =
+            static_append_nil_rhs_window(&instrs, 1).expect("append nil window should match");
+
+        assert!(
+            !window.cacheable,
+            "a source write outside the skipped window must keep validation uncached"
+        );
     }
 
     #[test]

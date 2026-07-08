@@ -470,6 +470,29 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-static-append-nil-peephole-2026-07-08.md`.
 
+- [x] static-BIF `CallExt`: cache source-invariant nil-RHS append validation.
+  - Previous state: after append setup collapse, fresh profile showed the actual
+    `Acc ++ []` validation walk on top. The setup was gone, but
+    `append_lists_metered_borrowed`, tag viewing, and direct append dispatch
+    still walked the unchanged accumulator every iteration to validate the left
+    operand and compute raw append cost.
+  - Landed follow-up: `JitFrame` now has a small nil-RHS append cache. The
+    compiler emits the cached shim only when a static scan proves the source X
+    register has no writes outside the skipped append window. The first miss
+    validates `Xsrc ++ []` and records the raw `Term` word plus raw append cost;
+    later hits charge the cached raw cost without walking the list.
+  - Result: interleaved release A/B moved `callext_bif_loop:run/2 5M` median
+    131 ms -> 82 ms against the append-peephole baseline. Hardware counters
+    moved cycles 0.569B -> 0.342B, instructions 2.451B -> 1.534B, and branches
+    0.477B -> 0.302B. The user-module `jit_callext_a:run/2` control row stayed
+    retired-work neutral.
+  - Fresh profile: the append walk is gone from the top rows. Generated
+    `jit_run_2_0` is now the dominant row, followed by scheduler `run_one`,
+    `shim_deallocate`, `shim_move_y_x`, `Term::clone`, `shim_move_x_y`, and the
+    cached append shim.
+  - Run note:
+    `docs/perf/runs/jit-static-append-nil-cache-2026-07-08.md`.
+
 - [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
   worked down further.
   - Current state: a counter/index may still help `ring`, but it needs a
