@@ -1830,6 +1830,7 @@ dependencies = [
 name = "dreamvm-ir"
 version = "0.6.0"
 dependencies = [
+ "arc-swap",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",
  "dreamvm-loader",

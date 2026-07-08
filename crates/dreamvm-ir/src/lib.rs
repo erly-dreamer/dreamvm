@@ -25,6 +25,10 @@ mod lower;
 
 pub use lower::lower;
 
+use std::fmt;
+use std::sync::{Arc, OnceLock, Weak};
+
+use arc_swap::ArcSwapOption;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -244,6 +248,45 @@ pub struct ExtFunc {
     /// Kept separate from [`Self::bif_ref`] because process BIFs cannot be
     /// dispatched through the static `BifFn` table.
     pub process_bif_index: Option<u32>,
+}
+
+// ---------------------------------------------------------------------------
+// ExportCallCache
+// ---------------------------------------------------------------------------
+
+/// A validated hit from a `call_ext` / `call_ext_only` export cache.
+#[derive(Debug, Clone)]
+pub struct ExportCallCacheHit {
+    /// Loaded target module generation.
+    pub module: Arc<DreamModule>,
+    /// Target entry instruction offset within [`module`](Self::module).
+    pub entry_ip: usize,
+}
+
+#[derive(Debug)]
+struct ExportCallCacheEntry {
+    code_epoch: u64,
+    module_table_id: usize,
+    target_module: Weak<DreamModule>,
+    entry_ip: usize,
+}
+
+struct ExportCallCacheSlot {
+    entry: ArcSwapOption<ExportCallCacheEntry>,
+}
+
+impl Default for ExportCallCacheSlot {
+    fn default() -> Self {
+        Self {
+            entry: ArcSwapOption::empty(),
+        }
+    }
+}
+
+impl fmt::Debug for ExportCallCacheSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExportCallCacheSlot")
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2825,7 +2868,7 @@ pub struct DreamModule {
     /// there is no per-call lookup at all. DREAM keeps module-local IPs, so
     /// the first call into a module pays the build, every subsequent call
     /// is a single hash probe.
-    function_index: std::sync::OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
+    function_index: OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
     /// Lazily-built `(fun_index, arity) -> (function, fun_label)` resolution
     /// map for this module's local closures (`FunT` lambdas).
     ///
@@ -2845,7 +2888,7 @@ pub struct DreamModule {
     /// a lambda within a single loaded module version -- matching OTP's
     /// per-module FunT keying without threading the MD5 through every entry.
     /// See [`DreamModule::resolve_lambda`].
-    lambda_index: std::sync::OnceLock<FxHashMap<(u32, u32), (AtomIndex, u32)>>,
+    lambda_index: OnceLock<FxHashMap<(u32, u32), (AtomIndex, u32)>>,
     /// Per-instruction slots for large `select_val` indexes.
     ///
     /// Small `select_val` tables stay linear because the branch and indexed
@@ -2873,7 +2916,21 @@ pub struct DreamModule {
     /// on the pre-fix DREAM). This map is the export-gated sibling: it holds
     /// only the `metadata.exports` subset. See
     /// [`DreamModule::resolve_exported_function`].
-    exported_function_index: std::sync::OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
+    exported_function_index: OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
+    /// Per-instruction export-entry cache for static external user calls.
+    ///
+    /// OTP's external-call path reaches an export entry instead of resolving an
+    /// MFA against the module table on every call. DREAM still needs module-
+    /// local instruction offsets, so the interpreter records the resolved target
+    /// module generation and entry offset on the caller instruction after the
+    /// ordered intercept / BIF chain has fallen through to user code.
+    ///
+    /// Cache hits validate both the global code-load epoch and the caller's
+    /// module-table snapshot identity. A code load / delete swaps module-table
+    /// snapshots and bumps the epoch; either change rejects the old hit. The
+    /// target module is held weakly so a stale callsite does not keep purged old
+    /// code alive.
+    export_call_cache: OnceLock<Arc<[ExportCallCacheSlot]>>,
     /// Per-instruction "the leaf JIT declared this callee-entry / call_ext callsite
     /// `InterpreterOnly`" flags, indexed by offset into `instructions`. Lazily
     /// allocated on the first skip mark (empty/untouched in non-`unsafe-jit` builds).
@@ -2882,7 +2939,7 @@ pub struct DreamModule {
     /// -- the message-passing dispatch-loop cost the JIT hook adds. A plain data
     /// field (no dependency on the JIT crate); a stale flag after code reload just
     /// denies the JIT to a function (behaviourally safe -- the interpreter runs it).
-    jit_skip: std::sync::OnceLock<std::sync::Arc<[std::sync::atomic::AtomicBool]>>,
+    jit_skip: OnceLock<Arc<[std::sync::atomic::AtomicBool]>>,
     /// Native-record definitions this module declares (OTP 29 typed records,
     /// the `"Recs"` chunk). Empty for the overwhelming majority of modules.
     /// Consulted by `put_record` *creation* (the only op that needs the full
@@ -3027,10 +3084,11 @@ impl DreamModule {
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
-            function_index: std::sync::OnceLock::new(),
-            lambda_index: std::sync::OnceLock::new(),
-            exported_function_index: std::sync::OnceLock::new(),
-            jit_skip: std::sync::OnceLock::new(),
+            function_index: OnceLock::new(),
+            lambda_index: OnceLock::new(),
+            exported_function_index: OnceLock::new(),
+            export_call_cache: OnceLock::new(),
+            jit_skip: OnceLock::new(),
             records: Vec::new(),
         }
     }
@@ -3052,6 +3110,65 @@ impl DreamModule {
         self.select_val_indices
             .get(slot as usize)
             .map(|index| index.lookup(value))
+    }
+
+    fn export_call_cache_slots(&self) -> &Arc<[ExportCallCacheSlot]> {
+        self.export_call_cache.get_or_init(|| {
+            (0..self.instructions.len())
+                .map(|_| ExportCallCacheSlot::default())
+                .collect()
+        })
+    }
+
+    /// Resolve a static external user-code call through this module's callsite
+    /// cache.
+    ///
+    /// `ip` is the caller instruction offset. `code_epoch` is the VM-global
+    /// code-load epoch observed by the interpreter, and `module_table_id` is the
+    /// identity of the module-table snapshot it is dispatching against. Both
+    /// must match the cached entry before the weak target module is upgraded.
+    #[inline]
+    pub fn export_call_cache_get(
+        &self,
+        ip: usize,
+        code_epoch: u64,
+        module_table_id: usize,
+    ) -> Option<ExportCallCacheHit> {
+        let slot = self.export_call_cache.get()?.get(ip)?;
+        let entry = slot.entry.load_full()?;
+        if entry.code_epoch != code_epoch || entry.module_table_id != module_table_id {
+            return None;
+        }
+        let module = entry.target_module.upgrade()?;
+        Some(ExportCallCacheHit {
+            module,
+            entry_ip: entry.entry_ip,
+        })
+    }
+
+    /// Store a resolved static external user-code call for this caller
+    /// instruction.
+    ///
+    /// The target module is held weakly so stale entries do not keep purged code
+    /// alive. Storing is last-writer-wins; racing writers can only install an
+    /// equivalent resolution for the same callsite and module-table epoch.
+    pub fn export_call_cache_put(
+        &self,
+        ip: usize,
+        code_epoch: u64,
+        module_table_id: usize,
+        target_module: &Arc<DreamModule>,
+        entry_ip: usize,
+    ) {
+        let Some(slot) = self.export_call_cache_slots().get(ip) else {
+            return;
+        };
+        slot.entry.store(Some(Arc::new(ExportCallCacheEntry {
+            code_epoch,
+            module_table_id,
+            target_module: Arc::downgrade(target_module),
+            entry_ip,
+        })));
     }
 
     /// Has the leaf-JIT permanently marked the call site at instruction
@@ -3801,6 +3918,59 @@ mod tests {
         assert_eq!(
             module.resolve_exported_function(&function_at_lookup, 2),
             Some(3)
+        );
+    }
+
+    fn cache_test_module(name: &str, index: u32) -> Arc<DreamModule> {
+        let atom: Atom = name.parse().expect("valid atom");
+        Arc::new(DreamModule::with_defaults(
+            AtomIndex::pack(atom, index, 0),
+            vec![],
+            vec![Instruction::Label { n: 1 }],
+            LabelOffsets::new(),
+        ))
+    }
+
+    #[test]
+    fn export_call_cache_validates_epoch_and_module_table() {
+        let caller = cache_test_module("caller", 1);
+        let target = cache_test_module("target", 2);
+
+        caller.export_call_cache_put(0, 7, 11, &target, 42);
+
+        let hit = caller
+            .export_call_cache_get(0, 7, 11)
+            .expect("matching epoch and module table should hit");
+        assert_eq!(hit.module.name, target.name);
+        assert_eq!(hit.entry_ip, 42);
+
+        assert!(
+            caller.export_call_cache_get(0, 8, 11).is_none(),
+            "code epoch mismatch must miss"
+        );
+        assert!(
+            caller.export_call_cache_get(0, 7, 12).is_none(),
+            "module-table snapshot mismatch must miss"
+        );
+    }
+
+    #[test]
+    fn export_call_cache_does_not_pin_target_module() {
+        let caller = cache_test_module("caller", 1);
+        {
+            let target = cache_test_module("target", 2);
+            caller.export_call_cache_put(0, 7, 11, &target, 42);
+            assert_eq!(
+                Arc::strong_count(&target),
+                1,
+                "cache entry must hold the target as Weak"
+            );
+            assert!(caller.export_call_cache_get(0, 7, 11).is_some());
+        }
+
+        assert!(
+            caller.export_call_cache_get(0, 7, 11).is_none(),
+            "dead weak target must miss instead of pinning purged code"
         );
     }
 }

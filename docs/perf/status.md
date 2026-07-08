@@ -279,6 +279,16 @@ plain release build, not the PGO build (`experiments/pgo-release-build.md`).
 | callext | 33.76 | 28.29 | **1.19x** | PASS | user-module `CallExt` hot state |
 | callext_bif | 30.99 | 32.24 | **0.96x** | PASS | static nil append path |
 
+**Focused re-measure 2026-07-08 after export call-site caching:** static
+external user-code callsites now cache the resolved target module generation and
+entry IP behind code-epoch plus module-table-snapshot validation, matching OTP's
+export-entry shape without pinning purged code. Paired A/B against the saved
+pre-change release binary moved `ping_pong_bench:run/1 100000` 797 ms -> 791 ms
+median. Hardware counters were clearer: instructions 11.206863B -> 11.038259B
+(-1.5%), cycles 3.915798B -> 3.888103B (-0.7%), and branch misses 2.762M ->
+2.271M (-17.8%). `jit_callext_a:run/2` and `rec_mutual:mf/1` controls were
+neutral. Details: `docs/perf/runs/export-call-cache-2026-07-08.md`.
+
 **Focused re-measure 2026-07-08 after internal FxHash indexes and borrowed
 process-BIF args:** paired A/B against the immediately previous process-BIF
 call-site-hint binary moved `ping_pong_bench:run/1 100000` 843.849 ms ->

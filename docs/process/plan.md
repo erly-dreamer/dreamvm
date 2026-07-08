@@ -88,7 +88,7 @@ the JIT inline fixnum store, the ring pending-scan scheduler drain fix, the
 scheduler continuation timing gate pass, the scheduler continuation cache gate
 pass, the scheduler post-dispatch slot join pass, process-BIF call-site hints
 with HO dispatch gates, and the internal FxHash plus borrowed process-BIF args
-pass.
+pass, and the static export call-site cache pass.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -126,13 +126,15 @@ or ADR-decided.)
 
 ## Last completed
 
-**Internal FxHash indexes and borrowed process-BIF args (2026-07-08).**
-Trusted internal lookup maps now use `rustc_hash` while preserving canonical
-`AtomIndex` semantics, and process-BIF dispatch passes a borrowed X-register
-slice instead of cloning args into a hot `SmallVec`. Focused paired A/B moved
-`ping_pong_bench:run/1 100000` 843.849 ms -> 801.987 ms, and hardware counters
-moved instructions 11.813B -> 11.205B. The full status rerun is
-correctness-clean; `ring`, `sieve`, and `gen_server` remain the active misses.
+**Static export call-site cache (2026-07-08).** User-module `CallExt` and
+tail `CallExtOnly` now cache resolved export entries at the caller
+instruction, keyed by code epoch and module-table identity, with weak targets
+so purged modules are not pinned. Focused paired A/B moved
+`ping_pong_bench:run/1 100000` 797 ms -> 791 ms. Hardware counters showed the
+stronger signal on the busy box: instructions 11.206863B -> 11.038259B,
+cycles 3.915798B -> 3.888103B, and branch misses 2.762M -> 2.271M. Controls
+were neutral, so the next active misses remain `ring`, `sieve`, and
+`gen_server`.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

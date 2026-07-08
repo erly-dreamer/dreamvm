@@ -8777,6 +8777,36 @@ pub fn bump_code_load_epoch() {
     CODE_LOAD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+fn resolve_export_call_cached(
+    caller_module: &DreamModule,
+    caller_ip: usize,
+    module_table: &Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
+    dest: &ExtFunc,
+) -> (bool, Option<(Arc<DreamModule>, usize)>) {
+    let code_epoch = code_load_epoch();
+    let module_table_id = Arc::as_ptr(module_table) as usize;
+    if let Some(hit) = caller_module.export_call_cache_get(caller_ip, code_epoch, module_table_id)
+        && hit.module.name == dest.module
+    {
+        return (true, Some((hit.module, hit.entry_ip)));
+    }
+
+    let Some(target_mod) = module_table.get(&dest.module) else {
+        return (false, None);
+    };
+    let Some(entry_ip) = target_mod.resolve_exported_function(&dest.function, dest.arity) else {
+        return (true, None);
+    };
+    caller_module.export_call_cache_put(
+        caller_ip,
+        code_epoch,
+        module_table_id,
+        target_mod,
+        entry_ip,
+    );
+    (true, Some((Arc::clone(target_mod), entry_ip)))
+}
+
 /// Splice a freshly-loaded module into a process/ctx `module_table` snapshot
 /// (D1b). The table is an `Arc<HashMap>` shared snapshot; we clone-on-write a
 /// new map with the module added and replace the `Arc`, so the next dispatch
@@ -18743,123 +18773,101 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the export table pointer. DREAM's IP is module-local
             // so cross-module calls need an explicit save/restore.
             //
-            let module_present = ctx
+            let (module_present, target) = ctx
                 .module_table
                 .as_ref()
-                .map(|mt| mt.contains_key(&dest.module))
-                .unwrap_or(false);
-            let dispatched = if let Some(ref mt) = ctx.module_table {
-                if let Some(target_mod) = mt.get(&dest.module) {
-                    // O(1) `(name, arity) -> entry_ip` resolution
-                    // (lazily-built per-module cache). Replaces the
-                    // per-call `functions.iter().find(...)` linear
-                    // scan: a module-load / cross-module-call storm
-                    // no longer pays O(functions) on every call in.
-                    // Export-gated: `call_ext` is cross-module, so it
-                    // reaches only EXPORTED functions (private targets
-                    // raise undef, as on the C BEAM).
-                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
-                        Some(entry_ip) => {
-                            trace_dispatch(
-                                "CallExt",
-                                module_name,
-                                func_name,
-                                dest_arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            // Chain B (f): call_count + call trace for
-                            // user-module calls.  call_count fires
-                            // unconditionally (OTP beam_bp.c model);
-                            // call_time/call_memory gated on TRACE_CALLS
-                            // (OTP beam_bp.c::do_session_breakpoint);
-                            // emit_call_event gated on TRACE_CALLS.
-                            dreamvm_bif_erlang::trace::call_profile_enter(
-                                self.process.pid.inner(),
-                                self.process.trace_flags,
-                                self.process.alloc_words,
-                                module_name,
-                                func_name,
-                                dest_arity,
-                            );
-                            // Match-spec decision for the
-                            // call about to be made; arms
-                            // `return_from` on the pushed
-                            // frame when `{return_trace}` /
-                            // `{exception_trace}` fired.
-                            let mut return_trace_mark = None;
-                            if self.process.trace_flags != 0 {
-                                let call_args: Vec<Term> = (0..dest.arity as usize)
-                                    .map(|i| self.process.x_regs[i].clone())
-                                    .collect();
-                                let cur_pid = self.process.pid.inner().clone();
-                                // The caller frame is the
-                                // running `(cur_module, ip)`
-                                // making this cross-module
-                                // call -- O4e `{caller}` /
-                                // `{process_dump}` self-read.
-                                let trace_ctx = TraceCallerContext {
-                                    cur_module: &self.cur_module,
-                                    cur_ip: self.process.ip,
-                                    call_stack: &self.process.call_stack,
-                                };
-                                let decision = maybe_emit_call_trace(
-                                    ctx.table,
-                                    &cur_pid,
-                                    module_name,
-                                    func_name,
-                                    dest_arity,
-                                    &call_args,
-                                    trace_ctx,
-                                );
-                                // `return_to` arms when the cross-module callee
-                                // carried a `[local]` breakpoint and this
-                                // process has the `return_to` flag (OTP
-                                // `erl_trace.c:1300`). A `[local]` pattern fires
-                                // on external calls too, so this path arms it
-                                // symmetrically with the local-call seam.
-                                let return_to = decision.return_to
-                                    && dreamvm_bif_erlang::trace::process_trace_pair(
-                                        ctx.table, &cur_pid,
-                                    )
-                                    .0 & dreamvm_trace::flags::TRACE_RETURN_TO
-                                        != 0;
-                                if decision.return_trace || return_to {
-                                    let tracer = ctx
-                                        .table
-                                        .get(&cur_pid)
-                                        .and_then(|p| p.flags.tracer.clone());
-                                    if let Some(tracer) = tracer {
-                                        return_trace_mark = Some(Box::new(ReturnTraceMark {
-                                            module: module_name.to_string(),
-                                            function: func_name.to_string(),
-                                            arity: dest_arity,
-                                            tracer,
-                                            exception: decision.exception_trace,
-                                            return_from: decision.return_trace,
-                                            return_to,
-                                        }));
-                                    }
-                                }
-                            }
-                            // ep-5: last_calls record now lives at the head of
-                            // op_call_ext (covers BIF + user-module + intercept
-                            // paths symmetrically).
-                            // Push cross-module return frame.
-                            self.process.call_stack.push(ReturnFrame {
-                                return_ip: self.process.ip + 1,
-                                return_module: Some(Arc::clone(&self.cur_module)),
-                                caller_y_top: self.process.y_top,
-                                return_trace: return_trace_mark,
-                            });
-                            self.cur_module = Arc::clone(target_mod);
-                            self.process.ip = entry_ip;
-                            true
+                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .unwrap_or((false, None));
+            let dispatched = if let Some((target_mod, entry_ip)) = target {
+                trace_dispatch(
+                    "CallExt",
+                    module_name,
+                    func_name,
+                    dest_arity,
+                    DispatchOutcome::UserModule,
+                );
+                // Chain B (f): call_count + call trace for
+                // user-module calls.  call_count fires
+                // unconditionally (OTP beam_bp.c model);
+                // call_time/call_memory gated on TRACE_CALLS
+                // (OTP beam_bp.c::do_session_breakpoint);
+                // emit_call_event gated on TRACE_CALLS.
+                dreamvm_bif_erlang::trace::call_profile_enter(
+                    self.process.pid.inner(),
+                    self.process.trace_flags,
+                    self.process.alloc_words,
+                    module_name,
+                    func_name,
+                    dest_arity,
+                );
+                // Match-spec decision for the
+                // call about to be made; arms
+                // `return_from` on the pushed
+                // frame when `{return_trace}` /
+                // `{exception_trace}` fired.
+                let mut return_trace_mark = None;
+                if self.process.trace_flags != 0 {
+                    let call_args: Vec<Term> = (0..dest.arity as usize)
+                        .map(|i| self.process.x_regs[i].clone())
+                        .collect();
+                    let cur_pid = self.process.pid.inner().clone();
+                    // The caller frame is the
+                    // running `(cur_module, ip)`
+                    // making this cross-module
+                    // call -- O4e `{caller}` /
+                    // `{process_dump}` self-read.
+                    let trace_ctx = TraceCallerContext {
+                        cur_module: &self.cur_module,
+                        cur_ip: self.process.ip,
+                        call_stack: &self.process.call_stack,
+                    };
+                    let decision = maybe_emit_call_trace(
+                        ctx.table,
+                        &cur_pid,
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        &call_args,
+                        trace_ctx,
+                    );
+                    // `return_to` arms when the cross-module callee
+                    // carried a `[local]` breakpoint and this
+                    // process has the `return_to` flag (OTP
+                    // `erl_trace.c:1300`). A `[local]` pattern fires
+                    // on external calls too, so this path arms it
+                    // symmetrically with the local-call seam.
+                    let return_to = decision.return_to
+                        && dreamvm_bif_erlang::trace::process_trace_pair(ctx.table, &cur_pid).0
+                            & dreamvm_trace::flags::TRACE_RETURN_TO
+                            != 0;
+                    if decision.return_trace || return_to {
+                        let tracer = ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone());
+                        if let Some(tracer) = tracer {
+                            return_trace_mark = Some(Box::new(ReturnTraceMark {
+                                module: module_name.to_string(),
+                                function: func_name.to_string(),
+                                arity: dest_arity,
+                                tracer,
+                                exception: decision.exception_trace,
+                                return_from: decision.return_trace,
+                                return_to,
+                            }));
                         }
-                        None => false,
                     }
-                } else {
-                    false
                 }
+                // ep-5: last_calls record now lives at the head of
+                // op_call_ext (covers BIF + user-module + intercept
+                // paths symmetrically).
+                // Push cross-module return frame.
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(Arc::clone(&self.cur_module)),
+                    caller_y_top: self.process.y_top,
+                    return_trace: return_trace_mark,
+                });
+                self.cur_module = target_mod;
+                self.process.ip = entry_ip;
+                true
             } else {
                 false
             };
@@ -18942,42 +18950,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // handles cross-module user code.
             let target_module = dest.module.clone();
             let target_function = dest.function.clone();
-            let module_present = self
+            let (module_present, target) = self
                 .process
                 .module_table
                 .as_ref()
-                .map(|mt| mt.contains_key(&dest.module))
-                .unwrap_or(false);
-            let dispatched = if let Some(mt) = self.process.module_table.as_ref().map(Arc::clone) {
-                if let Some(target_mod) = mt.get(&dest.module).cloned() {
-                    // O(1) MFA -> entry_ip resolution (per-module
-                    // lazy cache); replaces the per-call linear scan.
-                    // Export-gated: cross-module `call_ext` reaches only
-                    // EXPORTED functions (private -> undef, as on C BEAM).
-                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
-                        Some(entry_ip) => {
-                            trace_dispatch(
-                                "CallExt",
-                                module_name,
-                                func_name,
-                                dest_arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            self.process.call_stack.push(ReturnFrame {
-                                return_ip: self.process.ip + 1,
-                                return_module: Some(Arc::clone(&self.cur_module)),
-                                caller_y_top: self.process.y_top,
-                                return_trace: None,
-                            });
-                            self.cur_module = target_mod;
-                            self.process.ip = entry_ip;
-                            true
-                        }
-                        None => false,
-                    }
-                } else {
-                    false
-                }
+                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .unwrap_or((false, None));
+            let dispatched = if let Some((target_mod, entry_ip)) = target {
+                trace_dispatch(
+                    "CallExt",
+                    module_name,
+                    func_name,
+                    dest_arity,
+                    DispatchOutcome::UserModule,
+                );
+                self.process.call_stack.push(ReturnFrame {
+                    return_ip: self.process.ip + 1,
+                    return_module: Some(Arc::clone(&self.cur_module)),
+                    caller_y_top: self.process.y_top,
+                    return_trace: None,
+                });
+                self.cur_module = target_mod;
+                self.process.ip = entry_ip;
+                true
             } else {
                 false
             };
@@ -19076,146 +19071,129 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Fallback 3: cross-module user-code dispatch via
             // module_table (G1b). Tail-call variant: no new
             // return frame is pushed; just switch self.cur_module.
-            let module_present = ctx
+            let (module_present, target) = ctx
                 .module_table
                 .as_ref()
-                .map(|mt| mt.contains_key(&dest.module))
-                .unwrap_or(false);
-            let dispatched = if let Some(ref mt) = ctx.module_table {
-                if let Some(target_mod) = mt.get(&dest.module) {
-                    // O(1) MFA -> entry_ip resolution (per-module
-                    // lazy cache); replaces the per-call scan.
-                    // Export-gated: cross-module `call_ext_only` reaches
-                    // only EXPORTED functions (private -> undef, C BEAM).
-                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
-                        Some(entry_ip) => {
-                            trace_dispatch(
-                                "CallExtOnly",
-                                module_name,
-                                func_name,
-                                dest_arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            // Chain B (f): call_count + call trace for the
-                            // cross-module TAIL call. A `[local]` pattern
-                            // (`dbg:tpl`) fires on the callee regardless of
-                            // how it is reached -- including a `call_ext_only`
-                            // tail call into another module's user code (the
-                            // gen_server / gen mutual-tail pattern). The
-                            // non-tail CallExt arm runs the identical seam; the
-                            // tail arm previously skipped it, dropping the
-                            // `call` event (OTP delivers it). call_count fires
-                            // unconditionally (OTP beam_bp.c model);
-                            // call_time/call_memory and emit gated on TRACE_CALLS.
-                            dreamvm_bif_erlang::trace::call_profile_enter(
-                                self.process.pid.inner(),
-                                self.process.trace_flags,
-                                self.process.alloc_words,
-                                module_name,
-                                func_name,
-                                dest_arity,
-                            );
-                            let mut return_trace_mark = None;
-                            if self.process.trace_flags != 0 {
-                                let call_args: Vec<Term> = (0..dest.arity as usize)
-                                    .map(|i| self.process.x_regs[i].clone())
-                                    .collect();
-                                let cur_pid = self.process.pid.inner().clone();
-                                let trace_ctx = TraceCallerContext {
-                                    cur_module: &self.cur_module,
-                                    cur_ip: self.process.ip,
-                                    call_stack: &self.process.call_stack,
-                                };
-                                let decision = maybe_emit_call_trace(
-                                    ctx.table,
-                                    &cur_pid,
-                                    module_name,
-                                    func_name,
-                                    dest_arity,
-                                    &call_args,
-                                    trace_ctx,
-                                );
-                                // `return_to` arms on a cross-module TAIL call to
-                                // a `[local]`-breakpointed callee, same as the
-                                // non-tail path; the synthetic sentinel frame
-                                // below carries it.
-                                let return_to = decision.return_to
-                                    && dreamvm_bif_erlang::trace::process_trace_pair(
-                                        ctx.table, &cur_pid,
-                                    )
-                                    .0 & dreamvm_trace::flags::TRACE_RETURN_TO
-                                        != 0;
-                                if (decision.return_trace || return_to)
-                                    && let Some(tracer) =
-                                        ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone())
-                                {
-                                    return_trace_mark = Some(Box::new(ReturnTraceMark {
-                                        module: module_name.to_string(),
-                                        function: func_name.to_string(),
-                                        arity: dest_arity,
-                                        tracer,
-                                        exception: decision.exception_trace,
-                                        return_from: decision.return_trace,
-                                        return_to,
-                                    }));
-                                }
-                            }
-                            // Tail call: swap self.cur_module without
-                            // pushing a frame. The top return frame
-                            // returns to THIS function's caller in the
-                            // current module, so stamp the current
-                            // module onto it (C16) before the swap, in
-                            // case it was pushed `None` by a local
-                            // `call`; the eventual return then restores
-                            // the right module. Inlined (not the
-                            // `stamp_caller_return_module` helper)
-                            // because `ctx` holds a `&mut self.proc_ctx`
-                            // borrow here; the disjoint-field rule lets
-                            // the `call_stack` + `cur_module` field
-                            // borrows coexist with it. Done BEFORE the
-                            // (optional) tail-trace frame push so the stamp
-                            // repairs the REAL caller frame, not the
-                            // synthetic trace frame.
-                            if let Some(frame) = self.process.call_stack.last_mut()
-                                && frame.return_module.is_none()
-                            {
-                                frame.return_module = Some(Arc::clone(&self.cur_module));
-                            }
-                            // `{return_trace}` on a tail call: insert the
-                            // synthetic trace return frame (same mechanism as the
-                            // local `op_call_only` path). `return_module` is set
-                            // non-`None` so it is never re-stamped; the sentinel
-                            // path re-returns without consuming it.
-                            if let Some(mut mark) = return_trace_mark {
-                                // OTP `return_to` collapse across a stacked
-                                // (cross-module) tail chain: suppress a duplicate
-                                // `return_to` when the chain already carries one,
-                                // and push no frame if nothing is left to emit.
-                                // See `tail_chain_has_return_to` + `op_call_only`.
-                                if mark.return_to
-                                    && Self::tail_chain_has_return_to(&self.process.call_stack)
-                                {
-                                    mark.return_to = false;
-                                }
-                                if mark.return_from || mark.return_to {
-                                    let cur_mod = Arc::clone(&self.cur_module);
-                                    self.process.call_stack.push(ReturnFrame {
-                                        return_ip: TAIL_TRACE_RETURN_SENTINEL,
-                                        return_module: Some(cur_mod),
-                                        caller_y_top: self.process.y_top,
-                                        return_trace: Some(mark),
-                                    });
-                                }
-                            }
-                            self.cur_module = Arc::clone(target_mod);
-                            self.process.ip = entry_ip;
-                            true
-                        }
-                        None => false,
+                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .unwrap_or((false, None));
+            let dispatched = if let Some((target_mod, entry_ip)) = target {
+                trace_dispatch(
+                    "CallExtOnly",
+                    module_name,
+                    func_name,
+                    dest_arity,
+                    DispatchOutcome::UserModule,
+                );
+                // Chain B (f): call_count + call trace for the
+                // cross-module TAIL call. A `[local]` pattern
+                // (`dbg:tpl`) fires on the callee regardless of
+                // how it is reached -- including a `call_ext_only`
+                // tail call into another module's user code (the
+                // gen_server / gen mutual-tail pattern). The
+                // non-tail CallExt arm runs the identical seam; the
+                // tail arm previously skipped it, dropping the
+                // `call` event (OTP delivers it). call_count fires
+                // unconditionally (OTP beam_bp.c model);
+                // call_time/call_memory and emit gated on TRACE_CALLS.
+                dreamvm_bif_erlang::trace::call_profile_enter(
+                    self.process.pid.inner(),
+                    self.process.trace_flags,
+                    self.process.alloc_words,
+                    module_name,
+                    func_name,
+                    dest_arity,
+                );
+                let mut return_trace_mark = None;
+                if self.process.trace_flags != 0 {
+                    let call_args: Vec<Term> = (0..dest.arity as usize)
+                        .map(|i| self.process.x_regs[i].clone())
+                        .collect();
+                    let cur_pid = self.process.pid.inner().clone();
+                    let trace_ctx = TraceCallerContext {
+                        cur_module: &self.cur_module,
+                        cur_ip: self.process.ip,
+                        call_stack: &self.process.call_stack,
+                    };
+                    let decision = maybe_emit_call_trace(
+                        ctx.table,
+                        &cur_pid,
+                        module_name,
+                        func_name,
+                        dest_arity,
+                        &call_args,
+                        trace_ctx,
+                    );
+                    // `return_to` arms on a cross-module TAIL call to
+                    // a `[local]`-breakpointed callee, same as the
+                    // non-tail path; the synthetic sentinel frame
+                    // below carries it.
+                    let return_to = decision.return_to
+                        && dreamvm_bif_erlang::trace::process_trace_pair(ctx.table, &cur_pid).0
+                            & dreamvm_trace::flags::TRACE_RETURN_TO
+                            != 0;
+                    if (decision.return_trace || return_to)
+                        && let Some(tracer) =
+                            ctx.table.get(&cur_pid).and_then(|p| p.flags.tracer.clone())
+                    {
+                        return_trace_mark = Some(Box::new(ReturnTraceMark {
+                            module: module_name.to_string(),
+                            function: func_name.to_string(),
+                            arity: dest_arity,
+                            tracer,
+                            exception: decision.exception_trace,
+                            return_from: decision.return_trace,
+                            return_to,
+                        }));
                     }
-                } else {
-                    false
                 }
+                // Tail call: swap self.cur_module without
+                // pushing a frame. The top return frame
+                // returns to THIS function's caller in the
+                // current module, so stamp the current
+                // module onto it (C16) before the swap, in
+                // case it was pushed `None` by a local
+                // `call`; the eventual return then restores
+                // the right module. Inlined (not the
+                // `stamp_caller_return_module` helper)
+                // because `ctx` holds a `&mut self.proc_ctx`
+                // borrow here; the disjoint-field rule lets
+                // the `call_stack` + `cur_module` field
+                // borrows coexist with it. Done BEFORE the
+                // (optional) tail-trace frame push so the stamp
+                // repairs the REAL caller frame, not the
+                // synthetic trace frame.
+                if let Some(frame) = self.process.call_stack.last_mut()
+                    && frame.return_module.is_none()
+                {
+                    frame.return_module = Some(Arc::clone(&self.cur_module));
+                }
+                // `{return_trace}` on a tail call: insert the
+                // synthetic trace return frame (same mechanism as the
+                // local `op_call_only` path). `return_module` is set
+                // non-`None` so it is never re-stamped; the sentinel
+                // path re-returns without consuming it.
+                if let Some(mut mark) = return_trace_mark {
+                    // OTP `return_to` collapse across a stacked
+                    // (cross-module) tail chain: suppress a duplicate
+                    // `return_to` when the chain already carries one,
+                    // and push no frame if nothing is left to emit.
+                    // See `tail_chain_has_return_to` + `op_call_only`.
+                    if mark.return_to && Self::tail_chain_has_return_to(&self.process.call_stack) {
+                        mark.return_to = false;
+                    }
+                    if mark.return_from || mark.return_to {
+                        let cur_mod = Arc::clone(&self.cur_module);
+                        self.process.call_stack.push(ReturnFrame {
+                            return_ip: TAIL_TRACE_RETURN_SENTINEL,
+                            return_module: Some(cur_mod),
+                            caller_y_top: self.process.y_top,
+                            return_trace: Some(mark),
+                        });
+                    }
+                }
+                self.cur_module = target_mod;
+                self.process.ip = entry_ip;
+                true
             } else {
                 false
             };
@@ -19267,42 +19245,29 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // can tail-call user code in another module.
             let target_module = dest.module.clone();
             let target_function = dest.function.clone();
-            let module_present = self
+            let (module_present, target) = self
                 .process
                 .module_table
                 .as_ref()
-                .map(|mt| mt.contains_key(&dest.module))
-                .unwrap_or(false);
-            let dispatched = if let Some(mt) = self.process.module_table.as_ref().map(Arc::clone) {
-                if let Some(target_mod) = mt.get(&dest.module).cloned() {
-                    // O(1) MFA -> entry_ip resolution (per-module lazy
-                    // cache); replaces the per-call linear scan.
-                    // Export-gated: cross-module `call_ext_only` reaches
-                    // only EXPORTED functions (private -> undef, C BEAM).
-                    match target_mod.resolve_exported_function(&dest.function, dest.arity) {
-                        Some(entry_ip) => {
-                            trace_dispatch(
-                                "CallExtOnly",
-                                module_name,
-                                func_name,
-                                dest_arity,
-                                DispatchOutcome::UserModule,
-                            );
-                            // Tail call: NO return frame push. Stamp
-                            // the current module onto the top frame
-                            // (C16) before the swap so a `None` frame
-                            // pushed by a local `call` restores the
-                            // right module on the eventual return.
-                            self.stamp_caller_return_module();
-                            self.cur_module = target_mod;
-                            self.process.ip = entry_ip;
-                            true
-                        }
-                        None => false,
-                    }
-                } else {
-                    false
-                }
+                .map(|mt| resolve_export_call_cached(&self.cur_module, self.process.ip, mt, dest))
+                .unwrap_or((false, None));
+            let dispatched = if let Some((target_mod, entry_ip)) = target {
+                trace_dispatch(
+                    "CallExtOnly",
+                    module_name,
+                    func_name,
+                    dest_arity,
+                    DispatchOutcome::UserModule,
+                );
+                // Tail call: NO return frame push. Stamp
+                // the current module onto the top frame
+                // (C16) before the swap so a `None` frame
+                // pushed by a local `call` restores the
+                // right module on the eventual return.
+                self.stamp_caller_return_module();
+                self.cur_module = target_mod;
+                self.process.ip = entry_ip;
+                true
             } else {
                 false
             };
