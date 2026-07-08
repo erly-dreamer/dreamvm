@@ -51,14 +51,15 @@ under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: continue the post-budget-aggregation perf pass. The latest full
-status run has `fib` just outside the bar at 1.51x, `tailchain` inside the bar
-at 0.77x, and `mutual` noisy at 2.01x despite positive focused counters. The
-latest focused scheduler pass removed more same-process continuation seam work:
-`fib:fib/1 37` cycles fell 0.9842B -> 0.9766B, `rec_mutual:mf/1 36` fell
-0.6774B -> 0.6753B, and `jit_tailchain:run/1 100000000` fell 0.5859B ->
-0.5783B. The remaining misses are still split by shape: generated recursion
-bodies plus the scheduler seam for `fib`/`mutual`, scheduler/mailbox work for
-`ring` and `gen_server`, and native list recursion for `sieve`.
+status rerun has `fib`, `mutual`, `tailchain`, `callext`, and `callext_bif`
+inside the bar, with `ring`, `sieve`, and `gen_server` still failing.
+`gen_server(1000)` is startup-subtraction sensitive on this busy box, but the
+latest paired focused pass moved `ping_pong_bench:run/1 100000` 843.849 ms ->
+801.987 ms and hardware counters moved instructions 11.813B -> 11.205B after
+internal FxHash indexes and borrowed process-BIF args. The remaining misses are
+still split by shape: scheduler/mailbox work for `ring` and `gen_server`, native
+list recursion for `sieve`, and generated recursion body work if `mutual` falls
+back outside the bar on reruns.
 
 Next pickup: reprofile the current release binary and choose from evidence.
 Post-slot-join profiles still put generated bodies first and scheduler
@@ -85,7 +86,9 @@ dispatch, the hot continue return-channel split, the append local-state split,
 the JIT static append `CallExt` lowering, the JIT fixnum store drop skip, and
 the JIT inline fixnum store, the ring pending-scan scheduler drain fix, the
 scheduler continuation timing gate pass, the scheduler continuation cache gate
-pass, and the scheduler post-dispatch slot join pass.
+pass, the scheduler post-dispatch slot join pass, process-BIF call-site hints
+with HO dispatch gates, and the internal FxHash plus borrowed process-BIF args
+pass.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -123,14 +126,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**Scheduler post-dispatch slot join (2026-07-08).** The scheduler now snapshots
-post-dispatch task facts from the already-dequeued task and combines
-reduction-yield resume-IP update, priority sync, and continuation cache proof
-into one pool touch. Focused counters moved across all three compute rows:
-`fib:fib/1 37` instructions 4.6845B -> 4.6684B, `rec_mutual:mf/1 36` 3.2071B
--> 3.1989B, and `jit_tailchain:run/1 100000000` 2.6052B -> 2.5983B. Generated
-bodies remain first and scheduler continuation remains second in the
-post-change profiles.
+**Internal FxHash indexes and borrowed process-BIF args (2026-07-08).**
+Trusted internal lookup maps now use `rustc_hash` while preserving canonical
+`AtomIndex` semantics, and process-BIF dispatch passes a borrowed X-register
+slice instead of cloning args into a hot `SmallVec`. Focused paired A/B moved
+`ping_pong_bench:run/1 100000` 843.849 ms -> 801.987 ms, and hardware counters
+moved instructions 11.813B -> 11.205B. The full status rerun is
+correctness-clean; `ring`, `sieve`, and `gen_server` remain the active misses.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

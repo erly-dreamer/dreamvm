@@ -107,7 +107,6 @@
 
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use dreamvm_bif_macro::bif;
@@ -126,6 +125,7 @@ use dreamvm_process::{
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_term::{Arena, OffHeapTerm, Pid, Port, Ref, ReprOwned, ReprView, Term};
 use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use rustc_hash::FxHashMap as HashMap;
 
 // ---------------------------------------------------------------------------
 // Ref generation
@@ -10320,13 +10320,13 @@ impl ProcessBifTable {
     /// static-array path could only name the last writer.
     fn from_registrations(regs: impl IntoIterator<Item = ProcessBifRegistration>) -> Self {
         let mut table = Self {
-            by_mfa: HashMap::new(),
+            by_mfa: HashMap::default(),
             slots: Vec::new(),
         };
         // First-seen origin per MFA, kept only to name both sides of a
         // collision. Parallel to `by_mfa` (same keys); not stored on the slot
         // because the hot dispatch path never needs it.
-        let mut origins: HashMap<(String, String, u32), &'static str> = HashMap::new();
+        let mut origins: HashMap<(String, String, u32), &'static str> = HashMap::default();
         for reg in regs {
             let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
             if let Some(first_origin) = origins.get(&key) {

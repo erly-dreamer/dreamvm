@@ -17884,20 +17884,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     arity,
                     DispatchOutcome::ProcessBif,
                 );
-                let args: SmallVec<[Term; 4]> = (0..arg_count)
-                    .map(|i| self.process.x_regs[i].clone())
-                    .collect();
                 trace_send_bif(
                     trace_label,
                     module_name,
                     func_name,
                     u64::from(self.process.pid.0.id()),
-                    &args,
+                    &self.process.x_regs[..arg_count],
                 );
                 discard_pending_pdict_writes(self.process, ctx);
-                let result =
-                    ctx.process_bif_table
-                        .dispatch(idx, &self.process.pid, &args, ctx.table);
+                let result = ctx.process_bif_table.dispatch(
+                    idx,
+                    &self.process.pid,
+                    &self.process.x_regs[..arg_count],
+                    ctx.table,
+                );
                 // Charge any post-hoc body-computed reductions a process-BIF
                 // body recorded for a whole-term walk it just did (K3 Gap B
                 // residual: binary_to_term decodes the whole payload). `ctx`
@@ -18000,6 +18000,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     NativeOutcome::Except(exc) => {
                         let ctx = self.proc_ctx.as_mut().expect("checked above");
                         discard_pending_pdict_writes(self.process, ctx);
+                        let args: SmallVec<[Term; 4]> = (0..arg_count)
+                            .map(|i| self.process.x_regs[i].clone())
+                            .collect();
                         Err(InterpError::Exception(Self::maybe_wrap_apply_top_frame(
                             site,
                             exc,

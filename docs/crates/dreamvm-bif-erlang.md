@@ -89,12 +89,12 @@ where `BifFn` is the canonical type alias from `dreamvm-error`
 (The return changed from `Result<Term, Exception>` to `Result<BifReturn, Exception>`
 as part of the trap-state-on-process refactor, #84. The `BifFn` alias itself
 moved from 12 per-crate definitions to the canonical `dreamvm-error` home.)
-`BifTable::new()` walks the registry and builds a `HashMap<(module,
-function, arity), BifRef>` for `lookup`; the `BifRef(u32)` is the
-position in `BIF_REGISTRY` and stable within a VM instance, re-resolved
-on restart. At v0.2 this is replaced by `inventory`-based registration
-from the `#[bif]` macro; the public surface (`BifTable::new`, `lookup`,
-`entry`, `dispatch`, `BifResolver` impl) stays the same.
+`BifTable::new()` walks the registry and builds a trusted-internal
+`rustc_hash` MFA map for `lookup`; the `BifRef(u32)` is the position in
+`BIF_REGISTRY` and stable within a VM instance, re-resolved on restart. At
+v0.2 this is replaced by `inventory`-based registration from the `#[bif]`
+macro; the public surface (`BifTable::new`, `lookup`, `entry`, `dispatch`,
+`BifResolver` impl) stays the same.
 
 ### Reduction-cost accounting
 
@@ -294,15 +294,14 @@ to it via `ProcessBifCtx`. The v0.2 partial-ADR-0003 exception is now closed.
 #### Cross-crate process-BIF aggregation
 
 `ProcessBifTable` owns its dispatch slots (a `Vec<ProcessBifSlot>` indexed by
-the `by_mfa` map) rather than indexing the `PROCESS_BIF_REGISTRY` static
-directly. This lets process-aware BIFs from *other* crates be aggregated into
-the same table the interpreter consults. A crate cannot depend on
-`dreamvm-bif-erlang` (layer DAG), so each one declares its own
-structurally-identical `ProcessBifEntry`/`ProcessBifFn`; the destructured
-fields feed into `ProcessBifTable::extend_from`, which is type-agnostic
-(`Item = (&'static str, &'static str, u32, u32, ProcessBifFn)`). The `func`
-fn-pointer type is identical across crates because it is built from the shared
-lower-tier crates (`dreamvm-term`, `dreamvm-process`, `dreamvm-error`).
+a trusted-internal `rustc_hash` `by_mfa` map) rather than indexing the
+`PROCESS_BIF_REGISTRY` static directly at dispatch. The table is built from the
+shared `dreamvm_process::ProcessBifRegistration` inventory view, so
+process-aware BIFs from other linked crates land in the same table the
+interpreter consults without a hand aggregation step. The `func` fn-pointer type
+is canonical in `dreamvm-process` because it names `ProcessTable`, and both
+`dreamvm-bif-erlang` and sibling BIF crates submit registrations against that
+shared lower-tier type.
 
 The table is seeded from `PROCESS_BIF_REGISTRY` (`new`) and extended at VM
 startup in `Environment::new` (`dreamvm-sched`):

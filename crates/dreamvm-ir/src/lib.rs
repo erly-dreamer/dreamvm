@@ -27,6 +27,7 @@ pub use lower::lower;
 
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use erly_symbols::Atom;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 // ---------------------------------------------------------------------------
 // Register
@@ -2824,7 +2825,7 @@ pub struct DreamModule {
     /// there is no per-call lookup at all. DREAM keeps module-local IPs, so
     /// the first call into a module pays the build, every subsequent call
     /// is a single hash probe.
-    function_index: std::sync::OnceLock<std::collections::HashMap<(AtomIndex, u32), usize>>,
+    function_index: std::sync::OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
     /// Lazily-built `(fun_index, arity) -> (function, fun_label)` resolution
     /// map for this module's local closures (`FunT` lambdas).
     ///
@@ -2844,7 +2845,7 @@ pub struct DreamModule {
     /// a lambda within a single loaded module version -- matching OTP's
     /// per-module FunT keying without threading the MD5 through every entry.
     /// See [`DreamModule::resolve_lambda`].
-    lambda_index: std::sync::OnceLock<std::collections::HashMap<(u32, u32), (AtomIndex, u32)>>,
+    lambda_index: std::sync::OnceLock<FxHashMap<(u32, u32), (AtomIndex, u32)>>,
     /// Per-instruction slots for large `select_val` indexes.
     ///
     /// Small `select_val` tables stay linear because the branch and indexed
@@ -2872,8 +2873,7 @@ pub struct DreamModule {
     /// on the pre-fix DREAM). This map is the export-gated sibling: it holds
     /// only the `metadata.exports` subset. See
     /// [`DreamModule::resolve_exported_function`].
-    exported_function_index:
-        std::sync::OnceLock<std::collections::HashMap<(AtomIndex, u32), usize>>,
+    exported_function_index: std::sync::OnceLock<FxHashMap<(AtomIndex, u32), usize>>,
     /// Per-instruction "the leaf JIT declared this callee-entry / call_ext callsite
     /// `InterpreterOnly`" flags, indexed by offset into `instructions`. Lazily
     /// allocated on the first skip mark (empty/untouched in non-`unsafe-jit` builds).
@@ -3115,8 +3115,8 @@ impl DreamModule {
     /// given name/arity, same as `Iterator::find`.
     pub fn resolve_function(&self, name: &AtomIndex, arity: u32) -> Option<usize> {
         let index = self.function_index.get_or_init(|| {
-            let mut map: std::collections::HashMap<(AtomIndex, u32), usize> =
-                std::collections::HashMap::with_capacity(self.functions.len());
+            let mut map: FxHashMap<(AtomIndex, u32), usize> = FxHashMap::default();
+            map.reserve(self.functions.len());
             for func in &self.functions {
                 if let Some(&entry_ip) = self.label_offsets.get(&func.entry) {
                     // `entry_or_insert`-style: keep the FIRST function with a
@@ -3161,10 +3161,10 @@ impl DreamModule {
             return self.resolve_function(name, arity);
         }
         let index = self.exported_function_index.get_or_init(|| {
-            let exported: std::collections::HashSet<(AtomIndex, u32)> =
+            let exported: FxHashSet<(AtomIndex, u32)> =
                 self.metadata.exports.iter().cloned().collect();
-            let mut map: std::collections::HashMap<(AtomIndex, u32), usize> =
-                std::collections::HashMap::with_capacity(self.metadata.exports.len());
+            let mut map: FxHashMap<(AtomIndex, u32), usize> = FxHashMap::default();
+            map.reserve(self.metadata.exports.len());
             for func in &self.functions {
                 let key = (func.name.clone(), func.arity);
                 if exported.contains(&key)
@@ -3201,8 +3201,7 @@ impl DreamModule {
     /// matching OTP).
     pub fn resolve_lambda(&self, index: u32, arity: u32) -> Option<(AtomIndex, u32)> {
         let table = self.lambda_index.get_or_init(|| {
-            let mut map: std::collections::HashMap<(u32, u32), (AtomIndex, u32)> =
-                std::collections::HashMap::new();
+            let mut map: FxHashMap<(u32, u32), (AtomIndex, u32)> = FxHashMap::default();
             for instr in &self.instructions {
                 if let Instruction::MakeFun3(args) = instr {
                     // First-wins: a module never emits two `MakeFun3` for the
@@ -3766,6 +3765,43 @@ mod tests {
         assert_eq!(built.get(&Label(1)), Some(&0));
         assert_eq!(built.get(&Label(4)), Some(&99));
         assert_eq!(built.get(&Label(2)), None);
+    }
+
+    #[test]
+    fn exported_resolution_is_canonical_not_packed() {
+        let module_atom: Atom = "m".parse().expect("valid atom");
+        let function_atom: Atom = "f".parse().expect("valid atom");
+        let module = AtomIndex::pack(module_atom, 1, 0);
+        let function_in_code = AtomIndex::pack(function_atom.clone(), 2, 0);
+        let function_in_exports = AtomIndex::pack(function_atom.clone(), 99, 7);
+        let function_at_lookup = AtomIndex::pack(function_atom, 123, 9);
+
+        assert_eq!(function_in_code, function_in_exports);
+        assert_eq!(function_in_code, function_at_lookup);
+        assert_ne!(
+            function_in_code.as_packed(),
+            function_in_exports.as_packed()
+        );
+        assert_ne!(function_in_code.as_packed(), function_at_lookup.as_packed());
+
+        let mut label_offsets = LabelOffsets::new();
+        label_offsets.insert(Label(1), 3);
+        let mut module = DreamModule::with_defaults(
+            module,
+            vec![FunctionIr {
+                name: function_in_code,
+                arity: 2,
+                entry: Label(1),
+            }],
+            vec![],
+            label_offsets,
+        );
+        module.metadata.exports = vec![(function_in_exports, 2)];
+
+        assert_eq!(
+            module.resolve_exported_function(&function_at_lookup, 2),
+            Some(3)
+        );
     }
 }
 

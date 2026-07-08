@@ -1304,6 +1304,7 @@ dependencies = [
  "num-traits",
  "pcre2",
  "regex",
+ "rustc-hash",
  "rustix",
  "serde",
  "tempfile",
@@ -1839,6 +1840,7 @@ dependencies = [
  "erly-etf",
  "erly-symbols",
  "num-bigint",
+ "rustc-hash",
  "thiserror",
 ]
 

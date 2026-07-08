@@ -260,8 +260,8 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status run after process-BIF
-call-site hints and HO dispatch gates on the main release binary
+divergence). **Numbers below are the 2026-07-08 status rerun after internal
+FxHash indexes and borrowed process-BIF args on the main release binary
 (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via `perf-throughput.sh` on this
 32-core box).** `ring` and `gen_server` ratios are noisy because their C-BEAM
 compute is sub-2ms; the DREAM D-cmp ms is the more stable signal. This is the
@@ -269,15 +269,25 @@ plain release build, not the PGO build (`experiments/pgo-release-build.md`).
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 6.51 | 1.64 | **3.97x** | FAIL | scheduler + mailbox |
-| sieve | 2.77 | 0.50 | **5.58x** | FAIL | list recursion |
-| factorial | 226.97 | 591.57 | **0.38x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 72.06 | 49.66 | **1.45x** | PASS | fused recursion + scheduler seam |
-| gen_server | 8.38 | 1.72 | **4.88x** | FAIL | dispatch + term clone/drop |
-| mutual | 17.06 | 11.20 | **1.52x** | FAIL | fused mutual recursion |
-| tailchain | 3.15 | 5.37 | **0.59x** | PASS | tail-call chain inside bar |
-| callext | 30.84 | 28.40 | **1.09x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 30.87 | 32.28 | **0.96x** | PASS | static nil append path |
+| ring | 2.98 | 1.35 | **2.20x** | FAIL | scheduler + mailbox |
+| sieve | 4.65 | 0.51 | **9.05x** | FAIL | list recursion |
+| factorial | 225.03 | 578.51 | **0.39x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 74.47 | 51.36 | **1.45x** | PASS | fused recursion + scheduler seam |
+| gen_server | 10.85 | 1.70 | **6.40x** | FAIL | dispatch + term clone/drop |
+| mutual | 15.88 | 11.05 | **1.44x** | PASS | fused mutual recursion |
+| tailchain | 2.58 | 5.29 | **0.49x** | PASS | tail-call chain inside bar |
+| callext | 33.76 | 28.29 | **1.19x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 30.99 | 32.24 | **0.96x** | PASS | static nil append path |
+
+**Focused re-measure 2026-07-08 after internal FxHash indexes and borrowed
+process-BIF args:** paired A/B against the immediately previous process-BIF
+call-site-hint binary moved `ping_pong_bench:run/1 100000` 843.849 ms ->
+801.987 ms (-5.0%) and status-size `ping_pong_bench:run/1 1000` 36.370 ms ->
+32.302 ms (-11.2%). Hardware counters for the 100000 row moved instructions
+11.813B -> 11.205B (-5.1%) and cycles 4.057B -> 3.999B (-1.4%). The full
+status `gen_server(1000)` row is startup-subtraction sensitive on this busy
+box; use the paired A/B and counters as the change signal. Details:
+`docs/perf/runs/fxhash-process-bif-borrowed-args-2026-07-08.md`.
 
 **Status re-measure 2026-07-08 after process-BIF call-site hints and HO
 dispatch gates (`REPS=11 WARMUP=1`, correctness all-PASS):** `gen_server`

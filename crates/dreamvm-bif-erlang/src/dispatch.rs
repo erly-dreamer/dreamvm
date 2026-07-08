@@ -14,12 +14,12 @@
 //! BIF no longer needs a hand-written registry entry -- the `#[bif]` macro
 //! is now the single authoring surface for the whole MFA wiring.
 
-use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use dreamvm_error::{BifRegistration, Exception};
 use dreamvm_term::{BifRef, BifResolver, Term};
 use erly_symbols::Atom;
+use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 /// Result value for the narrow direct `erlang:++/2` dispatch helper.
 pub enum AppendOpDirectResult {
@@ -324,7 +324,8 @@ impl BifTable {
     /// passing the `is_pdict_bif` check as false.
     pub fn new() -> Self {
         let raw: Vec<&'static BifRegistration> = inventory::iter::<BifRegistration>().collect();
-        let mut by_mfa = HashMap::with_capacity(raw.len());
+        let mut by_mfa = HashMap::default();
+        by_mfa.reserve(raw.len());
         let mut entries = Vec::with_capacity(raw.len());
         for (idx, reg) in raw.iter().enumerate() {
             let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
@@ -363,7 +364,8 @@ impl BifTable {
             ("erlang", "get_keys", 0),
             ("erlang", "get_keys", 1),
         ];
-        let mut pdict_bifs = HashSet::with_capacity(pdict_mfas.len());
+        let mut pdict_bifs = HashSet::default();
+        pdict_bifs.reserve(pdict_mfas.len());
         for &(module, function, arity) in pdict_mfas {
             let key = (module.to_string(), function.to_string(), arity);
             match by_mfa.get(&key) {
@@ -396,7 +398,7 @@ impl BifTable {
             by_mfa,
             entries,
             ext: Vec::new(),
-            process_resolver: HashMap::new(),
+            process_resolver: HashMap::default(),
             pdict_bifs,
             int_fast_ops,
         }
