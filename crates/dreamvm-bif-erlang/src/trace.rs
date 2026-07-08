@@ -792,6 +792,11 @@ pub fn drain_pending_module_traces() -> Vec<ModuleTraceIntent> {
     PENDING_MODULE_TRACE.with(|q| std::mem::take(&mut *q.borrow_mut()))
 }
 
+/// `true` when this scheduler thread has module-trace intents queued.
+pub fn has_pending_module_traces() -> bool {
+    PENDING_MODULE_TRACE.with(|q| !q.borrow().is_empty())
+}
+
 /// Drain the trace terms queued for IP-tracer ports this slot.
 ///
 /// Called by the scheduler at the slot boundary; each `(port_id, term)` is fed
@@ -800,6 +805,11 @@ pub fn drain_pending_module_traces() -> Vec<ModuleTraceIntent> {
 /// Returns the queued pairs in emit order (FIFO), draining the thread-local.
 pub fn drain_pending_ip_traces() -> Vec<(u64, Term)> {
     PENDING_IP_TRACE.with(|q| std::mem::take(&mut *q.borrow_mut()))
+}
+
+/// `true` when this scheduler thread has IP-tracer terms queued.
+pub fn has_pending_ip_traces() -> bool {
+    PENDING_IP_TRACE.with(|q| !q.borrow().is_empty())
 }
 
 // ---------------------------------------------------------------------------

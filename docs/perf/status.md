@@ -459,6 +459,26 @@ instructions 5.3745B -> 5.3537B. The focused profiles still put generated JIT
 bodies first and scheduler `run_one` second. Details:
 `docs/perf/runs/jit-native-recursion-seam-state-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after scheduler ambient slot state:** the shared
+slot-boundary row moved. The scheduler now publishes the current pid and
+executing bit together in slot-local state and skips the empty cross-scheduler
+inbox lock. Hardware counters moved on all three hot rows: `fib:fib/1 37`
+cycles 1.7857B -> 1.7541B, `rec_mutual:mf/1 36` cycles 1.0977B -> 1.0773B,
+and `jit_tailchain:run/1 100000000` cycles 1.3580B -> 1.3381B. Details:
+`docs/perf/runs/scheduler-slot-ambient-state-2026-07-08.md`.
+
+**Focused re-measure 2026-07-08 after scheduler slot no-work gates:** the
+remaining always-empty timer/trace/IP-tracer paths moved the counters again.
+Interleaved release A/B moved `fib:fib/1 37` median 355 ms -> 351 ms and
+`jit_tailchain:run/1 100000000` 275 ms -> 273 ms; `rec_mutual:mf/1 36` stayed
+inside wall-time noise. Hardware counters moved consistently: fib cycles
+1.7483B -> 1.7075B, mutual cycles 1.0816B -> 1.0559B, and tailchain cycles
+1.3270B -> 1.2931B, with retired instructions down on all three rows. The
+current tailchain profile no longer shows empty trace drains or IP-tracer
+flushes in the visible top rows, and the remaining clock samples are scheduler
+accounting rather than timer polling. Details:
+`docs/perf/runs/scheduler-slot-no-work-gates-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

@@ -43,8 +43,9 @@ Three public types -- `TimerWheel`, the `TimerEntry` it stores, and the
   `cancel(ref, now) -> Option<u64>`, `read(ref, now) -> Option<u64>`,
   `expire(now) -> Vec<(dest, msg, ref, DeliveryKind)>` (the `kind` drives the
   delivered message shape at fire time), `next_deadline() -> Option<u64>`,
-  plus `len` / `is_empty` and the node-stamping accessors `with_node(node)` /
-  `set_node(node)` / `node_atom()` covered under "Known minor divergence" below.
+  plus `len` / `is_empty` / `has_scheduled_slots` and the node-stamping
+  accessors `with_node(node)` / `set_node(node)` / `node_atom()` covered under
+  "Known minor divergence" below.
 - Timer-ref allocation: draws from the single node-wide ref counter in
   `dreamvm-term` (`next_ref_counter` / `ref_counter_words`), shared with
   `make_ref/0` and process/monitor refs in `dreamvm-bif-erlang`. The 64-bit

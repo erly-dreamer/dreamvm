@@ -50,13 +50,13 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the post-slot-ambient-state perf pass. The latest
-landed scheduler batch removed the current-pid lock traffic from the slot hot
-path and added an empty cross-scheduler inbox gate. Hardware counters moved
-down across `fib`, `rec_mutual`, and `tailchain`; wall time was neutral to
-positive on the busy host. The next pickup should reprofile the current release
-binary and choose between remaining scheduler slot costs (clock calls,
-registry cleanup, pending-introspection scans, empty host/query polls) and
+Current lane: continue the post-slot-no-work perf pass. The latest landed
+scheduler batches removed current-pid lock traffic, skipped empty scheduler
+inbox locks, and gated timer/trace/IP-tracer no-work paths. Hardware counters
+moved down across `fib`, `rec_mutual`, and `tailchain`; wall time remains
+busier and noisier than the counters but is neutral to positive overall. The
+next pickup should reprofile the current release binary and choose between a
+table-level pending-work index for introspection/traps/spawn intents and
 generated-body work guided by native hot offsets. Do not re-pull raw tail
 `fcalls` threading without a new proof: the tried variants improved some
 branch-shaped signals but failed actual runtime and counter A/B.
@@ -103,7 +103,8 @@ Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
 binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
 ETS table object counts for `info(size)`, the scheduler ambient slot-state
-batch, the JIT recursion-mode segment lattice, JIT exact small-integer branch
+batch, the scheduler slot no-work gates, the JIT recursion-mode segment lattice,
+JIT exact small-integer branch
 and select lowering, the `cranelift_jit::backend` release-log suppression, the
 static `erlang:++/2` call_ext early BIF path, the direct static append dispatch path, the combined
 call-profile gate, the direct append single-walk cost path, the direct

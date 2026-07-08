@@ -383,6 +383,16 @@ impl TimerWheel {
         self.entries.is_empty()
     }
 
+    /// Returns `true` if the heap has any slots left to poll.
+    ///
+    /// This includes live timers and cancelled-timer tombstones that have not
+    /// surfaced at the heap root yet. Scheduler polling uses this predicate so
+    /// an entirely empty wheel can skip the clock read while a wheel with lazy
+    /// tombstones still gets its normal expiry sweep.
+    pub fn has_scheduled_slots(&self) -> bool {
+        !self.heap.is_empty()
+    }
+
     /// Register a one-shot timer firing `delay_ms` after `now`.
     ///
     /// Returns the freshly-minted [`ErlRef`] that identifies the timer for

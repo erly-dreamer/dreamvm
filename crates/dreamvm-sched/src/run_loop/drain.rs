@@ -3909,16 +3909,18 @@ impl Scheduler {
         // OTP: the emulator hands a port-kind tracer's term straight to the
         // driver's `outputv`; DREAM defers the driver write to the slot boundary
         // because the driver state is scheduler-owned.
-        let pending_ip_traces = dreamvm_bif_erlang::trace::drain_pending_ip_traces();
-        if !pending_ip_traces.is_empty() {
+        if dreamvm_bif_erlang::trace::has_pending_ip_traces() {
+            let pending_ip_traces = dreamvm_bif_erlang::trace::drain_pending_ip_traces();
             for (port_id, term) in pending_ip_traces {
                 self.io.port_table.route_trace_to_ip_tracer(port_id, &term);
             }
         }
-        // Always flush: a frame queued on a prior slot may have been held while
-        // its `dbg:trace_client` had not yet connected (the lazy accept happens
-        // inside `flush_ip_tracers` -> `IpTracerPort::flush`).
-        self.io.port_table.flush_ip_tracers();
+        // Flush while an IP tracer exists: a frame queued on a prior slot may
+        // have been held while its `dbg:trace_client` had not yet connected
+        // (the lazy accept happens inside `flush_ip_tracers`).
+        if self.io.port_table.has_ip_tracers() {
+            self.io.port_table.flush_ip_tracers();
+        }
 
         // --- Custom `erl_tracer` module tracers ---
         //
@@ -3930,8 +3932,10 @@ impl Scheduler {
         // transient applier (`docs/design/native-callback-into-beam.md`). Spawn
         // the `enabled/3` stage here; its outcome (via the `ModuleTraceEnabled`
         // route) spawns the follow-on `trace/5` stage or honors `remove`.
-        for intent in dreamvm_bif_erlang::trace::drain_pending_module_traces() {
-            self.spawn_module_trace_enabled(intent);
+        if dreamvm_bif_erlang::trace::has_pending_module_traces() {
+            for intent in dreamvm_bif_erlang::trace::drain_pending_module_traces() {
+                self.spawn_module_trace_enabled(intent);
+            }
         }
     }
 

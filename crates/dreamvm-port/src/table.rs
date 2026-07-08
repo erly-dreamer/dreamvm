@@ -429,6 +429,11 @@ impl PortTable {
         self.ip_tracers.contains_key(&port_id)
     }
 
+    /// `true` if any IP-tracer port is registered in this table.
+    pub fn has_ip_tracers(&self) -> bool {
+        !self.ip_tracers.is_empty()
+    }
+
     /// The TCP port an IP-tracer is listening on (or connected through), if the
     /// numeric ID names a registered IP tracer.
     ///

@@ -497,8 +497,15 @@ impl Scheduler {
         // even on an otherwise-idle node. When no timer is pending but alive
         // tasks remain blocked on port I/O, `park_for_io` (notify-select, 10 ms
         // cap) wakes the scheduler as soon as the port reader delivers data.
-        let now = dreamvm_timer::now_ms();
-        self.table.expire_timers(now);
+        //
+        // Empty compute slots skip the clock read entirely. The gate is the
+        // timer heap, not the live-entry map: cancelled timers leave tombstones
+        // in the heap, and those still need the normal expiry sweep when they
+        // reach their deadline.
+        if self.table.timers().has_scheduled_slots() {
+            let now = dreamvm_timer::now_ms();
+            self.table.expire_timers(now);
+        }
 
         // Drain any signal wakeups that were enqueued by exit_process (e.g.
         // DOWN messages delivered when a monitored process exited last slot)
