@@ -39,7 +39,7 @@ use helpers::{
 /// parks. 100k slots keeps that worst case sub-second-ish in debug builds
 /// while leaving generous room for a deep io fan-out.
 const HALT_DRAIN_SLOT_BUDGET: u32 = 100_000;
-const SAME_PROCESS_CONTINUATION_BURST: u32 = 32;
+const SAME_PROCESS_CONTINUATION_BURST: u32 = 512;
 
 struct RunningGcSnapshot {
     mailbox_roots_len: usize,
@@ -520,11 +520,7 @@ impl Scheduler {
         if dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries)
             || dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries)
             || dreamvm_bif_erlang::trace::system_profile_is_active_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::trace::system_monitor_long_schedule_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::trace::system_monitor_long_msgq_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::trace::system_monitor_busy_port_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::trace::system_monitor_busy_dist_port_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::trace::system_monitor_gc_on(&self.env.vm_registries)
+            || dreamvm_bif_erlang::trace::system_monitor_any_on(&self.env.vm_registries)
         {
             return false;
         }
@@ -2236,6 +2232,12 @@ impl Scheduler {
                         heap_before_gc,
                     );
                 }
+                let gc_timing_on = will_gc
+                    && (msacc_on
+                        || dreamvm_bif_erlang::trace::system_monitor_gc_on(
+                            &self.env.vm_registries,
+                        ));
+                let gc_start = gc_timing_on.then(std::time::Instant::now);
 
                 // Updated inside the `proc` borrow via a Cell so the `emit_gc_event`
                 // path can read it after the borrow releases.
@@ -2310,10 +2312,9 @@ impl Scheduler {
                     // collects, ensuring the wrapped Rust value is dropped deterministically
                     // rather than waiting for the Arc refcount to reach zero.
                     //
-                    // system_monitor({long_gc, N}) timing: measure wall-clock elapsed
-                    // around the GC sweep.  OTP: `erl_gc.c::start_time` stamped before
-                    // the sweep, consumed by `monitor_long_gc` after.
-                    let gc_start = std::time::Instant::now();
+                    // system_monitor({long_gc, N}) and msacc timing are armed above
+                    // only when this slot is predicted to collect and a consumer is
+                    // enabled. Disabled compute slots should not pay a clock read.
                     // Fire minor GC on ALLOCATION PRESSURE, not every slot (K3).
                     //
                     // C BEAM collects on heap exhaustion: `test_heap`/`allocate`
@@ -2490,7 +2491,9 @@ impl Scheduler {
                     // it held on the table's `pending_dist_*` Vecs ends HERE, before
                     // the post-GC sections re-borrow `self.pool` / `self.table`.
                     drop(pending_dist_roots);
-                    gc_elapsed = gc_start.elapsed();
+                    if let Some(start) = gc_start {
+                        gc_elapsed = start.elapsed();
+                    }
                     gc_did_run = should_gc;
 
                     // K3 Gap A: charge the collection's reduction cost to the

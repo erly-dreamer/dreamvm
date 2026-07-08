@@ -50,23 +50,25 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the post-budget-aggregation perf pass. The latest JIT
-work carries lower-bound facts through typed hot state and removes proved-safe
-subtract overflow branches. The latest status run moved `fib` to 1.55x,
-`mutual` to 1.72x, and `tailchain` inside the bar at 0.82x. The remaining misses
-are now split by shape: generated recursion bodies plus the scheduler seam for
-`fib`/`mutual`, scheduler/mailbox work for `ring` and `gen_server`, and native
-list recursion for `sieve`.
+Current lane: continue the post-budget-aggregation perf pass. The latest
+scheduler pass removes default-disabled continuation timing work and raises the
+same-process continuation burst cap after the gate checks had already been
+made explicit. The latest status run has `fib` just outside the bar at 1.51x,
+`tailchain` inside the bar at 0.77x, and `mutual` noisy at 2.01x despite
+positive focused counters. The remaining misses are now split by shape:
+generated recursion bodies plus the scheduler seam for `fib`/`mutual`,
+scheduler/mailbox work for `ring` and `gen_server`, and native list recursion
+for `sieve`.
 
-Next pickup: reprofile the current release binary and choose from evidence. If
-generated bodies remain the top row and have a specific hot-offset proof,
-continue the JIT body work. If scheduler
-`run_one_with_same_process_continuation` remains the shared second row above
-roughly 10-15%, take the next scheduler seam collapse. If native recursion
-resume or named result/yield-state drop glue stays visible, treat it as a
-measured scheduler/JIT boundary target. Do not re-pull raw tail `fcalls`
-threading, branch-table continuation dispatch, or cached-miss `CallExt` probes
-unless a fresh profile explains the earlier negative or neutral A/B.
+Next pickup: reprofile the current release binary and choose from evidence.
+Fresh `fib` profiles after the scheduler timing pass still put the generated
+fused body first and `run_one_with_same_process_continuation` second. Continue
+inside generated fused-body control flow if a specific hot-offset proof is
+visible. Otherwise, take the next scheduler process-main collapse if the helper
+stays above roughly 15%. Do not re-pull raw tail `fcalls` threading,
+branch-table continuation dispatch, cached-miss `CallExt` probes, or immediate
+GC-root filtering unless a fresh profile explains the earlier negative or
+neutral A/B.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -81,7 +83,8 @@ call-profile gate, the direct append single-walk cost path, the direct
 `CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
 dispatch, the hot continue return-channel split, the append local-state split,
 the JIT static append `CallExt` lowering, the JIT fixnum store drop skip, and
-the JIT inline fixnum store, and the ring pending-scan scheduler drain fix.
+the JIT inline fixnum store, the ring pending-scan scheduler drain fix, and the
+scheduler continuation timing gate pass.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -119,14 +122,16 @@ or ADR-decided.)
 
 ## Last completed
 
-**JIT lower-bound subtract overflow cleanup (2026-07-08).** The unboxed lattice
-now carries lower-bound facts through typed hot `X` and `Y` state, including the
-saved payload in fused-recursion continuation blocks. Generated `Sub` elides the
-overflow-deopt branch only when the live fact proves `raw - literal` cannot
-underflow. Focused A/B moved `fib:fib/1 37` 232 ms -> 217 ms,
-`rec_mutual:mf/1 36` 159 ms -> 155 ms, and
-`jit_tailchain:run/1 100000000` 152 ms -> 132 ms. The integrated status run
-moved `fib` to 1.55x, `mutual` to 1.72x, and `tailchain` to 0.82x.
+**Scheduler continuation timing gates (2026-07-08).** The continuation helper
+now uses one system-monitor feature-mask check, stamps GC timing only when a
+predicted collection has a timing consumer, and allows a 512-slot same-process
+continuation burst while preserving the existing boundary checks. Focused
+counters moved across all three compute rows: `fib:fib/1 37` instructions
+4.8285B -> 4.7705B, `rec_mutual:mf/1 36` 3.2987B -> 3.2621B, and
+`jit_tailchain:run/1 100000000` 2.6826B -> 2.6509B. The integrated status run
+is correctness-clean, with `fib` at 1.51x, `tailchain` at 0.77x, and `mutual`
+noisy at 2.01x. An adjacent immediate-root filtering idea was rejected after it
+raised `fib` instructions to 6.0396B.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

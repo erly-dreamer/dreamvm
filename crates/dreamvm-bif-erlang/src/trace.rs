@@ -2811,6 +2811,11 @@ fn system_monitor_features_on(vm: &crate::vm_registries::VmRegistries) -> usize 
     vm.system_monitor_features.load(Ordering::Relaxed)
 }
 
+/// Whether this VM has any system monitor hook armed.
+pub fn system_monitor_any_on(vm: &crate::vm_registries::VmRegistries) -> bool {
+    system_monitor_features_on(vm) != 0
+}
+
 /// Whether this VM has a `long_schedule` system monitor hook armed.
 pub fn system_monitor_long_schedule_on(vm: &crate::vm_registries::VmRegistries) -> bool {
     system_monitor_features_on(vm) & SYSMON_LONG_SCHEDULE != 0

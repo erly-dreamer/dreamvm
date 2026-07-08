@@ -773,3 +773,28 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     `run_one_with_same_process_continuation` remains the shared second row.
   - Run note:
     `docs/perf/runs/jit-lower-bound-sub-overflow-2026-07-08.md`.
+
+- [x] Scheduler continuation timing gates and burst-cap tuning.
+  - Previous state: after lower-bound subtract cleanup, fresh profiles still
+    put generated bodies first and scheduler
+    `run_one_with_same_process_continuation` second. The continuation helper
+    also had visible clock-read cost on default compute rows.
+  - Landed follow-up: the same-process continuation burst cap is now 512, the
+    continuation predicate checks all system-monitor features with one relaxed
+    feature-mask load, and GC timing is stamped only when the slot is predicted
+    to collect and either msacc or the GC system monitor is enabled.
+  - Result: focused counters moved in the intended direction. `fib:fib/1 37`
+    instructions fell 4.8285B -> 4.7705B, `rec_mutual:mf/1 36` fell 3.2987B
+    -> 3.2621B, and `jit_tailchain:run/1 100000000` fell 2.6826B -> 2.6509B.
+    The integrated status run stayed correctness-clean: `fib` is 1.51x,
+    `tailchain` is 0.77x, and `mutual` is a noisy 2.01x despite positive
+    focused counters.
+  - Profile check: `clock_gettime` is gone from the visible `fib` top rows.
+    The remaining split is generated fused body first, scheduler helper second,
+    then JIT entry/resume and `Dispatcher::run_slot`.
+  - Rejected adjacent shape: filtering immediate terms out of scheduler GC
+    root snapshots regressed `fib:fib/1 37` hard, raising instructions from
+    4.8285B to 6.0396B. Do not re-pick immediate-root filtering without a
+    different generated shape and a counter proof.
+  - Run note:
+    `docs/perf/runs/scheduler-continuation-timing-gates-2026-07-08.md`.

@@ -260,26 +260,37 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status run after JIT
-lower-bound subtract overflow cleanup on the main release binary
-(`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1`
-via
-`perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
-noisy because their C-BEAM compute is sub-2ms; the DREAM D-cmp ms is the more
-stable signal. This is the plain release build, not the PGO build
-(`experiments/pgo-release-build.md`).
+divergence). **Numbers below are the 2026-07-08 status run after scheduler
+continuation timing gates and burst-cap tuning on the main release binary
+(`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via `perf-throughput.sh` on this
+32-core box).** `ring` and `gen_server` ratios are noisy because their C-BEAM
+compute is sub-2ms; the DREAM D-cmp ms is the more stable signal. This is the
+plain release build, not the PGO build (`experiments/pgo-release-build.md`).
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 5.73 | 1.50 | **3.83x** | FAIL | scheduler + mailbox |
-| sieve | 7.36 | 0.54 | **13.66x** | FAIL | list recursion |
-| factorial | 229.35 | 635.33 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 77.18 | 49.73 | **1.55x** | FAIL | fused recursion + scheduler seam |
-| gen_server | 10.37 | 1.86 | **5.57x** | FAIL | mailbox + spawn |
-| mutual | 19.33 | 11.23 | **1.72x** | FAIL | fused mutual recursion |
-| tailchain | 4.38 | 5.37 | **0.82x** | PASS | tail-call chain now inside bar |
-| callext | 33.65 | 28.24 | **1.19x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 34.04 | 32.57 | **1.05x** | PASS | static nil append path |
+| ring | 3.91 | 1.46 | **2.68x** | FAIL | scheduler + mailbox |
+| sieve | 3.51 | 0.49 | **7.13x** | FAIL | list recursion |
+| factorial | 235.73 | 625.75 | **0.38x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 75.68 | 50.10 | **1.51x** | FAIL | fused recursion + scheduler seam |
+| gen_server | 12.58 | 1.77 | **7.10x** | FAIL | mailbox + spawn |
+| mutual | 22.23 | 11.06 | **2.01x** | FAIL | fused mutual recursion |
+| tailchain | 4.12 | 5.32 | **0.77x** | PASS | tail-call chain now inside bar |
+| callext | 35.65 | 28.68 | **1.24x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 36.19 | 32.72 | **1.11x** | PASS | static nil append path |
+
+**Status re-measure 2026-07-08 after scheduler continuation timing gates and
+burst-cap tuning (`REPS=11 WARMUP=1`, correctness all-PASS):** `fib` is just
+above the bar at 1.51x and `tailchain` remains inside the bar at 0.77x.
+`mutual` is noisy in the full-suite ratio at 2.01x, but focused counters moved
+in the intended direction. Against the immediate pre-change binary,
+`fib:fib/1 37` instructions fell 4.8285B -> 4.7705B,
+`rec_mutual:mf/1 36` fell 3.2987B -> 3.2621B, and
+`jit_tailchain:run/1 100000000` fell 2.6826B -> 2.6509B. The post-change
+profile no longer shows `clock_gettime` in the `fib` top rows. The adjacent
+immediate-root filtering idea was rejected after it raised `fib` instructions
+to 6.0396B. Details:
+`docs/perf/runs/scheduler-continuation-timing-gates-2026-07-08.md`.
 
 **Status re-measure 2026-07-08 after JIT lower-bound subtract overflow cleanup
 (`REPS=11 WARMUP=1`, correctness all-PASS):** `fib` moved from 2.04x in the
