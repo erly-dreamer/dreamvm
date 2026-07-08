@@ -50,29 +50,40 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the post-budget-aggregation perf pass. The latest full
-status rerun has `fib`, `mutual`, `tailchain`, `callext`, and `callext_bif`
-inside the bar, with `ring`, `sieve`, and `gen_server` still failing.
-`gen_server(1000)` is startup-subtraction sensitive on this busy box, but the
-latest paired focused pass moved `ping_pong_bench:run/1 100000` 843.849 ms ->
-801.987 ms and hardware counters moved instructions 11.813B -> 11.205B after
-internal FxHash indexes and borrowed process-BIF args. The remaining misses are
-still split by shape: scheduler/mailbox work for `ring` and `gen_server`, native
-list recursion for `sieve`, and generated recursion body work if `mutual` falls
-back outside the bar on reruns.
+Current lane: continue the post-current-process perf pass. The latest full
+status rerun after resident local monitor/demonitor disjoint access has
+`fib`, `tailchain`, `callext`, and `callext_bif` inside the bar, with `ring`,
+`sieve`, `gen_server`, and `mutual` still failing. The status-sized
+`gen_server(1000)` row is startup-subtraction sensitive on this busy box, so
+use longer focused A/B plus hardware counters for process-row changes.
 
-Next pickup: reprofile the current release binary and choose from evidence.
-The latest reverted batch narrows the useful choices: standalone JIT list/rem
-admission did not move `sieve` counters, and standalone receive markers hurt
-`gen_server` counters because the reserve opcode still reprobes `ProcessTable`
-just to discover the common empty-mailbox result. Continue the larger
-scheduler/current-process join if profiles still show the slot or mailbox seam.
-Continue inside generated fused-body control flow only if a specific hot-offset
-proof is visible. Revisit `sieve` with a whole native list-loop plan, not more
-single-op admission. Do not re-pull raw tail `fcalls` threading, branch-table
-continuation dispatch, cached-miss `CallExt` probes, receive markers, list/rem
-admission, or immediate GC-root filtering unless a fresh profile explains the
-earlier negative or neutral A/B.
+Post-change profiles split the remaining misses by shape:
+
+- `ring`: scheduler continuation first, then receive/send mailbox work
+  (`op_loop_rec`, `op_send`, `op_wait`, `op_remove_message`) plus required
+  boxed tuple send-copy cost.
+- `gen_server`: dispatch plus term clone/drop and tuple/data ops; monitor and
+  demonitor are no longer a single obvious map-churn target.
+- `sieve`: interpreter dispatch, `tagged::view`, `store_register`, GC BIF, and
+  `put_list`/`get_list`; still wants a whole native list-loop proof, not more
+  isolated `rem` or list-op admission.
+- `mutual`: generated fused body first and scheduler continuation second. Do
+  not pick another generated-body ABI experiment without a hot-offset proof.
+
+Next pickup: design the receive-candidate ownership path for `ring` and
+`gen_server`. The concrete seam is `LoopRec` cloning the candidate message into
+X while the original remains in the mailbox until `RemoveMessage`; OTP's receive
+opcodes operate on the current message pointer. The design must preserve
+selective-receive miss/restore semantics, save-pointer stability across signal
+drains, trace/seq-trace ordering, and the debug alias-trace instruments. If that
+design is not ready, switch to the `sieve` whole-list-loop proof. Avoid another
+local lookup tweak: the local-send-key follow-up was correctness-clean but
+counter-negative.
+
+Do not re-pull raw tail `fcalls` threading, branch-table continuation dispatch,
+cached-miss `CallExt` probes, receive markers, standalone list/rem admission,
+immediate GC-root filtering, or the rejected local-send-key fast lane unless a
+fresh profile explains the earlier negative or neutral A/B.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -91,8 +102,9 @@ the JIT inline fixnum store, the ring pending-scan scheduler drain fix, the
 scheduler continuation timing gate pass, the scheduler continuation cache gate
 pass, the scheduler post-dispatch slot join pass, process-BIF call-site hints
 with HO dispatch gates, the internal FxHash plus borrowed process-BIF args
-pass, the static export call-site cache pass, standalone JIT list/rem
-admission, and standalone receive markers.
+pass, the static export call-site cache pass, current-process receive/send
+plumbing, resident local monitor/demonitor disjoint access, standalone JIT
+list/rem admission, and standalone receive markers.
 
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
@@ -130,15 +142,14 @@ or ADR-decided.)
 
 ## Last completed
 
-**Static export call-site cache (2026-07-08).** User-module `CallExt` and
-tail `CallExtOnly` now cache resolved export entries at the caller
-instruction, keyed by code epoch and module-table identity, with weak targets
-so purged modules are not pinned. Focused paired A/B moved
-`ping_pong_bench:run/1 100000` 797 ms -> 791 ms. Hardware counters showed the
-stronger signal on the busy box: instructions 11.206863B -> 11.038259B,
-cycles 3.915798B -> 3.888103B, and branch misses 2.762M -> 2.271M. Controls
-were neutral, so the next active misses remain `ring`, `sieve`, and
-`gen_server`.
+**Resident local monitor/demonitor disjoint access (2026-07-08).**
+`ProcessTable::{monitor,demonitor}` now use packed local-pid keys and disjoint
+mutable lookup for resident local process pairs instead of removing and
+reinserting the observer. The self-monitor demonitor path now clears both
+monitor halves explicitly. Focused `ping_pong_bench:run/1 300000` moved
+2375 ms -> 2305 ms, and 100000-row counters fell 3.952793B -> 3.888825B
+cycles and 11.504170B -> 11.415046B instructions. The adjacent local-send-key
+follow-up was rejected after ring counters regressed.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
