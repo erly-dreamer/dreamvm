@@ -4157,21 +4157,19 @@ fn emit_instrs(
                 if let Some(y_len) = typed_label_y_len {
                     lattice.active = true;
                     LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    lattice.vals.clear();
-                    lattice.y_vals.clear();
+                    clear_lattice_values(&mut lattice);
                     let params = builder.block_params(new_block);
-                    lattice.vals.insert(0, params[0]);
+                    set_lattice_x(&mut lattice, 0, params[0]);
                     if y_len > 0 {
-                        lattice.y_vals.insert(0, params[1]);
+                        set_lattice_y(&mut lattice, 0, params[1]);
                     }
                 } else if let Some(arity) = raw_label_arity {
                     lattice.active = true;
                     LATTICE_ACTIVATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    lattice.vals.clear();
-                    lattice.y_vals.clear();
+                    clear_lattice_values(&mut lattice);
                     let params = builder.block_params(new_block);
                     for (i, &param) in params.iter().take(arity).enumerate() {
-                        lattice.vals.insert(i, param);
+                        set_lattice_x(&mut lattice, i, param);
                     }
                     if raw_tail_budget_state {
                         raw_tail_budget.set(Some(params[arity]));
@@ -4214,8 +4212,7 @@ fn emit_instrs(
                                     BlockArg::from(cont_len),
                                 ],
                             );
-                            lattice.vals.clear();
-                            lattice.y_vals.clear();
+                            clear_lattice_values(&mut lattice);
                         } else {
                             builder.ins().jump(return_block, &[]);
                         }
@@ -4260,7 +4257,8 @@ fn emit_instrs(
                                 *src_x as usize,
                             )
                         });
-                    lattice.y_vals.insert(0, raw);
+                    let lower = lattice.x_lower_bounds.get(&(*src_x as usize)).copied();
+                    set_lattice_y_with_lower(&mut lattice, 0, raw, lower);
                     block_terminated = false;
                     continue;
                 }
@@ -4268,6 +4266,7 @@ fn emit_instrs(
                     && let (Operand::Register(Register::X(src_x)), Register::Y(dst_y)) = (src, *dst)
                 {
                     let raw = lattice.vals.get(&(*src_x as usize)).copied();
+                    let lower = lattice.x_lower_bounds.get(&(*src_x as usize)).copied();
                     emit_inline_move_x_y_immediate(
                         builder,
                         jit_module,
@@ -4280,9 +4279,9 @@ fn emit_instrs(
                         &lattice,
                     );
                     if let Some(raw) = raw {
-                        lattice.y_vals.insert(dst_y as usize, raw);
+                        set_lattice_y_with_lower(&mut lattice, dst_y as usize, raw, lower);
                     } else {
-                        lattice.y_vals.remove(&(dst_y as usize));
+                        remove_lattice_y(&mut lattice, dst_y as usize);
                     }
                     block_terminated = false;
                     continue;
@@ -4298,18 +4297,22 @@ fn emit_instrs(
                         let d = d as usize;
                         let propagated = match src {
                             Operand::Register(Register::X(s)) => {
-                                lattice.vals.get(&(*s as usize)).copied().map(|v| {
-                                    lattice.vals.insert(d, v);
+                                let s = *s as usize;
+                                lattice.vals.get(&s).copied().map(|v| {
+                                    let lower = lattice.x_lower_bounds.get(&s).copied();
+                                    set_lattice_x_with_lower(&mut lattice, d, v, lower);
                                 })
                             }
                             Operand::Register(Register::Y(s)) => {
-                                lattice.y_vals.get(&(*s as usize)).copied().map(|v| {
-                                    lattice.vals.insert(d, v);
+                                let s = *s as usize;
+                                lattice.y_vals.get(&s).copied().map(|v| {
+                                    let lower = lattice.y_lower_bounds.get(&s).copied();
+                                    set_lattice_x_with_lower(&mut lattice, d, v, lower);
                                 })
                             }
                             Operand::Literal(t) => t.as_int().map(|n| {
                                 let v = builder.ins().iconst(I64, n);
-                                lattice.vals.insert(d, v);
+                                set_lattice_x_with_lower(&mut lattice, d, v, Some(n));
                             }),
                         };
                         if propagated.is_some() {
@@ -4339,6 +4342,7 @@ fn emit_instrs(
                         if let Operand::Register(Register::X(s)) = src
                             && let Some(&raw) = lattice.vals.get(&(*s as usize))
                         {
+                            let lower = lattice.x_lower_bounds.get(&(*s as usize)).copied();
                             emit_inline_move_x_y_immediate(
                                 builder,
                                 jit_module,
@@ -4350,14 +4354,15 @@ fn emit_instrs(
                                 d,
                                 &lattice,
                             );
-                            lattice.y_vals.insert(d, raw);
+                            set_lattice_y_with_lower(&mut lattice, d, raw, lower);
                             block_terminated = false;
                             continue;
                         }
                         if let Operand::Register(Register::Y(s)) = src
                             && let Some(&raw) = lattice.y_vals.get(&(*s as usize))
                         {
-                            lattice.y_vals.insert(d, raw);
+                            let lower = lattice.y_lower_bounds.get(&(*s as usize)).copied();
+                            set_lattice_y_with_lower(&mut lattice, d, raw, lower);
                             block_terminated = false;
                             continue;
                         }
@@ -4365,7 +4370,7 @@ fn emit_instrs(
                             && let Some(n) = t.as_int()
                         {
                             let raw = builder.ins().iconst(I64, n);
-                            lattice.y_vals.insert(d, raw);
+                            set_lattice_y_with_lower(&mut lattice, d, raw, Some(n));
                             emit_move(
                                 builder, state, shim_ids, jit_module, frame_ptr, ctx_ptr, zero,
                                 src, *dst,
@@ -4404,7 +4409,7 @@ fn emit_instrs(
                     continue;
                 }
                 if lattice.active {
-                    lattice.y_vals.clear();
+                    clear_lattice_y(&mut lattice);
                 }
                 if inline_immediate_y_frame && *stack_need == 1 {
                     emit_inline_allocate_one(
@@ -4459,7 +4464,7 @@ fn emit_instrs(
                     continue;
                 }
                 if typed_hot_state && *n == 1 {
-                    lattice.y_vals.clear();
+                    clear_lattice_y(&mut lattice);
                     block_terminated = false;
                     continue;
                 }
@@ -4467,7 +4472,7 @@ fn emit_instrs(
                     emit_inline_deallocate_one(
                         builder, shim_ids, jit_module, frame_ptr, ctx_ptr, zero,
                     );
-                    lattice.y_vals.clear();
+                    clear_lattice_y(&mut lattice);
                     block_terminated = false;
                     continue;
                 }
@@ -4482,7 +4487,7 @@ fn emit_instrs(
                     zero,
                     zero
                 );
-                lattice.y_vals.clear();
+                clear_lattice_y(&mut lattice);
             }
 
             Instruction::InitYregs { regs } => {
@@ -5871,8 +5876,10 @@ fn emit_instrs(
                             if let (Some(&av), Some(&bv)) =
                                 (lattice.vals.get(&ai), lattice.vals.get(&bi))
                             {
-                                lattice.vals.insert(ai, bv);
-                                lattice.vals.insert(bi, av);
+                                let a_lower = lattice.x_lower_bounds.get(&ai).copied();
+                                let b_lower = lattice.x_lower_bounds.get(&bi).copied();
+                                set_lattice_x_with_lower(&mut lattice, ai, bv, b_lower);
+                                set_lattice_x_with_lower(&mut lattice, bi, av, a_lower);
                                 block_terminated = false;
                                 continue;
                             }
@@ -6089,6 +6096,7 @@ fn emit_instrs(
                             let arg = typed_arg.expect("typed fused call must have raw arg");
                             let payload =
                                 typed_payload.expect("typed fused call must have raw payload");
+                            let payload_lower = lattice.y_lower_bounds.get(&0).copied();
                             let pushed_cont_len = emit_typed_cont_push(
                                 builder,
                                 frame_ptr,
@@ -6111,12 +6119,11 @@ fn emit_instrs(
                                 ],
                             );
                             builder.switch_to_block(site.block);
-                            lattice.vals.clear();
-                            lattice.y_vals.clear();
+                            clear_lattice_values(&mut lattice);
                             lattice.active = true;
                             let params = builder.block_params(site.block);
-                            lattice.vals.insert(0, params[0]);
-                            lattice.y_vals.insert(0, params[1]);
+                            set_lattice_x(&mut lattice, 0, params[0]);
+                            set_lattice_y_with_lower(&mut lattice, 0, params[1], payload_lower);
                             typed_budget.set(Some(params[2]));
                             typed_cont_len = Some(params[3]);
                             block_terminated = false;
@@ -6297,7 +6304,7 @@ fn emit_instrs(
                                 ));
                             }
                         }
-                        lattice.vals.clear();
+                        clear_lattice_x(&mut lattice);
                     } else if lattice.active {
                         flush_lattice(
                             builder,
@@ -6482,7 +6489,7 @@ fn emit_instrs(
                             backedge_args.push(val);
                         }
                     }
-                    lattice.vals.clear();
+                    clear_lattice_x(&mut lattice);
                 }
                 let fc = builder
                     .ins()
@@ -8212,10 +8219,14 @@ struct UnboxedLattice {
     /// X-register index -> raw i64 SSA value. Present iff the register's current
     /// value is a known fixnum available as a raw SSA value.
     vals: HashMap<usize, cranelift_codegen::ir::Value>,
+    /// X-register index -> proven signed lower bound for the raw value.
+    x_lower_bounds: HashMap<usize, i64>,
     /// Y-register index -> raw i64 SSA value. Used by the typed fused-recursion
     /// path for the single saved continuation payload, avoiding a hot boxed
     /// Y-stack store/load pair.
     y_vals: HashMap<usize, cranelift_codegen::ir::Value>,
+    /// Y-register index -> proven signed lower bound for the raw value.
+    y_lower_bounds: HashMap<usize, i64>,
     /// Whether the loop-header PHI is established. When true, the fixnum-arith
     /// fast path records its raw result in `vals` and skips the X-slab store
     /// (the box is deferred to the backedge flush or a non-lattice read). When
@@ -8226,6 +8237,87 @@ struct UnboxedLattice {
     /// non-tail recursion by changing more branch-local code shape than it
     /// saves.
     cache_guarded_x_operands: bool,
+}
+
+fn set_lattice_x(lattice: &mut UnboxedLattice, x: usize, value: cranelift_codegen::ir::Value) {
+    lattice.vals.insert(x, value);
+    lattice.x_lower_bounds.remove(&x);
+}
+
+fn set_lattice_x_with_lower(
+    lattice: &mut UnboxedLattice,
+    x: usize,
+    value: cranelift_codegen::ir::Value,
+    lower: Option<i64>,
+) {
+    set_lattice_x(lattice, x, value);
+    if let Some(lower) = lower {
+        lattice.x_lower_bounds.insert(x, lower);
+    }
+}
+
+fn remove_lattice_x(lattice: &mut UnboxedLattice, x: usize) {
+    lattice.vals.remove(&x);
+    lattice.x_lower_bounds.remove(&x);
+}
+
+fn set_lattice_y(lattice: &mut UnboxedLattice, y: usize, value: cranelift_codegen::ir::Value) {
+    lattice.y_vals.insert(y, value);
+    lattice.y_lower_bounds.remove(&y);
+}
+
+fn set_lattice_y_with_lower(
+    lattice: &mut UnboxedLattice,
+    y: usize,
+    value: cranelift_codegen::ir::Value,
+    lower: Option<i64>,
+) {
+    set_lattice_y(lattice, y, value);
+    if let Some(lower) = lower {
+        lattice.y_lower_bounds.insert(y, lower);
+    }
+}
+
+fn remove_lattice_y(lattice: &mut UnboxedLattice, y: usize) {
+    lattice.y_vals.remove(&y);
+    lattice.y_lower_bounds.remove(&y);
+}
+
+fn clear_lattice_x(lattice: &mut UnboxedLattice) {
+    lattice.vals.clear();
+    lattice.x_lower_bounds.clear();
+}
+
+fn clear_lattice_y(lattice: &mut UnboxedLattice) {
+    lattice.y_vals.clear();
+    lattice.y_lower_bounds.clear();
+}
+
+fn clear_lattice_values(lattice: &mut UnboxedLattice) {
+    clear_lattice_x(lattice);
+    clear_lattice_y(lattice);
+}
+
+fn tighten_x_lower_bound(lattice: &mut UnboxedLattice, x: usize, lower: i64) {
+    if !lattice.vals.contains_key(&x) {
+        return;
+    }
+    lattice
+        .x_lower_bounds
+        .entry(x)
+        .and_modify(|old| *old = (*old).max(lower))
+        .or_insert(lower);
+}
+
+fn tighten_y_lower_bound(lattice: &mut UnboxedLattice, y: usize, lower: i64) {
+    if !lattice.y_vals.contains_key(&y) {
+        return;
+    }
+    lattice
+        .y_lower_bounds
+        .entry(y)
+        .and_modify(|old| *old = (*old).max(lower))
+        .or_insert(lower);
 }
 
 /// Determine whether a self-tail loop body is eligible for the unboxed lattice.
@@ -8614,8 +8706,7 @@ fn flush_lattice(
     lattice: &mut UnboxedLattice,
 ) {
     store_lattice_values(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, lattice);
-    lattice.vals.clear();
-    lattice.y_vals.clear();
+    clear_lattice_values(lattice);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8882,6 +8973,100 @@ fn fixnum_operand_value(
     }
 }
 
+fn operand_lower_bound(lattice: &UnboxedLattice, operand: &FixnumOperand) -> Option<i64> {
+    match operand {
+        FixnumOperand::LitValue(n) => Some(*n),
+        FixnumOperand::XReg(i) => lattice.x_lower_bounds.get(i).copied(),
+        FixnumOperand::YReg(i) => lattice.y_lower_bounds.get(i).copied(),
+    }
+}
+
+fn sub_literal_cannot_overflow(
+    lattice: &UnboxedLattice,
+    a: &FixnumOperand,
+    b: &FixnumOperand,
+) -> bool {
+    let FixnumOperand::LitValue(rhs) = b else {
+        return false;
+    };
+    if *rhs == 0 {
+        return true;
+    }
+    *rhs > 0 && operand_lower_bound(lattice, a).is_some_and(|lower| lower >= *rhs)
+}
+
+fn arith_result_lower_bound(
+    lattice: &UnboxedLattice,
+    op: IntFastOp,
+    a: &FixnumOperand,
+    b: &FixnumOperand,
+) -> Option<i64> {
+    match op {
+        IntFastOp::Sub => {
+            let FixnumOperand::LitValue(rhs) = b else {
+                return None;
+            };
+            let lhs = operand_lower_bound(lattice, a)?;
+            lhs.checked_sub(*rhs)
+        }
+        _ => None,
+    }
+}
+
+fn record_cmp_success_lower_bound(
+    lattice: &mut UnboxedLattice,
+    cc: IntCC,
+    a: &FixnumOperand,
+    b: &FixnumOperand,
+) {
+    if !lattice.active {
+        return;
+    }
+    match (cc, a, b) {
+        (IntCC::SignedGreaterThanOrEqual, FixnumOperand::XReg(i), FixnumOperand::LitValue(n)) => {
+            tighten_x_lower_bound(lattice, *i, *n);
+        }
+        (IntCC::SignedGreaterThan, FixnumOperand::XReg(i), FixnumOperand::LitValue(n)) => {
+            if let Some(lower) = n.checked_add(1) {
+                tighten_x_lower_bound(lattice, *i, lower);
+            }
+        }
+        (IntCC::SignedLessThanOrEqual, FixnumOperand::LitValue(n), FixnumOperand::XReg(i)) => {
+            tighten_x_lower_bound(lattice, *i, *n);
+        }
+        (IntCC::SignedLessThan, FixnumOperand::LitValue(n), FixnumOperand::XReg(i)) => {
+            if let Some(lower) = n.checked_add(1) {
+                tighten_x_lower_bound(lattice, *i, lower);
+            }
+        }
+        (IntCC::Equal, FixnumOperand::XReg(i), FixnumOperand::LitValue(n))
+        | (IntCC::Equal, FixnumOperand::LitValue(n), FixnumOperand::XReg(i)) => {
+            tighten_x_lower_bound(lattice, *i, *n);
+        }
+        (IntCC::SignedGreaterThanOrEqual, FixnumOperand::YReg(i), FixnumOperand::LitValue(n)) => {
+            tighten_y_lower_bound(lattice, *i, *n);
+        }
+        (IntCC::SignedGreaterThan, FixnumOperand::YReg(i), FixnumOperand::LitValue(n)) => {
+            if let Some(lower) = n.checked_add(1) {
+                tighten_y_lower_bound(lattice, *i, lower);
+            }
+        }
+        (IntCC::SignedLessThanOrEqual, FixnumOperand::LitValue(n), FixnumOperand::YReg(i)) => {
+            tighten_y_lower_bound(lattice, *i, *n);
+        }
+        (IntCC::SignedLessThan, FixnumOperand::LitValue(n), FixnumOperand::YReg(i)) => {
+            if let Some(lower) = n.checked_add(1) {
+                tighten_y_lower_bound(lattice, *i, lower);
+            }
+        }
+        (IntCC::Equal, FixnumOperand::YReg(i), FixnumOperand::LitValue(n))
+        | (IntCC::Equal, FixnumOperand::LitValue(n), FixnumOperand::YReg(i)) => {
+            tighten_y_lower_bound(lattice, *i, *n);
+        }
+        _ => {}
+    }
+}
+
 /// Emit the fixnum `Add`/`Sub`/`Mul` fast path in place of a `shim_bif2` dispatch.
 ///
 /// Both operands' i61 values are extracted (X-registers loaded + guarded,
@@ -8968,7 +9153,7 @@ fn emit_fixnum_arith(
         }
         IntFastOp::Sub => {
             let diff = builder.ins().isub(va, vb);
-            if lattice.active {
+            if lattice.active && !sub_literal_cannot_overflow(lattice, a, b) {
                 // Signed overflow iff a,b differ in sign and a,diff differ:
                 // ((a^b) & (a^diff)) has its sign bit set.
                 let ab = builder.ins().bxor(va, vb);
@@ -9011,7 +9196,8 @@ fn emit_fixnum_arith(
         // the backedge flush (yield coherence) or a non-lattice read. A chained
         // fixnum-arith op reading `X[dst]` will take the lattice value directly,
         // eliding the load + guard + extract + store roundtrip.
-        lattice.vals.insert(dst_x, r);
+        let lower = arith_result_lower_bound(lattice, op, a, b);
+        set_lattice_x_with_lower(lattice, dst_x, r, lower);
     } else {
         emit_store_int(builder, jit_module, ids, frame_ptr, ctx_ptr, zero, r, dst_x);
     }
@@ -9314,7 +9500,7 @@ fn emit_fixnum_cmp_bool(
 
     builder.seal_block(cont);
     builder.switch_to_block(cont);
-    lattice.vals.remove(&dst_x);
+    remove_lattice_x(lattice, dst_x);
 }
 
 /// Emit the fixnum comparison-guard fast path (`IsLt`/`IsGe`/integer
@@ -9370,6 +9556,7 @@ fn emit_fixnum_cmp(
     builder.ins().brif(held, cont, &[], fail_block, fail_args);
     builder.seal_block(cont);
     builder.switch_to_block(cont);
+    record_cmp_success_lower_bound(lattice, cc, a, b);
 }
 
 /// Materialize two BIF arguments into X-register indices.

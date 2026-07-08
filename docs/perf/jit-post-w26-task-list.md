@@ -748,3 +748,28 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     helper, native-recursion resume, and `Dispatcher::run_slot`.
   - Run note:
     `docs/perf/runs/scheduler-running-slot-state-2026-07-08.md`.
+
+- [x] JIT lower-bound subtract overflow cleanup: carry guard facts through hot
+  raw state.
+  - Previous state: after the running-slot scheduler pass, `fib` generated CLIF
+    still guarded `n >= 2` and then emitted signed-overflow deopt branches for
+    both `n - 1` and the saved-payload `n - 2`. Those subtracts cannot overflow
+    signed i64 after the guard, but the unboxed lattice had no range facts.
+  - Landed follow-up: the unboxed lattice now carries lower-bound facts for raw
+    `X` and `Y` state. Successful generated comparisons record facts on the
+    success edge, raw moves propagate them, typed fused-recursion continuation
+    blocks preserve the saved-payload fact, and flushes or unknown writes clear
+    the fact with the raw value. `Sub` elides the overflow-deopt branch only
+    when a live lower-bound fact proves `raw - literal` cannot underflow.
+  - Result: interleaved release A/B moved `fib:fib/1 37` median 232 ms ->
+    217 ms, `rec_mutual:mf/1 36` 159 ms -> 155 ms, and
+    `jit_tailchain:run/1 100000000` 152 ms -> 132 ms. Hardware counters moved
+    harder than wall time: fib instructions 5.1796B -> 4.8286B, mutual
+    3.5038B -> 3.2987B, and tailchain 3.6341B -> 2.6830B.
+  - Status run: the integrated `REPS=11 WARMUP=1` status run stayed
+    correctness-clean. `fib` moved 2.04x -> 1.55x, `mutual` moved 2.23x ->
+    1.72x, and `tailchain` moved 1.64x -> 0.82x.
+  - Fresh profiles: generated bodies remain first and scheduler
+    `run_one_with_same_process_continuation` remains the shared second row.
+  - Run note:
+    `docs/perf/runs/jit-lower-bound-sub-overflow-2026-07-08.md`.

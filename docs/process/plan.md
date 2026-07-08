@@ -50,20 +50,21 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the post-budget-aggregation perf pass. The latest
-scheduler work carries running-slot facts through the dispatch boundary and
-keeps same-process continuation bursts from reinstalling pid attribution every
-logical slot. The remaining misses are now split by shape: generated recursion
-bodies plus the scheduler seam for `fib`/`mutual`/`tailchain`,
-scheduler/mailbox work for `ring` and `gen_server`, and native list recursion
-for `sieve`.
+Current lane: continue the post-budget-aggregation perf pass. The latest JIT
+work carries lower-bound facts through typed hot state and removes proved-safe
+subtract overflow branches. The latest status run moved `fib` to 1.55x,
+`mutual` to 1.72x, and `tailchain` inside the bar at 0.82x. The remaining misses
+are now split by shape: generated recursion bodies plus the scheduler seam for
+`fib`/`mutual`, scheduler/mailbox work for `ring` and `gen_server`, and native
+list recursion for `sieve`.
 
-Next pickup: reprofile the current release binary and choose from evidence.
-If generated bodies remain the top row and have a specific hot-offset proof,
-continue the JIT body work. If scheduler `run_one` remains the shared second
-row above roughly 10-15%, take the next scheduler seam collapse. If native
-recursion resume or named result/yield-state drop glue stays visible, treat it
-as a measured scheduler/JIT boundary target. Do not re-pull raw tail `fcalls`
+Next pickup: reprofile the current release binary and choose from evidence. If
+generated bodies remain the top row and have a specific hot-offset proof,
+continue the JIT body work. If scheduler
+`run_one_with_same_process_continuation` remains the shared second row above
+roughly 10-15%, take the next scheduler seam collapse. If native recursion
+resume or named result/yield-state drop glue stays visible, treat it as a
+measured scheduler/JIT boundary target. Do not re-pull raw tail `fcalls`
 threading, branch-table continuation dispatch, or cached-miss `CallExt` probes
 unless a fresh profile explains the earlier negative or neutral A/B.
 
@@ -72,8 +73,9 @@ small-integer `select_val` indexing, scheduler code-change Vec reuse,
 binary-match u64 reader reuse, atom-name compares without BIF-local cache locks,
 ETS table object counts for `info(size)`, the scheduler ambient slot-state
 batch, the scheduler slot no-work gates, the scheduler running-slot state pass,
-the JIT recursion-mode segment lattice, JIT exact small-integer branch and
-select lowering, the `cranelift_jit::backend` release-log suppression, the
+the JIT recursion-mode segment lattice, JIT exact small-integer branch/select
+lowering, JIT lower-bound subtract overflow cleanup, the
+`cranelift_jit::backend` release-log suppression, the
 static `erlang:++/2` call_ext early BIF path, the direct static append dispatch path, the combined
 call-profile gate, the direct append single-walk cost path, the direct
 `CallExt` append opcode path, the nil-RHS append fast lane, local hot-guard
@@ -117,13 +119,14 @@ or ADR-decided.)
 
 ## Last completed
 
-**Scheduler running slot state (2026-07-08).** `ProcessBifCtx` now carries
-sampled running-slot rare-work facts, the scheduler GC prepass uses one task
-root-size tuple and one process snapshot, and same-process continuation bursts
-keep async-BIF pid attribution installed until the burst guard drops. Focused
-A/B moved `fib:fib/1 37` 247 ms -> 240 ms, `rec_mutual:mf/1 36` 168 ms ->
-160 ms, and `jit_tailchain:run/1 100000000` 162 ms -> 156 ms, with hardware
-counters moving on all three rows.
+**JIT lower-bound subtract overflow cleanup (2026-07-08).** The unboxed lattice
+now carries lower-bound facts through typed hot `X` and `Y` state, including the
+saved payload in fused-recursion continuation blocks. Generated `Sub` elides the
+overflow-deopt branch only when the live fact proves `raw - literal` cannot
+underflow. Focused A/B moved `fib:fib/1 37` 232 ms -> 217 ms,
+`rec_mutual:mf/1 36` 159 ms -> 155 ms, and
+`jit_tailchain:run/1 100000000` 152 ms -> 132 ms. The integrated status run
+moved `fib` to 1.55x, `mutual` to 1.72x, and `tailchain` to 0.82x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
