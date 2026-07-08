@@ -894,3 +894,51 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     `gen_server(1000)` status row remains startup-subtraction sensitive.
   - Run note:
     `docs/perf/runs/process-monitor-demonitor-disjoint-2026-07-08.md`.
+
+- [x] Process-row local probe batch after resident monitor/demonitor.
+  - Previous state: after resident monitor/demonitor disjoint access, `ring`
+    and `gen_server` still had process-op work spread across scheduler
+    dispatch, `op_loop_rec`, `op_wait`, `op_remove_message`, `op_send`,
+    boxed term clone/drop, alias lookup, and ambient cleanup.
+  - Rejected receive-candidate ownership: carrying an owned receive candidate
+    across `LoopRec` / `RemoveMessage` was correctness-clean, but raised both
+    `ring:run/2 1000 50000` and `ping_pong_bench:run/1 100000` counters.
+    The ownership machinery cost more than the clone it removed.
+  - Rejected borrowed local-pid send: avoiding the target clone for the guarded
+    local `Pid ! Msg` path was correctness-clean, but interleaved `ring`
+    wall time moved against the candidate.
+  - Rejected scheduler VM ambient split: holding VM-scoped ambient state across
+    `run()` / `run_entry()` and clearing only pid-specific async state was
+    correctness-clean, but `ring` and `gen_server` cycles moved the wrong way
+    after the accidental helper clone was removed.
+  - Rejected alias active fast check: using the owner's local
+    `alias_monitors_out` set as proof that a `{alias, demonitor}` reply alias
+    was still active reduced little and made the longer `gen_server` row slower.
+  - Rejected generated-body side probe: folding zero and one `select_val` arms
+    to a common label reduced `rec_mutual` instructions and branches but raised
+    cycles and wall time.
+  - Interpretation: the remaining process rows need a coherent process-op JIT
+    or process-slot context move, not another isolated clone, lookup, or ambient
+    guard. `Send`, `LoopRec`, `RemoveMessage`, `Wait`, and `WaitTimeout` need
+    one shared process context story before process-op JIT admission can be a
+    real row move.
+  - Run note:
+    `docs/perf/runs/process-row-negative-probes-2026-07-08.md`.
+
+- [ ] `ring` / `gen_server`: process-op JIT or process-slot context join.
+  - Evidence: DREAM's Cranelift JIT still rejects `Send`, `LoopRec`,
+    `RemoveMessage`, `Wait`, and `WaitTimeout`; the JIT execution context has
+    no `ProcessBifCtx`, scheduler wake path, receive timer state, or process
+    table access. OTP's receive/send paths operate from current process state,
+    while DREAM crosses the interpreter process-op seam for every message path
+    operation.
+  - Candidate shape: extend native execution with the process context needed
+    by these opcodes, then admit a real send/receive subset together. Do not
+    land `Send` alone if it cannot share wakeups, receive state, signal drain,
+    and timer semantics with the receive opcodes.
+  - Guardrails: preserve signal priority, selective-receive miss/restore
+    semantics, save-pointer stability, receive-timer cancellation,
+    trace/seq-trace ordering, and `{alias, demonitor}` deactivation behavior.
+  - Measurement plan: use longer `ring` and `ping_pong_bench` focused rows,
+    hardware counters, and interleaved wall time. The negative batch showed
+    that lower instructions can still lose cycles and runtime.

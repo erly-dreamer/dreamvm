@@ -294,6 +294,19 @@ on the 100000 row moved cycles 3.952793B -> 3.888825B, instructions 11.504170B
 and remains startup-subtraction sensitive. Details:
 `docs/perf/runs/process-monitor-demonitor-disjoint-2026-07-08.md`.
 
+**Rejected process-row probes 2026-07-08 after resident monitor/demonitor:**
+receive-candidate ownership, borrowed local-pid send, scheduler VM ambient
+splitting, alias active fast checks, and a zero/one same-label JIT `select_val`
+fold were all reverted after focused A/B. The receive candidate and alias
+paths were correctness-clean but raised the longer `ring` or `gen_server`
+cycle/runtime signal. The same-label fold lowered `rec_mutual` instructions
+but still raised cycles and wall time. The decision is to stop treating the
+remaining process rows as a single clone or table-read problem. The next
+process-row move should be a coherent process-op JIT or process-slot context
+join covering `Send`, `LoopRec`, `RemoveMessage`, `Wait`, and `WaitTimeout`
+together, with OTP receive semantics as the correctness guardrail. Details:
+`docs/perf/runs/process-row-negative-probes-2026-07-08.md`.
+
 **Focused re-measure 2026-07-08 after current-process keyed receive paths and
 resident local-pid USER send:** the change follows OTP's `c_p` receive shape and
 its direct local process send path. Paired A/B against the saved pre-change

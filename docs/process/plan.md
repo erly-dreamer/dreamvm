@@ -50,12 +50,13 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the post-current-process perf pass. The latest full
-status rerun after resident local monitor/demonitor disjoint access has
-`fib`, `tailchain`, `callext`, and `callext_bif` inside the bar, with `ring`,
-`sieve`, `gen_server`, and `mutual` still failing. The status-sized
-`gen_server(1000)` row is startup-subtraction sensitive on this busy box, so
-use longer focused A/B plus hardware counters for process-row changes.
+Current lane: move the remaining process FAIL rows with a coherent process-op
+context change. The latest full status rerun after resident local
+monitor/demonitor disjoint access has `fib`, `tailchain`, `callext`, and
+`callext_bif` inside the bar, with `ring`, `sieve`, `gen_server`, and `mutual`
+still failing. The status-sized `gen_server(1000)` row is
+startup-subtraction sensitive on this busy box, so use longer focused A/B plus
+hardware counters for process-row changes.
 
 Post-change profiles split the remaining misses by shape:
 
@@ -70,20 +71,31 @@ Post-change profiles split the remaining misses by shape:
 - `mutual`: generated fused body first and scheduler continuation second. Do
   not pick another generated-body ABI experiment without a hot-offset proof.
 
-Next pickup: design the receive-candidate ownership path for `ring` and
-`gen_server`. The concrete seam is `LoopRec` cloning the candidate message into
-X while the original remains in the mailbox until `RemoveMessage`; OTP's receive
-opcodes operate on the current message pointer. The design must preserve
+Next pickup: design the process-op JIT or equivalent process-slot context join
+for `ring` and `gen_server`. OTP's receive and send paths operate from the
+current process state, while DREAM still keeps `Send`, `LoopRec`,
+`RemoveMessage`, `Wait`, and `WaitTimeout` outside the JIT and across the
+interpreter process-op seam. The next profitable shape should carry the process
+context those opcodes need, admit a send/receive subset together, and preserve
 selective-receive miss/restore semantics, save-pointer stability across signal
-drains, trace/seq-trace ordering, and the debug alias-trace instruments. If that
-design is not ready, switch to the `sieve` whole-list-loop proof. Avoid another
-local lookup tweak: the local-send-key follow-up was correctness-clean but
-counter-negative.
+drains, signal priority, receive-timer cancellation, trace/seq-trace ordering,
+and alias demonitor ordering.
+
+Do not re-pick receive-candidate ownership as an isolated patch. It was
+correctness-clean but regressed `ring` and `gen_server` counters. The same
+batch rejected borrowed local-pid send, a scheduler VM ambient split, an alias
+active fast check, and a zero/one same-label `select_val` fold. The common
+lesson is that a local process-row tweak can reduce one visible symbol while
+adding enough branch, layout, or ownership work to lose runtime. If the
+process-op context design is not ready, switch to the `sieve` whole-list-loop
+proof or perform generated-code hot-offset inspection for `mutual`.
 
 Do not re-pull raw tail `fcalls` threading, branch-table continuation dispatch,
 cached-miss `CallExt` probes, receive markers, standalone list/rem admission,
-immediate GC-root filtering, or the rejected local-send-key fast lane unless a
-fresh profile explains the earlier negative or neutral A/B.
+immediate GC-root filtering, the rejected local-send-key fast lane,
+receive-candidate ownership, borrowed local-pid send, alias active fast checks,
+or the scheduler VM ambient split unless a fresh profile explains the earlier
+negative or neutral A/B.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -142,14 +154,12 @@ or ADR-decided.)
 
 ## Last completed
 
-**Resident local monitor/demonitor disjoint access (2026-07-08).**
-`ProcessTable::{monitor,demonitor}` now use packed local-pid keys and disjoint
-mutable lookup for resident local process pairs instead of removing and
-reinserting the observer. The self-monitor demonitor path now clears both
-monitor halves explicitly. Focused `ping_pong_bench:run/1 300000` moved
-2375 ms -> 2305 ms, and 100000-row counters fell 3.952793B -> 3.888825B
-cycles and 11.504170B -> 11.415046B instructions. The adjacent local-send-key
-follow-up was rejected after ring counters regressed.
+**Process-row negative probe batch (2026-07-08).** Receive-candidate
+ownership, borrowed local-pid send, scheduler VM ambient splitting, alias
+active fast checks, and a zero/one same-label JIT `select_val` fold were
+correctness-clean but rejected by focused counters or interleaved wall time.
+The updated next lane is process-op JIT admission or an equivalent
+process-slot context join for the send/receive opcode cluster.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)
