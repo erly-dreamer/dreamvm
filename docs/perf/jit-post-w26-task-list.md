@@ -644,6 +644,28 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-fused-cold-exit-outliner-2026-07-08.md`.
 
+- [x] Typed fused recursion budget aggregation.
+  - Previous state: after cold-exit outlining and slot no-work gates, fresh
+    profiles still put generated fused bodies first and scheduler `run_one`
+    second. The hot typed state path was raw, but CLIF still carried one
+    generated `fcalls` decrement per charged instruction inside hot blocks.
+  - Landed follow-up: typed fused recursion now accumulates straight-line
+    reduction charges during codegen and flushes the raw budget only at typed
+    label edges, fused-call budget checks, spent-budget unwind/native-yield
+    edges, and fused return continuation dispatch.
+  - Result: focused hardware counters moved materially. `fib:fib/1 37`
+    elapsed 350.79 ms -> 273.85 ms, cycles 1.6796B -> 1.3362B, and
+    instructions 6.3104B -> 5.6013B. `rec_mutual:mf/1 36` elapsed
+    221.26 ms -> 190.69 ms, cycles 1.0341B -> 0.8899B, and instructions
+    4.1250B -> 3.7722B. The generated shape matches the mechanism:
+    `fib` CLIF `iadd_imm` count dropped 27 -> 13 and `rec_mutual` dropped
+    51 -> 24.
+  - Status run: the integrated `REPS=11 WARMUP=1` status run stayed
+    correctness-clean. `fib` moved 2.37x -> 2.04x and `mutual` moved
+    2.53x -> 2.35x against OTP.
+  - Run note:
+    `docs/perf/runs/jit-typed-fused-budget-aggregation-2026-07-08.md`.
+
 - [x] Scheduler pending-work scans: replace process-table discovery with a
   mutation-site index.
   - Result: `ring:run/2 1000 50000` moved from 0.238s median to 0.100s

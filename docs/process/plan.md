@@ -50,54 +50,21 @@ parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
 interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
-Current lane: continue the post-slot-no-work perf pass. The latest landed
-scheduler batches removed current-pid lock traffic, skipped empty scheduler
-inbox locks, and gated timer/trace/IP-tracer no-work paths. Hardware counters
-moved down across `fib`, `rec_mutual`, and `tailchain`; wall time remains
-busier and noisier than the counters but is neutral to positive overall. The
-next pickup should reprofile the current release binary and choose between a
-table-level pending-work index for introspection/traps/spawn intents and
-generated-body work guided by native hot offsets. Do not re-pull raw tail
-`fcalls` threading without a new proof: the tried variants improved some
-branch-shaped signals but failed actual runtime and counter A/B.
+Current lane: continue the post-budget-aggregation perf pass. The latest landed
+JIT change removes repeated typed-hot `fcalls` arithmetic from fused non-tail
+recursion blocks and moved the integrated status run to `fib` 2.04x and
+`mutual` 2.35x, with `callext` and `callext_bif` still inside the 1.5x bar.
+The remaining misses are now split by shape: generated recursion bodies plus
+the scheduler seam for `fib`/`mutual`/`tailchain`, scheduler/mailbox work for
+`ring` and `gen_server`, and native list recursion for `sieve`.
 
-The post-fix `callext_bif` path has the generic intercept chain,
-`BifTable::dispatch`, the short-list append `Vec` allocation, the repeated
-call-profile registry probes, the generated cost-function walk, and the
-unconditional no-trace arg array removed. The non-tail `CallExt` opcode also
-bypasses the shared MFA-resolution funnel for this exact static BIF when
-debugger and breakpoint reroutes are inactive. The nil-RHS append case now
-validates and returns the original LHS rather than copying it, following OTP's
-append fast lane. The hot type-test and comparison guards now branch through
-the loop-local `ip`, removing the old guard-helper/canonical-state flush from
-the top profile. The hot successful dispatch path now returns `Ok(())` instead
-of materialising `DispatchStep::Continue`, moving same-run drop glue from 10.16%
-to 1.05% self time. The untraced, no-`save_calls` static append opcode path now
-also stays on loop-local `ip` and `fcalls`, removing the canonical bridge from
-that hot call. The JIT now treats the cached static append `CallExt` as a local
-BIF-shaped opcode inside self-tail loops, lowering it through a narrow native
-append shim and deopting on failure so the canonical `CallExt` exception path
-still owns errors. Raw integer stores now inline the hot fixnum-over-fixnum case
-and fall back to `shim_store_int` only for bignum promotion or heap-slot
-replacement. The next lane should profile the post-W26 compute rows before
-changing code; plausible suspects remain native tail-cycle accumulator
-propagation across SCC members, Tier-2 coverage holes, slab-observing shims,
-residual `Term` drop/clone, or dense select lowering if fresh evidence puts
-those paths on top. Avoid re-pulling the borrowed-key / cached-miss experiment
-unless a fresh profile explains its prior static-BIF regression.
-
-The residual scheduler candidate is now narrower: the post-fix `ring` profile
-has the direct value scans themselves on top (`pids_with_pending_introspect`,
-`pids_with_pending_traps`, and `pids_with_spawn_intents`). A pending-work index
-or counter could skip those scans entirely on no-op slots, but it needs a
-mutation-site audit before implementation. A conservative counter prototype
-exists in a side worktree, but it is not landed and should not be counted until
-it has release A/B, docs, and gate evidence.
-
-The v0.8 conflict check for the current JIT store work remains clear: the landed
-change uses the already-public `dreamvm_term::fixnum` constants, does not freeze
-new `Term` layout details, does not touch `#[bif]` macro codegen, and does not
-expand `ProcessBifCtx` or `BifReturn` surfaces.
+Next pickup: reprofile the current release binary and choose from evidence.
+If generated bodies remain the top row and have a specific hot-offset proof,
+continue the JIT body work. If scheduler `run_one` remains the shared second
+row above roughly 10-15%, take the next scheduler seam collapse. Do not re-pull
+raw tail `fcalls` threading, branch-table continuation dispatch, or cached-miss
+`CallExt` probes unless a fresh profile explains the earlier negative or
+neutral A/B.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -149,12 +116,13 @@ or ADR-decided.)
 
 ## Last completed
 
-**Scheduler ambient slot state (2026-07-08).** The slot hot path now publishes
-the current pid through a thread-local slot payload and uses
-`AsyncBifVmState::is_executing()` for run-queue observers, avoiding the
-per-slot current-pid `RwLock` write/read pair. The cross-scheduler inbox now
-has a pending-count empty gate. Focused release A/B was wall-time neutral to
-positive and moved cycles down on `fib`, `rec_mutual`, and `tailchain`.
+**JIT typed fused budget aggregation (2026-07-08).** Typed fused non-tail
+recursion now accumulates straight-line reduction charges during codegen and
+flushes the exact raw `fcalls` budget at typed label branches, fused-call
+budget checks, spent-budget unwind/native-yield edges, and fused return
+dispatch. Focused counters moved `fib:fib/1 37` 350.79 ms -> 273.85 ms and
+`rec_mutual:mf/1 36` 221.26 ms -> 190.69 ms. The integrated status run stayed
+correctness-clean and moved `fib` 2.37x -> 2.04x.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

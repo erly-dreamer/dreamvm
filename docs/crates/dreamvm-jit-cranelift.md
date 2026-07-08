@@ -485,6 +485,17 @@ What lands, per component (all `dreamvm-jit-cranelift`):
   modest counter win on `fib`, with `rec_mutual` and `tailchain` instruction
   wins but cycle-neutral profiles; see
   `docs/perf/runs/jit-fused-cold-exit-outliner-2026-07-08.md`.
+- **Typed fused budget aggregation (2026-07-08 follow-up).** Typed fused
+  non-tail recursion now accumulates straight-line reduction charges during
+  codegen and emits the raw `fcalls` decrement only when an edge observes the
+  budget. Typed label branches, fused-call budget checks, spent-budget
+  unwind/native-yield edges, and fused return continuation dispatch all receive
+  a flushed exact budget, so the reduction accounting remains
+  interpreter-equivalent while hot blocks avoid repeated generated arithmetic.
+  Focused counters moved `fib:fib/1 37` 350.79 ms -> 273.85 ms and
+  `rec_mutual:mf/1 36` 221.26 ms -> 190.69 ms. Generated CLIF `iadd_imm`
+  counts dropped 27 -> 13 for `fib` and 51 -> 24 for `rec_mutual`; see
+  `docs/perf/runs/jit-typed-fused-budget-aggregation-2026-07-08.md`.
 - **Stack + scheduler fairness.** The burst clamp (`recursive` ->
   `min(fcalls, JIT_RECURSION_BURST)` in `try_call`) bounds the native
   machine-stack depth (each native tail call charges >= 1, so depth <= burst).

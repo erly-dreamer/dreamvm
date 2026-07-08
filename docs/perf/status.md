@@ -260,8 +260,8 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status run after the scheduler
-pending-work index on the main release binary (`unsafe-jit` DEFAULT-ON,
+divergence). **Numbers below are the 2026-07-08 status run after typed fused
+recursion budget aggregation on the main release binary (`unsafe-jit` DEFAULT-ON,
 `REPS=11 WARMUP=1` via
 `perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
 noisy because their C-BEAM compute is sub-2ms; the DREAM D-cmp ms is the more
@@ -270,15 +270,24 @@ stable signal. This is the plain release build, not the PGO build
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 4.34 | 1.38 | **3.14x** | FAIL | scheduler + mailbox |
-| sieve | 2.51 | 0.50 | **5.03x** | FAIL | list recursion |
-| factorial | 229.36 | 527.07 | **0.44x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 127.26 | 53.62 | **2.37x** | FAIL | fused recursion + scheduler seam |
-| gen_server | 11.97 | 1.75 | **6.86x** | FAIL | mailbox + spawn |
-| mutual | 28.24 | 11.18 | **2.53x** | FAIL | fused mutual recursion |
-| tailchain | 11.44 | 5.31 | **2.16x** | FAIL | tail-call chain + scheduler seam |
-| callext | 37.07 | 28.43 | **1.30x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 36.70 | 32.45 | **1.13x** | PASS | static nil append path |
+| ring | 5.45 | 1.47 | **3.71x** | FAIL | scheduler + mailbox |
+| sieve | 3.78 | 0.52 | **7.35x** | FAIL | list recursion |
+| factorial | 230.43 | 529.57 | **0.44x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 102.10 | 50.00 | **2.04x** | FAIL | fused recursion + scheduler seam |
+| gen_server | 11.79 | 1.70 | **6.95x** | FAIL | mailbox + spawn |
+| mutual | 25.84 | 10.99 | **2.35x** | FAIL | fused mutual recursion |
+| tailchain | 12.58 | 5.35 | **2.35x** | FAIL | tail-call chain + scheduler seam |
+| callext | 37.66 | 28.26 | **1.33x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 39.32 | 32.46 | **1.21x** | PASS | static nil append path |
+
+**Status re-measure 2026-07-08 after typed fused recursion budget aggregation
+(`REPS=11 WARMUP=1`, correctness all-PASS):** `fib` moved from 2.37x in the
+previous 11-rep status snapshot to 2.04x, with DREAM compute time moving from
+127.26 ms to 102.10 ms. `mutual` moved from 2.53x to 2.35x. Focused hardware
+counters are stronger than the full-suite status signal: `fib:fib/1 37` cycles
+fell 1.6796B -> 1.3362B and `rec_mutual:mf/1 36` cycles fell 1.0341B ->
+0.8899B. Details:
+`docs/perf/runs/jit-typed-fused-budget-aggregation-2026-07-08.md`.
 
 **Status re-measure 2026-07-08 after scheduler pending-work indexing
 (`REPS=11 WARMUP=1`, correctness all-PASS):** `ring` moved from 8.89x in

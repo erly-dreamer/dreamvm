@@ -55,7 +55,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlags, UserFuncName,
+    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlags, UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -1314,22 +1314,43 @@ fn charge_reductions(
         .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
 }
 
-fn typed_hot_charge_reductions(
-    builder: &mut FunctionBuilder<'_>,
-    fcalls: &mut Option<cranelift_codegen::ir::Value>,
-    cost: i32,
-) {
-    if cost == 0 {
-        return;
-    }
-    let fc = fcalls.expect("typed hot-state block must carry raw fcalls");
-    *fcalls = Some(builder.ins().iadd_imm(fc, i64::from(-cost)));
+struct TypedHotBudget {
+    fcalls: Option<Value>,
+    pending: i32,
 }
 
-fn typed_hot_fcalls_value(
-    fcalls: Option<cranelift_codegen::ir::Value>,
-) -> cranelift_codegen::ir::Value {
-    fcalls.expect("typed hot-state edge must carry raw fcalls")
+impl TypedHotBudget {
+    fn new(fcalls: Option<Value>) -> Self {
+        Self { fcalls, pending: 0 }
+    }
+
+    fn charge(&mut self, cost: i32) {
+        if cost != 0 {
+            self.pending += cost;
+        }
+    }
+
+    fn value(&mut self, builder: &mut FunctionBuilder<'_>) -> Value {
+        self.flush(builder);
+        self.fcalls
+            .expect("typed hot-state edge must carry raw fcalls")
+    }
+
+    fn set(&mut self, fcalls: Option<Value>) {
+        self.fcalls = fcalls;
+        self.pending = 0;
+    }
+
+    fn flush(&mut self, builder: &mut FunctionBuilder<'_>) {
+        if self.pending == 0 {
+            return;
+        }
+        let fc = self
+            .fcalls
+            .expect("typed hot-state block must carry raw fcalls");
+        self.fcalls = Some(builder.ins().iadd_imm(fc, i64::from(-self.pending)));
+        self.pending = 0;
+    }
 }
 
 fn typed_hot_cont_len_value(
@@ -3787,7 +3808,7 @@ fn emit_instrs(
         || rec
             .as_ref()
             .is_some_and(|r| !r.fused_call_labels.is_empty());
-    let mut typed_fcalls = typed_initial_fcalls;
+    let mut typed_budget = TypedHotBudget::new(typed_initial_fcalls);
     let mut typed_cont_len = typed_initial_cont_len;
     let mut skip_until = 0usize;
 
@@ -3839,7 +3860,7 @@ fn emit_instrs(
                     .map(StandardCost::cost)
                     .sum::<u32>() as i32;
                 if typed_hot_state {
-                    typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+                    typed_budget.charge(cost);
                 } else {
                     charge_reductions(builder, frame_ptr, cost);
                 }
@@ -3879,7 +3900,7 @@ fn emit_instrs(
                     .map(StandardCost::cost)
                     .sum::<u32>() as i32;
                 if typed_hot_state {
-                    typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+                    typed_budget.charge(cost);
                 } else {
                     charge_reductions(builder, frame_ptr, cost);
                 }
@@ -3971,7 +3992,7 @@ fn emit_instrs(
         if charge && !block_terminated && !matches!(instr, Instruction::Label { .. }) {
             let cost = StandardCost::cost(instr) as i32;
             if typed_hot_state {
-                typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+                typed_budget.charge(cost);
             } else {
                 charge_reductions(builder, frame_ptr, cost);
             }
@@ -4029,7 +4050,7 @@ fn emit_instrs(
                         if y_len > 0 {
                             args.push(BlockArg::from(typed_hot_y0_value(&lattice)));
                         }
-                        args.push(BlockArg::from(typed_hot_fcalls_value(typed_fcalls)));
+                        args.push(BlockArg::from(typed_budget.value(builder)));
                         args.push(BlockArg::from(typed_hot_cont_len_value(typed_cont_len)));
                         builder.ins().jump(new_block, &args);
                     } else if let Some(arity) = raw_label_arity {
@@ -4076,7 +4097,7 @@ fn emit_instrs(
                 }
                 if let Some(y_len) = typed_label_y_len {
                     let params = builder.block_params(new_block);
-                    typed_fcalls = Some(params[1 + usize::from(y_len > 0)]);
+                    typed_budget.set(Some(params[1 + usize::from(y_len > 0)]));
                     typed_cont_len = Some(params[2 + usize::from(y_len > 0)]);
                 }
                 // #207 EXACT: charge the label's own dispatch cost into ITS block
@@ -4088,7 +4109,7 @@ fn emit_instrs(
                 if charge {
                     let cost = StandardCost::cost(instr) as i32;
                     if typed_hot_state {
-                        typed_hot_charge_reductions(builder, &mut typed_fcalls, cost);
+                        typed_budget.charge(cost);
                     } else {
                         charge_reductions(builder, frame_ptr, cost);
                     }
@@ -4144,7 +4165,7 @@ fn emit_instrs(
                             let raw = lattice.vals.get(&0).copied().unwrap_or_else(|| {
                                 emit_guarded_x_fixnum_value(builder, frame_ptr, deopt_block, 0)
                             });
-                            let fcalls = typed_hot_fcalls_value(typed_fcalls);
+                            let fcalls = typed_budget.value(builder);
                             let cont_len = typed_hot_cont_len_value(typed_cont_len);
                             builder.ins().jump(
                                 return_block,
@@ -4649,7 +4670,7 @@ fn emit_instrs(
                             *fail,
                             &typed_label_y_lens,
                             &lattice,
-                            typed_fcalls,
+                            &mut typed_budget,
                             typed_cont_len,
                         )
                     } else if let Some(arity) = raw_lattice_label_arity {
@@ -4729,7 +4750,7 @@ fn emit_instrs(
                             *fail,
                             &typed_label_y_lens,
                             &lattice,
-                            typed_fcalls,
+                            &mut typed_budget,
                             typed_cont_len,
                         )
                     } else if let Some(arity) = raw_lattice_label_arity {
@@ -4808,7 +4829,7 @@ fn emit_instrs(
                             *fail,
                             &typed_label_y_lens,
                             &lattice,
-                            typed_fcalls,
+                            &mut typed_budget,
                             typed_cont_len,
                         )
                     } else if let Some(arity) = raw_lattice_label_arity {
@@ -5713,7 +5734,7 @@ fn emit_instrs(
                         &src,
                         &lattice,
                         typed_hot_state.then_some(&typed_label_y_lens),
-                        typed_fcalls,
+                        &mut typed_budget,
                         typed_cont_len,
                     );
                     block_terminated = true;
@@ -5931,7 +5952,7 @@ fn emit_instrs(
                             .expect("typed fused call must have saved Y0 payload")
                     });
                     let fc = if typed_fused_call {
-                        typed_hot_fcalls_value(typed_fcalls)
+                        typed_budget.value(builder)
                     } else {
                         builder
                             .ins()
@@ -5992,7 +6013,7 @@ fn emit_instrs(
                                 typed_payload.expect("typed fused call must have raw payload"),
                             ));
                         }
-                        args.push(BlockArg::from(typed_hot_fcalls_value(typed_fcalls)));
+                        args.push(BlockArg::from(typed_budget.value(builder)));
                         args.push(BlockArg::from(typed_hot_cont_len_value(typed_cont_len)));
                         args
                     } else {
@@ -6022,11 +6043,12 @@ fn emit_instrs(
                                 .label_blocks
                                 .get(&(inst_id, label.0))
                                 .expect("fused call target label must be in this body");
+                            let target_fcalls = typed_budget.value(builder);
                             builder.ins().jump(
                                 target,
                                 &[
                                     BlockArg::from(arg),
-                                    BlockArg::from(typed_hot_fcalls_value(typed_fcalls)),
+                                    BlockArg::from(target_fcalls),
                                     BlockArg::from(pushed_cont_len),
                                 ],
                             );
@@ -6037,7 +6059,7 @@ fn emit_instrs(
                             let params = builder.block_params(site.block);
                             lattice.vals.insert(0, params[0]);
                             lattice.y_vals.insert(0, params[1]);
-                            typed_fcalls = Some(params[2]);
+                            typed_budget.set(Some(params[2]));
                             typed_cont_len = Some(params[3]);
                             block_terminated = false;
                             continue;
@@ -8964,8 +8986,8 @@ fn typed_hot_label_branch_args(
     label: Label,
     typed_label_y_lens: &HashMap<u32, usize>,
     lattice: &UnboxedLattice,
-    fcalls: Option<cranelift_codegen::ir::Value>,
-    cont_len: Option<cranelift_codegen::ir::Value>,
+    typed_budget: &mut TypedHotBudget,
+    cont_len: Option<Value>,
 ) -> Vec<BlockArg> {
     let Some(&y_len) = typed_label_y_lens.get(&label.0) else {
         return Vec::new();
@@ -8980,7 +9002,7 @@ fn typed_hot_label_branch_args(
     if y_len > 0 {
         args.push(BlockArg::from(typed_hot_y0_value(lattice)));
     }
-    args.push(BlockArg::from(typed_hot_fcalls_value(fcalls)));
+    args.push(BlockArg::from(typed_budget.value(builder)));
     args.push(BlockArg::from(typed_hot_cont_len_value(cont_len)));
     args
 }
@@ -9077,8 +9099,8 @@ fn emit_small_int_select_val(
     src: &FixnumOperand,
     lattice: &UnboxedLattice,
     typed_label_y_lens: Option<&HashMap<u32, usize>>,
-    typed_fcalls: Option<cranelift_codegen::ir::Value>,
-    typed_cont_len: Option<cranelift_codegen::ir::Value>,
+    typed_budget: &mut TypedHotBudget,
+    typed_cont_len: Option<Value>,
 ) {
     let (value, guard) = fixnum_operand_value(builder, frame_ptr, deopt_block, src, lattice);
     if let Some(guard) = guard {
@@ -9102,7 +9124,7 @@ fn emit_small_int_select_val(
                     label,
                     lens,
                     lattice,
-                    typed_fcalls,
+                    typed_budget,
                     typed_cont_len,
                 )
             })
@@ -9122,7 +9144,7 @@ fn emit_small_int_select_val(
                 *fail,
                 lens,
                 lattice,
-                typed_fcalls,
+                typed_budget,
                 typed_cont_len,
             )
         })
