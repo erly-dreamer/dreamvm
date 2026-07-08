@@ -52,11 +52,12 @@ interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
 
 Current lane: close the remaining perf FAIL rows with profile-backed changes,
 using focused wall time plus hardware counters before trusting status-sized
-rows. The latest full status rerun after the native sieve list-filter helper
-has `sieve`, `factorial`, `fib`, `tailchain`, `callext`, and `callext_bif`
-inside the bar, with `ring`, `gen_server`, and `mutual` still failing. `ring`
-and `mutual` are now barely outside the bar in this run; `gen_server` remains
-the large process-row miss.
+rows. The latest full status rerun after the scheduler continuation predicate
+gate pass has `sieve`, `factorial`, `fib`, `tailchain`, `callext`, and
+`callext_bif` inside the bar, with `ring`, `gen_server`, and `mutual` still
+failing. The status-sized `ring` and `gen_server` rows remain
+startup-subtraction sensitive; focused counters are the better A/B signal for
+process-row changes.
 
 Post-change profiles split the remaining misses by shape:
 
@@ -91,8 +92,8 @@ Do not re-pull raw tail `fcalls` threading, branch-table continuation dispatch,
 cached-miss `CallExt` probes, receive markers, standalone list/rem admission,
 immediate GC-root filtering, the rejected local-send-key fast lane,
 receive-candidate ownership, borrowed local-pid send, alias active fast checks,
-or the scheduler VM ambient split unless a fresh profile explains the earlier
-negative or neutral A/B.
+the scheduler VM ambient split, or typed continuation byte-offset length unless
+a fresh profile explains the earlier negative or neutral A/B.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -152,12 +153,14 @@ or ADR-decided.)
 
 ## Last completed
 
-**Process-row negative probe batch (2026-07-08).** Receive-candidate
-ownership, borrowed local-pid send, scheduler VM ambient splitting, alias
-active fast checks, and a zero/one same-label JIT `select_val` fold were
-correctness-clean but rejected by focused counters or interleaved wall time.
-The updated next lane is process-op JIT admission or an equivalent
-process-slot context join for the send/receive opcode cluster.
+**Scheduler continuation predicate gates (2026-07-08).** Same-process
+continuation admission now skips the IP-trace thread-local when no IP-tracer
+port exists and reads default-off observability bits directly from VM
+registries. Focused `gen_server` and long-ring rows improved by wall time and
+counters, while the full status run remains correctness-clean with the same
+FAIL set: `ring`, `gen_server`, and `mutual`. The rejected adjacent generated
+shape was typed continuation byte-offset length; it removed `len * 8` in CLIF
+but regressed mutual and fib.
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

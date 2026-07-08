@@ -980,3 +980,34 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     `mutual` at 1.57x.
   - Run note:
     `docs/perf/runs/jit-list-filter-rem-loop-2026-07-08.md`.
+
+- [x] `ring` / `gen_server` / recursion rows: scheduler continuation
+  predicate still crossed default-off trace and observability helpers.
+  - Evidence: the fresh `rec_mutual:mf/1 36` profile still showed
+    `run_one_with_same_process_continuation` second, with
+    `has_pending_ip_traces`, `system_monitor_any_on`, and scheduler trace
+    teardown visible in the continuation path.
+  - Result: same-process continuation admission now skips the IP-trace
+    thread-local when no IP-tracer port exists, and it reads the default-off
+    msacc, scheduler wall time, system profile, and system monitor atomics
+    directly from VM registries. OTP's scheduler hot path similarly treats
+    disabled observability as predicate bits rather than work to rediscover
+    inside the compute slot.
+  - Focused result: `ping_pong_bench:run/1 100000` median moved 800 ms ->
+    788 ms, with cycles 3.9001B -> 3.8287B. `ring:run/2 1000 50000` median
+    moved 73 ms -> 69 ms, with cycles 301.698M -> 299.223M. Tailchain counters
+    moved in the right direction despite a noisy median. `mutual` instructions
+    fell slightly but cycles rose, so this is a process/scheduler row win rather
+    than a mutual closer.
+  - Current status run: correctness-clean, with `sieve`, `factorial`, `fib`,
+    `tailchain`, `callext`, and `callext_bif` still inside the bar. The
+    remaining FAIL rows are `ring` at 2.71x, `gen_server` at 6.00x, and
+    `mutual` at 1.59x. `ring` and `gen_server` remain status-row noisy because
+    the C-BEAM compute baselines are below 2 ms in this run.
+  - Rejected adjacent shape: carrying typed fused-recursion continuation length
+    as a byte offset removed the hot `len * 8` address calculation in CLIF, but
+    regressed `rec_mutual:mf/1 36` 146 ms -> 153 ms and `fib:fib/1 37`
+    209 ms -> 218 ms. The added cap and exit conversions increased code size
+    and register pressure.
+  - Run note:
+    `docs/perf/runs/scheduler-continuation-predicate-gates-2026-07-08.md`.

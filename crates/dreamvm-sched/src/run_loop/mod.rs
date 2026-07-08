@@ -513,16 +513,22 @@ impl Scheduler {
         if !self.io.dist_inbox_rx.is_empty() || !self.io.sched_inbox_rx.is_empty() {
             return false;
         }
-        if os_signal_inbox::has_pending()
-            || dreamvm_bif_erlang::trace::has_pending_ip_traces()
-            || dreamvm_bif_erlang::trace::has_pending_module_traces()
+        if os_signal_inbox::has_pending() || dreamvm_bif_erlang::trace::has_pending_module_traces()
         {
             return false;
         }
-        if dreamvm_bif_erlang::msacc::is_enabled_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::scheduler_wall_time::is_enabled_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::trace::system_profile_is_active_on(&self.env.vm_registries)
-            || dreamvm_bif_erlang::trace::system_monitor_any_on(&self.env.vm_registries)
+        let vm = &self.env.vm_registries;
+        if vm.msacc_enabled.load(std::sync::atomic::Ordering::Relaxed)
+            || vm
+                .wall_time_enabled
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || vm
+                .system_profile_active
+                .load(std::sync::atomic::Ordering::Relaxed)
+            || vm
+                .system_monitor_features
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
         {
             return false;
         }

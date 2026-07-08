@@ -260,8 +260,8 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status rerun after the native
-sieve list-filter helper (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via
+divergence). **Numbers below are the 2026-07-08 status rerun after scheduler
+continuation predicate gates (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via
 `perf-throughput.sh` on this 32-core box).** `ring` and `gen_server` ratios are
 noisy because their C-BEAM compute is sub-3ms; focused A/B counters are the
 better change signal for process-row tweaks. This is the plain release build,
@@ -270,15 +270,27 @@ not the PGO build
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 2.55 | 1.68 | **1.52x** | FAIL | scheduler + mailbox |
-| sieve | 0.68 | 0.48 | **1.42x** | PASS | native list-filter helper |
-| factorial | 227.06 | 619.30 | **0.37x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 72.84 | 52.10 | **1.40x** | PASS | fused recursion inside bar |
-| gen_server | 11.93 | 2.36 | **5.05x** | FAIL | monitor/send/receive + term clone/drop |
-| mutual | 17.43 | 11.09 | **1.57x** | FAIL | fused mutual recursion |
-| tailchain | 2.57 | 5.37 | **0.48x** | PASS | tail-call chain inside bar |
-| callext | 31.32 | 28.24 | **1.11x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 34.40 | 32.72 | **1.05x** | PASS | static nil append path |
+| ring | 4.27 | 1.57 | **2.71x** | FAIL | scheduler + mailbox |
+| sieve | 0.75 | 0.52 | **1.44x** | PASS | native list-filter helper |
+| factorial | 230.02 | 633.08 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 71.42 | 51.19 | **1.40x** | PASS | fused recursion inside bar |
+| gen_server | 10.39 | 1.73 | **6.00x** | FAIL | monitor/send/receive + term clone/drop |
+| mutual | 17.78 | 11.15 | **1.59x** | FAIL | fused mutual recursion |
+| tailchain | 4.48 | 5.45 | **0.82x** | PASS | tail-call chain inside bar |
+| callext | 33.92 | 28.04 | **1.21x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 37.95 | 32.27 | **1.18x** | PASS | static nil append path |
+
+**Scheduler continuation predicate gates 2026-07-08:** same-process
+continuation admission no longer checks the IP-trace thread-local when no
+IP-tracer port exists, and it reads the default-off msacc, scheduler wall time,
+system profile, and system monitor atomics directly instead of crossing small
+helper functions. Focused A/B moved `ping_pong_bench:run/1 100000` median
+800 ms -> 788 ms, with cycles 3.9001B -> 3.8287B. Focused long-ring median
+moved 73 ms -> 69 ms, with cycles 301.698M -> 299.223M. `mutual` timing was
+mixed, but instructions moved 3.2060B -> 3.1998B. The full status table above
+is correctness-clean and keeps the same FAIL set: `ring`, `gen_server`, and
+`mutual`. Details:
+`docs/perf/runs/scheduler-continuation-predicate-gates-2026-07-08.md`.
 
 **Native sieve list-filter helper 2026-07-08:** OTP BeamAsm fuses common
 list-match pairs and lowers `rem` through native arithmetic with generic
