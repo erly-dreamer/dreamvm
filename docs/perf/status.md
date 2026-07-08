@@ -416,6 +416,16 @@ tailchain profile no longer shows `getenv` / `CStr`,
 top rows. Details:
 `docs/perf/runs/scheduler-default-empty-drain-gates-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after slot context caching and lookup
+collapse:** hardware counters moved again on the shared slot-boundary row.
+Against the post-drain baseline, fib cycles moved 1.9024B -> 1.8679B and
+instructions 6.6346B -> 6.6059B; mutual cycles moved 1.1530B -> 1.1198B and
+instructions 4.3654B -> 4.3515B; tailchain cycles moved 1.8551B -> 1.8234B
+and instructions 9.8720B -> 9.8481B. The current tailchain profile no longer
+shows `DistInboxReceiver::drain` in the visible top rows, and scheduler
+`run_one` is 13.52%. Details:
+`docs/perf/runs/scheduler-slot-context-cache-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

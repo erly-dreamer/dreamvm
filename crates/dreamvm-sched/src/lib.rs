@@ -375,6 +375,56 @@ impl SchedulerId {
 // Scheduler
 // ---------------------------------------------------------------------------
 
+type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<DreamModule>>>;
+
+struct SlotContextCache {
+    module_generation: u64,
+    module_table: ModuleDispatchSnapshot,
+    init_args_generation: u64,
+    init_args: Arc<dreamvm_interp::InitArgs>,
+}
+
+impl SlotContextCache {
+    fn new(env: &Environment) -> Self {
+        let module_generation = env
+            .module_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let module_table = Arc::clone(env.modules.read().unwrap().dispatch_table());
+        let init_args_generation = env
+            .init_args_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let init_args = Arc::clone(&*env.init_args.read().unwrap());
+        Self {
+            module_generation,
+            module_table,
+            init_args_generation,
+            init_args,
+        }
+    }
+
+    fn module_table(&mut self, env: &Environment) -> ModuleDispatchSnapshot {
+        let generation = env
+            .module_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.module_generation != generation {
+            self.module_table = Arc::clone(env.modules.read().unwrap().dispatch_table());
+            self.module_generation = generation;
+        }
+        Arc::clone(&self.module_table)
+    }
+
+    fn init_args(&mut self, env: &Environment) -> Arc<dreamvm_interp::InitArgs> {
+        let generation = env
+            .init_args_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        if self.init_args_generation != generation {
+            self.init_args = Arc::clone(&*env.init_args.read().unwrap());
+            self.init_args_generation = generation;
+        }
+        Arc::clone(&self.init_args)
+    }
+}
+
 /// Top-level coordinator that drives a single `Pool<LatencyPolicy>`.
 ///
 /// At v0.2 this owns one concrete pool. The multi-pool enum pattern
@@ -406,6 +456,12 @@ pub struct Scheduler {
     /// into N scheduler threads; that program is separate from this chunk.
     /// See `docs/design/scheduler-environment-decomposition.md` Chunk 8.
     env: Arc<Environment>,
+    /// Per-scheduler cache for slot-local context snapshots.
+    ///
+    /// The authoritative state remains in `Environment`; this only avoids
+    /// taking read locks for immutable snapshots that did not change since this
+    /// scheduler last built a `ProcessBifCtx`.
+    slot_context_cache: SlotContextCache,
     /// OTP-service controllers bundled together (Phase 4 of the god-object
     /// decomposition). Holds the `ApplicationController` and any future
     /// controller-shaped state that belongs to OTP services rather than the
@@ -813,11 +869,13 @@ impl Scheduler {
             export_registry,
             EtsRegistry::new(),
         );
+        let slot_context_cache = SlotContextCache::new(&env);
 
         let sched = Self {
             pool: Pool::new(),
             table,
             env: Arc::new(env),
+            slot_context_cache,
             controllers,
             io: SchedulerIo::new(),
             // Single scheduler today (N=1). SchedulerId::FIRST == 1, matching
@@ -880,6 +938,7 @@ impl Scheduler {
     /// construction).
     pub fn new_sibling(&self, id: SchedulerId) -> Self {
         let env = Arc::clone(&self.env);
+        let slot_context_cache = SlotContextCache::new(&env);
         let pid_gen = self.table.arc_pid_gen();
         let atom_table = Arc::clone(&env.atom_table);
         let mut table = ProcessTable::with_arc_pid_gen(pid_gen, Arc::clone(&atom_table));
@@ -917,6 +976,7 @@ impl Scheduler {
             pool: Pool::new(),
             table,
             env,
+            slot_context_cache,
             controllers: Mutex::new(ControllerSet::new(ApplicationController::new(
                 controller_pid,
             ))),
@@ -1219,7 +1279,11 @@ impl Scheduler {
     /// Takes `&self` (interior mutability via `RwLock`) so this setter is
     /// callable on a future `Arc<Environment>` without `&mut` (Chunk 2).
     pub fn set_init_args(&self, init_args: dreamvm_interp::InitArgs) {
-        *self.env.init_args.write().unwrap() = std::sync::Arc::new(init_args);
+        let mut guard = self.env.init_args.write().unwrap();
+        *guard = std::sync::Arc::new(init_args);
+        self.env
+            .init_args_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Read back the current init args table.
@@ -1334,7 +1398,11 @@ impl Scheduler {
     /// Acquires the `modules` write lock for the duration of the swap (Chunk 5
     /// of `docs/design/scheduler-environment-decomposition.md`).
     pub fn register_module(&mut self, module: Arc<DreamModule>) {
-        self.env.modules.write().unwrap().register(module);
+        let mut guard = self.env.modules.write().unwrap();
+        guard.register(module);
+        self.env
+            .module_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Drop `module` from the cross-module dispatch table (mirror of
@@ -1349,7 +1417,11 @@ impl Scheduler {
     /// `ModuleRegistry::remove` for the in-flight-snapshot / live-frame safety
     /// argument.
     pub fn unregister_module(&mut self, module: &AtomIndex) {
-        self.env.modules.write().unwrap().remove(module);
+        let mut guard = self.env.modules.write().unwrap();
+        guard.remove(module);
+        self.env
+            .module_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
     /// Snapshot of the current cross-module dispatch table.

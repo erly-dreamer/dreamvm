@@ -754,14 +754,7 @@ impl Scheduler {
             ) {
                 continue;
             }
-            if self.pool.get_task_mut(&candidate).is_some() {
-                // Re-borrow now that the existence check passed: the
-                // earlier `if let Some(...)` is the right shape for the
-                // existence check, but we want the mutable borrow here.
-                let task = self
-                    .pool
-                    .get_task_mut(&candidate)
-                    .expect("just verified task present");
+            if let Some(task) = self.pool.get_task_mut(&candidate) {
                 break (candidate, task);
             }
             // Ghost pid (no BEAM task -- e.g. the application_controller
@@ -773,11 +766,6 @@ impl Scheduler {
             // (observability O4d). Then skip and pull the next one.
             self.reap_taskless_introspect(&candidate);
         };
-
-        // Mark process as Running in the lifecycle table.
-        if let Some(proc) = self.table.get_mut(&erl_pid) {
-            proc.status = ProcessStatus::Running;
-        }
 
         // M5: DREAM-only off-heap (in-transit) signal-queue hard cap
         // (`[resilience] max_signal_queue_len`).
@@ -818,20 +806,24 @@ impl Scheduler {
             .env
             .max_signal_queue_len
             .load(std::sync::atomic::Ordering::Relaxed);
-        let sigq_over_cap = sig_cap > 0
-            && self
-                .table
-                .get(&erl_pid)
-                .is_some_and(|proc| (proc.inbox.signal_len() as u64) >= sig_cap);
+        let mut signal_queue_len = 0usize;
+        let mut sigq_over_cap = false;
+        if let Some(proc) = self.table.get_mut(&erl_pid) {
+            proc.status = ProcessStatus::Running;
+            if sig_cap > 0 {
+                signal_queue_len = proc.inbox.signal_len();
+                sigq_over_cap = (signal_queue_len as u64) >= sig_cap;
+            }
+            task.interp.trace_flags = proc.flags.trace_flags;
+            task.interp.save_calls_depth = proc.flags.save_calls_depth;
+        } else {
+            task.interp.trace_flags = 0;
+            task.interp.save_calls_depth = None;
+        }
         if sigq_over_cap {
-            let sq_len = self
-                .table
-                .get(&erl_pid)
-                .map(|p| p.inbox.signal_len())
-                .unwrap_or(0);
             tracing::warn!(
                 pid = %erl_pid,
-                signal_queue_len = sq_len,
+                signal_queue_len = signal_queue_len,
                 cap = sig_cap,
                 "signal-queue hard cap (max_signal_queue_len) breached; terminating \
                  process with {{signal_queue_overflow, N}}"
@@ -859,25 +851,9 @@ impl Scheduler {
             return RunResult::Exited(erl_pid, ExitReason::Abnormal(reason), Term::from(0i64));
         }
 
-        // Sync the trace-flag cache on ProcessImpl from the authoritative
-        // Process.flags.trace_flags at slot entry.  This keeps the fast-path
-        // `process.trace_flags != 0` guard in maybe_emit_call_trace accurate
-        // for the full slot without any per-call table lookup.  Trace-flag
-        // mutations (erts_internal:trace/{3,4}) write Process.flags; the next
-        // slot's sync picks up the change.
-        //
-        // OTP keeps trace flags directly on the PCB so the no-trace fast path
-        // is a field load; this mirrors that design.
-        // Both caches read the SAME process's flags, so fold them into a single
-        // table lookup (save_calls_depth was previously a second redundant
-        // `get` of the same pid).
-        if let Some(p) = self.table.get(&erl_pid) {
-            task.interp.trace_flags = p.flags.trace_flags;
-            task.interp.save_calls_depth = p.flags.save_calls_depth;
-        } else {
-            task.interp.trace_flags = 0;
-            task.interp.save_calls_depth = None;
-        }
+        // The trace-flag and save-calls caches were synced in the entry
+        // `ProcessTable` borrow above, next to the Running transition and
+        // signal-cap check.
 
         // Reset reduction budget for this slot.
         task.interp.fcalls = LatencyPolicy::SLOT_BUDGET;
@@ -1015,12 +991,11 @@ impl Scheduler {
             mut deleted_modules,
             slot_elapsed,
         ) = {
-            // Snapshot the init_args for this slot (Chunk 7 per-op-locking
-            // discipline). The read lock is held only for the Arc::clone, then
-            // dropped immediately. The slot's ProcessBifCtx holds the Arc
-            // snapshot for the rest of the slot without holding any Environment
-            // lock -- the last slot-long Environment borrow is now gone.
-            let init_args_arc = Arc::clone(&*self.env.init_args.read().unwrap());
+            // Snapshot the read-mostly slot context handles. The cache refreshes
+            // only when a generation changed; unchanged compute slots avoid the
+            // module/init-args read locks entirely.
+            let init_args_arc = self.slot_context_cache.init_args(&self.env);
+            let module_table = self.slot_context_cache.module_table(&self.env);
             // R5: snapshot the runtime scheduler count for this slot's
             // `system_info` replies (Relaxed: set once at boot, never races a
             // reader). Bound before `proc_ctx` so the `&mut self.io`/`&mut
@@ -1047,13 +1022,9 @@ impl Scheduler {
                 ets_registry: Some(Arc::clone(&self.env.ets_registry)),
                 ets_ho_bif_table: Some(&self.env.bifs.ets_ho_bif_table),
                 ssl_ho_bif_table: Some(&self.env.bifs.ssl_ho_bif_table),
-                // Snapshot the dispatch table: read lock held only for the
-                // Arc::clone, then released.  The slot runs against this
-                // snapshot lock-free (OTP code-index reader-snapshot model,
-                // Chunk 5 of scheduler-environment-decomposition.md).
-                module_table: Some(Arc::clone(
-                    self.env.modules.read().unwrap().dispatch_table(),
-                )),
+                // Dispatch snapshot for this slot. Refreshed from the module
+                // registry only when code loading/purge bumped the generation.
+                module_table: Some(module_table),
                 code_server: Some(Arc::clone(&self.env.code_server)),
                 code_path: Some(Arc::clone(&self.env.code_path)),
                 loaded_modules: std::mem::take(&mut self.loaded_modules_scratch),

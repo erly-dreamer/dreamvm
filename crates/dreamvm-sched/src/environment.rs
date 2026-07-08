@@ -303,6 +303,15 @@ pub struct Environment {
     ///   controllers → ets_registry → code_server → code_path → **modules**
     pub modules: RwLock<ModuleRegistry>,
 
+    /// Generation for the cross-module dispatch snapshot.
+    ///
+    /// Incremented after every dispatch-table swap. A scheduler slot caches the
+    /// last `Arc<HashMap<...>>` it cloned and refreshes only when this generation
+    /// changes, so compute slots do not take the `modules` read lock just to
+    /// clone an unchanged snapshot. The module lock still owns the authoritative
+    /// table and preserves the OTP code-index snapshot rule.
+    pub module_generation: AtomicU64,
+
     /// On-demand code loading: the runtime module registry + search path (D1b).
     ///
     /// When a cross-module dispatch misses (the interpreter returns
@@ -404,6 +413,13 @@ pub struct Environment {
     /// dependency-free unless a slot-entry microbenchmark shows the read lock
     /// matters.
     pub init_args: RwLock<Arc<dreamvm_interp::InitArgs>>,
+
+    /// Generation for the init-argument snapshot.
+    ///
+    /// Written with `set_init_args` and read by scheduler slot caches. This
+    /// keeps the common post-boot slot from taking the `init_args` read lock
+    /// when no command-line flag table changed.
+    pub init_args_generation: AtomicU64,
 
     /// Code-loading mode (`-mode interactive | embedded`), from `VmConfig::boot.boot_mode`.
     ///
@@ -592,6 +608,7 @@ impl Environment {
             bifs,
             ets_registry: Arc::new(RwLock::new(ets_registry)),
             modules: RwLock::new(ModuleRegistry::new(dispatch_table, export_registry)),
+            module_generation: AtomicU64::new(0),
             code_server: Arc::new(Mutex::new(CodeServer::new())),
             code_path: Arc::new(RwLock::new(CodePath::new())),
             persistent_term_table: Arc::new(PtTable::new()),
@@ -600,6 +617,7 @@ impl Environment {
             resource_owner_registry: Arc::new(ResourceOwnerRegistry::new()),
             inet_async_inbox: Arc::new(InetAsyncInbox::new()),
             init_args: RwLock::new(Arc::new(dreamvm_interp::InitArgs::new())),
+            init_args_generation: AtomicU64::new(0),
             boot_mode: AtomicBootMode::new(BootMode::Interactive),
             dist_buf_busy_limit: AtomicU64::new(1_048_576),
             max_message_queue_len: AtomicU64::new(0),

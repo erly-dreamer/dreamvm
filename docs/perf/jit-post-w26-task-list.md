@@ -463,6 +463,23 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     drains, and clocks.
   - Run note:
     `docs/perf/runs/scheduler-default-empty-drain-gates-2026-07-08.md`.
+  - Landed follow-up: slot-local context snapshots now use per-scheduler
+    generation caches for the module dispatch table and `init_args`; the
+    entry-side Running transition, signal-cap check, and trace/save-calls cache
+    sync share one `ProcessTable` borrow; the dequeue path avoids a duplicate
+    task lookup; and the dist inbox has an empty fast path.
+  - Slot-context result: against the post-drain baseline, `fib:fib/1 37`
+    moved 1.9024B -> 1.8679B cycles and 6.6346B -> 6.6059B instructions,
+    `rec_mutual:mf/1 36` moved 1.1530B -> 1.1198B cycles and 4.3654B ->
+    4.3515B instructions, and `jit_tailchain:run/1 100000000` moved 1.8551B
+    -> 1.8234B cycles and 9.8720B -> 9.8481B instructions.
+  - Profile check after slot-context caching: `DistInboxReceiver::drain` is
+    gone from the visible tailchain top rows and `ProcessTable::get` is down to
+    0.34% in that sample. Remaining slot-boundary work is thread-local/current
+    context publication, cross-scheduler empty drain, GC root setup, and the
+    generated-code handoff.
+  - Run note:
+    `docs/perf/runs/scheduler-slot-context-cache-2026-07-08.md`.
 
 - [x] `call_ext`: remove immediate move ownership traffic from the boxed
   boundary.

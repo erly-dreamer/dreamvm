@@ -21,6 +21,13 @@ Research candidate. This focuses on the hot scheduler slot boundary where the
 same pid repeatedly crosses the `Pool` task map and the `ProcessTable` lifecycle
 map.
 
+Partial landed 2026-07-08: the dequeue path no longer performs a duplicate task
+lookup, and the slot entry `ProcessTable` borrow now covers the Running
+transition, signal-cap check, and trace/save-calls cache sync. The larger
+`RunningSlot` shape, especially post-dispatch lifecycle and GC-borrow
+consolidation, remains open. See
+`docs/perf/runs/scheduler-slot-context-cache-2026-07-08.md`.
+
 ## Current shape
 
 The split is clean and correctness-friendly:

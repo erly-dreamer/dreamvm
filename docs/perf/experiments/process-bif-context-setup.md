@@ -22,9 +22,15 @@ code-change queues (`loaded_modules` / `deleted_modules`) took the same
 shape. A 2026-07-07 live audit found `spawn_requests` was dead context
 plumbing: no producer populated it and no drain consumed it after the
 spawn path moved to `Process::spawn_intent` plus `drain_spawn_intents`.
-That field was deleted rather than given scratch storage. The remaining
-legs (cached immutable handles, generation-stamped module / init-arg
-snapshots, lazy rare-subsystem context) are still research candidates.
+That field was deleted rather than given scratch storage. The cached immutable
+handle and lazy rare-subsystem context legs are still research candidates.
+
+The generation-stamped snapshot leg landed on 2026-07-08 as part of the
+scheduler slot-context pass. Each scheduler now caches the module dispatch
+snapshot and `init_args` `Arc`, refreshing only when the corresponding
+environment generation changes. The same pass also folded several entry-side
+same-pid process reads and added an empty dist-inbox fast path. See
+`docs/perf/runs/scheduler-slot-context-cache-2026-07-08.md`.
 
 This doc covers the per-slot cost of constructing `ProcessBifCtx`,
 before the interpreter executes the first instruction in the slot.

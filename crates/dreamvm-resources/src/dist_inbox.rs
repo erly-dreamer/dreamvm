@@ -73,6 +73,8 @@ pub const DIST_INBOX_SOFT_CAP: usize = 8192;
 struct DistInboxInner {
     /// The queued events, drained wholesale by the scheduler at slot entry.
     queue: Mutex<Vec<DistEvent>>,
+    /// Current queued depth for empty fast paths and metrics.
+    queued: AtomicUsize,
     /// Highest queued depth ever observed (monotonic gauge).
     high_water: AtomicUsize,
     /// Count of pushes that landed while the queue was at or over
@@ -84,6 +86,7 @@ impl DistInboxInner {
     fn new() -> Self {
         Self {
             queue: Mutex::new(Vec::new()),
+            queued: AtomicUsize::new(0),
             high_water: AtomicUsize::new(0),
             soft_cap_hits: AtomicU64::new(0),
         }
@@ -740,7 +743,9 @@ impl DistInboxSender {
         let depth = {
             let mut q = self.inner.queue.lock().expect("dist inbox poisoned");
             q.push(event);
-            q.len()
+            let depth = q.len();
+            self.inner.queued.store(depth, Ordering::Release);
+            depth
         };
         self.inner.high_water.fetch_max(depth, Ordering::Relaxed);
         if depth >= DIST_INBOX_SOFT_CAP {
@@ -764,7 +769,13 @@ impl DistInboxReceiver {
     /// the next batch. Returns an empty `Vec` if nothing is queued.
     /// Never blocks.
     pub fn drain(&self) -> Vec<DistEvent> {
-        std::mem::take(&mut self.inner.queue.lock().expect("dist inbox poisoned"))
+        if self.inner.queued.load(Ordering::Acquire) == 0 {
+            return Vec::new();
+        }
+        let mut queue = self.inner.queue.lock().expect("dist inbox poisoned");
+        let events = std::mem::take(&mut *queue);
+        self.inner.queued.store(queue.len(), Ordering::Release);
+        events
     }
 
     /// Returns `true` if no events are queued.
@@ -773,17 +784,13 @@ impl DistInboxReceiver {
     /// `is_empty()` the loop can sleep; if not, it should drive the
     /// scheduler immediately. See chunk 5.
     pub fn is_empty(&self) -> bool {
-        self.inner
-            .queue
-            .lock()
-            .expect("dist inbox poisoned")
-            .is_empty()
+        self.inner.queued.load(Ordering::Acquire) == 0
     }
 
     /// Current number of undrained events -- the live inbox depth (resilience
     /// metric, item #203).
     pub fn depth(&self) -> usize {
-        self.inner.queue.lock().expect("dist inbox poisoned").len()
+        self.inner.queued.load(Ordering::Acquire)
     }
 
     /// Highest depth ever observed on this inbox (monotonic gauge).
