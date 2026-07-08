@@ -260,8 +260,8 @@ correctness gate; (2) the **const-generic `run<const JIT: bool>` split** to zero
 These are dispatch-isolating proxies; the oracle is BeamAsm-JIT, so the
 comparison is interpreter-vs-JIT. Reported, not gated. Ratio = DREAM / C-BEAM
 compute (lower is better); results matched on both VMs (no BEAM-compat
-divergence). **Numbers below are the 2026-07-08 status run after scheduler
-continuation timing gates and burst-cap tuning on the main release binary
+divergence). **Numbers below are the 2026-07-08 status run after process-BIF
+call-site hints and HO dispatch gates on the main release binary
 (`unsafe-jit` DEFAULT-ON, `REPS=11 WARMUP=1` via `perf-throughput.sh` on this
 32-core box).** `ring` and `gen_server` ratios are noisy because their C-BEAM
 compute is sub-2ms; the DREAM D-cmp ms is the more stable signal. This is the
@@ -269,15 +269,25 @@ plain release build, not the PGO build (`experiments/pgo-release-build.md`).
 
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 3.91 | 1.46 | **2.68x** | FAIL | scheduler + mailbox |
-| sieve | 3.51 | 0.49 | **7.13x** | FAIL | list recursion |
-| factorial | 235.73 | 625.75 | **0.38x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 75.68 | 50.10 | **1.51x** | FAIL | fused recursion + scheduler seam |
-| gen_server | 12.58 | 1.77 | **7.10x** | FAIL | mailbox + spawn |
-| mutual | 22.23 | 11.06 | **2.01x** | FAIL | fused mutual recursion |
-| tailchain | 4.12 | 5.32 | **0.77x** | PASS | tail-call chain now inside bar |
-| callext | 35.65 | 28.68 | **1.24x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 36.19 | 32.72 | **1.11x** | PASS | static nil append path |
+| ring | 6.51 | 1.64 | **3.97x** | FAIL | scheduler + mailbox |
+| sieve | 2.77 | 0.50 | **5.58x** | FAIL | list recursion |
+| factorial | 226.97 | 591.57 | **0.38x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 72.06 | 49.66 | **1.45x** | PASS | fused recursion + scheduler seam |
+| gen_server | 8.38 | 1.72 | **4.88x** | FAIL | dispatch + term clone/drop |
+| mutual | 17.06 | 11.20 | **1.52x** | FAIL | fused mutual recursion |
+| tailchain | 3.15 | 5.37 | **0.59x** | PASS | tail-call chain inside bar |
+| callext | 30.84 | 28.40 | **1.09x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 30.87 | 32.28 | **0.96x** | PASS | static nil append path |
+
+**Status re-measure 2026-07-08 after process-BIF call-site hints and HO
+dispatch gates (`REPS=11 WARMUP=1`, correctness all-PASS):** `gen_server`
+moved from the previous documented 7.10x run to 4.88x here. Focused
+interleaved A/B on `ping_pong_bench:run/1 100000` moved 932.482 ms ->
+836.020 ms, about -10.3%. The post-change profile has `BifTable::lookup` down
+to 0.60%, `ProcessBifTable::lookup` at 0.37%, and the lists/maps/ssl HO-table
+lookup rows no longer appear. `fib`, `tailchain`, `callext`, and `callext_bif`
+are inside the 1.5x bar in this run; `mutual` is just outside at 1.52x.
+Details: `docs/perf/runs/process-bif-callsite-hints-2026-07-08.md`.
 
 **Status re-measure 2026-07-08 after scheduler continuation timing gates and
 burst-cap tuning (`REPS=11 WARMUP=1`, correctness all-PASS):** `fib` is just

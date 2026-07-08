@@ -93,6 +93,7 @@ fn caller_module(
                 function: bval.clone(),
                 arity: 0,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
     ];
@@ -145,6 +146,7 @@ fn mixed_caller_module(
                 function: bval.clone(),
                 arity: 0,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
         Instruction::CallOnly {

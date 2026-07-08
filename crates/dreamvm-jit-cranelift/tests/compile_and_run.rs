@@ -1491,6 +1491,7 @@ fn leaf_function_does_not_absorb_following_function() {
                 function: callee_atom,
                 arity: 0,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
         Instruction::Return,
@@ -1612,6 +1613,7 @@ fn cache_keys_on_module_identity_not_just_name_arity() {
                     function: callee_atom,
                     arity: 0,
                     bif_ref: None,
+                    process_bif_index: None,
                 },
             },
         ];

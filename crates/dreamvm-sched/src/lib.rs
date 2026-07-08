@@ -2849,6 +2849,7 @@ mod tests {
                         function: yield_fn,
                         arity: 0,
                         bif_ref: None,
+                        process_bif_index: None,
                     },
                 },
                 Instruction::Move {
@@ -2883,6 +2884,7 @@ mod tests {
                 function,
                 arity: 0,
                 bif_ref: None,
+                process_bif_index: None,
             },
         };
         let ok = atom_table.intern("ok").unwrap();
@@ -3715,6 +3717,7 @@ mod tests {
                         function: exit_fn,
                         arity: 1,
                         bif_ref: None,
+                        process_bif_index: None,
                     },
                 },
             ],
@@ -6403,6 +6406,7 @@ mod tests {
                         function: run_fn,
                         arity: 0,
                         bif_ref: None,
+                        process_bif_index: None,
                     },
                 },
             ],

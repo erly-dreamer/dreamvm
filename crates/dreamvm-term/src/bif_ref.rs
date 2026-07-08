@@ -80,4 +80,22 @@ pub trait BifResolver {
     ) -> Option<BifRef> {
         None
     }
+
+    /// Resolve a process-context BIF to its process-BIF table index.
+    ///
+    /// Used by [`dreamvm_ir::ExtFunc`] to cache direct `call_ext` /
+    /// `call_ext_only` process-BIF targets at lowering time. Static BIFs still
+    /// use [`Self::resolve_static_bif`]; this method is only for BIFs whose
+    /// bodies require the live caller process and `ProcessTable`.
+    ///
+    /// The default returns `None`, so non-runtime resolvers used in tests keep
+    /// the existing runtime lookup path.
+    fn resolve_process_bif_index(
+        &self,
+        _module: &erly_symbols::Atom,
+        _function: &erly_symbols::Atom,
+        _arity: u32,
+    ) -> Option<u32> {
+        None
+    }
 }

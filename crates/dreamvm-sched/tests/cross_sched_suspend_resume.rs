@@ -158,6 +158,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
                     function: bif_atom,
                     arity: 1,
                     bif_ref: None,
+                    process_bif_index: None,
                 },
             });
         } else {
@@ -170,6 +171,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
                     function: bif_atom,
                     arity: 1,
                     bif_ref: None,
+                    process_bif_index: None,
                 },
             });
         }

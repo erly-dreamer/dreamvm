@@ -10279,12 +10279,14 @@ struct ProcessBifSlot {
 /// compatibility with `dreamvm-interp`'s `ProcessBifCtx` dispatch path.
 /// The BIF bodies now call macro-generated `_inner` functions (ADR 0003).
 ///
-/// The table is built by [`ProcessBifTable::new`] from the
-/// [`dreamvm_process::ProcessBifRegistration`] inventory -- every linked
+/// The table is built by [`ProcessBifTable::new`] from
+/// [`PROCESS_BIF_REGISTRY`], the collected
+/// [`dreamvm_process::ProcessBifRegistration`] inventory view. Every linked
 /// crate's process-aware BIFs (`erlang:*` plus `dreamvm-bif-ssl`'s
-/// `ssl:controlling_process/2`) with no manual per-crate aggregation. `lookup`
-/// returns an index into the owned `slots` Vec; `dispatch` runs the slot at
-/// that index. The interpreter's `lookup`/`dispatch` consult API is unchanged.
+/// `ssl:controlling_process/2`) land there with no manual per-crate
+/// aggregation. `lookup` returns an index into the owned `slots` Vec; `dispatch`
+/// runs the slot at that index. The interpreter's `lookup`/`dispatch` consult
+/// API is unchanged.
 pub struct ProcessBifTable {
     by_mfa: HashMap<(String, String, u32), usize>,
     slots: Vec<ProcessBifSlot>,
@@ -10293,14 +10295,15 @@ pub struct ProcessBifTable {
 impl ProcessBifTable {
     /// Build the table from the `ProcessBifRegistration` inventory.
     ///
-    /// Walks `inventory::iter::<ProcessBifRegistration>()` -- every
-    /// `#[bif(..., wants_process)]` submission plus the hand-written
-    /// process-shim submits -- across all linked crates. In a production node
-    /// this aggregates `dreamvm-bif-erlang` and `dreamvm-bif-ssl` with no manual
-    /// step (the old per-crate `extend_from` aggregation is gone: `inventory`
-    /// collects the whole binary's registrations).
+    /// Walks [`PROCESS_BIF_REGISTRY`], whose order is also used by
+    /// `BifTable::extend_process_bif_resolver`. That shared order lets IR
+    /// lowering cache a process-BIF table index for direct `call_ext` sites.
+    /// In a production node this aggregates `dreamvm-bif-erlang` and
+    /// `dreamvm-bif-ssl` with no manual step (the old per-crate `extend_from`
+    /// aggregation is gone: `inventory` collects the whole binary's
+    /// registrations).
     pub fn new() -> Self {
-        Self::from_registrations(inventory::iter::<ProcessBifRegistration>().copied())
+        Self::from_registrations(PROCESS_BIF_REGISTRY.iter().copied())
     }
 
     /// Build the table from an explicit sequence of registrations.

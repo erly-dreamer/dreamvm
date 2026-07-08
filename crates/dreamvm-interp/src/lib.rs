@@ -10707,6 +10707,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             function: int_fn_atom,
             arity: 2,
             bif_ref: None,
+            process_bif_index: None,
         };
         // The two args (Data, Encoding) are already in x_regs[0..2] -- the trap
         // forwards them unchanged, so no register shuffle is needed.
@@ -15753,6 +15754,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             eff_arity,
             DispatchSite::Apply3 { is_tail },
             None,
+            None,
         ) {
             MfaDispatchOutcome::Handled(step) => Some(step),
             MfaDispatchOutcome::FallThrough => {
@@ -15929,6 +15931,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     &fun_name,
                     closure.arity,
                     DispatchSite::Apply2 { is_tail },
+                    None,
                     None,
                 ) {
                     MfaDispatchOutcome::Handled(step) => return Some(step),
@@ -17568,8 +17571,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// [`dreamvm_ir::ExtFunc::bif_ref`] operand field (populated at IR-lowering
     /// time). When present it replaces the per-call `BifTable::lookup` (two
     /// `String` allocations + a `HashMap` probe) at the static-BIF point below;
-    /// when `None` the lookup runs as before. Dynamic sites (apply / call_fun)
+    /// when `None` the lookup runs as before unless `process_bif_hint` proves
+    /// the direct call site is a process BIF. Dynamic sites (apply / call_fun)
     /// have no `ExtFunc` and pass `None`.
+    ///
+    /// `process_bif_hint` is the cached process-BIF table index from
+    /// [`dreamvm_ir::ExtFunc::process_bif_index`]. It is consumed only after
+    /// all intercepts that precede process-BIF dispatch have had a chance to
+    /// fire.
     fn dispatch_resolved_mfa(
         &mut self,
         module_name: &str,
@@ -17577,6 +17586,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
         site: DispatchSite,
         static_bif_hint: Option<BifRef>,
+        process_bif_hint: Option<u32>,
     ) -> MfaDispatchOutcome {
         // P6: this is THE MFA-resolution funnel (CallExt / CallExtOnly / apply /
         // call_fun). Hold a `CaughtDispatch` guard across the whole body so every
@@ -17833,13 +17843,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // HO fallback (Fallback 2b).
         //
         // `static_bif_hint` (from `ExtFunc::bif_ref`, populated at lower time)
-        // is the cached resolution: `Some` => dispatch directly by index;
-        // `None` => the MFA is known-absent from the static table (cached miss),
-        // so the lookup is skipped too. Either way no per-call `String`
-        // allocation / `HashMap` probe. Dynamic sites (apply) pass `None` from a
-        // real lookup; the `or_else` keeps their behaviour identical.
-        if let Some(bif_ref) =
-            static_bif_hint.or_else(|| self.bif_table.lookup(module_name, func_name, dest_arity))
+        // is the cached resolution: `Some` => dispatch directly by index. A
+        // direct process-BIF call site has `process_bif_hint`, so skip the
+        // static-table miss probe and fall through to the process table below.
+        // Dynamic sites (apply) have no hints and keep the real lookup.
+        let static_bif_ref = static_bif_hint.or_else(|| {
+            if process_bif_hint.is_some() {
+                None
+            } else {
+                self.bif_table.lookup(module_name, func_name, dest_arity)
+            }
+        });
+        if let Some(bif_ref) = static_bif_ref
             && !self.is_maps_iterator_fun_order(module_name, func_name, arity)
             && !self.unicode_bif_defers_to_bytecode(module_name, func_name, arity)
         {
@@ -17858,7 +17873,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         // --- Process-BIF / HO tables / ETS (require proc_ctx) ---
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            if let Some(idx) = ctx.process_bif_table.lookup(module_name, func_name, arity) {
+            let process_bif_idx = process_bif_hint
+                .map(|idx| idx as usize)
+                .or_else(|| ctx.process_bif_table.lookup(module_name, func_name, arity));
+            if let Some(idx) = process_bif_idx {
                 trace_dispatch(
                     trace_label,
                     module_name,
@@ -17992,9 +18010,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 };
                 return Handled(step);
-            } else if let Some(idx) = ctx
-                .lists_ho_bif_table
-                .and_then(|t| t.lookup(module_name, func_name, arity))
+            } else if module_name == "lists"
+                && let Some(idx) = ctx
+                    .lists_ho_bif_table
+                    .and_then(|t| t.lookup(module_name, func_name, arity))
             {
                 // Fallback 2a: higher-order lists BIF (A4 + #54). Capture the
                 // resume IP BEFORE dispatch -- setup_closure_entry overwrites
@@ -18007,9 +18026,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let result =
                     table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
                 return Handled(self.finish_ho_bif_step(result, is_tail, outer_resume_ip));
-            } else if let Some(idx) = ctx
-                .maps_ho_bif_table
-                .and_then(|t| t.lookup(module_name, func_name, arity))
+            } else if module_name == "maps"
+                && let Some(idx) = ctx
+                    .maps_ho_bif_table
+                    .and_then(|t| t.lookup(module_name, func_name, arity))
             {
                 // Fallback 2b: higher-order maps BIF (A4, #54 chunk 4). Capture
                 // the resume IP BEFORE dispatch (see the lists arm).
@@ -18021,9 +18041,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let result =
                     table.dispatch::<ProcessImpl<P>>(idx, self.process, Some(&mut *ctx), &args);
                 return Handled(self.finish_ho_bif_step(result, is_tail, outer_resume_ip));
-            } else if let Some(idx) = ctx
-                .ssl_ho_bif_table
-                .and_then(|t| t.lookup(module_name, func_name, arity))
+            } else if module_name == "ssl"
+                && let Some(idx) = ctx
+                    .ssl_ho_bif_table
+                    .and_then(|t| t.lookup(module_name, func_name, arity))
             {
                 // Fallback 2c: higher-order ssl BIF (ssl:filter_cipher_suites/2).
                 // Synchronous apply_fun dispatch -- no NativeOutcome / trap.
@@ -18598,6 +18619,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest.arity,
             DispatchSite::CallExt,
             dest.bif_ref,
+            dest.process_bif_index,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback::<JIT>(dest),
@@ -19027,6 +19049,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             dest.arity,
             DispatchSite::CallExtOnly,
             dest.bif_ref,
+            dest.process_bif_index,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_only_user_module_fallback(dest),
@@ -22744,7 +22767,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             } else {
                 DispatchSite::CallFun
             };
-            match self.dispatch_resolved_mfa(&mod_name, &fun_name, arity, bif_site, None) {
+            match self.dispatch_resolved_mfa(&mod_name, &fun_name, arity, bif_site, None, None) {
                 MfaDispatchOutcome::Handled(step) => return step,
                 MfaDispatchOutcome::FallThrough => {
                     // Not a native BIF: dispatch into the user module.
@@ -23019,6 +23042,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             *arity,
             DispatchSite::Apply,
             None,
+            None,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {
@@ -23197,6 +23221,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             &fun_name_str,
             *arity,
             DispatchSite::ApplyLast,
+            None,
             None,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
@@ -30441,6 +30466,7 @@ mod tests {
                     function: leaf.clone(),
                     arity: 0,
                     bif_ref: None,
+                    process_bif_index: None,
                 },
             },
             Instruction::Return,
@@ -30587,6 +30613,7 @@ mod tests {
             function: is_integer_fn,
             arity: 1,
             bif_ref: None,
+            process_bif_index: None,
         };
 
         // Module layout:
@@ -30746,6 +30773,7 @@ mod tests {
             function: self_atom,
             arity: 0,
             bif_ref: None,
+            process_bif_index: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -31435,6 +31463,7 @@ mod tests {
             function: apply_index,
             arity: 3,
             bif_ref: None,
+            process_bif_index: None,
         };
         let instructions = vec![
             Instruction::Label { n: 10 },
@@ -31822,6 +31851,7 @@ mod tests {
             function: part_atom,
             arity: 2,
             bif_ref: None,
+            process_bif_index: None,
         };
         // run/0:  catch binary:part(<<"abc">>, {0,9})  -- raises badarg.
         let instructions = vec![
@@ -32178,6 +32208,7 @@ mod tests {
             function: pi_atom,
             arity: 2,
             bif_ref: None,
+            process_bif_index: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -34443,6 +34474,7 @@ mod tests {
             function: apply_atom,
             arity: 2,
             bif_ref: None,
+            process_bif_index: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -34951,6 +34983,7 @@ mod tests {
                     function: send_atom,
                     arity: 2,
                     bif_ref: None,
+                    process_bif_index: None,
                 },
             },
         ];
@@ -37236,6 +37269,7 @@ mod tests {
                     function: callee_fun,
                     arity: 0,
                     bif_ref: None,
+                    process_bif_index: None,
                 },
             },
             Instruction::Return,

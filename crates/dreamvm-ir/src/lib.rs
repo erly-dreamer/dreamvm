@@ -224,16 +224,25 @@ pub struct ExtFunc {
     /// [`dreamvm_bif_erlang::BifTable`]; the interpreter's `call_ext` path
     /// dispatches directly via this index, skipping the per-call
     /// `BifTable::lookup` (two `String` allocations + a `HashMap` probe).
-    /// `None` => the MFA is NOT in the static table (a process-BIF, ETS BIF,
-    /// HO table, intercept, or user module); the interpreter falls back to
-    /// the full resolution chain.
+    /// `None` => the MFA is NOT known to be in the static table. It may still
+    /// be a process BIF, ETS BIF, HO table, intercept, or user module; the
+    /// interpreter falls back to the full resolution chain.
     ///
     /// Resolved once via the [`BifResolver`] in [`require_ext_func`]. The
     /// inventory index is deterministic per binary, so a `BifRef` resolved at
-    /// lower time is valid for the table's life. `None` is also sticky: a
-    /// miss at lower time means the MFA is genuinely absent from the static
-    /// table, so the cached miss lets `call_ext` skip the lookup too.
+    /// lower time is valid for the table's life.
     pub bif_ref: Option<BifRef>,
+    /// Process-BIF-table resolution, cached once at IR-lowering time.
+    ///
+    /// `Some(index)` => this MFA is registered in the process-aware BIF table
+    /// (for example `erlang:monitor/3`, `erlang:demonitor/2`, `erlang:self/0`).
+    /// The interpreter consumes the index only after the ordered intercept
+    /// chain, then dispatches through `ProcessBifTable` with the live caller
+    /// process and `ProcessTable` context.
+    ///
+    /// Kept separate from [`Self::bif_ref`] because process BIFs cannot be
+    /// dispatched through the static `BifFn` table.
+    pub process_bif_index: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------

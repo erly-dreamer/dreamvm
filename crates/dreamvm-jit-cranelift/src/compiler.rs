@@ -11428,6 +11428,7 @@ mod tests {
             function: atom_index("++"),
             arity: 2,
             bif_ref: bif_table.lookup("erlang", "++", 2),
+            process_bif_index: None,
         }
     }
 

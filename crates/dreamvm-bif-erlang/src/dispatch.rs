@@ -242,9 +242,10 @@ pub struct ExtBifEntry {
 /// assigned indices in the range
 /// `[PROCESS_BIF_SENTINEL_BASE, PROCESS_BIF_SENTINEL_BASE + N)`.
 /// These indices are placed in a separate lookup map that
-/// [`BifTable::resolve_bif`] consults but [`BifTable::lookup`] does NOT.
-/// This keeps the runtime dispatch path (scheduler, interpreter call_ext
-/// intercept) unchanged while giving the IR lowerer a non-`None` result.
+/// [`BifTable::resolve_bif`] and [`BifResolver::resolve_process_bif_index`]
+/// consult but [`BifTable::lookup`] does NOT. This keeps process BIFs out of
+/// the static `BifFn` dispatch path while allowing direct bytecode call sites
+/// to cache the `ProcessBifTable` slot.
 ///
 /// If dispatch of a sentinel index is ever attempted (e.g. via a future
 /// `gc_bif*` opcode for a process BIF), `BifTable::dispatch` panics with a
@@ -702,10 +703,12 @@ impl BifTable {
     /// [`BifRef`] values use sentinel indices (>= [`PROCESS_BIF_SENTINEL_BASE`])
     /// that are outside the normal dispatch range.
     ///
-    /// **This does NOT touch the runtime dispatch path.** [`BifTable::lookup`]
-    /// is unchanged; the interpreter's `static_bif_ref` lookup still returns
-    /// `None` for process BIFs, leaving the `ProcessBifCtx` fallback chain
-    /// intact.
+    /// **This does NOT touch the static BIF dispatch path.**
+    /// [`BifTable::lookup`] is unchanged; the interpreter's `static_bif_ref`
+    /// lookup still returns `None` for process BIFs. Direct call sites may
+    /// separately cache the `ProcessBifTable` slot via
+    /// [`BifResolver::resolve_process_bif_index`], but dispatch still goes
+    /// through `ProcessBifCtx`.
     ///
     /// **Why resolver stubs, not real entries.** Process BIFs require `&Pid`
     /// and `&mut ProcessTable` context that the `BifFn` signature
@@ -800,6 +803,24 @@ impl BifResolver for BifTable {
     /// to resolve it, identical to the pre-cache behaviour.
     fn resolve_static_bif(&self, module: &Atom, function: &Atom, arity: u32) -> Option<BifRef> {
         self.lookup(module.as_str(), function.as_str(), arity)
+    }
+
+    /// Process-BIF-table-only resolution for direct `call_ext` hints.
+    ///
+    /// [`BifTable::extend_process_bif_resolver`] stores sentinel [`BifRef`]
+    /// values whose offset from [`PROCESS_BIF_SENTINEL_BASE`] is the matching
+    /// [`crate::process::PROCESS_BIF_REGISTRY`] index. `ProcessBifTable::new`
+    /// builds from the same registry order, so the offset is also the dispatch
+    /// slot index.
+    fn resolve_process_bif_index(&self, module: &Atom, function: &Atom, arity: u32) -> Option<u32> {
+        let key = (
+            module.as_str().to_string(),
+            function.as_str().to_string(),
+            arity,
+        );
+        let bif = self.process_resolver.get(&key).copied()?;
+        debug_assert!(bif.index() >= PROCESS_BIF_SENTINEL_BASE);
+        Some(bif.index() - PROCESS_BIF_SENTINEL_BASE)
     }
 }
 
@@ -1126,6 +1147,33 @@ mod tests {
             bif_ref.index(),
             super::PROCESS_BIF_SENTINEL_BASE,
         );
+    }
+
+    #[test]
+    fn process_bif_index_resolution_matches_process_table_slots() {
+        use dreamvm_term::BifResolver;
+        let mut table = BifTable::new();
+        table.extend_process_bif_resolver();
+        let process_bifs = crate::process::ProcessBifTable::new();
+
+        for entry in crate::process::PROCESS_BIF_REGISTRY.iter() {
+            let index = table
+                .resolve_process_bif_index(&atom(entry.module), &atom(entry.function), entry.arity)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{}:{}/{} must resolve to a process-BIF table index",
+                        entry.module, entry.function, entry.arity
+                    )
+                });
+            assert_eq!(
+                process_bifs.lookup(entry.module, entry.function, entry.arity),
+                Some(index as usize),
+                "{}:{}/{} resolver index must match ProcessBifTable slot",
+                entry.module,
+                entry.function,
+                entry.arity,
+            );
+        }
     }
 
     #[test]

@@ -88,6 +88,7 @@ fn inbox_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::AtomIn
                 function: gc_idx.clone(),
                 arity: 0,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
         Instruction::Label { n: 2 },

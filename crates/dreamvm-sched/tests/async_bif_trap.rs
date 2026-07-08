@@ -91,6 +91,7 @@ fn call_bif_module(
                 function: callee_fun_idx,
                 arity: call_arity,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
         Instruction::Return,
@@ -656,6 +657,7 @@ fn tail_cross_process_info_module(
                 function: pi_idx,
                 arity: 2,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
     ];

@@ -81,6 +81,7 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
                 function: send_idx.clone(),
                 arity: 2,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
         // erlang:garbage_collect() -> yields + forces the slot-boundary GC on
@@ -93,6 +94,7 @@ fn dist_send_gc_module(atom_table: &AtomTable) -> (DreamModule, dreamvm_term::At
                 function: gc_idx.clone(),
                 arity: 0,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
         // Return `ok`.

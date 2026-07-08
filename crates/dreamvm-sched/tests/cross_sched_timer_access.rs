@@ -68,6 +68,7 @@ fn access_module(atoms: &AtomTable, suffix: &str, op: &str) -> (DreamModule, Ato
                 function: op_atom,
                 arity: 1,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
     ];
@@ -108,6 +109,7 @@ fn async_cancel_module(atoms: &AtomTable, suffix: &str) -> (DreamModule, AtomInd
                 function: cancel,
                 arity: 2,
                 bif_ref: None,
+                process_bif_index: None,
             },
         },
         // Park: keep the process alive so the async info message can arrive.

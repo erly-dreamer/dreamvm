@@ -13,7 +13,7 @@ use dreamvm_ir::{
     AtomLowerer, DreamModule, FReg, Instruction, IrError, Label, Operand, Register, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
-use dreamvm_term::{AtomIndex, ReprView, Term};
+use dreamvm_term::{AtomIndex, BifResolver, ReprView, Term};
 use erly_beam_disasm::Instruction as DisasmInstruction;
 use erly_symbols::Atom;
 
@@ -775,6 +775,65 @@ fn call_ext_only_lowers_correctly() {
         assert_eq!(dest.module, erlang_idx);
         assert_eq!(dest.function, gmi_idx);
         assert_eq!(dest.arity, 1);
+    }
+}
+
+#[test]
+fn call_ext_caches_process_bif_index_when_resolver_is_extended() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let erlang = Atom::from_str("erlang").unwrap();
+    let self_fn = Atom::from_str("self").unwrap();
+
+    let module = one_function_module(
+        "m",
+        "f",
+        0,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(0),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("call_ext", 77, 2),
+                vec![
+                    DisasmOperand::U(0),
+                    DisasmOperand::ExtFunc {
+                        module: erlang.clone(),
+                        function: self_fn.clone(),
+                        arity: 0,
+                    },
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let mut bif_table = make_bif_table();
+    bif_table.extend_process_bif_resolver();
+    let dm = lower(&module, &lowerer, &bif_table).expect("lower must succeed");
+    let found = dm
+        .instructions
+        .iter()
+        .find(|i| matches!(i, Instruction::CallExt { .. }))
+        .unwrap();
+    if let Instruction::CallExt { arity, dest } = found {
+        assert_eq!(*arity, 0);
+        assert_eq!(dest.bif_ref, None);
+        assert_eq!(
+            dest.process_bif_index,
+            bif_table.resolve_process_bif_index(&erlang, &self_fn, 0)
+        );
+        assert!(dest.process_bif_index.is_some());
     }
 }
 
