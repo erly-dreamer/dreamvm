@@ -465,6 +465,16 @@ What lands, per component (all `dreamvm-jit-cranelift`):
   interpreter resume at `callonly_ip` without putting cold reboxing work on
   every ping/pong hop. The focused A/B is
   `docs/perf/runs/jit-tailcycle-cold-rebox-2026-07-08.md`.
+- **Native recursion seam state sharing (2026-07-08 follow-up).** Typed
+  native-recursion yields now park continuation-site metadata as shared
+  immutable `Arc<[NativeRecursionSite]>` state, and resume uses the parked
+  metadata instead of cloning the compiled function's metadata table again.
+  `execute_jit` receives metadata only for calls that can actually yield a
+  typed native-recursion state. Saved entry args use inline `SmallVec` storage
+  for the hot arity-1 and arity-2 rows, preserving the defensive deopt rerun
+  without a heap `Vec` on those entries. The change is a small measured seam
+  win, not a new dominant lever; see
+  `docs/perf/runs/jit-native-recursion-seam-state-2026-07-08.md`.
 - **Stack + scheduler fairness.** The burst clamp (`recursive` ->
   `min(fcalls, JIT_RECURSION_BURST)` in `try_call`) bounds the native
   machine-stack depth (each native tail call charges >= 1, so depth <= burst).

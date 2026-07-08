@@ -438,6 +438,18 @@ positive. The fresh tailchain profile has generated ping/pong at 46.08%
 combined and scheduler `run_one` at 20.74%. Details:
 `docs/perf/runs/jit-tailcycle-cold-rebox-2026-07-08.md`.
 
+**Focused re-measure 2026-07-08 after native recursion seam state sharing:**
+the entry/resume seam moved slightly, but did not change the ranking. The JIT
+now shares typed continuation-site metadata with `Arc<[NativeRecursionSite]>`
+and saves hot arity-1/arity-2 entry args with inline `SmallVec` storage.
+Hardware counters against the post-cold-rebox baseline moved `fib:fib/1 37`
+cycles 1.8716B -> 1.8521B and instructions 6.6051B -> 6.5436B;
+`rec_mutual:mf/1 36` cycles 1.1205B -> 1.1089B and instructions 4.3453B ->
+4.3020B; `jit_tailchain:run/1 100000000` cycles 1.3727B -> 1.3551B and
+instructions 5.3745B -> 5.3537B. The focused profiles still put generated JIT
+bodies first and scheduler `run_one` second. Details:
+`docs/perf/runs/jit-native-recursion-seam-state-2026-07-08.md`.
+
 **Quiet-host re-measurement is TURNKEY:** `docs/perf/quiet-host-measurement.md`
 names the exact commands -- the JIT call-path criterion A/B
 (`crates/dreamvm/benches/jit_call_paths.rs`, JIT-vs-interp for the S3d/S3e/S7

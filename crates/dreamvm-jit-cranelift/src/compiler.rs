@@ -61,6 +61,7 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
+use smallvec::SmallVec;
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
 use dreamvm_interp::{
@@ -256,7 +257,7 @@ pub struct CompiledFunction {
     pub native_resume_code_ptr: Option<*const u8>,
     /// Continuation id metadata needed to materialize a parked typed native
     /// recursion state at an observability boundary.
-    pub native_recursion_sites: Vec<NativeRecursionSite>,
+    pub native_recursion_sites: Arc<[NativeRecursionSite]>,
 }
 
 // SAFETY (unsafe-jit): code_ptr points to JIT'd code owned by the JITModule in
@@ -2807,7 +2808,7 @@ fn compile_one_ext(
         ext_callable: false,
         raw_ext_fixnum: summarize_ext_raw_fixnum(instrs, bif_table),
         native_resume_code_ptr: None,
-        native_recursion_sites: Vec::new(),
+        native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
     })
 }
 
@@ -2945,7 +2946,7 @@ fn compile_scc(
             ext_callable: false,
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
-            native_recursion_sites: Vec::new(),
+            native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         });
     }
     Ok(compiled)
@@ -3224,7 +3225,7 @@ fn compile_fused_non_tail_direct_scc(
             ext_callable: false,
             raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(code_ptr),
-            native_recursion_sites: state.native_recursion_sites,
+            native_recursion_sites: Arc::from(state.native_recursion_sites),
         });
     }
     Ok(compiled)
@@ -3291,7 +3292,8 @@ fn compile_fused_non_tail_shared_scc(
     let body_code_ptr = jit_module.get_finalized_function(body_fid);
     maybe_dump_finalized_code(module, &members[0].func_ir, body_fid, body_code_ptr);
 
-    let shared_native_sites = body_state.native_recursion_sites.clone();
+    let shared_native_sites: Arc<[NativeRecursionSite]> =
+        Arc::from(body_state.native_recursion_sites.clone());
     let mut body_state = Some(body_state);
     let mut compiled = Vec::with_capacity(members.len());
     for (idx, (m, &fid)) in members.iter().zip(entry_func_ids.iter()).enumerate() {
@@ -3320,9 +3322,9 @@ fn compile_fused_non_tail_shared_scc(
             raw_ext_fixnum: None,
             native_resume_code_ptr: typed_hot_state.then_some(body_code_ptr),
             native_recursion_sites: if typed_hot_state {
-                shared_native_sites.clone()
+                Arc::clone(&shared_native_sites)
             } else {
-                Vec::new()
+                Arc::from(Vec::<NativeRecursionSite>::new())
             },
         });
     }
@@ -3467,7 +3469,7 @@ fn compile_fused_tail_scc(
             ext_callable: false,
             raw_ext_fixnum: None,
             native_resume_code_ptr: None,
-            native_recursion_sites: Vec::new(),
+            native_recursion_sites: Arc::from(Vec::<NativeRecursionSite>::new()),
         });
     }
     Ok(compiled)
@@ -9883,7 +9885,7 @@ pub fn run_or_interpret(
                     false,
                     false,
                     None,
-                    &[],
+                    None,
                 ) {
                     LeafJitOutcome::Ran(r) => return r,
                     LeafJitOutcome::Yielded => continue,
@@ -10118,14 +10120,23 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         ) = {
             let mut cache = self.cache.borrow_mut();
             match cache.lookup(&key) {
-                JitCacheLookup::Compiled(c) => (
-                    c.code_ptr,
-                    c.recursive,
-                    c.scc_group.clone(),
-                    c.has_ext_calls,
-                    c.native_resume_code_ptr,
-                    c.native_recursion_sites.clone(),
-                ),
+                JitCacheLookup::Compiled(c) => {
+                    let native_resume_code_ptr = c.native_resume_code_ptr;
+                    let native_recursion_sites =
+                        if allow_native_yield && native_resume_code_ptr.is_some() {
+                            Some(Arc::clone(&c.native_recursion_sites))
+                        } else {
+                            None
+                        };
+                    (
+                        c.code_ptr,
+                        c.recursive,
+                        c.scc_group.clone(),
+                        c.has_ext_calls,
+                        native_resume_code_ptr,
+                        native_recursion_sites,
+                    )
+                }
                 JitCacheLookup::InterpreterOnly => return LeafJitOutcome::InterpreterOnly,
                 JitCacheLookup::Unknown => {
                     // Hotness gate: count the call; run it in the interpreter until it
@@ -10207,14 +10218,23 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                         // (empty for a leaf or `|S|=1` self-recursion) so the
                         // burst branch can key the deopt backstop on the entry and
                         // demote the whole set together.
-                        Some(c) => (
-                            c.code_ptr,
-                            c.recursive,
-                            c.scc_group.clone(),
-                            c.has_ext_calls,
-                            c.native_resume_code_ptr,
-                            c.native_recursion_sites.clone(),
-                        ),
+                        Some(c) => {
+                            let native_resume_code_ptr = c.native_resume_code_ptr;
+                            let native_recursion_sites =
+                                if allow_native_yield && native_resume_code_ptr.is_some() {
+                                    Some(Arc::clone(&c.native_recursion_sites))
+                                } else {
+                                    None
+                                };
+                            (
+                                c.code_ptr,
+                                c.recursive,
+                                c.scc_group.clone(),
+                                c.has_ext_calls,
+                                native_resume_code_ptr,
+                                native_recursion_sites,
+                            )
+                        }
                         // Should not happen (just inserted), but be safe: retry
                         // next call.
                         None => return LeafJitOutcome::NotCompiled,
@@ -10244,7 +10264,8 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         if recursive {
             // Save the args for the defensive BAIL re-run (the native run
             // clobbers `x_regs`). Cheap: `arity` terms, only on the recursion path.
-            let saved_args: Vec<Term> = x_regs.iter().take(arity as usize).cloned().collect();
+            let saved_args: SmallVec<[Term; 4]> =
+                x_regs.iter().take(arity as usize).cloned().collect();
             let real = *fcalls;
             // Bound the native machine-stack depth at the burst. When the process
             // still has budget, clamp the burst to it so the yield lands at the
@@ -10270,7 +10291,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 false,
                 allow_native_yield && native_resume_code_ptr.is_some(),
                 None,
-                &native_recursion_sites,
+                native_recursion_sites.as_ref(),
             );
             let consumed = burst - burst_fcalls; // >= 0
             *fcalls = real - consumed;
@@ -10339,7 +10360,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             has_ext_calls,
             false,
             None,
-            &[],
+            None,
         );
         // Deopt backstop: if this run re-ran in the interpreter (a specialization
         // miss the compiled leaf can never satisfy), count it; once a leaf has
@@ -10377,7 +10398,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
     ) -> LeafJitOutcome {
         self.sync_epoch();
         let key = cache_key(&module.name, &state.function, state.arity);
-        let (code_ptr, scc_group, native_sites) = {
+        let (code_ptr, scc_group) = {
             let cache = self.cache.borrow();
             let JitCacheLookup::Compiled(c) = cache.lookup(&key) else {
                 return LeafJitOutcome::NotCompiled;
@@ -10385,11 +10406,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             let Some(code_ptr) = c.native_resume_code_ptr else {
                 return LeafJitOutcome::NotCompiled;
             };
-            (
-                code_ptr,
-                c.scc_group.clone(),
-                c.native_recursion_sites.clone(),
-            )
+            (code_ptr, c.scc_group.clone())
         };
 
         if x_regs.len() < X_REG_COUNT {
@@ -10414,7 +10431,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             false,
             allow_native_yield,
             Some(state),
-            &native_sites,
+            Some(&state.sites),
         );
         let consumed = burst - burst_fcalls;
         *fcalls = real - consumed;
@@ -10543,7 +10560,7 @@ pub fn execute_jit(
     reinterpret_on_deopt: bool,
     native_yield_allowed: bool,
     native_resume: Option<&NativeRecursionYieldState>,
-    native_sites: &[NativeRecursionSite],
+    native_sites: Option<&Arc<[NativeRecursionSite]>>,
 ) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
     // register file (`x_regs`), which already holds the args at `[0..arity]` and
@@ -10564,7 +10581,7 @@ pub fn execute_jit(
     // leaf in the interpreter from the ORIGINAL args, but the JIT may have
     // clobbered `x_regs[0..arity]` by the time it deopts. Saving `arity` terms
     // is cheap (vs the 1024-Term frame we no longer allocate).
-    let saved_args: Vec<Term> = x_regs.iter().take(arity as usize).cloned().collect();
+    let saved_args: SmallVec<[Term; 4]> = x_regs.iter().take(arity as usize).cloned().collect();
     // Deopt-backstop signal: assume a clean native run unless the deopt/exception
     // arm below flips it. The live hook reads this right after we return.
     LAST_RUN_DEOPTED.with(|d| d.set(false));
@@ -10708,7 +10725,10 @@ pub fn execute_jit(
                     current_y_len: frame.native_resume_y_len,
                     current_resume_ip: frame.native_resume_ip,
                     cont_stack,
-                    sites: native_sites.to_vec(),
+                    sites: Arc::clone(
+                        native_sites
+                            .expect("native recursion yield requires continuation metadata"),
+                    ),
                 },
             }
         }

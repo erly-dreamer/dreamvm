@@ -245,7 +245,7 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
         true,
         false,
         None,
-        &[],
+        None,
     );
     match out {
         dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => {
@@ -276,7 +276,7 @@ fn mixed_local_and_cross_module_head_native_lowers_and_deopts_on_reload() {
         true,
         false,
         None,
-        &[],
+        None,
     );
     assert!(
         matches!(out2, dreamvm_interp::LeafJitOutcome::NotCompiled),
@@ -335,7 +335,7 @@ fn callext_epoch_guard_deopts_on_code_load() {
         true,
         false,
         None,
-        &[],
+        None,
     );
     match out {
         dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => {
@@ -369,7 +369,7 @@ fn callext_epoch_guard_deopts_on_code_load() {
         true,
         false,
         None,
-        &[],
+        None,
     );
     assert!(
         matches!(out2, dreamvm_interp::LeafJitOutcome::NotCompiled),

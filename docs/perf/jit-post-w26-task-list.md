@@ -593,6 +593,30 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Run note:
     `docs/perf/runs/jit-static-append-frame-elision-2026-07-08.md`.
 
+- [x] Native recursion seam: share continuation metadata and inline hot saved
+  args.
+  - Previous state: after fused tail-cycle cold reboxing, the fresh profiles put
+    generated JIT bodies first, scheduler `run_one` second, and the native JIT
+    entry/resume seam still visible. `fib` had `resume_native_recursion` at
+    2.85% and `execute_jit` at 2.55%; `rec_mutual` had `execute_jit` at 4.57%
+    and `resume_native_recursion` at 1.70%; `tailchain` had `try_call` at
+    3.60% and `execute_jit` at 2.51%.
+  - Landed follow-up: typed native-recursion continuation metadata is now
+    shared as `Arc<[NativeRecursionSite]>`; resume reuses the parked state's
+    metadata; non-yielding calls do not pass metadata; and saved JIT entry args
+    use inline `SmallVec<[Term; 4]>` storage for hot arities.
+  - Result: hardware counters moved slightly but consistently. Against the
+    post-cold-rebox baseline, `fib:fib/1 37` cycles moved 1.8716B -> 1.8521B,
+    `rec_mutual:mf/1 36` moved 1.1205B -> 1.1089B, and
+    `jit_tailchain:run/1 100000000` moved 1.3727B -> 1.3551B.
+  - Interpretation: keep the change, but do not keep drilling this seam as the
+    main lever. The fresh profiles still put generated bodies first and
+    scheduler `run_one` second. Next target should be generated-body control
+    flow for fused recursion or another scheduler slot-boundary collapse if
+    fresh profiles keep `run_one` above roughly 15%.
+  - Run note:
+    `docs/perf/runs/jit-native-recursion-seam-state-2026-07-08.md`.
+
 - [ ] Scheduler pending-work scans: keep parked until JIT compute rows are
   worked down further.
   - Current state: a counter/index may still help `ring`, but it needs a

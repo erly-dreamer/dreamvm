@@ -9616,7 +9616,7 @@ pub struct NativeRecursionYieldState {
     /// Raw continuation stack words, stored as id/payload pairs.
     pub cont_stack: Vec<usize>,
     /// Metadata for all continuation ids in `cont_stack`.
-    pub sites: Vec<NativeRecursionSite>,
+    pub sites: Arc<[NativeRecursionSite]>,
 }
 
 /// Process-owned suspended typed fused-recursion state.

@@ -151,7 +151,7 @@ fn jit_reductions(
         false,
         false,
         None,
-        &[],
+        None,
     );
     let result = match outcome {
         dreamvm_interp::LeafJitOutcome::Ran(r) => r.expect("region result"),

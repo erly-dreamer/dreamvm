@@ -1861,6 +1861,7 @@ dependencies = [
  "dreamvm-term",
  "dreamvm-test-fixtures",
  "erly-symbols",
+ "smallvec",
  "thiserror",
 ]
 

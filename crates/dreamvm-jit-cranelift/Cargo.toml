@@ -21,6 +21,7 @@ cranelift-codegen = { workspace = true }
 cranelift-frontend = { workspace = true }
 cranelift-module = { workspace = true }
 cranelift-jit = { workspace = true }
+smallvec = { version = "1", features = ["union"] }
 thiserror = { workspace = true }
 
 [dev-dependencies]
