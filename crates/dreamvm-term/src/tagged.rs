@@ -163,6 +163,29 @@ pub(crate) fn set_alloc_atomic(v: bool) -> bool {
     ALLOC_ATOMIC.with(|c| c.replace(v))
 }
 
+/// True if word `w` is safe to `clone`/`drop` from more than one scheduler
+/// thread: a non-boxed word (immediate / cons -- no boxed refcount) or a boxed
+/// word whose payload is ATOMICALLY (`Arc`) refcounted (built off-heap or under
+/// [`with_shared_boxes`]). A process-local, NON-atomic (`Rc`) box returns
+/// `false` -- caching one in a cross-thread-shared `static` is the arc-A UAF
+/// class (`docs/perf/experiments/arc-a-refcount.md`). Under the `Box`-RAII flip
+/// there is no refcount and every box is immortal, so this is always `true`.
+#[inline]
+pub(crate) fn is_atomically_boxed_word(w: u64) -> bool {
+    #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
+    {
+        // Non-boxed words (immediates / cons) carry no boxed refcount to race;
+        // a boxed word is shareable iff its payload is atomically refcounted.
+        w & TAG_MASK != TAG_BOXED || boxed_is_atomic(w)
+    }
+    #[cfg(not(all(not(feature = "safe-cons-box"), feature = "unsafe-arena")))]
+    {
+        // Box-RAII flip: no refcount, every box is immortal and shareable.
+        let _ = w;
+        true
+    }
+}
+
 /// `0b000` -- a pointer to a heap [`Boxed`] payload.
 pub(crate) const TAG_BOXED: u64 = 0b000;
 /// `0b001` -- a pointer to a heap [`ConsCell`].

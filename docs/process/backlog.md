@@ -179,15 +179,6 @@ profile-contract cluster stays out (trades away OTP compat).
 
 ## v0.7 Robustness bugs surfaced by the 2026-07-09 perf pass (fix-now class)
 
-- **`dream mix compile` intermittent heap corruption** -- `malloc():
-  unaligned tcache chunk detected` abort, ~1-in-3 to 1-in-5 across
-  repro attempts, surfaced while validating `scripts/perf-macro.sh`
-  (which is the repro rig: its mix-compile rounds hit it). Same crash
-  SIGNATURE as the arc-A refcount double-free class
-  (`docs/perf/experiments/arc-a-refcount.md`) but a different code
-  path. Memory corruption in a default real-workload path outranks
-  perf work; root-cause + fix, then fold the repro into a regression
-  test. Investigation lane dispatched 2026-07-09.
 - **`sieve:run/1` stack-overflow abort** between N=9500 (safe) and
   N=10000 (crash): `thread 'main' has overflowed its stack`. A
   crashing VM where OTP degrades gracefully violates

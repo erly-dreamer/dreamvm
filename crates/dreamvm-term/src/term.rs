@@ -742,6 +742,21 @@ impl Term {
         matches!(self.view(), ReprView::BigInt(_))
     }
 
+    /// Returns `true` iff this term is safe to `clone`/`drop` from more than
+    /// one scheduler thread: an immediate, or a boxed payload with an ATOMIC
+    /// (`Arc`) refcount (built off-heap or under
+    /// [`with_shared_boxes`](crate::with_shared_boxes)). A process-local,
+    /// non-atomically (`Rc`) refcounted box returns `false` -- such a box must
+    /// never be cached in a cross-thread-shared `static`, put in ETS /
+    /// `persistent_term`, or staged cross-scheduler without a detach, or its
+    /// non-atomic refcount races and double-frees. See arc A
+    /// (`docs/perf/experiments/arc-a-refcount.md`). Assert this at any
+    /// static-store / cross-thread-cache site to uphold the shared-box invariant.
+    #[inline]
+    pub fn is_atomically_boxed(&self) -> bool {
+        tagged::is_atomically_boxed_word(self.raw_word())
+    }
+
     /// Returns `true` iff this term is an integer (either `Int` or `BigInt`).
     ///
     /// This matches BEAM's `is_integer/1` BIF semantics: both small integers

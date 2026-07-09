@@ -35,6 +35,20 @@ were shipped raw-box UB found via this rig (2026-07-03, the third strike of the
 stored-term-outlives-arena class). See `experiments/serving-multisched-stall.md`
 ("THIRD STRIKE") for the recipe + before/after; the rig is
 `docs/perf/rigs/trace_config_uaf.escript`.
+- **FOURTH source (2026-07-09, JIT-shim static cache):** `shim_store_bool`
+  (`dreamvm-jit-cranelift`) cached its `true`/`false` result terms in
+  `static OnceLock<Term>`s built with a BARE `Term::atom` (a process-local,
+  NON-atomic `Rc` box), then handed `.clone()`s to every scheduler thread that
+  JIT-ran a boolean guard. Concurrent `store_register` clone/drop across
+  schedulers raced the non-atomic refcount -> premature free -> UAF. This is the
+  static-store class again, but a JIT path the `trace_config_uaf` rig (BIF/config
+  stores) never reaches; it surfaced only under a JIT-heavy multi-scheduler
+  macro-workload (`dream mix compile`, ~1-in-5 aborts: `malloc(): unaligned
+  tcache chunk` / SIGSEGV / wrong-value compiler crashes). Fix: build the cached
+  term under [`with_shared_boxes`] (the module-literal idiom -> atomic `Arc`
+  box). Guard: `Term::is_atomically_boxed()` + the `store_bool_caches_thread_
+  shareable_terms` unit test; end-to-end proof was the nightly ASan
+  `dream mix compile` repro (fired within 2 rounds pre-fix, 0/20 post-fix).
 - **Confirmed the top structural lever (2026-07-02):** `perf` of
   `docs/perf/rigs/gs_pingpong.escript` (gen_server:call, the real pingpong
   exit-criterion class, 13.8x off OTP) showed the app-path cost SPREAD, with

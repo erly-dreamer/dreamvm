@@ -343,13 +343,28 @@ mod shims_impl {
         static TRUE_TERM: OnceLock<Term> = OnceLock::new();
         static FALSE_TERM: OnceLock<Term> = OnceLock::new();
 
+        // These terms live in a process-independent `static` and are cloned into
+        // a register on EVERY scheduler thread that runs this shim, so the cached
+        // box must be ATOMICALLY (`Arc`) refcounted -- `with_shared_boxes` is the
+        // same idiom module-literal lowering uses. A bare `Term::atom` box is a
+        // process-local NON-atomic `Rc`; sharing it cross-thread races the
+        // refcount into a double-free (the mix-compile `malloc(): unaligned tcache
+        // chunk` heap corruption; arc A, `docs/perf/experiments/arc-a-refcount.md`).
         let term = if result != 0 {
             TRUE_TERM
-                .get_or_init(|| Term::atom("true".parse().expect("valid boolean atom")))
+                .get_or_init(|| {
+                    dreamvm_term::with_shared_boxes(|| {
+                        Term::atom("true".parse().expect("valid boolean atom"))
+                    })
+                })
                 .clone()
         } else {
             FALSE_TERM
-                .get_or_init(|| Term::atom("false".parse().expect("valid boolean atom")))
+                .get_or_init(|| {
+                    dreamvm_term::with_shared_boxes(|| {
+                        Term::atom("false".parse().expect("valid boolean atom"))
+                    })
+                })
                 .clone()
         };
         // SAFETY: frame is a valid JitFrame pointer.
@@ -2735,7 +2750,10 @@ mod tests {
         JitFrame, X_REG_COUNT,
     };
 
-    use super::{ShimCtx, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_int};
+    use super::{
+        ShimCtx, shim_filter_rem_ne_zero, shim_process_exit_wait_timeout, shim_store_bool,
+        shim_store_int,
+    };
 
     fn frame_for(x_regs: &mut [Term]) -> JitFrame {
         JitFrame {
@@ -2766,6 +2784,39 @@ mod tests {
             status: JITFRAME_OK,
             exception_ptr: ptr::null_mut(),
         }
+    }
+
+    /// Regression: `shim_store_bool` caches its `true`/`false` result terms in
+    /// process-independent `static`s shared by every scheduler thread, then
+    /// hands out `.clone()`s. The cached box MUST be atomically (`Arc`)
+    /// refcounted -- a process-local (`Rc`) box there is refcount-raced across
+    /// scheduler threads into a double-free (the mix-compile `malloc(): unaligned
+    /// tcache chunk` heap corruption; arc A,
+    /// `docs/perf/experiments/arc-a-refcount.md`). This asserts the stored terms
+    /// are thread-shareable; the end-to-end proof is the ASan mix-compile repro.
+    #[test]
+    fn store_bool_caches_thread_shareable_terms() {
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        let mut frame = frame_for(&mut x);
+
+        // result != 0 -> the `true` atom.
+        shim_store_bool(&mut frame, 0, 1, 0, 0);
+        let stored_true = x[0].clone();
+        assert_eq!(stored_true, Term::atom("true".parse().unwrap()));
+        assert!(
+            stored_true.is_atomically_boxed(),
+            "cached `true` term must be atomically boxed (safe to clone/drop across \
+             schedulers); a process-local Rc box double-frees under concurrent access (arc A)"
+        );
+
+        // result == 0 -> the `false` atom.
+        shim_store_bool(&mut frame, 0, 0, 0, 0);
+        let stored_false = x[0].clone();
+        assert_eq!(stored_false, Term::atom("false".parse().unwrap()));
+        assert!(
+            stored_false.is_atomically_boxed(),
+            "cached `false` term must be atomically boxed (arc A)"
+        );
     }
 
     #[test]
