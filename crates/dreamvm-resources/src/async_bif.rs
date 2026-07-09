@@ -214,6 +214,28 @@ pub fn set_current_slot(state: Arc<AsyncBifVmState>, pid: Pid) {
     CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = Some(pid));
 }
 
+/// Lightweight per-slot PID update when [`set_current_vm_state`] has already
+/// installed the `Arc<AsyncBifVmState>` for the outer loop lifetime.
+///
+/// Avoids the per-slot `Arc::clone` + `RefCell` swap that
+/// [`set_current_slot`] pays, at the cost of requiring the caller to guarantee
+/// `CURRENT_VM_STATE` is already `Some` (via [`set_current_vm_state`] or
+/// [`install_slot_vm_state`]). The `executing` flag is toggled directly on
+/// `state` without going through the thread-local.
+#[inline]
+pub fn set_slot_pid_only(state: &AsyncBifVmState, pid: Pid) {
+    state.mark_executing();
+    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = Some(pid));
+}
+
+/// Lightweight per-slot PID clear, the counterpart to
+/// [`set_slot_pid_only`].
+#[inline]
+pub fn clear_slot_pid_only(state: &AsyncBifVmState) {
+    state.clear_executing();
+    CURRENT_SLOT_PID.with(|c| *c.borrow_mut() = None);
+}
+
 /// Clear the scheduler slot installed by [`set_current_slot`].
 pub fn clear_current_slot() {
     CURRENT_VM_STATE.with(|c| {

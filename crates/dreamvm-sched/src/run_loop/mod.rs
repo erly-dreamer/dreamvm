@@ -65,12 +65,6 @@ impl Default for RunningGcSnapshot {
     }
 }
 
-fn clear_slot_vm_ambient_context() {
-    // VM-global registries are set once before the outer scheduler loop by
-    // VmGlobalGuard; only the per-slot async_bif PID is cleared here.
-    async_bif::clear_current_slot();
-}
-
 /// RAII guard that clears all VM-global thread-local registries on drop.
 ///
 /// Created once by `install_vm_globals` and held alive across the entire
@@ -82,42 +76,11 @@ struct VmGlobalGuard;
 impl Drop for VmGlobalGuard {
     fn drop(&mut self) {
         dreamvm_node_substrate::clear_current_native_callback_handle();
-        async_bif::clear_current_slot();
+        async_bif::clear_current_vm_state();
         inet_async_inbox::clear_current_inbox();
         dreamvm_bif_erlang::clear_current_vm();
         resource_registry::clear_current_registry();
         socket_delivery::clear_current_registry();
-    }
-}
-
-struct SlotVmAmbientGuard {
-    active: bool,
-}
-
-impl SlotVmAmbientGuard {
-    fn new() -> Self {
-        Self { active: false }
-    }
-
-    fn is_active(&self) -> bool {
-        self.active
-    }
-
-    fn mark_active(&mut self) {
-        self.active = true;
-    }
-
-    fn clear_now(&mut self) {
-        if self.active {
-            clear_slot_vm_ambient_context();
-            self.active = false;
-        }
-    }
-}
-
-impl Drop for SlotVmAmbientGuard {
-    fn drop(&mut self) {
-        self.clear_now();
     }
 }
 
@@ -597,6 +560,7 @@ impl Scheduler {
                 Arc::clone(&self.io.native_apply_token),
             ),
         );
+        async_bif::set_current_vm_state(Arc::clone(&self.async_bif_vm_state));
         VmGlobalGuard
     }
 
@@ -606,15 +570,6 @@ impl Scheduler {
     ) -> RunResult {
         let mut continuation_pid: Option<ErlPid> = None;
         let mut continuation_slots = 0u32;
-        let reuse_vm_ambient = allow_same_process_continuation;
-        let mut vm_ambient = SlotVmAmbientGuard::new();
-
-        // VM-global thread-local registries (vm_registries, socket_delivery,
-        // resource_owner, inet_async, native_callback) are installed ONCE by
-        // the outer caller (`run` / `run_entry`) via `install_vm_globals`
-        // and held alive across the entire scheduler loop. The test path
-        // (`run_one`, `allow_same_process_continuation == false`) installs
-        // them here for a single invocation.
         let _vm_global_guard = if !allow_same_process_continuation {
             Some(self.install_vm_globals())
         } else {
@@ -1293,21 +1248,16 @@ impl Scheduler {
                 // Wall-clock the dispatch slot only when an enabled observability
                 // feature consumes the span.
                 let slot_start = slot_timing_on.then(std::time::Instant::now);
-                if !vm_ambient.is_active() {
-                    // K1: publish the running pid so blocking-I/O and resource BIFs
-                    // can attribute newly created socket/TLS/resource handles to
-                    // their owner process. The VM-global registries (socket_delivery,
-                    // resource_registry, inet_async_inbox, vm_registries,
-                    // native_callback_handle) are set once before the loop by
-                    // VmGlobalGuard; only the per-slot PID changes here.
-                    async_bif::set_current_slot(
-                        Arc::clone(&self.async_bif_vm_state),
-                        dreamvm_term::Pid::new(erl_pid.clone()),
-                    );
-                    if reuse_vm_ambient {
-                        vm_ambient.mark_active();
-                    }
-                }
+                // Publish the running pid so blocking-I/O and resource BIFs
+                // can attribute newly created socket/TLS/resource handles to
+                // their owner process. The VM-global Arc<AsyncBifVmState> is
+                // installed once by install_vm_globals; this lightweight call
+                // only updates the per-slot PID thread-local + executing bit,
+                // avoiding the per-slot Arc::clone + drop cycle.
+                async_bif::set_slot_pid_only(
+                    &self.async_bif_vm_state,
+                    dreamvm_term::Pid::new(erl_pid.clone()),
+                );
                 // Pre-seed `dispatch_module` with the task's Arc on the first slot
                 // so `Dispatcher::new` takes the `Some(saved)` path and reuses the
                 // shared Arc instead of creating a new one via `Arc::new(module.clone())`.
@@ -1334,11 +1284,7 @@ impl Scheduler {
                     Some(&mut proc_ctx),
                 )
                 .run();
-                if !reuse_vm_ambient {
-                    // Only clear per-slot state; VM-global registries persist
-                    // (set once by VmGlobalGuard before the loop).
-                    async_bif::clear_current_slot();
-                }
+                async_bif::clear_slot_pid_only(&self.async_bif_vm_state);
                 // Store elapsed as Duration for sub-ms precision comparison.
                 let slot_elapsed = slot_start.map(|start| start.elapsed());
                 let wakeups = proc_ctx.wakeups;
