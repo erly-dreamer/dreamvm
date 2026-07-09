@@ -10304,6 +10304,10 @@ struct ProcessBifSlot {
     func: ProcessBifFn,
 }
 
+type ProcessBifArityIndex = HashMap<u32, usize>;
+type ProcessBifFunctionIndex = HashMap<&'static str, ProcessBifArityIndex>;
+type ProcessBifModuleIndex = HashMap<&'static str, ProcessBifFunctionIndex>;
+
 /// Runtime dispatch table for process-aware BIFs.
 ///
 /// Built once at VM startup alongside `BifTable`. Preserved for backward
@@ -10319,7 +10323,7 @@ struct ProcessBifSlot {
 /// runs the slot at that index. The interpreter's `lookup`/`dispatch` consult
 /// API is unchanged.
 pub struct ProcessBifTable {
-    by_mfa: HashMap<(String, String, u32), usize>,
+    by_mfa: ProcessBifModuleIndex,
     slots: Vec<ProcessBifSlot>,
 }
 
@@ -10357,9 +10361,10 @@ impl ProcessBifTable {
         // First-seen origin per MFA, kept only to name both sides of a
         // collision. Parallel to `by_mfa` (same keys); not stored on the slot
         // because the hot dispatch path never needs it.
-        let mut origins: HashMap<(String, String, u32), &'static str> = HashMap::default();
+        let mut origins: HashMap<(&'static str, &'static str, u32), &'static str> =
+            HashMap::default();
         for reg in regs {
-            let key = (reg.module.to_string(), reg.function.to_string(), reg.arity);
+            let key = (reg.module, reg.function, reg.arity);
             if let Some(first_origin) = origins.get(&key) {
                 panic!(
                     "duplicate process BIF registration for {}:{}/{}: claimed by both \
@@ -10367,9 +10372,15 @@ impl ProcessBifTable {
                     reg.module, reg.function, reg.arity, reg.origin,
                 );
             }
-            origins.insert(key.clone(), reg.origin);
+            origins.insert(key, reg.origin);
             let idx = table.slots.len();
-            table.by_mfa.insert(key, idx);
+            table
+                .by_mfa
+                .entry(reg.module)
+                .or_default()
+                .entry(reg.function)
+                .or_default()
+                .insert(reg.arity, idx);
             table.slots.push(ProcessBifSlot {
                 cost: reg.cost,
                 func: reg.func,
@@ -10381,7 +10392,9 @@ impl ProcessBifTable {
     /// Look up a process BIF by MFA. Returns `Some(index)` on match.
     pub fn lookup(&self, module: &str, function: &str, arity: u32) -> Option<usize> {
         self.by_mfa
-            .get(&(module.to_string(), function.to_string(), arity))
+            .get(module)
+            .and_then(|functions| functions.get(function))
+            .and_then(|arities| arities.get(&arity))
             .copied()
     }
 

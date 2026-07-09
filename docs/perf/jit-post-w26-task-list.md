@@ -1100,3 +1100,20 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
   - Decision: do not keep. This is another example where a plausible
     process-row micro-gate has too much code-layout or branch-shape cost
     relative to the narrow gen_server gain.
+
+- [x] `gen_server`: dynamic process-BIF fallback lookup allocated strings.
+  - Evidence: fresh `ping_pong_bench:run/1 100000` profiles still showed
+    `ProcessBifTable::lookup` and `BifTable::lookup` rows under
+    `op_call_ext`. Direct call sites already carry cached process-BIF indices,
+    but dynamic fallbacks still went through the table lookup.
+  - OTP comparison: OTP BIF dispatch is indexed by atoms/export entries. It
+    does not allocate module/function strings for each hot lookup.
+  - Result: `ProcessBifTable` now stores a nested static-string index
+    (`module -> function -> arity -> slot`) built from the inventory
+    registrations. `lookup(&str, &str, u32)` no longer allocates strings.
+  - Focused result: `ping_pong_bench:run/1 100000` mean moved 776.3 ms to
+    752.9 ms, with cycles 3.8204B to 3.7179B and instructions 11.1764B to
+    10.9485B. `ring` and `rec_mutual` were mixed on cycles and wall time but
+    retired fewer instructions/branches.
+  - Run note:
+    `docs/perf/runs/process-bif-static-index-2026-07-08.md`.

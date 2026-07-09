@@ -314,6 +314,16 @@ JIT/body control. The fresh profile no longer shows `parse_monitor_opts` in
 the visible no-children report. Details:
 `docs/perf/runs/monitor-alias-demonitor-fast-path-2026-07-08.md`.
 
+**Process BIF static index 2026-07-08:** `ProcessBifTable::lookup` no longer
+allocates owned module/function strings for dynamic process-BIF fallback
+lookups. The table now indexes static registry names by module, function, and
+arity, keeping the cached direct-site `process_bif_index` contract unchanged.
+Focused `ping_pong_bench:run/1 100000` mean wall time moved 776.3 ms ->
+752.9 ms, with cycles 3.8204B -> 3.7179B and instructions 11.1764B ->
+10.9485B. `ring` and `rec_mutual` were mixed on cycles and wall time but
+retired fewer instructions/branches. Details:
+`docs/perf/runs/process-bif-static-index-2026-07-08.md`.
+
 **Scheduler continuation predicate gates 2026-07-08:** same-process
 continuation admission no longer checks the IP-trace thread-local when no
 IP-tracer port exists, and it reads the default-off msacc, scheduler wall time,
