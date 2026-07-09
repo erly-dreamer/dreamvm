@@ -913,15 +913,6 @@ impl Default for SchedulerInfo {
 // ---------------------------------------------------------------------------
 
 impl ProcessBifCtx<'_> {
-    #[inline]
-    fn ingest_current_or(&mut self, who: &erly_symbols::Pid) {
-        if let Some(key) = self.current_pid_key {
-            self.table.ingest_by_local_key(key);
-        } else {
-            self.table.ingest(who);
-        }
-    }
-
     /// Combined ingest + signal check: folds staged cross-scheduler entries
     /// into the inbox, then reports whether any signals are pending. In the
     /// common case (no staged entries, no signals) this is a single table
@@ -21482,8 +21473,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// Opcode helper for [`Instruction::Send`] (extracted iter 42 Stage 2).
     fn op_send(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        let to_term = self.process.x_regs[0].clone();
-        let msg_term = self.process.x_regs[1].clone();
+        // Move target and message out of the register file without cloning.
+        // The `send` instruction clobbers x_regs[0] (returns the message)
+        // and leaves x_regs[1] undefined per BEAM semantics, so moving is
+        // safe. The placeholder NON_VALUE is never read: every path through
+        // this function either returns early (after setting x_regs[0]) or
+        // falls through to the final `self.process.x_regs[0] = msg_term`.
+        let to_term = std::mem::replace(&mut self.process.x_regs[0], Term::NON_VALUE);
+        let msg_term = std::mem::replace(&mut self.process.x_regs[1], Term::NON_VALUE);
 
         // Diagnostic send trace (target `dreamvm_interp::send`, gated
         // separately from the dispatch stream -- see dispatch_trace docs).

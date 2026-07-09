@@ -3353,14 +3353,13 @@ impl ProcessTable {
     /// entries), this is a single read-only table lookup that also checks
     /// the signal queue, saving a separate lookup.
     pub fn ingest_by_local_key_and_check(&mut self, key: LocalPidKey) -> bool {
-        let (pid, staged, has_signals) = match self.processes.get_by_key(key) {
+        let (pid, staged) = match self.processes.get_by_key(key) {
             Some(proc) => {
                 let staged = proc.inbox.take_staged();
                 if staged.is_empty() {
                     return proc.has_pending_signals();
                 }
-                let has_signals = proc.has_pending_signals();
-                (proc.pid.inner().clone(), staged, has_signals)
+                (proc.pid.inner().clone(), staged)
             }
             None => return false,
         };
