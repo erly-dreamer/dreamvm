@@ -1085,3 +1085,18 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     the 0.13% row.
   - Run note:
     `docs/perf/runs/monitor-alias-demonitor-fast-path-2026-07-08.md`.
+
+- [x] Rejected `gen_server` / `ring`: empty demonitor flush gates.
+  - Candidate: skip `flush_down_message` when the mailbox message count is
+    zero, and skip `flush_down_signal` when the signal count is zero.
+  - Evidence for trying it: OTP `gen.erl` calls `erlang:demonitor(ReqId,
+    [flush])` on the same request-alias paths, and the fresh profile had
+    `demonitor/2` at about 4.3% inclusive. The common successful reply path
+    usually has no DOWN to flush.
+  - Focused result: `ping_pong_bench:run/1 100000` moved 789.5 ms to 784.7 ms
+    by wall time and 3.8267B to 3.8040B cycles, but `ring:run/2 1000 50000`
+    regressed 67.6 ms to 77.3 ms by wall time and 306.541M to 307.827M cycles.
+    `rec_mutual:mf/1 40` also moved the wrong way on cycles.
+  - Decision: do not keep. This is another example where a plausible
+    process-row micro-gate has too much code-layout or branch-shape cost
+    relative to the narrow gen_server gain.
