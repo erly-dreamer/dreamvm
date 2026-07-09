@@ -73,10 +73,16 @@ schedule_next off a run queue, stack stays put).
 So the monomorphization dividend should be spent on the YIELD PATH,
 not the check:
 
-- R1: pool or pin the yield-state continuation buffer per process
-  (no per-yield Vec alloc + copy; the buffer IS process state that
-  the resume re-adopts). drop(NativeRecursionYieldState) is 1.7-4%
-  of mutual profiles today; the clone inside yield is more.
+- R1: pool the yield-state continuation buffer -- TRIED AND REJECTED
+  (2026-07-09, `../runs/yield-state-pooling-2026-07-09.md`). The
+  premise was wrong: the buffers are tiny and malloc/free was ~0.01%;
+  the drop_in_place<NativeRecursionYieldState> profile row is the
+  `Arc<[NativeRecursionSite]>` refcount churn, and pool bookkeeping
+  cost more instructions than it saved everywhere. The surviving
+  lever is R1b: stop storing the sites Arc in the parked state and
+  re-derive sites from the JIT cache at resume/materialize (the
+  resume path already has module+function+arity). Needs its own lane
+  (resume/materialize signature change).
 - R2: same-process fast resume at the scheduler: if the yielded
   process is still the best runnable candidate, skip park/enqueue/
   re-lookup and re-enter directly with fairness bookkeeping (this is
