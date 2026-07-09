@@ -292,17 +292,44 @@ here -- it is a genuine correctness/robustness finding, separate from the
 row-sizing change, and is not yet tracked; file it in
 `docs/process/backlog.md` before the next `sieve` deep-dive.
 
-| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
+Re-baselined 2026-07-10 on the resized rows, main `a8e0b122` (post
+codegen-fat + CurrentProcessSlot batch), quiet box, 7 reps median:
+
+| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-10) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 8.96 | 1.79 | **5.00x** | FAIL | scheduler + mailbox (resized 2026-07-09, next full run will re-baseline) |
-| sieve | 5.89 | 0.55 | **10.78x** | FAIL | startup-subtraction noisy; focused helper remains positive (resized 2026-07-09, next full run will re-baseline) |
-| factorial | 233.60 | 638.41 | **0.37x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 72.95 | 49.59 | **1.47x** | PASS | fused recursion inside bar |
-| gen_server | 13.41 | 1.73 | **7.77x** | FAIL | monitor/send/receive + term clone/drop (resized 2026-07-09, next full run will re-baseline) |
-| mutual | 21.98 | 11.08 | **1.98x** | FAIL | fused mutual recursion |
-| tailchain | 6.82 | 5.37 | **1.27x** | PASS | tail-call chain inside bar |
-| callext | 36.57 | 28.78 | **1.27x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 33.88 | 32.62 | **1.04x** | PASS | static nil append path |
+| ring | 42.25 | 14.20 | **2.98x** | FAIL | scheduler + mailbox (R2/W seam work queued) |
+| sieve | 19.19 | 3.34 | **5.75x** | FAIL | now floor-clean at N=8000: a REAL row; native list-loop + the stack-overflow bug both open |
+| factorial | 237.20 | 635.71 | **0.37x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 65.14 | 50.33 | **1.29x** | PASS | fused recursion inside bar |
+| gen_server | 72.88 | 9.63 | **7.57x** | FAIL | monitor/send/receive + term clone/drop; the v0.7 process-row program's center |
+| mutual | 15.18 | 11.22 | **1.35x** | PASS | was 1.98x FAIL; closed by the 2026-07-09 codegen-fat lane (re-descend elision + hardware overflow flags) |
+| tailchain | 3.76 | 5.56 | **0.68x** | PASS | DREAM faster |
+| callext | 30.16 | 28.62 | **1.05x** | PASS | user-module `CallExt` hot state |
+| callext_bif | 21.62 | 32.73 | **0.66x** | PASS | DREAM faster |
+
+Hardware-counter companion (`scripts/perf-counters.sh`, OTP pinned
+`+S 1:1 +sbwt none`, per-VM boot subtracted, r=5 -- the stable-on-a-
+busy-box report; read ins WITH cyc, never alone):
+
+| Workload | ins ratio | cyc ratio | note |
+| --- | ---: | ---: | --- |
+| fib(37) | 1.21 | 1.21 | boot-clean (3%/21% boot shares) |
+| mutual mf(40) | 1.26 | 1.22 | converges with the 1.35x wall row |
+| tailchain(100M) | 0.60 | 0.72 | DREAM faster |
+| ring / gen_server | -- | -- | OTP side boot-dominated at counter sizes; resize before citing |
+
+CAVEAT on earlier same-day claims: the 2026-07-09 morning cross-VM
+counter comparison (fib "0.86x, faster than OTP") was BOOT-CONTAMINATED
+-- whole-process counters with OTP's boot ~5x DREAM's instruction count.
+The boot-subtracted truth is the table above (fib 1.21x). The counters
+rig now enforces the subtraction and flags boot-dominated rows.
+
+Macro sampler (`scripts/perf-macro.sh`, 2026-07-10, wall, 3 rounds):
+
+| Workload | DREAM med | C BEAM med | note |
+| --- | ---: | ---: | --- |
+| mix compile (plug_bandit app only) | 3.010 s | 0.372 s | ~8.1x -- the real-code macro gap; the compiler workload is process/ETS/receive heavy and tracks the gen_server row, not the JIT rows |
+| boot-to-halt | 0.015 s | 0.113 s | DREAM boots 7.5x faster (single-binary bundle) |
 
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before

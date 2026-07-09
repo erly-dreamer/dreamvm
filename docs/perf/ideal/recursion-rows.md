@@ -3,32 +3,30 @@
 Snapshot 2026-07-09, main at the post-perf-batch tip. Dumps under
 `DREAM_JIT_DUMP_DIR`; OTP via `erl +JDdump true` on the pinned 29.0.1.
 
-## Measured anchor (this box, quiet-enough, r>=3)
+## Measured anchor (RE-BASELINED 2026-07-10, boot-subtracted)
 
-DREAM = `dreamvm run` (default scheduler config; idle workers park).
-OTP = `erl +S 1:1 +sbwt none -noshell -eval '<expr>, erlang:halt(0).'`.
-Both include their own boot (~0.25B ins for OTP; small for DREAM).
+CORRECTION: the original 2026-07-09 anchor here compared WHOLE-PROCESS
+counters (both VMs including their own boot). OTP's boot is ~0.73B ins /
+~0.37B cyc vs DREAM's ~0.09B/~0.05B, so the un-subtracted ratios
+flattered DREAM -- the original "fib 0.86x, faster than OTP" claim was
+boot-contaminated. `scripts/perf-counters.sh` (built 2026-07-09) now
+enforces per-VM boot subtraction; the truth at main `a8e0b122`, AFTER
+the codegen-fat lane landed:
 
-| workload | metric | DREAM | OTP | DREAM/OTP |
-| --- | --- | ---: | ---: | ---: |
-| fib:fib(37) | cycles | 0.892B | 1.037B | 0.86 |
-| fib:fib(37) | instructions | 3.769B | 3.570B | 1.06 |
-| fib:fib(37) | IPC | 4.2 | 3.4 | -- |
-| rec_mutual:mf(40) | cycles | 3.539B | 3.010B | 1.18 |
-| rec_mutual:mf(40) | instructions | 16.368B | 12.743B | 1.28 |
-| jit_tailchain:run(100M) | cycles | 0.515B | (not re-run) | -- |
+| workload | ins ratio | cyc ratio | wall ratio (status run) |
+| --- | ---: | ---: | ---: |
+| fib(37) | 1.21 | 1.21 | 1.29 (fib 35 row) |
+| rec_mutual:mf(40) | 1.26 | 1.22 | 1.35 (mf 32 row) |
+| jit_tailchain(100M) | 0.60 | 0.72 | 0.68 |
 
-Per-activation budgets (fib(37) ~= 78.2M calls; mf(40) ~= 331M activations):
-
-| workload | DREAM ins/activation | OTP ins/activation (boot-adjusted) |
-| --- | ---: | ---: |
-| fib | ~48 | ~42 |
-| mutual | ~49 | ~38 |
-
-fib is ALREADY past OTP on cycles; the whole remaining recursion-row gap is
-mutual's +28% instructions, partially masked by DREAM's higher IPC. Branch
-misses are equal and low on both sides (~0.3%); this is an instruction-count
-problem, not a stall problem.
+All three signals converge. mutual moved 1.98x FAIL -> 1.35x PASS
+across the 2026-07-09 session (L1a/b + L1e); tailchain is genuinely
+faster than OTP; fib sits ~1.2x. Branch misses remain equal and low
+(~0.3%) on both sides: the residual recursion-row gap is still an
+instruction-count problem, now ~20-26% instead of the pre-session
+~28-47%. DREAM's higher IPC (4.2 vs 3.4 on fib) is real and survives
+the correction -- it partially offsets the instruction gap, it just
+never fully closed it.
 
 ## The two designs
 
@@ -160,12 +158,21 @@ terms sit in X or on the stack, never in callee-saved registers. DREAM
 could adopt the same Y-slot + tagged-CP discipline, so the GC half is
 cheaper than first estimated; the genuinely hard parts are deopt frame
 reconstruction and the shim stack switches. That is still a large
-program. GIVEN the measured state -- fib at 0.86x cycles WITHOUT it, and
-mutual's gap fully explained by items 1-5 above -- the native-stack fork
-is NOT justified by the recursion rows alone. It would be justified only
-if (a) items 1-3 land and mutual still fails the bar, or (b) the process
-rows' fix (process-ops in native code) independently wants real frames.
-Decision: defer; re-evaluate after items 1-3 + the process-row program.
+program. Deferral basis, REVISED with the 2026-07-10 boot-subtracted
+re-baseline: the recursion rows now PASS the 1.5x bar (mutual 1.35x,
+fib 1.29x wall) but sit ~1.2x on counters -- inside the old bar, NOT at
+ADR 0023's parity-or-better. The remaining ~20% instruction gap
+decomposes into regalloc shuffles (item 5), the charge/flag artifact
+(item 3 residual), serial id dispatch (item 4), and the cont-stack
+traffic the fork would eliminate. Order of attack for the residual:
+(1) the R2 scheduler-seam work (the mutual profile still carries
+13-21% slot overhead the fork does not address), (2) Type-chunk guard
+elision (`type-chunk-plumbing.md`, first-use/entry guards), (3) the
+cranelift 0.133 bump (regalloc is NOT expected to improve; measure
+anyway). The fork re-enters consideration only if, after those, the
+recursion rows still sit materially above 1.0x AND the process-op
+native program independently wants real frames. Still deferred; no
+longer "fib already beats OTP" -- that claim was boot-contaminated.
 
 ## Tailchain
 
