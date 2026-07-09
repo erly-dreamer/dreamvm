@@ -65,6 +65,7 @@ impl Default for RunningGcSnapshot {
     }
 }
 
+#[allow(dead_code)]
 fn clear_slot_vm_ambient_registries() {
     socket_delivery::clear_current_registry();
     resource_registry::clear_current_registry();
@@ -73,8 +74,8 @@ fn clear_slot_vm_ambient_registries() {
 }
 
 fn clear_slot_vm_ambient_context() {
-    clear_slot_vm_ambient_registries();
-    dreamvm_node_substrate::clear_current_native_callback_handle();
+    // VM-global registries are now set once before the loop by VmGlobalGuard.
+    // This only clears the per-slot async_bif state.
     async_bif::clear_current_slot();
 }
 
@@ -574,6 +575,38 @@ impl Scheduler {
         let reuse_vm_ambient = allow_same_process_continuation;
         let mut vm_ambient = SlotVmAmbientGuard::new();
 
+        // Set VM-global thread-local registries ONCE for this run-loop
+        // invocation. These are all scheduler/VM-scoped (same Arc every
+        // slot): vm_registries, socket_delivery, resource_owner, inet_async,
+        // native_callback. Only async_bif changes per-slot (carries the PID).
+        // Setting once eliminates the per-slot Arc::clone + construct +
+        // clear cycle that cost ~9% of ring's cycles (5 thread-locals x
+        // ~250K non-continuation slots). A guard clears on return.
+        struct VmGlobalGuard;
+        impl Drop for VmGlobalGuard {
+            fn drop(&mut self) {
+                dreamvm_node_substrate::clear_current_native_callback_handle();
+                async_bif::clear_current_slot();
+                inet_async_inbox::clear_current_inbox();
+                dreamvm_bif_erlang::clear_current_vm();
+                resource_registry::clear_current_registry();
+                socket_delivery::clear_current_registry();
+            }
+        }
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
+        socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
+        resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
+        inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
+        dreamvm_node_substrate::set_current_native_callback_handle(
+            dreamvm_node_substrate::NativeCallbackHandle::new(
+                self.io.host_op_tx.clone(),
+                Arc::clone(&self.io.native_apply_pending),
+                Arc::clone(&self.env.atom_table),
+                Arc::clone(&self.io.native_apply_token),
+            ),
+        );
+        let _vm_global_guard = VmGlobalGuard;
+
         loop {
             let continuation_slot = continuation_pid.is_some();
 
@@ -691,21 +724,8 @@ impl Scheduler {
                 // Install this VM's socket-delivery registry for the trap-completion
                 // poll: a connect trap that arms its socket's default `{active, true}`
                 // delivery (`gen_tcp:connect` with no explicit `{active, _}`) calls
-                // `socket_delivery::register`/`arm` from inside the trap future, which is
-                // polled HERE, off any per-process slot. Without the install those calls
-                // would land on the per-thread fallback registry the scheduler never
-                // drains, so the connecting process's `{tcp, S, _}` messages were lost
-                // (e.g. `erl_epmd:names/1`'s NAMES round-trip hung forever). Paired with
-                // the clear immediately after.
-                socket_delivery::set_current_registry(Arc::clone(
-                    &self.env.socket_delivery_registry,
-                ));
-                resource_registry::set_current_registry(Arc::clone(
-                    &self.env.resource_owner_registry,
-                ));
+                // Registries are set once before the loop by VmGlobalGuard.
                 self.resume_completed_traps();
-                resource_registry::clear_current_registry();
-                socket_delivery::clear_current_registry();
 
                 // Drain the persistent DistInbox and apply every queued event to the
                 // ProcessTable (task #5 chunk 3). Non-blocking: the inbox uses
@@ -1292,48 +1312,14 @@ impl Scheduler {
                 if !vm_ambient.is_active() {
                     // K1: publish the running pid so blocking-I/O and resource BIFs
                     // can attribute newly created socket/TLS/resource handles to
-                    // their owner process. Plain `run_one` clears this after each
-                    // dispatch; same-process continuation bursts keep it installed
-                    // until the helper returns because the scheduler thread keeps
-                    // running the same pid and no other BEAM process observes the
-                    // attribution slot between continuation dispatches.
+                    // their owner process. The VM-global registries (socket_delivery,
+                    // resource_registry, inet_async_inbox, vm_registries,
+                    // native_callback_handle) are set once before the loop by
+                    // VmGlobalGuard; only the per-slot PID changes here.
                     async_bif::set_current_slot(
                         Arc::clone(&self.async_bif_vm_state),
                         dreamvm_term::Pid::new(erl_pid.clone()),
                     );
-                    // Native-callback-into-BEAM (Blocker A): install this scheduler's
-                    // handle so an on-slot BIF (`ssl:listen/2` capturing a `sni_fun`
-                    // listener, `ssl:transport_accept/1` driving it) can grab a handle
-                    // to apply an Erlang fun on the VM without a layer edge from
-                    // `dreamvm-bif-ssl` up to `dreamvm-sched`. Shares this scheduler's
-                    // token counter + pending map (alloc-free clone). Continuation
-                    // bursts keep it installed until the helper returns because the
-                    // scheduler and VM do not change while the same pid is retained.
-                    // Constructed inline from disjoint fields (`self.io` / `self.env`)
-                    // rather than via `self.native_callback_handle()`: `task` holds a
-                    // `&mut self.pool` borrow across this point, so a whole-`&self`
-                    // method call would not borrow-check. Same wiring the method builds.
-                    dreamvm_node_substrate::set_current_native_callback_handle(
-                        dreamvm_node_substrate::NativeCallbackHandle::new(
-                            self.io.host_op_tx.clone(),
-                            Arc::clone(&self.io.native_apply_pending),
-                            Arc::clone(&self.env.atom_table),
-                            Arc::clone(&self.io.native_apply_token),
-                        ),
-                    );
-                    // Task #39: install this VM's lifecycle + trace registries for
-                    // the slot so `dreamvm_bif_erlang::{lifecycle, trace}` BIFs see
-                    // this Scheduler's state rather than a process-wide global. Plain
-                    // `run_one` clears at dispatch exit; continuation bursts reuse the
-                    // VM-scoped handles until the helper returns.
-                    dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
-                    socket_delivery::set_current_registry(Arc::clone(
-                        &self.env.socket_delivery_registry,
-                    ));
-                    resource_registry::set_current_registry(Arc::clone(
-                        &self.env.resource_owner_registry,
-                    ));
-                    inet_async_inbox::set_current_inbox(Arc::clone(&self.env.inet_async_inbox));
                     if reuse_vm_ambient {
                         vm_ambient.mark_active();
                     }
@@ -1365,8 +1351,8 @@ impl Scheduler {
                 )
                 .run();
                 if !reuse_vm_ambient {
-                    clear_slot_vm_ambient_registries();
-                    dreamvm_node_substrate::clear_current_native_callback_handle();
+                    // Only clear per-slot state; VM-global registries persist
+                    // (set once by VmGlobalGuard before the loop).
                     async_bif::clear_current_slot();
                 }
                 // Store elapsed as Duration for sub-ms precision comparison.
