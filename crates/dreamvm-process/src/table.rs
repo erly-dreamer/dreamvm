@@ -2937,6 +2937,12 @@ impl ProcessTable {
         self.inbox_directory.is_some()
     }
 
+    /// Whether cross-scheduler delivery is active (multi-scheduler N > 1).
+    #[inline]
+    pub fn cross_sched_installed(&self) -> bool {
+        self.cross_sched.is_some()
+    }
+
     /// Install the cross-scheduler wakeup poke (multi-scheduler R6).
     ///
     /// `wake_home(home)` wakes the scheduler at `home` so a parked sibling drains
@@ -3340,7 +3346,53 @@ impl ProcessTable {
         }
     }
 
-    /// Deliver a computed introspection reply to `requester`, choosing the local
+    /// Combined [`Self::ingest_by_local_key`] + signal check.
+    ///
+    /// Folds staged cross-scheduler entries and returns `true` if the process
+    /// has pending signals after the fold. In the common case (no staged
+    /// entries), this is a single read-only table lookup that also checks
+    /// the signal queue, saving a separate lookup.
+    pub fn ingest_by_local_key_and_check(&mut self, key: LocalPidKey) -> bool {
+        let (pid, staged, has_signals) = match self.processes.get_by_key(key) {
+            Some(proc) => {
+                let staged = proc.inbox.take_staged();
+                if staged.is_empty() {
+                    return proc.has_pending_signals();
+                }
+                let has_signals = proc.has_pending_signals();
+                (proc.pid.inner().clone(), staged, has_signals)
+            }
+            None => return false,
+        };
+        for entry in staged {
+            match entry {
+                StagedEntry::Message {
+                    term,
+                    token,
+                    priority,
+                } => {
+                    self.send_msg_token_prio(&pid, term, token, priority);
+                }
+                StagedEntry::Signal(signal) => {
+                    if let Some(proc) = self.processes.get_mut_by_key(key) {
+                        proc.inbox.push_signal(*signal);
+                    }
+                }
+            }
+        }
+        self.processes
+            .get_by_key(key)
+            .is_some_and(|p| p.has_pending_signals())
+    }
+
+    /// Combined [`Self::ingest`] + signal check, the full-pid variant.
+    pub fn ingest_and_check(&mut self, pid: &ErlPid) -> bool {
+        if pid.node() != self.local_node() {
+            return false;
+        }
+        let key = LocalPidMap::local_key(pid);
+        self.ingest_by_local_key_and_check(key)
+    }
     /// poll-cell or the cross-scheduler reply route (the N>1 request/reply RESUME
     /// leg, K-A 5f).
     ///

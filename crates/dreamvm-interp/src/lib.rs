@@ -922,6 +922,20 @@ impl ProcessBifCtx<'_> {
         }
     }
 
+    /// Combined ingest + signal check: folds staged cross-scheduler entries
+    /// into the inbox, then reports whether any signals are pending. In the
+    /// common case (no staged entries, no signals) this is a single table
+    /// lookup, replacing the separate `ingest_current_or` + `current_process_or`
+    /// pair.
+    #[inline]
+    fn ingest_and_check_signals(&mut self, who: &erly_symbols::Pid) -> bool {
+        if let Some(key) = self.current_pid_key {
+            self.table.ingest_by_local_key_and_check(key)
+        } else {
+            self.table.ingest_and_check(who)
+        }
+    }
+
     #[inline]
     fn current_process_or(&self, who: &erly_symbols::Pid) -> Option<&dreamvm_process::Process> {
         if let Some(key) = self.current_pid_key {
@@ -24770,6 +24784,13 @@ fn drain_signals(
     ctx: &mut ProcessBifCtx<'_>,
     caller_erl_pid: &erly_symbols::Pid,
 ) -> Result<(), InterpError> {
+    // Combined ingest + signal check: folds cross-scheduler staged entries
+    // into the inbox AND reports whether any signals need draining, all in
+    // a single table lookup (the common case: no staged entries, no signals).
+    let has_signals = ctx.ingest_and_check_signals(caller_erl_pid);
+    if !has_signals {
+        return Ok(());
+    }
     // Fold any cross-scheduler arrivals staged into this process's `InboxProducer`
     // into its arrival-ordered inner deque BEFORE it observes either its signals
     // (the loop below) or its messages (the caller's `peek_current`, which runs
@@ -24785,7 +24806,6 @@ fn drain_signals(
     // `+S 1` the producer is never written, so `ingest` is a single relaxed atomic
     // load (see `InboxProducer::take_staged`) -- byte-identical to the pre-split
     // path.
-    ctx.ingest_current_or(caller_erl_pid);
     loop {
         // Acquire the next signal to drain: a high-priority kill first (it
         // preempts and is NOT part of the arrival-ordered deque, so it carries
