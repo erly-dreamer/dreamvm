@@ -10624,11 +10624,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchStep::Halt(term) => Ok(term),
             DispatchStep::HaltCaller(_term) => Err(InterpError::HaltCalled),
             DispatchStep::Yield { resume_ip } => {
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                self.save_dispatch_module();
                 Err(InterpError::Yielded { resume_ip })
             }
             DispatchStep::Wait { resume_ip } => {
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                self.save_dispatch_module();
                 Err(InterpError::WaitingForMessage { resume_ip })
             }
             DispatchStep::WaitTimeout {
@@ -10636,7 +10636,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 timeout_ip,
                 timeout_ms,
             } => {
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                self.save_dispatch_module();
                 Err(InterpError::WaitingForTimeout {
                     resume_ip,
                     timeout_ip,
@@ -10654,9 +10654,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             }
             DispatchStep::ModuleNotLoaded { module, resume_ip } => {
-                self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
+                self.save_dispatch_module();
                 Err(InterpError::ModuleNotLoaded { module, resume_ip })
             }
+        }
+    }
+
+    /// Save the current module into the process's `dispatch_module` field
+    /// for slot-resume, skipping the Arc::clone when the module hasn't
+    /// changed since the last save (the common case: same process, same
+    /// module across many yields/waits).
+    #[inline]
+    fn save_dispatch_module(&mut self) {
+        if !self
+            .process
+            .dispatch_module
+            .as_ref()
+            .is_some_and(|m| Arc::ptr_eq(m, &self.cur_module))
+        {
+            self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
         }
     }
 
