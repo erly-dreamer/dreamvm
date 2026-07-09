@@ -1847,6 +1847,23 @@ fn emit_fused_entry_dispatch(
     let selected = builder
         .ins()
         .load(I64, MemFlags::trusted(), frame_ptr, ENTRY_LABEL_OFFSET);
+    // Pre-guard X-register operands ONCE before the entry-label dispatch.
+    // For an N-member SCC of arity A, this avoids (N-1)*A redundant X-register
+    // loads, tag checks, and deopt branches. The guarded values are stored in
+    // SSA Variables so Cranelift threads them across the dispatch blocks.
+    let guard_vars: Vec<Variable> = if let Some(arity) = raw_arity {
+        let miss = miss_block.expect("typed fused entry dispatch needs a miss block");
+        (0..arity)
+            .map(|i| {
+                let val = emit_guarded_x_fixnum_value(builder, frame_ptr, miss, i);
+                let var = builder.declare_var(I64);
+                builder.def_var(var, val);
+                var
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     for &label in entry_labels {
         let target = *label_blocks
             .get(&(inst_id, label))
@@ -1855,24 +1872,17 @@ fn emit_fused_entry_dispatch(
         let is_entry = builder
             .ins()
             .icmp_imm(IntCC::Equal, selected, i64::from(label));
-        let mut args = Vec::new();
-        if let Some(arity) = raw_arity {
-            let miss = miss_block.expect("typed fused entry dispatch needs a miss block");
-            args.reserve(
-                arity + usize::from(typed_fcalls.is_some()) + usize::from(typed_cont_len.is_some()),
-            );
-            for i in 0..arity {
-                args.push(emit_guarded_x_fixnum_value(builder, frame_ptr, miss, i));
-            }
-            if let Some(fcalls) = typed_fcalls {
-                args.push(fcalls);
-            }
-            if let Some(cont_len) = typed_cont_len {
-                args.push(cont_len);
-            }
+        let mut args: Vec<BlockArg> = guard_vars
+            .iter()
+            .map(|&var| BlockArg::from(builder.use_var(var)))
+            .collect();
+        if let Some(fcalls) = typed_fcalls {
+            args.push(BlockArg::from(fcalls));
         }
-        let block_args: Vec<BlockArg> = args.into_iter().map(BlockArg::from).collect();
-        builder.ins().brif(is_entry, target, &block_args, next, &[]);
+        if let Some(cont_len) = typed_cont_len {
+            args.push(BlockArg::from(cont_len));
+        }
+        builder.ins().brif(is_entry, target, &args, next, &[]);
         builder.switch_to_block(next);
         builder.seal_block(next);
     }
