@@ -1035,3 +1035,30 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     for this row.
   - Run note:
     `docs/perf/runs/runtime-bif-dispatch-guard-2026-07-08.md`.
+
+- [x] `ring` / `gen_server`: interpreted small tuple construction still built
+  a temporary Vec.
+  - Evidence: the fresh `ping_pong_bench:run/1 100000` profile after the
+    runtime-BIF guard still had `Term::clone` at 6.49%, clone work under
+    `dispatch::data::put_tuple` at 2.63%, and boxed-term drop rows at 3.14%.
+    DREAM's interpreted `put_tuple` built a `Vec<Term>` for every arity, then
+    converted that Vec into the inline small-tuple representation.
+  - OTP comparison: OTP's `put_tuple2` instruction writes the arity word and
+    tuple elements directly to `HTOP`, and BeamAsm emits direct stores into
+    the tuple payload. The DREAM equivalent is to build the common inline
+    tuple payload directly rather than route through a temporary Vec.
+  - Result: `Term::tuple4` now joins the existing `tuple2` and `tuple3`
+    constructors. Interpreted `put_tuple` and the JIT `shim_put_tuple` route
+    arities 2, 3, and 4 through direct constructors while preserving operand
+    evaluation order.
+  - Focused result: `ping_pong_bench:run/1 100000` median moved 790 ms to
+    780 ms, with cycles 3.8461B to 3.7757B and instructions 11.2934B to
+    11.1803B. `ring:run/2 1000 50000` median moved 76 ms to 69 ms, with cycles
+    316.171M to 307.250M and instructions 812.211M to 803.827M.
+    `rec_mutual:mf/1 40` was a neutral control: cycles fell slightly and
+    instructions stayed flat.
+  - Profile check: post-change `ping_pong_bench` shows clone work under
+    `put_tuple` down to 1.09%. The remaining process-row work is receive,
+    demonitor, message copy, tuple extraction, and boxed-term clone/drop.
+  - Run note:
+    `docs/perf/runs/small-tuple-direct-construction-2026-07-08.md`.

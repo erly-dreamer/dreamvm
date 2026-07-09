@@ -59,15 +59,30 @@ pub(crate) fn put_tuple<P: SchedulingPolicy>(
     dst: Register,
     elements: &[Operand],
 ) -> Result<(), InterpError> {
-    let mut terms = Vec::with_capacity(elements.len());
-    for elem in elements {
-        terms.push(eval_operand(elem, process)?);
-    }
-    let arity = terms.len() as u64;
-    let tuple = Term::tuple(terms);
+    let tuple = match elements {
+        [a, b] => Term::tuple2(eval_operand(a, process)?, eval_operand(b, process)?),
+        [a, b, c] => Term::tuple3(
+            eval_operand(a, process)?,
+            eval_operand(b, process)?,
+            eval_operand(c, process)?,
+        ),
+        [a, b, c, d] => Term::tuple4(
+            eval_operand(a, process)?,
+            eval_operand(b, process)?,
+            eval_operand(c, process)?,
+            eval_operand(d, process)?,
+        ),
+        _ => {
+            let mut terms = Vec::with_capacity(elements.len());
+            for elem in elements {
+                terms.push(eval_operand(elem, process)?);
+            }
+            Term::tuple(terms)
+        }
+    };
     store_register(dst, tuple, process)?;
     // OTP heap cost of a tuple of arity N: N+1 words (arity header + N slots).
-    charge_alloc_words(process, arity + 1);
+    charge_alloc_words(process, elements.len() as u64 + 1);
     process.ip += 1;
     Ok(())
 }

@@ -1398,6 +1398,23 @@ impl Term {
         Term::from_boxed(Boxed::Tuple(elems))
     }
 
+    /// Construct a 4-tuple `{A, B, C, D}` directly into the inline
+    /// [`TupleElems`](tagged::TupleElems) store, with no transient
+    /// `Vec<Term>` heap allocation.
+    ///
+    /// The inline tuple capacity is four elements, so this is the last arity
+    /// where the direct constructor avoids both the temporary Vec and any
+    /// SmallVec spill allocation.
+    #[inline]
+    pub fn tuple4(a: Term, b: Term, c: Term, d: Term) -> Term {
+        let mut elems: tagged::TupleElems = smallvec::SmallVec::new();
+        elems.push(a);
+        elems.push(b);
+        elems.push(c);
+        elems.push(d);
+        Term::from_boxed(Boxed::Tuple(elems))
+    }
+
     /// Construct a pid `Term` from an in-VM [`Pid`].
     ///
     /// Corresponds to BEAM's `NEW_PID_EXT` (tag 88). Named constructor for
@@ -2552,6 +2569,14 @@ mod display_tests {
     fn display_tuple_mixed() {
         let t = tuple(vec![atom("ok"), int(42)]);
         assert_eq!(display(&t), "{ok,42}");
+    }
+
+    #[test]
+    fn tuple4_matches_general_tuple_constructor() {
+        let fast = Term::tuple4(int(1), atom("ok"), nil(), int(4));
+        let general = tuple(vec![int(1), atom("ok"), nil(), int(4)]);
+        assert_eq!(fast, general);
+        assert_eq!(fast.as_tuple().map(|elems| elems.len()), Some(4));
     }
 
     // --- maps ---

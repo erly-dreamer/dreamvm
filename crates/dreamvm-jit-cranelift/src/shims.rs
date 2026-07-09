@@ -1904,18 +1904,38 @@ mod shims_impl {
     ) -> u64 {
         let count = (packed >> 32) as usize;
         let dst_idx = (packed & 0xffff_ffff) as usize;
-        let mut terms = Vec::with_capacity(count);
-        if elems_ptr != 0 && count != 0 {
+        let tuple = if elems_ptr != 0 && count != 0 {
             // SAFETY: elems_ptr was produced by `state.pin_encodings`, which keeps
             // the Vec alive in `CompiledFunction._pinned_encodings`; the slice is
             // valid for `count` u64 encodings.
             let encs: &[u64] =
                 unsafe { std::slice::from_raw_parts(elems_ptr as *const u64, count) };
-            for &enc in encs {
-                terms.push(unsafe { decode_operand(frame, enc) });
+            match encs {
+                [a, b] => Term::tuple2(unsafe { decode_operand(frame, *a) }, unsafe {
+                    decode_operand(frame, *b)
+                }),
+                [a, b, c] => Term::tuple3(
+                    unsafe { decode_operand(frame, *a) },
+                    unsafe { decode_operand(frame, *b) },
+                    unsafe { decode_operand(frame, *c) },
+                ),
+                [a, b, c, d] => Term::tuple4(
+                    unsafe { decode_operand(frame, *a) },
+                    unsafe { decode_operand(frame, *b) },
+                    unsafe { decode_operand(frame, *c) },
+                    unsafe { decode_operand(frame, *d) },
+                ),
+                _ => {
+                    let mut terms = Vec::with_capacity(count);
+                    for &enc in encs {
+                        terms.push(unsafe { decode_operand(frame, enc) });
+                    }
+                    Term::tuple(terms)
+                }
             }
-        }
-        let tuple = Term::tuple(terms);
+        } else {
+            Term::tuple(Vec::new())
+        };
         unsafe { x_write(frame, dst_idx, tuple) };
         0
     }

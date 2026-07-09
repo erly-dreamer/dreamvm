@@ -291,6 +291,19 @@ follow-up was rejected because it improved short-ring counters only marginally
 while eroding the cleaner gen-server signal. Details:
 `docs/perf/runs/runtime-bif-dispatch-guard-2026-07-08.md`.
 
+**Small tuple direct construction 2026-07-08:** interpreted `put_tuple` no
+longer builds a temporary `Vec<Term>` for common arities before converting to
+the inline small-tuple representation. Arity 2, 3, and 4 tuple construction now
+uses direct constructors in both the interpreter and JIT tuple shim. OTP's
+`put_tuple2` writes the arity and elements directly to the process heap; this
+matches that shape for DREAM's inline tuple payload. Focused
+`ping_pong_bench:run/1 100000` median moved 790 ms to 780 ms, with cycles
+3.8461B to 3.7757B and instructions 11.2934B to 11.1803B. Focused long-ring
+median moved 76 ms to 69 ms, with cycles 316.171M to 307.250M and instructions
+812.211M to 803.827M. Post-change clone work under `put_tuple` fell from the
+visible 2.63% profile row to 1.09%. Details:
+`docs/perf/runs/small-tuple-direct-construction-2026-07-08.md`.
+
 **Scheduler continuation predicate gates 2026-07-08:** same-process
 continuation admission no longer checks the IP-trace thread-local when no
 IP-tracer port exists, and it reads the default-off msacc, scheduler wall time,
