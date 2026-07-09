@@ -1,5 +1,12 @@
 # Quiet-host measurement runbook -- the v0.7 perf-parity batch
 
+> Companion (2026-07-10): for measurements that CANNOT wait for a quiet
+> host, `scripts/perf-counters.sh` reports hardware-counter ratios that
+> tolerate load (`instructions:u` is deterministic to ~0.02% under
+> load). Cross-VM counter rules (OTP pinning + per-VM boot subtraction)
+> are in `ideal/README.md`; wall-clock verdicts still follow THIS doc.
+
+
 The **turnkey** command list for the deferred v0.7 perf measurements. The dev
 box runs concurrent agents (load) and cannot produce trustworthy numbers; this
 doc exists so that when a quiet box is free the measurement is copy-paste, and

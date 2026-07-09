@@ -18,8 +18,33 @@ larger effort).
 
 ## Still unmerged
 
-None. Every v0.7 perf branch has merged to `main` (see "Merged + deleted"). New
-levers branch fresh from `main` as `perf/<lever>`.
+- **`lane/yield-state-pooling`** -- PARKED (rejected experiment, kept per
+  the retention policy). Thread-local pooling of the typed-recursion
+  yield continuation buffers; measured NEGATIVE 2026-07-09 (instructions
+  up everywhere; the targeted drop row turned out to be the
+  `Arc<[NativeRecursionSite]>` refcount churn, not Vec traffic). Result
+  doc on `main`: `runs/yield-state-pooling-2026-07-09.md`. The branch
+  holds the working mechanism if a leaner retry is ever wanted; the
+  surviving lever is R1b (`docs/process/backlog.md`, scheduler-seam
+  program).
+
+Origin also carries two EMPTY experiment pointers whose tips are
+ancestors of `main` with no unique commits (the experiments were
+reverted in place before committing): `experiment/cont-stack-vars` and
+`experiment/fast-yield-loop`. Their negative results are recorded in
+`ideal/recursion-rows.md` and the run docs; the pointers hold nothing
+and can be deleted at the steward's convenience. The 2026-07-09 lane
+branches that MERGED (`lane/jit-cont-frame-fat`,
+`lane/current-process-slot`, `lane/status-row-sizing`,
+`lane/mix-compile-tcache`) are deleted per policy.
+
+Grooming note (2026-07-10): the LOCAL repo carries ~158 historical
+`lane/*` branches from past sessions that `git branch --no-merged main`
+cannot vouch for (most were cherry-picked to `main`, so their content
+landed but their SHAs read as unmerged). A proper adjudication pass
+(content-diff each against `main`, delete the empties, row the real
+parked ones here) is queued for a milestone-boundary groom -- do not
+mass-delete on `--no-merged` output alone.
 
 ## Merged + deleted
 

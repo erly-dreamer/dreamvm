@@ -44,52 +44,43 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign, next pickup (2026-07-09).** Continue the
-performance-parity program from the completed next-wave batch. Behavioral
-parity is verified closed; the remaining v0.7 half is still performance parity
-under ADR 0023's parity-or-better bar. The measured gap remains structural:
-interpreter dispatch plus Cranelift native-path breadth vs BeamAsm.
+**v0.7 perf campaign: the scheduler-seam program (next pickup, 2026-07-10).**
+The 2026-07-09 structural batch is LANDED, VALIDATED, PUSHED, and
+RE-BASELINED (main `051474a8`; preflight 9642/9642, acceptance 62/0).
+State of the board (`docs/perf/status.md`, all three instruments):
 
-Current lane: close the remaining perf FAIL rows with profile-backed changes,
-using focused wall time plus hardware counters before trusting status-sized
-rows. The latest full status rerun after the scheduler continuation predicate
-gate pass has `sieve`, `factorial`, `fib`, `tailchain`, `callext`, and
-`callext_bif` inside the bar, with `ring`, `gen_server`, and `mutual` still
-failing. The status-sized `ring` and `gen_server` rows remain
-startup-subtraction sensitive; focused counters are the better A/B signal for
-process-row changes.
+- PASS: mutual 1.35x (was 1.98x FAIL -- closed by the codegen-fat lane),
+  fib 1.29x, callext 1.05x, tailchain 0.68x + callext_bif 0.66x +
+  factorial 0.37x (DREAM faster). Counters converge (fib 1.21x, mutual
+  1.22-1.26x).
+- FAIL: gen_server 7.57x, ring 2.98x, sieve 5.75x (floor-clean for the
+  first time, so now real). Macro: `mix compile` of real code ~8.1x
+  (`scripts/perf-macro.sh`) -- the compiler workload tracks the
+  gen_server/process row. DREAM boot-to-halt is 7.5x FASTER than erl.
 
-Post-change profiles split the remaining misses by shape:
+The pickup is the seam program specified in `backlog.md` "the
+scheduler-seam program": R2a multi-scheduler same-process resume, R2b
+switch-to-receiver on Wait, W classified wake hints (all building on the
+landed CurrentProcessSlot substrate), the export-call-cache arc_swap load
+cost (LEAD 1 of `docs/perf/runs/macro-profiles-2026-07-10.md`, ~6.4% of
+mix compile), R1b yield-state Arc churn, and the sieve allocation/GC row.
+Fresh profiles + ranked leads for mix-compile and sieve are in that runs
+doc. Gauge every seam lane on focused ring/gen_server counters AND the
+mix-compile macro row.
 
-- `ring`: scheduler continuation first, then receive/send mailbox work
-  (`op_loop_rec`, `op_send`, `op_wait`, `op_remove_message`) plus required
-  boxed tuple send-copy cost.
-- `gen_server`: dispatch plus term clone/drop and tuple/data ops; monitor and
-  demonitor are no longer a single obvious map-churn target.
-- `sieve`: whole native list-filter helper landed and moved the row to PASS.
-- `mutual`: generated fused body first and scheduler continuation second. Do
-  not pick another generated-body ABI experiment without a hot-offset proof.
-
-Current pickup (2026-07-09, ideal-codegen study committed): the structural
-pass is grounded in `docs/perf/ideal/` -- per-scenario actual-vs-ideal codegen
-budgets from fresh DREAM dumps, OTP `+JDdump` dumps, and pinned counters.
-Fresh anchor: fib is at 0.86x cycles vs OTP (FASTER; +6% instructions, IPC
-4.2 vs 3.4); mutual at 1.18x cycles (+28% instructions, decomposed into named
-codegen fat in `ideal/recursion-rows.md`); the scheduler slot seam (`run_one`
-15-21% of every profile) plus the process rows are the center of gravity.
-Committed lanes: L1 recursion-body codegen fat (in-place cont frame update,
-capacity-check hoist via the burst bound, aggregated reduction charge), P1
-CurrentProcessSlot substrate (the 2026-07-09 handoff's Recommendation 2,
-behavior-neutral), R1 yield-state buffer pooling; then R2 same-process fast
-resume (the fairness-honest default-on version of DREAM_JIT_FAST_RESUME) and
-W classified wake hints (Recommendation 3) after P1/R1 integrate. The
-native-stack fork (OTP's rsp-into-process-stack model) is DEFERRED with the
-justification recorded in `ideal/recursion-rows.md`; re-evaluate only if L1
-plus seam work leave mutual failing. Reduction-model verdicts (no monomorphic
-re-weighting; spend the dividend on the yield path) are in
-`ideal/reduction-model.md`. Macro-workload sampling (mix compile, concurrency
-batteries, acceptance wall) rides each seam-lane integration per
-`ideal/process-rows.md`.
+Grounding docs (read before touching the seam): `docs/perf/ideal/`
+(actual-vs-ideal budgets; process-rows.md is the seam design of record;
+reduction-model.md carries the R2 fairness guardrails), the
+CurrentProcessSlot run doc, and `scripts/perf-counters.sh` for
+cross-VM counter reports (OTP pinned + boot-subtracted -- whole-process
+counter comparisons are boot-contaminated; see status.md's caveat).
+The native-stack fork stays DEFERRED with the re-argued trigger in
+`ideal/recursion-rows.md` (R2 seam -> Type-chunk elision -> cranelift
+bump first). Dependency tracks with full specs in `backlog.md`:
+cranelift 0.133.1 (MSRV 1.94 + MemFlagsData rename), Type-chunk
+plumbing (`ideal/type-chunk-plumbing.md`, erly Step 0 first). Fix-now
+robustness bug open: the sieve deep-recursion stack overflow
+(backlog).
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same
@@ -106,6 +97,18 @@ immediate GC-root filtering, the rejected local-send-key fast lane,
 receive-candidate ownership, borrowed local-pid send, alias active fast checks,
 the scheduler VM ambient split, or typed continuation byte-offset length unless
 a fresh profile explains the earlier negative or neutral A/B.
+
+2026-07-09 batch rejects (evidence in `docs/perf/runs/`): yield-state
+BUFFER pooling (the drop row is the sites `Arc<[NativeRecursionSite]>`,
+not Vec traffic -- R1b is the surviving shape), SSA reduction charging
+for GENERIC bodies (the charge is already one fused RMW and shims
+mutate `frame.fcalls` in memory across every call; callext ceiling
+<1%), fused-body reduction-charge consolidation (already fused into
+the budget-threading register moves), continuation-dispatch frequency
+reordering (fib's ids are 50/50; the select-fold anti-pattern), and
+growth-push capacity-check removal (dead in production but only
+removable by weakening overflow safety). Packed continuation words
+remain rejected from 2026-07-08.
 
 Recently closed perf lanes that should not be re-picked: large dense
 small-integer `select_val` indexing, scheduler code-change Vec reuse,
@@ -165,14 +168,19 @@ or ADR-decided.)
 
 ## Last completed
 
-**Runtime-BIF dispatch guard (2026-07-08).** Ordinary process-BIF call sites
-now skip `try_intercept_runtime_bif` argument cloning unless the MFA is one of
-the runtime-state `erlang` or `erts_internal` intercepts. Focused
-`gen_server` moved by wall time and counters, and the fresh profile no longer
-shows the runtime-probe Vec construction rows. A trace pending-flag follow-up
-was rejected after it eroded the cleaner gen-server signal. The full status
-rerun is correctness-clean but noisy on the tiny startup-subtracted rows; use
-focused counters for this change.
+**The 2026-07-09 structural perf batch (pushed `..051474a8`).** The
+ideal-codegen study (`docs/perf/ideal/`), the codegen-fat lane
+(re-descend capacity elision + hardware overflow flags: mutual 1.98x
+FAIL -> 1.35x PASS, tailchain -17.7% instructions), the
+CurrentProcessSlot substrate (behavior-neutral, adversarially
+reviewed), the shim_store_bool cross-thread UAF fix (the ~20%
+mix-compile heap-corruption abort -> 0/20; arc-A class instance #4),
+the unsafe-jit opt-out build fix, status-row resizing + three new rigs
+(perf-counters.sh, perf-macro.sh, resized perf-throughput.sh), the
+zeek-branch distillation, and the full quiet-box re-baseline with the
+boot-contamination correction. Five evidence-backed rejects recorded.
+Two robustness bugs filed (sieve stack overflow open; mix-compile
+corruption fixed).
 
 
 ## Scope decisions (v0.5 -> v0.6 carry-forward)

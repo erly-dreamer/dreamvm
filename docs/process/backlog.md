@@ -177,6 +177,96 @@ Pull rows into `perf-throughput.sh`/`perf-macro.sh` as the seam program
 stabilizes; pull levers as measured lanes. The branch's NORTHSTAR
 profile-contract cluster stays out (trades away OTP compat).
 
+## v0.7 Perf: the scheduler-seam program (next pickup after the 2026-07-09 batch)
+
+The CurrentProcessSlot substrate is LANDED (safe c_p analog in
+ProcessBifCtx; run doc `docs/perf/runs/current-process-slot-2026-07-09.md`).
+The program built on it, in dependency order; the macro gauge for all of
+it is `scripts/perf-macro.sh` mix-compile (~8.1x, profile + ranked leads
+in `docs/perf/runs/macro-profiles-2026-07-10.md`) alongside focused
+ring/gen_server counters.
+
+- **R2a same-process fast resume, multi-scheduler.**
+  `can_continue_same_process_after_yield` (`dreamvm-sched/src/run_loop/
+  mod.rs`) exists but fires only when scheduler_count == 1 AND the world
+  is empty. Relax to per-worker facts (this worker's queue empty, no
+  higher-priority staged wake) so the default config gets it. Fairness
+  guardrails per `docs/perf/ideal/reduction-model.md` R2: remaining slot
+  budget only, staged wakeups/timers/signals drain BEFORE the re-entry
+  decision, recursion_fairness suite + a compute-vs-ticker starvation
+  fixture gate the flip. This is the honest default-on replacement for
+  DREAM_JIT_FAST_RESUME (measured ceiling: mutual 1.16x -> 0.74x).
+- **R2b switch-to-receiver on Wait.** Ping-pong never benefits from
+  same-process continuation (A waits, B runs). When a slot ends with
+  exactly one staged wakeup and this worker's queue is empty, run the
+  woken process next without park/enqueue/dequeue. Same guardrails.
+- **W classified wake hints** (the 2026-07-09 handoff's Recommendation 3,
+  absorbed here as its durable home). Resident local USER delivery
+  classifies its result: delivered-no-wake / delivered-normal-wake /
+  delivered-PREFLIPPED-ready (table path appends, checks wake_eligible,
+  flips to Runnable, returns a rich hint); the drain syncs priority and
+  enqueues without re-lookup. Do NOT reuse plain ctx.wakeups after a
+  preflip (the wake-drain loop skips already-Runnable). Risks to prove:
+  a preflipped Runnable must be enqueued before any invariant that
+  assumes runnable==queued; trap waits wake only on mailbox-eligible
+  messages; receive-after timing unchanged; seq-trace/trace sends stay
+  on the full path; cross-scheduler + inbox-directory paths still
+  stage/ingest before wake; priority messages affect mailbox order not
+  scheduler priority. Temporary counters while proving: fast-delivered,
+  fast-delivered-waiting-receiver, preflipped wakes, unclassified
+  fallbacks, duplicate pool.wake attempts, wake skips.
+- **Message-copy discipline** (after R2/W): the remaining op_loop_rec
+  peek clone; re-attack ONLY through the CurrentProcessSlot borrow shape
+  (the isolated receive-candidate-ownership probe is a recorded
+  negative).
+- **Export call-site cache load cost** (LEAD 1 of the macro profile,
+  ~6.4% of mix compile): `ExportCallCacheEntry: ArcSwapOption` loaded
+  per cross-module call -> arc_swap debt churn. Candidate: per-thread
+  `arc_swap::cache::Cache` (the SPAWN_DEFAULTS pattern,
+  `dreamvm-process/src/process.rs:1594`) or a plain atomic + the
+  existing code-load-epoch invalidation. Must not regress callext (1.05x).
+- **R1b yield-state Arc churn**: stop storing `Arc<[NativeRecursionSite]>`
+  in the parked NativeRecursionYieldState; re-derive from the JIT cache
+  at resume/materialize (module+function+arity are in hand). The R1
+  buffer-pooling negative (`docs/perf/runs/yield-state-pooling-2026-07-09.md`)
+  proved the drop row is THIS Arc, not Vec traffic.
+- **sieve throughput** (5.75x, now floor-clean): an allocation/GC row,
+  not codegen -- arena bump + tag view + drop/GC are ~26% combined, and
+  `ForceCloseResourceDropHook::on_term_dropped` burns 2.6% on a
+  pure-list workload (why per-term-drop? gate it per-process or
+  per-type). Blocked-ish on the stack-overflow bug below for sizing.
+- Differential coverage for any lane above (from the absorbed handoff):
+  real fixtures for ring send/receive, gen_server ping-pong, alias reply
+  then demonitor, DOWN before alias reply, timeout zero/finite/infinity,
+  signal-to-message conversion before AND after save-pointer advance,
+  priority alias/message ordering, seq-trace token propagation.
+
+## v0.7 Perf: dependency + typing tracks (specs in the repo)
+
+- **Cranelift 0.131 -> 0.133.1** (steward-requested). Hard breaks: MSRV
+  1.92 -> 1.94 (rust-toolchain.toml + workspace Cargo.toml; clippy
+  fallout vs -D warnings is the effort wildcard) and ir::MemFlags ->
+  MemFlagsData (rename at compiler.rs imports ~57-58 + ~12339 and all
+  ~79 MemFlags:: call sites; DREAM never uses the interned-handle form).
+  NON-breaks verified: *_imm InstBuilder methods survive; JITBuilder /
+  finalize_definitions + the FinalizePanicked poison guard unchanged
+  (KEEP it; no large-code-model option landed). Ride-along wins are
+  MODEST: idempotent-store elimination, const-brif folding, stack-map
+  correctness fixes, large-block short-jump handling. NOT served:
+  regalloc mov-shuffles (0.15.0 -> 0.15.1 patch only), readonly-CSE (no
+  such pass landed). sadd_overflow add+jo lowering already exists on
+  0.131 (landed 2026-07-09) -- no dependency. After the bump: full
+  preflight + differential oracle sweep (the MemFlags DFG refactor is
+  large internal churn) + perf A/B fib/mutual/tailchain/callext +
+  benches/arith_jit.rs (a wasm-side perf regression, wasmtime #13325,
+  is contemporaneous with 0.133). erly path-dep must compile under 1.94.
+- **Type-chunk plumbing** (design: `docs/perf/ideal/type-chunk-plumbing.md`).
+  Step 0 erly entry-0-ANY structural validation (erly-pool slot), then
+  the ir side table, then the measured jit consumers (entry/first-use
+  guard elision, range-based overflow elision), then the trust-model.md
+  amendment. A 5-10% instruction lever on already-admitted regions;
+  explicitly NOT admission-widening in the first cut.
+
 ## v0.7 Robustness bugs surfaced by the 2026-07-09 perf pass (fix-now class)
 
 - **`sieve:run/1` stack-overflow abort** between N=9500 (safe) and

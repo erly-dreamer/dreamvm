@@ -12,6 +12,28 @@ allocation, ETS keyed-select).
 Promote a candidate to `experiments/<lever>.md` + a `perf/<lever>` branch when we
 decide to scope it. Nothing here is off the table, including the large arcs.
 
+## Fresh leads from the 2026-07-10 macro profiles (see runs/macro-profiles-2026-07-10.md)
+
+- **Tabled-immediate true/false in `shim_store_bool`.** The 2026-07-09
+  UAF fix atomic-boxes the cached bool terms (correct); the CHEAPER
+  shape is the canonical tabled atoms as immediates (zero refcounting
+  on every JIT boolean-guard store). Blocked on giving the shim's
+  static init a path to atom-table identity ('true'/'false' are
+  pre-seeded); the regression test
+  `store_bool_caches_thread_shareable_terms` would flip to asserting
+  immediate-or-atomic. Small, measured lane.
+- **`ForceCloseResourceDropHook::on_term_dropped` per-drop cost**: 2.6%
+  of sieve, a pure-list workload that owns zero resources. Why is a
+  resource hook consulted per term drop? Candidate: gate per-process
+  (has-resources flag) or per-type before the virtual call.
+- **Loader/disassembly cold cost**: erly disasm + ir lower are ~7% of a
+  37ms sieve run (boot share) and a standing tax on compile-shaped
+  workloads that load modules continuously. Ties into the existing
+  cold-start experiment arc.
+- (The headline macro leads -- the export-call-cache arc_swap load cost
+  and the seam program -- are queued in `docs/process/backlog.md`, not
+  here.)
+
 ## v0.7 perf campaign status (2026-07-07)
 
 The campaign has landed a sequence of crate-scoped perf levers on main, each

@@ -1,5 +1,16 @@
 # JIT post-W26 perf issues
 
+> **STATUS (2026-07-10): mostly landed; superseded as a working list.**
+> The 2026-07-09 structural pass replaced this list's premises: current
+> analysis lives in `ideal/` (actual-vs-ideal budgets), the current
+> queue in `docs/process/backlog.md` ("the scheduler-seam program"),
+> and the re-baselined numbers in `status.md`. The one still-live item
+> here -- "process-op JIT or process-slot context join" -- has its
+> SUBSTRATE landed (CurrentProcessSlot, runs/current-process-slot-
+> 2026-07-09.md); the remaining unchecked micro-items (immediate-move
+> generic cost, allocate/deallocate rows) are absorbed into
+> `ideal/recursion-rows.md` items 5/1. Retained for archaeology.
+
 This is the working issue list from the fresh post-W26 frame-pointer profiles
 captured on 2026-07-07. It records the concrete perf problems to work through;
 individual landed fixes still get their own run notes under `docs/perf/runs/`.
