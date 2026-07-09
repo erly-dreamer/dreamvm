@@ -2394,8 +2394,20 @@ impl Scheduler {
                     // mailbox. `proc` is split-borrowed -- `proc.mailbox` feeds the
                     // root slots while `proc.heap` is allocated into and collected;
                     // they are distinct fields, so the borrow checker permits both.
-                    let should_gc = {
+                    #[cfg_attr(not(feature = "unsafe-arena"), allow(unused_labels))]
+                    let should_gc = 'gc_scope: {
                         let proc_heap = &mut proc.heap;
+                        // Under unsafe-arena (the default), the young gen is
+                        // filled by actual heap allocations during the slot,
+                        // NOT by root snapshots (the root push is cfg-gated
+                        // out). So young_full() can be checked BEFORE the
+                        // expensive rootset construction. For fixnum-heavy
+                        // compute workloads (fib, mutual) where no heap
+                        // allocation happens, this skips the rootset entirely.
+                        #[cfg(feature = "unsafe-arena")]
+                        if !proc_heap.young_full() && !explicit_gc {
+                            break 'gc_scope false;
+                        }
                         let mut roots = dreamvm_gc::Rootset::with_capacity(roots_len);
                         roots.extend(task.interp.x_regs[..x_root_extent].iter_mut());
                         roots.extend(task.interp.y_stack[..y_gc_extent].iter_mut());
