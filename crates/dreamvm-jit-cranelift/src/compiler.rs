@@ -1669,22 +1669,33 @@ fn emit_typed_cont_push(
     payload: cranelift_codegen::ir::Value,
     len: cranelift_codegen::ir::Value,
     overflow_block: Block,
+    // When `len` is a length that was just POPPED off the continuation stack (a
+    // sibling-call re-descend, e.g. fib's second call writing over the slot the
+    // first call's continuation was read from), the slot at `[stack_base +
+    // len*8]` was already proven in-bounds by the pop that read it -- writing it
+    // back cannot overflow. Skip the per-push capacity check in that case (L1a
+    // in-place store / L1b re-descend hoist). The check stays for a GROWTH push
+    // (`len` from the entry / loop-head), which advances into a fresh slot and
+    // must still bail on a too-deep native recursion.
+    skip_capacity_check: bool,
 ) -> cranelift_codegen::ir::Value {
     let next_len = builder.ins().iadd_imm(len, 2);
-    // Bake capacity as a compile-time constant (JIT_CONT_STACK_SLOTS) to
-    // avoid threading it as a live SSA value. This frees one callee-saved
-    // register, shortening the function prologue for cross-member native calls.
-    let has_space = builder.ins().icmp_imm(
-        IntCC::UnsignedLessThanOrEqual,
-        next_len,
-        JIT_CONT_STACK_SLOTS as i64,
-    );
-    let push_block = builder.create_block();
-    builder
-        .ins()
-        .brif(has_space, push_block, &[], overflow_block, &[]);
-    builder.seal_block(push_block);
-    builder.switch_to_block(push_block);
+    if !skip_capacity_check {
+        // Bake capacity as a compile-time constant (JIT_CONT_STACK_SLOTS) to
+        // avoid threading it as a live SSA value. This frees one callee-saved
+        // register, shortening the function prologue for cross-member native calls.
+        let has_space = builder.ins().icmp_imm(
+            IntCC::UnsignedLessThanOrEqual,
+            next_len,
+            JIT_CONT_STACK_SLOTS as i64,
+        );
+        let push_block = builder.create_block();
+        builder
+            .ins()
+            .brif(has_space, push_block, &[], overflow_block, &[]);
+        builder.seal_block(push_block);
+        builder.switch_to_block(push_block);
+    }
 
     let offset = builder.ins().ishl_imm(len, 3);
     let id_slot = builder.ins().iadd(stack_base, offset);
@@ -4315,6 +4326,13 @@ fn emit_instrs(
     let mut typed_budget = HotBudget::new(typed_initial_fcalls);
     let mut raw_tail_budget = HotBudget::new(raw_tail_initial_fcalls);
     let mut typed_cont_len = typed_initial_cont_len;
+    // True iff `typed_cont_len` currently holds a length that was just POPPED off
+    // the continuation stack (a resume site block's carried length), so the top
+    // slot it addresses was already validated by the pop. A fused push using that
+    // length is a sibling-call re-descend and can skip its capacity check
+    // (`emit_typed_cont_push`). Reset to false whenever `typed_cont_len` is set to
+    // a GROWTH length (initial / loop-head), set true on a resume-block entry.
+    let mut typed_cont_len_popped = false;
     let mut skip_until = 0usize;
 
     for (idx, instr) in instrs.iter().enumerate() {
@@ -4615,6 +4633,9 @@ fn emit_instrs(
                     let params = builder.block_params(new_block);
                     typed_budget.set(Some(params[1 + usize::from(y_len > 0)]));
                     typed_cont_len = Some(params[2 + usize::from(y_len > 0)]);
+                    // A label / loop-head carries a GROWTH length (the descend
+                    // jump threads the just-pushed length here), not a popped one.
+                    typed_cont_len_popped = false;
                 }
                 // #207 EXACT: charge the label's own dispatch cost into ITS block
                 // (control has just landed here), so a label reached on only one arm
@@ -6816,6 +6837,7 @@ fn emit_instrs(
                                 payload,
                                 typed_hot_cont_len_value(typed_cont_len),
                                 typed_bail_block.expect("typed fused calls must have a bail block"),
+                                typed_cont_len_popped,
                             );
                             let target = *state
                                 .label_blocks
@@ -6838,6 +6860,11 @@ fn emit_instrs(
                             set_lattice_y_with_lower(&mut lattice, 0, params[1], payload_lower);
                             typed_budget.set(Some(params[2]));
                             typed_cont_len = Some(params[3]);
+                            // params[3] is the length the pop-dispatch carried into
+                            // this resume block: the top slot was just read (in
+                            // bounds), so the sibling re-descend that reuses it can
+                            // skip its capacity check.
+                            typed_cont_len_popped = true;
                             block_terminated = false;
                             continue;
                         }
