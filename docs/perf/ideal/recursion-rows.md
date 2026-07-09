@@ -117,6 +117,19 @@ Named, counted against the dump:
 Sum of 1-5 at realistic yields: ~10-14 ins/node -- the whole measured gap.
 Items 1+2+3 are the keepers: mechanical, provable, no design change.
 
+Two later additions from the 2026-07-09 architecture survey (both broader
+than the fused bodies):
+
+7. Manual xor-sign overflow checks (~4 ops per lattice-active Add/Sub,
+   `emit_fixnum_arith`): Cranelift 0.131 has sadd_overflow/ssub_overflow
+   with x64 lowering; hardware flags do it in ~1 extra op. Hits fib's
+   cont-2 add, tailchain's per-iteration Acc+1, mutual's adds.
+8. Per-op in-memory reduction RMW in GENERIC bodies: `charge_reductions`
+   emits load/iadd/store against FCALLS_OFFSET per charge site; the
+   `HotBudget` SSA accumulator (flush at region exits) exists but only
+   covers typed hot loops. Generalizing it removes memory traffic from
+   every non-hot-typed compiled body (callext rows are the clean signal).
+
 ## What DREAM already does BETTER than OTP (do not regress)
 
 - Untagged loop-carried fixnums: OTP pays `test sil,1` + tag adjust in
@@ -133,9 +146,15 @@ OTP's model (native call/ret on a process-owned stack, O(1) yield) would
 delete items 1-4 wholesale and replace them with `call`/`ret` + RAS. The
 cost: rsp must point into process-owned memory while JIT code runs
 (enter/leave swap, like OTP's runtime-stack dance), GC must walk that
-region precisely (DREAM's moving collector needs exact roots: OTP-style
-Y-slot discipline + CP recognition), deopt needs per-return-site stack
-maps, and every shim call needs a stack switch. That is a large, risky
+region precisely, deopt must reconstruct interpreter frames, and every
+shim call needs a stack switch. Cost correction (2026-07-09 survey): OTP
+uses NO stack maps -- the rootset is just the Erlang stack + live X regs,
+CPs are recognized BY TAG (return addresses forced 4-byte-aligned,
+`is_CP`), and the discipline is that at every GC-safe point all live
+terms sit in X or on the stack, never in callee-saved registers. DREAM
+could adopt the same Y-slot + tagged-CP discipline, so the GC half is
+cheaper than first estimated; the genuinely hard parts are deopt frame
+reconstruction and the shim stack switches. That is still a large
 program. GIVEN the measured state -- fib at 0.86x cycles WITHOUT it, and
 mutual's gap fully explained by items 1-5 above -- the native-stack fork
 is NOT justified by the recursion rows alone. It would be justified only
