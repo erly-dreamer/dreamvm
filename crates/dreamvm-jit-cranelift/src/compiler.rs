@@ -11616,24 +11616,52 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // arena; the result is `x_regs[0]`. `execute_jit` returns the outcome
         // (`Ran` result, or `Yielded` for a self-tail loop that spent its budget)
         // and threads the reduction budget through `fcalls`.
-        let outcome = execute_jit(
-            code_ptr,
-            func.clone(),
-            arity,
-            module,
-            x_regs,
-            bif_table,
-            fcalls,
-            // A cross-module `CallExt` caller (P1/P2) must RE-RUN in the
-            // interpreter on deopt (epoch guard / spec-miss) so the `CallExt`
-            // re-resolves via the live `module_table`; the context-free
-            // `call_function` re-run cannot. Restores args + returns `NotCompiled`.
-            has_ext_calls,
-            false,
-            None,
-            None,
-            None,
-        );
+        //
+        // FAST-RESUME for self-tail loops: if DREAM_JIT_FAST_RESUME is set,
+        // batch Yielded outcomes by refilling the budget and re-entering the
+        // JIT directly, without returning to the scheduler. Same concept as
+        // the JITFRAME_NATIVE_RECURSION_YIELD fast-resume in
+        // resume_native_recursion. The X bank preserves loop state across
+        // yields, so no resume state is needed.
+        let fast_limit = fast_resume_limit();
+        let initial_fcalls = *fcalls;
+        let mut total_consumed: i32 = 0;
+        let mut iterations = 0u32;
+        let outcome;
+
+        loop {
+            let iter_outcome = execute_jit(
+                code_ptr,
+                func.clone(),
+                arity,
+                module,
+                x_regs,
+                bif_table,
+                fcalls,
+                has_ext_calls,
+                false,
+                None,
+                None,
+                None,
+            );
+            total_consumed = total_consumed.saturating_add(initial_fcalls - *fcalls);
+
+            // Note: the deopt backstop is handled AFTER the loop (same as
+            // original code) using the threshold-based demotion. A deopt
+            // produces a non-Yielded outcome (Ran/NotCompiled), so the loop
+            // breaks naturally without needing an explicit deopt check here.
+
+            if matches!(iter_outcome, LeafJitOutcome::Yielded) && iterations < fast_limit {
+                iterations += 1;
+                *fcalls = jit_recursion_burst();
+                continue;
+            }
+
+            outcome = iter_outcome;
+            break;
+        }
+        *fcalls = initial_fcalls.saturating_sub(total_consumed);
+
         // Deopt backstop: if this run re-ran in the interpreter (a specialization
         // miss the compiled leaf can never satisfy), count it; once a leaf has
         // deopted `JIT_DEOPT_DEMOTE_THRESHOLD` times, demote it to
