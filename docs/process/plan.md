@@ -44,7 +44,7 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign, next pickup (2026-07-07).** Continue the
+**v0.7 perf campaign, next pickup (2026-07-09).** Continue the
 performance-parity program from the completed next-wave batch. Behavioral
 parity is verified closed; the remaining v0.7 half is still performance parity
 under ADR 0023's parity-or-better bar. The measured gap remains structural:
@@ -70,14 +70,26 @@ Post-change profiles split the remaining misses by shape:
 - `mutual`: generated fused body first and scheduler continuation second. Do
   not pick another generated-body ABI experiment without a hot-offset proof.
 
-Next pickup: reprofile the current remaining FAIL rows and choose the strongest
-measured lever. `gen_server` still points at process-slot context or typed/raw
-receive state, because OTP's receive and send paths operate from current
-process state while DREAM crosses the interpreter process-op seam for `Send`,
-`LoopRec`, `RemoveMessage`, `Wait`, and `WaitTimeout`. `mutual` needs generated
-hot-offset inspection before another fused-body change. `ring` is close enough
-to the bar that a scheduler-seam cleanup may finish it, but do not assume that
-without focused counters.
+Current pickup (2026-07-09, ideal-codegen study committed): the structural
+pass is grounded in `docs/perf/ideal/` -- per-scenario actual-vs-ideal codegen
+budgets from fresh DREAM dumps, OTP `+JDdump` dumps, and pinned counters.
+Fresh anchor: fib is at 0.86x cycles vs OTP (FASTER; +6% instructions, IPC
+4.2 vs 3.4); mutual at 1.18x cycles (+28% instructions, decomposed into named
+codegen fat in `ideal/recursion-rows.md`); the scheduler slot seam (`run_one`
+15-21% of every profile) plus the process rows are the center of gravity.
+Committed lanes: L1 recursion-body codegen fat (in-place cont frame update,
+capacity-check hoist via the burst bound, aggregated reduction charge), P1
+CurrentProcessSlot substrate (the 2026-07-09 handoff's Recommendation 2,
+behavior-neutral), R1 yield-state buffer pooling; then R2 same-process fast
+resume (the fairness-honest default-on version of DREAM_JIT_FAST_RESUME) and
+W classified wake hints (Recommendation 3) after P1/R1 integrate. The
+native-stack fork (OTP's rsp-into-process-stack model) is DEFERRED with the
+justification recorded in `ideal/recursion-rows.md`; re-evaluate only if L1
+plus seam work leave mutual failing. Reduction-model verdicts (no monomorphic
+re-weighting; spend the dividend on the yield path) are in
+`ideal/reduction-model.md`. Macro-workload sampling (mix compile, concurrency
+batteries, acceptance wall) rides each seam-lane integration per
+`ideal/process-rows.md`.
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same
