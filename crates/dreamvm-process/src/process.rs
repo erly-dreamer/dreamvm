@@ -3212,6 +3212,22 @@ impl Process {
         self.flags.seq_trace_token = None;
     }
 
+    /// Clear the armed receive-after bookkeeping and return the wheel ref (if
+    /// any) so the caller can cancel it in the per-scheduler timer wheel.
+    ///
+    /// This is the process-local half of
+    /// [`ProcessTable::cancel_receive_timer`](crate::ProcessTable::cancel_receive_timer):
+    /// the three `receive_timeout_*` candidate/fired fields are always cleared,
+    /// and `receive_timer` is taken so the caller cancels exactly the armed
+    /// entry. Splitting the wheel side out lets `remove_message` fold the token
+    /// consume and the timer take into a single current-process borrow.
+    pub fn take_armed_receive_timer(&mut self) -> Option<ErlRef> {
+        self.receive_timeout_ip = None;
+        self.receive_timed_out = None;
+        self.receive_timeout_deadline = None;
+        self.receive_timer.take()
+    }
+
     /// Apply a received seq_trace token to this process's own token state.
     ///
     /// Called on the receive side after a token arrives in a message. This
@@ -3305,6 +3321,31 @@ mod tests {
             p.rare_opt().is_none(),
             "fresh process must have no materialised rare state (monitors live there)"
         );
+    }
+
+    #[test]
+    fn take_armed_receive_timer_clears_bookkeeping_and_yields_ref() {
+        // Mirror an armed `receive ... after T`: all four fields set in lockstep
+        // (`ProcessTable::arm_receive_timer`).
+        let node = "nonode@nohost".parse::<erly_symbols::Atom>().unwrap();
+        let timer = erly_symbols::Ref::new(node, 0, &[7, 0, 0]).expect("valid ref");
+        let mut p = Process::new(make_pid(), SpawnOpts::default());
+        p.receive_timer = Some(timer.clone());
+        p.receive_timeout_ip = Some(42);
+        p.receive_timeout_deadline = Some(1234);
+        p.receive_timed_out = Some(42);
+
+        // The interp's consolidated `remove_message` relies on this returning the
+        // armed ref (so it can cancel the wheel entry) AND clearing every field,
+        // so a later sweep cannot resume the process a second time.
+        assert_eq!(p.take_armed_receive_timer(), Some(timer));
+        assert!(p.receive_timer.is_none());
+        assert!(p.receive_timeout_ip.is_none());
+        assert!(p.receive_timeout_deadline.is_none());
+        assert!(p.receive_timed_out.is_none());
+
+        // Idempotent: a second call on a disarmed process is a no-op yielding None.
+        assert_eq!(p.take_armed_receive_timer(), None);
     }
 
     #[test]

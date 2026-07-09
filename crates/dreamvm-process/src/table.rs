@@ -6566,35 +6566,36 @@ impl ProcessTable {
     /// OTP: `erts_cancel_proc_timer(c_p)` invoked when the receive completes
     /// (the `remove_message` / `timeout` paths in `emu/msg_instrs.tab`).
     pub fn cancel_receive_timer(&mut self, pid: &ErlPid) {
-        let armed_ref = match self.processes.get_mut(pid) {
-            Some(proc) => {
-                proc.receive_timeout_ip = None;
-                proc.receive_timed_out = None;
-                proc.receive_timeout_deadline = None;
-                proc.receive_timer.take()
-            }
-            None => None,
-        };
+        let armed_ref = self
+            .processes
+            .get_mut(pid)
+            .and_then(|proc| proc.take_armed_receive_timer());
         if let Some(r) = armed_ref {
-            // `now` is only used for the discarded remaining-ms return value.
-            self.timers.cancel(&r, 0);
+            self.cancel_receive_timer_ref(&r);
         }
     }
 
     /// Cancel the receive-after timer for a cached local pid key.
     pub fn cancel_receive_timer_by_local_key(&mut self, key: LocalPidKey) {
-        let armed_ref = match self.processes.get_mut_by_key(key) {
-            Some(proc) => {
-                proc.receive_timeout_ip = None;
-                proc.receive_timed_out = None;
-                proc.receive_timeout_deadline = None;
-                proc.receive_timer.take()
-            }
-            None => None,
-        };
+        let armed_ref = self
+            .processes
+            .get_mut_by_key(key)
+            .and_then(|proc| proc.take_armed_receive_timer());
         if let Some(r) = armed_ref {
-            self.timers.cancel(&r, 0);
+            self.cancel_receive_timer_ref(&r);
         }
+    }
+
+    /// Cancel a specific receive-after timer ref in this scheduler's wheel.
+    ///
+    /// The wheel half of receive-timer cancellation: the process-local
+    /// bookkeeping is cleared separately by
+    /// [`Process::take_armed_receive_timer`], which yields the ref passed here.
+    /// Lets the interpreter's `remove_message` fold the token consume and timer
+    /// take into one current-process borrow, then cancel the wheel entry once.
+    pub fn cancel_receive_timer_ref(&mut self, timer_ref: &ErlRef) {
+        // `now` is only used for the discarded remaining-ms return value.
+        self.timers.cancel(timer_ref, 0);
     }
 
     /// Take the post-receive resume IP recorded when a receive-after timer
