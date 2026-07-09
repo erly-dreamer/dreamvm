@@ -58,7 +58,7 @@ use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, Function, InstBuilder, MemFlags, UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{FuncId, Linkage, Module};
 #[cfg(feature = "unsafe-jit")]
@@ -1128,6 +1128,13 @@ struct State {
     /// only ever uses instance id 0.
     label_blocks: HashMap<(u32, u32), Block>,
     native_recursion_sites: Vec<NativeRecursionSite>,
+    /// When true, continuation stack base/cap SSA Variables are active
+    /// (multi-member SCC only -- avoids register pressure on single-function
+    /// recursion like fib where the tighter body makes extra live registers
+    /// costly).
+    use_cont_vars: bool,
+    cont_stack_var: Variable,
+    cont_cap_var: Variable,
 }
 
 impl State {
@@ -1138,6 +1145,9 @@ impl State {
             pinned_encodings: Vec::new(),
             label_blocks: HashMap::new(),
             native_recursion_sites: Vec::new(),
+            use_cont_vars: false,
+            cont_stack_var: Variable::from_u32(0),
+            cont_cap_var: Variable::from_u32(0),
         }
     }
 
@@ -1656,22 +1666,17 @@ fn emit_cont_push(
 
 fn emit_typed_cont_push(
     builder: &mut FunctionBuilder<'_>,
-    frame_ptr: cranelift_codegen::ir::Value,
+    stack_base: cranelift_codegen::ir::Value,
+    stack_cap: cranelift_codegen::ir::Value,
     cont_id: i64,
     payload: cranelift_codegen::ir::Value,
     len: cranelift_codegen::ir::Value,
     overflow_block: Block,
 ) -> cranelift_codegen::ir::Value {
-    let cap = builder.ins().load(
-        I64,
-        MemFlags::trusted().with_readonly(),
-        frame_ptr,
-        CONT_CAP_OFFSET,
-    );
     let next_len = builder.ins().iadd_imm(len, 2);
     let has_space = builder
         .ins()
-        .icmp(IntCC::UnsignedLessThanOrEqual, next_len, cap);
+        .icmp(IntCC::UnsignedLessThanOrEqual, next_len, stack_cap);
     let push_block = builder.create_block();
     builder
         .ins()
@@ -1679,14 +1684,8 @@ fn emit_typed_cont_push(
     builder.seal_block(push_block);
     builder.switch_to_block(push_block);
 
-    let stack = builder.ins().load(
-        I64,
-        MemFlags::trusted().with_readonly(),
-        frame_ptr,
-        CONT_STACK_OFFSET,
-    );
-    let offset = builder.ins().imul_imm(len, 8);
-    let id_slot = builder.ins().iadd(stack, offset);
+    let offset = builder.ins().ishl_imm(len, 3);
+    let id_slot = builder.ins().iadd(stack_base, offset);
     let payload_slot = builder.ins().iadd_imm(id_slot, 8);
     let id = builder.ins().iconst(I64, cont_id);
     builder.ins().store(MemFlags::trusted(), id, id_slot, 0);
@@ -1735,6 +1734,7 @@ fn emit_typed_cont_pop_dispatch(
     shim_ids: &ShimIds,
     jit_module: &mut JITModule,
     frame_ptr: cranelift_codegen::ir::Value,
+    stack_base: cranelift_codegen::ir::Value,
     ctx_ptr: cranelift_codegen::ir::Value,
     zero: cranelift_codegen::ir::Value,
     continuations: &[ContinuationSite],
@@ -1767,14 +1767,8 @@ fn emit_typed_cont_pop_dispatch(
     builder.switch_to_block(pop_block);
     builder.seal_block(pop_block);
     let new_len = builder.ins().iadd_imm(cont_len, -2);
-    let stack = builder.ins().load(
-        I64,
-        MemFlags::trusted().with_readonly(),
-        frame_ptr,
-        CONT_STACK_OFFSET,
-    );
-    let offset = builder.ins().imul_imm(new_len, 8);
-    let id_slot = builder.ins().iadd(stack, offset);
+    let offset = builder.ins().ishl_imm(new_len, 3);
+    let id_slot = builder.ins().iadd(stack_base, offset);
     let payload_slot = builder.ins().iadd_imm(id_slot, 8);
     let id = builder.ins().load(I64, MemFlags::trusted(), id_slot, 0);
     let payload = builder
@@ -2253,6 +2247,26 @@ fn emit_body(
 
     // Convenience: constants.
     let zero = builder.ins().iconst(I64, 0);
+
+    // For multi-member recursion SCCs (e.g. mutual recursion), load the
+    // continuation stack base and capacity once at function entry and thread
+    // them as SSA Variables. These frame fields are invariant for the
+    // function's lifetime. Single-function recursion (e.g. fib) skips this:
+    // the tighter body makes the extra live registers costly (measured +5%
+    // cycles on fib from register pressure).
+    state.use_cont_vars = rec.as_ref().is_some_and(|r| r.members.len() >= 2);
+    if state.use_cont_vars {
+        state.cont_stack_var = builder.declare_var(I64);
+        state.cont_cap_var = builder.declare_var(I64);
+        let sv = builder
+            .ins()
+            .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+        let cv = builder
+            .ins()
+            .load(I64, MemFlags::trusted(), frame_ptr, CONT_CAP_OFFSET);
+        builder.def_var(state.cont_stack_var, sv);
+        builder.def_var(state.cont_cap_var, cv);
+    }
 
     // S3b self-tail loop descriptor: a `CallOnly` in the head (inst_id 0) whose
     // target label + arity match THIS function is a native backedge. Reductions are
@@ -6778,9 +6792,31 @@ fn emit_instrs(
                             let payload =
                                 typed_payload.expect("typed fused call must have raw payload");
                             let payload_lower = lattice.y_lower_bounds.get(&0).copied();
+                            let (stack_base, stack_cap) = if state.use_cont_vars {
+                                (
+                                    builder.use_var(state.cont_stack_var),
+                                    builder.use_var(state.cont_cap_var),
+                                )
+                            } else {
+                                (
+                                    builder.ins().load(
+                                        I64,
+                                        MemFlags::trusted(),
+                                        frame_ptr,
+                                        CONT_STACK_OFFSET,
+                                    ),
+                                    builder.ins().load(
+                                        I64,
+                                        MemFlags::trusted(),
+                                        frame_ptr,
+                                        CONT_CAP_OFFSET,
+                                    ),
+                                )
+                            };
                             let pushed_cont_len = emit_typed_cont_push(
                                 builder,
-                                frame_ptr,
+                                stack_base,
+                                stack_cap,
                                 site.id,
                                 payload,
                                 typed_hot_cont_len_value(typed_cont_len),
@@ -7375,11 +7411,19 @@ fn emit_instrs(
             let return_value = params[0];
             let fcalls = params[1];
             let cont_len = params[2];
+            let stack_base = if state.use_cont_vars {
+                builder.use_var(state.cont_stack_var)
+            } else {
+                builder
+                    .ins()
+                    .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET)
+            };
             emit_typed_cont_pop_dispatch(
                 builder,
                 shim_ids,
                 jit_module,
                 frame_ptr,
+                stack_base,
                 ctx_ptr,
                 zero,
                 &continuation_dispatch,
