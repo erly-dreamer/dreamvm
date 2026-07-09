@@ -91,6 +91,24 @@ Isolated re-runs of the rejected probes (candidate ownership, borrowed
 send, ambient split, alias local proof) are out; the lesson stands that
 only the coherent context join moves these rows.
 
+R2 shape note (read before implementing): a same-process continuation
+ALREADY exists -- `can_continue_same_process_after_yield`
+(`crates/dreamvm-sched/src/run_loop/mod.rs`) -- but it fires only when
+scheduler_count == 1 AND the world is empty (no timers, ports, dist,
+pending wakeups, hosts, traces). Two follow-ups fall out:
+
+- R2a (compute yields, mutual/fib/tailchain): relax the gates to
+  per-worker facts (this worker's queue empty, no higher-priority
+  wake staged) instead of the global single-scheduler test, so the
+  default multi-scheduler config gets the fast resume too.
+- R2b (message rows, ring/gen_server): the ping-pong shape never
+  benefits from SAME-process continuation (A waits, B runs). The
+  ideal is direct SWITCH-to-receiver on Wait: when the slot ends with
+  exactly one staged wakeup and this worker's queue is empty, run the
+  woken process next without the park/enqueue/dequeue round trip.
+  Priority, fairness burst caps, and the staged-signal drain order
+  carry over from the existing continuation gate.
+
 ## Heavy-workload sampling (beyond the microbench rows)
 
 The status rows optimize for themselves; the bar the user cares about is
