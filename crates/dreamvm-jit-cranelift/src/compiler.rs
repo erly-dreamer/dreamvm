@@ -1134,7 +1134,6 @@ struct State {
     /// costly).
     use_cont_vars: bool,
     cont_stack_var: Variable,
-    cont_cap_var: Variable,
 }
 
 impl State {
@@ -1147,7 +1146,6 @@ impl State {
             native_recursion_sites: Vec::new(),
             use_cont_vars: false,
             cont_stack_var: Variable::from_u32(0),
-            cont_cap_var: Variable::from_u32(0),
         }
     }
 
@@ -1667,16 +1665,20 @@ fn emit_cont_push(
 fn emit_typed_cont_push(
     builder: &mut FunctionBuilder<'_>,
     stack_base: cranelift_codegen::ir::Value,
-    stack_cap: cranelift_codegen::ir::Value,
     cont_id: i64,
     payload: cranelift_codegen::ir::Value,
     len: cranelift_codegen::ir::Value,
     overflow_block: Block,
 ) -> cranelift_codegen::ir::Value {
     let next_len = builder.ins().iadd_imm(len, 2);
-    let has_space = builder
-        .ins()
-        .icmp(IntCC::UnsignedLessThanOrEqual, next_len, stack_cap);
+    // Bake capacity as a compile-time constant (JIT_CONT_STACK_SLOTS) to
+    // avoid threading it as a live SSA value. This frees one callee-saved
+    // register, shortening the function prologue for cross-member native calls.
+    let has_space = builder.ins().icmp_imm(
+        IntCC::UnsignedLessThanOrEqual,
+        next_len,
+        JIT_CONT_STACK_SLOTS as i64,
+    );
     let push_block = builder.create_block();
     builder
         .ins()
@@ -2267,15 +2269,10 @@ fn emit_body(
     state.use_cont_vars = rec.as_ref().is_some_and(|r| r.members.len() >= 2);
     if state.use_cont_vars {
         state.cont_stack_var = builder.declare_var(I64);
-        state.cont_cap_var = builder.declare_var(I64);
         let sv = builder
             .ins()
             .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
-        let cv = builder
-            .ins()
-            .load(I64, MemFlags::trusted(), frame_ptr, CONT_CAP_OFFSET);
         builder.def_var(state.cont_stack_var, sv);
-        builder.def_var(state.cont_cap_var, cv);
     }
 
     // S3b self-tail loop descriptor: a `CallOnly` in the head (inst_id 0) whose
@@ -6802,31 +6799,19 @@ fn emit_instrs(
                             let payload =
                                 typed_payload.expect("typed fused call must have raw payload");
                             let payload_lower = lattice.y_lower_bounds.get(&0).copied();
-                            let (stack_base, stack_cap) = if state.use_cont_vars {
-                                (
-                                    builder.use_var(state.cont_stack_var),
-                                    builder.use_var(state.cont_cap_var),
-                                )
+                            let stack_base = if state.use_cont_vars {
+                                builder.use_var(state.cont_stack_var)
                             } else {
-                                (
-                                    builder.ins().load(
-                                        I64,
-                                        MemFlags::trusted(),
-                                        frame_ptr,
-                                        CONT_STACK_OFFSET,
-                                    ),
-                                    builder.ins().load(
-                                        I64,
-                                        MemFlags::trusted(),
-                                        frame_ptr,
-                                        CONT_CAP_OFFSET,
-                                    ),
+                                builder.ins().load(
+                                    I64,
+                                    MemFlags::trusted(),
+                                    frame_ptr,
+                                    CONT_STACK_OFFSET,
                                 )
                             };
                             let pushed_cont_len = emit_typed_cont_push(
                                 builder,
                                 stack_base,
-                                stack_cap,
                                 site.id,
                                 payload,
                                 typed_hot_cont_len_value(typed_cont_len),
