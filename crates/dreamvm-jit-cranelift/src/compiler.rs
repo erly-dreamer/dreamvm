@@ -1662,9 +1662,12 @@ fn emit_typed_cont_push(
     len: cranelift_codegen::ir::Value,
     overflow_block: Block,
 ) -> cranelift_codegen::ir::Value {
-    let cap = builder
-        .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_CAP_OFFSET);
+    let cap = builder.ins().load(
+        I64,
+        MemFlags::trusted().with_readonly(),
+        frame_ptr,
+        CONT_CAP_OFFSET,
+    );
     let next_len = builder.ins().iadd_imm(len, 2);
     let has_space = builder
         .ins()
@@ -1676,9 +1679,12 @@ fn emit_typed_cont_push(
     builder.seal_block(push_block);
     builder.switch_to_block(push_block);
 
-    let stack = builder
-        .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let stack = builder.ins().load(
+        I64,
+        MemFlags::trusted().with_readonly(),
+        frame_ptr,
+        CONT_STACK_OFFSET,
+    );
     let offset = builder.ins().imul_imm(len, 8);
     let id_slot = builder.ins().iadd(stack, offset);
     let payload_slot = builder.ins().iadd_imm(id_slot, 8);
@@ -1761,9 +1767,12 @@ fn emit_typed_cont_pop_dispatch(
     builder.switch_to_block(pop_block);
     builder.seal_block(pop_block);
     let new_len = builder.ins().iadd_imm(cont_len, -2);
-    let stack = builder
-        .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+    let stack = builder.ins().load(
+        I64,
+        MemFlags::trusted().with_readonly(),
+        frame_ptr,
+        CONT_STACK_OFFSET,
+    );
     let offset = builder.ins().imul_imm(new_len, 8);
     let id_slot = builder.ins().iadd(stack, offset);
     let payload_slot = builder.ins().iadd_imm(id_slot, 8);
