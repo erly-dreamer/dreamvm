@@ -268,13 +268,37 @@ dominates the ratio; focused A/B counters are the better change signal for
 process-row tweaks. This is the plain release build, not the PGO build
 (`experiments/pgo-release-build.md`).
 
+**Row sizing (2026-07-09):** the `ring`, `sieve`, and `gen_server` status
+workloads were resized in `perf-throughput.sh` to clear the sub-2ms
+C-BEAM-compute floor-noise threshold -- `ring:run/2 1000 50000`
+(`RING_K` 1000 -> 50000; `RING_N` unchanged, `ring.erl`'s `K` decrements
+once per hop so hop count = `K`, not `N*K`), `SIEVE_N` 2000 -> 8000, and
+`GENSERVER_N` 1000 -> 10000. The three rows below are historical readings
+under the OLD (pre-resize) sizes; they are marked resized 2026-07-09, next
+full run will re-baseline. Do not read their ratios as current.
+
+**`sieve` sizing note -- N=16000 was considered and rejected.** Empirically,
+DREAM stack-overflow-ABORTS `sieve:run/1` somewhere between N=9500 (confirmed
+safe, 6 for 6 runs) and N=10000 (confirmed crash, repeatable) on this host --
+`thread 'main' has overflowed its stack`. N=16000 is well past that cliff and
+turns the status row from floor-noisy-but-passing into a script-aborting
+crash, so `SIEVE_N=8000` was chosen instead: OTP compute there measures
+3.35ms (comfortably above the 2ms floor-noise threshold, confirmed by direct
+`erlang:monotonic_time` measurement) with roughly 2000-N of margin below the
+crash boundary, and it already has focused-A/B precedent elsewhere in this
+file. The stack-overflow itself is a real DREAM bug (a crashing VM where OTP
+degrades gracefully violates the resilience discipline) and is NOT fixed
+here -- it is a genuine correctness/robustness finding, separate from the
+row-sizing change, and is not yet tracked; file it in
+`docs/process/backlog.md` before the next `sieve` deep-dive.
+
 | Workload | D-cmp ms | C-cmp ms | ratio (2026-07-08) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 8.96 | 1.79 | **5.00x** | FAIL | scheduler + mailbox |
-| sieve | 5.89 | 0.55 | **10.78x** | FAIL | startup-subtraction noisy; focused helper remains positive |
+| ring | 8.96 | 1.79 | **5.00x** | FAIL | scheduler + mailbox (resized 2026-07-09, next full run will re-baseline) |
+| sieve | 5.89 | 0.55 | **10.78x** | FAIL | startup-subtraction noisy; focused helper remains positive (resized 2026-07-09, next full run will re-baseline) |
 | factorial | 233.60 | 638.41 | **0.37x** | PASS | bignum-dominated (DREAM faster) |
 | fib | 72.95 | 49.59 | **1.47x** | PASS | fused recursion inside bar |
-| gen_server | 13.41 | 1.73 | **7.77x** | FAIL | monitor/send/receive + term clone/drop |
+| gen_server | 13.41 | 1.73 | **7.77x** | FAIL | monitor/send/receive + term clone/drop (resized 2026-07-09, next full run will re-baseline) |
 | mutual | 21.98 | 11.08 | **1.98x** | FAIL | fused mutual recursion |
 | tailchain | 6.82 | 5.37 | **1.27x** | PASS | tail-call chain inside bar |
 | callext | 36.57 | 28.78 | **1.27x** | PASS | user-module `CallExt` hot state |
