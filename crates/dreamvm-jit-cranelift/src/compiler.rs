@@ -5444,24 +5444,79 @@ fn emit_instrs(
                         &mut lattice,
                     );
                 }
-                let e = encode_cmp_operand(state, src);
-                let v = builder.ins().iconst(I64, e as i64);
-                let ret = call_shim!(
-                    builder,
-                    jit_module,
-                    shim_ids.is_integer,
-                    frame_ptr,
-                    ctx_ptr,
-                    v,
-                    zero,
-                    zero
-                );
                 let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
-                let cont = builder.create_block();
-                builder.ins().brif(ret, cont, &[], fail_block, &[]);
-                builder.seal_block(cont);
-                builder.switch_to_block(cont);
-                block_terminated = false;
+                match src {
+                    Operand::Register(Register::X(x)) => {
+                        // Inline fixnum fast path: 3 instructions (load tag +
+                        // compare) vs a full C-ABI shim call. The overwhelming
+                        // common case (fixnum) takes the fast path; BigInt and
+                        // other boxed integers fall back to the shim.
+                        let x_base =
+                            builder
+                                .ins()
+                                .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+                        let word = builder.ins().load(
+                            I64,
+                            MemFlags::trusted(),
+                            x_base,
+                            (*x as usize * 8) as i32,
+                        );
+                        let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+                        let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+                        let pass_block = builder.create_block();
+                        let shim_block = builder.create_block();
+                        builder.ins().brif(is_fix, pass_block, &[], shim_block, &[]);
+                        // Shim fallback: handles BigInt and any other integer
+                        // representation that is not a raw fixnum tag.
+                        builder.switch_to_block(shim_block);
+                        builder.seal_block(shim_block);
+                        let e = encode_cmp_operand(state, src);
+                        let v_enc = builder.ins().iconst(I64, e as i64);
+                        let ret = call_shim!(
+                            builder,
+                            jit_module,
+                            shim_ids.is_integer,
+                            frame_ptr,
+                            ctx_ptr,
+                            v_enc,
+                            zero,
+                            zero
+                        );
+                        builder.ins().brif(ret, pass_block, &[], fail_block, &[]);
+                        builder.switch_to_block(pass_block);
+                        builder.seal_block(pass_block);
+                        block_terminated = false;
+                    }
+                    Operand::Literal(t) => {
+                        // Compile-time known type: skip the runtime check.
+                        if t.is_integer() {
+                            block_terminated = false;
+                        } else {
+                            builder.ins().jump(fail_block, &[]);
+                            block_terminated = true;
+                        }
+                    }
+                    _ => {
+                        // Y-register or other: original shim path.
+                        let e = encode_cmp_operand(state, src);
+                        let v_enc = builder.ins().iconst(I64, e as i64);
+                        let ret = call_shim!(
+                            builder,
+                            jit_module,
+                            shim_ids.is_integer,
+                            frame_ptr,
+                            ctx_ptr,
+                            v_enc,
+                            zero,
+                            zero
+                        );
+                        let cont = builder.create_block();
+                        builder.ins().brif(ret, cont, &[], fail_block, &[]);
+                        builder.seal_block(cont);
+                        builder.switch_to_block(cont);
+                        block_terminated = false;
+                    }
+                }
             }
 
             Instruction::IsAtom { fail, src } => {
