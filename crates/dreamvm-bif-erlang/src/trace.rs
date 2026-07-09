@@ -572,6 +572,7 @@ fn record_module_tracer(spec: &Term, module: Atom, state: &Term, how: bool) {
                 state: dreamvm_term::OffHeapTerm::detach(state),
             },
         );
+        mark_module_tracer_active();
     } else {
         map.remove(&tracee);
     }
@@ -633,6 +634,23 @@ thread_local! {
     /// the driver state is scheduler-owned.
     static PENDING_IP_TRACE: std::cell::RefCell<Vec<(u64, Term)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Whether any module tracer has ever been registered in this VM. Once true,
+/// stays true for the VM lifetime. The scheduler checks this before paying the
+/// per-slot thread-local access in `has_pending_module_traces`.
+static MODULE_TRACER_EVER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Mark that a module tracer exists. Called from `record_module_tracer`.
+fn mark_module_tracer_active() {
+    MODULE_TRACER_EVER_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether any module tracer has ever been registered. A `false` result means
+/// `has_pending_module_traces` is guaranteed false without a thread-local access.
+pub fn has_module_tracers() -> bool {
+    MODULE_TRACER_EVER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Route a built trace term to its tracer: a port tracer (queued for the

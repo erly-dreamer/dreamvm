@@ -677,14 +677,7 @@ impl Scheduler {
                 // delivered message that targets a parked owner unparks it; this runs
                 // before pool.dequeue() so a freshly-woken owner is on the run queue
                 // before the Drained check (same contract as the wakeup drains above).
-                // Throttled to every 64th slot in the continuation path: for
-                // workloads that do not use sockets/ports/tracers (ring, gen_server,
-                // compute), the drains are always empty and the thread-local checks
-                // inside (has_pending_ip_traces, has_pending_module_traces) cost ~2%
-                // of ring's cycles. Latency for real I/O is bounded to ~64 slots.
-                if !allow_same_process_continuation || self.slot_clock.is_multiple_of(64) {
-                    self.deliver_async_io_messages();
-                }
+                self.deliver_async_io_messages();
 
                 // Serve purge live-frame scans for tasks parked in a trapping BIF before
                 // polling trap completions. Ordinary cross-process introspection still

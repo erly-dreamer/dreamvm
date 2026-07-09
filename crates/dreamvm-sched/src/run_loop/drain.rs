@@ -3909,16 +3909,17 @@ impl Scheduler {
         // OTP: the emulator hands a port-kind tracer's term straight to the
         // driver's `outputv`; DREAM defers the driver write to the slot boundary
         // because the driver state is scheduler-owned.
-        if dreamvm_bif_erlang::trace::has_pending_ip_traces() {
-            let pending_ip_traces = dreamvm_bif_erlang::trace::drain_pending_ip_traces();
-            for (port_id, term) in pending_ip_traces {
-                self.io.port_table.route_trace_to_ip_tracer(port_id, &term);
-            }
-        }
-        // Flush while an IP tracer exists: a frame queued on a prior slot may
-        // have been held while its `dbg:trace_client` had not yet connected
-        // (the lazy accept happens inside `flush_ip_tracers`).
+        //
+        // Gate the thread-local checks on `has_ip_tracers`: when no IP tracer
+        // port exists, the pending queue can never be non-empty, so the
+        // thread-local access is pure waste (~1% of ring's cycles).
         if self.io.port_table.has_ip_tracers() {
+            if dreamvm_bif_erlang::trace::has_pending_ip_traces() {
+                let pending_ip_traces = dreamvm_bif_erlang::trace::drain_pending_ip_traces();
+                for (port_id, term) in pending_ip_traces {
+                    self.io.port_table.route_trace_to_ip_tracer(port_id, &term);
+                }
+            }
             self.io.port_table.flush_ip_tracers();
         }
 
@@ -3932,7 +3933,12 @@ impl Scheduler {
         // transient applier (`docs/design/native-callback-into-beam.md`). Spawn
         // the `enabled/3` stage here; its outcome (via the `ModuleTraceEnabled`
         // route) spawns the follow-on `trace/5` stage or honors `remove`.
-        if dreamvm_bif_erlang::trace::has_pending_module_traces() {
+        //
+        // Gate on `has_module_tracers`: when no module tracer is registered,
+        // the thread-local check is pure waste (~2% of ring's cycles).
+        if dreamvm_bif_erlang::trace::has_module_tracers()
+            && dreamvm_bif_erlang::trace::has_pending_module_traces()
+        {
             for intent in dreamvm_bif_erlang::trace::drain_pending_module_traces() {
                 self.spawn_module_trace_enabled(intent);
             }
