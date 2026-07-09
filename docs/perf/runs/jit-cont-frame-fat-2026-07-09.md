@@ -171,14 +171,19 @@ barely exists, because pure loops already compile through the typed-hot
 
 The one residual: two adjacent `add [mem],-1` charges (dump 0xb3/0xba) that
 Cranelift did not coalesce (it is conservative about same-address memory RMW).
-A pending-accumulate peephole would merge them (~1 RMW/iteration for callext,
-~2.5% of the body), but it carries the same flush-before-every-observer
-discipline the SSA version does, against the safety-relevant reduction contract,
-and the callext (`call_ext`-in-loop) shape is not in `reduction_accounting` --
-so it wants full-workspace validation, not a tail-end lane add. **REJECT** for
-this lane; recommended as a focused follow-on if the peephole ever measures
-worth the coverage work. This also confirms L1c's reject generalizes: the
-in-memory charge is not fat where the budget is mutated by callees.
+Empirical ceiling on `callext_bif_loop:run/2 5000000`: the body has SIX charge
+RMWs, of which exactly ONE pair (0xb3/0xba) is coalesceable -- the rest are
+separated by branches or `call_ext`s and cannot batch. At ~120 instructions per
+iteration (598.2M ins / 5M iters, the shim-side BIF resolution + `erlang:++/2`
+dominating), the whole realizable win is ~1 instruction/iteration, well under
+1%. A pending-accumulate peephole to capture it carries the same
+flush-before-every-observer discipline the SSA version does, against the
+safety-relevant reduction contract, and the `call_ext`-in-loop shape is not in
+`reduction_accounting` -- so it wants full-workspace validation, not a tail-end
+lane add. **REJECT** for this lane; recommended as a focused follow-on only if
+that <1% ever justifies the coverage work. This also confirms L1c's reject
+generalizes: the in-memory charge is not fat where the budget is mutated by
+callees.
 
 ## Net
 
