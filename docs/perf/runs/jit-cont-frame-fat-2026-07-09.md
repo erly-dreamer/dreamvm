@@ -125,11 +125,70 @@ recursion-rows.md already assessed the compare chain as near-floor. Reordering
 a correctly-predicted compare chain is the select-fold anti-pattern; no lever
 worth a measured attempt.
 
+## L1e: hardware overflow flag for lattice-active fixnum Add/Sub -- KEEP
+
+The lattice-active i64 overflow check in `emit_fixnum_arith` emitted a 4-op
+xor-sign chain (`bxor, bxor, band, icmp`) + branch per `Add`/`Sub`. Cranelift
+0.131's `sadd_overflow`/`ssub_overflow` return `(result, of)` and lower to
+`add`/`sub` + `seto` on x64, so the check collapses to `add; seto al; test al;
+jne deopt`. Identical semantics (both detect signed i64 over/underflow -> deopt
+so the interpreter builds the bignum); `Mul` keeps its `smulhi` pattern. Dump:
+`fib`'s cont-2 add went `lea;xor;xor;and;test;jl` (6) -> `add;seto;test;jne`
+(4); the xor-sign chain is gone.
+
+Counters (`-r 5`, vs the L1a/b commit, low load, both counters improve, branches
+flat):
+
+| workload | instructions | cycles | branches |
+| --- | ---: | ---: | ---: |
+| `jit_tailchain:run/1 100000000` | -17.7% | -9.3% | flat |
+| `fib:fib/1 37` | -4.24% | -3.69% | flat |
+| `rec_mutual:mf/1 40` | -4.53% | -6.1% | flat |
+
+`tailchain` is dominated by one checked `Acc+1` per iteration, hence the -17.7%.
+Overflow->bignum deopt preserved (`unboxed_lattice_overflow_deopts_to_bignum` +
+`tier2_fixnum_add_result_promotes_to_bignum` + full suite green). **KEEP** --
+the broadest win of the batch, both counters improve on every row.
+
+## L1f: generalize HotBudget SSA charging to generic bodies -- REJECT
+
+The generic reduction charge (`charge_reductions`) lowers to a single fused
+`add DWORD PTR [frame+FCALLS], imm` (a memory RMW, NOT the load/iadd/store the
+premise assumed). Threading `fcalls` as a register-resident SSA value through
+generic CFGs would replace those memory RMWs -- BUT the hot generic bodies are
+the call-per-iteration class (`callext_bif_loop`: a self-tail loop with a
+`call_ext erlang:++/2` that disqualifies it from the fixnum SSA-budget paths).
+And the shims READ AND WRITE `frame.fcalls`: `charge_raw_reductions`
+(shims.rs) applies the called BIF's reported cost via
+`frame.fcalls.saturating_sub(cost)`, and the spill/yield shims require it
+current (shims.rs:644). So a register-resident budget MUST flush before and
+reload after EVERY call -- and callext calls twice per iteration. For the
+target workloads the SSA budget therefore buys nothing over the in-memory
+charge, which is the correct design across a shim that mutates the budget in
+memory. The only class the SSA version helps -- CALL-FREE generic loops --
+barely exists, because pure loops already compile through the typed-hot
+(`typed_budget`) or raw-tail (`raw_tail_budget`) SSA paths.
+
+The one residual: two adjacent `add [mem],-1` charges (dump 0xb3/0xba) that
+Cranelift did not coalesce (it is conservative about same-address memory RMW).
+A pending-accumulate peephole would merge them (~1 RMW/iteration for callext,
+~2.5% of the body), but it carries the same flush-before-every-observer
+discipline the SSA version does, against the safety-relevant reduction contract,
+and the callext (`call_ext`-in-loop) shape is not in `reduction_accounting` --
+so it wants full-workspace validation, not a tail-end lane add. **REJECT** for
+this lane; recommended as a focused follow-on if the peephole ever measures
+worth the coverage work. This also confirms L1c's reject generalizes: the
+in-memory charge is not fat where the budget is mutated by callees.
+
 ## Net
 
-One kept change (re-descend capacity-check hoist = L1a in-place + L1b
-re-descend): mutual recursion, the weak row, drops -2.67% instructions /
--3.90% cycles / -4.5% wall; `fib` banks -2.07% instructions at flat cycles;
-`tailchain` untouched. The three rejects are principled: dead-in-production
-(growth check), no-op-by-construction (charge fusion into register moves), and
-select-fold risk (dispatch reorder).
+Two kept changes, three rejects, one deferred.
+
+- **KEEP** L1a+L1b re-descend hoist: mutual (the weak row) -2.67% ins / -3.90%
+  cycles / -4.5% wall; fib -2.07% ins at flat cycles; tailchain untouched.
+- **KEEP** L1e hardware overflow flag: tailchain -17.7% ins / -9.3% cycles,
+  fib -4.24%/-3.69%, mutual -4.53%/-6.1%; both counters improve everywhere.
+- **REJECT** L1b growth check (dead-in-production), L1c charge consolidation
+  (fused into register-move leas), L1d dispatch reorder (select-fold risk),
+  L1f generic SSA budget (shims mutate fcalls in memory -> no win on the
+  call-heavy target loops).
