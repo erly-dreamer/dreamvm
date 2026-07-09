@@ -11214,7 +11214,6 @@ const JIT_EXT_DEFER_LIMIT: u32 = 256;
 /// stack bound that achieves it (worst-case iter_cost=1 recursion: <= 4096
 /// native frames, ~400KB of the 2MB worker stack; typical bodies charge
 /// several reductions per call, so real depth is a fraction of that).
-#[cfg(feature = "unsafe-jit")]
 const JIT_RECURSION_BURST: i32 = 4096;
 
 /// The effective recursion burst (see [`JIT_RECURSION_BURST`]). Read once.
@@ -11951,7 +11950,6 @@ pub fn leaf_jit_factory() -> Box<dyn dreamvm_interp::LeafJitHook> {
 /// rather than growing past this, so it is both the slab length and `y_cap`.
 #[cfg(feature = "unsafe-jit")]
 const JIT_Y_STACK_SLOTS: usize = 256;
-#[cfg(feature = "unsafe-jit")]
 const JIT_CONT_STACK_SLOTS: usize = (JIT_RECURSION_BURST as usize) * 2;
 
 /// A recycled per-entry scratch buffer for [`execute_jit`]: the region-local
