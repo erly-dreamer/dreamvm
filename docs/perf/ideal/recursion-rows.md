@@ -78,24 +78,29 @@ node): descend iteration ~19, cont-1 resume ~15, cont-2 resume (the add)
 
 Named, counted against the dump:
 
-1. Double push/pop per node (~6-8 ins/node). fib/mf push cont-1 (id, N),
-   pop it, push cont-2 (id, first result), pop it: 4 stores + 4 loads +
-   2 len updates + 2 capacity checks. OTP allocates its Y slot ONCE and
-   reuses it. IDEAL: keep the frame allocated across both calls -- cont-1
-   resume UPDATES id and payload in place (2 stores, no len math, no
-   capacity re-check) and only cont-2 resume pops.
-2. Capacity check per push (~3 ins/push: lea, cmp 0x2000, ja). The burst
-   clamp already bounds depth: every push charges >= 1 reduction and the
-   burst is min(fcalls, 4096) <= 4096 entries = 8192 words = the baked
-   capacity. A push can therefore never overflow WITHIN a burst if the
-   capacity is >= 2*burst at entry. IDEAL: prove it once at region entry
-   (cont_len + 2*burst <= cap, one branch), drop the per-push check.
-3. Split reduction charges (~2-3 ins/node). The dump charges esi at the
-   descend site (-9), the cont-1 resume (-4), and the cont-2 resume (-2)
-   as separate lea/add chains. IDEAL: one aggregated charge per node on
-   the descend edge; resumes charge nothing (fold their weight into the
-   descend constant). Weight fidelity vs the interpreter is a per-REGION
-   invariant, not per-op (see `reduction-model.md`).
+1. Double push/pop per node -- SMALLER THAN ESTIMATED (L1 lane,
+   2026-07-09): Cranelift already folds the pop+push into in-place slot
+   reuse (cont_len stays stable across cont-1 -> cont-2); the removable
+   residue was only the RE-DESCEND capacity check. LANDED as L1a/b: a
+   re-descend writes over the slot the pop just read, provably
+   in-bounds, check dropped (fib 2 -> 1 checks, mutual 4 -> 2).
+   Measured: mutual instructions -2.67%, cycles -3.90%; fib ins -2.07%,
+   cycles flat.
+2. Capacity check on the GROWTH push -- REJECTED (L1 lane): provably
+   dead on the production driver path (fcalls clamped <= burst yields
+   before depth can reach capacity), but removing it safely needs a
+   two-body split or an entry gate that trusts every caller's clamp --
+   an overflow footgun for a never-reached check. Narrow future lever
+   only if measurement ever justifies codegen duplication.
+3. Split reduction charges -- WRONG, NO FAT (L1 lane): the resume
+   charges are already FUSED into the register-move leas that thread
+   the budget between the CPS forward edge (esi) and return edge (r12);
+   consolidating removes zero instructions and would perturb the
+   CFG-exact charge contract. Residual: the descend charge lowers as
+   `mov eax,-7; lea esi,[rsi+rax-2]` (2 ins) where `sub esi,9` (1 ins,
+   flags reused by the jle) would do -- a Cranelift charge/flag
+   separation artifact, ~1 ins/node, not addressable at the emit layer
+   (item 5 territory).
 4. Serial cont-id dispatch (~1-3 ins/node hot, grows with SCC size).
    fib has 2 ids (1 cmp + fallthrough/je); mf/mg 4 ids (up to 3 cmps).
    The 2026-07-08 hot-offset run put pop+dispatch at 39% of mutual body
