@@ -10044,36 +10044,38 @@ fn emit_fixnum_arith(
         // iterations; detect signed i64 overflow and deopt so the interpreter
         // builds the bignum (mirrors the Mul overflow-deopt below).
         IntFastOp::Add => {
-            let sum = builder.ins().iadd(va, vb);
             if lattice.active {
-                // Signed overflow iff a,b share a sign the sum does not:
-                // ((a^sum) & (b^sum)) has its sign bit set.
-                let ax = builder.ins().bxor(va, sum);
-                let bx = builder.ins().bxor(vb, sum);
-                let both = builder.ins().band(ax, bx);
-                let overflow = builder.ins().icmp_imm(IntCC::SignedLessThan, both, 0);
+                // Signed i64 overflow via the hardware flag: `sadd_overflow`
+                // returns (sum, of) where `of` is set on signed over/underflow,
+                // lowering to `add` + `seto` on x64 -- replacing the 4-op
+                // xor-sign chain (bxor/bxor/band/icmp). Deopt on overflow so the
+                // interpreter builds the bignum.
+                let (sum, overflow) = builder.ins().sadd_overflow(va, vb);
                 let ok = builder.create_block();
                 builder.ins().brif(overflow, deopt_block, &[], ok, &[]);
                 builder.seal_block(ok);
                 builder.switch_to_block(ok);
+                sum
+            } else {
+                // Two freshly-guarded i61 operands: the sum is exact in i64.
+                builder.ins().iadd(va, vb)
             }
-            sum
         }
         IntFastOp::Sub => {
-            let diff = builder.ins().isub(va, vb);
             if lattice.active && !sub_literal_cannot_overflow(lattice, a, b) {
-                // Signed overflow iff a,b differ in sign and a,diff differ:
-                // ((a^b) & (a^diff)) has its sign bit set.
-                let ab = builder.ins().bxor(va, vb);
-                let ad = builder.ins().bxor(va, diff);
-                let both = builder.ins().band(ab, ad);
-                let overflow = builder.ins().icmp_imm(IntCC::SignedLessThan, both, 0);
+                // Signed i64 overflow via the hardware flag: `ssub_overflow`
+                // returns (diff, of) set on signed over/underflow (`sub` + `seto`
+                // on x64), replacing the xor-sign chain. Deopt so the interpreter
+                // builds the bignum.
+                let (diff, overflow) = builder.ins().ssub_overflow(va, vb);
                 let ok = builder.create_block();
                 builder.ins().brif(overflow, deopt_block, &[], ok, &[]);
                 builder.seal_block(ok);
                 builder.switch_to_block(ok);
+                diff
+            } else {
+                builder.ins().isub(va, vb)
             }
-            diff
         }
         // The product of two i61 values CAN exceed i64. Detect that with the
         // high half (`smulhi`): the low 64 bits are a faithful product iff the
