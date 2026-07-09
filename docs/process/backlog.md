@@ -163,6 +163,20 @@ v0.7); NORTHSTAR is the erly-`NodeSubstrate` convergence (1.x). See
 NIFs. Large by design. NO-SURPRISES RULE: no `notsup`/`badarg`/stub/wrong-output
 anywhere a standard / mise-pinned OTP 29 build SUCCEEDS.**
 
+## v0.7 Perf: unmined subsystem levers + benchmark backlog (zeek distillation)
+
+`docs/perf/zeek-distillation-2026-07-09.md` carries the adjudicated residue
+of the zeek/perf-ideas branch: verified-open levers in subsystems the
+interp/scheduler program never entered (ETS set-storage Vec, counters
+SeqCst + per-call atom rebuild, socket/TLS receive+record paths, timer
+cardinality, zlib/ETF codec copies, regex cache, map ordering cache,
+literal identity) and 12 new OTP-anchored measurement rows (socket, TLS,
+binary parse, zlib, ETF, dist RTT, death-fanout, trace-active, cold file,
+timer churn, counters contention, qlc composite) the status harness lacks.
+Pull rows into `perf-throughput.sh`/`perf-macro.sh` as the seam program
+stabilizes; pull levers as measured lanes. The branch's NORTHSTAR
+profile-contract cluster stays out (trades away OTP compat).
+
 ## v0.7 Robustness bugs surfaced by the 2026-07-09 perf pass (fix-now class)
 
 - **`dream mix compile` intermittent heap corruption** -- `malloc():
