@@ -1820,17 +1820,26 @@ impl Scheduler {
             // the prior `for wake_pid in wakeups` consume, so wakeup processing order
             // is byte-identical.
             for wake_pid in wakeups.drain(..) {
-                // Only wake if the process is actually Waiting (parked on receive).
-                if self
-                    .table
-                    .get(&wake_pid)
-                    .map(|p| p.wake_eligible())
-                    .unwrap_or(false)
+                // Consolidated wake: a single table.get_mut checks
+                // wake_eligible, flips status to Runnable, and reads the
+                // process priority for task sync. Saves 2 table lookups per
+                // wakeup vs the previous get (check) + get_mut (flip) +
+                // sync_task_priority (get priority) pattern.
+                let mut should_wake = false;
+                let mut prio = dreamvm_process::ProcessPriority::Normal;
+                if let Some(proc) = self.table.get_mut(&wake_pid)
+                    && proc.wake_eligible()
                 {
-                    if let Some(proc) = self.table.get_mut(&wake_pid) {
-                        proc.status = ProcessStatus::Runnable;
+                    proc.status = ProcessStatus::Runnable;
+                    prio = proc.flags.priority;
+                    should_wake = true;
+                }
+                if should_wake {
+                    // Inline sync_task_priority: the priority was already
+                    // read above; sync the task without another table lookup.
+                    if let Some(task) = self.pool.get_task_mut(&wake_pid) {
+                        task.priority = Priority::from_process_priority(prio);
                     }
-                    self.sync_task_priority(&wake_pid);
                     self.pool.wake(wake_pid);
                 } else if self.pool.get_task(&wake_pid).is_none() {
                     // O4d: the wake target has no BEAM `Task` (the

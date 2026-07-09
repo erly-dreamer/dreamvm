@@ -21676,6 +21676,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        // Clone the caller pid ONCE for the entire op (was cloned separately
+        // for drain_signals and for the peek lookup below).
+        let caller_erl_pid = self.process.pid.inner().clone();
+
         // ---- Signal drain ----
         //
         // Before scanning the mailbox, drain the signal queue (Exit may
@@ -21685,17 +21689,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `Err(Exception)` here, bypassing any catch/try frames -- an
         // exit-signal termination is not a catchable in-code exception.
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
             drain_signals(ctx, &caller_erl_pid)?;
         }
 
         // Single mailbox lookup on the receive hot path: peek the message at
-        // the save pointer ONCE and branch on the Option. The previous code
-        // peeked twice (an `is_some()` check followed by a second `get_mut` +
-        // `cloned()`), doing two `ctx.table.get_mut(pid)` HashMap lookups per
-        // `loop_rec` iteration on top of the signal-drain lookup above.
+        // the save pointer ONCE and branch on the Option.
         let peeked = if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
             ctx.current_process_mut_or(&caller_erl_pid)
                 .and_then(|proc| proc.inbox.peek_current().cloned())
         } else {
