@@ -828,12 +828,12 @@ fn call_ext_caches_process_bif_index_when_resolver_is_extended() {
         .unwrap();
     if let Instruction::CallExt { arity, dest } = found {
         assert_eq!(*arity, 0);
-        assert_eq!(dest.bif_ref, None);
+        assert_eq!(dest.bif_ref(), None);
         assert_eq!(
-            dest.process_bif_index,
+            dest.process_bif_index(),
             bif_table.resolve_process_bif_index(&erlang, &self_fn, 0)
         );
-        assert!(dest.process_bif_index.is_some());
+        assert!(dest.process_bif_index().is_some());
     }
 }
 

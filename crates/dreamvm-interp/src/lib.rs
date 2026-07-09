@@ -11041,8 +11041,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             module: unicode_mod,
             function: int_fn_atom,
             arity: 2,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         // The two args (Data, Encoding) are already in x_regs[0..2] -- the trap
         // forwards them unchanged, so no register shuffle is needed.
@@ -11717,7 +11716,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
-        let Some(_bif_ref) = dest.bif_ref else {
+        let Some(_bif_ref) = dest.bif_ref() else {
             return self.with_canonical_dispatch(ip, fcalls, |s| {
                 s.op_call_ext::<JIT>(arity, dest, module)
             });
@@ -18998,7 +18997,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 proc.push_last_call(dest.module.clone(), dest.function.clone(), dest_arity);
             }
         }
-        if dest.bif_ref.is_some()
+        if dest.bif_ref().is_some()
             && Self::static_bif_preempts_intercepts_now(module_name, func_name, dest_arity)
         {
             let site = DispatchSite::CallExt;
@@ -19021,8 +19020,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             func_name,
             dest.arity,
             DispatchSite::CallExt,
-            dest.bif_ref,
-            dest.process_bif_index,
+            dest.bif_ref(),
+            dest.process_bif_index(),
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback::<JIT>(dest),
@@ -19432,8 +19431,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             func_name,
             dest.arity,
             DispatchSite::CallExtOnly,
-            dest.bif_ref,
-            dest.process_bif_index,
+            dest.bif_ref(),
+            dest.process_bif_index(),
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_only_user_module_fallback(dest),
@@ -30894,8 +30893,7 @@ mod tests {
                     module: helper_mod.clone(),
                     function: leaf.clone(),
                     arity: 0,
-                    bif_ref: None,
-                    process_bif_index: None,
+                    bif_slot: None,
                 },
             },
             Instruction::Return,
@@ -31041,8 +31039,7 @@ mod tests {
             module: erlang_mod,
             function: is_integer_fn,
             arity: 1,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
 
         // Module layout:
@@ -31201,8 +31198,7 @@ mod tests {
             module: erlang_atom,
             function: self_atom,
             arity: 0,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -31891,8 +31887,7 @@ mod tests {
             module: erlang_index,
             function: apply_index,
             arity: 3,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         let instructions = vec![
             Instruction::Label { n: 10 },
@@ -32279,8 +32274,7 @@ mod tests {
             module: binary_atom,
             function: part_atom,
             arity: 2,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         // run/0:  catch binary:part(<<"abc">>, {0,9})  -- raises badarg.
         let instructions = vec![
@@ -32636,8 +32630,7 @@ mod tests {
             module: erlang_atom,
             function: pi_atom,
             arity: 2,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -34892,8 +34885,7 @@ mod tests {
             module: erlang_atom,
             function: apply_atom,
             arity: 2,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         let instructions = vec![
             Instruction::Label { n: 1 },
@@ -35401,8 +35393,7 @@ mod tests {
                     module: erlang_atom,
                     function: send_atom,
                     arity: 2,
-                    bif_ref: None,
-                    process_bif_index: None,
+                    bif_slot: None,
                 },
             },
         ];
@@ -37687,8 +37678,7 @@ mod tests {
                     module: callee_mod,
                     function: callee_fun,
                     arity: 0,
-                    bif_ref: None,
-                    process_bif_index: None,
+                    bif_slot: None,
                 },
             },
             Instruction::Return,

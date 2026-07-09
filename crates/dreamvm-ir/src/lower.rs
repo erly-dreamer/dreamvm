@@ -3641,26 +3641,19 @@ fn require_ext_func(
             arity,
         } => {
             let bif_ref = bif_resolver.resolve_static_bif(module, function, *arity);
-            Ok(ExtFunc {
-                module: atom_table.try_lower_atom(module)?,
-                function: atom_table.try_lower_atom(function)?,
-                arity: *arity,
-                // Cache the static-BIF resolution once per call site so the
-                // interpreter's per-call `call_ext` path is a bare index read
-                // (no per-call String allocation / HashMap probe). Static-only:
-                // process-BIF sentinels are deliberately excluded (see
-                // `BifResolver::resolve_static_bif`).
-                bif_ref,
-                // Process-BIFs dispatch through `ProcessBifTable`, not the
-                // static `BifFn` table. Cache their slot separately so direct
-                // call_ext sites can skip both the static miss probe and the
-                // process-table MFA lookup after intercept precedence is
-                // preserved.
-                process_bif_index: bif_ref
-                    .is_none()
-                    .then(|| bif_resolver.resolve_process_bif_index(module, function, *arity))
-                    .flatten(),
-            })
+            let mut ext = ExtFunc::new(
+                atom_table.try_lower_atom(module)?,
+                atom_table.try_lower_atom(function)?,
+                *arity,
+            );
+            if let Some(bif_ref) = bif_ref {
+                ext.set_bif_ref(bif_ref);
+            } else if let Some(process_index) =
+                bif_resolver.resolve_process_bif_index(module, function, *arity)
+            {
+                ext.set_process_bif(process_index);
+            }
+            Ok(ext)
         }
         other => Err(mismatch(
             op,

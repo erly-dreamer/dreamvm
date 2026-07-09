@@ -4469,8 +4469,7 @@ fn tail_cycle_reaching_an_unsupported_op_stays_on_deopt_but_matches() {
             module: atoms.intern("no_such_module").expect("module"),
             function: atoms.intern("no_such_fn").expect("fn"),
             arity: 0,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         vec![
             p_body(&|| entry(1)),
@@ -4900,8 +4899,7 @@ mod callext_native {
                         module: b_name.clone(),
                         function: inc.clone(),
                         arity: 1,
-                        bif_ref: None,
-                        process_bif_index: None,
+                        bif_slot: None,
                     },
                 },
                 Instruction::GcBif2 {
@@ -5045,8 +5043,7 @@ mod callext_native {
                     module: b_name.clone(),
                     function: double.clone(),
                     arity: 1,
-                    bif_ref: None,
-                    process_bif_index: None,
+                    bif_slot: None,
                 },
             }],
         );
@@ -5163,8 +5160,7 @@ mod callext_native {
             module: b_name.clone(),
             function: add.clone(),
             arity: 2,
-            bif_ref: None,
-            process_bif_index: None,
+            bif_slot: None,
         };
         let set_x1 = |n: i64| Instruction::Move {
             src: Operand::Literal(Term::int(n)),

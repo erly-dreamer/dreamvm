@@ -157,8 +157,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
                     module: erlang.clone(),
                     function: bif_atom,
                     arity: 1,
-                    bif_ref: None,
-                    process_bif_index: None,
+                    bif_slot: None,
                 },
             });
         } else {
@@ -170,8 +169,7 @@ fn seq_probe(atoms: &AtomTable, suffix: &str, bifs: &[&str]) -> (DreamModule, At
                     module: erlang.clone(),
                     function: bif_atom,
                     arity: 1,
-                    bif_ref: None,
-                    process_bif_index: None,
+                    bif_slot: None,
                 },
             });
         }

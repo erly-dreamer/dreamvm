@@ -2708,7 +2708,7 @@ fn is_static_append_call_ext(instr: &Instruction) -> bool {
     };
     *arity == 2
         && dest.arity == 2
-        && dest.bif_ref.is_some()
+        && dest.bif_ref().is_some()
         && dest.module.atom().as_str() == "erlang"
         && dest.function.atom().as_str() == "++"
 }
@@ -12378,13 +12378,11 @@ mod tests {
 
     fn static_append_ext() -> dreamvm_ir::ExtFunc {
         let bif_table = BifTable::new();
-        dreamvm_ir::ExtFunc {
-            module: atom_index("erlang"),
-            function: atom_index("++"),
-            arity: 2,
-            bif_ref: bif_table.lookup("erlang", "++", 2),
-            process_bif_index: None,
+        let mut ext = dreamvm_ir::ExtFunc::new(atom_index("erlang"), atom_index("++"), 2);
+        if let Some(bif_ref) = bif_table.lookup("erlang", "++", 2) {
+            ext.set_bif_ref(bif_ref);
         }
+        ext
     }
 
     fn append_nil_window_instrs(extra_after_restore: Vec<Instruction>) -> Vec<Instruction> {

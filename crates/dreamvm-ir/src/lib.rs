@@ -26,6 +26,7 @@ mod lower;
 pub use lower::lower;
 
 use std::fmt;
+use std::num::NonZeroU32;
 use std::sync::{Arc, OnceLock, Weak};
 
 use arc_swap::ArcSwapOption;
@@ -223,31 +224,111 @@ pub struct ExtFunc {
     pub function: AtomIndex,
     /// Function arity.
     pub arity: u32,
-    /// Static-BIF-table resolution, cached once at IR-lowering time.
+    /// Packed BIF resolution. Static and process BIFs are mutually exclusive
+    /// (a given MFA is in at most one table), so a single tagged slot
+    /// discriminates the two kinds. Decoded by [`Self::bif_ref`] and
+    /// [`Self::process_bif_index`].
+    ///
+    /// Encoding: `None` = unresolved. `Some(n)` splits on bit 31:
+    /// - clear (0): static [`BifRef`] at index `n - 1`.
+    /// - set (1): process-BIF slot at index `(n & MASK) - 1`.
+    ///
+    /// The `+1` offset lets index 0 use `NonZeroU32`'s niche so the whole
+    /// slot costs 4 bytes (vs 8 each for `Option<BifRef>` + `Option<u32>`),
+    /// keeping `CallExt`/`CallExtOnly` inside the 72-byte Instruction budget.
+    ///
+    /// External construction sites set this to `None`; the lowerer populates
+    /// non-None values via [`Self::set_bif_ref`] / [`Self::set_process_bif`].
+    pub bif_slot: Option<NonZeroU32>,
+}
+
+impl ExtFunc {
+    /// Bit set in [`Self::bif_slot`] to mark a process-BIF resolution.
+    const PROCESS_TAG: u32 = 1u32 << 31;
+    /// Mask isolating the index portion of [`Self::bif_slot`].
+    const INDEX_MASK: u32 = Self::PROCESS_TAG - 1;
+
+    /// Construct an `ExtFunc` with no cached BIF resolution.
+    ///
+    /// The interpreter will run the full dispatch chain (intercepts, static
+    /// BIF table, process-BIF table, HO tables, ETS, runtime BIF) on every
+    /// call. Use [`Self::with_bif_ref`] or [`Self::with_process_bif`] to
+    /// cache a lower-time resolution that skips the per-call table probes.
+    pub fn new(module: AtomIndex, function: AtomIndex, arity: u32) -> Self {
+        Self {
+            module,
+            function,
+            arity,
+            bif_slot: None,
+        }
+    }
+
+    /// The cached static-BIF resolution, if this MFA resolved to a static
+    /// [`BifRef`] at IR-lowering time.
     ///
     /// `Some(bif_ref)` => this MFA is registered in the static
-    /// [`dreamvm_bif_erlang::BifTable`]; the interpreter's `call_ext` path
+    /// [`dreamvm_bif_erlang::BifTab`]; the interpreter's `call_ext` path
     /// dispatches directly via this index, skipping the per-call
     /// `BifTable::lookup` (two `String` allocations + a `HashMap` probe).
     /// `None` => the MFA is NOT known to be in the static table. It may still
     /// be a process BIF, ETS BIF, HO table, intercept, or user module; the
     /// interpreter falls back to the full resolution chain.
-    ///
-    /// Resolved once via the [`BifResolver`] in [`require_ext_func`]. The
-    /// inventory index is deterministic per binary, so a `BifRef` resolved at
-    /// lower time is valid for the table's life.
-    pub bif_ref: Option<BifRef>,
-    /// Process-BIF-table resolution, cached once at IR-lowering time.
+    pub fn bif_ref(&self) -> Option<BifRef> {
+        let raw = self.bif_slot?.get();
+        if raw & Self::PROCESS_TAG == 0 {
+            Some(BifRef::new(raw - 1))
+        } else {
+            None
+        }
+    }
+
+    /// The cached process-BIF table slot, if this MFA resolved to a
+    /// process-aware BIF at IR-lowering time.
     ///
     /// `Some(index)` => this MFA is registered in the process-aware BIF table
     /// (for example `erlang:monitor/3`, `erlang:demonitor/2`, `erlang:self/0`).
     /// The interpreter consumes the index only after the ordered intercept
     /// chain, then dispatches through `ProcessBifTable` with the live caller
     /// process and `ProcessTable` context.
-    ///
-    /// Kept separate from [`Self::bif_ref`] because process BIFs cannot be
-    /// dispatched through the static `BifFn` table.
-    pub process_bif_index: Option<u32>,
+    pub fn process_bif_index(&self) -> Option<u32> {
+        let raw = self.bif_slot?.get();
+        if raw & Self::PROCESS_TAG != 0 {
+            Some((raw & Self::INDEX_MASK) - 1)
+        } else {
+            None
+        }
+    }
+
+    /// Record a static-BIF resolution. Overwrites any prior resolution.
+    pub fn set_bif_ref(&mut self, bif: BifRef) {
+        let idx = bif.index();
+        debug_assert!(
+            idx < Self::PROCESS_TAG,
+            "static BIF index {idx} overflows into the process-BIF tag bit"
+        );
+        self.bif_slot = NonZeroU32::new(idx + 1);
+    }
+
+    /// Record a process-BIF resolution. Overwrites any prior resolution.
+    pub fn set_process_bif(&mut self, index: u32) {
+        debug_assert!(
+            index < Self::PROCESS_TAG,
+            "process BIF index {index} overflows into the process-BIF tag bit"
+        );
+        self.bif_slot = NonZeroU32::new((index + 1) | Self::PROCESS_TAG);
+    }
+
+    /// Builder: consume `self`, set a static-BIF resolution, return the result.
+    pub fn with_bif_ref(mut self, bif: BifRef) -> Self {
+        self.set_bif_ref(bif);
+        self
+    }
+
+    /// Builder: consume `self`, set a process-BIF resolution, return the result.
+    pub fn with_process_bif(mut self, index: u32) -> Self {
+        self.set_process_bif(index);
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
