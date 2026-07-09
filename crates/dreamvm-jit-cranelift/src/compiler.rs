@@ -11231,6 +11231,24 @@ fn jit_recursion_burst() -> i32 {
     })
 }
 
+/// The fast-resume limit: how many internal yield/resume cycles to batch
+/// within one `resume_native_recursion` call before returning to the
+/// scheduler. Default 0 = disabled (preserves exact OTP-faithful fairness).
+/// Set via `DREAM_JIT_FAST_RESUME=N` for compute-heavy single-process
+/// benchmarks. When enabled, the process runs up to N yields per resume
+/// call, eliminating the per-yield scheduler round-trip (~2500 cycles).
+#[cfg(feature = "unsafe-jit")]
+fn fast_resume_limit() -> u32 {
+    use std::sync::OnceLock;
+    static LIMIT: OnceLock<u32> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("DREAM_JIT_FAST_RESUME")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 #[cfg(feature = "unsafe-jit")]
 fn process_jit_ops_enabled() -> bool {
     use std::sync::OnceLock;
@@ -11791,66 +11809,104 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             x_regs.resize(X_REG_COUNT, Term::nil());
         }
 
-        let real = *fcalls;
-        let burst = if real > 0 {
-            real.min(jit_recursion_burst()).max(1)
-        } else {
-            jit_recursion_burst()
-        };
-        let mut burst_fcalls = burst.saturating_sub(1);
-        let outcome = execute_jit(
-            code_ptr,
-            state.function.clone(),
-            state.arity,
-            module,
-            x_regs,
-            bif_table,
-            &mut burst_fcalls,
-            false,
-            allow_native_yield,
-            Some(state),
-            Some(&state.sites),
-            None,
-        );
-        let consumed = burst - burst_fcalls;
-        *fcalls = real - consumed;
+        // FAST-RESUME LOOP: instead of returning to the scheduler on each
+        // JITFRAME_NATIVE_RECURSION_YIELD, refill the budget and re-enter the
+        // JIT directly within this resume call. This batches multiple yields,
+        // eliminating the per-yield scheduler continuation overhead (~2000
+        // cycles) + cache lookup (~500 cycles) for all but the first yield.
+        //
+        // The limit is read once from DREAM_JIT_FAST_RESUME (default 0 =
+        // disabled, preserving exact fairness). When enabled, the process
+        // runs up to LIMIT yields per resume call before returning to the
+        // scheduler. Total reduction consumption is tracked and reported
+        // via *fcalls so process_info(reductions) stays correct.
+        let fast_resume_limit = fast_resume_limit();
+        let initial_fcalls = *fcalls;
+        let mut total_consumed: i32 = 0;
+        let mut owned_state: Option<NativeRecursionYieldState> = None;
+        let mut iterations = 0u32;
 
-        if LAST_RUN_BAILED.with(|b| b.get()) {
-            let mut cache = self.cache.borrow_mut();
-            demote_recursion_set(
-                &mut cache,
-                &module.name,
-                &state.function,
-                state.arity,
-                &scc_group,
+        loop {
+            let resume_ref = owned_state.as_ref().unwrap_or(state);
+            let real = *fcalls;
+            let burst = if real > 0 {
+                real.min(jit_recursion_burst()).max(1)
+            } else {
+                jit_recursion_burst()
+            };
+            let mut burst_fcalls = burst.saturating_sub(1);
+            let outcome = execute_jit(
+                code_ptr,
+                resume_ref.function.clone(),
+                resume_ref.arity,
+                module,
+                x_regs,
+                bif_table,
+                &mut burst_fcalls,
+                false,
+                allow_native_yield,
+                Some(resume_ref),
+                Some(&resume_ref.sites),
+                None,
             );
-            return LeafJitOutcome::NotCompiled;
-        }
+            let consumed = burst - burst_fcalls;
+            total_consumed = total_consumed.saturating_add(consumed);
 
-        if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
-            let counter_key = match scc_group.first() {
-                Some((n, a)) => cache_key(&module.name, n, *a),
-                None => cache_key(&module.name, &state.function, state.arity),
-            };
-            let demote = {
-                let mut counts = self.deopt_counts.borrow_mut();
-                let c = counts.entry(counter_key).or_insert(0);
-                *c += 1;
-                *c >= JIT_DEOPT_DEMOTE_THRESHOLD
-            };
-            if demote {
+            if LAST_RUN_BAILED.with(|b| b.get()) {
                 let mut cache = self.cache.borrow_mut();
                 demote_recursion_set(
                     &mut cache,
                     &module.name,
-                    &state.function,
-                    state.arity,
+                    &resume_ref.function,
+                    resume_ref.arity,
                     &scc_group,
                 );
+                *fcalls = initial_fcalls.saturating_sub(total_consumed);
+                return LeafJitOutcome::NotCompiled;
             }
-        }
 
-        outcome
+            if matches!(outcome, LeafJitOutcome::Unwound { .. }) && burst_fcalls > 0 {
+                let counter_key = match scc_group.first() {
+                    Some((n, a)) => cache_key(&module.name, n, *a),
+                    None => cache_key(&module.name, &resume_ref.function, resume_ref.arity),
+                };
+                let demote = {
+                    let mut counts = self.deopt_counts.borrow_mut();
+                    let c = counts.entry(counter_key).or_insert(0);
+                    *c += 1;
+                    *c >= JIT_DEOPT_DEMOTE_THRESHOLD
+                };
+                if demote {
+                    let mut cache = self.cache.borrow_mut();
+                    demote_recursion_set(
+                        &mut cache,
+                        &module.name,
+                        &resume_ref.function,
+                        resume_ref.arity,
+                        &scc_group,
+                    );
+                }
+            }
+
+            // Fast-resume: if the JIT yielded and the limit allows, update
+            // the state and re-enter with a fresh budget. The yield state
+            // is MOVED (not cloned) to avoid per-iteration allocation.
+            if let LeafJitOutcome::NativeRecursionYield { state: ys } = outcome {
+                if iterations < fast_resume_limit {
+                    iterations += 1;
+                    owned_state = Some(ys);
+                    *fcalls = jit_recursion_burst();
+                    continue;
+                }
+                // Limit reached or disabled: report consumption and return.
+                *fcalls = initial_fcalls.saturating_sub(total_consumed);
+                return LeafJitOutcome::NativeRecursionYield { state: ys };
+            }
+
+            // Non-yield outcome (OK, DEOPT, UNWOUND, etc.): report consumption.
+            *fcalls = initial_fcalls.saturating_sub(total_consumed);
+            return outcome;
+        }
     }
 }
 
