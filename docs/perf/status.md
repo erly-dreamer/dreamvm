@@ -304,6 +304,16 @@ median moved 76 ms to 69 ms, with cycles 316.171M to 307.250M and instructions
 visible 2.63% profile row to 1.09%. Details:
 `docs/perf/runs/small-tuple-direct-construction-2026-07-08.md`.
 
+**Monitor alias demonitor fast path 2026-07-08:** `monitor/3` now recognizes
+the exact `[{alias,demonitor}]` option list used by OTP `gen:call` before
+falling back to the full option parser. Focused `ping_pong_bench:run/1 100000`
+mean wall time moved 777.0 ms -> 768.8 ms, with cycles 3.8062B -> 3.7999B
+and instructions 11.1804B -> 11.1764B. Long-ring counters were noisy-positive
+(310.066M -> 306.154M cycles), while `rec_mutual:mf/1 40` stayed neutral as a
+JIT/body control. The fresh profile no longer shows `parse_monitor_opts` in
+the visible no-children report. Details:
+`docs/perf/runs/monitor-alias-demonitor-fast-path-2026-07-08.md`.
+
 **Scheduler continuation predicate gates 2026-07-08:** same-process
 continuation admission no longer checks the IP-trace thread-local when no
 IP-tracer port exists, and it reads the default-off msacc, scheduler wall time,

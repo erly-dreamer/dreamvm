@@ -4007,7 +4007,12 @@ struct MonitorOpts {
 ///   the global name server promptly.
 ///   OTP source: `erts/emulator/beam/bif.c::erts_monitor_opts` line 680
 ///   (`case am_priority`).
+#[inline]
 fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
+    if let Some(result) = parse_monitor_opts_alias_demonitor(opts) {
+        return Ok(result);
+    }
+
     let mut result = MonitorOpts {
         alias: None,
         tag: None,
@@ -4059,6 +4064,32 @@ fn parse_monitor_opts(opts: &Term) -> Result<MonitorOpts, Exception> {
         }
     }
     Ok(result)
+}
+
+#[inline]
+fn parse_monitor_opts_alias_demonitor(opts: &Term) -> Option<MonitorOpts> {
+    let ReprView::Cons(cell_h, cell_t) = opts.view() else {
+        return None;
+    };
+    if !matches!(cell_t.view(), ReprView::Nil) {
+        return None;
+    }
+
+    let ReprView::Tuple(elems) = cell_h.view() else {
+        return None;
+    };
+    if elems.len() != 2
+        || !is_atom_named(&elems[0], "alias")
+        || !is_atom_named(&elems[1], "demonitor")
+    {
+        return None;
+    }
+
+    Some(MonitorOpts {
+        alias: Some(AliasMode::Demonitor),
+        tag: None,
+        priority: false,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -15589,6 +15620,20 @@ mod tests {
             owner_proc.inbox.message_is_empty(),
             "send to unaliased ref must not deliver"
         );
+    }
+
+    #[test]
+    fn parse_monitor_opts_accepts_alias_demonitor_gen_call_shape() {
+        let at = Arc::new(AtomTable::default());
+        let alias_atom = Term::atom_indexed(at.intern("alias").unwrap());
+        let demonitor_atom = Term::atom_indexed(at.intern("demonitor").unwrap());
+        let opts = Term::cons(Term::tuple2(alias_atom, demonitor_atom), Term::nil());
+
+        let parsed = parse_monitor_opts(&opts).unwrap();
+
+        assert_eq!(parsed.alias, Some(AliasMode::Demonitor));
+        assert_eq!(parsed.tag, None);
+        assert!(!parsed.priority);
     }
 
     /// `monitor/3` with `{alias, demonitor}` registers the returned ref as an alias.

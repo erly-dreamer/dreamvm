@@ -1062,3 +1062,26 @@ individual landed fixes still get their own run notes under `docs/perf/runs/`.
     demonitor, message copy, tuple extraction, and boxed-term clone/drop.
   - Run note:
     `docs/perf/runs/small-tuple-direct-construction-2026-07-08.md`.
+
+- [x] `gen_server`: `monitor/3` reparsed OTP `gen:call`'s fixed
+  `[{alias,demonitor}]` option shape on every request.
+  - Evidence: the post-small-tuple `ping_pong_bench:run/1 100000` profile still
+    showed `parse_monitor_opts` through `dreamvm_term::tagged::view` at about
+    0.60% on the process path.
+  - OTP comparison: OTP `lib/stdlib/src/gen.erl` uses
+    `erlang:monitor(process, Process, [{alias,demonitor}])` for the `gen:call`
+    request alias. DREAM keeps the general monitor option parser for all other
+    shapes and recognizes only this exact single-cons list up front.
+  - Result: `parse_monitor_opts` now returns the `Demonitor` alias mode
+    directly for the exact `[{alias,demonitor}]` shape. Mixed options,
+    duplicate options, custom tags, priority, and invalid lists still go
+    through the existing parser.
+  - Focused result: `ping_pong_bench:run/1 100000` mean moved 777.0 ms to
+    768.8 ms, with cycles 3.8062B to 3.7999B and instructions 11.1804B to
+    11.1764B. `ring:run/2 1000 50000` was noisy-positive by wall time and
+    cycles, while `rec_mutual:mf/1 40` stayed neutral as a JIT/body control.
+  - Profile check: fresh `ping_pong_bench` no longer shows `parse_monitor_opts`
+    in the visible no-children report; `bif_monitor_3_inner` itself is down in
+    the 0.13% row.
+  - Run note:
+    `docs/perf/runs/monitor-alias-demonitor-fast-path-2026-07-08.md`.
