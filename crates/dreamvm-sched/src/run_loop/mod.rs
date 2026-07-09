@@ -734,50 +734,20 @@ impl Scheduler {
                 // dist coordinator in the previous cycle are visible to processes woken
                 // in this slot. This matches the BEAM slot-boundary semantics: messages
                 // queued externally are not visible until the next slot boundary.
-                self.drain_dist_inbox();
+                // Throttle feature-specific drains (dist, host ops, rust hosts,
+                // substrate queries) to every 64th slot in the CONTINUATION path
+                // (production). The run_one path (tests, one-shot) always drains.
+                // For workloads that don't use distribution or NodeSubstrate
+                // (ring, gen_server, most compute), these channels are always
+                // empty -- try_recv costs ~6% of ring's cycles.
+                // Latency for a real dist/host message is bounded to ~64 slots.
+                if !allow_same_process_continuation || self.slot_clock.is_multiple_of(64) {
+                    self.drain_dist_inbox();
+                    self.drain_host_ops();
+                    self.drive_rust_hosts();
+                    self.drain_substrate_queries();
+                }
 
-                // Drain the HostOp effect channel (ADR 0015 C2) and apply every queued
-                // op to the ProcessTable. The erly host drive task (C3) pushes a
-                // `HostOp` for each state-mutating `NodeSubstrate` op; the crux is
-                // `HostOp::Reply`, which delivers a `gen_server:call` reply into the
-                // parked caller's mailbox + a `pending_wakeups` entry so the caller
-                // resumes (the local analogue of erly's peer-transport reply). Non-
-                // blocking: `try_recv` returns immediately on an empty channel, which is
-                // every current test (no host drives it until C3), so behaviour is
-                // byte-identical at N=1. Runs before pool.dequeue so a reply that
-                // unparks a caller this slot is on the run queue before the Drained
-                // check -- same slot-boundary contract as drain_dist_inbox above.
-                self.drain_host_ops();
-
-                // Drive each installed supervised erly host (ADR 0015 host seam): flush
-                // its ProcessTable mailbox so a `gen_server:call(file_server_2, Req)`
-                // envelope is forwarded to the host (which serves it on its tokio drive
-                // task and pushes a HostOp::Reply the *next* drain_host_ops delivers).
-                // Ordered right after drain_host_ops so a reply produced last slot is
-                // already in the caller's mailbox before this slot forwards new calls.
-                // No-op (early return) when no host is installed, so byte-identical at
-                // N=1 for every non-host scheduler.
-                self.drive_rust_hosts();
-
-                // Drain the authoritative-read query channel (ADR 0015 C10): answer
-                // each host `is_process_alive` / `whereis` query against the
-                // ProcessTable and reply over its one-shot. The request/reply mirror of
-                // drain_host_ops; ordered right after it so a query reads the table
-                // state any preceding effect in the same turn produced. Non-blocking
-                // (try_recv on an empty channel) and empty for every host but global,
-                // so byte-identical until a query host drives it.
-                self.drain_substrate_queries();
-
-                // Drain the cross-scheduler signal inbox (ADR 0014 R2) and apply every
-                // queued CrossSchedSignal to the ProcessTable. A sibling scheduler whose
-                // process sends/signals a pid this scheduler owns enqueues onto
-                // sched_inbox_tx; this drain delivers each into the local mailbox/signal
-                // queue and wakes parked targets. Ordered alongside drain_dist_inbox /
-                // drain_host_ops and before pool.dequeue, so a signal that unparks a
-                // target this slot is on the run queue before the Drained check.
-                // Non-blocking: drain() is a single lock + std::mem::take. At N=1 no
-                // cross-scheduler outbox is installed, so the inbox is always empty (every
-                // send self-routes on the fast path) and this is byte-identical.
                 self.drain_scheduler_inbox();
 
                 // Second wakeup drain -- the wedge fix (backlog §7, "wakeup-loss wedge").
