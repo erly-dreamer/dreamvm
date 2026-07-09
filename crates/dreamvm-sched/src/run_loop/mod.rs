@@ -65,18 +65,29 @@ impl Default for RunningGcSnapshot {
     }
 }
 
-#[allow(dead_code)]
-fn clear_slot_vm_ambient_registries() {
-    socket_delivery::clear_current_registry();
-    resource_registry::clear_current_registry();
-    inet_async_inbox::clear_current_inbox();
-    dreamvm_bif_erlang::clear_current_vm();
+fn clear_slot_vm_ambient_context() {
+    // VM-global registries are set once before the outer scheduler loop by
+    // VmGlobalGuard; only the per-slot async_bif PID is cleared here.
+    async_bif::clear_current_slot();
 }
 
-fn clear_slot_vm_ambient_context() {
-    // VM-global registries are now set once before the loop by VmGlobalGuard.
-    // This only clears the per-slot async_bif state.
-    async_bif::clear_current_slot();
+/// RAII guard that clears all VM-global thread-local registries on drop.
+///
+/// Created once by `install_vm_globals` and held alive across the entire
+/// outer scheduler loop (`run` / `run_entry`), so the per-slot
+/// `run_one_with_same_process_continuation` no longer pays the set+clear
+/// cycle for 6 thread-locals on every process slot.
+struct VmGlobalGuard;
+
+impl Drop for VmGlobalGuard {
+    fn drop(&mut self) {
+        dreamvm_node_substrate::clear_current_native_callback_handle();
+        async_bif::clear_current_slot();
+        inet_async_inbox::clear_current_inbox();
+        dreamvm_bif_erlang::clear_current_vm();
+        resource_registry::clear_current_registry();
+        socket_delivery::clear_current_registry();
+    }
 }
 
 struct SlotVmAmbientGuard {
@@ -566,33 +577,14 @@ impl Scheduler {
         self.run_one_with_same_process_continuation(false)
     }
 
-    fn run_one_with_same_process_continuation(
-        &mut self,
-        allow_same_process_continuation: bool,
-    ) -> RunResult {
-        let mut continuation_pid: Option<ErlPid> = None;
-        let mut continuation_slots = 0u32;
-        let reuse_vm_ambient = allow_same_process_continuation;
-        let mut vm_ambient = SlotVmAmbientGuard::new();
-
-        // Set VM-global thread-local registries ONCE for this run-loop
-        // invocation. These are all scheduler/VM-scoped (same Arc every
-        // slot): vm_registries, socket_delivery, resource_owner, inet_async,
-        // native_callback. Only async_bif changes per-slot (carries the PID).
-        // Setting once eliminates the per-slot Arc::clone + construct +
-        // clear cycle that cost ~9% of ring's cycles (5 thread-locals x
-        // ~250K non-continuation slots). A guard clears on return.
-        struct VmGlobalGuard;
-        impl Drop for VmGlobalGuard {
-            fn drop(&mut self) {
-                dreamvm_node_substrate::clear_current_native_callback_handle();
-                async_bif::clear_current_slot();
-                inet_async_inbox::clear_current_inbox();
-                dreamvm_bif_erlang::clear_current_vm();
-                resource_registry::clear_current_registry();
-                socket_delivery::clear_current_registry();
-            }
-        }
+    /// Install all VM-global thread-local registries and return a guard that
+    /// clears them on drop.
+    ///
+    /// Called once by the outer scheduler loops (`run`, `run_entry`) so the
+    /// per-slot `run_one_with_same_process_continuation` does not pay the
+    /// 6-thread-local set+clear cycle on every process slot. The test path
+    /// (`run_one`) installs its own guard internally.
+    fn install_vm_globals(&self) -> VmGlobalGuard {
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
         resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
@@ -605,7 +597,29 @@ impl Scheduler {
                 Arc::clone(&self.io.native_apply_token),
             ),
         );
-        let _vm_global_guard = VmGlobalGuard;
+        VmGlobalGuard
+    }
+
+    fn run_one_with_same_process_continuation(
+        &mut self,
+        allow_same_process_continuation: bool,
+    ) -> RunResult {
+        let mut continuation_pid: Option<ErlPid> = None;
+        let mut continuation_slots = 0u32;
+        let reuse_vm_ambient = allow_same_process_continuation;
+        let mut vm_ambient = SlotVmAmbientGuard::new();
+
+        // VM-global thread-local registries (vm_registries, socket_delivery,
+        // resource_owner, inet_async, native_callback) are installed ONCE by
+        // the outer caller (`run` / `run_entry`) via `install_vm_globals`
+        // and held alive across the entire scheduler loop. The test path
+        // (`run_one`, `allow_same_process_continuation == false`) installs
+        // them here for a single invocation.
+        let _vm_global_guard = if !allow_same_process_continuation {
+            Some(self.install_vm_globals())
+        } else {
+            None
+        };
 
         loop {
             let continuation_slot = continuation_pid.is_some();
@@ -3792,6 +3806,7 @@ impl Scheduler {
     /// boundary work is pending. Use `run_one()` directly when you need to
     /// observe individual process exits or exceptions before the pool drains.
     pub fn run(&mut self) -> RunResult {
+        let _vm_global_guard = self.install_vm_globals();
         // Task #54 (2): once node-down is determined, we do NOT return
         // immediately. `apply_app_master_exit_policy` has enqueued
         // `exit(Master, shutdown)` to every remaining running master; we keep
@@ -3874,6 +3889,7 @@ impl Scheduler {
     /// that raises unlinks-and-dies silently unless linked to the entry process.
     /// Full link propagation is a v0.3 concern.
     pub fn run_entry(&mut self, entry_pid: &ErlPid) -> Result<Term, InterpError> {
+        let _vm_global_guard = self.install_vm_globals();
         let mut entry_result: Option<Term> = None;
         // Task #54 (2): a node-down verdict enqueues `exit(Master, shutdown)` to
         // the remaining masters; keep draining so the teardown trees run, then
