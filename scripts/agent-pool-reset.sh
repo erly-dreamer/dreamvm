@@ -43,7 +43,7 @@ git update-ref "refs/heads/$slot_branch" "$main_sha"
 # entry set by agent-pool-init.sh. After reset we rewrite the per-slot
 # override so the slot keeps its isolated cargo target dir (and the
 # incremental cache that goes with it).
-slot_target="/tmp/dream-slot-$slot"
+slot_target="$HOME/dream-slot-$slot-disk"
 (
     cd "$slot_dir"
     git reset --hard "$slot_branch" >/dev/null

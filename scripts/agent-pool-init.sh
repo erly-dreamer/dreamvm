@@ -7,9 +7,13 @@
 # git worktree on a long-lived branch (`agent-slot-N`) that gets reset to main
 # HEAD before each agent dispatch (see scripts/agent-pool-reset.sh).
 #
-# Each slot has its own cargo target dir at /tmp/dream-slot-N/ written into a
-# slot-local .cargo/config.toml. Slots reuse their target dirs between agents,
-# which is the point of the pool -- incremental compilation across dispatches.
+# Each slot has its own cargo target dir at $HOME/dream-slot-N-disk written
+# into a slot-local .cargo/config.toml. Slots reuse their target dirs between
+# agents, which is the point of the pool -- incremental compilation across
+# dispatches. The target lives on the on-disk home filesystem, NOT /tmp:
+# /tmp is a RAM-backed tmpfs and a full workspace target is ~40-60G (see
+# CLAUDE.md "Per-worktree build isolation" -- ASan/debug builds have filled
+# the tmpfs mid-run before).
 #
 # Idempotent: re-running adds missing slots without disturbing existing ones.
 #
@@ -41,7 +45,7 @@ main_sha="$(git rev-parse main)"
 for ((i = 1; i <= slot_count; i++)); do
     slot_dir="$repo_root/.claude/agent-pool/slot-$i"
     slot_branch="agent-slot-$i"
-    slot_target="/tmp/dream-slot-$i"
+    slot_target="$HOME/dream-slot-$i-disk"
 
     if [[ -d "$slot_dir" ]]; then
         echo "slot $i already exists at $slot_dir; skipping"
