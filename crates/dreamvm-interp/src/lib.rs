@@ -604,6 +604,40 @@ impl RunningSlotContext {
     }
 }
 
+/// Stable identity of the process running the current scheduler slot.
+///
+/// The safe-Rust analog of OTP's `c_p`: the scheduler installs the running
+/// pid plus its packed local table key once at slot construction, and the hot
+/// receive/send ops read current-process state through short table-mediated
+/// borrows keyed off this identity instead of re-deriving the pid and
+/// re-hashing the node atom on every op.
+///
+/// No `&mut Process`, `&mut Inbox`, `NonNull`, or raw process pointer is
+/// cached here: the `ProcessTable` can rehash and move `Process` values
+/// mid-slot, so only the identity is stable. Every access re-borrows the
+/// process from the table by key (see [`ProcessBifCtx::with_current_process`]
+/// and friends).
+///
+/// The pid is held as a per-slot borrow, not an owned clone: the scheduler
+/// already owns the running pid for the slot's duration, so borrowing it avoids
+/// an Atom-`Arc` bump on every slot (including pure-compute slots that never
+/// touch send/receive) and enforces that the identity cannot outlive the slot.
+/// The rare consumers that need an owned pid (`process_jit_current_pid`,
+/// `op_send`'s sender identity) clone on demand.
+#[derive(Clone, Copy, Debug)]
+pub struct CurrentProcessSlot<'a> {
+    /// Full pid of the running process (node atom + id/serial/creation),
+    /// borrowed from the scheduler for the slot's duration.
+    pub pid: &'a erly_symbols::Pid,
+    /// Packed local table key. Non-optional: a process running a scheduler slot
+    /// is always local to this node, so its key is always derivable -- the
+    /// "no current process" case is the outer `Option<CurrentProcessSlot>` being
+    /// `None` (constructed / non-scheduler contexts), not a missing key. Keeping
+    /// this flat lets the hot current-process lookups branch once (present vs
+    /// absent), matching the pre-slot `Option<LocalPidKey>` cost.
+    pub key: LocalPidKey,
+}
+
 /// Scheduler-owned context threaded into process-aware BIF dispatch.
 ///
 /// Carries a mutable reference to the `ProcessTable` and the calling process's
@@ -624,8 +658,11 @@ impl RunningSlotContext {
 pub struct ProcessBifCtx<'a> {
     /// The `ProcessTable` for the current scheduler.
     pub table: &'a mut ProcessTable,
-    /// Packed table key for the process running this interpreter slot.
-    pub current_pid_key: Option<LocalPidKey>,
+    /// Identity of the process running this interpreter slot (pid + packed
+    /// local key). `None` in constructed / non-scheduler contexts (unit tests,
+    /// direct `call_function`), where the hot ops fall back to the interpreter
+    /// process's own pid.
+    pub current_process: Option<CurrentProcessSlot<'a>>,
     /// Slot-local facts about the currently running process.
     pub running_slot: Option<RunningSlotContext>,
     /// Table of process-aware BIF bodies.
@@ -913,48 +950,80 @@ impl Default for SchedulerInfo {
 // ---------------------------------------------------------------------------
 
 impl ProcessBifCtx<'_> {
-    /// Combined ingest + signal check: folds staged cross-scheduler entries
-    /// into the inbox, then reports whether any signals are pending. In the
-    /// common case (no staged entries, no signals) this is a single table
-    /// lookup, replacing the separate `ingest_current_or` + `current_process_or`
-    /// pair.
+    /// Pid of the process running this slot, or `fallback` when no current
+    /// process is installed (constructed / non-scheduler contexts).
+    ///
+    /// The returned reference borrows `self`; a caller that must touch the
+    /// table mutably in the same statement should `clone()` it first.
     #[inline]
-    fn ingest_and_check_signals(&mut self, who: &erly_symbols::Pid) -> bool {
-        if let Some(key) = self.current_pid_key {
-            self.table.ingest_by_local_key_and_check(key)
-        } else {
-            self.table.ingest_and_check(who)
+    fn current_pid<'p>(&'p self, fallback: &'p erly_symbols::Pid) -> &'p erly_symbols::Pid {
+        match &self.current_process {
+            Some(slot) => slot.pid,
+            None => fallback,
         }
     }
 
+    /// Fold staged cross-scheduler arrivals into the current process's inbox,
+    /// then report whether any signals are pending. In the common case (no
+    /// staged entries, no signals) this is a single keyed table lookup.
     #[inline]
-    fn current_process_or(&self, who: &erly_symbols::Pid) -> Option<&dreamvm_process::Process> {
-        if let Some(key) = self.current_pid_key {
-            self.table.get_by_local_key(key)
-        } else {
-            self.table.get(who)
+    fn ingest_current(&mut self, fallback: &erly_symbols::Pid) -> bool {
+        match &self.current_process {
+            Some(slot) => self.table.ingest_by_local_key_and_check(slot.key),
+            None => self.table.ingest_and_check(fallback),
         }
     }
 
+    /// Borrow the current process immutably (keyed lookup when local).
+    #[inline]
+    fn current_process_or(
+        &self,
+        fallback: &erly_symbols::Pid,
+    ) -> Option<&dreamvm_process::Process> {
+        match &self.current_process {
+            Some(slot) => self.table.get_by_local_key(slot.key),
+            None => self.table.get(fallback),
+        }
+    }
+
+    /// Borrow the current process mutably (keyed lookup when local).
     #[inline]
     fn current_process_mut_or(
         &mut self,
-        who: &erly_symbols::Pid,
+        fallback: &erly_symbols::Pid,
     ) -> Option<&mut dreamvm_process::Process> {
-        if let Some(key) = self.current_pid_key {
-            self.table.get_mut_by_local_key(key)
-        } else {
-            self.table.get_mut(who)
+        match &self.current_process {
+            Some(slot) => self.table.get_mut_by_local_key(slot.key),
+            None => self.table.get_mut(fallback),
         }
     }
 
+    /// Run `f` against a short immutable borrow of the current process.
+    ///
+    /// `None` when the process is not resident. No borrow escapes the call, so
+    /// the table is free to rehash afterward -- the safe-Rust stand-in for
+    /// dereferencing OTP's `c_p`.
     #[inline]
-    fn cancel_receive_timer_current_or(&mut self, who: &erly_symbols::Pid) {
-        if let Some(key) = self.current_pid_key {
-            self.table.cancel_receive_timer_by_local_key(key);
-        } else {
-            self.table.cancel_receive_timer(who);
-        }
+    fn with_current_process_ref<R>(
+        &self,
+        fallback: &erly_symbols::Pid,
+        f: impl FnOnce(&dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.current_process_or(fallback).map(f)
+    }
+
+    /// Run `f` against a short mutable borrow of the current process.
+    ///
+    /// Consolidates multi-step current-process work (token consume + timer
+    /// take, save-pointer advance) into one keyed lookup. `None` when the
+    /// process is not resident.
+    #[inline]
+    fn with_current_process<R>(
+        &mut self,
+        fallback: &erly_symbols::Pid,
+        f: impl FnOnce(&mut dreamvm_process::Process) -> R,
+    ) -> Option<R> {
+        self.current_process_mut_or(fallback).map(f)
     }
 
     /// Drain-and-forward the running process's own mailbox in receive order.
@@ -997,14 +1066,15 @@ impl ProcessBifCtx<'_> {
 
 /// Return the scheduler-current pid carried by a process-aware JIT context.
 ///
-/// Process JIT entry is only valid from the scheduler slot path, where
-/// `current_pid_key` is installed. A missing key means the caller is using the
-/// process-JIT shims from an entry context that cannot name the running process.
+/// Process JIT entry is only valid from the scheduler slot path, where the
+/// current-process identity is installed. A missing slot means the caller is
+/// using the process-JIT shims from an entry context that cannot name the
+/// running process. Reads the cached slot pid directly -- no table lookup; the
+/// running process is always resident in its own slot, and callers that touch
+/// its state re-borrow it by key (which also confirms residence).
 #[cfg(feature = "unsafe-jit")]
 pub fn process_jit_current_pid(ctx: &ProcessBifCtx<'_>) -> Option<erly_symbols::Pid> {
-    ctx.current_pid_key
-        .and_then(|key| ctx.table.get_by_local_key(key))
-        .map(|proc| proc.pid.inner().clone())
+    ctx.current_process.as_ref().map(|slot| slot.pid.clone())
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -1128,22 +1198,27 @@ pub fn process_jit_remove_message(
             "process-jit-remove-message-observed",
         ));
     }
-    let arrived_token = if let Some(proc) = ctx.current_process_mut_or(&caller) {
-        match proc.consume_current_msg_token() {
-            dreamvm_process::MsgToken::Undefined => None,
-            dreamvm_process::MsgToken::Nil => {
-                proc.reset_seq_trace_token();
-                None
-            }
-            dreamvm_process::MsgToken::Token(token) => {
-                let arrived = (*token).clone();
-                proc.apply_inbound_seq_trace_token(*token);
-                Some(arrived)
-            }
-        }
-    } else {
-        None
-    };
+    // Consolidated current-process access: consume the matched message's token
+    // AND disarm the receive-after timer in a single keyed borrow (mirrors the
+    // interpreter `op_remove_message`); the wheel entry is cancelled just after.
+    let (arrived_token, armed_timer) = ctx
+        .with_current_process(&caller, |proc| {
+            let token = match proc.consume_current_msg_token() {
+                dreamvm_process::MsgToken::Undefined => None,
+                dreamvm_process::MsgToken::Nil => {
+                    proc.reset_seq_trace_token();
+                    None
+                }
+                dreamvm_process::MsgToken::Token(token) => {
+                    let arrived = (*token).clone();
+                    proc.apply_inbound_seq_trace_token(*token);
+                    Some(arrived)
+                }
+            };
+            let armed = proc.take_armed_receive_timer();
+            (token, armed)
+        })
+        .unwrap_or((None, None));
     if let Some(token) = arrived_token {
         dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
             ctx.table,
@@ -1152,7 +1227,9 @@ pub fn process_jit_remove_message(
             matched_msg.clone(),
         );
     }
-    ctx.cancel_receive_timer_current_or(&caller);
+    if let Some(r) = armed_timer {
+        ctx.table.cancel_receive_timer_ref(&r);
+    }
     Ok(())
 }
 
@@ -1189,7 +1266,7 @@ impl<'a> ProcessBifCtx<'a> {
     ) -> Self {
         ProcessBifCtx {
             table,
-            current_pid_key: None,
+            current_process: None,
             running_slot: None,
             process_bif_table,
             atom_table,
@@ -21547,13 +21624,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // For Pid / Tuple / Ref shapes, missing-target is BEAM's
             // silent drop (the inner pid / alias / remote peer is just
             // gone); we propagate that as a no-op.
-            let caller = self.process.pid.clone();
+            // Sender identity from the current-process slot (the OTP `c_p`
+            // analog). Cloned out of the slot so the immutable identity borrow
+            // does not pin `ctx` across the mutable delivery calls below; equals
+            // `self.process.pid` for a real scheduler slot, and falls back to it
+            // in constructed contexts.
+            let caller = ctx.current_pid(self.process.pid.inner()).clone();
             let target_was_atom = matches!(to_term.view(), ReprView::Atom(_));
 
             if self.process.trace_flags == 0
                 && let ReprView::Pid(target_pid) = to_term.view()
                 && let Some(delivered) = ctx.table.try_deliver_local_pid_user_fast(
-                    caller.inner(),
+                    &caller,
                     target_pid.inner(),
                     msg_term.clone(),
                 )
@@ -21581,7 +21663,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the pre-R6 path.
             let delivered = ctx
                 .table
-                .deliver_send(caller.inner(), &to_term, msg_term.clone(), false)
+                .deliver_send(&caller, &to_term, msg_term.clone(), false)
                 .map_err(|_| InterpError::Exception(send_badarg(&to_term, &msg_term)))?;
 
             // Seq_trace SEND event: `deliver_send` has already advanced the
@@ -21592,7 +21674,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // resolved local pid when known, else the original target term
             // (a remote pid or registered name).
             // OTP: `bif.c::do_send` -> `seq_trace_output(..., SEQ_TRACE_SEND, ...)`.
-            let caller_pid = caller.inner().clone();
+            let caller_pid = caller.clone();
             let sender_token = ctx
                 .table
                 .get(&caller_pid)
@@ -21695,8 +21777,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // Single mailbox lookup on the receive hot path: peek the message at
         // the save pointer ONCE and branch on the Option.
         let peeked = if let Some(ctx) = self.proc_ctx.as_mut() {
-            ctx.current_process_mut_or(&caller_erl_pid)
-                .and_then(|proc| proc.inbox.peek_current().cloned())
+            // Peek the save-pointer message through the current-process handle
+            // (read-only borrow; the clone lives on until remove_message).
+            ctx.with_current_process_ref(&caller_erl_pid, |proc| proc.inbox.peek_current().cloned())
+                .flatten()
         } else {
             None
         };
@@ -21780,9 +21864,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
             let caller_erl_pid = self.process.pid.inner().clone();
-            if let Some(proc) = ctx.current_process_mut_or(&caller_erl_pid) {
-                proc.inbox.advance_save();
-            }
+            ctx.with_current_process(&caller_erl_pid, |proc| proc.inbox.advance_save());
         }
         // Charge 1 reduction per scanned non-matching message.
         //
@@ -21954,51 +22036,68 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
             }
 
+            // Consolidated current-process access: consume the matched
+            // message's token AND disarm the receive-after timer in a SINGLE
+            // keyed borrow (was two table lookups -- one for the token consume,
+            // one for the timer cancel). The wheel entry, if any, is cancelled
+            // just below via `ctx.table`.
+            //
             // Pop the arrived token BEFORE installing it: the seq_trace RECEIVE
             // event reports the token's `{Lastcnt, Serial}` exactly as it
             // arrived (OTP reads the unmutated token fields at
             // `msg_instrs.tab:200`), whereas `apply_inbound_seq_trace_token`
             // rewrites `serial_prev` for the NEXT send. Capture-then-install.
-            let arrived_token = if let Some(proc) = ctx.current_process_mut_or(&caller_erl_pid) {
-                // Consume the matched message AND its token in lockstep: a
-                // selective receive that skips K messages leaves the save
-                // pointer at K, so the matched message is `mailbox[K]` and its
-                // token is `mailbox_tokens[K]`. `consume_current_msg_token`
-                // removes both at the save-pointer index; the three-state
-                // token then drives OTP's `remove_message` branch. Reading the
-                // FRONT token (the old, buggy `pop_mailbox_token`) would act on
-                // message 0's token instead of the matched message K's -- a
-                // seq_trace desync for K >= 1.
-                //
-                // OTP `emu/msg_instrs.tab` `remove_message` branches on the
-                // message's `ERL_MESSAGE_TOKEN` (the message AT THE SAVE POINTER,
-                // `msgp = erts_msgq_peek_msg(c_p)`, `erl_proc_sig_queue.h:2302`):
-                //   - `NIL`        -> `SEQ_TRACE_TOKEN(c_p) = NIL`  (RESET, no event)
-                //   - `am_undefined` -> (fall through)             (PRESERVE)
-                //   - tuple        -> `SEQ_TRACE_TOKEN(c_p) = token` (INSTALL,
-                //                     then the clock/lastcnt update lines 195-198
-                //                     and the seq_trace RECEIVE event).
-                match proc.consume_current_msg_token() {
-                    // `am_undefined`: leave the receiver's active token untouched.
-                    dreamvm_process::MsgToken::Undefined => None,
-                    // `NIL`: reset the receiver's active token to `[]`. No
-                    // seq_trace RECEIVE event is emitted for a reset.
-                    dreamvm_process::MsgToken::Nil => {
-                        proc.reset_seq_trace_token();
-                        None
-                    }
-                    // A live token tuple: install it (advancing serial/lastcnt
-                    // via `apply_inbound_seq_trace_token`) and report it so the
-                    // RECEIVE event below emits with the AS-ARRIVED fields.
-                    dreamvm_process::MsgToken::Token(token) => {
-                        let arrived = (*token).clone();
-                        proc.apply_inbound_seq_trace_token(*token);
-                        Some(arrived)
-                    }
-                }
-            } else {
-                None
-            };
+            let (arrived_token, armed_timer) = ctx
+                .with_current_process(&caller_erl_pid, |proc| {
+                    // Consume the matched message AND its token in lockstep: a
+                    // selective receive that skips K messages leaves the save
+                    // pointer at K, so the matched message is `mailbox[K]` and
+                    // its token is `mailbox_tokens[K]`.
+                    // `consume_current_msg_token` removes both at the
+                    // save-pointer index; the three-state token then drives
+                    // OTP's `remove_message` branch. Reading the FRONT token
+                    // (the old, buggy `pop_mailbox_token`) would act on message
+                    // 0's token instead of the matched message K's -- a
+                    // seq_trace desync for K >= 1.
+                    //
+                    // OTP `emu/msg_instrs.tab` `remove_message` branches on the
+                    // message's `ERL_MESSAGE_TOKEN` (the message AT THE SAVE
+                    // POINTER, `msgp = erts_msgq_peek_msg(c_p)`,
+                    // `erl_proc_sig_queue.h:2302`):
+                    //   - `NIL`          -> `SEQ_TRACE_TOKEN(c_p) = NIL` (RESET, no event)
+                    //   - `am_undefined` -> (fall through)              (PRESERVE)
+                    //   - tuple          -> `SEQ_TRACE_TOKEN(c_p) = token`
+                    //                       (INSTALL, then the clock/lastcnt
+                    //                       update lines 195-198 and RECEIVE event).
+                    let token = match proc.consume_current_msg_token() {
+                        // `am_undefined`: leave the active token untouched.
+                        dreamvm_process::MsgToken::Undefined => None,
+                        // `NIL`: reset the active token to `[]`. No seq_trace
+                        // RECEIVE event is emitted for a reset.
+                        dreamvm_process::MsgToken::Nil => {
+                            proc.reset_seq_trace_token();
+                            None
+                        }
+                        // A live token tuple: install it (advancing
+                        // serial/lastcnt via `apply_inbound_seq_trace_token`)
+                        // and report it so the RECEIVE event below emits with
+                        // the AS-ARRIVED fields.
+                        dreamvm_process::MsgToken::Token(token) => {
+                            let arrived = (*token).clone();
+                            proc.apply_inbound_seq_trace_token(*token);
+                            Some(arrived)
+                        }
+                    };
+                    // The receive matched a message: disarm any `after`-timer so
+                    // a later sweep does not resume this process a second time.
+                    // Take the wheel ref here (clearing the candidate/fired
+                    // bookkeeping in the same borrow); the wheel entry itself is
+                    // cancelled below. OTP: `erts_cancel_proc_timer` on receive
+                    // completion (`emu/msg_instrs.tab`).
+                    let armed = proc.take_armed_receive_timer();
+                    (token, armed)
+                })
+                .unwrap_or((None, None));
 
             // Seq_trace RECEIVE event: emit using the token AS IT ARRIVED (its
             // unmutated `{Lastcnt, Serial}` and `Sender`), gated on the token's
@@ -22016,11 +22115,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     msg,
                 );
             }
-            // The receive matched a message: cancel any armed
-            // `after`-timer so a later sweep does not resume this
-            // self.process a second time. OTP: `erts_cancel_proc_timer`
-            // on receive completion (`emu/msg_instrs.tab`).
-            ctx.cancel_receive_timer_current_or(&caller_erl_pid);
+            // Cancel the disarmed after-timer's wheel entry (rare: only a timed
+            // receive that matched a message before its deadline fired).
+            if let Some(r) = armed_timer {
+                ctx.table.cancel_receive_timer_ref(&r);
+            }
         }
         self.process.ip += 1;
         Ok(DispatchStep::Continue)
@@ -22501,10 +22600,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let has_msg = start_scans_mailbox
             && if let Some(ctx) = self.proc_ctx.as_mut() {
+                // Keyed current-process peek (was a full-pid `get_mut` that
+                // re-hashed the node atom): does a matching message already sit
+                // at the save pointer?
                 let caller_erl_pid = self.process.pid.inner().clone();
-                ctx.table
-                    .get_mut(&caller_erl_pid)
-                    .map(|p| p.inbox.peek_current().is_some())
+                ctx.with_current_process_ref(&caller_erl_pid, |p| p.inbox.peek_current().is_some())
                     .unwrap_or(false)
             } else {
                 false
@@ -24783,7 +24883,7 @@ fn drain_signals(
     // Combined ingest + signal check: folds cross-scheduler staged entries
     // into the inbox AND reports whether any signals need draining, all in
     // a single table lookup (the common case: no staged entries, no signals).
-    let has_signals = ctx.ingest_and_check_signals(caller_erl_pid);
+    let has_signals = ctx.ingest_current(caller_erl_pid);
     if !has_signals {
         return Ok(());
     }
@@ -24857,7 +24957,10 @@ fn drain_signals(
                 } else {
                     reason.term_clone(ctx.atom_table)
                 };
-                let Some(proc) = (if let Some(key) = ctx.current_pid_key {
+                // Inline keyed lookup (not `current_process_mut_or`) so only
+                // `ctx.table` is borrowed here, leaving `ctx.atom_table` free
+                // for the exit-signal classify below in the same arm.
+                let Some(proc) = (if let Some(key) = ctx.current_process.as_ref().map(|s| s.key) {
                     ctx.table.get_mut_by_local_key(key)
                 } else {
                     ctx.table.get_mut(caller_erl_pid)
@@ -27541,7 +27644,10 @@ mod tests {
 
         let process_bif_table = ProcessBifTable::new();
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.current_pid_key = Some(caller_key);
+        ctx.current_process = Some(CurrentProcessSlot {
+            pid: &caller,
+            key: caller_key,
+        });
 
         assert_eq!(process_jit_current_pid(&ctx), Some(caller.clone()));
         assert_eq!(

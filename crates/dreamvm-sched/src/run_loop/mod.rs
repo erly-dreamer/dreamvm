@@ -14,8 +14,8 @@ use dreamvm_config::BootMode;
 use dreamvm_error::Class as ExceptionClass;
 use dreamvm_gc::ForceCloseResourceDropHook;
 use dreamvm_interp::{
-    Dispatcher, InterpError, LatencyPolicy, ProcessBifCtx, ProcessImpl, RunningSlotContext,
-    SchedulerInfo, SchedulingPolicy,
+    CurrentProcessSlot, Dispatcher, InterpError, LatencyPolicy, ProcessBifCtx, ProcessImpl,
+    RunningSlotContext, SchedulerInfo, SchedulingPolicy,
 };
 use dreamvm_ir::DreamModule;
 use dreamvm_process::{ExitReason, PendingApplyFun, Process, ProcessStatus, SpawnOpts};
@@ -1168,7 +1168,16 @@ impl Scheduler {
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let mut proc_ctx = ProcessBifCtx {
                     table: &mut self.table,
-                    current_pid_key,
+                    // Install the running process's stable identity (OTP `c_p`
+                    // analog) once per slot: the pid (borrowed -- the scheduler
+                    // owns it for the slot) plus its packed local key, which the
+                    // hot receive/send ops read through short table-mediated
+                    // borrows instead of re-deriving. A scheduled process is
+                    // always local, so its key is always present.
+                    current_process: Some(CurrentProcessSlot {
+                        pid: &erl_pid,
+                        key: current_pid_key.expect("a scheduler slot always runs a local process"),
+                    }),
                     process_bif_table: &self.env.bifs.process_bif_table,
                     atom_table: &self.env.atom_table,
                     // Seed from the per-scheduler scratch (mem::take leaves an empty
