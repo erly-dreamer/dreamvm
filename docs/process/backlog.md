@@ -269,6 +269,22 @@ ring/gen_server counters.
 
 ## v0.7 Robustness bugs surfaced by the 2026-07-09 perf pass (fix-now class)
 
+- **CI cannot pass the hex-offline mix tests on a fresh runner.**
+  `ci.yml` installs the mise-pinned OTP 29.0.1 + Elixir toolchain (so
+  `dream_plug_bandit_diff` does NOT self-skip) but never seeds
+  `~/.hex`, and the test provisions with HEX_OFFLINE=1 -- on a fresh
+  runner `mix deps.get` fails with "registry entry for package plug is
+  not cached locally", the exact 2026-07-09 local failure (reseeded
+  locally; family-1F's commit documents the one-time provisioning).
+  Fix shape: a ci.yml step that runs `mix deps.get` ONCE with network
+  per hex-using fixture (plug_bandit; telemock + fleet when their
+  ignores lift) before the preflight step, or an actions/cache of
+  `~/.hex` keyed on the fixtures' mix.lock hashes -- prefer the online
+  seed (deterministic: the locks pin exact versions + checksums).
+  Verify by watching the first CI run after landing; gh was
+  unavailable from the dev box this session, so current CI redness is
+  UNCONFIRMED but predicted.
+
 - **`sieve:run/1` stack-overflow abort** between N=9500 (safe) and
   N=10000 (crash): `thread 'main' has overflowed its stack`. A
   crashing VM where OTP degrades gracefully violates
