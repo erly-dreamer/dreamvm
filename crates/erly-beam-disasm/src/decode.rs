@@ -24,6 +24,11 @@ pub struct Disassembly {
     pub instruction_set: u32,
     /// `OpcodeMax` from the `Code` sub-header.
     pub opcode_max: u32,
+    /// The `Type` chunk's format version, or `None` when the module carries no
+    /// `Type` chunk. Lets a consumer mirror OTP's trust posture over the proven
+    /// operand types (trust v3/v4, discard v2) without re-parsing the chunk.
+    /// Read from the chunk's 4-byte version header (`types::type_chunk_version`).
+    pub type_chunk_version: Option<u32>,
     /// One entry per function in the module, in code order.
     pub functions: Vec<Function>,
 }
@@ -117,7 +122,9 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         Some(Err(e)) => return Err(DisasmError::chunk_decode("LitT", e)),
         None => Vec::new(),
     };
-    let type_table = types::decode_type_table(beam.chunk(b"Type").map(|c| c.data))?;
+    let type_chunk = beam.chunk(b"Type").map(|c| c.data);
+    let type_table = types::decode_type_table(type_chunk)?;
+    let type_chunk_version = types::type_chunk_version(type_chunk);
 
     // --- Flat instruction decode -----------------------------------------
     let raw = decode_stream(stream, atoms, &literals, &type_table)?;
@@ -156,6 +163,7 @@ pub fn disassemble(beam: &ParsedBeam) -> Result<Disassembly, DisasmError> {
         module,
         instruction_set,
         opcode_max,
+        type_chunk_version,
         functions,
     })
 }

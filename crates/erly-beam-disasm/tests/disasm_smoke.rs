@@ -22,6 +22,9 @@ fn smoke_disassembles_module_and_functions() {
     assert_eq!(dis.module.as_str(), "disasm_smoke");
     // BEAM_FORMAT_NUMBER is always 0.
     assert_eq!(dis.instruction_set, 0);
+    // The OTP 28 fixture carries a v3 Type chunk; `disassemble` surfaces its
+    // version so a consumer can gate trust over the proven operand types.
+    assert_eq!(dis.type_chunk_version, Some(3));
 
     // Source functions plus the two compiler-emitted module_info/N.
     let names: Vec<(&str, u32)> = dis

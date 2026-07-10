@@ -183,6 +183,25 @@ pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, Dis
     Ok(out)
 }
 
+/// The BEAM `Type` chunk's format version, or `None` when the module carries no
+/// `Type` chunk. Reads the chunk's 4-byte version header -- the same word
+/// [`decode_type_table`] validates against `VERSION_26 | VERSION_27 |
+/// VERSION_29`.
+///
+/// Surfaced (on [`crate::Disassembly`]) so a consumer can mirror OTP's trust
+/// posture without re-parsing the chunk: OTP structurally validates and trusts
+/// v3/v4 but discards v2 wholesale (`init_fallback_type_table`,
+/// `beam_file.c`). The decoder itself stays version-agnostic once the header
+/// passes its `matches!` gate, so the version is not otherwise observable.
+///
+/// Only meaningful alongside a successful [`decode_type_table`]: it returns the
+/// raw header value without re-validating it, and `disassemble` reads it only
+/// after `decode_type_table` has accepted (or absented) the chunk.
+pub(crate) fn type_chunk_version(raw: Option<&[u8]>) -> Option<u32> {
+    let raw = raw?;
+    (raw.len() >= 4).then(|| u32::from_be_bytes(raw[0..4].try_into().expect("slice is 4 bytes")))
+}
+
 /// Whether `table`'s first entry is the "any type" sentinel OTP's loader
 /// requires at index 0 for the versions it structurally validates -- OTP 27/28
 /// (v3) and OTP 29 (v4). See `beam_file.c` `parse_type_chunk_data`:
@@ -353,6 +372,28 @@ mod tests {
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
         assert_eq!(table[0].kinds.len(), 12);
         assert!(!table[0].kinds.contains(&BeamTypeKind::NativeRecord));
+    }
+
+    #[test]
+    fn type_chunk_version_reads_the_header_word() {
+        // The version surfaced is the raw 4-byte header, for each version the
+        // decoder accepts. v29 -> 4, v27 -> 3, v26 -> 2.
+        for version in [VERSION_29, VERSION_27, VERSION_26] {
+            let bytes = chunk(version, &BIT_INTEGER.to_be_bytes());
+            assert_eq!(type_chunk_version(Some(&bytes)), Some(version));
+        }
+    }
+
+    #[test]
+    fn type_chunk_version_is_none_without_a_chunk() {
+        assert_eq!(type_chunk_version(None), None);
+    }
+
+    #[test]
+    fn type_chunk_version_is_none_when_header_truncated() {
+        // Fewer than the 4 header bytes: no version to read. (`decode_type_table`
+        // would reject this as malformed; the version reader stays total.)
+        assert_eq!(type_chunk_version(Some(&[0u8, 0, 4])), None);
     }
 
     #[test]
