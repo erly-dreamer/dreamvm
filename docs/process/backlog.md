@@ -239,12 +239,12 @@ the allocator flags (default-OFF). 4b/5, all integrated + gated:
   under the flip) built on tokio workers + the off_heap resume copy --
   now built in-slot / homed in the process region; RSS +88MiB/round ->
   flat; class inventory table in `trap-result-leak-fix-2026-07-10.md`.
-- **Eval-path stream wedge fixed**: the real bug was a LATCHED
-  JoinHandle::poll race under the noop-waker re-poll (22,448 stale
-  Pendings measured), NOT the boot pump; store-before-wake result slot
-  in trap_io; both-front-door matrix 38/38. The same pattern was
-  ported into trap_io_build at integration (the two lanes crossed).
-  `eval-path-wedge-fix-2026-07-10.md`.
+- **Eval-path stream wedge fixed**: store-before-wake result slot in
+  trap_io; both-front-door matrix 38/38. Mechanism narrative CORRECTED
+  by lane FP (the JoinHandle latch does not reproduce on tokio 1.52.3;
+  the operative fix was the missing completion wake) -- note atop
+  `eval-path-wedge-fix-2026-07-10.md`; the whole trap seam is now ONE
+  slot+wake helper (`trap-slot-unification-2026-07-11.md`).
 - **Per-opcode dispatch overheads**: drop-free DispatchStep +
   small-int tag probe + bs resume no-op -- binparse -11% net, pingpong
   -2.1%; ADR 0018 relationship stated (amends the factual premise, not
@@ -266,10 +266,11 @@ the allocator flags (default-OFF). 4b/5, all integrated + gated:
   `admission-corpus-sizing-2026-07-10.md` + the rigs/ analyzer.
 
 REMAINING QUEUE (task list is authoritative; ranked):
-- FIX-NOW-adjacent: the file/pg latched-JoinHandle race (same bug as
-  the eval wedge, different producers; slow FS/pg wedges them) + the
-  bounded off-slot list spines (pread-multi, pg, DNS, HTTP-active) --
-  ONE lane, same files, trap_io/trap_io_build in lock-step.
+- HTTP active-mode charlists ({packet,http}, not http_bin): the SOLE
+  open spine-class row (deferred from the trap-seam lane -- needs a
+  stateful reader-task deferral in the delicate active-framing path,
+  for a bounded leak only {packet,http} charlist mode hits; real
+  consumers use binary/http_bin). Fresh follow-up lane.
 - JIT bit-syntax walk (binparse residual ~35.6x on the resized clean
   row = interpreter dispatch); admission W3 (Y-reg tuple ops, ~doubles
   the accepted set); both compiler.rs -- sequence, don't parallelize.

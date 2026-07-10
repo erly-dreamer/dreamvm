@@ -1,5 +1,19 @@
 # Eval-path socket stream wedge -- root cause + fix (task #48), 2026-07-10
 
+> **CORRECTION (2026-07-10, lane FP -- `trap-slot-unification-2026-07-11.md`).**
+> The mechanism narrative below over-claims: a direct probe of the pinned
+> tokio (1.52.3) shows a `JoinHandle` first-polled mid-flight with a noop
+> waker and re-polled after completion DOES return `Ready` (`can_read_output`
+> checks the COMPLETE bit before the `will_wake` short-circuit), so the
+> "latches Pending forever" theory does not reproduce, and every scheduler
+> park path is bounded. What made THIS fix work is the part that was true:
+> completions fired **no wake** (and the store-before-wake slot added one),
+> so a parked scheduler re-polls in one loop trip instead of waiting out a
+> park backstop -- plus the boot-driver interaction the wedge exposed. The
+> FIX and its 38/38 both-front-door validation stand unchanged; the
+> "wedges forever via a latched JoinHandle" mechanism language is retired.
+> File/pg were never a hang -- a promptness gap only (up to ~10ms/~1ms).
+
 Lane EV. The `socket-bulk-levers-2026-07-10.md` HIGH finding: a sustained
 one-directional stream through the `dream erl -noshell -eval` / `-run` / `-s`
 boot-eval front door wedges past ~60-80 frames ("run queue drained while boot

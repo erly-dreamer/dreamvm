@@ -451,10 +451,16 @@ at the next session start):
   arena seam, boxed_alloc 21.6%, the converged structural lane).
 - TWO correctness P0s found + fixed the same day: the list-mode
   trap-result LEAK (RSS +88MiB/round -> flat; class fix, in-slot
-  builds + region homing) and the latched-JoinHandle trap race (the
-  REAL eval-wedge root cause; store-before-wake slots in trap_io AND
-  trap_io_build). Residual same-class items (file/pg producers,
-  bounded list spines) are queued fix-now-adjacent.
+  builds + region homing) and the eval-path trap wedge
+  (store-before-wake slots in trap_io AND trap_io_build). NB the
+  "latched-JoinHandle race" MECHANISM narrative was later CORRECTED
+  by lane FP's direct tokio probe (the latch does not reproduce on
+  1.52.3; the operative fix was the missing completion WAKE) --
+  correction note atop `eval-path-wedge-fix-2026-07-10.md` +
+  `trap-slot-unification-2026-07-11.md`. The residual file/pg
+  producers + bounded spines LANDED next session via the unified
+  slot+wake seam (one helper in bif-inet; file/pg were a promptness
+  gap, never a hang).
 - NEGATIVES that saved lanes: GC region retention evaporated
   post-filter-fix; the mimalloc adoption case is VOID on the
   re-baselined 2x2 (flat ~3% ins for +5-14% RSS + a C dep) --
