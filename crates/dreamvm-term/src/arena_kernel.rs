@@ -713,6 +713,17 @@ pub struct Region {
     /// mutation and a single `+= 1` keeps this exact. Invariant:
     /// `total_len == slabs.iter().map(Slab::len).sum()`.
     total_len: usize,
+    /// Whether any cell in this region has ever been bumped with a BOXED
+    /// (`0b000`-tagged) head or tail word. A boxed word is the only word whose
+    /// reclamation needs real work (`reclaim_dead` fires the resource drop hook
+    /// and frees the payload); cons / immediate words drop as no-ops under the
+    /// flip. `bump` sets this (the class of a word -- boxed vs cons vs immediate
+    /// -- is invariant under the GC's in-place rewrites, which only relocate cons
+    /// pointers and never turn a non-boxed word boxed), so if it is still `false`
+    /// no cell owns a boxed payload and [`reclaim_dead`](crate) can skip its
+    /// entire dead-cell walk for a pure-list region (design lead 1,
+    /// gc-region-retention-2026-07-10.md).
+    saw_boxed: bool,
 }
 
 impl Region {
@@ -722,6 +733,7 @@ impl Region {
             slabs: Vec::new(),
             slab_cells: REGION_SLAB_CELLS,
             total_len: 0,
+            saw_boxed: false,
         }
     }
 
@@ -733,6 +745,7 @@ impl Region {
             slabs: Vec::new(),
             slab_cells,
             total_len: 0,
+            saw_boxed: false,
         }
     }
 
@@ -745,6 +758,17 @@ impl Region {
     #[inline]
     pub fn len(&self) -> usize {
         self.total_len
+    }
+
+    /// Whether any cell in this region was ever bumped with a BOXED head or tail
+    /// word. When `false`, no cell owns a boxed payload, so `reclaim_dead` has
+    /// nothing to free or hook and can skip its entire dead-cell walk -- the
+    /// common pure-list (integer-element) case. Conservative: a `true` only means
+    /// a boxed word entered the region (live OR dead), so the skip is taken only
+    /// when provably safe. See the [`saw_boxed`](Region::saw_boxed) field doc.
+    #[inline]
+    pub fn saw_boxed(&self) -> bool {
+        self.saw_boxed
     }
 
     /// Whether the region has handed out no cells.
@@ -780,6 +804,13 @@ impl Region {
         // one regardless of whether we bumped the last slab or rolled a fresh one
         // (keeps `len()` O(1); see the `total_len` invariant).
         self.total_len += 1;
+        // Record whether this region has ever held a boxed head/tail so
+        // `reclaim_dead` can skip its whole dead-cell walk for a pure-list region.
+        // A boxed word is `TAG_BOXED` (`0b000`); cons is `0b001`, immediates are
+        // `0b010`/`0b110`. Bitwise `|` (not `||`) keeps this branchless on the
+        // pure-list hot path where the flag stays `false` (see the `saw_boxed`
+        // field doc for why bump is the correct and complete place to set it).
+        self.saw_boxed |= (head_word & TAG_MASK == TAG_BOXED) | (tail_word & TAG_MASK == TAG_BOXED);
         if let Some(last) = self.slabs.last_mut()
             && let Some(p) = last.bump(head_word, tail_word)
         {

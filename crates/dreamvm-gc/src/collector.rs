@@ -524,6 +524,20 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
 ///   that cell (boxed `Clone` deep-copies; cons `Clone` shares the CELL, not the
 ///   boxed payload).
 pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
+    // Boxed-head skip: a boxed word is the ONLY thing a dead cell owns that this
+    // walk must free (fire the drop hook, drop the payload); cons / immediate
+    // words drop as no-ops under the flip. If no cell in this region was ever
+    // bumped with a boxed head/tail (`saw_boxed`), no dead cell owns a boxed
+    // payload, so the whole per-cell walk -- reconstitute head+tail, classify,
+    // drop -- is pure overhead. Skip it. This is the pure-list (integer-element)
+    // case: sieve, and most list-heavy code. The `saw_boxed` flag is a
+    // conservative over-approximation set on `Region::bump` (see its field doc);
+    // if any boxed word entered the region -- live OR dead -- we fall through to
+    // the full walk, so a boxed payload is never leaked (design lead 1,
+    // gc-region-retention-2026-07-10.md).
+    if !from_space.saw_boxed() {
+        return;
+    }
     let n = from_space.len();
     for i in 0..n {
         let cell = match from_space.cell_at(i) {
@@ -1945,6 +1959,77 @@ mod tests {
                 .set_head_word(into_word(Term::nil()));
         }
         to.bulk_reclaim();
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn boxed_skip_never_swallows_a_resource_reclaim() {
+        // The `reclaim_dead` boxed-head skip (lead 1) must fire ONLY when the
+        // region provably holds no boxed word. Here a region mixes many pure-list
+        // dead cells (int head, cons/nil tail -- which alone would leave
+        // `saw_boxed` false and take the skip) with ONE dead cell whose head is a
+        // resource (boxed). `saw_boxed` must be TRUE, the skip must NOT fire, and
+        // the resource MUST be closed -- proving the flag catches the boxed cell
+        // and the skip never leaks a real reclaim.
+        let mut from = Region::new();
+
+        // A run of pure-list dead cells: [i | nil], all un-rooted -> dead.
+        let nil = into_word(Term::nil());
+        for i in 0..64i64 {
+            from.bump(into_word(Term::int(i)), nil);
+        }
+        // The one boxed cell: [resource | nil], also dead. This flips saw_boxed.
+        let (res, closes) = resource_term();
+        assert_eq!(res.boxed_strong_count(), 1, "sole holder is the dead cell");
+        bump_owning(&mut from, res, nil);
+        for i in 64..128i64 {
+            from.bump(into_word(Term::int(i)), nil);
+        }
+
+        assert!(
+            from.saw_boxed(),
+            "a region with a boxed head must report saw_boxed = true"
+        );
+
+        // Nothing was forwarded (no collection ran / nothing rooted), so every
+        // cell is dead. The skip must NOT fire; the resource head is reclaimed.
+        reclaim_dead(&from, Some(&CloseOnDrop));
+        assert_eq!(
+            closes_count(&closes),
+            1,
+            "the dead resource cell is reclaimed despite 128 pure-list siblings \
+             -- the boxed-head skip did not wrongly fire"
+        );
+
+        from.bulk_reclaim();
+    }
+
+    #[test]
+    #[cfg(feature = "unsafe-arena")]
+    fn boxed_skip_fires_on_a_pure_list_region() {
+        // The positive case: a region built entirely of integer-element cons
+        // cells reports saw_boxed = false, so reclaim_dead takes the skip. There
+        // is nothing boxed to free, so the skip is trivially correct; we assert
+        // the flag stays false (the skip is actually reached) and reclaim_dead is
+        // a no-op that leaves the region readable.
+        let mut from = Region::new();
+        let nil = into_word(Term::nil());
+        let mut tail = nil;
+        for i in 0..100i64 {
+            tail = from.bump(into_word(Term::int(i)), tail).retag_word();
+        }
+        assert!(
+            !from.saw_boxed(),
+            "a pure integer-list region must report saw_boxed = false"
+        );
+        // Skip path: no hook can fire (nothing boxed), no panic, region intact.
+        reclaim_dead(&from, Some(&CloseOnDrop));
+        assert_eq!(
+            from.len(),
+            100,
+            "reclaim_dead skip left the region untouched"
+        );
+        from.bulk_reclaim();
     }
 
     #[test]
