@@ -62,23 +62,35 @@ ERL="$MISE_OTP/bin/erl"
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
 # Per-row sizes (env-overridable). Defaults chosen to clear the boot floor
-# where the subsystem allows it; the networking rows are capped by the
-# receive-stall (see header) and stay boot-dominated.
+# where the subsystem allows it; resized 2026-07-10 after the wave-4b/5
+# batch made most rows fast enough that the old sizes went boot-dominated
+# (the rig's own flag). Target: OTP-side net compute >= ~3x its boot
+# (share <= ~25%).
 # Networking bulk sizing: grow bytes-per-packet, keep COUNT <= 50 (the eval-path
-# pipeline-depth deadlock ceiling; see the header NETWORKING SIZING note).
-SOCK_PKTSIZE="${SOCK_PKTSIZE:-400000}"  # bytes per packet (50 x 400 KiB = 20 MiB)
+# pipeline-depth deadlock ceiling; see the header NETWORKING SIZING note --
+# NB the #48 wedge fix may have lifted this ceiling; re-probe before relying
+# on COUNT > 50).
+SOCK_PKTSIZE="${SOCK_PKTSIZE:-1200000}" # bytes per packet (50 x ~1.2 MB = 60 MiB)
 SOCK_COUNT="${SOCK_COUNT:-50}"          # frames in the single connection (<= 50)
+# TLS row held at 256 KiB: DREAM intermittently drops the connection at
+# 768 KiB records (~2/6 runs, {error,closed} mid-stream; OTP 6/6 clean) --
+# a real bulk-send/close bug, filed FIX-NOW. Raise to 786432 once fixed.
 TLS_PKTSIZE="${TLS_PKTSIZE:-262144}"    # bytes per ssl:send (40 x 256 KiB = 10 MiB)
 TLS_COUNT="${TLS_COUNT:-40}"            # records in the single connection (<= 50)
 BINPARSE_BYTES="${BINPARSE_BYTES:-1048576}"
-BINPARSE_ITERS="${BINPARSE_ITERS:-12}"
+BINPARSE_ITERS="${BINPARSE_ITERS:-200}"
 ZLIB_BYTES="${ZLIB_BYTES:-262144}"
 ZLIB_CHUNK="${ZLIB_CHUNK:-16384}"
 ZLIB_ITERS="${ZLIB_ITERS:-80}"
-ETF_ITERS="${ETF_ITERS:-250}"
-TIMER_N="${TIMER_N:-30000}"
+ETF_ITERS="${ETF_ITERS:-500}"
+# TIMER_N held at 200000: the subsys_timers fixture's DELAY_MS=300
+# determinism margin assumes starting N timers beats 300ms; DREAM's
+# per-op start_timer wall cost (~15-17us, a filed blocking-path finding)
+# breaks that at 400000 (row mismatches with Cancelled=0). Grow only
+# after the insertion fix + a DELAY_MS-scaled fixture regen.
+TIMER_N="${TIMER_N:-200000}"
 COUNTER_WORKERS="${COUNTER_WORKERS:-4}"
-COUNTER_PER="${COUNTER_PER:-300000}"
+COUNTER_PER="${COUNTER_PER:-3000000}"
 
 [[ -x "$DREAM_CLI_BIN" ]] || { echo "error: DREAM binary not found at $DREAM_CLI_BIN" >&2; exit 1; }
 [[ -x "$ERL" ]] || { echo "error: mise OTP 29.0.1 erl not found at $ERL" >&2; exit 1; }

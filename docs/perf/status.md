@@ -324,11 +324,16 @@ single-threaded). Read ins WITH cyc, never alone:
 
 | Workload | ins ratio | cyc ratio | note |
 | --- | ---: | ---: | --- |
-| fib(37) | 1.21 | 1.20 | boot-clean (3%/21% boot shares); stable |
-| mutual mf(40) | 1.26 | 1.20 | stable |
-| tailchain(100M) | 0.61 | 0.75 | DREAM faster; wall row resized to 100M for the next run |
-| ring | 3.64 | 2.72 | was 3.70/2.81 -- the wake-hint/borrow work is visible; OTP side 83% boot share at counter sizes |
-| gen_server | 9.12 | 7.96 | flat as predicted (hop is machinery-bound; wave-3 lanes target it) |
+| fib(37) | **0.99** | 0.79 | AT PARITY with BeamAsm (was 1.21 pre-wave-4b; fair native-resume) |
+| mutual mf(40) | **1.03** | 1.04 | at parity (was 1.26) |
+| tailchain(100M) | **0.61** | 0.74 | DREAM faster; stable |
+| ring | **3.40** | 2.90 | first CLEAN row (RING_K resized 50000->750000; the old 3.64 rode an 83% OTP boot share) |
+| gen_server | **8.89** | 7.53 | clean row (GENSERVER_N 100000->300000); machinery-bound, unchanged diagnosis |
+
+(Table re-baselined 2026-07-10 post-wave-5 on `761ff12d` --
+`runs/rebaseline-2026-07-10-post-wave5.md`. Busy box: ins is the
+determination. Daemon front door, same run: fib 1.06 (was 1.40),
+pingpong 9.5 (was 9.8), mixed 7.4 (was 7.6), all S-invariant.)
 
 CAVEAT on earlier same-day claims: the 2026-07-09 morning cross-VM
 counter comparison (fib "0.86x, faster than OTP") was BOOT-CONTAMINATED
@@ -449,6 +454,33 @@ at the next session start):
   re-baselined 2x2 (flat ~3% ins for +5-14% RSS + a C dep) --
   recommendation NO-FLIP, flags stay opt-in; RECURSION_SCC_MAX
   unlocks nothing (corpus-proven).
+
+RE-BASELINE 2026-07-10 POST-WAVE-5 (`761ff12d`,
+`runs/rebaseline-2026-07-10-post-wave5.md` -- the full-rig counters
+run the wave-4b/5 close-out owed; busy box, ins = determination):
+
+- CONFIRMED on real rows: fib **0.99** ins / mutual **1.03** /
+  tailchain **0.61** (compute at-or-better than BeamAsm parity);
+  daemon front door fib 1.06 / pingpong 9.5 / mixed 7.4,
+  S-invariant; etf 3.71; socket binary 0.57 / TLS 0.49 / zlib 0.92.
+- ROW-SIZE CORRECTION: several rows had gone boot-dominated and
+  UNDER-measured the true ratios. Clean-row truths: **binary_parse
+  ~35.6x** (not 22.3x), **counters ~15.2x** (not 11.8x), ring
+  **3.40x**, gen_server **8.89x**. The lane DELTAS were real
+  (interleaved same-binary A/Bs); the absolute ratios were
+  size-sensitive. perf-counters.sh + perf-subsystems.sh defaults
+  resized; the resized rows are the rows of record.
+- socket list-mode is QUADRATIC in packet size (1210/1980/3535
+  ins/byte at 200K/400K/800K packets; 40.7x at 1.2MB) -- charlist
+  segment-append during frame reassembly suspected; #37 updated
+  (fix = assemble-binary + single in-region build).
+- TWO new findings filed: TLS bulk 768KB-record intermittent
+  connection drop (~2/6 runs, OTP clean -- FIX-NOW #56; rig TLS row
+  held at 256KB) and start_timer's ~15-17us/op BLOCKING insertion
+  wall cost (ins-cheap/wall-expensive, ~20-35x wall vs OTP; #57;
+  cancel_timer semantics verified correct).
+- Wall rigs (throughput/macro) still owed on a quiet box; the
+  allocator #42 mix-compile re-check rides that window.
 
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before

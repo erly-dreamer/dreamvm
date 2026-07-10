@@ -61,9 +61,13 @@ ERL="$MISE_OTP/bin/erl"
 FIB_N="${FIB_N:-37}"
 MUTUAL_N="${MUTUAL_N:-40}"
 TAILCHAIN_N="${TAILCHAIN_N:-100000000}"
+# ring/gen_server resized 2026-07-10: at the old sizes (RING_K=50000,
+# GENSERVER_N=100000) the OTP side was boot-dominated (83% / 40% boot
+# share -- the rig's own flag), so the subtracted ratio rode on a small
+# net. Sized so OTP net compute clears a ~25% boot share.
 RING_N="${RING_N:-1000}"
-RING_K="${RING_K:-50000}"
-GENSERVER_N="${GENSERVER_N:-100000}"
+RING_K="${RING_K:-750000}"
+GENSERVER_N="${GENSERVER_N:-300000}"
 
 EVENTS="task-clock:u,cycles:u,instructions:u"
 
