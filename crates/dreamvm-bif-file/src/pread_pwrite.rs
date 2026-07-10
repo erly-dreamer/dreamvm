@@ -127,7 +127,21 @@ pub(crate) fn pread2(fd_term: &Term, loc_nums_term: &Term) -> Result<NativeOutco
         return Ok(NativeOutcome::Return(closed_einval_term()));
     };
 
-    crate::trap::trap_io_cancellable(move |_token| blocking_pread_list(&file, &pairs))
+    // Split the I/O from the BUILD (#53): the blocking op yields RAW read data
+    // (`Vec<PreadItem>`), and the `{ok, [eof | Bin]}` list spine is consed at
+    // resume via `build_pread_list_term` -- in-slot, on the resuming process's
+    // young `Region`, so the cons spine is GC-reclaimable instead of the
+    // off-slot immortal `Box`-RAII form a worker-thread build would strand.
+    crate::trap::trap_io_cancellable_build(
+        move |_token| blocking_pread_list_data(&file, &pairs),
+        build_pread_list_term,
+    )
+}
+
+/// One positioned-read result for `pread/2`: `eof` or the bytes read.
+enum PreadItem {
+    Eof,
+    Bin(Vec<u8>),
 }
 
 /// Parse `[{Offset :: non_neg_integer(), Size :: non_neg_integer()}]`.
@@ -161,19 +175,22 @@ fn parse_loc_nums(term: &Term) -> Option<Vec<(u64, usize)>> {
     Some(pairs)
 }
 
-/// Execute the pread list: each pair independently; first error aborts.
+/// Execute the pread list on the blocking pool, returning RAW read data.
 ///
-/// OTP `pread_list/3` (`prim_file.erl:358`): individual eof becomes the atom
-/// `eof` in the accumulator; `{error, Reason}` from any call returns immediately.
-fn blocking_pread_list(file: &File, pairs: &[(u64, usize)]) -> Term {
+/// Each pair is read independently; individual eof becomes [`PreadItem::Eof`];
+/// the first I/O error aborts with the posix reason `Atom`. NO `Term` is built
+/// here -- the `{ok, [eof | Bin]}` term (whose list spine would leak off-slot
+/// under the moving collector) is consed in-slot at resume by
+/// [`build_pread_list_term`]. OTP `pread_list/3` (`prim_file.erl:358`).
+fn blocking_pread_list_data(file: &File, pairs: &[(u64, usize)]) -> Result<Vec<PreadItem>, Atom> {
     use rustix::io::{Errno, pread};
     use std::os::unix::io::AsFd;
 
-    let mut results: Vec<Term> = Vec::with_capacity(pairs.len());
+    let mut results: Vec<PreadItem> = Vec::with_capacity(pairs.len());
 
     for &(offset, size) in pairs {
         if size == 0 {
-            results.push(ok_binary(vec![]));
+            results.push(PreadItem::Bin(vec![]));
             continue;
         }
         let mut buf = vec![0u8; size];
@@ -189,18 +206,35 @@ fn blocking_pread_list(file: &File, pairs: &[(u64, usize)]) -> Term {
             }
         };
         match read_result {
-            Ok(None) => results.push(atom_eof()),
-            Ok(Some(data)) => results.push(Term::binary(data)),
-            Err(e) => return error_term(errno_to_atom(e)),
+            Ok(None) => results.push(PreadItem::Eof),
+            Ok(Some(data)) => results.push(PreadItem::Bin(data)),
+            Err(e) => return Err(errno_to_atom(e)),
         }
     }
 
-    // Build `{ok, [Result, ...]}`.
-    let list = proper_list(results);
-    Term::tuple(vec![
-        Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
-        list,
-    ])
+    Ok(results)
+}
+
+/// Build `{ok, [eof | Binary]}` / `{error, Reason}` from the raw `pread/2`
+/// data. Runs at resume (in-slot), so the list spine conses on the resuming
+/// process's `Region`.
+fn build_pread_list_term(data: Result<Vec<PreadItem>, Atom>) -> Term {
+    match data {
+        Ok(items) => {
+            let results: Vec<Term> = items
+                .into_iter()
+                .map(|item| match item {
+                    PreadItem::Eof => atom_eof(),
+                    PreadItem::Bin(bytes) => Term::binary(bytes),
+                })
+                .collect();
+            Term::tuple(vec![
+                Term::atom(Atom::from_utf8(b"ok").expect("static atom")),
+                proper_list(results),
+            ])
+        }
+        Err(reason) => error_term(reason),
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -40,7 +40,6 @@
 use std::fs::File;
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::async_bif;
 use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
 use erly_symbols::Atom;
@@ -117,33 +116,12 @@ pub(crate) fn copy(
 
 /// Spawn the copy I/O work as a tokio task and return `NativeOutcome::Trap`.
 ///
-/// Off-slot path (unit tests): drives synchronously via `block_on`.
-/// Mirrors `trap_io_sendfile` in `sendfile.rs`.
+/// Routes through the shared [`dreamvm_bif_inet::trap_io`] seam (see
+/// `sendfile.rs`): `do_copy` resolves to the `{ok, BytesCopied}` / `{error,
+/// Reason}` term; the helper owns the slot, the completion wake, the off-slot
+/// `block_on` fallback, and the `{error, closed}` dead arm.
 fn trap_io_copy(src: File, dst: File, limit: u64) -> Result<NativeOutcome, Exception> {
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => return Err(Exception::badarg_no_interner()),
-    };
-
-    let fut = async move { do_copy(src, dst, limit).await };
-
-    if async_bif::owning_pid_attribution().is_some() {
-        // In-scheduler slot: spawn + wrap JoinHandle.
-        let join_handle = handle.spawn(fut);
-        let trap: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            match join_handle.await {
-                Ok(result) => Ok(result),
-                Err(_) => Ok(error_term(atom_closed())),
-            }
-        });
-        tracing::trace!(target: "dreamvm_bif_file::copy", "copy_trap_armed");
-        Ok(NativeOutcome::Trap(trap))
-    } else {
-        // Off-slot (unit tests): drive synchronously.
-        Ok(NativeOutcome::Return(handle.block_on(fut)))
-    }
+    dreamvm_bif_inet::trap_io(async move { do_copy(src, dst, limit).await })
 }
 
 // ---------------------------------------------------------------------------

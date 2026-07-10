@@ -40,7 +40,6 @@ use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
 use dreamvm_resources::cancel::{CancelOnDrop, CancelToken};
 use dreamvm_term::Term;
-use erly_symbols::Atom;
 
 /// Offload a blocking prim_file op to the tokio blocking pool behind a
 /// cancellable trap.
@@ -62,6 +61,30 @@ pub(crate) fn trap_io_cancellable<F>(op: F) -> Result<NativeOutcome, Exception>
 where
     F: FnOnce(CancelToken) -> Term + Send + 'static,
 {
+    // Identity build: the blocking closure already yields the final term.
+    trap_io_cancellable_build(op, |term| term)
+}
+
+/// A cancellable dirty-I/O trap that SPLITS the blocking op from the result-term
+/// BUILD (task #47 / #53).
+///
+/// `op` runs the blocking I/O on the pool and yields plain data `T`; `build`
+/// maps it into the `{ok, _}` / `{error, _}` term at resume, in-slot (via
+/// [`dreamvm_bif_inet::trap_blocking_slot`] -> `finish_slot_trap`, which polls
+/// with the resuming process's young `Region` installed). So a list spine --
+/// `prim_file:pread/2`'s `{ok, [Bin]}` -- conses on the resuming process's
+/// GC-reclaimable heap instead of the off-slot immortal `Box`-RAII form a
+/// worker-thread build strands. Single-result ops ([`trap_io_cancellable`])
+/// pass the identity build; only their term-build site moves.
+pub(crate) fn trap_io_cancellable_build<F, T, B>(
+    op: F,
+    build: B,
+) -> Result<NativeOutcome, Exception>
+where
+    T: Send + 'static,
+    F: FnOnce(CancelToken) -> T + Send + 'static,
+    B: FnOnce(T) -> Term + Send + 'static,
+{
     // Offload to the blocking pool ONLY under the multi-thread daemon runtime
     // AND a scheduler slot. The interp runs in three drive modes:
     //   - no runtime (escript / dream_erl / epp): sync -- there's no reactor.
@@ -71,41 +94,32 @@ where
     //     there, and with only one thread there is nothing to free anyway.
     //   - multi-thread daemon runtime: OFFLOAD -- free the scheduler thread so
     //     other BEAM processes run concurrently while the op blocks.
-    // `should_offload()` collapses the first two into "run inline" and only the
-    // third into "trap"; the attribution check keeps an off-slot caller (a unit
-    // test with a multi-thread runtime but no scheduler to resume the trap)
-    // synchronous. See `docs/crates/dreamvm-bif-zstd.md` for the rule.
+    // The gate collapses the first two into "run inline" and only the third into
+    // "trap"; the attribution check keeps an off-slot caller (a unit test with a
+    // multi-thread runtime but no scheduler to resume the trap) synchronous. See
+    // `docs/crates/dreamvm-bif-zstd.md` for the rule.
     if on_multi_thread_runtime() && async_bif::owning_pid_attribution().is_some() {
         let handle = tokio::runtime::Handle::current();
+        // Construct the `CancelOnDrop` guard OUTSIDE any async block so it is
+        // captured into the trap future's state at creation, not on first poll.
+        // The scheduler can drop `pending_trap` before it ever polls the future
+        // (a kill that races ahead of the first resume poll); the guard must
+        // already exist in that window so cancellation still fires (a
+        // checkpointing closure bails instead of squatting a pool thread -- the
+        // NIF-4 lifecycle). The shared `trap_blocking_slot` holds the guard in
+        // the `poll_fn` and threads the store-before-wake + slot-resolve.
         let token = CancelToken::new();
         let closure_token = token.clone();
-        let join_handle = handle.spawn_blocking(move || op(closure_token));
-
-        // Construct the guard OUTSIDE the async block so it is captured into
-        // the future's state at creation, not on first poll. This matters:
-        // the scheduler can drop `pending_trap` before it ever polls the
-        // trap future (a kill that races ahead of the first resume poll). A
-        // guard built inside the block would not exist yet in that window,
-        // so cancellation would never fire and the closure would squat its
-        // pool thread -- the exact bug NIF-4 fixes. Captured-by-move, the
-        // guard drops (cancelling `token`) whenever the future drops,
-        // including in its never-polled initial state.
         let guard = CancelOnDrop::new(token);
-        let trap: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            // Hold the guard for the future's whole life. On normal
-            // resolution it drops here, flipping a flag nothing reads
-            // anymore -- inert.
-            let _guard = guard;
-            match join_handle.await {
-                Ok(result) => Ok(result),
-                Err(_join_err) => Ok(closed_error_term()),
-            }
-        });
-        Ok(NativeOutcome::Trap(trap))
+        Ok(dreamvm_bif_inet::trap_blocking_slot(
+            &handle,
+            move || op(closure_token),
+            guard,
+            build,
+        ))
     } else {
-        Ok(NativeOutcome::Return(op(CancelToken::never())))
+        // No offload: run inline with a never-cancelled token, build inline.
+        Ok(NativeOutcome::Return(build(op(CancelToken::never()))))
     }
 }
 
@@ -152,18 +166,10 @@ where
     Ok(NativeOutcome::Return(result))
 }
 
-/// The `{error, closed}` term -- the shape a closed fd / abandoned op yields.
-///
-/// Built from content-addressed atoms (no interner), so it is a
-/// heap-independent `Box`-RAII term safe to hand to the resuming process.
-fn closed_error_term() -> Term {
-    let atom = |s: &[u8]| Term::atom(Atom::from_utf8(s).expect("static atom fits"));
-    Term::tuple(vec![atom(b"error"), atom(b"closed")])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use erly_symbols::Atom;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
@@ -300,6 +306,58 @@ mod tests {
             NativeOutcome::Return(t) => assert_eq!(t, ok_term()),
             other => panic!("no-runtime mode must run synchronously, got {other:?}"),
         }
+
+        async_bif::clear_current_pid();
+    }
+
+    /// #52 prompt-resume seam: a completing cancellable file trap must poke the
+    /// socket-delivery waker so an idle-parked scheduler resumes it within one
+    /// loop trip instead of waiting out the `park_for_io(10)` backstop.
+    ///
+    /// The socket trap path fires `socket_delivery::waker()` on completion; the
+    /// pre-#52 file/pg producers fired nothing, so a file trap that completed
+    /// while the scheduler was idle-parked waited up to the full 10 ms park
+    /// interval before `resume_completed_traps` re-polled it (a latency gap, NOT
+    /// the "wedges forever" the eval-path doc posited -- a tokio `JoinHandle`
+    /// does NOT latch on re-poll in the pinned tokio, and every park path is
+    /// bounded; see the run doc). Routing file traps through the shared
+    /// slot+wake helper closes the gap. RED before the fix (no wake ever fires),
+    /// GREEN after.
+    ///
+    /// The trap arms on this test thread, so `socket_delivery::waker()` shares
+    /// this thread's fallback registry's callback list -- registering the
+    /// observer on `current_or_fallback()` here sees the completion poke.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancellable_trap_completion_pokes_delivery_waker() {
+        use std::sync::atomic::AtomicBool;
+
+        let fired = Arc::new(AtomicBool::new(false));
+        let observer = Arc::clone(&fired);
+        dreamvm_resources::socket_delivery::current_or_fallback()
+            .register_waker(Arc::new(move || observer.store(true, Ordering::SeqCst)));
+
+        async_bif::set_current_pid(test_pid());
+        let outcome = trap_io_cancellable(move |_token| {
+            std::thread::sleep(Duration::from_millis(50));
+            ok_term()
+        })
+        .expect("under a multi-thread runtime + slot the op traps");
+        let _fut = match outcome {
+            NativeOutcome::Trap(f) => f,
+            other => panic!("expected Trap under attribution, got {other:?}"),
+        };
+
+        // The blocking op completes on the pool thread and must poke the waker
+        // there (independent of anyone polling the trap future). Bounded wait.
+        let start = Instant::now();
+        while !fired.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            fired.load(Ordering::SeqCst),
+            "a completing file trap must poke the socket-delivery waker so a \
+             parked scheduler resumes it promptly (pre-#52 no wake fired)"
+        );
 
         async_bif::clear_current_pid();
     }

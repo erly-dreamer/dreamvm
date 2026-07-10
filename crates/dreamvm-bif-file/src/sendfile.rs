@@ -55,7 +55,6 @@ use std::os::unix::io::OwnedFd;
 use std::sync::Arc;
 
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::async_bif;
 use dreamvm_term::{ReprView, Term};
 use erly_file::PosixError;
 use erly_symbols::Atom;
@@ -142,38 +141,18 @@ pub(crate) fn sendfile(
 
 /// Spawn the sendfile I/O work as a tokio task and return `NativeOutcome::Trap`.
 ///
-/// Off-slot path (unit tests): drives synchronously via `block_on` and
-/// returns `NativeOutcome::Return`. Mirrors `dreamvm_bif_inet::trap::trap_io`.
+/// Routes through the shared [`dreamvm_bif_inet::trap_io`] seam: `do_sendfile`
+/// resolves to the `{ok, BytesSent}` / `{error, Reason}` term, and the helper
+/// owns the store-before-wake slot, the completion wake (so an idle scheduler
+/// resumes it promptly), the off-slot `block_on` fallback, and the `{error,
+/// closed}` dead arm. Off-slot (unit tests) drives synchronously.
 fn trap_io_sendfile(
     file: std::fs::File,
     socket_fd: Arc<OwnedFd>,
     offset: u64,
     byte_count: u64,
 ) -> Result<NativeOutcome, Exception> {
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => return Err(Exception::badarg_no_interner()),
-    };
-
-    let fut = async move { do_sendfile(file, socket_fd, offset, byte_count).await };
-
-    if async_bif::owning_pid_attribution().is_some() {
-        // In-scheduler slot: spawn + wrap JoinHandle.
-        let join_handle = handle.spawn(fut);
-        let trap: std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<Term, Exception>> + Send + 'static>,
-        > = Box::pin(async move {
-            match join_handle.await {
-                Ok(result) => Ok(result),
-                Err(_) => Ok(error_term(atom_closed())),
-            }
-        });
-        tracing::trace!(target: "dreamvm_bif_file::sendfile", "sendfile_trap_armed");
-        Ok(NativeOutcome::Trap(trap))
-    } else {
-        // Off-slot (unit tests): drive synchronously.
-        Ok(NativeOutcome::Return(handle.block_on(fut)))
-    }
+    dreamvm_bif_inet::trap_io(async move { do_sendfile(file, socket_fd, offset, byte_count).await })
 }
 
 // ---------------------------------------------------------------------------
