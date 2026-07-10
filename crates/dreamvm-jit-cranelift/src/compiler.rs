@@ -5249,7 +5249,15 @@ fn emit_instrs(
                 // raw across the op boundary instead of being re-boxed.
                 if let Register::X(dst_x) = dst
                     && let Some(op) = bif_table.int_fast_op(*bif)
-                    && matches!(op, IntFastOp::Add | IntFastOp::Sub | IntFastOp::Mul)
+                    && matches!(
+                        op,
+                        IntFastOp::Add
+                            | IntFastOp::Sub
+                            | IntFastOp::Mul
+                            | IntFastOp::Band
+                            | IntFastOp::Bor
+                            | IntFastOp::Bxor
+                    )
                     && let (Some(fa), Some(fb)) =
                         (classify_fixnum_operand(a), classify_fixnum_operand(b))
                 {
@@ -10479,8 +10487,22 @@ fn emit_fixnum_arith(
             builder.switch_to_block(no_overflow);
             lo
         }
-        // The caller gates on Add/Sub/Mul; no other op reaches here.
-        _ => unreachable!("emit_fixnum_arith: op must be Add, Sub, or Mul"),
+        // Bitwise band/bor/bxor: NO overflow check. A bitwise op on two i64
+        // values never grows beyond i64 (the result's magnitude is bounded by the
+        // operands'), and for two sign-extended i61 operands the result is itself
+        // i61 (bits 60..63 stay uniform), so it is a valid fixnum. When the
+        // lattice is active an operand may sit in (i61, i64] (a prior op that did
+        // not overflow i64); `va op vb` on i64 is still the exact two's-complement
+        // result and `emit_store_int`/the flush promotes it to a bignum if it
+        // exceeds fixnum range -- byte-identical to `IntFastOp::eval`'s
+        // `Term::from(a & b)` (which likewise never overflows i64). This is why
+        // the interpreter's IntFastOp added band/bor/bxor but deliberately left
+        // bsl/bsr out (a shift CAN grow without bound).
+        IntFastOp::Band => builder.ins().band(va, vb),
+        IntFastOp::Bor => builder.ins().bor(va, vb),
+        IntFastOp::Bxor => builder.ins().bxor(va, vb),
+        // The caller gates on Add/Sub/Mul/Band/Bor/Bxor; no other op reaches here.
+        _ => unreachable!("emit_fixnum_arith: op must be Add/Sub/Mul/Band/Bor/Bxor"),
     };
     if lattice.active {
         // Record the raw result in the lattice; the slab write is deferred to

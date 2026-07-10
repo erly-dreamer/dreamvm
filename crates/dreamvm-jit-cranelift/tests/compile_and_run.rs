@@ -2950,3 +2950,102 @@ fn unboxed_lattice_yields_then_deopts_on_resume_with_bignum_acc() {
         "the yield/deopt/resume path must produce the interpreter's result"
     );
 }
+
+/// Native `band`/`bor`/`bxor` (the Tier-2 fixnum bitwise fast path) must match
+/// the interpreter across sign/width edge vectors.
+///
+/// The JIT lowers a fixnum-operand `band`/`bor`/`bxor` to a native
+/// `band`/`bor`/`bxor` with NO overflow check (a bitwise op never grows beyond
+/// i64, and two sign-extended i61 operands yield an i61 result). Negatives are
+/// the load-bearing case: two's-complement bitwise ops on the sign-extended i64
+/// values must equal `IntFastOp::eval`'s `Term::from(a op b)`. Before the JIT
+/// fast path, these routed through the generic `shim_bif2` dispatch; this pins
+/// that the native lowering is byte-identical.
+#[test]
+fn native_bitwise_ops_match_interpreter_edge_vectors() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let module_atom = atom_table.intern("bitwise_leaf").expect("intern module");
+
+    // One leaf per op: f(X0, X1) = X0 <op> X1.
+    let mut funcs = Vec::new();
+    let mut instrs = Vec::new();
+    let mut label_offsets = dreamvm_ir::LabelOffsets::new();
+    let mut label_n = 1u32;
+    let mut off = 0usize;
+    for (name, bif_name) in [("b_and", "band"), ("b_or", "bor"), ("b_xor", "bxor")] {
+        let f = atom_table.intern(name).expect("intern fn");
+        let bif = bif_table
+            .lookup("erlang", bif_name, 2)
+            .unwrap_or_else(|| panic!("erlang:{bif_name}/2 must exist"));
+        label_offsets.insert(Label(label_n), off);
+        instrs.push(Instruction::Label { n: label_n });
+        instrs.push(Instruction::FuncInfo {
+            module: module_atom.clone(),
+            function: f.clone(),
+            arity: 2,
+        });
+        let body_label = label_n + 1;
+        label_offsets.insert(Label(body_label), off + 2);
+        instrs.push(Instruction::Label { n: body_label });
+        instrs.push(Instruction::GcBif2 {
+            fail: Label(0),
+            live: 2,
+            bif,
+            a: Operand::Register(Register::X(0)),
+            b: Operand::Register(Register::X(1)),
+            dst: Register::X(0),
+        });
+        instrs.push(Instruction::Return);
+        funcs.push(FunctionIr {
+            name: f,
+            arity: 2,
+            entry: Label(body_label),
+        });
+        off += 5;
+        label_n += 2;
+    }
+    let module = DreamModule::with_defaults(module_atom, funcs, instrs, label_offsets);
+
+    // Sign/width edge vectors: small positives, negatives (sign extension),
+    // masks, and large near-fixnum-boundary magnitudes.
+    let vectors: [(i64, i64); 8] = [
+        (5, 3),
+        (-1, 255),
+        (-8, -1),
+        (0xFFFF_FFFF, 0x00FF_00FF),
+        (-256, 15),
+        (1 << 50, (1 << 50) - 1),
+        (-(1 << 50), 1 << 49),
+        (0, -1),
+    ];
+    for name in ["b_and", "b_or", "b_xor"] {
+        let f = atom_table.intern(name).expect("intern fn");
+        for (x, y) in vectors {
+            let args = [Term::int(x), Term::int(y)];
+            let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
+                .expect("interp bitwise");
+            let mut cache = JitCache::new();
+            let mut compiler =
+                JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+            let jit = run_or_interpret(
+                &mut cache,
+                &mut compiler,
+                &module,
+                f.clone(),
+                2,
+                &args,
+                bif_table.as_ref(),
+            )
+            .expect("run_or_interpret bitwise");
+            assert_eq!(
+                jit, interp,
+                "{name}({x}, {y}): JIT native bitwise must equal interpreter"
+            );
+            assert!(
+                cache.get_compiled(&module.name, &f, 2).is_some(),
+                "{name}/2 must be JIT-compiled so the native bitwise path is exercised"
+            );
+        }
+    }
+}
