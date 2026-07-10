@@ -26,12 +26,16 @@
 #     subtraction noise dominates; the rig prints the boot share and flags a
 #     boot-dominated row instead of silently reporting a bad ratio.
 #
-#   NETWORKING CAP: the socket + TLS rows are ONE short connection each. DREAM
-#   currently stalls a gen_tcp receiver once a fast sender pipelines a few
-#   dozen frames ahead of the drain (and stalls again across repeated
-#   sequential connections) -- see docs/perf/runs/subsystem-baselines-*.md.
-#   That caps how far these rows can be sized above the boot floor; they are
-#   reported WITH the boot-dominated flag rather than dropped.
+#   NETWORKING SIZING: the socket + TLS rows stream a bulk one-directional flow
+#   over ONE connection, sized by BYTES-PER-PACKET, not packet COUNT. The
+#   boot-eval driver (`dream erl -eval`, this rig's front door) still pipeline-
+#   depth-deadlocks a sustained stream past ~60-70 frames (task #32's residual on
+#   the eval path -- escript/daemon are unaffected; see
+#   docs/perf/runs/socket-bulk-levers-2026-07-10.md). So COUNT stays <= 50 and
+#   the per-packet size is grown to clear the boot floor: 50 x 400 KiB (20 MiB)
+#   on the socket rows, 40 x 256 KiB (10 MiB) on TLS -- same pipeline depth as
+#   the old 40-frame cap, 5-10x the consing/record work, enough for the list-mode
+#   row to clear the boot-share flag.
 #
 # USAGE
 #   scripts/perf-subsystems.sh                      # default row set
@@ -60,10 +64,12 @@ EVENTS="task-clock:u,cycles:u,instructions:u"
 # Per-row sizes (env-overridable). Defaults chosen to clear the boot floor
 # where the subsystem allows it; the networking rows are capped by the
 # receive-stall (see header) and stay boot-dominated.
-SOCK_PKTSIZE="${SOCK_PKTSIZE:-50000}"   # bytes per packet
-SOCK_COUNT="${SOCK_COUNT:-40}"          # packets in the single connection
-TLS_PKTSIZE="${TLS_PKTSIZE:-16384}"
-TLS_COUNT="${TLS_COUNT:-40}"
+# Networking bulk sizing: grow bytes-per-packet, keep COUNT <= 50 (the eval-path
+# pipeline-depth deadlock ceiling; see the header NETWORKING SIZING note).
+SOCK_PKTSIZE="${SOCK_PKTSIZE:-400000}"  # bytes per packet (50 x 400 KiB = 20 MiB)
+SOCK_COUNT="${SOCK_COUNT:-50}"          # frames in the single connection (<= 50)
+TLS_PKTSIZE="${TLS_PKTSIZE:-262144}"    # bytes per ssl:send (40 x 256 KiB = 10 MiB)
+TLS_COUNT="${TLS_COUNT:-40}"            # records in the single connection (<= 50)
 BINPARSE_BYTES="${BINPARSE_BYTES:-1048576}"
 BINPARSE_ITERS="${BINPARSE_ITERS:-12}"
 ZLIB_BYTES="${ZLIB_BYTES:-262144}"
@@ -185,7 +191,8 @@ ETF_EXPR="io:format(\"~p~n\", [subsys_etf:run($ETF_ITERS)]), halt(0)."
 TIMER_EXPR="io:format(\"~p~n\", [subsys_timers:run($TIMER_N)]), halt(0)."
 COUNTER_EXPR="io:format(\"~p~n\", [subsys_counters:run($COUNTER_WORKERS, $COUNTER_PER)]), halt(0)."
 
-# P1: networking (one short connection each; boot-dominated by the stall cap).
+# P1: networking -- bulk stream over one connection (COUNT <= 50, large packets;
+# see the header NETWORKING SIZING note re the eval-path pipeline-depth ceiling).
 row socket_recv_binary 1 "$SOCK_BIN_EXPR"
 row socket_recv_list   1 "$SOCK_LIST_EXPR"
 row tls_record         1 "$TLS_EXPR"
@@ -201,6 +208,7 @@ row counters_add       4 "$COUNTER_EXPR"
 echo
 echo "ratio = (DREAM - DREAM_boot@S) / (CBEAM - CBEAM_boot@S), lower is better."
 echo "Read ins WITH cyc. OTP +sbwt none at every S; DREAM default parking. REPEAT=$REPEAT."
-echo "Networking rows are one short connection (DREAM receive-stall cap); see the run doc."
+echo "Networking rows are a bulk stream over one connection (COUNT <= 50, large packets);"
+echo "the eval-path pipeline-depth deadlock caps COUNT -- see the socket-bulk-levers run doc."
 
 exit "$fail"
