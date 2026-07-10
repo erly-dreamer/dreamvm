@@ -32,6 +32,7 @@
 
 mod codec;
 mod conv;
+mod decode;
 mod encode;
 mod error;
 

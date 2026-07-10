@@ -21,9 +21,8 @@ use std::io::Read as _;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_term::Term;
-use erly_etf::{MinorVersion, decode_term};
+use erly_etf::MinorVersion;
 
-use crate::conv::etf_to_dream_unindexed;
 use crate::error::EtfError;
 
 // ---------------------------------------------------------------------------
@@ -706,17 +705,7 @@ pub fn term_to_binary_opts(term: &Term, minor_version: MinorVersion) -> Result<V
 /// `dec_term`; `dec_term` stops at the end of one term and returns the rest
 /// to the caller, which simply ignores it.
 fn decode_one_term_from_prefix(bytes: &[u8]) -> Result<Term, EtfError> {
-    const VERSION_BYTE: u8 = 131;
-    if bytes.is_empty() {
-        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
-    }
-    if bytes[0] != VERSION_BYTE {
-        return Err(EtfError::Decode(erly_etf::DecodeError::BadVersionByte(
-            bytes[0],
-        )));
-    }
-    let (etf, _trailing) = decode_term(&bytes[1..]).map_err(EtfError::Decode)?;
-    etf_to_dream_unindexed(&etf)
+    crate::decode::binary_to_term(bytes)
 }
 
 /// Decode one 131-prefixed ETF term and report how many input bytes it
@@ -735,20 +724,7 @@ fn decode_one_term_from_prefix(bytes: &[u8]) -> Result<Term, EtfError> {
 /// `ERTS_DIST_EXT_BTT_USED`, returns `{Term, size}` where `size` is the byte
 /// offset of the decode cursor relative to the start of the input binary.
 fn decode_one_term_used_from_prefix(bytes: &[u8]) -> Result<(Term, usize), EtfError> {
-    const VERSION_BYTE: u8 = 131;
-    if bytes.is_empty() {
-        return Err(EtfError::Decode(erly_etf::DecodeError::Truncated));
-    }
-    if bytes[0] != VERSION_BYTE {
-        return Err(EtfError::Decode(erly_etf::DecodeError::BadVersionByte(
-            bytes[0],
-        )));
-    }
-    let body = &bytes[1..];
-    let (etf, trailing) = decode_term(body).map_err(EtfError::Decode)?;
-    // Bytes consumed from the body, plus the 1-byte version prefix.
-    let used = 1 + (body.len() - trailing.len());
-    Ok((etf_to_dream_unindexed(&etf)?, used))
+    crate::decode::binary_to_term_used(bytes)
 }
 
 /// Decode 131-prefixed external-format bytes into a DREAM term.
