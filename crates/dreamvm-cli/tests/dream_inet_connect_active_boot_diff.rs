@@ -85,6 +85,42 @@ main(_) ->
     halt(0).
 "#;
 
+/// Probe for the accepted-socket default `{active, true}` (task #43).
+///
+/// OTP's `inet:listen_options/2` (`inet.erl:3187`) seeds a listen socket with
+/// `[{active, true}]` when the caller passes no explicit `{active, _}` -- and
+/// the default `{active, true}` "cannot be changed" (`inet.erl:65`). An accepted
+/// socket inherits the listen descriptor's options (the driver copies them at
+/// accept), so a socket `gen_tcp:accept`ed from a listener opened with NO
+/// `{active, _}` is `{active, true}` and delivers `{tcp, S, Data}` to the
+/// accepting process WITHOUT any `setopts`. DREAM defaulted accepted sockets to
+/// `{active, false}` (passive), so the `receive {tcp, S, _}` hung.
+///
+/// The main process listens `[binary]` (no active), a spawned client connects
+/// `{active, false}` and sends 4 bytes, and the main process accepts and must
+/// receive them via the default active mode. A 4 s `after` turns a regression's
+/// hang into a deterministic `no_active_data` line.
+const PROBE_ACCEPT_ACTIVE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, L} = gen_tcp:listen(0, [binary]),
+    {ok, Port} = inet:port(L),
+    spawn(fun() ->
+        {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}]),
+        ok = gen_tcp:send(C, <<1,2,3,4>>),
+        timer:sleep(200),
+        gen_tcp:close(C)
+    end),
+    {ok, S} = gen_tcp:accept(L),
+    R = receive
+            {tcp, S, Data} -> {got, Data}
+        after 4000 -> no_active_data
+        end,
+    io:format("accept_active=~p~n", [R]),
+    gen_tcp:close(L),
+    halt(0).
+"#;
+
 /// Probe for residual 2: the resolver domain default + localhost suffix the boot
 /// UDP probe controls. `inet_udp:open(0, [])` must succeed (returning `{ok, _}`)
 /// so the boot takes the OTP-correct hostname clause.
@@ -180,6 +216,42 @@ fn connect_default_active_delivers_like_otp() {
          (a connected socket with no explicit {{active,_}} must deliver \
           {{tcp,S,Data}} to the connecting process; a regression hangs the \
           receive -> connect_active=no_active_data)"
+    );
+}
+
+/// Task #43: a socket `gen_tcp:accept`ed from a listener opened with no explicit
+/// `{active, _}` defaults to `{active, true}` and delivers `{tcp, S, Data}` to
+/// the accepting process. DREAM must match OTP byte-for-byte
+/// (`accept_active={got,<<1,2,3,4>>}`) -- before the fix DREAM printed
+/// `accept_active=no_active_data` (the accepted socket defaulted passive, so the
+/// receive hung) where OTP delivered the bytes.
+#[test]
+fn accept_default_active_delivers_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: accept_default_active_* requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("inet-accept-active", PROBE_ACCEPT_ACTIVE);
+    let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
+    let _ = std::fs::remove_file(&script);
+
+    let otp_line = result_line(&otp_stdout, "accept_active")
+        .unwrap_or_else(|| panic!("OTP did not emit accept_active:\n{otp_stdout}"));
+    let dream_line = result_line(&dream_stdout, "accept_active")
+        .unwrap_or_else(|| panic!("DREAM did not emit accept_active:\n{dream_stdout}"));
+
+    // Sanity: OTP delivers the bytes via the accepted socket's default active mode.
+    assert_eq!(
+        otp_line, "accept_active={got,<<1,2,3,4>>}",
+        "sanity: OTP 29.0.1 accept default-active baseline changed"
+    );
+    assert_eq!(
+        dream_line, otp_line,
+        "gen_tcp:accept default {{active,true}} delivery diverged from OTP:\n  \
+         dream={dream_line}\n  otp={otp_line}\n\
+         (a socket accepted from a listener with no explicit {{active,_}} must \
+          deliver {{tcp,S,Data}} to the accepting process; a regression hangs the \
+          receive -> accept_active=no_active_data)"
     );
 }
 

@@ -604,18 +604,20 @@ fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
 }
 
 /// The `{active, _}` mode a `gen_tcp:listen` opt list records for its accepted
-/// sockets to inherit (task #32). Defaults to `Passive`: DREAM inherits only an
-/// EXPLICIT `{active, _}` from the listen socket, so an accepted socket under a
-/// `{active, true}` listener arms its reader and delivers `{tcp, S, _}` without a
-/// post-accept `setopts` (OTP accepted-descriptor option inheritance -- the
-/// subsystem-baselines active-mode stream and the perf rig set active on the
-/// listener). A listener opened without `{active, _}` keeps accepted sockets
-/// passive, DREAM's pre-existing default, so no consumer that opens `[]` and
-/// drives `recv` changes. (OTP's inet default is `{active, true}`; DREAM not
-/// inheriting the *default* is a separate residual, not this explicit-inherit
-/// fix.) Shape mirrors [`active_mode_from_connect_opts`] with a `Passive` seed.
+/// sockets to inherit (tasks #32, #43). Defaults to `True` -- OTP's
+/// `inet:listen_options/2` (`inet.erl:3187`) seeds a listen socket with
+/// `[{active, true}]` when the caller passes no explicit `{active, _}`, and that
+/// default "cannot be changed" (`inet.erl:65`). An accepted socket inherits the
+/// listen descriptor's options (the driver copies them at accept), so a socket
+/// `gen_tcp:accept`ed from a listener opened WITHOUT `{active, _}` is
+/// `{active, true}` and delivers `{tcp, S, _}` to the accepting process without a
+/// post-accept `setopts` -- matching OTP (`accept_default_active_delivers_like_otp`).
+/// An explicit `{active, _}` in the listen opts overrides the default (last one
+/// wins). This mirrors [`active_mode_from_connect_opts`], whose `True` seed is
+/// the same OTP `inet:connect_options/2` default (task #32 already fixed the
+/// connect side; #43 makes the listen/accept side symmetric).
 fn active_mode_from_listen_opts(opts: &Term) -> ActiveMode {
-    let mut mode = ActiveMode::Passive;
+    let mut mode = ActiveMode::True;
     let mut current = opts;
     while let ReprView::Cons(cell_h, cell_t) = current.view() {
         if let ReprView::Tuple(elems) = cell_h.view()
@@ -783,10 +785,11 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // listen fd if this process exits without `gen_tcp:close/1`.
             let owner = async_bif::owning_pid_attribution();
             let ls = ListenerState::new(listener, owner, listen_soft_opts);
-            // Record an EXPLICIT open-time `{active, _}` so each accepted socket
-            // inherits it and `gen_tcp:accept` arms its active-mode reader (task
-            // #32). Default `Passive` when no `{active, _}` is given -- accepted
-            // sockets stay passive, DREAM's pre-existing behaviour.
+            // Record the open-time `{active, _}` so each accepted socket inherits
+            // it and `gen_tcp:accept` arms its active-mode reader (tasks #32, #43).
+            // Default `True` when no `{active, _}` is given -- OTP's listen default
+            // (`inet.erl:3187`, "cannot be changed" at :65), so accepted sockets
+            // deliver `{tcp, S, _}` unprompted like OTP.
             ls.set_listen_active(active_mode_from_listen_opts(&opts));
             let state = Resource::new(ls);
             let (_key, rref) = register_listener(state);

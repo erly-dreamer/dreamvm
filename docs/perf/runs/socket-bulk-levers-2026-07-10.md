@@ -135,9 +135,48 @@ P0 leak is the wrong call. So #37 lands as this characterization + a P0
 escalation; NO perf code ships from this lane. Recommended owner: the GC /
 scheduler seam (task #41 "GC region retention/reuse" is the natural home).
 
-## Lever 3 -- #43 accepted-socket active-default parity
+## Lever 3 -- #43 accepted-socket active-default parity -- FIXED (real divergence)
 
-(pending)
+Empirical differential (`dream escript` vs OTP 29.0.1 `escript`, listen `[binary]`
+with NO `{active, _}`, accept, then `receive {tcp, S, _}` WITHOUT recv):
+
+| VM | `inet:getopts(Accepted, [active])` | unprompted delivery |
+| --- | --- | --- |
+| OTP 29.0.1 | `{active, true}` | `{tcp, S, <<"hello">>}` delivered |
+| DREAM (before) | `{active, false}` | none (`passive_no_delivery`) |
+
+A real no-surprises divergence: a program that listens `[]`/`[binary]` and expects
+active-mode delivery on accepted sockets works on OTP but hangs on DREAM.
+
+OTP citation: `inet:listen_options/2` (`inet.erl:3187-3196`) seeds a listen socket
+with `[{active, true}]` when no explicit `{active, _}` is given, and the default
+`{active, true}` "cannot be changed" (`inet.erl:65`); the connect side is the same
+(`inet.erl:3089-3098`). The accepted descriptor inherits the listen socket's
+options at accept (the `inet_drv` fd-inherit). The task #32 fix inherited only an
+EXPLICIT listen `{active, _}` and left the DEFAULT as `Passive` -- flagged there as
+a documented residual, which this closes.
+
+Fix: `active_mode_from_listen_opts` (tcp.rs) now seeds `ActiveMode::True` instead
+of `Passive`, mirroring `active_mode_from_connect_opts` (task #32 already seeded
+`True` on connect). One-line default flip; explicit `{active, _}` still overrides.
+
+Failing-test-first gate: `accept_default_active_delivers_like_otp`
+(`crates/dreamvm-cli/tests/dream_inet_connect_active_boot_diff.rs`) -- committed
+red (`accept_active=no_active_data` vs OTP `{got,<<1,2,3,4>>}`), green after.
+
+Validation (default flip did NOT regress any accept-then-serve consumer -- they
+set active explicitly, exactly as they must on OTP):
+- `dreamvm-bif-inet` full: 283 + 5 pass.
+- Bandit real HTTP cycle (`dream_plug_bandit_diff`): pass (the canonical
+  ranch/cowboy accept-then-serve consumer).
+- ssh/sftp family (`dream_ssh_client_otp_daemon` foreign-daemon leg, sftp, pubkey,
+  tunnel): pass. `gentcp_deadlock_diff` (incl. sustained stream): pass.
+- `just gate` (fmt/clippy/layers/fixture-provenance/trace-oracle) + `cargo test
+  --workspace --no-run`: green.
+
+NOTE (follow-up, not this fix): TLS (`ssl:listen`) uses a separate
+`TlsListenerState` and was NOT audited for the same default here -- worth a
+matching `ssl` accept-default differential in a later pass.
 
 ## Lever 4 (stretch) -- #44 trap fast path
 
