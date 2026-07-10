@@ -1,0 +1,225 @@
+//! Interpreter-vs-JIT differential for the JIT'd bit-syntax match
+//! (`bs_start_match3` + `bs_match`).
+//!
+//! The `jit_bitmatch` fixture is a set of self-recursive bit-syntax field walks
+//! -- the shape the JIT admits: a match context threaded linearly through
+//! `bs_start_match3 x -> x` (resume in place), `bs_match x` (extract one field),
+//! and a self tail call carrying the context. The oracle is JIT-output ==
+//! interpreter-output (per `equivalence.rs`: the interpreter already carries the
+//! C-BEAM differential, so a JIT that matches the interpreter transitively
+//! matches C BEAM). A real `.beam` fixture (not constructed IR) drives real
+//! bytecode through both paths.
+//!
+//! Coverage:
+//! - `sum32/2`  -- aligned 32-bit integer fields (the binary_parse hot shape),
+//!   plus the fail branch (a non-multiple-of-4 tail falls to the base clause).
+//! - `sum_bits/2` -- unaligned sub-byte integer fields (3 + 5 bits), a
+//!   multi-extract `bs_match` command list.
+//! - `tail_lens/2` -- a register-sized sub-binary extract (`Chunk:Len/binary`)
+//!   compiles to a standalone `bs_get_binary2`, which the JIT does NOT admit, so
+//!   this pins the admission boundary: the function stays interpreter-only and
+//!   still produces the correct result (a clean deopt, not a mis-compile).
+//! - a large-binary `sum32` run under a real preemptible `Dispatcher` on a tiny
+//!   slot budget: the native loop yields across many slots and a slot-boundary
+//!   GC runs mid-walk; the result must still be byte-identical to the interp.
+
+use std::sync::Arc;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_jit_cranelift::{JitCache, JitCompiler, run_or_interpret};
+use dreamvm_loader::parse_beam;
+use dreamvm_term::{AtomIndex, Pid, Term};
+
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, atom: &erly_symbols::Atom) -> AtomIndex {
+        self.0.intern(atom.as_str()).expect("intern must succeed")
+    }
+}
+
+fn load(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
+    let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch")).expect("parse_beam");
+    lower(&repr, &TableLowerer(atoms), bif).expect("lower")
+}
+
+/// Run `func(args)` through both `call_function` (interpreter) and
+/// `run_or_interpret` (JIT under `unsafe-jit`), assert the results match, and --
+/// when `expect_compiled` -- assert the JIT actually compiled the function
+/// (so the differential is JIT-vs-interp, not interp-vs-interp). Returns the
+/// (identical) result.
+fn assert_equiv(
+    module: &DreamModule,
+    func: &AtomIndex,
+    args: &[Term],
+    bif: &BifTable,
+    expect_compiled: bool,
+) -> Term {
+    let interp = dreamvm_interp::call_function(module, func.clone(), args, bif)
+        .expect("interpreter must produce a result");
+
+    let mut cache = JitCache::new();
+    let mut compiler = JitCompiler::new(Arc::new(BifTable::new())).expect("create JitCompiler");
+    let jit = run_or_interpret(
+        &mut cache,
+        &mut compiler,
+        module,
+        func.clone(),
+        2,
+        args,
+        bif,
+    )
+    .expect("run_or_interpret must produce a result");
+
+    assert_eq!(
+        jit, interp,
+        "JIT result must equal interpreter result for {func:?}({args:?})"
+    );
+
+    if expect_compiled {
+        assert!(
+            cache.get_compiled(&module.name, func, 2).is_some()
+                && !cache.is_interpreter_only(&module.name, func, 2),
+            "{func:?}/2 must be JIT-compiled (not interpreter-only): the \
+             differential is only meaningful when the JIT side compiled"
+        );
+    } else {
+        assert!(
+            cache.is_interpreter_only(&module.name, func, 2),
+            "{func:?}/2 must be rejected (interpreter-only): it carries an \
+             opcode the JIT does not admit, so it must deopt cleanly"
+        );
+    }
+    jit
+}
+
+/// Drive `func(args)` through a real preemptible `Dispatcher` slot loop on a
+/// per-slot reduction budget of `slot_budget`, resetting the budget and
+/// re-dispatching on every yield. Returns the final result and the yield count.
+fn drive_preemptible(
+    module: &DreamModule,
+    func: &AtomIndex,
+    args: &[Term],
+    bif: &BifTable,
+    slot_budget: i32,
+) -> (Term, usize) {
+    let node = "nonode@nohost"
+        .parse::<erly_symbols::Atom>()
+        .expect("node atom");
+    let pid = Pid(erly_symbols::Pid::new(node, 0, 0, 0));
+    let mut process = dreamvm_interp::Process::new(pid);
+    process.set_args(args);
+    process.ip = module
+        .resolve_function(func, args.len() as u32)
+        .expect("resolve entry");
+
+    let mut yields = 0usize;
+    loop {
+        process.fcalls = slot_budget;
+        let step = dreamvm_interp::Dispatcher::new(&mut process, module, bif, None)
+            .with_preemptible(true)
+            .run();
+        match step {
+            Ok(t) => return (t, yields),
+            Err(dreamvm_interp::InterpError::Yielded { .. }) => {
+                yields += 1;
+                assert!(yields < 5_000_000, "runaway yields -- no progress");
+            }
+            Err(e) => panic!("unexpected error driving preemptible slot: {e:?}"),
+        }
+    }
+}
+
+/// One big-endian 32-bit field per 4 bytes, seeded deterministically.
+fn seed_bytes(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i % 256) as u8).collect()
+}
+
+#[test]
+fn jit_bitsyntax_matches_interpreter() {
+    let atoms = AtomTable::default();
+    let bif = Arc::new(BifTable::new());
+    let module = load(&atoms, &bif);
+
+    let sum32 = atoms.intern("sum32").expect("sum32");
+    let sum_bits = atoms.intern("sum_bits").expect("sum_bits");
+    let tail_lens = atoms.intern("tail_lens").expect("tail_lens");
+
+    // --- sum32: aligned 32-bit walk (the hot shape) ---
+    // Empty subject: the bs_match on <<>> fails immediately -> base clause
+    // returns the accumulator unchanged.
+    assert_eq!(
+        assert_equiv(&module, &sum32, &[Term::binary(vec![]), Term::int(7)], &bif, true),
+        Term::int(7)
+    );
+    // Aligned subject (multiple of 4 bytes): every field extracts, the walk
+    // runs to the empty-tail fail branch.
+    assert_equiv(
+        &module,
+        &sum32,
+        &[Term::binary(seed_bytes(40)), Term::int(0)],
+        &bif,
+        true,
+    );
+    // Non-multiple-of-4 subject: the last bs_match fails mid-walk (fewer than 32
+    // bits remain) -> base clause. Exercises the fail branch after real work.
+    assert_equiv(
+        &module,
+        &sum32,
+        &[Term::binary(seed_bytes(42)), Term::int(0)],
+        &bif,
+        true,
+    );
+
+    // --- sum_bits: unaligned 3+5-bit fields, a multi-extract command list ---
+    assert_equiv(
+        &module,
+        &sum_bits,
+        &[Term::binary(seed_bytes(16)), Term::int(0)],
+        &bif,
+        true,
+    );
+    assert_equiv(
+        &module,
+        &sum_bits,
+        &[Term::binary(vec![]), Term::int(3)],
+        &bif,
+        true,
+    );
+
+    // --- tail_lens: register-sized sub-binary -> standalone bs_get_binary2,
+    // NOT admitted; must stay interpreter-only and still be correct. ---
+    // <<2, 10, 20, 1, 30>>: chunks of length 2 then 1, sum of sizes = 3.
+    assert_eq!(
+        assert_equiv(
+            &module,
+            &tail_lens,
+            &[Term::binary(vec![2, 10, 20, 1, 30]), Term::int(0)],
+            &bif,
+            false,
+        ),
+        Term::int(3)
+    );
+
+    // --- GC-survival: a large aligned walk under a real preemptible Dispatcher
+    // on a tiny slot budget. The native loop yields across many slots and a
+    // slot-boundary GC runs mid-walk; the result must stay byte-identical. ---
+    let big = Term::binary(seed_bytes(16_000)); // 4000 fields
+    let big_args = [big, Term::int(0)];
+    // Pure-interpreter reference: drive preemptibly BEFORE registering the JIT
+    // factory (the 4000-field walk exceeds a single slot budget, so a plain
+    // `call_function` would itself yield). This is the interp oracle.
+    let (interp_ref, _) = drive_preemptible(&module, &sum32, &big_args, &bif, 200);
+    dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
+    let (jit_got, yields) = drive_preemptible(&module, &sum32, &big_args, &bif, 200);
+    assert_eq!(
+        jit_got, interp_ref,
+        "preemptible JIT sum32 over a large binary must match the interpreter"
+    );
+    assert!(
+        yields > 5,
+        "a 4000-field walk on a tiny slot budget must yield across many slots \
+         (got {yields}) -- so a mid-walk slot-boundary GC is exercised"
+    );
+}

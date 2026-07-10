@@ -71,8 +71,9 @@ mod shims_impl {
     use std::{ptr, sync::OnceLock};
 
     use dreamvm_error::NativeOutcome;
+    use dreamvm_ir::{BsMatchCommand, Register};
     use dreamvm_term::{
-        BifRef, ReprView, Term,
+        BifRef, BinaryMatchContext, ReprView, Term,
         fixnum::{FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, SMALL_TAG, TAG_MASK, TAG_SHIFT},
     };
 
@@ -2036,6 +2037,251 @@ mod shims_impl {
         0
     }
 
+    // -----------------------------------------------------------------------
+    // Shim: bit-syntax match (bs_start_match3/4 + bs_match)
+    //
+    // JITs the binary-parse field walk (`<<F:32, Rest/binary>>` over a match
+    // context threaded linearly through a self-recursive loop). The context box
+    // lives in a frame register (the rootset) and is advanced IN PLACE via the
+    // interpreter's own `run_bs_match_commands` core, so a native field walk
+    // decodes byte-identically to the interpreter with zero per-field
+    // interpreter dispatch. Slot-boundary GC only, like `put_tuple`.
+    // -----------------------------------------------------------------------
+
+    /// True if the register named by operand encoding `enc` holds a live match
+    /// context (the `bs_start_match3 x -> x` resume-in-place case).
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be valid; register slots hold initialized `Term`s.
+    unsafe fn reg_slot_is_match_context(frame: *mut JitFrame, enc: u64) -> bool {
+        if enc & LIT_FLAG != 0 {
+            return false;
+        }
+        if enc & Y_REG_FLAG != 0 {
+            let idx = (enc & !Y_REG_FLAG) as usize;
+            let y_len = unsafe { (*frame).y_len };
+            if idx >= y_len {
+                return false;
+            }
+            // SAFETY: idx < y_len; the slot holds an initialized Term.
+            unsafe { (*(*frame).y_regs.add(y_len - 1 - idx)).as_match_context().is_some() }
+        } else {
+            let idx = enc as usize;
+            if idx >= X_REG_COUNT {
+                return false;
+            }
+            // SAFETY: idx < X_REG_COUNT; the slot holds an initialized Term.
+            unsafe { (*(*frame).x_regs.add(idx)).as_match_context().is_some() }
+        }
+    }
+
+    /// A mutable borrow of the register slot named by operand encoding `enc`, or
+    /// `None` for a literal (no slot) or an out-of-range index.
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be valid; the returned borrow must not outlive the frame and
+    /// must not alias another live borrow of the same slot.
+    unsafe fn reg_slot_mut<'a>(frame: *mut JitFrame, enc: u64) -> Option<&'a mut Term> {
+        if enc & LIT_FLAG != 0 {
+            return None;
+        }
+        if enc & Y_REG_FLAG != 0 {
+            let idx = (enc & !Y_REG_FLAG) as usize;
+            let y_len = unsafe { (*frame).y_len };
+            if idx >= y_len {
+                return None;
+            }
+            // SAFETY: idx < y_len; the slot holds an initialized Term.
+            Some(unsafe { &mut *(*frame).y_regs.add(y_len - 1 - idx) })
+        } else {
+            let idx = enc as usize;
+            if idx >= X_REG_COUNT {
+                return None;
+            }
+            // SAFETY: idx < X_REG_COUNT; the slot holds an initialized Term.
+            Some(unsafe { &mut *(*frame).x_regs.add(idx) })
+        }
+    }
+
+    /// Write `value` to the register named by operand encoding `enc` (X or Y).
+    /// A literal encoding is a no-op (a match-context dst is always a register).
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be valid.
+    unsafe fn write_reg_enc(frame: *mut JitFrame, enc: u64, value: Term) {
+        if enc & LIT_FLAG != 0 {
+            return;
+        }
+        if enc & Y_REG_FLAG != 0 {
+            // SAFETY: frame is valid.
+            unsafe { y_write(frame, (enc & !Y_REG_FLAG) as usize, value) };
+        } else {
+            // SAFETY: frame is valid.
+            unsafe { x_write(frame, enc as usize, value) };
+        }
+    }
+
+    /// Apply the extracted-field writes a `bs_match` produced, routing each to
+    /// its X or Y register.
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be valid.
+    unsafe fn apply_bs_writes(frame: *mut JitFrame, writes: dreamvm_interp::BsMatchWrites) {
+        for (reg, term) in writes {
+            match reg {
+                // SAFETY: frame is valid.
+                Register::X(i) => unsafe { x_write(frame, i as usize, term) },
+                // SAFETY: frame is valid.
+                Register::Y(i) => unsafe { y_write(frame, i as usize, term) },
+            }
+        }
+    }
+
+    /// `bs_start_match3`/`bs_start_match4` -- build (or resume) a match context
+    /// in `dst` from `src`. Mirrors `dispatch::binary::start_match`.
+    ///
+    /// `src_enc`/`dst_enc` are operand encodings. Returns `0` on success
+    /// (context seeded or resumed) and `1` when `src` is not a bitstring/context
+    /// (branch to the opcode's fail label). The `src == dst` resume-in-place case
+    /// (the linear-threaded hot path) is a no-op.
+    pub extern "C" fn shim_bs_start_match(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        src_enc: u64,
+        dst_enc: u64,
+        _unused: u64,
+    ) -> u64 {
+        // Resume-in-place: `bs_start_match3 x -> x` where x already holds a live
+        // context is a no-op (no clone / re-box), matching the interpreter's
+        // `resume_in_place` fast path.
+        if src_enc == dst_enc {
+            // SAFETY: frame is valid.
+            if unsafe { reg_slot_is_match_context(frame, dst_enc) } {
+                return 0;
+            }
+        }
+        // SAFETY: frame is valid.
+        let value = unsafe { decode_operand(frame, src_enc) };
+        // Already a match context (resume): reuse as-is.
+        if value.as_match_context().is_some() {
+            // SAFETY: frame is valid.
+            unsafe { write_reg_enc(frame, dst_enc, value) };
+            return 0;
+        }
+        // A plain byte binary shares its Arc buffer (zero copy on match start);
+        // a byte-aligned sub-slice copies once; a sub-byte bitstring seeds from
+        // its bit view. Mirrors `start_match`'s three seeding arms exactly.
+        if let Some(arc) = value.as_binary_arc() {
+            let ctx = BinaryMatchContext::from_bytes(arc);
+            // SAFETY: frame is valid.
+            unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx)) };
+            0
+        } else if let Some(bytes) = value.as_binary() {
+            let ctx = BinaryMatchContext::from_bytes(std::sync::Arc::<[u8]>::from(bytes));
+            // SAFETY: frame is valid.
+            unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx)) };
+            0
+        } else if let Some(bb) = value.as_bit_binary() {
+            let ctx = BinaryMatchContext::from_bitstring(bb);
+            // SAFETY: frame is valid.
+            unsafe { write_reg_enc(frame, dst_enc, Term::match_context(ctx)) };
+            0
+        } else {
+            // Not a bitstring -> branch to the opcode's fail label.
+            1
+        }
+    }
+
+    /// `bs_match` -- run the pinned command list against the match context in
+    /// `ctx_enc`, advancing it in place (unique) or via a clone (shared).
+    /// Mirrors `dispatch::binary::bs_match` -- both drive
+    /// `dreamvm_interp::run_bs_match_commands`, the single source of command
+    /// semantics.
+    ///
+    /// `cmds_ptr`/`cmds_len` point at the pinned `[BsMatchCommand]` (kept alive
+    /// in `CompiledFunction._pinned_bs_commands`). Returns:
+    /// - `0`: matched; context advanced and extracted fields written -> continue.
+    /// - `1`: a command mismatched (position rolled back) -> branch to fail.
+    /// - `2`: the register did not hold a match context (a bytecode invariant
+    ///   violation, unreachable in an admitted region since `bs_match` always
+    ///   follows a successful `bs_start_match`); sets `JITFRAME_DEOPT` so the
+    ///   codegen routes to the deopt block rather than the fail label.
+    pub extern "C" fn shim_bs_match(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        ctx_enc: u64,
+        cmds_ptr: u64,
+        cmds_len: u64,
+    ) -> u64 {
+        // SAFETY: cmds_ptr/cmds_len describe the pinned command slice produced by
+        // `State::pin_bs_commands`, kept alive for the compiled code's lifetime.
+        let commands: &[BsMatchCommand] = unsafe {
+            std::slice::from_raw_parts(cmds_ptr as *const BsMatchCommand, cmds_len as usize)
+        };
+
+        // Fast path: advance a uniquely-owned context IN PLACE (no clone/re-box).
+        // The `&mut` slot borrow is confined to this block; the writes are
+        // applied after it ends so the frame pointer can be re-used safely.
+        let in_place = {
+            // SAFETY: frame is valid; the borrow does not escape this block.
+            match unsafe { reg_slot_mut(frame, ctx_enc) } {
+                Some(slot) => slot
+                    .match_context_mut_unique()
+                    .map(|mctx| dreamvm_interp::run_bs_match_commands(mctx, commands)),
+                None => None,
+            }
+        };
+        if let Some(result) = in_place {
+            match result {
+                Ok(Some(writes)) => {
+                    // SAFETY: frame is valid; the slot borrow ended above.
+                    unsafe { apply_bs_writes(frame, writes) };
+                    return 0;
+                }
+                Ok(None) => return 1,
+                Err(_) => {
+                    // SAFETY: frame is valid.
+                    unsafe { (*frame).status = JITFRAME_DEOPT };
+                    return 2;
+                }
+            }
+        }
+
+        // Slow path: the context is shared (a register copy bumped the box) or the
+        // slot is not a boxed context. Run the commands against a CLONE and commit
+        // the advanced context + extracted values back only on full success.
+        // SAFETY: frame is valid.
+        let value = unsafe { decode_operand(frame, ctx_enc) };
+        let mut working = match value.as_match_context() {
+            Some(c) => c.clone(),
+            None => {
+                // SAFETY: frame is valid.
+                unsafe { (*frame).status = JITFRAME_DEOPT };
+                return 2;
+            }
+        };
+        match dreamvm_interp::run_bs_match_commands(&mut working, commands) {
+            Ok(Some(writes)) => {
+                // SAFETY: frame is valid.
+                unsafe {
+                    write_reg_enc(frame, ctx_enc, Term::match_context(working));
+                    apply_bs_writes(frame, writes);
+                }
+                0
+            }
+            Ok(None) => 1,
+            Err(_) => {
+                // SAFETY: frame is valid.
+                unsafe { (*frame).status = JITFRAME_DEOPT };
+                2
+            }
+        }
+    }
+
     /// `put_map_assoc {fail, src, dst, [(key, val)]}` -- build a new map from
     /// `src` with each `(key, val)` inserted/updated. JIT handles ONLY the small
     /// `Map` rep (sorted-Vec binary-search merge -> `map_from_sorted_unchecked`,
@@ -2557,6 +2803,8 @@ mod shims_impl {
     pub use shim_append_nil_rhs_x as shim_append_nil_rhs_x_impl;
     pub use shim_bif1 as shim_bif1_impl;
     pub use shim_bif2 as shim_bif2_impl;
+    pub use shim_bs_match as shim_bs_match_impl;
+    pub use shim_bs_start_match as shim_bs_start_match_impl;
     pub use shim_deallocate as shim_deallocate_impl;
     pub use shim_filter_rem_ne_zero as shim_filter_rem_ne_zero_impl;
     pub use shim_get_hd as shim_get_hd_impl;
@@ -2666,6 +2914,8 @@ mod shims_safe {
     safe_stub!(shim_append_nil_rhs_x_impl);
     safe_stub!(shim_bif2_impl);
     safe_stub!(shim_bif1_impl);
+    safe_stub!(shim_bs_match_impl);
+    safe_stub!(shim_bs_start_match_impl);
     safe_stub!(shim_get_tuple_element_impl);
     safe_stub!(shim_get_hd_impl);
     safe_stub!(shim_get_tl_impl);
@@ -2731,7 +2981,8 @@ pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
-    shim_bif2_impl as shim_bif2, shim_deallocate_impl as shim_deallocate,
+    shim_bif2_impl as shim_bif2, shim_bs_match_impl as shim_bs_match,
+    shim_bs_start_match_impl as shim_bs_start_match, shim_deallocate_impl as shim_deallocate,
     shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
@@ -2776,7 +3027,8 @@ pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
-    shim_bif2_impl as shim_bif2, shim_deallocate_impl as shim_deallocate,
+    shim_bif2_impl as shim_bif2, shim_bs_match_impl as shim_bs_match,
+    shim_bs_start_match_impl as shim_bs_start_match, shim_deallocate_impl as shim_deallocate,
     shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,

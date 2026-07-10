@@ -68,7 +68,7 @@ use dreamvm_bif_erlang::{BifTable, IntFastOp};
 use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_interp::{DispatchStep, NativeRecursionYieldState, call_function_shared};
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{BsMatchCommand, DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
 };
@@ -85,7 +85,8 @@ use crate::frame::{
 };
 use crate::shims::{
     shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
-    shim_bif1, shim_bif2, shim_deallocate, shim_filter_rem_ne_zero, shim_get_hd, shim_get_list,
+    shim_bif1, shim_bif2, shim_bs_match, shim_bs_start_match, shim_deallocate,
+    shim_filter_rem_ne_zero, shim_get_hd, shim_get_list,
     shim_get_map_elements, shim_get_record_elements, shim_get_record_field, shim_get_tl,
     shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record, shim_is_atom,
     shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
@@ -216,6 +217,9 @@ pub struct CompiledFunction {
     pub _pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
     /// `put_tuple` element-encoding slices kept alive for the compiled code.
     pub _pinned_encodings: Vec<Box<Vec<u64>>>,
+    /// `bs_match` command lists kept alive for the compiled code (read by
+    /// `shim_bs_match` via raw pointer).
+    pub _pinned_bs_commands: Vec<Box<Vec<BsMatchCommand>>>,
     /// S3d native-call callees compiled as part of THIS function's region tree,
     /// owned here purely to keep their pinned literals alive for as long as this
     /// function's native code (which calls into them by `FuncId`) can run. Their
@@ -574,6 +578,8 @@ impl JitCompiler {
         jit_builder.symbol("shim_append_nil_rhs_x", shim_append_nil_rhs_x as *const u8);
         jit_builder.symbol("shim_bif2", shim_bif2 as *const u8);
         jit_builder.symbol("shim_bif1", shim_bif1 as *const u8);
+        jit_builder.symbol("shim_bs_start_match", shim_bs_start_match as *const u8);
+        jit_builder.symbol("shim_bs_match", shim_bs_match as *const u8);
         jit_builder.symbol("shim_is_eq_exact", shim_is_eq_exact as *const u8);
         jit_builder.symbol("shim_is_ge", shim_is_ge as *const u8);
         jit_builder.symbol("shim_is_lt", shim_is_lt as *const u8);
@@ -1219,6 +1225,7 @@ struct State {
     pinned_literals: Vec<Box<Term>>,
     pinned_cases: Vec<Box<Vec<(Term, u32)>>>,
     pinned_encodings: Vec<Box<Vec<u64>>>,
+    pinned_bs_commands: Vec<Box<Vec<BsMatchCommand>>>,
     /// Label-target Cranelift blocks, keyed by `(inline_instance_id, label_n)`.
     ///
     /// Raw label numbers are unique per module, but S3a inter-function inlining
@@ -1243,6 +1250,7 @@ impl State {
             pinned_literals: Vec::new(),
             pinned_cases: Vec::new(),
             pinned_encodings: Vec::new(),
+            pinned_bs_commands: Vec::new(),
             label_blocks: HashMap::new(),
             native_recursion_sites: Vec::new(),
             use_cont_vars: false,
@@ -1273,6 +1281,19 @@ impl State {
         let data_ptr = b.as_ptr() as u64;
         self.pinned_encodings.push(b);
         data_ptr
+    }
+
+    /// Pin a `bs_match` command list, returning `(data_ptr, len)`. The boxed
+    /// `Vec<BsMatchCommand>` is kept alive for the compiled code's lifetime so
+    /// `shim_bs_match` can read the slice by raw pointer. A clone (not a borrow
+    /// into the module IR) so the compiled code does not outlive a module the
+    /// caller may purge -- same discipline as [`Self::pin_cases`].
+    fn pin_bs_commands(&mut self, commands: Vec<BsMatchCommand>) -> (u64, u64) {
+        let len = commands.len() as u64;
+        let b = Box::new(commands);
+        let data_ptr = b.as_ptr() as u64;
+        self.pinned_bs_commands.push(b);
+        (data_ptr, len)
     }
 }
 
@@ -1380,6 +1401,34 @@ fn encode_process_operand(state: &mut State, op: &Operand) -> u64 {
         Operand::Register(Register::X(i)) => *i as u64,
         Operand::Register(Register::Y(i)) => Y_REG_FLAG | u64::from(*i),
         Operand::Literal(t) => state.pin_literal(t.clone()) | LIT_FLAG,
+    }
+}
+
+/// Encode a destination register into the operand encoding the shims decode:
+/// an X-register is its raw index, a Y-register carries [`Y_REG_FLAG`]. Used for
+/// the `bs_start_match` context destination (X or Y).
+fn encode_register(reg: Register) -> u64 {
+    match reg {
+        Register::X(i) => u64::from(i),
+        Register::Y(i) => Y_REG_FLAG | u64::from(i),
+    }
+}
+
+/// The destination register a `bs_match` command extracts into, if any. The
+/// `ensure_*`/`=:=`/`skip` commands bind nothing; the extract commands
+/// (integer/binary/get_tail/utf8/16/32) each write one register.
+fn bs_command_dst(cmd: &BsMatchCommand) -> Option<Register> {
+    match cmd {
+        BsMatchCommand::Integer { dst, .. }
+        | BsMatchCommand::Binary { dst, .. }
+        | BsMatchCommand::GetTail { dst, .. }
+        | BsMatchCommand::Utf8 { dst, .. }
+        | BsMatchCommand::Utf16 { dst, .. }
+        | BsMatchCommand::Utf32 { dst, .. } => Some(*dst),
+        BsMatchCommand::EnsureAtLeast { .. }
+        | BsMatchCommand::EnsureExactly { .. }
+        | BsMatchCommand::Eq { .. }
+        | BsMatchCommand::Skip { .. } => None,
     }
 }
 
@@ -2315,6 +2364,8 @@ fn emit_body(
         append_nil_rhs_x: declare_shim(jit_module, "shim_append_nil_rhs_x", &sig)?,
         bif2: declare_shim(jit_module, "shim_bif2", &sig)?,
         bif1: declare_shim(jit_module, "shim_bif1", &sig)?,
+        bs_start_match: declare_shim(jit_module, "shim_bs_start_match", &sig)?,
+        bs_match: declare_shim(jit_module, "shim_bs_match", &sig)?,
         is_eq_exact: declare_shim(jit_module, "shim_is_eq_exact", &sig)?,
         is_ge: declare_shim(jit_module, "shim_is_ge", &sig)?,
         is_lt: declare_shim(jit_module, "shim_is_lt", &sig)?,
@@ -3019,10 +3070,17 @@ fn instruction_writes_x(instr: &Instruction, x: usize) -> bool {
         | Instruction::GetTupleElement { dst, .. }
         | Instruction::GetRecordField { dst, .. }
         | Instruction::PutRecord { dst, .. }
+        | Instruction::BsStartMatch3 { dst, .. }
+        | Instruction::BsStartMatch4 { dst, .. }
         | Instruction::LoopRec { dst, .. } => reg_is_x(dst, x),
         Instruction::GetRecordElements { elements, .. } => {
             elements.iter().any(|(_, dst)| reg_is_x(dst, x))
         }
+        // bs_match extracts fields into the per-command destination registers.
+        Instruction::BsMatch { commands, .. } => commands
+            .iter()
+            .filter_map(bs_command_dst)
+            .any(|dst| reg_is_x(&dst, x)),
         Instruction::Swap { a, b } => reg_is_x(a, x) || reg_is_x(b, x),
         Instruction::Call { .. }
         | Instruction::CallExt { .. }
@@ -3277,6 +3335,7 @@ fn compile_list_filter_rem_ne_zero(
         _pinned_literals: Vec::new(),
         _pinned_cases: Vec::new(),
         _pinned_encodings: Vec::new(),
+        _pinned_bs_commands: Vec::new(),
         _native_callees: Vec::new(),
         recursive: false,
         process_aware: false,
@@ -3357,6 +3416,7 @@ fn compile_process_one(
         _pinned_literals: state.pinned_literals,
         _pinned_cases: state.pinned_cases,
         _pinned_encodings: state.pinned_encodings,
+        _pinned_bs_commands: state.pinned_bs_commands,
         _native_callees: Vec::new(),
         recursive: false,
         process_aware: true,
@@ -3445,6 +3505,7 @@ fn compile_one_ext(
         _pinned_literals: state.pinned_literals,
         _pinned_cases: state.pinned_cases,
         _pinned_encodings: state.pinned_encodings,
+        _pinned_bs_commands: state.pinned_bs_commands,
         _native_callees: Vec::new(),
         recursive: false,
         process_aware: false,
@@ -3585,6 +3646,7 @@ fn compile_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
+        _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -3873,6 +3935,7 @@ fn compile_fused_non_tail_direct_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
+        _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -3971,6 +4034,7 @@ fn compile_fused_non_tail_shared_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
+        _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -4121,6 +4185,7 @@ fn compile_fused_tail_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
+        _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -6279,6 +6344,98 @@ fn emit_instrs(
                     pv,
                     zero
                 );
+            }
+
+            // bs_start_match3 / bs_start_match4: seed or resume the match context
+            // in `dst` from `src`. `shim_bs_start_match` returns 0 on success, 1
+            // when `src` is not a bitstring (branch to the opcode's fail label).
+            // The lattice is flushed first so the fail path (e.g. the fall-through
+            // function clause) reads live accumulator values from the slab.
+            Instruction::BsStartMatch3 { fail, src, dst, .. }
+            | Instruction::BsStartMatch4 { fail, src, dst, .. } => {
+                if block_terminated {
+                    continue;
+                }
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
+                let src_enc = encode_process_operand(state, src);
+                let dst_enc = encode_register(*dst);
+                let src_v = builder.ins().iconst(I64, src_enc as i64);
+                let dst_v = builder.ins().iconst(I64, dst_enc as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.bs_start_match,
+                    frame_ptr,
+                    ctx_ptr,
+                    src_v,
+                    dst_v,
+                    zero
+                );
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                // ret == 0: context seeded/resumed -> continue; else -> fail.
+                let is_ok = builder.ins().icmp_imm(IntCC::Equal, ret, 0);
+                builder.ins().brif(is_ok, cont, &[], fail_block, &[]);
+                builder.switch_to_block(cont);
+                builder.seal_block(cont);
+                block_terminated = false;
+            }
+
+            // bs_match: advance the match context in `ctx` through the pinned
+            // command list. `shim_bs_match` returns 0 (matched -> continue), 1
+            // (a command mismatched -> branch to fail), or 2 (the register held
+            // no match context, a bytecode-invariant violation -> deopt; sets
+            // JITFRAME_DEOPT). The lattice is flushed first (as for bs_start_match).
+            Instruction::BsMatch { fail, ctx, commands } => {
+                if block_terminated {
+                    continue;
+                }
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
+                let ctx_enc = encode_process_operand(state, ctx);
+                let (cmds_ptr, cmds_len) = state.pin_bs_commands(commands.clone());
+                let ctx_v = builder.ins().iconst(I64, ctx_enc as i64);
+                let cptr_v = builder.ins().iconst(I64, cmds_ptr as i64);
+                let clen_v = builder.ins().iconst(I64, cmds_len as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.bs_match,
+                    frame_ptr,
+                    ctx_ptr,
+                    ctx_v,
+                    cptr_v,
+                    clen_v
+                );
+                // ret == 2: invariant violation -> deopt (status already set).
+                let after_err = builder.create_block();
+                let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
+                builder.ins().brif(is_err, deopt_block, &[], after_err, &[]);
+                builder.switch_to_block(after_err);
+                builder.seal_block(after_err);
+                // ret == 0: matched -> continue; ret == 1: mismatch -> fail label.
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                let is_ok = builder.ins().icmp_imm(IntCC::Equal, ret, 0);
+                builder.ins().brif(is_ok, cont, &[], fail_block, &[]);
+                builder.switch_to_block(cont);
+                builder.seal_block(cont);
+                block_terminated = false;
             }
 
             Instruction::LoopRec { fail, dst } => {
@@ -8570,7 +8727,10 @@ fn branch_target_labels(instr: &Instruction) -> Vec<u32> {
         | Instruction::IsNativeRecord { fail, .. }
         | Instruction::GetRecordElements { fail, .. }
         | Instruction::IsRecordAccessible { fail, .. }
-        | Instruction::GetRecordField { fail, .. } => vec![fail.0],
+        | Instruction::GetRecordField { fail, .. }
+        | Instruction::BsStartMatch3 { fail, .. }
+        | Instruction::BsStartMatch4 { fail, .. }
+        | Instruction::BsMatch { fail, .. } => vec![fail.0],
         Instruction::SelectVal { fail, cases, .. } => {
             let mut v: Vec<u32> = cases.iter().map(|(_, l)| l.0).collect();
             v.push(fail.0);
@@ -8867,6 +9027,8 @@ struct ShimIds {
     append_nil_rhs_x: FuncId,
     bif2: FuncId,
     bif1: FuncId,
+    bs_start_match: FuncId,
+    bs_match: FuncId,
     is_eq_exact: FuncId,
     is_ge: FuncId,
     is_lt: FuncId,
@@ -11250,9 +11412,33 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         Instruction::Jump { .. } => Some("Jump"),
         Instruction::CaseEnd { .. } => Some("CaseEnd"),
         Instruction::BadRecord { .. } => Some("BadRecord"),
-        Instruction::BsStartMatch4 { .. } => Some("BsStartMatch4"),
+        // --- Bit-syntax match (bs_start_match3/4 + bs_match): SUPPORTED. ---
+        // The context box lives in a frame register (rootset); `shim_bs_start_match`
+        // seeds/resumes it and `shim_bs_match` advances it in place via the
+        // interpreter's own `run_bs_match_commands` core, so a native bit-syntax
+        // field walk (`<<F:32, Rest/binary>>`) decodes byte-identically with zero
+        // per-opcode interpreter dispatch. The subject/context is always a register
+        // in valid BEAM (`ctx_register`); deopt a literal defensively. Register
+        // src/dst/ctx operands (X or Y) and every command variant are handled by
+        // the shims (`decode_operand`/`write_reg_enc`/`apply_bs_writes` all route
+        // X and Y). `bs_get_tail` (the standalone tail opcode) stays rejected: it
+        // is not part of the linear-threaded walk shape and its position-preserving
+        // semantics (the HTTP/2 P0) warrant their own admission increment.
+        Instruction::BsStartMatch3 { src, .. } | Instruction::BsStartMatch4 { src, .. } => {
+            if matches!(src, Operand::Literal(_)) {
+                Some("BsStartMatch-LitSrc")
+            } else {
+                None
+            }
+        }
+        Instruction::BsMatch { ctx, .. } => {
+            if matches!(ctx, Operand::Literal(_)) {
+                Some("BsMatch-LitCtx")
+            } else {
+                None
+            }
+        }
         Instruction::BsGetTail { .. } => Some("BsGetTail"),
-        Instruction::BsMatch { .. } => Some("BsMatch"),
         Instruction::RecvMarkerReserve { .. } => Some("RecvMarkerReserve"),
         Instruction::RecvMarkerBind { .. } => Some("RecvMarkerBind"),
         Instruction::RecvMarkerClear { .. } => Some("RecvMarkerClear"),
