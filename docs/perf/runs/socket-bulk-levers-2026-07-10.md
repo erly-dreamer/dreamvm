@@ -174,6 +174,13 @@ set active explicitly, exactly as they must on OTP):
 - `just gate` (fmt/clippy/layers/fixture-provenance/trace-oracle) + `cargo test
   --workspace --no-run`: green.
 
+Follow-up divergence #43 exposed (fixed here too): post-#43 a bare `accept`
+yields an active socket, so `accept` + `gen_tcp:recv` now reaches recv-on-active.
+OTP returns `{error, einval}` there (`prim_inet:recv0` rejects a non-passive
+descriptor); DREAM surfaced `{error, enotconn}` (its active reader owns the read
+half). Added an active-mode `einval` guard at the top of `recv/2,3` -- now both
+VMs return `{error, einval}` (`recv_on_active_socket_matches_otp`).
+
 NOTE (follow-up, not this fix): TLS (`ssl:listen`) uses a separate
 `TlsListenerState` and was NOT audited for the same default here -- worth a
 matching `ssl` accept-default differential in a later pass.

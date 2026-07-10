@@ -1812,6 +1812,21 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
         .map_err(|_| badarg())?;
     let frame_mode = FrameMode::from_packet_mode(&packet);
 
+    // OTP: `recv` on a socket in ACTIVE mode returns `{error, einval}`
+    // (`prim_inet:recv0` rejects a non-passive descriptor -- `ctl_error(EINVAL)`).
+    // Post-#43 a socket accepted with no explicit `{active, _}` is active by
+    // default, so a bare `accept` + `recv` reaches this; without the guard the
+    // active reader owns the read half and `recv` surfaces `enotconn` instead.
+    if inner_arc
+        .active_budget
+        .load(std::sync::atomic::Ordering::SeqCst)
+        != 0
+    {
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
+    }
+
     // OTP: `recv(S, Length)` with a positive `Length` is only valid in raw
     // (`{packet, 0}`) mode; a framed mode rejects an explicit length with
     // `{error, einval}` (`prim_inet:recv0` -> `ctl_error(EINVAL, ...)`).
@@ -1924,6 +1939,17 @@ pub fn bif_recv_3(
         })
         .map_err(|_| badarg())?;
     let frame_mode = FrameMode::from_packet_mode(&packet);
+
+    // OTP rejects `recv` on an active socket with `{error, einval}` (see recv/2).
+    if inner_arc
+        .active_budget
+        .load(std::sync::atomic::Ordering::SeqCst)
+        != 0
+    {
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
+    }
 
     // OTP rejects an explicit positive length outside raw mode (see recv/2).
     if length > 0 && frame_mode.is_some() {

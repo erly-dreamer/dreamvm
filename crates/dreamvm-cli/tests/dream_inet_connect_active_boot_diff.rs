@@ -121,6 +121,29 @@ main(_) ->
     halt(0).
 "#;
 
+/// Probe for the recv-on-active-socket error parity (task #43 follow-up). OTP
+/// rejects `gen_tcp:recv` on an `{active, _}` socket with `{error, einval}`
+/// (`prim_inet:recv0` -> `ctl_error(EINVAL)`). Post-#43 a bare `accept` yields an
+/// active socket, so `accept` + `recv` reaches this; DREAM must return the SAME
+/// reason atom (it surfaced `{error, enotconn}` before the guard, because the
+/// active reader owns the read half).
+const PROBE_RECV_ON_ACTIVE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    {ok, L} = gen_tcp:listen(0, [binary]),
+    {ok, Port} = inet:port(L),
+    spawn(fun() ->
+        {ok, C} = gen_tcp:connect({127,0,0,1}, Port, [binary, {active, false}]),
+        gen_tcp:send(C, <<9,9>>),
+        timer:sleep(300),
+        gen_tcp:close(C)
+    end),
+    {ok, S} = gen_tcp:accept(L),
+    io:format("recv_on_active=~p~n", [gen_tcp:recv(S, 0)]),
+    gen_tcp:close(L),
+    halt(0).
+"#;
+
 /// Probe for residual 2: the resolver domain default + localhost suffix the boot
 /// UDP probe controls. `inet_udp:open(0, [])` must succeed (returning `{ok, _}`)
 /// so the boot takes the OTP-correct hostname clause.
@@ -252,6 +275,38 @@ fn accept_default_active_delivers_like_otp() {
          (a socket accepted from a listener with no explicit {{active,_}} must \
           deliver {{tcp,S,Data}} to the accepting process; a regression hangs the \
           receive -> accept_active=no_active_data)"
+    );
+}
+
+/// Task #43 follow-up: `gen_tcp:recv` on an active socket returns `{error,
+/// einval}` on both VMs. Post-#43 a bare `accept` yields an active socket, so
+/// `accept` + `recv` reaches this; DREAM must return OTP's reason atom
+/// (`einval`), not `enotconn`.
+#[test]
+fn recv_on_active_socket_matches_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: recv_on_active_socket_* requires mise OTP 29.0.1");
+        return;
+    };
+    let script = write_probe("inet-recv-active", PROBE_RECV_ON_ACTIVE);
+    let (otp_stdout, dream_stdout) = run_both(&otp_root, &script);
+    let _ = std::fs::remove_file(&script);
+
+    let otp_line = result_line(&otp_stdout, "recv_on_active")
+        .unwrap_or_else(|| panic!("OTP did not emit recv_on_active:\n{otp_stdout}"));
+    let dream_line = result_line(&dream_stdout, "recv_on_active")
+        .unwrap_or_else(|| panic!("DREAM did not emit recv_on_active:\n{dream_stdout}"));
+
+    assert_eq!(
+        otp_line, "recv_on_active={error,einval}",
+        "sanity: OTP 29.0.1 recv-on-active baseline changed"
+    );
+    assert_eq!(
+        dream_line, otp_line,
+        "gen_tcp:recv on an active socket diverged from OTP:\n  \
+         dream={dream_line}\n  otp={otp_line}\n\
+         (OTP rejects recv on an active descriptor with einval; DREAM surfaced \
+          enotconn before the active-mode guard)"
     );
 }
 
