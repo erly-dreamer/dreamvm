@@ -21838,9 +21838,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
-        // Clone the caller pid ONCE for the entire op (was cloned separately
-        // for drain_signals and for the peek lookup below).
-        let caller_erl_pid = self.process.pid.inner().clone();
+        // BORROW the caller pid for the whole op instead of cloning it: the two
+        // consumers (`drain_signals`, the peek fallback) both take `&ErlPid`, and
+        // `self.process` / `self.proc_ctx` are disjoint Dispatcher fields, so the
+        // shared borrow of the running process coexists with the `&mut` on the
+        // ctx. This drops one `Arc<str>` (node-atom) refcount bump + its later
+        // decrement PER receive scan -- the CurrentProcessSlot already carries the
+        // real identity, so this pid only ever serves as the constructed-context
+        // fallback. The borrow ends before `store_register` reborrows `self.process`
+        // mutably.
+        let caller_erl_pid = self.process.pid.inner();
 
         // ---- Signal drain ----
         //
@@ -21851,7 +21858,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // `Err(Exception)` here, bypassing any catch/try frames -- an
         // exit-signal termination is not a catchable in-code exception.
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            drain_signals(ctx, &caller_erl_pid)?;
+            drain_signals(ctx, caller_erl_pid)?;
         }
 
         // Single mailbox lookup on the receive hot path: peek the message at
@@ -21859,7 +21866,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let peeked = if let Some(ctx) = self.proc_ctx.as_mut() {
             // Peek the save-pointer message through the current-process handle
             // (read-only borrow; the clone lives on until remove_message).
-            ctx.with_current_process_ref(&caller_erl_pid, |proc| proc.inbox.peek_current().cloned())
+            ctx.with_current_process_ref(caller_erl_pid, |proc| proc.inbox.peek_current().cloned())
                 .flatten()
         } else {
             None
@@ -21942,9 +21949,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        // Borrow (not clone) the caller pid: it only serves as the constructed-
+        // context fallback for `with_current_process` (the slot carries the real
+        // identity), and `self.process` / `self.proc_ctx` are disjoint fields, so
+        // the shared borrow coexists with ctx's `&mut`. Drops one node-atom
+        // `Arc<str>` refcount bump+drop per scanned non-matching message.
+        let caller_erl_pid = self.process.pid.inner();
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
-            ctx.with_current_process(&caller_erl_pid, |proc| proc.inbox.advance_save());
+            ctx.with_current_process(caller_erl_pid, |proc| proc.inbox.advance_save());
         }
         // Charge 1 reduction per scanned non-matching message.
         //
@@ -21964,7 +21976,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     fn op_remove_message(&mut self, module: &DreamModule) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
+            // Borrow (not clone) the caller pid: every consumer here takes
+            // `&ErlPid` (the token-consume `with_current_process`, the trace-pair
+            // lookup, the cold alias-trace formatters) and `self.process` is only
+            // read inside this block, so the shared borrow coexists with ctx's
+            // `&mut` (disjoint Dispatcher fields). Drops one node-atom `Arc<str>`
+            // refcount bump+drop per consumed message.
+            let caller_erl_pid = self.process.pid.inner();
 
             // HOP 11 alias-reply timeline CONSUME: X[0] holds the matched message
             // (LoopRec stored it there). If it is a `{[alias|Ref], _}` gen:call
@@ -21980,7 +21998,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .as_ref()
                     .map(|s| s.scheduler_id)
                     .unwrap_or(0);
-                if let Some(proc) = ctx.current_process_or(&caller_erl_pid) {
+                if let Some(proc) = ctx.current_process_or(caller_erl_pid) {
                     let sp = proc.inbox.save_ptr();
                     let len = proc.inbox.entry_count();
                     dreamvm_resources::alias_trace::record_consume(&alias, sched, sp, len);
@@ -21995,7 +22013,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // did NOT run -- that is the leaked-alias exit path.
             if dreamvm_resources::alias_trace::enabled()
                 && let Some(down_ref) = extract_down_ref(&self.process.x_regs[0])
-                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
+                && let Some(proc) = ctx.current_process_or(caller_erl_pid)
                 && proc
                     .rare_opt()
                     .is_some_and(|r| r.alias_monitors_out.contains(&down_ref))
@@ -22014,7 +22032,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // each held alias so the orphaned ref's owner's consume sequence is
             // reconstructable.
             if dreamvm_resources::alias_trace::enabled()
-                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
+                && let Some(proc) = ctx.current_process_or(caller_erl_pid)
                 && proc
                     .rare_opt()
                     .is_some_and(|r| !r.alias_monitors_out.is_empty())
@@ -22052,7 +22070,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the remove -- the mint->pre-park mis-removal seam. Emit a loud,
             // pruning-immune line keyed on the mis-removing pid + its held aliases.
             if dreamvm_resources::alias_trace::enabled()
-                && let Some(proc) = ctx.current_process_or(&caller_erl_pid)
+                && let Some(proc) = ctx.current_process_or(caller_erl_pid)
             {
                 let matched_shape = alias_trace_term_shape(&self.process.x_regs[0]);
                 let to_remove = proc.inbox.peek_current();
@@ -22105,14 +22123,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 use dreamvm_bif_erlang::trace::{emit_recv_event, process_trace_pair};
                 use dreamvm_trace::flags::TRACE_RECEIVE;
 
-                let (tf, tracer) = process_trace_pair(ctx.table, &caller_erl_pid);
+                let (tf, tracer) = process_trace_pair(ctx.table, caller_erl_pid);
                 if tf & TRACE_RECEIVE != 0
                     && let Some(tracer_pid) = tracer
                 {
                     // X[0] holds the matched message (set by LoopRec at match
                     // time; untouched until RemoveMessage fires).
                     let msg = self.process.x_regs[0].clone();
-                    emit_recv_event(ctx.table, &caller_erl_pid, &tracer_pid, msg);
+                    emit_recv_event(ctx.table, caller_erl_pid, &tracer_pid, msg);
                 }
             }
 
@@ -22128,7 +22146,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // `msg_instrs.tab:200`), whereas `apply_inbound_seq_trace_token`
             // rewrites `serial_prev` for the NEXT send. Capture-then-install.
             let (arrived_token, armed_timer) = ctx
-                .with_current_process(&caller_erl_pid, |proc| {
+                .with_current_process(caller_erl_pid, |proc| {
                     // Consume the matched message AND its token in lockstep: a
                     // selective receive that skips K messages leaves the save
                     // pointer at K, so the matched message is `mailbox[K]` and
@@ -22191,7 +22209,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
                     ctx.table,
                     &token,
-                    &caller_erl_pid,
+                    caller_erl_pid,
                     msg,
                 );
             }
@@ -22269,8 +22287,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
-            drain_signals(ctx, &caller_erl_pid)?;
+            // Borrow (not clone) the caller pid for the signal drain: disjoint
+            // Dispatcher fields let the shared `self.process` borrow coexist with
+            // ctx's `&mut`, dropping one node-atom `Arc<str>` refcount churn per
+            // receive park.
+            drain_signals(ctx, self.process.pid.inner())?;
         }
         let resume_ip = resolve_label(&self.cur_module, *start)?;
         // Save self.cur_module so the self.process resumes in the correct module
@@ -22675,17 +22696,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let _ = module;
         let start_scans_mailbox = self.receive_start_scans_mailbox(*start)?;
         if let Some(ctx) = self.proc_ctx.as_mut() {
-            let caller_erl_pid = self.process.pid.inner().clone();
-            drain_signals(ctx, &caller_erl_pid)?;
+            // Borrow (not clone) the caller pid -- disjoint Dispatcher fields;
+            // drops the node-atom `Arc<str>` churn on the receive-timeout park.
+            drain_signals(ctx, self.process.pid.inner())?;
         }
         let has_msg = start_scans_mailbox
             && if let Some(ctx) = self.proc_ctx.as_mut() {
                 // Keyed current-process peek (was a full-pid `get_mut` that
                 // re-hashed the node atom): does a matching message already sit
                 // at the save pointer?
-                let caller_erl_pid = self.process.pid.inner().clone();
-                ctx.with_current_process_ref(&caller_erl_pid, |p| p.inbox.peek_current().is_some())
-                    .unwrap_or(false)
+                ctx.with_current_process_ref(self.process.pid.inner(), |p| {
+                    p.inbox.peek_current().is_some()
+                })
+                .unwrap_or(false)
             } else {
                 false
             };
@@ -22704,11 +22727,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 // EXC_TIMEOUT_VALUE in OTP. The save pointer is reset to
                 // the first message before raising (`wait.src`).
                 _ => {
-                    if let Some(ctx) = self.proc_ctx.as_mut() {
-                        let caller_erl_pid = self.process.pid.inner().clone();
-                        if let Some(proc) = ctx.current_process_mut_or(&caller_erl_pid) {
-                            proc.inbox.reset_save();
-                        }
+                    if let Some(ctx) = self.proc_ctx.as_mut()
+                        && let Some(proc) = ctx.current_process_mut_or(self.process.pid.inner())
+                    {
+                        proc.inbox.reset_save();
                     }
                     return Err(InterpError::Exception(
                         dreamvm_error::Exception::timeout_value_no_interner(),
