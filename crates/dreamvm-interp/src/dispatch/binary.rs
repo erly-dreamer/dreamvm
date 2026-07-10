@@ -51,8 +51,8 @@ use smallvec::SmallVec;
 type MatchWrites = SmallVec<[(Register, Term); 4]>;
 
 use crate::{
-    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, register_slot_mut, resolve_label,
-    store_register,
+    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, peek_operand, register_slot_mut,
+    resolve_label, store_register,
 };
 
 /// Map `dreamvm_ir::BsFieldFlags` onto `dreamvm_term::FieldFlags`.
@@ -115,6 +115,22 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
     src: &Operand,
     dst: Register,
 ) -> Result<(), InterpError> {
+    // Resume-in-place no-op (binary-parse hot path): the compiler threads the
+    // context linearly through the SAME register (`bs_start_match3 x -> x`),
+    // then `bs_match x`, then a tail call carrying `x`. When that register
+    // already holds a match context, the `eval_operand` clone + `store_register`
+    // write-back below are two refcount RMW that leave the slot's value
+    // unchanged. Detect `src == dst` and confirm a live context via a no-clone
+    // peek, then skip straight to the IP advance. (A fresh, non-resume start on
+    // the same register -- the subject is still a binary -- falls through to the
+    // seeding paths below unchanged.)
+    let resume_in_place = matches!(src, Operand::Register(r) if *r == dst)
+        && peek_operand(src, process)?.as_match_context().is_some();
+    if resume_in_place {
+        process.ip += 1;
+        return Ok(());
+    }
+
     let value = eval_operand(src, process)?;
 
     // Already a match context (resume): reuse as-is.
