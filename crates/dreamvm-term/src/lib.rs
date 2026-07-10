@@ -63,6 +63,14 @@ mod arena;
 #[allow(unsafe_code)]
 pub mod arena_kernel;
 mod atom_index;
+/// The process-global, immortal, monotonic atom registry -- the load-bearing
+/// prerequisite for immediate atoms (task #40 step-b, ADR 0013 section 1.3). It
+/// lives in `dreamvm-term` (layer 4), not `dreamvm-atom-table` (layer 5, above
+/// it), so `Term`'s parameterless `Eq`/`Ord`/`Hash`/`Display` trait impls can
+/// reach it to recover an atom's string / collation key from an immediate word.
+/// See the module docs for the canonicality / immortality / stable-address
+/// invariants that make immediate atoms sound.
+pub mod atom_registry;
 mod bif_ref;
 pub mod binary_builder;
 pub mod bit_binary;
@@ -123,6 +131,7 @@ pub use arena::{
     record_owner_ranges, set_freeing_owner,
 };
 pub use atom_index::AtomIndex;
+pub use atom_registry::{AtomEntry, AtomRegistry};
 pub use bif_ref::{BifRef, BifResolver};
 pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 pub use bit_binary::BitBinary;
