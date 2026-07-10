@@ -143,6 +143,15 @@ plumbing, resident local monitor/demonitor disjoint access, standalone JIT
 list/rem admission, native sieve list-filter helper admission, and standalone
 receive markers.
 
+2026-07-10 gen_server-machinery reject: FxHash on the ErlRef-keyed
+monitor/alias/timer runtime tables is INSTRUCTION-NEUTRAL (SipHash
+vanishes from the cycles profile but hashbrown probe/Eq dominates ins
+identically; the cycles "regression" was box noise -- ins is the
+verdict). Do not re-try the hashing angle; the row is term-model
+bound (~18.3% clone/drop -> #59/#40/#58) + dispatch (~18.7%, ADR
+0018). `genserver-machinery-2026-07-11.md` has the full fresh
+attribution; timer-tombstone and tokio-frame suspects closed there.
+
 Avoid re-pulling the `call_ext` borrowed-key / cached-miss fastpath until its
 static-BIF regression is root-caused. The allocation target remains valid, but
 the 2026-07-07 attempt was reverted after `callext_bif` A/B.
