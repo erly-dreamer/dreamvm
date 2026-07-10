@@ -446,10 +446,24 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
     // starts at `scan_start` so a minor GC does not re-scan the old region's
     // pre-existing (already-correct) cells.
     let mut scan_idx = scan_start;
+    // A resumable (slab, offset) cursor tracking `scan_idx`. It derives the
+    // scanned cell in O(1); the plain `cell_at(scan_idx)` re-walks the slab list
+    // from the front on every cell, so promoting a large LIVE cons structure
+    // into to-space was O(survivors * slabs) (#65). The cursor advances in
+    // lockstep with `scan_idx` (both bump once at the loop foot), so inside the
+    // loop it always addresses the cell at global index `scan_idx`.
+    let mut cursor = to_space.scan_cursor(scan_start);
     while scan_idx < to_space.len() {
         set_tripwire_ctx("to-space-cursor-scan");
-        let cell = to_space
-            .cell_at(scan_idx)
+        // `scan_idx < len()` guarantees a cell here; the cheap `is_some` check
+        // pins the cursor/`scan_idx` lockstep (full cursor==cell_at equivalence
+        // is proved by the arena_kernel + collector unit tests).
+        debug_assert!(
+            cursor.cell(to_space).is_some(),
+            "scan cursor desynced from scan_idx below the frontier",
+        );
+        let cell = cursor
+            .cell(to_space)
             .expect("scan < alloc, so the cell is within the bump extent");
         // SAFETY: `cell` is a live to-space cell (within [0, alloc)); reading its
         // head/tail words does not move out.
@@ -458,13 +472,14 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
         let new_head = evacuate_word(head_word, to_space, &mut scan);
         let new_tail = evacuate_word(tail_word, to_space, &mut scan);
 
-        // Re-fetch the cell pointer: `evacuate_word` may have bumped `to_space`
-        // (growing its slab `Vec`), but slab backing allocations never move (each
-        // is a separate `Box`), so the pointer stays valid. Re-fetching keeps the
+        // Re-derive the cell from the cursor: `evacuate_word` may have bumped
+        // `to_space` (growing its slab `Vec`), but the cursor holds indices, not
+        // a pointer, and slab backing allocations never move (each is a separate
+        // `Box`), so re-querying yields the same cell. Deriving fresh keeps the
         // borrow discipline clean rather than holding `cell` across the &mut
         // borrow of `to_space`.
-        let cell = to_space
-            .cell_at(scan_idx)
+        let cell = cursor
+            .cell(to_space)
             .expect("the cell at `scan` is still within the bump extent");
         // SAFETY: `cell` is the same live to-space cell; rewrite its head/tail
         // words in place with the relocated pointers (raw-word writes, no Drop).
@@ -475,6 +490,7 @@ pub fn cheney_collect_with_start<'a, F: Fn(usize) -> bool>(
         // Walk any boxes / old cons the head/tail enqueued (their interior cons
         // land in to-space and are picked up as the cursor advances).
         drain_pending(to_space, &mut scan);
+        cursor.advance(to_space);
         scan_idx += 1;
     }
 
@@ -1398,6 +1414,62 @@ mod tests {
         std::mem::forget(root);
         from.bulk_reclaim();
         to.bulk_reclaim();
+    }
+
+    #[test]
+    fn cursor_scan_promotes_a_multi_slab_live_list_across_a_minor_gc() {
+        // #65: the to-space scan derives each cell through the O(1)
+        // `RegionScanCursor` (not the O(slabs) `cell_at(scan_idx)`). Exercise the
+        // hard case end-to-end -- a LARGE live list promoted by a MINOR GC into a
+        // NON-EMPTY old region -- which drives both cursor paths at once:
+        //   * `scan_start > 0`, so the cursor seeds PAST the old prefix (slab-wise
+        //     skip), mid-slab; and
+        //   * to-space grows across many slab boundaries DURING the scan, so the
+        //     cursor crosses into slabs that did not exist when it was seeded.
+        // Tiny slabs (3 cells) force both paths with a handful of cells. A wrong
+        // cursor would visit the wrong cell and corrupt or truncate the list; the
+        // round-trip and length checks catch it.
+        let mut old = Region::with_slab_cells(3);
+
+        // A short live prefix in `old` so the minor GC's scan_start is non-zero
+        // and lands mid-slab (5 cells => slabs 3 + 2, scan_start = 5).
+        let prefix: Vec<i64> = (100..105).collect();
+        let old_root = root_of(build_from_list(&prefix, &mut old));
+        let scan_start = old.len();
+        assert_eq!(scan_start, 5, "prefix seeds a mid-slab non-zero scan_start");
+
+        // A longer list in a fresh young region, fully rooted, so the minor GC
+        // promotes every cell into `old`, growing it across several fresh slabs.
+        let mut young = Region::with_slab_cells(3);
+        let vals: Vec<i64> = (0..14).collect();
+        let mut young_root = root_of(build_from_list(&vals, &mut young));
+
+        let from = young_only(&young);
+        cheney_collect_with_start([&mut young_root], from, &mut old, scan_start);
+
+        // The old prefix (cells before scan_start) is untouched, and the young
+        // list is promoted whole and intact.
+        assert_eq!(
+            collect_ints(slot_word(&old_root)),
+            prefix,
+            "old prefix intact"
+        );
+        assert_eq!(
+            collect_ints(slot_word(&young_root)),
+            vals,
+            "young list promoted intact"
+        );
+        assert_eq!(
+            old.len(),
+            scan_start + vals.len(),
+            "every young cell promoted, none doubled"
+        );
+
+        std::mem::forget(old_root);
+        std::mem::forget(young_root);
+        let freed = std::mem::replace(&mut young, Region::new());
+        freed.bulk_reclaim();
+        old.bulk_reclaim();
     }
 
     #[test]
