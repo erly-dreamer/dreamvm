@@ -39,9 +39,20 @@ use dreamvm_term::{
     BinaryBuilder, BinaryMatchContext, BitExtractError, BuildError, BuildFlags, FieldFlags,
     ReprOwned, ReprView, Term, ValueFail,
 };
+use smallvec::SmallVec;
+
+/// Deferred `bs_match` register writes, applied only on full match success.
+///
+/// A single match rarely binds more than a handful of fields (a `<<F:32,
+/// Rest/binary>>` walk binds one integer per step), so the writes stay inline
+/// on the stack -- no per-`bs_match` heap allocation on the binary-parse hot
+/// path. A match that binds more than four fields spills to the heap once,
+/// which is correct and rare.
+type MatchWrites = SmallVec<[(Register, Term); 4]>;
 
 use crate::{
-    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, resolve_label, store_register,
+    InterpError, ProcessImpl, SchedulingPolicy, eval_operand, register_slot_mut, resolve_label,
+    store_register,
 };
 
 /// Map `dreamvm_ir::BsFieldFlags` onto `dreamvm_term::FieldFlags`.
@@ -148,10 +159,32 @@ pub(crate) fn start_match<P: SchedulingPolicy>(
 
 /// `bs_match` -- run a command list against the match context in `ctx`.
 ///
-/// Commands execute left-to-right against a clone of the context; on full
-/// success the advanced context and all extracted register values are
-/// committed and the IP advances. On any mismatch the handler branches to
-/// `fail`, leaving the context register untouched.
+/// Commands execute left-to-right; on full success the advanced context and all
+/// extracted register values are committed and the IP advances. On any mismatch
+/// the handler branches to `fail`, leaving the context register at its pre-match
+/// position.
+///
+/// # Two paths, one semantics
+///
+/// The context register almost always *uniquely* owns its boxed match context
+/// (the compiler threads it linearly: `bs_start_match3 x -> x`, `bs_match x`,
+/// then a tail call carrying `x`). In that case the commands advance the
+/// context IN PLACE -- no per-field clone of the context, no fresh box for the
+/// advanced copy, no drop of the previous one. This is the binary-parse hot
+/// path: a `<<F:32, Rest/binary>>` walk over a 1 MiB binary is 262144 field
+/// extractions per pass, and the clone-and-rebox churn dominated it (`bs_match`
+/// + boxed-term drop/alloc were ~54% of the row's instructions).
+///
+/// The only state a command mutates on the context is `bit_pos` (`base` and
+/// `bit_len` are invariant across a match), so saving `bit_pos` before the
+/// command list and restoring it on a mismatch reproduces BEAM's
+/// commit-nothing-on-failure contract exactly -- byte-for-byte the same
+/// observable result as the clone-and-writeback path.
+///
+/// When the context is *shared* (a compiler-emitted register copy bumped the
+/// box's refcount) the in-place borrow is unsafe (it would alias the mutation
+/// into the sibling), so [`Term::match_context_mut_unique`] returns `None` and
+/// we fall back to the clone path -- always correct, just not allocation-free.
 pub(crate) fn bs_match<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     module: &DreamModule,
@@ -160,6 +193,20 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
     commands: &[BsMatchCommand],
 ) -> Result<(), InterpError> {
     let ctx_reg = ctx_register(ctx)?;
+
+    // Fast path: advance a uniquely-owned context in place (no clone / re-box).
+    match run_match_in_place(process, ctx_reg, commands)? {
+        InPlaceOutcome::Committed => {
+            process.ip += 1;
+            return Ok(());
+        }
+        InPlaceOutcome::Failed => return branch_fail(process, module, fail),
+        InPlaceOutcome::NotApplicable => {}
+    }
+
+    // Slow path: the context is shared (or the register does not hold a unique
+    // boxed match context). Run the commands against a CLONE, committing the
+    // advanced context + extracted values back only on full success.
     let value = eval_operand(ctx, process)?;
     let mut working = match value.as_match_context() {
         Some(c) => c.clone(),
@@ -175,7 +222,7 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
     };
 
     // Pending register writes; applied only on full success.
-    let mut writes: Vec<(Register, Term)> = Vec::new();
+    let mut writes = MatchWrites::new();
 
     for cmd in commands {
         match run_command(&mut working, cmd, &mut writes)? {
@@ -195,6 +242,76 @@ pub(crate) fn bs_match<P: SchedulingPolicy>(
     Ok(())
 }
 
+/// Outcome of the in-place `bs_match` attempt ([`run_match_in_place`]).
+enum InPlaceOutcome {
+    /// The command list matched; the context is advanced in its register and the
+    /// extracted values are written. The caller advances IP.
+    Committed,
+    /// A command mismatched; the context position was rolled back and no
+    /// register write was applied. The caller branches to `fail`.
+    Failed,
+    /// The register does not *uniquely* own a boxed match context, so the
+    /// in-place borrow is not safe. The caller uses the clone path.
+    NotApplicable,
+}
+
+/// Try to run `commands` by advancing the context in `ctx_reg` IN PLACE.
+///
+/// Precondition for the in-place borrow: the register must uniquely own its
+/// boxed match context ([`Term::match_context_mut_unique`] enforces this and
+/// returns `None` otherwise -> [`InPlaceOutcome::NotApplicable`]). The context
+/// position (`bit_pos`) is saved before the loop and restored on a mismatch, so
+/// a failed match leaves the register exactly as BEAM does -- unchanged.
+///
+/// The extracted register writes are buffered and applied only after the
+/// context borrow ends (so `store_register` can re-borrow `process`), and only
+/// on full success -- a failed match discards them, writing nothing, matching
+/// the clone path's ordering (context committed, then extracted values).
+fn run_match_in_place<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    ctx_reg: Register,
+    commands: &[BsMatchCommand],
+) -> Result<InPlaceOutcome, InterpError> {
+    let mut writes = MatchWrites::new();
+
+    // The context borrow is confined to this block; `store_register` below
+    // re-borrows `process` after it ends.
+    let failed = {
+        let slot = match register_slot_mut(ctx_reg, process)? {
+            Some(s) => s,
+            None => return Ok(InPlaceOutcome::NotApplicable),
+        };
+        let mctx = match slot.match_context_mut_unique() {
+            Some(c) => c,
+            None => return Ok(InPlaceOutcome::NotApplicable),
+        };
+        let saved_pos = mctx.bit_pos();
+        let mut failed = false;
+        for cmd in commands {
+            match run_command(mctx, cmd, &mut writes)? {
+                CommandOutcome::Continue => {}
+                CommandOutcome::Fail => {
+                    // Roll back the sole mutated state (position); base/bit_len
+                    // never moved. The register keeps the original context.
+                    mctx.set_bit_pos(saved_pos);
+                    failed = true;
+                    break;
+                }
+            }
+        }
+        failed
+    };
+
+    if failed {
+        return Ok(InPlaceOutcome::Failed);
+    }
+
+    for (reg, term) in writes {
+        store_register(reg, term, process)?;
+    }
+    Ok(InPlaceOutcome::Committed)
+}
+
 /// Whether a command matched (continue) or failed (branch to `fail`).
 enum CommandOutcome {
     Continue,
@@ -211,7 +328,7 @@ enum CommandOutcome {
 fn run_command(
     ctx: &mut BinaryMatchContext,
     cmd: &BsMatchCommand,
-    writes: &mut Vec<(Register, Term)>,
+    writes: &mut MatchWrites,
 ) -> Result<CommandOutcome, InterpError> {
     match cmd {
         // ensure_at_least: require `size` bits, a multiple of `unit`.

@@ -26004,6 +26004,45 @@ fn store_register<P: SchedulingPolicy>(
     }
 }
 
+/// Mutably borrow a register's backing `Term` slot in place, without cloning.
+///
+/// The `&mut`-slot sibling of [`eval_operand`] / [`peek_operand`]: it hands back
+/// a direct `&mut Term` into the X/Y file so a caller can inspect and mutate the
+/// stored term in place (the binary-match in-place context advance). Returns:
+/// - `Ok(Some(slot))` for a live, allocated register slot;
+/// - `Ok(None)` for a valid-but-never-written X index (`>= len`, `< X_REG_COUNT`)
+///   -- a logical nil the caller cannot mutate in place (it is not yet backed);
+///   the caller falls through to its clone/store path;
+/// - `Err(RegisterOutOfBounds)` for a genuinely out-of-range register, matching
+///   `eval_operand`'s bounds semantics exactly.
+#[inline]
+fn register_slot_mut<P: SchedulingPolicy>(
+    reg: Register,
+    process: &mut ProcessImpl<P>,
+) -> Result<Option<&mut Term>, InterpError> {
+    match reg {
+        Register::X(idx) => {
+            let idx = idx as usize;
+            if idx < process.x_regs.len() {
+                Ok(Some(&mut process.x_regs[idx]))
+            } else if idx < X_REG_COUNT {
+                Ok(None)
+            } else {
+                Err(InterpError::RegisterOutOfBounds { reg })
+            }
+        }
+        Register::Y(idx) => {
+            let idx = idx as usize;
+            let y_top = process.y_top;
+            if idx < y_top {
+                Ok(Some(&mut process.y_stack[y_top - 1 - idx]))
+            } else {
+                Err(InterpError::RegisterOutOfBounds { reg })
+            }
+        }
+    }
+}
+
 /// Read X register `idx`, returning nil for a valid-but-never-written slot.
 ///
 /// The read-side companion of [`ProcessImpl::ensure_x`]: it mirrors the

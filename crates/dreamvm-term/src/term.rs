@@ -1287,6 +1287,36 @@ impl Term {
         }
     }
 
+    /// Mutably borrow the inner [`BinaryMatchContext`] iff this term is one AND
+    /// its boxed payload is *uniquely* owned (outer-box strong count == 1).
+    ///
+    /// This is the safety gate for advancing a match context IN PLACE across a
+    /// `bs_match` command list instead of cloning it and re-boxing the advanced
+    /// copy per field (the binary-parse hot path). Under the ADR-0009
+    /// `unsafe-arena` flip a boxed `Term` is a refcounted `Rc`/`Arc<Boxed>`, so
+    /// a shared box (`clone_word` bumped it into a sibling register) must NOT be
+    /// mutated through this borrow -- the mutation would alias into the sibling.
+    /// Returning `None` for a shared box (or a non-match-context term) forces the
+    /// caller onto the clone path, which is always correct; the in-place path is
+    /// a pure allocation-elision fast path taken only when uniqueness is proven.
+    ///
+    /// Only `bit_pos` is ever mutated through this borrow (`base`/`bit_len` are
+    /// invariant across a match), so a caller that saves `bit_pos` before the
+    /// command list and restores it on a mismatch reproduces BEAM's
+    /// commit-nothing-on-failure contract exactly, with no clone or re-box.
+    #[inline]
+    pub fn match_context_mut_unique(&mut self) -> Option<&mut BinaryMatchContext> {
+        // A non-boxed / non-match-context word never enters the in-place path.
+        // (The immutable borrow ends at the `;`, freeing `self` for the checks
+        // below.)
+        self.as_match_context()?;
+        // Exclusivity is the `&mut`-projection precondition under the flip.
+        if crate::tagged::boxed_strong_count(self.raw_word()) != 1 {
+            return None;
+        }
+        self.as_match_context_mut()
+    }
+
     /// Borrow the inner binary bytes, if this term is a byte-aligned binary.
     ///
     /// Returns `Some` for `Repr::Binary` and for a byte-aligned `BitBinary`
