@@ -51,8 +51,13 @@ impl Drop for Widget {
     }
 }
 
-/// A distinct type used only for the counting test + a hand-written inventory
-/// registration, so `resource_info_one("count_probe")` resolves.
+/// A distinct type used ONLY by `resource_info_counts_live_instances` + a
+/// hand-written inventory registration, so `resource_info_one("count_probe")`
+/// resolves. EXCLUSIVITY IS LOAD-BEARING: the counting test asserts absolute
+/// deltas against this type's global live counter, and the test harness runs
+/// tests in this binary concurrently -- any other test creating a CountProbe
+/// races those assertions (the intermittent failure this comment replaces).
+/// Need "some resource type" in another test? Add your own probe type.
 struct CountProbe;
 
 impl NifResource for CountProbe {
@@ -270,9 +275,22 @@ fn typed_downcast_round_trips_the_concrete_type() {
     assert!(recovered.strong_count() >= 2);
 }
 
+/// A throwaway type for the wrong-type downcast: it must merely differ from
+/// `Widget`. Deliberately NOT `CountProbe` -- that type's live counter feeds
+/// the counting test's absolute assertions (see its doc comment).
+struct MismatchProbe;
+
+impl NifResource for MismatchProbe {
+    const RESOURCE_NAME: &'static str = "mismatch_probe";
+    fn live_count() -> &'static AtomicUsize {
+        static COUNT: AtomicUsize = AtomicUsize::new(0);
+        &COUNT
+    }
+}
+
 #[test]
 fn typed_downcast_wrong_type_is_type_mismatch() {
-    let res = Resource::new_nif(CountProbe);
+    let res = Resource::new_nif(MismatchProbe);
     let rref = res.as_resource_ref();
     let err = Resource::<Widget>::from_resource_ref(&rref).unwrap_err();
     assert!(

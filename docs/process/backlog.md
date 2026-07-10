@@ -266,16 +266,6 @@ alongside focused ring/gen_server counters.
   still private in 0.133.1 -- see the [Perf/JIT] relocation-overflow
   entry).
 
-## v0.7 Robustness bugs (fix-now class)
-
-- **`nif_resource_lifecycle::resource_info_counts_live_instances` is
-  flaky**: races on a shared global counter, fails intermittently under
-  parallel load (verified PRE-EXISTING by stash during the 2026-07-10
-  sieve lane -- fails without that lane's change too). The project bar
-  is failure = bug (nextest retries deliberately 0): isolate the
-  counter per test or serialize the suite so the assertion observes
-  only its own instances.
-
 ### v0.7 PERF-PARITY LEDGER
 
 The measured state of record is `docs/perf/status.md` (re-baselined
