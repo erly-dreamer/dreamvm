@@ -180,6 +180,11 @@ fn int_bigint(t: &Term) -> Result<num_bigint::BigInt, Exception> {
 /// (`erl_bif_counters.c:222`) uses `term_to_Sint64`, so the value must fit
 /// `-2^63 .. 2^63-1` or it is `badarg`.
 fn value_arg(t: &Term) -> Result<i64, Exception> {
+    // Fast path: a small integer already IS its i64 value, so decode it without
+    // allocating a `BigInt`. Small ints are i61-bounded, well inside Sint64.
+    if let ReprView::Int(n) = t.view() {
+        return Ok(n);
+    }
     num_traits::ToPrimitive::to_i64(&int_bigint(t)?).ok_or_else(Exception::badarg_no_interner)
 }
 
@@ -191,6 +196,11 @@ fn value_arg(t: &Term) -> Result<i64, Exception> {
 /// (`-2^63 .. 2^64-1`), applied as a two's-complement 64-bit add. So
 /// `add(_, _, 2^64-1)` adds the bit pattern `-1`.
 fn incr_arg(t: &Term) -> Result<i64, Exception> {
+    // Fast path: a small-integer increment is already a valid `Sint64`. This is
+    // the counters:add hot path (increment 1), so skip the per-call `BigInt`.
+    if let ReprView::Int(n) = t.view() {
+        return Ok(n);
+    }
     let n = int_bigint(t)?;
     if let Some(s) = num_traits::ToPrimitive::to_i64(&n) {
         return Ok(s);
@@ -208,6 +218,11 @@ fn incr_arg(t: &Term) -> Result<i64, Exception> {
 /// `get_incr` range (`-2^63 .. 2^64-1`). A `Decr` whose negation falls outside
 /// that range is `badarg`.
 fn decr_arg(t: &Term) -> Result<i64, Exception> {
+    // Fast path: a small-integer decrement negates within i64 (small ints are
+    // i61-bounded, so `-n` never overflows), skipping the per-call `BigInt`.
+    if let ReprView::Int(n) = t.view() {
+        return Ok(-n);
+    }
     let neg = -int_bigint(t)?;
     if let Some(s) = num_traits::ToPrimitive::to_i64(&neg) {
         return Ok(s);
