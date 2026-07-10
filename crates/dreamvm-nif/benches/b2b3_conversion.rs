@@ -1,0 +1,230 @@
+// B2/B3 conversion regression net (NIF-2): the typed `FromTerm`/`IntoTerm`
+// boundary of `dreamvm-nif`.
+//
+// This is TWO things in one bench binary:
+//
+//   1. A STANDING ALLOCATION-COUNT REGRESSION NET (the load-bearing half). A
+//      counting global allocator (stats_alloc) wraps `System` and tallies heap
+//      allocation events (allocs + reallocs). `alloc_asserts()` measures the
+//      allocation delta around a SINGLE conversion call and asserts:
+//        - the zero-copy borrowing set (`&[u8]`, `&str`) and the scalar decodes
+//          (`u64`/`i64`/`bool`/`f64` off an immediate) allocate EXACTLY ZERO --
+//          the NIF-2 invariant that a borrow aliases the term's backing;
+//        - the owned decodes (`Vec<u8>`, `String`) allocate EXACTLY ONE (the
+//          single owning copy), no hidden second buffer;
+//        - the encodes hold a FIXED, pinned count (a regression net, not a perf
+//          claim: an intentional term-model change re-pins them, an accidental
+//          extra allocation trips them).
+//      The asserts run BEFORE criterion, single-threaded, so the global counter
+//      sees only the measured call.
+//
+//   2. A THROUGHPUT REPORT (criterion): decode/encode wall-time for the same
+//      paths, so a regression in the conversion cost (not just its alloc count)
+//      is visible run-to-run.
+//
+// The counting allocator is a `#[global_allocator]` in THIS bench binary only;
+// `cargo bench` builds it, no library or non-bench build links it (ADR: the
+// harness allocator must not leak into non-bench builds).
+//
+// Run:  cargo bench -p dreamvm-nif --bench b2b3_conversion
+//       (the alloc asserts also run then; `--no-run` only compiles.)
+
+#![allow(missing_docs)]
+
+use std::alloc::System;
+use std::hint::black_box;
+
+use criterion::{Criterion, Throughput};
+use dreamvm_nif::{FromTerm, IntoTerm};
+use dreamvm_term::Term;
+use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
+
+// --- counting global allocator (bench-binary-only, no `unsafe` here) --------
+//
+// stats_alloc wraps `System` and tallies allocation events; the `GlobalAlloc`
+// impl lives in that crate, so `dreamvm-nif` keeps `unsafe_code = "forbid"`.
+#[global_allocator]
+static GLOBAL: &StatsAlloc<System> = &INSTRUMENTED_SYSTEM;
+
+/// Count the heap allocation events (allocs + reallocs) that happen while `f`
+/// runs. `f`'s result is returned so it stays alive across the measurement (its
+/// eventual drop -- a free -- is not an allocation event).
+#[inline(never)]
+fn count_allocs<R>(f: impl FnOnce() -> R) -> (u64, R) {
+    let region = Region::new(GLOBAL);
+    let r = f();
+    let ch = region.change();
+    ((ch.allocations + ch.reallocations) as u64, r)
+}
+
+// --- fixture terms ---------------------------------------------------------
+
+const STR_INPUT: &str = "the quick brown fox jumps over the lazy dog";
+
+fn bin_term() -> Term {
+    Term::binary(vec![0xABu8; 256])
+}
+fn str_term() -> Term {
+    Term::binary(STR_INPUT.as_bytes().to_vec())
+}
+fn int_term() -> Term {
+    Term::int(1_000_000)
+}
+fn bool_term() -> Term {
+    bool::into_term(true)
+}
+fn float_term() -> Term {
+    Term::float(12_345.5)
+}
+
+// --- the allocation-count regression net -----------------------------------
+
+fn alloc_asserts() {
+    // Warm up: arena / cons-pool / any one-cell lazy init on this thread must
+    // happen OUTSIDE the measured regions. Build every input term and run every
+    // conversion once, discarding the counts.
+    {
+        let b = bin_term();
+        let s = str_term();
+        let i = int_term();
+        let bl = bool_term();
+        let fl = float_term();
+        black_box(<&[u8]>::from_term(&b).unwrap());
+        black_box(<&str>::from_term(&s).unwrap());
+        black_box(Vec::<u8>::from_term(&b).unwrap());
+        black_box(String::from_term(&s).unwrap());
+        black_box(u64::from_term(&i).unwrap());
+        black_box(i64::from_term(&i).unwrap());
+        black_box(bool::from_term(&bl).unwrap());
+        black_box(f64::from_term(&fl).unwrap());
+        black_box(vec![1u8, 2, 3].into_term());
+        black_box(1_234_567_i64.into_term());
+        black_box("abc".into_term());
+    }
+
+    // --- borrow decodes: the zero-copy invariant (EXACTLY ZERO allocs) ---
+    let b = bin_term();
+    let (n, v) = count_allocs(|| <&[u8]>::from_term(&b).unwrap());
+    assert_eq!(n, 0, "decode &[u8] must be zero-copy (0 allocs), got {n}");
+    black_box(v);
+
+    let s = str_term();
+    let (n, v) = count_allocs(|| <&str>::from_term(&s).unwrap());
+    assert_eq!(n, 0, "decode &str must be zero-copy (0 allocs), got {n}");
+    black_box(v);
+
+    // --- scalar decodes off immediates: also zero ---
+    let i = int_term();
+    let (n, _) = count_allocs(|| u64::from_term(&i).unwrap());
+    assert_eq!(n, 0, "decode u64 off a smallint must be 0 allocs, got {n}");
+    let (n, _) = count_allocs(|| i64::from_term(&i).unwrap());
+    assert_eq!(n, 0, "decode i64 off a smallint must be 0 allocs, got {n}");
+    let bl = bool_term();
+    let (n, _) = count_allocs(|| bool::from_term(&bl).unwrap());
+    assert_eq!(
+        n, 0,
+        "decode bool must be 0 allocs (content compare), got {n}"
+    );
+    let fl = float_term();
+    let (n, _) = count_allocs(|| f64::from_term(&fl).unwrap());
+    assert_eq!(n, 0, "decode f64 must be 0 allocs, got {n}");
+
+    // --- owned decodes: exactly one owning copy, no hidden second buffer ---
+    let (n, v) = count_allocs(|| Vec::<u8>::from_term(&b).unwrap());
+    assert_eq!(
+        n, 1,
+        "decode Vec<u8> must be exactly 1 alloc (the copy), got {n}"
+    );
+    black_box(v);
+    let (n, v) = count_allocs(|| String::from_term(&s).unwrap());
+    assert_eq!(
+        n, 1,
+        "decode String must be exactly 1 alloc (the copy), got {n}"
+    );
+    black_box(v);
+
+    // --- encodes: FIXED pinned counts (regression net, not a perf claim) ---
+    // An immediate integer encodes with no heap term at all.
+    let (n, v) = count_allocs(|| 9_876_i64.into_term());
+    assert_eq!(
+        n, 0,
+        "encode i64 (immediate smallint) must be 0 allocs, got {n}"
+    );
+    black_box(v);
+    // Encoding bytes builds a heap (arc) binary term. The exact count is pinned
+    // to the current term model; an intentional change re-pins it here.
+    let payload = vec![0u8; 256];
+    let (n, v) = count_allocs(|| payload.into_term());
+    assert_eq!(
+        n, ENCODE_BYTES_ALLOCS,
+        "encode Vec<u8> alloc count drifted: got {n}"
+    );
+    black_box(v);
+    let (n, v) = count_allocs(|| STR_INPUT.into_term());
+    assert_eq!(
+        n, ENCODE_STR_ALLOCS,
+        "encode &str alloc count drifted: got {n}"
+    );
+    black_box(v);
+
+    eprintln!("b2b3 alloc regression net: OK");
+}
+
+/// Pinned encode allocation counts for the current term model (`Term::binary`
+/// = `Vec<u8>` -> `Arc<[u8]>` plus the boxed-term cell). Verified by the
+/// warmed measurement in [`alloc_asserts`]; re-pin ONLY on an intentional
+/// term-construction change.
+const ENCODE_BYTES_ALLOCS: u64 = 2; // `Vec<u8>` -> `Arc<[u8]>` copy (1) + boxed-term cell (1)
+const ENCODE_STR_ALLOCS: u64 = 3; // `&str` -> owned `Vec<u8>` (1) + the two above
+
+// --- criterion throughput report -------------------------------------------
+
+fn bench_decode(c: &mut Criterion) {
+    let b = bin_term();
+    let s = str_term();
+    let i = int_term();
+
+    let mut g = c.benchmark_group("b2b3_decode");
+    g.throughput(Throughput::Elements(1));
+    g.bench_function("borrow_bytes", |bch| {
+        bch.iter(|| black_box(<&[u8]>::from_term(black_box(&b)).unwrap()))
+    });
+    g.bench_function("borrow_str", |bch| {
+        bch.iter(|| black_box(<&str>::from_term(black_box(&s)).unwrap()))
+    });
+    g.bench_function("owned_vec", |bch| {
+        bch.iter(|| black_box(Vec::<u8>::from_term(black_box(&b)).unwrap()))
+    });
+    g.bench_function("owned_string", |bch| {
+        bch.iter(|| black_box(String::from_term(black_box(&s)).unwrap()))
+    });
+    g.bench_function("scalar_u64", |bch| {
+        bch.iter(|| black_box(u64::from_term(black_box(&i)).unwrap()))
+    });
+    g.finish();
+}
+
+fn bench_encode(c: &mut Criterion) {
+    let payload = vec![0u8; 256];
+
+    let mut g = c.benchmark_group("b2b3_encode");
+    g.throughput(Throughput::Elements(1));
+    g.bench_function("int_immediate", |bch| {
+        bch.iter(|| black_box(black_box(9_876_i64).into_term()))
+    });
+    g.bench_function("bytes_arc", |bch| {
+        bch.iter(|| black_box(black_box(payload.clone()).into_term()))
+    });
+    g.finish();
+}
+
+fn main() {
+    // The regression net runs first, single-threaded, so the global counter
+    // attributes allocations to the measured call alone. A drift panics here.
+    alloc_asserts();
+
+    let mut c = Criterion::default().configure_from_args();
+    bench_decode(&mut c);
+    bench_encode(&mut c);
+    c.final_summary();
+}

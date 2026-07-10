@@ -27,5 +27,21 @@ erly-symbols = { workspace = true }
 num-bigint = { workspace = true }
 num-traits = { workspace = true }
 
+[dev-dependencies]
+# B2/B3 conversion regression net (NIF-2): decode/encode throughput PLUS a
+# counting global allocator (bench-binary-only) asserting the zero-copy
+# borrowing set allocates nothing and the owned paths hold a fixed alloc count.
+criterion = { workspace = true }
+# stats_alloc gives the counting `#[global_allocator]` WITHOUT any `unsafe` in
+# this crate: the `GlobalAlloc` impl lives in stats_alloc, the `#[global_allocator]`
+# attribute + `Region` API are safe, so `dreamvm-nif` keeps `unsafe_code = "forbid"`
+# intact. Bench-only (dev-dependency): never linked into a library build. Zero
+# transitive dependencies.
+stats_alloc = "0.1"
+
+[[bench]]
+name = "b2b3_conversion"
+harness = false
+
 [lints]
 workspace = true
