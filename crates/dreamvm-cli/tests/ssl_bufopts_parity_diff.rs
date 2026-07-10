@@ -15,6 +15,17 @@
 //! connect-side socket and the accepted server socket must each report the same
 //! recbuf/sndbuf OTP does. Keys are queried one at a time so the comparison does
 //! not depend on `ssl:getopts` multi-key ordering (a separate parity nit).
+//!
+//! The second test is a regression lock for task #62 half 2 (`ssl:send`
+//! backpressure). `ssl:send` traps (`NativeOutcome::Trap`) rather than
+//! `block_on`-ing the write, so a caller blocked on a stalled receiver's closed
+//! window parks WITHOUT wedging the scheduler -- other processes keep running.
+//! It asserts DREAM matches OTP's `alive` (a `block_on` regression would starve
+//! the ticker -> `{starved, _}`). See `docs/perf/runs/ssl-option-parity-2026-07-11.md`
+//! for why the "unbounded rustls buffering" premise did not reproduce: DREAM's
+//! `ssl:send` is already bounded (tokio-rustls backpressure) and, once
+//! `{recbuf, N}` is honored (half 1), the receiver's window closes so the sender
+//! backpressures through the trap.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -97,7 +108,10 @@ fn write_probe(name: &str, body: &str) -> PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    p.push(format!("dream-{name}-{}-{nanos}.escript", std::process::id()));
+    p.push(format!(
+        "dream-{name}-{}-{nanos}.escript",
+        std::process::id()
+    ));
     std::fs::write(&p, body).expect("write probe escript");
     #[cfg(unix)]
     {
@@ -168,4 +182,85 @@ fn ssl_recbuf_sndbuf_honored_like_otp() {
               regression drops the open-time value and reports the OS default)"
         );
     }
+}
+
+/// The receiver stalls behind a small (`{recbuf, 4096}`) window; a spawned
+/// process fills the pipe and blocks in `ssl:send`. Meanwhile the main process
+/// spins a cheap loop and reports whether it kept running. Because `ssl:send`
+/// traps (parks the caller) rather than `block_on`-ing the write, the scheduler
+/// stays live and the loop advances -- `alive` on both VMs. A regression to a
+/// synchronous blocking write in the BIF body would starve the loop
+/// (`{starved, N}`), so this locks the trap-based backpressure the stewardship
+/// docs require (no `block_on` in a BIF body).
+const SEND_LIVENESS_PROBE: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Cert, Key]) ->
+    _ = ssl:start(),
+    Parent = self(),
+    {ok, LSock} = ssl:listen(0, [binary, {active, false}, {reuseaddr, true},
+                                 {recbuf, 4096}, {sndbuf, 4096},
+                                 {certfile, Cert}, {keyfile, Key}]),
+    {ok, {_Addr, Port}} = ssl:sockname(LSock),
+    spawn_link(fun() ->
+        {ok, TSock} = ssl:transport_accept(LSock),
+        {ok, _} = ssl:handshake(TSock),
+        Parent ! accepted,
+        timer:sleep(3000)
+    end),
+    {ok, Sock} = ssl:connect("127.0.0.1", Port,
+                             [binary, {active, false}, {verify, verify_none},
+                              {recbuf, 4096}, {sndbuf, 4096}]),
+    receive accepted -> ok after 2000 -> ok end,
+    spawn(fun() ->
+        Big = binary:copy(<<0>>, 2*1024*1024),
+        ssl:send(Sock, Big),
+        ssl:send(Sock, Big)
+    end),
+    timer:sleep(1200),
+    T0 = erlang:monotonic_time(millisecond),
+    N = count_ticks(0, T0, 600),
+    R = case N > 100 of true -> alive; false -> {starved, N} end,
+    io:format("ssl_send_liveness=~p~n", [R]),
+    ssl:close(LSock),
+    halt(0).
+count_ticks(N, T0, Budget) ->
+    case erlang:monotonic_time(millisecond) - T0 > Budget of
+        true -> N;
+        false -> _ = erlang:phash2(N), count_ticks(N + 1, T0, Budget)
+    end.
+"#;
+
+/// A caller blocked in `ssl:send` on a stalled receiver must not wedge the
+/// scheduler: `ssl:send` traps, so other processes keep running. DREAM must
+/// match OTP's `alive` -- a `block_on`-in-the-BIF regression would starve the
+/// ticker loop.
+#[test]
+#[ignore = "OTP-oracle subprocess + TLS handshake timing; run via `cargo test -- --ignored`"]
+fn ssl_send_backpressure_keeps_scheduler_live_like_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: ssl_send_backpressure_* requires mise OTP 29.0.1");
+        return;
+    };
+    let dir = std::env::temp_dir();
+    let (cert, key) = mint_self_signed(&dir);
+    let script = write_probe("ssl-send-liveness", SEND_LIVENESS_PROBE);
+    let (otp_stdout, dream_stdout) = run_both(&otp_root, &script, &cert, &key);
+    let _ = std::fs::remove_file(&script);
+
+    let otp_line = result_line(&otp_stdout, "ssl_send_liveness")
+        .unwrap_or_else(|| panic!("OTP did not emit ssl_send_liveness:\n{otp_stdout}"));
+    let dream_line = result_line(&dream_stdout, "ssl_send_liveness")
+        .unwrap_or_else(|| panic!("DREAM did not emit ssl_send_liveness:\n{dream_stdout}"));
+
+    assert_eq!(
+        otp_line, "ssl_send_liveness=alive",
+        "sanity: OTP 29.0.1 kept the scheduler live under ssl:send backpressure"
+    );
+    assert_eq!(
+        dream_line, otp_line,
+        "ssl:send backpressure wedged the DREAM scheduler:\n  \
+         dream={dream_line}\n  otp={otp_line}\n\
+         (ssl:send must trap, not block_on, so a caller parked on a closed \
+          window does not starve other processes)"
+    );
 }
