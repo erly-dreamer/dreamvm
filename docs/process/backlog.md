@@ -293,9 +293,13 @@ REMAINING QUEUE (task list is authoritative; ranked):
   every term-building BIF at once. TERM-MODEL program: design-first,
   serialize #40 immediate atoms + #58 copy tax + this as ONE
   sequenced program, not parallel lanes.
-- start_timer BLOCKING insertion cost (~15-17us/op wall, ins-cheap --
-  ~20-35x wall vs OTP at high cardinality; profile off-CPU, not ins;
-  rebaseline run doc + task #57).
+- MEASUREMENT RULE (from the #57 re-size): raw-expression `-eval`
+  micro-probes measure the erl_eval DOUBLE-INTERPRETATION tax (~33x
+  on DREAM vs ~2x on OTP), not the target subsystem -- size probes
+  from COMPILED fixtures only. The timer surface itself needs no
+  lane (wheel 0.72% of the op; compiled marginal 2.17x = boxed-term
+  churn, already owned by the term-model program below).
+  `timer-insertion-blocking-2026-07-11.md`.
 - Native-boundary payload copy tax (post-AEAD residual, 2.10x -> 1.5x
   path): Cow/zero-copy flatten_iodata for contiguous binaries +
   adopt-not-copy Term::binary(Vec) (term-model adjacent, sequence with

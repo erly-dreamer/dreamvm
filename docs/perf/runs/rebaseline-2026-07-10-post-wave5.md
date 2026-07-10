@@ -54,6 +54,19 @@ still owed at the next quiet window.
    the subsys_timers DELAY_MS=300 determinism margin losing to
    DREAM's slow insertion, not a cancel bug; TIMER_N stays 200000.
 
+   > **CORRECTION (2026-07-10, lane TI --
+   > `timer-insertion-blocking-2026-07-11.md`).** NOT blocking:
+   > context-switches:u is ZERO and flat across N on both VMs while
+   > task-clock scales with instructions (a blocking path must
+   > deschedule). The wall gap was THIS probe's raw `-eval` loop
+   > shape -- the erl_eval double-interpretation tax (~33x on DREAM
+   > vs ~2x on OTP), which inflates EVERY raw-expression `-eval`
+   > micro-probe. Honest compiled-fixture timer marginal: 2.17x
+   > (boxed-term churn -> #40/#59); the wheel is 0.72% of the eval
+   > op. No timer-surface fix warranted. METHODOLOGY: size
+   > subsystem probes from COMPILED fixtures, never raw `-eval`
+   > expression loops.
+
 ## Counters, single-sched rig (scripts/perf-counters.sh, resized rows)
 
 ring/gen_server resized this run (RING_K 50000->750000, GENSERVER_N

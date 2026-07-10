@@ -488,9 +488,16 @@ run the wave-4b/5 close-out owed; busy box, ins = determination):
   (fix = assemble-binary + single in-region build).
 - TWO new findings filed: TLS bulk 768KB-record intermittent
   connection drop (~2/6 runs, OTP clean -- FIX-NOW #56; rig TLS row
-  held at 256KB) and start_timer's ~15-17us/op BLOCKING insertion
-  wall cost (ins-cheap/wall-expensive, ~20-35x wall vs OTP; #57;
-  cancel_timer semantics verified correct).
+  held at 256KB) and a start_timer insertion wall gap (#57) --
+  RE-SIZED same day by lane TI's counter evidence: NOT blocking
+  (0 context switches, flat across N); the wall gap was the raw
+  `-eval` probe's erl_eval DOUBLE-INTERPRETATION tax (~33x DREAM vs
+  ~2x OTP -- hits every raw-expression `-eval` micro-probe); honest
+  compiled-fixture timer marginal is 2.17x (boxed-term churn ->
+  #40/#59), the wheel itself 0.72% of the op, no timer fix
+  warranted. METHODOLOGY RULE: size subsystem probes from COMPILED
+  fixtures, never raw `-eval` loops.
+  `timer-insertion-blocking-2026-07-11.md`.
 - Wall rigs (throughput/macro) still owed on a quiet box; the
   allocator #42 mix-compile re-check rides that window.
 
