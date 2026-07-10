@@ -2286,6 +2286,90 @@ mod shims_impl {
         }
     }
 
+    /// `bs_get_binary2 {fail, ms, size, size_all, unit, dst}` -- the standalone
+    /// (register-sized or all-remaining) sub-binary extract. Mirrors
+    /// `dispatch::binary::get_binary2`: resolve the bit-count, advance the
+    /// context in `ms`, and commit (write the advanced context back to `ms` and
+    /// the extracted binary to `dst`) only on a successful read.
+    ///
+    /// `packed` carries the destination register encoding in bits `[0..10]` +
+    /// bit 62 (the Y flag; `dst` is always a register, so bit 63 is clear),
+    /// `unit` in bits `[32..48]`, and `size_all` in bit 48. Returns:
+    /// - `0`: extracted; context advanced + `dst` written -> continue.
+    /// - `1`: a length shortfall or a negative size -> branch to fail.
+    /// - `2`: the register held no match context, or the size operand was not an
+    ///   integer (a bytecode-invariant violation) -> deopt (`JITFRAME_DEOPT`).
+    pub extern "C" fn shim_bs_get_binary2(
+        frame: *mut JitFrame,
+        _ctx: u64,
+        ms_enc: u64,
+        size_enc: u64,
+        packed: u64,
+    ) -> u64 {
+        let dst_enc = packed & (Y_REG_FLAG | 0x3FF);
+        let unit = ((packed >> 32) & 0xFFFF) as usize;
+        let size_all = (packed >> 48) & 1 != 0;
+
+        // Resolve the requested bit-count up front so a bad size operand fails
+        // before any context mutation.
+        let num_bits: Option<usize> = if size_all {
+            None
+        } else {
+            // SAFETY: frame is valid.
+            let value = unsafe { decode_operand(frame, size_enc) };
+            match value.as_int() {
+                Some(n) if n >= 0 => Some((n as usize) * unit),
+                // Negative size fails the match (BEAM badarg -> fail label).
+                Some(_) => return 1,
+                // A non-integer size is a bytecode-invariant violation; deopt so
+                // the interpreter raises it exactly.
+                None => {
+                    // SAFETY: frame is valid.
+                    unsafe { (*frame).status = JITFRAME_DEOPT };
+                    return 2;
+                }
+            }
+        };
+
+        // Advance the context clone; a successful read commits it back to `ms`
+        // (as the interpreter does). The write-back overwrites `ms`, so the
+        // in-place advance of a possibly Arc-shared clone is benign here.
+        // SAFETY: frame is valid.
+        let mut ctx_term = unsafe { decode_operand(frame, ms_enc) };
+        let ctx = match ctx_term.as_match_context_mut() {
+            Some(c) => c,
+            None => {
+                // SAFETY: frame is valid.
+                unsafe { (*frame).status = JITFRAME_DEOPT };
+                return 2;
+            }
+        };
+        let result = match num_bits {
+            Some(bits) => ctx.get_binary(bits),
+            None => {
+                // i_bs_get_binary_all2: the remaining length must be a multiple
+                // of unit; otherwise branch to fail.
+                if unit > 1 && !ctx.bits_remaining().is_multiple_of(unit) {
+                    return 1;
+                }
+                ctx.get_tail()
+            }
+        };
+        match result {
+            Ok(term) => {
+                // SAFETY: frame is valid.
+                unsafe {
+                    write_reg_enc(frame, ms_enc, ctx_term);
+                    write_reg_enc(frame, dst_enc, term);
+                }
+                0
+            }
+            // NotEnoughBits is the only real failure; get_binary/get_tail never
+            // return a UTF-8 or float-only error.
+            Err(_) => 1,
+        }
+    }
+
     /// `put_map_assoc {fail, src, dst, [(key, val)]}` -- build a new map from
     /// `src` with each `(key, val)` inserted/updated. JIT handles ONLY the small
     /// `Map` rep (sorted-Vec binary-search merge -> `map_from_sorted_unchecked`,
@@ -2807,6 +2891,7 @@ mod shims_impl {
     pub use shim_append_nil_rhs_x as shim_append_nil_rhs_x_impl;
     pub use shim_bif1 as shim_bif1_impl;
     pub use shim_bif2 as shim_bif2_impl;
+    pub use shim_bs_get_binary2 as shim_bs_get_binary2_impl;
     pub use shim_bs_match as shim_bs_match_impl;
     pub use shim_bs_start_match as shim_bs_start_match_impl;
     pub use shim_deallocate as shim_deallocate_impl;
@@ -2918,6 +3003,7 @@ mod shims_safe {
     safe_stub!(shim_append_nil_rhs_x_impl);
     safe_stub!(shim_bif2_impl);
     safe_stub!(shim_bif1_impl);
+    safe_stub!(shim_bs_get_binary2_impl);
     safe_stub!(shim_bs_match_impl);
     safe_stub!(shim_bs_start_match_impl);
     safe_stub!(shim_get_tuple_element_impl);
@@ -2985,8 +3071,9 @@ pub use shims_impl::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
-    shim_bif2_impl as shim_bif2, shim_bs_match_impl as shim_bs_match,
-    shim_bs_start_match_impl as shim_bs_start_match, shim_deallocate_impl as shim_deallocate,
+    shim_bif2_impl as shim_bif2, shim_bs_get_binary2_impl as shim_bs_get_binary2,
+    shim_bs_match_impl as shim_bs_match, shim_bs_start_match_impl as shim_bs_start_match,
+    shim_deallocate_impl as shim_deallocate,
     shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,
@@ -3031,8 +3118,9 @@ pub use shims_safe::{
     shim_allocate_impl as shim_allocate, shim_append_call_ext_impl as shim_append_call_ext,
     shim_append_nil_rhs_cached_x_impl as shim_append_nil_rhs_cached_x,
     shim_append_nil_rhs_x_impl as shim_append_nil_rhs_x, shim_bif1_impl as shim_bif1,
-    shim_bif2_impl as shim_bif2, shim_bs_match_impl as shim_bs_match,
-    shim_bs_start_match_impl as shim_bs_start_match, shim_deallocate_impl as shim_deallocate,
+    shim_bif2_impl as shim_bif2, shim_bs_get_binary2_impl as shim_bs_get_binary2,
+    shim_bs_match_impl as shim_bs_match, shim_bs_start_match_impl as shim_bs_start_match,
+    shim_deallocate_impl as shim_deallocate,
     shim_filter_rem_ne_zero_impl as shim_filter_rem_ne_zero, shim_get_hd_impl as shim_get_hd,
     shim_get_list_impl as shim_get_list, shim_get_map_elements_impl as shim_get_map_elements,
     shim_get_record_elements_impl as shim_get_record_elements,

@@ -85,7 +85,7 @@ use crate::frame::{
 };
 use crate::shims::{
     shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
-    shim_bif1, shim_bif2, shim_bs_match, shim_bs_start_match, shim_deallocate,
+    shim_bif1, shim_bif2, shim_bs_get_binary2, shim_bs_match, shim_bs_start_match, shim_deallocate,
     shim_filter_rem_ne_zero, shim_get_hd, shim_get_list, shim_get_map_elements,
     shim_get_record_elements, shim_get_record_field, shim_get_tl, shim_get_tuple_element,
     shim_has_map_fields, shim_is_any_native_record, shim_is_atom, shim_is_binary,
@@ -580,6 +580,7 @@ impl JitCompiler {
         jit_builder.symbol("shim_bif1", shim_bif1 as *const u8);
         jit_builder.symbol("shim_bs_start_match", shim_bs_start_match as *const u8);
         jit_builder.symbol("shim_bs_match", shim_bs_match as *const u8);
+        jit_builder.symbol("shim_bs_get_binary2", shim_bs_get_binary2 as *const u8);
         jit_builder.symbol("shim_is_eq_exact", shim_is_eq_exact as *const u8);
         jit_builder.symbol("shim_is_ge", shim_is_ge as *const u8);
         jit_builder.symbol("shim_is_lt", shim_is_lt as *const u8);
@@ -2367,6 +2368,7 @@ fn emit_body(
         bif1: declare_shim(jit_module, "shim_bif1", &sig)?,
         bs_start_match: declare_shim(jit_module, "shim_bs_start_match", &sig)?,
         bs_match: declare_shim(jit_module, "shim_bs_match", &sig)?,
+        bs_get_binary2: declare_shim(jit_module, "shim_bs_get_binary2", &sig)?,
         is_eq_exact: declare_shim(jit_module, "shim_is_eq_exact", &sig)?,
         is_ge: declare_shim(jit_module, "shim_is_ge", &sig)?,
         is_lt: declare_shim(jit_module, "shim_is_lt", &sig)?,
@@ -6512,6 +6514,66 @@ fn emit_instrs(
                 block_terminated = false;
             }
 
+            // bs_get_binary2: the standalone register-sized / all-remaining
+            // sub-binary extract (`Chunk:Len/binary`, the length-prefixed shape).
+            // `shim_bs_get_binary2` advances the context in `ms` and commits the
+            // sub-binary to `dst`, mirroring the interpreter's `get_binary2`.
+            // Returns 0 (matched -> continue), 1 (shortfall / negative size ->
+            // fail label), 2 (not a context / non-integer size -> deopt).
+            Instruction::BsGetBinary2 {
+                fail,
+                ms,
+                size,
+                size_all,
+                unit,
+                dst,
+                ..
+            } => {
+                if block_terminated {
+                    continue;
+                }
+                flush_lattice(
+                    builder,
+                    jit_module,
+                    shim_ids,
+                    frame_ptr,
+                    ctx_ptr,
+                    zero,
+                    &mut lattice,
+                );
+                let ms_enc = encode_process_operand(state, ms);
+                let size_enc = encode_process_operand(state, size);
+                let dst_enc = encode_register(*dst);
+                let packed = dst_enc | (u64::from(*unit) << 32) | (u64::from(*size_all) << 48);
+                let ms_v = builder.ins().iconst(I64, ms_enc as i64);
+                let sz_v = builder.ins().iconst(I64, size_enc as i64);
+                let pk_v = builder.ins().iconst(I64, packed as i64);
+                let ret = call_shim!(
+                    builder,
+                    jit_module,
+                    shim_ids.bs_get_binary2,
+                    frame_ptr,
+                    ctx_ptr,
+                    ms_v,
+                    sz_v,
+                    pk_v
+                );
+                // ret == 2: invariant violation -> deopt (status already set).
+                let after_err = builder.create_block();
+                let is_err = builder.ins().icmp_imm(IntCC::Equal, ret, 2);
+                builder.ins().brif(is_err, deopt_block, &[], after_err, &[]);
+                builder.switch_to_block(after_err);
+                builder.seal_block(after_err);
+                // ret == 0: matched -> continue; ret == 1: fail label.
+                let fail_block = label_or_deopt(&*state, *fail, inst_id, deopt_block);
+                let cont = builder.create_block();
+                let is_ok = builder.ins().icmp_imm(IntCC::Equal, ret, 0);
+                builder.ins().brif(is_ok, cont, &[], fail_block, &[]);
+                builder.switch_to_block(cont);
+                builder.seal_block(cont);
+                block_terminated = false;
+            }
+
             Instruction::LoopRec { fail, dst } => {
                 if block_terminated {
                     continue;
@@ -8860,7 +8922,8 @@ fn branch_target_labels(instr: &Instruction) -> Vec<u32> {
         | Instruction::GetRecordField { fail, .. }
         | Instruction::BsStartMatch3 { fail, .. }
         | Instruction::BsStartMatch4 { fail, .. }
-        | Instruction::BsMatch { fail, .. } => vec![fail.0],
+        | Instruction::BsMatch { fail, .. }
+        | Instruction::BsGetBinary2 { fail, .. } => vec![fail.0],
         Instruction::SelectVal { fail, cases, .. } => {
             let mut v: Vec<u32> = cases.iter().map(|(_, l)| l.0).collect();
             v.push(fail.0);
@@ -9164,6 +9227,7 @@ struct ShimIds {
     bif1: FuncId,
     bs_start_match: FuncId,
     bs_match: FuncId,
+    bs_get_binary2: FuncId,
     is_eq_exact: FuncId,
     is_ge: FuncId,
     is_lt: FuncId,
@@ -11566,9 +11630,16 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // in valid BEAM (`ctx_register`); deopt a literal defensively. Register
         // src/dst/ctx operands (X or Y) and every command variant are handled by
         // the shims (`decode_operand`/`write_reg_enc`/`apply_bs_writes` all route
-        // X and Y). `bs_get_tail` (the standalone tail opcode) stays rejected: it
-        // is not part of the linear-threaded walk shape and its position-preserving
-        // semantics (the HTTP/2 P0) warrant their own admission increment.
+        // X and Y). The standalone `bs_get_binary2` (register-sized / all-remaining
+        // sub-binary) is ALSO admitted: `shim_bs_get_binary2` mirrors the
+        // interpreter's `get_binary2`, so a length-prefixed walk
+        // (`<<Len:8, Chunk:Len/binary, Rest/binary>>`) runs native. The
+        // subject/context is always a register in valid BEAM; a literal is
+        // deopted defensively. The standalone `bs_get_tail` stays rejected: it
+        // only ever appears alongside `bs_get_position` / `bs_set_position`
+        // (the position-save/restore of a failable sub-byte clause), which are
+        // not yet admitted, so admitting it alone would be unreachable -- it
+        // needs that trio as a bundle (a separate increment).
         Instruction::BsStartMatch3 { src, .. } | Instruction::BsStartMatch4 { src, .. } => {
             if matches!(src, Operand::Literal(_)) {
                 Some("BsStartMatch-LitSrc")
@@ -11579,6 +11650,13 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         Instruction::BsMatch { ctx, .. } => {
             if matches!(ctx, Operand::Literal(_)) {
                 Some("BsMatch-LitCtx")
+            } else {
+                None
+            }
+        }
+        Instruction::BsGetBinary2 { ms, .. } => {
+            if matches!(ms, Operand::Literal(_)) {
+                Some("BsGetBinary2-LitMs")
             } else {
                 None
             }

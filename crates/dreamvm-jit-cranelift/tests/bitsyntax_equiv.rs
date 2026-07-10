@@ -16,9 +16,10 @@
 //! - `sum_bits/2` -- unaligned sub-byte integer fields (3 + 5 bits), a
 //!   multi-extract `bs_match` command list.
 //! - `tail_lens/2` -- a register-sized sub-binary extract (`Chunk:Len/binary`)
-//!   compiles to a standalone `bs_get_binary2`, which the JIT does NOT admit, so
-//!   this pins the admission boundary: the function stays interpreter-only and
-//!   still produces the correct result (a clean deopt, not a mis-compile).
+//!   compiles to a standalone `bs_get_binary2`, which the JIT NOW admits (the
+//!   bs-decode-inline increment): the function is JIT-compiled and byte-identical
+//!   to the interpreter over both the extract path and the length-shortfall fail
+//!   branch (`Len` exceeds the remaining bytes -> base clause).
 //! - a large-binary `sum32` run under a real preemptible `Dispatcher` on a tiny
 //!   slot budget: the native loop yields across many slots and a slot-boundary
 //!   GC runs mid-walk; the result must still be byte-identical to the interp.
@@ -197,7 +198,7 @@ fn jit_bitsyntax_matches_interpreter() {
     );
 
     // --- tail_lens: register-sized sub-binary -> standalone bs_get_binary2,
-    // NOT admitted; must stay interpreter-only and still be correct. ---
+    // NOW admitted; JIT-compiled and byte-identical to the interpreter. ---
     // <<2, 10, 20, 1, 30>>: chunks of length 2 then 1, sum of sizes = 3.
     assert_eq!(
         assert_equiv(
@@ -205,9 +206,33 @@ fn jit_bitsyntax_matches_interpreter() {
             &tail_lens,
             &[Term::binary(vec![2, 10, 20, 1, 30]), Term::int(0)],
             &bif,
-            false,
+            true,
         ),
         Term::int(3)
+    );
+    // Empty subject: the leading bs_match on <<>> fails -> base clause (Acc=9).
+    assert_eq!(
+        assert_equiv(
+            &module,
+            &tail_lens,
+            &[Term::binary(vec![]), Term::int(9)],
+            &bif,
+            true
+        ),
+        Term::int(9)
+    );
+    // Length-shortfall: <<5, 1, 2>> asks for a 5-byte chunk with only 2 bytes
+    // left, so bs_get_binary2 fails -> base clause. Exercises the fail branch
+    // after Len is extracted (the ret==1 arm).
+    assert_eq!(
+        assert_equiv(
+            &module,
+            &tail_lens,
+            &[Term::binary(vec![5, 1, 2]), Term::int(0)],
+            &bif,
+            true,
+        ),
+        Term::int(0)
     );
 
     // --- GC-survival: a large aligned walk under a real preemptible Dispatcher
