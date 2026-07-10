@@ -62,6 +62,17 @@ for ((i = 1; i <= slot_count; i++)); do
     # Per-slot cargo target dir so slots don't share build state with each other
     # or with main. Mirrors the existing init-worktree-cargo.sh pattern.
     mkdir -p "$slot_target"
+    # HARD GUARD: a Rust workspace target is 40-60G and tmpfs is RAM-backed --
+    # filling it exhausts HOST memory and crashes the box, not just the build.
+    # Refuse loudly rather than degrade. (This regressed once via /tmp slot
+    # targets; the leftovers held ~45G of RAM.)
+    fstype="$(stat -f -c %T "$slot_target")"
+    case "$fstype" in
+        tmpfs|ramfs)
+            echo "error: target dir $slot_target is on $fstype (RAM-backed)." >&2
+            echo "Rust targets on tmpfs exhaust host memory; use an on-disk path." >&2
+            exit 1;;
+    esac
     cat >"$slot_dir/.cargo/config.toml" <<EOF
 # Per-slot build isolation. Do NOT commit this file.
 [build]

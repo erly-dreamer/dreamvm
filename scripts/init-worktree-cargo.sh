@@ -52,6 +52,20 @@ fi
 WT_NAME="$(basename "${REPO_ROOT}")"
 TARGET_DIR="${HOME}/dream-${WT_NAME}-disk"
 
+
+# HARD GUARD: a Rust workspace target is 40-60G and tmpfs is RAM-backed --
+# filling it exhausts HOST memory and crashes the box, not just the build.
+# Refuse loudly rather than degrade. (This regressed once via /tmp slot
+# targets; the leftovers held ~45G of RAM.)
+mkdir -p "${TARGET_DIR}"
+fstype="$(stat -f -c %T "${TARGET_DIR}")"
+case "$fstype" in
+    tmpfs|ramfs)
+        echo "error: target dir ${TARGET_DIR} is on $fstype (RAM-backed)." >&2
+        echo "Rust targets on tmpfs exhaust host memory; use an on-disk path." >&2
+        exit 1;;
+esac
+
 CARGO_CONFIG="${REPO_ROOT}/.cargo/config.toml"
 
 # Write (or overwrite) .cargo/config.toml with both the alias and target-dir.

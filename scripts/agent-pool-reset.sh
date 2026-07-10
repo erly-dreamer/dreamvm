@@ -44,6 +44,18 @@ git update-ref "refs/heads/$slot_branch" "$main_sha"
 # override so the slot keeps its isolated cargo target dir (and the
 # incremental cache that goes with it).
 slot_target="$HOME/dream-slot-$slot-disk"
+# HARD GUARD: a Rust workspace target is 40-60G and tmpfs is RAM-backed --
+# filling it exhausts HOST memory and crashes the box, not just the build.
+# Refuse loudly rather than degrade. (This regressed once via /tmp slot
+# targets; the leftovers held ~45G of RAM.)
+mkdir -p "$slot_target"
+fstype="$(stat -f -c %T "$slot_target")"
+case "$fstype" in
+    tmpfs|ramfs)
+        echo "error: target dir $slot_target is on $fstype (RAM-backed)." >&2
+        echo "Rust targets on tmpfs exhaust host memory; use an on-disk path." >&2
+        exit 1;;
+esac
 (
     cd "$slot_dir"
     git reset --hard "$slot_branch" >/dev/null
