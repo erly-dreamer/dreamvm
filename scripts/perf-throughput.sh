@@ -337,9 +337,10 @@ erl_tailchain()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
 # cross-module CallExt loop: jit_callext_a:run/2 -- a self-tail loop whose body
 # makes ONE cross-module call_ext into jit_callext_b:add/2 per iteration (S7).
 # run(N,0)=sum(1..N); fixnum for N up to ~1.5e9. --pa lets DREAM lazy-load the
-# jit_callext_b callee. NOTE: the JIT keeps cross-module CallExt on DEOPT today
-# (see docs/crates/dreamvm-jit-cranelift.md), so this row measures the boundary
-# cost the S7 substrate will later close.
+# jit_callext_b callee. The loop runs NATIVE end-to-end (raw CallExt hot state
+# landed 2026-07-08; the 2026-07-10 epoch-inline profile shows jit_run_2_1 at
+# 66% with no per-iteration shim) -- this row now measures native cross-module
+# call quality plus the scheduler region re-entry seam.
 dream_callext() { "$DREAM_BIN" run "$FIXTURES/jit_callext_a.beam" 'jit_callext_a:run/2' \
                     "$CALLEXT_N" 0 --pa "$FIXTURES"; }
 erl_callext()   { mise exec -- erl -noshell -pa "$FIXTURES" -eval "
