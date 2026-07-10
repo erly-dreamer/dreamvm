@@ -32,6 +32,7 @@
 
 mod codec;
 mod conv;
+mod encode;
 mod error;
 
 pub use codec::{
