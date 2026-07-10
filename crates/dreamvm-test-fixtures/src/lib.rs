@@ -197,6 +197,10 @@ static XCACHE_CALLER_BEAM: &[u8] = include_bytes!("../fixtures/xcache_caller.bea
 static XCACHE_TARGET_GEN1_BEAM: &[u8] = include_bytes!("../fixtures/xcache_target_gen1.beam");
 static XCACHE_TARGET_GEN2_BEAM: &[u8] = include_bytes!("../fixtures/xcache_target_gen2.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
+/// Type-chunk plumbing control: factorial.erl compiled `-compile([no_type_opt])`
+/// so the emitted `.beam` carries no typed-register operands (empty operand
+/// type-fact table on lowering). See `sources/factorial_no_type_opt.erl`.
+static FACTORIAL_NO_TYPE_OPT_BEAM: &[u8] = include_bytes!("../fixtures/factorial_no_type_opt.beam");
 /// NIF-5 zstd differential driver (`zstd:compress`/`decompress` via bytecode).
 static ZSTD_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/zstd_probe.beam");
 // v0.5 Phase 1 (task #70) driver: exercises the prim_file:* +
@@ -1828,6 +1832,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "xcache_target_gen1" => XCACHE_TARGET_GEN1_BEAM,
         "xcache_target_gen2" => XCACHE_TARGET_GEN2_BEAM,
         "factorial" => FACTORIAL_BEAM,
+        "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,
         "gc_stats_probe" => GC_STATS_PROBE_BEAM,
@@ -2435,6 +2440,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "exceptions",
         "export_table_gate",
         "factorial",
+        "factorial_no_type_opt",
         "fairness_balanced",
         "fairness_producer_consumer",
         "fairness_spawn_burst",

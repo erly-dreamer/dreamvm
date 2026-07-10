@@ -8,8 +8,8 @@
 
 otp_version      = "29.0.1"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-07-10T00:46:13Z"
-git_commit       = "0314d76c862a42d984e1aeb02544d31814a2dd83"
+generated_at     = "2026-07-10T02:35:52Z"
+git_commit       = "4697e3e187d1b1213f5dd8d58aae1fd02d4a4ef2"
 
 [sources]
 alloc_pressure_probe = "97c2e4bf3ab50d50e07c8655a86987b892ffade14778dd2e76f07688b0f221d8"
@@ -82,6 +82,7 @@ exc_sweep = "5a86fb324ba5a1b2b60ea38f2caadf2852524cd79d2cb9cfbb0576da741f6b41"
 exceptions = "d41ac3ad5fdb23ce499eecf51353b627ef75515727bf7e95a6b6ec4b582dd204"
 export_table_gate = "3a6f5764fa1bbed8d232d883053b2a6682d53fb78128c10bccb05718735a7acd"
 factorial = "d7a3c4c3ba65ca7eac83c6693094057cb76fd96ac9ba43498356f2840f203432"
+factorial_no_type_opt = "8b50024417497a552c80a936589e10c0e4bf57080a81ca298a272c317c664f1d"
 fairness_balanced = "6ca61b508ecda7064ac35d49ca8e242fb014d2049eb9d2a80c25f681c2f6f44b"
 fairness_producer_consumer = "8a219efa6b705248c1b6fb66ca18fea0550f580b6bec07d1f6dec518710a5a9e"
 fairness_spawn_burst = "da53467c0bacf409aaf05e0497b9c71161475f962e39240f1ca60078bf6897c9"
