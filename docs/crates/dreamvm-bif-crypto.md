@@ -293,6 +293,47 @@ stream-mode guard that buffering does not intercept CTR/CFB/OFB/ChaCha20/RC4).
   -- a BEAM-compat divergence (pure-BEAM code matches `case ... of error ->
   ...`), now fixed. Pinned in `tests/cipher_oracle.rs` and `tests/oracle.rs`.
 
+#### AEAD routing: `ring` fast path, RustCrypto tail
+
+`crypto_one_time_aead` routes the **mainline AES-GCM shape** through
+`ring::aead` (BoringSSL asm, the same class as OTP's OpenSSL) and keeps the
+exotic tail on the pure-Rust `gcm_op_raw` path. The split (`cipher.rs`
+`ring_gcm_op`):
+
+| shape                                            | backend           | why |
+|--------------------------------------------------|-------------------|-----|
+| `aes_128_gcm` / `aes_256_gcm`, 96-bit IV, 16-byte tag | `ring::aead`  | the common case; `ring` exposes `AES_128_GCM`/`AES_256_GCM` with a fixed 12-byte nonce + 16-byte tag |
+| `aes_192_gcm` (any)                              | `aes-gcm` 0.10    | `ring::aead` exposes no AES-192-GCM |
+| non-96-bit IV (any GCM cipher)                   | `aes-gcm` 0.10    | needs the manual GHASH J0 derivation (NIST SP 800-38D S 7.1); `ring`'s `Nonce` is fixed at 12 bytes |
+| truncated tag (`< 16` bytes)                     | `aes-gcm` 0.10    | `ring`'s GCM tag is fixed at 16 bytes |
+| `chacha20_poly1305`, `aes_*_ccm`                 | RustCrypto        | left as-is (ChaCha20-Poly1305 is a lane candidate -- see below) |
+
+**Why:** the AEAD surface was ~28x OTP's instruction count (perf floor run
+`nif-perf-floor-2026-07-10.md`); the profile put 88% of the cost inside the
+RustCrypto `aes-gcm` primitives (one-block-at-a-time autodetect dispatch,
+separate CTR + GHASH passes) and only ~2.4% in DREAM glue -- a crypto-library
+bulk-throughput gap, not a native-boundary gap. `ring`'s SHA path was already
+at OTP parity for the same reason (BoringSSL asm), so routing the common GCM
+shape through `ring` closes the gap without a new C dependency (`ring` is
+already an in-tree dep) or any `unsafe` (ADR 0026's `c-openssl` covers only the
+exotic-curve *correctness* tail, not this perf reroute -- no new ADR). Landed
+result: the `crypto_aead` row fell from ~28x to **2.10x** OTP instructions
+(`ring`'s VAES/AVX2 GCM is at parity; the 2.10x residual is the shared
+native-boundary payload-copy tax -- `flatten_iodata` in-copy + `Term::binary`
+out-copy -- not the crypto, a cross-cutting follow-up). Run doc:
+`docs/perf/runs/crypto-aead-ring-2026-07-11.md`.
+
+**Behaviourally invisible.** AES-GCM is deterministic, so `ring` produces
+byte-identical ciphertext / tag / recovered plaintext to the RustCrypto path
+and to OTP, and its constant-time tag check makes the same accept/reject
+decision (tag mismatch still returns the atom `error`, not an exception). The
+full boundary is differential-pinned against OTP 29.0.1 in
+`tests/gcm_ring_boundary_kat.rs`: the 24-row matrix of
+`{128,192,256}-gcm x {96-bit, non-96-bit IV} x {16-byte, 12-byte tag} x {AAD,
+empty} x {encrypt, decrypt, corrupted-tag}` byte-matches OTP on every row, and
+the existing `tests/gcm_variv_kat.rs` IV=12 vectors now exercise the `ring`
+path against their committed OTP bytes.
+
 ### Public-key BIFs
 
 - **`crypto:mod_pow/3`** -- bignum modular exponentiation. Args and result are

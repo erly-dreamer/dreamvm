@@ -1652,6 +1652,25 @@ fn aead_impl(
     let data_bytes = flatten_iodata(&in_text)?;
     let aad_bytes = flatten_iodata(&aad)?;
 
+    // Fast path: the mainline AES-128/256-GCM shape (96-bit IV, 16-byte tag)
+    // runs through ring::aead (BoringSSL asm, OTP-class), consuming the
+    // flattened payload as the in-place work buffer. The RustCrypto match below
+    // serves everything ring does not cover (AES-192-GCM, non-96-bit IVs,
+    // truncated tags, ChaCha20-Poly1305, CCM). See the `ring_gcm_*` helpers.
+    if let Some(alg) = ring_gcm_alg(name.as_str(), key_bytes.len())
+        && ring_gcm_eligible(&iv_bytes, &tag_or_len, encrypt)
+    {
+        return ring_gcm_run(
+            alg,
+            &key_bytes,
+            &iv_bytes,
+            data_bytes,
+            &aad_bytes,
+            &tag_or_len,
+            encrypt,
+        );
+    }
+
     match name.as_str() {
         "aes_128_gcm" => aes_128_gcm_op(
             &key_bytes,
@@ -1957,6 +1976,91 @@ where
             Ok(aead_decrypt_error_term())
         } else {
             Ok(Term::binary(gctr(ctr1, data)))
+        }
+    }
+}
+
+/// The common AES-GCM shape that `ring::aead` serves at OTP-class speed:
+/// AES-128/256-GCM with a full 16-byte tag. `ring` exposes `AES_128_GCM` /
+/// `AES_256_GCM` (BoringSSL asm), keyed off the key length so the generic
+/// `aes_gcm` alias routes too. Returns `None` for `aes_192_gcm` (no `ring`
+/// AES-192-GCM) and for a wrong key length (which the RustCrypto per-cipher op
+/// then rejects with `badarg`, preserving the error order).
+fn ring_gcm_alg(name: &str, key_len: usize) -> Option<&'static ring::aead::Algorithm> {
+    match (name, key_len) {
+        ("aes_128_gcm", 16) | ("aes_gcm", 16) => Some(&ring::aead::AES_128_GCM),
+        ("aes_256_gcm", 32) | ("aes_gcm", 32) => Some(&ring::aead::AES_256_GCM),
+        _ => None,
+    }
+}
+
+/// Whether the IV and tag land inside `ring::aead` GCM's fixed shape: a 12-byte
+/// (96-bit) nonce and a full 16-byte tag. Non-96-bit IVs (manual GHASH J0
+/// derivation) and truncated tags stay on the RustCrypto `gcm_op_raw` path.
+fn ring_gcm_eligible(iv: &[u8], tag_or_len: &Term, encrypt: bool) -> bool {
+    if iv.len() != 12 {
+        return false;
+    }
+    if encrypt {
+        matches!(tag_or_len.view(), ReprView::Int(16))
+    } else {
+        matches!(tag_or_len.view(), ReprView::Binary(t) if t.len() == 16)
+    }
+}
+
+/// Run the AES-GCM operation through `ring::aead`. The caller has already
+/// confirmed the shape via [`ring_gcm_alg`] + [`ring_gcm_eligible`], so this
+/// consumes the already-flattened `data` buffer as the in-place work buffer --
+/// no re-copy of the payload.
+///
+/// The reroute is behaviourally invisible: AES-GCM is deterministic, so `ring`
+/// produces byte-identical ciphertext / tag / recovered plaintext to the
+/// RustCrypto path and to OTP, and its constant-time tag check makes the same
+/// accept/reject decision (a tag mismatch returns the atom `error` as a value,
+/// not an exception). `key` is `alg`'s length by construction, so the
+/// `UnboundKey` / `Nonce` builds are defensive arms.
+fn ring_gcm_run(
+    alg: &'static ring::aead::Algorithm,
+    key: &[u8],
+    iv: &[u8],
+    mut data: Vec<u8>,
+    aad: &[u8],
+    tag_or_len: &Term,
+    encrypt: bool,
+) -> Result<Term, Exception> {
+    let badarg = || Exception::error(Term::atom(atom_badarg().clone()));
+
+    let unbound = ring::aead::UnboundKey::new(alg, key).map_err(|_| badarg())?;
+    let sealing = ring::aead::LessSafeKey::new(unbound);
+    let nonce = ring::aead::Nonce::try_assume_unique_for_key(iv).map_err(|_| badarg())?;
+    let ring_aad = ring::aead::Aad::from(aad);
+
+    if encrypt {
+        // Seal in place on the flattened payload; `ring` appends the 16-byte
+        // tag. Split it back out for the `{CipherText, Tag}` return shape.
+        sealing
+            .seal_in_place_append_tag(nonce, ring_aad, &mut data)
+            .map_err(|_| badarg())?;
+        let ct_len = data.len() - 16;
+        let tag = data[ct_len..].to_vec();
+        data.truncate(ct_len);
+        Ok(Term::tuple(vec![Term::binary(data), Term::binary(tag)]))
+    } else {
+        // `open_in_place` needs ciphertext||tag contiguous; append the tag onto
+        // the flattened ciphertext, then decrypt in place.
+        let ReprView::Binary(tag) = tag_or_len.view() else {
+            return Err(badarg()); // unreachable: eligibility checked the 16-byte binary
+        };
+        let ct_len = data.len();
+        data.extend_from_slice(tag);
+        match sealing.open_in_place(nonce, ring_aad, &mut data) {
+            Ok(_) => {
+                // The plaintext occupies the leading `ct_len` bytes in place.
+                data.truncate(ct_len);
+                Ok(Term::binary(data))
+            }
+            // Tag mismatch: OTP returns the atom `error` as a value, not an exception.
+            Err(_) => Ok(aead_decrypt_error_term()),
         }
     }
 }
