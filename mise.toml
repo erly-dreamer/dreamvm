@@ -11,7 +11,14 @@
 # This pin tracks erly's `mise.toml` -- DREAM consumes erly crates via
 # path dep and shares its fixture toolchain. Bumps coordinate.
 #
-# The Rust toolchain is pinned separately via `rust-toolchain.toml`.
+# The Rust toolchain is pinned here too (see `rust` under [tools]).
+# mise's env export sets RUSTUP_TOOLCHAIN, which OVERRIDES
+# `rust-toolchain.toml` -- so the two pins MUST move together or the
+# override silently wins. Treat `rust-toolchain.toml` as the value of
+# record (the exact dev compiler); this `rust` entry exists so mise-driven
+# shells and CI resolve that same version rather than the global mise
+# `rust = "latest"` (which floats and only agreed with the toml by
+# coincidence).
 #
 # To install everything pinned below: `mise install`.
 
@@ -32,3 +39,9 @@ gleam = "1.15.0"
 # `just preflight` (full local CI sweep) are the canonical entry
 # points; see `justfile`.
 just = "1.51.0"
+
+# Host Rust toolchain. Pinned here AND in `rust-toolchain.toml`; the two
+# MUST match (see the header note on the RUSTUP_TOOLCHAIN override).
+# cranelift-jit sets the floor -- 0.133 requires rustc 1.94 -- so bump
+# both files together whenever the cranelift dep bumps.
+rust = { version = "1.94.0", components = "clippy,rustfmt" }
