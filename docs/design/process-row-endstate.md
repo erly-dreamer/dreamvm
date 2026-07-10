@@ -267,6 +267,8 @@ process's slot:
 - the monitor/alias table handle (`ProcessRareState`), reached without a probe;
 - the `receive_timer` handle (arm/cancel without a probe);
 - the pending-wake hint (the `Wake`/`FastSend` classification already exists);
+  this is the wake bit the v0.8 native-process tier also rides -- see reservation
+  R1 in section 11;
 - the fcalls bridge (the interpreter charges reductions on `ProcessImpl.fcalls`;
   `loop_rec_end` charges 1/scanned-message -- the resident context keeps that on
   the execution half, unchanged).
@@ -428,7 +430,10 @@ the monitor install touches SELF (the owned/pointed context) and TARGET (the
 table) as two disjoint accesses with no `get_disjoint_mut` dance and one fewer
 keyed probe. `demonitor` on reply is the mirror. The mint itself (a fresh Ref)
 and the two-directional install (`monitors_out` on the caller, `monitors_in` on
-the target) are genuinely-needed OTP work and stay.
+the target) are genuinely-needed OTP work and stay. The alias RESOLUTION point
+(where a reply's alias ref maps to its owner, `AliasRegistry::owner_of`) is the
+seam the v0.8 interop widens -- see reservation R2 in section 11; design it as
+one match arm on the widened value type, not a second routing pass.
 
 ## 8. Sequencing: pre-JIT vs with-JIT
 
@@ -548,6 +553,74 @@ No graveyard-free >=2% machinery lever exists on this row. That is the finding.
 The machinery's end-state is the join, and the join's payoff is the JIT it
 unblocks plus the continuation seam only it can remove -- landing alongside the
 term-model and dispatch programs, not instead of them.
+
+## 11. v0.8 interop reservations (do not re-derive)
+
+The v0.8 Rust<->BEAM interop tier (the ergonomic layer over v0.7's native-call
+boundary) reuses this machinery. Four seams must be SHAPED for it now, so the
+interop lands as one arm / one consumer on top rather than re-deriving the
+process row. The authoritative AwaitMailbox spec lives in the native-boundary
+design lane (task #74); this design's job is only to leave the seams the right
+shape. None of these adds v0.8 work to a v0.7 increment -- they are constraints
+on HOW the increments below are shaped.
+
+- R1. AwaitMailbox is a first-class wake consumer (constrains increment B's wake
+  design, section 5). `NativeOutcome::AwaitMailbox(AwaitReserved)` is reserved,
+  uninhabited today (`dreamvm-error/src/lib.rs:585`); the wake plumbing
+  (`Process::wake_eligible()` + the `trap_wants_mailbox` bit) already shipped in
+  NIF-1 checkpoint 1. A trap-parked native process (the `TrapWaiting` state,
+  section 5's write-back matrix) that is awaiting a mailbox arrival MUST be a wake
+  target with the SAME classified-hint precision as an interpreter `Waiting`
+  process: the `Wake`/`FastSend` preflip machinery flips it and carries its
+  priority identically. Plain and selective native receive wake through the SAME
+  `trap_wants_mailbox` bit; they differ ONLY at poll time -- a plain receive takes
+  the head, a selective receive runs a save_ptr-preserving `take_matching` scan
+  over new arrivals (the native twin of `try_receive`, reusing the resident
+  context's Inbox + save pointer, section 5). The receive-timeout path gains an
+  `AwaitTimeout` wheel kind alongside the existing `ReceiveTimeout`. Consequence
+  for this design: the resident context (section 5) must expose the Inbox and its
+  save pointer to a NATIVE poller the same way it exposes them to the interpreter
+  ops -- do not bake "the consumer is the interpreter" into the checkout API; the
+  native selective-receive poll is a second consumer of the same `try_receive` /
+  save-pointer surface. The wake-classification hint (section 5, the `Wake`/
+  `FastSend` field) is the shared bit; note it there.
+
+- R2. The alias registry reserves a widened target (constrains section 7). Today
+  `AliasRegistry.alias_to_owner: HashMap<ErlRef, ErlPid>`
+  (`dreamvm-process/src/alias_registry.rs:56`) maps an alias ref to a bare owner
+  pid. The interop widens the VALUE to `AliasTarget::{ Pid(ErlPid),
+  Channel(CompletionSender) }` so an external Rust caller's reply routes to a
+  completion channel instead of a process mailbox. Design the single
+  scheduler-thread resolution point (where `op_send` / the reply-delivery path
+  resolves an alias ref to its destination) so that becomes ONE extra match arm
+  on the widened value type, NOT a second routing pass layered over pid routing:
+  the reply term is copied off-heap (a `CompletionSender` receives an owned term
+  that has crossed the VM boundary), and a late reply arriving after the caller's
+  timeout drops silently (the channel is already closed -- the mirror of an alias
+  reply to a dead pid). Consequence for this design: the monitor/alias rework
+  (section 7) must keep alias resolution a SINGLE point with a single owner value
+  it matches on, so the widening is additive. It must not fan alias resolution
+  across the five ops.
+
+- R3. The interop eval helper is a per-call process spawn (a served consumer).
+  The interop's `eval`-style helper spawns a fresh process per call, so the
+  spawn + mailbox-setup + switch-to-receiver hop cost this design governs SETS THE
+  FLOOR for every interop eval round-trip. It is a served consumer of the exact
+  hop the section-6 budget measures: any reduction in the spawn/receive envelope
+  (the resident-context join, the continuation seam removal) lowers the interop
+  eval floor for free. No new work here -- just recorded so the interop does not
+  independently re-optimize a spawn+receive path this program already owns.
+
+- R4. Two distinct copies -- do not conflate them in the budget (constrains
+  section 6). This program eliminates the IN-VM mailbox-append clone (the
+  `Term::clone` into the receiver's Inbox, part of section 1's ~18.3% term
+  clone/drop, owned by #59). The interop SEPARATELY pays a C4 copy-OUT (an
+  `OwnedTerm` off-heap detach) when a term crosses OUT to a Rust caller. These are
+  TWO DIFFERENT copies at two different boundaries: the section-6 instruction
+  budget accounts ONLY the in-VM copy; the interop copy-out is a separate line the
+  interop tier owns and must not be folded into this row's term-model share. A
+  future lane reading the budget must not "double-count" or "reclaim" the
+  copy-out here -- it is not on this hop.
 
 ## Delegation notes (for the executor of each increment)
 
