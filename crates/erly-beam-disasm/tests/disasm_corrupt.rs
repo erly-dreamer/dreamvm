@@ -478,3 +478,24 @@ fn corrupt_line_chunk_surfaces_chunk_decode_error() {
         Err(DisasmError::ChunkDecode { table: "Line", .. })
     ));
 }
+
+#[test]
+fn type_chunk_first_entry_not_any_is_rejected() {
+    // OTP's loader rejects a Type chunk whose entry 0 is not the any-type
+    // sentinel (beam_file.c: LoadAssert(entries[0].type_union == BEAM_TYPE_ANY)).
+    // Patch the fixture's Type chunk to a single concrete-typed entry and
+    // confirm disassemble surfaces the typed error before trusting the facts.
+    // Payload: version 4 (OTP 29), count 1, one entry whose only primary bit
+    // is INTEGER (0x0020) -- not the all-bits any sentinel.
+    #[rustfmt::skip]
+    let payload = [
+        0, 0, 0, 4,     // version 4 (OTP 29)
+        0, 0, 0, 1,     // count 1
+        0x00, 0x20,     // entry 0: INTEGER only (not ANY)
+    ];
+    let bytes = with_named_chunk_payload(SMOKE, b"Type", &payload);
+    assert!(matches!(
+        disasm_bytes(&bytes),
+        Err(DisasmError::MalformedTypeChunk { .. })
+    ));
+}

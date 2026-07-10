@@ -12,6 +12,14 @@ const VERSION_29: u32 = 4;
 const VERSION_27: u32 = 3;
 const VERSION_26: u32 = 2;
 
+/// Number of primary-type kinds in the "any type" sentinel, by Type-chunk
+/// version. OTP 29 (v4) adds the native-record bit for thirteen kinds; OTP
+/// 27/28 (v3) has the twelve older kinds. erly decodes each version into its
+/// own primary-type universe rather than force-normalising older chunks up to
+/// the v4 bit layout, so the any-type entry has exactly this many kinds.
+const ANY_KIND_COUNT_V29: usize = 13;
+const ANY_KIND_COUNT_V27: usize = 12;
+
 const BIT_ATOM: u16 = 1 << 0;
 const BIT_BITSTRING: u16 = 1 << 1;
 const BIT_CONS: u16 = 1 << 2;
@@ -167,7 +175,36 @@ pub(crate) fn decode_type_table(raw: Option<&[u8]>) -> Result<Vec<BeamType>, Dis
             what: "trailing bytes after declared type table entries",
         });
     }
+    if !first_entry_is_any_sentinel(version, &out) {
+        return Err(DisasmError::MalformedTypeChunk {
+            what: "first type table entry is not the any-type sentinel",
+        });
+    }
     Ok(out)
+}
+
+/// Whether `table`'s first entry is the "any type" sentinel OTP's loader
+/// requires at index 0 for the versions it structurally validates -- OTP 27/28
+/// (v3) and OTP 29 (v4). See `beam_file.c` `parse_type_chunk_data`:
+/// `LoadAssert(entries[0].type_union == BEAM_TYPE_ANY)` alongside the
+/// empty-range `LoadAssert(entries[0].min > entries[0].max)`. Older chunks are
+/// discarded wholesale by OTP (`init_fallback_type_table`) and never validated,
+/// so this returns `true` for them -- erly must not reject what OTP accepts.
+///
+/// The sentinel is the full primary-kind set for the version (see
+/// [`ANY_KIND_COUNT_V29`] / [`ANY_KIND_COUNT_V27`]) and carries no numeric
+/// range, matching OTP's empty-range assertion and the compiler's bounds-free
+/// `encode_ext(any)` (`beam_asm` seeds `beam_dict:type(any, _)` at index 0).
+fn first_entry_is_any_sentinel(version: u32, table: &[BeamType]) -> bool {
+    let full_kind_count = match version {
+        VERSION_29 => ANY_KIND_COUNT_V29,
+        VERSION_27 => ANY_KIND_COUNT_V27,
+        _ => return true,
+    };
+    matches!(
+        table.first(),
+        Some(entry) if entry.kinds.len() == full_kind_count && entry.numeric_range.is_none()
+    )
 }
 
 struct TypeCursor<'a> {
@@ -279,12 +316,29 @@ mod tests {
         bytes
     }
 
+    /// Wire bits of the OTP 29 any-type sentinel: all thirteen primary bits,
+    /// no metadata -- what the compiler emits at index 0 and the loader
+    /// requires there.
+    const ANY_SENTINEL_V29_BITS: u16 = (1 << ANY_KIND_COUNT_V29) - 1;
+
+    /// Build a v29 Type chunk whose first entry is the required any-type
+    /// sentinel, followed by `extra_count` further pre-encoded entries in
+    /// `extra`. Inspect the entries under test at `table[1..]`.
+    fn chunk_with_any(extra_count: u32, extra: &[u8]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&VERSION_29.to_be_bytes());
+        bytes.extend_from_slice(&(extra_count + 1).to_be_bytes());
+        bytes.extend_from_slice(&ANY_SENTINEL_V29_BITS.to_be_bytes());
+        bytes.extend_from_slice(extra);
+        bytes
+    }
+
     #[test]
     fn decode_otp29_native_record() {
-        let bytes = chunk(VERSION_29, &BIT_NATIVE_RECORD.to_be_bytes());
+        let bytes = chunk_with_any(1, &BIT_NATIVE_RECORD.to_be_bytes());
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
         assert_eq!(
-            table[0],
+            table[1],
             BeamType {
                 kinds: vec![BeamTypeKind::NativeRecord],
                 numeric_range: None,
@@ -304,17 +358,14 @@ mod tests {
     #[test]
     fn decode_integer_range() {
         let bits = BIT_INTEGER | BIT_LOWER_BOUND;
-        let mut entries = Vec::new();
-        entries.extend_from_slice(&bits.to_be_bytes());
-        entries.extend_from_slice(&1i64.to_be_bytes());
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&VERSION_29.to_be_bytes());
-        bytes.extend_from_slice(&1u32.to_be_bytes());
-        bytes.extend_from_slice(&entries);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&bits.to_be_bytes());
+        extra.extend_from_slice(&1i64.to_be_bytes());
+        let bytes = chunk_with_any(1, &extra);
 
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
         assert_eq!(
-            table[0].numeric_range,
+            table[1].numeric_range,
             Some(BeamTypeRange {
                 low: BeamTypeBound::Value(1),
                 high: BeamTypeBound::PosInf,
@@ -324,35 +375,33 @@ mod tests {
 
     #[test]
     fn decode_bitstring_unit_defaults_to_one() {
-        let bytes = chunk(VERSION_29, &BIT_BITSTRING.to_be_bytes());
+        let bytes = chunk_with_any(1, &BIT_BITSTRING.to_be_bytes());
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
-        assert_eq!(table[0].bitstring_unit, Some(1));
+        assert_eq!(table[1].bitstring_unit, Some(1));
     }
 
     #[test]
     fn decode_single_bitstring_unit_metadata_matches_beam_disasm() {
         let bits = BIT_BITSTRING | BIT_UNIT;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&VERSION_29.to_be_bytes());
-        bytes.extend_from_slice(&1u32.to_be_bytes());
-        bytes.extend_from_slice(&bits.to_be_bytes());
-        bytes.push(7);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&bits.to_be_bytes());
+        extra.push(7);
+        let bytes = chunk_with_any(1, &extra);
 
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
-        assert_eq!(table[0].bitstring_unit, Some(1));
+        assert_eq!(table[1].bitstring_unit, Some(1));
     }
 
     #[test]
     fn decode_union_bitstring_unit_metadata_matches_beam_disasm() {
         let bits = BIT_INTEGER | BIT_BITSTRING | BIT_UNIT;
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&VERSION_29.to_be_bytes());
-        bytes.extend_from_slice(&1u32.to_be_bytes());
-        bytes.extend_from_slice(&bits.to_be_bytes());
-        bytes.push(7);
+        let mut extra = Vec::new();
+        extra.extend_from_slice(&bits.to_be_bytes());
+        extra.push(7);
+        let bytes = chunk_with_any(1, &extra);
 
         let table = decode_type_table(Some(&bytes)).expect("Type chunk decodes");
-        assert_eq!(table[0].bitstring_unit, Some(7));
+        assert_eq!(table[1].bitstring_unit, Some(7));
     }
 
     #[test]
@@ -389,5 +438,69 @@ mod tests {
             decode_type_table(Some(&bytes)),
             Err(DisasmError::MalformedTypeChunk { .. })
         ));
+    }
+
+    #[test]
+    fn any_sentinel_first_entry_is_accepted() {
+        // The well-formed shape the compiler emits: the any sentinel at index
+        // 0, a concrete type after it.
+        let bytes = chunk_with_any(1, &BIT_INTEGER.to_be_bytes());
+        let table = decode_type_table(Some(&bytes)).expect("well-formed Type chunk decodes");
+        assert_eq!(table[0].kinds.len(), ANY_KIND_COUNT_V29);
+        assert!(table[0].numeric_range.is_none());
+        assert_eq!(table[1].kinds, vec![BeamTypeKind::Integer]);
+    }
+
+    #[test]
+    fn first_entry_not_any_is_rejected() {
+        // Matches OTP's load-time
+        // `LoadAssert(entries[0].type_union == BEAM_TYPE_ANY)`.
+        let bytes = chunk(VERSION_29, &BIT_INTEGER.to_be_bytes());
+        assert!(matches!(
+            decode_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn first_entry_missing_one_kind_is_rejected() {
+        // All-but-one primary bit is not the any sentinel.
+        let almost_any = ANY_SENTINEL_V29_BITS & !BIT_INTEGER;
+        let bytes = chunk(VERSION_29, &almost_any.to_be_bytes());
+        assert!(matches!(
+            decode_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn empty_table_is_rejected_for_validated_version() {
+        // OTP asserts `count >= 1`; entry 0 must exist to be the any sentinel.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&VERSION_29.to_be_bytes());
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        assert!(matches!(
+            decode_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn v27_first_entry_not_any_is_rejected() {
+        // OTP 27/28 (v3) chunks are structurally validated by OTP too.
+        let bytes = chunk(VERSION_27, &BIT_INTEGER.to_be_bytes());
+        assert!(matches!(
+            decode_type_table(Some(&bytes)),
+            Err(DisasmError::MalformedTypeChunk { .. })
+        ));
+    }
+
+    #[test]
+    fn v26_first_entry_not_any_is_accepted() {
+        // OTP 26 (v2) Type chunks are discarded wholesale by OTP's loader
+        // (`init_fallback_type_table`), never structurally validated, so erly
+        // must not reject a non-any entry 0 in them.
+        let bytes = chunk(VERSION_26, &BIT_INTEGER.to_be_bytes());
+        assert!(decode_type_table(Some(&bytes)).is_ok());
     }
 }
