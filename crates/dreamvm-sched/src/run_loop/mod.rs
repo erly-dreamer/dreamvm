@@ -452,14 +452,60 @@ impl Scheduler {
         }
     }
 
+    /// Whether the just-yielded process may re-enter directly (same-process fast
+    /// resume) instead of paying the park/enqueue/dequeue round-trip plus the
+    /// full pre-dispatch drain.
+    ///
+    /// # Per-worker facts (R2a: default multi-scheduler)
+    ///
+    /// The predicate is entirely a function of THIS worker's own state, so it is
+    /// correct at any `+S N`, not just `N == 1`. In the R6 multi-scheduler
+    /// runtime each `Scheduler` owns its `pool`, `table`, and `io` outright and
+    /// runs on its own thread; a sibling never mutates them directly -- all
+    /// cross-scheduler effects (a send/signal to a process homed here, a
+    /// `MigrateRequest` from a steal probe) arrive on `io.sched_inbox_rx`, which
+    /// this predicate requires to be empty. So "this worker has no other runnable
+    /// work and nothing is staged" is a per-worker fact that holds independent of
+    /// what the siblings are doing.
+    ///
+    /// The R1-R5 versions gated on `scheduler_count() == 1` as a conservative
+    /// placeholder while the runtime was still single-threaded (the same posture
+    /// as the count-derived `smp_support`, see `run_one`'s `SchedulerInfo`). R6
+    /// made the runtime genuinely SMP-capable, so the count gate is dropped and
+    /// the fast resume runs in the DEFAULT (`N = cores`) config -- where it was
+    /// previously disabled entirely, leaving the daemon slower than the N=1
+    /// `dream run` path this predicate already accelerated.
+    ///
+    /// # Fairness (re-checked every slot, including continuation slots)
+    ///
+    /// The caller invokes this at the tail of EVERY slot before deciding to
+    /// continue, so any freshly-staged work stops the continuation on the next
+    /// boundary (at most one slot of staleness -- the same reduction-boundary
+    /// slack a normal schedule-out carries):
+    ///
+    /// - `pool.has_runnable()` -- another process is already runnable on this
+    ///   worker; round-robin fairness requires it gets the next slot.
+    /// - `table.timers().has_scheduled_slots()` -- any armed timer (a
+    ///   `receive ... after` ticker, a `send_after`) blocks continuation, because
+    ///   `expire_timers` only runs on a normal (non-continuation) slot. This is
+    ///   the guardrail that keeps a periodic process from being starved by a hot
+    ///   compute loop: the ticker's armed timer forces a normal slot at (or
+    ///   before) its deadline. Removing it lets the compute loop continue past the
+    ///   deadline and starve the ticker (proved by `starvation_fixture`).
+    /// - `pending_wakeups` / `sched_inbox_rx` / `dist_inbox_rx` -- a staged wake
+    ///   (possibly a higher-priority process, possibly a cross-scheduler
+    ///   delivery) must be drained and dispatched through the normal path first.
+    /// - the `io` / observability guards keep any active port, socket, native
+    ///   host, or trace/profile feature on the fully-drained normal path.
+    ///
+    /// The `SAME_PROCESS_CONTINUATION_BURST` cap bounds an uninterrupted run to a
+    /// fixed number of continuation slots before a mandatory normal slot, a
+    /// backstop even if every quietness check stays satisfied.
     fn can_continue_same_process_after_yield(&self, continuation_slots: u32) -> bool {
         if continuation_slots >= SAME_PROCESS_CONTINUATION_BURST {
             return false;
         }
         if self.pool.has_runnable() {
-            return false;
-        }
-        if self.scheduler_count() != 1 || self.online_scheduler_count() != 1 {
             return false;
         }
         if self.io.halt_drain.is_some()
@@ -3951,5 +3997,184 @@ impl Scheduler {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod same_process_continuation_tests {
+    //! R2a same-process fast-resume: the continuation gate and its fairness
+    //! guardrails, exercised at the DEFAULT multi-scheduler count (`+S N`, N>1)
+    //! where the pre-R2a `scheduler_count == 1` gate disabled it entirely.
+    //!
+    //! These drive one scheduler directly (no sibling threads): `set_scheduler_count(N)`
+    //! makes this worker believe it is one of N, which is exactly the state the
+    //! relaxed gate must handle -- its predicate is a function of this worker's
+    //! own `pool`/`table`/`io` only, so a single instance is a faithful and
+    //! deterministic probe of the N>1 decision.
+
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+
+    /// A tight `Label(1); Jump Label(1)` loop: burns a full `SLOT_BUDGET` of
+    /// reductions per slot and never returns, so every slot ends on a
+    /// budget-exhaustion `Yielded` -- the same-process continuation path.
+    fn spinner_module(atoms: &AtomTable, name: &str) -> (DreamModule, dreamvm_term::AtomIndex) {
+        let mod_name = atoms.intern(name).unwrap();
+        let func = atoms.intern("run").unwrap();
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Jump { label: Label(1) },
+        ];
+        let mut label_offsets = LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: func.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        );
+        (module, func)
+    }
+
+    fn new_scheduler() -> Scheduler {
+        Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    fn spawn_spinner(sched: &mut Scheduler, name: &str) -> ErlPid {
+        let (module, func) = spinner_module(sched.atom_table(), name);
+        sched.spawn(
+            module,
+            EntryPoint {
+                function: func,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        )
+    }
+
+    fn reductions_of(sched: &Scheduler, pid: &ErlPid) -> u64 {
+        sched.table.get(pid).map(|p| p.reductions).unwrap_or(0)
+    }
+
+    /// R2a: at the default `N>1` count a quiet single compute process must
+    /// fast-resume IN PLACE across many slots per drive, instead of a
+    /// scheduler round-trip per slot. Before R2a the `scheduler_count == 1`
+    /// gate forced one slot per drive here, so this reductions total would be
+    /// ~`SLOT_BUDGET`.
+    #[test]
+    fn continuation_engages_at_default_multi_scheduler_count() {
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        let spinner = spawn_spinner(&mut sched, "spinner");
+
+        let result = sched.run_one_with_same_process_continuation(true);
+        assert!(
+            matches!(result, RunResult::Yielded(ref p) if p == &spinner),
+            "an infinite loop must yield, got {result:?}"
+        );
+
+        let reds = reductions_of(&sched, &spinner);
+        let slots = reds / LatencyPolicy::SLOT_BUDGET as u64;
+        assert!(
+            reds > (LatencyPolicy::SLOT_BUDGET as u64) * 8,
+            "R2a: at N>1 a quiet compute process must continue in-place across \
+             many slots per drive; only ~{slots} slot(s) ({reds} reductions) ran"
+        );
+    }
+
+    /// The gate predicate at N>1: permitted under quiescence, and each fairness
+    /// guardrail independently suppresses it. Each `assert!` here is a
+    /// regression pin -- deleting the guardrail it names flips the asserted
+    /// value, which is the "starvation fixture must fail if the guardrail is
+    /// removed" proof at the decision point.
+    #[test]
+    fn continuation_gate_honours_fairness_guardrails_at_multi_scheduler() {
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        let spinner = spawn_spinner(&mut sched, "spinner");
+        let ticker = spawn_spinner(&mut sched, "ticker");
+
+        // Model the running compute process + a parked `receive ... after`
+        // ticker: pull both off the run queue (the compute process holds the
+        // slot; the ticker is blocked), so `has_runnable()` is false and the
+        // TIMER guardrail is the sole discriminator below.
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&ticker));
+        assert!(!sched.pool.has_runnable());
+
+        // R2a: quiet single-process world at N>1 -> continuation permitted.
+        assert!(
+            sched.can_continue_same_process_after_yield(0),
+            "R2a: the gate must permit fast resume at N>1 under quiescence"
+        );
+
+        // Burst cap (bounded budget): a fully quiet world still must yield the
+        // scheduler after the cap so the drains run. Removing the cap check
+        // flips this to `true`.
+        assert!(
+            !sched.can_continue_same_process_after_yield(SAME_PROCESS_CONTINUATION_BURST),
+            "the burst cap must bound uninterrupted continuation"
+        );
+
+        // Anti-starvation: an armed `receive ... after` timer (the ticker's
+        // pending deadline) must force a normal slot so `expire_timers` can
+        // fire it. Removing the `timers().has_scheduled_slots()` check flips
+        // this to `true` and lets the compute loop continue past the deadline.
+        let deadline = dreamvm_timer::now_ms().saturating_add(30_000);
+        sched.table.arm_receive_timer(&ticker, deadline, 0);
+        assert!(
+            !sched.can_continue_same_process_after_yield(0),
+            "anti-starvation: an armed ticker timer must suppress continuation"
+        );
+    }
+
+    /// End-to-end companion to the gate test: with a ticker's timer armed, a
+    /// single drive runs the compute loop for ~one slot (not the full burst),
+    /// so the outer loop returns to run a normal slot -- `expire_timers` then
+    /// fires the ticker on time. WITHOUT the timer guardrail this same drive
+    /// would fast-resume up to `SAME_PROCESS_CONTINUATION_BURST` slots in one
+    /// call, blowing past the deadline: the compute loop starves the ticker.
+    #[test]
+    fn armed_ticker_timer_bounds_compute_to_one_slot_per_drive() {
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        let spinner = spawn_spinner(&mut sched, "spinner");
+        let ticker = spawn_spinner(&mut sched, "ticker");
+
+        // Compute process stays runnable; ticker is parked (blocked in
+        // `receive ... after`) with a far-future deadline that never fires
+        // in-test -- only its PRESENCE on the wheel matters here.
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&ticker));
+        sched.pool.reenqueue(spinner.clone());
+        if let Some(proc) = sched.table.get_mut(&ticker) {
+            proc.status = ProcessStatus::Waiting;
+        }
+        let deadline = dreamvm_timer::now_ms().saturating_add(30_000);
+        sched.table.arm_receive_timer(&ticker, deadline, 0);
+
+        let result = sched.run_one_with_same_process_continuation(true);
+        assert!(
+            matches!(result, RunResult::Yielded(ref p) if p == &spinner),
+            "the compute loop must yield, got {result:?}"
+        );
+        let reds = reductions_of(&sched, &spinner);
+        let slots = reds / LatencyPolicy::SLOT_BUDGET as u64;
+        assert!(
+            reds <= (LatencyPolicy::SLOT_BUDGET as u64) * 2,
+            "anti-starvation: an armed ticker timer must bound the compute loop \
+             to ~one slot per drive; it ran ~{slots} slot(s) ({reds} reductions) \
+             in a single drive -- the ticker's deadline would be missed"
+        );
     }
 }
