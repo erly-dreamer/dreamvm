@@ -240,6 +240,10 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
         // off-arena. At C1.5 (flip OFF) no word is arena-resident, so it is
         // vacuously satisfied; the load-bearing version lands with C2's
         // construction-path off-heap promotion (the deferred C1.6 work).
+        // `map` is consumed only by the debug_assertions tripwire below, so
+        // release builds would flag it unused (dev-profile clippy never sees
+        // this: debug_assertions is on there).
+        #[cfg_attr(not(debug_assertions), allow(unused_variables))]
         Boxed::HamtMap(map) =>
         {
             #[cfg(debug_assertions)]
