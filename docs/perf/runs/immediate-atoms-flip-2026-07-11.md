@@ -360,3 +360,57 @@ single-threaded.
   guard is DELETED by the flip (no boxed atom to race), so those rigs now cover a
   strictly smaller surface. Recommend a run at integration regardless.
 - **Perf measurement**: counters_add A/B (flip vs pre-flip binary) -- see below.
+
+### Measured rows: A/B `instructions:u`, flip vs pre-flip, boot-subtracted
+
+Flip binary = HEAD; pre-flip binary = built at `0ccdd754` (behaviourally
+pre-flip). Both return the identical answer per row. `instructions:u`, REPEAT=5
+and REPEAT=7 reproduce to the digit (deterministic; not noise). Ratio = flip /
+pre-flip; **< 1.0 = flip does FEWER instructions (better).**
+
+| workload      | flip net | pre-flip net | ratio  | read |
+|---------------|----------|--------------|--------|------|
+| counters_add  | 4.530B   | 4.477B       | **1.012** | HEADLINE -- +1.2%, a small LOSS |
+| gen_server    | 9.575B   | 9.670B       | 0.990  | -1.0% win (msg-copy tag) |
+| ring          | 0.514B   | 0.521B       | 0.987  | -1.4% win (per-hop tag copy) |
+| fib (control) | 0.103B   | 0.103B       | 1.001  | neutral (no atoms) -- as predicted |
+| sieve (ctrl)  | 0.782B   | 0.752B       | 1.040  | +4.0% -- control REGRESSION, unexpected |
+
+**Honest verdict: the flip is NOT the projected counters win; it is a perf
+wash-to-slight-regression as landed.** Two effects, both real:
+
+1. **The registry `RwLock` read per `view()` outweighs the immediate-atom
+   clone/drop saving on the `ok` storm (counters +1.2%).** This is EXACTLY the
+   Wall-3 follow-up the `atom_registry` module doc pre-registered: "a `RwLock`
+   read per atom comparison could bounce a cache line ... a lock-free append-only
+   read path is the documented follow-up **iff** the flip's measurement shows the
+   read cost regresses the atom-heavy rows." It does. The clone got cheaper
+   (`counters::ok()` box-refcount-bump -> word-copy), but every `view()` of that
+   `ok` (classify / eq / store / match) now pays an `RwLock::read` + `Vec` index,
+   and the ok-storm views far more than it clones.
+2. **A small control regression on the atom-free hot path (sieve +4%).** sieve
+   has zero atoms, so this is not an atom cost -- it is the interpreter's core
+   `classify` / `view` dispatch perturbed by the added `TAG_ATOM` / `Tag::Atom`
+   match arm (the cons/int arms sieve hammers recompiled slightly heavier).
+   Deterministic, so real; cause not fully isolated this lane.
+
+The message-copy-heavy atom rows (gen_server, ring) DO show the intended small
+win (immediate tag copy, no receiver-side re-box), confirming the mechanism works
+where `view()` pressure is low.
+
+### The unlock + recommendation
+
+The structural wins landed unconditionally: `Boxed::Atom` deleted, the
+untabled-boxed-atom arc-A UAF class eliminated, GC roots shrink, the zero-churn
+`&'static` projection holds, and the whole atom index is now canonical. But the
+**perf** win is gated on the lock-free append-only registry read path
+(`boxcar`/`elsa`-style atomically published segment store) replacing the single
+`RwLock` -- the documented follow-up, now triggered by evidence. A second,
+smaller follow-up: profile the `classify`/`view` dispatch to recover the sieve
+control's +4% (an ord0-in-word `cmp` per §Wall-3, plus a hot-arm-first dispatch
+shape, are the candidates).
+
+Recommendation to the integrator: land the flip for its structural value and to
+UNBLOCK the registry work, OR hold it and land it together with the lock-free
+registry read so the series is net-perf-positive at the row level. This is an
+integration call above the lane; the correctness gate is green either way.
