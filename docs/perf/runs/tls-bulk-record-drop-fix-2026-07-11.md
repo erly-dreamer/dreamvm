@@ -113,8 +113,14 @@ once the drain lands. Fast (~0.1 s).
   receive-stall the fixture header warns about). Not a regression from this
   change; a separate active-delivery item.
 - **`{recbuf}` / `{sndbuf}` not honored like OTP**: at `recbuf=4096` OTP applied
-  it (client blocked on a zero window) while DREAM clamped to 131072 and did not
-  backpressure `ssl:send` the same way (rustls buffers unboundedly in userspace).
-  Minor socket-option parity gap; noted, not fixed here.
+  it (client blocked on a zero window) while DREAM clamped to ~131072. FIXED in
+  `ssl-option-parity-2026-07-11.md` (#62 half 1): `ssl:listen`/`ssl:connect` now
+  apply the open-time buffer sizes to the fd. The follow-on claim here that DREAM
+  "did not backpressure `ssl:send` (rustls buffers unboundedly in userspace)" was
+  a CONSEQUENCE of the clamp, not an independent bug -- with the window clamped
+  wide open the sender never felt backpressure. With `{recbuf}` honored the
+  window closes and `ssl:send` backpressures through its trap (bounded, and it
+  does not wedge the scheduler). DREAM blocks earlier than OTP (~68 KB vs
+  ~280 KB, a buffer-size tuning gap), NOT unbounded. See #62 half 2 in that doc.
 - The perf rig's `TLS_PKTSIZE` default stays 262144 in the committed script; raise
   to 786432 at integration (per the rig header note).
