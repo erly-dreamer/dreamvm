@@ -452,9 +452,13 @@ impl Scheduler {
         }
     }
 
-    /// Whether the just-yielded process may re-enter directly (same-process fast
-    /// resume) instead of paying the park/enqueue/dequeue round-trip plus the
-    /// full pre-dispatch drain.
+    /// Whether the next runnable slot may be dispatched INLINE -- re-entering the
+    /// loop directly -- instead of paying the park/enqueue/dequeue round-trip
+    /// plus the full pre-dispatch drain. Shared by both fast-resume levers:
+    /// same-process continuation after a reduction yield (R2a) and
+    /// switch-to-receiver after a `receive` park (R2b). The predicate is
+    /// pid-agnostic: it asks only whether THIS worker's world is quiet enough to
+    /// run one more slot without a scheduler round-trip.
     ///
     /// # Per-worker facts (R2a: default multi-scheduler)
     ///
@@ -501,11 +505,24 @@ impl Scheduler {
     /// The `SAME_PROCESS_CONTINUATION_BURST` cap bounds an uninterrupted run to a
     /// fixed number of continuation slots before a mandatory normal slot, a
     /// backstop even if every quietness check stays satisfied.
-    fn can_continue_same_process_after_yield(&self, continuation_slots: u32) -> bool {
+    fn can_fast_resume_inline(&self, continuation_slots: u32) -> bool {
+        // `has_runnable` is the only run-queue-dependent guardrail; the rest are
+        // in `fast_resume_world_quiet`. The R2b switch-to-receiver decision
+        // checks `fast_resume_world_quiet` DIRECTLY -- before pulling the receiver
+        // off the queue -- so a slot whose world is not quiet (e.g. a
+        // gen_server:call caller's timeout timer is armed) declines without the
+        // dequeue/reenqueue churn.
+        !self.pool.has_runnable() && self.fast_resume_world_quiet(continuation_slots)
+    }
+
+    /// The run-queue-INDEPENDENT half of [`Self::can_fast_resume_inline`]: every
+    /// fast-resume guardrail except this worker's run-queue emptiness (the burst
+    /// cap, halt latch, timers/wakeups/traps, port/socket/native-host I/O,
+    /// cross-scheduler inboxes, and the observability features). Split out so the
+    /// switch-to-receiver path can evaluate the guardrails BEFORE it dequeues the
+    /// receiver (the receiver being on the queue would make `has_runnable` true).
+    fn fast_resume_world_quiet(&self, continuation_slots: u32) -> bool {
         if continuation_slots >= SAME_PROCESS_CONTINUATION_BURST {
-            return false;
-        }
-        if self.pool.has_runnable() {
             return false;
         }
         if self.io.halt_drain.is_some()
@@ -1874,6 +1891,14 @@ impl Scheduler {
             // uses for `pending_wakeups`). Drain order is front-to-back, identical to
             // the prior `for wake_pid in wakeups` consume, so wakeup processing order
             // is byte-identical.
+            // R2b switch-to-receiver bookkeeping: count the processes this slot's
+            // message sends actually woke. When exactly one was woken and it is
+            // the sole runnable process, the loop tail runs it inline instead of a
+            // round-trip (the ping-pong / ring token-hop shape). The receiver's
+            // pid is recovered by `dequeue` at the tail, NOT cloned here, so the
+            // common no-switch slot pays only this counter increment -- never a
+            // per-wake `ErlPid` (node-atom Arc) clone. Reset per slot.
+            let mut woken_count = 0usize;
             for wake_pid in wakeups.drain(..) {
                 // Consolidated wake: a single table.get_mut checks
                 // wake_eligible, flips status to Runnable, and reads the
@@ -1895,6 +1920,7 @@ impl Scheduler {
                     if let Some(task) = self.pool.get_task_mut(&wake_pid) {
                         task.priority = Priority::from_process_priority(prio);
                     }
+                    woken_count += 1;
                     self.pool.wake(wake_pid);
                 } else if self.pool.get_task(&wake_pid).is_none() {
                     // O4d: the wake target has no BEAM `Task` (the
@@ -1924,6 +1950,11 @@ impl Scheduler {
             // transitions the receiving process from `Waiting` to `Runnable` if it
             // is parked in a receive.
             // Same drain-and-restore as the message-wakeup loop above.
+            // `signal_woke_any` gates R2b OFF for any slot that woke a process via
+            // a typed signal (Exit/Down/...): the switch-to-receiver fast path is
+            // for the clean single-message ping-pong only, so a signal wake takes
+            // the fully-drained normal path.
+            let mut signal_woke_any = false;
             for wake_pid in signal_wakeups.drain(..) {
                 let (status, wake_eligible) = self
                     .table
@@ -1939,6 +1970,7 @@ impl Scheduler {
                             proc.status = ProcessStatus::Runnable;
                         }
                         self.sync_task_priority(&wake_pid);
+                        signal_woke_any = true;
                         self.pool.wake(wake_pid);
                     }
                     Some(ProcessStatus::TrapWaiting) => {
@@ -3035,7 +3067,7 @@ impl Scheduler {
                         }
                     }
                     same_process_continue = allow_same_process_continuation
-                        && self.can_continue_same_process_after_yield(continuation_slots);
+                        && self.can_fast_resume_inline(continuation_slots);
                     if same_process_continue {
                         same_process_continue = entry_cache_current;
                     }
@@ -3539,6 +3571,65 @@ impl Scheduler {
                 continuation_slots = continuation_slots.saturating_add(1);
                 continue;
             }
+
+            // R2b switch-to-receiver. A slot that parked its process on `receive`
+            // and woke EXACTLY ONE other process -- with that receiver now the
+            // sole runnable process on this worker -- runs the receiver next
+            // INLINE, skipping the park/enqueue/dequeue round-trip and the full
+            // pre-dispatch drain. This is the ping-pong / gen_server / ring
+            // token-hop steady state (A waits, B runs, B waits, A runs, ...).
+            //
+            // The fairness bound is identical to the same-process continuation:
+            // the shared `can_fast_resume_inline` gate (quiet world -- no armed
+            // timer, no staged signal wake, empty cross-scheduler inbox -- within
+            // the burst cap), re-evaluated here on every hop. A `receive ... after`
+            // park arms a timer, so the caller's own timeout leaves a timer on the
+            // wheel and the gate declines -- switch-to-receiver serves the
+            // timer-free message rows (ring, raw send/receive); the timer-armed
+            // gen_server:call caller falls to the normal path.
+            if allow_same_process_continuation
+                && matches!(slot_result, RunResult::Waiting(_))
+                && woken_count == 1
+                && !signal_woke_any
+                && self.pool.runnable_count() == 1
+                && self.fast_resume_world_quiet(continuation_slots)
+                && let Some(receiver) = self.pool.dequeue()
+            {
+                // `runnable_count() == 1` with exactly one message-wake this slot
+                // means the sole runnable process IS the freshly-woken receiver
+                // (a residual or spawned child would push the count past 1), so
+                // the `dequeue` above pulls it off the run queue -- both making
+                // the world-quiet gate applicable (the receiver on the queue
+                // would make `has_runnable` true) and ensuring the continuation
+                // slot is the receiver's sole dispatch (never a double-run). The
+                // guardrails were already checked via `fast_resume_world_quiet`
+                // ABOVE, so a workload whose switch always declines (a
+                // timer-armed gen_server:call caller) never reaches this dequeue.
+                //
+                // The continuation-slot path skips the normal slot-entry cache
+                // sync and the Runnable->Running flip, so require the receiver's
+                // caches to already match its process flags (the same guard the
+                // same-process path uses) and set it Running here before
+                // re-entering.
+                let cache_current = self
+                    .pool
+                    .get_task(&receiver)
+                    .zip(self.table.get(&receiver))
+                    .map(|(task, proc)| Self::entry_cache_matches_process(task, proc))
+                    .unwrap_or(false);
+                if cache_current {
+                    if let Some(proc) = self.table.get_mut(&receiver) {
+                        proc.status = ProcessStatus::Running;
+                    }
+                    continuation_pid = Some(receiver);
+                    continuation_slots = continuation_slots.saturating_add(1);
+                    continue;
+                }
+                // Cache stale (the receiver was traced / had pending introspect
+                // since its last normal slot): restore it and take the normal
+                // return (a full slot re-syncs its caches).
+                self.pool.reenqueue(receiver);
+            }
             return slot_result;
         }
     }
@@ -4015,7 +4106,9 @@ mod same_process_continuation_tests {
     use super::*;
     use dreamvm_atom_table::AtomTable;
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+    use dreamvm_ir::{
+        DreamModule, FunctionIr, Instruction, Label, LabelOffsets, Operand, Register,
+    };
 
     /// A tight `Label(1); Jump Label(1)` loop: burns a full `SLOT_BUDGET` of
     /// reductions per slot and never returns, so every slot ends on a
@@ -4066,6 +4159,113 @@ mod same_process_continuation_tests {
         sched.table.get(pid).map(|p| p.reductions).unwrap_or(0)
     }
 
+    fn status_of(sched: &Scheduler, pid: &ErlPid) -> Option<ProcessStatus> {
+        sched.table.get(pid).map(|p| p.status.clone())
+    }
+
+    /// A receiver that blocks on `receive`, consumes the first message, then
+    /// returns `ok` (exits normally). Parks on `Wait` while the mailbox is
+    /// empty.
+    fn spawn_receiver_then_exit(sched: &mut Scheduler, name: &str) -> ErlPid {
+        let atoms = sched.atom_table();
+        let mod_name = atoms.intern(name).unwrap();
+        let func = atoms.intern("run").unwrap();
+        let ok = atoms.intern("ok").unwrap();
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::LoopRec {
+                fail: Label(2),
+                dst: Register::X(0),
+            },
+            Instruction::RemoveMessage,
+            Instruction::Move {
+                src: Operand::Literal(Term::atom_indexed(ok)),
+                dst: Register::X(0),
+            },
+            Instruction::Return,
+            Instruction::Label { n: 2 },
+            Instruction::Wait { start: Label(1) },
+        ];
+        let mut label_offsets = LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: func.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        );
+        sched.spawn(
+            module,
+            EntryPoint {
+                function: func,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        )
+    }
+
+    /// A sender that sends `ping` to the pid in X0 (its entry arg), then blocks
+    /// on `receive` forever (the target never replies). It parks on `Wait`,
+    /// leaving the target as the sole freshly-woken process -- the R2b
+    /// switch-to-receiver shape.
+    fn spawn_sender_then_wait(sched: &mut Scheduler, name: &str, target: &ErlPid) -> ErlPid {
+        let target_term = Term::pid(dreamvm_term::Pid::new(target.clone()));
+        let atoms = sched.atom_table();
+        let mod_name = atoms.intern(name).unwrap();
+        let func = atoms.intern("run").unwrap();
+        let ping = atoms.intern("ping").unwrap();
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            // X0 = target pid (entry arg); put the message in X1 and send it.
+            Instruction::Move {
+                src: Operand::Literal(Term::atom_indexed(ping)),
+                dst: Register::X(1),
+            },
+            Instruction::Send,
+            Instruction::Label { n: 2 },
+            Instruction::LoopRec {
+                fail: Label(3),
+                dst: Register::X(0),
+            },
+            Instruction::RemoveMessage,
+            Instruction::Return,
+            Instruction::Label { n: 3 },
+            Instruction::Wait { start: Label(2) },
+        ];
+        let mut label_offsets = LabelOffsets::new();
+        for (i, instr) in instructions.iter().enumerate() {
+            if let Instruction::Label { n } = instr {
+                label_offsets.insert(Label(*n), i);
+            }
+        }
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: func.clone(),
+                arity: 1,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        );
+        sched.spawn(
+            module,
+            EntryPoint {
+                function: func,
+                args: vec![target_term],
+            },
+            SpawnOpts::default(),
+        )
+    }
+
     /// R2a: at the default `N>1` count a quiet single compute process must
     /// fast-resume IN PLACE across many slots per drive, instead of a
     /// scheduler round-trip per slot. Before R2a the `scheduler_count == 1`
@@ -4114,7 +4314,7 @@ mod same_process_continuation_tests {
 
         // R2a: quiet single-process world at N>1 -> continuation permitted.
         assert!(
-            sched.can_continue_same_process_after_yield(0),
+            sched.can_fast_resume_inline(0),
             "R2a: the gate must permit fast resume at N>1 under quiescence"
         );
 
@@ -4122,7 +4322,7 @@ mod same_process_continuation_tests {
         // scheduler after the cap so the drains run. Removing the cap check
         // flips this to `true`.
         assert!(
-            !sched.can_continue_same_process_after_yield(SAME_PROCESS_CONTINUATION_BURST),
+            !sched.can_fast_resume_inline(SAME_PROCESS_CONTINUATION_BURST),
             "the burst cap must bound uninterrupted continuation"
         );
 
@@ -4133,7 +4333,7 @@ mod same_process_continuation_tests {
         let deadline = dreamvm_timer::now_ms().saturating_add(30_000);
         sched.table.arm_receive_timer(&ticker, deadline, 0);
         assert!(
-            !sched.can_continue_same_process_after_yield(0),
+            !sched.can_fast_resume_inline(0),
             "anti-starvation: an armed ticker timer must suppress continuation"
         );
     }
@@ -4175,6 +4375,67 @@ mod same_process_continuation_tests {
             "anti-starvation: an armed ticker timer must bound the compute loop \
              to ~one slot per drive; it ran ~{slots} slot(s) ({reds} reductions) \
              in a single drive -- the ticker's deadline would be missed"
+        );
+    }
+
+    /// R2b: a slot that parks its process on `receive` after waking exactly one
+    /// other process runs that receiver INLINE in the same drive, skipping the
+    /// park/enqueue/dequeue round-trip. The sender parks, the woken receiver
+    /// then runs to completion within the SAME `run_one_with_same_process_continuation`
+    /// call -- so the drive returns the receiver's exit, not the sender's park.
+    #[test]
+    fn switch_to_receiver_runs_woken_process_inline() {
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        // B spawned first (FIFO) so drive 1 dequeues it; it parks on receive.
+        let b = spawn_receiver_then_exit(&mut sched, "pong");
+        let a = spawn_sender_then_wait(&mut sched, "ping", &b);
+
+        // Drive 1: B runs first, finds an empty mailbox, parks on receive.
+        let d1 = sched.run_one_with_same_process_continuation(true);
+        assert!(
+            matches!(d1, RunResult::Waiting(ref p) if p == &b),
+            "the receiver must park on receive first, got {d1:?}"
+        );
+
+        // Drive 2: A is dequeued, sends `ping` to the now-parked B (waking it)
+        // and parks on its own receive. B is the sole runnable process, so R2b
+        // runs it inline in THIS drive; B consumes the message and exits. The
+        // drive therefore returns B's exit -- proof the switch fired without a
+        // scheduler round-trip.
+        let d2 = sched.run_one_with_same_process_continuation(true);
+        assert!(
+            matches!(d2, RunResult::Exited(ref p, ExitReason::Normal, _) if p == &b),
+            "R2b: the woken receiver must run inline in the same drive; got {d2:?}"
+        );
+        assert_eq!(
+            status_of(&sched, &a),
+            Some(ProcessStatus::Waiting),
+            "the sender must be parked on its own receive"
+        );
+    }
+
+    /// Contrast pin for R2b: on the continuation-DISABLED path (`run_one`, the
+    /// test/one-shot driver), the same send-then-park slot returns the sender's
+    /// park and the receiver runs only on a subsequent drive -- one slot per
+    /// drive, the pre-R2b behaviour. This isolates the switch as the sole cause
+    /// of the inline receiver run above.
+    #[test]
+    fn without_continuation_receiver_runs_on_the_next_drive() {
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        let b = spawn_receiver_then_exit(&mut sched, "pong");
+        let a = spawn_sender_then_wait(&mut sched, "ping", &b);
+
+        // Drive 1: B parks on receive.
+        assert!(matches!(sched.run_one(), RunResult::Waiting(ref p) if p == &b));
+        // Drive 2: A sends + parks. With continuation OFF there is no switch,
+        // so the drive returns A's park; B has NOT run yet.
+        assert!(matches!(sched.run_one(), RunResult::Waiting(ref p) if p == &a));
+        // Drive 3: only now is B dequeued and run to completion.
+        assert!(
+            matches!(sched.run_one(), RunResult::Exited(ref p, ExitReason::Normal, _) if p == &b),
+            "without R2b the receiver runs only on a later drive"
         );
     }
 }

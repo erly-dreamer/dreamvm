@@ -347,6 +347,15 @@ impl<P: SchedulingPolicy> Pool<P> {
         !self.in_queue.is_empty()
     }
 
+    /// Number of processes currently on the run queue (the runnable set).
+    ///
+    /// `in_queue` mirrors run-queue membership, so this is O(1). Used by the
+    /// R2b switch-to-receiver decision to confirm a freshly-woken receiver is
+    /// the SOLE runnable process before running it inline (no round-trip).
+    pub fn runnable_count(&self) -> usize {
+        self.in_queue.len()
+    }
+
     /// Snapshot the pids currently on the run queue (runnable), release-safe.
     ///
     /// Filters the task map by `in_queue` membership, so it returns exactly the
