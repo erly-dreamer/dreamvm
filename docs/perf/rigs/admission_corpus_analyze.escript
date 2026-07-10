@@ -312,6 +312,13 @@ classify_instr(I, MS, Y) ->
             tail_call(Fn, A, MS, max(0, Y - D));
         %% external / fun / apply -> reject (unless static ++)
         {call_ext, 2, {extfunc, erlang, '++', 2}} -> {ok, Y, false, none};
+        %% W3b: never-returning call-out to erlang:error/1 / nif_error/1 -- a
+        %% single-shot call that can only raise; the existing deopt/unwind path
+        %% re-runs and raises faithfully, so it no longer blocks admission.
+        {call_ext, 1, {extfunc, erlang, error, 1}} -> {ok, Y, false, none};
+        {call_ext, 1, {extfunc, erlang, nif_error, 1}} -> {ok, Y, false, none};
+        {call_ext_only, 1, {extfunc, erlang, error, 1}} -> {ok, Y, false, none};
+        {call_ext_only, 1, {extfunc, erlang, nif_error, 1}} -> {ok, Y, false, none};
         {call_ext, _, _} -> {reject, ext_call, "CallExt"};
         {call_ext_only, _, _} -> {reject, ext_call, "CallExtOnly"};
         {call_ext_last, _, _, _} -> {reject, ext_call, "CallExtLast"};
@@ -452,9 +459,14 @@ classify_test(TN, Args0, Y) ->
                             bs_get_position]),
     Cmp2 = lists:member(TN, [is_eq_exact, is_ge, is_lt]),
     Bad = lists:member(TN, [is_ne_exact, is_eq, is_ne, is_record]),
+    %% W3b: is_tuple / test_arity admit a Y-register src (the keywalk shape:
+    %% a Y-saved tuple guard-tested after a call). The shim decodes the Y slot
+    %% via decode_operand, so the Y src no longer blocks.
+    YOkTest = lists:member(TN, [is_tuple, test_arity]),
     if
         Bin -> {reject, bit_syntax, "BsTest:" ++ atom_to_list(TN)};
         Bad -> {reject, cmp_op, atom_to_list(TN)};
+        YOkTest -> {ok, Y, false, none};
         Cmp2 ->
             %% both operands must be non-Y
             case lists:any(fun is_y/1, Args) of

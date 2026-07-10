@@ -13,6 +13,9 @@
 //! - `firstsum/1` -- `get_tuple_element` with a Y-register SRC.
 //! - `pairbuild/1` -- `put_tuple2` with a Y-register SOURCE.
 //! - `nest/1` -- `put_tuple2` with a Y-register DEST (and a Y source).
+//! - `keywalk/1` -- `is_tuple {y}` + `test_arity {y}` (W3b): a Y-saved tuple
+//!   guard-tested after the recursive call (`case H of {A, _}`), the type-test
+//!   analog of the W3a get_tuple_element Y-src admission.
 //!
 //! Y-register `swap` is a register-allocator artifact not forceable from Erlang
 //! source, so it is exercised by constructed IR (X<->Y and Y<->Y).
@@ -92,6 +95,7 @@ fn w3_ytuple_fixture_shapes_admit_and_match_interpreter() {
     let firstsum = atoms.intern("firstsum").expect("firstsum");
     let pairbuild = atoms.intern("pairbuild").expect("pairbuild");
     let nest = atoms.intern("nest").expect("nest");
+    let keywalk = atoms.intern("keywalk").expect("keywalk");
 
     // firstsum: get_tuple_element Y-src. Sum of the first tuple element.
     let list = pairs(&[(3, "a"), (5, "b"), (7, "c")]);
@@ -112,6 +116,32 @@ fn w3_ytuple_fixture_shapes_admit_and_match_interpreter() {
     // nest: put_tuple2 Y-dest + Y-source.
     let heads = Term::cons(Term::int(9), Term::cons(Term::int(8), Term::nil()));
     assert_admits_and_matches(&module, &nest, 1, &[heads], &bif);
+
+    // keywalk: is_tuple {y} + test_arity {y} (W3b). A mixed list of 2-tuple
+    // heads and a non-tuple head: the tuple heads contribute element(1), the
+    // non-tuple head contributes 0. 3 + 5 + 0 + 7 = 15.
+    let mixed = Term::cons(
+        Term::tuple2(Term::int(3), Term::atom("a".parse().expect("atom"))),
+        Term::cons(
+            Term::tuple2(Term::int(5), Term::atom("b".parse().expect("atom"))),
+            Term::cons(
+                Term::atom("foo".parse().expect("atom")),
+                Term::cons(
+                    Term::tuple2(Term::int(7), Term::atom("c".parse().expect("atom"))),
+                    Term::nil(),
+                ),
+            ),
+        ),
+    );
+    assert_eq!(
+        assert_admits_and_matches(&module, &keywalk, 1, &[mixed], &bif),
+        Term::int(15)
+    );
+    // Empty list base case: still admits, returns 0.
+    assert_eq!(
+        assert_admits_and_matches(&module, &keywalk, 1, &[Term::nil()], &bif),
+        Term::int(0)
+    );
 }
 
 /// Build a single-function module whose body swaps two registers through a Y

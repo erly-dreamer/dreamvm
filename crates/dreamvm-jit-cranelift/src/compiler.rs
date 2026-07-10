@@ -843,6 +843,7 @@ impl JitCompiler {
                 i,
                 Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
             ) && !is_static_append_call_ext(i)
+                && !is_never_returning_error_call(i)
         });
         if head_has_ext {
             match plan_ext_caller(instrs, ext_view, self.bif_table.as_ref()) {
@@ -2936,6 +2937,26 @@ fn is_static_append_call_ext(instr: &Instruction) -> bool {
         && dest.bif_ref().is_some()
         && dest.module.atom().as_str() == "erlang"
         && dest.function.atom().as_str() == "++"
+}
+
+/// True for a `call_ext` / `call_ext_only` to `erlang:error/1` or
+/// `erlang:nif_error/1` -- a never-returning single-shot call-out (W3b). The
+/// call can ONLY raise, so it is admitted and lowered as an unconditional jump
+/// to `deopt_block`: the interpreter re-runs the faulting op (leaf: from the
+/// entry args; recursion: from the unwind resume-ip) and raises the exact OTP
+/// exception. The call terminates its block -- nothing after it is reachable
+/// (like `raise`). This unlocks the large class of compiler-generated
+/// list-comprehension / `fun` helpers whose sole cross-module call is the cold
+/// `erlang:error(bad_generator)`-style error tail. A user cannot shadow the
+/// `erlang` builtins, so module+function+arity uniquely identifies the pair.
+fn is_never_returning_error_call(instr: &Instruction) -> bool {
+    let dest = match instr {
+        Instruction::CallExt { dest, .. } | Instruction::CallExtOnly { dest, .. } => dest,
+        _ => return false,
+    };
+    dest.arity == 1
+        && dest.module.atom().as_str() == "erlang"
+        && matches!(dest.function.atom().as_str(), "error" | "nif_error")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -5804,8 +5825,14 @@ fn emit_instrs(
             // codegen as IsInteger / IsAtom: encode the source operand, call
             // the matching predicate shim (which mirrors the interpreter's
             // `dispatch::guards::is_*` semantics exactly -- BEAM-identical), and
-            // branch to the fail label when the shim returns 0. Y-register
-            // sources are deopted by the pre-scan, as for IsInteger/IsAtom.
+            // branch to the fail label when the shim returns 0. The src is
+            // encoded with `encode_process_operand` (X / Y / literal); all
+            // shims decode it via `decode_operand`, which handles every case.
+            // W3b admits `is_tuple` on a Y operand (a Y-saved tuple guard-tested
+            // after a call -- the `keywalk` shape); the rest still deopt a
+            // Y-register src in the pre-scan, so for those `src` is only ever
+            // X / literal, where `encode_process_operand` is byte-identical to
+            // the prior `encode_cmp_operand`.
             Instruction::IsPid { fail, src }
             | Instruction::IsList { fail, src }
             | Instruction::IsNil { fail, src }
@@ -5842,7 +5869,7 @@ fn emit_instrs(
                     // type-test variants above; no other case is reachable.
                     _ => unreachable!("type-test arm reached with non-type-test instruction"),
                 };
-                let e = encode_cmp_operand(state, src);
+                let e = encode_process_operand(state, src);
                 let v = builder.ins().iconst(I64, e as i64);
                 let ret = call_shim!(
                     builder, jit_module, shim_id, frame_ptr, ctx_ptr, v, zero, zero
@@ -5890,12 +5917,15 @@ fn emit_instrs(
             // `test_arity {fail, src, arity}` -- src is a tuple of EXACTLY
             // `arity` elements (a view-only length check; no element access ->
             // no GC safepoint). `arity` is the instruction's literal `u32` field,
-            // passed straight as the shim's third argument.
+            // passed straight as the shim's third argument. W3b admits a
+            // Y-register src (the `keywalk` shape's post-call `test_arity {y}`);
+            // `encode_process_operand` routes X / Y / literal, and
+            // `shim_test_arity` decodes all three via `decode_operand`.
             Instruction::TestArity { fail, src, arity } => {
                 if block_terminated {
                     continue;
                 }
-                let src_e = encode_cmp_operand(state, src);
+                let src_e = encode_process_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let av = builder.ins().iconst(I64, *arity as i64);
                 let ret = call_shim!(
@@ -7703,6 +7733,16 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
+                // W3b: a never-returning erlang:error/1 / nif_error/1 call-out can
+                // only raise. Jump to the deopt/unwind block (no lattice flush --
+                // same convention as the fixnum-guard-miss deopt): the interpreter
+                // re-runs the faulting op and raises the exact OTP exception. The
+                // block is terminated (the call never returns).
+                if is_never_returning_error_call(instr) {
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
+                    continue;
+                }
                 if is_static_append_call_ext(instr) {
                     flush_lattice(
                         builder,
@@ -7783,6 +7823,13 @@ fn emit_instrs(
             // propagates to the outermost interpreter re-run).
             Instruction::CallExtOnly { arity: _, dest } => {
                 if block_terminated {
+                    continue;
+                }
+                // W3b: a never-returning erlang:error/1 / nif_error/1 tail call-out
+                // -- jump to the deopt/unwind block (interpreter re-runs + raises).
+                if is_never_returning_error_call(instr) {
+                    builder.ins().jump(deopt_block, &[]);
+                    block_terminated = true;
                     continue;
                 }
                 let key = cache_key(&dest.module, &dest.function, dest.arity);
@@ -8834,6 +8881,14 @@ fn branch_target_labels(instr: &Instruction) -> Vec<u32> {
 /// `func_info` unwinds. (`func_info` never appears in a head slice -- the slice
 /// ends before the next function's prologue -- but is handled for safety.)
 fn recursion_terminates_block(instr: &Instruction) -> bool {
+    // W3b: a never-returning erlang:error/1 / nif_error/1 call-out jumps to the
+    // unwind block and never falls through, so the textual fall-through is
+    // unreachable (like `raise`). Marking it a terminator keeps the depth-join
+    // check from spuriously rejecting the (dead) code after a base-clause error
+    // tail.
+    if is_never_returning_error_call(instr) {
+        return true;
+    }
     matches!(
         instr,
         Instruction::Return
@@ -11256,9 +11311,12 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
                 None
             }
         }
-        Instruction::IsTuple { src, .. } => {
-            if is_y_reg(src) { Some("IsTuple-YReg") } else { None }
-        }
+        // W3b: is_tuple admits a Y-register src (a Y-saved tuple guard-tested
+        // after a call -- the `keywalk` shape). `shim_is_tuple` decodes a Y
+        // slot via `decode_operand`; the lowering encodes with
+        // `encode_process_operand`. This is the type-test analog of the W3a
+        // get_tuple_element Y-src admission, and pairs with test_arity below.
+        Instruction::IsTuple { .. } => None,
         Instruction::IsMap { src, .. } => {
             if is_y_reg(src) { Some("IsMap-YReg") } else { None }
         }
@@ -11308,14 +11366,10 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
             }
         }
         // test_arity: the arity is a literal `u32` field, so only `src` can be a
-        // Y-register; deopt that case (same restriction as the type-test cohort).
-        Instruction::TestArity { src, .. } => {
-            if is_y_reg(src) {
-                Some("TestArity-YReg")
-            } else {
-                None
-            }
-        }
+        // Y-register. W3b admits the Y-register src (the `keywalk` shape's
+        // post-call `test_arity {y}`, paired with is_tuple above), the same
+        // shim-decode-via-`decode_operand` mechanic as the type-test cohort.
+        Instruction::TestArity { .. } => None,
         // Read-only data access (S1a): supported with X-register src + dst; deopt
         // if any operand is a Y-register (the shims read/write X-registers via the
         // operand encoding, never a Y slot).
@@ -11473,6 +11527,10 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         Instruction::Call { .. } => Some("Call"),
         Instruction::CallOnly { .. } => Some("CallOnly"),
         instr if is_static_append_call_ext(instr) => None,
+        // W3b: a never-returning call-out to erlang:error/1 / nif_error/1 is
+        // admitted -- it lowers to a jump to the deopt/unwind block (interpreter
+        // re-runs and raises). See `is_never_returning_error_call`.
+        instr if is_never_returning_error_call(instr) => None,
         Instruction::CallExt { .. } => Some("CallExt"),
         Instruction::CallExtOnly { .. } => Some("CallExtOnly"),
         Instruction::Send => Some("Send"),

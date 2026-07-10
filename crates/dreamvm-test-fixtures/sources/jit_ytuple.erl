@@ -7,7 +7,7 @@
 %% already admitted). Before W3 these forced the whole recursion onto the
 %% interpreter.
 -module(jit_ytuple).
--export([firstsum/1, pairbuild/1, nest/1]).
+-export([firstsum/1, pairbuild/1, nest/1, keywalk/1]).
 
 %% get_tuple_element with a Y-register DEST: the head pattern `{E, _}` proves the
 %% tuple shape and extracts E, which is live across the non-tail `firstsum(T)`,
@@ -35,3 +35,18 @@ nest([H | T]) ->
     P = {H, ok},
     R = nest(T),
     {P, R}.
+
+%% is_tuple / test_arity with a Y-register SRC (W3b): H is live across the
+%% non-tail `keywalk(T)`, so it is spilled to a Y slot; the post-call
+%% `case H of {A, _}` then guard-tests the Y-resident value, emitting
+%% `is_tuple {y}` + `test_arity {y}` (both W3b) plus a `get_tuple_element {y}`
+%% (W3a). A non-tuple head skips the tuple clause. Sums the first element of
+%% each 2-tuple head.
+keywalk([]) ->
+    0;
+keywalk([H | T]) ->
+    R = keywalk(T),
+    case H of
+        {A, _} -> A + R;
+        _ -> R
+    end.
