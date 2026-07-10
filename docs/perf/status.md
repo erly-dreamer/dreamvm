@@ -294,23 +294,24 @@ IMPROVED by the drop-hook gate, -9.85% ins) but ~516ms at N=12000 /
 the lever (unwind-spill to the heap yield state at the red zone instead
 of NotCompiled) is queued as a wave-2 item.
 
-Re-baselined 2026-07-10 EVENING on the wave-1 integrated main (R2 seam +
-export-cache seqlock + cranelift 0.133.1 + sieve fixes), 7 reps median.
-HOST CAVEAT: an unrelated agent was active on the box during this run
-(it killed background processes mid-sweep); wall rows carry more noise
-than usual -- the counters companion below is the decision signal.
+Re-baselined 2026-07-10 LATE on the full-day integrated main
+(`3ab52ca1`: waves 1-5 + AEAD/jiffy/bit-syntax-JIT/W3a/trap-seam/
+3x GC de-quadratics/TLS-close/ssl-parity/HTTP-active/flatten-borrow),
+REPS=11 on a genuinely QUIET box (load 2-3). **Six of nine rows run
+FASTER than C BEAM on wall.** Full verbatim battery:
+`runs/eod-battery-2026-07-10.md`.
 
-| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-10 FINAL, quiet box) | status | Dominant cost |
+| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-10 LATE, quiet box) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 35.56 | 17.11 | **2.08x** | FAIL | was 2.98x this morning; R2 seam + wake hints + borrows compounded. Next: gen_server-machinery levers apply here too |
-| sieve (N=16000) | 248.99 | 10.03 | **24.83x** | FAIL | was 63.26x; native recursion mode landed (-43% ins on the row). Residual = the filter-shim 8192-cell fairness cap (adjudication queued) |
-| factorial | 228.01 | 644.73 | **0.35x** | PASS | DREAM faster (bignum) |
-| fib | 58.39 | 50.10 | **1.17x** | PASS | counters 1.21 ins / 1.21 cyc |
-| gen_server | 70.20 | 10.36 | **6.78x** | FAIL | machinery-bound ($gen_call ~55-100K ins/hop); levers = immediate atoms, allocator, native-resume stub |
-| mutual | 16.61 | 11.02 | 1.51x wall | PASS (counters) | WALL-FLOOR-NOISE row: counters are byte-stable at 1.26 ins / 1.23 cyc (423.5M ins verified thrice on this binary); a 2ms floor swing flips the 16ms wall verdict -- counters are the determination here |
-| tailchain (100M) | 80.29 | 103.55 | **0.78x** | PASS | first real reading at the resized N; DREAM faster (counters 0.61 ins) |
-| callext | 21.66 | 28.32 | **0.76x** | PASS | was 1.04x -- the inline epoch guard flipped it to DREAM-FASTER |
-| callext_bif | 18.07 | 32.33 | **0.56x** | PASS | DREAM faster |
+| ring | 34.62 | 15.89 | **2.18x** | FAIL | counters 3.39 ins; term-model + dispatch bound (the gen_server attribution applies) |
+| sieve (N=16000) | 36.81 | 10.10 | **3.65x** | FAIL | was 24.83x this morning, 63x at dawn -- filter fix + native recursion + the GC de-quadratic family compounded; residual rides the term/dispatch programs |
+| factorial | 224.92 | 654.73 | **0.34x** | PASS | DREAM faster (bignum) |
+| fib | 42.18 | 54.29 | **0.78x** | PASS | DREAM FASTER on wall (counters 0.99 ins / 0.80 cyc -- BeamAsm parity) |
+| gen_server | 71.70 | 11.51 | **6.23x** | FAIL | term-model bound (~18.3% clone/drop) + dispatch (~18.7%); the #59/#40/#58 program is the named lever (`genserver-machinery-2026-07-11.md`) |
+| mutual | 7.56 | 11.72 | **0.65x** | PASS | DREAM FASTER on wall (counters 1.03 ins / 0.77 cyc) |
+| tailchain (100M) | 76.32 | 105.39 | **0.72x** | PASS | DREAM faster (counters 0.60 ins) |
+| callext | 17.70 | 29.02 | **0.61x** | PASS | DREAM faster |
+| callext_bif | 13.30 | 32.78 | **0.41x** | PASS | DREAM faster |
 
 Hardware-counter companion (`scripts/perf-counters.sh`, OTP pinned
 `+S 1:1 +sbwt none`, per-VM boot subtracted, r=5, 2026-07-10 FINAL --
