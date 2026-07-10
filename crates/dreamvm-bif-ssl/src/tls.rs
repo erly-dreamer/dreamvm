@@ -2623,6 +2623,13 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     if let Err(e) = std_listener.set_nonblocking(true) {
         return Ok(error_tuple(io_error_term(&e)));
     }
+    // Apply the open-time kernel options (SO_RCVBUF/SO_SNDBUF, TCP_NODELAY,
+    // SO_KEEPALIVE) to the listen fd (task #62). OTP's `tls_socket:listen` opens
+    // the transport with the user's inet options, and `accept(2)` copies the
+    // listen socket's buffer sizes onto each accepted socket -- so this is how an
+    // accepted TLS socket inherits an open-time `{recbuf, N}` / `{sndbuf, N}`,
+    // matching OTP. `getopts` on the listen fd also reads these back live.
+    OpenKernelOpts::from_opts(&opts_term).apply(&std_listener);
     let listener = match TcpListener::from_std(std_listener) {
         Ok(l) => l,
         Err(e) => return Ok(error_tuple(io_error_term(&e))),
@@ -3984,6 +3991,12 @@ fn bif_connect_inner(
         return Ok(NativeOutcome::Return(err_term));
     }
 
+    // Open-time kernel options (`{recbuf, N}` / `{sndbuf, N}` / `nodelay` /
+    // `keepalive`) applied to the connected fd inside the trap (task #62). Parsed
+    // on-slot to owned primitives since the option-list `Term` cannot cross into
+    // the tokio worker the connect future runs on.
+    let open_kopts = OpenKernelOpts::from_opts(&opts_term);
+
     let owner = async_bif::owning_pid_attribution();
     trap_io(async move {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -4027,6 +4040,9 @@ fn bif_connect_inner(
                 return error_tuple(Term::atom(reason));
             }
         };
+        // Apply the open-time kernel options to the connected fd before the TLS
+        // handshake (task #62), matching OTP's `ssl:connect` inet-option pass.
+        open_kopts.apply(&tcp_stream);
         // Wrap the raw TCP stream so every encrypted wire byte (handshake +
         // records) feeds the node-wide `statistics(io)` aggregate, matching
         // C BEAM's `inet_drv` count.
@@ -7202,15 +7218,19 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
                     Ok(Some(mode)) => active = Some(mode),
                     Ok(None) => {}
                 }
-                // Apply kernel socket options as we walk the list.
-                if let Some(ref fd) = socket_fd_opt {
-                    ssl_apply_kernel_opt(cell_h, fd.as_ref());
-                }
                 current = cell_t;
             }
             // Improper list: not a proplist.
             _ => return Ok(not_a_proplist_error(opts_term)),
         }
+    }
+
+    // Apply the kernel socket options (`recbuf` / `sndbuf` / `nodelay` /
+    // `keepalive`) once the whole list validated, via the same parse
+    // `ssl:listen` / `ssl:connect` use (task #62). These sockopts are
+    // independent, so a fixed apply order is indistinguishable from list order.
+    if let Some(ref fd) = socket_fd_opt {
+        OpenKernelOpts::from_opts(&opts_term).apply(fd.as_ref());
     }
 
     // Apply a `{mode, _}` / `binary` / `list` directive if present.
@@ -7223,41 +7243,76 @@ pub fn bif_setopts_2(socket_term: Term, opts_term: Term) -> Result<Term, Excepti
     Ok(Term::atom(atom_ok()))
 }
 
-/// Apply one kernel socket option from an `ssl:setopts` entry.
-///
-/// Only options that map to `setsockopt` calls are handled; all others pass
-/// through silently.
-fn ssl_apply_kernel_opt(opt: &Term, fd: &std::os::unix::io::OwnedFd) {
-    if let ReprView::Tuple(elems) = opt.view()
-        && elems.len() == 2
-        && let ReprView::Atom(key) = elems[0].view()
-    {
-        match key.atom().as_str() {
-            "nodelay" => {
-                if let ReprView::Atom(v) = elems[1].view() {
-                    socket_set_nodelay(fd, v.atom().as_str() == "true");
+/// The open-time kernel socket options an `ssl:listen` / `ssl:connect` option
+/// list carries, extracted to owned primitives so they can be applied inside the
+/// connect trap future (which runs on a tokio worker thread where the option
+/// list `Term` is not available). `None` for an option the list does not set.
+#[derive(Default)]
+struct OpenKernelOpts {
+    recbuf: Option<usize>,
+    sndbuf: Option<usize>,
+    nodelay: Option<bool>,
+    keepalive: Option<bool>,
+}
+
+impl OpenKernelOpts {
+    /// Scan an option list for the kernel options applied at open time
+    /// (`recbuf` / `sndbuf` / `nodelay` / `keepalive`), last-wins.
+    fn from_opts(opts: &Term) -> Self {
+        let mut out = OpenKernelOpts::default();
+        let mut cur = opts;
+        while let ReprView::Cons(head, tail) = cur.view() {
+            if let ReprView::Tuple(elems) = head.view()
+                && elems.len() == 2
+                && let ReprView::Atom(key) = elems[0].view()
+            {
+                match key.atom().as_str() {
+                    "recbuf" => {
+                        if let ReprView::Int(n) = elems[1].view()
+                            && n > 0
+                        {
+                            out.recbuf = Some(n as usize);
+                        }
+                    }
+                    "sndbuf" => {
+                        if let ReprView::Int(n) = elems[1].view()
+                            && n > 0
+                        {
+                            out.sndbuf = Some(n as usize);
+                        }
+                    }
+                    "nodelay" => {
+                        if let ReprView::Atom(v) = elems[1].view() {
+                            out.nodelay = Some(v.atom().as_str() == "true");
+                        }
+                    }
+                    "keepalive" => {
+                        if let ReprView::Atom(v) = elems[1].view() {
+                            out.keepalive = Some(v.atom().as_str() == "true");
+                        }
+                    }
+                    _ => {}
                 }
             }
-            "keepalive" => {
-                if let ReprView::Atom(v) = elems[1].view() {
-                    socket_set_keepalive(fd, v.atom().as_str() == "true");
-                }
-            }
-            "recbuf" => {
-                if let ReprView::Int(n) = elems[1].view()
-                    && n > 0
-                {
-                    socket_set_recbuf(fd, n as usize);
-                }
-            }
-            "sndbuf" => {
-                if let ReprView::Int(n) = elems[1].view()
-                    && n > 0
-                {
-                    socket_set_sndbuf(fd, n as usize);
-                }
-            }
-            _ => {}
+            cur = tail;
+        }
+        out
+    }
+
+    /// Apply the recorded options to a freshly opened socket via `setsockopt`.
+    fn apply(&self, fd: impl std::os::fd::AsFd) {
+        let fd = fd.as_fd();
+        if let Some(n) = self.recbuf {
+            socket_set_recbuf(fd, n);
+        }
+        if let Some(n) = self.sndbuf {
+            socket_set_sndbuf(fd, n);
+        }
+        if let Some(v) = self.nodelay {
+            socket_set_nodelay(fd, v);
+        }
+        if let Some(v) = self.keepalive {
+            socket_set_keepalive(fd, v);
         }
     }
 }

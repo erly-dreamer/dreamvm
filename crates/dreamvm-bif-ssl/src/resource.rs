@@ -166,11 +166,13 @@ pub(crate) fn extract_session_info(
 // `socket2::SockRef::from(fd)` borrows the `OwnedFd` via its `AsFd` impl and
 // gives access to the full POSIX socket option API without unsafe code.
 
-/// Apply `TCP_NODELAY` to a socket via its `OwnedFd` dup.
+/// Apply `TCP_NODELAY` to a socket. Takes any `AsFd` so it applies to the
+/// listen/connect socket at open time (mirroring `dreamvm_bif_inet`) as well as
+/// the `OwnedFd` dup a later `setopts` uses.
 ///
 /// OTP: `prim_inet:setopts` option `nodelay` -> `IPPROTO_TCP / TCP_NODELAY`.
-pub(crate) fn socket_set_nodelay(fd: &OwnedFd, val: bool) {
-    let _ = socket2::SockRef::from(fd).set_nodelay(val);
+pub(crate) fn socket_set_nodelay(fd: impl std::os::fd::AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_nodelay(val);
 }
 
 /// Read `TCP_NODELAY` from a socket via its `OwnedFd` dup.
@@ -178,11 +180,11 @@ pub(crate) fn socket_get_nodelay(fd: &OwnedFd) -> bool {
     socket2::SockRef::from(fd).nodelay().unwrap_or(false)
 }
 
-/// Apply `SO_KEEPALIVE` to a socket via its `OwnedFd` dup.
+/// Apply `SO_KEEPALIVE` to a socket (any `AsFd`; see `socket_set_nodelay`).
 ///
 /// OTP: `prim_inet:setopts` option `keepalive` -> `SOL_SOCKET / SO_KEEPALIVE`.
-pub(crate) fn socket_set_keepalive(fd: &OwnedFd, val: bool) {
-    let _ = socket2::SockRef::from(fd).set_keepalive(val);
+pub(crate) fn socket_set_keepalive(fd: impl std::os::fd::AsFd, val: bool) {
+    let _ = socket2::SockRef::from(&fd).set_keepalive(val);
 }
 
 /// Read `SO_KEEPALIVE` from a socket via its `OwnedFd` dup.
@@ -190,11 +192,13 @@ pub(crate) fn socket_get_keepalive(fd: &OwnedFd) -> bool {
     socket2::SockRef::from(fd).keepalive().unwrap_or(false)
 }
 
-/// Apply `SO_RCVBUF` (receive buffer size) to a socket via its `OwnedFd` dup.
+/// Apply `SO_RCVBUF` (receive buffer size) to a socket (any `AsFd`; see
+/// `socket_set_nodelay`). Applied at listen time to the listen fd, whose value
+/// `accept(2)` copies onto each accepted socket, matching OTP.
 ///
 /// OTP: `prim_inet:setopts` option `recbuf` -> `SOL_SOCKET / SO_RCVBUF`.
-pub(crate) fn socket_set_recbuf(fd: &OwnedFd, size: usize) {
-    let _ = socket2::SockRef::from(fd).set_recv_buffer_size(size);
+pub(crate) fn socket_set_recbuf(fd: impl std::os::fd::AsFd, size: usize) {
+    let _ = socket2::SockRef::from(&fd).set_recv_buffer_size(size);
 }
 
 /// Read `SO_RCVBUF` from a socket. Linux doubles the value and clamps to
@@ -205,11 +209,12 @@ pub(crate) fn socket_get_recbuf(fd: &OwnedFd) -> usize {
         .unwrap_or(4096)
 }
 
-/// Apply `SO_SNDBUF` (send buffer size) to a socket via its `OwnedFd` dup.
+/// Apply `SO_SNDBUF` (send buffer size) to a socket (any `AsFd`; see
+/// `socket_set_nodelay`).
 ///
 /// OTP: `prim_inet:setopts` option `sndbuf` -> `SOL_SOCKET / SO_SNDBUF`.
-pub(crate) fn socket_set_sndbuf(fd: &OwnedFd, size: usize) {
-    let _ = socket2::SockRef::from(fd).set_send_buffer_size(size);
+pub(crate) fn socket_set_sndbuf(fd: impl std::os::fd::AsFd, size: usize) {
+    let _ = socket2::SockRef::from(&fd).set_send_buffer_size(size);
 }
 
 /// Read `SO_SNDBUF` from a socket.
