@@ -44,54 +44,41 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign: wave 2 of the seam program (state as of 2026-07-10 evening).**
-Wave 1 is LANDED, VALIDATED, PUSHED: the R2 fast-resume seam (R2a
-multi-scheduler same-process resume, R2b switch-to-receiver, R2c
-deadline-aware timer gate), the export-call-cache seqlock (arc_swap
-dependency dropped from dreamvm-ir), cranelift 0.133.1 + MSRV 1.94
-(mise.toml now pins host rust -- mise's RUSTUP_TOOLCHAIN env OVERRIDES
-rust-toolchain.toml, the two move together), the sieve stack-overflow
-fix (red-zone guard, SIEVE_N restored to 16000) + the GC drop-hook gate,
-and erly Type-chunk Step 0 (merged to erly main). Validation: gate green
-under 1.94, workspace 9651 tests fully covered (in-sweep flakes under an
-external process-reaper all re-passed isolated), doctests green,
-acceptance 62/0.
+**v0.7 perf campaign: wave 3 IN FLIGHT (state as of 2026-07-10, wave-2 integrated).**
+Wave 2 is LANDED, VALIDATED (gate green under 1.94; partitioned
+workspace sweep 9668/9668 zero failures; doctests; acceptance 62/0),
+and PUSHED: the inline CallExt epoch guard (callext -18% cyc, shim
+erased from the profile), W classified wake hints + the interpreter
+receive-op pid borrow (ring -1.04% ins), R1b (recursion-site metadata
+owned by the continuation), the reliable bounce-depth native-stack
+guard (lane D's stacker red zone was main-thread-INERT; the counter
+guard protects every thread, failing-first proven both ways), and the
+Type-chunk Step 1 side table. Rigs: perf-daemon.sh (the +S N
+production gauge) built + baselined; tailchain row resized to 100M;
+the nif_resource_lifecycle flake de-raced.
 
-State of the board (`docs/perf/status.md`, re-baselined 2026-07-10
-evening): PASS fib 1.13x / mutual 1.27x / callext 1.04x, tailchain +
-callext_bif + factorial FASTER than OTP (tailchain wall row is now
-floor-degenerate -- resize it; counters 0.60x ins). FAIL: ring 2.43x
-(was 2.98x), gen_server 6.70x (was 7.57x), sieve N=16000 ~63x (a
-newly-possible correct-but-slow row past the deep-recursion red zone --
-the old N=8000 row IMPROVED ~10% ins), mix compile ~8.3x wall (counters
--1.2% ins / ~-3% cyc from the export-cache lane).
+Board (docs/perf/status.md; the box stayed busy so COUNTERS are the
+wave-2 determination): fib 1.21/1.20, mutual 1.26/1.20, tailchain
+0.61/0.75 (DREAM faster), ring 3.64/2.72 (improving), gen_server
+9.12/7.96 (flat -- machinery-bound). Macro: mix compile ~7.6x (from
+8.3x, measured on a busier box). Daemon baseline: pingpong ~9.8x ins
+INVARIANT across +S 1/2/4 -- the production process-row gap is
+machinery (message copy + $gen_call monitor/ref lifecycle + alloc
+churn), NOT scheduling.
 
-Wave-2 pickups, in impact order (full specs in `backlog.md` "the
-scheduler-seam program" + the task list):
+Wave 3 is DISPATCHED (four lanes in flight; task list + backlog "the
+process-row program"): message-copy/alloc churn (the biggest measured
+fish), the per-call DreamModule::clone kill (the ~6KiB/level bounce +
+every call-out), sieve native recursion mode (the two diagnosed
+admission rejections), and JIT receive-helper pid clone + region
+re-entry (~16.6% of callext). A docs scout is mining
+~/projects/dreamvm-docs/ for designed-but-unbuilt v0.7/NIF material.
 
-1. **W classified wake hints** + **message-copy discipline** -- the
-   gen_server residual is the ~55K-instruction $gen_call hop; these are
-   its levers, on the landed CurrentProcessSlot + R2 substrate.
-2. **JIT epoch-read inline/batch** -- ~15% of JIT callext cycles (two
-   non-inlinable per-iteration calls reading one global atomic); now
-   unblocked on the 0.133 base.
-3. **Native deep recursion past the red zone** -- unwind-spill to the
-   heap yield state instead of NotCompiled; closes the sieve N=16000
-   cliff (63x -> the alloc-row residual).
-4. **Daemon measurement rig for R2a** -- dream run is N=1; this is the
-   measurement that shows R2a firing in production (design in the R2
-   run doc).
-5. **Type-chunk Step 1** (ir side table; consumption notes in
-   `ideal/type-chunk-plumbing.md`), then the measured JIT consumers.
-6. Housekeeping: resize the tailchain row; fix the flaky
-   nif_resource_lifecycle counter test (backlog, fix-now).
-
-Grounding docs unchanged: `docs/perf/ideal/` (process-rows.md is the
-seam design of record), the run docs under `docs/perf/runs/` dated
-2026-07-10 (r2-scheduler-seam, export-call-cache, cranelift-0133,
-sieve-overflow-and-alloc), and `scripts/perf-counters.sh` for cross-VM
-counter reports (OTP pinned + boot-subtracted). The native-stack fork
-stays DEFERRED with its trigger in `ideal/recursion-rows.md`.
+Integration order on lane completion: sequential cherry-pick, gate per
+batch, partitioned workspace sweep (an external agent on this host
+kills detached processes -- keep validation tool-parented; flakes
+re-run isolated), acceptance, counter re-baseline, groom, push gated
+on green.
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same

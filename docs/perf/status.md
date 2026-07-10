@@ -313,16 +313,22 @@ than usual -- the counters companion below is the decision signal.
 | callext_bif | 13.40 | 32.30 | **0.41x** | PASS | DREAM faster (was 0.66x) |
 
 Hardware-counter companion (`scripts/perf-counters.sh`, OTP pinned
-`+S 1:1 +sbwt none`, per-VM boot subtracted, r=5, 2026-07-10 evening --
-the stable-on-a-busy-box report; read ins WITH cyc, never alone):
+`+S 1:1 +sbwt none`, per-VM boot subtracted, r=5, 2026-07-10 WAVE-2 --
+the box stayed busy through this re-baseline, so COUNTERS ARE THE
+DETERMINATION for the wave-2 batch; the wall table above is the wave-1
+evening run and gets its full re-run at the next quiet window. Wave-2
+lane-level interleaved A/Bs (same-binary, same-load): callext -6.8%
+ins / -18.1% cyc (inline epoch guard), ring -1.04% ins (wake hints +
+receive-op borrow), R1b deterministic-negative-work (sub-noise
+single-threaded). Read ins WITH cyc, never alone:
 
 | Workload | ins ratio | cyc ratio | note |
 | --- | ---: | ---: | --- |
-| fib(37) | 1.21 | 1.23 | boot-clean (3%/21% boot shares) |
-| mutual mf(40) | 1.26 | 1.21 | converges with the 1.27x wall row |
-| tailchain(100M) | 0.60 | 0.75 | DREAM faster; the wall row is floor-degenerate, THIS is the tailchain number |
-| ring | 3.70 | 2.81 | OTP side 83% boot share -- resize before citing |
-| gen_server | 9.13 | 7.83 | OTP side 40% boot share -- resize before citing |
+| fib(37) | 1.21 | 1.20 | boot-clean (3%/21% boot shares); stable |
+| mutual mf(40) | 1.26 | 1.20 | stable |
+| tailchain(100M) | 0.61 | 0.75 | DREAM faster; wall row resized to 100M for the next run |
+| ring | 3.64 | 2.72 | was 3.70/2.81 -- the wake-hint/borrow work is visible; OTP side 83% boot share at counter sizes |
+| gen_server | 9.12 | 7.96 | flat as predicted (hop is machinery-bound; wave-3 lanes target it) |
 
 CAVEAT on earlier same-day claims: the 2026-07-09 morning cross-VM
 counter comparison (fib "0.86x, faster than OTP") was BOOT-CONTAMINATED
@@ -330,12 +336,28 @@ counter comparison (fib "0.86x, faster than OTP") was BOOT-CONTAMINATED
 The boot-subtracted truth is the table above (fib 1.21x). The counters
 rig now enforces the subtraction and flags boot-dominated rows.
 
-Macro sampler (`scripts/perf-macro.sh`, 2026-07-10 evening, wall, 3 rounds):
+Macro sampler (`scripts/perf-macro.sh`, 2026-07-10 wave-2, wall, 3 rounds):
 
 | Workload | DREAM med | C BEAM med | note |
 | --- | ---: | ---: | --- |
-| mix compile (plug_bandit app only) | 3.065 s | 0.371 s | ~8.3x wall, flat vs the morning 8.1x WITHIN WALL NOISE on the contended host. The counter truth from the export-cache lane's interleaved A/B: instructions -1.2%, cycles -2.9 to -4%, and the arc_swap/pay_all profile rows are GONE (`runs/export-call-cache-2026-07-10.md`) |
-| boot-to-halt | 0.013 s | 0.096 s | DREAM boots ~7.4x faster (single-binary bundle) |
+| mix compile (plug_bandit app only) | 2.946 s | 0.388 s | **~7.6x, down from 8.3x** -- and measured on a BUSIER box than the 8.3x run, so the direction is real (the seqlock + epoch + wake-hint work compounds on the compile workload) |
+| boot-to-halt | 0.013 s | 0.109 s | DREAM boots ~8x faster (single-binary bundle) |
+
+Daemon-shape baseline (`scripts/perf-daemon.sh`, FIRST baseline
+2026-07-10: both VMs through their `erl -noshell -eval` front door at
+matched +S, per-S boot baselines subtracted, OTP `+sbwt none`,
+PINGPONG_N=400000 / FIB_N=36, r=5, busy box -- ins is the signal):
+
+| Row | +S1 ins | +S2 ins | +S4 ins | reading |
+| --- | ---: | ---: | ---: | --- |
+| pingpong | 9.82 | 9.90 | 9.78 | INVARIANT across S: no cross-scheduler penalty (the R2 seam holds under a real pool); the gap is per-hop machinery |
+| fib | 1.40 | 1.41 | 1.41 | compute control, flat; higher than the dream-run 1.21 because the erl front door carries more runtime |
+| mixed (fib + pingpong co-resident) | 7.55 | 7.68 | 7.64 | co-residency costs ~nothing -- the R2a sanity signal |
+
+The daemon baseline settles the attribution question: the process-row
+gap in the production shape is MACHINERY (message copy, $gen_call
+monitor/ref lifecycle, boxed-term alloc churn), not scheduling. That
+is exactly what the wave-3 lanes attack.
 
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before

@@ -177,73 +177,47 @@ Pull rows into `perf-throughput.sh`/`perf-macro.sh` as the seam program
 stabilizes; pull levers as measured lanes. The branch's NORTHSTAR
 profile-contract cluster stays out (trades away OTP compat).
 
-## v0.7 Perf: the scheduler-seam program (R2a/R2b/R2c landed 2026-07-10)
+## v0.7 Perf: the process-row program (wave-2 landed 2026-07-10; wave 3 IN FLIGHT)
 
-The CurrentProcessSlot substrate is LANDED (safe c_p analog in
-ProcessBifCtx; run doc `docs/perf/runs/current-process-slot-2026-07-10.md`),
-and the R2 fast-resume seam is LANDED on top of it: R2a multi-scheduler
-same-process resume, R2b switch-to-receiver, R2c deadline-aware timer
-gate (run doc `docs/perf/runs/r2-scheduler-seam-2026-07-10.md`; ring
--4.3% ins, gen_server net-positive, fairness fixtures proven
-load-bearing by removal). The export-call-cache arc_swap cost is also
-LANDED (seqlock of integers, `docs/perf/runs/export-call-cache-
-2026-07-10.md`; mix-compile ~3-4% cycles). What remains, in dependency
-order; the macro gauge is `scripts/perf-macro.sh` mix-compile (profile
-+ ranked leads in `docs/perf/runs/macro-profiles-2026-07-10.md`)
-alongside focused ring/gen_server counters.
+Landed spine, in order: CurrentProcessSlot substrate -> the R2
+fast-resume seam (R2a/R2b/R2c; `docs/perf/runs/r2-scheduler-seam-
+2026-07-10.md`) -> the export-call-cache seqlock -> wave 2: the inline
+CallExt epoch guard (callext -18% cyc; `runs/jit-epoch-read-inline-
+2026-07-10.md`), W classified wake hints + the interpreter receive-op
+pid borrow (ring -1.04% ins; `runs/wake-hints-msgcopy-2026-07-10.md`),
+R1b (site metadata on the continuation), the reliable bounce-depth
+native-stack guard (`runs/deep-recursion-unwind-spill-2026-07-10.md`),
+and the Type-chunk Step 1 side table. The daemon rig
+(`scripts/perf-daemon.sh`) baselined the production shape: pingpong
+~9.8x ins INVARIANT across +S 1/2/4 -- the process-row gap is
+machinery-bound (message copy + $gen_call monitor/ref lifecycle +
+boxed-term alloc churn), not scheduling.
 
-- **JIT epoch-read inline/batch** (LEAD from the export-cache lane,
-  measured on the JIT callext row): `shim_code_load_epoch` (8.4%) +
-  `dreamvm_interp::code_load_epoch` (6.7%) = ~15% of cycles -- two
-  non-inlinable calls per iteration reading ONE global atomic
-  (`jit_run_2_1` itself is 46%). Fix shape: emit an inline atomic load
-  in JIT'd code, or batch the epoch read per slot/region entry instead
-  of per iteration. Detail in the export-cache run doc.
-- **Daemon measurement rig for R2a** (from the R2 lane): `dream run` is
-  hardwired N=1, so R2a's production engagement (unblocked by R2c under
-  service timers) is invisible on existing rows. A `dream daemon`
-  compute/pingpong rig at +S N under perf stat with the OTP-boot floor
-  subtracted (perf-counters.sh discipline) is the measurement that
-  shows the process-row FAIL set moving in production. Design sketch in
-  the R2 run doc.
-- **gen_server per-hop cost**: with the seam landed, the row's residual
-  is the ~55K-instruction `$gen_call` round trip ($gen_call build,
-  monitor, dispatch, reply) that dwarfs the saved scheduler round-trip
-  (a bare ring hop is ~13K). The levers are W wake hints and the
-  message-copy discipline below.
-- **W classified wake hints** (the 2026-07-09 handoff's Recommendation 3,
-  absorbed here as its durable home). Resident local USER delivery
-  classifies its result: delivered-no-wake / delivered-normal-wake /
-  delivered-PREFLIPPED-ready (table path appends, checks wake_eligible,
-  flips to Runnable, returns a rich hint); the drain syncs priority and
-  enqueues without re-lookup. Do NOT reuse plain ctx.wakeups after a
-  preflip (the wake-drain loop skips already-Runnable). Risks to prove:
-  a preflipped Runnable must be enqueued before any invariant that
-  assumes runnable==queued; trap waits wake only on mailbox-eligible
-  messages; receive-after timing unchanged; seq-trace/trace sends stay
-  on the full path; cross-scheduler + inbox-directory paths still
-  stage/ingest before wake; priority messages affect mailbox order not
-  scheduler priority. Temporary counters while proving: fast-delivered,
-  fast-delivered-waiting-receiver, preflipped wakes, unclassified
-  fallbacks, duplicate pool.wake attempts, wake skips.
-- **Message-copy discipline** (after R2/W): the remaining op_loop_rec
-  peek clone; re-attack ONLY through the CurrentProcessSlot borrow shape
-  (the isolated receive-candidate-ownership probe is a recorded
-  negative).
-- **R1b yield-state Arc churn**: stop storing `Arc<[NativeRecursionSite]>`
-  in the parked NativeRecursionYieldState; re-derive from the JIT cache
-  at resume/materialize (module+function+arity are in hand). The R1
-  buffer-pooling negative (`docs/perf/runs/yield-state-pooling-2026-07-09.md`)
-  proved the drop row is THIS Arc, not Vec traffic.
-- **sieve throughput residual**: the drop-hook gate landed 2026-07-10
-  (-9.85% ins on the row; `docs/perf/runs/sieve-overflow-and-alloc-
-  2026-07-10.md`) and the stack-overflow crash is fixed (SIEVE_N
-  restored to 16000). The remaining alloc-row share is mostly
-  `tagged::view` (pervasive tag decode) -- routed to the
-  type-specialization program (Type-chunk plumbing + JIT), NOT a
-  standalone arena lever (a speculative `Region::bump` inline was
-  adjudicated below the small+safe bar; per-process resource flags were
-  rejected -- resources enter at ~34 sites, missing one leaks an fd).
+Wave 3 (dispatched, lanes in flight -- see the task list):
+- message-copy / boxed-term alloc churn (~10% of ring in
+  copy/alloc/free; the biggest measured fish),
+- kill the per-call DreamModule::clone in the interpreter call re-entry
+  (dominates the ~6KiB/level recursion bounce; taxes every call-out),
+- sieve native recursion mode (Y-reg GetList + non-member call-out --
+  the two diagnosed admission rejections; flattens the deep-recursion
+  cliff),
+- JIT receive-helper pid clone + region re-entry under same-process
+  continuation (~16.6% of the callext row).
+
+Still queued behind wave 3:
+- **gen_server per-hop machinery**: the ~55K-instruction `$gen_call`
+  round trip; lane M's monitor/ref-lifecycle sub-lever is the first
+  bite; OTP's gen.erl optimizations are the reference.
+- **pending_wakeups preflip extension** (lane W follow-up): gen_server's
+  request send routes through erlang:send/3 -> pending_wakeups (shared
+  with timers/signals/monitors), which the W preflip does not touch;
+  retype it to carry the hint + classify only plain user sends.
+  Higher-risk, small payoff -- only with a fresh profile.
+- **sieve alloc residual**: `tagged::view` tag-decode share -- routed to
+  the type-specialization program (Type-chunk Step 2), NOT a standalone
+  arena lever (Region::bump inline adjudicated below the small+safe
+  bar; per-process resource flags rejected -- ~34 entry sites, missing
+  one leaks an fd).
 - Differential coverage for any lane above (from the absorbed handoff):
   real fixtures for ring send/receive, gen_server ping-pong, alias reply
   then demonitor, DOWN before alias reply, timeout zero/finite/infinity,
@@ -253,11 +227,14 @@ alongside focused ring/gen_server counters.
 ## v0.7 Perf: dependency + typing tracks (specs in the repo)
 
 - **Type-chunk plumbing** (design: `docs/perf/ideal/type-chunk-plumbing.md`).
-  Step 0 (erly entry-0-ANY structural validation) is MERGED to erly
-  main (2026-07-10). Next: the ir side table (Step 1; consumption notes
-  incl. the half-open-range projection rule are in the design doc), then
-  the measured jit consumers (entry/first-use guard elision, range-based
-  overflow elision), then the trust-model.md amendment. A 5-10%
+  Step 0 (erly validation) MERGED to erly main; Step 1 (the dreamvm-ir
+  side table: `operand_type_facts.get(ip, role)`, half-open bounds
+  preserved, ~48B/entry sparse -- `runs/type-chunk-step1-2026-07-10.md`)
+  LANDED 2026-07-10. Next: Step 2, the measured jit consumers
+  (entry/first-use guard elision, range-based overflow elision; 2a-2c
+  order in the design doc) + the version-trust gate (small additive erly
+  change exposing the chunk version, adjudicated to land WITH the first
+  consumer), then the trust-model.md amendment. A 5-10%
   instruction lever on already-admitted regions; explicitly NOT
   admission-widening in the first cut. Cranelift 0.133.1 + MSRV 1.94
   landed 2026-07-10 (run doc `docs/perf/runs/cranelift-0133-upgrade-

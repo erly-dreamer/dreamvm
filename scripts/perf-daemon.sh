@@ -44,8 +44,11 @@ REPEAT="${REPEAT:-5}"
 FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
 S_LEVELS="${S_LEVELS:-1 2 4}"
 
-PINGPONG_N="${PINGPONG_N:-100000}"
-FIB_N="${FIB_N:-33}"
+# Defaults sized so no row trips the boot-share flag behind the `erl`
+# front door (~0.73-0.86B boot ins per VM): the first-baseline run at
+# 100000/33 flagged every row (C-side pingpong 37%, fib 50%/56%).
+PINGPONG_N="${PINGPONG_N:-400000}"
+FIB_N="${FIB_N:-36}"
 
 MISE_OTP="$HOME/.local/share/mise/installs/erlang/29.0.1"
 ERL="$MISE_OTP/bin/erl"
