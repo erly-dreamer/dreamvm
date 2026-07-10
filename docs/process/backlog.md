@@ -274,11 +274,24 @@ REMAINING QUEUE (task list is authoritative; ranked):
   row = interpreter dispatch); admission W3 (Y-reg tuple ops, ~doubles
   the accepted set); both compiler.rs -- sequence, don't parallelize.
 - Immediate atoms STEP-B (design-complete staged term-model lane).
-- jiffy profile (3.0x/6.6x, memory-bound); socket list-mode single
-  in-region build (#37 -- QUADRATIC in packet size, 40.7x at 1.2MB
-  packets: charlist segment-append per read suspected; assemble the
-  frame as a BINARY, convert once); TLS accept-default audit;
-  Region::len cache.
+- socket list-mode single in-region build (#37 -- QUADRATIC in packet
+  size, 40.7x at 1.2MB packets: charlist segment-append per read
+  suspected; assemble the frame as a BINARY, convert once); TLS
+  accept-default audit; Region::len cache.
+- jiffy residual (2.09x ins / 2.81x cyc after the borrow-encode +
+  Term-native decode landed): the structural remainder is (a) the
+  term-build ARENA seam below, (b) a hand-written Term-native JSON
+  parser retiring serde_json's arbitrary_precision token dispatch
+  (~10-12%; risk to the {Pos,Atom} error taxonomy -- design-first),
+  (c) a fast decode path for the return_maps option shape.
+- **Term-build arena (the converged structural seam; task #59).**
+  Three lanes now point at per-node boxed_alloc where OTP bump-heap
+  builds: jiffy profile (21.6% boxed_alloc), msgcopy decomposition
+  (recycle the boxed alloc), the AEAD/#58 copy tax. A bump/arena
+  term-BUILD path moves ETF, jiffy, msgcopy, binary_to_term, and
+  every term-building BIF at once. TERM-MODEL program: design-first,
+  serialize #40 immediate atoms + #58 copy tax + this as ONE
+  sequenced program, not parallel lanes.
 - start_timer BLOCKING insertion cost (~15-17us/op wall, ins-cheap --
   ~20-35x wall vs OTP at high cardinality; profile off-CPU, not ins;
   rebaseline run doc + task #57).

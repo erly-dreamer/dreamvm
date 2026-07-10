@@ -444,7 +444,11 @@ at the next session start):
   28x GROSSLY-OFF (RustCrypto aes-gcm library gap; ring::aead lever
   -- LANDED next session: 28.35x -> **2.10x** ins on-main-confirmed,
   `runs/crypto-aead-ring-2026-07-11.md`; residual = the boundary
-  payload-copy tax, its own lane), jiffy 3.0x/6.6x over budget.
+  payload-copy tax, its own lane), jiffy 3.0x/6.6x over budget
+  (-- LANDED next session: **2.09x ins / 2.81x cyc** via
+  borrow-encode + Term-native decode,
+  `runs/jiffy-memory-churn-2026-07-11.md`; residual = the term-build
+  arena seam, boxed_alloc 21.6%, the converged structural lane).
 - TWO correctness P0s found + fixed the same day: the list-mode
   trap-result LEAK (RSS +88MiB/round -> flat; class fix, in-slot
   builds + region homing) and the latched-JoinHandle trap race (the
