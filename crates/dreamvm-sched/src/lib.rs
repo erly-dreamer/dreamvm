@@ -42,6 +42,13 @@
 //!
 //! Scope doc: `docs/crates/dreamvm-sched.md`.
 
+// Per ADR 0009: the DEFAULT build forbids unsafe_code. Under `unsafe-jit` the
+// crate compiles the #25 native-resume probe readers (an audited handful of
+// `#[allow(unsafe_code)]` items over a worker-local raw `*const Scheduler`); the
+// Cargo.toml `[lints.rust]` sets `unsafe_code = "deny"` so those local allows
+// take effect, and this re-forbids it whenever the feature is off.
+#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]
+
 pub mod affinity;
 mod break_info;
 pub mod controllers;

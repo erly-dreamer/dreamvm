@@ -361,6 +361,39 @@ impl SchedulerIo {
             native_apply_token: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         }
     }
+
+    /// Raw-pointer read of the cross-scheduler / host-op / halt-drain quietness
+    /// for the JIT native-resume probe (#25). Reads ONLY the fields a running
+    /// process's `ProcessBifCtx` does NOT `&mut`-borrow -- the two inbox
+    /// receivers, the rust-host list, the apply-result routes, and the halt
+    /// drain -- via narrow `addr_of!` projections, never forming a
+    /// `&SchedulerIo` that would overlap the ctx's `&mut self.io.port_table` /
+    /// `&mut self.io.pending_halt`. The receivers are MPSC-safe to probe
+    /// concurrently with sibling senders; the other three are written only by
+    /// the owning scheduler thread.
+    ///
+    /// Returns `true` when all of them are idle.
+    ///
+    /// # Safety
+    /// `this` must point at a live `SchedulerIo` owned by the CURRENT thread,
+    /// called while that thread is blocked inside a native region (so
+    /// `port_table` / `pending_halt` are the only `&mut`-borrowed fields).
+    /// Upheld by [`dreamvm_interp::FastResumeProbe`]'s install contract.
+    #[cfg(feature = "unsafe-jit")]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn cross_sched_quiet_raw(this: *const Self) -> bool {
+        use std::ptr::addr_of;
+        // SAFETY: every projected field is disjoint from `port_table` /
+        // `pending_halt` (the ctx's `&mut` aliases); each read forms a `&Field`,
+        // never a `&SchedulerIo`.
+        unsafe {
+            (*addr_of!((*this).sched_inbox_rx)).is_empty()
+                && (*addr_of!((*this).dist_inbox_rx)).is_empty()
+                && (*addr_of!((*this).rust_hosts)).is_empty()
+                && (*addr_of!((*this).apply_result_routes)).is_empty()
+                && (*addr_of!((*this).halt_drain)).is_none()
+        }
+    }
 }
 
 impl Default for SchedulerIo {

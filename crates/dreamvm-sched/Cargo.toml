@@ -30,6 +30,14 @@ unsafe-arena = [
     "dreamvm-bif-erlang/unsafe-arena",
     "dreamvm-interp/unsafe-arena",
 ]
+# JIT native-resume gate (#25). Compiles the per-worker `FastResumeProbe`
+# install (in `install_vm_globals`) + the type-erased scheduler-quiet reader +
+# the raw run-queue / io accessors it uses. Forwards to the interp seam that
+# defines the probe. Default OFF; enabled transitively by the `dreamvm` /
+# `dreamvm-cli` `unsafe-jit` features (which also turn on the Cranelift hook that
+# consults the probe). With it off, the scheduler installs no probe and the
+# accessors are absent -- the default build is byte-identical.
+unsafe-jit = ["dreamvm-interp/unsafe-jit"]
 
 [dependencies]
 dreamvm-config = { path = "../dreamvm-config" }
@@ -121,5 +129,23 @@ rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
 
-[lints]
-workspace = true
+# The workspace default is `unsafe_code = "forbid"`. Under `unsafe-jit` this
+# crate installs the #25 native-resume probe: an audited handful of
+# `#[allow(unsafe_code)]` readers (`Pool::has_runnable_raw`,
+# `SchedulerIo::cross_sched_quiet_raw`, `fast_resume_scheduler_quiet_erased`)
+# that project run-queue / io / env facts through a worker-local raw
+# `*const Scheduler`. A crate cannot both inherit `[lints] workspace = true` and
+# override `unsafe_code`, so the workspace rust lints are inlined here with
+# `unsafe_code = "deny"` (the audited-kernel posture, mirroring `dreamvm-gc`).
+# The DEFAULT build additionally re-forbids it via
+# `#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]` in lib.rs, so
+# a non-JIT build is byte-identical to the forbid posture. Keep in sync with
+# `[workspace.lints.rust]` in the root Cargo.toml.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(acceptance)',
+    'cfg(acceptance_strict_perf)',
+    'cfg(loom)',
+] }

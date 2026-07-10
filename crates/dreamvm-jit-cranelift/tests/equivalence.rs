@@ -1876,6 +1876,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
                 &mut fcalls,
                 false,
                 None,
+                None,
             ),
             dreamvm_interp::LeafJitOutcome::NotCompiled
         ),
@@ -1891,6 +1892,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &bif,
             &mut fcalls,
             false,
+            None,
             None,
         ) {
             hot_result = Some(r);
@@ -1949,6 +1951,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &bif,
             &mut fcalls,
             false,
+            None,
             None,
         ) {
             dreamvm_interp::LeafJitOutcome::Ran(_) => {

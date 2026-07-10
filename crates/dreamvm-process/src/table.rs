@@ -6458,6 +6458,21 @@ impl ProcessTable {
         &self.timers
     }
 
+    /// Whether this worker's timer wheel has a timer whose deadline has ARRIVED
+    /// (`peek_earliest_deadline() <= now`), the R2c deadline-aware liveness the
+    /// scheduler fast-resume gate and the JIT native-resume gate share. A
+    /// far-future timer (a `gen_server:call` timeout, a net_kernel ticktime) is
+    /// NOT due and returns `false`.
+    ///
+    /// Cost: `now_ms()` (a vDSO monotonic read) is consulted ONLY when a timer
+    /// is on the wheel; the common timer-free slot short-circuits at
+    /// `peek_earliest_deadline() == None` with no clock read.
+    pub fn has_due_timer(&self) -> bool {
+        self.timers
+            .peek_earliest_deadline()
+            .is_some_and(|deadline| deadline <= dreamvm_timer::now_ms())
+    }
+
     /// Expire every timer due at `now`, delivering `{timeout, Ref, Msg}` to
     /// each target and queueing the target for wakeup.
     ///

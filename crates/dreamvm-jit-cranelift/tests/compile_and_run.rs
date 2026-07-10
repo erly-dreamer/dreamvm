@@ -2062,6 +2062,7 @@ fn s3b_self_tail_loop_yields_on_a_spent_budget() {
             &mut fcalls,
             false,
             None,
+            None,
         ) {
             LeafJitOutcome::Yielded => {
                 assert!(fcalls <= 0, "a yield must leave the spent budget (<= 0)");
@@ -2628,6 +2629,7 @@ fn deopt_backstop_demotes_a_persistently_deopting_leaf() {
             bif_table.as_ref(),
             &mut fcalls,
             false,
+            None,
             None,
         ) {
             LeafJitOutcome::InterpreterOnly => {

@@ -32,7 +32,7 @@ unsafe-arena = ["dreamvm-sched/unsafe-arena"]
 # feature over the `dreamvm-jit-cranelift` DEV-dependency (check-layers exempts
 # dev-deps; the runtime graph is unchanged). Enabling it forwards to the interp
 # `unsafe-jit` seam transitively via the JIT crate's own feature.
-unsafe-jit = ["dreamvm-jit-cranelift/unsafe-jit"]
+unsafe-jit = ["dreamvm-jit-cranelift/unsafe-jit", "dreamvm-sched/unsafe-jit"]
 
 [dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

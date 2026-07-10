@@ -75,12 +75,78 @@ struct VmGlobalGuard;
 
 impl Drop for VmGlobalGuard {
     fn drop(&mut self) {
+        #[cfg(feature = "unsafe-jit")]
+        dreamvm_interp::clear_fast_resume_probe();
         dreamvm_node_substrate::clear_current_native_callback_handle();
         async_bif::clear_current_vm_state();
         inet_async_inbox::clear_current_inbox();
         dreamvm_bif_erlang::clear_current_vm();
         resource_registry::clear_current_registry();
         socket_delivery::clear_current_registry();
+    }
+}
+
+/// The env-owned + process-global half of the native-resume world-quiet gate
+/// (#25): halt latch, socket/inet delivery, os-signal + module-trace globals,
+/// and the observability features (msacc / scheduler_wall_time / system_profile
+/// / system_monitor). `env` is never `&mut`-borrowed during a slot (the ctx
+/// holds only shared borrows + owned `Arc` clones of it), so the probe reads it
+/// safely alongside the ctx. Mirrors the env-half of
+/// [`Scheduler::fast_resume_world_quiet`] exactly.
+#[cfg(feature = "unsafe-jit")]
+fn fast_resume_env_quiet(env: &crate::Environment) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if env.halt_cell.get().is_some() {
+        return false;
+    }
+    if env.socket_delivery_registry.has_registrations() || !env.inet_async_inbox.is_empty() {
+        return false;
+    }
+    if os_signal_inbox::has_pending() || dreamvm_bif_erlang::trace::has_pending_module_traces() {
+        return false;
+    }
+    let vm = &env.vm_registries;
+    !(vm.msacc_enabled.load(Relaxed)
+        || vm.wall_time_enabled.load(Relaxed)
+        || vm.system_profile_active.load(Relaxed)
+        || vm.system_monitor_features.load(Relaxed) != 0)
+}
+
+/// The type-erased reader installed in the [`dreamvm_interp::FastResumeProbe`].
+/// Answers the scheduler-only + observability half of the native-resume gate:
+/// this worker's run queue is empty, its cross-scheduler inboxes / host-op
+/// routes / halt drain are idle, and no observer is active. It is the exact
+/// subset of [`Scheduler::fast_resume_world_quiet`] whose facts a running
+/// process's `ProcessBifCtx` does NOT `&mut`-borrow (the ctx-borrowed remainder
+/// -- due timers, staged wakes, traps, ports, pending halt -- is checked by
+/// `ProcessBifCtx::fast_resume_ctx_quiet`).
+///
+/// # Safety
+/// `data` must be a `*const Scheduler` produced by `install_fast_resume_probe`
+/// on the CURRENT thread, dereferenced only while this worker is blocked inside
+/// a native region. It reads `pool.in_queue`, the io receivers/routes/halt
+/// drain, and the shared `env` -- all DISJOINT from the `&mut table` /
+/// `&mut port_table` / `&mut pending_halt` (ctx) and `&mut Task` (pool.tasks)
+/// borrows a slot holds -- via narrow projections that never form a
+/// `&Scheduler`. See the [`dreamvm_interp::FastResumeProbe`] contract.
+#[cfg(feature = "unsafe-jit")]
+#[allow(unsafe_code)]
+fn fast_resume_scheduler_quiet_erased(data: *const ()) -> bool {
+    let sched = data as *const Scheduler;
+    // SAFETY: `data` is a live `Scheduler` on this thread (probe contract). Each
+    // projection below reads a field disjoint from every `&mut` a slot holds and
+    // never materialises a `&Scheduler` / `&Pool` / `&SchedulerIo` overlapping
+    // one.
+    unsafe {
+        if crate::pool::Pool::<LatencyPolicy>::has_runnable_raw(std::ptr::addr_of!((*sched).pool)) {
+            return false;
+        }
+        if !crate::io::SchedulerIo::cross_sched_quiet_raw(std::ptr::addr_of!((*sched).io)) {
+            return false;
+        }
+        // `env` is `Arc<Environment>` and never `&mut`-aliased; form `&Environment`
+        // through the Arc without forming a `&Scheduler`.
+        fast_resume_env_quiet(&*std::ptr::addr_of!((*sched).env))
     }
 }
 
@@ -556,11 +622,7 @@ impl Scheduler {
         // owned by a process on a sibling scheduler is on the sibling's wheel and
         // is the sibling's gate's concern; migration re-arms a process's receive
         // timer on its destination wheel).
-        if self
-            .table
-            .timers()
-            .peek_earliest_deadline()
-            .is_some_and(|deadline| deadline <= dreamvm_timer::now_ms())
+        if self.table.has_due_timer()
             || !self.table.pending_wakeups.is_empty()
             || self.table.has_pending_trap_candidates()
         {
@@ -640,6 +702,25 @@ impl Scheduler {
     /// 6-thread-local set+clear cycle on every process slot. The test path
     /// (`run_one`) installs its own guard internally.
     fn install_vm_globals(&self) -> VmGlobalGuard {
+        // #25 native-resume probe: install a type-erased pointer to THIS worker's
+        // Scheduler so the JIT's in-region batch loops can consult the
+        // run-queue / cross-scheduler-inbox / observability facts that live in
+        // this crate (below the JIT's). Installed here at worker start (this
+        // routine runs once per outer loop, with a clean `&self`) and cleared at
+        // worker stop by `VmGlobalGuard::drop`. `addr_of!(*self)` produces the
+        // pointer as a permissive raw (not invalidated by the intervening
+        // `&mut self` between slots); the reader only ever projects to fields
+        // disjoint from the borrows a slot holds. See the `FastResumeProbe` and
+        // `fast_resume_scheduler_quiet_erased` safety contracts.
+        #[cfg(feature = "unsafe-jit")]
+        // The pointer targets `self`, which outlives this guard (the owner drives
+        // the run loop on it); `fast_resume_scheduler_quiet_erased` honours the
+        // disjointness contract. `addr_of!` avoids forming a `&Scheduler` at
+        // capture; the raw-pointer deref itself is encapsulated in the reader.
+        dreamvm_interp::install_fast_resume_probe(dreamvm_interp::FastResumeProbe::new(
+            std::ptr::addr_of!(*self) as *const (),
+            fast_resume_scheduler_quiet_erased,
+        ));
         dreamvm_bif_erlang::set_current_vm(Arc::clone(&self.env.vm_registries));
         socket_delivery::set_current_registry(Arc::clone(&self.env.socket_delivery_registry));
         resource_registry::set_current_registry(Arc::clone(&self.env.resource_owner_registry));
@@ -4597,6 +4678,171 @@ mod same_process_continuation_tests {
         assert!(
             matches!(sched.run_one(), RunResult::Exited(ref p, ExitReason::Normal, _) if p == &b),
             "without R2b the receiver runs only on a later drive"
+        );
+    }
+}
+
+/// #25 native-resume probe: `fast_resume_scheduler_quiet_erased` -- the
+/// scheduler-only half of the world-quiet gate the JIT's in-region batch loops
+/// (`try_call` / `resume_native_recursion`) consult before EVERY `fcalls`
+/// re-arm. The complementary ctx-reachable half
+/// (`ProcessBifCtx::fast_resume_ctx_quiet`: due timers, staged wakes, traps,
+/// ports, halt) is exercised by the R2 `far_future_timer` / `due_timer` /
+/// `receive_after` fixtures above (they now share the `has_due_timer` predicate)
+/// and by `dreamvm-process`'s `has_due_timer` unit test.
+///
+/// Each guardrail is proven to suppress the batch. The cross-scheduler-inbox
+/// case is THE new fairness risk the probe introduces -- a sibling's wake the
+/// running ctx cannot see -- proven load-bearing by the removal trick recorded
+/// in `docs/perf/runs/native-resume-fair-2026-07-10.md` (deleting the
+/// `sched_inbox_rx.is_empty()` term from `SchedulerIo::cross_sched_quiet_raw`
+/// makes `cross_scheduler_wake_breaks_the_batch` report quiet and fail).
+#[cfg(feature = "unsafe-jit")]
+#[cfg(test)]
+mod native_resume_probe_tests {
+    use super::*;
+    use dreamvm_atom_table::AtomTable;
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, LabelOffsets};
+    use dreamvm_resources::cross_sched::CrossSchedSignal;
+
+    fn new_scheduler() -> Scheduler {
+        Scheduler::new(AtomTable::default(), BifTable::new())
+    }
+
+    /// A tight `Label(1); Jump Label(1)` loop module: spawned to place a runnable
+    /// process on this worker's run queue.
+    fn spinner(atoms: &AtomTable) -> (DreamModule, dreamvm_term::AtomIndex) {
+        let mod_name = atoms.intern("nr_probe_spinner").unwrap();
+        let func = atoms.intern("run").unwrap();
+        let instructions = vec![
+            Instruction::Label { n: 1 },
+            Instruction::Jump { label: Label(1) },
+        ];
+        let mut label_offsets = LabelOffsets::new();
+        label_offsets.insert(Label(1), 0);
+        let module = DreamModule::with_defaults(
+            mod_name,
+            vec![FunctionIr {
+                name: func.clone(),
+                arity: 0,
+                entry: Label(1),
+            }],
+            instructions,
+            label_offsets,
+        );
+        (module, func)
+    }
+
+    /// Install this scheduler's probe, read the scheduler-quiet fact through the
+    /// installed thread-local (exactly what the JIT loop consults), then drop the
+    /// guard so the probe does not leak into sibling tests.
+    fn scheduler_quiet(sched: &Scheduler) -> bool {
+        let _guard = sched.install_vm_globals();
+        dreamvm_interp::fast_resume_scheduler_quiet()
+    }
+
+    /// A bare, never-scheduled pid for a well-formed cross-scheduler signal. It
+    /// is never delivered -- only the inbox's non-emptiness is under test -- so it
+    /// does not touch the run queue.
+    fn bare_local_pid(sched: &Scheduler) -> dreamvm_term::Pid {
+        let node = sched.process_table().local_node().clone();
+        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 999_001, 0, 0))
+    }
+
+    #[test]
+    fn idle_worker_reports_quiet() {
+        let sched = new_scheduler();
+        assert!(
+            scheduler_quiet(&sched),
+            "a fully idle worker (empty queue, empty inboxes, no observer) must \
+             report quiet so the native-resume batch may run"
+        );
+    }
+
+    #[test]
+    fn cross_scheduler_wake_breaks_the_batch() {
+        // THE new fairness risk of #25: a sibling scheduler delivering to this
+        // worker's `sched_inbox` is a fact the RUNNING ctx cannot observe (it is
+        // not on the ctx's `&mut table`); only the probe's
+        // `sched_inbox_rx.is_empty()` catches it. Because the batch loop
+        // re-consults the probe before every refill, a wake landing mid-batch
+        // breaks the batch within one slot instead of starving the woken process
+        // for up to the full continuation burst.
+        let sched = new_scheduler();
+        assert!(
+            scheduler_quiet(&sched),
+            "precondition: idle worker is quiet"
+        );
+        sched
+            .cross_sched_inbox_sender()
+            .send(CrossSchedSignal::Send {
+                target: bare_local_pid(&sched),
+                msg: Term::from(1i64),
+                token: dreamvm_resources::StagedToken::Preserve,
+                priority: false,
+            });
+        assert!(
+            !scheduler_quiet(&sched),
+            "a pending cross-scheduler wake must break the batch (not quiet)"
+        );
+    }
+
+    #[test]
+    fn a_runnable_sibling_process_breaks_the_batch() {
+        // Round-robin fairness: another runnable process on this worker must get
+        // the next slot, so the batch must not monopolise the scheduler.
+        let mut sched = new_scheduler();
+        assert!(
+            scheduler_quiet(&sched),
+            "precondition: idle worker is quiet"
+        );
+        let (module, func) = spinner(sched.atom_table());
+        sched.spawn(
+            module,
+            EntryPoint {
+                function: func,
+                args: vec![],
+            },
+            SpawnOpts::default(),
+        );
+        assert!(
+            !scheduler_quiet(&sched),
+            "a runnable process on the run queue must break the batch (not quiet)"
+        );
+    }
+
+    #[test]
+    fn an_armed_halt_breaks_the_batch() {
+        let sched = new_scheduler();
+        assert!(
+            scheduler_quiet(&sched),
+            "precondition: idle worker is quiet"
+        );
+        sched.env.halt_cell.request(0);
+        assert!(
+            !scheduler_quiet(&sched),
+            "a pending halt must break the batch so shutdown drains promptly"
+        );
+    }
+
+    #[test]
+    fn an_active_observer_breaks_the_batch() {
+        // Observability (constraint 2): while an observer is active the normal
+        // (unwinding) slot path emits the per-slot schedule events; the batch
+        // loop must step aside so those edges still fire.
+        use std::sync::atomic::Ordering::Relaxed;
+        let sched = new_scheduler();
+        assert!(
+            scheduler_quiet(&sched),
+            "precondition: idle worker is quiet"
+        );
+        sched.env.vm_registries.msacc_enabled.store(true, Relaxed);
+        let quiet = scheduler_quiet(&sched);
+        sched.env.vm_registries.msacc_enabled.store(false, Relaxed);
+        assert!(
+            !quiet,
+            "an active msacc observer must break the batch (not quiet)"
         );
     }
 }

@@ -137,6 +137,7 @@ unsafe-jit = [
     "dep:dreamvm-jit-cranelift",
     "dreamvm-jit-cranelift/unsafe-jit",
     "dreamvm-interp/unsafe-jit",
+    "dreamvm-sched/unsafe-jit",
 ]
 # Embed the full OTP `.beam` set (lib/*/ebin, named-boot scripts, .app
 # resources) into the binary as a compressed (deflate) ZIP, so `dreamvm` boots

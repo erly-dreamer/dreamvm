@@ -377,6 +377,27 @@ impl<P: SchedulingPolicy> Pool<P> {
         !self.in_queue.is_empty()
     }
 
+    /// Raw-pointer read of run-queue non-emptiness for the JIT native-resume
+    /// probe (#25). Reads ONLY `in_queue` -- a plain set disjoint from `tasks`,
+    /// where the slot's `&mut Task` (from [`Self::get_task_mut`]) lives -- via a
+    /// narrow `addr_of!` projection that never forms a `&Pool` overlapping that
+    /// borrow. `in_queue` is mutated only by the owning scheduler thread
+    /// (a sibling steals from the crossbeam deque, never this non-concurrent
+    /// set), so a read on the owning thread races nothing.
+    ///
+    /// # Safety
+    /// `this` must point at a live `Pool` owned by the CURRENT thread, and the
+    /// call must happen while that thread is blocked inside a native region (no
+    /// `&mut Pool` outstanding except the disjoint `&mut Task`). Upheld by
+    /// [`dreamvm_interp::FastResumeProbe`]'s install contract.
+    #[cfg(feature = "unsafe-jit")]
+    #[allow(unsafe_code)]
+    pub(crate) unsafe fn has_runnable_raw(this: *const Self) -> bool {
+        // SAFETY: `in_queue` is disjoint from the only `&mut`-borrowed field
+        // (`tasks`); the projection forms `&PidHashSet`, never `&Pool`.
+        unsafe { !(*std::ptr::addr_of!((*this).in_queue)).is_empty() }
+    }
+
     /// Number of processes currently on the run queue (the runnable set).
     ///
     /// `in_queue` mirrors run-queue membership, so this is O(1). Used by the

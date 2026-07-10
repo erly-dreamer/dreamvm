@@ -11625,22 +11625,64 @@ fn native_stack_headroom_low() -> bool {
         || stacker::remaining_stack().is_none_or(|remaining| remaining < red_zone)
 }
 
-/// The fast-resume limit: how many internal yield/resume cycles to batch
-/// within one `resume_native_recursion` call before returning to the
-/// scheduler. Default 0 = disabled (preserves exact OTP-faithful fairness).
-/// Set via `DREAM_JIT_FAST_RESUME=N` for compute-heavy single-process
-/// benchmarks. When enabled, the process runs up to N yields per resume
-/// call, eliminating the per-yield scheduler round-trip (~2500 cycles).
+/// Fairness backstop for the native-resume batch loops (#25): the maximum
+/// number of uninterrupted continuation slots before a mandatory unwind, even
+/// when every world-quiet check keeps passing. Mirrors the scheduler-side
+/// `dreamvm_sched::run_loop::SAME_PROCESS_CONTINUATION_BURST` so the JIT-side
+/// in-region batching and the scheduler-side R2 continuation share one bound.
 #[cfg(feature = "unsafe-jit")]
-fn fast_resume_limit() -> u32 {
-    use std::sync::OnceLock;
-    static LIMIT: OnceLock<u32> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("DREAM_JIT_FAST_RESUME")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0)
-    })
+const NATIVE_RESUME_CONTINUATION_BURST: u32 = 512;
+
+/// The FAIR native-resume gate (#25): may a self-tail / recursion region that
+/// just spent its reduction budget re-arm `fcalls` and keep running native, or
+/// must it unwind to the scheduler? Re-consulted before EVERY refill (never
+/// snapshotted), so a timer coming due, a cross-scheduler wake, a code load, or
+/// an observability feature turning on breaks the batch within one slot.
+///
+/// This is the world-quiet gate inverted into the native region as its
+/// loop-continuation condition. Its facts are split by reachability (see
+/// `docs/perf/runs/native-resume-fair-2026-07-10.md`):
+/// - burst cap + red-zone + reload epoch: local to this loop;
+/// - ctx-reachable facts (due timers, staged wakes, traps, ports, halt): read
+///   through the ctx the interp holds (`fast_resume_ctx_quiet`); a `None` ctx
+///   (bench / standalone) never batches;
+/// - scheduler-only facts (run queue, cross-scheduler inboxes, host routes,
+///   halt drain/cell, observability): read through the installed
+///   [`dreamvm_interp::FastResumeProbe`].
+#[cfg(feature = "unsafe-jit")]
+#[inline]
+fn native_resume_world_quiet(
+    fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
+    continuation_slots: u32,
+    epoch0: u64,
+) -> bool {
+    if continuation_slots >= NATIVE_RESUME_CONTINUATION_BURST {
+        return false;
+    }
+    // Red-zone (constraint 4): never batch when native-stack headroom is low, so
+    // a native-resume loop cannot defeat the deep-recursion deopt onto the
+    // interpreter's heap stack. The batch loops are flat (constant depth), so
+    // this stays satisfied across refills; checked anyway per the constraint.
+    if native_stack_headroom_low() {
+        return false;
+    }
+    // Reload (constraint 3): a code load landing between refills bumps the global
+    // epoch; unwind so the region's stale cache is invalidated on the normal
+    // path (where `sync_epoch` re-syncs it).
+    if dreamvm_interp::code_load_epoch() != epoch0 {
+        return false;
+    }
+    // ctx-reachable facts. A `None` ctx cannot confirm timers/wakes are quiet, so
+    // it declines (conservative + correct for non-scheduler callers).
+    let Some(ctx) = fast_resume_ctx else {
+        return false;
+    };
+    if !ctx.fast_resume_ctx_quiet() {
+        return false;
+    }
+    // scheduler-only facts (constraints 1/2): run queue empty, inboxes idle, no
+    // observer active. `false` when no probe is installed.
+    dreamvm_interp::fast_resume_scheduler_quiet()
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -11755,6 +11797,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         fcalls: &mut i32,
         allow_native_yield: bool,
         owned_module: Option<&Arc<DreamModule>>,
+        fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
         // Native-stack guard FIRST (before any work): a body-recursive callee
         // lowered as a `call_function` call-out bounces interp<->JIT on the
@@ -12043,19 +12086,29 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         // (`Ran` result, or `Yielded` for a self-tail loop that spent its budget)
         // and threads the reduction budget through `fcalls`.
         //
-        // FAST-RESUME for self-tail loops: if DREAM_JIT_FAST_RESUME is set,
-        // batch Yielded outcomes by refilling the budget and re-entering the
-        // JIT directly, without returning to the scheduler. Same concept as
-        // the JITFRAME_NATIVE_RECURSION_YIELD fast-resume in
-        // resume_native_recursion. The X bank preserves loop state across
-        // yields, so no resume state is needed.
-        let fast_limit = fast_resume_limit();
-        let initial_fcalls = *fcalls;
+        // NATIVE-RESUME for self-tail loops (#25): a self-tail region that spends
+        // its budget returns `Yielded`. Rather than unwind native -> interp ->
+        // scheduler and pay the per-continuation-slot ctx REBUILD on re-entry,
+        // consult the FAIR world-quiet gate and, if the world is quiet, re-arm
+        // `fcalls` and re-enter the JIT DIRECTLY, staying native. The X bank
+        // preserves loop state across yields, so no resume state is needed, and
+        // the loop is FLAT (constant machine-stack depth), honouring the red
+        // zone. The gate is re-consulted before EVERY refill (never snapshotted),
+        // so a due timer / cross-scheduler wake / code load / observer-turned-on
+        // breaks the batch within one slot -- the exact per-slot fairness the
+        // scheduler-side R2 gate gives.
+        //
+        // Reduction accounting stays faithful: each iteration charges
+        // `budget_before_iter - *fcalls`; the running total is written back so
+        // the caller charges the true reductions consumed across the whole batch
+        // (which may exceed one slot's budget -- that is the point -- leaving
+        // `*fcalls` negative, reset to `SLOT_BUDGET` at the next scheduler slot).
+        let budget_before = *fcalls;
+        let epoch0 = dreamvm_interp::code_load_epoch();
         let mut total_consumed: i32 = 0;
-        let mut iterations = 0u32;
-        let outcome;
-
-        loop {
+        let mut continuation_slots = 0u32;
+        let outcome = loop {
+            let before = *fcalls;
             let iter_outcome = execute_jit(
                 code_ptr,
                 func.clone(),
@@ -12070,23 +12123,22 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 None,
                 None,
             );
-            total_consumed = total_consumed.saturating_add(initial_fcalls - *fcalls);
+            total_consumed = total_consumed.saturating_add(before - *fcalls);
 
-            // Note: the deopt backstop is handled AFTER the loop (same as
-            // original code) using the threshold-based demotion. A deopt
-            // produces a non-Yielded outcome (Ran/NotCompiled), so the loop
-            // breaks naturally without needing an explicit deopt check here.
-
-            if matches!(iter_outcome, LeafJitOutcome::Yielded) && iterations < fast_limit {
-                iterations += 1;
+            // The deopt backstop is handled AFTER the loop via threshold demotion.
+            // A deopt produces a non-Yielded outcome (Ran/NotCompiled), so the
+            // loop breaks naturally without an explicit deopt check here.
+            if matches!(iter_outcome, LeafJitOutcome::Yielded)
+                && native_resume_world_quiet(fast_resume_ctx, continuation_slots, epoch0)
+            {
+                continuation_slots += 1;
                 *fcalls = jit_recursion_burst();
                 continue;
             }
 
-            outcome = iter_outcome;
-            break;
-        }
-        *fcalls = initial_fcalls.saturating_sub(total_consumed);
+            break iter_outcome;
+        };
+        *fcalls = budget_before.saturating_sub(total_consumed);
 
         // Deopt backstop: if this run re-ran in the interpreter (a specialization
         // miss the compiled leaf can never satisfy), count it; once a leaf has
@@ -12146,6 +12198,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 fcalls,
                 allow_native_yield,
                 owned_module,
+                Some(&*proc_ctx),
             );
         }
 
@@ -12223,6 +12276,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     fcalls,
                     false,
                     owned_module,
+                    Some(&*proc_ctx),
                 );
             }
             ProcessCallPlan::Finish(outcome) => return outcome,
@@ -12269,6 +12323,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         bif_table: &BifTable,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        fast_resume_ctx: Option<&dreamvm_interp::ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
         self.sync_epoch();
         let key = cache_key(&module.name, &state.function, state.arity);
@@ -12287,22 +12342,23 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             x_regs.resize(X_REG_COUNT, Term::nil());
         }
 
-        // FAST-RESUME LOOP: instead of returning to the scheduler on each
-        // JITFRAME_NATIVE_RECURSION_YIELD, refill the budget and re-enter the
-        // JIT directly within this resume call. This batches multiple yields,
-        // eliminating the per-yield scheduler continuation overhead (~2000
-        // cycles) + cache lookup (~500 cycles) for all but the first yield.
-        //
-        // The limit is read once from DREAM_JIT_FAST_RESUME (default 0 =
-        // disabled, preserving exact fairness). When enabled, the process
-        // runs up to LIMIT yields per resume call before returning to the
-        // scheduler. Total reduction consumption is tracked and reported
-        // via *fcalls so process_info(reductions) stays correct.
-        let fast_resume_limit = fast_resume_limit();
+        // NATIVE-RESUME LOOP (#25): instead of returning to the scheduler on each
+        // JITFRAME_NATIVE_RECURSION_YIELD (and paying the per-continuation-slot
+        // ctx REBUILD on re-entry, ~26% of the fib row), consult the FAIR
+        // world-quiet gate and, if quiet, refill the budget and re-enter the JIT
+        // directly within this resume call -- batching multiple yields. Each
+        // re-entry is a fresh `execute_jit` at the SAME machine-stack depth (the
+        // recursion is carried in the parked continuation state, not the machine
+        // stack), so the loop is FLAT and does not deepen the stack -- the red
+        // zone stays honoured. The gate is re-consulted before every refill
+        // (never snapshotted), so per-slot fairness is preserved. Total reduction
+        // consumption is tracked and reported via *fcalls so
+        // process_info(reductions) stays correct.
+        let epoch0 = dreamvm_interp::code_load_epoch();
         let initial_fcalls = *fcalls;
         let mut total_consumed: i32 = 0;
         let mut owned_state: Option<NativeRecursionYieldState> = None;
-        let mut iterations = 0u32;
+        let mut continuation_slots = 0u32;
 
         loop {
             let resume_ref = owned_state.as_ref().unwrap_or(state);
@@ -12369,19 +12425,22 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 }
             }
 
-            // Fast-resume: if the JIT yielded and the limit allows, update
-            // the state and re-enter with a fresh budget. The yield state
-            // is MOVED (not cloned) to avoid per-iteration allocation.
+            // Native-resume: if the JIT yielded AND the world is quiet, update the
+            // state and re-enter with a fresh budget. The yield state is MOVED
+            // (not cloned) to avoid per-iteration allocation. `native_resume_
+            // world_quiet` re-consults the burst cap, red zone, reload epoch, ctx
+            // facts, and the scheduler probe on EVERY refill.
             if let LeafJitOutcome::NativeRecursionYield { state: ys, .. } = outcome {
-                if iterations < fast_resume_limit {
-                    iterations += 1;
+                if native_resume_world_quiet(fast_resume_ctx, continuation_slots, epoch0) {
+                    continuation_slots += 1;
                     owned_state = Some(ys);
                     *fcalls = jit_recursion_burst();
                     continue;
                 }
-                // Limit reached or disabled: report consumption and return. The
-                // interpreter re-park moves the metadata off the parked
-                // continuation (R1b), so this resume re-yield carries none.
+                // World not quiet (or burst cap hit): report consumption and
+                // unwind to the scheduler. The interpreter re-park moves the
+                // metadata off the parked continuation (R1b), so this resume
+                // re-yield carries none.
                 *fcalls = initial_fcalls.saturating_sub(total_consumed);
                 return LeafJitOutcome::NativeRecursionYield {
                     state: ys,

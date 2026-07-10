@@ -995,6 +995,52 @@ impl Default for SchedulerInfo {
 // ---------------------------------------------------------------------------
 
 impl ProcessBifCtx<'_> {
+    /// The ctx-reachable half of the native-resume world-quiet gate (#25): the
+    /// facts that live behind the `&mut` borrows this ctx already holds, which a
+    /// scheduler-worker probe therefore may NOT read without aliasing them (see
+    /// [`FastResumeProbe`]). Returns `true` only when NONE of them would force
+    /// this worker onto the normal (unwinding) slot path:
+    ///
+    /// - a DUE timer on this worker's wheel (`peek_earliest_deadline <= now`):
+    ///   a far-future `gen_server:call` / receive-after timeout does NOT block,
+    ///   matching the scheduler-side R2c deadline gate. Re-evaluated against a
+    ///   live `now_ms` on every refill, so a timer coming due mid-batch is
+    ///   serviced within one slot of its deadline.
+    /// - a staged wake (`pending_wakeups`) or a pending trap candidate: work
+    ///   this worker must drain and dispatch through the normal path first.
+    /// - active port work (pending port messages, a live port, or an ip-tracer).
+    /// - a pending halt code (`init:stop` / `init:reboot`), read through the
+    ///   ctx's `&mut self.io.pending_halt` alias so the probe need not touch it.
+    ///
+    /// This is exactly the subset of `Scheduler::fast_resume_world_quiet` whose
+    /// facts the ctx `&mut`-borrows; the disjoint remainder (run queue,
+    /// cross-scheduler inboxes, host routes, observability, halt drain/cell) is
+    /// the probe's job. Together they reconstitute the full gate.
+    #[cfg(feature = "unsafe-jit")]
+    #[inline]
+    pub fn fast_resume_ctx_quiet(&self) -> bool {
+        // `has_due_timer` reads the clock (a vDSO monotonic read) ONLY when a
+        // timer is on this worker's wheel, so the timer-free hot path pays no
+        // clock cost. Mirrors the scheduler-side gate's R2c deadline discipline.
+        if self.table.has_due_timer()
+            || !self.table.pending_wakeups.is_empty()
+            || self.table.has_pending_trap_candidates()
+        {
+            return false;
+        }
+        if self
+            .port_table
+            .as_ref()
+            .is_some_and(|pt| pt.has_pending_messages() || !pt.is_empty() || pt.has_ip_tracers())
+        {
+            return false;
+        }
+        if self.halt_request.as_ref().is_some_and(|h| h.is_some()) {
+            return false;
+        }
+        true
+    }
+
     /// Pid of the process running this slot, or `fallback` when no current
     /// process is installed (constructed / non-scheduler contexts).
     ///
@@ -10196,6 +10242,12 @@ pub trait LeafJitHook {
     /// `Dispatcher::new` fresh-entry clone). `None` (the standalone / bench
     /// entry, which has only a borrow) keeps the deep-clone re-run -- cold, and
     /// off the recursion bounce.
+    ///
+    /// `fast_resume_ctx` is the running process's `ProcessBifCtx`, when the
+    /// caller is a scheduled process (`None` for bench / standalone entries). A
+    /// self-tail region that spends its budget consults it plus the installed
+    /// [`FastResumeProbe`] to decide whether to keep running native (world quiet)
+    /// or unwind (#25 native-resume). A `None` ctx never batches.
     #[allow(clippy::too_many_arguments)]
     fn try_call(
         &self,
@@ -10207,10 +10259,14 @@ pub trait LeafJitHook {
         fcalls: &mut i32,
         allow_native_yield: bool,
         owned_module: Option<&Arc<DreamModule>>,
+        fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome;
 
     /// Resume a process-owned typed fused-recursion continuation. The default
     /// keeps non-Cranelift test hooks object-safe without teaching them this path.
+    ///
+    /// `fast_resume_ctx` is threaded for the #25 native-resume gate exactly as in
+    /// [`Self::try_call`].
     #[allow(clippy::too_many_arguments)]
     fn resume_native_recursion(
         &self,
@@ -10220,8 +10276,17 @@ pub trait LeafJitHook {
         bif_table: &dreamvm_bif_erlang::BifTable,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
     ) -> LeafJitOutcome {
-        let _ = (module, state, x_regs, bif_table, fcalls, allow_native_yield);
+        let _ = (
+            module,
+            state,
+            x_regs,
+            bif_table,
+            fcalls,
+            allow_native_yield,
+            fast_resume_ctx,
+        );
         LeafJitOutcome::NotCompiled
     }
 
@@ -10242,7 +10307,6 @@ pub trait LeafJitHook {
         allow_native_yield: bool,
         owned_module: Option<&Arc<DreamModule>>,
     ) -> LeafJitOutcome {
-        let _ = proc_ctx;
         self.try_call(
             module,
             func,
@@ -10252,6 +10316,7 @@ pub trait LeafJitHook {
             fcalls,
             allow_native_yield,
             owned_module,
+            Some(proc_ctx),
         )
     }
 }
@@ -10294,6 +10359,111 @@ fn with_leaf_jit_hook<R>(f: impl FnOnce(&dyn LeafJitHook) -> R) -> Option<R> {
         let guard = cell.borrow();
         guard.as_deref().map(f)
     })
+}
+
+// ---------------------------------------------------------------------------
+// FastResumeProbe -- the scheduler-worker-local half of the native-resume gate
+// ---------------------------------------------------------------------------
+
+/// The scheduler-only, ctx-UNreachable half of the native-resume world-quiet
+/// gate (#25). The JIT's native-resume batch loops
+/// (`try_call` self-tail, `resume_native_recursion`) consult this before every
+/// `fcalls` re-arm to decide whether to keep running native or unwind to the
+/// scheduler.
+///
+/// # Why a type-erased probe
+///
+/// The gate reads three disjoint fact classes (see
+/// `docs/perf/runs/native-resume-fair-2026-07-10.md`): (a) facts the running
+/// interpreter already holds through its `&mut ProcessBifCtx` (due timers,
+/// staged wakes, traps, port work, pending halt) -- read via
+/// [`ProcessBifCtx::fast_resume_ctx_quiet`]; (b) observability/reload globals --
+/// read via existing thread-locals + [`code_load_epoch`]; and (c) this worker's
+/// run queue + cross-scheduler inboxes + host-op routes, which live in
+/// `dreamvm-sched` (a crate this one sits BELOW and cannot name). Class (c) is
+/// inverted into the region through this probe: the scheduler installs a raw
+/// pointer to its own `Scheduler` plus a monomorphic reader function, and the
+/// JIT loop calls [`fast_resume_scheduler_quiet`].
+///
+/// # Safety contract
+///
+/// The `data` pointer targets the installing worker's `Scheduler`. It is:
+/// - installed at worker start (`install_vm_globals`) and cleared at worker stop
+///   (the guard's `Drop`), so it never outlives the `Scheduler`;
+/// - dereferenced ONLY on the installing worker's own thread, and ONLY while
+///   that worker is blocked inside a native region (so no `&mut Scheduler`
+///   exists and the worker cannot race its own reads);
+/// - read exclusively through fields DISJOINT from every borrow the ctx holds
+///   (`table`, `port_table`, `pending_halt`) and from the `&mut Task` the slot
+///   holds (`pool.tasks`) -- the reader touches `pool.in_queue`, the io
+///   receivers/routes/halt-drain, and the shared `env`, none of which is
+///   `&mut`-aliased during a slot. The pointer is produced with
+///   `ptr::addr_of!` so intervening `&mut self` between install and deref does
+///   not invalidate it. Sibling schedulers only touch the stealable run-queue
+///   deque and the MPSC inboxes (both concurrency-safe), never the plain
+///   `in_queue` set this reads.
+///
+/// This lives behind the `unsafe-jit` feature (default-on, ADR 0024) as part of
+/// the JIT hook path; ADR 0009's per-crate gate is satisfied by that feature.
+/// The actual `unsafe` (the raw-pointer deref) lives in the `dreamvm-sched`
+/// reader that populates `reader` -- this crate (`dreamvm-interp`) forbids
+/// `unsafe_code`, so it only STORES the pointer + safe callback and never
+/// dereferences the pointer itself.
+#[cfg(feature = "unsafe-jit")]
+#[derive(Clone, Copy)]
+pub struct FastResumeProbe {
+    data: *const (),
+    reader: fn(*const ()) -> bool,
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl FastResumeProbe {
+    /// Build a probe from a type-erased `*const Scheduler` and the
+    /// scheduler-side reader that projects the run-queue / io / env facts from
+    /// it. The `reader` encapsulates the raw-pointer deref (in `dreamvm-sched`)
+    /// and honours the [`FastResumeProbe`] contract: `data` must remain a valid
+    /// `Scheduler` pointer while the probe is installed, and the reader must
+    /// touch only fields disjoint from the borrows a slot holds.
+    pub fn new(data: *const (), reader: fn(*const ()) -> bool) -> Self {
+        Self { data, reader }
+    }
+
+    #[inline]
+    fn scheduler_quiet(&self) -> bool {
+        (self.reader)(self.data)
+    }
+}
+
+#[cfg(feature = "unsafe-jit")]
+thread_local! {
+    /// This scheduler worker's installed fast-resume probe. `None` outside a
+    /// worker that installed one (bench / unit-test call paths), where the
+    /// native-resume loop conservatively declines to batch.
+    static FAST_RESUME_PROBE: std::cell::Cell<Option<FastResumeProbe>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Install this worker's fast-resume probe (called by the scheduler alongside
+/// the other VM-global installs at worker start).
+#[cfg(feature = "unsafe-jit")]
+pub fn install_fast_resume_probe(probe: FastResumeProbe) {
+    FAST_RESUME_PROBE.with(|cell| cell.set(Some(probe)));
+}
+
+/// Clear this worker's fast-resume probe (called at worker stop / guard drop).
+#[cfg(feature = "unsafe-jit")]
+pub fn clear_fast_resume_probe() {
+    FAST_RESUME_PROBE.with(|cell| cell.set(None));
+}
+
+/// Consult the scheduler-only half of the native-resume gate. Returns `true`
+/// only when this worker's run queue is empty and its cross-scheduler inboxes,
+/// host-op routes, halt latch, and observability features are all idle. Returns
+/// `false` when no probe is installed, so a caller without a scheduler
+/// (bench / unit test) never batches native work.
+#[cfg(feature = "unsafe-jit")]
+pub fn fast_resume_scheduler_quiet() -> bool {
+    FAST_RESUME_PROBE.with(|cell| cell.get().is_some_and(|p| p.scheduler_quiet()))
 }
 
 /// One scheduler slot's worth of bytecode dispatch over a single process.
@@ -13585,6 +13755,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // permanently widened every hook-touched process's bank and made the
         // per-slot GC rootset walk 16-64x wider (see the trait doc).
         let bif = self.bif_table;
+        // Disjoint-field borrow: `self.proc_ctx` (the #25 native-resume gate's
+        // ctx facts) is a separate field from `self.process`, so the shared
+        // reborrow coexists with the `&mut self.process.x_regs` below.
+        let fast_resume_ctx = self.proc_ctx.as_deref();
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
         with_leaf_jit_hook(|hook| {
@@ -13597,6 +13771,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 fcalls,
                 false,
                 Some(module),
+                fast_resume_ctx,
             )
         })
         .unwrap_or(LeafJitOutcome::NotCompiled)
@@ -13837,6 +14012,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let entry = cont.entry;
         let module = Arc::clone(&cont.module);
         let bif = self.bif_table;
+        // Disjoint-field borrow of the #25 native-resume ctx facts (see
+        // `try_jit_ext_leaf`); coexists with the `&mut self.process` borrows.
+        let fast_resume_ctx = self.proc_ctx.as_deref();
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
         let allow_native_yield = self.preemptible;
@@ -13848,6 +14026,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 bif,
                 fcalls,
                 allow_native_yield,
+                fast_resume_ctx,
             )
         })
         .unwrap_or(LeafJitOutcome::NotCompiled);
@@ -13972,6 +14151,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     fcalls,
                     allow_native_yield,
                     Some(&module),
+                    // No ctx installed (non-scheduler path); never batches.
+                    None,
                 )
             })
             .unwrap_or(LeafJitOutcome::NotCompiled)
@@ -31068,6 +31249,7 @@ mod tests {
             _fcalls: &mut i32,
             _allow_native_yield: bool,
             _owned_module: Option<&Arc<DreamModule>>,
+            _fast_resume_ctx: Option<&ProcessBifCtx<'_>>,
         ) -> LeafJitOutcome {
             // Intercept only the uniquely-named test leaves; `NotCompiled` for
             // everything else so the registered factory is harmless to the rest
