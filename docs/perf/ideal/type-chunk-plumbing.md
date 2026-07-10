@@ -174,6 +174,26 @@ small integer, a later extension could keep that register in the lattice
 instead of forcing the region to the generic path. Worth noting, out of scope
 for the first cut. The doc should not oversell admission breadth.
 
+### Further levers surfaced by the Step 0 decode work (future, not first-cut)
+
+- **Guard elision generalizes past `IsInteger` (item 5).** The same
+  "proven single-kind -> drop the type test" applies to `is_tuple` /
+  `is_atom` / `is_map` / `is_nil` / `is_list` whenever an operand's
+  `kinds` is a single non-integer kind -- a broader lever in
+  guard-dense code than the integer-only framing. These are TYPE-TEST
+  (value) guards, so they inherit the value-fact trust line from
+  section 3; memory-safety guards (tuple-element bounds) stay guarded.
+- **`bitstring_unit: Option<u16>` is decoded but unexploited.** A proven
+  bitstring unit could elide alignment/size checks in `bs_*` binary
+  match/construct. Value-fact class; needs its own consumer inventory
+  pass over the binary-match emit paths before it is more than a lead.
+- **Expectation-setter: the external Type chunk is deliberately
+  REDUCED.** It carries no per-function argument-type tuples and no
+  tuple-element / fun-arg types (that richer structure is
+  OTP-internal only), so there is no argument-type fact to mine --
+  per-operand kinds + numeric ranges + bitstring units are the whole
+  surface.
+
 ## 3. Trust and validation design
 
 The stewardship model is per-crate-tier (`docs/stewardship/trust-model.md`):
@@ -287,12 +307,23 @@ Ordered, crate-boundary-respecting. erly is a path dep consumed by dreamvm; per
 the erly-pool pattern, erly edits go through an erly agent-pool slot (direct
 main edits break in-flight dreamvm builds).
 
-- **Step 0 (erly, structural-parity gate).** Close the entry-0-ANY validation
-  gap in `decode_type_table` (`crates/erly-beam-disasm/src/types.rs`) to match
-  `beam_file.c:687-688`: reject a Type chunk whose first entry is not the ANY
-  sentinel. Add a constructed-bytes rejection test alongside the existing
-  malformed-chunk tests (`types.rs` test module). This is the ONLY erly change
-  and it is trust-prerequisite, not perf -- land it first, independently.
+- **Step 0 (erly, structural-parity gate). LANDED (erly `agent-slot-1`,
+  unmerged; merge at the next dreamvm integration window).** The entry-0-ANY
+  validation in `decode_type_table` (`crates/erly-beam-disasm/src/types.rs`)
+  matches `beam_file.c:687-688`: entry 0 must carry the FULL primary-kind set
+  for the chunk version (13 kinds in v4/OTP 29, 12 in v3) AND no numeric range;
+  missing entry 0 (count 0) rejects, subsuming OTP's `count >= 1`. Errors are
+  the existing typed `DisasmError::MalformedTypeChunk` -- no new public API,
+  dreamvm compiles unchanged. Two verified design points: (a) VERSION-GATED --
+  v2 (OTP 26) chunks are discarded wholesale by OTP's loader
+  (`init_fallback_type_table`, `beam_file.c:701-707`) and never structurally
+  validated, so the check runs for v3/v4 only (erly must not reject what OTP
+  accepts); (b) the canonical entry-0 shape was confirmed against the COMPILER
+  (`beam_asm.erl:85` hard-seeds `beam_dict:type(any, _)` at index 0;
+  `encode_ext(any)` sets all primary bits with no metadata), so the check never
+  false-rejects real toolchain output. Coverage: positive + rejection +
+  version-gate unit tests, an end-to-end corrupt-fixture test through
+  `disassemble()`, and the real-`.beam` differential oracle still passing.
 
 - **Step 1 (dreamvm-ir side table).** Add `OperandTypeFact` + a sparse
   `operand_type_facts` map on `DreamModule`, populated in the `lower_operand_val`
@@ -304,6 +335,25 @@ main edits break in-flight dreamvm builds).
   Type chunk asserting the table is populated for the arith operands and empty
   for a `+no_type_opt` build. Verify `instruction_stays_dense` still passes
   (it must -- nothing grew).
+
+  Consumption notes from the Step 0 lane (source shapes are stable erly
+  public API): destructure `Operand::TypedReg { reg, type_index, typ }`
+  where `typ: BeamType { kinds: Vec<BeamTypeKind>, numeric_range:
+  Option<BeamTypeRange>, bitstring_unit: Option<u16> }` and `BeamTypeBound =
+  NegInf | Value(i64) | PosInf`. Two projection rules:
+  - Do NOT collapse a half-open range to "no range". The JIT consumes the
+    LOW bound alone (lattice seed, item 3) and the HIGH bound alone
+    (overflow elision, item 6) independently, and half-open ranges (e.g.
+    `1..`) are the common case -- `OperandTypeFact` must preserve each
+    bound's open/closed state (NegInf/PosInf -> open), not a flat
+    `Option<(i64, i64)>`.
+  - Version-trust gate: the chunk version is consumed inside erly's
+    `decode_type_table` and not surfaced per-operand. To exactly mirror OTP
+    (trust v3/v4, ignore v2 -- OTP discards v2 wholesale), Step 1 needs the
+    version: either a small additive erly follow-up exposing it, or read the
+    raw Type-chunk version word in dreamvm-loader. Low priority: the pinned
+    OTP emits v4, and a correctly-decoded v2 fact is still a semantically
+    valid value-fact under the single-tenant trust model.
 
 - **Step 2 (jit consumption, incremental, each measured).** Wire consumers in
   ascending risk/win order, one lane each, keep/reject on a fresh dump diff

@@ -261,11 +261,14 @@ ring/gen_server counters.
   benches/arith_jit.rs (a wasm-side perf regression, wasmtime #13325,
   is contemporaneous with 0.133). erly path-dep must compile under 1.94.
 - **Type-chunk plumbing** (design: `docs/perf/ideal/type-chunk-plumbing.md`).
-  Step 0 erly entry-0-ANY structural validation (erly-pool slot), then
-  the ir side table, then the measured jit consumers (entry/first-use
-  guard elision, range-based overflow elision), then the trust-model.md
-  amendment. A 5-10% instruction lever on already-admitted regions;
-  explicitly NOT admission-widening in the first cut.
+  Step 0 (erly entry-0-ANY structural validation) is LANDED on erly
+  `agent-slot-1`, unmerged -- merge to erly main at the next dreamvm
+  integration window, then the ir side table (Step 1; consumption notes
+  incl. the half-open-range projection rule are in the design doc), then
+  the measured jit consumers (entry/first-use guard elision, range-based
+  overflow elision), then the trust-model.md amendment. A 5-10%
+  instruction lever on already-admitted regions; explicitly NOT
+  admission-widening in the first cut.
 
 ## v0.7 Robustness bugs surfaced by the 2026-07-09 perf pass (fix-now class)
 
