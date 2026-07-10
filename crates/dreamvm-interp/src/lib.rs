@@ -1950,19 +1950,33 @@ pub enum InterpError {
 /// The outcome of a single [`Dispatcher::dispatch_instr`] call.
 ///
 /// Most opcode arms return `Continue` (implicit fall-through to the next
-/// instruction). The remaining variants carry the data the trampoline needs
-/// to either finalize the slot (Halt) or save state and return a
-/// pause-variant to the scheduler (Yield/Wait/WaitTimeout/Hibernate/
-/// ModuleNotLoaded). Async-BIF traps surface directly as
+/// instruction). The remaining variants are terminal -- they leave the
+/// dispatch loop at most once per slot -- and `finalize_step` maps each to the
+/// matching scheduler `Result`. Async-BIF traps surface directly as
 /// `Err(InterpError::Trapped { future })` without going through a
 /// `DispatchStep` variant.
-#[derive(Debug)]
+///
+/// The enum is deliberately payload-free (every variant is a plain
+/// discriminant or carries only `Copy` scalars), so it is `Copy` and has NO
+/// drop glue. That is load-bearing for the hot loop: a `DispatchStep` local
+/// going out of scope on the common `Continue` path compiles to nothing,
+/// where a `Term`/`Vec`-carrying variant forces a `drop_in_place` call on
+/// EVERY opcode (measured ~2-5% self on the interpreted rows -- see
+/// `docs/perf/runs/dispatch-per-opcode-overheads-2026-07-10.md`). Terminal
+/// payloads that are NOT `Copy` do not ride on this enum: the halt result is
+/// read back from `x_regs[0]`, and the hibernate/auto-load cases return
+/// `Err(InterpError::_)` directly (they carry a `Vec<Term>` / an `Arc`-backed
+/// atom). See `finalize_step`, `do_hibernate3`'s caller, and the autoload
+/// site.
+#[derive(Debug, Clone, Copy)]
 pub enum DispatchStep {
     /// Advance to the next iteration of the dispatch trampoline.
     Continue,
     /// The process executed a `return` with an empty call stack (or popped
-    /// the `apply_fun` sentinel): the term in `x_regs[0]` is the final result.
-    Halt(Term),
+    /// the `apply_fun` sentinel): the final result is in `x_regs[0]`, which
+    /// `finalize_step` reads back (it is not carried on the variant, keeping
+    /// the enum drop-free).
+    Halt,
     /// The `erlang:halt/0,1,2` (flush=true integer path) caller is terminating
     /// at the halt site WITHOUT signal propagation.
     ///
@@ -1971,7 +1985,7 @@ pub enum DispatchStep {
     /// so no DOWN signals reach monitors and no EXIT signals reach links.
     /// Used by `terminate_caller_at_halt_site` and the halt-caller intercept
     /// sites; the scheduler arm maps it to `Err(InterpError::HaltCalled)`.
-    HaltCaller(Term),
+    HaltCaller,
     /// Reduction-boundary yield: the process surrendered its scheduler slot.
     Yield {
         /// IP to resume at on the next scheduler slot.
@@ -1991,21 +2005,16 @@ pub enum DispatchStep {
         /// Relative timeout in monotonic milliseconds.
         timeout_ms: u64,
     },
-    /// The process called `erlang:hibernate/3`.
-    Hibernate {
-        /// Resolved `Module:Function/arity` entry-point offset.
-        resume_ip: usize,
-        /// Expanded resume arguments for the hibernate GC.
-        resume_args: Vec<Term>,
-    },
-    /// A cross-module call targeted a module not yet in the module table.
-    ModuleNotLoaded {
-        /// The target module atom to auto-load.
-        module: AtomIndex,
-        /// IP of the call instruction to re-execute after the load.
-        resume_ip: usize,
-    },
 }
+
+// Load-bearing for per-opcode dispatch cost: the hot `Continue` path must pay
+// nothing to drop a `DispatchStep`. This fails to compile if a future change
+// adds a droppable payload (a `Term`, `Vec`, `Arc`-backed atom, ...) to any
+// variant -- route such a payload through a process field or a direct
+// `Err(InterpError::_)` return instead. (The `derive(Copy)` above already
+// enforces this, but the explicit assert documents WHY the enum must stay
+// scalar.)
+const _: () = assert!(!std::mem::needs_drop::<DispatchStep>());
 
 #[allow(clippy::large_enum_variant)]
 enum DispatchStop {
@@ -10796,8 +10805,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchStep::Continue => {
                 unreachable!("finalize_step called with Continue")
             }
-            DispatchStep::Halt(term) => Ok(term),
-            DispatchStep::HaltCaller(_term) => Err(InterpError::HaltCalled),
+            // The result term rides in `x_regs[0]` (op_return's empty-stack
+            // path put it there), NOT on the variant -- read it back here so
+            // `DispatchStep` stays drop-free.
+            DispatchStep::Halt => Ok(self.process.x_regs[0].clone()),
+            DispatchStep::HaltCaller => Err(InterpError::HaltCalled),
             DispatchStep::Yield { resume_ip } => {
                 self.save_dispatch_module();
                 Err(InterpError::Yielded { resume_ip })
@@ -10817,20 +10829,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     timeout_ip,
                     timeout_ms,
                 })
-            }
-            DispatchStep::Hibernate {
-                resume_ip,
-                resume_args,
-            } => {
-                // do_hibernate3 already set process.dispatch_module; no save needed.
-                Err(InterpError::Hibernate {
-                    resume_ip,
-                    resume_args,
-                })
-            }
-            DispatchStep::ModuleNotLoaded { module, resume_ip } => {
-                self.save_dispatch_module();
-                Err(InterpError::ModuleNotLoaded { module, resume_ip })
             }
         }
     }
@@ -11064,7 +11062,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let caller_erl_pid = self.process.pid.inner().clone();
             drain_signals(ctx, &caller_erl_pid)?;
         }
-        Ok(DispatchStep::Halt(self.process.x_regs[0].clone()))
+        Ok(DispatchStep::Halt)
     }
 
     fn tail_return_step(&mut self) -> Result<DispatchStep, InterpError> {
@@ -11375,7 +11373,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             DispatchOutcome::Autoload,
         );
         self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
-        Ok(DispatchStep::ModuleNotLoaded {
+        // Return the terminal InterpError directly rather than carrying the
+        // Arc-backed module atom on `DispatchStep` (drop glue on every opcode).
+        // This mirrors the other autoload sites that already signal
+        // `Err(InterpError::ModuleNotLoaded)` directly; the dispatch_module save
+        // above matches what the generic scheduler-error arm would do.
+        Err(InterpError::ModuleNotLoaded {
             module: target_module,
             resume_ip: self.process.ip,
         })
@@ -14367,7 +14370,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         // `DispatchStep::HaltCaller` finalizes the slot WITHOUT signal propagation.
         // X[0] is irrelevant (the process produces no value).
-        Ok(DispatchStep::HaltCaller(self.process.x_regs[0].clone()))
+        Ok(DispatchStep::HaltCaller)
     }
 
     /// Try the `code:*` intercept (D1b). Returns `None` when the module isn't
@@ -17571,7 +17574,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             target_mod,
                             &args,
                         );
-                        Ok(DispatchStep::Hibernate {
+                        // Return the terminal InterpError directly rather than
+                        // riding a `Vec<Term>` on `DispatchStep` (which would
+                        // give the enum drop glue on every opcode). do_hibernate3
+                        // already set cur_module + dispatch_module + process.ip
+                        // to the resume MFA, so routing through the generic
+                        // scheduler-error arm (whose dispatch_module save is then
+                        // a correct no-op) is equivalent to the old
+                        // finalize_step path.
+                        Err(InterpError::Hibernate {
                             resume_ip: self.process.ip,
                             resume_args: args,
                         })
@@ -18674,7 +18685,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 };
                 if ctx.halt_caller {
                     ctx.halt_caller = false;
-                    return Handled(Ok(DispatchStep::HaltCaller(self.process.x_regs[0].clone())));
+                    return Handled(Ok(DispatchStep::HaltCaller));
                 }
                 // Drop the ctx borrow before the IP-advance (`&mut self`).
                 self.process.x_regs[0] = value;
@@ -19136,7 +19147,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     && ctx.halt_caller
                 {
                     ctx.halt_caller = false;
-                    return Ok(DispatchStep::HaltCaller(self.process.x_regs[0].clone()));
+                    return Ok(DispatchStep::HaltCaller);
                 }
                 self.process.x_regs[0] = value;
                 if is_tail {
