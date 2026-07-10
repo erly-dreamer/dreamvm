@@ -295,6 +295,18 @@ pub struct TlsListenerState {
     /// configured mode -- OTP propagates the listen-socket options to the
     /// accepted connection. Default `false` (OTP's `list` default).
     binary_mode: bool,
+    /// The `{active, _}` mode each accepted socket inherits from this listener.
+    ///
+    /// OTP's `ssl` keeps the listen socket's emulated options
+    /// (`[mode, packet, active, header, packet_size]`) in an option tracker
+    /// (`tls_socket:inherit_tracker/3`) and `tls_socket:accept/3` starts each
+    /// accepted connection with them, so a socket accepted from a listener opened
+    /// `{active, true}` -- or with NO `{active, _}`, since
+    /// `default_inet_values(tls_socket_tcp)` seeds `{active, true}` -- delivers
+    /// `{ssl, S, Data}` without a post-accept `setopts`. Recorded here (like the
+    /// gen_tcp `ListenerState::listen_active`) so `transport_accept` / `accept`
+    /// park it as the accepted socket's pending active mode. Default `True`.
+    listen_active: dreamvm_resources::socket_delivery::ActiveMode,
     /// Dynamic `{sni_fun, F}` state, when the listener was created with a
     /// `sni_fun`. `None` for a static (single-cert / `sni_hosts`) listener;
     /// `Some` routes `transport_accept` through the `LazyConfigAcceptor` +
@@ -313,6 +325,7 @@ impl TlsListenerState {
         acceptor: TlsAcceptor,
         owner: Option<Pid>,
         binary_mode: bool,
+        listen_active: dreamvm_resources::socket_delivery::ActiveMode,
     ) -> Self {
         let local_addr = listener
             .local_addr()
@@ -323,6 +336,7 @@ impl TlsListenerState {
             local_addr,
             owner,
             binary_mode,
+            listen_active,
             sni_fun: None,
         }
     }
@@ -350,6 +364,14 @@ impl TlsListenerState {
     /// mode (`false`). Inherited by accepted sockets.
     pub(crate) fn binary_mode(&self) -> bool {
         self.binary_mode
+    }
+
+    /// The `{active, _}` mode each accepted socket inherits from this listener
+    /// (see the `listen_active` field). `transport_accept` / `accept` park it as
+    /// the accepted socket's pending active mode so the scheduler arms the reader
+    /// on trap resume.
+    pub(crate) fn listen_active(&self) -> dreamvm_resources::socket_delivery::ActiveMode {
+        self.listen_active
     }
 
     /// Return the owning process pid, if one was recorded at creation.

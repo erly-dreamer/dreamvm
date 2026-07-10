@@ -2634,7 +2634,14 @@ pub fn bif_listen_2(port_term: Term, opts_term: Term) -> Result<Term, Exception>
     // Payload mode the accepted sockets inherit. OTP's default is `list`;
     // `binary` / `{mode, binary}` flips it. Phoenix/Bandit pass `binary`.
     let binary_mode = parse_mode_opt(&opts_term).unwrap_or(false);
-    let listener_state = TlsListenerState::new(listener, acceptor, owner, binary_mode);
+    // The `{active, _}` mode accepted sockets inherit (task #49). OTP's ssl
+    // seeds the listen socket's emulated options with `{active, true}` and each
+    // accepted connection starts with them, so an accepted socket delivers
+    // `{ssl, S, Data}` without a post-accept `setopts`. Default `True`; an
+    // explicit `{active, _}` in the listen opts overrides (last wins).
+    let listen_active = active_mode_from_listen_opts(&opts_term);
+    let listener_state =
+        TlsListenerState::new(listener, acceptor, owner, binary_mode, listen_active);
     // Dynamic `{sni_fun, F}`: attach the captured fun + the shared default
     // config so `transport_accept` drives the per-ClientHello VM callback path.
     let listener_state = match sni_fun_capture {
@@ -2958,10 +2965,16 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, listener_binary_mode, sni_state) = listener_res
+    let (cell, acceptor, listener_binary_mode, listen_active, sni_state) = listener_res
         .with_value(|ls| {
             let (cell, acceptor) = ls.clone_inner();
-            (cell, acceptor, ls.binary_mode(), ls.sni_fun())
+            (
+                cell,
+                acceptor,
+                ls.binary_mode(),
+                ls.listen_active(),
+                ls.sni_fun(),
+            )
         })
         .map_err(|_| badarg())?;
 
@@ -2995,14 +3008,23 @@ pub fn bif_transport_accept_1(listener_term: Term) -> Result<NativeOutcome, Exce
                     .and_then(|certs| certs.first())
                     .map(|cert| cert.to_vec());
 
-                let state = Resource::new(TlsSocketState::new(
+                let state = TlsSocketState::new(
                     tls_stream,
                     peer_addr,
                     peer_cert_der,
                     owner,
                     listener_binary_mode,
-                ));
-                let (_key, rref) = register_tls_socket(state);
+                );
+                // Inherit the listener's `{active, _}` (task #49): park it so the
+                // scheduler arms the accepted socket's reader on trap resume (the
+                // same `set_pending_active` + `arm_pending_connect_active` seam
+                // the connect path uses -- the trap task runs on a tokio worker
+                // with no installed socket-delivery registry, so it cannot arm
+                // here). A passive listener leaves it parked-None -> recv-driven.
+                if listen_active.is_active() {
+                    state.set_pending_active(listen_active);
+                }
+                let (_key, rref) = register_tls_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             // A handshake-phase failure (e.g. the client's cert is rejected
@@ -3120,23 +3142,23 @@ pub fn bif_handshake_3(
 
 /// Apply the post-handshake socket options OTP honours from a
 /// `handshake/2,3` options list: the payload `{mode, _}` / `binary` / `list`
-/// directive and any `{active, _}` arming. Other options (config-time TLS
-/// parameters) are no-ops post-handshake, matching OTP's behaviour for a
-/// `#sslsocket{}` whose connection is already established.
+/// directive. Other options (config-time TLS parameters) are no-ops
+/// post-handshake, matching OTP's behaviour for a `#sslsocket{}` whose
+/// connection is already established.
+///
+/// `{active, _}` in a `handshake/2,3` options list is deliberately NOT applied:
+/// OTP's `handshake/3` builds the connection's emulated socket options from the
+/// listener's option tracker (`tls_socket:get_all_opts` ->
+/// `emulated_socket_options`, `lib/ssl/src/ssl.erl:2517`), NOT from the passed
+/// options, so the accepted socket's active mode is the one inherited at accept
+/// (task #49) and a handshake-time `{active, _}` neither arms a passive socket
+/// nor disarms an inherited-active one. Verified against OTP 29.0.1: a passive
+/// listener with `handshake([{active,true}])` stays passive, and an active
+/// listener with `handshake([{active,false}])` then `recv` yields
+/// `{error, einval}` (still active). A later `ssl:setopts/2` is the way to
+/// change it.
 fn apply_handshake_opts(socket_term: &Term, opts_term: &Term) -> Result<(), Exception> {
     apply_mode_opt(socket_term, opts_term)?;
-    // Arm active-mode delivery if the options carry a recognised `{active, _}`.
-    let mut cur = opts_term;
-    let mut active: Option<ActiveMode> = None;
-    while let ReprView::Cons(head, tail) = cur.view() {
-        if let Ok(Some(mode)) = parse_active_entry(head) {
-            active = Some(mode);
-        }
-        cur = tail;
-    }
-    if let Some(mode) = active {
-        apply_active_mode(socket_term, mode)?;
-    }
     Ok(())
 }
 
@@ -3176,10 +3198,16 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
     };
 
     let listener_res = lookup_tls_listener(&rref).ok_or_else(badarg)?;
-    let (cell, acceptor, listener_binary_mode, sni_state) = listener_res
+    let (cell, acceptor, listener_binary_mode, listen_active, sni_state) = listener_res
         .with_value(|ls| {
             let (cell, acceptor) = ls.clone_inner();
-            (cell, acceptor, ls.binary_mode(), ls.sni_fun())
+            (
+                cell,
+                acceptor,
+                ls.binary_mode(),
+                ls.listen_active(),
+                ls.sni_fun(),
+            )
         })
         .map_err(|_| badarg())?;
 
@@ -3216,14 +3244,19 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
                     .peer_certificates()
                     .and_then(|certs| certs.first())
                     .map(|cert| cert.to_vec());
-                let state = Resource::new(TlsSocketState::new(
+                let state = TlsSocketState::new(
                     tls_stream,
                     peer_addr,
                     peer_cert_der,
                     owner,
                     listener_binary_mode,
-                ));
-                let (_key, rref) = register_tls_socket(state);
+                );
+                // Inherit the listener's `{active, _}` (task #49); see the
+                // matching park in `bif_transport_accept_1`.
+                if listen_active.is_active() {
+                    state.set_pending_active(listen_active);
+                }
+                let (_key, rref) = register_tls_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
             Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
@@ -3295,6 +3328,18 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+
+    // OTP rejects `ssl:recv` on a socket in ACTIVE mode with `{error, einval}`
+    // (`ssl_gen_statem` refuses a synchronous recv on a non-passive connection).
+    // Post-#49 a socket accepted from an `{active, _}` listener is active by
+    // default, so a bare `transport_accept` + `handshake` + `recv` reaches this;
+    // without the guard the active reader owns the stream and recv would block.
+    if tls_socket_active_mode(&socket_res).is_active() {
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
+    }
+
     let (inner_arc, binary_mode) = socket_res
         .with_value(|ss| (ss.clone_inner(), ss.binary_mode()))
         .map_err(|_| badarg())?;
@@ -3307,6 +3352,17 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
         async move { tls_socket_recv(&inner_arc, length).await },
         move |data| tls_recv_io_to_term(data, binary_mode),
     )
+}
+
+/// The active-mode a connected TLS socket is currently armed in, or `Passive`
+/// when no reader is armed. Reads the `socket_delivery` registry off the
+/// socket's `delivery_id`, the same source `getopts` reports `active` from.
+fn tls_socket_active_mode(res: &Resource<TlsSocketState>) -> ActiveMode {
+    res.with_value(|ss| ss.delivery_id())
+        .ok()
+        .flatten()
+        .and_then(socket_delivery::active_mode)
+        .unwrap_or(ActiveMode::Passive)
 }
 
 /// Render the bytes a passive `ssl:recv/2,3` produced as the OTP-shaped payload:
@@ -3361,6 +3417,16 @@ pub fn bif_recv_3(
     };
 
     let socket_res = lookup_tls_socket(&rref).ok_or_else(badarg)?;
+
+    // OTP rejects `ssl:recv` on an active socket with `{error, einval}` (see
+    // recv/2). Post-#49 a bare `transport_accept` + `handshake` + `recv` reaches
+    // this on an inherited-active socket.
+    if tls_socket_active_mode(&socket_res).is_active() {
+        return Ok(NativeOutcome::Return(error_tuple(
+            Term::atom(atom_einval()),
+        )));
+    }
+
     let (inner_arc, binary_mode) = socket_res
         .with_value(|ss| (ss.clone_inner(), ss.binary_mode()))
         .map_err(|_| badarg())?;
@@ -7253,6 +7319,30 @@ fn parse_active_value(val: &Term) -> Option<ActiveMode> {
     }
 }
 
+/// The `{active, _}` mode an `ssl:listen/2` opt list records for its accepted
+/// sockets to inherit (task #49, the ssl mirror of gen_tcp #43). Defaults to
+/// `True`: OTP's `default_inet_values(tls_socket_tcp)` seeds the listen socket's
+/// emulated options with `{active, true}` (`lib/ssl/src/tls_socket.erl:293`),
+/// and `tls_socket:accept/3` starts each accepted connection with the tracker's
+/// emulated options, so a socket accepted from a listener opened WITHOUT an
+/// explicit `{active, _}` is `{active, true}` and delivers `{ssl, S, Data}` to
+/// the accepting process without a post-accept `setopts`. An explicit
+/// `{active, _}` in the listen opts overrides the default (last one wins). A
+/// malformed `active` value is not rejected here -- `bif_listen_2` validated the
+/// opt list before this scan -- so an unrecognised value falls back to the
+/// default. Mirrors `dreamvm_bif_inet::tcp::active_mode_from_listen_opts`.
+fn active_mode_from_listen_opts(opts: &Term) -> ActiveMode {
+    let mut mode = ActiveMode::True;
+    let mut current = opts;
+    while let ReprView::Cons(head, tail) = current.view() {
+        if let Ok(Some(m)) = parse_active_entry(head) {
+            mode = m;
+        }
+        current = tail;
+    }
+    mode
+}
+
 /// Scan an options list for the last payload-mode directive and return the
 /// resulting `binary_mode` (`true` = binary, `false` = list), or `None` if the
 /// list specifies no mode.
@@ -10490,7 +10580,16 @@ mod tests {
             })
             .expect("bind ephemeral listener");
         let port = listener.local_addr().expect("local_addr").port();
-        let state = Resource::new(TlsListenerState::new(listener, acceptor, Some(owner), true));
+        // `Passive`: this helper's tests drive accept + explicit setopts, so the
+        // accepted sockets stay passive until the test arms them (the listener
+        // active-inheritance path is exercised by the differential suite).
+        let state = Resource::new(TlsListenerState::new(
+            listener,
+            acceptor,
+            Some(owner),
+            true,
+            ActiveMode::Passive,
+        ));
         let (_key, rref) = register_tls_listener(state);
         (Term::resource(rref), port)
     }
