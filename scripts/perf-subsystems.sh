@@ -81,10 +81,14 @@ ZLIB_CHUNK="${ZLIB_CHUNK:-16384}"
 ZLIB_ITERS="${ZLIB_ITERS:-80}"
 ETF_ITERS="${ETF_ITERS:-500}"
 # TIMER_N held at 200000: the subsys_timers fixture's DELAY_MS=300
-# determinism margin assumes starting N timers beats 300ms; DREAM's
-# per-op start_timer wall cost (~15-17us, a filed blocking-path finding)
-# breaks that at 400000 (row mismatches with Cancelled=0). Grow only
-# after the insertion fix + a DELAY_MS-scaled fixture regen.
+# determinism margin assumes arming N timers + building the Refs list +
+# lists:split beats 300ms. At 400000 DREAM misses it (row mismatches with
+# Cancelled=0) because its compiled timer+list-build path is ~2.2-2.6x OTP
+# -- a pure instruction-count / interp-overhead gap, NOT blocking (0 context
+# switches, wall tracks instructions; see the #57 re-size in
+# docs/perf/runs/timer-insertion-blocking-2026-07-11.md). Grow only after the
+# generic boxed-term-churn / interp cost narrows (tasks #40 / #59) or with a
+# DELAY_MS-scaled fixture regen.
 TIMER_N="${TIMER_N:-200000}"
 COUNTER_WORKERS="${COUNTER_WORKERS:-4}"
 COUNTER_PER="${COUNTER_PER:-3000000}"
