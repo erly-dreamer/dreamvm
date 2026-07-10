@@ -195,6 +195,9 @@ tempfile = { workspace = true }
 # CB-5 embedded-EPMD discoverability test: query the daemon's self-hosted EPMD
 # over the real wire (PORT_PLEASE2 / NAMES) with the same client OTP nodes use.
 erly-epmd-tokio = { workspace = true }
+# ssl accept-active inheritance differential: mint a self-signed leaf cert on
+# disk so the escript can `ssl:listen` with a real `{certfile, _}` / `{keyfile, _}`.
+rcgen = { workspace = true }
 
 [lints]
 workspace = true
