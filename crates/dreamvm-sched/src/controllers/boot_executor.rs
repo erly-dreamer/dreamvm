@@ -812,6 +812,23 @@ enum DriveOutcome {
     HaltRequested(i32),
 }
 
+/// Park the boot-eval driver thread for up to `wait_ms`, returning early the
+/// moment its socket-delivery unpark waker fires (a `gen_tcp`/`ssl` trap
+/// resolved). Returns the actual milliseconds elapsed (clamped to `1..=wait_ms`)
+/// so the idle-wedge budgets measure real idle time: a stream woken promptly on
+/// every delivery barely spends its budget, while a genuinely stuck trap that
+/// never wakes still accrues the full interval and trips the wedge on schedule.
+///
+/// This is the `block_on`-free analogue of the `park_for_io` notify-select the
+/// main scheduler loop uses (`drive_until_exit` runs inside
+/// `runtime.block_on(run_node(..))`, so it cannot nest another `block_on`). A
+/// spurious `park_timeout` wakeup at worst costs one extra `run_one` re-poll.
+fn park_idle(wait_ms: u64) -> u64 {
+    let start = std::time::Instant::now();
+    std::thread::park_timeout(std::time::Duration::from_millis(wait_ms));
+    (start.elapsed().as_millis() as u64).clamp(1, wait_ms.max(1))
+}
+
 /// Drive the scheduler until `target` reaches a terminal state. Other
 /// runnable processes interleave; `target` may park on a `receive` and only
 /// progress when another process sends it a message (a normal kernel boot
@@ -849,6 +866,27 @@ fn drive_until_exit(
     const MSCHEDULER_POLL_INTERVAL_MS: u64 = 10;
     let mut mscheduler_wait_ms_total: u64 = 0;
     let mut retry_sleep_ms_total: u64 = 0;
+
+    // Socket-trap wakeup seam (task #32): the idle branches below blind-poll on
+    // `Drained` because this driver runs inside `runtime.block_on(run_node(..))`
+    // and so cannot `park_for_io`/`block_on` again (nested-runtime panic) the way
+    // `Scheduler::run`/`run_entry` do. Without a wakeup a `gen_tcp`/`ssl` trap
+    // resumed only on the NEXT poll tick -- a ~10ms per-op tax that compounds a
+    // sustained one-directional stream into a multi-second stall (the "52nd
+    // packet" deadlock). `trap_io` fires the socket-delivery registry's fan-out
+    // waker the instant an I/O future resolves; register an `unpark` of THIS
+    // driver thread there so the `park_idle` naps below wake immediately on a
+    // trap completion instead of sleeping their full interval. `Thread::unpark`
+    // is safe to fire after this thread finishes (a no-op), and the registry
+    // holds the closure type-erased (`Fn()`), so no tokio name crosses the layer.
+    // The poll interval stays as the backstop for the non-socket idle cases
+    // (cross-scheduler compute, timers, ports), which do not fire this waker.
+    scheduler
+        .socket_delivery_registry()
+        .register_waker(std::sync::Arc::new({
+            let driver = std::thread::current();
+            move || driver.unpark()
+        }));
     // Spawn-rate watchdog: sample the live process count every 64 slots and
     // bail out if it crossed DEFAULT_SPAWN_LOOP_CAP. The check is cheap
     // (one `len()` call) and runs infrequently enough that healthy boots
@@ -931,8 +969,7 @@ fn drive_until_exit(
                     if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    retry_sleep_ms_total += 1;
+                    retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
                 // K-A multi-scheduler retry (must precede the trap/port/timer
@@ -957,19 +994,18 @@ fn drive_until_exit(
                     if mscheduler_wait_ms_total >= MSCHEDULER_WAIT_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
-                    // Plain `thread::sleep` (NOT `park_for_io_public`): this driver
-                    // runs on the daemon's boot-pump thread, which is ITSELF inside
-                    // `runtime.block_on(run_node(..))`. `park_for_io_public` would
-                    // call `tokio::Handle::block_on` (a runtime-within-runtime panic)
-                    // because a cross-scheduler outbox is installed. A sibling that
-                    // routes a result back enqueues onto this scheduler's inbox; the
-                    // next `run_one` drains the inbox at slot entry and re-enqueues
-                    // the woken target, so a brief sleep + loop is sufficient (the
-                    // wakeup is observed within one poll interval).
-                    std::thread::sleep(std::time::Duration::from_millis(
-                        MSCHEDULER_POLL_INTERVAL_MS,
-                    ));
-                    mscheduler_wait_ms_total += MSCHEDULER_POLL_INTERVAL_MS;
+                    // `park_idle` (NOT `park_for_io_public`): this driver runs on the
+                    // daemon's boot-pump thread, ITSELF inside
+                    // `runtime.block_on(run_node(..))`, so `park_for_io_public` would
+                    // nest a `tokio::Handle::block_on` (runtime-within-runtime panic).
+                    // `park_idle` is the block_on-free equivalent: it wakes early on
+                    // the socket-delivery unpark (task #32 -- a `gen_tcp`/`ssl` trap
+                    // that completed on this drained-primary target, the case this
+                    // cross-scheduler branch also swallows), and the poll interval is
+                    // the backstop for the genuine cross-scheduler case (a sibling
+                    // routing a result back pokes this scheduler's inbox, drained by
+                    // the next `run_one` at slot entry -- observed within one interval).
+                    mscheduler_wait_ms_total += park_idle(MSCHEDULER_POLL_INTERVAL_MS);
                     continue;
                 }
                 // When the run queue is empty, check whether any processes are
@@ -997,8 +1033,7 @@ fn drive_until_exit(
                     if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    retry_sleep_ms_total += 1;
+                    retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
                 // Port-output liveness: when the run queue drains while a
@@ -1025,8 +1060,7 @@ fn drive_until_exit(
                     if retry_sleep_ms_total >= RETRY_SLEEP_BUDGET_MS {
                         return DriveOutcome::Wedged(scheduler.render_process_snapshot());
                     }
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                    retry_sleep_ms_total += 1;
+                    retry_sleep_ms_total += park_idle(1);
                     continue;
                 }
                 // A4 (boot-executor mirror): if a `receive ... after T` timer is
@@ -1064,8 +1098,7 @@ fn drive_until_exit(
                         if scheduler.socket_delivery_registry().registration_count() > 0 {
                             wait_ms = wait_ms.min(SOCKET_POLL_INTERVAL_MS);
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                        retry_sleep_ms_total += wait_ms;
+                        retry_sleep_ms_total += park_idle(wait_ms);
                     }
                     continue;
                 }
