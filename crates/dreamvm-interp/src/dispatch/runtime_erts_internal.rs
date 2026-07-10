@@ -278,7 +278,7 @@ pub(crate) fn dispatch_erts_internal_bif(
                         event,
                     ]);
                     if ctx.table.send(&debugger_pid, envelope) {
-                        ctx.wakeups.push(debugger_pid);
+                        ctx.wakeups.push(crate::Wake::plain(debugger_pid));
                         Some(Ok(atom("ok")))
                     } else {
                         // Debugger vanished between lookup and delivery.

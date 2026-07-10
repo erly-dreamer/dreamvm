@@ -638,6 +638,50 @@ pub struct CurrentProcessSlot<'a> {
     pub key: LocalPidKey,
 }
 
+/// A pending message-wake accumulated during a slot and drained by the
+/// scheduler after `run_one`.
+///
+/// `preflipped` carries the classified-wake hint from the resident-local fast
+/// send ([`dreamvm_process::FastSend`]): when the delivering path already found
+/// the target parked in `receive`, flipped it to `Runnable`, and read its
+/// scheduler priority, it records `Some(prio)` here so the scheduler enqueues it
+/// without re-entering the process table. `None` -- every non-fast wake producer
+/// (monitor / port / debugger / worker shims and the slow send path) -- leaves
+/// the drain to do the table lookup + `wake_eligible` check + status flip.
+///
+/// A single ordered `Vec<Wake>` (rather than two parallel channels) keeps wake
+/// ordering byte-identical to the pre-classification `Vec<Pid>` drain: a slot
+/// that mixes preflipped and plain wakes drains them in exact push order.
+#[derive(Clone, Debug)]
+pub struct Wake {
+    /// The process to (re-)enqueue.
+    pub pid: erly_symbols::Pid,
+    /// `Some(priority)` iff the delivering path preflipped the target to
+    /// `Runnable` and read this priority; `None` leaves the drain to resolve it.
+    pub preflipped: Option<dreamvm_process::ProcessPriority>,
+}
+
+impl Wake {
+    /// A wake whose eligibility the scheduler resolves at drain time.
+    #[inline]
+    pub fn plain(pid: erly_symbols::Pid) -> Self {
+        Self {
+            pid,
+            preflipped: None,
+        }
+    }
+
+    /// A wake the delivering path already flipped to `Runnable`, carrying the
+    /// priority it read so the drain enqueues without a second table lookup.
+    #[inline]
+    pub fn preflipped(pid: erly_symbols::Pid, prio: dreamvm_process::ProcessPriority) -> Self {
+        Self {
+            pid,
+            preflipped: Some(prio),
+        }
+    }
+}
+
 /// Scheduler-owned context threaded into process-aware BIF dispatch.
 ///
 /// Carries a mutable reference to the `ProcessTable` and the calling process's
@@ -676,12 +720,12 @@ pub struct ProcessBifCtx<'a> {
     pub atom_table: &'a AtomTable,
     /// PIDs of processes that were sent a message this slot.
     ///
-    /// The scheduler drains this after each `run_one` slot and calls
-    /// `pool.wake(pid)` for each entry whose process is in `Waiting` state
-    /// (i.e. was parked in a receive). This decouples send semantics (which
-    /// only touches `ProcessTable`) from pool scheduling (which lives in
-    /// `dreamvm-sched`).
-    pub wakeups: Vec<erly_symbols::Pid>,
+    /// The scheduler drains this after each `run_one` slot and (re-)enqueues each
+    /// entry: a preflipped [`Wake`] is enqueued directly (the delivering path
+    /// already flipped it `Runnable`), a plain one is resolved via
+    /// `wake_eligible` first. This decouples send semantics (which only touches
+    /// `ProcessTable`) from pool scheduling (which lives in `dreamvm-sched`).
+    pub wakeups: Vec<Wake>,
     /// PIDs of processes whose signal queues received a new signal this slot.
     ///
     /// Signal arrival should wake a `Waiting` process just as message arrival
@@ -1169,14 +1213,15 @@ pub fn process_jit_send(
     let ReprView::Pid(target_pid) = to_term.view() else {
         return Err(process_jit_unsupported("process-jit-send-non-pid"));
     };
-    let Some(delivered) =
-        ctx.table
-            .try_deliver_local_pid_user_fast(&caller, target_pid.inner(), msg_term.clone())
-    else {
-        return Err(process_jit_unsupported("process-jit-send-full-path"));
-    };
-    if let Some(target_pid) = delivered {
-        ctx.wakeups.push(target_pid);
+    use dreamvm_process::FastSend;
+    match ctx
+        .table
+        .try_deliver_local_pid_user_fast(&caller, target_pid.inner(), msg_term.clone())
+    {
+        FastSend::Fallback => return Err(process_jit_unsupported("process-jit-send-full-path")),
+        FastSend::DeadDrop => {}
+        FastSend::DeliveredPlain(pid) => ctx.wakeups.push(Wake::plain(pid)),
+        FastSend::DeliveredPreflipped(pid, prio) => ctx.wakeups.push(Wake::preflipped(pid, prio)),
     }
     x_regs[0] = msg_term;
     Ok(())
@@ -14469,7 +14514,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     reply: reply.clone(),
                 },
             ) {
-                ctx.wakeups.push(pid.clone());
+                ctx.wakeups.push(Wake::plain(pid.clone()));
                 replies.push((dreamvm_term::Pid::new(pid), reply));
             }
         }
@@ -15552,7 +15597,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
             && let Ok(Some(target)) = ctx.table.deliver_send(&caller, new_owner, message, false)
         {
-            ctx.wakeups.push(target);
+            ctx.wakeups.push(Wake::plain(target));
         }
         Term::atom(erly_symbols::Atom::from_utf8(b"true").expect("true atom"))
     }
@@ -16036,7 +16081,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if trapping {
                 let msg = dreamvm_port::ops::port_exit_message(&closed_port, "normal");
                 if let Some(target) = ctx.table.deliver_exit_reset(&owner, msg) {
-                    ctx.wakeups.push(target);
+                    ctx.wakeups.push(Wake::plain(target));
                 }
             }
         }
@@ -17116,7 +17161,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     reply: reply.clone(),
                 },
             ) {
-                ctx.wakeups.push(target_erl);
+                ctx.wakeups.push(Wake::plain(target_erl));
             } else {
                 // Lost the race (alive a moment ago, gone now): no trap, fall
                 // through to the generic BIF (-> undefined).
@@ -17387,7 +17432,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 reply: reply.clone(),
             },
         ) {
-            ctx.wakeups.push(target_erl);
+            ctx.wakeups.push(Wake::plain(target_erl));
         } else {
             // Lost the race (alive a moment ago, gone now): false, matching the
             // dead-target arm above.
@@ -17726,7 +17771,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // Debugger vanished between the gate and delivery: fall through.
             return None;
         }
-        ctx.wakeups.push(debugger_pid);
+        ctx.wakeups.push(Wake::plain(debugger_pid));
 
         Some(DispatchStep::Wait { resume_ip })
     }
@@ -21533,7 +21578,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ctx.table
                         .deliver_send(&caller_pid, &old_owner_term, ack, false)
                 {
-                    ctx.wakeups.push(target);
+                    ctx.wakeups.push(Wake::plain(target));
                 }
             }
             BangOpResult::PortClosed { port, owner } => {
@@ -21544,7 +21589,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     ctx.table
                         .deliver_send(&caller_pid, &owner_term, closed_msg, false)
                 {
-                    ctx.wakeups.push(target);
+                    ctx.wakeups.push(Wake::plain(target));
                 }
             }
             // Badsig: a malformed / non-owner bang-op message delivers a
@@ -21651,18 +21696,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             if self.process.trace_flags == 0
                 && let ReprView::Pid(target_pid) = to_term.view()
-                && let Some(delivered) = ctx.table.try_deliver_local_pid_user_fast(
+            {
+                use dreamvm_process::FastSend;
+                match ctx.table.try_deliver_local_pid_user_fast(
                     &caller,
                     target_pid.inner(),
                     msg_term.clone(),
-                )
-            {
-                if let Some(target_pid) = delivered {
-                    ctx.wakeups.push(target_pid);
+                ) {
+                    // A rarer semantic is in play; fall through to the full
+                    // `deliver_send` seam below.
+                    FastSend::Fallback => {}
+                    // Delivered (or a dead-pid silent drop): record the
+                    // classified wake and return the message per `!` semantics.
+                    delivered => {
+                        match delivered {
+                            FastSend::DeliveredPreflipped(pid, prio) => {
+                                ctx.wakeups.push(Wake::preflipped(pid, prio));
+                            }
+                            FastSend::DeliveredPlain(pid) => {
+                                ctx.wakeups.push(Wake::plain(pid));
+                            }
+                            // Dead local pid: BEAM silent drop, no wake.
+                            FastSend::DeadDrop => {}
+                            FastSend::Fallback => unreachable!("handled above"),
+                        }
+                        self.process.x_regs[0] = msg_term;
+                        self.process.ip += 1;
+                        return Ok(DispatchStep::Continue);
+                    }
                 }
-                self.process.x_regs[0] = msg_term;
-                self.process.ip += 1;
-                return Ok(DispatchStep::Continue);
             }
 
             // Multi-scheduler cross-scheduler routing (R2): a *local-node* Pid
@@ -21712,11 +21774,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             match delivered {
                 Some(target_pid) => {
-                    // Local hit: mirror the wake on ctx.wakeups so the
-                    // scheduler unparks a Waiting receive at slot end
-                    // (the `op_send` site uses ctx.wakeups; the BIF site
-                    // uses pending_wakeups -- two drains, same shape).
-                    ctx.wakeups.push(target_pid);
+                    // Local hit via the full seam: a PLAIN wake (this path does
+                    // not hold the target borrow to preflip). The scheduler
+                    // unparks a Waiting receive at slot end (the `op_send` site
+                    // uses ctx.wakeups; the BIF site uses pending_wakeups -- two
+                    // drains, same shape).
+                    ctx.wakeups.push(Wake::plain(target_pid));
                 }
                 None => {
                     // Remote enqueue, dead-pid drop, alias-not-found,
@@ -23232,7 +23295,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 _ => None,
             }) && let Some(ctx) = self.proc_ctx.as_mut()
             {
-                ctx.wakeups.push(worker);
+                ctx.wakeups.push(Wake::plain(worker));
             }
             self.process.x_regs[0] =
                 Term::atom(erly_symbols::Atom::from_utf8(b"ok").expect("static atom"));

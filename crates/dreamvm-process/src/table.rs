@@ -94,8 +94,8 @@ use crate::live_set::SharedLiveSet;
 use crate::name_registry::SharedNameRegistry;
 use crate::pid_gen::PidGenerator;
 use crate::process::{
-    ExitStatusReason, MsgToken, PendingIntrospect, Process, ProcessStatus, SeqTraceToken,
-    SpawnIntent, SpawnOpts, TrapFuture,
+    ExitStatusReason, MsgToken, PendingIntrospect, Process, ProcessPriority, ProcessStatus,
+    SeqTraceToken, SpawnIntent, SpawnOpts, TrapFuture,
 };
 use crate::signal_queue::Signal;
 use crate::signals::{ExitReason, MonitorRef, SignalDispatch};
@@ -1097,6 +1097,37 @@ impl std::hash::Hasher for LocalPidHasher {
 /// the local-node check in [`ProcessTable::local_pid_key`].
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct LocalPidKey(u64);
+
+/// Classified outcome of the resident-local `Pid ! Msg` fast lane
+/// ([`ProcessTable::try_deliver_local_pid_user_fast`]).
+///
+/// The classification lets the scheduler's slot-end wake drain enqueue a woken
+/// receiver without re-entering the process table: the fast lane already holds
+/// the target `Process` borrow when it appends the message, so it resolves the
+/// wake there and hands back a resolved hint. This is the safe-Rust analog of
+/// OTP linking the message into the receiver's queue and notifying scheduling
+/// with the process pointer already in hand (`erl_message.c`), rather than
+/// re-deriving the process from a pid at drain time.
+#[derive(Debug)]
+pub enum FastSend {
+    /// A less-common semantic is in play (cross-scheduler routing, migration
+    /// directory, active sender seq-trace token, remote target, io-reply
+    /// waiter): the caller must fall back to [`ProcessTable::deliver_send`].
+    Fallback,
+    /// The target is a local dead pid: BEAM silent drop, no wake.
+    DeadDrop,
+    /// Delivered, but the target was NOT parked in a plain `receive` (already
+    /// `Runnable`/queued, a trap, or suspended). The caller records a PLAIN
+    /// wake and the scheduler resolves wake-eligibility at drain time -- the
+    /// pre-classification path, unchanged.
+    DeliveredPlain(ErlPid),
+    /// Delivered AND the target was parked in `receive` (`Waiting`): the table
+    /// flipped it to `Runnable` under the delivery borrow and read its
+    /// scheduler priority. The caller records a PREFLIPPED wake carrying
+    /// `(pid, priority)`; the scheduler enqueues it with no second table lookup
+    /// and no `wake_eligible` re-check.
+    DeliveredPreflipped(ErlPid, ProcessPriority),
+}
 
 /// The live-process map, keyed by a packed local-pid `u64` instead of the full
 /// `erly_symbols::Pid`.
@@ -2187,23 +2218,32 @@ impl ProcessTable {
 
     /// Fast lane for the common `Pid ! Msg` resident-local USER send.
     ///
-    /// Returns `None` when the caller must use [`Self::deliver_send`] because a
-    /// less common semantic is in play: cross-scheduler routing, migration
-    /// directory routing, an active sender seq-trace token, a remote target, or
-    /// an io-reply waiter that needs the trap-slot intercept. Returns
-    /// `Some(None)` for a local dead pid (BEAM silent drop) and
-    /// `Some(Some(pid))` when the message was delivered locally.
+    /// Returns a [`FastSend`] classifying the outcome so the scheduler drains the
+    /// wake without re-entering this table:
+    ///
+    /// - [`FastSend::Fallback`] -- the caller must use [`Self::deliver_send`]
+    ///   because a less common semantic is in play: cross-scheduler routing,
+    ///   migration directory routing, an active sender seq-trace token, a remote
+    ///   target, or an io-reply waiter that needs the trap-slot intercept.
+    /// - [`FastSend::DeadDrop`] -- a local dead pid (BEAM silent drop).
+    /// - [`FastSend::DeliveredPlain`] -- delivered to a target that was NOT
+    ///   parked in a plain `receive`; the scheduler resolves wake-eligibility at
+    ///   drain time (the unchanged pre-classification path).
+    /// - [`FastSend::DeliveredPreflipped`] -- delivered to a `Waiting` receiver,
+    ///   which is flipped to `Runnable` here (under the borrow that appended the
+    ///   message) with its scheduler priority read out, so the drain enqueues it
+    ///   with no second table lookup.
     pub fn try_deliver_local_pid_user_fast(
         &mut self,
         caller: &ErlPid,
         target: &ErlPid,
         msg: Term,
-    ) -> Option<Option<ErlPid>> {
+    ) -> FastSend {
         if self.cross_sched.is_some() || self.inbox_directory.is_some() {
-            return None;
+            return FastSend::Fallback;
         }
         if caller.node() != self.local_node() || target.node() != self.local_node() {
-            return None;
+            return FastSend::Fallback;
         }
         if self
             .processes
@@ -2211,25 +2251,45 @@ impl ProcessTable {
             .and_then(|p| p.flags.seq_trace_token.as_ref())
             .is_some()
         {
-            return None;
+            return FastSend::Fallback;
         }
 
         let target_local = self.localize_pid_for_lookup(target);
         let target: &ErlPid = &target_local;
         if target.node() != self.local_node() {
-            return None;
+            return FastSend::Fallback;
         }
         let Some(proc) = self.processes.get_mut(target) else {
-            return Some(None);
+            return FastSend::DeadDrop;
         };
         if proc
             .rare_opt()
             .is_some_and(|r| !r.io_reply_waiters.is_empty())
         {
-            return None;
+            return FastSend::Fallback;
         }
         proc.push_msg_token(msg, MsgToken::from_user_send(None));
-        Some(Some(target.clone()))
+        // Classified wake hint (ADR 0022 pt4 single-visibility-point applies: this
+        // arm runs ONLY on the resident, same-scheduler, untraced fast lane -- the
+        // guards above bail on cross_sched / inbox_directory / seq-trace, so no
+        // staged-before-visible ordering is at stake). A receiver parked in a
+        // plain `receive` (`Waiting`) is flipped to `Runnable` HERE, under the
+        // borrow that just appended its message, and its scheduler priority read
+        // out, so the slot-end wake drain enqueues it without re-deriving the
+        // process (OTP hands the scheduler a resolved seat with the pointer in
+        // hand; this is the safe-Rust analog). Only a plain `receive` park reaches
+        // `Waiting`, so a preflipped target always has a BEAM Task for the drain to
+        // seat. Every other status -- already Runnable/queued, a trap
+        // (`TrapWaiting`, whose mailbox-eligibility rule the drain owns), suspended
+        // -- takes the plain path where the drain's `wake_eligible` check is
+        // authoritative and unchanged.
+        if matches!(proc.status, ProcessStatus::Waiting) {
+            proc.status = ProcessStatus::Runnable;
+            let prio = proc.flags.priority;
+            FastSend::DeliveredPreflipped(target.clone(), prio)
+        } else {
+            FastSend::DeliveredPlain(target.clone())
+        }
     }
 
     /// Priority-aware form of [`Self::deliver_send`] (EEP-76). `priority` carries
@@ -6935,10 +6995,37 @@ mod tests {
 
         let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
 
-        assert_eq!(delivered, Some(Some(target.clone())));
+        // A freshly-spawned target is `Runnable` (not parked in a receive), so the
+        // fast lane delivers but does NOT preflip -- the drain owns eligibility.
+        assert!(matches!(&delivered, FastSend::DeliveredPlain(p) if *p == target));
         let proc = t.get_mut(&target).expect("target remains live");
         assert_eq!(proc.inbox.peek_current(), Some(&Term::from(7i64)));
         assert_eq!(proc.consume_current_msg_token(), MsgToken::Nil);
+    }
+
+    #[test]
+    fn local_pid_user_fast_preflips_a_waiting_receiver() {
+        let mut t = table();
+        let caller = t.spawn(SpawnOpts::default());
+        let target = t.spawn(SpawnOpts::default());
+        // Park the target in a plain `receive`.
+        t.get_mut(&target).expect("target live").status = ProcessStatus::Waiting;
+
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+
+        // Delivered AND preflipped: status flipped to Runnable, priority read out.
+        assert!(matches!(
+            &delivered,
+            FastSend::DeliveredPreflipped(p, prio)
+                if *p == target && *prio == ProcessPriority::Normal
+        ));
+        let proc = t.get(&target).expect("target remains live");
+        assert_eq!(
+            proc.status,
+            ProcessStatus::Runnable,
+            "a preflipped receiver is Runnable before the drain runs"
+        );
+        assert_eq!(proc.inbox.peek_current(), Some(&Term::from(7i64)));
     }
 
     #[test]
@@ -6950,7 +7037,7 @@ mod tests {
 
         let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
 
-        assert_eq!(delivered, Some(None));
+        assert!(matches!(delivered, FastSend::DeadDrop));
     }
 
     #[test]
@@ -6965,7 +7052,7 @@ mod tests {
 
         let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
 
-        assert_eq!(delivered, None);
+        assert!(matches!(delivered, FastSend::Fallback));
         assert!(
             t.get(&target)
                 .expect("target remains live")
@@ -6989,7 +7076,7 @@ mod tests {
 
         let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
 
-        assert_eq!(delivered, None);
+        assert!(matches!(delivered, FastSend::Fallback));
         assert!(
             t.get(&target)
                 .expect("target remains live")

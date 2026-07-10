@@ -238,6 +238,36 @@ impl<P: SchedulingPolicy> Pool<P> {
         }
     }
 
+    /// Wake a process the delivering path already flipped to `Runnable`, syncing
+    /// its scheduler priority in the SAME task-map lookup that enqueues it.
+    ///
+    /// The classified-wake fast path (`op_send`'s resident-local send to a
+    /// parked receiver) flips the target `Waiting -> Runnable` and reads its
+    /// authoritative priority off the `Process` while it holds that borrow, so
+    /// the scheduler never re-enters the process table for this wake. `prio` is
+    /// that already-read priority; this seats it on the `Task` and enqueues in
+    /// one `tasks` probe, versus [`wake`]'s read-then-enqueue after a separate
+    /// `sync_task_priority` lookup.
+    ///
+    /// Idempotent on a PID already in the run queue, exactly like [`wake`]: the
+    /// `in_queue` guard skips the re-push (a second same-slot send to the same
+    /// now-Runnable receiver classifies as a plain wake, but this keeps the
+    /// invariant even if two preflips ever raced).
+    ///
+    /// Returns `true` iff a task was found and seated. A was-`Waiting` receiver
+    /// always has a BEAM `Task` (only a BEAM `receive` park reaches `Waiting`),
+    /// so `false` is an invariant violation the caller treats as a stray.
+    pub fn wake_preflipped(&mut self, pid: ErlPid, prio: Priority) -> bool {
+        let Some(task) = self.tasks.get_mut(&pool_key(&pid)) else {
+            return false;
+        };
+        task.priority = prio;
+        if self.in_queue.insert(pool_key(&pid)) {
+            self.run_queue.enqueue(pid, prio);
+        }
+        true
+    }
+
     /// Restore a run-queue token a thief's `Stealer::steal()` removed from the
     /// deque on a DECLINED steal (multi-scheduler M2).
     ///

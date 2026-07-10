@@ -523,7 +523,12 @@ pub struct Scheduler {
     /// it for the slot under this scheduler's `&mut self`); no cross-scheduler
     /// sharing. N=1 byte-identical (the only behavioural change is the alloc
     /// pattern). See `docs/perf/experiments/process-bif-context-setup.md`.
-    wakeups_scratch: Vec<ErlPid>,
+    ///
+    /// Each entry is a [`dreamvm_interp::Wake`] carrying an optional preflip
+    /// hint (see the drain in `run_loop`): a resident-local fast send that flips
+    /// a parked receiver to `Runnable` records the priority so the drain enqueues
+    /// it without re-entering the process table.
+    wakeups_scratch: Vec<dreamvm_interp::Wake>,
 
     /// Per-scheduler scratch backing `ProcessBifCtx.signal_wakeups` (the
     /// in-slot BIF-output queue of signal wakeups: Exit / Down / Monitor /

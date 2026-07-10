@@ -1928,12 +1928,32 @@ impl Scheduler {
             // common no-switch slot pays only this counter increment -- never a
             // per-wake `ErlPid` (node-atom Arc) clone. Reset per slot.
             let mut woken_count = 0usize;
-            for wake_pid in wakeups.drain(..) {
-                // Consolidated wake: a single table.get_mut checks
-                // wake_eligible, flips status to Runnable, and reads the
-                // process priority for task sync. Saves 2 table lookups per
-                // wakeup vs the previous get (check) + get_mut (flip) +
-                // sync_task_priority (get priority) pattern.
+            for wake in wakeups.drain(..) {
+                if let Some(prio) = wake.preflipped {
+                    // Classified-wake fast path: the delivering send already found
+                    // this receiver parked in `receive`, flipped it `Waiting ->
+                    // Runnable` under the borrow that appended its message, and
+                    // read its scheduler priority. Enqueue it WITHOUT re-entering
+                    // the process table -- no `get_mut`, no `wake_eligible`
+                    // re-check, no separate `sync_task_priority` lookup. A
+                    // was-`Waiting` receiver always has a BEAM Task (only a BEAM
+                    // `receive` park reaches `Waiting`), so `wake_preflipped`
+                    // always seats it; the taskless-introspect reap the plain arm
+                    // needs below cannot apply here. NEVER reuse `wake.pid` on the
+                    // plain arm after a preflip -- that arm's `wake_eligible` check
+                    // sees the already-`Runnable` status and would SKIP the enqueue,
+                    // stranding a Runnable-not-queued process.
+                    woken_count += 1;
+                    self.pool
+                        .wake_preflipped(wake.pid, Priority::from_process_priority(prio));
+                    continue;
+                }
+                let wake_pid = wake.pid;
+                // Plain wake: eligibility unresolved by the producer. A single
+                // table.get_mut checks wake_eligible, flips status to Runnable,
+                // and reads the process priority for task sync. Saves 2 table
+                // lookups per wakeup vs the previous get (check) + get_mut (flip)
+                // + sync_task_priority (get priority) pattern.
                 let mut should_wake = false;
                 let mut prio = dreamvm_process::ProcessPriority::Normal;
                 if let Some(proc) = self.table.get_mut(&wake_pid)
