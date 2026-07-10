@@ -1140,6 +1140,34 @@ fn clone_boxed(b: &Boxed) -> Boxed {
 // Projection facade (safe; the unsafe deref is discharged internally).
 // ---------------------------------------------------------------------------
 
+/// Resolve an immediate atom word's registry index to its immortal `&'static
+/// AtomIndex`. Split out and marked `#[inline(never)]` so the atom-registry
+/// segment lookup does NOT inline into `view` / `view_mut` / `into_owned`.
+///
+/// Inlining it inflated those projections' prologues -- the lookup holds the
+/// registry pointer live across its `OnceLock` reads, forcing extra
+/// callee-saved spills (`push r14/r15/rbx`) that EVERY projection call pays,
+/// including the cons/int paths that never touch an atom. That taxed the
+/// atom-free interpreter hot loop (the sieve control regression). Out-of-line,
+/// the projections keep their spill-free prologue and the atom arm is a single
+/// call; the atom word carries a canonical interned index, so the lookup always
+/// resolves (the `expect` is an invariant guard, never a runtime branch cost on
+/// the non-atom paths).
+#[inline(never)]
+fn resolve_atom_ref(index: u32) -> &'static crate::AtomIndex {
+    crate::atom_registry::resolve(index)
+        .expect("immediate atom word carries an interned registry index")
+        .atom_index()
+}
+
+/// Owned-`AtomIndex` sibling of [`resolve_atom_ref`], for the by-value
+/// projections (`view_mut` / `into_owned`). Also `#[inline(never)]` for the same
+/// prologue reason.
+#[inline(never)]
+fn resolve_atom_owned(index: u32) -> crate::AtomIndex {
+    resolve_atom_ref(index).clone()
+}
+
 /// Project a borrowed `Term` word as a [`ReprView`]. SAFE: the unsafe deref is
 /// internal; the returned borrow is tied to the input `Term`'s lifetime.
 pub(crate) fn view(t: &Term) -> ReprView<'_> {
@@ -1149,12 +1177,9 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
         // Immediate atom: recover the canonical `&'static AtomIndex` from the
         // immortal registry (Wall 1 -- the `&'static` coerces to `&'a`, so the
         // ~320 `ReprView::Atom(a)` match sites keep borrowing a real
-        // `&AtomIndex` with zero churn).
-        Tag::Atom(index) => ReprView::Atom(
-            crate::atom_registry::resolve(index)
-                .expect("immediate atom word carries an interned registry index")
-                .atom_index(),
-        ),
+        // `&AtomIndex` with zero churn). Out-of-line so it does not inflate this
+        // hot projection's prologue (see [`resolve_atom_ref`]).
+        Tag::Atom(index) => ReprView::Atom(resolve_atom_ref(index)),
         Tag::Nil => ReprView::Nil,
         Tag::NonValue => ReprView::NonValue,
         Tag::Cons => {
@@ -1397,12 +1422,7 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
         Tag::Small(n) => ReprViewMut::Int(n),
         // Immediate atom: no in-place mutable payload exists (like `Int`, it is
         // a bare word), so project the canonical `AtomIndex` by value.
-        Tag::Atom(index) => ReprViewMut::Atom(
-            crate::atom_registry::resolve(index)
-                .expect("immediate atom word carries an interned registry index")
-                .atom_index()
-                .clone(),
-        ),
+        Tag::Atom(index) => ReprViewMut::Atom(resolve_atom_owned(index)),
         Tag::Nil => ReprViewMut::Nil,
         Tag::NonValue => ReprViewMut::NonValue,
         Tag::Cons => {
@@ -1443,12 +1463,7 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
         Tag::Small(n) => ReprOwned::Int(n),
         // Immediate atom: no boxed payload to take; clone the canonical
         // `AtomIndex` out of the immortal registry.
-        Tag::Atom(index) => ReprOwned::Atom(
-            crate::atom_registry::resolve(index)
-                .expect("immediate atom word carries an interned registry index")
-                .atom_index()
-                .clone(),
-        ),
+        Tag::Atom(index) => ReprOwned::Atom(resolve_atom_owned(index)),
         Tag::Nil => ReprOwned::Nil,
         Tag::NonValue => ReprOwned::NonValue,
         Tag::Cons => {
