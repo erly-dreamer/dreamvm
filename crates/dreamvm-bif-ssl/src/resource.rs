@@ -1223,12 +1223,38 @@ pub async fn tls_socket_close(inner: &TlsSocketInner) {
 
 /// Discard whatever is sitting unread in a TLS socket's kernel receive queue,
 /// so a subsequent `close(2)` on the fd sends a clean FIN rather than an RST.
-/// See the failing regression `drain_close_tests` below for #56.
+///
+/// A write-only TLS peer never calls `ssl:recv`, so the post-handshake control
+/// records the other end sends -- notably the TLS 1.3 `NewSessionTicket` --
+/// accumulate unread in the kernel receive buffer. Linux resets (RST) a socket
+/// closed while unread receive data remains, and that RST races the peer's
+/// reader: any bytes the peer has not yet drained from *its* receive buffer are
+/// discarded with the connection. Under a slow/co-resident reader this silently
+/// truncates a bulk stream by the last record(s) in flight; against a fast peer
+/// it is invisible (the peer drained first). OTP's TLS connection process reads
+/// the transport continuously, so its inbound queue is empty at close and the
+/// FIN is always clean -- DREAM's passive socket has no background reader, so it
+/// drains here to match.
+///
+/// Non-blocking and bounded: consume what is immediately available and stop. The
+/// fd is a tokio socket (always non-blocking; the dup shares the open file
+/// description), and `MSG_DONTWAIT` guarantees the `recv` never parks even if
+/// that assumption ever breaks. On a realistic workload the tickets are long
+/// since delivered by close time, so a single pass clears the queue.
 fn drain_socket_rx(fd: &OwnedFd) {
-    // NOT YET IMPLEMENTED: this no-op leaves the regression RED. The fix commit
-    // fills in the drain so `close(2)` sends a FIN, not an RST, on a write-only
-    // TLS socket that never read its NewSessionTicket.
-    let _ = fd;
+    // MSG_DONTWAIT: force a non-blocking receive regardless of the fd's flags.
+    const MSG_DONTWAIT: i32 = 0x40;
+    let sock = socket2::SockRef::from(fd);
+    let mut buf = [std::mem::MaybeUninit::<u8>::uninit(); 8192];
+    // Bound the loop so a peer streaming into the half-closed socket cannot spin
+    // us indefinitely; 64 * 8 KiB drains far more than any ticket flight.
+    for _ in 0..64 {
+        match sock.recv_with_flags(&mut buf, MSG_DONTWAIT) {
+            Ok(0) => break,    // peer FIN -- nothing more to drain.
+            Ok(_) => continue, // discarded a chunk; keep draining.
+            Err(_) => break,   // WouldBlock (queue empty) or a hard error.
+        }
+    }
 }
 
 /// The direction(s) an `ssl:shutdown/2` request closes.
