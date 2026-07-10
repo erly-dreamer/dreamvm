@@ -272,51 +272,57 @@ process-row tweaks. This is the plain release build, not the PGO build
 workloads were resized in `perf-throughput.sh` to clear the sub-2ms
 C-BEAM-compute floor-noise threshold -- `ring:run/2 1000 50000`
 (`RING_K` 1000 -> 50000; `RING_N` unchanged, `ring.erl`'s `K` decrements
-once per hop so hop count = `K`, not `N*K`), `SIEVE_N` 2000 -> 8000, and
-`GENSERVER_N` 1000 -> 10000. The three rows below are historical readings
-under the OLD (pre-resize) sizes; they are marked resized 2026-07-09, next
-full run will re-baseline. Do not read their ratios as current.
+once per hop so hop count = `K`, not `N*K`), `SIEVE_N` 2000 -> 8000 (then
+8000 -> 16000 on 2026-07-10 once the stack-overflow fix landed -- see the
+sizing note below), and `GENSERVER_N` 1000 -> 10000. The table below IS
+the resized-row baseline. Known follow-up: `tailchain` now needs the same
+treatment (DREAM's raw time fell to the startup floor).
 
-**`sieve` sizing note -- N=16000 was considered and rejected.** Empirically,
-DREAM stack-overflow-ABORTS `sieve:run/1` somewhere between N=9500 (confirmed
-safe, 6 for 6 runs) and N=10000 (confirmed crash, repeatable) on this host --
-`thread 'main' has overflowed its stack`. N=16000 is well past that cliff and
-turns the status row from floor-noisy-but-passing into a script-aborting
-crash, so `SIEVE_N=8000` was chosen instead: OTP compute there measures
-3.35ms (comfortably above the 2ms floor-noise threshold, confirmed by direct
-`erlang:monotonic_time` measurement) with roughly 2000-N of margin below the
-crash boundary, and it already has focused-A/B precedent elsewhere in this
-file. The stack-overflow itself is a real DREAM bug (a crashing VM where OTP
-degrades gracefully violates the resilience discipline) and is NOT fixed
-here -- it is a genuine correctness/robustness finding, separate from the
-row-sizing change, and is not yet tracked; file it in
-`docs/process/backlog.md` before the next `sieve` deep-dive.
+**`sieve` sizing note (updated 2026-07-10 evening).** The deep-recursion
+stack-overflow crash (abort between N=9500 and N=10000) is FIXED: the
+leaf-JIT recursion bounce now carries a native-stack red-zone guard
+(`DREAM_JIT_STACK_RED_ZONE`, default 512 KiB; `docs/perf/runs/
+sieve-overflow-and-alloc-2026-07-10.md`) that spills to the interpreter
+instead of overflowing -- verified correct to N=100000 against OTP, with
+a release-profile regression test wired as a dedicated preflight stage.
+`SIEVE_N` is restored to 16000. The COST of correctness is a wall cliff
+past the ~1200-native-level red zone where the recursion runs
+interpreter-only: DREAM sieve wall is ~38ms at N=8000 (the old row,
+IMPROVED by the drop-hook gate, -9.85% ins) but ~516ms at N=12000 /
+~647ms at N=16000. The 63x N=16000 ratio below is therefore a
+"newly-possible, correct-but-slow" row, not a regression of the old one;
+the lever (unwind-spill to the heap yield state at the red zone instead
+of NotCompiled) is queued as a wave-2 item.
 
-Re-baselined 2026-07-10 on the resized rows, main `a8e0b122` (post
-codegen-fat + CurrentProcessSlot batch), quiet box, 7 reps median:
+Re-baselined 2026-07-10 EVENING on the wave-1 integrated main (R2 seam +
+export-cache seqlock + cranelift 0.133.1 + sieve fixes), 7 reps median.
+HOST CAVEAT: an unrelated agent was active on the box during this run
+(it killed background processes mid-sweep); wall rows carry more noise
+than usual -- the counters companion below is the decision signal.
 
-| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-10) | status | Dominant cost |
+| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-10 evening) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 42.25 | 14.20 | **2.98x** | FAIL | scheduler + mailbox (R2/W seam work queued) |
-| sieve | 19.19 | 3.34 | **5.75x** | FAIL | now floor-clean at N=8000: a REAL row; native list-loop + the stack-overflow bug both open |
-| factorial | 237.20 | 635.71 | **0.37x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 65.14 | 50.33 | **1.29x** | PASS | fused recursion inside bar |
-| gen_server | 72.88 | 9.63 | **7.57x** | FAIL | monitor/send/receive + term clone/drop; the v0.7 process-row program's center |
-| mutual | 15.18 | 11.22 | **1.35x** | PASS | was 1.98x FAIL; closed by the 2026-07-09 codegen-fat lane (re-descend elision + hardware overflow flags) |
-| tailchain | 3.76 | 5.56 | **0.68x** | PASS | DREAM faster |
-| callext | 30.16 | 28.62 | **1.05x** | PASS | user-module `CallExt` hot state |
-| callext_bif | 21.62 | 32.73 | **0.66x** | PASS | DREAM faster |
+| ring | 38.54 | 15.87 | **2.43x** | FAIL | was 2.98x; R2a/R2b/R2c seam landed (-4.3% ins); next: W wake hints + message-copy |
+| sieve (N=16000) | 636.19 | 10.06 | **63.26x** | FAIL | NEW row past the red-zone cliff (see sizing note); N=8000 wall ~38ms incl. floor. Lever: native deep recursion via unwind-spill |
+| factorial | 224.98 | 630.06 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
+| fib | 55.80 | 49.58 | **1.13x** | PASS | was 1.29x; cranelift 0.133 ride-alongs + wall noise; counters say 1.21 ins |
+| gen_server | 68.36 | 10.21 | **6.70x** | FAIL | was 7.57x; R2c unblocked the switch. Residual = the ~55K-ins $gen_call hop (W hints / message-copy levers) |
+| mutual | 14.35 | 11.27 | **1.27x** | PASS | stable (1.35x prior); counters 1.26 ins / 1.21 cyc |
+| tailchain | 0.00 | 5.34 | **--** | PASS (degenerate) | D-raw fell TO the startup floor -- the row needs a resize (bigger N); counters below (0.60 ins) are the honest number |
+| callext | 28.88 | 27.88 | **1.04x** | PASS | seqlock export cache: no regression (the must-not-regress gate) |
+| callext_bif | 13.40 | 32.30 | **0.41x** | PASS | DREAM faster (was 0.66x) |
 
 Hardware-counter companion (`scripts/perf-counters.sh`, OTP pinned
-`+S 1:1 +sbwt none`, per-VM boot subtracted, r=5 -- the stable-on-a-
-busy-box report; read ins WITH cyc, never alone):
+`+S 1:1 +sbwt none`, per-VM boot subtracted, r=5, 2026-07-10 evening --
+the stable-on-a-busy-box report; read ins WITH cyc, never alone):
 
 | Workload | ins ratio | cyc ratio | note |
 | --- | ---: | ---: | --- |
-| fib(37) | 1.21 | 1.21 | boot-clean (3%/21% boot shares) |
-| mutual mf(40) | 1.26 | 1.22 | converges with the 1.35x wall row |
-| tailchain(100M) | 0.60 | 0.72 | DREAM faster |
-| ring / gen_server | -- | -- | OTP side boot-dominated at counter sizes; resize before citing |
+| fib(37) | 1.21 | 1.23 | boot-clean (3%/21% boot shares) |
+| mutual mf(40) | 1.26 | 1.21 | converges with the 1.27x wall row |
+| tailchain(100M) | 0.60 | 0.75 | DREAM faster; the wall row is floor-degenerate, THIS is the tailchain number |
+| ring | 3.70 | 2.81 | OTP side 83% boot share -- resize before citing |
+| gen_server | 9.13 | 7.83 | OTP side 40% boot share -- resize before citing |
 
 CAVEAT on earlier same-day claims: the 2026-07-09 morning cross-VM
 counter comparison (fib "0.86x, faster than OTP") was BOOT-CONTAMINATED
@@ -324,12 +330,12 @@ counter comparison (fib "0.86x, faster than OTP") was BOOT-CONTAMINATED
 The boot-subtracted truth is the table above (fib 1.21x). The counters
 rig now enforces the subtraction and flags boot-dominated rows.
 
-Macro sampler (`scripts/perf-macro.sh`, 2026-07-10, wall, 3 rounds):
+Macro sampler (`scripts/perf-macro.sh`, 2026-07-10 evening, wall, 3 rounds):
 
 | Workload | DREAM med | C BEAM med | note |
 | --- | ---: | ---: | --- |
-| mix compile (plug_bandit app only) | 3.010 s | 0.372 s | ~8.1x -- the real-code macro gap; the compiler workload is process/ETS/receive heavy and tracks the gen_server row, not the JIT rows |
-| boot-to-halt | 0.015 s | 0.113 s | DREAM boots 7.5x faster (single-binary bundle) |
+| mix compile (plug_bandit app only) | 3.065 s | 0.371 s | ~8.3x wall, flat vs the morning 8.1x WITHIN WALL NOISE on the contended host. The counter truth from the export-cache lane's interleaved A/B: instructions -1.2%, cycles -2.9 to -4%, and the arc_swap/pay_all profile rows are GONE (`runs/export-call-cache-2026-07-10.md`) |
+| boot-to-halt | 0.013 s | 0.096 s | DREAM boots ~7.4x faster (single-binary bundle) |
 
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before

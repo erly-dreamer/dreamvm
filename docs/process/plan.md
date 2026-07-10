@@ -44,43 +44,54 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign: the scheduler-seam program (next pickup, 2026-07-10).**
-The 2026-07-09 structural batch is LANDED, VALIDATED, PUSHED, and
-RE-BASELINED (main `051474a8`; preflight 9642/9642, acceptance 62/0).
-State of the board (`docs/perf/status.md`, all three instruments):
+**v0.7 perf campaign: wave 2 of the seam program (state as of 2026-07-10 evening).**
+Wave 1 is LANDED, VALIDATED, PUSHED: the R2 fast-resume seam (R2a
+multi-scheduler same-process resume, R2b switch-to-receiver, R2c
+deadline-aware timer gate), the export-call-cache seqlock (arc_swap
+dependency dropped from dreamvm-ir), cranelift 0.133.1 + MSRV 1.94
+(mise.toml now pins host rust -- mise's RUSTUP_TOOLCHAIN env OVERRIDES
+rust-toolchain.toml, the two move together), the sieve stack-overflow
+fix (red-zone guard, SIEVE_N restored to 16000) + the GC drop-hook gate,
+and erly Type-chunk Step 0 (merged to erly main). Validation: gate green
+under 1.94, workspace 9651 tests fully covered (in-sweep flakes under an
+external process-reaper all re-passed isolated), doctests green,
+acceptance 62/0.
 
-- PASS: mutual 1.35x (was 1.98x FAIL -- closed by the codegen-fat lane),
-  fib 1.29x, callext 1.05x, tailchain 0.68x + callext_bif 0.66x +
-  factorial 0.37x (DREAM faster). Counters converge (fib 1.21x, mutual
-  1.22-1.26x).
-- FAIL: gen_server 7.57x, ring 2.98x, sieve 5.75x (floor-clean for the
-  first time, so now real). Macro: `mix compile` of real code ~8.1x
-  (`scripts/perf-macro.sh`) -- the compiler workload tracks the
-  gen_server/process row. DREAM boot-to-halt is 7.5x FASTER than erl.
+State of the board (`docs/perf/status.md`, re-baselined 2026-07-10
+evening): PASS fib 1.13x / mutual 1.27x / callext 1.04x, tailchain +
+callext_bif + factorial FASTER than OTP (tailchain wall row is now
+floor-degenerate -- resize it; counters 0.60x ins). FAIL: ring 2.43x
+(was 2.98x), gen_server 6.70x (was 7.57x), sieve N=16000 ~63x (a
+newly-possible correct-but-slow row past the deep-recursion red zone --
+the old N=8000 row IMPROVED ~10% ins), mix compile ~8.3x wall (counters
+-1.2% ins / ~-3% cyc from the export-cache lane).
 
-The pickup is the seam program specified in `backlog.md` "the
-scheduler-seam program": R2a multi-scheduler same-process resume, R2b
-switch-to-receiver on Wait, W classified wake hints (all building on the
-landed CurrentProcessSlot substrate), the export-call-cache arc_swap load
-cost (LEAD 1 of `docs/perf/runs/macro-profiles-2026-07-10.md`, ~6.4% of
-mix compile), R1b yield-state Arc churn, and the sieve allocation/GC row.
-Fresh profiles + ranked leads for mix-compile and sieve are in that runs
-doc. Gauge every seam lane on focused ring/gen_server counters AND the
-mix-compile macro row.
+Wave-2 pickups, in impact order (full specs in `backlog.md` "the
+scheduler-seam program" + the task list):
 
-Grounding docs (read before touching the seam): `docs/perf/ideal/`
-(actual-vs-ideal budgets; process-rows.md is the seam design of record;
-reduction-model.md carries the R2 fairness guardrails), the
-CurrentProcessSlot run doc, and `scripts/perf-counters.sh` for
-cross-VM counter reports (OTP pinned + boot-subtracted -- whole-process
-counter comparisons are boot-contaminated; see status.md's caveat).
-The native-stack fork stays DEFERRED with the re-argued trigger in
-`ideal/recursion-rows.md` (R2 seam -> Type-chunk elision -> cranelift
-bump first). Dependency tracks with full specs in `backlog.md`:
-cranelift 0.133.1 (MSRV 1.94 + MemFlagsData rename), Type-chunk
-plumbing (`ideal/type-chunk-plumbing.md`, erly Step 0 first). Fix-now
-robustness bug open: the sieve deep-recursion stack overflow
-(backlog).
+1. **W classified wake hints** + **message-copy discipline** -- the
+   gen_server residual is the ~55K-instruction $gen_call hop; these are
+   its levers, on the landed CurrentProcessSlot + R2 substrate.
+2. **JIT epoch-read inline/batch** -- ~15% of JIT callext cycles (two
+   non-inlinable per-iteration calls reading one global atomic); now
+   unblocked on the 0.133 base.
+3. **Native deep recursion past the red zone** -- unwind-spill to the
+   heap yield state instead of NotCompiled; closes the sieve N=16000
+   cliff (63x -> the alloc-row residual).
+4. **Daemon measurement rig for R2a** -- dream run is N=1; this is the
+   measurement that shows R2a firing in production (design in the R2
+   run doc).
+5. **Type-chunk Step 1** (ir side table; consumption notes in
+   `ideal/type-chunk-plumbing.md`), then the measured JIT consumers.
+6. Housekeeping: resize the tailchain row; fix the flaky
+   nif_resource_lifecycle counter test (backlog, fix-now).
+
+Grounding docs unchanged: `docs/perf/ideal/` (process-rows.md is the
+seam design of record), the run docs under `docs/perf/runs/` dated
+2026-07-10 (r2-scheduler-seam, export-call-cache, cranelift-0133,
+sieve-overflow-and-alloc), and `scripts/perf-counters.sh` for cross-VM
+counter reports (OTP pinned + boot-subtracted). The native-stack fork
+stays DEFERRED with its trigger in `ideal/recursion-rows.md`.
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same

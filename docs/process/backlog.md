@@ -177,29 +177,40 @@ Pull rows into `perf-throughput.sh`/`perf-macro.sh` as the seam program
 stabilizes; pull levers as measured lanes. The branch's NORTHSTAR
 profile-contract cluster stays out (trades away OTP compat).
 
-## v0.7 Perf: the scheduler-seam program (next pickup after the 2026-07-09 batch)
+## v0.7 Perf: the scheduler-seam program (R2a/R2b/R2c landed 2026-07-10)
 
 The CurrentProcessSlot substrate is LANDED (safe c_p analog in
-ProcessBifCtx; run doc `docs/perf/runs/current-process-slot-2026-07-09.md`).
-The program built on it, in dependency order; the macro gauge for all of
-it is `scripts/perf-macro.sh` mix-compile (~8.1x, profile + ranked leads
-in `docs/perf/runs/macro-profiles-2026-07-10.md`) alongside focused
-ring/gen_server counters.
+ProcessBifCtx; run doc `docs/perf/runs/current-process-slot-2026-07-10.md`),
+and the R2 fast-resume seam is LANDED on top of it: R2a multi-scheduler
+same-process resume, R2b switch-to-receiver, R2c deadline-aware timer
+gate (run doc `docs/perf/runs/r2-scheduler-seam-2026-07-10.md`; ring
+-4.3% ins, gen_server net-positive, fairness fixtures proven
+load-bearing by removal). The export-call-cache arc_swap cost is also
+LANDED (seqlock of integers, `docs/perf/runs/export-call-cache-
+2026-07-10.md`; mix-compile ~3-4% cycles). What remains, in dependency
+order; the macro gauge is `scripts/perf-macro.sh` mix-compile (profile
++ ranked leads in `docs/perf/runs/macro-profiles-2026-07-10.md`)
+alongside focused ring/gen_server counters.
 
-- **R2a same-process fast resume, multi-scheduler.**
-  `can_continue_same_process_after_yield` (`dreamvm-sched/src/run_loop/
-  mod.rs`) exists but fires only when scheduler_count == 1 AND the world
-  is empty. Relax to per-worker facts (this worker's queue empty, no
-  higher-priority staged wake) so the default config gets it. Fairness
-  guardrails per `docs/perf/ideal/reduction-model.md` R2: remaining slot
-  budget only, staged wakeups/timers/signals drain BEFORE the re-entry
-  decision, recursion_fairness suite + a compute-vs-ticker starvation
-  fixture gate the flip. This is the honest default-on replacement for
-  DREAM_JIT_FAST_RESUME (measured ceiling: mutual 1.16x -> 0.74x).
-- **R2b switch-to-receiver on Wait.** Ping-pong never benefits from
-  same-process continuation (A waits, B runs). When a slot ends with
-  exactly one staged wakeup and this worker's queue is empty, run the
-  woken process next without park/enqueue/dequeue. Same guardrails.
+- **JIT epoch-read inline/batch** (LEAD from the export-cache lane,
+  measured on the JIT callext row): `shim_code_load_epoch` (8.4%) +
+  `dreamvm_interp::code_load_epoch` (6.7%) = ~15% of cycles -- two
+  non-inlinable calls per iteration reading ONE global atomic
+  (`jit_run_2_1` itself is 46%). Fix shape: emit an inline atomic load
+  in JIT'd code, or batch the epoch read per slot/region entry instead
+  of per iteration. Detail in the export-cache run doc.
+- **Daemon measurement rig for R2a** (from the R2 lane): `dream run` is
+  hardwired N=1, so R2a's production engagement (unblocked by R2c under
+  service timers) is invisible on existing rows. A `dream daemon`
+  compute/pingpong rig at +S N under perf stat with the OTP-boot floor
+  subtracted (perf-counters.sh discipline) is the measurement that
+  shows the process-row FAIL set moving in production. Design sketch in
+  the R2 run doc.
+- **gen_server per-hop cost**: with the seam landed, the row's residual
+  is the ~55K-instruction `$gen_call` round trip ($gen_call build,
+  monitor, dispatch, reply) that dwarfs the saved scheduler round-trip
+  (a bare ring hop is ~13K). The levers are W wake hints and the
+  message-copy discipline below.
 - **W classified wake hints** (the 2026-07-09 handoff's Recommendation 3,
   absorbed here as its durable home). Resident local USER delivery
   classifies its result: delivered-no-wake / delivered-normal-wake /
@@ -219,22 +230,20 @@ ring/gen_server counters.
   peek clone; re-attack ONLY through the CurrentProcessSlot borrow shape
   (the isolated receive-candidate-ownership probe is a recorded
   negative).
-- **Export call-site cache load cost** (LEAD 1 of the macro profile,
-  ~6.4% of mix compile): `ExportCallCacheEntry: ArcSwapOption` loaded
-  per cross-module call -> arc_swap debt churn. Candidate: per-thread
-  `arc_swap::cache::Cache` (the SPAWN_DEFAULTS pattern,
-  `dreamvm-process/src/process.rs:1594`) or a plain atomic + the
-  existing code-load-epoch invalidation. Must not regress callext (1.05x).
 - **R1b yield-state Arc churn**: stop storing `Arc<[NativeRecursionSite]>`
   in the parked NativeRecursionYieldState; re-derive from the JIT cache
   at resume/materialize (module+function+arity are in hand). The R1
   buffer-pooling negative (`docs/perf/runs/yield-state-pooling-2026-07-09.md`)
   proved the drop row is THIS Arc, not Vec traffic.
-- **sieve throughput** (5.75x, now floor-clean): an allocation/GC row,
-  not codegen -- arena bump + tag view + drop/GC are ~26% combined, and
-  `ForceCloseResourceDropHook::on_term_dropped` burns 2.6% on a
-  pure-list workload (why per-term-drop? gate it per-process or
-  per-type). Blocked-ish on the stack-overflow bug below for sizing.
+- **sieve throughput residual**: the drop-hook gate landed 2026-07-10
+  (-9.85% ins on the row; `docs/perf/runs/sieve-overflow-and-alloc-
+  2026-07-10.md`) and the stack-overflow crash is fixed (SIEVE_N
+  restored to 16000). The remaining alloc-row share is mostly
+  `tagged::view` (pervasive tag decode) -- routed to the
+  type-specialization program (Type-chunk plumbing + JIT), NOT a
+  standalone arena lever (a speculative `Region::bump` inline was
+  adjudicated below the small+safe bar; per-process resource flags were
+  rejected -- resources enter at ~34 sites, missing one leaks an fd).
 - Differential coverage for any lane above (from the absorbed handoff):
   real fixtures for ring send/receive, gen_server ping-pong, alias reply
   then demonitor, DOWN before alias reply, timeout zero/finite/infinity,
@@ -243,78 +252,49 @@ ring/gen_server counters.
 
 ## v0.7 Perf: dependency + typing tracks (specs in the repo)
 
-- **Cranelift 0.131 -> 0.133.1** (steward-requested). Hard breaks: MSRV
-  1.92 -> 1.94 (rust-toolchain.toml + workspace Cargo.toml; clippy
-  fallout vs -D warnings is the effort wildcard) and ir::MemFlags ->
-  MemFlagsData (rename at compiler.rs imports ~57-58 + ~12339 and all
-  ~79 MemFlags:: call sites; DREAM never uses the interned-handle form).
-  NON-breaks verified: *_imm InstBuilder methods survive; JITBuilder /
-  finalize_definitions + the FinalizePanicked poison guard unchanged
-  (KEEP it; no large-code-model option landed). Ride-along wins are
-  MODEST: idempotent-store elimination, const-brif folding, stack-map
-  correctness fixes, large-block short-jump handling. NOT served:
-  regalloc mov-shuffles (0.15.0 -> 0.15.1 patch only), readonly-CSE (no
-  such pass landed). sadd_overflow add+jo lowering already exists on
-  0.131 (landed 2026-07-09) -- no dependency. After the bump: full
-  preflight + differential oracle sweep (the MemFlags DFG refactor is
-  large internal churn) + perf A/B fib/mutual/tailchain/callext +
-  benches/arith_jit.rs (a wasm-side perf regression, wasmtime #13325,
-  is contemporaneous with 0.133). erly path-dep must compile under 1.94.
 - **Type-chunk plumbing** (design: `docs/perf/ideal/type-chunk-plumbing.md`).
-  Step 0 (erly entry-0-ANY structural validation) is LANDED on erly
-  `agent-slot-1`, unmerged -- merge to erly main at the next dreamvm
-  integration window, then the ir side table (Step 1; consumption notes
+  Step 0 (erly entry-0-ANY structural validation) is MERGED to erly
+  main (2026-07-10). Next: the ir side table (Step 1; consumption notes
   incl. the half-open-range projection rule are in the design doc), then
   the measured jit consumers (entry/first-use guard elision, range-based
   overflow elision), then the trust-model.md amendment. A 5-10%
   instruction lever on already-admitted regions; explicitly NOT
-  admission-widening in the first cut.
+  admission-widening in the first cut. Cranelift 0.133.1 + MSRV 1.94
+  landed 2026-07-10 (run doc `docs/perf/runs/cranelift-0133-upgrade-
+  2026-07-10.md`), so the JIT consumers build on the current toolchain;
+  note the custom JITMemoryProvider fix stays BLOCKED (JITMemoryKind
+  still private in 0.133.1 -- see the [Perf/JIT] relocation-overflow
+  entry).
 
-## v0.7 Robustness bugs surfaced by the 2026-07-09 perf pass (fix-now class)
+## v0.7 Robustness bugs (fix-now class)
 
-- **`sieve:run/1` stack-overflow abort** between N=9500 (safe) and
-  N=10000 (crash): `thread 'main' has overflowed its stack`. A
-  crashing VM where OTP degrades gracefully violates
-  `docs/stewardship/resilience.md`. Likely unbounded machine-stack
-  recursion on deep list work (interpreter or native helper); find
-  the frame consumer, bound it, and add a differential fixture at the
-  failing size. `scripts/perf-throughput.sh` carries a CAUTION
-  comment pinning SIEVE_N=8000 until fixed.
+- **`nif_resource_lifecycle::resource_info_counts_live_instances` is
+  flaky**: races on a shared global counter, fails intermittently under
+  parallel load (verified PRE-EXISTING by stash during the 2026-07-10
+  sieve lane -- fails without that lane's change too). The project bar
+  is failure = bug (nextest retries deliberately 0): isolate the
+  counter per test or serialize the suite so the assertion observes
+  only its own instances.
 
-### v0.7 PERF-PARITY LEDGER (measured 2026-07-05, `f2fa70a7`; constant `powersave` governor, so DREAM/C-BEAM ratios are comparable)
+### v0.7 PERF-PARITY LEDGER
 
-The performance half of v0.7 (parity-or-better: as fast as C BEAM, or as fast as safe
-Rust gets per ADR 0023) is a LARGE remaining program -- we are still well off the bar.
-Measured with ALL perf features on -- `unsafe-jit` + `unsafe-arena` (the only two unsafe
-features; both default-on, ADR 0024) AND the PGO build (`just release-pgo`, the best
-variant). DREAM/C-BEAM ratios below (lower = closer; `default` = shipped `cargo build
---release`, `PGO` = the profile-guided build; detail in `docs/perf/status.md`):
+The measured state of record is `docs/perf/status.md` (re-baselined
+2026-07-10 on the resized rows with per-VM boot subtraction). The
+2026-07-05 snapshot table that used to sit here is RETIRED: it predates
+the boot-subtraction discipline, the row resizing, and the 07-09/07-10
+structural batches, and its ratios are not comparable to the current
+baseline (e.g. it showed fib at 14x where the current baseline is
+1.29x, and tailchain "interpreter-only 58x" where the current row runs
+FASTER than OTP). Bullets below that cite pre-07-10 ratios inherit that
+caveat: RE-ADJUDICATE against `status.md` + a fresh profile before
+picking any of them up -- several may already be closed or reshaped by
+the R2 seam / codegen-fat / cranelift work.
 
-| workload | default | **PGO (best)** | what it says |
-|----------|--------:|---------------:|--------------|
-| serving saturation (matched +S4) | 18.5x | **16.2x** | scales now (PGO 1966->8769 rt/s +S1->S4, 4.5x -- the flip landed), but `handle_in` is interpreter dispatch vs C BEAM BeamAsm |
-| fib (self recursion, JIT-native) | 15.6x | **14.3x** | **even the JIT-native path is ~14x off** -- the Cranelift leaf-JIT is far behind BeamAsm |
-| mutual (SCC recursion, JIT-native) | 17.9x | **14.3x** | same -- JIT-native, still 14x |
-| tailchain (general non-self tail-call) | 58.5x | **37.5x** | general tail-call chains are STILL INTERPRETER-ONLY (S3e not compiling the chain) -- the single biggest unclaimed lever (PGO helps but does not compile it) |
-| callext (cross-module CallExt) | 8.1x | **7.5x** | S7 landed but the JIT'd code is still ~8x off BeamAsm |
-| ring (spawn/scheduler) | 29.6x | **29.9x** | spawn-time + per-proc footprint; PGO does not touch it (`[Perf]` X-reg/spawn axis) |
-| sieve / gen_server | 10x / 6.3x | **6.6x / 6.4x** | list recursion / mailbox+spawn |
-| factorial (bignum) | 0.36x | **0.37x** | DREAM FASTER (the one PASS) |
-
-PGO buys 7-36% (biggest on the loop-heavy tailchain/sieve/mutual); it is NOT the shipped
-default (opt-in `just release-pgo`). Even at the PGO best-case, compute is ~14-37x and
-serving 14-24x off C BEAM.
-
-**The gap is structural: DREAM's interpreter dispatch + Cranelift leaf-JIT are far behind
-C BEAM's BeamAsm.** The primary levers to close it, in rough order (details in the entries
-below + `dreamvm-jit-cranelift.md`): (1) the JIT readiness residual steps 3-6 -- GC
-safepoints, inter-function `CallOnly`/`CallExt` inlining, deeper Tier-2 specialization,
-scheduler hot-loop (`[Perf/JIT]` below); (2) **general (non-self) tail-call JIT** -- the
-`tailchain` 58x says the chain never leaves the interpreter (own entry below); (3) the JIT
-CODE-QUALITY gap on already-native paths (fib/mutual 15-18x) -- profile the emitted
-Cranelift vs what BeamAsm does; (4) the dispatch-encoding/IR-count + mailbox/copy lever for
-the serving/app-throughput path (`[Perf-rig]` below). Do NOT treat any single one as "the"
-fix -- parity needs most of them. `docs/perf/status.md` is the evidence.
+Current headline picture (see `status.md` for numbers): compute rows
+are inside the old 1.5x bar and closing on ADR-0023 parity; the FAIL
+set is the process rows (gen_server, ring, sieve residual) and the
+mix-compile macro row; the lever map is "the scheduler-seam program"
+above plus the Type-chunk / JIT dependency tracks.
 
 - **[Perf/JIT]** General (non-self) tail-call JIT -- the `tailchain` 58.5x lever. A
   general tail-call chain (`a -> b -> c -> a`, non-self, cross-function) still runs
