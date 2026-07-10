@@ -538,12 +538,14 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
     if !from_space.saw_boxed() {
         return;
     }
-    let n = from_space.len();
-    for i in 0..n {
-        let cell = match from_space.cell_at(i) {
-            Some(c) => c,
-            None => continue,
-        };
+    // Walk the cells slab-by-slab (`Region::cells`), NOT by global index through
+    // `cell_at`: `cell_at(idx)` re-walks the slab list from the front on every
+    // call (O(slabs)), so `for idx in 0..len { cell_at(idx) }` is O(cells *
+    // slabs) = O(cells^2 / slab_capacity) -- a quadratic that dominates any
+    // workload building a large cons structure (a list-mode socket recv conses
+    // one cell per payload byte, so a 1 MB frame is ~250 slabs and reclaim was
+    // ~67% of the run). The slab-sequential iterator is O(cells).
+    for cell in from_space.cells() {
         // SAFETY: `cell` is a live (initialized) from-space cell within the bump
         // extent; reading its forwarding state and words does not move out.
         let dead = unsafe { !cell.is_forwarded() };
@@ -586,11 +588,9 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
 /// cons-only `verify_region_has_no_young_pointers` misses -- even when the cell
 /// is unreachable from any current root field. Diagnostic-only.
 pub fn scan_region_for_foreign(old: &Region, self_id: u64) -> Option<(u64, bool, usize)> {
-    let n = old.len();
-    for i in 0..n {
-        let Some(cell) = old.cell_at(i) else {
-            continue;
-        };
+    // `cells` (slab-sequential, O(cells)), not `cell_at` per index -- see
+    // `reclaim_dead` for why the indexed form is quadratic on a large region.
+    for cell in old.cells() {
         // SAFETY: a live old-region cell within the bump extent.
         let (h, t) = unsafe { (cell.head_word(), cell.tail_word()) };
         for w in [h, t] {
@@ -700,15 +700,13 @@ pub fn verify_region_has_no_young_pointers(to_space: &Region, young_from: &Regio
 /// is `DREAMVM_GC_VERIFY`-gated; a unit test must not depend on a global env var,
 /// which would race parallel tests sharing the live `gc_minor_arena` verify path).
 fn verify_region_has_no_young_pointers_inner(to_space: &Region, young_from: &Region) {
-    let n = to_space.len();
     // Boxed payloads reached this scan (keyed on the box's pointer bits), so a
     // shared / cyclic box is descended exactly once.
     let mut seen_boxes: HashSet<usize> = HashSet::new();
-    for i in 0..n {
-        let cell = match to_space.cell_at(i) {
-            Some(c) => c,
-            None => continue,
-        };
+    // Slab-sequential (`cells`, O(cells)), not `cell_at` per index: the indexed
+    // form is O(cells * slabs) and would make this verifier pathologically slow
+    // on a large region (see `reclaim_dead`).
+    for (i, cell) in to_space.cells().enumerate() {
         // SAFETY: a live to-space cell within the bump extent.
         let (h, t) = unsafe { (cell.head_word(), cell.tail_word()) };
         for (which, w) in [("head", h), ("tail", t)] {
