@@ -178,6 +178,41 @@ NOTE (follow-up, not this fix): TLS (`ssl:listen`) uses a separate
 `TlsListenerState` and was NOT audited for the same default here -- worth a
 matching `ssl` accept-default differential in a later pass.
 
-## Lever 4 (stretch) -- #44 trap fast path
+## Lever 4 (stretch) -- #44 trap fast path -- LANDED
 
-(pending)
+When a passive `gen_tcp:recv` finds a complete frame ALREADY buffered in
+`recv_buf` (the common case in a pipelined stream: one socket read buffers many
+small frames), it now extracts and returns it synchronously from the BIF body --
+skipping the `NativeOutcome::Trap` -> tokio task spawn -> scheduler
+resume round-trip. Because a synchronous `Return` never parks, it bypasses the
+trap/wake machinery entirely, so the R2/W wake invariants do not apply.
+
+`resource::try_buffered_frame` (next to `try_extract_frame`) guards it:
+- PASSIVE only (`active_budget == 0`) -- an active socket's reader task owns
+  delivery; the fast path must not race it.
+- non-blocking `recv_buf.try_lock()` (we run on the scheduler slot, never
+  `.await`); a held lock falls back to the trap.
+- excludes `Http` (its payload is a parsed tuple built on the trap path).
+Both `recv/2` and `recv/3` consult it before trapping. Bonus: the payload term
+is built ON-SLOT here, so list-mode cons cells land in the process young region
+(GC-reclaimable) -- the fast path is leak-free where the trap path (Lever 2) is not.
+
+Controlled A/B (`dream escript`, recv-only over 20000 pre-buffered 64 B
+`{packet,4}` frames, in-VM `monotonic_time`, 5 runs; fast path fires for ~all
+recvs since the data is fully buffered):
+
+| build | recv per-op median | min | vs OTP (4.70 us) |
+| --- | --- | --- | --- |
+| without #44 (every recv traps) | ~40 us | 33 us | 8.5x |
+| **with #44** | **~23 us** | **6.6 us** | 4.9x median / **1.4x best** |
+
+The trap spawn was ~half the per-op recv cost; removing it for buffered frames
+roughly halves per-op and the best case (all-buffered) approaches OTP parity.
+Correctness: 20000-frame `{packet,4}` differential DREAM crc == OTP crc
+(3098198278); unit test `try_buffered_frame_extracts_only_passive_complete_frames`
+(passive/partial/active/http gating); full `dreamvm-bif-inet` (284), Bandit real
+HTTP cycle, ssh/sftp family, `gentcp_deadlock_diff` all green.
+
+LEAD (not taken): `socket_recv_framed` reads in 4096-byte chunks -- a large frame
+costs ~frame_size/4096 syscalls. A larger read buffer (or read-to-`recbuf`) would
+cut the syscall count on big frames; separate from this fast path.

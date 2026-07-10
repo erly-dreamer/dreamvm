@@ -1801,6 +1801,44 @@ fn try_extract_line(buf: &mut Vec<u8>, delim: u8) -> Option<Vec<u8>> {
 /// `SoftOpts::line_delimiter`). `FrameMode::Http` always uses `\n` -- the
 /// HTTP parser expects LF-terminated lines regardless of any `{line_delimiter,
 /// C}` setopts.
+/// Passive-recv fast path (task #44): if a complete frame is ALREADY buffered in
+/// `recv_buf` from a prior read, extract and return its bytes synchronously --
+/// no socket read, no `NativeOutcome::Trap`, no tokio task spawn (the ~35-64 us
+/// per-op trap/scheduler round-trip). `None` means "trap as usual" (the buffer
+/// has no complete frame yet, or the fast path must not run).
+///
+/// Fires only when BOTH guards hold:
+/// - **Passive** (`active_budget == 0`): an active socket's reader task owns the
+///   read half and `recv_buf` and delivers frames itself, so a synchronous
+///   passive extract here would race it / double-deliver. Passive recv is the
+///   only `recv_buf` user when the budget is 0.
+/// - **`recv_buf.try_lock()` succeeds**: we run on the scheduler slot and must
+///   never `.await`; `try_lock` is non-blocking. A held lock (a concurrent
+///   framed recv, or an active reader mid-drain) falls back to the trap.
+///
+/// `Http` is excluded: its payload is a parsed `{http_request,...}` tuple built
+/// on the trap's http path from a parsed line, not raw frame bytes. Raw
+/// (`{packet, 0}`, `mode == None`) is not a caller here -- it has no frame
+/// boundary to pre-extract; the caller only consults this for a framed mode.
+///
+/// Because the caller builds the payload term from these bytes IN the BIF body
+/// (on-slot, arena installed), the resulting cons cells (list mode) land in the
+/// process young region and are GC-reclaimable -- unlike the trap path, whose
+/// off-slot build + `copy_into(off_heap)` leaks (docs/perf/runs/socket-bulk-
+/// levers-2026-07-10.md). So the fast path is also leak-free for buffered frames.
+pub(crate) fn try_buffered_frame(inner: &SocketInner, mode: &FrameMode) -> Option<Vec<u8>> {
+    use std::sync::atomic::Ordering;
+    if matches!(mode, FrameMode::Http { .. }) {
+        return None;
+    }
+    if inner.active_budget.load(Ordering::SeqCst) != 0 {
+        return None; // active socket: the reader delivers; do not race it.
+    }
+    let mut leftover = inner.recv_buf.try_lock().ok()?;
+    let delim = inner.line_delimiter.load(Ordering::Relaxed);
+    try_extract_frame(&mut leftover, mode, delim)
+}
+
 fn try_extract_frame(buf: &mut Vec<u8>, mode: &FrameMode, delim: u8) -> Option<Vec<u8>> {
     match mode {
         FrameMode::Line => try_extract_line(buf, delim),
@@ -2436,6 +2474,75 @@ mod tests {
             .await
             .expect("reader must fire the delivery waker within 500 ms of a buffered read")
             .expect("waiter task must not panic");
+    }
+
+    /// Task #44 fast path: a passive socket with a complete `{packet, 4}` frame
+    /// already buffered yields the frame synchronously; a partial frame, an
+    /// active socket, and `{packet, http}` all decline (`None` -> trap as usual).
+    #[tokio::test]
+    async fn try_buffered_frame_extracts_only_passive_complete_frames() {
+        use std::sync::atomic::Ordering;
+        use tokio::net::{TcpListener, TcpStream};
+
+        // Real loopback pair; a fresh SocketState is passive (active_budget == 0).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let connect = tokio::spawn(async move { TcpStream::connect(addr).await });
+        let (server, _) = listener.accept().await.expect("accept");
+        let _client = connect.await.expect("join").expect("connect");
+        let inner = SocketState::new(server, None).clone_inner();
+
+        // Pre-buffer one complete {packet,4} frame ("abc") + a partial next prefix.
+        {
+            let mut buf = inner.recv_buf.lock().await;
+            buf.extend_from_slice(&[0, 0, 0, 3, b'a', b'b', b'c', 0, 0]);
+        }
+
+        // Passive + complete frame -> Some(payload); the partial remainder stays.
+        assert_eq!(
+            try_buffered_frame(&inner, &FrameMode::LenPrefix(4)),
+            Some(b"abc".to_vec()),
+            "a passive socket with a buffered frame returns it synchronously"
+        );
+        // Only the 2-byte partial prefix remains -> next call declines.
+        assert_eq!(
+            try_buffered_frame(&inner, &FrameMode::LenPrefix(4)),
+            None,
+            "a partial frame is not extractable -> trap for more bytes"
+        );
+
+        // Refill a complete frame (clear the 2-byte partial remainder first so it
+        // does not concatenate into a different length prefix), then flip to
+        // ACTIVE: the reader owns delivery, so the fast path must decline even
+        // though a frame is buffered.
+        {
+            let mut buf = inner.recv_buf.lock().await;
+            buf.clear();
+            buf.extend_from_slice(&[0, 0, 0, 2, b'h', b'i']);
+        }
+        inner.active_budget.store(1, Ordering::SeqCst);
+        assert_eq!(
+            try_buffered_frame(&inner, &FrameMode::LenPrefix(4)),
+            None,
+            "an active socket must not race its reader task"
+        );
+        // Back to passive: the buffered frame is served again.
+        inner.active_budget.store(0, Ordering::SeqCst);
+        assert_eq!(
+            try_buffered_frame(&inner, &FrameMode::LenPrefix(4)),
+            Some(b"hi".to_vec())
+        );
+
+        // Http is excluded (its payload is a parsed tuple, not raw frame bytes).
+        {
+            let mut buf = inner.recv_buf.lock().await;
+            buf.extend_from_slice(b"GET / HTTP/1.1\r\n");
+        }
+        assert_eq!(
+            try_buffered_frame(&inner, &FrameMode::Http { binary: false }),
+            None,
+            "http frames are built on the trap path, not the fast path"
+        );
     }
 
     /// `{packet, line}`: one full line per extraction, delimiter included; a

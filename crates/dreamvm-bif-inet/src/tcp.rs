@@ -1821,6 +1821,23 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
         )));
     }
 
+    // Task #44 fast path: when a complete frame is ALREADY buffered from a prior
+    // read, extract and return it synchronously -- skipping the tokio task spawn
+    // + trap/scheduler round-trip (the ~35-64 us per-op cost). Passive framed
+    // recv only; `try_buffered_frame` guards on `active_budget == 0` + a
+    // non-blocking `recv_buf` `try_lock`, so it never races the active reader.
+    // Building the payload here (on-slot) also makes list-mode cons cells
+    // GC-reclaimable, avoiding the trap path's off-slot leak.
+    if let Some(fm) = frame_mode.as_ref()
+        && let Some(frame) = crate::resource::try_buffered_frame(&inner_arc, fm)
+    {
+        return Ok(NativeOutcome::Return(ok_tuple(recv_payload_term(
+            frame,
+            binary_mode,
+            header,
+        ))));
+    }
+
     // K1: trap. recv is the HTTP request leg -- it parks the process until the
     // peer sends data instead of wedging the scheduler thread.
     //
@@ -1913,6 +1930,19 @@ pub fn bif_recv_3(
         return Ok(NativeOutcome::Return(error_tuple(
             Term::atom(atom_einval()),
         )));
+    }
+
+    // Task #44 fast path: a complete frame already buffered -> return it
+    // synchronously, no trap spawn (see recv/2 for the guards). The timeout is
+    // irrelevant when data is already available.
+    if let Some(fm) = frame_mode.as_ref()
+        && let Some(frame) = crate::resource::try_buffered_frame(&inner_arc, fm)
+    {
+        return Ok(NativeOutcome::Return(ok_tuple(recv_payload_term(
+            frame,
+            binary_mode,
+            header,
+        ))));
     }
 
     // K1: trap (timeout applied inside the driver future). The recv future
