@@ -546,7 +546,16 @@ pub fn reclaim_dead(from_space: &Region, hook: Option<&dyn ResourceDropHook>) {
             let (hw, tw) = (cell.head_word(), cell.tail_word());
             for w in [hw, tw] {
                 let t = from_word(w);
-                if let Some(h) = hook {
+                // Only a BOXED word can carry a `Repr::Resource`; a cons or
+                // immediate word (small int, nil, ...) never does. Gate the hook's
+                // virtual dispatch on the tag so a pure-list workload -- millions
+                // of dead cons cells whose head/tail are cons/immediate words --
+                // pays zero per-word hook cost (a `Repr::Resource` term IS boxed,
+                // so no resource close is ever missed). This matches the doc above:
+                // "a boxed head fires the hook; a cons head/tail drops as a no-op".
+                if matches!(classify_word(w), ConsWord::Boxed(_))
+                    && let Some(h) = hook
+                {
                     h.on_term_dropped(&t);
                 }
                 drop(t);

@@ -33,8 +33,13 @@ use dreamvm_term::{ReprView, Term};
 ///
 /// ## Contract
 ///
-/// - Called exactly once per dead term, in an unspecified order relative
-///   to other dead terms in the same GC pass.
+/// - Called at most once per dead term, in an unspecified order relative
+///   to other dead terms in the same GC pass. The arena collector
+///   (`reclaim_dead`) invokes the hook only for dead BOXED terms -- a
+///   `Repr::Resource` is always boxed, so no resource is missed, but an impl
+///   must not rely on being called for cons / immediate dead terms (they can
+///   carry no resource). This keeps the per-word hook cost off a pure-list
+///   workload.
 /// - Called before the `Term`'s `Drop` impl runs (i.e. before the
 ///   `Vec` or `Box` inside the term is freed).
 /// - The hook must not allocate into the `ProcessHeap` that is currently
