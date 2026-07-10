@@ -858,6 +858,38 @@ impl Region {
             .flat_map(|slab| (0..slab.len()).map(move |i| slab.cell_at(i).expect("i < slab.len()")))
     }
 
+    /// Seed a [`RegionScanCursor`] at global bump index `start` for the Cheney
+    /// to-space scan. `start` is the pre-existing extent a minor GC must not
+    /// re-scan (0 for a fresh to-space). O(slabs) once -- amortised to O(1) per
+    /// cell over the whole scan, versus [`cell_at`](Region::cell_at)'s O(slabs)
+    /// on EVERY scanned cell (the promoted-list quadratic: a large live cons
+    /// structure survives into to-space and the front-walk repeats per cell).
+    ///
+    /// `start <= len()`. When `start == len()` the cursor sits at the frontier --
+    /// its [`cell`](RegionScanCursor::cell) is `None` until the scan bumps a cell
+    /// there -- which is exactly where a minor GC's scan begins (the roots are
+    /// evacuated past `start` first, then the cursor chases the growing extent).
+    pub fn scan_cursor(&self, start: usize) -> RegionScanCursor {
+        debug_assert!(
+            start <= self.total_len,
+            "scan cursor seeded past the extent"
+        );
+        let mut slab_idx = 0;
+        let mut local_idx = start;
+        // Walk full slabs off the front until `local_idx` lands inside a slab, or
+        // we reach the last slab -- which the cursor never advances past, because
+        // the frontier lives there (only the last slab grows during the scan).
+        // Non-last slabs are full at `slab_cells`, so this is O(slabs), run once.
+        while slab_idx + 1 < self.slabs.len() && local_idx >= self.slabs[slab_idx].len() {
+            local_idx -= self.slabs[slab_idx].len();
+            slab_idx += 1;
+        }
+        RegionScanCursor {
+            slab_idx,
+            local_idx,
+        }
+    }
+
     /// Discard from-space wholesale: drop every slab, freeing all cells'
     /// backing memory in bulk (design section 2.2 step 6). Dead cells -- never
     /// visited by the trace -- cost zero per-cell work; the forwarding shadows
@@ -878,6 +910,60 @@ impl Region {
 impl Default for Region {
     fn default() -> Region {
         Region::new()
+    }
+}
+
+/// A resumable cursor over a [`Region`]'s bumped cells, for the Cheney to-space
+/// scan. Holds a `(slab index, in-slab offset)` position instead of a global
+/// index, so deriving the current cell is O(1) -- versus
+/// [`Region::cell_at`](Region::cell_at), which re-walks the slab list from the
+/// front on every call (O(slabs), and O(cells * slabs) across a whole scan: the
+/// promoted-list quadratic where a large LIVE cons structure survives into
+/// to-space).
+///
+/// It survives to-space GROWTH during the scan -- the scan's own `evacuate`
+/// bumps interior cells into to-space, appending to the last slab and pushing
+/// fresh slabs. That is sound because (a) slab backing allocations never move
+/// (each is a separate `Box`), so a [`ConsPtr`] re-derived from the cursor stays
+/// valid across a slab-`Vec` reallocation, and (b) only the LAST slab ever
+/// grows: once a newer slab is pushed, every earlier slab is frozen full, so a
+/// position the cursor has already crossed never shifts. The collector advances
+/// the cursor in lockstep with the scan and re-queries the cell AFTER each
+/// `evacuate` (never holding it across the `&mut to_space` borrow), preserving
+/// the collector's borrow discipline. See `cheney_collect_with_start`.
+#[derive(Debug, Clone, Copy)]
+pub struct RegionScanCursor {
+    /// Index into `Region::slabs` of the slab the cursor currently sits in.
+    slab_idx: usize,
+    /// Offset of the current cell within `slabs[slab_idx]`.
+    local_idx: usize,
+}
+
+impl RegionScanCursor {
+    /// The cell at the cursor's current position, or `None` when the cursor has
+    /// reached the region's bump frontier (every cell up to `len()` scanned).
+    /// O(1): index the slab `Vec`, then `Slab::cell_at` (a `base.add`). The slab
+    /// `Vec` may have reallocated since the cursor was seeded, but the cursor
+    /// holds indices, not pointers, so re-indexing recovers the (unmoved) cell.
+    #[inline]
+    pub fn cell(&self, region: &Region) -> Option<ConsPtr> {
+        region.slabs.get(self.slab_idx)?.cell_at(self.local_idx)
+    }
+
+    /// Advance one cell in global bump order, rolling into the next slab when the
+    /// current one is exhausted at the cursor. O(1) amortised (each roll crosses
+    /// one full slab exactly once). Never rolls off the LAST slab: it is the one
+    /// the scan's evacuation grows, so the frontier lives there and the next cell
+    /// may still appear at this position after more cells are bumped.
+    #[inline]
+    pub fn advance(&mut self, region: &Region) {
+        self.local_idx += 1;
+        while self.slab_idx + 1 < region.slabs.len()
+            && self.local_idx >= region.slabs[self.slab_idx].len()
+        {
+            self.local_idx -= region.slabs[self.slab_idx].len();
+            self.slab_idx += 1;
+        }
     }
 }
 
@@ -1130,6 +1216,78 @@ mod tests {
         // An empty region yields nothing (no slabs allocated).
         let empty = Region::new();
         assert_eq!(empty.cells().count(), 0);
+        region.bulk_reclaim();
+    }
+
+    #[test]
+    fn scan_cursor_tracks_cell_at_across_slab_boundaries_and_mid_scan_appends() {
+        // The Cheney to-space scan derives each scanned cell through a
+        // `RegionScanCursor` instead of the O(slabs) `cell_at(scan_idx)`. Pin the
+        // equivalence the collector relies on: for EVERY global index the cursor
+        // addresses the same cell as `cell_at`, and it stays correct when the
+        // region GROWS mid-scan -- the alloc/scan chase, where `evacuate` bumps
+        // interior cells into to-space, appending to the last slab and pushing
+        // fresh slabs the cursor must cross INTO. Tiny slabs (3 cells) force the
+        // multi-slab roll-over path with a handful of cells.
+        let mut region = Region::with_slab_cells(3);
+        for n in 0..4i64 {
+            region.bump(
+                Term::int(n).into_raw_forget(),
+                Term::nil().into_raw_forget(),
+            );
+        }
+
+        // Chase the frontier exactly as `cheney_collect_with_start` does: while
+        // the cursor is below `len()`, cross-check it against `cell_at`, GROW the
+        // region (a new cell moves the frontier and, at a boundary, pushes a fresh
+        // slab under the cursor), then advance. Growth is bounded so the cursor
+        // eventually catches the frontier and the loop terminates.
+        let mut cursor = region.scan_cursor(0);
+        let mut scan_idx = 0usize;
+        let mut appended = 4i64;
+        while scan_idx < region.len() {
+            assert_eq!(
+                cursor.cell(&region).map(ConsPtr::addr),
+                region.cell_at(scan_idx).map(ConsPtr::addr),
+                "cursor addresses cell_at({scan_idx}) mid-scan",
+            );
+            if appended < 20 {
+                region.bump(
+                    Term::int(appended).into_raw_forget(),
+                    Term::nil().into_raw_forget(),
+                );
+                appended += 1;
+            }
+            cursor.advance(&region);
+            scan_idx += 1;
+        }
+        // The cursor caught the frontier exactly at `len()` -- one visit per cell.
+        assert_eq!(scan_idx, region.len());
+        assert_eq!(
+            cursor.cell(&region).map(ConsPtr::addr),
+            None,
+            "at the frontier the cursor yields no cell",
+        );
+
+        // A cursor seeded at a NON-zero start (the minor-GC promote case, where
+        // `scan_start` skips the pre-existing old prefix) lands on exactly
+        // `cell_at(start)` for every valid start, including slab boundaries.
+        for start in 0..region.len() {
+            assert_eq!(
+                region.scan_cursor(start).cell(&region).map(ConsPtr::addr),
+                region.cell_at(start).map(ConsPtr::addr),
+                "scan_cursor({start}) addresses cell_at({start})",
+            );
+        }
+        // Seeded at `len()` the cursor is already at the frontier.
+        assert_eq!(
+            region
+                .scan_cursor(region.len())
+                .cell(&region)
+                .map(ConsPtr::addr),
+            None,
+        );
+
         region.bulk_reclaim();
     }
 
