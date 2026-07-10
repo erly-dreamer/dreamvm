@@ -195,26 +195,47 @@ where
     if async_bif::owning_pid_attribution().is_some() {
         // Spawn ONLY the I/O; fire the socket-delivery waker the instant it
         // resolves (the persistent-acceptor liveness seam, see `trap_io`).
+        //
+        // The data slot mirrors `trap_io`'s result slot: a tokio `JoinHandle`
+        // first polled while its task is still running latches `Pending` under
+        // the scheduler's noop-waker re-poll (the eval-path stream wedge --
+        // `docs/perf/runs/eval-path-wedge-fix-2026-07-10.md`). Store the I/O
+        // data BEFORE firing the wake and resolve off the slot, never off the
+        // `JoinHandle`. The two functions must stay structurally in lock-step.
         let wake = socket_delivery::waker();
+        let data_slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
+        let store = Arc::clone(&data_slot);
         let join_handle = handle.spawn(async move {
             let data = io.await;
+            // Store BEFORE waking: a scheduler re-polling on the wake must see
+            // the data (the store and the poll-side take share the lock).
+            *store.lock().expect("trap data slot poisoned") = Some(data);
             wake.wake();
-            data
         });
+        // `poll_fn` wants `FnMut`; `build` is `FnOnce` and runs at most once
+        // (the slot yields data exactly once), so carry it in an `Option`.
+        let mut build = Some(build);
         let trap_future: Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>> =
-            Box::pin(async move {
-                match join_handle.await {
+            Box::pin(std::future::poll_fn(move |_cx| {
+                if let Some(data) = data_slot.lock().expect("trap data slot poisoned").take() {
                     // `build` runs HERE -- on the scheduler thread, during the
                     // resume poll, with the process arena installed.
-                    Ok(data) => Ok(build(data)),
-                    Err(_join_err) => {
-                        let atom = |s: &[u8]| {
-                            Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom"))
-                        };
-                        Ok(Term::tuple(vec![atom(b"error"), atom(b"closed")]))
-                    }
+                    let build = build.take().expect("trap build consumed twice");
+                    return std::task::Poll::Ready(Ok(build(data)));
                 }
-            });
+                // Task ended without filling the slot: panicked or aborted.
+                // Same `{error, closed}` shape as `trap_io`'s JoinError arm.
+                if join_handle.is_finished() {
+                    let atom = |s: &[u8]| {
+                        Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom"))
+                    };
+                    return std::task::Poll::Ready(Ok(Term::tuple(vec![
+                        atom(b"error"),
+                        atom(b"closed"),
+                    ])));
+                }
+                std::task::Poll::Pending
+            }));
         tracing::trace!(
             target: "dreamvm_resources::trap",
             "trap_io_build_armed",
