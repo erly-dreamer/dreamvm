@@ -97,18 +97,26 @@ modest, not a headline.
 
 ## B. New measurement rows (the harness lacks all of these)
 
+Rows 1-5, 10, 11 are BUILT: `scripts/perf-subsystems.sh` +
+`crates/dreamvm-test-fixtures/sources/subsys_*.erl`; first baselines in
+`docs/perf/runs/subsystem-baselines-2026-07-10.md` (FAIL: binary_parse 28.8x,
+counters 18.6x, etf 5.4x, socket-list 3.75x; PASS: zlib 0.91x, tls 0.58x;
+plus a HIGH gen_tcp receive-stall parity finding and a MEDIUM ETF map-ordering
+finding). Rows 6-9, 12 remain unbuilt (specs below).
+
 Each row names the workload and the OTP oracle anchor:
 
-1. Socket active/passive packet receive -- TCP echo, {packet,N}, list vs
-   binary mode. Oracle: OTP gen_tcp echo, identical byte counts.
-2. TLS record throughput -- ssl:send/recv bulk + active delivery.
-   Oracle: OTP ssl bulk transfer.
-3. Binary parse pipeline -- 1 MB binary field-by-field via bit-syntax +
-   binary:split/match. Oracle: OTP same source.
-4. Zlib one-shot + streaming over iodata. Oracle: OTP zlib,
+1. [BUILT] Socket active/passive packet receive -- TCP echo, {packet,N}, list
+   vs binary mode. Oracle: OTP gen_tcp echo, identical byte counts. (Capped to
+   one short connection by the receive-stall finding.)
+2. [BUILT] TLS record throughput -- ssl:send/recv bulk + active delivery.
+   Oracle: OTP ssl bulk transfer. (Same receive-stall cap.)
+3. [BUILT] Binary parse pipeline -- 1 MB binary field-by-field via bit-syntax
+   + binary:split/match. Oracle: OTP same source.
+4. [BUILT] Zlib one-shot + streaming over iodata. Oracle: OTP zlib,
    byte-identical output.
-5. ETF round-trip -- term_to_binary/binary_to_term over deep/nested/
-   large-map terms. Oracle: OTP.
+5. [BUILT] ETF round-trip -- term_to_binary/binary_to_term over deep/nested
+   terms. Oracle: OTP. (Maps excluded from the crc'd term -- see finding #2.)
 6. Dist small-message RTT + RPC -- two-node rpc:call / cross-node
    gen_server:call. Oracle: OTP two-node pair.
 7. Process-death fanout -- exit holding many aliases/monitors/links/
@@ -117,10 +125,10 @@ Each row names the workload and the OTP oracle anchor:
    enabled. Oracle: OTP trace throughput delta.
 9. File/code cold path -- prim_file:read_line over a large file,
    escript-archive boot, lazy module load. Oracle: OTP.
-10. Timer churn -- high-cardinality short timers, heavy cancellation.
+10. [BUILT] Timer churn -- high-cardinality short timers, heavy cancellation.
     Oracle: OTP start_timer/cancel_timer storm.
-11. Counters/atomics contention -- N-scheduler counters:add storm
-    (LiveView-diff shape). Oracle: OTP counters.
+11. [BUILT] Counters/atomics contention -- N-scheduler counters:add storm
+    (LiveView-diff shape). Oracle: OTP counters. (Run at +S1 and +S4.)
 12. QLC composite -- real qlc.beam battery (list-sort + ETS/DETS/Mnesia +
     match-spec + temp-file spill) split from the differential test as a
     scalable perf driver. Oracle: OTP qlc.
