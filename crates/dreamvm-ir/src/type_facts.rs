@@ -9,10 +9,15 @@
 //! from the produced [`crate::Operand`] stream (keeping it byte-identical) and
 //! deposits a reduced, JIT-actionable projection HERE instead.
 //!
-//! This is Step 1 of the type-chunk plumbing (`docs/perf/ideal/type-chunk-
-//! plumbing.md`): a populated, tested side table with a clean consumer-facing
-//! API. There is NO consumer yet -- the facts are a pure overlay. Step 2 (the
-//! JIT `compiler.rs` lanes) reads them by `(ip, role)`.
+//! This is the side table from Step 1 of the type-chunk plumbing
+//! (`docs/perf/ideal/type-chunk-plumbing.md`): a populated, tested table keyed
+//! by `(ip, role)`. Step 2 added the version-TRUST gate (the table is populated
+//! in `lower` only for Type-chunk versions DREAM trusts -- see
+//! `lower::type_chunk_version_trusted`) and its first consumer, the JIT
+//! `IsInteger` elision (`compiler.rs`, plumbing Step 2a). The tag-guard and
+//! overflow-check consumers (Step 2b/2c) are DEFERRED: they measured a null on
+//! every admitted workload because DREAM's unboxed lattice already elides those
+//! guards on the hot integer paths (`docs/perf/runs/type-chunk-step2-2026-07-11.md`).
 //!
 //! ## Trust posture
 //!
@@ -99,6 +104,19 @@ pub struct OperandTypeFact {
     pub low: FactBound,
     /// Upper bound of the proven numeric range (BEAM `PosInf` -> [`FactBound::Open`]).
     pub high: FactBound,
+}
+
+impl OperandTypeFact {
+    /// Whether this operand is a PROVEN integer (small or wide). Statically
+    /// satisfies `is_integer`, so a JIT `IsInteger` test on it is redundant --
+    /// the elision Step 2a performs, mirroring the compile-time `Literal` arm.
+    #[inline]
+    pub fn proves_integer(&self) -> bool {
+        matches!(
+            self.kind,
+            TypeFactKind::SmallInteger | TypeFactKind::Integer
+        )
+    }
 }
 
 /// Key into [`OperandTypeFacts`]: the operand's instruction offset and role.

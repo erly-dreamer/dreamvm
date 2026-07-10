@@ -68,7 +68,9 @@ use dreamvm_bif_erlang::{BifTable, IntFastOp};
 use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_interp::{DispatchStep, NativeRecursionYieldState, call_function_shared};
-use dreamvm_ir::{BsMatchCommand, DreamModule, FunctionIr, Instruction, Label, Operand, Register};
+use dreamvm_ir::{
+    BsMatchCommand, DreamModule, FunctionIr, Instruction, Label, Operand, OperandRole, Register,
+};
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
 };
@@ -5694,6 +5696,24 @@ fn emit_instrs(
 
             Instruction::IsInteger { fail, src } => {
                 if block_terminated {
+                    continue;
+                }
+                // Type-chunk consumer (plumbing Step 2a): when the compiler
+                // proved `src` is an integer, the whole runtime test is
+                // statically true -- elide it exactly like the
+                // `Operand::Literal(t) if t.is_integer()` arm below, generalising
+                // that compile-time elision to a proven fact. The side table
+                // carries only version-TRUSTED facts (gated at lowering), so a
+                // present fact is safe to trust; a wrong fact would be a wrong
+                // VALUE, never an unsafe access. The lattice is untouched (a
+                // no-op guard neither reads nor perturbs the raw-value tracking,
+                // matching the lattice fast-path `continue`s just below).
+                if module
+                    .operand_type_facts
+                    .get(process_source_ip(source_ips, idx), OperandRole::Src)
+                    .is_some_and(|f| f.proves_integer())
+                {
+                    block_terminated = false;
                     continue;
                 }
                 if lattice.active {

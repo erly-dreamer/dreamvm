@@ -331,6 +331,59 @@ fn is_integer_equivalence() {
     assert_eq!(r, Term::int(0), "atom must take fail path");
 }
 
+/// Type-chunk consumer, Step 2a: an `IsInteger` whose source operand carries a
+/// version-trusted proven-integer fact. The JIT elides the whole runtime test
+/// (the fact twin of the lattice fast-path: guard AND its lattice flush are
+/// skipped). With a TRUTHFUL fact -- an integer arg, as sound toolchain output
+/// always yields -- the elided path must still match the interpreter. This
+/// exercises the fact-present branch that real fixtures hit but no constructed
+/// test covered; firing itself is evidenced by the dump diff in the run doc.
+#[test]
+fn is_integer_proven_fact_elides_and_matches_interp() {
+    use dreamvm_ir::{FactBound, OperandRole, OperandTypeFact, TypeFactKind};
+
+    let table = AtomTable::default();
+    let bif = BifTable::new();
+    let (mut module, func) = branch_module(
+        &table,
+        "isint_fact_mod",
+        "isint_fact_fn",
+        1,
+        Term::int(1),
+        Term::int(0),
+        |fail| Instruction::IsInteger {
+            fail,
+            src: Operand::Register(Register::X(0)),
+        },
+    );
+
+    // Attach a proven-small-integer fact to the IsInteger's source operand, at
+    // the absolute ip the emitter will hold while walking the stream.
+    let ip = module
+        .instructions
+        .iter()
+        .position(|i| matches!(i, Instruction::IsInteger { .. }))
+        .expect("module contains the IsInteger");
+    module.operand_type_facts.record(
+        ip,
+        OperandRole::Src,
+        OperandTypeFact {
+            kind: TypeFactKind::SmallInteger,
+            low: FactBound::Finite(0),
+            high: FactBound::Finite(255),
+        },
+    );
+
+    // Truthful fact (integer arg): the elided test must still take the pass path
+    // and equal the interpreter, which ignores facts and runs the real guard.
+    let r = assert_jit_matches_interp(&module, func, 1, &[Term::int(42)], &bif);
+    assert_eq!(
+        r,
+        Term::int(1),
+        "proven-integer IsInteger elides to the pass path"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // IsAtom
 // ---------------------------------------------------------------------------

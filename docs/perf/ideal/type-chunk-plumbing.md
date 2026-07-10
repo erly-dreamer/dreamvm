@@ -355,20 +355,28 @@ main edits break in-flight dreamvm builds).
     OTP emits v4, and a correctly-decoded v2 fact is still a semantically
     valid value-fact under the single-tenant trust model.
 
-- **Step 2 (jit consumption, incremental, each measured).** Wire consumers in
-  ascending risk/win order, one lane each, keep/reject on a fresh dump diff
-  (the removed instructions are GONE hot) + focused counters + interleaved wall
-  per the `recursion-rows.md` L1d discipline:
+- **Step 2 (jit consumption, incremental, each measured). VERSION GATE + 2a
+  LANDED; 2b/2c DEFERRED as a measured null (`../runs/type-chunk-step2-2026-07-11.md`).**
+  Wire consumers in ascending risk/win order, one lane each, keep/reject on a
+  fresh dump diff + focused counters + interleaved `instructions:u`:
   - 2a: `IsInteger` / integer `select_val` elision (item 5) -- purely additive,
-    mirrors the existing literal arm.
+    mirrors the existing literal arm. LANDED (the `IsInteger` half). The
+    version-trust gate landed WITH it, at POPULATE time in `lower` (a single
+    structural choke point: an untrusted version -> empty table) rather than
+    per-consumer.
   - 2b: entry / first-use tag-guard elision in `fixnum_operand_value` +
-    `emit_guarded_x_fixnum_value` (items 1, 2).
+    `emit_guarded_x_fixnum_value` (items 1, 2). DEFERRED -- measured null: the
+    unboxed lattice already elides these on the hot integer paths (fib/mutual
+    CLIF byte-identical facts on/off), and where they fire they are cold and
+    amortize away. Recipe in the run doc.
   - 2c: lattice seeding from Type ranges -- low bound into `x_lower_bounds`, and
     add `x_upper_bounds` + `add_cannot_overflow` for the active-path Add/Sub
     and Mul narrowing (items 3, 6), plus `emit_store_int` range elision (item 4).
+    DEFERRED with 2b -- its overflow branch sits on the same lattice-covered
+    recursion rows. Recipe in the run doc.
 
-- **Step 3 (trust-model doc).** Amend `docs/stewardship/trust-model.md` with the
-  value-facts-trusted / safety-facts-not line from section 3, once 2a-2c land.
+- **Step 3 (trust-model doc). LANDED.** `docs/stewardship/trust-model.md` carries
+  the value-facts-trusted / safety-facts-not line from section 3.
 
 ### Test strategy
 
