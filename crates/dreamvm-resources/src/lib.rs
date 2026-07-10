@@ -55,6 +55,7 @@ mod erased;
 mod error;
 #[cfg(feature = "fault-inject")]
 pub mod fault_inject;
+pub mod http_delivery;
 pub mod inet_async_inbox;
 pub mod native_panic;
 mod nif_resource;

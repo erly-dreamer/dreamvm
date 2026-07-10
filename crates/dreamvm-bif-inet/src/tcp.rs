@@ -58,7 +58,7 @@ use crate::atoms::{
 };
 use dreamvm_resources::socket_delivery::{self, ActiveMode, SocketKind};
 
-use crate::http_parser::{HttpParsed, HttpUri};
+use crate::http_parser::HttpParsed;
 use crate::resource::{
     FrameMode, ListenerCell, ListenerState, PacketMode, SocketInner, SocketState,
     bytes_to_charlist, listener_accept, listener_close, socket_close, socket_local_addr,
@@ -1634,142 +1634,14 @@ pub fn bif_send_2(socket_term: Term, data_term: Term) -> Result<NativeOutcome, E
     })
 }
 
-// ---------------------------------------------------------------------------
-// {packet, http | http_bin} term building
-// ---------------------------------------------------------------------------
-//
-// Builds the Erlang tuples a `{packet, http*}` recv returns, matching OTP's
-// `http_*_inetdrv` builders in
-// `erts/emulator/drivers/common/inet_drv.c`. `http` renders string fields as
-// charlists; `http_bin` renders them as binaries (OTP `http_load_string`,
-// `inet_drv.c:2798`).
-
-/// Build an atom term from a byte string.
-fn http_atom(name: &[u8]) -> Term {
-    Term::atom(erly_symbols::Atom::from_utf8(name).expect("valid ASCII HTTP atom"))
-}
-
-/// Render a string field as a charlist (`http`) or a binary (`http_bin`),
-/// matching OTP `http_load_string`.
-fn http_string(bytes: &[u8], binary: bool) -> Term {
-    if binary {
-        Term::binary(bytes.to_vec())
-    } else {
-        bytes.iter().rev().fold(Term::nil(), |tail, &b| {
-            Term::cons(Term::int(b as i64), tail)
-        })
-    }
-}
-
-/// Build the request-URI term per OTP `http_load_uri` (`inet_drv.c:2856`).
-fn http_uri_term(uri: &HttpUri, binary: bool) -> Term {
-    match uri {
-        HttpUri::Star => http_atom(b"*"),
-        HttpUri::AbsPath(path) => {
-            Term::tuple(vec![http_atom(b"abs_path"), http_string(path, binary)])
-        }
-        HttpUri::AbsoluteUri {
-            https,
-            host,
-            port,
-            path,
-        } => {
-            let scheme = if *https {
-                http_atom(b"https")
-            } else {
-                http_atom(b"http")
-            };
-            // Port 0/None renders as the atom 'undefined' (OTP `am_undefined`).
-            let port_term = match port {
-                Some(p) => Term::int(*p as i64),
-                None => http_atom(b"undefined"),
-            };
-            Term::tuple(vec![
-                http_atom(b"absoluteURI"),
-                scheme,
-                http_string(host, binary),
-                port_term,
-                http_string(path, binary),
-            ])
-        }
-        HttpUri::Scheme { scheme, rest } => Term::tuple(vec![
-            http_atom(b"scheme"),
-            http_string(scheme, binary),
-            http_string(rest, binary),
-        ]),
-        HttpUri::String(s) => http_string(s, binary),
-    }
-}
-
-/// Convert a parsed HTTP line into the Erlang term `gen_tcp:recv` returns
-/// (the inner term that `{ok, _}` wraps). `binary` selects http vs http_bin.
-///
-/// `pub(crate)` so the active-mode reader (`resource::drain_active_frames`)
-/// builds the same `{http_request,...}` payload the passive `recv` path does --
-/// active `{http, S, Payload}` and passive `{ok, Payload}` carry an identical
-/// `Payload`.
-pub(crate) fn http_parsed_to_term(parsed: &HttpParsed, binary: bool) -> Term {
-    match parsed {
-        HttpParsed::Request {
-            method,
-            uri,
-            version,
-        } => {
-            let meth_term = match method {
-                Ok(name) => http_atom(name.as_bytes()),
-                Err(bytes) => http_string(bytes, binary),
-            };
-            let version_term = Term::tuple(vec![
-                Term::int(version.major as i64),
-                Term::int(version.minor as i64),
-            ]);
-            Term::tuple(vec![
-                http_atom(b"http_request"),
-                meth_term,
-                http_uri_term(uri, binary),
-                version_term,
-            ])
-        }
-        HttpParsed::Response {
-            version,
-            status,
-            phrase,
-        } => {
-            let version_term = Term::tuple(vec![
-                Term::int(version.major as i64),
-                Term::int(version.minor as i64),
-            ]);
-            Term::tuple(vec![
-                http_atom(b"http_response"),
-                version_term,
-                Term::int(*status as i64),
-                http_string(phrase, binary),
-            ])
-        }
-        HttpParsed::Header {
-            field,
-            reserved,
-            value,
-        } => {
-            // {http_header, FieldNum, Field, Reserved, Value}
-            let (field_num, field_term) = match field {
-                Ok((num, atom)) => (*num as i64, http_atom(atom.as_bytes())),
-                Err(name) => (0, http_string(name, binary)),
-            };
-            Term::tuple(vec![
-                http_atom(b"http_header"),
-                Term::int(field_num),
-                field_term,
-                http_string(reserved, binary),
-                http_string(value, binary),
-            ])
-        }
-        HttpParsed::Eoh => http_atom(b"http_eoh"),
-        HttpParsed::Error(line) => {
-            Term::tuple(vec![http_atom(b"http_error"), http_string(line, binary)])
-        }
-    }
-}
+// The `{packet, http | http_bin}` term builder lives in
+// `dreamvm-resources::http_delivery` (`http_parsed_to_term`) so the active-mode
+// reader can defer the build off its task -- shipping the parsed structure in a
+// `SocketMessage::FramedHttp` and building the tuple at delivery with the
+// owner's `Region` installed (task #60). The passive `recv` path here builds the
+// identical payload in-slot at trap resume. Re-exported so the in-crate callers
+// keep resolving `http_parsed_to_term`.
+pub(crate) use dreamvm_resources::http_delivery::http_parsed_to_term;
 
 // ---------------------------------------------------------------------------
 // gen_tcp:recv/2,3
@@ -5639,10 +5511,7 @@ mod tests {
             .collect();
         assert_eq!(deliveries.len(), 1, "active:true must deliver one message");
         let payload = match &deliveries[0].message {
-            socket_delivery::SocketMessage::Framed {
-                payload,
-                http: false,
-            } => payload.clone(),
+            socket_delivery::SocketMessage::Framed { payload } => payload.clone(),
             other => panic!("expected a Framed header payload, got {other:?}"),
         };
         // Re-wrap as {ok, Payload} to reuse the split assertion.
@@ -10195,17 +10064,14 @@ mod tests {
         deliveries
     }
 
-    /// Pull the binary bytes out of a `Framed { http: false }` delivery payload.
+    /// Pull the binary bytes out of a binary-framing `Framed` delivery payload.
     fn framed_bin(d: &socket_delivery::PendingDelivery) -> Vec<u8> {
         match &d.message {
-            socket_delivery::SocketMessage::Framed {
-                payload,
-                http: false,
-            } => match payload.view() {
+            socket_delivery::SocketMessage::Framed { payload } => match payload.view() {
                 ReprView::Binary(b) => b.to_vec(),
                 other => panic!("framed payload must be a binary, got {other:?}"),
             },
-            other => panic!("expected a non-http Framed delivery, got {other:?}"),
+            other => panic!("expected a binary Framed delivery, got {other:?}"),
         }
     }
 
@@ -10283,6 +10149,14 @@ mod tests {
     /// `{http, S, Parsed}` (NOT `{tcp, ...}`), the SAME parsed tuples a passive
     /// `recv` returns. OTP capture (active): `{http,S,{http_request,'GET',...}}`,
     /// `{http,S,{http_header,...}}`, `{http,S,http_eoh}`.
+    ///
+    /// The reader task ships the PARSED structure (`FramedHttp`), NOT a pre-built
+    /// term: the `{http_request,...}` tuple -- and its `http`-mode charlist string
+    /// fields -- are built at delivery in `message_term` (task #60), so the cons
+    /// spine lands in the owner's `Region` and not the off-slot immortal `Box`
+    /// form the Cheney GC never reclaims. This test locks BOTH: the delivered
+    /// message is the deferred `FramedHttp { binary: false, .. }`, and the term
+    /// `message_term` builds from it is the correct `{http, S, Payload}`.
     #[test]
     fn active_http_delivers_parsed_tuples() {
         let _g = active_lock();
@@ -10291,36 +10165,49 @@ mod tests {
         let d = active_framed_deliveries(packet, 5106, req);
         // request line, one header, end-of-headers.
         assert_eq!(d.len(), 3, "request + header + eoh");
-        // Every HTTP delivery wraps as `http: true` (=> {http, S, Parsed}); the
-        // payload equals what `http_parsed_to_term` builds for the passive path.
+        // Every HTTP delivery is the DEFERRED parsed structure (`http`, not
+        // `http_bin`, so `binary: false`) -- the build has NOT run on the reader
+        // task. This is the structural guarantee behind the task #60 leak fix.
         for del in &d {
             assert!(
                 matches!(
                     &del.message,
-                    socket_delivery::SocketMessage::Framed { http: true, .. }
+                    socket_delivery::SocketMessage::FramedHttp { binary: false, .. }
                 ),
-                "http active must be wrapped {{http, S, _}}: {:?}",
+                "http active must defer the term build (FramedHttp): {:?}",
                 del.message
             );
         }
-        // First payload is `{http_request, 'GET', {abs_path, "/x"}, {1,1}}`.
-        let socket_delivery::SocketMessage::Framed { payload, .. } = &d[0].message else {
-            panic!("framed");
+        // Build the delivered mailbox term the way the scheduler does at delivery
+        // (in-slot, region installed) and assert the wrapped shape the owner sees.
+        let intern = |s: &str| atom_term(s);
+        // First term is `{http, S, {http_request, 'GET', {abs_path, "/x"}, {1,1}}}`.
+        let first = socket_delivery::message_term(&d[0], intern);
+        let ReprView::Tuple(outer) = first.view() else {
+            panic!("delivered http message is a 3-tuple, got {first:?}");
         };
-        let ReprView::Tuple(t) = payload.view() else {
-            panic!("request payload is a tuple, got {payload:?}");
+        assert_eq!(outer.len(), 3, "{{http, S, Payload}}");
+        assert!(
+            matches!(outer[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http"),
+            "http active wraps as {{http, S, _}}, got {:?}",
+            outer[0]
+        );
+        let ReprView::Tuple(payload) = outer[2].view() else {
+            panic!("request payload is a tuple, got {:?}", outer[2]);
         };
         assert!(
-            matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http_request"),
+            matches!(payload[0].view(), ReprView::Atom(a) if a.atom().as_str() == "http_request"),
             "first http payload must be an http_request tuple"
         );
-        // The end-of-headers payload is the bare atom `http_eoh`.
-        let socket_delivery::SocketMessage::Framed { payload, .. } = &d[2].message else {
-            panic!("framed");
+        // The end-of-headers term is `{http, S, http_eoh}`.
+        let eoh = socket_delivery::message_term(&d[2], intern);
+        let ReprView::Tuple(outer) = eoh.view() else {
+            panic!("delivered eoh message is a 3-tuple, got {eoh:?}");
         };
         assert!(
-            matches!(payload.view(), ReprView::Atom(a) if a.atom().as_str() == "http_eoh"),
-            "last http payload must be http_eoh, got {payload:?}"
+            matches!(outer[2].view(), ReprView::Atom(a) if a.atom().as_str() == "http_eoh"),
+            "last http payload must be http_eoh, got {:?}",
+            outer[2]
         );
     }
 

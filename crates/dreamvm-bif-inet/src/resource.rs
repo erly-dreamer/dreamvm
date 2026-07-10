@@ -1309,11 +1309,14 @@ struct DrainOutcome {
 ///   ssh's `{packet, line}` version exchange) is flushed on the switch to raw.
 /// - **length / line** (`1`/`2`/`4`/`line`/`sunrm`/`tpkt`/`asn1`/`cdr`/`fcgi`):
 ///   accumulate into the shared `recv_buf` and emit each complete frame as a
-///   `Framed { payload: <<bin>>, http: false }` -- `message_term` wraps it as
-///   `{tcp, S, Frame}`, the same payload a passive `recv` returns.
+///   binary `Framed { payload: <<bin>> }` (list mode: `FramedList(bytes)`) --
+///   `message_term` wraps it as `{tcp, S, Frame}`, the same payload a passive
+///   `recv` returns.
 /// - **http / http_bin**: tokenise lines out of `recv_buf`, parse each against
-///   the shared `http_state`, build the `{http_request,...}` etc. tuple, and
-///   emit `Framed { payload: <tuple>, http: true }` -- delivered as
+///   the shared `http_state`, and emit the PARSED structure as
+///   `FramedHttp { parsed, binary }` -- the `{http_request,...}` tuple is built
+///   at delivery in `message_term` (owner `Region` installed) so the `http`-mode
+///   charlist string fields do not leak off-slot (task #60), and delivered as
 ///   `{http, S, <tuple>}` (OTP `http_request_inetdrv`, `inet_drv.c:2925`).
 ///
 /// # Budget gating (OTP parity)
@@ -1417,7 +1420,6 @@ fn drain_active_frames(
             } else {
                 SocketMessage::Framed {
                     payload: binary_payload_with_header(&data, header),
-                    http: false,
                 }
             }
         } else {
@@ -1459,12 +1461,18 @@ fn drain_active_frames(
                     },
                     Ordering::Relaxed,
                 );
-                let payload = crate::tcp::http_parsed_to_term(&parsed, binary);
+                // Ship the PARSED structure, not a built term: the
+                // `{http_request,...}` tuple -- and, in `http` (charlist) mode,
+                // its string fields' cons spines -- are built at delivery in
+                // `message_term` with the owner's `Region` installed. Building
+                // the charlist here on the reader task (no process arena) would
+                // strand it in the immortal `Box`-RAII form the Cheney GC never
+                // reclaims (task #60, the HTTP analogue of the `FramedList`
+                // list-mode leak). The parse must stay here -- it advances the
+                // shared `http_state` for the next line -- but the term build
+                // defers.
                 if tx
-                    .send(SocketMessage::Framed {
-                        payload,
-                        http: true,
-                    })
+                    .send(SocketMessage::FramedHttp { parsed, binary })
                     .is_err()
                 {
                     alive = false;
@@ -1485,7 +1493,6 @@ fn drain_active_frames(
                 let msg = if binary_mode {
                     SocketMessage::Framed {
                         payload: binary_payload_with_header(&frame, header),
-                        http: false,
                     }
                 } else {
                     SocketMessage::FramedList(frame)

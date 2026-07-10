@@ -151,69 +151,16 @@ fn is_tspecial(c: u8) -> bool {
     )
 }
 
-/// A parsed HTTP version `{Major, Minor}`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct HttpVersion {
-    pub(crate) major: u32,
-    pub(crate) minor: u32,
-}
-
-/// A parsed request-URI, mirroring OTP's `PacketHttpURI` cases and the tuple
-/// shapes built by `http_load_uri` (`inet_drv.c:2856`). String fields hold raw
-/// byte slices so the term-build site can render them as charlist or binary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HttpUri {
-    /// `'*'` -- the asterisk-form request target.
-    Star,
-    /// `{abs_path, Path}`.
-    AbsPath(Vec<u8>),
-    /// `{absoluteURI, Scheme, Host, Port, Path}` where `Scheme` is `http` or
-    /// `https` and `Port` is `Some(n)` or `None` (=> `undefined`).
-    AbsoluteUri {
-        https: bool,
-        host: Vec<u8>,
-        port: Option<u32>,
-        path: Vec<u8>,
-    },
-    /// `{scheme, Scheme, String}` -- a `scheme:rest` target that is not http(s).
-    Scheme { scheme: Vec<u8>, rest: Vec<u8> },
-    /// A bare string target (no scheme, no leading `/`).
-    String(Vec<u8>),
-}
-
-/// The result of parsing one HTTP line, structurally matching OTP's five
-/// packet callbacks. String fields are raw bytes; the term-build site chooses
-/// charlist vs binary by mode.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum HttpParsed {
-    /// `{http_request, Method, Uri, Version}`. `method` is `Ok(atom_name)` for a
-    /// known method, `Err(bytes)` for an unknown one.
-    Request {
-        method: Result<&'static str, Vec<u8>>,
-        uri: HttpUri,
-        version: HttpVersion,
-    },
-    /// `{http_response, Version, Status, Phrase}`.
-    Response {
-        version: HttpVersion,
-        status: u32,
-        phrase: Vec<u8>,
-    },
-    /// `{http_header, FieldNum, Field, Reserved, Value}`. `field` is
-    /// `Ok((field_num, atom_name))` for a known header, `Err(name_bytes)` for
-    /// an unknown one (with `FieldNum = 0`). `reserved` is the ORIGINAL-case
-    /// header name as received. `value` is the trimmed-leading value bytes.
-    Header {
-        field: Result<(usize, &'static str), Vec<u8>>,
-        reserved: Vec<u8>,
-        value: Vec<u8>,
-    },
-    /// `http_eoh` -- the blank line ending the header block.
-    Eoh,
-    /// `{http_error, Line}` -- a malformed line. `line` is the ORIGINAL line
-    /// bytes including any trailing CRLF, exactly as OTP returns them.
-    Error(Vec<u8>),
-}
+// The parsed-HTTP data model (`HttpVersion` / `HttpUri` / `HttpParsed`) and the
+// term-build (`http_parsed_to_term`) live in `dreamvm-resources` (layer 5), the
+// lowest crate the reader task (this crate, layer 6) and the active-mode
+// delivery consumer (`dreamvm-sched`, layer 7) both depend on. The active-mode
+// reader ships the parsed structure across its task boundary in a
+// `SocketMessage::FramedHttp` and the tuple is built at delivery with the
+// owner's `Region` installed (task #60). This module owns the *parser*; it
+// re-exports the shared types so `crate::http_parser::HttpParsed` etc. keep
+// resolving for every existing in-crate caller.
+pub(crate) use dreamvm_resources::http_delivery::{HttpParsed, HttpUri, HttpVersion};
 
 /// HTTP parse state. `StartLine` expects a request-line or status-line;
 /// `Header` expects a header line or the blank end-of-headers line. Mirrors

@@ -90,6 +90,8 @@ use loom::sync::{Arc, Mutex};
 
 use dreamvm_term::{Pid, Term};
 
+use crate::http_delivery::{HttpParsed, http_parsed_to_term};
+
 /// A datum produced by a socket reader task, awaiting delivery to the owner.
 ///
 /// The variants are transport-agnostic; the wrapping atom (`tcp` vs `ssl`) is
@@ -106,29 +108,22 @@ use dreamvm_term::{Pid, Term};
 pub enum SocketMessage {
     /// Inbound bytes arrived from the peer (TCP / SSL).
     Data(Vec<u8>),
-    /// A pre-built payload term produced by the socket BIF crate's framing
-    /// machine (active-mode `{packet, _}` delivery). Unlike [`Self::Data`]
-    /// (which `message_term` wraps as a binary), the framing has already been
-    /// applied -- the carried [`Term`] is the exact payload the equivalent
-    /// passive `recv` would return.
+    /// A pre-built BINARY payload term produced by the socket BIF crate's
+    /// length/line framing machine (active-mode `{packet, N | line | sunrm |
+    /// tpkt | asn1 | cdr | fcgi}` delivery). Unlike [`Self::Data`] (which
+    /// `message_term` wraps as a plain binary), the framing has already been
+    /// applied -- the carried [`Term`] is the exact `Arc`-backed binary the
+    /// equivalent passive `recv` would return, optionally split by `{header, N}`.
+    /// `message_term` wraps it as the transport's data atom
+    /// (`{tcp, Socket, Payload}`), the same shape a raw data message delivers.
     ///
-    /// The reader task lives in `dreamvm-bif-inet`, which owns the HTTP parser
-    /// and the length-prefix decoders; it frames the read bytes and builds the
-    /// payload term there so the active-mode message is byte-identical to the
-    /// passive `recv` result. `dreamvm-resources` only carries the term through.
-    ///
-    /// `http` selects the wrapping atom in [`message_term`]: `true` delivers
-    /// `{http, Socket, Payload}` (OTP `http_request_inetdrv` /
-    /// `http_response_inetdrv` active-mode shape, `inet_drv.c:2925`); `false`
-    /// delivers the transport's data atom (`{tcp, Socket, Payload}`), used by
-    /// the length-prefixed framings (`sunrm`/`tpkt`/`asn1`/`cdr`/`fcgi`/`line`/
-    /// `1`/`2`/`4`) whose payload is a binary just like a raw data message.
+    /// The payload is a binary (`Arc`-boxed, freed on drop), so this variant is
+    /// leak-safe off-slot. The `{mode, list}` charlist framings use
+    /// [`Self::FramedList`] and the HTTP framings use [`Self::FramedHttp`], both
+    /// of which defer their cons spine to in-slot delivery (task #47 / #60).
     Framed {
-        /// The already-framed payload term (binary for length/line modes, the
-        /// `{http_request,...}` etc. tuple for `http`/`http_bin`).
+        /// The already-framed binary payload term.
         payload: Term,
-        /// `true` to wrap as `{http, S, Payload}`; `false` for `{tcp, S, Payload}`.
-        http: bool,
     },
     /// A de-framed `{mode, list}` payload carried as RAW BYTES, so its charlist
     /// cons spine is built in [`message_term`] -- on the scheduler thread at
@@ -139,6 +134,25 @@ pub enum SocketMessage {
     /// (their payload is an `Arc`-backed binary, freed on drop). Spends one
     /// active-mode credit exactly like `Framed` / `Data`.
     FramedList(Vec<u8>),
+    /// A `{packet, http | http_bin}` payload carried as the PARSED STRUCTURE
+    /// ([`HttpParsed`]) plus the http-vs-http_bin flag, so the
+    /// `{http_request, ...}` tuple -- and, in `http` (charlist) mode, its string
+    /// fields' cons spines -- are built in [`message_term`], on the scheduler
+    /// thread at delivery with the owner's young `Region` installed. Building the
+    /// charlist strings off-slot on the reader task would strand them in the
+    /// immortal `Box`-RAII form the Cheney GC never reclaims (task #60, the HTTP
+    /// analogue of the [`Self::FramedList`] list-mode leak). `http_bin` payloads
+    /// are binaries and were already leak-safe, but route through here too for a
+    /// single deferred-build path. `message_term` wraps as `{http, Socket, _}`
+    /// (`{https, ...}` for SSL), OTP `http_request_inetdrv` (`inet_drv.c:2925`).
+    /// Spends one active-mode credit exactly like `Framed` / `Data`.
+    FramedHttp {
+        /// The parsed HTTP line (raw byte slices, mode-agnostic).
+        parsed: HttpParsed,
+        /// `true` for `http_bin` (binary string fields), `false` for `http`
+        /// (charlist string fields).
+        binary: bool,
+    },
     /// The peer closed the connection (read returned EOF).
     Closed,
     /// A read error occurred; the string is the POSIX-style reason atom name.
@@ -584,13 +598,16 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
-                    framed @ (SocketMessage::Framed { .. } | SocketMessage::FramedList(_)) => {
+                    framed @ (SocketMessage::Framed { .. }
+                    | SocketMessage::FramedList(_)
+                    | SocketMessage::FramedHttp { .. }) => {
                         // A framed payload is one data message: it spends one
                         // active-mode credit exactly like a raw `Data`, matching
                         // OTP `inet_drv.c:1554` (one credit per delivered packet,
-                        // framed or not). `FramedList` (a raw-bytes list payload)
-                        // is the same one-credit message; only its term-build site
-                        // differs (in `message_term`, not the reader task).
+                        // framed or not). `FramedList` (raw list bytes) and
+                        // `FramedHttp` (the parsed HTTP structure) are the same
+                        // one-credit message; only their term-build site differs
+                        // (in `message_term`, not the reader task).
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
@@ -824,24 +841,30 @@ where
             delivery.socket_term.clone(),
             Term::binary(bytes.clone()),
         ]),
-        SocketMessage::Framed { payload, http } => {
-            // The framing crate already built the payload term. Choose the
-            // wrapping atom: `{http, S, Payload}` for HTTP modes (OTP
-            // `http_request_inetdrv`, `inet_drv.c:2925`; SSL uses `https`),
-            // else the transport's data atom (`{tcp, S, Payload}`) for the
-            // length/line framings whose payload is a binary.
-            let wrap_atom = if *http {
-                match delivery.kind {
-                    SocketKind::Ssl => "https",
-                    _ => "http",
-                }
-            } else {
-                data_atom
+        SocketMessage::Framed { payload } => {
+            // The framing crate already built the (binary) payload term for the
+            // length/line framings; wrap it as the transport's data atom
+            // (`{tcp, S, Payload}`), the same shape a raw data message delivers.
+            Term::tuple(vec![
+                atom(data_atom),
+                delivery.socket_term.clone(),
+                payload.clone(),
+            ])
+        }
+        SocketMessage::FramedHttp { parsed, binary } => {
+            // Build the `{http_request,...}` etc. tuple HERE (in-slot at delivery,
+            // owner `Region` installed by the scheduler) so a `http`-mode charlist
+            // string field's cons spine is GC-reclaimable, not off-slot immortal
+            // (#60). Wrap as `{http, S, Payload}` (OTP `http_request_inetdrv`,
+            // `inet_drv.c:2925`); SSL uses `https`.
+            let wrap_atom = match delivery.kind {
+                SocketKind::Ssl => "https",
+                _ => "http",
             };
             Term::tuple(vec![
                 atom(wrap_atom),
                 delivery.socket_term.clone(),
-                payload.clone(),
+                http_parsed_to_term(parsed, *binary),
             ])
         }
         SocketMessage::FramedList(bytes) => {
