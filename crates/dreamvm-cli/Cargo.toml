@@ -101,6 +101,14 @@ erly-epmd-host-tokio = { workspace = true }
 # poll) plus SIGTERM/SIGINT handling, so it adds the `signal` feature on top of
 # the workspace set (additive; does not affect other crates).
 tokio = { workspace = true, features = ["signal"] }
+# Global-allocator experiment (task #27; both optional + default OFF). Pooling
+# allocators whose per-thread heaps recycle the fixed-size `Rc<Boxed>` blocks the
+# process-row profiles blame for the alloc/free churn. Vendored C builds
+# (libmimalloc-sys / tikv-jemalloc-sys) -- fine for an experiment binary; a
+# default flip needs the ADR 0021 necessary-FFI adjudication. Wired via the
+# `alloc-mimalloc` / `alloc-jemalloc` features below.
+mimalloc = { version = "0.1", optional = true }
+tikv-jemallocator = { version = "0.6", optional = true }
 
 [features]
 # C4 copying-collector flip is DEFAULT-ON as of C15 (the v0.6 GC-spine perf
@@ -159,6 +167,16 @@ otp-interp-boot = []
 #   cargo build -p dreamvm-cli --features oom-hook
 # OTP reference: erts/emulator/beam/erl_alloc.c::erts_alloc_error.
 oom-hook = []
+# Global-allocator experiment (task #27; default OFF, mutually exclusive --
+# enabling both is a compile_error in main.rs). Swap the process allocator to a
+# per-thread pooling allocator to measure how much of the boxed-term alloc/free
+# churn (docs/perf/runs/msgcopy-alloc-2026-07-10.md) it captures without touching
+# the term layer. Build the variant with, e.g.:
+#   cargo build --release -p dreamvm-cli --features alloc-mimalloc
+# Adoption is a separate decision (ADR 0021 necessary-FFI + ADR 0009 evidence);
+# see docs/perf/runs/allocator-experiment-2026-07-10.md.
+alloc-mimalloc = ["dep:mimalloc"]
+alloc-jemalloc = ["dep:tikv-jemallocator"]
 
 [build-dependencies]
 # `embedded-otp`: pack the build-time OTP tree into a deflate ZIP. Same crate

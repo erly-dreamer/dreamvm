@@ -17,6 +17,30 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+// ---------------------------------------------------------------------------
+// Global-allocator experiment (task #27)
+// ---------------------------------------------------------------------------
+// The process-row profiles (docs/perf/runs/msgcopy-alloc-2026-07-10.md) pin the
+// dominant residual to fixed-size `Rc<Boxed>` alloc/free churn on the global
+// allocator -- exactly the fixed-block traffic a per-thread pooling allocator
+// (mimalloc / jemalloc) is built to recycle. These two DEFAULT-OFF, mutually
+// exclusive features swap `#[global_allocator]` so the swap can be A/B'd against
+// the default system allocator WITHOUT touching the term layer. This is an
+// EXPERIMENT build: adoption (a default flip) is a separate decision that needs
+// the ADR 0021 necessary-FFI adjudication (both allocators build vendored C) and
+// the ADR 0009 acceptance-battery evidence. See
+// docs/perf/runs/allocator-experiment-2026-07-10.md.
+#[cfg(all(feature = "alloc-mimalloc", feature = "alloc-jemalloc"))]
+compile_error!("enable at most one of `alloc-mimalloc` / `alloc-jemalloc`");
+
+#[cfg(feature = "alloc-mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(feature = "alloc-jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
