@@ -159,6 +159,57 @@ v0.7); NORTHSTAR is the erly-`NodeSubstrate` convergence (1.x). See
 
 # v0.7 -- OTP parity (current release line)
 
+## v0.7 SHIP LIST (the cut gate, 2026-07-11 bucketing)
+
+The concrete remainder to a v0.7 cut, under the ADR-0023 amendment
+(ship gate = the 1.5x-class bar; the parity-or-better PROGRAM
+continues via the design shelf, landing v0.8-parallel / v0.9):
+
+PERF -- execute:
+- **#73 jemalloc default flip** (DECIDED; execution = one Cargo edit
+  + full acceptance on a clean box; `jemalloc-decision-2026-07-11.md`).
+- **#76 overflow intrinsics** (days-scale, optional-but-cheap; pads
+  the fib/mutual/tailchain margin).
+- The final-cut re-baseline on the cut binary + tag mechanics.
+
+PERF -- documented residuals AT the cut (the named-exception list to
+the 1.5x gate; each owned by a LANDED design on the shelf):
+- sieve 3.65 / ring 2.18 / gen_server 6.23 (wall) + mix compile
+  ~7.35x, binparse ~17.7, counters ~15.3, etf ~3.6, socket-list
+  ~2.7, timer ~3.0 (ins rows). Owners: the Gate-2 coverage program
+  (tasks #75/#69/#76 first), the process-row join (#77 then
+  increment B), the term-model tail (#66/#58b). These land
+  v0.8-PARALLEL (delegable, designs precise) and v0.9 (the
+  parity-or-better completion sweep).
+
+PARITY/BEHAVIORAL -- remaining before cut:
+- `cargo xtask bif-gap-sweep` ZERO holds (2026-07-11 re-run: 1
+  missing MFA = the out-of-domain `wxe_util:queue_cmd/16`); re-run
+  at cut.
+- **#68 ssl LISTEN-socket getopts** (small).
+- **`-epmd_module` inbound advertised-creation** (the erly
+  `DistListenerNoEpmd::set_creation` seam; small-medium, erly pool).
+- **erl_debugger deep-inspection substrate** (xreg-saving stack
+  frames + `debugger_flags`/executable-line table): RE-BUCKETED to
+  v0.8 as a documented honest gap -- the attach/breakpoint/taxonomy
+  surface ships correct in v0.7; suspended-frame inspection needs a
+  substrate DREAM does not keep, and building it does not fit the
+  v0.7 window. (Adjudication recorded here; revisit if a consumer
+  screams.)
+- SLH-DSA stays external-dep-blocked (pure-Rust `slh-dsa` crate
+  pre-release; documented, not ship-blocking).
+- The **erly-consumption cluster** SPLIT (see the section note
+  below): hot-upgrade/`release_handler` is the ONE v0.7-keep
+  candidate (core drop-in behavior) gated on erly Chain-A readiness
+  -- it is THE potential long pole and needs a steward check-in on
+  erly state; the trace/profiling clients
+  (fprof/eprof/msacc/cprof/cover -> `dreamvm-bif-runtime-tools`)
+  move to v0.8; dist-pool/net_kernel/code-host/crashdump-swap move
+  to v0.8/v0.9 per the erly-frontier map.
+- Cut validation mechanics (standing): full workspace + doctests +
+  acceptance battery + differential sweeps + fixture provenance +
+  a final `bif-gap-sweep`.
+
 **OTP parity = the full drop-in surface: behavioral parity + performance parity +
 NIFs. Large by design. NO-SURPRISES RULE: no `notsup`/`badarg`/stub/wrong-output
 anywhere a standard / mise-pinned OTP 29 build SUCCEEDS.**
@@ -480,6 +531,14 @@ above plus the Type-chunk / JIT dependency tracks.
 - **[Perf-rig]** Class-1 fan-out residual is DISPATCH-bound not copy-bound (re-measured: fan-out+saturation moved ZERO after the large-binary copy fast path; payload is sub-64-B on-heap). Closing it needs the dispatch-encoding/IR-count + scheduler/mailbox lever. Follow-up: add a `--payload-size` knob to `ws-load-client` to exercise the share-eligible LARGE-payload fan-out shape (crate-source). Remaining measurement gaps (rig-extensions, not levers): headless-browser render, cross-node fan-out/presence measured single-node only.
 - **[Multi-sched/R6]** io-strand / reader-starvation under heavy N>1: the io-reply migration-strand leg can lose a trailing `io:format` line. RE-ASSESS: the serving steal-on orphan (same cross-sched-under-migration family) was root-caused to a spurious `noproc` DOWN for a live migrated monitor target and fixed by the directory-authoritative monitor route; verify with a focused N>1 io-strand test whether that fix also closes this trailing-line drop, or whether it is a distinct io-reply-strand routing issue. `docs/perf/experiments/serving-multisched-stall.md`.
 ## v0.7 OTP-feature parity via erly-crate consumption
+
+> **RE-BUCKETED 2026-07-11 (see the v0.7 SHIP LIST):** only
+> hot-upgrade/`release_handler` consumption remains a v0.7-keep
+> candidate (gated on erly Chain-A readiness -- steward check-in
+> required); the trace/profiling clients move to v0.8; the
+> dist-pool/net_kernel/code-host/crashdump items move to v0.8/v0.9.
+> The entries below stay as the WORK RECORD with their wire-up
+> pointers; the bucket tags above override their old v0.7 framing.
 
 erly-consumption is the MECHANISM; each item lands OTP parity -> v0.7. **CRITICAL:
 all erly-side work happens in an isolated erly git WORKTREE** (`git worktree add`

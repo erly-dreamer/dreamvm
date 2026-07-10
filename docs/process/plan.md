@@ -44,45 +44,45 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign: FIVE waves landed in one day (2026-07-10); post-compaction pickup below.**
+**v0.7 endgame (2026-07-11): the perf campaign delivered; the design
+shelf is built; the remainder is the SHIP LIST.**
 
-THE DAY: 20 lanes dispatched, 18 landed, 2 honest negatives that saved
-lanes. Waves: (1) R2 fast-resume seam + export-cache seqlock +
-cranelift 0.133.1/MSRV 1.94 + sieve crash fix + erly Type-chunk Step 0;
-(2) inline epoch guard + wake hints + reliable stack guard + Type-chunk
-Step 1 + the daemon rig; (3) sieve native recursion + module-Arc share
-+ borrow discipline + msgcopy decomposition + subsystem FIRST-baselines
-(networking/binary/timer/counter -- never profiled before); (4a) the
-gen_tcp deadlock two-bug fix + binary_parse de-boxing + counters
-per-op + ETF-order adjudication + allocator experiment; (4b/5) FAIR
-NATIVE-RESUME (callext -7.5% / fib -17.2% / mutual -14.0%), the
-filter-cascade fix (sieve deep rows -79 to -83%), Term-native ETF
-codec (-33%), cached atoms, socket bulk truth (binary 0.64x + TLS
-0.49x DREAM-FASTER; accepted-socket active default fixed to OTP),
-per-opcode dispatch cuts, the NIF perf floor, and TWO same-day P0
-correctness fixes (the list-mode trap-result LEAK; the latched
-JoinHandle trap race that was the REAL eval-wedge cause).
+WHERE THE BOARD STANDS (eod-battery-2026-07-10.md, quiet box, REPS=11):
+SIX of NINE wall rows run FASTER than C BEAM (fib 0.78, mutual 0.65,
+tailchain 0.72, callext 0.61, callext_bif 0.41, factorial 0.34); the
+FAIL set is exactly sieve 3.65 / ring 2.18 / gen_server 6.23 + the
+macro row (~7.35x), every one attributed and OWNED by a landed design.
+The second session (post the five-wave day) landed: AEAD 28.4->2.10x,
+jiffy 3.04->2.08x, binparse 35.6->~17.7x + admission 209->~804
+accepted (W3a+W3b), the trap slot+wake seam unification (off-slot cons
+class CLOSED), THREE GC de-quadratics (socket list 40.7->2.68x; the
+collector cell_at-walk family closed), the TLS close-RST fix (row at
+768KB, DREAM 0.50x), the ssl option-parity set, the IMMEDIATE-ATOMS
+FLIP (Boxed::Atom deleted, lock-free registry), and ADR 0028 (the
+pooling allocator owns the term-build residual; option-B arena
+deferred with triggers).
 
-VALIDATION AT TIP: partitioned sweep 9688/9688 zero failures, doctests
-green, acceptance 62/0 (see the final commits), gate green under 1.94
-throughout. Evidence: one run doc per lane in docs/perf/runs/ dated
-2026-07-10; docs/perf/status.md carries the analysis; the task list +
-backlog "the process-row program" carry the ranked queue.
+THE DESIGN SHELF (backlog "The hard-problem design shelf") carries
+fully-worked designs for everything hard that remains: the Gate-2 JIT
+COVERAGE program (dispatch-slot architecture; BeamAsm has NO stack
+maps -- do not build them), the process-row resident-context join
+(mailbox rewrite REJECTED with evidence; three-legs budget stated),
+the term arena (ADR 0028), and the native-boundary substrate (v0.8
+foundation; in flight). ADR 0023 is AMENDED: v0.7 ships at the
+1.5x-class gate with the named-residual exception list; the
+parity-or-better program lands v0.8-parallel / v0.9.
 
-POST-COMPACTION PICKUP (in order):
-1. FRESH FULL RE-BASELINE first (perf-throughput + perf-counters +
-   perf-subsystems + perf-daemon + perf-macro on a quiet box) -- the
-   wave-4b/5 wins are lane-measured; the status tables carry
-   projections for callext/fib/sieve that need the real rows.
-2. The fix-now-adjacent pair as ONE lane: file/pg latched-JoinHandle
-   race + bounded off-slot list spines (same files; keep trap_io and
-   trap_io_build in lock-step -- they crossed once already).
-3. crypto AEAD -> ring::aead (28x, no-surprises class).
-4. JIT bit-syntax walk THEN admission W3 (both compiler.rs; sequence).
-5. Immediate atoms step-b (design-complete staged term-model lane).
-6. jiffy profile; #37 socket list batch-cons (unblocked); TLS
-   accept-default audit; Region::len cache; the allocator NO-FLIP
-   confirmation (one mix-compile re-check).
+THE REMAINDER to a v0.7 cut is the backlog's **"v0.7 SHIP LIST"**
+section -- read it first; do not re-derive scope from older sections.
+In-flight when this was written: lane-TC (#55 Type-chunk Step 2),
+lane-NB (#74 native-boundary substrate design); queued execution:
+#73 jemalloc flip (decided, clean-box acceptance owed), #76
+intrinsics, #68, the epmd creation seam, the erly Chain-A
+(hot-upgrade) steward check-in -- the one potential long pole.
+Delegable v0.8-parallel queue: #75 A0 gate, #69 lattice, #77 then
+increment B, #66. The v0.8 interop scout findings + perf flags are in
+memory (project_v08_interop_scout_findings) and folded into every
+shelf doc as "v0.8 interop reservations".
 
 OPERATIONAL RULES (hard-won today): target dirs NEVER on tmpfs (hard
 guards in both repos); prune idle slot targets before dispatching
