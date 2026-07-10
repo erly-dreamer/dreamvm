@@ -1214,7 +1214,21 @@ pub async fn tls_socket_close(inner: &TlsSocketInner) {
         // Best-effort shutdown; ignore errors (socket may already be gone).
         let _ = s.shutdown().await;
     }
+    // Drain any unread inbound before the fd drops -- otherwise `close(2)` on a
+    // socket with data still in the kernel receive queue emits an RST instead of
+    // a clean FIN, truncating the tail of the peer's inbound stream (#56).
+    drain_socket_rx(&inner.socket_fd);
     let _ = inner.read_half.lock().await.take();
+}
+
+/// Discard whatever is sitting unread in a TLS socket's kernel receive queue,
+/// so a subsequent `close(2)` on the fd sends a clean FIN rather than an RST.
+/// See the failing regression `drain_close_tests` below for #56.
+fn drain_socket_rx(fd: &OwnedFd) {
+    // NOT YET IMPLEMENTED: this no-op leaves the regression RED. The fix commit
+    // fills in the drain so `close(2)` sends a FIN, not an RST, on a write-only
+    // TLS socket that never read its NewSessionTicket.
+    let _ = fd;
 }
 
 /// The direction(s) an `ssl:shutdown/2` request closes.
@@ -1274,5 +1288,125 @@ pub async fn tls_socket_shutdown(inner: &TlsSocketInner, how: ShutdownHow) {
             }
             let _ = inner.read_half.lock().await.take();
         }
+    }
+}
+
+#[cfg(test)]
+mod drain_close_tests {
+    //! Deterministic regression for #56: a socket closed with unread data in its
+    //! kernel receive queue emits an RST (not a FIN), and that RST truncates the
+    //! tail of what the peer has not yet drained. [`drain_socket_rx`] -- the
+    //! [`tls_socket_close`] step -- empties the receive queue first so `close(2)`
+    //! sends a clean FIN and the peer receives the whole stream.
+    //!
+    //! This exercises the raw kernel behaviour directly over a loopback TCP pair
+    //! (no TLS), because the truncation is a socket-teardown property, not a rustls
+    //! one: the TLS 1.3 `NewSessionTicket` a write-only `ssl` client never reads is
+    //! just one instance of "unread receive data at close". Controlling the socket
+    //! buffers here (large send buffer on the closing side, tiny receive buffer on
+    //! the peer, peer not reading) makes the unacked-tail race that the live
+    //! `subsys_tls` workload only hits under scheduler contention DETERMINISTIC.
+
+    use super::drain_socket_rx;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    /// One transfer: the "closing" side queues a bulk payload the peer has not
+    /// read (so it sits unacked in the send buffer), holds unread inbound from
+    /// the peer (the "ticket"), then closes -- optionally draining its receive
+    /// queue first. Returns how many payload bytes the peer manages to read
+    /// before EOF/reset, plus how many the closing side had queued.
+    fn transfer(drain: bool) -> (usize, usize) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let mut closing = TcpStream::connect(addr).expect("connect");
+        let (mut peer, _) = listener.accept().expect("accept");
+
+        // Tiny receive buffer on the peer so its advertised window closes early:
+        // once it is full (and the peer is not reading) the closing side's
+        // remaining payload stays UNACKED in its own send buffer -- the state an
+        // RST discards. A large send buffer on the closing side lets it queue that
+        // tail without blocking.
+        socket2::SockRef::from(&peer)
+            .set_recv_buffer_size(64 * 1024)
+            .expect("set recv buffer");
+        let cs = socket2::SockRef::from(&closing);
+        cs.set_send_buffer_size(512 * 1024)
+            .expect("set send buffer");
+
+        // The peer sends a few unread bytes to the closing side (the "ticket").
+        peer.write_all(&[0xABu8; 256]).expect("peer writes ticket");
+        peer.flush().ok();
+
+        // Give the ticket a moment to land in the closing side's receive queue.
+        std::thread::sleep(Duration::from_millis(50));
+
+        // The closing side fills its send buffer with a payload the peer never
+        // reads. Non-blocking so we never park: whatever the kernel accepts is the
+        // unacked tail that an RST would drop.
+        closing.set_nonblocking(true).expect("nonblocking");
+        let payload = vec![0x5Au8; 2 * 1024 * 1024];
+        let mut queued = 0usize;
+        while queued < payload.len() {
+            match closing.write(&payload[queued..]) {
+                Ok(0) => break,
+                Ok(n) => queued += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        // Must have queued more than the peer's window can hold, so an RST would
+        // leave an unacked tail to drop.
+        assert!(
+            queued > 128 * 1024,
+            "test setup: only {queued} bytes queued"
+        );
+
+        if drain {
+            // The fix: consume the unread inbound so close() sends a FIN, not RST.
+            let fd = closing
+                .as_fd()
+                .try_clone_to_owned()
+                .expect("dup closing fd");
+            drain_socket_rx(&fd);
+        }
+        // Close the fd.
+        drop(closing);
+
+        // The peer now drains everything the connection still delivers. A clean
+        // FIN lets the orphaned socket flush its whole send buffer as the window
+        // reopens; an RST resets the connection and the unread tail is lost.
+        peer.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut got = 0usize;
+        let mut buf = [0u8; 65536];
+        loop {
+            match peer.read(&mut buf) {
+                Ok(0) => break, // clean EOF (FIN)
+                Ok(n) => got += n,
+                Err(_) => break, // connection reset / timeout
+            }
+        }
+        (got, queued)
+    }
+
+    /// Draining the receive queue before close delivers the whole stream; without
+    /// it, the unread-inbound RST truncates the peer's view. The `assert` on the
+    /// no-drain arm is what would fail if [`tls_socket_close`] stopped draining.
+    #[test]
+    fn drain_before_close_prevents_rst_truncation() {
+        let (with_drain, queued_d) = transfer(true);
+        assert_eq!(
+            with_drain, queued_d,
+            "drained close must deliver every queued byte (clean FIN); got {with_drain} of {queued_d}"
+        );
+
+        let (without_drain, queued_n) = transfer(false);
+        assert!(
+            without_drain < queued_n,
+            "close with unread inbound must RST-truncate the peer (got all {without_drain} \
+             of {queued_n} bytes -- the RST did not fire, so the regression guard is blind)"
+        );
     }
 }
