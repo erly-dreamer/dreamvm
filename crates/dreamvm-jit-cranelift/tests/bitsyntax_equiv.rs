@@ -40,7 +40,8 @@ impl AtomLowerer for TableLowerer<'_> {
 }
 
 fn load(atoms: &AtomTable, bif: &BifTable) -> DreamModule {
-    let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch")).expect("parse_beam");
+    let repr =
+        parse_beam(dreamvm_test_fixtures::fixture_bytes("jit_bitmatch")).expect("parse_beam");
     lower(&repr, &TableLowerer(atoms), bif).expect("lower")
 }
 
@@ -150,7 +151,13 @@ fn jit_bitsyntax_matches_interpreter() {
     // Empty subject: the bs_match on <<>> fails immediately -> base clause
     // returns the accumulator unchanged.
     assert_eq!(
-        assert_equiv(&module, &sum32, &[Term::binary(vec![]), Term::int(7)], &bif, true),
+        assert_equiv(
+            &module,
+            &sum32,
+            &[Term::binary(vec![]), Term::int(7)],
+            &bif,
+            true
+        ),
         Term::int(7)
     );
     // Aligned subject (multiple of 4 bytes): every field extracts, the walk

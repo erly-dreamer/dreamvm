@@ -2065,7 +2065,11 @@ mod shims_impl {
                 return false;
             }
             // SAFETY: idx < y_len; the slot holds an initialized Term.
-            unsafe { (*(*frame).y_regs.add(y_len - 1 - idx)).as_match_context().is_some() }
+            unsafe {
+                (*(*frame).y_regs.add(y_len - 1 - idx))
+                    .as_match_context()
+                    .is_some()
+            }
         } else {
             let idx = enc as usize;
             if idx >= X_REG_COUNT {
