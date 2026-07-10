@@ -65,6 +65,29 @@ Out of scope:
   DREAM assumes cooperative bytecode from the operator's own
   toolchain.
 
+### Compiler-proven type facts: value-facts trusted, safety-facts not
+
+The `Type` chunk carries the compiler's proven per-operand types, which the
+JIT may consume to elide runtime guards (`docs/perf/ideal/type-chunk-
+plumbing.md`). The trust line is by CONSEQUENCE of a wrong fact, not by
+source:
+
+- **Value-facts are TRUSTED.** A fact the JIT uses to elide a VALUE-level
+  guard -- a fixnum tag test, an integer type test, an overflow check -- would,
+  if wrong, produce a WRONG VALUE on an in-bounds register word, never an
+  out-of-bounds access. Under the single-tenant per-crate-tier model the
+  `.beam` came from the operator's own `erlc` (which ran `beam_validator`), so
+  DREAM trusts these exactly as OTP's own loader trusts them. A version-trust
+  gate (`dreamvm-ir::lower::type_chunk_version_trusted`) restricts this to
+  Type-chunk versions whose semantics DREAM knows (v3/v4), mirroring OTP
+  discarding v2 wholesale; an untrusted version degrades to no facts.
+- **Safety-facts are NOT trusted.** A fact that would elide a MEMORY-SAFETY
+  guard -- a bounds check on a tuple element, a binary index, a heap deref --
+  does not inherit this trust: a wrong such fact is an out-of-bounds access,
+  not merely a wrong value. Those guards stay, or the fact is used only for
+  layout (a hint), unless the loader validates that specific claim. No current
+  consumer elides a safety guard from a type fact.
+
 ## Distribution crates (v0.3+)
 
 `dreamvm-distribution`, `dreamvm-node`, and downstream cluster

@@ -256,6 +256,7 @@ mod tests {
             imports: vec![],
             locals: vec![],
             functions: vec![],
+            type_chunk_version: None,
             literals: vec![],
             line_table: None,
             attributes: None,

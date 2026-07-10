@@ -73,6 +73,12 @@ pub struct ModuleRepr {
     /// instruction list. IR lowering is `dreamvm-ir`'s job; this crate
     /// exposes the decoded instructions verbatim from `erly-beam-disasm`.
     pub functions: Vec<Function>,
+    /// The `Type` chunk's format version, or `None` when the module carries no
+    /// `Type` chunk. Passed verbatim from `erly-beam-disasm`; `dreamvm-ir`
+    /// consults it to decide whether to TRUST the compiler-proven operand types
+    /// for JIT guard/overflow elision (OTP trusts v3/v4, discards v2 wholesale).
+    /// An unknown/absent version degrades to no facts, never to wrong elision.
+    pub type_chunk_version: Option<u32>,
     /// Literal table from `LitT`; empty when the module has no literals.
     pub literals: Vec<Term>,
     /// Source line table from the `Line` chunk; `None` when absent
@@ -259,6 +265,7 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
     // Disassemble the Code chunk. This covers all instruction decoding;
     // IR lowering is dreamvm-ir's job.
     let disasm: Disassembly = erly_beam_disasm::disassemble(beam)?;
+    let type_chunk_version = disasm.type_chunk_version;
     let functions: Vec<Function> = disasm.functions;
 
     // Native-record definitions ("Recs" chunk, OTP 29). Absent for any module
@@ -276,6 +283,7 @@ fn build_module_repr(beam: &ParsedBeam) -> Result<ModuleRepr, LoaderError> {
         imports,
         locals,
         functions,
+        type_chunk_version,
         literals,
         line_table,
         attributes,

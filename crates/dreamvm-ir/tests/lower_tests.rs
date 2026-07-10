@@ -77,6 +77,7 @@ fn one_function_module(
             entry,
             instructions,
         }],
+        type_chunk_version: None,
         literals: vec![],
         line_table: None,
         attributes: None,
@@ -453,6 +454,43 @@ fn type_facts_populated_from_real_beam_with_type_chunk() {
                 && f.high == FactBound::Open),
         "expected an Integer fact with low=Finite(1), high=Open from the \
          `{{1,'+inf'}}` accumulator range; got {arith_source_facts:?}"
+    );
+}
+
+/// Version-trust gate (Step 2): the SAME real factorial.beam whose v4 Type
+/// chunk populates facts, but with the version forced to v2 -- which OTP
+/// discards wholesale -- must lower to an EMPTY fact table, byte-identical to a
+/// build with no `Type` chunk. This is the "unknown/untrusted version degrades
+/// to no-facts, never a wrong elision" invariant the JIT consumers rely on: a
+/// v2 (or unknown) module's codegen sees zero facts and falls back to guards.
+#[test]
+fn type_facts_dropped_for_untrusted_chunk_version() {
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let mut repr = parse_beam(bytes).unwrap();
+
+    // Baseline: the real v4 chunk populates facts and lowers to some stream.
+    let table = AtomTable::default();
+    let trusted = lower(&repr, &TableLowerer(&table), &make_bif_table()).unwrap();
+    assert!(
+        !trusted.operand_type_facts.is_empty(),
+        "factorial.beam's v4 Type chunk must populate facts (trusted baseline)"
+    );
+
+    // Force an untrusted version. The gate drops every fact.
+    repr.type_chunk_version = Some(2);
+    let table2 = AtomTable::default();
+    let untrusted = lower(&repr, &TableLowerer(&table2), &make_bif_table()).unwrap();
+    assert!(
+        untrusted.operand_type_facts.is_empty(),
+        "v2 (OTP discards it wholesale) must not be trusted; the fact table \
+         must be empty"
+    );
+
+    // The lowered instruction stream is unchanged: facts are a pure overlay, so
+    // an untrusted module is byte-identical to its trusted twin minus the facts.
+    assert_eq!(
+        trusted.instructions, untrusted.instructions,
+        "the version gate touches only the fact overlay, never the IR stream"
     );
 }
 

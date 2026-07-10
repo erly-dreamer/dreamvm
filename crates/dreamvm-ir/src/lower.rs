@@ -290,6 +290,22 @@ pub fn lower(
     let (select_val_index_slots, select_val_indices) =
         crate::build_select_val_indices(&instructions);
 
+    // Version-trust gate (`docs/perf/ideal/type-chunk-plumbing.md` section 3):
+    // the JIT TRUSTS these compiler-proven operand types to elide runtime tag /
+    // overflow guards, so DREAM keeps facts only from Type-chunk versions whose
+    // semantics it knows. OTP structurally validates and trusts v3/v4 but
+    // discards v2 wholesale (`init_fallback_type_table`); an unknown/absent
+    // version -- or the `DREAM_JIT_NO_TYPE_FACTS` kill-switch -- degrades to an
+    // EMPTY table. Gating here, at the table's sole producer, makes "trusted"
+    // a structural invariant: every downstream JIT consumer sees only facts it
+    // may trust, with no per-consumer version check, and an untrusted module is
+    // byte-identical to one with no `Type` chunk (guards do their job).
+    let operand_type_facts = if type_chunk_version_trusted(module.type_chunk_version) {
+        operand_type_facts
+    } else {
+        OperandTypeFacts::default()
+    };
+
     Ok(DreamModule {
         name,
         functions,
@@ -307,6 +323,30 @@ pub fn lower(
         jit_skip: std::sync::OnceLock::new(),
         records,
     })
+}
+
+/// Whether the compiler-proven operand types decoded from a `Type` chunk of
+/// this `version` may be TRUSTED for JIT guard/overflow elision.
+///
+/// Mirrors OTP's own posture: OTP structurally validates and trusts the v3
+/// (OTP 27/28) and v4 (OTP 29) chunk formats, but discards the older v2 (OTP
+/// 26) format wholesale (`init_fallback_type_table`, `beam_file.c`) and never
+/// relies on it. `None` (no chunk, or a version this build never saw) is
+/// likewise untrusted. Trust is deliberately conservative: an untrusted module
+/// keeps NO facts and every JIT consumer falls back to its runtime guard, so a
+/// version we do not understand degrades to slower-but-correct, never to a
+/// wrong elision.
+///
+/// `DREAM_JIT_NO_TYPE_FACTS` (any value) forces the untrusted path regardless
+/// of version -- a kill-switch for this trust-based optimization, and the A/B
+/// lever the Step 2 measurement runs use to isolate the facts' effect on one
+/// binary. Read once per module load (a cold path), not per operand.
+fn type_chunk_version_trusted(version: Option<u32>) -> bool {
+    if std::env::var_os("DREAM_JIT_NO_TYPE_FACTS").is_some() {
+        return false;
+    }
+    // v3 = OTP 27/28, v4 = OTP 29. See `erly_beam_disasm` VERSION_27 / VERSION_29.
+    matches!(version, Some(3) | Some(4))
 }
 
 /// Lower the loader's raw `"Recs"` definitions into [`RecordDef`]s, interning

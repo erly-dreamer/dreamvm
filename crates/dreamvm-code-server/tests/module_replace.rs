@@ -67,6 +67,7 @@ fn make_versioned_module(name: &str, version: u32) -> (Arc<DreamModule>, Arc<Mod
         imports: vec![],
         locals: vec![],
         functions: vec![],
+        type_chunk_version: None,
         literals: vec![],
         line_table: None,
         attributes: None,
