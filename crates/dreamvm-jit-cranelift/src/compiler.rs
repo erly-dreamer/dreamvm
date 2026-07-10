@@ -11273,12 +11273,14 @@ fn jit_recursion_burst() -> i32 {
 /// ask again), is the correct outcome.
 ///
 /// 512 KiB covers one more bounce level plus any BIF / GC / deopt frames an
-/// admitted native run may push before the next guard, with margin. On the
-/// 8 MiB `dream run` main thread this defers only at ~7.5 MiB used -- past any
-/// realistic recursion depth, so ordinary code keeps the JIT and only a runaway
-/// crosses it. Reading the REAL remaining bytes (not a baked-in depth count)
-/// keeps the bound correct on any thread stack size: the 16 MiB scheduler
-/// worker, the 8 MiB main thread, or a `ulimit`-constrained container stack.
+/// admitted native run may push before the next guard, with margin. This byte
+/// check is the PRECISE-where-available signal but NOT the primary one:
+/// `stacker::remaining_stack()` misreports on the process main thread (returns a
+/// large value even as the stack fills), so on the `dream run` main thread it
+/// never fires. The [`native_jit_bounce_depth`] counter is the reliable primary
+/// guard; the byte check is a secondary tightening on threads where
+/// `remaining_stack()` is trustworthy (the 16 MiB scheduler worker). See
+/// [`native_stack_headroom_low`].
 #[cfg(feature = "unsafe-jit")]
 const JIT_STACK_RED_ZONE: usize = 512 * 1024;
 
@@ -11300,17 +11302,96 @@ fn jit_stack_red_zone() -> usize {
     })
 }
 
-/// True when the native machine stack is within [`jit_stack_red_zone`] of its
-/// limit, i.e. the leaf JIT must NOT recurse further and should defer to the
-/// interpreter. `stacker::remaining_stack()` returns `None` only when the stack
-/// limit cannot be determined (it does not on the Linux thread / main-thread
-/// targets DREAM runs on); a `None` is treated as "cannot prove headroom" ->
-/// low, the safe answer (defer to the interpreter rather than risk an overflow).
+/// Default bounce-depth cap (see [`native_jit_bounce_depth`]). Conservative for
+/// the smallest stack DREAM runs on: at the measured ~6 KiB per bounce level a
+/// 512-level bounce uses ~3 MiB, leaving >4 MiB of an 8 MiB stack for the
+/// interpreter tail + scheduler + BIF/GC frames the deferral falls back onto.
+/// Even a fat 12 KiB/level bounce fits (~6 MiB). Env-overridable via
+/// `DREAM_JIT_NATIVE_RECURSION_CAP`.
+#[cfg(feature = "unsafe-jit")]
+const JIT_NATIVE_RECURSION_CAP: u32 = 512;
+
+#[cfg(feature = "unsafe-jit")]
+fn jit_native_recursion_cap() -> u32 {
+    use std::sync::OnceLock;
+    static CAP: OnceLock<u32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("DREAM_JIT_NATIVE_RECURSION_CAP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(JIT_NATIVE_RECURSION_CAP)
+    })
+}
+
+#[cfg(feature = "unsafe-jit")]
+thread_local! {
+    /// Depth of the `execute_jit -> call_function -> ... -> try_call -> execute_jit`
+    /// bounce currently on THIS thread's native stack: incremented by
+    /// [`NativeBounceGuard`] around each native run entered through the leaf-JIT
+    /// hook, so a nested call-out re-entry sees the enclosing frames. The
+    /// reliable half of the stack guard -- see [`native_stack_headroom_low`].
+    static NATIVE_JIT_BOUNCE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(feature = "unsafe-jit")]
+#[inline]
+fn native_jit_bounce_depth() -> u32 {
+    NATIVE_JIT_BOUNCE_DEPTH.with(std::cell::Cell::get)
+}
+
+/// RAII bracket around one native run entered through the leaf-JIT hook: bumps
+/// [`NATIVE_JIT_BOUNCE_DEPTH`] on entry and restores it on drop, so the count
+/// reflects exactly the native `execute_jit` frames a deeper call-out re-entry
+/// would stack on top of.
+#[cfg(feature = "unsafe-jit")]
+struct NativeBounceGuard;
+
+#[cfg(feature = "unsafe-jit")]
+impl NativeBounceGuard {
+    #[inline]
+    fn enter() -> Self {
+        NATIVE_JIT_BOUNCE_DEPTH.with(|d| d.set(d.get() + 1));
+        NativeBounceGuard
+    }
+}
+
+#[cfg(feature = "unsafe-jit")]
+impl Drop for NativeBounceGuard {
+    #[inline]
+    fn drop(&mut self) {
+        NATIVE_JIT_BOUNCE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
+/// True when the leaf JIT must NOT recurse further and should defer the callee to
+/// the interpreter, which carries the recursion on its heap-allocated `call_stack`
+/// with zero machine-stack growth (exactly as C BEAM does).
+///
+/// Two signals, whichever fires first:
+///
+/// 1. **Bounce depth** (reliable on ANY thread). `stacker::remaining_stack()`
+///    MISREPORTS on the process main thread -- it returns a large "plenty left"
+///    value even as the stack fills, so the byte check below never fires on the
+///    `dream run` main thread and a deep body-recursive bounce overflows and
+///    aborts (observed: `sieve:run/1` at N>=10000). The bounce-depth counter is
+///    stack-size-agnostic: it bounds the call-out nesting directly, conservative
+///    for the smallest supported (8 MiB) stack, so it holds on the main thread,
+///    the 16 MiB worker, and a `ulimit`-clamped container stack alike.
+/// 2. **Byte headroom** (precise where available). On threads where
+///    `remaining_stack()` is trustworthy the 512 KiB red-zone defers exactly at
+///    the limit; `None` (limit unknown) is treated as low, the safe answer.
+///
+/// `DREAM_JIT_STACK_RED_ZONE=0` makes the WHOLE guard inert (both signals) for
+/// the lab and the overflow regression test's failing-first (guard-off) arm.
 #[cfg(feature = "unsafe-jit")]
 #[inline]
 fn native_stack_headroom_low() -> bool {
     let red_zone = jit_stack_red_zone();
-    stacker::remaining_stack().is_none_or(|remaining| remaining < red_zone)
+    if red_zone == 0 {
+        return false;
+    }
+    native_jit_bounce_depth() >= jit_native_recursion_cap()
+        || stacker::remaining_stack().is_none_or(|remaining| remaining < red_zone)
 }
 
 /// The fast-resume limit: how many internal yield/resume cycles to batch
@@ -11619,6 +11700,12 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             x_regs.resize(X_REG_COUNT, Term::nil());
         }
 
+        // Count this native run against the bounce-depth guard for the duration it
+        // (and any call-out re-entry through it) is on the stack. The entry guard
+        // above already read the pre-increment depth, so a body-recursive call-out
+        // that re-enters here deeper than the cap defers to the interpreter.
+        let _bounce = NativeBounceGuard::enter();
+
         // RECURSION MODE (Shape-1): run the native recursion on a bounded
         // reduction BURST so the machine-stack depth stays bounded (each self-call
         // charges >= 1), then write back the amount actually consumed against the
@@ -11896,6 +11983,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         if x_regs.len() < X_REG_COUNT {
             x_regs.resize(X_REG_COUNT, Term::nil());
         }
+
+        // Bounce-depth bracket (mirrors `try_call`): a process-aware native region
+        // that calls out and re-enters deeper than the cap defers to the interpreter.
+        let _bounce = NativeBounceGuard::enter();
 
         let outcome = execute_jit(
             code_ptr,
