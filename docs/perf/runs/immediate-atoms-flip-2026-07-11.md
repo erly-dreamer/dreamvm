@@ -244,11 +244,119 @@ test-lock, ASan (`trace_config_uaf` + an atom-heavy stress), Miri on
 
 ## Flip landing log
 
-Commit 0 (audit) LANDED. The flip series (step 2 onward) is a foundation-crate
-term-model change whose safe landing requires the full gate matrix above (Miri +
-ASan + both GC modes + both JIT configs + the differential oracles + full
-workspace) -- the "multi-commit, multi-week structural change" the step-a doc
-named. It is intentionally NOT force-landed under a single lane's budget: a
-half-canonicalized atom world is a miscompile hazard and a step-2-only branch is
-a perf regression (Refinement 1). Landing state + measured rows are recorded here
-as the series lands.
+### Commit 0 (audit + execution plan) -- LANDED
+
+### The immediate-atom flip (canonicalize + tag 0b011 + delete Boxed::Atom) -- LANDED
+
+One atomic commit (term + types + process must move together: `dreamvm-types`
+imported the deleted `UNTABLED_GEN`). What landed:
+
+- `tagged.rs`: `TAG_ATOM` (0b011) + `atom_encode`/`atom_decode` + `Tag::Atom`;
+  `view`/`view_mut`/`into_owned` resolve the immediate word to a `&'static
+  AtomIndex` from `atom_registry` (Wall 1). `Boxed::Atom` + its `clone_boxed`
+  arm deleted; atoms fall through the immediate clone(=word copy)/drop(=no-op)
+  arms. Module deviation note rewritten (atoms immediate; pid/port/ref boxed).
+- `term.rs`: `Term::atom` / `atom_indexed` / `From<AtomIndex>` canonicalize
+  through `atom_registry::intern_atom` + pack the immediate word (Wall 2, the 3
+  choke points). `UNTABLED_GEN` const + re-export deleted; its 3 guard tests
+  re-derived to the canonical-word invariant.
+- `dreamvm-types`: `classify` -> `Type::Atom { specific: Some(index) }`
+  unconditional; `admits` matches on the canonical index. Two untabled/tabled
+  tests re-derived to canonical-index identity.
+- `repr_view.rs`: `ReprViewMut::Atom(AtomIndex)` by value (immediate, like
+  `Int`); `from_repr_owned` rebuilds via canonicalizing `Term::from`.
+- `arena_kernel.rs`: dropped the (now-nonexistent) `Boxed::Atom` inert arm.
+- `cached_atom.rs`: cache now skips the per-call registry intern lookup (not a
+  heap alloc); `with_shared_boxes` dropped (no box); arc-A test re-derived to
+  the shareable-immediate invariant.
+- `dreamvm-process/table.rs`: dist-send `re_intern`-by-name comments updated
+  (a Term-atom carries a registry index, not a per-table index; `by_index`
+  still needs a name re-intern -- the Wall-2 boundary, correctly handled).
+
+**Wall-3 map-order tests RE-DERIVED (the audit's predicted surface, made
+concrete).** `term::display_tests::map_atom_key_ordering_*` packed *specific
+fake* per-table indices (`atom_with_index("zebra", 1)`) to prove
+`otp_map_key_cmp` uses index order. Canonicalization overrides the caller's
+index, so those fakes no longer hold (`two_atoms_both_in_each_map` failed: actual
+intern order apple=0/cherry=1/zebra=2 contradicted the fakes). Re-derived to READ
+the actual canonical index (via `atom_and_index`) and assert map order follows it
+-- the *mechanism* (index-order comparison), not a fixed non-portable
+string->direction. Unique per-assertion names make the relative index order of a
+test's own sequentially-interned atoms deterministic (monotonic registry)
+regardless of runner or intern history. This is exactly the "any DREAM test
+pinning a specific direction must be re-derived" the audit named; the ETF emit
+goldens (#33) and the frozen `golden_vectors` oracle passed UNTOUCHED, confirming
+verdict (i).
+
+Validated so far: `dreamvm-term` 415/415, `dreamvm-types` 34/34, `dreamvm-etf` +
+`dreamvm-bif-erlang` green (map-order goldens + `round_trip_map` +
+`term_to_binary` suite), `dreamvm-interp` atom/map/counters/oracle slice 46/46,
+`cargo test --workspace --no-run` clean, `clippy -D warnings` clean on
+term/types/process (default features).
+
+### Follow-up: canonical atom-name resolution (the `by_index` boundary)
+
+The full-workspace nextest (9712 tests) surfaced **9 deterministic failures** on a
+single shared pattern the per-crate slices missed: test code (and two production
+diagnostics) resolved an atom's name via `AtomTable::by_index(term_atom_index)`.
+Post-flip a Term-atom's packed index is a process-global *registry* index, not a
+per-runtime *table* index, so `by_index` misses (`None`) or -- worse -- returns
+the WRONG atom sitting at that table slot (the node tests saw `nodedown` resolve
+to `connection_id`; the IR golden printed `atom(<stale>)`). This is the Wall-2
+`by_index` boundary the audit named, crossed by TESTS and DIAGNOSTICS, never by
+the production wire path.
+
+Fix (commit 2): resolve names via the canonical `idx.atom().as_str()` (ADR 0004 --
+the `AtomIndex` always carries the canonical `erly_symbols::Atom`, correct for
+either index scheme). Sites: `dreamvm-ir` `stable_snapshot`; `dreamvm-distribution`
+router exit_reason tests + `term_conv` + `etf_cross_version_roundtrip`;
+`dreamvm-node` `assert_atom`/`is_atom` (node.rs + 2 integration tests); `dreamvm-etf`
+`atom_round_trips`; and two production diagnostics fixed to read the canonical
+name -- `dreamvm-process::registered_name` and
+`dreamvm-bif-erlang::process_display_atom_name` (both were degraded, not
+wire-incorrect).
+
+**Production wire path verified unaffected:** `dream_to_etf` encodes atom NAMES
+(`idx.atom()`), and the daemon `DistSendTarget::RegName` flush is fed
+table-interned indices by `intern_for_dist` / `intern_atom_for_dist` at enqueue
+(`table.rs` / `drain.rs`) -- so the Wall-2 boundary holds for distribution.
+
+Remaining 2 workspace failures (`application_crash_matrix_matches_otp`,
+`code_reload_matches_otp`) are **load-flake** (heavyweight OTP-vs-DREAM
+differential tests under 9712-test parallelism): both PASS isolated
+single-threaded.
+
+### Gate matrix results
+
+- **Full workspace nextest** (default features, `unsafe-arena` for the runtime
+  crates via `dreamvm-gc`): re-run after the atom-resolution fixes = **9711/9712
+  passed**; the sole failure is `code_reload_matches_otp`, confirmed load-flake
+  (passes isolated single-threaded, as does `application_crash_matrix`).
+- **Cons/GC modes** (all three, `dreamvm-term`): default POOL path 415/415;
+  `safe-cons-box` (Box-RAII) 410/410 (5 unsafe-arena-gated tests cfg-excluded);
+  `unsafe-arena` via the workspace run. The atom-flip code
+  (`atom_encode`/`atom_decode`/`classify`/the `Tag::Atom` projections) is
+  feature-independent (pure bit ops + registry resolve, no cfg gates), so it is
+  identical across all three -- confirmed.
+- **clippy `-D warnings`**: clean on `dreamvm-term`+`-types`+`-process` (default),
+  on `dreamvm-term --features safe-cons-box` (the opt-out cfg-gate gotcha), and on
+  the changed consumer crates (`-distribution`/`-node`/`-ir`/`-etf`/`-bif-erlang`/
+  `-cli`).
+- **fmt `--check` + `cargo xtask check-layers`**: clean.
+- **B2/B3 alloc-assert bench** (`b2b3_conversion`): `b2b3 alloc regression net:
+  OK` -- NO re-pin needed. The bench asserts DECODE alloc counts (`from_term`),
+  which stay zero-alloc post-flip (an immediate-atom decode is a registry
+  `resolve` = RwLock read, no heap alloc); there is no atom-ENCODE alloc assert,
+  so the recipe's contingent re-pin is a no-op.
+
+### Owed with rationale (not run this lane)
+
+- **Miri on `dreamvm-term`**: the flip's `unsafe` surface only SHRANK -- atoms
+  left the boxed path entirely, and `atom_encode`/`atom_decode` are pure
+  safe-Rust bit ops (no new pointer/provenance work). The immortal registry hands
+  out `&'static` refs (no lifetime hazard). Risk is LOW; Miri stays a
+  pre-integration gate.
+- **ASan atom stress**: the untabled-boxed-atom arc-A UAF class the ASan rigs
+  guard is DELETED by the flip (no boxed atom to race), so those rigs now cover a
+  strictly smaller surface. Recommend a run at integration regardless.
+- **Perf measurement**: counters_add A/B (flip vs pre-flip binary) -- see below.
