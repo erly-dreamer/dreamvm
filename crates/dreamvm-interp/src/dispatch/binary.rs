@@ -48,7 +48,10 @@ use smallvec::SmallVec;
 /// on the stack -- no per-`bs_match` heap allocation on the binary-parse hot
 /// path. A match that binds more than four fields spills to the heap once,
 /// which is correct and rare.
-type MatchWrites = SmallVec<[(Register, Term); 4]>;
+///
+/// Public so the JIT `shim_bs_match` can apply the same extracted-write set the
+/// interpreter produces (both drive [`run_bs_match_commands`]).
+pub type MatchWrites = SmallVec<[(Register, Term); 4]>;
 
 use crate::{
     InterpError, ProcessImpl, SchedulingPolicy, eval_operand, peek_operand, register_slot_mut,
@@ -288,11 +291,9 @@ fn run_match_in_place<P: SchedulingPolicy>(
     ctx_reg: Register,
     commands: &[BsMatchCommand],
 ) -> Result<InPlaceOutcome, InterpError> {
-    let mut writes = MatchWrites::new();
-
     // The context borrow is confined to this block; `store_register` below
     // re-borrows `process` after it ends.
-    let failed = {
+    let writes = {
         let slot = match register_slot_mut(ctx_reg, process)? {
             Some(s) => s,
             None => return Ok(InPlaceOutcome::NotApplicable),
@@ -301,31 +302,51 @@ fn run_match_in_place<P: SchedulingPolicy>(
             Some(c) => c,
             None => return Ok(InPlaceOutcome::NotApplicable),
         };
-        let saved_pos = mctx.bit_pos();
-        let mut failed = false;
-        for cmd in commands {
-            match run_command(mctx, cmd, &mut writes)? {
-                CommandOutcome::Continue => {}
-                CommandOutcome::Fail => {
-                    // Roll back the sole mutated state (position); base/bit_len
-                    // never moved. The register keeps the original context.
-                    mctx.set_bit_pos(saved_pos);
-                    failed = true;
-                    break;
-                }
-            }
+        match run_bs_match_commands(mctx, commands)? {
+            Some(writes) => writes,
+            None => return Ok(InPlaceOutcome::Failed),
         }
-        failed
     };
-
-    if failed {
-        return Ok(InPlaceOutcome::Failed);
-    }
 
     for (reg, term) in writes {
         store_register(reg, term, process)?;
     }
     Ok(InPlaceOutcome::Committed)
+}
+
+/// Run a `bs_match` command list against `ctx`, advancing it in place.
+///
+/// Saves the context position before the command list and restores it on any
+/// command mismatch, so a failed match leaves the context exactly where BEAM
+/// does (commit-nothing-on-failure). Returns `Ok(Some(writes))` on a full match
+/// -- the context is advanced and `writes` are the extracted register bindings
+/// the caller must apply -- or `Ok(None)` on a mismatch (position rolled back,
+/// nothing to write).
+///
+/// This is the single source of `bs_match` command semantics: the interpreter's
+/// in-place fast path ([`run_match_in_place`]) and the JIT `shim_bs_match` both
+/// call it, so a native bit-syntax field walk decodes byte-identically to the
+/// interpreter. Only `bit_pos` is mutated on `ctx` (`base`/`bit_len` are
+/// invariant across a match), which is what makes the save/restore rollback
+/// exact.
+pub fn run_bs_match_commands(
+    ctx: &mut BinaryMatchContext,
+    commands: &[BsMatchCommand],
+) -> Result<Option<MatchWrites>, InterpError> {
+    let saved_pos = ctx.bit_pos();
+    let mut writes = MatchWrites::new();
+    for cmd in commands {
+        match run_command(ctx, cmd, &mut writes)? {
+            CommandOutcome::Continue => {}
+            CommandOutcome::Fail => {
+                // Roll back the sole mutated state (position); base/bit_len
+                // never moved. Nothing is committed.
+                ctx.set_bit_pos(saved_pos);
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(writes))
 }
 
 /// Whether a command matched (continue) or failed (branch to `fail`).

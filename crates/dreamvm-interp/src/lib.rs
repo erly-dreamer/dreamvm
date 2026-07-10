@@ -56,6 +56,10 @@ use dispatch_trace::{
 
 pub use dispatch_trace::{trace_autoload_entry, trace_autoload_error, trace_autoload_exit};
 
+/// The shared `bs_match` command core (interpreter in-place path + the JIT
+/// `shim_bs_match`). See [`dispatch::binary::run_bs_match_commands`].
+pub use dispatch::binary::{MatchWrites as BsMatchWrites, run_bs_match_commands};
+
 /// The ERTS version string DREAM reports -- the single source of truth behind
 /// `erlang:system_info(version)` (the `version` arm of
 /// `dispatch::runtime_system_info`). Exposed so non-interpreter surfaces that

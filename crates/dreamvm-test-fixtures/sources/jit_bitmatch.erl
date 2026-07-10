@@ -1,0 +1,35 @@
+%% jit_bitmatch: JIT bit-syntax admission differential fixtures.
+%%
+%% Each function is a self-recursive bit-syntax field walk that threads a match
+%% context linearly (the shape the JIT admits): `bs_start_match3` resumes the
+%% context in place, `bs_match` extracts one field per step, and the tail call
+%% carries the context itself. They cover the extraction shapes the JIT
+%% `shim_bs_match` must decode byte-identically to the interpreter: aligned
+%% 32-bit integers, unaligned sub-byte integers, a register-sized sub-binary,
+%% and a tail bind -- plus the fail-branch (the non-matching fall-through
+%% clause) and, over a large binary, a mid-loop GC.
+-module(jit_bitmatch).
+-export([sum32/2, sum_bits/2, tail_lens/2]).
+
+%% Aligned 32-bit big-endian field walk (the binary_parse hot shape), summed
+%% mod 2^32. The tail clause returns the accumulator when fewer than 32 bits
+%% remain (the bs_match fail branch).
+sum32(<<F:32, Rest/binary>>, Acc) ->
+    sum32(Rest, (Acc + F) band 16#FFFFFFFF);
+sum32(_Tail, Acc) ->
+    Acc.
+
+%% Unaligned sub-byte integer fields (3 + 5 bits = one byte, so the remaining
+%% tail stays byte-aligned). Exercises non-byte-aligned integer extraction.
+sum_bits(<<A:3, B:5, Rest/binary>>, Acc) ->
+    sum_bits(Rest, Acc + A + B);
+sum_bits(_Tail, Acc) ->
+    Acc.
+
+%% Length-prefixed sub-binary extraction plus a tail bind: <<Len:8,
+%% Chunk:Len/binary, Rest/binary>>. Sums the chunk byte sizes. Exercises a
+%% register-sized binary extract and a tail (get_tail) command.
+tail_lens(<<Len:8, Chunk:Len/binary, Rest/binary>>, Acc) ->
+    tail_lens(Rest, Acc + byte_size(Chunk));
+tail_lens(_Tail, Acc) ->
+    Acc.
