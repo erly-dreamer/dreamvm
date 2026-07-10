@@ -4,7 +4,7 @@
 # Usage: scripts/agent-pool-reset.sh <slot-number>
 #
 # Mirrors dreamvm's reset pattern. Restores the per-slot .cargo/config.toml
-# override after `git reset --hard` so the slot keeps its tmpfs target dir
+# override after `git reset --hard` so the slot keeps its on-disk target dir
 # (and incremental cache) across dispatches.
 #
 # Must be run from the erly main checkout (NOT from inside a slot).
@@ -31,7 +31,7 @@ fi
 main_sha="$(git rev-parse main)"
 git update-ref "refs/heads/$slot_branch" "$main_sha"
 
-slot_target="/tmp/erly-slot-$slot"
+slot_target="$HOME/erly-slot-$slot-disk"
 (
     cd "$slot_dir"
     git reset --hard "$slot_branch" >/dev/null

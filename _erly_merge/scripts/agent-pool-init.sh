@@ -3,7 +3,7 @@
 #
 # Mirrors dreamvm's agent-pool pattern (see ../dreamvm/scripts/agent-pool-init.sh).
 # Each slot is a git worktree on a long-lived `agent-slot-N` branch with its
-# own cargo target dir under /tmp/erly-slot-N/. Reset between dispatches via
+# own cargo target dir under $HOME/erly-slot-N-disk/. Reset between dispatches via
 # scripts/agent-pool-reset.sh.
 #
 # Why: erly is consumed by dreamvm via `../erly/...` path deps. A direct change
@@ -32,7 +32,7 @@ main_sha="$(git rev-parse main)"
 for ((i = 1; i <= slot_count; i++)); do
     slot_dir="$repo_root/.claude/agent-pool/slot-$i"
     slot_branch="agent-slot-$i"
-    slot_target="/tmp/erly-slot-$i"
+    slot_target="$HOME/erly-slot-$i-disk"
 
     if [[ -d "$slot_dir" ]]; then
         echo "slot $i already exists at $slot_dir; skipping"
