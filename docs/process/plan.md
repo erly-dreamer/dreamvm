@@ -44,41 +44,42 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign: wave 3 IN FLIGHT (state as of 2026-07-10, wave-2 integrated).**
-Wave 2 is LANDED, VALIDATED (gate green under 1.94; partitioned
-workspace sweep 9668/9668 zero failures; doctests; acceptance 62/0),
-and PUSHED: the inline CallExt epoch guard (callext -18% cyc, shim
-erased from the profile), W classified wake hints + the interpreter
-receive-op pid borrow (ring -1.04% ins), R1b (recursion-site metadata
-owned by the continuation), the reliable bounce-depth native-stack
-guard (lane D's stacker red zone was main-thread-INERT; the counter
-guard protects every thread, failing-first proven both ways), and the
-Type-chunk Step 1 side table. Rigs: perf-daemon.sh (the +S N
-production gauge) built + baselined; tailchain row resized to 100M;
-the nif_resource_lifecycle flake de-raced.
+**v0.7 perf campaign: waves 1-3 LANDED + subsystem baselines taken (2026-07-10); wave 4 queued.**
+Wave 3 (integrated, validated -- partitioned sweep 9670/9670 zero
+failures, acceptance 62/0, gate green, PUSHED): sieve native recursion
+mode (deep rows -32%/-43% ins; true-SCC admission fix), the leaf-deopt
+module-Arc share, send/receive borrow discipline (interp + JIT), the
+msgcopy decomposition (deep copy proven IRREDUCIBLE -- recycling is the
+lever), and the region re-entry root-cause (run_one rebuilds the full
+ProcessBifCtx per continuation slot; honest end-state = the
+NATIVE-RESUME STUB, the join of the R2 seam and the JIT hook path).
 
-Board (docs/perf/status.md; the box stayed busy so COUNTERS are the
-wave-2 determination): fib 1.21/1.20, mutual 1.26/1.20, tailchain
-0.61/0.75 (DREAM faster), ring 3.64/2.72 (improving), gen_server
-9.12/7.96 (flat -- machinery-bound). Macro: mix compile ~7.6x (from
-8.3x, measured on a busier box). Daemon baseline: pingpong ~9.8x ins
-INVARIANT across +S 1/2/4 -- the production process-row gap is
-machinery (message copy + $gen_call monitor/ref lifecycle + alloc
-churn), NOT scheduling.
+Subsystem FIRST-BASELINES (scripts/perf-subsystems.sh;
+runs/subsystem-baselines-2026-07-10.md): FAIL binary_parse 28.8x /
+counters 18.6x / etf 5.4x / socket-list 3.75x / timers ~2.7x; PASS
+zlib 0.91x + tls-handshake 0.58x (DREAM faster). TWO fix-now findings:
+a gen_tcp receiver DEADLOCK under one-directional load (blocks bulk
+networking baselines; broader than known-limitations.md scoped) and
+ETF map-pair ordering divergence (breaks [deterministic] canonical
+order). Board otherwise: fib 1.21 / mutual 1.26 / tailchain 0.61 /
+ring 3.63 / gen_server 9.12 (counters, single-sched rig); daemon
+pingpong ~9.8x ins invariant of +S; mix compile ~7.6x.
 
-Wave 3 is DISPATCHED (four lanes in flight; task list + backlog "the
-process-row program"): message-copy/alloc churn (the biggest measured
-fish), the per-call DreamModule::clone kill (the ~6KiB/level bounce +
-every call-out), sieve native recursion mode (the two diagnosed
-admission rejections), and JIT receive-helper pid clone + region
-re-entry (~16.6% of callext). A docs scout is mining
-~/projects/dreamvm-docs/ for designed-but-unbuilt v0.7/NIF material.
+Wave 4 (queued in the task list + backlog; STEWARD RULE: FAIL-class
+subsystem rows jump the queue): 4a = the gen_tcp deadlock fix, the ETF
+map-order fix, counters per-op cost, binary_parse unboxed
+match-context. 4b = the global-allocator experiment (then
+conditionally the boxed slab pool), the native-resume stub +
+ProcessImpl pool + filter-cap adjudication (ONE joint-design seam
+lane), the Term-native ETF codec, socket list-mode (after the deadlock
+fix), the NIF-surface perf floor (B7/B2/B3), and the
+admission-generalization corpus sizing (measure-only).
 
-Integration order on lane completion: sequential cherry-pick, gate per
-batch, partitioned workspace sweep (an external agent on this host
-kills detached processes -- keep validation tool-parented; flakes
-re-run isolated), acceptance, counter re-baseline, groom, push gated
-on green.
+Operational: target dirs are hard-guarded against tmpfs in both repos'
+scripts (a Rust target on tmpfs exhausts HOST memory); prune idle slot
+targets before dispatching new worktree lanes; RUSTUP_TOOLCHAIN=1.94.0
+needed in shells whose env predates the mise pin; an external agent on
+this host kills DETACHED processes -- keep validation tool-parented.
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same

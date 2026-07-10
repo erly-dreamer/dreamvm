@@ -177,7 +177,7 @@ Pull rows into `perf-throughput.sh`/`perf-macro.sh` as the seam program
 stabilizes; pull levers as measured lanes. The branch's NORTHSTAR
 profile-contract cluster stays out (trades away OTP compat).
 
-## v0.7 Perf: the process-row program (wave-2 landed 2026-07-10; wave 3 IN FLIGHT)
+## v0.7 Perf: the process-row program (waves 2+3 landed 2026-07-10)
 
 Landed spine, in order: CurrentProcessSlot substrate -> the R2
 fast-resume seam (R2a/R2b/R2c; `docs/perf/runs/r2-scheduler-seam-
@@ -193,16 +193,27 @@ and the Type-chunk Step 1 side table. The daemon rig
 machinery-bound (message copy + $gen_call monitor/ref lifecycle +
 boxed-term alloc churn), not scheduling.
 
-Wave 3 (dispatched, lanes in flight -- see the task list):
-- message-copy / boxed-term alloc churn (~10% of ring in
-  copy/alloc/free; the biggest measured fish),
-- kill the per-call DreamModule::clone in the interpreter call re-entry
-  (dominates the ~6KiB/level recursion bounce; taxes every call-out),
-- sieve native recursion mode (Y-reg GetList + non-member call-out --
-  the two diagnosed admission rejections; flattens the deep-recursion
-  cliff),
-- JIT receive-helper pid clone + region re-entry under same-process
-  continuation (~16.6% of the callext row).
+Wave 3 LANDED (2026-07-10; run docs dated 2026-07-10 in docs/perf/runs/):
+sieve native recursion mode (-32%/-43% ins on the deep rows; the
+admission diagnosis was corrected to true-SCC computation -- the
+comprehension helper was a false SCC member whose cold erlang:error
+blocked admission), the leaf-deopt module-Arc share, the send/receive
+borrow discipline on both interpreter + JIT sides, and the msgcopy
+DECOMPOSITION: the cross-process deep copy is IRREDUCIBLE (a migrated
+receiver aliasing a non-atomic Rc is the arc-A class; OTP copies for
+the same reason) -- the win is RECYCLING the boxed alloc, driving the
+wave-4 allocator/slab track. Subsystem FIRST-BASELINES landed
+(scripts/perf-subsystems.sh; runs/subsystem-baselines-2026-07-10.md).
+
+Wave 4 queue (task list; STEWARD RULE: FAIL-class subsystem rows jump
+the queue): FIX-NOW gen_tcp receiver deadlock + ETF map ordering
+(below); binary_parse 28.8x (unboxed match-context); counters 18.6x
+(fresh-ok-atom + SeqCst); ETF codec 5.4x (Term-native, skip the
+erly_etf tree); socket list-mode 3.75x (after the deadlock fix); the
+global-allocator experiment then (conditionally) the boxed slab pool;
+the native-resume stub + ProcessImpl pool + filter-cap adjudication
+(ONE joint-design seam); the NIF-surface perf floor (B7/B2/B3); the
+admission-generalization corpus sizing (measure-only).
 
 Still queued behind wave 3:
 - **gen_server per-hop machinery**: the ~55K-instruction `$gen_call`
@@ -259,6 +270,33 @@ Still queued behind wave 3:
   note the custom JITMemoryProvider fix stays BLOCKED (JITMemoryKind
   still private in 0.133.1 -- see the [Perf/JIT] relocation-overflow
   entry).
+
+## v0.7 Robustness / parity bugs (fix-now class, found by the 2026-07-10 subsystem baselines)
+
+- **gen_tcp receiver DEADLOCK under sustained one-directional load
+  (HIGH).** Plain loopback, DREAM both ends: a sender streaming
+  64-byte {packet,4} frames stalls BOTH sides reproducibly at the 52nd
+  packet (all packet modes incl. active; +S1/2/4; separate VMs too;
+  ~60 frames at 100 KiB; reused listeners stall short connections).
+  OTP handles 2000+ trivially. CONTRADICTS known-limitations.md's
+  scoping (ssh-client-vs-foreign-daemon only) -- the limitation is
+  materially broader; it was latent because no tested shape streams
+  tens of packets one-directionally. Attribution (code-read): not
+  socket_recv_framed's leftover handling -- upstream, in how the
+  scheduler re-polls the socket trap future once unread data piles up
+  (the reader-starvation family). Repro recipe in
+  `docs/perf/runs/subsystem-baselines-2026-07-10.md`. Also BLOCKS the
+  bulk networking baselines (socket/TLS rows capped at one short
+  connection).
+- **ETF map-pair ordering diverges from OTP (MEDIUM, no-surprises).**
+  `term_to_binary` orders map pairs differently for atom-keyed
+  flatmaps and >32-entry hashmaps (integer-keyed flatmaps byte-match).
+  Plain-ETF order is not spec-mandated, but
+  `term_to_binary(_, [deterministic])` IS canonical-order-mandated,
+  and content-addressing over ETF breaks across a DREAM/OTP boundary.
+  Check OTP source (flatmap erts_cmp atom order; hashmap ETF iteration
+  order), fix, and extend the byte-match sweep with atom-keyed +
+  >32-entry map probes (the v0.6 480-probe sweep covered neither).
 
 ### v0.7 PERF-PARITY LEDGER
 

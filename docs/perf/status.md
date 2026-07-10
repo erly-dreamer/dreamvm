@@ -357,7 +357,34 @@ PINGPONG_N=400000 / FIB_N=36, r=5, busy box -- ins is the signal):
 The daemon baseline settles the attribution question: the process-row
 gap in the production shape is MACHINERY (message copy, $gen_call
 monitor/ref lifecycle, boxed-term alloc churn), not scheduling. That
-is exactly what the wave-3 lanes attack.
+is exactly what the wave-3 lanes attacked.
+
+WAVE-3 UPDATE (2026-07-10, integrated + validated: partitioned sweep
+9670/9670, acceptance 62/0): sieve native recursion mode LANDED --
+sieve ins 0.35B/3.39B/4.09B at N=8000/12000/16000 (was
+0.35B/5.01B/7.23B: -32%/-43% on the deep rows; residual = the
+filter-shim 8192-cell fairness cap, adjudication queued); the
+leaf-deopt module clone is now an Arc share (sieve-12000 -0.17% ins,
+scales with module size); send/receive borrow discipline completed on
+both interpreter and JIT sides (ring -0.17%; pid-clone removal
+honest-neutral). Single-sched counters stable (fib 1.21, mutual 1.26,
+tailchain 0.61, ring 3.63, gen_server 9.12).
+
+SUBSYSTEM FIRST-BASELINES (2026-07-10, `scripts/perf-subsystems.sh` --
+the never-profiled surfaces; full table + attributions in
+`runs/subsystem-baselines-2026-07-10.md`): FAIL-class = binary_parse
+**28.8x** (boxed match-context + Rc churn per bit-syntax field; ~3000
+ins/field vs OTP ~170), counters:add **18.6x** (per-op cost: fresh
+`ok` atom per return + all-SeqCst; ratio identical +S1 vs +S4),
+etf_roundtrip **5.4x** ins / 9.2x cyc (intermediate erly_etf tree
+copy), socket list-mode **3.75x** (per-byte consing), timer churn
+~2.7x (soft). PASS = zlib 0.91x (parity; section-A zlib levers
+declined on evidence) and tls_record **0.58x -- DREAM's rustls
+handshake FASTER than OTP's ssl**. TWO PARITY FINDINGS: a gen_tcp
+receiver DEADLOCK under sustained one-directional load (fix-now;
+blocks bulk networking baselines; broader than known-limitations.md
+scoped) and ETF map-pair ordering divergence for atom-keyed / >32-entry
+maps (matters for `[deterministic]`). Both filed in the backlog.
 
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before
