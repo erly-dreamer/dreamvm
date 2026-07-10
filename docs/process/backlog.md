@@ -279,7 +279,14 @@ REMAINING QUEUE (task list is authoritative; ranked):
   call-out (~170 helpers; recipe in admission-w3-2026-07-11.md) +
   is_tuple/test_arity Y-src (the last ~9 of the corpus-predicted
   Y-reg unlock).
-- Immediate atoms STEP-B (design-complete staged term-model lane).
+- Immediate atoms STEP-B: the immortal atom REGISTRY is LANDED
+  (Walls 1-2 resolved); the 0b011 FLIP is staged behind the Wall-3
+  oracle audit -- the original design doc's "maps are name-order"
+  claim is WRONG (OTP flatmaps order atom keys by INDEX, utils.c:1999;
+  DREAM mirrors via AtomIndex::index() in otp_map_key_cmp), so index
+  reassignment moves compare/2 + the #33 ETF map surface; audit the
+  oracle methodology (byte vs decode compare) BEFORE the flip. Staged
+  recipe + gate matrix: `immediate-atoms-stepb-2026-07-11.md`.
 - socket list-mode single in-region build (#37 -- QUADRATIC in packet
   size, 40.7x at 1.2MB packets: charlist segment-append per read
   suspected; assemble the frame as a BINARY, convert once); TLS
