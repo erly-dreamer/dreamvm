@@ -69,10 +69,11 @@ EVENTS="task-clock:u,cycles:u,instructions:u"
 # definition; the old pipeline-depth ceiling is gone -- header note).
 SOCK_PKTSIZE="${SOCK_PKTSIZE:-1200000}" # bytes per packet (50 x ~1.2 MB = 60 MiB)
 SOCK_COUNT="${SOCK_COUNT:-50}"          # frames in the single connection (<= 50)
-# TLS row held at 256 KiB: DREAM intermittently drops the connection at
-# 768 KiB records (~2/6 runs, {error,closed} mid-stream; OTP 6/6 clean) --
-# a real bulk-send/close bug, filed FIX-NOW. Raise to 786432 once fixed.
-TLS_PKTSIZE="${TLS_PKTSIZE:-262144}"    # bytes per ssl:send (40 x 256 KiB = 10 MiB)
+# TLS row at 768 KiB: the close(2)-RST truncation (unread TLS 1.3
+# NewSessionTicket in a write-only client's RX) is FIXED by
+# drain-before-close (tls-bulk-record-drop-fix-2026-07-11.md); 30/30
+# byte-exact at this size, DREAM faster (0.51 ins).
+TLS_PKTSIZE="${TLS_PKTSIZE:-786432}"    # bytes per ssl:send (40 x 768 KiB = 30 MiB)
 TLS_COUNT="${TLS_COUNT:-40}"            # records in the single connection (<= 50)
 BINPARSE_BYTES="${BINPARSE_BYTES:-1048576}"
 BINPARSE_ITERS="${BINPARSE_ITERS:-200}"
