@@ -1,7 +1,8 @@
 //! Small-integer (`Int op Int`) fast path for `gc_bif`/`bif` dispatch (A2).
 //!
-//! `fib`, `sieve`, and every integer-bound workload route their `+`/`-`/`*`,
-//! `div`/`rem`, and the six comparisons through the generic BIF table:
+//! `fib`, `sieve`, bit-syntax field masking, and every integer-bound workload
+//! route their `+`/`-`/`*`, `div`/`rem`, the six comparisons, and the bitwise
+//! `band`/`bor`/`bxor` through the generic BIF table:
 //! `op_gc_bif2` builds a `[Term; 2]` slice, makes an indirect `fn(&[Term])`
 //! call, and the `#[bif]` shim clones each arg a second time out of the slice
 //! (see the dispatch-loop profile, rank #3). For the overwhelmingly common
@@ -32,10 +33,11 @@ use crate::cmp::bool_term;
 /// The arithmetic / comparison BIFs that have a trivial, provably-identical
 /// `Int(i64) op Int(i64)` inline form.
 ///
-/// Only the binary operators that `fib`/`sieve` and similar integer workloads
-/// hit are listed; unary ops and the bitwise/float-only ops keep the generic
-/// path. Each variant's [`IntFastOp::eval`] arm mirrors the matching `#[bif]`
-/// body's `(Repr::Int, Repr::Int)` case exactly.
+/// Only the binary operators that `fib`/`sieve`, bit-syntax field masking, and
+/// similar integer workloads hit are listed. Unary ops, the float-only ops, and
+/// the SHIFTS (`bsl`/`bsr` -- unbounded growth / direction flip) keep the
+/// generic path. Each variant's [`IntFastOp::eval`] arm mirrors the matching
+/// `#[bif]` body's `(Repr::Int, Repr::Int)` case exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntFastOp {
     /// `erlang:+/2`
@@ -64,6 +66,12 @@ pub enum IntFastOp {
     Ne,
     /// `erlang:=/=/2`
     ExactNe,
+    /// `erlang:band/2` (bitwise AND)
+    Band,
+    /// `erlang:bor/2` (bitwise OR)
+    Bor,
+    /// `erlang:bxor/2` (bitwise XOR)
+    Bxor,
 }
 
 impl IntFastOp {
@@ -89,6 +97,15 @@ impl IntFastOp {
             "=:=" => Self::ExactEq,
             "/=" => Self::Ne,
             "=/=" => Self::ExactNe,
+            // Bitwise AND/OR/XOR of two small integers stays in i64 and boxes to
+            // a bignum via `Term::from` exactly as the `#[bif]` body does, so
+            // they take the fast path. The SHIFTS (`bsl`/`bsr`) are deliberately
+            // excluded: a left shift can grow without bound (OTP `system_limit`)
+            // and a negative count flips direction, so they keep the generic
+            // `shift()` path with its bignum + limit handling.
+            "band" => Self::Band,
+            "bor" => Self::Bor,
+            "bxor" => Self::Bxor,
             _ => return None,
         })
     }
@@ -150,6 +167,11 @@ impl IntFastOp {
             Self::ExactEq => Ok(bool_term(x == y)),
             Self::Ne => Ok(bool_term(x != y)),
             Self::ExactNe => Ok(bool_term(x != y)),
+            // Bitwise ops on two i64s never overflow the i64; `Term::from`
+            // demotes/promotes exactly as `bif_band`/`bif_bor`/`bif_bxor` do.
+            Self::Band => Ok(Term::from(x & y)),
+            Self::Bor => Ok(Term::from(x | y)),
+            Self::Bxor => Ok(Term::from(x ^ y)),
         }
     }
 }
@@ -160,7 +182,7 @@ mod tests {
     use dreamvm_term::Term;
 
     use super::IntFastOp;
-    use crate::{arith, cmp};
+    use crate::{arith, bitwise, cmp};
 
     /// Exact-identity comparison of two `Result<Term, Exception>` values:
     /// same `Ok`/`Err` variant, and on `Ok` the same `Repr` discriminant AND
@@ -225,6 +247,18 @@ mod tests {
                     IntFastOp::ExactNe,
                     cmp::bif_exact_ne_inner(tx.clone(), ty.clone()),
                 ),
+                (
+                    IntFastOp::Band,
+                    bitwise::bif_band_inner(tx.clone(), ty.clone()),
+                ),
+                (
+                    IntFastOp::Bor,
+                    bitwise::bif_bor_inner(tx.clone(), ty.clone()),
+                ),
+                (
+                    IntFastOp::Bxor,
+                    bitwise::bif_bxor_inner(tx.clone(), ty.clone()),
+                ),
             ];
             for (op, expected) in cases {
                 let got = op.eval(x, y);
@@ -247,9 +281,18 @@ mod tests {
             IntFastOp::classify("erlang", "=:=", 2),
             Some(IntFastOp::ExactEq)
         );
-        // Wrong arity / module / non-fast op -> None.
+        assert_eq!(
+            IntFastOp::classify("erlang", "band", 2),
+            Some(IntFastOp::Band)
+        );
+        assert_eq!(
+            IntFastOp::classify("erlang", "bxor", 2),
+            Some(IntFastOp::Bxor)
+        );
+        // Wrong arity / module / non-fast op -> None. The shifts stay generic.
         assert_eq!(IntFastOp::classify("erlang", "+", 1), None);
-        assert_eq!(IntFastOp::classify("erlang", "band", 2), None);
+        assert_eq!(IntFastOp::classify("erlang", "bsl", 2), None);
+        assert_eq!(IntFastOp::classify("erlang", "bsr", 2), None);
         assert_eq!(IntFastOp::classify("lists", "+", 2), None);
     }
 }
