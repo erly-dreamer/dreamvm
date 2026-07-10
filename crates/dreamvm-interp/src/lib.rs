@@ -9130,25 +9130,26 @@ fn resolve_export_call_cached(
 ) -> (bool, Option<(Arc<DreamModule>, usize)>) {
     let code_epoch = code_load_epoch();
     let module_table_id = Arc::as_ptr(module_table) as usize;
-    if let Some(hit) = caller_module.export_call_cache_get(caller_ip, code_epoch, module_table_id)
-        && hit.module.name == dest.module
-    {
-        return (true, Some((hit.module, hit.entry_ip)));
-    }
 
+    // The target module is needed on both hit and miss (the cache stores only
+    // the resolved entry offset, not a module reference). Fetch it once: a
+    // matching `module_table_id` guarantees this same snapshot resolved the
+    // cached offset, so the module found here is the generation that offset
+    // belongs to.
     let Some(target_mod) = module_table.get(&dest.module) else {
         return (false, None);
     };
+
+    if let Some(entry_ip) =
+        caller_module.export_call_cache_get(caller_ip, code_epoch, module_table_id)
+    {
+        return (true, Some((Arc::clone(target_mod), entry_ip)));
+    }
+
     let Some(entry_ip) = target_mod.resolve_exported_function(&dest.function, dest.arity) else {
         return (true, None);
     };
-    caller_module.export_call_cache_put(
-        caller_ip,
-        code_epoch,
-        module_table_id,
-        target_mod,
-        entry_ip,
-    );
+    caller_module.export_call_cache_put(caller_ip, code_epoch, module_table_id, entry_ip);
     (true, Some((Arc::clone(target_mod), entry_ip)))
 }
 

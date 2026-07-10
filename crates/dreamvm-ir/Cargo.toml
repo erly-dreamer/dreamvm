@@ -7,7 +7,6 @@ license.workspace = true
 description = "Internal representation derived from BEAM bytecode -- fixed-size instructions for interpretation and future JIT lowering"
 
 [dependencies]
-arc-swap = { workspace = true }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-term = { path = "../dreamvm-term" }
 erly-beam-disasm = { workspace = true }

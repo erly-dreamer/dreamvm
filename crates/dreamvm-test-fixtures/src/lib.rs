@@ -185,6 +185,17 @@ static CROSS_MODULE_HO_FUN_CALLER_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_ho_fun_caller.beam");
 static CROSS_MODULE_HO_FUN_CALLEE_BEAM: &[u8] =
     include_bytes!("../fixtures/cross_module_ho_fun_callee.beam");
+// Export-call-cache hot-reload regression trio (see
+// `dreamvm-sched/tests/export_cache_reload.rs`). `xcache_caller:call_target/0`
+// makes one cross-module `call_ext` into `xcache_target:val/0`, populating the
+// per-callsite export cache. The two target generations are relabeled to
+// `xcache_target` at test time (distinct source module names keep the fixture
+// pipeline one-source-per-beam); gen1's `val/0` returns 1, gen2 exports `pad/0`
+// ahead of `val/0` (shifting its entry offset) and returns 2 -- so a cache that
+// failed to invalidate on reload would misdispatch or return the stale 1.
+static XCACHE_CALLER_BEAM: &[u8] = include_bytes!("../fixtures/xcache_caller.beam");
+static XCACHE_TARGET_GEN1_BEAM: &[u8] = include_bytes!("../fixtures/xcache_target_gen1.beam");
+static XCACHE_TARGET_GEN2_BEAM: &[u8] = include_bytes!("../fixtures/xcache_target_gen2.beam");
 static FACTORIAL_BEAM: &[u8] = include_bytes!("../fixtures/factorial.beam");
 /// NIF-5 zstd differential driver (`zstd:compress`/`decompress` via bytecode).
 static ZSTD_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/zstd_probe.beam");
@@ -1813,6 +1824,9 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "cross_module_try_callee" => CROSS_MODULE_TRY_CALLEE_BEAM,
         "cross_module_ho_fun_caller" => CROSS_MODULE_HO_FUN_CALLER_BEAM,
         "cross_module_ho_fun_callee" => CROSS_MODULE_HO_FUN_CALLEE_BEAM,
+        "xcache_caller" => XCACHE_CALLER_BEAM,
+        "xcache_target_gen1" => XCACHE_TARGET_GEN1_BEAM,
+        "xcache_target_gen2" => XCACHE_TARGET_GEN2_BEAM,
         "factorial" => FACTORIAL_BEAM,
         "zstd_probe" => ZSTD_PROBE_BEAM,
         "file_bif_test" => FILE_BIF_TEST_BEAM,

@@ -27,9 +27,8 @@ pub use lower::lower;
 
 use std::fmt;
 use std::num::NonZeroU32;
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 
-use arc_swap::ArcSwapOption;
 use dreamvm_term::{AtomIndex, BifRef, Term};
 use erly_symbols::Atom;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -335,33 +334,36 @@ impl ExtFunc {
 // ExportCallCache
 // ---------------------------------------------------------------------------
 
-/// A validated hit from a `call_ext` / `call_ext_only` export cache.
-#[derive(Debug, Clone)]
-pub struct ExportCallCacheHit {
-    /// Loaded target module generation.
-    pub module: Arc<DreamModule>,
-    /// Target entry instruction offset within [`module`](Self::module).
-    pub entry_ip: usize,
-}
-
-#[derive(Debug)]
-struct ExportCallCacheEntry {
-    code_epoch: u64,
-    module_table_id: usize,
-    target_module: Weak<DreamModule>,
-    entry_ip: usize,
-}
-
+/// A per-callsite export-resolution cache slot.
+///
+/// Stores the resolved target *entry offset* plus the `(code-epoch,
+/// module-table-snapshot)` pair it was resolved under -- all three plain
+/// integers, no module reference. On a hit the caller re-derives the target
+/// `Arc<DreamModule>` from its own module-table snapshot: a snapshot-identity
+/// match guarantees the same table, hence the same target generation and a
+/// still-valid entry offset. Holding no module reference means the cache can
+/// never pin purged code -- the concern the earlier `Weak`-based entry existed
+/// to address is dissolved rather than managed.
+///
+/// The three payload words are published together under a seqlock so a reader
+/// never validates a fresh `(epoch, module_table_id)` against a stale
+/// `entry_ip` (a torn triple would dispatch to the wrong offset). Because the
+/// payload is POD, the torn-read hazard a seqlock cannot handle for smart
+/// pointers does not arise. This replaces a per-callsite `ArcSwapOption`: the
+/// old read paid an arc-swap `load_full` (debt slot + entry refcount) per
+/// cross-module call, and the old write allocated an `Arc` and drove
+/// `Debt::pay_all` across the global debt list -- the top row of the mix-compile
+/// profile, where per-module-load epoch bumps re-resolve every callsite.
+///
+/// `seq` even == stable, odd == a writer is mid-update. An untouched slot has
+/// `module_table_id == 0`, which never matches a live table's pointer, so it
+/// reads as a clean miss.
+#[derive(Default)]
 struct ExportCallCacheSlot {
-    entry: ArcSwapOption<ExportCallCacheEntry>,
-}
-
-impl Default for ExportCallCacheSlot {
-    fn default() -> Self {
-        Self {
-            entry: ArcSwapOption::empty(),
-        }
-    }
+    seq: std::sync::atomic::AtomicU64,
+    code_epoch: std::sync::atomic::AtomicU64,
+    module_table_id: std::sync::atomic::AtomicUsize,
+    entry_ip: std::sync::atomic::AtomicUsize,
 }
 
 impl fmt::Debug for ExportCallCacheSlot {
@@ -3202,54 +3204,79 @@ impl DreamModule {
     }
 
     /// Resolve a static external user-code call through this module's callsite
-    /// cache.
+    /// cache, returning the cached target entry offset on a hit.
     ///
     /// `ip` is the caller instruction offset. `code_epoch` is the VM-global
     /// code-load epoch observed by the interpreter, and `module_table_id` is the
-    /// identity of the module-table snapshot it is dispatching against. Both
-    /// must match the cached entry before the weak target module is upgraded.
+    /// identity of the module-table snapshot it is dispatching against. Both must
+    /// match the cached slot for the offset to be trusted; the caller then
+    /// re-derives the target module from the same snapshot (see
+    /// [`ExportCallCacheSlot`]).
     #[inline]
     pub fn export_call_cache_get(
         &self,
         ip: usize,
         code_epoch: u64,
         module_table_id: usize,
-    ) -> Option<ExportCallCacheHit> {
+    ) -> Option<usize> {
+        use std::sync::atomic::Ordering;
         let slot = self.export_call_cache.get()?.get(ip)?;
-        let entry = slot.entry.load_full()?;
-        if entry.code_epoch != code_epoch || entry.module_table_id != module_table_id {
+        // Seqlock read: bracket the payload loads with two `seq` observations.
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if s1 & 1 != 0 {
+            return None; // a writer is mid-update -- treat as a miss.
+        }
+        let cached_epoch = slot.code_epoch.load(Ordering::Relaxed);
+        let cached_table_id = slot.module_table_id.load(Ordering::Relaxed);
+        let cached_entry_ip = slot.entry_ip.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        if slot.seq.load(Ordering::Relaxed) != s1 {
+            return None; // a write raced the payload reads -- discard the triple.
+        }
+        if cached_epoch != code_epoch || cached_table_id != module_table_id {
             return None;
         }
-        let module = entry.target_module.upgrade()?;
-        Some(ExportCallCacheHit {
-            module,
-            entry_ip: entry.entry_ip,
-        })
+        Some(cached_entry_ip)
     }
 
     /// Store a resolved static external user-code call for this caller
     /// instruction.
     ///
-    /// The target module is held weakly so stale entries do not keep purged code
-    /// alive. Storing is last-writer-wins; racing writers can only install an
-    /// equivalent resolution for the same callsite and module-table epoch.
+    /// Only the resolved entry offset and its `(epoch, module-table)` validation
+    /// keys are recorded -- no module reference, so a stale slot can never pin
+    /// purged code. Writers are serialised by the seqlock's odd/even guard;
+    /// a writer that finds another mid-update simply skips, since racing writers
+    /// can only install an equivalent resolution for the same callsite and keys.
     pub fn export_call_cache_put(
         &self,
         ip: usize,
         code_epoch: u64,
         module_table_id: usize,
-        target_module: &Arc<DreamModule>,
         entry_ip: usize,
     ) {
+        use std::sync::atomic::Ordering;
         let Some(slot) = self.export_call_cache_slots().get(ip) else {
             return;
         };
-        slot.entry.store(Some(Arc::new(ExportCallCacheEntry {
-            code_epoch,
-            module_table_id,
-            target_module: Arc::downgrade(target_module),
-            entry_ip,
-        })));
+        let s = slot.seq.load(Ordering::Relaxed);
+        if s & 1 != 0 {
+            return; // another writer holds the slot; it installs an entry.
+        }
+        // Claim the slot: even -> odd. A lost race means a peer is installing an
+        // equivalent entry, so bail rather than contend.
+        if slot
+            .seq
+            .compare_exchange(s, s.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        slot.code_epoch.store(code_epoch, Ordering::Relaxed);
+        slot.module_table_id
+            .store(module_table_id, Ordering::Relaxed);
+        slot.entry_ip.store(entry_ip, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
+        slot.seq.store(s.wrapping_add(2), Ordering::Relaxed); // release: even again.
     }
 
     /// Has the leaf-JIT permanently marked the call site at instruction
@@ -4015,16 +4042,14 @@ mod tests {
     #[test]
     fn export_call_cache_validates_epoch_and_module_table() {
         let caller = cache_test_module("caller", 1);
-        let target = cache_test_module("target", 2);
 
-        caller.export_call_cache_put(0, 7, 11, &target, 42);
+        caller.export_call_cache_put(0, 7, 11, 42);
 
-        let hit = caller
-            .export_call_cache_get(0, 7, 11)
-            .expect("matching epoch and module table should hit");
-        assert_eq!(hit.module.name, target.name);
-        assert_eq!(hit.entry_ip, 42);
-
+        assert_eq!(
+            caller.export_call_cache_get(0, 7, 11),
+            Some(42),
+            "matching epoch and module table should hit"
+        );
         assert!(
             caller.export_call_cache_get(0, 8, 11).is_none(),
             "code epoch mismatch must miss"
@@ -4036,23 +4061,80 @@ mod tests {
     }
 
     #[test]
-    fn export_call_cache_does_not_pin_target_module() {
+    fn export_call_cache_misses_before_first_write() {
         let caller = cache_test_module("caller", 1);
-        {
-            let target = cache_test_module("target", 2);
-            caller.export_call_cache_put(0, 7, 11, &target, 42);
-            assert_eq!(
-                Arc::strong_count(&target),
-                1,
-                "cache entry must hold the target as Weak"
-            );
-            assert!(caller.export_call_cache_get(0, 7, 11).is_some());
-        }
-
+        // An untouched slot carries module_table_id 0, which never matches a
+        // live table's Arc pointer, so it reads as a clean miss for any real
+        // dispatch keys.
         assert!(
             caller.export_call_cache_get(0, 7, 11).is_none(),
-            "dead weak target must miss instead of pinning purged code"
+            "never-written slot must miss"
         );
+        // An offset past the instruction table is a miss, not a panic.
+        assert!(
+            caller.export_call_cache_get(999_999, 7, 11).is_none(),
+            "out-of-range offset must miss"
+        );
+    }
+
+    #[test]
+    fn export_call_cache_seqlock_reads_are_never_torn() {
+        // Every stored triple ties entry_ip to its (epoch, module_table_id) via
+        // `stamp`. A torn seqlock read -- fresh keys validated against a stale
+        // offset -- would surface as a hit whose entry_ip disagrees with the
+        // keys the reader queried. Hammer one shared slot with racing writers
+        // cycling distinct triples and readers asserting that invariant.
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        fn stamp(epoch: u64, table_id: usize) -> usize {
+            (epoch as usize)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .wrapping_add(table_id.wrapping_mul(0xD1B5_4A32_D192_ED03))
+        }
+
+        let caller = cache_test_module("caller", 1);
+        let stop = Arc::new(AtomicBool::new(false));
+        // A handful of (epoch, module_table_id) pairs; module_table_id is
+        // nonzero so it can never collide with an untouched slot.
+        let keys: [(u64, usize); 4] = [(1, 101), (2, 202), (3, 303), (4, 404)];
+
+        std::thread::scope(|scope| {
+            for w in 0..4 {
+                let caller = Arc::clone(&caller);
+                let stop = Arc::clone(&stop);
+                scope.spawn(move || {
+                    let mut i = w;
+                    while !stop.load(Ordering::Relaxed) {
+                        let (e, m) = keys[i % keys.len()];
+                        caller.export_call_cache_put(0, e, m, stamp(e, m));
+                        i = i.wrapping_add(1);
+                    }
+                });
+            }
+            // Readers run to completion while the writers contend, then we stop
+            // the writers so the scope can join them.
+            let readers: Vec<_> = (0..4)
+                .map(|r| {
+                    let caller = Arc::clone(&caller);
+                    scope.spawn(move || {
+                        for n in 0..200_000usize {
+                            let (e, m) = keys[(n + r) % keys.len()];
+                            if let Some(entry_ip) = caller.export_call_cache_get(0, e, m) {
+                                assert_eq!(
+                                    entry_ip,
+                                    stamp(e, m),
+                                    "torn read: entry_ip does not match its validation keys"
+                                );
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for reader in readers {
+                reader.join().expect("reader thread panicked (torn read)");
+            }
+            stop.store(true, Ordering::Relaxed);
+        });
     }
 }
 
