@@ -27,15 +27,14 @@
 #     boot-dominated row instead of silently reporting a bad ratio.
 #
 #   NETWORKING SIZING: the socket + TLS rows stream a bulk one-directional flow
-#   over ONE connection, sized by BYTES-PER-PACKET, not packet COUNT. The
-#   boot-eval driver (`dream erl -eval`, this rig's front door) still pipeline-
-#   depth-deadlocks a sustained stream past ~60-70 frames (task #32's residual on
-#   the eval path -- escript/daemon are unaffected; see
-#   docs/perf/runs/socket-bulk-levers-2026-07-10.md). So COUNT stays <= 50 and
-#   the per-packet size is grown to clear the boot floor: 50 x 400 KiB (20 MiB)
-#   on the socket rows, 40 x 256 KiB (10 MiB) on TLS -- same pipeline depth as
-#   the old 40-frame cap, 5-10x the consing/record work, enough for the list-mode
-#   row to clear the boot-share flag.
+#   over ONE connection, sized by BYTES-PER-PACKET at COUNT <= 50. The old
+#   pipeline-depth ceiling (the boot-eval driver deadlocking past ~60-70
+#   frames, task #32's eval-path residual) is GONE -- the #48 wedge fix
+#   removed it (probed 2026-07-10: COUNT=200 and COUNT=500 run clean through
+#   `dream erl -eval`). COUNT=50 is kept as the ROW DEFINITION for
+#   comparability with the recorded baselines; COUNT-based growth (a
+#   many-small-frames per-frame-overhead row) is now an available rig
+#   extension. History: docs/perf/runs/socket-bulk-levers-2026-07-10.md.
 #
 # USAGE
 #   scripts/perf-subsystems.sh                      # default row set
@@ -66,10 +65,8 @@ EVENTS="task-clock:u,cycles:u,instructions:u"
 # batch made most rows fast enough that the old sizes went boot-dominated
 # (the rig's own flag). Target: OTP-side net compute >= ~3x its boot
 # (share <= ~25%).
-# Networking bulk sizing: grow bytes-per-packet, keep COUNT <= 50 (the eval-path
-# pipeline-depth deadlock ceiling; see the header NETWORKING SIZING note --
-# NB the #48 wedge fix may have lifted this ceiling; re-probe before relying
-# on COUNT > 50).
+# Networking bulk sizing: bytes-per-packet at COUNT <= 50 (the row
+# definition; the old pipeline-depth ceiling is gone -- header note).
 SOCK_PKTSIZE="${SOCK_PKTSIZE:-1200000}" # bytes per packet (50 x ~1.2 MB = 60 MiB)
 SOCK_COUNT="${SOCK_COUNT:-50}"          # frames in the single connection (<= 50)
 # TLS row held at 256 KiB: DREAM intermittently drops the connection at
@@ -203,8 +200,8 @@ ETF_EXPR="io:format(\"~p~n\", [subsys_etf:run($ETF_ITERS)]), halt(0)."
 TIMER_EXPR="io:format(\"~p~n\", [subsys_timers:run($TIMER_N)]), halt(0)."
 COUNTER_EXPR="io:format(\"~p~n\", [subsys_counters:run($COUNTER_WORKERS, $COUNTER_PER)]), halt(0)."
 
-# P1: networking -- bulk stream over one connection (COUNT <= 50, large packets;
-# see the header NETWORKING SIZING note re the eval-path pipeline-depth ceiling).
+# P1: networking -- bulk stream over one connection (COUNT <= 50 is the row
+# definition, not a ceiling; see the header NETWORKING SIZING note).
 row socket_recv_binary 1 "$SOCK_BIN_EXPR"
 row socket_recv_list   1 "$SOCK_LIST_EXPR"
 row tls_record         1 "$TLS_EXPR"
@@ -220,7 +217,7 @@ row counters_add       4 "$COUNTER_EXPR"
 echo
 echo "ratio = (DREAM - DREAM_boot@S) / (CBEAM - CBEAM_boot@S), lower is better."
 echo "Read ins WITH cyc. OTP +sbwt none at every S; DREAM default parking. REPEAT=$REPEAT."
-echo "Networking rows are a bulk stream over one connection (COUNT <= 50, large packets);"
-echo "the eval-path pipeline-depth deadlock caps COUNT -- see the socket-bulk-levers run doc."
+echo "Networking rows are a bulk stream over one connection (COUNT=50, large packets;"
+echo "the old eval-path COUNT ceiling is gone post-#48 -- COUNT=50 is the row definition)."
 
 exit "$fail"
