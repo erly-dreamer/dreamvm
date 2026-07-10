@@ -34,6 +34,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_resources::async_bif;
@@ -75,51 +76,81 @@ where
     };
 
     if async_bif::owning_pid_attribution().is_some() {
-        // In-scheduler slot: spawn the I/O work as a tokio task and wrap the
-        // JoinHandle. The JoinHandle is already-ready by the time the
-        // scheduler polls the trap future with a noop waker (Q1 closure).
+        // In-scheduler slot: spawn the I/O work as a tokio task and hand the
+        // scheduler a trap future that resolves off an EXPLICIT result slot the
+        // task fills in on completion.
         //
-        // Trap-completion wake (the persistent-acceptor liveness fix): the
-        // scheduler only re-polls `pending_trap` futures at the top of a
+        // ## Why not `JoinHandle::await` (the eval-path stream wedge)
+        //
+        // The scheduler polls every `pending_trap` future once per slot with a
+        // `noop` waker (`resume_completed_traps`). A tokio `JoinHandle` is NOT
+        // safe to poll that way: a handle first polled while its task is still
+        // running registers the noop waker and then latches `Poll::Pending`
+        // FOREVER -- it never re-reports completion even once `is_finished()` is
+        // true, because the noop waker it holds is never woken and a re-poll with
+        // the same (`will_wake`-identical) noop waker does not force a re-read.
+        // The old "the handle is already-ready by poll time" assumption only held
+        // when the FIRST poll happened to land after the task finished; a
+        // sustained one-directional socket stream reliably loses that race after
+        // a few dozen frames (one recv + one send task get first-polled mid-flight
+        // and strand), which is the `dream erl -eval/-run/-s` stream wedge
+        // (escript dodged it only by a timing accident of its extra process
+        // layer). See `docs/perf/runs/eval-path-wedge-fix-2026-07-10.md`.
+        //
+        // The slot decouples the completion signal from tokio's `JoinHandle`
+        // waker machinery: the task writes its result and THEN fires the wake, so
+        // any scheduler re-polling on that wake observes a filled slot. The store
+        // happens-before the wake (same `Mutex`), so there is no lost result.
+        //
+        // ## Trap-completion wake (the persistent-acceptor liveness fix)
+        //
+        // The scheduler only re-polls `pending_trap` futures at the top of a
         // `run_one` slot. When the run queue drains with the only live work
-        // parked `TrapWaiting` AND a `receive ... after T` timer is pending, the
-        // scheduler parks in `park_until_next_timer` / `do_park_until_next_timer`
-        // -- whose select (and `thread::sleep` fallback) waits on port-data and
-        // socket-delivery notifies but NOT on trap completion. A trap that
-        // resolves mid-park would then go unnoticed until the timer deadline
-        // fires (multi-second `transport_accept`/`recv` timeouts), so a
-        // persistent TLS acceptor whose handshake just failed never re-runs its
-        // next `transport_accept` -- the listener goes deaf. Reuse the socket-
-        // delivery wakeup seam (the same `socket_delivery_notify` those parks
-        // already select on): fire the registry's fan-out waker the instant the
-        // I/O future resolves, BEFORE the JoinHandle becomes ready, so every
-        // parked scheduler wakes and its next `resume_completed_traps` poll sees
-        // the now-ready handle. Captured on-slot (the registry is installed in
-        // this slot); the handle is `Send + Sync` and shares the registry's
-        // waker list, so a scheduler that installs its notify later is still
-        // woken. An empty waker list (bare-unit / off-slot) is a no-op.
+        // parked `TrapWaiting` (and possibly a `receive ... after T` timer
+        // pending), the scheduler parks in `park_for_io` / `park_until_next_timer`
+        // / the boot driver's `park_idle` -- whose waits select on port-data and
+        // socket-delivery notifies. Fire the registry's fan-out waker the instant
+        // the I/O future resolves so every parked scheduler wakes and its next
+        // `resume_completed_traps` poll sees the filled slot. Captured on-slot
+        // (the registry is installed in this slot); the handle is `Send + Sync`
+        // and shares the registry's waker list. An empty waker list (bare-unit /
+        // off-slot) is a no-op; the `park_idle`/`park_for_io` interval is the
+        // backstop.
         let wake = socket_delivery::waker();
+        let result_slot: Arc<Mutex<Option<Term>>> = Arc::new(Mutex::new(None));
+        let store = Arc::clone(&result_slot);
         let join_handle = handle.spawn(async move {
             let result = fut.await;
+            // Store BEFORE waking: a scheduler re-polling on the wake must see the
+            // result. The store and the poll-side take share `result_slot`'s lock,
+            // so the write is visible to the reader.
+            *store.lock().expect("trap result slot poisoned") = Some(result);
             wake.wake();
-            result
         });
         let trap_future: Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>> =
-            Box::pin(async move {
-                match join_handle.await {
-                    Ok(result) => Ok(result),
-                    Err(_join_err) => {
-                        // Spawned task panicked or was cancelled. Resume the
-                        // process with `{error, closed}` -- the same shape a
-                        // real socket close yields, so user code on the
-                        // `{error, _}` clause handles it without a special case.
-                        let atom = |s: &[u8]| {
-                            Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom"))
-                        };
-                        Ok(Term::tuple(vec![atom(b"error"), atom(b"closed")]))
-                    }
+            Box::pin(std::future::poll_fn(move |_cx| {
+                if let Some(result) = result_slot
+                    .lock()
+                    .expect("trap result slot poisoned")
+                    .take()
+                {
+                    return std::task::Poll::Ready(Ok(result));
                 }
-            });
+                // Task ended without filling the slot: it panicked or was aborted.
+                // Resume with `{error, closed}` -- the same shape a real socket
+                // close yields, so user code on the `{error, _}` clause handles it
+                // without a special case (matches the old JoinError arm).
+                if join_handle.is_finished() {
+                    let atom = |s: &[u8]| {
+                        Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom"))
+                    };
+                    return std::task::Poll::Ready(Ok(Term::tuple(vec![
+                        atom(b"error"),
+                        atom(b"closed"),
+                    ])));
+                }
+                std::task::Poll::Pending
+            }));
         tracing::trace!(
             target: "dreamvm_resources::trap",
             "trap_io_armed",
