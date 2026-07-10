@@ -226,6 +226,23 @@ Still queued behind wave 3:
 
 ## v0.7 Perf: dependency + typing tracks (specs in the repo)
 
+- **NIF-surface perf floor (B7/B2/B3, ADOPTED 2026-07-10).** The
+  re-authored NIF surfaces (crypto, jiffy, zstd) have exhaustive
+  differential CORRECTNESS oracles but NO throughput floor vs the C
+  NIFs they replace. Adjudication: nif-abi.md's "capability lever, not
+  a ratio lever" framing governed the TRACK's purpose and stands; it is
+  NOT an exemption from ADR 0023 -- a ported surface grossly slower
+  than its C NIF is a no-surprises violation on any workload using it.
+  Adopt as REPORT-FIRST: (a) B7 throughput benches per surface (crypto
+  hash/AEAD vs the OTP C NIF, jiffy encode/decode vs OTP jiffy, zstd
+  round-trip vs reference C -- budget guidance from the design phase:
+  crypto within 1.5x, jiffy within 2x), measured then adjudicated --
+  gates only if a surface is grossly off; (b) B2/B3 conversion
+  decode/encode benches WITH allocation-count asserts (borrows == 0
+  allocs) as the standing regression net; (c) B8 boot-scan (trivial).
+  Size S-M; a single lane. No benches exist today under any name
+  (verified 2026-07-10).
+
 - **Type-chunk plumbing** (design: `docs/perf/ideal/type-chunk-plumbing.md`).
   Step 0 (erly validation) MERGED to erly main; Step 1 (the dreamvm-ir
   side table: `operand_type_facts.get(ip, role)`, half-open bounds

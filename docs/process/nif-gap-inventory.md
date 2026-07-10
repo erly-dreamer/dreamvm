@@ -81,6 +81,16 @@ socket. **In-scope surprise.**
   `getaddrinfo` (backlog `[Network/TLS] socket/prim_socket/net NIF host`;
   test seam `dream_socket_module_diff.rs`). Genuine-async recv/send/accept must
   `BifReturn::Trap` (never `block_on` -- ADR 0012).
+- Sizing (from the design-phase estimate, 2026-07-10 lift): ~40 NIF fns
+  behind the surface, a ~152-pair option matrix (`setopt`/`getopt` level
+  x option), ~110 handlers total. Three hard problems to design before
+  coding: (1) the SELECT-TOKEN contract -- esock's two-phase
+  select/retry protocol (`{select, SelectInfo}` -> retry-on-ready) is
+  structurally UNLIKE the trap machinery and needs its own
+  completion-routing shape; (2) the owner-down hook (socket cleanup on
+  owner exit -- the `Resource` OnOwnerDown machinery is the obvious
+  home); (3) options breadth (the 152-pair matrix wants a
+  table-generated handler skeleton, not 152 hand-written arms).
 
 ### 2. `crypto` exotic-curve + PQC + PKI re-encode -- PARTIAL (MEDIUM impact)
 
