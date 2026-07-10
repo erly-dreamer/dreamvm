@@ -4654,7 +4654,6 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 false,
                 None,
                 None,
-                None,
             );
             slots += 1;
             total_reds += (slot_budget - fcalls) as i64;
@@ -4980,7 +4979,6 @@ mod callext_native {
                 false,
                 None,
                 None,
-                None,
             );
             let jit = match out {
                 dreamvm_interp::LeafJitOutcome::Ran(Ok(t)) => t,
@@ -5099,7 +5097,6 @@ mod callext_native {
                 &mut fcalls,
                 true,
                 false,
-                None,
                 None,
                 None,
             );
@@ -5278,7 +5275,6 @@ mod callext_native {
                 &mut fcalls,
                 true,
                 false,
-                None,
                 None,
                 None,
             );

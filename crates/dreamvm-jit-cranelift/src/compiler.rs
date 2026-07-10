@@ -11146,7 +11146,6 @@ pub fn run_or_interpret(
                     false,
                     None,
                     None,
-                    None,
                 ) {
                     LeafJitOutcome::Ran(r) => return r,
                     LeafJitOutcome::Yielded => continue,
@@ -11478,7 +11477,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             scc_group,
             has_ext_calls,
             native_resume_code_ptr,
-            native_recursion_sites,
+            mut native_recursion_sites,
         ) = {
             let mut cache = self.cache.borrow_mut();
             match cache.lookup(&key) {
@@ -11643,7 +11642,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 jit_recursion_burst()
             };
             let mut burst_fcalls = burst;
-            let outcome = execute_jit(
+            let mut outcome = execute_jit(
                 code_ptr,
                 func.clone(),
                 arity,
@@ -11656,9 +11655,18 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 false,
                 allow_native_yield && native_resume_code_ptr.is_some(),
                 None,
-                native_recursion_sites.as_ref(),
                 None,
             );
+            // R1b: attach this SCC's continuation-site metadata to the parked state
+            // ONCE, here at the initial entry. The interpreter stores it on the
+            // process-owned continuation and MOVES it across every re-park, so the
+            // hot yield/resume cycle does no per-yield `Arc` refcount traffic (the
+            // measured `drop(NativeRecursionYieldState)` row). A NativeRecursionYield
+            // outcome implies `native_yield_allowed`, which implies
+            // `native_recursion_sites` is `Some`, so the metadata is always present.
+            if let LeafJitOutcome::NativeRecursionYield { sites, .. } = &mut outcome {
+                *sites = native_recursion_sites.take();
+            }
             let consumed = burst - burst_fcalls; // >= 0
             *fcalls = real - consumed;
 
@@ -11735,7 +11743,6 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 fcalls,
                 has_ext_calls,
                 false,
-                None,
                 None,
                 None,
             );
@@ -11901,7 +11908,6 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             true,
             false,
             None,
-            None,
             Some(proc_ctx),
         );
 
@@ -11978,7 +11984,6 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 false,
                 allow_native_yield,
                 Some(resume_ref),
-                Some(&resume_ref.sites),
                 None,
             );
             let consumed = burst - burst_fcalls;
@@ -12023,16 +12028,21 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             // Fast-resume: if the JIT yielded and the limit allows, update
             // the state and re-enter with a fresh budget. The yield state
             // is MOVED (not cloned) to avoid per-iteration allocation.
-            if let LeafJitOutcome::NativeRecursionYield { state: ys } = outcome {
+            if let LeafJitOutcome::NativeRecursionYield { state: ys, .. } = outcome {
                 if iterations < fast_resume_limit {
                     iterations += 1;
                     owned_state = Some(ys);
                     *fcalls = jit_recursion_burst();
                     continue;
                 }
-                // Limit reached or disabled: report consumption and return.
+                // Limit reached or disabled: report consumption and return. The
+                // interpreter re-park moves the metadata off the parked
+                // continuation (R1b), so this resume re-yield carries none.
                 *fcalls = initial_fcalls.saturating_sub(total_consumed);
-                return LeafJitOutcome::NativeRecursionYield { state: ys };
+                return LeafJitOutcome::NativeRecursionYield {
+                    state: ys,
+                    sites: None,
+                };
             }
 
             // Non-yield outcome (OK, DEOPT, UNWOUND, etc.): report consumption.
@@ -12126,7 +12136,6 @@ pub fn execute_jit(
     reinterpret_on_deopt: bool,
     native_yield_allowed: bool,
     native_resume: Option<&NativeRecursionYieldState>,
-    native_sites: Option<&Arc<[NativeRecursionSite]>>,
     process_ctx: Option<&mut dreamvm_interp::ProcessBifCtx<'_>>,
 ) -> LeafJitOutcome {
     // Frame-reuse (S7 live-path fix): the JIT runs DIRECTLY over the caller's
@@ -12299,11 +12308,12 @@ pub fn execute_jit(
                     current_y_len: frame.native_resume_y_len,
                     current_resume_ip: frame.native_resume_ip,
                     cont_stack,
-                    sites: Arc::clone(
-                        native_sites
-                            .expect("native recursion yield requires continuation metadata"),
-                    ),
                 },
+                // R1b: the SCC's continuation-site metadata is attached ONCE by the
+                // caller (`try_call`) on the initial entry and carried on the parked
+                // continuation thereafter; the hot per-yield path stores none, so no
+                // `Arc` refcount traffic per budget boundary.
+                sites: None,
             }
         }
         JITFRAME_PROCESS_EXIT => {

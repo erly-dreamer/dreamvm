@@ -10011,6 +10011,12 @@ pub enum LeafJitOutcome {
     NativeRecursionYield {
         /// Captured raw state from the typed fused-recursion body.
         state: NativeRecursionYieldState,
+        /// Continuation-site metadata for this SCC, attached ONCE by `try_call`
+        /// on the initial native-recursion entry (moved, not per-yield cloned).
+        /// `None` on a resume-path re-yield: the interpreter already owns the
+        /// metadata on the parked continuation and moves it across the re-park.
+        /// See [`NativeRecursionContinuation::sites`].
+        sites: Option<Arc<[NativeRecursionSite]>>,
     },
     /// A process-aware native region exited at an interpreter boundary after
     /// spilling its live activation frames. Unlike pure-function deopt, the
@@ -10094,8 +10100,6 @@ pub struct NativeRecursionYieldState {
     pub current_resume_ip: usize,
     /// Raw continuation stack words, stored as id/payload pairs.
     pub cont_stack: Vec<usize>,
-    /// Metadata for all continuation ids in `cont_stack`.
-    pub sites: Arc<[NativeRecursionSite]>,
 }
 
 /// Process-owned suspended typed fused-recursion state.
@@ -10107,6 +10111,14 @@ pub struct NativeRecursionContinuation {
     pub entry: NativeRecursionEntry,
     /// Raw captured state owned by the process until resume or materialization.
     pub state: NativeRecursionYieldState,
+    /// Metadata for every continuation id the parked `state.cont_stack` (and any
+    /// re-yielded successor) can carry -- the SCC's compiled continuation-site
+    /// table. Owned by the process so `materialize_native_recursion` can rebuild
+    /// interpreter frames WITHOUT consulting this thread's JIT cache (the process
+    /// may have migrated to a scheduler thread that never compiled this SCC).
+    /// Set once at the initial park; MOVED across re-parks so the hot yield/resume
+    /// cycle does no per-yield `Arc` refcount traffic.
+    pub sites: Arc<[NativeRecursionSite]>,
 }
 
 /// How the interpreter entered the JIT for a recursion, so the unwind
@@ -13713,7 +13725,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let id = pair[0];
             let payload = pair[1] as i64;
             let site = cont
-                .state
                 .sites
                 .iter()
                 .find(|site| site.id == id)
@@ -13835,13 +13846,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     },
                 )
                 .map(Some),
-            LeafJitOutcome::NativeRecursionYield { state } => {
+            LeafJitOutcome::NativeRecursionYield { state, .. } => {
                 let resume_ip = state.current_resume_ip;
                 self.process.ip = resume_ip;
+                // R1b: a resume re-yield carries no `sites` (the outcome's field is
+                // `None`); move the metadata off the continuation we took above.
                 self.process.native_recursion = Some(NativeRecursionContinuation {
                     module,
                     entry,
                     state,
+                    sites: cont.sites,
                 });
                 self.process.dispatch_module = Some(Arc::clone(&self.cur_module));
                 Err(InterpError::Yielded { resume_ip })
@@ -13994,7 +14008,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         },
                     );
                 }
-                LeafJitOutcome::NativeRecursionYield { state } => {
+                LeafJitOutcome::NativeRecursionYield { state, sites } => {
                     let return_ip = self.process.ip + 1;
                     let resume_ip = state.current_resume_ip;
                     self.process.ip = resume_ip;
@@ -14002,6 +14016,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         module: Arc::clone(&self.cur_module),
                         entry: NativeRecursionEntry::Call { return_ip },
                         state,
+                        sites: sites.expect(
+                            "initial native-recursion yield carries continuation-site metadata",
+                        ),
                     });
                     return Err(InterpError::Yielded { resume_ip });
                 }
@@ -14140,13 +14157,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // caller frame (no entry frame pushed).
                     return self.reconstruct_unwind_and_resume(frames, UnwindEntry::TailCall);
                 }
-                LeafJitOutcome::NativeRecursionYield { state } => {
+                LeafJitOutcome::NativeRecursionYield { state, sites } => {
                     let resume_ip = state.current_resume_ip;
                     self.process.ip = resume_ip;
                     self.process.native_recursion = Some(NativeRecursionContinuation {
                         module: Arc::clone(&self.cur_module),
                         entry: NativeRecursionEntry::TailCall,
                         state,
+                        sites: sites.expect(
+                            "initial native-recursion yield carries continuation-site metadata",
+                        ),
                     });
                     return Err(InterpError::Yielded { resume_ip });
                 }
