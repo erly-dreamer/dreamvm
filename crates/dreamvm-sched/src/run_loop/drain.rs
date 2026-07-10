@@ -3866,7 +3866,27 @@ impl Scheduler {
                             .or_else(|| self.io.port_table.ram_file_binary_mode(port.id()))
                             .unwrap_or(false);
                         let port_term = Term::port(dreamvm_term::Port::new(port));
+                        // #47/#53: build the port message term on the OWNER's
+                        // young `Region` so a `{mode, list}` `{Port, {data,
+                        // Charlist}}` (or a `ram_file` list reply) conses
+                        // GC-reclaimable instead of off-slot immortal `Box`-RAII,
+                        // mirroring the active-socket owner-region install above.
+                        // The owner is parked (we hold its table), so the bump is
+                        // race-free; cleared right after the build.
+                        #[cfg(feature = "unsafe-arena")]
+                        let region_ptr = self
+                            .table
+                            .get_mut(&owner_pid)
+                            .map(|p| p.heap.young_region_ptr());
+                        #[cfg(feature = "unsafe-arena")]
+                        if let Some(ptr) = region_ptr {
+                            dreamvm_term::set_current_arena(ptr);
+                        }
                         let msg_term = self.port_message_term(&port_term, &other, binary_mode);
+                        #[cfg(feature = "unsafe-arena")]
+                        if region_ptr.is_some() {
+                            dreamvm_term::clear_current_arena();
+                        }
                         self.deliver_to_mailbox(&owner_pid, msg_term);
                     }
                 }
