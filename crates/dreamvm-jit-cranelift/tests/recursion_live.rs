@@ -58,6 +58,16 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     let hold_mod = load("rec_hold", &atoms, &bif);
     let hold = atoms.intern("hold").expect("hold");
 
+    // Saved-Y get_list/put_list: `copy/1` saves the list head in a Y slot across
+    // the recursive call and re-conses it. Deep inputs unwind + reconstruct the
+    // saved-Y frame thousands of times; a lost/miswritten Y slot shows up as a
+    // wrong copied list.
+    let copy_mod = load("rec_saved_y", &atoms, &bif);
+    let copy = atoms.intern("copy").expect("copy");
+    // Lengths spanning native-complete (<= cap) and deep-unwind-and-reconstruct.
+    let copy_lens: [i64; 7] = [0, 1, 2, 7, 100, 800, 3000];
+    let copy_inputs: Vec<Term> = copy_lens.iter().map(|&len| int_list(1..=len)).collect();
+
     // Increment 2: mutual-recursion SCCs (all in one module).
     let mut_mod = load("rec_mutual", &atoms, &bif);
     let ev = atoms.intern("ev").expect("ev");
@@ -132,6 +142,19 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
         dreamvm_interp::call_function(&mut_mod, hev.clone(), &hev_args, &bif).expect("interp hev");
     let mrev_ref = dreamvm_interp::call_function(&mut_mod, mrev.clone(), &mrev_args, &bif);
     assert!(mrev_ref.is_err(), "the mutual raise reference must raise");
+
+    let copy_refs: Vec<Term> = copy_inputs
+        .iter()
+        .map(|input| {
+            dreamvm_interp::call_function(
+                &copy_mod,
+                copy.clone(),
+                std::slice::from_ref(input),
+                &bif,
+            )
+            .expect("interp copy")
+        })
+        .collect();
 
     // --- Register the live JIT hook (process-global; hook-backed hereafter) ---
     dreamvm_interp::register_leaf_jit_factory(dreamvm_jit_cranelift::leaf_jit_factory);
@@ -287,4 +310,34 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
         "the mutual-held heap term must survive intact"
     );
     assert_eq!(hev_got, hev_ref, "live-hook hev must match interpreter");
+
+    // Saved-Y get_list/put_list under the live hook: `copy(List)` runs native +
+    // unwinds/reconstructs the saved-Y frame. Each length's copied list must
+    // equal the interpreter's (and, since copy is identity, the input).
+    for (i, input) in copy_inputs.iter().enumerate() {
+        let got = dreamvm_interp::call_function(
+            &copy_mod,
+            copy.clone(),
+            std::slice::from_ref(input),
+            &bif,
+        )
+        .unwrap_or_else(|e| panic!("JIT copy(len={}) under live hook: {e:?}", copy_lens[i]));
+        assert_eq!(
+            &got, &copy_refs[i],
+            "live-hook copy(len={}) must match interpreter",
+            copy_lens[i]
+        );
+        assert_eq!(
+            got, *input,
+            "copy(len={}) is identity: the saved-Y cons must rebuild the input",
+            copy_lens[i]
+        );
+    }
+}
+
+/// Build a proper Erlang list `[lo, lo+1, ..., hi]` (empty when `hi < lo`).
+fn int_list(range: std::ops::RangeInclusive<i64>) -> Term {
+    range
+        .rev()
+        .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc))
 }

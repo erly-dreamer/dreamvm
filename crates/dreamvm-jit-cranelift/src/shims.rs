@@ -147,6 +147,30 @@ mod shims_impl {
         }
     }
 
+    /// Write `value` to Y-register `idx`, dropping the previous occupant.
+    ///
+    /// The Y drop-safe counterpart of [`x_write`]: `get_list`/`put_list` in
+    /// recursion mode may target a live Y slot (the saved-head cons pattern,
+    /// e.g. sieve's `get_list {x,0},{y,0},{x,0}`). Y registers are addressed
+    /// top-relative, matching [`y_read`] / the interpreter.
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be valid and `y_regs` must point at initialized `Term`
+    /// slots through `y_len`.
+    unsafe fn y_write(frame: *mut JitFrame, idx: usize, value: Term) {
+        let y_len = unsafe { (*frame).y_len };
+        if idx >= y_len {
+            return;
+        }
+        let y_ptr = unsafe { (*frame).y_regs.add(y_len - 1 - idx) };
+        // SAFETY: idx < y_len; the slot holds an initialized Term, so assignment
+        // drops the old value rather than overwriting blindly.
+        unsafe {
+            *y_ptr = value;
+        }
+    }
+
     /// Read a `Term`'s tagged word without changing ownership.
     ///
     /// `Term` is `#[repr(transparent)]` over `u64`. This does not duplicate a
@@ -284,6 +308,15 @@ mod shims_impl {
     /// Otherwise the value is an X-register index.
     const LIT_FLAG: u64 = 1u64 << 63;
     const Y_REG_FLAG: u64 = 1u64 << 62;
+
+    /// `get_list` packs its two destinations as `(hd << 32) | tl`, each in a
+    /// 32-bit field. The top bit of a field marks a Y-register destination
+    /// (else X); the low 31 bits are the register index (register indices are
+    /// far below 2^31). Kept in sync with the compiler-side constant of the
+    /// same name. Recursion mode uses this for the saved-head cons pattern
+    /// (e.g. sieve's `get_list {x,0},{y,0},{x,0}`); the leaf path only ever
+    /// encodes X destinations, so the flag stays clear there.
+    const GETLIST_DST_Y_FLAG: u32 = 1u32 << 31;
 
     /// Decode an operand argument: register index or literal pointer.
     ///
@@ -1771,11 +1804,29 @@ mod shims_impl {
             ReprView::Cons(h, t) => (h.clone(), t.clone()),
             _ => return 1, // not a cons -> deopt
         };
-        let hd_idx = (hd_tl_packed >> 32) as usize;
-        let tl_idx = (hd_tl_packed & 0xffff_ffff) as usize;
-        unsafe { x_write(frame, hd_idx, head) };
-        unsafe { x_write(frame, tl_idx, tail) };
+        // Each 32-bit field carries a Y-destination flag in its top bit; the
+        // source was already read+cloned above, so writing back to an aliasing
+        // register (sieve's `tl == src == x0`) is safe.
+        let hd_field = (hd_tl_packed >> 32) as u32;
+        let tl_field = (hd_tl_packed & 0xffff_ffff) as u32;
+        unsafe { get_list_store(frame, hd_field, head) };
+        unsafe { get_list_store(frame, tl_field, tail) };
         0
+    }
+
+    /// Store one `get_list` result into the X or Y register named by a packed
+    /// destination field (see [`GETLIST_DST_Y_FLAG`]).
+    ///
+    /// # Safety
+    ///
+    /// `frame` must be valid; the target slot holds an initialized `Term`.
+    unsafe fn get_list_store(frame: *mut JitFrame, field: u32, value: Term) {
+        let idx = (field & !GETLIST_DST_Y_FLAG) as usize;
+        if field & GETLIST_DST_Y_FLAG != 0 {
+            unsafe { y_write(frame, idx, value) };
+        } else {
+            unsafe { x_write(frame, idx, value) };
+        }
     }
 
     // -----------------------------------------------------------------------

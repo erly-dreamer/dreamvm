@@ -1179,6 +1179,21 @@ impl State {
 const LIT_FLAG: u64 = 1 << 63;
 const Y_REG_FLAG: u64 = 1 << 62;
 
+/// Per-field Y-destination flag for the `get_list` packed `(hd << 32) | tl`
+/// encoding. The top bit of each 32-bit field marks a Y-register destination;
+/// the low 31 bits are the index. Kept in sync with the shim-side constant of
+/// the same name. Only recursion mode emits Y destinations (the saved-head cons
+/// pattern); the leaf path emits X destinations, leaving the flag clear.
+const GETLIST_DST_Y_FLAG: u32 = 1 << 31;
+
+/// Encode one `get_list` destination register into a 32-bit packed field.
+fn encode_get_list_dst(dst: Register) -> u32 {
+    match dst {
+        Register::X(i) => u32::from(i),
+        Register::Y(i) => u32::from(i) | GETLIST_DST_Y_FLAG,
+    }
+}
+
 /// S3a inline budget: the maximum total IR-instruction count that may be spliced
 /// into one region (the head plus the transitive closure of its inlined callees).
 /// Bounds code size and Cranelift compile time; a region that would exceed it is
@@ -5785,18 +5800,15 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let hi = match hd {
-                    Register::X(i) => *i,
-                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
-                };
-                let ti = match tl {
-                    Register::X(i) => *i,
-                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
-                };
                 let src_e = encode_cmp_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
-                // Pack (hd << 32) | tl into one argument slot.
-                let packed = ((hi as u64) << 32) | (ti as u64);
+                // Pack (hd << 32) | tl into one argument slot; each 32-bit field
+                // carries a Y-destination flag in its top bit (recursion mode's
+                // saved-head cons pattern writes the head to a Y slot). The leaf
+                // path only reaches here with X destinations, so the flag is
+                // clear there and the shim takes the X-write arm.
+                let packed =
+                    ((encode_get_list_dst(*hd) as u64) << 32) | (encode_get_list_dst(*tl) as u64);
                 let pv = builder.ins().iconst(I64, packed as i64);
                 let ret = call_shim!(
                     builder,
@@ -6100,8 +6112,13 @@ fn emit_instrs(
                     Register::X(i) => *i,
                     Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
                 };
-                let he = encode_cmp_operand(state, head);
-                let te = encode_cmp_operand(state, tail);
+                // `encode_process_operand` handles a Y-register source (the
+                // saved-head cons pattern, e.g. sieve's final
+                // `put_list {y,0},{x,0},{x,0}`); it is identical to
+                // `encode_cmp_operand` for X and literal operands, and the shim's
+                // `decode_operand` already reads Y via the Y flag.
+                let he = encode_process_operand(state, head);
+                let te = encode_process_operand(state, tail);
                 let hv = builder.ins().iconst(I64, he as i64);
                 let tv = builder.ins().iconst(I64, te as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
@@ -10850,20 +10867,19 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
                 None
             }
         }
-        Instruction::GetList { src, hd, tl } => {
-            if is_y_reg(src) || reg_is_y(*hd) || reg_is_y(*tl) {
-                Some("GetList-YReg")
-            } else {
-                None
-            }
+        // get_list: a Y-register DESTINATION (hd/tl) is supported -- the shim
+        // routes each write to X or Y by a packed per-field flag (the saved-head
+        // cons pattern, e.g. sieve's `get_list {x,0},{y,0},{x,0}`). A Y-register
+        // SOURCE stays rejected: `encode_cmp_operand` cannot address a Y source.
+        Instruction::GetList { src, .. } => {
+            if is_y_reg(src) { Some("GetList-YRegSrc") } else { None }
         }
-        // put_list allocates (S1b); supported with X/literal operands + X dst.
-        Instruction::PutList { head, tail, dst } => {
-            if is_y_reg(head) || is_y_reg(tail) || reg_is_y(*dst) {
-                Some("PutList-YReg")
-            } else {
-                None
-            }
+        // put_list allocates (S1b); a Y-register SOURCE (head/tail) is supported
+        // via `encode_process_operand` + the shim's `decode_operand` (the
+        // saved-head cons pattern, e.g. sieve's `put_list {y,0},{x,0},{x,0}`). A
+        // Y-register DEST stays rejected (the shim writes X dst by raw index).
+        Instruction::PutList { dst, .. } => {
+            if reg_is_y(*dst) { Some("PutList-YRegDst") } else { None }
         }
         // put_tuple allocates (S1b); deopt if the dst or ANY element is a Y-reg.
         Instruction::PutTuple { dst, elements } => {

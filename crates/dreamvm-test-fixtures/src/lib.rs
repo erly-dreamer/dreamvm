@@ -283,6 +283,11 @@ static REC_RAISE_BEAM: &[u8] = include_bytes!("../fixtures/rec_raise.beam");
 static REC_HOLD_BEAM: &[u8] = include_bytes!("../fixtures/rec_hold.beam");
 // JIT increment-2 mutual-recursion (SCC) validation fixture.
 static REC_MUTUAL_BEAM: &[u8] = include_bytes!("../fixtures/rec_mutual.beam");
+// JIT recursion-mode Y-register get_list/put_list validation fixture: `copy/1`
+// saves the list head in a Y slot across the recursive call and re-conses it
+// (`get_list {x,0},{y,0},{x,0}` + `put_list {y,0},{x,0},{x,0}`) -- sieve's
+// saved-P shape minus the list-comprehension helper. Source: sources/rec_saved_y.erl.
+static REC_SAVED_Y_BEAM: &[u8] = include_bytes!("../fixtures/rec_saved_y.beam");
 // JIT call-path perf-harness fixtures (crates/dreamvm/benches/jit_call_paths.rs):
 // jit_tailchain -- general (non-self) tail-call chain (S3e); jit_callext_a/_b --
 // cross-module CallExt loop (the DEOPT-path S7 leg: a recursion-mode body +
@@ -1858,6 +1863,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "rec_raise" => REC_RAISE_BEAM,
         "rec_hold" => REC_HOLD_BEAM,
         "rec_mutual" => REC_MUTUAL_BEAM,
+        "rec_saved_y" => REC_SAVED_Y_BEAM,
         "jit_tailchain" => JIT_TAILCHAIN_BEAM,
         "jit_callext_a" => JIT_CALLEXT_A_BEAM,
         "jit_callext_b" => JIT_CALLEXT_B_BEAM,
@@ -2600,6 +2606,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "rec_hold",
         "rec_mutual",
         "rec_raise",
+        "rec_saved_y",
         "recv_marker_test",
         "ref_reply_match",
         "ring",

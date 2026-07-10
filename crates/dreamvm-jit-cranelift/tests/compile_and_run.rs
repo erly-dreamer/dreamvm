@@ -239,6 +239,65 @@ fn recursion_mode_fib_matches_interpreter_across_depths() {
     }
 }
 
+/// `copy/1` (`copy([H|T]) -> [H | copy(T)]`) saves the list head in a Y slot
+/// across the recursive call (`get_list {x,0},{y,0},{x,0}`) and re-conses it
+/// (`put_list {y,0},{x,0},{x,0}`) -- sieve's saved-P shape minus the
+/// list-comprehension helper. It must COMPILE in recursion mode (a self-Call
+/// with Y-register get_list/put_list) and match the interpreter across shallow
+/// (native-complete) and deep (unwind + fallback) list lengths.
+#[test]
+fn recursion_mode_saved_y_cons_compiles_and_matches_interpreter() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("rec_saved_y");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let copy = atom_table.intern("copy").expect("intern copy");
+
+    let int_list = |len: i64| -> Term {
+        (1..=len)
+            .rev()
+            .fold(Term::nil(), |acc, n| Term::cons(Term::int(n), acc))
+    };
+
+    for len in [0i64, 1, 5, 100, 800] {
+        let input = int_list(len);
+        let interp = dreamvm_interp::call_function(
+            &module,
+            copy.clone(),
+            std::slice::from_ref(&input),
+            bif_table.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("interp copy(len={len}) raised: {e:?}"));
+
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let jit = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            copy.clone(),
+            1,
+            std::slice::from_ref(&input),
+            bif_table.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("JIT copy(len={len}) raised: {e:?}"));
+
+        assert_eq!(
+            jit, interp,
+            "JIT copy(len={len}) must equal the interpreter"
+        );
+        assert_eq!(jit, input, "copy(len={len}) is identity");
+        assert!(
+            cache.get_compiled(&module.name, &copy, 1).is_some(),
+            "copy/1 must JIT-compile in recursion mode (Y-register get_list/put_list)"
+        );
+        assert!(
+            !cache.is_interpreter_only(&module.name, &copy, 1),
+            "copy/1 must not be marked interpreter-only"
+        );
+    }
+}
+
 /// The recursion-mode segment lattice should activate for `fib/1`: the body has
 /// fixnum arithmetic around native recursive calls, so the compiler can carry
 /// raw X values across straight-line segments and flush at call / unwind
