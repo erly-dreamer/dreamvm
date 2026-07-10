@@ -48,7 +48,6 @@ use crate::resource::ResourceRef;
 use crate::tagged::{self, Boxed};
 use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ReprView};
 
-
 /// The maximum entry count for a `Repr::Map` (sorted-Vec representation).
 /// Maps with more entries use `Repr::HamtMap`. Matches OTP's `MAP_SMALL_MAP_LIMIT`
 /// (`erts/emulator/beam/erl_map.h`, line 96: `#define MAP_SMALL_MAP_LIMIT (32)`).
@@ -676,7 +675,9 @@ impl Term {
     /// distinct indices.
     #[inline]
     pub fn atom(a: Atom) -> Term {
-        Term::from_raw_word(tagged::atom_encode(crate::atom_registry::intern_atom(&a).index()))
+        Term::from_raw_word(tagged::atom_encode(
+            crate::atom_registry::intern_atom(&a).index(),
+        ))
     }
 
     /// Construct an integer `Term` from a `num_bigint::BigInt`, eagerly
@@ -4725,7 +4726,9 @@ impl From<AtomIndex> for Term {
     /// Construct an immediate atom `Term` from an `AtomIndex`, re-canonicalizing
     /// its index through the process-global registry (see [`Term::atom_indexed`]).
     fn from(a: AtomIndex) -> Self {
-        Term::from_raw_word(tagged::atom_encode(crate::atom_registry::intern_atom(a.atom()).index()))
+        Term::from_raw_word(tagged::atom_encode(
+            crate::atom_registry::intern_atom(a.atom()).index(),
+        ))
     }
 }
 
@@ -6289,9 +6292,17 @@ mod tests {
         let ReprView::Atom(ai) = t.view() else {
             panic!("Term::atom() must produce an atom view");
         };
-        assert_eq!(ai.atom(), &a, "the projected atom carries the canonical name");
+        assert_eq!(
+            ai.atom(),
+            &a,
+            "the projected atom carries the canonical name"
+        );
         let resolved = crate::atom_registry::resolve(ai.index()).expect("interned index resolves");
-        assert_eq!(resolved.name(), "badarg", "the registry index round-trips to the name");
+        assert_eq!(
+            resolved.name(),
+            "badarg",
+            "the registry index round-trips to the name"
+        );
     }
 
     /// Two `Term::atom()` calls on the same atom are equal AND encode to the
@@ -6301,7 +6312,10 @@ mod tests {
         let a: erly_symbols::Atom = "ok".parse().expect("valid atom");
         let t1 = Term::atom(a.clone());
         let t2 = Term::atom(a);
-        assert_eq!(t1, t2, "two Term::atom() calls on the same atom must be equal");
+        assert_eq!(
+            t1, t2,
+            "two Term::atom() calls on the same atom must be equal"
+        );
         assert_eq!(
             t1.raw_word(),
             t2.raw_word(),

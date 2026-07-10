@@ -579,10 +579,23 @@ mod tests {
         let baz = Term::atom("baz".parse().expect("valid atom"));
         let bar_idx = atom_index_of(&bar);
         let baz_idx = atom_index_of(&baz);
-        assert_ne!(bar_idx, baz_idx, "distinct names => distinct canonical indices");
-        assert!(satisfies(&bar, &Type::Atom { specific: Some(bar_idx) }));
+        assert_ne!(
+            bar_idx, baz_idx,
+            "distinct names => distinct canonical indices"
+        );
+        assert!(satisfies(
+            &bar,
+            &Type::Atom {
+                specific: Some(bar_idx)
+            }
+        ));
         assert!(
-            !satisfies(&bar, &Type::Atom { specific: Some(baz_idx) }),
+            !satisfies(
+                &bar,
+                &Type::Atom {
+                    specific: Some(baz_idx)
+                }
+            ),
             "an atom must not satisfy a different atom's specific-index guard"
         );
     }
@@ -597,9 +610,19 @@ mod tests {
         let via_atom = Term::atom("ok".parse().expect("valid atom"));
         let via_from = Term::from(AtomIndex::pack("ok".parse().expect("valid atom"), 999, 0));
         let idx = atom_index_of(&via_atom);
-        assert!(satisfies(&via_atom, &Type::Atom { specific: Some(idx) }));
+        assert!(satisfies(
+            &via_atom,
+            &Type::Atom {
+                specific: Some(idx)
+            }
+        ));
         assert!(
-            satisfies(&via_from, &Type::Atom { specific: Some(idx) }),
+            satisfies(
+                &via_from,
+                &Type::Atom {
+                    specific: Some(idx)
+                }
+            ),
             "same name canonicalizes to the same index regardless of source table index"
         );
     }

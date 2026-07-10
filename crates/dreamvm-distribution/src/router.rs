@@ -7177,10 +7177,9 @@ mod tests {
                 let ReprView::Atom(idx) = t.view() else {
                     panic!("expected Atom repr for shutdown reason; got {t:?}");
                 };
-                let name = at.by_index(idx.clone()).unwrap();
+                let name = idx.atom().as_str();
                 assert_eq!(
-                    name.as_ref(),
-                    "shutdown",
+                    name, "shutdown",
                     "normal-size reason must pass through unchanged"
                 );
             }
@@ -7221,10 +7220,9 @@ mod tests {
                 let ReprView::Atom(idx) = t.view() else {
                     panic!("expected Atom repr for substituted reason; got {t:?}");
                 };
-                let name = at.by_index(idx.clone()).unwrap();
+                let name = idx.atom().as_str();
                 assert_eq!(
-                    name.as_ref(),
-                    "oversized_exit_reason",
+                    name, "oversized_exit_reason",
                     "oversized binary reason must be replaced by oversized_exit_reason atom"
                 );
             }
@@ -7269,10 +7267,9 @@ mod tests {
                 let ReprView::Atom(idx) = t.view() else {
                     panic!("expected Atom repr for substituted reason; got {t:?}");
                 };
-                let name = at.by_index(idx.clone()).unwrap();
+                let name = idx.atom().as_str();
                 assert_eq!(
-                    name.as_ref(),
-                    "oversized_exit_reason",
+                    name, "oversized_exit_reason",
                     "deeply-nested reason must be replaced by oversized_exit_reason atom"
                 );
             }

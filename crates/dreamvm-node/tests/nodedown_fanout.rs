@@ -232,12 +232,11 @@ fn drain_find(
     None
 }
 
-fn is_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) -> bool {
+fn is_atom(term: &dreamvm_term::Term, _at: &Arc<AtomTable>, expected: &str) -> bool {
+    // The canonical name lives on the AtomIndex (ADR 0004); a by_index table
+    // lookup would resolve the wrong atom post the immediate-atom flip (task #40).
     match term.view() {
-        ReprView::Atom(idx) => at
-            .by_index(idx.clone())
-            .map(|n| &*n == expected)
-            .unwrap_or(false),
+        ReprView::Atom(idx) => idx.atom().as_str() == expected,
         _ => false,
     }
 }

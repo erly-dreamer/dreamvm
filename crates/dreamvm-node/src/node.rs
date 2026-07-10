@@ -4489,11 +4489,14 @@ mod tests {
         );
     }
 
-    fn assert_atom(term: &dreamvm_term::Term, at: &Arc<AtomTable>, expected: &str) {
+    fn assert_atom(term: &dreamvm_term::Term, _at: &Arc<AtomTable>, expected: &str) {
         match term.view() {
+            // Read the canonical name off the AtomIndex (ADR 0004). A by_index
+            // table lookup would return the WRONG atom post the immediate-atom
+            // flip (task #40): a Term-atom's index is a process-global registry
+            // index, so by_index resolves whatever table atom sits at that slot.
             ReprView::Atom(idx) => {
-                let name = at.by_index(idx.clone()).expect("live atom");
-                assert_eq!(&*name, expected, "atom name mismatch");
+                assert_eq!(idx.atom().as_str(), expected, "atom name mismatch");
             }
             other => panic!("expected atom `{expected}`; got {other:?}"),
         }

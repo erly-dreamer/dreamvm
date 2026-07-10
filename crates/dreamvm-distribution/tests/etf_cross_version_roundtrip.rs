@@ -254,7 +254,7 @@ fn rt_atom_short() {
     let ReprView::Atom(out_idx) = out.view() else {
         panic!("expected Atom repr, got {out:?}");
     };
-    assert_eq!(at.by_index(out_idx.clone()).unwrap().as_ref(), "hello");
+    assert_eq!(out_idx.atom().as_str(), "hello");
 }
 
 #[test]
@@ -269,10 +269,7 @@ fn rt_atom_unicode() {
     let ReprView::Atom(out_idx) = out.view() else {
         panic!("expected Atom repr, got {out:?}");
     };
-    assert_eq!(
-        at.by_index(out_idx.clone()).unwrap().as_ref(),
-        "naive\u{e9}"
-    );
+    assert_eq!(out_idx.atom().as_str(), "naive\u{e9}");
 }
 
 #[test]

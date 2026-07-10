@@ -1463,11 +1463,12 @@ fn stable_snapshot(dm: &DreamModule, table: &AtomTable, bifs: &BifTable) -> Stri
     use dreamvm_term::{ReprView, Term};
     use std::fmt::Write as _;
 
-    fn atom_str(idx: &AtomIndex, table: &AtomTable) -> String {
-        table
-            .by_index(idx.clone())
-            .map(|s| format!("atom({:?})", s.as_ref()))
-            .unwrap_or_else(|| "atom(<stale>)".to_string())
+    fn atom_str(idx: &AtomIndex, _table: &AtomTable) -> String {
+        // The AtomIndex carries the canonical atom name (ADR 0004); read it
+        // directly. Post the immediate-atom flip (task #40) a Term-atom's packed
+        // index is a process-global registry index, not this module's table
+        // index, so a by_index lookup would miss ("<stale>").
+        format!("atom({:?})", idx.atom().as_str())
     }
 
     fn bif_name(bif: dreamvm_term::BifRef, bifs: &BifTable) -> String {

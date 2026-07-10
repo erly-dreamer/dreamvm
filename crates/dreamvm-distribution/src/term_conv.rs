@@ -123,17 +123,19 @@ mod tests {
     }
 
     #[test]
-    fn atom_decode_is_interned_in_table() {
-        // The wrapper must intern decoded atoms so the resulting index resolves
-        // via `AtomTable::by_index` -- the property the cross-version test and
-        // the mailbox path rely on.
+    fn atom_decode_carries_the_canonical_name() {
+        // A decoded atom's identity is its canonical `erly_symbols::Atom` name
+        // (ADR 0004), read directly off the projected `AtomIndex`. Post the
+        // immediate-atom flip (task #40) the Term's packed index is a
+        // process-global registry index, not this `AtomTable`'s index, so a
+        // `by_index` lookup no longer resolves it -- the name is the observable.
         let at = atom_table();
         let etf = EtfTerm::Atom(erly_symbols::Atom::from_utf8(b"hello").unwrap());
         let dream = etf_to_dream(&etf, &at).unwrap();
         let ReprView::Atom(idx) = dream.view() else {
             panic!("expected Atom repr");
         };
-        assert_eq!(at.by_index(idx.clone()).unwrap().as_ref(), "hello");
+        assert_eq!(idx.atom().as_str(), "hello");
     }
 
     #[test]

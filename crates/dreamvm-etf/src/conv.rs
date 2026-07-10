@@ -786,8 +786,7 @@ mod tests {
         let ReprView::Atom(idx) = dream.view() else {
             panic!("expected Atom repr");
         };
-        let name = at.by_index(idx.clone()).unwrap();
-        assert_eq!(&*name, "hello");
+        assert_eq!(idx.atom().as_str(), "hello");
         let back = dream_to_etf(&dream, &at).unwrap();
         let EtfTerm::Atom(a) = back else {
             panic!("expected ETF Atom");

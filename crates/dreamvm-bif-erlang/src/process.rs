@@ -9745,15 +9745,12 @@ fn bif_erts_internal_process_flag_3(
 /// Reduction cost for `erts_internal:process_display/2`.
 pub const ERTS_INTERNAL_PROCESS_DISPLAY_2_COST: u32 = 2;
 
-/// Resolves an `AtomIndex` to its name, falling back to a synthetic token if
-/// the index is stale or unknown. Used only for the human-readable
-/// `process_display` dump, so a fallback string is acceptable.
-fn process_display_atom_name(table: &ProcessTable, idx: &dreamvm_term::AtomIndex) -> String {
-    table
-        .atom_table()
-        .by_index(idx.clone())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| format!("#atom<{}>", idx.index()))
+/// Resolves an `AtomIndex` to its name for the human-readable `process_display`
+/// dump. The AtomIndex carries the canonical name (ADR 0004); read it directly.
+/// A by_index table lookup would miss post the immediate-atom flip (task #40) --
+/// a Term-atom's index is a process-global registry index, not this table's.
+fn process_display_atom_name(_table: &ProcessTable, idx: &dreamvm_term::AtomIndex) -> String {
+    idx.atom().as_str().to_string()
 }
 
 /// Formats one `{Module, Function, Arity}` triple OTP-shaped (`Mod:Fun/Arity`).
