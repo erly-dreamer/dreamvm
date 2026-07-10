@@ -133,6 +133,18 @@ where
         }
         // Task ended without filling the slot: it panicked or was aborted.
         if join_handle.is_finished() {
+            // Distinguish this from a real socket close / RPC error: `dead()`
+            // synthesises the SAME `{error,closed}` (or `badarg`) a genuine peer
+            // close yields, so a spawned recv/send task that PANICS mid-stream
+            // is otherwise indistinguishable from an orderly close in user code.
+            // Emit a loud trace when the arm fires so a masked task-death is
+            // greppable (the TLS-bulk `{error,closed}` intermittent, task #56,
+            // is exactly this shape if a reader task ever dies mid-30-MB stream).
+            tracing::warn!(
+                target: "dreamvm_resources::trap",
+                "trap task ended without filling its result slot (panic/abort); \
+                 resolving via the dead arm -- this masquerades as a close/badarg"
+            );
             return Poll::Ready(dead());
         }
         Poll::Pending

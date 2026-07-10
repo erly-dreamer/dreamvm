@@ -163,6 +163,47 @@ remaining open row.
   `dream_gentcp_sustained_stream_matches_otp` (socket eval-path / sustained
   stream byte-match OTP 29 through the shared seam).
 
+## Notes for adjacent lanes (#56, #37, perf verdicts)
+
+Handed over from a team-lead heads-up while in this seam; NOT fixed here.
+
+- **#56 (TLS bulk 768 KiB `{error,closed}` mid-stream) -- dead-arm masking,
+  addressed.** The shared `finish_slot_trap` dead arm synthesises the SAME
+  `{error,closed}` a real peer close yields when a spawned trap task ends
+  WITHOUT filling its slot (panic/abort). That could mask a dying `ssl` reader
+  task as an orderly close -- exactly the #56 shape if a reader ever dies mid
+  30 MB stream. Made distinguishable: the arm now emits a loud
+  `tracing::warn!(target: "dreamvm_resources::trap", ...)` when it fires, so a
+  masked task-death is greppable. (In practice the recv/send tasks resolve their
+  own `{error, Reason}` on I/O failure and fill the slot, so the dead arm is the
+  panic/abort backstop, not the normal error path -- but a WARN there is free
+  insurance for #56.)
+- **#56 -- observed (UNCONFIRMED) send/close ordering point.** `bif_close_1`
+  (`dreamvm-bif-ssl/src/tls.rs:3406`) removes the socket table entry synchronously
+  then traps `WriteHalf::shutdown().await` (close_notify); it does NOT await any
+  in-flight bulk `ssl:send` on the shared write half first. IF a `close` ever
+  races a mid-`write_all` bulk send, the writer could be torn down mid-record.
+  BUT #56's reported symptom is a drop during SUSTAINED send with no explicit
+  close, which points at the large-record send/write path (rustls record
+  chunking at 768 KiB), NOT this close race -- so this is at most a secondary
+  factor. I did NOT audit `tls_socket_send` / the rustls write chunking (out of
+  lane). Flagged for the #56 owner.
+- **#37 (socket list-mode quadratic in packet size) -- design does NOT
+  entrench per-segment charlist assembly.** The shared `trap_io_build` /
+  `FramedList` seam carries RAW BYTES across the trap/channel boundary and conses
+  the charlist ONCE over the complete buffer at resume (`bytes_to_charlist(&[u8])`
+  in `socket_delivery::message_term`, and the recv build closure over the full
+  `Vec<u8>`). No per-segment append lives in this seam; any quadratic segment
+  reassembly is upstream in the frame/recv layer, so #37 is free to de-quadratic
+  it without fighting this design.
+- **Perf verdict discipline (steward rule).** This lane makes NO perf claim. The
+  socket recv/send hot path is structurally UNCHANGED -- `trap_io` still arms the
+  same store-before-wake slot + completion wake it did before; the only delta is
+  an identity `build = Ok` wrapper called ONCE at resume (not per byte) and a
+  fn-pointer `dead`. If integration wants a no-regression PROOF on the recv rows,
+  it must be an `instructions:u` interleaved A/B on `scripts/perf-subsystems.sh`
+  socket rows (never wall clock; the box is loaded) -- not asserted here.
+
 ## Breakthrough-watch / follow-ups (noted, not chased)
 
 - **The eval-path doc's root-cause narrative should be corrected.** The socket
