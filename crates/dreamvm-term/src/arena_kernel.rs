@@ -706,6 +706,13 @@ pub struct Region {
     slabs: Vec<Slab>,
     /// Per-slab capacity (cells). Constant for the region's life.
     slab_cells: usize,
+    /// Running count of cells handed out across all slabs, maintained by
+    /// [`bump`](Region::bump) so [`len`](Region::len) is O(1). A region only ever
+    /// grows (slabs are never dropped individually -- the whole region is
+    /// discarded by [`bulk_reclaim`](Region::bulk_reclaim)), so `bump` is the sole
+    /// mutation and a single `+= 1` keeps this exact. Invariant:
+    /// `total_len == slabs.iter().map(Slab::len).sum()`.
+    total_len: usize,
 }
 
 impl Region {
@@ -714,6 +721,7 @@ impl Region {
         Region {
             slabs: Vec::new(),
             slab_cells: REGION_SLAB_CELLS,
+            total_len: 0,
         }
     }
 
@@ -724,12 +732,19 @@ impl Region {
         Region {
             slabs: Vec::new(),
             slab_cells,
+            total_len: 0,
         }
     }
 
     /// Total cons cells handed out across all slabs (the global bump extent).
+    /// O(1): a running count maintained by [`bump`](Region::bump), NOT an
+    /// O(slabs) per-call sum. The Cheney scan (`cheney_collect_with_start`)
+    /// re-reads this every cursor iteration and `reclaim_dead` reads it once per
+    /// collection, so the O(slabs) sum surfaced as ~2% self-time (`Region::len`)
+    /// on GC-heavy rows; the running count removes it.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.slabs.iter().map(Slab::len).sum()
+        self.total_len
     }
 
     /// Whether the region has handed out no cells.
@@ -761,6 +776,10 @@ impl Region {
     /// fresh slab when the current one is full. Returns a [`ConsPtr`] to the
     /// newly-written cell.
     pub fn bump(&mut self, head_word: u64, tail_word: u64) -> ConsPtr {
+        // Every call hands out exactly one cell, so the running length grows by
+        // one regardless of whether we bumped the last slab or rolled a fresh one
+        // (keeps `len()` O(1); see the `total_len` invariant).
+        self.total_len += 1;
         if let Some(last) = self.slabs.last_mut()
             && let Some(p) = last.bump(head_word, tail_word)
         {
@@ -1008,6 +1027,27 @@ mod tests {
             }
         }
         assert!(region.cell_at(7).is_none(), "past the bump extent is None");
+        region.bulk_reclaim();
+    }
+
+    #[test]
+    fn cached_len_tracks_the_per_slab_sum_across_rollovers() {
+        // `len()` is an O(1) running count; prove it stays exactly equal to the
+        // O(slabs) per-slab-cursor sum it replaced, across the multi-slab
+        // roll-over path (tiny slabs force fresh-slab allocation every 3 cells).
+        let mut region = Region::with_slab_cells(3);
+        assert_eq!(region.len(), 0);
+        for n in 0..20i64 {
+            region.bump(
+                Term::int(n).into_raw_forget(),
+                Term::nil().into_raw_forget(),
+            );
+            // The cached count and the ground-truth sum agree after every bump,
+            // including the exact roll-over boundaries (3, 6, 9, ...).
+            let ground_truth: usize = region.slabs.iter().map(Slab::len).sum();
+            assert_eq!(region.len(), ground_truth, "cached len == per-slab sum");
+            assert_eq!(region.len(), (n + 1) as usize);
+        }
         region.bulk_reclaim();
     }
 
