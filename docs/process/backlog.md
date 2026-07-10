@@ -185,18 +185,28 @@ implementation tail is executable later without re-derivation (per the
 the 1.5x-class gate; these programs land v0.8-parallel / v0.9). The
 shelf, with state:
 
-- **Gate-2 JIT program** -- the end-goal architecture for the JIT
-  eating general OTP code (safepoints/GC-at-native, cross-module
-  CallExt inlining, general tail-calls, the process-op JIT, the
-  unboxed match-context lattice): `docs/design/
+- **Gate-2 JIT program** -- LANDED (`docs/design/
   beamasm-architecture-study.md` + `gate2-capability-map.md` +
-  `gate2-jit-program.md`. Owns: mix compile 7.35x, dialyzer, serving
-  saturation, the dispatch ~18.7% of gen_server, binparse residual.
-- **Process-row end-state** -- the coherent mailbox/receive/monitor
-  machinery join (O(1) unlink, receive markers on slot state, the
-  CurrentProcessSlot context, $gen_call budget):
-  `docs/design/process-row-endstate.md`. Owns the machinery share of
-  gen_server/ring/pingpong.
+  `gate2-jit-program.md`). THE REFRAME: a COVERAGE problem
+  (cross-module = 71.6% of rejections), solved by module-level
+  coverage over a code-index-versioned per-MFA dispatch slot table;
+  the continuation stack stays; BeamAsm has NO stack maps
+  (grep-verified) so the old "GC safepoints" step is SUPERSEDED.
+  First increment A0 (dispatch slot behind a measurement gate) =
+  task #75; cheap lever (overflow intrinsics) = #76; Track B head =
+  #69; Track C co-owned with the process-row design. Owns: mix
+  compile 7.35x, dialyzer, serving saturation, gen_server's ~18.7%
+  dispatch share, binparse residual.
+- **Process-row end-state** -- LANDED
+  (`docs/design/process-row-endstate.md`). The mailbox VecDeque
+  already IS the end-state (O(1)-unlink premise REJECTED on cache
+  grounds; monitor pooling REJECTED, OTP mints fresh per call). The
+  join = Box the Process (increment A, #77, mechanical) then the
+  resident checkout/check-in context (increment B, the hard chunk).
+  Honest budget: the join alone 90K -> ~83K ins/hop -- the row
+  reaches OTP only with machinery + term-model + dispatch together.
+  v0.8 interop reservations (AwaitMailbox wake bit,
+  AliasTarget::Channel) incorporated.
 - **Term-build arena (option B)** -- DESIGNED + DEFERRED with
   measured triggers: `docs/design/term-build-arena.md` + ADR 0028.
   The pooling allocator owns the residual (increment 1 = the
