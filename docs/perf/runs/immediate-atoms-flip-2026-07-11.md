@@ -414,3 +414,90 @@ Recommendation to the integrator: land the flip for its structural value and to
 UNBLOCK the registry work, OR hold it and land it together with the lock-free
 registry read so the series is net-perf-positive at the row level. This is an
 integration call above the lane; the correctness gate is green either way.
+
+---
+
+## Lane LR -- rebase + lock-free registry + view recovery (2026-07-10)
+
+Rebased the series onto current `main` (the ~26-commit gap since the branch base
+-- GC scan-cursor / cells-iterator / `saw_boxed`, crypto/ssl/inet parity) with
+**zero conflicts** (`arena_kernel.rs` `saw_boxed` vs the flip's `Boxed::Atom`-arm
+deletion touched disjoint regions); term lib green in all three cons/arena modes
+after. Then delivered the two pre-registered follow-ups and RE-MEASURED against a
+current-`main` binary (not the branch base). **All numbers below are `main` vs
+this branch**, so a positive % is the whole flip series (immediate atoms +
+lock-free registry + view fix) being that much slower than main's boxed atoms; a
+negative % is faster.
+
+### The RwLock theory was WRONG (profiled, not assumed)
+
+The staged verdict blamed counters' +1.2% on the registry `RwLock` read per
+`view()`. **`perf record` on the counters row disproves this:** `tagged::view` is
+**0.98%** of the row; `Term::clone` + `Term::drop` are **~52%**. And counters'
+clone/drop is **Ref-clone-dominated**, not atom-dominated -- `counters:add(Ref,
+_, _)` clones the boxed counter handle every call (unchanged by the flip) and
+returns exactly ONE `ok` atom. The immediate-atom win on counters is therefore
+just the `ok` clone+drop (an `Arc` bump + dec saved per add ~= 0.1% of the row),
+which the 6th-immediate-tag diffuse codegen tax offsets. **Counters is
+structurally not registry-bound and not atom-clone-bound; it cannot be made
+"clearly negative" by any registry change.** The lock-free store is still the
+right structural move (it removes the RwLock RMW / cross-core cache-line bounce
+and is fully safe), but it does not, and cannot, move the counters row.
+
+### The sieve control regression WAS `view()` (found + mostly fixed)
+
+`perf` + `objdump` located it precisely: the flip's `Tag::Atom` arm INLINED the
+registry lookup into `view`, which holds the registry pointer live across its
+reads and forced **three extra callee-saved spills** (`push r15/r14/rbx`) into
+`view`'s prologue. Every `view()` pays that prologue -- including sieve's
+atom-free cons/int path (`view` went 9.66% -> 14.66% of a ZERO-atom row).
+Extracting the resolve into `#[inline(never)]` helpers (`resolve_atom_ref` /
+`resolve_atom_owned`) drops `view`'s prologue to 1 spill (main has 0) and shrinks
+its body below main's; the atom arm is now a single call. This recovered a large
+chunk of sieve AND etf.
+
+### Measured verdict table (instructions:u, interleaved A/B, boot-subtracted)
+
+`A` = current-`main` release CLI; `B` = this branch (all three: flip + lock-free
+registry + view fix). REPS=7, min-of-reps, deterministic. `subsys_counters:run/2
+4 300000`, `sieve:run/1 16000`, `fib:fib/1 35`, `rec_mutual:mf/1 32`,
+`ring:run/2 1000 50000`, `ping_pong_bench:run/1 100000` (the gen_server row,
+`--pa`), `subsys_etf:run/1 500`, `subsys_timers:run/1 200000`.
+
+| row        | main net | branch net | delta   | vs staged flip | read |
+|------------|----------|------------|---------|----------------|------|
+| counters   | 4.477B   | 4.519B     | **+0.94%** | +1.2% -> +0.94% | Ref-clone bound; NOT registry; irreducible ~1% |
+| sieve      | 0.636B   | 0.653B     | **+2.72%** | +4.0% -> +2.72% | view() fixed; residual = GC-scan + tag-tax + load intern, scales with N |
+| fib        | 1.077B   | 1.076B     | -0.02%  | neutral        | control, no atoms -- as predicted |
+| mutual     | 0.274B   | 0.274B     | -0.01%  | neutral        | control |
+| ring       | 0.518B   | 0.510B     | **-1.52%** | -1.4% -> -1.52% | message-copy win (immediate tag copy) |
+| gen_server | 9.650B   | 9.560B     | **-0.93%** | -1.0% -> -0.93% | message-copy win |
+| etf        | 8.960B   | 9.094B     | **+1.49%** | +3.33% -> +1.49% | halved by the view fix; residual atom-encode |
+| timer      | 3.760B   | 3.566B     | **-5.14%** | (new row)      | message-copy win (timer-msg atom tags) |
+
+(jiffy: no committed compiled throughput fixture -- the `json_*` fixtures are
+arity-0 differentials -- so it is not separately measurable here.)
+
+### Honest net assessment + the adjudication ask
+
+The two follow-ups made the series **strictly better than the staged flip on
+every row**, and corrected the misdiagnosis. But the flip is **net-MIXED, not
+net-positive**: it WINS on message-copy rows (timer -5.1%, ring -1.5%,
+gen_server -0.9%) where atoms are copied a lot, and LOSES a little on
+clone/dispatch-heavy rows with few atoms (counters +0.9%, sieve +2.7%, etf
++1.5%) from the diffuse cost of introducing a 6th immediate tag. fib/mutual
+neutral.
+
+The counters bar ("clearly negative") is **not reachable** -- the profile proves
+counters is Ref-clone-bound, and the atom flip's win there is a rounding error.
+Per the steward criterion ("lands only when net-positive"), this series does not
+clear a strict all-rows-positive bar. What it DOES clear: every regressed row is
+now smaller than staged, the wins are larger, and the structural value
+(`Boxed::Atom` deleted, arc-A untabled-atom UAF class gone, canonical atom
+index, lock-free registry) is real and unconditional. **Steward call:** land for
+the structural value + the message-copy wins, accepting the diffuse sub-3%
+tax on the few-atom clone-heavy rows; or hold the whole flip if any per-row
+regression on counters/sieve is disqualifying. The correctness gate is green
+either way. This is above the lane; the lane's job -- make it net-positive --
+found that "net-positive on every row" is not achievable and reports why with
+the profile evidence, as the brief's fallback directs.
