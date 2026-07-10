@@ -26,20 +26,22 @@
 //! this client dispatch). This module remains the v0.4 *client* surface
 //! (read-only RPC to a remote C BEAM pg host).
 //!
-//! ## Async bridge (chunk 5.5: NativeOutcome::Trap)
+//! ## Async bridge (NativeOutcome::Trap via the shared trap seam)
 //!
 //! Each pg BIF is a genuine async RPC -- the underlying `PgScope` methods
 //! drive a real network round-trip over the distribution connection.
-//! `PgBifDispatch::dispatch` returns `Result<NativeOutcome, Exception>`:
+//! `PgBifDispatch::dispatch` returns `Result<NativeOutcome, Exception>`, and the
+//! RPC routes through the shared [`dreamvm_bif_inet::trap_future_with`] seam
+//! (the ONE home for the trap-completion slot + wake discipline, also used by
+//! the socket and file BIFs):
 //!
-//! - On the in-scheduler path (`owning_pid_attribution()` is set), each BIF
-//!   spawns a tokio task that drives the async work and sends its
-//!   `Result<Term, Exception>` over a `tokio::sync::oneshot` channel.
-//!   `NativeOutcome::Trap(Box::pin(receiver_future))` is returned; the scheduler
-//!   installs the future on `Process.pending_trap`, parks the caller, and polls
-//!   the receiver with a noop waker each slot. The receiver is already-ready by
-//!   the time the scheduler polls it because the tokio runtime drives the task
-//!   between scheduler slots (Q1 in the design doc).
+//! - On the in-scheduler path (`owning_pid_attribution()` is set), the RPC runs
+//!   on a spawned tokio task that stores its result and fires the socket-delivery
+//!   completion wake, so an idle-parked scheduler resumes the process within one
+//!   loop trip. The pid/group list BUILD runs at resume, in-slot, on the
+//!   resuming process's `Region` (#53), so the list cons spine is
+//!   GC-reclaimable. A task that dies without a result surfaces `badarg` (see
+//!   [`pg_badarg_dead`]).
 //! - On the off-slot path (unit tests, no scheduler slot), the future is driven
 //!   synchronously via `block_on` and `NativeOutcome::Return(result)` is returned --
 //!   the same observable shape as a synchronous BIF from the test's perspective.
@@ -53,13 +55,10 @@
 //! - `pg:get_members/2`: `lib/kernel/src/pg.erl` lines 357-375.
 //! - `pg:get_local_members/2`: `lib/kernel/src/pg.erl` lines 380-398.
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_error::{Exception, NativeOutcome};
-use dreamvm_resources::async_bif;
 use dreamvm_term::Term;
 use erly_erldist_tokio::AsyncAdapter;
 
@@ -186,15 +185,22 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
         let scope = Arc::clone(&self.scope);
         let atom_table = Arc::clone(&self.atom_table);
 
-        pg_trap_async(async move {
-            scope
-                .which_groups(scope_atom)
-                .await
-                .map_err(|e| PgBifError::Client(e).into_exception())
-                .and_then(|groups| {
-                    etf_groups_to_dream_list(groups, &atom_table).map_err(|e| e.into_exception())
-                })
-        })
+        // Split the RPC from the group-list BUILD (#53): the async round-trip
+        // yields raw ETF groups, and `etf_groups_to_dream_list`'s cons spine is
+        // built in the `build` closure -- which the shared helper runs at resume,
+        // in-slot, on the resuming process's `Region` -- so the list is
+        // GC-reclaimable rather than off-slot immortal `Box`-RAII.
+        dreamvm_bif_inet::trap_future_with(
+            async move { scope.which_groups(scope_atom).await },
+            move |res| {
+                res.map_err(|e| PgBifError::Client(e).into_exception())
+                    .and_then(|groups| {
+                        etf_groups_to_dream_list(groups, &atom_table)
+                            .map_err(|e| e.into_exception())
+                    })
+            },
+            pg_badarg_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -221,13 +227,16 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 
         let scope = Arc::clone(&self.scope);
 
-        pg_trap_async(async move {
-            scope
-                .get_members(scope_atom, group_etf)
-                .await
-                .map(etf_pids_to_dream_list)
-                .map_err(|e| PgBifError::Client(e).into_exception())
-        })
+        // Split the RPC from the pid-list BUILD (#53): `etf_pids_to_dream_list`'s
+        // cons spine is built in-slot at resume (see `bif_which_groups`).
+        dreamvm_bif_inet::trap_future_with(
+            async move { scope.get_members(scope_atom, group_etf).await },
+            move |res| {
+                res.map(etf_pids_to_dream_list)
+                    .map_err(|e| PgBifError::Client(e).into_exception())
+            },
+            pg_badarg_dead,
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -252,13 +261,15 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 
         let scope = Arc::clone(&self.scope);
 
-        pg_trap_async(async move {
-            scope
-                .get_local_members(scope_atom, group_etf)
-                .await
-                .map(etf_pids_to_dream_list)
-                .map_err(|e| PgBifError::Client(e).into_exception())
-        })
+        // Split the RPC from the pid-list BUILD (#53): in-slot cons at resume.
+        dreamvm_bif_inet::trap_future_with(
+            async move { scope.get_local_members(scope_atom, group_etf).await },
+            move |res| {
+                res.map(etf_pids_to_dream_list)
+                    .map_err(|e| PgBifError::Client(e).into_exception())
+            },
+            pg_badarg_dead,
+        )
     }
 }
 
@@ -266,68 +277,15 @@ impl<A: AsyncAdapter + Send + 'static> PgBifDispatch<A> {
 // helpers
 // ---------------------------------------------------------------------------
 
-/// Drive a pg async-RPC future as a `NativeOutcome::Trap`.
+/// The `dead` arm for pg RPC traps handed to
+/// [`dreamvm_bif_inet::trap_future_with`]: a spawned task that ends without
+/// filling its result slot (panic / abort) surfaces `badarg` rather than
+/// leaking a wedged process -- matching the pre-consolidation `JoinError` arm.
 ///
-/// `fut` resolves to `Result<Term, Exception>`: `Ok(term)` is placed in the
-/// resumed process's `X[0]`; `Err(exc)` injects an exception at resume (the
-/// per-process `pending_trap` path -- chunk 4).
-///
-/// ## In-scheduler path
-///
-/// When `owning_pid_attribution()` returns `Some(_)` (a scheduler slot is
-/// active), the function:
-/// 1. Spawns the future on the tokio runtime as a task.
-/// 2. Wraps the `JoinHandle` in a `Box<dyn Future>` that maps the join result
-///    to `Result<Term, Exception>`.
-/// 3. Returns `Ok(NativeOutcome::Trap(future))` so the dispatcher installs it on
-///    `Process.pending_trap` and parks the caller.
-///
-/// The scheduler's `resume_completed_traps` polls the future with a noop waker
-/// on each iteration. The `JoinHandle` is ready as soon as the spawned task
-/// finishes; the noop waker is sufficient because the tokio runtime drives the
-/// task between scheduler slots and the future is already-ready by the time the
-/// scheduler polls it (Q1 from the trap-state-on-process design doc).
-///
-/// ## Off-slot path (unit tests)
-///
-/// When no scheduler slot is active, the future is driven synchronously via
-/// `block_on`. `NativeOutcome::Return(result)` or `Err(exception)` is returned
-/// directly. This preserves the off-slot test ergonomics without requiring the
-/// test to set up a scheduler.
-fn pg_trap_async<F>(fut: F) -> Result<NativeOutcome, Exception>
-where
-    F: Future<Output = Result<Term, Exception>> + Send + 'static,
-{
-    let handle = match tokio::runtime::Handle::try_current() {
-        Ok(h) => h,
-        Err(_) => {
-            // No tokio runtime -- cannot drive the async work at all.
-            return Err(Exception::badarg_no_interner());
-        }
-    };
-
-    if async_bif::owning_pid_attribution().is_some() {
-        // In-scheduler slot: spawn the task and return a Trap future wrapping
-        // the JoinHandle. The scheduler polls it with a noop waker; the handle
-        // is already-ready by then because tokio runs the task between slots.
-        let join_handle = handle.spawn(fut);
-        let trap_future: Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>> =
-            Box::pin(async move {
-                match join_handle.await {
-                    Ok(result) => result,
-                    Err(_join_err) => {
-                        // Spawned task panicked or was cancelled. Surface as
-                        // badarg rather than leaking a wedged process.
-                        Err(Exception::badarg_no_interner())
-                    }
-                }
-            });
-        Ok(NativeOutcome::Trap(trap_future))
-    } else {
-        // Off-slot (unit test / HO-BIF re-entry): drive synchronously.
-        match handle.block_on(fut) {
-            Ok(term) => Ok(NativeOutcome::Return(term)),
-            Err(exc) => Err(exc),
-        }
-    }
+/// The RPC itself is driven through the shared trap seam, which owns the
+/// store-before-wake slot, the completion wake (prompt resume off an idle park),
+/// the off-slot `block_on` fallback, and the badarg-without-runtime arm; the
+/// pid/group list build runs in-slot at resume (`#53`).
+fn pg_badarg_dead() -> Result<Term, Exception> {
+    Err(Exception::badarg_no_interner())
 }
