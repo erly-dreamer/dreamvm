@@ -83,7 +83,7 @@ use crate::resource::{
     tls_socket_shutdown,
 };
 // K1 blocking-I/O trap helper, shared from `dreamvm-bif-inet`.
-use dreamvm_bif_inet::trap_io;
+use dreamvm_bif_inet::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
 // Resource tables (v0.4 bridging pattern)
@@ -3299,13 +3299,14 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
         .with_value(|ss| (ss.clone_inner(), ss.binary_mode()))
         .map_err(|_| badarg())?;
 
-    // K1: trap (the HTTPS request leg).
-    trap_io(async move {
-        match tls_socket_recv(&inner_arc, length).await {
-            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode)),
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+    // K1: trap (the HTTPS request leg). Split the async I/O from the payload
+    // BUILD so a list-mode charlist is consed in-slot at resume (on the resuming
+    // process's GC-reclaimable heap) rather than off-slot on a tokio worker
+    // (task #47). See `dreamvm_bif_inet::trap_io_build`.
+    trap_io_build(
+        async move { tls_socket_recv(&inner_arc, length).await },
+        move |data| tls_recv_io_to_term(data, binary_mode),
+    )
 }
 
 /// Render the bytes a passive `ssl:recv/2,3` produced as the OTP-shaped payload:
@@ -3316,6 +3317,19 @@ fn recv_payload_term(data: Vec<u8>, binary_mode: bool) -> Term {
         Term::binary(data)
     } else {
         bytes_to_charlist(&data)
+    }
+}
+
+/// Build the ssl recv `{ok, _}` / `{error, _}` term from the raw I/O result,
+/// honouring `{mode, _}`. Run in-slot at resume (the `trap_io_build` build
+/// closure) so the list-mode charlist cons spine is GC-reclaimable.
+fn tls_recv_io_to_term(data: Result<Vec<u8>, std::io::Error>, binary_mode: bool) -> Term {
+    match data {
+        Ok(d) => ok_tuple(recv_payload_term(d, binary_mode)),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            error_tuple(Term::atom(atom_timeout()))
+        }
+        Err(e) => error_tuple(io_error_term(&e)),
     }
 }
 
@@ -3351,26 +3365,25 @@ pub fn bif_recv_3(
         .with_value(|ss| (ss.clone_inner(), ss.binary_mode()))
         .map_err(|_| badarg())?;
 
-    // K1: trap (timeout applied inside the driver future).
-    trap_io(async move {
-        let result = match timeout_ms {
-            None => tls_socket_recv(&inner_arc, length).await,
-            Some(ms) => {
-                let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, tls_socket_recv(&inner_arc, length)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+    // K1: trap (timeout applied inside the driver future). The I/O yields raw
+    // bytes; the payload term is built in-slot at resume (`trap_io_build`), so a
+    // list-mode charlist is GC-reclaimable rather than off-slot immortal (#47).
+    trap_io_build(
+        async move {
+            match timeout_ms {
+                None => tls_socket_recv(&inner_arc, length).await,
+                Some(ms) => {
+                    let duration = std::time::Duration::from_millis(ms);
+                    match tokio::time::timeout(duration, tls_socket_recv(&inner_arc, length)).await
+                    {
+                        Ok(r) => r,
+                        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                    }
                 }
             }
-        };
-        match result {
-            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode)),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                error_tuple(Term::atom(atom_timeout()))
-            }
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+        },
+        move |data| tls_recv_io_to_term(data, binary_mode),
+    )
 }
 
 // ---------------------------------------------------------------------------

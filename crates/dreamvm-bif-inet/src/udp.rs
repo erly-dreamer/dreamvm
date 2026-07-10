@@ -61,7 +61,7 @@ use crate::atoms::{
     atom_badarg, atom_closed, atom_eafnosupport, atom_einval, atom_error, atom_no_runtime,
     atom_nxdomain, atom_ok, atom_timeout,
 };
-use crate::trap::trap_io;
+use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
 // Resource type
@@ -1232,15 +1232,28 @@ pub fn bif_udp_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutc
         .with_value(|us| (us.clone_inner(), us.binary_mode()))
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        match udp_recv(&inner, None).await {
-            Ok((from, data)) => {
-                let result = udp_recv_tuple(from, data, binary_mode);
-                ok_tuple(result)
-            }
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
+    // Split async I/O from the payload BUILD so a list-mode datagram's charlist
+    // is consed in-slot at resume (GC-reclaimable) rather than off-slot on a
+    // tokio worker (task #47). See `trap_io_build`.
+    trap_io_build(async move { udp_recv(&inner, None).await }, move |io| {
+        udp_recv_io_to_term(io, binary_mode)
     })
+}
+
+/// Build the udp recv `{ok, {IP, Port, Data}}` / `{error, _}` term from the raw
+/// I/O result, honouring `{mode, _}`. Run in-slot at resume (the `trap_io_build`
+/// build closure) so a list-mode `Data` charlist is GC-reclaimable.
+fn udp_recv_io_to_term(
+    io: Result<(SocketAddr, Vec<u8>), std::io::Error>,
+    binary_mode: bool,
+) -> Term {
+    match io {
+        Ok((from, data)) => ok_tuple(udp_recv_tuple(from, data, binary_mode)),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            error_tuple(Term::atom(atom_timeout()))
+        }
+        Err(e) => error_tuple(io_error_term(&e)),
+    }
 }
 
 /// Return `true` if the UDP socket is currently in an active mode (`once`,
@@ -1299,25 +1312,23 @@ pub fn bif_udp_recv_3(
         .with_value(|us| (us.clone_inner(), us.binary_mode()))
         .map_err(|_| badarg())?;
 
-    trap_io(async move {
-        let result = match timeout_ms {
-            None => udp_recv(&inner, None).await,
-            Some(ms) => {
-                let dur = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(dur, udp_recv(&inner, None)).await {
-                    Ok(r) => r,
-                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+    // Split async I/O from the payload BUILD (#47); timeout still applies to the
+    // I/O, the term builds in-slot at resume via `trap_io_build`.
+    trap_io_build(
+        async move {
+            match timeout_ms {
+                None => udp_recv(&inner, None).await,
+                Some(ms) => {
+                    let dur = std::time::Duration::from_millis(ms);
+                    match tokio::time::timeout(dur, udp_recv(&inner, None)).await {
+                        Ok(r) => r,
+                        Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+                    }
                 }
             }
-        };
-        match result {
-            Ok((from, data)) => ok_tuple(udp_recv_tuple(from, data, binary_mode)),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                error_tuple(Term::atom(atom_timeout()))
-            }
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+        },
+        move |io| udp_recv_io_to_term(io, binary_mode),
+    )
 }
 
 async fn udp_recv(

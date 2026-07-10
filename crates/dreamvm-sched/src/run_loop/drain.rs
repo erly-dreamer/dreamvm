@@ -3973,12 +3973,32 @@ impl Scheduler {
             let Some(proc) = self.table.get_mut(&pid) else {
                 continue;
             };
+
+            // C4 (#47): install the RESUMING process's young `Region` as the
+            // current arena for the poll. A trap future whose OUTER body builds
+            // its result term during this poll -- the recv family via
+            // `trap_io_build` -- then cons-allocates into THAT region
+            // (GC-reclaimable) instead of the off-slot `Box`-RAII immortal form a
+            // tokio-worker build strands (the leak). Cleared right after the
+            // poll. The process is parked (`TrapWaiting`), so this scheduler
+            // thread holds the only `&mut` to its `ProcessHeap` (`Send + !Sync`);
+            // the bump is race-free, exactly as `copy_message_home` bumps a
+            // parked receiver's region. `young_region_ptr` addresses the move-
+            // stable `Region` struct (not a slab), so it stays valid across a
+            // mid-poll slab growth. Read before borrowing `pending_trap`.
+            #[cfg(feature = "unsafe-arena")]
+            let region_ptr = proc.heap.young_region_ptr();
+
             let Some(fut) = proc.pending_trap.as_mut() else {
                 continue;
             };
             // `TrapFuture = Pin<Box<dyn Future>>`. `as_mut()` gives
             // `Pin<&mut dyn Future>`, which implements `Future::poll`.
+            #[cfg(feature = "unsafe-arena")]
+            dreamvm_term::set_current_arena(region_ptr);
             let poll_result = fut.as_mut().poll(&mut noop_cx);
+            #[cfg(feature = "unsafe-arena")]
+            dreamvm_term::clear_current_arena();
             match poll_result {
                 std::task::Poll::Pending => {
                     self.table.publish_pending_trap(&pid);
@@ -3987,14 +4007,25 @@ impl Scheduler {
                 std::task::Poll::Ready(Ok(result)) => {
                     proc.pending_trap = None;
                     proc.status = ProcessStatus::Runnable;
-                    // C4 flip: the trap future built `result` OUTSIDE any process
-                    // slot (no `current_arena` installed during the poll), so its
-                    // cons cells are heap-independent `Box`-RAII -- safe to hand
-                    // to the resuming process. Detach off-heap to make the
-                    // ownership explicit and uniform with the other cross-boundary
-                    // escapes (design section 3); flip-OFF this is `clone`, so the
-                    // default build is byte-identical.
-                    let result = result.copy_into(&mut dreamvm_term::Arena::off_heap());
+                    // Home the trap result into the RESUMING process's young
+                    // `Region` (GC-reclaimable), NOT `off_heap` (immortal
+                    // `Box`-RAII the Cheney GC never reclaims -- the #47 leak: a
+                    // `{mode, list}` recv strands its whole payload per call). A
+                    // recv result already built in-region during the poll is
+                    // re-homed here into the SAME region; the transient copy is
+                    // GC-reclaimable, so it stays leak-free (collapsing the second
+                    // copy is the #37 perf refinement, not a correctness matter).
+                    // A cross-process trap reply (`io:get_line` charlist,
+                    // `process_info` list) built in the OWNER's region is deep-
+                    // copied here into the resuming process's region -- the same
+                    // no-dangling-pointer discipline `copy_message_home` follows.
+                    // Under flip-OFF `copy_into` is `clone`, so the default build
+                    // is byte-identical.
+                    #[cfg(feature = "unsafe-arena")]
+                    let mut dest = dreamvm_term::Arena::for_region(region_ptr);
+                    #[cfg(not(feature = "unsafe-arena"))]
+                    let mut dest = dreamvm_term::Arena::off_heap();
+                    let result = result.copy_into(&mut dest);
                     // A `gen_tcp:connect` socket defaults to `{active, true}`
                     // (OTP `connect_options/2`). The connect trap future runs on
                     // a tokio worker thread where the per-VM socket-delivery

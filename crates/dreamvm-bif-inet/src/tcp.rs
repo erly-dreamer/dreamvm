@@ -66,7 +66,7 @@ use crate::resource::{
     socket_set_keepalive, socket_set_linger, socket_set_nodelay, socket_set_recbuf,
     socket_set_reuseaddr, socket_set_sndbuf, socket_set_tos, socket_shutdown, spawn_socket_reader,
 };
-use crate::trap::trap_io;
+use crate::trap::{trap_io, trap_io_build};
 
 // ---------------------------------------------------------------------------
 // Resource tables (v0.4 bridging pattern)
@@ -1866,23 +1866,24 @@ pub fn bif_recv_2(socket_term: Term, length_term: Term) -> Result<NativeOutcome,
     // list payload when `desc->mode == INET_MODE_LIST`
     // (`erts/emulator/drivers/common/inet_drv.c`). See the SoftOpts and
     // active-reader docs in `resource.rs`.
-    trap_io(async move {
-        // {packet, http*} returns a parsed tuple, not raw bytes.
-        if let Some(FrameMode::Http { binary }) = frame_mode {
-            return match socket_recv_http(&inner_arc).await {
-                Ok(parsed) => ok_tuple(http_parsed_to_term(&parsed, binary)),
-                Err(e) => error_tuple(io_error_term(&e)),
-            };
-        }
-        let result = match frame_mode {
-            Some(fm) => socket_recv_framed(&inner_arc, fm).await,
-            None => socket_recv(&inner_arc, length).await,
-        };
-        match result {
-            Ok(data) => ok_tuple(recv_payload_term(data, binary_mode, header)),
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+    // Split the async I/O (spawned on a worker) from the payload-term BUILD
+    // (`recv_io_to_term`, run in-slot at resume): a list-mode charlist then
+    // lands on the resuming process's GC-reclaimable young heap instead of the
+    // off-slot immortal `Box`-RAII form a worker build would strand (task #47).
+    trap_io_build(
+        async move {
+            // {packet, http*} carries the parsed struct; else the de-framed bytes.
+            match frame_mode {
+                Some(FrameMode::Http { binary }) => RecvIo::Http {
+                    binary,
+                    parsed: socket_recv_http(&inner_arc).await,
+                },
+                Some(fm) => RecvIo::Data(socket_recv_framed(&inner_arc, fm).await),
+                None => RecvIo::Data(socket_recv(&inner_arc, length).await),
+            }
+        },
+        move |io| recv_io_to_term(io, binary_mode, header),
+    )
 }
 
 /// Wrap the received bytes in the shape the socket's `{mode, _}` flag dictates:
@@ -1898,6 +1899,47 @@ fn recv_payload_term(data: Vec<u8>, binary_mode: bool, header: u32) -> Term {
         crate::resource::binary_payload_with_header(&data, header)
     } else {
         bytes_to_charlist(&data)
+    }
+}
+
+/// The raw I/O outcome a recv trap carries across the tokio-worker hop, kept as
+/// DATA (bytes / parsed struct) rather than a built `Term`. The payload `Term`
+/// is built from it later, in-slot at trap resume (`recv_io_to_term` runs in the
+/// `trap_io_build` outer future with the resuming process's arena installed), so
+/// a list-mode charlist's cons spine is GC-reclaimable instead of the off-slot
+/// `Box`-RAII immortal form a worker build leaves (task #47).
+enum RecvIo {
+    /// Raw / length-prefix / line framing: the de-framed bytes.
+    Data(Result<Vec<u8>, std::io::Error>),
+    /// `{packet, http*}`: the parsed request/response line + the binary flag.
+    Http {
+        binary: bool,
+        parsed: Result<HttpParsed, std::io::Error>,
+    },
+}
+
+/// Build the recv `{ok, _}` / `{error, _}` term from a [`RecvIo`], honouring the
+/// socket's `{mode, _}` and `{header, N}`. The build closure the recv traps hand
+/// to `trap_io_build`; runs in-slot at resume.
+fn recv_io_to_term(io: RecvIo, binary_mode: bool, header: u32) -> Term {
+    match io {
+        RecvIo::Http {
+            binary,
+            parsed: Ok(p),
+        } => ok_tuple(http_parsed_to_term(&p, binary)),
+        RecvIo::Http { parsed: Err(e), .. } => recv_err_to_term(&e),
+        RecvIo::Data(Ok(data)) => ok_tuple(recv_payload_term(data, binary_mode, header)),
+        RecvIo::Data(Err(e)) => recv_err_to_term(&e),
+    }
+}
+
+/// Map a recv I/O error to its OTP reason term: `{error, timeout}` for the
+/// recv/3 deadline (`TimedOut`), else the POSIX atom via `io_error_term`.
+fn recv_err_to_term(e: &std::io::Error) -> Term {
+    if e.kind() == std::io::ErrorKind::TimedOut {
+        error_tuple(Term::atom(atom_timeout()))
+    } else {
+        error_tuple(io_error_term(e))
     }
 }
 
@@ -1971,43 +2013,44 @@ pub fn bif_recv_3(
         ))));
     }
 
-    // K1: trap (timeout applied inside the driver future). The recv future
-    // yields the inner `{ok, _}` payload term: under the socket's `{mode, _}` a
-    // binary (binary mode) or an Erlang string of byte integers (list mode) for
-    // raw / length-prefix / line modes -- honoured exactly like recv/2 and the
-    // active reader -- or a parsed `http_*` tuple for `{packet, http*}`.
-    trap_io(async move {
-        let recv = async {
-            match frame_mode {
-                Some(FrameMode::Http { binary }) => socket_recv_http(&inner_arc)
-                    .await
-                    .map(|parsed| http_parsed_to_term(&parsed, binary)),
-                Some(fm) => socket_recv_framed(&inner_arc, fm)
-                    .await
-                    .map(|data| recv_payload_term(data, binary_mode, header)),
-                None => socket_recv(&inner_arc, length)
-                    .await
-                    .map(|data| recv_payload_term(data, binary_mode, header)),
-            }
-        };
-        let result = match timeout_ms {
-            None => recv.await,
-            Some(ms) => {
-                let duration = std::time::Duration::from_millis(ms);
-                match tokio::time::timeout(duration, recv).await {
-                    Ok(r) => r,
-                    Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout")),
+    // K1: trap (timeout applied inside the driver future). The I/O yields raw
+    // DATA (bytes / parsed struct); the payload term is built from it in-slot at
+    // resume (`recv_io_to_term` via `trap_io_build`), so a list-mode charlist's
+    // cons spine is GC-reclaimable rather than off-slot immortal (task #47).
+    // Under `{mode, _}`: a binary (binary mode) or an Erlang string of byte
+    // integers (list mode) for raw / length-prefix / line modes, or a parsed
+    // `http_*` tuple for `{packet, http*}`.
+    trap_io_build(
+        async move {
+            let recv = async {
+                match frame_mode {
+                    Some(FrameMode::Http { binary }) => RecvIo::Http {
+                        binary,
+                        parsed: socket_recv_http(&inner_arc).await,
+                    },
+                    Some(fm) => RecvIo::Data(socket_recv_framed(&inner_arc, fm).await),
+                    None => RecvIo::Data(socket_recv(&inner_arc, length).await),
+                }
+            };
+            match timeout_ms {
+                None => recv.await,
+                Some(ms) => {
+                    let duration = std::time::Duration::from_millis(ms);
+                    match tokio::time::timeout(duration, recv).await {
+                        Ok(r) => r,
+                        // A deadline miss yields `{error, timeout}` regardless of
+                        // frame mode; carry it as a TimedOut so the in-slot build
+                        // maps it uniformly.
+                        Err(_) => RecvIo::Data(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timeout",
+                        ))),
+                    }
                 }
             }
-        };
-        match result {
-            Ok(payload) => ok_tuple(payload),
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                error_tuple(Term::atom(atom_timeout()))
-            }
-            Err(e) => error_tuple(io_error_term(&e)),
-        }
-    })
+        },
+        move |io| recv_io_to_term(io, binary_mode, header),
+    )
 }
 
 // ---------------------------------------------------------------------------

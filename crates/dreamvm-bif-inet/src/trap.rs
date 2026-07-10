@@ -162,3 +162,66 @@ where
         Ok(NativeOutcome::Return(handle.block_on(fut)))
     }
 }
+
+/// A blocking-I/O trap that SPLITS the async I/O from the result-term BUILD, so
+/// the term is not consed on a tokio worker (task #47).
+///
+/// `io` performs only the async I/O and resolves to a plain data value (e.g. the
+/// received `Vec<u8>`); it runs on a spawned tokio task exactly like [`trap_io`].
+/// `build` maps that data into the `{ok, _}` / `{error, _}` term -- and it runs
+/// in the OUTER future, which the scheduler polls in `resume_completed_traps`
+/// with the resuming process's young `Region` installed as the current arena.
+/// So a list-mode payload's charlist cons spine is built ON the resuming
+/// process's GC-reclaimable heap instead of the off-slot `Box`-RAII (immortal)
+/// form a worker-thread build leaves -- the fix for the unbounded list-mode recv
+/// leak. Binary payloads are unaffected either way (`Arc`-boxed, freed on drop),
+/// but routing them through the same seam keeps the recv path uniform.
+///
+/// The spawned task carries only the (already-owned) I/O data across the thread
+/// hop, never a `Term`, so there is no cross-thread `Term` sharing to reason
+/// about. The off-slot fallback (no scheduler slot) drives the I/O synchronously
+/// and builds inline, matching [`trap_io`]'s test ergonomics.
+pub fn trap_io_build<F, T, B>(io: F, build: B) -> Result<NativeOutcome, Exception>
+where
+    F: Future<Output = T> + Send + 'static,
+    T: Send + 'static,
+    B: FnOnce(T) -> Term + Send + 'static,
+{
+    let handle = match tokio::runtime::Handle::try_current() {
+        Ok(h) => h,
+        Err(_) => return Err(Exception::badarg_no_interner()),
+    };
+
+    if async_bif::owning_pid_attribution().is_some() {
+        // Spawn ONLY the I/O; fire the socket-delivery waker the instant it
+        // resolves (the persistent-acceptor liveness seam, see `trap_io`).
+        let wake = socket_delivery::waker();
+        let join_handle = handle.spawn(async move {
+            let data = io.await;
+            wake.wake();
+            data
+        });
+        let trap_future: Pin<Box<dyn Future<Output = Result<Term, Exception>> + Send + 'static>> =
+            Box::pin(async move {
+                match join_handle.await {
+                    // `build` runs HERE -- on the scheduler thread, during the
+                    // resume poll, with the process arena installed.
+                    Ok(data) => Ok(build(data)),
+                    Err(_join_err) => {
+                        let atom = |s: &[u8]| {
+                            Term::atom(erly_symbols::Atom::from_utf8(s).expect("static atom"))
+                        };
+                        Ok(Term::tuple(vec![atom(b"error"), atom(b"closed")]))
+                    }
+                }
+            });
+        tracing::trace!(
+            target: "dreamvm_resources::trap",
+            "trap_io_build_armed",
+        );
+        Ok(NativeOutcome::Trap(trap_future))
+    } else {
+        // Off-slot (unit test / HO-BIF re-entry): drive + build synchronously.
+        Ok(NativeOutcome::Return(build(handle.block_on(io))))
+    }
+}
