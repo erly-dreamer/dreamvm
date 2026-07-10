@@ -441,8 +441,10 @@ at the next session start):
   passive buffered recv ~23us/op (min 6.6us vs OTP 4.7us).
 - Per-opcode dispatch: binparse -11% net (to 22.0x), pingpong -2.1%.
 - NIF floor: crypto hash 0.95x PARITY, zstd 0.41x FASTER, crypto AEAD
-  28x GROSSLY-OFF (RustCrypto aes-gcm library gap; ring::aead lever),
-  jiffy 3.0x/6.6x over budget.
+  28x GROSSLY-OFF (RustCrypto aes-gcm library gap; ring::aead lever
+  -- LANDED next session: 28.35x -> **2.10x** ins on-main-confirmed,
+  `runs/crypto-aead-ring-2026-07-11.md`; residual = the boundary
+  payload-copy tax, its own lane), jiffy 3.0x/6.6x over budget.
 - TWO correctness P0s found + fixed the same day: the list-mode
   trap-result LEAK (RSS +88MiB/round -> flat; class fix, in-slot
   builds + region homing) and the latched-JoinHandle trap race (the

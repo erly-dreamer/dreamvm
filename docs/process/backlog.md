@@ -270,13 +270,22 @@ REMAINING QUEUE (task list is authoritative; ranked):
   the eval wedge, different producers; slow FS/pg wedges them) + the
   bounded off-slot list spines (pread-multi, pg, DNS, HTTP-active) --
   ONE lane, same files, trap_io/trap_io_build in lock-step.
-- crypto AEAD -> ring::aead (28x, no-surprises class).
-- JIT bit-syntax walk (binparse residual 22x = interpreter dispatch);
-  admission W3 (Y-reg tuple ops, ~doubles the accepted set); both
-  compiler.rs -- sequence, don't parallelize.
+- JIT bit-syntax walk (binparse residual ~35.6x on the resized clean
+  row = interpreter dispatch); admission W3 (Y-reg tuple ops, ~doubles
+  the accepted set); both compiler.rs -- sequence, don't parallelize.
 - Immediate atoms STEP-B (design-complete staged term-model lane).
-- jiffy profile (3.0x/6.6x, memory-bound); socket list-mode batch-cons
-  (#37, now unblocked); TLS accept-default audit; Region::len cache.
+- jiffy profile (3.0x/6.6x, memory-bound); socket list-mode single
+  in-region build (#37 -- QUADRATIC in packet size, 40.7x at 1.2MB
+  packets: charlist segment-append per read suspected; assemble the
+  frame as a BINARY, convert once); TLS accept-default audit;
+  Region::len cache.
+- start_timer BLOCKING insertion cost (~15-17us/op wall, ins-cheap --
+  ~20-35x wall vs OTP at high cardinality; profile off-CPU, not ins;
+  rebaseline run doc + task #57).
+- Native-boundary payload copy tax (post-AEAD residual, 2.10x -> 1.5x
+  path): Cow/zero-copy flatten_iodata for contiguous binaries +
+  adopt-not-copy Term::binary(Vec) (term-model adjacent, sequence with
+  immediate-atoms; task #58).
 - Allocator flip decision: recommendation is NO-FLIP on the
   re-baselined 2x2 (steward call; one mix-compile re-check owed).
 
