@@ -9122,6 +9122,22 @@ pub fn bump_code_load_epoch() {
     CODE_LOAD_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Address of the global [`CODE_LOAD_EPOCH`] atomic, stable for the process
+/// lifetime (it is a `static`).
+///
+/// The JIT bakes this address as an immediate and emits an inline SeqCst
+/// `atomic_load` at each cross-module `CallExt` epoch guard, replacing a
+/// call/ret to `shim_code_load_epoch` -> [`code_load_epoch`] (two non-inlinable
+/// frames per site) with a single load. SeqCst is stronger than the [`Acquire`]
+/// that [`code_load_epoch`] uses, so it still pairs with the [`bump_code_load_epoch`]
+/// Release bump: observing a bumped epoch implies the newly-installed code is
+/// visible.
+///
+/// [`Acquire`]: std::sync::atomic::Ordering::Acquire
+pub fn code_load_epoch_addr() -> usize {
+    &CODE_LOAD_EPOCH as *const std::sync::atomic::AtomicU64 as usize
+}
+
 fn resolve_export_call_cached(
     caller_module: &DreamModule,
     caller_ip: usize,

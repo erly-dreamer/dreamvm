@@ -85,21 +85,20 @@ use crate::frame::{
 };
 use crate::shims::{
     shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
-    shim_bif1, shim_bif2, shim_code_load_epoch, shim_deallocate, shim_filter_rem_ne_zero,
-    shim_get_hd, shim_get_list, shim_get_map_elements, shim_get_record_elements,
-    shim_get_record_field, shim_get_tl, shim_get_tuple_element, shim_has_map_fields,
-    shim_is_any_native_record, shim_is_atom, shim_is_binary, shim_is_bitstring, shim_is_boolean,
-    shim_is_eq_exact, shim_is_float, shim_is_function, shim_is_function2, shim_is_ge,
-    shim_is_integer, shim_is_list, shim_is_lt, shim_is_map, shim_is_native_record, shim_is_nil,
-    shim_is_nonempty_list, shim_is_number, shim_is_pid, shim_is_port, shim_is_record_accessible,
-    shim_is_reference, shim_is_tagged_tuple, shim_is_tuple, shim_move_lit_x, shim_move_lit_y,
-    shim_move_x_x, shim_move_x_y, shim_move_y_x, shim_process_exit_continue,
-    shim_process_exit_wait, shim_process_exit_wait_timeout, shim_process_loop_rec_end,
-    shim_process_loop_rec_peek, shim_process_remove_message, shim_process_send,
-    shim_process_wait_drain, shim_put_list, shim_put_map_assoc, shim_put_map_exact,
-    shim_put_record, shim_put_tuple, shim_raw_tail_unwind, shim_select_tuple_arity,
-    shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int, shim_test_arity,
-    shim_typed_current_spill,
+    shim_bif1, shim_bif2, shim_deallocate, shim_filter_rem_ne_zero, shim_get_hd, shim_get_list,
+    shim_get_map_elements, shim_get_record_elements, shim_get_record_field, shim_get_tl,
+    shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record, shim_is_atom,
+    shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
+    shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
+    shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
+    shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
+    shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
+    shim_process_exit_continue, shim_process_exit_wait, shim_process_exit_wait_timeout,
+    shim_process_loop_rec_end, shim_process_loop_rec_peek, shim_process_remove_message,
+    shim_process_send, shim_process_wait_drain, shim_put_list, shim_put_map_assoc,
+    shim_put_map_exact, shim_put_record, shim_put_tuple, shim_raw_tail_unwind,
+    shim_select_tuple_arity, shim_select_val, shim_spill_frame, shim_store_bool, shim_store_int,
+    shim_test_arity, shim_typed_current_spill,
 };
 
 // These imports are only used in the unsafe-jit execution path.
@@ -671,7 +670,6 @@ impl JitCompiler {
             "shim_process_wait_drain",
             shim_process_wait_drain as *const u8,
         );
-        jit_builder.symbol("shim_code_load_epoch", shim_code_load_epoch as *const u8);
 
         let jit_module = JITModule::new(jit_builder);
         Ok(Self {
@@ -2251,7 +2249,6 @@ fn emit_body(
         process_send: declare_shim(jit_module, "shim_process_send", &sig)?,
         process_remove_message: declare_shim(jit_module, "shim_process_remove_message", &sig)?,
         process_wait_drain: declare_shim(jit_module, "shim_process_wait_drain", &sig)?,
-        code_load_epoch: declare_shim(jit_module, "shim_code_load_epoch", &sig)?,
     };
 
     // Rebuild the (deterministic) main signature for this Context. The function
@@ -7277,12 +7274,12 @@ fn emit_instrs(
             //
             //   1. EPOCH GUARD (P1): a native caller BAKES the callee's `FuncId`
             //      into its machine code, so a hot code reload between compile and
-            //      call would make it STALE. Load the global `code_load_epoch`
-            //      (Acquire, via `shim_code_load_epoch`) and compare to the
-            //      compile-time snapshot `ext.epoch0`; if it MOVED, DEOPT -- the
-            //      interpreter re-run re-resolves `dest` through the live
-            //      `module_table` (OTP late-binding), so a reload is NEVER served the
-            //      stale native entry. The Acquire load pairs with the reload's
+            //      call would make it STALE. Inline an `atomic_load` of the global
+            //      `code_load_epoch` (SeqCst, see `emit_ext_epoch_guard`) and
+            //      compare to the compile-time snapshot `ext.epoch0`; if it MOVED,
+            //      DEOPT -- the interpreter re-run re-resolves `dest` through the
+            //      live `module_table` (OTP late-binding), so a reload is NEVER
+            //      served the stale native entry. The load pairs with the reload's
             //      Release bump: observing the new epoch implies the new code is
             //      visible. This closes the concurrent mid-flight reload window the
             //      whole-cache P0 clear cannot (P0 only fires at the next hook entry).
@@ -7335,16 +7332,7 @@ fn emit_instrs(
                     continue;
                 };
                 if let Some(raw) = ext.raw_fixnum.get(&key).copied() {
-                    emit_ext_epoch_guard(
-                        builder,
-                        jit_module,
-                        shim_ids,
-                        ext.epoch0,
-                        frame_ptr,
-                        ctx_ptr,
-                        zero,
-                        deopt_block,
-                    );
+                    emit_ext_epoch_guard(builder, ext.epoch0, deopt_block);
                     if charge {
                         charge_reductions(builder, frame_ptr, raw.reduction_cost);
                     }
@@ -7365,16 +7353,7 @@ fn emit_instrs(
                     block_terminated = false;
                     continue;
                 }
-                emit_ext_epoch_guard(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    ext.epoch0,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    deopt_block,
-                );
+                emit_ext_epoch_guard(builder, ext.epoch0, deopt_block);
                 let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                 let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                 let status = builder.inst_results(call)[0];
@@ -7405,16 +7384,7 @@ fn emit_instrs(
                     block_terminated = true;
                     continue;
                 };
-                emit_ext_epoch_guard(
-                    builder,
-                    jit_module,
-                    shim_ids,
-                    ext.epoch0,
-                    frame_ptr,
-                    ctx_ptr,
-                    zero,
-                    deopt_block,
-                );
+                emit_ext_epoch_guard(builder, ext.epoch0, deopt_block);
                 let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
                 let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
                 let status = builder.inst_results(call)[0];
@@ -8720,10 +8690,6 @@ struct ShimIds {
     process_send: FuncId,
     process_remove_message: FuncId,
     process_wait_drain: FuncId,
-    /// The cross-module `CallExt` hot-swap epoch guard (P1). Reads
-    /// `dreamvm_interp::code_load_epoch()` (Acquire); the emitted guard compares
-    /// it to the compile-time snapshot and deopts on a reload.
-    code_load_epoch: FuncId,
 }
 
 // ---------------------------------------------------------------------------
@@ -8743,33 +8709,35 @@ use call_shim;
 /// Emit the cross-module `CallExt` hot-swap epoch guard (P1), leaving the builder
 /// positioned on a fresh, sealed "epoch unchanged" block.
 ///
-/// Calls `shim_code_load_epoch` (a genuine Rust Acquire load of the global
-/// `code_load_epoch`, opaque to Cranelift so it cannot be reordered across it),
-/// compares to the compile-time snapshot `epoch0`, and branches to `deopt_block`
-/// when they differ -- so a hot code reload since compile time re-runs the region
-/// in the interpreter (which re-resolves the callee through the live
-/// `module_table`) rather than calling the baked, now-stale native entry.
-#[allow(clippy::too_many_arguments)]
-fn emit_ext_epoch_guard(
-    builder: &mut FunctionBuilder<'_>,
-    jit_module: &mut JITModule,
-    shim_ids: &ShimIds,
-    epoch0: u64,
-    frame_ptr: cranelift_codegen::ir::Value,
-    ctx_ptr: cranelift_codegen::ir::Value,
-    zero: cranelift_codegen::ir::Value,
-    deopt_block: Block,
-) {
-    let cur = call_shim!(
-        builder,
-        jit_module,
-        shim_ids.code_load_epoch,
-        frame_ptr,
-        ctx_ptr,
-        zero,
-        zero,
-        zero
-    );
+/// Emits an INLINE SeqCst `atomic_load` of the process-global
+/// `dreamvm_interp::code_load_epoch` (its address, baked as an immediate, is
+/// stable -- the atomic is a process-lifetime `static`), compares to the
+/// compile-time snapshot `epoch0`, and branches to `deopt_block` when they differ
+/// -- so a hot code reload since compile time re-runs the region in the
+/// interpreter (which re-resolves the callee through the live `module_table`)
+/// rather than calling the baked, now-stale native entry.
+///
+/// This replaces a call/ret to `shim_code_load_epoch` (which itself called out to
+/// `code_load_epoch` -- two non-inlinable frames per `CallExt` site) with one
+/// load. Correctness is preserved on both axes the shim provided:
+///
+///   - MEMORY ORDER: `atomic_load` is SeqCst, stronger than the Acquire
+///     `code_load_epoch` used, and it creates happens-before edges Cranelift will
+///     not reorder the guard across (the doc contract of the opcode). So observing
+///     the reload's Release `bump_code_load_epoch` here still implies the newly
+///     installed `module_table` code is visible -- the exact pairing the shim's
+///     opaque-call Acquire load gave.
+///   - OBSERVATION BOUNDARY: the load is emitted PER `CallExt` SITE and reads the
+///     LIVE global each time the guard runs, so a concurrent mid-region bump is
+///     observed at the next external-call boundary -- OTP late-binding semantics,
+///     unchanged from the per-site shim call. Pinned by
+///     `tests/callext_epoch_guard.rs`.
+fn emit_ext_epoch_guard(builder: &mut FunctionBuilder<'_>, epoch0: u64, deopt_block: Block) {
+    let epoch_addr = dreamvm_interp::code_load_epoch_addr();
+    let addr = builder.ins().iconst(I64, epoch_addr as i64);
+    let cur = builder
+        .ins()
+        .atomic_load(I64, MemFlagsData::trusted(), addr);
     let e0 = builder.ins().iconst(I64, epoch0 as i64);
     let changed = builder.ins().icmp(IntCC::NotEqual, cur, e0);
     let guard_ok = builder.create_block();
