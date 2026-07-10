@@ -889,17 +889,32 @@ impl JitCompiler {
         // the code even for a standalone caller; the hook drains them into their
         // own cache entries so a direct sibling call finds compiled code.
         if let Some(members) = recursion_scc(module, &func_ir, self.bif_table.as_ref()) {
-            let mut compiled = compile_scc(
-                &mut self.jit_module,
-                module,
-                &members,
-                self.bif_table.as_ref(),
-            )?;
-            // `compile_scc` returns entry-first (matching `members`, which starts
-            // at the requested head). The entry owns the siblings.
-            let mut entry = compiled.remove(0);
-            entry._native_callees = compiled;
-            return Ok(entry);
+            // Plan any non-member native call-outs (e.g. sieve's list-comprehension
+            // helper). `Some` -> proceed to `compile_scc` with the resolved map;
+            // `None` -> a call-out target could not be lowered to a single-shot
+            // native callee, so recursion mode cannot represent this SCC and we
+            // fall through to the leaf path (the prior behaviour: a bouncing
+            // self-call). A pure self / mutual recursion has no call-outs and gets
+            // `Some(empty)`.
+            if let Some((call_out_map, mut call_out_callees)) =
+                self.plan_recursion_call_outs(module, &members, ext_view)?
+            {
+                let mut compiled = compile_scc(
+                    &mut self.jit_module,
+                    module,
+                    &members,
+                    &call_out_map,
+                    self.bif_table.as_ref(),
+                )?;
+                // `compile_scc` returns entry-first (matching `members`, which
+                // starts at the requested head). The entry owns the siblings AND
+                // the call-out callees so their pinned literals + code outlive it.
+                let mut entry = compiled.remove(0);
+                entry._native_callees = compiled;
+                entry._native_callees.append(&mut call_out_callees);
+                return Ok(entry);
+            }
+            // else: fall through to the leaf path below.
         }
 
         // S3d compile-graph. Plan + compile which local callees are reached by a
@@ -1037,6 +1052,94 @@ impl JitCompiler {
         }
         Ok((native_map, owned_callees))
     }
+
+    /// Plan the NON-member native call-outs of a recursion SCC (a `Call` from a
+    /// member body to a function OUTSIDE the SCC -- e.g. sieve's
+    /// list-comprehension helper). Each such callee is compiled into the shared
+    /// module and OWNED so its pinned literals + code outlive the calling body;
+    /// its `FuncId` is threaded to the recursion codegen through the returned map.
+    ///
+    /// Returns `Some((map, callees))` when every call-out target lowers to a
+    /// SINGLE-SHOT native callee (returns `JITFRAME_OK` with its result in X0, or
+    /// a deopt having made no observable progress -- never a mid-flight
+    /// unwind/yield). A pure self / mutual recursion has no call-outs and yields
+    /// `Some(empty)`. Returns `None` when a target cannot be so lowered, so the
+    /// caller falls back to the leaf path (a bouncing self-call) rather than
+    /// mis-lowering a callee that could yield mid-recursion.
+    fn plan_recursion_call_outs(
+        &mut self,
+        module: &DreamModule,
+        members: &[SccMember],
+        ext_view: &ExtView,
+    ) -> Result<Option<RecursionCallOutPlan>, JitError> {
+        let member_labels: HashSet<u32> = members.iter().map(|m| m.func_ir.entry.0).collect();
+        let label_map: HashMap<u32, &FunctionIr> =
+            module.functions.iter().map(|f| (f.entry.0, f)).collect();
+
+        // Collect the distinct non-member `Call` targets across all member bodies.
+        let mut targets: Vec<u32> = Vec::new();
+        for m in members {
+            let (s, e) = function_instruction_range(module, &m.func_ir);
+            for instr in &module.instructions[s..e] {
+                if let Instruction::Call { label, .. } = instr
+                    && !member_labels.contains(&label.0)
+                    && !targets.contains(&label.0)
+                {
+                    targets.push(label.0);
+                }
+            }
+        }
+
+        let mut native_map: HashMap<u32, FuncId> = HashMap::new();
+        let mut owned: Vec<CompiledFunction> = Vec::new();
+        for label_n in targets {
+            let Some(callee) = label_map.get(&label_n).copied() else {
+                return Ok(None); // unresolved local target -> no recursion mode
+            };
+            let compiled = match self.compile_function_with_ext(
+                module,
+                callee.name.clone(),
+                callee.arity,
+                ext_view,
+            ) {
+                Ok(c) => c,
+                Err(_) => return Ok(None), // callee not JIT-compilable -> fall back
+            };
+            if !callee_is_single_shot(module, callee, &compiled, self.bif_table.as_ref()) {
+                return Ok(None);
+            }
+            native_map.insert(label_n, compiled.func_id);
+            owned.push(compiled);
+        }
+        Ok(Some((native_map, owned)))
+    }
+}
+
+/// The resolved non-member native call-out targets of a recursion SCC
+/// (`entry-label -> FuncId`) plus the owned compiled callees whose pinned
+/// literals + code must outlive the calling body.
+type RecursionCallOutPlan = (HashMap<u32, FuncId>, Vec<CompiledFunction>);
+
+/// A compiled callee is SINGLE-SHOT (returns only `JITFRAME_OK` or a
+/// no-progress deopt, never a mid-flight unwind/yield) when a recursion body
+/// may native-call it and, on a non-OK status, safely re-execute the whole call
+/// in the interpreter. Two shapes qualify: the list-filter-rem shim (one native
+/// call, OK-or-deopt), and a plain non-recursive leaf with no self-tail backedge
+/// (the S3b loop is the only leaf that can return `JITFRAME_YIELD`). The shim's
+/// IR carries a self-tail `call_only`, so it must be recognised BEFORE the
+/// backedge check, which its IR would otherwise fail.
+fn callee_is_single_shot(
+    module: &DreamModule,
+    callee_ir: &FunctionIr,
+    compiled: &CompiledFunction,
+    bif_table: &BifTable,
+) -> bool {
+    let (s, e) = function_instruction_range(module, callee_ir);
+    let slice = &module.instructions[s..e];
+    if list_filter_rem_ne_zero_plan(callee_ir, slice, bif_table).is_some() {
+        return true;
+    }
+    !compiled.recursive && !has_self_tail_backedge(module, callee_ir)
 }
 
 // ---------------------------------------------------------------------------
@@ -3370,16 +3473,17 @@ fn compile_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
+    extern_natives: &HashMap<u32, FuncId>,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     // Diagnostic: count one batch compile per SCC (self / mutual / tail-cycle).
     RECURSIVE_SCC_LOWERINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tail_return_calls = members.iter().all(|m| m.cache_guarded_x_operands);
     if tail_return_calls && fused_tail_cycle_admitted(module, members) {
-        return compile_fused_tail_scc(jit_module, module, members, bif_table);
+        return compile_fused_tail_scc(jit_module, module, members, extern_natives, bif_table);
     }
     if !tail_return_calls && fused_non_tail_scc_admitted(module, members) {
-        return compile_fused_non_tail_scc(jit_module, module, members, bif_table);
+        return compile_fused_non_tail_scc(jit_module, module, members, extern_natives, bif_table);
     }
     // 1. Declare every member's `FuncId` first (so a cross-member call has a
     //    target to reference) and build the shared member map used by every
@@ -3407,7 +3511,6 @@ fn compile_scc(
         member_map.insert(m.func_ir.entry.0, (body_fid, m.func_ir.arity));
     }
     let member_map = Arc::new(member_map);
-    let empty_native: HashMap<u32, FuncId> = HashMap::new();
     let empty_ext = ExtCallCtx::default();
 
     // The whole SCC's identity, for set-wide demotion (entry first).
@@ -3436,7 +3539,7 @@ fn compile_scc(
             module,
             &m.func_ir,
             instrs,
-            &empty_native,
+            extern_natives,
             &empty_ext,
             Some(rec),
             &m.y_depth,
@@ -3686,19 +3789,27 @@ fn compile_fused_non_tail_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
+    extern_natives: &HashMap<u32, FuncId>,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     if members.len() == 1 {
-        return compile_fused_non_tail_direct_scc(jit_module, module, members, bif_table);
+        return compile_fused_non_tail_direct_scc(
+            jit_module,
+            module,
+            members,
+            extern_natives,
+            bif_table,
+        );
     }
 
-    compile_fused_non_tail_shared_scc(jit_module, module, members, bif_table)
+    compile_fused_non_tail_shared_scc(jit_module, module, members, extern_natives, bif_table)
 }
 
 fn compile_fused_non_tail_direct_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
+    extern_natives: &HashMap<u32, FuncId>,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
@@ -3716,7 +3827,6 @@ fn compile_fused_non_tail_direct_scc(
         .iter()
         .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
         .collect();
-    let empty_native: HashMap<u32, FuncId> = HashMap::new();
     let empty_ext = ExtCallCtx::default();
 
     let mut states = Vec::with_capacity(members.len());
@@ -3738,7 +3848,7 @@ fn compile_fused_non_tail_direct_scc(
             module,
             &m.func_ir,
             &instrs,
-            &empty_native,
+            extern_natives,
             &empty_ext,
             Some(rec),
             &y_depth,
@@ -3783,6 +3893,7 @@ fn compile_fused_non_tail_shared_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
+    extern_natives: &HashMap<u32, FuncId>,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let body_fid =
@@ -3803,7 +3914,6 @@ fn compile_fused_non_tail_shared_scc(
         .iter()
         .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
         .collect();
-    let empty_native: HashMap<u32, FuncId> = HashMap::new();
     let empty_ext = ExtCallCtx::default();
     let (instrs, source_ips, y_depth) = fused_non_tail_shared_body_inputs(module, members);
     let rec = RecursionCtx {
@@ -3821,7 +3931,7 @@ fn compile_fused_non_tail_shared_scc(
         module,
         &members[0].func_ir,
         &instrs,
-        &empty_native,
+        extern_natives,
         &empty_ext,
         Some(rec),
         &y_depth,
@@ -3949,6 +4059,7 @@ fn compile_fused_tail_scc(
     jit_module: &mut JITModule,
     module: &DreamModule,
     members: &[SccMember],
+    extern_natives: &HashMap<u32, FuncId>,
     bif_table: &BifTable,
 ) -> Result<Vec<CompiledFunction>, JitError> {
     let mut func_ids = Vec::with_capacity(members.len());
@@ -3965,7 +4076,6 @@ fn compile_fused_tail_scc(
         .iter()
         .map(|m| (m.func_ir.name.clone(), m.func_ir.arity))
         .collect();
-    let empty_native: HashMap<u32, FuncId> = HashMap::new();
     let empty_ext = ExtCallCtx::default();
 
     let mut states = Vec::with_capacity(members.len());
@@ -3986,7 +4096,7 @@ fn compile_fused_tail_scc(
             module,
             &m.func_ir,
             &instrs,
-            &empty_native,
+            extern_natives,
             &empty_ext,
             Some(rec),
             &y_depth,
@@ -6732,6 +6842,46 @@ fn emit_instrs(
                 // `resume_ip = call_ip + 1` (continue past the call once the
                 // callee's result returns) and return `JITFRAME_UNWIND`.
                 if let Some(rec) = rec.as_ref() {
+                    // NON-MEMBER native call-out (e.g. sieve's list-comprehension
+                    // helper). `plan_recursion_call_outs` guarantees the callee is
+                    // SINGLE-SHOT: it returns `JITFRAME_OK` with its result in X0,
+                    // or a deopt having made NO observable progress. Both budget
+                    // exhaustion (the interpreter yields at the call boundary) and
+                    // a callee deopt UNWIND at THIS call's ip via the shadowed
+                    // per-instruction `deopt_block` (which spills THIS activation's
+                    // Y frame at `resume_ip = call_ip` + drains the continuation
+                    // stack), so the interpreter re-executes the whole call --
+                    // identical to any other recursion-mode guard-failure deopt,
+                    // hence reduction- and result-correct.
+                    if !rec.members.contains_key(&label.0) {
+                        let callee_fid = *native_map.get(&label.0).expect(
+                            "a non-member recursion call must be planned as a native call-out",
+                        );
+                        let fc = builder.ins().load(
+                            I32,
+                            MemFlagsData::trusted(),
+                            frame_ptr,
+                            FCALLS_OFFSET,
+                        );
+                        let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
+                        let do_call = builder.create_block();
+                        builder.ins().brif(spent, deopt_block, &[], do_call, &[]);
+                        builder.seal_block(do_call);
+                        builder.switch_to_block(do_call);
+                        // Native call over the shared frame (args already in X).
+                        let fref = jit_module.declare_func_in_func(callee_fid, builder.func);
+                        let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
+                        let status = builder.inst_results(call)[0];
+                        let cont_block = builder.create_block();
+                        // status != OK -> unwind (re-execute); OK -> continue.
+                        builder
+                            .ins()
+                            .brif(status, deopt_block, &[], cont_block, &[]);
+                        builder.seal_block(cont_block);
+                        builder.switch_to_block(cont_block);
+                        block_terminated = false;
+                        continue;
+                    }
                     let (member_fid, member_arity) = *rec
                         .members
                         .get(&label.0)
@@ -8241,6 +8391,47 @@ const RECURSION_SCC_MAX: usize = 8;
 /// (non-tail) DOES admit (increment 1); a head mixing a self-`Call` with a
 /// self-`CallOnly` admits via the `Call` edge and the `CallOnly` lowers as a
 /// recursion-mode member tail call (correct, just not the tightest loop).
+/// Within the forward-reachable set `order` (built by `recursion_scc`'s BFS from
+/// the head), return the entry labels of the functions from which `head_label`
+/// is reachable BACK over local `Call`/`CallOnly` edges. Intersected with `order`
+/// this is the head's strongly-connected component -- the members mutually
+/// recursive with the head. Any cycle through the head stays inside `order`, so
+/// reverse edges are computed over `order` alone.
+fn scc_members_reaching_head(
+    head_label: u32,
+    order: &[&FunctionIr],
+    module: &DreamModule,
+) -> HashSet<u32> {
+    let in_order: HashSet<u32> = order.iter().map(|f| f.entry.0).collect();
+    // reverse[callee] = callers of `callee` that are themselves in `order`.
+    let mut reverse: HashMap<u32, Vec<u32>> = HashMap::new();
+    for f in order {
+        let (s, e) = function_instruction_range(module, f);
+        for instr in &module.instructions[s..e] {
+            let tgt = match instr {
+                Instruction::Call { label, .. } | Instruction::CallOnly { label, .. } => label.0,
+                _ => continue,
+            };
+            if in_order.contains(&tgt) {
+                reverse.entry(tgt).or_default().push(f.entry.0);
+            }
+        }
+    }
+    let mut reached: HashSet<u32> = HashSet::new();
+    reached.insert(head_label);
+    let mut stack = vec![head_label];
+    while let Some(n) = stack.pop() {
+        if let Some(preds) = reverse.get(&n) {
+            for &p in preds {
+                if reached.insert(p) {
+                    stack.push(p);
+                }
+            }
+        }
+    }
+    reached
+}
+
 fn recursion_scc(
     module: &DreamModule,
     head: &FunctionIr,
@@ -8303,6 +8494,22 @@ fn recursion_scc(
     if !(head_on_cycle_call || head_on_tail_cycle_multi) {
         return None;
     }
+
+    // Restrict `order` (everything forward-reachable from the head) to the head's
+    // TRUE SCC: keep only functions from which the head is reachable BACK, i.e.
+    // mutually recursive with it. A one-way callee -- e.g. sieve's
+    // list-comprehension helper `-sieve/1-lc$^0/1-0-/2`, which sieve calls but
+    // which never calls sieve -- is NOT a recursion member; it lowers as a
+    // non-member native call-out (planned in `compile_scc`). Without this,
+    // a one-way callee's own opcodes (the helper's cold `call_ext_only
+    // erlang:error/1`) would reject the whole SCC. The head is trivially in its
+    // own SCC; a pure self-recursion stays the singleton, mutual recursion keeps
+    // both partners.
+    let reaches_head = scc_members_reaching_head(head.entry.0, &order, module);
+    let order: Vec<&FunctionIr> = order
+        .into_iter()
+        .filter(|f| reaches_head.contains(&f.entry.0))
+        .collect();
 
     // The member `(entry-label, arity)` set, for per-member call-target checks.
     // Both `Call` and `CallOnly` targets are members; `recursion_admit` admits a
@@ -8448,10 +8655,15 @@ fn recursion_admit(
         depth[idx] = y_open;
 
         match instr {
-            Instruction::Call { label, arity } => {
-                if !members.contains(&(label.0, *arity)) {
-                    return Err("recursion-nonmember-call");
-                }
+            Instruction::Call { .. } => {
+                // A `Call` to a fellow SCC member lowers as a native member call
+                // / fused CPS push. A NON-member `Call` (e.g. sieve's
+                // list-comprehension helper) lowers as a native single-shot
+                // call-out, provided `compile_scc` can plan the callee to a
+                // single-shot native function; if it cannot, the whole SCC falls
+                // back to the interpreter via the leaf path (see
+                // `plan_recursion_call_outs`). Neither changes the Y-frame depth,
+                // so admission does not distinguish them here.
             }
             Instruction::CallOnly { label, arity } => {
                 // A tail call to a fellow SCC member lowers as a recursion-mode

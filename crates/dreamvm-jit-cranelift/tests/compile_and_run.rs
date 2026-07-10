@@ -298,6 +298,64 @@ fn recursion_mode_saved_y_cons_compiles_and_matches_interpreter() {
     }
 }
 
+/// `sieve/1` (`[P | sieve([X || X <- Rest, X rem P =/= 0])]`) is the full
+/// increment: saved-Y get_list/put_list AND a NON-member native call-out to the
+/// list-comprehension helper `-sieve/1-lc$^0/1-0-/2`. It must COMPILE in
+/// recursion mode and match the interpreter across candidate lists that span
+/// native-complete, deep-unwind, AND the helper's >8192-cell deopt (which
+/// unwinds the call-out at the call ip so the interpreter re-runs it).
+#[test]
+fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
+    let atom_table = AtomTable::default();
+    let bif_table = Arc::new(BifTable::new());
+    let bytes = dreamvm_test_fixtures::fixture_bytes("sieve");
+    let module = load_module(bytes, &atom_table, bif_table.as_ref());
+    let sieve = atom_table.intern("sieve").expect("intern sieve");
+
+    // Candidates [2, 3, ..., n] -- what `run/1` passes to `sieve/1`.
+    let candidates = |n: i64| -> Term {
+        (2..=n)
+            .rev()
+            .fold(Term::nil(), |acc, x| Term::cons(Term::int(x), acc))
+    };
+
+    // 50 (native), 3000 (deep recursion), 10000 (first filter > 8192 cells ->
+    // helper deopt -> call-out unwind + interpreter re-run mid-recursion).
+    for n in [50i64, 3000, 10000] {
+        let input = candidates(n);
+        let interp = dreamvm_interp::call_function(
+            &module,
+            sieve.clone(),
+            std::slice::from_ref(&input),
+            bif_table.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("interp sieve({n}) raised: {e:?}"));
+
+        let mut cache = JitCache::new();
+        let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
+        let jit = run_or_interpret(
+            &mut cache,
+            &mut compiler,
+            &module,
+            sieve.clone(),
+            1,
+            std::slice::from_ref(&input),
+            bif_table.as_ref(),
+        )
+        .unwrap_or_else(|e| panic!("JIT sieve({n}) raised: {e:?}"));
+
+        assert_eq!(jit, interp, "JIT sieve({n}) must equal the interpreter");
+        assert!(
+            cache.get_compiled(&module.name, &sieve, 1).is_some(),
+            "sieve/1 must JIT-compile in recursion mode with the helper call-out"
+        );
+        assert!(
+            !cache.is_interpreter_only(&module.name, &sieve, 1),
+            "sieve/1 must not be marked interpreter-only"
+        );
+    }
+}
+
 /// The recursion-mode segment lattice should activate for `fib/1`: the body has
 /// fixnum arithmetic around native recursive calls, so the compiler can carry
 /// raw X values across straight-line segments and flush at call / unwind

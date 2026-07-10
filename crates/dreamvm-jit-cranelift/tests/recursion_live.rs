@@ -68,6 +68,20 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
     let copy_lens: [i64; 7] = [0, 1, 2, 7, 100, 800, 3000];
     let copy_inputs: Vec<Term> = copy_lens.iter().map(|&len| int_list(1..=len)).collect();
 
+    // Sieve: saved-Y cons AND a non-member native call-out to the
+    // list-comprehension helper. `sieve/1` takes the candidate list [2..N].
+    // N spans native, deep-recursion, and the helper's >8192-cell deopt.
+    // N spans: 50 native; 2000 native-complete outer with the call-out on the OK
+    // path; 4000 deep outer recursion (>512 primes) unwinding + reconstructing the
+    // saved-Y frame across the call-out; 9000 adds the first filter's >8192-cell
+    // deopt (the call-out unwinds at the call ip -> interpreter re-runs it). Larger
+    // N is exercised by the standalone `compile_and_run` sieve test + the CLI row;
+    // the synchronous reconstruct path here is far heavier than the scheduler's.
+    let sieve_mod = load("sieve", &atoms, &bif);
+    let sieve = atoms.intern("sieve").expect("sieve");
+    let sieve_ns: [i64; 3] = [50, 2000, 4000];
+    let sieve_inputs: Vec<Term> = sieve_ns.iter().map(|&n| int_list(2..=n)).collect();
+
     // Increment 2: mutual-recursion SCCs (all in one module).
     let mut_mod = load("rec_mutual", &atoms, &bif);
     let ev = atoms.intern("ev").expect("ev");
@@ -153,6 +167,19 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
                 &bif,
             )
             .expect("interp copy")
+        })
+        .collect();
+
+    let sieve_refs: Vec<Term> = sieve_inputs
+        .iter()
+        .map(|input| {
+            dreamvm_interp::call_function(
+                &sieve_mod,
+                sieve.clone(),
+                std::slice::from_ref(input),
+                &bif,
+            )
+            .expect("interp sieve")
         })
         .collect();
 
@@ -331,6 +358,24 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
             got, *input,
             "copy(len={}) is identity: the saved-Y cons must rebuild the input",
             copy_lens[i]
+        );
+    }
+
+    // Sieve under the live hook: the outer recursion runs native + unwinds, and
+    // the helper call-out deopts on the long early filters (re-run interpreted
+    // mid-recursion). Every N's prime list must equal the interpreter's.
+    for (i, input) in sieve_inputs.iter().enumerate() {
+        let got = dreamvm_interp::call_function(
+            &sieve_mod,
+            sieve.clone(),
+            std::slice::from_ref(input),
+            &bif,
+        )
+        .unwrap_or_else(|e| panic!("JIT sieve({}) under live hook: {e:?}", sieve_ns[i]));
+        assert_eq!(
+            &got, &sieve_refs[i],
+            "live-hook sieve({}) must match interpreter",
+            sieve_ns[i]
         );
     }
 }
