@@ -266,11 +266,15 @@ fn init_compress_nif() -> Result<Term, Exception> {
 #[bif(module = "zstd", name = "compress_stream_nif", arity = 3, cost = 100)]
 fn compress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term, Exception> {
     let ctx: Resource<CompressCtx> = decode(&ctx)?;
-    let data: Vec<u8> = decode(&data)?;
+    // Borrow the input's byte backing (zero-copy) rather than copying it into a
+    // fresh `Vec`; `stream` only reads it. A single `binary()` is the shape the
+    // `zstd` Erlang wrapper hands the NIF (it runs `iolist_to_binary/1` first),
+    // and `FromTerm for &[u8]` accepts/rejects exactly what `Vec<u8>` did.
+    let data: &[u8] = decode(&data)?;
     let directive: i64 = decode(&directive)?;
     let dir = EndDirective::from_i64(directive).ok_or_else(badarg)?;
     with_ctx_mut(&ctx, |c| {
-        c.stream(&data, dir)
+        c.stream(data, dir)
             .map(codec_term)
             .map_err(|e| zstd_error(&e.0))
     })
@@ -400,11 +404,13 @@ fn init_decompress_nif() -> Result<Term, Exception> {
 #[bif(module = "zstd", name = "decompress_stream_nif", arity = 3, cost = 100)]
 fn decompress_stream_nif(ctx: Term, data: Term, directive: Term) -> Result<Term, Exception> {
     let ctx: Resource<DecompressCtx> = decode(&ctx)?;
-    let data: Vec<u8> = decode(&data)?;
+    // Zero-copy borrow of the compressed input (read-only); see the mirror note
+    // in `compress_stream_nif`.
+    let data: &[u8] = decode(&data)?;
     let directive: i64 = decode(&directive)?;
     let dir = EndDirective::from_i64(directive).ok_or_else(badarg)?;
     with_ctx_mut(&ctx, |c| {
-        c.stream(&data, dir)
+        c.stream(data, dir)
             .map(codec_term)
             .map_err(|e| zstd_error(&e.0))
     })
@@ -570,8 +576,8 @@ fn get_dict_id_from_dict_nif(dict: Term) -> Result<Term, Exception> {
     cost = 10
 )]
 fn get_dict_id_from_frame_nif(frame: Term) -> Result<Term, Exception> {
-    let frame: Vec<u8> = decode(&frame)?;
-    Ok(backend::dict_id_from_frame(&frame).into_term())
+    let frame: &[u8] = decode(&frame)?;
+    Ok(backend::dict_id_from_frame(frame).into_term())
 }
 
 // ===========================================================================
@@ -580,8 +586,8 @@ fn get_dict_id_from_frame_nif(frame: Term) -> Result<Term, Exception> {
 
 #[bif(module = "zstd", name = "get_frame_header_nif", arity = 1, cost = 10)]
 fn get_frame_header_nif(frame: Term) -> Result<Term, Exception> {
-    let frame: Vec<u8> = decode(&frame)?;
-    let hdr = backend::get_frame_header(&frame).map_err(|msg| zstd_error(&msg))?;
+    let frame: &[u8] = decode(&frame)?;
+    let hdr = backend::get_frame_header(frame).map_err(|msg| zstd_error(&msg))?;
     let content_size = match hdr.frame_content_size {
         Some(n) => n.into_term(),
         None => atom("undefined"),
