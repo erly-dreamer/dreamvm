@@ -603,6 +603,38 @@ fn active_mode_from_connect_opts(opts: &Term) -> ActiveMode {
     mode
 }
 
+/// The `{active, _}` mode a `gen_tcp:listen` opt list records for its accepted
+/// sockets to inherit (task #32). Defaults to `Passive`: DREAM inherits only an
+/// EXPLICIT `{active, _}` from the listen socket, so an accepted socket under a
+/// `{active, true}` listener arms its reader and delivers `{tcp, S, _}` without a
+/// post-accept `setopts` (OTP accepted-descriptor option inheritance -- the
+/// subsystem-baselines active-mode stream and the perf rig set active on the
+/// listener). A listener opened without `{active, _}` keeps accepted sockets
+/// passive, DREAM's pre-existing default, so no consumer that opens `[]` and
+/// drives `recv` changes. (OTP's inet default is `{active, true}`; DREAM not
+/// inheriting the *default* is a separate residual, not this explicit-inherit
+/// fix.) Shape mirrors [`active_mode_from_connect_opts`] with a `Passive` seed.
+fn active_mode_from_listen_opts(opts: &Term) -> ActiveMode {
+    let mut mode = ActiveMode::Passive;
+    let mut current = opts;
+    while let ReprView::Cons(cell_h, cell_t) = current.view() {
+        if let ReprView::Tuple(elems) = cell_h.view()
+            && elems.len() == 2
+            && let ReprView::Atom(a) = elems[0].view()
+            && a.atom().as_str() == "active"
+        {
+            mode = match parse_active_value_ext(&elems[1]) {
+                Some(ActiveSetValue::Mode(m)) => m,
+                Some(ActiveSetValue::Delta(n)) if n > 0 => ActiveMode::Multi(n as u32),
+                Some(ActiveSetValue::Delta(_)) => ActiveMode::Passive,
+                None => ActiveMode::True,
+            };
+        }
+        current = cell_t;
+    }
+    mode
+}
+
 /// Register a freshly connected `SocketState` and record its connect-time
 /// active mode as a *pending arm* when active. Returns the `{ok, Socket}` term.
 ///
@@ -750,7 +782,13 @@ pub fn bif_listen_2(port_term: Term, opts: Term) -> Result<Term, Exception> {
             // from the scheduler slot) so the owner-EOL sweep can release the
             // listen fd if this process exits without `gen_tcp:close/1`.
             let owner = async_bif::owning_pid_attribution();
-            let state = Resource::new(ListenerState::new(listener, owner, listen_soft_opts));
+            let ls = ListenerState::new(listener, owner, listen_soft_opts);
+            // Record an EXPLICIT open-time `{active, _}` so each accepted socket
+            // inherits it and `gen_tcp:accept` arms its active-mode reader (task
+            // #32). Default `Passive` when no `{active, _}` is given -- accepted
+            // sockets stay passive, DREAM's pre-existing behaviour.
+            ls.set_listen_active(active_mode_from_listen_opts(&opts));
+            let state = Resource::new(ls);
             let (_key, rref) = register_listener(state);
             Ok(ok_tuple(Term::resource(rref)))
         }
@@ -793,8 +831,8 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
     // Clone the listener cell inside with_value; drive async outside the closure.
     // Capture the listener's full open-time soft-option set at the same time --
     // the accepted socket inherits it (OTP option inheritance).
-    let (cell, soft_opts) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.soft_opts()))
+    let (cell, soft_opts, listen_active) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.soft_opts(), ls.listen_active()))
         .map_err(|_| badarg())?;
 
     // Capture the accepting process pid here, on the scheduler slot, before the
@@ -811,6 +849,18 @@ pub fn bif_accept_1(listener_term: Term) -> Result<NativeOutcome, Exception> {
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner);
                 state.set_soft_opts(soft_opts);
+                // Accepted-socket active-mode inheritance (task #32): a listen
+                // socket opened `{active, _}` arms the accepted socket's reader
+                // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
+                // accepted-descriptor option inheritance). The reader cannot be
+                // armed here (this runs on a tokio worker thread with no per-VM
+                // registry installed), so the mode is parked and armed on-slot when
+                // the accept trap resumes -- the same register+spawn-reader path
+                // connect uses, via `arm_connect_active_if_pending` in
+                // `resume_completed_traps`. Passive inheritance is a no-op.
+                if listen_active.is_active() {
+                    state.set_pending_active(listen_active);
+                }
                 let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }
@@ -846,8 +896,8 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
         }
         None => return Err(badarg()),
     };
-    let (cell, soft_opts) = listener_res
-        .with_value(|ls| (ls.clone_inner(), ls.soft_opts()))
+    let (cell, soft_opts, listen_active) = listener_res
+        .with_value(|ls| (ls.clone_inner(), ls.soft_opts(), ls.listen_active()))
         .map_err(|_| badarg())?;
 
     // Capture the accepting pid on the scheduler slot (see accept/1).
@@ -869,6 +919,18 @@ pub fn bif_accept_2(listener_term: Term, timeout_term: Term) -> Result<NativeOut
             Ok((stream, _peer)) => {
                 let state = SocketState::new(stream, owner);
                 state.set_soft_opts(soft_opts);
+                // Accepted-socket active-mode inheritance (task #32): a listen
+                // socket opened `{active, _}` arms the accepted socket's reader
+                // so it delivers `{tcp, S, _}` without a post-accept setopts (OTP
+                // accepted-descriptor option inheritance). The reader cannot be
+                // armed here (this runs on a tokio worker thread with no per-VM
+                // registry installed), so the mode is parked and armed on-slot when
+                // the accept trap resumes -- the same register+spawn-reader path
+                // connect uses, via `arm_connect_active_if_pending` in
+                // `resume_completed_traps`. Passive inheritance is a no-op.
+                if listen_active.is_active() {
+                    state.set_pending_active(listen_active);
+                }
                 let (_key, rref) = register_socket(Resource::new(state));
                 ok_tuple(Term::resource(rref))
             }

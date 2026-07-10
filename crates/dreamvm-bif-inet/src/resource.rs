@@ -190,6 +190,22 @@ pub struct ListenerState {
     /// inherited set (a later `accept` then carries the updated options), and the
     /// `buffer` recbuf-tracking is updated here on a `{recbuf, _}` setopts.
     soft_opts: std::sync::Mutex<SoftOpts>,
+    /// The `{active, _}` mode accepted sockets inherit from this listen socket.
+    ///
+    /// `SoftOpts` deliberately does NOT carry `active` (it is not a store-only
+    /// soft flag -- it drives the reader-task lifecycle), so accepted-socket
+    /// active-mode inheritance is recorded here separately. Default `Passive`:
+    /// only an EXPLICIT `{active, _}` on the `gen_tcp:listen` opt list is
+    /// inherited, so `gen_tcp:accept` arms the accepted socket's active-mode
+    /// reader (OTP accepted-descriptor option inheritance -- a listener opened
+    /// `{active, true}` delivers `{tcp, S, _}` on the accepted socket without an
+    /// explicit post-accept `setopts`). A listener opened without `{active, _}`
+    /// keeps accepted sockets passive (DREAM's pre-existing default), so no
+    /// consumer that opens `[]` and drives `recv` changes.
+    ///
+    /// Interior-mutable to mirror `soft_opts`: an `inet:setopts` on the listen
+    /// socket may change the active mode later `accept`s inherit.
+    listen_active: std::sync::Mutex<dreamvm_resources::socket_delivery::ActiveMode>,
 }
 
 impl ListenerState {
@@ -210,7 +226,28 @@ impl ListenerState {
             owner: std::sync::Mutex::new(owner),
             async_ref: std::sync::atomic::AtomicU16::new(0),
             soft_opts: std::sync::Mutex::new(soft_opts),
+            listen_active: std::sync::Mutex::new(
+                dreamvm_resources::socket_delivery::ActiveMode::Passive,
+            ),
         }
+    }
+
+    /// The `{active, _}` mode every accepted socket inherits (default `Passive`;
+    /// set from an explicit listen-opt `{active, _}` via [`Self::set_listen_active`]).
+    pub(crate) fn listen_active(&self) -> dreamvm_resources::socket_delivery::ActiveMode {
+        *self
+            .listen_active
+            .lock()
+            .expect("listener listen_active mutex poisoned")
+    }
+
+    /// Record the `{active, _}` mode accepted sockets inherit (from the listen
+    /// opts, or a later `inet:setopts` on the listen socket).
+    pub(crate) fn set_listen_active(&self, mode: dreamvm_resources::socket_delivery::ActiveMode) {
+        *self
+            .listen_active
+            .lock()
+            .expect("listener listen_active mutex poisoned") = mode;
     }
 
     /// The current soft-option set every accepted socket inherits.
