@@ -502,7 +502,14 @@ run the wave-4b/5 close-out owed; busy box, ins = determination):
   allocator #42 mix-compile re-check rides that window.
 
 SAME-SESSION LANDINGS ON TOP OF THE RE-BASELINE (each verified on the
-main binary at integration): crypto AEAD 28.35x -> **2.10x** ins
+main binary at integration): socket list-mode 40.7x -> **2.68x** ins
+(the "quadratic" was a GENERAL GC bug -- reclaim_dead swept via
+cell_at(i), O(cells^2/slab); fixed by the saw_boxed pure-list skip +
+the O(n) Region::cells() iterator, merged; per-byte now flat;
+sockets were only the poster child -- `socket-list-dequadratic-
+2026-07-11.md` + `gc-micro-leads-2026-07-11.md`, cumulative sieve
+-12/-16% from the same pair; the latent Cheney-scan sibling
+quadratic is filed); crypto AEAD 28.35x -> **2.10x** ins
 (ring::aead routing; residual = boundary copy tax #58); jiffy 3.04x
 -> **2.08x** ins (borrow-encode + Term-native decode; residual = the
 term-build arena seam #59); binary_parse 35.6x -> **~18x** ins (JIT'd

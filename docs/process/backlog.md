@@ -287,10 +287,14 @@ REMAINING QUEUE (task list is authoritative; ranked):
   reassignment moves compare/2 + the #33 ETF map surface; audit the
   oracle methodology (byte vs decode compare) BEFORE the flip. Staged
   recipe + gate matrix: `immediate-atoms-stepb-2026-07-11.md`.
-- socket list-mode single in-region build (#37 -- QUADRATIC in packet
-  size, 40.7x at 1.2MB packets: charlist segment-append per read
-  suspected; assemble the frame as a BINARY, convert once); TLS
-  accept-default audit; Region::len cache.
+- socket list residual (post-de-quadratic, row now 2.68x): the
+  single-build refinement -- elide the redundant copy_into second
+  charlist build at trap resume (~2.7x -> ~1.7x; conditional
+  provably-safe skip on the cross-process copy seam; task #66,
+  route with #59). The latent CHENEY-SCAN sibling quadratic
+  (cell_at(scan_idx) twice per survivor, O(survivors x slabs);
+  bites large LIVE promoted lists) is task #65 -- resumable slab
+  cursor, full UB-critical matrix.
 - jiffy residual (2.09x ins / 2.81x cyc after the borrow-encode +
   Term-native decode landed): the structural remainder is (a) the
   term-build ARENA seam below, (b) a hand-written Term-native JSON
