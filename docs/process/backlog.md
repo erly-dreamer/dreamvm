@@ -288,15 +288,6 @@ Still queued behind wave 3:
   `docs/perf/runs/subsystem-baselines-2026-07-10.md`. Also BLOCKS the
   bulk networking baselines (socket/TLS rows capped at one short
   connection).
-- **ETF map-pair ordering diverges from OTP (MEDIUM, no-surprises).**
-  `term_to_binary` orders map pairs differently for atom-keyed
-  flatmaps and >32-entry hashmaps (integer-keyed flatmaps byte-match).
-  Plain-ETF order is not spec-mandated, but
-  `term_to_binary(_, [deterministic])` IS canonical-order-mandated,
-  and content-addressing over ETF breaks across a DREAM/OTP boundary.
-  Check OTP source (flatmap erts_cmp atom order; hashmap ETF iteration
-  order), fix, and extend the byte-match sweep with atom-keyed +
-  >32-entry map probes (the v0.6 480-probe sweep covered neither).
 
 ### v0.7 PERF-PARITY LEDGER
 

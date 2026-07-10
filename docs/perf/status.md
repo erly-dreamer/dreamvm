@@ -380,11 +380,15 @@ etf_roundtrip **5.4x** ins / 9.2x cyc (intermediate erly_etf tree
 copy), socket list-mode **3.75x** (per-byte consing), timer churn
 ~2.7x (soft). PASS = zlib 0.91x (parity; section-A zlib levers
 declined on evidence) and tls_record **0.58x -- DREAM's rustls
-handshake FASTER than OTP's ssl**. TWO PARITY FINDINGS: a gen_tcp
-receiver DEADLOCK under sustained one-directional load (fix-now;
-blocks bulk networking baselines; broader than known-limitations.md
-scoped) and ETF map-pair ordering divergence for atom-keyed / >32-entry
-maps (matters for `[deterministic]`). Both filed in the backlog.
+handshake FASTER than OTP's ssl**. PARITY FINDINGS: a gen_tcp
+receiver DEADLOCK under sustained one-directional load (fix-now, in
+the backlog; blocks bulk networking baselines; broader than
+known-limitations.md scoped). The ETF map-order finding was
+ADJUDICATED NOT-A-BUG (2026-07-10): OTP's plain atom-key flatmap order
+is atom-INTERNING order (not reproducible even OTP-to-OTP); DREAM
+always emits the canonical order that byte-matches OTP
+`[deterministic]` for every class -- now test-locked
+(`runs/etf-map-order-parity-2026-07-10.md`).
 
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before
