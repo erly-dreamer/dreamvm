@@ -260,8 +260,25 @@ If step b later wants ord0 computed once at intern and carried on `Atom` itself
 ## 8. Validation (step a)
 
 - `dreamvm-term` `cached_atom` unit tests (5): equals-fresh, distinct-names,
-  idempotent, `is_atomically_boxed` (arc-A guard), Display.
+  idempotent, `is_atomically_boxed` (arc-A guard), Display -- pass under BOTH
+  `unsafe-arena` (the real atomic-box path) and `safe-cons-box`.
+- `dreamvm-term` full suite 2832 tests pass incl. `golden_vectors` (the frozen
+  atom oracle -- my change did not perturb it); `dreamvm-atom-table` +
+  `dreamvm-bif-erlang` in the same run.
+- `dreamvm-interp` counter/atomic/oracle/atom slice: 45 pass.
+- `cargo test --workspace --no-run`: all test targets compile (no consumer
+  break).
 - `just gate` clean on dreamvm-term + dreamvm-bif-erlang (fmt + clippy
-  `-D warnings` + check-layers).
+  `-D warnings` + `cargo xtask check-layers` ok).
 - counters/atomics correctness byte-identical (`{4,300000,1200000}`).
-- Full matrix (both modes, ASan, workspace) in the run log below.
+- **ASan matrix (nightly `-Zsanitizer=address`, `unsafe-arena` default, the
+  arc-A surface I touched by adding cross-scheduler-shared atom statics):**
+  - `trace_config_uaf.escript` -- all 5 static-store sites survived, 0 aborts.
+  - `subsys_counters +S4` -- 4 workers on 4 schedulers concurrently
+    clone/drop the cached `ok`; correct answer, 0 aborts (the DIRECT
+    cross-scheduler test of the cached atomic box).
+  - `mscheduler_stress +S8` (64 procs x 20000 boxed-term handoffs) -- clean.
+  This is the same discipline the JIT `store_bool_caches_thread_shareable_terms`
+  guard uses (unit assertion + ASan end-to-end): the cached atoms are atomic and
+  immortal, so they are categorically outside the raw-process-heap-box UAF class
+  the rig guards, and the run confirms it.
