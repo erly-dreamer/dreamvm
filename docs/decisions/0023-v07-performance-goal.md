@@ -117,3 +117,20 @@ we can get it in safe Rust, with unsafe wins behind feature-gated variants.**
 - `docs/perf/` is the durable home for the program: the goal (this ADR), the
   meter (`status.md` + the rigs), the lab notebook (`experiments/`), the dated
   runs (`runs/`), and the deeper-investigation queue (`investigate-later.md`).
+
+## Amendment (2026-07-10): the v0.7 ship gate vs the standing program
+
+Steward decision (Daniel, 2026-07-10, recorded by the perf campaign):
+the parity-or-better GOAL stands as the PROGRAM, but the v0.7 SHIP
+GATE reverts to the original 1.5x-class bar. Rationale: the campaign
+took six of nine wall rows FASTER than C BEAM and closed every named
+pathology; the remaining distance (sieve/ring/gen_server + the macro
+rows) is owned by two large structural programs -- the Gate-2 JIT
+generalization and the process-row end-state -- whose implementation
+tails are deliberately scheduled AROUND the v0.8 Rust<->BEAM interop
+work rather than ahead of it, landing through v0.8-parallel work and
+the v0.9 polish window. The hard-problem DESIGN SHELF
+(`docs/process/backlog.md` "The hard-problem design shelf") carries
+the fully-worked designs so the tails are executable without
+re-derivation. Parity-or-better remains the acceptance bar for those
+programs when they land; this amendment only re-times them.

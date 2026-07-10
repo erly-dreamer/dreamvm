@@ -177,6 +177,35 @@ Pull rows into `perf-throughput.sh`/`perf-macro.sh` as the seam program
 stabilizes; pull levers as measured lanes. The branch's NORTHSTAR
 profile-contract cluster stays out (trades away OTP compat).
 
+## The hard-problem design shelf (the fable-window design capital)
+
+Every remaining HARD problem gets a fully-worked design doc so its
+implementation tail is executable later without re-derivation (per the
+2026-07-10 steward directive + the ADR 0023 amendment: v0.7 ships at
+the 1.5x-class gate; these programs land v0.8-parallel / v0.9). The
+shelf, with state:
+
+- **Gate-2 JIT program** -- the end-goal architecture for the JIT
+  eating general OTP code (safepoints/GC-at-native, cross-module
+  CallExt inlining, general tail-calls, the process-op JIT, the
+  unboxed match-context lattice): `docs/design/
+  beamasm-architecture-study.md` + `gate2-capability-map.md` +
+  `gate2-jit-program.md`. Owns: mix compile 7.35x, dialyzer, serving
+  saturation, the dispatch ~18.7% of gen_server, binparse residual.
+- **Process-row end-state** -- the coherent mailbox/receive/monitor
+  machinery join (O(1) unlink, receive markers on slot state, the
+  CurrentProcessSlot context, $gen_call budget):
+  `docs/design/process-row-endstate.md`. Owns the machinery share of
+  gen_server/ring/pingpong.
+- **Term-build arena (option B)** -- DESIGNED + DEFERRED with
+  measured triggers: `docs/design/term-build-arena.md` + ADR 0028.
+  The pooling allocator owns the residual (increment 1 = the
+  jemalloc verification/flip).
+- **Native-boundary substrate** -- the trap/resume/yield/BifReturn
+  mental model + the `apply_fun`/`BifReturn` redesign (the flagged
+  design debt): `docs/design/native-boundary-substrate.md`. The v0.8
+  Rust<->BEAM interop FOUNDATION -- pays twice.
+
 ## v0.7 Perf: the process-row program (waves 2+3 landed 2026-07-10)
 
 Landed spine, in order: CurrentProcessSlot substrate -> the R2
