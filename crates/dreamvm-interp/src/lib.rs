@@ -10178,6 +10178,16 @@ pub trait LeafJitHook {
     /// and returns [`LeafJitOutcome::Yielded`] when it hits zero). A leaf that does
     /// not loop leaves it unchanged. The caller charges `budget_before - *fcalls`.
     #[allow(clippy::too_many_arguments)]
+    ///
+    /// `owned_module` is the caller's SHARED `Arc<DreamModule>` for `module`,
+    /// when the caller holds one (the live seam always does -- it is
+    /// `self.cur_module`). A same-module leaf that deopts re-runs itself via a
+    /// context-free `call_function`; given the shared `Arc` that re-run bumps a
+    /// refcount instead of deep-cloning the whole module per call (the
+    /// `Dispatcher::new` fresh-entry clone). `None` (the standalone / bench
+    /// entry, which has only a borrow) keeps the deep-clone re-run -- cold, and
+    /// off the recursion bounce.
+    #[allow(clippy::too_many_arguments)]
     fn try_call(
         &self,
         module: &DreamModule,
@@ -10187,6 +10197,7 @@ pub trait LeafJitHook {
         bif_table: &dreamvm_bif_erlang::BifTable,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        owned_module: Option<&Arc<DreamModule>>,
     ) -> LeafJitOutcome;
 
     /// Resume a process-owned typed fused-recursion continuation. The default
@@ -10220,6 +10231,7 @@ pub trait LeafJitHook {
         proc_ctx: &mut ProcessBifCtx<'_>,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        owned_module: Option<&Arc<DreamModule>>,
     ) -> LeafJitOutcome {
         let _ = proc_ctx;
         self.try_call(
@@ -10230,6 +10242,7 @@ pub trait LeafJitHook {
             bif_table,
             fcalls,
             allow_native_yield,
+            owned_module,
         )
     }
 }
@@ -13544,7 +13557,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[cfg(feature = "unsafe-jit")]
     fn try_jit_ext_leaf(
         &mut self,
-        module: &DreamModule,
+        module: &Arc<DreamModule>,
         func: &AtomIndex,
         arity: u32,
     ) -> LeafJitOutcome {
@@ -13571,8 +13584,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let bif = self.bif_table;
         let x_regs = &mut self.process.x_regs;
         let fcalls = &mut self.process.fcalls;
-        with_leaf_jit_hook(|hook| hook.try_call(module, func, arity, x_regs, bif, fcalls, false))
-            .unwrap_or(LeafJitOutcome::NotCompiled)
+        with_leaf_jit_hook(|hook| {
+            hook.try_call(
+                module,
+                func,
+                arity,
+                x_regs,
+                bif,
+                fcalls,
+                false,
+                Some(module),
+            )
+        })
+        .unwrap_or(LeafJitOutcome::NotCompiled)
     }
 
     /// Rebuild the interpreter call stack from a native recursion unwind
@@ -13930,6 +13954,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     proc_ctx,
                     fcalls,
                     allow_native_yield,
+                    Some(&module),
                 )
             })
             .unwrap_or(LeafJitOutcome::NotCompiled)
@@ -13943,6 +13968,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     bif,
                     fcalls,
                     allow_native_yield,
+                    Some(&module),
                 )
             })
             .unwrap_or(LeafJitOutcome::NotCompiled)
@@ -24773,7 +24799,27 @@ pub fn call_function_with_policy<P: SchedulingPolicy>(
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
 ) -> Result<Term, InterpError> {
-    call_function_inner::<P>(module, function, args, bif_table, None)
+    call_function_inner::<P>(Arc::new(module.clone()), function, args, bif_table, None)
+}
+
+/// Run a function by name and arity from an already-shared module `Arc`.
+///
+/// Identical behaviour to [`call_function`], but takes ownership of a shared
+/// `Arc<DreamModule>` instead of a borrow, so the run bumps a refcount rather
+/// than deep-cloning the whole module. This is the hot re-entry the JIT's
+/// same-module leaf deopt takes per recursion level: `execute_jit` re-runs a
+/// deopting leaf here, and the recursion bounce would otherwise pay a full
+/// `DreamModule::clone` at every level (the `Dispatcher::new` fresh-entry
+/// clone). The caller already holds the module alive (it is the running
+/// process's `cur_module`), so sharing it pins nothing longer than it is
+/// pinned today. `LatencyPolicy`, mirroring [`call_function`].
+pub fn call_function_shared(
+    module: Arc<DreamModule>,
+    function: AtomIndex,
+    args: &[Term],
+    bif_table: &dreamvm_bif_erlang::BifTable,
+) -> Result<Term, InterpError> {
+    call_function_inner::<LatencyPolicy>(module, function, args, bif_table, None)
 }
 
 /// Run a function by name and arity with a cross-module resolution table.
@@ -24800,7 +24846,13 @@ pub fn call_function_with_modules<P: SchedulingPolicy>(
     bif_table: &dreamvm_bif_erlang::BifTable,
     module_table: Arc<HashMap<AtomIndex, Arc<DreamModule>>>,
 ) -> Result<Term, InterpError> {
-    call_function_inner::<P>(module, function, args, bif_table, Some(module_table))
+    call_function_inner::<P>(
+        Arc::new(module.clone()),
+        function,
+        args,
+        bif_table,
+        Some(module_table),
+    )
 }
 
 /// Shared body for the single-process call entries.
@@ -24811,7 +24863,7 @@ pub fn call_function_with_modules<P: SchedulingPolicy>(
 /// closure apply / cross-module calls resolve, mirroring the scheduler's
 /// `Dispatcher::new` prologue.
 fn call_function_inner<P: SchedulingPolicy>(
-    module: &DreamModule,
+    module: Arc<DreamModule>,
     function: AtomIndex,
     args: &[Term],
     bif_table: &dreamvm_bif_erlang::BifTable,
@@ -24841,9 +24893,18 @@ fn call_function_inner<P: SchedulingPolicy>(
     // populates `module_table` from a `ProcessBifCtx` (the scheduler path);
     // this entry has no ctx, so set it directly here.
     process.module_table = module_table;
+    // Pre-seed `dispatch_module` with the caller's Arc so `Dispatcher::new`
+    // takes the `Some(saved)` path and reuses this Arc (a refcount bump)
+    // instead of deep-cloning the whole module via `Arc::new(module.clone())`.
+    // This mirrors the scheduler's pre-seed in `run_loop` and is what makes a
+    // hot re-entry (`call_function_shared`, the JIT leaf-deopt re-run per
+    // recursion level) cheap. Public entries pass a fresh `Arc::new(clone)`, so
+    // they pay the same single clone they always did -- just moved off the
+    // dispatcher hot path.
+    process.dispatch_module = Some(Arc::clone(&module));
 
     // `preemptible = false`: single-call convenience with no scheduler.
-    dispatch_loop::<P>(&mut process, module, bif_table, None, false)
+    dispatch_loop::<P>(&mut process, &module, bif_table, None, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -30955,6 +31016,7 @@ mod tests {
             _bif_table: &BifTable,
             _fcalls: &mut i32,
             _allow_native_yield: bool,
+            _owned_module: Option<&Arc<DreamModule>>,
         ) -> LeafJitOutcome {
             // Intercept only the uniquely-named test leaves; `NotCompiled` for
             // everything else so the registered factory is harmless to the rest

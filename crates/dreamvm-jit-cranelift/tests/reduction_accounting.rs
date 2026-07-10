@@ -145,6 +145,7 @@ fn jit_reductions(
         func.clone(),
         arity,
         module,
+        None,
         &mut x_regs,
         bif,
         &mut fcalls,

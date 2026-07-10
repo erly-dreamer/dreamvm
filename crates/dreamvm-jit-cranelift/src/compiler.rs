@@ -65,7 +65,9 @@ use cranelift_module::{FuncId, Linkage, Module};
 use smallvec::SmallVec;
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
-use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
+use dreamvm_interp::{
+    CostModel, InterpError, NativeRecursionSite, StandardCost, call_function, call_function_shared,
+};
 #[cfg(feature = "unsafe-jit")]
 use dreamvm_interp::{DispatchStep, NativeRecursionYieldState};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
@@ -11137,6 +11139,9 @@ pub fn run_or_interpret(
                     function.clone(),
                     arity,
                     module,
+                    // Standalone entry: no shared process Arc, so the deopt
+                    // re-run keeps the deep-clone path (cold).
+                    None,
                     &mut x_regs,
                     bif_table,
                     &mut fcalls,
@@ -11523,6 +11528,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         bif_table: &BifTable,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        owned_module: Option<&Arc<DreamModule>>,
     ) -> LeafJitOutcome {
         // Native-stack guard FIRST (before any work): a body-recursive callee
         // lowered as a `call_function` call-out bounces interp<->JIT on the
@@ -11734,6 +11740,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 func.clone(),
                 arity,
                 module,
+                owned_module,
                 x_regs,
                 bif_table,
                 &mut burst_fcalls,
@@ -11767,12 +11774,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                     let mut cache = self.cache.borrow_mut();
                     demote_recursion_set(&mut cache, &module.name, func, arity, &scc_group);
                 }
-                return LeafJitOutcome::Ran(call_function(
-                    module,
-                    func.clone(),
-                    &saved_args,
-                    bif_table,
-                ));
+                return LeafJitOutcome::Ran(match owned_module {
+                    Some(owned) => call_function_shared(
+                        Arc::clone(owned),
+                        func.clone(),
+                        &saved_args,
+                        bif_table,
+                    ),
+                    None => call_function(module, func.clone(), &saved_args, bif_table),
+                });
             }
 
             // Demotion: a NON-budget unwind (a specialisation miss / raise, so the
@@ -11825,6 +11835,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 func.clone(),
                 arity,
                 module,
+                owned_module,
                 x_regs,
                 bif_table,
                 fcalls,
@@ -11886,6 +11897,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         proc_ctx: &mut dreamvm_interp::ProcessBifCtx<'_>,
         fcalls: &mut i32,
         allow_native_yield: bool,
+        owned_module: Option<&Arc<DreamModule>>,
     ) -> LeafJitOutcome {
         // Native-stack guard: identical rationale to `try_call` -- defer a
         // machine-stack-bouncing recursive callee to the interpreter when
@@ -11907,6 +11919,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 bif_table,
                 fcalls,
                 allow_native_yield,
+                owned_module,
             );
         }
 
@@ -11975,7 +11988,16 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         let code_ptr = match plan {
             ProcessCallPlan::RunProcess(code_ptr) => code_ptr,
             ProcessCallPlan::RunPure => {
-                return self.try_call(module, func, arity, x_regs, bif_table, fcalls, false);
+                return self.try_call(
+                    module,
+                    func,
+                    arity,
+                    x_regs,
+                    bif_table,
+                    fcalls,
+                    false,
+                    owned_module,
+                );
             }
             ProcessCallPlan::Finish(outcome) => return outcome,
         };
@@ -11993,6 +12015,7 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
             func.clone(),
             arity,
             module,
+            owned_module,
             x_regs,
             bif_table,
             fcalls,
@@ -12069,6 +12092,10 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
                 resume_ref.function.clone(),
                 resume_ref.arity,
                 module,
+                // A native-recursion resume never reaches the same-module deopt
+                // re-run (its deopt restores args + returns NotCompiled), so no
+                // shared Arc is needed here.
+                None,
                 x_regs,
                 bif_table,
                 &mut burst_fcalls,
@@ -12221,6 +12248,13 @@ pub fn execute_jit(
     name: AtomIndex,
     arity: u32,
     module: &DreamModule,
+    // The caller's SHARED module `Arc` when it holds one (the live seam does;
+    // the standalone/bench entry passes `None`). A same-module leaf deopt
+    // re-runs itself via `call_function`; with the shared `Arc` that re-run
+    // bumps a refcount instead of deep-cloning the whole module per recursion
+    // level. `module` and `*owned_module` are the SAME module when both are
+    // present.
+    owned_module: Option<&Arc<DreamModule>>,
     x_regs: &mut [Term],
     bif_table: &BifTable,
     fcalls: &mut i32,
@@ -12491,9 +12525,21 @@ pub fn execute_jit(
                     x_regs[i] = a.clone();
                 }
                 LeafJitOutcome::NotCompiled
-            } else {
+            } else if let Some(owned) = owned_module {
                 // Same-module leaf / region: re-run from the saved args in the
                 // context-free interpreter (sound -- self-contained, no CallExt).
+                // The caller's shared module Arc makes the re-run a refcount bump
+                // instead of a full `DreamModule::clone` -- the per-level cost of
+                // the deep-recursion bounce (sieve).
+                LeafJitOutcome::Ran(call_function_shared(
+                    Arc::clone(owned),
+                    name,
+                    &saved_args,
+                    bif_table,
+                ))
+            } else {
+                // Standalone / bench entry (no shared Arc): keep the deep-clone
+                // re-run. Cold -- off the recursion bounce.
                 LeafJitOutcome::Ran(call_function(module, name, &saved_args, bif_table))
             }
         }

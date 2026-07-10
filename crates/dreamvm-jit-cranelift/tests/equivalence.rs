@@ -1875,6 +1875,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
                 &bif,
                 &mut fcalls,
                 false,
+                None,
             ),
             dreamvm_interp::LeafJitOutcome::NotCompiled
         ),
@@ -1890,6 +1891,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &bif,
             &mut fcalls,
             false,
+            None,
         ) {
             hot_result = Some(r);
             break;
@@ -1947,6 +1949,7 @@ fn cranelift_leaf_jit_runs_a_leaf_and_declines_a_non_leaf() {
             &bif,
             &mut fcalls,
             false,
+            None,
         ) {
             dreamvm_interp::LeafJitOutcome::Ran(_) => {
                 panic!("a non-leaf must never run natively")
@@ -4647,6 +4650,7 @@ fn self_tail_loop_yields_at_budget_and_resumes_equivalent_to_interp() {
                 func.clone(),
                 arity,
                 module,
+                None,
                 &mut x_regs,
                 bif,
                 &mut fcalls,
@@ -4972,6 +4976,7 @@ mod callext_native {
                 hot.clone(),
                 1,
                 &amod,
+                None,
                 &mut x,
                 &bif,
                 &mut fcalls,
@@ -5092,6 +5097,7 @@ mod callext_native {
                 hot.clone(),
                 1,
                 &amod,
+                None,
                 &mut x,
                 &bif,
                 &mut fcalls,
@@ -5270,6 +5276,7 @@ mod callext_native {
                 hot.clone(),
                 1,
                 &amod,
+                None,
                 &mut x,
                 &bif,
                 &mut fcalls,
