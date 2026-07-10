@@ -928,6 +928,55 @@ mod tests {
         rt(m);
     }
 
+    /// `term_to_binary/2` with `[deterministic]` must emit canonical term-sorted
+    /// map keys, byte-identical to OTP 29.0.1's `[deterministic]` output -- and,
+    /// because DREAM's default map encoding is *already* canonical (the
+    /// `dreamvm-term` sorted-map invariant), identical to the no-option form too.
+    ///
+    /// This is the real ETF map-order parity contract (task #33): plain
+    /// `term_to_binary` map order is unspecified in OTP (atom-id order for small
+    /// maps, HAMT-hash order for large -- neither reproducible across OTP node
+    /// restarts), so the only order a caller can rely on across a DREAM/OTP
+    /// boundary is `[deterministic]`. DREAM matches it exactly.
+    ///
+    /// OTP 29.0.1: `term_to_binary(#{a=>1,b=>2,c=>3}, [deterministic])`
+    ///   => [131,116,0,0,0,3, 119,1,97,97,1, 119,1,98,97,2, 119,1,99,97,3]
+    #[test]
+    fn t2b_2_deterministic_matches_otp_canonical_map_order() {
+        // Scrambled insertion order; the sorted-map invariant canonicalises it.
+        let m = Term::map_from_pairs(vec![
+            (atom("c"), Term::from(3i64)),
+            (atom("a"), Term::from(1i64)),
+            (atom("b"), Term::from(2i64)),
+        ]);
+        let otp_deterministic_golden: &[u8] = &[
+            131, 116, 0, 0, 0, 3, // MAP_EXT, arity 3
+            119, 1, 97, 97, 1, // a => 1
+            119, 1, 98, 97, 2, // b => 2
+            119, 1, 99, 97, 3, // c => 3
+        ];
+
+        let det = bif_term_to_binary_2_inner(m.clone(), list(vec![atom("deterministic")])).unwrap();
+        let ReprView::Binary(det_bytes) = det.view() else {
+            panic!("term_to_binary/2 must return a binary");
+        };
+        assert_eq!(
+            det_bytes, otp_deterministic_golden,
+            "[deterministic] must byte-match OTP's canonical (term-sorted) map order"
+        );
+
+        // The default (no-option) form is already canonical, so it must equal the
+        // deterministic form: DREAM never emits OTP's non-reproducible plain order.
+        let plain = bif_term_to_binary_1_inner(m).unwrap();
+        let ReprView::Binary(plain_bytes) = plain.view() else {
+            panic!("term_to_binary/1 must return a binary");
+        };
+        assert_eq!(
+            plain_bytes, det_bytes,
+            "DREAM's default map order is already canonical == [deterministic]"
+        );
+    }
+
     // --- binary_to_term badarg on malformed bytes ---
 
     #[test]

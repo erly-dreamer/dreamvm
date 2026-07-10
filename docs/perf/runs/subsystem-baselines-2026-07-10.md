@@ -173,26 +173,35 @@ the boot flag; a proper bulk-throughput number for these rows is BLOCKED until
 this is fixed. This is the highest-value networking finding of the lane --
 worth more than the capped numbers.
 
-### Finding #2 -- ETF map-pair ordering diverges from OTP (MEDIUM)
+### Finding #2 -- ETF map-pair ordering (ADJUDICATED: NOT A BUG, task #33)
 
-`term_to_binary` emits map pairs in a different order than OTP for two map
-classes, so the ETF BYTES differ (round-trip still works; each VM decodes its
-own and the other's output):
+Original claim: `term_to_binary` emits atom-keyed flatmaps and > 32-entry maps
+in a different pair order than OTP. RESOLUTION (OTP-source verified, byte-match
+proven): this compared DREAM against the WRONG oracle. OTP has three distinct
+map orders, only one of which is reproducible:
 
-- integer-keyed flatmaps (<= 32 entries): MATCH OTP byte-for-byte.
-- atom-keyed flatmaps: DIVERGE (e.g. `#{a=>1,b=>2,c=>3}` -- DREAM is
-  self-consistent but orders the pairs differently than OTP's term order).
-- large maps (> 32 entries, hashmap): DIVERGE.
+- plain flatmap, atom keys: OTP sorts by ATOM-TABLE INDEX
+  (`erts_cmp_flatmap_keys` = `key_a - key_b`, `erl_utils.h:267`), i.e. atom
+  interning order -- NOT name order and NOT stable across OTP node restarts.
+- plain hashmap (> 32): OTP emits HAMT hash-traversal order
+  (`external.c` `enc_term` `ENC_HASHMAP_NODE`), reproducible only by cloning
+  erts's map hash + node layout.
+- `[deterministic]` (any map): OTP sorts by `CMP_TERM` (`map_key_compare`,
+  `external.c:3201`) = term order, atoms by NAME (`erts_cmp_atoms`,
+  `erl_utils.h:193` = lexicographic UTF-8 bytes, shorter-prefix-first).
 
-Plain `term_to_binary` map-pair order is not spec-mandated, so a mixed
-DREAM/OTP cluster still interoperates. But it matters for
-`term_to_binary(_, [deterministic])` (which DOES mandate canonical order) and
-for anyone content-addressing terms (`crypto:hash(sha, term_to_binary(T))`) or
-byte-diffing ETF across a DREAM/OTP boundary. The v0.6 "480-probe byte-match"
-sweep evidently did not cover atom-keyed or > 32-entry maps. Worth an OTP-source
-check of the flatmap key ordering (`erts_cmp` term order for atoms) and the
-hashmap ETF iteration order. The etf_roundtrip ROW avoids maps entirely so its
-crc stays a valid cross-VM differential.
+DREAM's `dreamvm-term` sorted-map invariant makes `term_to_binary` ALWAYS emit
+canonical term order, which is byte-identical to OTP's `[deterministic]` for
+every class (verified against OTP 29.0.1 goldens: atom flatmap, > 32 atom HAMT,
+prefix/length atom ordering `a<ab<abc<b`, large int map). It is deliberately
+NOT equal to OTP's plain order, which is unspecified and (for atom flatmaps)
+not even reproducible OTP-to-OTP. Matching OTP plain would make DREAM's output
+non-canonical and require forking erts map internals -- wrong on both counts.
+`[deterministic]`, the only order a cross-VM content-address can rely on,
+already matches. No encoder change; coverage extended
+(`crates/dreamvm-etf/tests/term_to_binary_map_order.rs`,
+`dreamvm-bif-erlang/src/term_to_binary.rs`). Full write-up + citations:
+`docs/perf/runs/etf-map-order-parity-2026-07-10.md`.
 
 ## Unbuilt rows (specs intact in the distillation doc)
 

@@ -119,6 +119,89 @@ fn large_map_term_sorted() {
     assert_eq!(pos, bytes.len(), "no trailing bytes after the 50 pairs");
 }
 
+/// The exact atom term-ordering rule: erts orders atoms by their UTF-8 name
+/// bytes lexicographically with a shorter-prefix-first tie-break
+/// (`erts_cmp_atoms`, `erl_utils.h:193` -- `ord0` packs the first 3 bytes + 7
+/// bits of the 4th, then `memcmp` from index 3, then `len_a - len_b`). That is
+/// byte-for-byte the same ordering Rust's `str: Ord` produces, so DREAM's
+/// `AtomIndex::cmp` (delegating to `Atom`'s `Arc<str>` order) reproduces it.
+///
+/// This case is the discriminating one: `a`, `ab`, `abc`, `b`. A naive
+/// "compare-then-length" or "length-then-compare" rule would mis-order these;
+/// only true lexicographic-with-prefix-first yields `a < ab < abc < b`.
+///
+/// OTP 29.0.1:
+///   `term_to_binary(#{ab=>1,a=>2,abc=>3,b=>4}, [deterministic])`
+///     => [131,116,0,0,0,4,
+///         119,1,97,       97,2,      % a   => 2
+///         119,2,97,98,    97,1,      % ab  => 1
+///         119,3,97,98,99, 97,3,      % abc => 3
+///         119,1,98,       97,4]      % b   => 4
+#[test]
+fn atom_ordering_prefix_and_length_matches_otp_deterministic() {
+    let m = Term::map_from_pairs(vec![
+        (atom("ab"), Term::from(1i64)),
+        (atom("a"), Term::from(2i64)),
+        (atom("abc"), Term::from(3i64)),
+        (atom("b"), Term::from(4i64)),
+    ]);
+    let expected = &[
+        131, 116, 0, 0, 0, 4, // MAP_EXT, arity 4
+        119, 1, 97, 97, 2, // a   => 2
+        119, 2, 97, 98, 97, 1, // ab  => 1
+        119, 3, 97, 98, 99, 97, 3, // abc => 3
+        119, 1, 98, 97, 4, // b   => 4
+    ];
+    assert_eq!(
+        term_to_binary(&m).unwrap(),
+        expected,
+        "atom keys must sort lexicographically with prefix-first (a, ab, abc, b) = OTP \
+         [deterministic]; erts_cmp_atoms == str::Ord"
+    );
+}
+
+/// A large (>32-entry) *atom*-keyed map -- a HAMT in both OTP and DREAM. The
+/// v0.6 480-probe sweep covered neither atom-keyed nor >32-entry maps; this
+/// closes the atom+HAMT corner. DREAM encodes the HAMT in term-sorted key order
+/// (`ReprView::HamtMap` sort in `dreamvm-etf/src/conv.rs`), which for atom keys
+/// is lexicographic name order -- byte-identical to OTP's `[deterministic]`.
+///
+/// OTP 29.0.1 golden (`maps:from_list([{list_to_atom("k"++integer_to_list(N)),N}
+/// || N <- lists:seq(1,40)])` under `[deterministic]`): keys sort as strings, so
+/// k1 < k10 < k11 < ... < k19 < k2 < k20 < ... < k9. The same map WITHOUT
+/// `[deterministic]` emits HAMT-hash order in OTP, which DREAM does not (and
+/// cannot portably) reproduce.
+#[test]
+fn atom_keyed_large_map_matches_otp_deterministic() {
+    let m = Term::map_from_pairs(
+        (1..=40i64)
+            .map(|n| (atom(&format!("k{n}")), Term::from(n)))
+            .collect(),
+    );
+    // Captured from OTP 29.0.1:
+    //   escript -e 'term_to_binary(<the 40-entry atom map>, [deterministic])'
+    let expected: &[u8] = &[
+        131, 116, 0, 0, 0, 40, 119, 2, 107, 49, 97, 1, 119, 3, 107, 49, 48, 97, 10, 119, 3, 107,
+        49, 49, 97, 11, 119, 3, 107, 49, 50, 97, 12, 119, 3, 107, 49, 51, 97, 13, 119, 3, 107, 49,
+        52, 97, 14, 119, 3, 107, 49, 53, 97, 15, 119, 3, 107, 49, 54, 97, 16, 119, 3, 107, 49, 55,
+        97, 17, 119, 3, 107, 49, 56, 97, 18, 119, 3, 107, 49, 57, 97, 19, 119, 2, 107, 50, 97, 2,
+        119, 3, 107, 50, 48, 97, 20, 119, 3, 107, 50, 49, 97, 21, 119, 3, 107, 50, 50, 97, 22, 119,
+        3, 107, 50, 51, 97, 23, 119, 3, 107, 50, 52, 97, 24, 119, 3, 107, 50, 53, 97, 25, 119, 3,
+        107, 50, 54, 97, 26, 119, 3, 107, 50, 55, 97, 27, 119, 3, 107, 50, 56, 97, 28, 119, 3, 107,
+        50, 57, 97, 29, 119, 2, 107, 51, 97, 3, 119, 3, 107, 51, 48, 97, 30, 119, 3, 107, 51, 49,
+        97, 31, 119, 3, 107, 51, 50, 97, 32, 119, 3, 107, 51, 51, 97, 33, 119, 3, 107, 51, 52, 97,
+        34, 119, 3, 107, 51, 53, 97, 35, 119, 3, 107, 51, 54, 97, 36, 119, 3, 107, 51, 55, 97, 37,
+        119, 3, 107, 51, 56, 97, 38, 119, 3, 107, 51, 57, 97, 39, 119, 2, 107, 52, 97, 4, 119, 3,
+        107, 52, 48, 97, 40, 119, 2, 107, 53, 97, 5, 119, 2, 107, 54, 97, 6, 119, 2, 107, 55, 97,
+        7, 119, 2, 107, 56, 97, 8, 119, 2, 107, 57, 97, 9,
+    ];
+    assert_eq!(
+        term_to_binary(&m).unwrap(),
+        expected,
+        "large atom-keyed HAMT must emit lexicographic-string key order = OTP [deterministic]"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // minor_version legacy-tag selection (term_to_binary_opts).
 //
