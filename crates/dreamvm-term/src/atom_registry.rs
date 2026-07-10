@@ -439,9 +439,15 @@ mod tests {
         // The registry's own 24-bit ceiling -- and every u32 index -- must land
         // in a segment slot the fixed array actually has.
         let (segment, _) = locate(INDEX_CEILING);
-        assert!(segment < SEGMENT_COUNT, "ceiling segment {segment} in bounds");
+        assert!(
+            segment < SEGMENT_COUNT,
+            "ceiling segment {segment} in bounds"
+        );
         let (segment, _) = locate(u32::MAX as usize);
-        assert!(segment < SEGMENT_COUNT, "u32::MAX segment {segment} in bounds");
+        assert!(
+            segment < SEGMENT_COUNT,
+            "u32::MAX segment {segment} in bounds"
+        );
     }
 
     #[test]
