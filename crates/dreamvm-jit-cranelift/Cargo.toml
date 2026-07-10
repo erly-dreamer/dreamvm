@@ -23,6 +23,17 @@ cranelift-module = { workspace = true }
 cranelift-jit = { workspace = true }
 smallvec = { version = "1", features = ["union"] }
 thiserror = { workspace = true }
+# Native-stack headroom probe for the JIT re-entry guard (see
+# `native_stack_headroom_low`). A body-recursive BEAM function whose self-call
+# is lowered as a `call_function` call-out bounces interp<->JIT on the machine
+# stack; without a bound, deep recursion (e.g. `sieve:run/1` at N>=~9500)
+# overflows the thread stack -- a crash on valid input `resilience.md` rules
+# out. `stacker::remaining_stack()` gives the actual bytes left so the guard
+# adapts to any thread stack size (8 MiB `dream run` main thread, 16 MiB worker,
+# a ulimit-constrained container stack) rather than a baked-in depth count.
+# Optional: the guard lives entirely under `unsafe-jit`, so the default safe
+# build does not link it.
+stacker = { version = "0.1", optional = true }
 
 [dev-dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
@@ -66,7 +77,7 @@ harness = false
 # the *execution* step (calling the generated native code) requires this gate.
 # Enables the interpreter's S7 live-wiring seam so `CraneliftLeafJit` can
 # implement `dreamvm_interp::LeafJitHook`.
-unsafe-jit = ["dreamvm-interp/unsafe-jit"]
+unsafe-jit = ["dep:stacker", "dreamvm-interp/unsafe-jit"]
 
 # Forwards the refcounting-arena flip (arc A) down to `dreamvm-term` so this
 # crate's arena-sensitive tests can exercise the atomic/non-atomic boxed-term

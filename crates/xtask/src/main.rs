@@ -423,6 +423,28 @@ fn cmd_preflight() -> Result<(), String> {
             ],
             None,
         ),
+        // The deep-recursion native-stack-overflow regression
+        // (`dreamvm/tests/sieve_stack_overflow.rs`, the `JIT_STACK_RED_ZONE`
+        // guard). It reproduces ONLY in an optimised build: a debug build
+        // deopt-re-runs `sieve/1` in the interpreter instead of bouncing
+        // interp<->JIT natively, so the overflow never happens. Hence a dedicated
+        // RELEASE stage (scoped to the one test target to bound the extra
+        // release-build cost); the feature-gated test compiles out of the
+        // debug workspace stages above.
+        (
+            "sieve stack-overflow regression (release, unsafe-jit)",
+            &[
+                "test",
+                "-p",
+                "dreamvm",
+                "--release",
+                "--features",
+                "unsafe-jit",
+                "--test",
+                "sieve_stack_overflow",
+            ],
+            None,
+        ),
         // The full integrity-gate set that `just gate` runs (justfile gate
         // recipe). preflight is documented as the full local CI sweep and
         // prints "all required gates green", so it must run every gate `just

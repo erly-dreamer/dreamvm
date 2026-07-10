@@ -11281,6 +11281,71 @@ fn jit_recursion_burst() -> i32 {
     })
 }
 
+/// Native machine-stack headroom (bytes) below which the leaf-JIT re-entry
+/// refuses to run native code and defers the callee to the interpreter.
+///
+/// The [`JIT_RECURSION_BURST`] clamp bounds machine-stack depth only for
+/// FUSED-recursion regions (their self-calls are native `FuncId` calls that each
+/// charge at least 1 reduction, so depth stays within the burst). A
+/// body-recursive function whose self-call is NOT a fused shape -- e.g.
+/// `sieve/1`'s `[P | sieve([X || X <- Rest, ...])]`, where the recursive result
+/// is consed -- is lowered as a generic `call_function` call-out instead. Each
+/// such BEAM level is an `execute_jit -> call_function -> dispatch_loop ->
+/// run_slot -> try_jit_local_leaf -> execute_jit` bounce (~6 KiB of native
+/// frames) with NO burst clamp, so deep recursion (`sieve:run/1` at N around
+/// 9500 and up) overflows the thread stack -- a crash on valid input that
+/// `resilience.md` rules out.
+///
+/// The interpreter drives the same recursion iteratively over its
+/// heap-allocated `call_stack` (the BEAM Y-stack) with zero machine-stack
+/// growth, exactly as C BEAM does. So when headroom drops below this bound the
+/// hook returns `LeafJitOutcome::NotCompiled` and `op_call` falls through to the
+/// interpreter, which carries the deep tail on the heap. The condition is
+/// TRANSIENT -- as the recursion unwinds, headroom returns and the JIT
+/// re-engages -- so `NotCompiled` (ask again), not `InterpreterOnly` (never
+/// ask again), is the correct outcome.
+///
+/// 512 KiB covers one more bounce level plus any BIF / GC / deopt frames an
+/// admitted native run may push before the next guard, with margin. On the
+/// 8 MiB `dream run` main thread this defers only at ~7.5 MiB used -- past any
+/// realistic recursion depth, so ordinary code keeps the JIT and only a runaway
+/// crosses it. Reading the REAL remaining bytes (not a baked-in depth count)
+/// keeps the bound correct on any thread stack size: the 16 MiB scheduler
+/// worker, the 8 MiB main thread, or a `ulimit`-constrained container stack.
+#[cfg(feature = "unsafe-jit")]
+const JIT_STACK_RED_ZONE: usize = 512 * 1024;
+
+/// The effective red-zone (see [`JIT_STACK_RED_ZONE`]). Read once. Overridable
+/// via `DREAM_JIT_STACK_RED_ZONE` (bytes): the perf lab can raise it to force
+/// earlier interpreter fallback, and the overflow regression test sets it to `0`
+/// to disable the guard and reproduce the pre-fix crash without a rebuild. `0`
+/// makes `native_stack_headroom_low` always false (no `remaining` is `< 0`), so
+/// the guard is inert -- the original unbounded-recursion behaviour.
+#[cfg(feature = "unsafe-jit")]
+fn jit_stack_red_zone() -> usize {
+    use std::sync::OnceLock;
+    static RED_ZONE: OnceLock<usize> = OnceLock::new();
+    *RED_ZONE.get_or_init(|| {
+        std::env::var("DREAM_JIT_STACK_RED_ZONE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(JIT_STACK_RED_ZONE)
+    })
+}
+
+/// True when the native machine stack is within [`jit_stack_red_zone`] of its
+/// limit, i.e. the leaf JIT must NOT recurse further and should defer to the
+/// interpreter. `stacker::remaining_stack()` returns `None` only when the stack
+/// limit cannot be determined (it does not on the Linux thread / main-thread
+/// targets DREAM runs on); a `None` is treated as "cannot prove headroom" ->
+/// low, the safe answer (defer to the interpreter rather than risk an overflow).
+#[cfg(feature = "unsafe-jit")]
+#[inline]
+fn native_stack_headroom_low() -> bool {
+    let red_zone = jit_stack_red_zone();
+    stacker::remaining_stack().is_none_or(|remaining| remaining < red_zone)
+}
+
 /// The fast-resume limit: how many internal yield/resume cycles to batch
 /// within one `resume_native_recursion` call before returning to the
 /// scheduler. Default 0 = disabled (preserves exact OTP-faithful fairness).
@@ -11411,6 +11476,18 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         fcalls: &mut i32,
         allow_native_yield: bool,
     ) -> LeafJitOutcome {
+        // Native-stack guard FIRST (before any work): a body-recursive callee
+        // lowered as a `call_function` call-out bounces interp<->JIT on the
+        // machine stack. When headroom is low, defer to the interpreter -- which
+        // carries the recursion on its heap-allocated `call_stack` with no
+        // machine-stack growth -- so deep recursion cannot overflow the thread
+        // stack. TRANSIENT (headroom returns as the recursion unwinds), so
+        // `NotCompiled` (ask again next call), not `InterpreterOnly`. See
+        // `JIT_STACK_RED_ZONE`.
+        if native_stack_headroom_low() {
+            return LeafJitOutcome::NotCompiled;
+        }
+
         // Hot-reload invalidation FIRST (before any cache borrow): if a code load
         // has landed since this cache was synced, drop the whole stale cache so a
         // reloaded module's next call recompiles the NEW code instead of running
@@ -11748,6 +11825,15 @@ impl dreamvm_interp::LeafJitHook for CraneliftLeafJit {
         fcalls: &mut i32,
         allow_native_yield: bool,
     ) -> LeafJitOutcome {
+        // Native-stack guard: identical rationale to `try_call` -- defer a
+        // machine-stack-bouncing recursive callee to the interpreter when
+        // headroom is low. Covers the process-aware branch below; the
+        // `!process_jit_ops_enabled()` delegation to `try_call` is guarded there
+        // too, but checking here keeps the process path bounded on its own.
+        if native_stack_headroom_low() {
+            return LeafJitOutcome::NotCompiled;
+        }
+
         self.sync_epoch();
 
         if !process_jit_ops_enabled() {

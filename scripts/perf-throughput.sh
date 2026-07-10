@@ -226,11 +226,13 @@ within_bar() { awk -v d="$1" -v c="$2" -v bar="$BAR" 'BEGIN { exit !(c > 0 && d 
 # Sizes chosen so DREAM's compute clears its own ~4ms start-up floor.
 # ---------------------------------------------------------------------------
 RING_N=1000;  RING_K=50000     # 1000-proc ring, 50k token hops (K decrements per hop; hop count = K, not N*K)
-SIEVE_N=8000                   # O(N^2)-ish list sieve; DREAM-heavy. CAUTION: DREAM
-                                # stack-overflow-aborts sieve:run/1 somewhere between
-                                # N=9500 (safe) and N=10000 (crash) on this host -- see
-                                # docs/perf/status.md's row-sizing note. Do not raise
-                                # this past 9000ish without re-verifying the ceiling.
+SIEVE_N=16000                  # O(N^2)-ish list sieve; DREAM-heavy. The
+                                # stack-overflow-abort at N>=~9500 (the JIT native
+                                # recursion bounce) is FIXED by the JIT_STACK_RED_ZONE
+                                # guard (dreamvm-jit-cranelift), so the row is back at
+                                # its intended 16000 -- the size status.md's row-sizing
+                                # note originally wanted but had to reject for the crash.
+                                # Regression guard: dreamvm/tests/sieve_stack_overflow.rs.
 FACT_BIG=50000                 # fact(50000): a long bignum-multiply chain
 FIB_N=35                       # fib(35)=9227465; fixnum, no bignum; clears DREAM's 4ms floor
 GENSERVER_N=10000              # 10,000 ping-pong rounds; clears DREAM's ~4ms floor
