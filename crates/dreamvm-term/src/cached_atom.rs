@@ -2,49 +2,40 @@
 //!
 //! # Why this exists
 //!
-//! DREAM atoms are BOXED (`Boxed::Atom(AtomIndex)`, an `Rc`/`Arc`-refcounted
-//! heap payload -- see the `tagged.rs` module-level deviation note on why N3
-//! kept atoms boxed rather than immediate). Constructing one via
-//! [`Term::atom`](crate::Term::atom) is a heap allocation plus an `Arc<str>`
-//! refcount bump. On a return-`ok` storm (`counters:add`: 1.2M `ok` returns in
-//! the perf row, `docs/perf/runs/counters-perop-cost-2026-07-10.md`) that
-//! per-call alloc dominates.
+//! Atoms are IMMEDIATE words (task #40 flip: `(registry_index << 3) | TAG_ATOM`),
+//! so constructing one via [`Term::atom`](crate::Term::atom) no longer allocates
+//! -- but it still does a process-global [`crate::atom_registry`] intern lookup
+//! (an `RwLock` read + hash probe) per call to recover the canonical index. On a
+//! return-`ok` storm (`counters:add`: 1.2M `ok` returns in the perf row,
+//! `docs/perf/runs/counters-perop-cost-2026-07-10.md`) that per-call lookup adds
+//! up.
 //!
-//! These helpers cache the fully-built boxed `Term` for the handful of atoms
+//! These helpers cache the fully-built immediate `Term` for the handful of atoms
 //! that dominate BIF returns and interpreter control flow, and hand out a
-//! `.clone()` -- one refcount bump, NO allocation, NO `Arc<str>` bump, and no
-//! deallocation on drop (the cache keeps the payload alive).
+//! `.clone()` -- a bare word copy, with NO registry lookup, NO allocation, and a
+//! no-op drop.
 //!
-//! # The atomic-box requirement (arc A)
+//! # Cross-scheduler safety
 //!
 //! The cache lives in a process-independent `static` shared by EVERY scheduler
-//! thread, so the cached box MUST be ATOMICALLY (`Arc`) refcounted:
-//! [`with_shared_boxes`](crate::with_shared_boxes) is the idiom (the same one
-//! module-literal lowering and the JIT `shim_store_bool` `true`/`false` cache
-//! use). A process-local (`Rc`) box in a shared `static` refcount-races across
-//! scheduler threads into a double-free (the mix-compile `malloc(): unaligned
-//! tcache chunk` corruption; arc A, `docs/perf/experiments/arc-a-refcount.md`).
-//! `cached_atoms_are_atomically_boxed` pins this.
+//! thread. Immediate atoms carry no refcount, so a cached atom is trivially safe
+//! to clone/drop across scheduler threads -- the arc-A boxed-atom double-free
+//! class (a process-local `Rc` box in a shared `static`) does not exist for
+//! immediates. `cached_atoms_are_shareable_immediates` pins this.
 //!
 //! # Representation identity
 //!
-//! Each cached atom is built through [`Term::atom`](crate::Term::atom), so it is
-//! UNTABLED (index 0, generation [`UNTABLED_GEN`](crate::UNTABLED_GEN)) exactly
-//! like a fresh `Term::atom(...)`. Equality, hashing, and `Display` all delegate
-//! to the canonical `erly_symbols::Atom` (string content), so a cached `ok` is
-//! indistinguishable from a freshly-built one to every consumer -- the same
-//! guarantee the counters / atomics BIFs already relied on for their local
-//! caches. Callers that need a TABLE slot pinned (`.index()` as a live lookup
-//! key) must not use these; the only supported operations are `==`, `Hash`,
-//! `Display`, pattern-match, store, and send -- which is the whole BIF-return
-//! surface.
+//! Each cached atom is built through [`Term::atom`](crate::Term::atom), so it
+//! carries the canonical registry index exactly like a fresh `Term::atom(...)`.
+//! Equality, hashing, and `Display` all delegate to the canonical
+//! `erly_symbols::Atom` (string content), so a cached `ok` is indistinguishable
+//! from a freshly-built one to every consumer.
 
 use std::sync::OnceLock;
 
 use erly_symbols::Atom;
 
 use crate::term::Term;
-use crate::with_shared_boxes;
 
 /// Define one `Term`-returning associated fn per cached atom name, each backed
 /// by its own process-wide `OnceLock<Term>`.
@@ -59,11 +50,10 @@ macro_rules! cached_atoms {
                 pub fn $method() -> Term {
                     static CELL: OnceLock<Term> = OnceLock::new();
                     CELL.get_or_init(|| {
-                        // Atomic (`Arc`) box: the cell is shared across scheduler
-                        // threads, so a process-local `Rc` box would refcount-race
-                        // (arc A). `Atom::known` is safe for these compile-time
-                        // names (all well under the 255-char cap).
-                        with_shared_boxes(|| Term::atom(Atom::known($name)))
+                        // An immediate atom word (no box, no refcount): shared
+                        // safely across scheduler threads. `Atom::known` is safe
+                        // for these compile-time names (all under the 255-char cap).
+                        Term::atom(Atom::known($name))
                     })
                     .clone()
                 }
@@ -137,23 +127,23 @@ mod tests {
     }
 
     #[test]
-    fn cached_atoms_are_atomically_boxed() {
-        // The cache is a cross-scheduler-shared `static`; a process-local `Rc`
-        // box would refcount-race into a double-free (arc A). Every cached atom
-        // must be atomically boxed so it is safe to clone/drop across scheduler
-        // threads. This mirrors the JIT `store_bool_caches_thread_shareable_terms`
-        // guard for the `true`/`false` cache.
+    fn cached_atoms_are_shareable_immediates() {
+        // The cache is a cross-scheduler-shared `static`. Immediate atoms carry
+        // no refcount, so they are trivially safe to clone/drop across scheduler
+        // threads -- `is_atomically_boxed()` reports `true` for a non-boxed word,
+        // which is exactly the cross-scheduler-share safety the cache needs
+        // (the arc-A boxed-atom double-free class does not exist for immediates).
         assert!(
             Term::cached_ok().is_atomically_boxed(),
-            "cached `ok` must be atomically boxed (safe cross-scheduler clone/drop; arc A)"
+            "cached `ok` is an immediate word -- safe cross-scheduler clone/drop"
         );
         assert!(
             Term::cached_undefined().is_atomically_boxed(),
-            "cached `undefined` must be atomically boxed (arc A)"
+            "cached `undefined` is an immediate word"
         );
         assert!(
             Term::cached_down().is_atomically_boxed(),
-            "cached `DOWN` must be atomically boxed (arc A)"
+            "cached `DOWN` is an immediate word"
         );
     }
 

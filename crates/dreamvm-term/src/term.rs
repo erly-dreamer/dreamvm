@@ -48,18 +48,6 @@ use crate::resource::ResourceRef;
 use crate::tagged::{self, Boxed};
 use crate::{AtomIndex, MagicPayload, Pid, Port, Ref, ReprView};
 
-/// Sentinel generation for atoms constructed via `Term::atom()` that bypass
-/// the atom table. The real atom table uses `generation < 0xFFFF` for live
-/// entries; this value signals "not from a table slot" to `dreamvm-types`
-/// `classify`, which maps these atoms to `Type::Atom { specific: None }`
-/// instead of pinning a table index.
-///
-/// Background: `Term::atom(a)` packs `index=0, generation=UNTABLED_GEN`.
-/// Without this sentinel, `classify` would produce `Type::Atom { specific: Some(0) }`,
-/// which would incorrectly match any atom at table slot 0 (the first interned
-/// atom) in a JIT type guard. The sentinel makes the "not interned" state
-/// distinguishable from a real slot-0 atom.
-pub const UNTABLED_GEN: u16 = 0xFFFF;
 
 /// The maximum entry count for a `Repr::Map` (sorted-Vec representation).
 /// Maps with more entries use `Repr::HamtMap`. Matches OTP's `MAP_SMALL_MAP_LIMIT`
@@ -677,30 +665,18 @@ impl Term {
         self.0 == tagged::NON_VALUE_WORD
     }
 
-    /// Construct an atom Term outside the live atom table.
+    /// Construct an immediate atom `Term`.
     ///
-    /// Packs the atom with `index=0, generation=0`, bypassing the atom
-    /// table. Equality on the returned AtomIndex delegates to the
-    /// canonical `erly_symbols::Atom` (string content), so this works
-    /// for any code path that uses `==` or `Hash` on the atom.
-    ///
-    /// **Index-0 collision fix (v0.6):** the atom is packed with
-    /// `index=0, generation=UNTABLED_GEN` (0xFFFF). The sentinel
-    /// generation distinguishes "not-from-table" atoms from real table
-    /// atoms (which always have `generation < 0xFFFF`). `dreamvm-types`
-    /// `classify` checks `generation == UNTABLED_GEN` and maps to
-    /// `Type::Atom { specific: None }` (any atom, no table slot pinned),
-    /// avoiding the false-equality hazard in JIT type guards.
-    ///
-    /// Callers MUST NOT pass `Term::atom()`-produced terms to any code
-    /// that uses `.index()` as a table lookup key. The only safe operations
-    /// on the result are `==`, `Hash`, and `Display`.
-    ///
-    /// Intended use: BIF panic-recovery exception reasons via the
-    /// `#[bif]` macro's OnceLock-cached `rust_panic` atom.
+    /// The name is interned into the process-global [`crate::atom_registry`],
+    /// and the atom word is `(canonical_index << 3) | TAG_ATOM` (task #40 flip).
+    /// Because the registry index is canonical (one per unique name,
+    /// process-wide), `.index()` on any atom `Term` is now a stable identity
+    /// usable for `==` / `Hash` / `Display` AND as the JIT type-guard key --
+    /// unlike the old untabled `index=0` sentinel, distinct names always get
+    /// distinct indices.
     #[inline]
     pub fn atom(a: Atom) -> Term {
-        Term::from_boxed(Boxed::Atom(AtomIndex::pack(a, 0, UNTABLED_GEN)))
+        Term::from_raw_word(tagged::atom_encode(crate::atom_registry::intern_atom(&a).index()))
     }
 
     /// Construct an integer `Term` from a `num_bigint::BigInt`, eagerly
@@ -1531,16 +1507,19 @@ impl Term {
         crate::tagged::magic_payload(self)
     }
 
-    /// Construct an atom `Term` directly from an in-VM [`AtomIndex`].
+    /// Construct an immediate atom `Term` from an in-VM [`AtomIndex`].
     ///
-    /// This is the table-resolved sibling of [`Term::atom`]: it takes an
-    /// already-resolved `AtomIndex` (carrying both the canonical `Atom` and
-    /// the packed table index) rather than packing an untabled atom. Use when
-    /// the index has already been looked up in the atom table. Named
-    /// constructor for `Repr::Atom`; use instead of `Term(Repr::Atom(idx))`.
+    /// The caller's `idx` carries the canonical `Atom`; its per-table packed
+    /// index is **re-canonicalized** through the process-global
+    /// [`crate::atom_registry`] (the atom's identity is the string, ADR 0004,
+    /// not the table slot -- so the immediate word always encodes the one
+    /// canonical registry index regardless of which `dreamvm-atom-table`
+    /// instance produced `idx`). Task #40 flip.
     #[inline]
     pub fn atom_indexed(idx: AtomIndex) -> Term {
-        Term::from_boxed(Boxed::Atom(idx))
+        Term::from_raw_word(tagged::atom_encode(
+            crate::atom_registry::intern_atom(idx.atom()).index(),
+        ))
     }
 
     /// Borrow the inner `i64`, if this term is a small integer (`Repr::Int`).
@@ -2757,49 +2736,56 @@ mod display_tests {
     // term order except atoms which are sorted by atom index."
     // ------------------------------------------------------------------
 
-    /// Build an atom Term with a specific atom-table index.
+    /// Build an atom Term and return it alongside its canonical registry index
+    /// -- the value `otp_map_key_cmp` orders flatmap atom keys by.
     ///
-    /// Used only in map-ordering tests to simulate atoms interned in a
-    /// specific order. The `generation=0` value is fine for comparison
-    /// tests; it does not affect `AtomIndex::index()` or
-    /// `otp_map_key_cmp`.
-    fn atom_with_index(s: &str, idx: u32) -> Term {
-        Term::from(AtomIndex::pack(s.parse().expect("valid atom"), idx, 0))
+    /// Post the immediate-atom flip (task #40) the index is assigned by
+    /// process-global intern order and is NOT caller-controlled, so these tests
+    /// READ the actual index rather than packing a chosen one, and assert that
+    /// map key order follows that index (the OTP mechanism) -- not a specific,
+    /// non-portable string->direction mapping. Names are unique per assertion so
+    /// the RELATIVE index order of a test's own sequentially-interned atoms is
+    /// deterministic (the registry is monotonic) regardless of test runner or
+    /// intern history.
+    fn atom_and_index(s: &str) -> (Term, u32) {
+        let t = Term::atom(s.parse().expect("valid atom"));
+        let idx = match t.view() {
+            ReprView::Atom(a) => a.index(),
+            _ => unreachable!("Term::atom produces an atom view"),
+        };
+        (t, idx)
     }
 
     #[test]
     fn map_atom_key_ordering_uses_atom_table_index_not_string() {
-        // `:zebra` minted first (index 1), `:apple` minted second (index 2).
-        // String order: apple < zebra.
-        // Index order: zebra(1) < apple(2).
-        // OTP flatmap comparison uses index order, so #{zebra=>1} < #{apple=>1}.
-        let zebra = atom_with_index("zebra", 1);
-        let apple = atom_with_index("apple", 2);
-
-        // Confirm string ordering is the opposite of index ordering.
+        // Intern a string-LATE name first (it gets the lower registry index) and
+        // a string-EARLY name second (higher index), so index order and string
+        // order DISAGREE. `otp_map_key_cmp` must follow INDEX order.
+        let (zed, zed_idx) = atom_and_index("zzz_mapkeyorder_uniq");
+        let (ann, ann_idx) = atom_and_index("aaa_mapkeyorder_uniq");
         assert!(
-            apple < zebra,
-            "sanity: apple < zebra in string/BEAM term order"
+            zed_idx < ann_idx,
+            "first-interned name gets the lower registry index"
         );
+        // String / BEAM term order is the opposite: "aaa..." < "zzz...".
+        assert!(ann < zed, "sanity: string term order is aaa < zzz");
 
-        let map_zebra = Term::map_from_pairs(vec![(zebra, int(1))]);
-        let map_apple = Term::map_from_pairs(vec![(apple, int(1))]);
+        let map_zed = Term::map_from_pairs(vec![(zed, int(1))]);
+        let map_ann = Term::map_from_pairs(vec![(ann, int(1))]);
 
-        // OTP uses index order for map atom-key comparison.
-        // zebra has index 1 < apple index 2, so map_zebra < map_apple.
+        // Index order (zed < ann) decides, NOT string order.
         assert!(
-            map_zebra < map_apple,
-            "#{{zebra=>1}} < #{{apple=>1}}: zebra has lower atom-table index"
+            map_zed < map_ann,
+            "map atom-key order follows the registry index, not the string"
         );
     }
 
     #[test]
     fn map_atom_key_ordering_equal_maps_are_equal() {
-        // Equality is unaffected by the ordering change: two maps with the
-        // same atom-key + value pairs must be =:= equal regardless of
-        // which order the atoms were interned.
-        let a = atom_with_index("foo", 5);
-        let b = atom_with_index("foo", 5);
+        // Equality is unaffected by ordering: two maps with the same atom-key +
+        // value pairs must be =:= equal (same name => same canonical index).
+        let (a, _) = atom_and_index("foo_mapeq_uniq");
+        let (b, _) = atom_and_index("foo_mapeq_uniq");
         let map_a = Term::map_from_pairs(vec![(a, int(42))]);
         let map_b = Term::map_from_pairs(vec![(b, int(42))]);
         assert_eq!(
@@ -2812,8 +2798,8 @@ mod display_tests {
     fn map_atom_key_ordering_value_tiebreak() {
         // Same atom key (same index), different values: the map with the
         // smaller value is less.
-        let k = atom_with_index("ok", 3);
-        let k2 = atom_with_index("ok", 3);
+        let (k, _) = atom_and_index("ok_maptiebreak_uniq");
+        let (k2, _) = atom_and_index("ok_maptiebreak_uniq");
         let map_small = Term::map_from_pairs(vec![(k, int(1))]);
         let map_large = Term::map_from_pairs(vec![(k2, int(2))]);
         assert!(
@@ -2824,41 +2810,41 @@ mod display_tests {
 
     #[test]
     fn map_atom_key_ordering_mixed_keys_non_atom_compares_by_term_order() {
-        // Maps with both integer and atom keys: integer keys compare by term
-        // order; atom keys compare by index.
-        let a = atom_with_index("z", 1);
-        let b = atom_with_index("a", 2);
-        // String order: a < z. Index order: z(1) < a(2).
-        let map_a = Term::map_from_pairs(vec![(int(0), int(1)), (a, int(1))]);
-        let map_b = Term::map_from_pairs(vec![(int(0), int(1)), (b, int(1))]);
-        // The integer key is equal; the atom key determines order.
-        // Index order: z(1) < a(2) -> map_a < map_b.
+        // Maps with both an integer key and an atom key: the integer key is
+        // equal, so the atom key decides -- by INDEX order, not string order.
+        let (zed, zed_idx) = atom_and_index("zzz_mapmixed_uniq");
+        let (ann, ann_idx) = atom_and_index("aaa_mapmixed_uniq");
+        assert!(zed_idx < ann_idx, "first-interned gets the lower index");
+        let map_zed = Term::map_from_pairs(vec![(int(0), int(1)), (zed, int(1))]);
+        let map_ann = Term::map_from_pairs(vec![(int(0), int(1)), (ann, int(1))]);
         assert!(
-            map_a < map_b,
-            "#{{0=>1, z=>1}} < #{{0=>1, a=>1}}: z has lower index than a"
+            map_zed < map_ann,
+            "#{{0=>1, zed=>1}} < #{{0=>1, ann=>1}}: atom key ordered by index"
         );
     }
 
     #[test]
     fn map_atom_key_ordering_two_atoms_both_in_each_map() {
-        // Two maps each containing two atom keys.
-        // A: apple(idx=2)->1, cherry(idx=5)->2
-        // B: zebra(idx=1)->1, cherry(idx=5)->2
-        // Re-sorted by index: A=[apple(2),cherry(5)], B=[zebra(1),cherry(5)]
-        // Compare: zebra(1) < apple(2) -> B < A.
-        let apple = atom_with_index("apple", 2);
-        let cherry_a = atom_with_index("cherry", 5);
-        let zebra = atom_with_index("zebra", 1);
-        let cherry_b = atom_with_index("cherry", 5);
-
-        let map_a = Term::map_from_pairs(vec![(apple, int(1)), (cherry_a, int(2))]);
-        let map_b = Term::map_from_pairs(vec![(zebra, int(1)), (cherry_b, int(2))]);
-
-        // B's first key by index is zebra(1) < apple(2).
-        // The maps differ at the first key position (by index), so B < A.
+        // Two size-2 atom-keyed maps sharing one key (`shared`) and differing in
+        // the other. Interned so the two DISTINCT keys both precede `shared` by
+        // index; the differing key then decides by INDEX order.
+        let (dlow, a) = atom_and_index("dlow_maptwo_uniq");
+        let (dhigh, b) = atom_and_index("dhigh_maptwo_uniq");
+        let (shared1, c) = atom_and_index("shared_maptwo_uniq");
+        let (shared2, _) = atom_and_index("shared_maptwo_uniq");
         assert!(
-            map_b < map_a,
-            "#{{zebra=>1,cherry=>2}} < #{{apple=>1,cherry=>2}}: zebra has lower index"
+            a < b && b < c,
+            "intern order fixes indices: dlow < dhigh < shared"
+        );
+
+        let map_low = Term::map_from_pairs(vec![(dlow, int(1)), (shared1, int(2))]);
+        let map_high = Term::map_from_pairs(vec![(dhigh, int(1)), (shared2, int(2))]);
+
+        // Index-sorted keys: [dlow, shared] vs [dhigh, shared]; position 0
+        // (dlow < dhigh) decides, so the lower-index map is less.
+        assert!(
+            map_low < map_high,
+            "the map whose distinct atom key has the lower registry index is less"
         );
     }
 
@@ -4736,9 +4722,10 @@ impl From<f64> for Term {
 }
 
 impl From<AtomIndex> for Term {
-    /// Construct an atom `Term` from an `AtomIndex`.
+    /// Construct an immediate atom `Term` from an `AtomIndex`, re-canonicalizing
+    /// its index through the process-global registry (see [`Term::atom_indexed`]).
     fn from(a: AtomIndex) -> Self {
-        Term::from_boxed(Boxed::Atom(a))
+        Term::from_raw_word(tagged::atom_encode(crate::atom_registry::intern_atom(a.atom()).index()))
     }
 }
 
@@ -6289,58 +6276,51 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Part C: Term::atom(Atom) index-0 collision audit tests
+    // Part C: Term::atom(Atom) immediate-atom invariants (task #40 flip)
     // -----------------------------------------------------------------------
 
-    /// `Term::atom()` uses `UNTABLED_GEN` (0xFFFF) to signal "not from table".
-    ///
-    /// Verifies that the sentinel generation is set correctly and that
-    /// equality between two `Term::atom()` terms for the same atom holds
-    /// via the canonical `erly_symbols::Atom` comparison, NOT via index.
+    /// `Term::atom()` produces an IMMEDIATE atom carrying a canonical registry
+    /// index: the word is `(index << 3) | TAG_ATOM`, and the index resolves back
+    /// to the same name through the process-global registry.
     #[test]
-    fn term_atom_carries_untabled_gen_sentinel() {
+    fn term_atom_is_immediate_with_canonical_index() {
         let a: erly_symbols::Atom = "badarg".parse().expect("valid atom");
         let t = Term::atom(a.clone());
-        if let ReprView::Atom(ai) = t.view() {
-            assert_eq!(
-                ai.generation(),
-                UNTABLED_GEN,
-                "Term::atom() must set generation = UNTABLED_GEN (0xFFFF)"
-            );
-            assert_eq!(
-                ai.index(),
-                0,
-                "Term::atom() must set index = 0 (irrelevant; sentinel gen identifies it)"
-            );
-        } else {
-            panic!("Term::atom() must produce Repr::Atom");
-        }
+        let ReprView::Atom(ai) = t.view() else {
+            panic!("Term::atom() must produce an atom view");
+        };
+        assert_eq!(ai.atom(), &a, "the projected atom carries the canonical name");
+        let resolved = crate::atom_registry::resolve(ai.index()).expect("interned index resolves");
+        assert_eq!(resolved.name(), "badarg", "the registry index round-trips to the name");
     }
 
-    /// Two `Term::atom()` calls on the same atom are equal.
-    ///
-    /// Equality must hold via canonical string comparison even though both
-    /// carry `index=0` -- the `AtomIndex::PartialEq` impl delegates to the
-    /// canonical `Atom`, not the packed bits.
+    /// Two `Term::atom()` calls on the same atom are equal AND encode to the
+    /// identical immediate word (canonical registry index -> canonical word).
     #[test]
     fn term_atom_equality_same_atom() {
         let a: erly_symbols::Atom = "ok".parse().expect("valid atom");
         let t1 = Term::atom(a.clone());
         let t2 = Term::atom(a);
+        assert_eq!(t1, t2, "two Term::atom() calls on the same atom must be equal");
         assert_eq!(
-            t1, t2,
-            "two Term::atom() calls on the same atom must be equal"
+            t1.raw_word(),
+            t2.raw_word(),
+            "same name => same canonical index => identical immediate word"
         );
     }
 
-    /// Two `Term::atom()` calls on different atoms are not equal.
+    /// Two `Term::atom()` calls on different atoms are not equal (distinct
+    /// canonical indices => distinct immediate words).
     #[test]
     fn term_atom_inequality_different_atoms() {
-        let a1: erly_symbols::Atom = "ok".parse().expect("valid atom");
-        let a2: erly_symbols::Atom = "error".parse().expect("valid atom");
-        let t1 = Term::atom(a1);
-        let t2 = Term::atom(a2);
+        let t1 = Term::atom("ok".parse().expect("valid atom"));
+        let t2 = Term::atom("error".parse().expect("valid atom"));
         assert_ne!(t1, t2, "Term::atom() on different atoms must not be equal");
+        assert_ne!(
+            t1.raw_word(),
+            t2.raw_word(),
+            "distinct names => distinct canonical indices => distinct words"
+        );
     }
 
     // ------------------------------------------------------------------
@@ -6396,42 +6376,26 @@ mod tests {
         );
     }
 
-    /// A table-interned atom at index 0 must NOT equal a `Term::atom()` term
-    /// with the same string but different generation.
-    ///
-    /// This is the collision DREAM's `UNTABLED_GEN` sentinel prevents: without
-    /// the sentinel, `AtomIndex::pack(a, 0, 0)` for a `Term::atom()` call and
-    /// `AtomIndex::pack(a, 0, 0)` from the real table (slot 0) would both hash
-    /// and compare identically, making the JIT type guard `Type::Atom {
-    /// specific: Some(0) }` match any untabled atom as if it were the real
-    /// slot-0 atom. With the sentinel, `classify(Term::atom(a))` produces
-    /// `Type::Atom { specific: None }` (any atom), which is correct.
-    ///
-    /// This test verifies the equality of the sentinel-generation atom and
-    /// a real slot-0 atom WITH the same string is still correct (they ARE
-    /// equal via PartialEq because AtomIndex::PartialEq delegates to the
-    /// canonical string, not the packed bits). The fix is in the type lattice
-    /// (`dreamvm-types::classify`), not in `Eq`.
+    /// The canonicalizing constructors agree: `Term::atom`, `Term::atom_indexed`,
+    /// and `From<AtomIndex>` all encode the SAME name to the SAME immediate word,
+    /// regardless of the per-table index / generation the source `AtomIndex`
+    /// carried. This canonicalization is what makes the immediate-atom `Eq` and
+    /// the JIT atom guard a sound bare-word compare (task #40 flip) -- it retires
+    /// the old `UNTABLED_GEN` sentinel that distinguished untabled from slot-0
+    /// atoms, because a name now maps to exactly one word process-wide.
     #[test]
-    fn term_atom_equality_holds_regardless_of_generation() {
-        // Two AtomIndex values for the same atom but different generations
-        // must be equal (ADR 0004: identity by canonical string, not packed bits).
+    fn canonicalizing_constructors_agree_on_the_immediate_word() {
         let a: erly_symbols::Atom = "foo".parse().expect("valid atom");
-        let real_slot0 = AtomIndex::pack(a.clone(), 0, 0);
-        let untabled = AtomIndex::pack(a, 0, UNTABLED_GEN);
-        // PartialEq on AtomIndex is identity-by-string, so these must be equal.
-        assert_eq!(
-            real_slot0, untabled,
-            "AtomIndex equality is by canonical string (ADR 0004): \
-             same string => equal regardless of generation"
-        );
-        // But their generations differ, which `dreamvm-types::classify` uses
-        // to distinguish table atoms from untabled atoms.
-        assert_ne!(
-            real_slot0.generation(),
-            untabled.generation(),
-            "generations must differ so classify can identify untabled atoms"
-        );
+        let from_atom = Term::atom(a.clone());
+        // An arbitrary (non-canonical) per-table index + generation must still
+        // canonicalize to the same immediate word for the same name.
+        let arbitrary = AtomIndex::pack(a, 12345, 7);
+        let from_indexed = Term::atom_indexed(arbitrary.clone());
+        let from_impl = Term::from(arbitrary);
+        assert_eq!(from_atom.raw_word(), from_indexed.raw_word());
+        assert_eq!(from_atom.raw_word(), from_impl.raw_word());
+        assert_eq!(from_atom, from_indexed);
+        assert_eq!(from_atom, from_impl);
     }
 
     // -----------------------------------------------------------------------

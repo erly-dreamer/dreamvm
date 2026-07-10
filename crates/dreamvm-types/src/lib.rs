@@ -48,7 +48,7 @@
 
 #![forbid(unsafe_code)]
 
-use dreamvm_term::{ReprView, Term, UNTABLED_GEN};
+use dreamvm_term::{ReprView, Term};
 
 // ---------------------------------------------------------------------------
 // Type
@@ -187,16 +187,12 @@ pub fn classify(term: &Term) -> Type {
         ReprView::Int(n) => Type::Integer { min: n, max: n },
         ReprView::BigInt(_) => Type::BigInt,
         ReprView::Float(_) => Type::Float,
-        // Atoms constructed via `Term::atom()` bypass the table and carry
-        // `generation == UNTABLED_GEN` (0xFFFF). Their `index()` is 0, which
-        // would collide with slot-0 in the table. Guard against it: return
-        // `Type::Atom { specific: None }` (any atom) for untabled atoms.
+        // Every atom carries a canonical process-global registry index (task
+        // #40 immediate-atom flip): distinct names always get distinct indices,
+        // so pinning the index is a sound atom identity for a JIT type guard --
+        // no untabled/tabled distinction and no slot-0 collision anymore.
         ReprView::Atom(a) => Type::Atom {
-            specific: if a.generation() == UNTABLED_GEN {
-                None
-            } else {
-                Some(a.index())
-            },
+            specific: Some(a.index()),
         },
         ReprView::Ref(_) => Type::Reference,
         ReprView::Fun(c) => Type::Fun {
@@ -456,11 +452,9 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
         Type::Atom { specific } => match term.view() {
             ReprView::Atom(a) => match specific {
                 None => true,
-                // A specific-index guard only matches a TABLED atom whose
-                // index equals `idx`. Untabled atoms (generation == UNTABLED_GEN)
-                // pack index=0 as a sentinel; they must not match any specific
-                // index, just as `classify` maps them to `Atom { specific: None }`.
-                Some(idx) => a.generation() != UNTABLED_GEN && a.index() == *idx,
+                // The canonical registry index IS the atom's identity (task #40
+                // flip), so a specific-index guard matches exactly that atom.
+                Some(idx) => a.index() == *idx,
             },
             _ => false,
         },
@@ -498,7 +492,7 @@ pub fn satisfies(term: &Term, ty: &Type) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use dreamvm_term::{AtomIndex, Term, UNTABLED_GEN};
+    use dreamvm_term::{AtomIndex, Term};
 
     // -- classify --
 
@@ -565,42 +559,48 @@ mod tests {
         assert_eq!(classify(&Term::NON_VALUE), Type::None);
     }
 
-    // -- satisfies: untabled-atom slot-0 collision --
+    // -- satisfies: canonical-index atom identity (task #40 flip) --
 
-    /// An untabled atom (`Term::atom()`) packs `index=0, generation=UNTABLED_GEN`.
-    /// `satisfies` must NOT match it against `Type::Atom { specific: Some(0) }`,
-    /// because slot 0 belongs to the first interned atom, which is a different
-    /// atom entirely. This is the same hazard `classify` already guards against
-    /// at lib.rs:186-196.
-    #[test]
-    fn satisfies_untabled_atom_does_not_match_specific_index_zero() {
-        let untabled = Term::atom("bar".parse().expect("valid atom"));
-        // Confirm it really is untabled: index=0, generation=UNTABLED_GEN.
-        if let ReprView::Atom(ai) = untabled.view() {
-            assert_eq!(ai.generation(), UNTABLED_GEN);
-            assert_eq!(ai.index(), 0);
-        } else {
-            panic!("expected Repr::Atom");
+    fn atom_index_of(t: &Term) -> u32 {
+        match t.view() {
+            ReprView::Atom(a) => a.index(),
+            _ => panic!("expected Repr::Atom"),
         }
-        // Must NOT satisfy a specific-index guard for slot 0.
+    }
+
+    /// Post the immediate-atom flip, every atom carries a canonical registry
+    /// index. `satisfies` matches an atom against exactly its own canonical
+    /// index, and NOT against a different atom's index -- the distinct-name
+    /// soundness the old `UNTABLED_GEN` sentinel protected, now free by
+    /// construction (distinct names => distinct indices).
+    #[test]
+    fn satisfies_atom_matches_its_own_canonical_index_only() {
+        let bar = Term::atom("bar".parse().expect("valid atom"));
+        let baz = Term::atom("baz".parse().expect("valid atom"));
+        let bar_idx = atom_index_of(&bar);
+        let baz_idx = atom_index_of(&baz);
+        assert_ne!(bar_idx, baz_idx, "distinct names => distinct canonical indices");
+        assert!(satisfies(&bar, &Type::Atom { specific: Some(bar_idx) }));
         assert!(
-            !satisfies(&untabled, &Type::Atom { specific: Some(0) }),
-            "untabled atom must not satisfy Atom{{specific:Some(0)}}"
+            !satisfies(&bar, &Type::Atom { specific: Some(baz_idx) }),
+            "an atom must not satisfy a different atom's specific-index guard"
         );
     }
 
-    /// A genuinely tabled atom at slot 0 (generation != UNTABLED_GEN)
-    /// must satisfy `Type::Atom { specific: Some(0) }`.
+    /// The canonicalizing constructors agree: an atom built via `Term::atom` and
+    /// one via `Term::from(AtomIndex::pack(..))` for the SAME name satisfy the
+    /// SAME specific-index guard, regardless of the per-table index the source
+    /// `AtomIndex` carried. This is what makes the JIT atom guard sound without
+    /// an untabled/tabled distinction.
     #[test]
-    fn satisfies_tabled_atom_at_slot_zero_matches_specific_zero() {
-        let tabled_0 = Term::from(AtomIndex::pack(
-            "ok".parse().expect("valid atom"),
-            0,
-            0, // generation 0 -- a real table slot
-        ));
+    fn satisfies_same_name_via_different_constructors_shares_the_index() {
+        let via_atom = Term::atom("ok".parse().expect("valid atom"));
+        let via_from = Term::from(AtomIndex::pack("ok".parse().expect("valid atom"), 999, 0));
+        let idx = atom_index_of(&via_atom);
+        assert!(satisfies(&via_atom, &Type::Atom { specific: Some(idx) }));
         assert!(
-            satisfies(&tabled_0, &Type::Atom { specific: Some(0) }),
-            "tabled atom at index 0 must satisfy Atom{{specific:Some(0)}}"
+            satisfies(&via_from, &Type::Atom { specific: Some(idx) }),
+            "same name canonicalizes to the same index regardless of source table index"
         );
     }
 

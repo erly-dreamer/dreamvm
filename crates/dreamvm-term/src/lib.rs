@@ -146,4 +146,4 @@ pub use resource::{ErasedResource, ResourceRef};
 /// arc A: wrap the construction of any SHARED-cross-thread term (module literals,
 /// off-heap copies) so its boxes are atomically (`Arc`) refcounted, not `Rc`.
 pub use tagged::with_shared_boxes;
-pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term, UNTABLED_GEN};
+pub use term::{FunClosure, FunKind, NativeRecord, SortedMap, Term};

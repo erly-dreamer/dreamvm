@@ -25,40 +25,36 @@
 //! | `0b110`     | **special** | `nil` / `non_value` via a subtag in `[5:3]`. |
 //! | other       | reserved    | `0b011`/`0b100`/`0b101`/`0b111` are unused.   |
 //!
-//! ## Deviation from the playbook's atom/pid/port-immediate tags (documented)
+//! ## Immediate atoms (`0b011`); pid/port/ref stay boxed (documented)
 //!
-//! ADR 0013 section 1 reserved `0b011` for an atom immediate (40-bit packed
-//! index), `0b100`/`0b101` for immediate pid/port (N2's `PackedWord`). N3
-//! step 4 as built keeps atom, pid, port, and ref as **boxed** payloads
-//! instead. The reason is load-bearing and unavoidable:
+//! ADR 0013 section 1 reserved `0b011` for an atom immediate; task #40's step-b
+//! flip claimed it. An atom word is `(canonical_registry_index << 3) | TAG_ATOM`
+//! -- the packed word carries only the process-global [`crate::atom_registry`]
+//! index, and the canonical `erly_symbols::Atom` (`Arc<str>`, ADR 0004) is
+//! recovered by `resolve`-ing that index in [`view`] / [`view_mut`] /
+//! [`into_owned`] and the parameterless `Term` trait impls. The registry is what
+//! makes this sound:
 //!
-//! - DREAM atom identity is **string-based** (`AtomIndex`'s `Eq`/`Ord`/`Hash`
-//!   delegate to the canonical `erly_symbols::Atom`, an `Arc<str>` -- ADR
-//!   0004). A 40-bit packed index does NOT carry the string.
-//! - `Term`'s `PartialEq`/`Ord`/`Hash`/`Display` are trait impls with **no
-//!   atom-table parameter**, and DREAM has **no process-global index ->
-//!   `Arc<str>` registry** (the `dreamvm-atom-table` is a per-runtime sharded
-//!   instance whose `n(index)` lookup needs `&self` and returns `None` for
-//!   stale generations). So the canonical `Arc<str>` is **not recoverable**
-//!   from the packed word inside those trait impls.
-//! - The frozen golden oracle (`tests/golden_vectors.rs`) carries two distinct
-//!   atoms (`"a"`, `"b"`) both packed at `index=0, generation=0`. An
-//!   index-only immediate would encode them to the *same word*, collapsing
-//!   `atom_a != atom_b` and `atom_a < atom_b` -- a silent BEAM divergence the
-//!   oracle catches by construction.
-//! - The identical argument applies to pid/port: their `Eq`/`Ord`/`Hash`/
-//!   `Display` need the canonical node `Atom` + `creation`, recoverable only
-//!   through the per-node `NodeIndexTable` (the playbook's own section 5.4
-//!   wrinkle), which the trait impls cannot reach. Refs were always boxed.
+//! - **Canonical index -> canonical `Eq`.** Every atom `Term` routes its index
+//!   through `atom_registry::intern_atom`, so index-equality `<=>` name-equality
+//!   (OTP `am_X == am_Y`). Two distinct atoms get distinct indices -- the
+//!   golden-oracle `"a"` vs `"b"` collision that blocked an index-only immediate
+//!   is gone (they no longer both pack index 0).
+//! - **Immortal + stable-address.** Registry entries are `Box::leak`ed, so
+//!   `resolve(index)` returns a `&'static AtomIndex` the projection can hand out
+//!   as `ReprView::Atom(&'a AtomIndex)` with zero downstream churn (Wall 1).
+//! - **No refcount / no drop glue.** An atom clone is a word copy, drop is a
+//!   no-op, and the untabled-boxed-atom arc-A UAF class is gone (no boxed atom
+//!   to race).
 //!
-//! Making atom/pid/port immediate requires a process-global atom registry
-//! (the lossy-reverse path the ADR presupposes but DREAM does not yet have);
-//! that is a separate, additive chunk that the projection model makes
-//! invisible to consumers (it can land later with zero downstream churn).
-//! N3 banks the headline levers regardless: **immediate small int** (100% of
-//! fib's clones, the measured dominant cost) and **`size_of::<Term>() == 8`**
-//! for every term. See `docs/decisions/0013-narrow-term-representation.md`
-//! and `docs/design/narrow-term-n3-playbook.md`.
+//! Pid/port/ref stay **boxed**: their `Eq`/`Ord`/`Hash`/`Display` need the
+//! canonical node `Atom` + `creation`, recoverable only through the per-node
+//! `NodeIndexTable` (playbook section 5.4), which the trait impls cannot reach
+//! and which has no immortal-registry equivalent yet. Making them immediate is a
+//! separate, additive chunk. See
+//! `docs/decisions/0013-narrow-term-representation.md`,
+//! `docs/design/narrow-term-n3-playbook.md`, and
+//! `docs/perf/runs/immediate-atoms-flip-2026-07-11.md`.
 //!
 //! # Provenance discipline (the subtlest correctness risk)
 //!
@@ -86,7 +82,7 @@ use crate::match_context::BinaryMatchContext;
 use crate::repr_view::{ReprOwned, ReprView, ReprViewMut};
 use crate::resource::ResourceRef;
 use crate::term::{FunClosure, SortedMap, Term};
-use crate::{AtomIndex, Pid, Port, Ref};
+use crate::{Pid, Port, Ref};
 use smallvec::SmallVec;
 
 /// Inline backing store for a `Boxed::Tuple`'s elements (arc A: eliminate the
@@ -192,6 +188,11 @@ pub(crate) const TAG_BOXED: u64 = 0b000;
 pub(crate) const TAG_CONS: u64 = 0b001;
 /// `0b010` -- a small integer; bits `[63:3]` are a sign-extended `i61`.
 pub(crate) const TAG_SMALL: u64 = 0b010;
+/// `0b011` -- an immediate atom; bits `[63:3]` carry the canonical process-
+/// global registry index ([`crate::atom_registry`]). The canonical
+/// `erly_symbols::Atom` string is recovered by `resolve`-ing the index in the
+/// trait-impl / projection paths (ADR 0013 section 1.3, task #40 step-b flip).
+pub(crate) const TAG_ATOM: u64 = 0b011;
 /// `0b110` -- a special immediate; bits `[5:3]` select the subtag.
 const TAG_SPECIAL: u64 = 0b110;
 
@@ -226,8 +227,6 @@ pub(crate) enum Boxed {
     BigInt(NumBigInt),
     /// An IEEE 754 double (boxed per ADR 0013; DREAM is integer-bound).
     Float(f64),
-    /// An atom -- boxed, NOT immediate (see the module-level deviation note).
-    Atom(AtomIndex),
     /// An Erlang reference (160-bit id array; OTP boxes refs too).
     Ref(Ref),
     /// A MAGIC reference: a real `Ref` (is_reference-true, ref-ordered, prints
@@ -310,6 +309,8 @@ pub(crate) enum Tag {
     Cons,
     /// A small integer; the decoded value rides along.
     Small(i64),
+    /// An immediate atom; the canonical registry index rides along.
+    Atom(u32),
     /// The empty list `[]`.
     Nil,
     /// The internal `non_value` sentinel.
@@ -321,6 +322,7 @@ pub(crate) enum Tag {
 pub(crate) fn classify(w: u64) -> Tag {
     match w & TAG_MASK {
         TAG_SMALL => Tag::Small(small_decode(w)),
+        TAG_ATOM => Tag::Atom(atom_decode(w)),
         TAG_BOXED => Tag::Boxed,
         TAG_CONS => Tag::Cons,
         TAG_SPECIAL => {
@@ -392,6 +394,25 @@ pub(crate) fn small_encode(n: i64) -> Option<u64> {
 #[inline]
 pub(crate) fn small_decode(w: u64) -> i64 {
     (w as i64) >> TAG_BITS
+}
+
+/// Encode a canonical atom registry index as an immediate atom word.
+///
+/// The index is the process-global [`crate::atom_registry`] index (24-bit
+/// ceiling, `INDEX_CEILING`), shifted past the 3 tag bits. It rides in bits
+/// `[63:3]` with room to spare; the canonical `Atom` string is NOT carried in
+/// the word (recovered via `atom_registry::resolve` -- the ADR 0004 lossy-
+/// reverse path, now backed by an immortal registry).
+#[inline]
+pub(crate) fn atom_encode(index: u32) -> u64 {
+    ((index as u64) << TAG_BITS) | TAG_ATOM
+}
+
+/// Decode an immediate atom word to its canonical registry index. LOGICAL right
+/// shift (the index is unsigned); mirrors [`small_decode`]'s shape.
+#[inline]
+pub(crate) fn atom_decode(w: u64) -> u32 {
+    (w >> TAG_BITS) as u32
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,7 +1119,6 @@ fn clone_boxed(b: &Boxed) -> Boxed {
     match b {
         Boxed::BigInt(n) => Boxed::BigInt(n.clone()),
         Boxed::Float(v) => Boxed::Float(*v),
-        Boxed::Atom(a) => Boxed::Atom(a.clone()),
         Boxed::Ref(r) => Boxed::Ref(r.clone()),
         // The `Ref` identity deep-clones; the payload is an `Arc` refcount bump.
         Boxed::MagicRef(b) => Boxed::MagicRef(b.clone()),
@@ -1126,6 +1146,15 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
     let w = t.raw_word();
     match classify(w) {
         Tag::Small(n) => ReprView::Int(n),
+        // Immediate atom: recover the canonical `&'static AtomIndex` from the
+        // immortal registry (Wall 1 -- the `&'static` coerces to `&'a`, so the
+        // ~320 `ReprView::Atom(a)` match sites keep borrowing a real
+        // `&AtomIndex` with zero churn).
+        Tag::Atom(index) => ReprView::Atom(
+            crate::atom_registry::resolve(index)
+                .expect("immediate atom word carries an interned registry index")
+                .atom_index(),
+        ),
         Tag::Nil => ReprView::Nil,
         Tag::NonValue => ReprView::NonValue,
         Tag::Cons => {
@@ -1140,7 +1169,6 @@ pub(crate) fn view(t: &Term) -> ReprView<'_> {
             match unsafe { boxed_ref(w) } {
                 Boxed::BigInt(n) => ReprView::BigInt(n),
                 Boxed::Float(v) => ReprView::Float(*v),
-                Boxed::Atom(a) => ReprView::Atom(a),
                 Boxed::Ref(r) => ReprView::Ref(r),
                 // A magic ref projects as an ordinary ref: is_reference-true,
                 // ref-ordered, ref-printed. Only `Term::magic_payload` sees the
@@ -1367,6 +1395,14 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
     let w = t.raw_word();
     match classify(w) {
         Tag::Small(n) => ReprViewMut::Int(n),
+        // Immediate atom: no in-place mutable payload exists (like `Int`, it is
+        // a bare word), so project the canonical `AtomIndex` by value.
+        Tag::Atom(index) => ReprViewMut::Atom(
+            crate::atom_registry::resolve(index)
+                .expect("immediate atom word carries an interned registry index")
+                .atom_index()
+                .clone(),
+        ),
         Tag::Nil => ReprViewMut::Nil,
         Tag::NonValue => ReprViewMut::NonValue,
         Tag::Cons => {
@@ -1379,7 +1415,6 @@ pub(crate) fn view_mut(t: &mut Term) -> ReprViewMut<'_> {
             match unsafe { boxed_mut(w) } {
                 Boxed::BigInt(n) => ReprViewMut::BigInt(n),
                 Boxed::Float(v) => ReprViewMut::Float(*v),
-                Boxed::Atom(a) => ReprViewMut::Atom(a),
                 Boxed::Ref(r) => ReprViewMut::Ref(r),
                 // A magic ref mutably-projects as an ordinary ref (the payload
                 // is opaque to the projection surface).
@@ -1406,6 +1441,14 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
     let w = t.into_raw_forget();
     match classify(w) {
         Tag::Small(n) => ReprOwned::Int(n),
+        // Immediate atom: no boxed payload to take; clone the canonical
+        // `AtomIndex` out of the immortal registry.
+        Tag::Atom(index) => ReprOwned::Atom(
+            crate::atom_registry::resolve(index)
+                .expect("immediate atom word carries an interned registry index")
+                .atom_index()
+                .clone(),
+        ),
         Tag::Nil => ReprOwned::Nil,
         Tag::NonValue => ReprOwned::NonValue,
         Tag::Cons => {
@@ -1420,7 +1463,6 @@ pub(crate) fn into_owned(t: Term) -> ReprOwned {
             match unsafe { boxed_take(w) } {
                 Boxed::BigInt(n) => ReprOwned::BigInt(n),
                 Boxed::Float(v) => ReprOwned::Float(v),
-                Boxed::Atom(a) => ReprOwned::Atom(a),
                 Boxed::Ref(r) => ReprOwned::Ref(r),
                 // Consuming a magic ref by value yields its ref identity; the
                 // opaque program is dropped (no owned `ReprOwned` arm carries
@@ -1693,7 +1735,7 @@ mod tests {
     #[cfg(all(not(feature = "safe-cons-box"), feature = "unsafe-arena"))]
     #[test]
     fn copy_into_independently_counts_a_fun_inside_a_list_gap9() {
-        use crate::FunKind;
+        use crate::{AtomIndex, FunKind};
 
         fn an_atom_index(s: &str) -> AtomIndex {
             AtomIndex::pack(s.parse().expect("valid atom string"), 0, 0)

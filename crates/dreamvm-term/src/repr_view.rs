@@ -130,8 +130,10 @@ pub enum ReprViewMut<'a> {
     BigInt(&'a mut NumBigInt),
     /// An IEEE 754 double (`Repr::Float`).
     Float(f64),
-    /// An atom (`Repr::Atom`), mutably borrowed.
-    Atom(&'a mut AtomIndex),
+    /// An atom (`Repr::Atom`). Atoms are immediate words with no in-place
+    /// mutable payload, so -- like `Int` -- the canonical `AtomIndex` is carried
+    /// by value, not borrowed.
+    Atom(AtomIndex),
     /// A reference (`Repr::Ref`), mutably borrowed.
     Ref(&'a mut Ref),
     /// A closure (`Repr::Fun`), mutably borrowed.
@@ -264,7 +266,8 @@ impl Term {
             ReprOwned::Int(n) => Term::int(n),
             ReprOwned::BigInt(n) => Term::from_boxed(Boxed::BigInt(n)),
             ReprOwned::Float(v) => Term::float(v),
-            ReprOwned::Atom(a) => Term::from_boxed(Boxed::Atom(a)),
+            // Atoms are immediate; rebuild via the canonicalizing constructor.
+            ReprOwned::Atom(a) => Term::from(a),
             ReprOwned::Ref(r) => Term::from_boxed(Boxed::Ref(r)),
             ReprOwned::Fun(c) => Term::from_boxed(Boxed::Fun(Box::new(c))),
             ReprOwned::Port(p) => Term::from_boxed(Boxed::Port(p)),

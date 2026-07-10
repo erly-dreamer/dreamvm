@@ -2148,13 +2148,14 @@ impl ProcessTable {
     /// Re-intern an atom through this table so its packed index resolves via
     /// [`AtomTable::by_index`].
     ///
-    /// An `AtomIndex` reaching the dist-send queue can be UNTABLED (index /
-    /// generation bits not valid for any scheduler table) while its canonical
+    /// An `AtomIndex` reaching the dist-send queue carries a process-global
+    /// atom-registry index (immediate atoms, task #40), which is NOT a valid
+    /// index for any per-runtime scheduler `AtomTable`, while its canonical
     /// `erly_symbols::Atom` identity is intact -- e.g. `node(RemotePid)` builds
-    /// its node atom via `Term::atom`, which packs `(atom, 0, UNTABLED_GEN)`.
-    /// The daemon's outbound dist flush resolves queued atoms with `by_index`,
-    /// so an untabled atom silently drops. Interning by the canonical atom's
-    /// name (insert-or-return) yields the tabled index for the same identity.
+    /// its node atom via `Term::atom`. The daemon's outbound dist flush resolves
+    /// queued atoms with `by_index` (a per-table lookup), so a registry index
+    /// silently drops. Interning by the canonical atom's name (insert-or-return)
+    /// yields this table's index for the same identity.
     ///
     /// On the (practically unreachable) intern failure -- the atom table is at
     /// its hard cap -- the original `AtomIndex` is returned unchanged; the
@@ -2408,16 +2409,16 @@ impl ProcessTable {
                     // Re-intern both atoms through this table so the queued
                     // `DistSendTarget::RegName` carries table-resolvable indexes.
                     //
-                    // A `{Name, Node}` target atom can reach here with an
-                    // UNTABLED `AtomIndex` (index/generation bits not valid for
-                    // any scheduler table) -- e.g. `node(RemotePid)` produces its
-                    // node atom via `Term::atom`, which packs `(atom, 0,
-                    // UNTABLED_GEN)`. The canonical `erly_symbols::Atom` identity
-                    // is intact (routing + equality above are correct), but the
-                    // daemon's outbound flush resolves the queued atoms with
-                    // `AtomTable::by_index` (an index-bit lookup), which silently
-                    // drops an untabled atom. Re-interning by name yields the
-                    // tabled index for the same canonical atom (intern is
+                    // A `{Name, Node}` target atom can reach here carrying a
+                    // process-global atom-registry index (immediate atoms, task
+                    // #40), which is not a valid index for any per-runtime
+                    // scheduler `AtomTable` -- e.g. `node(RemotePid)` produces its
+                    // node atom via `Term::atom`. The canonical `erly_symbols::Atom`
+                    // identity is intact (routing + equality above are correct),
+                    // but the daemon's outbound flush resolves the queued atoms
+                    // with `AtomTable::by_index` (a per-table lookup), which
+                    // silently drops a registry index. Re-interning by name yields
+                    // this table's index for the same canonical atom (intern is
                     // insert-or-return). This is the exact break that prevented
                     // OTP `global`'s nodeup locker exchange from completing: the
                     // locker's `gen_server:cast({global_name_server,

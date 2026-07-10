@@ -259,7 +259,6 @@ pub unsafe fn visit_boxed_interior_slots(w: u64, visit: &mut dyn FnMut(&mut Term
         // No interior `Term`: inert to the trace.
         Boxed::BigInt(_)
         | Boxed::Float(_)
-        | Boxed::Atom(_)
         | Boxed::Ref(_)
         | Boxed::MagicRef(..)
         | Boxed::Port(_)
