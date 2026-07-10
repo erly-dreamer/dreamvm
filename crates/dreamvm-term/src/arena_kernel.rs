@@ -827,6 +827,11 @@ impl Region {
 
     /// The cell at global index `idx` (across slabs in order), or `None` past the
     /// bump extent. The Cheney scan walks `[0, alloc)` through this.
+    ///
+    /// O(slabs): it re-walks the slab list from the front. A caller sweeping the
+    /// WHOLE extent (`reclaim_dead`, the missed-root scan) must use [`cells`]
+    /// instead -- `for idx in 0..len { cell_at(idx) }` is O(cells * slabs), a
+    /// quadratic on a large multi-slab region.
     pub fn cell_at(&self, idx: usize) -> Option<ConsPtr> {
         let mut base = 0usize;
         for slab in &self.slabs {
@@ -837,6 +842,20 @@ impl Region {
             base += n;
         }
         None
+    }
+
+    /// Every bumped cell in bump order (`[0, alloc)`), walking the slabs
+    /// sequentially -- O(cells) total.
+    ///
+    /// The whole-extent sweep every full-region walker wants. Unlike repeated
+    /// [`cell_at`] (which re-walks the slab list from the front on each index, so
+    /// a `for idx in 0..len` loop is O(cells * slabs) = O(cells^2 / slab_cells)),
+    /// this advances one slab cursor, so sweeping a large cons region -- e.g. a
+    /// list-mode socket recv that conses one cell per payload byte -- is linear.
+    pub fn cells(&self) -> impl Iterator<Item = ConsPtr> + '_ {
+        self.slabs
+            .iter()
+            .flat_map(|slab| (0..slab.len()).map(move |i| slab.cell_at(i).expect("i < slab.len()")))
     }
 
     /// Discard from-space wholesale: drop every slab, freeing all cells'
@@ -1079,6 +1098,38 @@ mod tests {
             assert_eq!(region.len(), ground_truth, "cached len == per-slab sum");
             assert_eq!(region.len(), (n + 1) as usize);
         }
+        region.bulk_reclaim();
+    }
+
+    #[test]
+    fn cells_yields_every_bumped_cell_in_order_across_slabs() {
+        // `cells` is the O(cells) whole-extent sweep `reclaim_dead` uses in place
+        // of `for i in 0..len { cell_at(i) }` (which is O(cells * slabs)). It must
+        // visit EXACTLY the bumped cells, in bump order, across the slab boundary.
+        let mut region = Region::with_slab_cells(3); // 7 cells => 3 slabs (3+3+1)
+        let mut ptrs = Vec::new();
+        for n in 0..7i64 {
+            ptrs.push(region.bump(
+                Term::int(n).into_raw_forget(),
+                Term::nil().into_raw_forget(),
+            ));
+        }
+        let seen: Vec<_> = region.cells().collect();
+        assert_eq!(seen.len(), 7, "one iterator item per bumped cell");
+        for (i, (cell, bumped)) in seen.iter().zip(ptrs.iter()).enumerate() {
+            assert_eq!(
+                cell.addr(),
+                bumped.addr(),
+                "cells()[{i}] addresses the i-th bump (bump order preserved across slabs)"
+            );
+            // SAFETY: a freshly-bumped, initialized cell.
+            unsafe {
+                assert_eq!(crate::tagged::small_decode(cell.head_word()), i as i64);
+            }
+        }
+        // An empty region yields nothing (no slabs allocated).
+        let empty = Region::new();
+        assert_eq!(empty.cells().count(), 0);
         region.bulk_reclaim();
     }
 
