@@ -365,3 +365,19 @@ design attached.
    option B (lean, allocator-independent) may be preferable to shipping a pooling
    allocator despite the flag-day. That is a stewardship weighting of RSS vs
    engineering risk, not a lane call.
+
+## v0.8 interop reservation (2026-07-11, post-adjudication addendum)
+
+The v0.8 Rust<->BEAM interop adds a boundary term-ownership consumer
+this design's evidence base did not include: terms crossing OUT of
+the VM to external Rust (`OwnedTerm` via the OffHeapTerm copy
+discipline, owned typed decodes where zero-copy borrows are
+unavailable by construction, per-call eval replies). Two standing
+constraints on this design's future: (1) if option B (the bump
+arena) ever triggers, its ownership model must treat
+DETACHED-AND-SEND terms that outlive any slot as first-class -- not
+an afterthought bolted onto a slot-scoped heap (timer-armed terms
+already have this need; the interop makes it load-bearing); (2) the
+B2/B3 conversion regression benches should carry the OWNED-decode
+shape alongside the borrow shape, since the interop's hot path is
+the owned one.
