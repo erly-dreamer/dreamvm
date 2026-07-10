@@ -66,6 +66,7 @@ mod atom_index;
 mod bif_ref;
 pub mod binary_builder;
 pub mod bit_binary;
+mod cached_atom;
 /// C4 cons-cell slab pool (ADR 0013 follow-on, the ADR-0009 perf gate). The
 /// second audited `#[allow(unsafe_code)]` module; it is the DEFAULT cons path,
 /// compiled unless the `safe-cons-box` opt-out reverts to the `Box` path. See

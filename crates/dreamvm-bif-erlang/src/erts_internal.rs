@@ -182,7 +182,6 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_error::Exception;
@@ -198,17 +197,14 @@ fn atom_named(s: &str) -> Term {
     Term::atom(Atom::from_utf8(s.as_bytes()).expect("static atom"))
 }
 
-/// The `ok` result atom, interned once. Returned by `atomics:add/3`, `put/3`,
-/// `sub/3`, `exchange/3`, and `compare_exchange/4`, so on an `atomics:add`
-/// storm this is the hot path; caching the `erly_symbols::Atom` avoids
-/// re-allocating an `Arc<str>` on every call (same fix as `counters`).
+/// The `ok` result atom. Returned by `atomics:add/3`, `put/3`, `sub/3`,
+/// `exchange/3`, and `compare_exchange/4`, so on an `atomics:add` storm this is
+/// the hot path; the shared `Term::cached_ok()` hands out a clone (one atomic
+/// refcount bump, no allocation, no `Arc<str>` bump) instead of re-boxing an
+/// atom on every call (same fix as `counters`). See `dreamvm_term::cached_atom`.
 #[inline]
 fn ok() -> Term {
-    static OK: OnceLock<Atom> = OnceLock::new();
-    Term::atom(
-        OK.get_or_init(|| Atom::from_utf8(b"ok").expect("ok is a valid atom"))
-            .clone(),
-    )
+    Term::cached_ok()
 }
 
 #[inline]

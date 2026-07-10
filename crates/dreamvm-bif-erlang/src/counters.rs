@@ -42,7 +42,6 @@
 
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_error::Exception;
@@ -232,22 +231,21 @@ fn decr_arg(t: &Term) -> Result<i64, Exception> {
         .ok_or_else(Exception::badarg_no_interner)
 }
 
-/// The `ok` result atom, interned once into a process-independent `OnceLock`.
+/// The `ok` result atom, from the process-wide cached-atom set.
 ///
 /// `counters:add/3`, `sub/3`, and `put/3` all return `ok`, so on a
 /// `counters:add` storm this is the hot path (1.2M returns in the perf row,
-/// `docs/perf/runs/counters-perop-cost-2026-07-10.md`). The previous helper
-/// allocated a whole throwaway `AtomTable` (16 sharded `RwLock`s) and interned
-/// into it on EVERY call -- the dominant per-op cost. Caching the
-/// `erly_symbols::Atom` collapses that to a `OnceLock` load plus one
-/// `Arc<str>` refcount bump and a process-local boxed-atom alloc, matching the
-/// `#[bif]` macro's cached-atom pattern for `rust_panic`.
+/// `docs/perf/runs/counters-perop-cost-2026-07-10.md`). The original helper
+/// allocated a whole throwaway `AtomTable` per call; task #35 collapsed that to
+/// a `OnceLock<Atom>` + a per-call boxed-atom alloc; this now hands out a clone
+/// of the shared `Term::cached_ok()` -- one atomic refcount bump, no allocation
+/// and no `Arc<str>` bump. See `dreamvm_term::cached_atom`.
 fn ok() -> Term {
-    static OK: OnceLock<Atom> = OnceLock::new();
-    Term::atom(
-        OK.get_or_init(|| Atom::from_utf8(b"ok").expect("ok is a valid atom"))
-            .clone(),
-    )
+    // The process-wide cached `ok` term (atomically boxed, shared across
+    // schedulers): one refcount bump per return, no allocation and no
+    // `Arc<str>` bump. Supersedes the earlier `OnceLock<Atom>` + per-call
+    // boxed-atom alloc (task #35). See `dreamvm_term::cached_atom`.
+    Term::cached_ok()
 }
 
 /// A cold fixed atom: the `new/2` backend tag or a `info/1` map key. These are
