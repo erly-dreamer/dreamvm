@@ -1,19 +1,28 @@
 //! `jiffy:decode/1,2` -- JSON iodata to Erlang term.
 //!
-//! Parses JSON into an order- and duplicate-preserving AST ([`JVal`]) and then
-//! projects it to an Erlang `Term` under the active [`DecodeOptions`].
+//! ## Fast path: parse straight to `Term`
 //!
-//! ## Why a bespoke AST instead of `serde_json::Value`
+//! For the default option set (`jiffy:decode/1` and any `decode/2` that does not
+//! change the value shape) the decoder builds DREAM `Term`s directly from the
+//! serde parse events -- no intermediate AST, no per-number `String`, no second
+//! walk. This is the [`DefaultTerm`] `Deserialize` driven through a
+//! `StreamDeserializer` (whose `byte_offset` still gives us the trailer split).
 //!
-//! `serde_json::Value` stores objects in a `Map` that sorts keys and collapses
-//! duplicates. jiffy's default EJSON output (`{[{K, V}]}`) preserves *document
-//! order* and *keeps duplicate keys*:
+//! ## Slow path: the order/duplicate-preserving AST
+//!
+//! The option-bearing shapes (`return_maps`, `dedupe_keys`, `use_nil` /
+//! `{null_term, T}`) and every *error* fall back to the bespoke [`JVal`] AST and
+//! [`jval_to_term`]. `JVal::Obj` holds a `Vec<(String, JVal)>` so jiffy's default
+//! EJSON output preserves document order and duplicate keys:
 //!
 //! ```text
 //! jiffy:decode(<<"{\"a\":1,\"a\":2}">>) => {[{<<"a">>,1},{<<"a">>,2}]}
 //! ```
 //!
-//! To match that byte-for-byte, [`JVal::Obj`] holds a `Vec<(String, JVal)>`.
+//! The fast path never *diverges* from the AST path: [`DefaultTerm`] fails (and
+//! defers to the AST) on exactly the inputs the AST would reject (a serde parse
+//! error, or a number `number_token_to_term` refuses such as `1e400`), so the
+//! error taxonomy stays byte-for-byte identical.
 //!
 //! ## Mapping (JSON -> Erlang, verified against jiffy 2.0.1)
 //!
@@ -27,13 +36,14 @@
 //! | array          | proper list                              |
 //! | object         | EJSON `{[{K, V}]}`, or `#{}` w/ `return_maps` |
 
+use std::borrow::Cow;
 use std::fmt;
 use std::str::FromStr;
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ReprView, Term};
 use num_bigint::BigInt as NumBigInt;
-use serde::de::{Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
 
 use crate::jiffy_error;
 use crate::options::DecodeOptions;
@@ -44,15 +54,145 @@ pub const DECODE_COST: u32 = 10;
 /// serde_json's internal marker key for an arbitrary-precision number under
 /// `deserialize_any`. When the `arbitrary_precision` feature is on, a JSON
 /// number is surfaced to a generic visitor as a single-entry map keyed by this
-/// token whose value is the raw numeric text. We detect it in [`visit_map`] and
-/// treat it as a number. (A real JSON object using this exact key -- absurdly
-/// unlikely -- would be misread; jiffy has no such guard either.)
-///
-/// [`visit_map`]: JValVisitor::visit_map
+/// token whose value is the raw numeric text. We detect it in the object
+/// visitors and treat it as a number. (A real JSON object using this exact key
+/// -- absurdly unlikely -- would be misread; jiffy has no such guard either.)
 const SERDE_NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
 // ---------------------------------------------------------------------------
-// Order/duplicate-preserving JSON AST
+// Fast path: parse straight to Term (default options)
+// ---------------------------------------------------------------------------
+
+/// A `Deserialize` newtype that builds a DREAM `Term` directly from serde parse
+/// events under the *default* jiffy decode semantics (null -> atom `null`,
+/// objects -> EJSON `{[{K, V}]}` preserving order and duplicates).
+struct DefaultTerm(Term);
+
+impl<'de> Deserialize<'de> for DefaultTerm {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer
+            .deserialize_any(DefaultTermVisitor)
+            .map(DefaultTerm)
+    }
+}
+
+struct DefaultTermVisitor;
+
+impl<'de> Visitor<'de> for DefaultTermVisitor {
+    type Value = Term;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Term, E> {
+        Ok(atom("null"))
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Term, E> {
+        Ok(atom(if v { "true" } else { "false" }))
+    }
+
+    // Under `arbitrary_precision` serde_json routes every JSON number through
+    // `visit_map` (the number token), so these three are defensive fallbacks
+    // that match `number_token_to_term`'s integer semantics.
+    fn visit_i64<E>(self, v: i64) -> Result<Term, E> {
+        Ok(Term::from(v))
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Term, E> {
+        Ok(if v <= i64::MAX as u64 {
+            Term::from(v as i64)
+        } else {
+            Term::bigint(NumBigInt::from(v))
+        })
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Term, E> {
+        Ok(Term::from(v))
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Term, E> {
+        Ok(Term::binary(v.as_bytes().to_vec()))
+    }
+
+    fn visit_string<E>(self, v: String) -> Result<Term, E> {
+        Ok(Term::binary(v.into_bytes()))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Term, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        let mut items: Vec<Term> = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(DefaultTerm(t)) = seq.next_element()? {
+            items.push(t);
+        }
+        Ok(items
+            .into_iter()
+            .rev()
+            .fold(Term::nil(), |tail, head| Term::cons(head, tail)))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Term, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        // First key decides whether this is a real object or the
+        // arbitrary-precision number token (see `SERDE_NUMBER_TOKEN`).
+        let first_key: Option<Cow<'de, str>> = map.next_key()?;
+        match first_key {
+            None => Ok(Term::tuple1(Term::nil())), // {} -> {[]}
+            Some(k) if k == SERDE_NUMBER_TOKEN => {
+                let num: Cow<'de, str> = map.next_value()?;
+                // A number the term model refuses (e.g. `1e400` -> {range, _})
+                // aborts the fast parse; the caller re-derives the exact jiffy
+                // error via the AST path.
+                number_token_to_term(&num)
+                    .map_err(|_| A::Error::custom("jiffy: number out of range"))
+            }
+            Some(k) => {
+                let mut members: Vec<Term> = Vec::new();
+                let DefaultTerm(v) = map.next_value()?;
+                // `tuple2` builds the `{K, V}` member inline (no transient Vec).
+                members.push(Term::tuple2(key_to_binary(&k), v));
+                while let Some((k2, DefaultTerm(v2))) =
+                    map.next_entry::<Cow<'de, str>, DefaultTerm>()?
+                {
+                    members.push(Term::tuple2(key_to_binary(&k2), v2));
+                }
+                // EJSON object: {[{K, V}, ...]} preserving document order.
+                let list = members
+                    .into_iter()
+                    .rev()
+                    .fold(Term::nil(), |tail, tup| Term::cons(tup, tail));
+                Ok(Term::tuple1(list))
+            }
+        }
+    }
+}
+
+fn key_to_binary(k: &str) -> Term {
+    Term::binary(k.as_bytes().to_vec())
+}
+
+/// Parse a single JSON value straight to a `Term` under default semantics,
+/// returning the value and the byte offset consumed. Returns `None` on any
+/// failure (a serde parse error, an out-of-range number, or empty input) so the
+/// caller can re-derive the exact jiffy error through the AST path.
+fn parse_default(bytes: &[u8]) -> Option<(Term, usize)> {
+    let mut stream = serde_json::Deserializer::from_slice(bytes).into_iter::<DefaultTerm>();
+    match stream.next() {
+        Some(Ok(DefaultTerm(v))) => Some((v, stream.byte_offset())),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Slow path: order/duplicate-preserving JSON AST
 // ---------------------------------------------------------------------------
 
 /// A JSON value that preserves object key order and duplicates, and captures
@@ -162,10 +302,19 @@ pub fn decode_default(term: Term) -> Result<Term, Exception> {
 
 /// Decode under the given options (`jiffy:decode/2`).
 pub fn decode_with(term: Term, opts: &DecodeOptions) -> Result<Term, Exception> {
-    let bytes = decode_input_bytes(term)?;
+    let bytes = decode_input_bytes(&term)?;
 
-    // Parse exactly one JSON value; keep the byte offset so trailing bytes can
-    // be handled per `return_trailer`.
+    // Fast path: the default value shape parses straight to `Term`. On any
+    // failure fall through to the AST path, which re-derives the byte-exact
+    // jiffy error (or, for a number like `1e400`, the `{range, _}` reason).
+    if is_value_default(opts)
+        && let Some((value, consumed)) = parse_default(&bytes)
+    {
+        return finish_value(value, consumed, &bytes, opts);
+    }
+
+    // Slow / fallback path: parse exactly one JSON value into the AST, keeping
+    // the byte offset so trailing bytes can be handled per `return_trailer`.
     let mut stream = serde_json::Deserializer::from_slice(&bytes).into_iter::<JVal>();
     let jval = match stream.next() {
         Some(Ok(v)) => v,
@@ -176,11 +325,19 @@ pub fn decode_with(term: Term, opts: &DecodeOptions) -> Result<Term, Exception> 
         None => return Err(map_parse_error_no_serde(&bytes)),
     };
     let consumed = stream.byte_offset();
-
     let value = jval_to_term(jval, opts)?;
+    finish_value(value, consumed, &bytes, opts)
+}
 
-    // Anything after the first term, minus leading JSON whitespace, is a
-    // trailer.
+/// Apply jiffy's trailer bookkeeping to a decoded value: bare value when the
+/// remainder is empty / whitespace, `{has_trailer, V, Rest}` under
+/// `return_trailer`, else `{Pos, invalid_trailing_data}`.
+fn finish_value(
+    value: Term,
+    consumed: usize,
+    bytes: &[u8],
+    opts: &DecodeOptions,
+) -> Result<Term, Exception> {
     let rest = &bytes[consumed..];
     let ws = rest
         .iter()
@@ -204,6 +361,15 @@ pub fn decode_with(term: Term, opts: &DecodeOptions) -> Result<Term, Exception> 
     }
 }
 
+/// True when the options do not change the decoded value's *shape* -- the
+/// [`DefaultTerm`] fast path applies. `return_trailer` is orthogonal (handled by
+/// [`finish_value`]); the yielding controls and `copy_strings` have no effect.
+fn is_value_default(opts: &DecodeOptions) -> bool {
+    !opts.return_maps
+        && !opts.dedupe_keys
+        && matches!(opts.null_term.view(), ReprView::Atom(a) if a.atom().as_str() == "null")
+}
+
 // ---------------------------------------------------------------------------
 // Input normalisation (iodata -> bytes)
 // ---------------------------------------------------------------------------
@@ -211,12 +377,16 @@ pub fn decode_with(term: Term, opts: &DecodeOptions) -> Result<Term, Exception> 
 /// Normalise a `decode` argument to bytes. jiffy accepts `iolist() | binary()`
 /// (the wrapper runs `iolist_to_binary/1`); a bare integer / atom / tuple has
 /// no matching clause and raises `function_clause`.
-fn decode_input_bytes(term: Term) -> Result<Vec<u8>, Exception> {
+///
+/// A single whole binary is borrowed directly (no copy); only an iolist is
+/// flattened into a fresh buffer.
+fn decode_input_bytes(term: &Term) -> Result<Cow<'_, [u8]>, Exception> {
     match term.view() {
-        ReprView::Binary(_) | ReprView::Cons(_, _) | ReprView::Nil => {
+        ReprView::Binary(b) => Ok(Cow::Borrowed(b)),
+        ReprView::Cons(_, _) | ReprView::Nil => {
             let mut out = Vec::new();
-            crate::iodata::flatten(&term, &mut out).map_err(|()| jiffy_error::function_clause())?;
-            Ok(out)
+            crate::iodata::flatten(term, &mut out).map_err(|()| jiffy_error::function_clause())?;
+            Ok(Cow::Owned(out))
         }
         _ => Err(jiffy_error::function_clause()),
     }
@@ -261,9 +431,9 @@ fn jval_to_term(jval: JVal, opts: &DecodeOptions) -> Result<Term, Exception> {
                 // EJSON object: {[{K, V}, ...]} -- a 1-tuple wrapping the
                 // proplist, preserving document order.
                 let list = pairs.into_iter().rev().fold(Term::nil(), |tail, (k, v)| {
-                    Term::cons(Term::tuple(vec![k, v]), tail)
+                    Term::cons(Term::tuple2(k, v), tail)
                 });
-                Ok(Term::tuple(vec![list]))
+                Ok(Term::tuple1(list))
             }
         }
     }

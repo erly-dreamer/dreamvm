@@ -1379,6 +1379,7 @@ dependencies = [
  "dreamvm-test-harness",
  "erly-symbols",
  "inventory",
+ "itoa",
  "num-bigint",
  "num-traits",
  "serde",

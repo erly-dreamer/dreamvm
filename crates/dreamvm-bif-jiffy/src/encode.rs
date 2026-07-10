@@ -1,8 +1,8 @@
 //! `jiffy:encode/1,2` -- Erlang term (EJSON) to JSON iodata.
 //!
-//! Walks the term directly and writes JSON bytes into a buffer, honouring the
-//! active [`EncodeOptions`]. A bespoke writer (rather than routing through
-//! `serde_json::Value`) is required to reproduce jiffy faithfully:
+//! Walks the term by BORROW (`ReprView`) and writes JSON bytes into a buffer,
+//! honouring the active [`EncodeOptions`]. A bespoke writer (rather than routing
+//! through `serde_json::Value`) is required to reproduce jiffy faithfully:
 //!
 //! - the EJSON object form `{[{K, V}, ...]}` (order-preserving, duplicate keys);
 //! - lenient key stringification (integer / float keys -> `"123"` / `"1.5"`);
@@ -11,6 +11,16 @@
 //! - jiffy's exact `pretty` / `uescape` / `escape_forward_slashes` byte output.
 //!
 //! All option behaviours below are verified against the pinned jiffy 2.0.1 NIF.
+//!
+//! ## Why borrow, not consume
+//!
+//! Serialising a term is a read-only walk, so the encoder inspects each node
+//! through [`Term::view`] and never takes ownership. Consuming the term
+//! (`into_repr_owned`) deep-clones every boxed subterm when the input is shared
+//! (the caller keeps the document alive across iterations, so its refcount is
+//! `>= 2`) -- that clone churn was the dominant encode cost. Containers are
+//! streamed straight to the output buffer instead of being materialised as an
+//! intermediate `Vec<Term>` / `Vec<(Term, Term)>` first.
 //!
 //! ## Residual: float formatting
 //!
@@ -22,7 +32,7 @@
 use std::io::Write as _;
 
 use dreamvm_error::Exception;
-use dreamvm_term::{ReprOwned, ReprView, Term};
+use dreamvm_term::{ReprView, Term};
 
 use crate::jiffy_error;
 use crate::options::EncodeOptions;
@@ -42,10 +52,12 @@ pub fn encode_default(term: Term) -> Result<Term, Exception> {
 /// Encode under the given options (`jiffy:encode/2`).
 pub fn encode_with(term: Term, opts: &EncodeOptions) -> Result<Term, Exception> {
     let mut enc = Encoder {
-        out: Vec::new(),
+        // A modest starting capacity skips the first handful of tiny doubling
+        // reallocations; larger documents still grow, but from a warmer base.
+        out: Vec::with_capacity(128),
         opts,
     };
-    enc.write_value(term, 0)?;
+    enc.write_value(&term, 0)?;
     Ok(Term::binary(enc.out))
 }
 
@@ -61,41 +73,58 @@ struct Encoder<'a> {
 impl Encoder<'_> {
     /// Write any EJSON value at the given indent level (level is only used in
     /// `pretty` mode).
-    fn write_value(&mut self, term: Term, indent: usize) -> Result<(), Exception> {
-        match term.into_repr_owned() {
-            ReprOwned::Int(n) => {
-                write!(self.out, "{n}").expect("write to Vec never fails");
-            }
+    fn write_value(&mut self, term: &Term, indent: usize) -> Result<(), Exception> {
+        match term.view() {
+            ReprView::Int(n) => self.write_int(n),
             // Lenient bignum encode: emit the decimal digits (jiffy's
             // `integer_to_binary` path), not an `{invalid_ejson, _}` raise.
-            ReprOwned::BigInt(b) => {
+            ReprView::BigInt(b) => {
                 write!(self.out, "{b}").expect("write to Vec never fails");
             }
-            ReprOwned::Float(f) => self.write_float(f),
-            ReprOwned::Atom(a) => self.write_atom(a.atom().as_str()),
-            ReprOwned::Binary(bytes) => self.write_json_string(&bytes)?,
-            ReprOwned::Nil => self.write_empty_array(indent),
-            ReprOwned::Cons(head, tail) => self.write_array_from_cons(head, tail, indent)?,
-            ReprOwned::Tuple(items) => self.write_tuple(items, indent)?,
-            ReprOwned::Map(sm) => self.write_object(sm.into_vec(), indent)?,
-            ReprOwned::HamtMap(hamt) => {
-                let mut pairs: Vec<(Term, Term)> = hamt.into_iter().collect();
-                pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
-                self.write_object(pairs, indent)?;
+            ReprView::Float(f) => self.write_float(f),
+            ReprView::Atom(a) => self.write_atom(a.atom().as_str()),
+            ReprView::Binary(bytes) => self.write_json_string(bytes)?,
+            ReprView::Nil => self.write_empty_array(indent),
+            ReprView::Cons(head, tail) => self.write_array_from_cons(head, tail, indent)?,
+            ReprView::Tuple(items) => self.write_tuple(items, indent)?,
+            ReprView::Map(sm) => self.write_object_slice(sm.as_slice(), indent)?,
+            // Large (HAMT) map. `imbl::HashMap` iterates in hash order, so the
+            // pairs are sorted by term order to produce jiffy's / OTP
+            // `[deterministic]` wire order. Only references are collected and
+            // sorted -- the values are never cloned.
+            ReprView::HamtMap(hamt) => {
+                if hamt.is_empty() {
+                    self.write_empty_object(indent);
+                } else {
+                    let mut pairs: Vec<(&Term, &Term)> = hamt.iter().collect();
+                    pairs.sort_by(|(ak, _), (bk, _)| ak.cmp(bk));
+                    self.out.push(b'{');
+                    let mut first = true;
+                    for (k, v) in pairs {
+                        self.write_object_member(k, v, indent, &mut first)?;
+                    }
+                    self.write_object_close(indent);
+                }
             }
-            other @ (ReprOwned::Ref(_)
-            | ReprOwned::Port(_)
-            | ReprOwned::Resource(_)
-            | ReprOwned::Pid(_)
-            | ReprOwned::Fun(_)
-            | ReprOwned::BitBinary(_)
-            | ReprOwned::NativeRecord(_)
-            | ReprOwned::NonValue
-            | ReprOwned::MatchContext(_)) => {
-                return Err(jiffy_error::invalid_ejson(Term::from_repr_owned(other)));
+            ReprView::Ref(_)
+            | ReprView::Port(_)
+            | ReprView::Resource(_)
+            | ReprView::Pid(_)
+            | ReprView::Fun(_)
+            | ReprView::BitBinary(_)
+            | ReprView::NativeRecord(_)
+            | ReprView::NonValue
+            | ReprView::MatchContext(_) => {
+                return Err(jiffy_error::invalid_ejson(term.clone()));
             }
         }
         Ok(())
+    }
+
+    /// Write a small integer without going through the `fmt` machinery.
+    fn write_int(&mut self, n: i64) {
+        let mut buf = itoa::Buffer::new();
+        self.out.extend_from_slice(buf.format(n).as_bytes());
     }
 
     /// Atoms: `true` / `false` / `null` are JSON literals; `nil` is `null` under
@@ -120,44 +149,129 @@ impl Encoder<'_> {
 
     // -- strings ------------------------------------------------------------
 
-    /// Write a binary as a JSON string. Non-UTF-8 bytes raise
-    /// `{invalid_string, Bin}` unless `force_utf8` is set, in which case they
-    /// are repaired via lossy replacement (U+FFFD).
+    /// Write a binary as a JSON string in a SINGLE pass over the bytes:
+    /// verbatim runs are bulk-copied, ASCII specials are escaped inline, and
+    /// each non-ASCII scalar is validated (and `uescape`d) as it is met -- so
+    /// there is no separate `str::from_utf8` validation pass. Non-UTF-8 bytes
+    /// raise `{invalid_string, Bin}` unless `force_utf8` is set, in which case
+    /// the whole binary is repaired via lossy replacement (U+FFFD).
     fn write_json_string(&mut self, bytes: &[u8]) -> Result<(), Exception> {
-        match std::str::from_utf8(bytes) {
-            Ok(s) => self.write_escaped(s),
-            Err(_) if self.opts.force_utf8 => {
-                let fixed = String::from_utf8_lossy(bytes);
-                self.write_escaped(&fixed);
-            }
-            Err(_) => return Err(jiffy_error::invalid_string(bytes.to_vec())),
+        // `force_utf8` may need to repair invalid bytes; route the whole binary
+        // through the lossy `&str` path (a rare option, off the hot path).
+        if self.opts.force_utf8 {
+            let repaired = String::from_utf8_lossy(bytes);
+            self.write_escaped(&repaired);
+            return Ok(());
         }
+        self.out.push(b'"');
+        let mut run_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                let needs_escape = b < 0x20
+                    || b == b'"'
+                    || b == b'\\'
+                    || (b == b'/' && self.opts.escape_forward_slashes);
+                if needs_escape {
+                    if run_start < i {
+                        self.out.extend_from_slice(&bytes[run_start..i]);
+                    }
+                    self.write_escaped_ascii(b);
+                    i += 1;
+                    run_start = i;
+                } else {
+                    i += 1;
+                }
+            } else {
+                // Validate one non-ASCII UTF-8 scalar (and `uescape` it if asked).
+                match decode_utf8_scalar(&bytes[i..]) {
+                    Some((ch, len)) => {
+                        if self.opts.uescape {
+                            if run_start < i {
+                                self.out.extend_from_slice(&bytes[run_start..i]);
+                            }
+                            self.write_u_escape(ch);
+                            i += len;
+                            run_start = i;
+                        } else {
+                            // Kept in the verbatim run; emitted as raw UTF-8.
+                            i += len;
+                        }
+                    }
+                    None => return Err(jiffy_error::invalid_string(bytes.to_vec())),
+                }
+            }
+        }
+        if run_start < bytes.len() {
+            self.out.extend_from_slice(&bytes[run_start..]);
+        }
+        self.out.push(b'"');
         Ok(())
     }
 
     /// Write a quoted, escaped JSON string from valid UTF-8.
+    ///
+    /// The common case -- a run with no escape-worthy byte -- is copied in bulk
+    /// with a single `extend_from_slice` rather than char by char.
     fn write_escaped(&mut self, s: &str) {
         self.out.push(b'"');
-        for ch in s.chars() {
-            match ch {
-                '"' => self.out.extend_from_slice(b"\\\""),
-                '\\' => self.out.extend_from_slice(b"\\\\"),
-                '\n' => self.out.extend_from_slice(b"\\n"),
-                '\t' => self.out.extend_from_slice(b"\\t"),
-                '\r' => self.out.extend_from_slice(b"\\r"),
-                '\u{08}' => self.out.extend_from_slice(b"\\b"),
-                '\u{0C}' => self.out.extend_from_slice(b"\\f"),
-                '/' if self.opts.escape_forward_slashes => self.out.extend_from_slice(b"\\/"),
-                c if (c as u32) < 0x20 => self.write_u_escape(c),
-                c if self.opts.uescape && (c as u32) > 0x7F => self.write_u_escape(c),
-                c => {
-                    let mut buf = [0u8; 4];
-                    self.out
-                        .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-                }
+        let bytes = s.as_bytes();
+        let mut run_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            // A byte needs special handling if it is a control char, a quote, a
+            // backslash, an escaped forward slash, or (under `uescape`) any
+            // non-ASCII lead byte. Everything else is copied verbatim in bulk.
+            let needs_escape = b < 0x20
+                || b == b'"'
+                || b == b'\\'
+                || (b == b'/' && self.opts.escape_forward_slashes)
+                || (self.opts.uescape && b >= 0x80);
+            if !needs_escape {
+                i += 1;
+                continue;
             }
+            // Flush the verbatim run up to here.
+            if run_start < i {
+                self.out.extend_from_slice(&bytes[run_start..i]);
+            }
+            if b < 0x80 {
+                // Single-byte case: control / quote / backslash / slash.
+                self.write_escaped_ascii(b);
+                i += 1;
+            } else {
+                // `uescape` a whole non-ASCII scalar as `\uXXXX` (surrogate pair
+                // above the BMP). Decode the one scalar starting at `i`.
+                let ch = s[i..].chars().next().expect("valid UTF-8 boundary");
+                self.write_u_escape(ch);
+                i += ch.len_utf8();
+            }
+            run_start = i;
+        }
+        if run_start < bytes.len() {
+            self.out.extend_from_slice(&bytes[run_start..]);
         }
         self.out.push(b'"');
+    }
+
+    /// Emit the escape sequence for a single ASCII byte that
+    /// [`write_escaped`](Self::write_escaped) flagged.
+    fn write_escaped_ascii(&mut self, b: u8) {
+        match b {
+            b'"' => self.out.extend_from_slice(b"\\\""),
+            b'\\' => self.out.extend_from_slice(b"\\\\"),
+            b'\n' => self.out.extend_from_slice(b"\\n"),
+            b'\t' => self.out.extend_from_slice(b"\\t"),
+            b'\r' => self.out.extend_from_slice(b"\\r"),
+            0x08 => self.out.extend_from_slice(b"\\b"),
+            0x0C => self.out.extend_from_slice(b"\\f"),
+            b'/' => self.out.extend_from_slice(b"\\/"),
+            other if other < 0x20 => self.write_u_escape(other as char),
+            // Only bytes flagged by `write_escaped` reach here.
+            other => self.out.push(other),
+        }
     }
 
     /// Emit a `\uXXXX` escape (uppercase hex), using a surrogate pair for
@@ -189,179 +303,215 @@ impl Encoder<'_> {
         }
     }
 
-    /// Walk a cons spine into an array. An improper tail is silently truncated
-    /// (jiffy: `encode([1, 2 | 3])` -> `[1,2]`).
+    /// Walk a cons spine into an array, streaming each element straight to the
+    /// output. An improper tail is silently truncated (jiffy: `encode([1, 2 |
+    /// 3])` -> `[1,2]`).
     fn write_array_from_cons(
         &mut self,
-        head: Term,
-        tail: Term,
+        head: &Term,
+        tail: &Term,
         indent: usize,
     ) -> Result<(), Exception> {
-        let mut elems = vec![head];
+        self.out.push(b'[');
+        self.write_array_elem(head, indent, true)?;
         let mut cur = tail;
         loop {
-            match cur.into_repr_owned() {
-                ReprOwned::Nil => break,
-                ReprOwned::Cons(h, t) => {
-                    elems.push(h);
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(h, t) => {
+                    self.write_array_elem(h, indent, false)?;
                     cur = t;
                 }
                 // Improper tail: drop it, matching jiffy's truncation.
                 _ => break,
             }
         }
-        self.write_array(elems, indent)
-    }
-
-    fn write_array(&mut self, elems: Vec<Term>, indent: usize) -> Result<(), Exception> {
-        let last = elems.len().saturating_sub(1);
-        self.out.push(b'[');
         if self.opts.pretty {
             self.out.push(b'\n');
-        }
-        for (i, e) in elems.into_iter().enumerate() {
-            if self.opts.pretty {
-                self.write_indent(indent + 1);
-            }
-            self.write_value(e, indent + 1)?;
-            if i < last {
-                self.out.push(b',');
-            }
-            if self.opts.pretty {
-                self.out.push(b'\n');
-            }
-        }
-        if self.opts.pretty {
             self.write_indent(indent);
         }
         self.out.push(b']');
         Ok(())
     }
 
+    /// Emit one array element with its leading separator (a newline for the
+    /// first element in `pretty` mode, `,\n` / `,` otherwise).
+    fn write_array_elem(
+        &mut self,
+        elem: &Term,
+        indent: usize,
+        first: bool,
+    ) -> Result<(), Exception> {
+        if first {
+            if self.opts.pretty {
+                self.out.push(b'\n');
+            }
+        } else {
+            self.out.push(b',');
+            if self.opts.pretty {
+                self.out.push(b'\n');
+            }
+        }
+        if self.opts.pretty {
+            self.write_indent(indent + 1);
+        }
+        self.write_value(elem, indent + 1)
+    }
+
     // -- tuples: {json, IoData} splice and EJSON objects --------------------
 
-    fn write_tuple(&mut self, items: Vec<Term>, indent: usize) -> Result<(), Exception> {
-        // {json, IoData}: splice the pre-encoded bytes verbatim.
-        if items.len() == 2 && atom_name(&items[0]).as_deref() == Some("json") {
-            let mut buf = Vec::new();
-            return match crate::iodata::flatten(&items[1], &mut buf) {
-                Ok(()) => {
-                    self.out.extend_from_slice(&buf);
-                    Ok(())
-                }
-                Err(()) => Err(jiffy_error::invalid_ejson(Term::tuple(items))),
+    fn write_tuple(&mut self, items: &[Term], indent: usize) -> Result<(), Exception> {
+        // {json, IoData}: splice the pre-encoded bytes verbatim, straight into
+        // the output buffer (on error the whole buffer is discarded).
+        if items.len() == 2 && atom_is(&items[0], "json") {
+            return match crate::iodata::flatten(&items[1], &mut self.out) {
+                Ok(()) => Ok(()),
+                Err(()) => Err(jiffy_error::invalid_ejson(Term::tuple(items.to_vec()))),
             };
         }
         // {Proplist}: an EJSON object.
         if items.len() == 1 {
-            let list = items.into_iter().next().expect("arity checked");
-            return self.write_ejson_object(list, indent);
+            return self.write_ejson_object(&items[0], indent);
         }
-        Err(jiffy_error::invalid_ejson(Term::tuple(items)))
+        Err(jiffy_error::invalid_ejson(Term::tuple(items.to_vec())))
     }
 
-    /// Encode an EJSON object body: a proper list of `{Key, Val}` 2-tuples.
-    fn write_ejson_object(&mut self, list: Term, indent: usize) -> Result<(), Exception> {
-        let mut pairs: Vec<(Term, Term)> = Vec::new();
+    /// Encode an EJSON object body: a proper list of `{Key, Val}` 2-tuples,
+    /// streamed straight to the output without collecting a pairs vector.
+    fn write_ejson_object(&mut self, list: &Term, indent: usize) -> Result<(), Exception> {
+        if matches!(list.view(), ReprView::Nil) {
+            self.write_empty_object(indent);
+            return Ok(());
+        }
+        self.out.push(b'{');
+        let mut first = true;
         let mut cur = list;
         loop {
-            match cur.into_repr_owned() {
-                ReprOwned::Nil => break,
-                ReprOwned::Cons(head, tail) => {
-                    match head.into_repr_owned() {
-                        ReprOwned::Tuple(mut t) if t.len() == 2 => {
-                            let v = t.pop().expect("arity 2");
-                            let k = t.pop().expect("arity 2");
-                            pairs.push((k, v));
+            match cur.view() {
+                ReprView::Nil => break,
+                ReprView::Cons(head, tail) => {
+                    match head.view() {
+                        ReprView::Tuple(t) if t.len() == 2 => {
+                            self.write_object_member(&t[0], &t[1], indent, &mut first)?;
                         }
-                        ReprOwned::Tuple(t) => {
-                            return Err(jiffy_error::invalid_object_member_arity(Term::tuple(t)));
-                        }
-                        other => {
-                            return Err(jiffy_error::invalid_object_member(Term::from_repr_owned(
-                                other,
+                        ReprView::Tuple(t) => {
+                            return Err(jiffy_error::invalid_object_member_arity(Term::tuple(
+                                t.to_vec(),
                             )));
+                        }
+                        _ => {
+                            return Err(jiffy_error::invalid_object_member(head.clone()));
                         }
                     }
                     cur = tail;
                 }
                 // The object body was not a proper list (e.g. `{42}` or an
                 // improper proplist tail): no JSON representation.
-                other => {
-                    return Err(jiffy_error::invalid_ejson(Term::from_repr_owned(other)));
+                _ => {
+                    return Err(jiffy_error::invalid_ejson(cur.clone()));
                 }
             }
         }
-        self.write_object(pairs, indent)
+        self.write_object_close(indent);
+        Ok(())
     }
 
     // -- objects ------------------------------------------------------------
 
-    fn write_object(&mut self, pairs: Vec<(Term, Term)>, indent: usize) -> Result<(), Exception> {
+    /// Write an object from an already-materialised slice of pairs (map encode).
+    fn write_object_slice(
+        &mut self,
+        pairs: &[(Term, Term)],
+        indent: usize,
+    ) -> Result<(), Exception> {
         if pairs.is_empty() {
-            if self.opts.pretty {
-                self.out.push(b'{');
-                self.out.push(b'\n');
-                self.write_indent(indent + 1);
-                self.out.push(b'\n');
-                self.write_indent(indent);
-                self.out.push(b'}');
-            } else {
-                self.out.extend_from_slice(b"{}");
-            }
+            self.write_empty_object(indent);
             return Ok(());
         }
-
-        let last = pairs.len() - 1;
         self.out.push(b'{');
-        if self.opts.pretty {
-            self.out.push(b'\n');
+        let mut first = true;
+        for (k, v) in pairs {
+            self.write_object_member(k, v, indent, &mut first)?;
         }
-        for (i, (k, v)) in pairs.into_iter().enumerate() {
+        self.write_object_close(indent);
+        Ok(())
+    }
+
+    fn write_empty_object(&mut self, indent: usize) {
+        if self.opts.pretty {
+            self.out.push(b'{');
+            self.out.push(b'\n');
+            self.write_indent(indent + 1);
+            self.out.push(b'\n');
+            self.write_indent(indent);
+            self.out.push(b'}');
+        } else {
+            self.out.extend_from_slice(b"{}");
+        }
+    }
+
+    /// Emit one object member with its leading separator, matching the array
+    /// element rules plus the `key : value` / `key:value` join.
+    fn write_object_member(
+        &mut self,
+        k: &Term,
+        v: &Term,
+        indent: usize,
+        first: &mut bool,
+    ) -> Result<(), Exception> {
+        if *first {
             if self.opts.pretty {
-                self.write_indent(indent + 1);
+                self.out.push(b'\n');
             }
-            self.write_object_key(k)?;
-            if self.opts.pretty {
-                self.out.extend_from_slice(b" : ");
-            } else {
-                self.out.push(b':');
-            }
-            self.write_value(v, indent + 1)?;
-            if i < last {
-                self.out.push(b',');
-            }
+            *first = false;
+        } else {
+            self.out.push(b',');
             if self.opts.pretty {
                 self.out.push(b'\n');
             }
         }
         if self.opts.pretty {
+            self.write_indent(indent + 1);
+        }
+        self.write_object_key(k)?;
+        if self.opts.pretty {
+            self.out.extend_from_slice(b" : ");
+        } else {
+            self.out.push(b':');
+        }
+        self.write_value(v, indent + 1)
+    }
+
+    /// Close an object body that had at least one member.
+    fn write_object_close(&mut self, indent: usize) {
+        if self.opts.pretty {
+            self.out.push(b'\n');
             self.write_indent(indent);
         }
         self.out.push(b'}');
-        Ok(())
     }
 
     /// Stringify an object key. Binaries and atoms are strings; integers and
     /// floats are stringified leniently (`123` -> `"123"`, `1.5` -> `"1.5"`).
     /// Any other key term raises `{invalid_object_member_key, Key}`.
-    fn write_object_key(&mut self, key: Term) -> Result<(), Exception> {
-        match key.into_repr_owned() {
-            ReprOwned::Binary(bytes) => self.write_json_string(&bytes)?,
-            ReprOwned::Atom(a) => self.write_escaped(a.atom().as_str()),
-            ReprOwned::Int(n) => self.write_escaped(&n.to_string()),
-            ReprOwned::BigInt(b) => self.write_escaped(&b.to_string()),
-            ReprOwned::Float(f) => {
+    fn write_object_key(&mut self, key: &Term) -> Result<(), Exception> {
+        match key.view() {
+            ReprView::Binary(bytes) => self.write_json_string(bytes)?,
+            ReprView::Atom(a) => self.write_escaped(a.atom().as_str()),
+            ReprView::Int(n) => {
+                let mut buf = itoa::Buffer::new();
+                self.write_escaped(buf.format(n));
+            }
+            ReprView::BigInt(b) => self.write_escaped(&b.to_string()),
+            ReprView::Float(f) => {
                 let s = match serde_json::Number::from_f64(f) {
                     Some(n) => n.to_string(),
                     None => f.to_string(),
                 };
                 self.write_escaped(&s);
             }
-            other => {
-                return Err(jiffy_error::invalid_object_member_key(
-                    Term::from_repr_owned(other),
-                ));
+            _ => {
+                return Err(jiffy_error::invalid_object_member_key(key.clone()));
             }
         }
         Ok(())
@@ -374,10 +524,26 @@ impl Encoder<'_> {
     }
 }
 
-/// Read an atom's name without consuming the term.
-fn atom_name(t: &Term) -> Option<String> {
-    match t.view() {
-        ReprView::Atom(a) => Some(a.atom().as_str().to_string()),
-        _ => None,
-    }
+/// True when `t` is the atom `name`, inspected by borrow.
+fn atom_is(t: &Term, name: &str) -> bool {
+    matches!(t.view(), ReprView::Atom(a) if a.atom().as_str() == name)
+}
+
+/// Validate and decode one UTF-8 scalar at the start of `bytes` (whose first
+/// byte is `>= 0x80`). Returns the scalar and its byte length, or `None` if the
+/// bytes there are not a valid UTF-8 sequence (a truncated tail, a stray
+/// continuation byte, an over-long/invalid lead, or bad continuation bytes).
+fn decode_utf8_scalar(bytes: &[u8]) -> Option<(char, usize)> {
+    let len = match bytes[0] {
+        0xC0..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF7 => 4,
+        // A continuation byte (0x80..=0xBF) or an invalid lead (0xF8..=0xFF).
+        _ => return None,
+    };
+    let seq = bytes.get(..len)?;
+    // `from_utf8` rejects over-long encodings and bad continuation bytes; a
+    // clean parse of exactly `len` bytes is one scalar.
+    let ch = std::str::from_utf8(seq).ok()?.chars().next()?;
+    Some((ch, len))
 }
