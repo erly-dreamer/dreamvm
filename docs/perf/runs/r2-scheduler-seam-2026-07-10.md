@@ -133,43 +133,88 @@ alloc_pressure_oracle -- all green. `dreamvm` lib 114 + gen_server 5 + superviso
 (`--features unsafe-jit`). JIT `recursion_fairness` (1) + `reduction_accounting`
 (5) green. `just gate` green.
 
-## LEAD (breakthrough watch): make the timer guardrail deadline-AWARE
+## R2c (LANDED): deadline-aware timer guardrail
 
-The single change that would unlock the rest of the process-row FAIL set, and
-the reason both gen_server (here) AND R2a-under-a-real-daemon do not yet cash in:
+The R2a/R2b guardrail blocked fast resume whenever ANY timer was armed
+(`timers().has_scheduled_slots()`). That is why the two workloads that most want
+the seam did not cash in: they almost always have a FAR-FUTURE timer on the
+wheel -- a `gen_server:call` caller's 5000 ms timeout, or (under a real daemon)
+the net_kernel ticktime and other OTP service timers. So the switch always
+declined for `gen_server:call`, and R2a never fired in the production daemon.
 
-The guardrail blocks fast resume whenever ANY timer is armed
-(`timers().has_scheduled_slots()`). But the two workloads that most want the seam
-almost always have a FAR-FUTURE timer sitting on the wheel:
+R2c blocks fast resume only when a timer is DUE (earliest wheel deadline
+`<= now`), not merely armed. Because the gate is re-evaluated every fast-resume
+slot, a timer that comes due mid-run is detected within one slot of its deadline
+and serviced by the next normal slot's `expire_timers` -- the SAME
+reduction-boundary granularity the strict check gave, minus the throttling of
+far-future timers. Strictly better on both axes (throughput AND ticker latency),
+and more OTP-faithful (OTP does not stall its fast paths because a far-future
+timer exists).
 
-- `gen_server:call` arms a 5000 ms timeout timer for the whole exchange; the
-  reply lands in microseconds, but the strict check declines the switch the
-  entire time.
-- A real daemon always has service timers armed (net_kernel ticktime, OTP
-  timers), so a compute process co-resident with them never fast-resumes even
-  though those timers are seconds away.
+Implementation:
+- `dreamvm-timer`: `TimerWheel::peek_earliest_deadline()` -- O(1) immutable
+  heap-root peek (does NOT pop tombstones, unlike `next_deadline`, so it stays
+  `&self` and hot-path-cheap). A past-dated tombstone at the root at worst forces
+  one normal slot whose `expire` sweeps it -- never a correctness issue, since
+  `expire` fires only LIVE due timers. A cancelled FUTURE timer (a gen_server
+  timeout cancelled on reply) reads correctly as not due.
+- `dreamvm-sched`: `fast_resume_world_quiet` consults it and reads `now_ms()` (a
+  vDSO monotonic read) ONLY when a timer is on THIS worker's wheel -- the
+  timer-free hot path (ring) pays zero clock cost. Per-worker (the wheel is on
+  `self.table`); a sibling's timers live on the sibling's wheel, and migration
+  re-arms a process's receive timer on its destination wheel.
 
-Refinement: block only when a timer is DUE, i.e.
-`next_timer_deadline().is_some_and(|d| d <= now_ms())`, instead of "any timer
-armed". Because the gate is re-evaluated every fast-resume slot, a timer that
-becomes due mid-chain is detected within one slot of its deadline and serviced by
-the next normal slot's `expire_timers` -- so a ticker is still serviced within
-~1-2 reduction slots (tens of microseconds) of its deadline, the SAME
-reduction-boundary granularity the strict check delivers, while a far-future
-timeout no longer throttles the hot path. This is strictly better on both axes
-(throughput AND ticker latency) and is arguably more OTP-faithful (OTP does not
-stall its fast paths because a far-future timer exists).
+### R2c results (instructions:u, median of 3, base 0314d76c)
 
-Why it is a follow-up, not folded in here: it changes the SHARED gate's
-semantics for both R2a and R2b (the brief scoped R2b as "same guardrails"), it
-requires flipping the fairness fixtures from "far-future timer suppresses" to
-"only a DUE timer suppresses" (+ a horizon starvation fixture: a ticker with a
-near/at deadline must still not be starved), and its real payoff -- R2a firing
-under the production daemon -- needs a daemon-based (not `dream run`)
-measurement rig that does not exist yet. Recommend it as R2c.
+| row (dream run, N=1)     | before   | R2b      | R2c      | R2c vs base |
+| ------------------------ | -------: | -------: | -------: | ----------: |
+| ring 1000 x 50000 hops   | 674.05M  | 645.2M   | 645.4M   | -4.3%       |
+| gen_server 10000 rounds  | 1120.5M  | 1121.9M  | 1114.4M  | -0.54%      |
+| mutual mf(32)            | 426.09M  | 426.95M  | 427.0M   | +0.22%      |
 
-Second-order note once R2c lands: the burst cap bounds an uninterrupted chain to
-512 slots. With the horizon a ping-pong could chain up to that cap between normal
-slots; if a due timer's service latency ever matters more than throughput,
-consider capping the chain by a wall-clock horizon rather than slot count. Not a
-concern at current sizes (512 tight hops << 1 ms).
+- **ring** is unchanged from R2b -- no timers on the wheel, so the deadline
+  branch short-circuits at `peek_earliest_deadline() == None` with no clock read.
+  This is the requirement-4 "no per-slot clock syscall on the hot path" proof.
+- **gen_server** flips from R2b's +0.13% to **-0.54%**: the switch now fires past
+  the caller's far-future 5 s timeout. The win is modest because a gen_server hop
+  (~55K instructions: `$gen_call` build, monitor, dispatch, reply) dwarfs the
+  saved scheduler round-trip -- unlike a bare ring hop (~13K), where the same
+  saving is 4.3%. Still, R2c both removes the R2b decline-overhead AND turns the
+  row net-positive.
+- **mutual** unchanged (codegen jitter; the compute path never reaches the gate).
+
+The bigger structural payoff -- R2a firing under a real, timer-bearing daemon --
+is the same mechanism but is NOT visible on the N=1 `dream run` rows.
+
+### Fairness (R2c fixtures, each load-bearing by removal)
+
+Verified by the removal trick:
+- Reverting the check to `has_scheduled_slots()` (any armed timer blocks) FAILS
+  `far_future_timer_allows_full_burst` and the gate's far-future assertion.
+- Deleting the timer test entirely FAILS the gate's DUE-timer assertion.
+
+Tests: the gate test now asserts far-future PERMITS + due SUPPRESSES;
+`far_future_timer_allows_full_burst` (a 5 s-timeout waiter no longer throttles a
+co-resident compute loop); `due_timer_bounds_compute_to_one_slot_per_drive` (a
+due ticker serviced within slot granularity, not after the burst);
+`receive_after_fires_on_time_under_a_hot_co_resident_loop` (a `receive ... after
+20` fires with a <500 ms bound catching seconds-late/never-fires while a sibling
+hot-loops; zero leg = a due timer, infinity leg = no timer). `dreamvm-timer` lib
+18, `dreamvm-sched` lib 188, cross_sched_timer_access/delivery, hibernate,
+halt/shutdown drain, schedulers_online_park, pending_trap_resume, `dreamvm` lib
+114 + gen_server/supervisor/liveview -- all green. `just gate` green.
+
+## Remaining follow-ups (not in this lane)
+
+1. **Daemon measurement rig for R2a.** The `dream run` harness is N=1, so R2a's
+   real payoff (fast resume firing under `+S cores` with far-future service
+   timers, now unblocked by R2c) is unmeasured. A daemon-based counter rig --
+   `dream daemon` running a compute/pingpong workload at `+S N` under
+   `perf stat`, with the OTP-boot floor subtracted -- would quantify it. This is
+   the honest next measurement, and it is what would show the process-row FAIL
+   set actually moving in production.
+2. **Burst-cap wall-clock horizon (second-order).** The burst cap bounds an
+   uninterrupted chain to 512 slots. A due timer's service latency is already
+   bounded to ~1 slot by the per-slot re-check, so this is not a concern at
+   current sizes (512 tight hops << 1 ms); revisit only if a workload ever has
+   very slow per-slot cost where 512 slots of wall time matters.
