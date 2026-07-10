@@ -90,10 +90,10 @@ pub fn bif_mac_4(
 
 /// HMAC dispatch (inner helper).
 fn bif_mac_hmac(hash_algo: Term, key: Term, data: Term) -> Result<Term, Exception> {
-    let key_bytes = flatten_iodata(&key)?;
-    let key_bytes = key_bytes.as_slice();
-    let data_bytes = flatten_iodata(&data)?;
-    let data_bytes = data_bytes.as_slice();
+    let key_cow = flatten_iodata(&key)?;
+    let key_bytes = key_cow.as_ref();
+    let data_cow = flatten_iodata(&data)?;
+    let data_bytes = data_cow.as_ref();
 
     let mac_bytes: Vec<u8> = match hash_algo.view() {
         ReprView::Atom(a) => match a.atom().as_str() {
@@ -422,7 +422,7 @@ fn bif_mac_poly1305(key: Term, data: Term) -> Result<Term, Exception> {
         return Err(Exception::error(Term::atom(atom_badarg().clone())));
     }
 
-    let key_arr: &[u8; 32] = key_bytes.as_slice().try_into().unwrap();
+    let key_arr: &[u8; 32] = key_bytes.as_ref().try_into().unwrap();
     let mac = Poly1305::new(key_arr.into());
     // RFC 8439 Poly1305 marks every message block with a `1` bit *above* the
     // block bytes: a full 16-byte block is processed as the 17-byte number

@@ -1097,9 +1097,11 @@ fn get_sign_input(data: &Term) -> Result<SignInput, Exception> {
         && let ReprView::Atom(a) = parts[0].view()
         && a.atom().as_str() == "digest"
     {
-        return Ok(SignInput::Prehashed(flatten_iodata(&parts[1])?));
+        return Ok(SignInput::Prehashed(
+            flatten_iodata(&parts[1])?.into_owned(),
+        ));
     }
-    Ok(SignInput::Plaintext(flatten_iodata(data)?))
+    Ok(SignInput::Plaintext(flatten_iodata(data)?.into_owned()))
 }
 
 /// Expected digest length in bytes for a named OTP digest type.
@@ -1394,7 +1396,7 @@ fn rsa_verify(
         ($D:ty) => {{
             use rsa::pkcs1v15::{Signature, VerifyingKey};
             let vk = VerifyingKey::<$D>::new(pub_key);
-            let sig = Signature::try_from(sig_bytes.as_slice())
+            let sig = Signature::try_from(sig_bytes.as_ref())
                 .map_err(|_| Exception::error(Term::atom(atom_badarg().clone())))?;
             match &input {
                 SignInput::Plaintext(msg) => vk.verify(msg, &sig).is_ok(),

@@ -75,6 +75,8 @@ use std::any::Any;
 use std::sync::{Arc, Mutex};
 
 use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, KeyIvInit, StreamCipher};
+use std::borrow::Cow;
+
 use ctr::Ctr128BE;
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
@@ -1637,7 +1639,7 @@ fn default_aead_tag_len(cipher: &str) -> Result<usize, Exception> {
 
 fn aead_impl(
     cipher: Term,
-    key_bytes: Vec<u8>,
+    key_bytes: Cow<'_, [u8]>,
     iv: Term,
     in_text: Term,
     aad: Term,
@@ -1660,11 +1662,17 @@ fn aead_impl(
     if let Some(alg) = ring_gcm_alg(name.as_str(), key_bytes.len())
         && ring_gcm_eligible(&iv_bytes, &tag_or_len, encrypt)
     {
+        // `ring` seals/opens in place, so the payload must be an owned mutable
+        // buffer here regardless of input shape. For a single-binary `in_text`
+        // (the common case) `into_owned` is the same one copy the old
+        // `flatten_iodata` always did -- the borrow fast path still pays off on
+        // the read-only key/iv/aad; a genuine iolist moves its already-owned
+        // buffer in for free.
         return ring_gcm_run(
             alg,
             &key_bytes,
             &iv_bytes,
-            data_bytes,
+            data_bytes.into_owned(),
             &aad_bytes,
             &tag_or_len,
             encrypt,

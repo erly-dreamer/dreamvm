@@ -50,6 +50,7 @@
 //!   sm3: EVP_sm3 path; added OTP 25 (commit tagged OTP-25.0).
 //!   md5: EVP_md5 (legacy; still required by TLS/HTTP).
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use blake2::{Blake2b512, Blake2s256};
@@ -99,21 +100,24 @@ pub(crate) fn atom_badarg() -> &'static Atom {
 /// whose tail is `[]`, a `binary()`, or a further `iolist()`. Anything
 /// outside this grammar (a non-byte integer, an atom, a float, a tuple,
 /// etc.) raises `error:badarg`, matching `iolist_to_binary/1`.
-pub(crate) fn flatten_iodata(term: &Term) -> Result<Vec<u8>, Exception> {
-    let mut out = Vec::new();
-    append_iodata(term, &mut out)?;
-    Ok(out)
-}
-
-/// Append the bytes of an iodata term to `out`. Top-level entry accepts a
-/// bare `binary()` or an `iolist()`.
-fn append_iodata(term: &Term, out: &mut Vec<u8>) -> Result<(), Exception> {
+pub(crate) fn flatten_iodata(term: &Term) -> Result<Cow<'_, [u8]>, Exception> {
     match term.view() {
-        ReprView::Binary(v) => {
-            out.extend_from_slice(v);
-            Ok(())
+        // Fast path: a single contiguous `binary()` is the overwhelmingly common
+        // crypto-payload shape (e.g. a 1 MiB binary passed in one piece). Borrow
+        // its byte backing instead of copying it into a fresh `Vec` -- the term
+        // outlives the BIF call, so the slice is valid for the whole body. This
+        // mirrors `dreamvm-bif-jiffy`'s `decode_input_bytes` and the zero-copy
+        // `FromTerm for &[u8]` in `dreamvm-nif`. A non-byte-aligned bitstring is
+        // `ReprView::BitBinary`, not `Binary`, so it correctly falls through to
+        // `badarg` below (`iolist_to_binary/1` rejects it).
+        ReprView::Binary(v) => Ok(Cow::Borrowed(v)),
+        // Genuine multi-segment iodata (an iolist, possibly improper) is
+        // flattened into an owned buffer.
+        ReprView::Nil | ReprView::Cons(_, _) => {
+            let mut out = Vec::new();
+            append_iolist(term, &mut out)?;
+            Ok(Cow::Owned(out))
         }
-        ReprView::Nil | ReprView::Cons(_, _) => append_iolist(term, out),
         _ => Err(badarg()),
     }
 }
@@ -180,8 +184,8 @@ fn badarg() -> Exception {
 ///       (caller-specified length). DREAM mirrors this -- see `digest_fixed`.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash", arity = 2, cost = 10)]
 pub fn bif_hash_2(algo: Term, data: Term) -> Result<Term, Exception> {
-    let bytes = flatten_iodata(&data)?;
-    let bytes = bytes.as_slice();
+    let data_bytes = flatten_iodata(&data)?;
+    let bytes = data_bytes.as_ref();
 
     let algo_name = match algo.view() {
         ReprView::Atom(a) => a.atom().as_str().to_string(),
@@ -338,8 +342,8 @@ pub(crate) fn digest_fixed(algo: &str, bytes: &[u8]) -> Option<Vec<u8>> {
 /// Raises `error:notsup` if Algorithm is not a supported XOF algorithm.
 #[dreamvm_bif_macro::bif(module = "crypto", name = "hash_xof", arity = 3, cost = 10)]
 pub fn bif_hash_xof_3(algo: Term, data: Term, output_length: Term) -> Result<Term, Exception> {
-    let bytes = flatten_iodata(&data)?;
-    let bytes = bytes.as_slice();
+    let data_bytes = flatten_iodata(&data)?;
+    let bytes = data_bytes.as_ref();
 
     // OutputLength is in BITS (OTP semantics; verified against OTP 29.0.1).
     // Convert to bytes by dividing by 8 (truncating; odd lengths produce
@@ -463,5 +467,76 @@ mod tests {
         // DREAM raises the bare atom error:badarg.
         let result = bif_hash_2_inner(atom_term("no_such_hash"), binary_term(b"test"));
         assert!(result.is_err(), "unknown hash algo must raise error");
+    }
+
+    // --- flatten_iodata borrow contract ------------------------------------
+    //
+    // The zero-copy fast path is asserted the same way the `dreamvm-nif` B2/B3
+    // gate asserts its borrowing set (tests/alloc_borrow.rs): the borrowed slice
+    // must ALIAS the source term's own backing (same pointer). A copy would
+    // allocate AND fail the pointer check, so pointer identity subsumes an
+    // allocation count -- and the workspace forbids `unsafe`, ruling out a
+    // counting global allocator anyway.
+
+    #[test]
+    fn flatten_contiguous_binary_borrows_the_backing() {
+        let term = binary_term(b"a single contiguous crypto payload");
+        let backing = term.as_binary().expect("binary term");
+
+        let flat = flatten_iodata(&term).expect("binary flattens");
+
+        assert!(
+            matches!(flat, Cow::Borrowed(_)),
+            "a single binary must borrow, not copy"
+        );
+        assert_eq!(
+            flat.as_ptr(),
+            backing.as_ptr(),
+            "flatten must alias the term's backing (zero-copy = zero allocs)"
+        );
+        assert_eq!(&*flat, backing);
+    }
+
+    #[test]
+    fn flatten_empty_binary_borrows() {
+        let term = binary_term(b"");
+        let flat = flatten_iodata(&term).expect("empty binary flattens");
+        assert!(
+            matches!(flat, Cow::Borrowed(_)),
+            "an empty binary is still a single binary -- borrow it"
+        );
+        assert!(flat.is_empty());
+    }
+
+    #[test]
+    fn flatten_iolist_owns_a_distinct_buffer() {
+        // `[<<"ab">>, <<"cd">>]` -- genuine multi-segment iodata.
+        let list = Term::cons(
+            binary_term(b"ab"),
+            Term::cons(binary_term(b"cd"), Term::nil()),
+        );
+
+        let flat = flatten_iodata(&list).expect("iolist flattens");
+
+        assert!(
+            matches!(flat, Cow::Owned(_)),
+            "a multi-segment iolist must be flattened into an owned buffer"
+        );
+        assert_eq!(&*flat, b"abcd");
+    }
+
+    #[test]
+    fn flatten_improper_iolist_with_binary_tail_owns() {
+        // `[<<"ab">> | <<"cd">>]` -- improper list, binary tail (valid iodata).
+        let list = Term::cons(binary_term(b"ab"), binary_term(b"cd"));
+        let flat = flatten_iodata(&list).expect("improper iolist flattens");
+        assert!(matches!(flat, Cow::Owned(_)));
+        assert_eq!(&*flat, b"abcd");
+    }
+
+    #[test]
+    fn flatten_non_iodata_raises_badarg() {
+        // An atom is not iodata; matches `iolist_to_binary/1` rejecting it.
+        assert!(flatten_iodata(&atom_term("not_iodata")).is_err());
     }
 }
