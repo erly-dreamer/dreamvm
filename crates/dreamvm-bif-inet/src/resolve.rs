@@ -53,7 +53,7 @@ use dreamvm_term::{ReprView, Term};
 use crate::atoms::{
     atom_eafnosupport, atom_einval, atom_error, atom_inet, atom_inet6, atom_nxdomain, atom_ok,
 };
-use crate::trap::trap_io;
+use crate::trap::trap_io_build;
 
 /// `{ok, Inner}`.
 fn ok_tuple(inner: Term) -> Term {
@@ -291,12 +291,18 @@ fn resolve_addrs(host: Term, family: Term, first_only: bool) -> Result<NativeOut
                     error_tuple(atom_nxdomain())
                 });
             }
-            trap_io(async move {
-                match resolve_host(&name, want_v6).await {
+            // Split the OS resolve from the BUILD (#53): carry the raw
+            // `Vec<IpAddr>` across the trap boundary and cons the `{ok, [ip()]}`
+            // list spine in-slot at resume (in the `build` closure) so it is
+            // GC-reclaimable rather than off-slot immortal. Bounded (address
+            // count per lookup), but folded into the uniform split.
+            trap_io_build(
+                async move { resolve_host(&name, want_v6).await },
+                move |addrs| match addrs {
                     Some(addrs) if !addrs.is_empty() => addrs_ok(&addrs, first_only),
                     _ => error_tuple(atom_nxdomain()),
-                }
-            })
+                },
+            )
         }
     }
 }

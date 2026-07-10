@@ -58,7 +58,7 @@ use dreamvm_error::{Exception, NativeOutcome};
 use dreamvm_term::{ReprView, Term};
 use erly_symbols::Atom;
 
-use crate::trap::trap_io;
+use crate::trap::trap_io_build;
 
 // ---------------------------------------------------------------------------
 // Term helpers
@@ -227,15 +227,21 @@ pub fn bif_pn_getaddrinfo_2(host: Term, service: Term) -> Result<NativeOutcome, 
             getaddrinfo_blocking(host_arg, service_arg),
         ))),
         // A runtime is present: offload the blocking resolve onto tokio's
-        // blocking pool and trap so the calling process yields its slot.
-        Ok(_) => trap_io(async move {
-            match tokio::task::spawn_blocking(move || getaddrinfo_blocking(host_arg, service_arg))
-                .await
-            {
+        // blocking pool and trap so the calling process yields its slot. Split
+        // the resolve from the BUILD (#53): the async task yields the raw,
+        // owned `getaddrinfo` nodes and `encode_getaddrinfo`'s `[address_info()]`
+        // list (its per-node charlists + list spine) conses in-slot at resume,
+        // GC-reclaimable rather than off-slot immortal. Bounded per lookup.
+        Ok(_) => trap_io_build(
+            async move {
+                tokio::task::spawn_blocking(move || getaddrinfo_blocking(host_arg, service_arg))
+                    .await
+            },
+            |join_res| match join_res {
                 Ok(res) => encode_getaddrinfo(res),
                 Err(_) => err_atom("einval"),
-            }
-        }),
+            },
+        ),
     }
 }
 

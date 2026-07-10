@@ -2292,25 +2292,32 @@ fn bif_gethostbyname_impl(hostname: Term, want_v6: bool) -> Result<NativeOutcome
     // scenarios where a NIC is inserted/removed). A positive cache here would
     // be a BEAM-visible divergence -- a stale answer after the resolver state
     // changes -- so DREAM matches OTP and does not memoise.
-    trap_io(async move {
-        // Port 0: lookup_host needs a port but we discard it.
-        match tokio::net::lookup_host((name.as_str(), 0)).await {
-            Ok(it) => {
-                let addrs: Vec<IpAddr> = it
-                    .map(|sa| sa.ip())
-                    .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
-                    .collect();
-
-                if addrs.is_empty() {
-                    error_tuple(Term::atom(atom_nxdomain()))
-                } else {
-                    let hostent = build_hostent_multi(&name, &addrs, want_v6);
-                    ok_tuple(hostent)
-                }
+    // Split the OS resolve from the hostent BUILD (#53): carry the raw
+    // `Vec<IpAddr>` across the trap boundary and cons the `hostent` (its name
+    // charlist + address list) in-slot at resume, so those cons spines are
+    // GC-reclaimable rather than off-slot immortal. Bounded (address count),
+    // folded into the uniform split. `name` is cloned into the build closure
+    // since the I/O future consumes it for the lookup.
+    let name_for_build = name.clone();
+    trap_io_build(
+        async move {
+            // Port 0: lookup_host needs a port but we discard it.
+            match tokio::net::lookup_host((name.as_str(), 0)).await {
+                Ok(it) => Some(
+                    it.map(|sa| sa.ip())
+                        .filter(|ip| if want_v6 { ip.is_ipv6() } else { ip.is_ipv4() })
+                        .collect::<Vec<IpAddr>>(),
+                ),
+                Err(_) => None,
             }
-            Err(_) => error_tuple(Term::atom(atom_nxdomain())),
-        }
-    })
+        },
+        move |addrs| match addrs {
+            Some(addrs) if !addrs.is_empty() => {
+                ok_tuple(build_hostent_multi(&name_for_build, &addrs, want_v6))
+            }
+            _ => error_tuple(Term::atom(atom_nxdomain())),
+        },
+    )
 }
 
 /// Build an OTP `hostent` record term for a single address.

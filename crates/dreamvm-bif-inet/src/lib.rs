@@ -130,4 +130,4 @@ pub use udp::close_owned_udp_for_owner;
 // messages belong to the transferred socket (OTP inet.erl:4666 udp_sync_input/2).
 pub use udp::is_udp_sync_input_message;
 // The K1 blocking-I/O trap helper, shared with `dreamvm-bif-ssl`.
-pub use trap::{trap_io, trap_io_build};
+pub use trap::{closed_dead, trap_blocking_slot, trap_future_with, trap_io, trap_io_build};
