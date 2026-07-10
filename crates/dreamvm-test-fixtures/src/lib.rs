@@ -255,6 +255,7 @@ static REF_REPLY_MATCH_BEAM: &[u8] = include_bytes!("../fixtures/ref_reply_match
 static SIEVE_BEAM: &[u8] = include_bytes!("../fixtures/sieve.beam");
 static FIB_BEAM: &[u8] = include_bytes!("../fixtures/fib.beam");
 static JIT_BITMATCH_BEAM: &[u8] = include_bytes!("../fixtures/jit_bitmatch.beam");
+static JIT_YTUPLE_BEAM: &[u8] = include_bytes!("../fixtures/jit_ytuple.beam");
 /// Native records (OTP 29 typed records). Source: sources/native_records.erl.
 static NATIVE_RECORDS_BEAM: &[u8] = include_bytes!("../fixtures/native_records.beam");
 /// Coverage-instrumented module as produced by `cover:compile_beam/1` (OTP 27+
@@ -1867,6 +1868,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "rec_saved_y" => REC_SAVED_Y_BEAM,
         "jit_tailchain" => JIT_TAILCHAIN_BEAM,
         "jit_bitmatch" => JIT_BITMATCH_BEAM,
+        "jit_ytuple" => JIT_YTUPLE_BEAM,
         "jit_callext_a" => JIT_CALLEXT_A_BEAM,
         "jit_callext_b" => JIT_CALLEXT_B_BEAM,
         "jit_callext_native_drv" => JIT_CALLEXT_NATIVE_DRV_BEAM,

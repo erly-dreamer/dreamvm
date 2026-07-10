@@ -972,10 +972,12 @@ fn is_integer_with_y_reg_src_deopts() {
     }
 }
 
-/// A function with `Swap { a: Y(0), b: X(1) }` must be rejected.
-/// Without the pre-scan, the Swap codegen falls into the no-op `_ => {}` arm.
+/// W3: a function with `Swap { a: Y(0), b: X(1) }` now COMPILES -- a Y-register
+/// swap routes through two scratch X slots + the move shims. (Was rejected
+/// pre-W3; the execution differential over X<->Y and Y<->Y swaps lives in
+/// `tests/w3_ytuple.rs`.)
 #[test]
-fn swap_with_y_reg_operand_deopts() {
+fn swap_with_y_reg_operand_compiles() {
     let atom_table = AtomTable::default();
     let bif_table = Arc::new(BifTable::new());
     let func_atom = atom_table.intern("y_swap_test").expect("intern");
@@ -989,10 +991,15 @@ fn swap_with_y_reg_operand_deopts() {
             arity: 1,
         },
         Instruction::Label { n: 2 },
+        Instruction::Allocate {
+            stack_need: 1,
+            live: 2,
+        },
         Instruction::Swap {
             a: Register::Y(0),
             b: Register::X(1),
         },
+        Instruction::Deallocate { n: 1 },
         Instruction::Return,
     ];
 
@@ -1012,17 +1019,10 @@ fn swap_with_y_reg_operand_deopts() {
     );
 
     let mut compiler = JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");
-
-    match compiler.compile_function(&module, func_atom, 1) {
-        Err(JitError::UnsupportedOpcode { name }) => {
-            assert!(
-                name.contains("Swap") && name.contains("YReg"),
-                "expected Swap-YReg deopt, got: {name}"
-            );
-        }
-        Err(other) => panic!("expected UnsupportedOpcode(Swap-YReg), got {other:?}"),
-        Ok(_) => panic!("expected compile_function to fail for Y-reg Swap"),
-    }
+    let compiled = compiler
+        .compile_function(&module, func_atom, 1)
+        .expect("W3: a Y-register Swap must now compile");
+    assert!(!compiled.code_ptr.is_null(), "code_ptr must be non-null");
 }
 
 /// A function with `IsAtom { src: Y(1) }` must be rejected.
@@ -3023,8 +3023,9 @@ fn native_bitwise_ops_match_interpreter_edge_vectors() {
         let f = atom_table.intern(name).expect("intern fn");
         for (x, y) in vectors {
             let args = [Term::int(x), Term::int(y)];
-            let interp = dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
-                .expect("interp bitwise");
+            let interp =
+                dreamvm_interp::call_function(&module, f.clone(), &args, bif_table.as_ref())
+                    .expect("interp bitwise");
             let mut cache = JitCache::new();
             let mut compiler =
                 JitCompiler::new(Arc::clone(&bif_table)).expect("create JitCompiler");

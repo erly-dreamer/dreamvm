@@ -86,13 +86,13 @@ use crate::frame::{
 use crate::shims::{
     shim_allocate, shim_append_call_ext, shim_append_nil_rhs_cached_x, shim_append_nil_rhs_x,
     shim_bif1, shim_bif2, shim_bs_match, shim_bs_start_match, shim_deallocate,
-    shim_filter_rem_ne_zero, shim_get_hd, shim_get_list,
-    shim_get_map_elements, shim_get_record_elements, shim_get_record_field, shim_get_tl,
-    shim_get_tuple_element, shim_has_map_fields, shim_is_any_native_record, shim_is_atom,
-    shim_is_binary, shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float,
-    shim_is_function, shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt,
-    shim_is_map, shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number,
-    shim_is_pid, shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
+    shim_filter_rem_ne_zero, shim_get_hd, shim_get_list, shim_get_map_elements,
+    shim_get_record_elements, shim_get_record_field, shim_get_tl, shim_get_tuple_element,
+    shim_has_map_fields, shim_is_any_native_record, shim_is_atom, shim_is_binary,
+    shim_is_bitstring, shim_is_boolean, shim_is_eq_exact, shim_is_float, shim_is_function,
+    shim_is_function2, shim_is_ge, shim_is_integer, shim_is_list, shim_is_lt, shim_is_map,
+    shim_is_native_record, shim_is_nil, shim_is_nonempty_list, shim_is_number, shim_is_pid,
+    shim_is_port, shim_is_record_accessible, shim_is_reference, shim_is_tagged_tuple,
     shim_is_tuple, shim_move_lit_x, shim_move_lit_y, shim_move_x_x, shim_move_x_y, shim_move_y_x,
     shim_process_exit_continue, shim_process_exit_wait, shim_process_exit_wait_timeout,
     shim_process_loop_rec_end, shim_process_loop_rec_peek, shim_process_remove_message,
@@ -3646,7 +3646,7 @@ fn compile_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
-        _pinned_bs_commands: state.pinned_bs_commands,
+            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -3935,7 +3935,7 @@ fn compile_fused_non_tail_direct_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
-        _pinned_bs_commands: state.pinned_bs_commands,
+            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -4034,7 +4034,7 @@ fn compile_fused_non_tail_shared_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
-        _pinned_bs_commands: state.pinned_bs_commands,
+            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -4185,7 +4185,7 @@ fn compile_fused_tail_scc(
             _pinned_literals: state.pinned_literals,
             _pinned_cases: state.pinned_cases,
             _pinned_encodings: state.pinned_encodings,
-        _pinned_bs_commands: state.pinned_bs_commands,
+            _pinned_bs_commands: state.pinned_bs_commands,
             _native_callees: Vec::new(),
             recursive: true,
             process_aware: false,
@@ -5926,11 +5926,16 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let di = match dst {
-                    Register::X(i) => *i,
-                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
-                };
-                let src_e = encode_cmp_operand(state, src);
+                // W3: a Y-register src decodes directly (`encode_process_operand`
+                // -> the shim's `decode_operand` reads a Y slot); a Y-register dst
+                // is written into a per-call-site scratch X slot, then copied to
+                // its Y slot via `shim_move_x_y` -- the identical shim-spill
+                // mechanic get_list/put_list already ship, applied to the tuple
+                // read.
+                let scratch = BIF_Y_SCRATCH_BASE + (*bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
+                *bif_scratch_count += 1;
+                let di = x_or_scratch(*dst, scratch);
+                let src_e = encode_process_operand(state, src);
                 let sv = builder.ins().iconst(I64, src_e as i64);
                 let iv = builder.ins().iconst(I64, *index as i64);
                 let dv = builder.ins().iconst(I64, di as i64);
@@ -5949,6 +5954,20 @@ fn emit_instrs(
                 builder.seal_block(cont);
                 builder.switch_to_block(cont);
                 block_terminated = false;
+                if let Register::Y(yi) = dst {
+                    let s = builder.ins().iconst(I64, scratch as i64);
+                    let d = builder.ins().iconst(I64, i64::from(*yi));
+                    call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.move_x_y,
+                        frame_ptr,
+                        ctx_ptr,
+                        s,
+                        d,
+                        zero
+                    );
+                }
             }
 
             Instruction::GetHd { src, dst } | Instruction::GetTl { src, dst } => {
@@ -6323,19 +6342,18 @@ fn emit_instrs(
                 if block_terminated {
                     continue;
                 }
-                let di = match dst {
-                    Register::X(i) => *i,
-                    Register::Y(_) => unreachable!("pre-scan deopts Y dst"),
-                };
+                // W3: a Y-register element decodes directly (always encode via
+                // `encode_process_operand`, which handles X/Y/literal -- the shim's
+                // `decode_operand` reads a Y slot); a Y-register dst is built into a
+                // scratch X slot then copied to its Y slot via `shim_move_x_y`. The
+                // elements are read before the dst write, so a `put_tuple {y0},
+                // [y0, ..]` (build into the same Y it reads) is correct.
+                let scratch = BIF_Y_SCRATCH_BASE + (*bif_scratch_count % BIF_Y_SCRATCH_SLOTS);
+                *bif_scratch_count += 1;
+                let di = x_or_scratch(*dst, scratch);
                 let encs: Vec<u64> = elements
                     .iter()
-                    .map(|e| {
-                        if process_mode {
-                            encode_process_operand(state, e)
-                        } else {
-                            encode_cmp_operand(state, e)
-                        }
-                    })
+                    .map(|e| encode_process_operand(state, e))
                     .collect();
                 let count = encs.len() as u64;
                 let eptr = state.pin_encodings(encs);
@@ -6352,6 +6370,20 @@ fn emit_instrs(
                     pv,
                     zero
                 );
+                if let Register::Y(yi) = dst {
+                    let s = builder.ins().iconst(I64, scratch as i64);
+                    let d = builder.ins().iconst(I64, i64::from(*yi));
+                    call_shim!(
+                        builder,
+                        jit_module,
+                        shim_ids.move_x_y,
+                        frame_ptr,
+                        ctx_ptr,
+                        s,
+                        d,
+                        zero
+                    );
+                }
             }
 
             // bs_start_match3 / bs_start_match4: seed or resume the match context
@@ -6402,7 +6434,11 @@ fn emit_instrs(
             // (a command mismatched -> branch to fail), or 2 (the register held
             // no match context, a bytecode-invariant violation -> deopt; sets
             // JITFRAME_DEOPT). The lattice is flushed first (as for bs_start_match).
-            Instruction::BsMatch { fail, ctx, commands } => {
+            Instruction::BsMatch {
+                fail,
+                ctx,
+                commands,
+            } => {
                 if block_terminated {
                     continue;
                 }
@@ -6960,9 +6996,48 @@ fn emit_instrs(
                         );
                     }
                     _ => {
-                        // Y-reg swap: deopt. Covered by pre-scan above.
-                        // This branch is dead: unsupported_name rejects Swap with
-                        // Y-register operands before we reach here.
+                        // W3: a swap where at least one operand is a Y-register.
+                        // Route uniformly through two scratch X slots (1019/1020):
+                        // copy each operand into a scratch, then write each scratch
+                        // to the OTHER operand. Covers X<->Y, Y<->X, and Y<->Y with
+                        // the existing move shims (there is no move_y_y, so Y->Y
+                        // goes via a scratch anyway). Flush the lattice first: a Y
+                        // operand is never lattice-held, but the X operand of an
+                        // X<->Y swap might be, and the shims read the slab.
+                        if lattice.active {
+                            flush_lattice(
+                                builder,
+                                jit_module,
+                                shim_ids,
+                                frame_ptr,
+                                ctx_ptr,
+                                zero,
+                                &mut lattice,
+                            );
+                        }
+                        const SWAP_T_A: i64 = 1019;
+                        const SWAP_T_B: i64 = 1020;
+                        // Step 1/2: copy each operand into its scratch X slot.
+                        for (reg, scratch) in [(a, SWAP_T_A), (b, SWAP_T_B)] {
+                            let (shim, src) = match reg {
+                                Register::X(i) => (shim_ids.move_x_x, i64::from(*i)),
+                                Register::Y(i) => (shim_ids.move_y_x, i64::from(*i)),
+                            };
+                            let sv = builder.ins().iconst(I64, src);
+                            let dv = builder.ins().iconst(I64, scratch);
+                            call_shim!(builder, jit_module, shim, frame_ptr, ctx_ptr, sv, dv, zero);
+                        }
+                        // Step 3/4: write each scratch to the OTHER operand.
+                        for (scratch, reg) in [(SWAP_T_B, a), (SWAP_T_A, b)] {
+                            let (shim, dst) = match reg {
+                                Register::X(i) => (shim_ids.move_x_x, i64::from(*i)),
+                                Register::Y(i) => (shim_ids.move_x_y, i64::from(*i)),
+                            };
+                            let sv = builder.ins().iconst(I64, scratch);
+                            let dv = builder.ins().iconst(I64, dst);
+                            call_shim!(builder, jit_module, shim, frame_ptr, ctx_ptr, sv, dv, zero);
+                        }
+                        block_terminated = false;
                     }
                 }
             }
@@ -8931,13 +9006,10 @@ fn process_unsupported_name(
         | Instruction::RemoveMessage
         | Instruction::Send
         | Instruction::Wait { .. } => None,
-        Instruction::PutTuple { dst, .. } => {
-            if reg_is_y(*dst) {
-                Some("process-PutTuple-YDst")
-            } else {
-                None
-            }
-        }
+        // W3: the shared lowering builds a Y-register dst via a scratch X slot +
+        // shim_move_x_y, valid in process mode too (the process X bank covers the
+        // scratch slots), so a Y-dst put_tuple no longer forces the interpreter.
+        Instruction::PutTuple { .. } => None,
         Instruction::CallOnly { label, arity } => {
             if label.0 == func_ir.entry.0 && *arity == func_ir.arity && y_open == 0 {
                 None
@@ -11247,13 +11319,11 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         // Read-only data access (S1a): supported with X-register src + dst; deopt
         // if any operand is a Y-register (the shims read/write X-registers via the
         // operand encoding, never a Y slot).
-        Instruction::GetTupleElement { src, dst, .. } => {
-            if is_y_reg(src) || reg_is_y(*dst) {
-                Some("GetTupleElement-YReg")
-            } else {
-                None
-            }
-        }
+        // W3: get_tuple_element admits a Y-register src AND a Y-register dst (the
+        // shim-spill mechanic in the lowering handles both), doubling the
+        // recursion-mode corpus (dict/ordsets/beam_ssa tuple-destructuring
+        // recursions). A literal src is fine too (`decode_operand` reads it).
+        Instruction::GetTupleElement { .. } => None,
         Instruction::GetHd { src, dst } | Instruction::GetTl { src, dst } => {
             if is_y_reg(src) || reg_is_y(*dst) {
                 Some("GetHdTl-YReg")
@@ -11275,14 +11345,10 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
         Instruction::PutList { dst, .. } => {
             if reg_is_y(*dst) { Some("PutList-YRegDst") } else { None }
         }
-        // put_tuple allocates (S1b); deopt if the dst or ANY element is a Y-reg.
-        Instruction::PutTuple { dst, elements } => {
-            if reg_is_y(*dst) || elements.iter().any(is_y_reg) {
-                Some("PutTuple-YReg")
-            } else {
-                None
-            }
-        }
+        // put_tuple allocates (S1b); W3 admits a Y-register dst AND Y-register
+        // elements (the shim-spill mechanic in the lowering handles both -- the
+        // tuple analog of put_list's saved-source widening).
+        Instruction::PutTuple { .. } => None,
         // put_map_assoc / put_map_exact: deopt if src, dst, or any key/value is a
         // Y-register (the shim reads/writes X-registers via the operand encoding).
         Instruction::PutMapAssoc { src, dst, pairs, .. }
@@ -11398,11 +11464,10 @@ fn unsupported_name(instr: &Instruction, bif_table: &BifTable) -> Option<&'stati
             }
         }
 
-        // --- Swap: deopt if either operand is a Y-register ---
-        // The Swap codegen falls into `_ => {}` for non-X/X pairs.
-        Instruction::Swap { a, b } => {
-            if reg_is_y(*a) || reg_is_y(*b) { Some("Swap-YReg") } else { None }
-        }
+        // --- Swap: SUPPORTED for all X/Y operand combos (W3). ---
+        // The codegen routes a Y operand through two scratch X slots + the move
+        // shims (there is no move_y_y, so Y<->Y goes via scratch).
+        Instruction::Swap { .. } => None,
 
         // Unsupported: deopt to interpreter.
         Instruction::Call { .. } => Some("Call"),
