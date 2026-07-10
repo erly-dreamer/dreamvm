@@ -98,6 +98,61 @@ digits(_, Acc) -> list_to_integer(lists:reverse(Acc)).
     .to_string()
 }
 
+/// The ACTIVE-mode analogue: the accepted socket is `{active, true}` + `{mode,
+/// Mode}` and the receiver drains `{tcp, S, Data}` messages from its mailbox
+/// (GC each round). The active-mode reader task builds the payload off-slot, so
+/// under the bug a `{mode, list}` stream leaks the same way passive recv does
+/// (task #47, the `drain_active` / `FramedList` path). Same `RESULT` line.
+fn active_recv_loop_escript() -> String {
+    r#"#!/usr/bin/env escript
+%%! -noshell
+main([ModeA, RoundsA, KiBA]) ->
+    Mode = list_to_atom(ModeA),
+    Rounds = list_to_integer(RoundsA),
+    KiB = list_to_integer(KiBA),
+    Payload = binary:copy(<<$x>>, KiB * 1024),
+    {ok, LSock} = gen_tcp:listen(0, [binary, {active, false},
+                                     {packet, 4}, {reuseaddr, true}]),
+    {ok, Port} = inet:port(LSock),
+    _ = spawn_link(fun() -> feeder(Port, Rounds, Payload) end),
+    {ok, Sock} = gen_tcp:accept(LSock),
+    ok = inet:setopts(Sock, [{mode, Mode}, {active, true}]),
+    Warm = rss_kb(),
+    Mid = active_loop(Sock, Rounds, Rounds div 2),
+    End = rss_kb(),
+    gen_tcp:close(Sock),
+    gen_tcp:close(LSock),
+    io:format("RESULT ~s ~w ~w ~w~n", [Mode, Warm, Mid, End]),
+    halt(0).
+
+active_loop(_S, 0, _MidAt) -> 0;
+active_loop(S, N, MidAt) ->
+    erlang:garbage_collect(),
+    receive {tcp, S, _} -> ok end,
+    Mid = case N of MidAt -> rss_kb(); _ -> 0 end,
+    Rest = active_loop(S, N - 1, MidAt),
+    case Mid of 0 -> Rest; _ -> Mid end.
+
+feeder(Port, Rounds, Payload) ->
+    {ok, S} = gen_tcp:connect("127.0.0.1", Port,
+                              [binary, {active, false}, {packet, 4}]),
+    [ ok = gen_tcp:send(S, Payload) || _ <- lists:seq(1, Rounds) ],
+    timer:sleep(60000),
+    gen_tcp:close(S).
+
+rss_kb() ->
+    {ok, Bin} = file:read_file("/proc/self/status"),
+    scan(binary:split(Bin, <<"\n">>, [global])).
+scan([<<"VmRSS:", Rest/binary>> | _]) -> digits(Rest, []);
+scan([_ | T]) -> scan(T);
+scan([]) -> 0.
+digits(<<C, T/binary>>, Acc) when C >= $0, C =< $9 -> digits(T, [C | Acc]);
+digits(<<_, T/binary>>, []) -> digits(T, []);
+digits(_, Acc) -> list_to_integer(lists:reverse(Acc)).
+"#
+    .to_string()
+}
+
 fn write_escript(body: &str, tag: &str) -> PathBuf {
     let mut p = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
@@ -191,6 +246,42 @@ fn dream_recv_list_mode_does_not_leak_across_rounds() {
          over {} rounds -- above the {MAX_GROWTH_KB} kB bound. Off-slot / off-heap charlist cons \
          cells are never reclaimed by the Cheney GC (task #47). Binary-mode control grew \
          {bin_growth} kB.",
+        ROUNDS / 2
+    );
+}
+
+/// The ACTIVE-mode analogue: an `{active, true}` + `{mode, list}` socket whose
+/// `{tcp, S, Data}` messages are drained and discarded (GC each round) must not
+/// grow `VmRSS` without bound. The active-mode reader builds the payload
+/// off-slot on a tokio task, so under the bug it strands an immortal charlist
+/// per frame just like passive recv (task #47, the `FramedList` path). Same
+/// bound and cadence as the passive test.
+#[test]
+#[ignore = "spawns a subprocess and allocates hundreds of MiB under the bug; run via `cargo test -- --ignored` or `just acceptance`"]
+fn dream_active_list_mode_does_not_leak_across_rounds() {
+    const ROUNDS: u32 = 24;
+    const PAYLOAD_KIB: u32 = 128;
+    const MAX_GROWTH_KB: u64 = 24 * 1024; // 24 MiB
+
+    let script = write_escript(&active_recv_loop_escript(), "active");
+
+    let (l_warm, l_mid, l_end) = run_recv_loop(&script, "list", ROUNDS, PAYLOAD_KIB);
+    let (b_warm, b_mid, b_end) = run_recv_loop(&script, "binary", ROUNDS, PAYLOAD_KIB);
+    let _ = std::fs::remove_file(&script);
+
+    let list_growth = l_end.saturating_sub(l_mid);
+    let bin_growth = b_end.saturating_sub(b_mid);
+    eprintln!(
+        "active-loop VmRSS (kB): list warm={l_warm} mid={l_mid} end={l_end} (growth {list_growth}); \
+         binary warm={b_warm} mid={b_mid} end={b_end} (growth {bin_growth})"
+    );
+
+    assert!(
+        list_growth < MAX_GROWTH_KB,
+        "active-mode list delivery leaked: VmRSS grew {list_growth} kB from mid ({l_mid}) to end \
+         ({l_end}) over {} rounds -- above the {MAX_GROWTH_KB} kB bound. The active reader's \
+         off-slot charlist cons cells are never reclaimed by the Cheney GC (task #47). Binary-mode \
+         control grew {bin_growth} kB.",
         ROUNDS / 2
     );
 }

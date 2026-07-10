@@ -1074,16 +1074,15 @@ pub fn spawn_tls_socket_reader(
                     counters.record_recv(n as u64);
                     // Render the payload per the live socket mode: a binary in
                     // `{mode, binary}`, an Erlang charlist in `{mode, list}`
-                    // (OTP's `ssl` default). The charlist payload is pre-built
-                    // here and shipped via `Framed { http: false }`, exactly as
-                    // `dreamvm_bif_inet`'s reader does for list-mode `gen_tcp`.
+                    // (OTP's `ssl` default). List mode carries RAW BYTES
+                    // (`FramedList`) so the charlist is consed in-slot at delivery
+                    // (GC-reclaimable) rather than off-slot here on the reader task
+                    // (task #47), exactly as `dreamvm_bif_inet`'s reader does for
+                    // list-mode `gen_tcp`.
                     let msg = if binary_mode.load(std::sync::atomic::Ordering::Relaxed) {
                         SocketMessage::Data(buf[..n].to_vec())
                     } else {
-                        SocketMessage::Framed {
-                            payload: bytes_to_charlist(&buf[..n]),
-                            http: false,
-                        }
+                        SocketMessage::FramedList(buf[..n].to_vec())
                     };
                     if tx.send(msg).is_err() {
                         break;

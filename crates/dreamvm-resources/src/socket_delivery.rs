@@ -130,6 +130,15 @@ pub enum SocketMessage {
         /// `true` to wrap as `{http, S, Payload}`; `false` for `{tcp, S, Payload}`.
         http: bool,
     },
+    /// A de-framed `{mode, list}` payload carried as RAW BYTES, so its charlist
+    /// cons spine is built in [`message_term`] -- on the scheduler thread at
+    /// delivery, with the owner process's young `Region` installed -- rather than
+    /// pre-built off-slot on the reader task (which strands it in the immortal
+    /// `Box`-RAII form the Cheney GC never reclaims: the active-mode analogue of
+    /// the passive-recv leak, task #47). Binary-mode framings keep [`Self::Framed`]
+    /// (their payload is an `Arc`-backed binary, freed on drop). Spends one
+    /// active-mode credit exactly like `Framed` / `Data`.
+    FramedList(Vec<u8>),
     /// The peer closed the connection (read returned EOF).
     Closed,
     /// A read error occurred; the string is the POSIX-style reason atom name.
@@ -575,11 +584,13 @@ impl SocketDeliveryRegistry {
                             emit_passive,
                         });
                     }
-                    framed @ SocketMessage::Framed { .. } => {
+                    framed @ (SocketMessage::Framed { .. } | SocketMessage::FramedList(_)) => {
                         // A framed payload is one data message: it spends one
                         // active-mode credit exactly like a raw `Data`, matching
                         // OTP `inet_drv.c:1554` (one credit per delivered packet,
-                        // framed or not).
+                        // framed or not). `FramedList` (a raw-bytes list payload)
+                        // is the same one-credit message; only its term-build site
+                        // differs (in `message_term`, not the reader task).
                         let emit_passive = s.active.consume_one();
                         out.push(PendingDelivery {
                             owner: s.owner.clone(),
@@ -831,6 +842,18 @@ where
                 atom(wrap_atom),
                 delivery.socket_term.clone(),
                 payload.clone(),
+            ])
+        }
+        SocketMessage::FramedList(bytes) => {
+            // Build the `{mode, list}` charlist HERE (in-slot at delivery, with
+            // the owner's `Region` installed by the scheduler) so its cons spine
+            // is GC-reclaimable, not off-slot immortal (#47). Wraps as
+            // `{tcp | ssl, S, Charlist}` -- the same shape a length/line binary
+            // `Framed` delivers, just a list payload.
+            Term::tuple(vec![
+                atom(data_atom),
+                delivery.socket_term.clone(),
+                bytes_to_charlist(bytes),
             ])
         }
         SocketMessage::Datagram { from, data, list } => {

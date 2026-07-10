@@ -9697,34 +9697,16 @@ mod tests {
         // Default (no mode option): the raw active payload is a charlist,
         // delivered as a `Framed` message (the active reader's list-mode shape).
         match one_active_delivery(nil(), 5301) {
-            socket_delivery::SocketMessage::Framed {
-                payload,
-                http: false,
-            } => {
-                let mut bytes = Vec::new();
-                let mut cursor = payload.clone();
-                loop {
-                    match cursor.view() {
-                        ReprView::Nil => break,
-                        ReprView::Cons(h, t) => {
-                            let ReprView::Int(b) = h.view() else {
-                                panic!("list element must be a byte integer, got {h:?}");
-                            };
-                            bytes.push(b as u8);
-                            cursor = t.clone();
-                        }
-                        other => {
-                            panic!("default-mode active payload must be a charlist, got {other:?}")
-                        }
-                    }
-                }
+            // List mode carries raw bytes (`FramedList`); the charlist is consed
+            // in-slot at delivery in `message_term` (task #47).
+            socket_delivery::SocketMessage::FramedList(bytes) => {
                 assert_eq!(
                     bytes, b"abc",
                     "list-mode active delivery must carry the sent bytes"
                 );
             }
             other => panic!(
-                "default gen_tcp mode is list; expected a charlist Framed delivery, got {other:?}"
+                "default gen_tcp mode is list; expected a FramedList delivery, got {other:?}"
             ),
         }
 
@@ -10372,32 +10354,14 @@ mod tests {
             .filter(|x| x.owner.inner() == &w_inner)
             .collect();
         assert_eq!(d.len(), 1, "one line delivered");
-        let socket_delivery::SocketMessage::Framed {
-            payload,
-            http: false,
-        } = &d[0].message
-        else {
+        // List mode carries raw bytes (`FramedList`); `message_term` renders the
+        // charlist in-slot at delivery (task #47).
+        let socket_delivery::SocketMessage::FramedList(bytes) = &d[0].message else {
             panic!(
-                "line-mode delivery must be a Framed message, got {:?}",
+                "line-mode list delivery must be a FramedList message, got {:?}",
                 d[0].message
             );
         };
-        // The payload must be a proper list of the banner's byte values.
-        let mut bytes = Vec::new();
-        let mut cursor = payload.clone();
-        loop {
-            match cursor.view() {
-                ReprView::Nil => break,
-                ReprView::Cons(h, t) => {
-                    let ReprView::Int(b) = h.view() else {
-                        panic!("list element must be a byte integer, got {h:?}");
-                    };
-                    bytes.push(b as u8);
-                    cursor = t.clone();
-                }
-                other => panic!("payload must be a proper charlist, got {other:?}"),
-            }
-        }
         assert_eq!(bytes, b"SSH-2.0-Test/1.0\r\n");
 
         let _ = bif_close_1_inner(client);

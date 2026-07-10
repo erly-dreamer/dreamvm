@@ -1421,10 +1421,10 @@ fn drain_active_frames(
                 }
             }
         } else {
-            SocketMessage::Framed {
-                payload: bytes_to_charlist(&data),
-                http: false,
-            }
+            // List mode: carry raw bytes so the charlist is consed in-slot at
+            // delivery (GC-reclaimable), not off-slot here on the reader task
+            // (task #47). `message_term` renders it as `{tcp, S, Charlist}`.
+            SocketMessage::FramedList(data)
         };
         alive = tx.send(msg).is_ok();
         if !unlimited {
@@ -1479,18 +1479,18 @@ fn drain_active_frames(
                 let Some(frame) = try_extract_frame(&mut leftover, &other, line_delim) else {
                     break;
                 };
-                let payload = if binary_mode {
-                    binary_payload_with_header(&frame, header)
-                } else {
-                    bytes_to_charlist(&frame)
-                };
-                if tx
-                    .send(SocketMessage::Framed {
-                        payload,
+                // Binary mode: pre-build the (Arc-backed) binary payload. List
+                // mode: carry raw bytes so the charlist is consed in-slot at
+                // delivery, not off-slot here (task #47).
+                let msg = if binary_mode {
+                    SocketMessage::Framed {
+                        payload: binary_payload_with_header(&frame, header),
                         http: false,
-                    })
-                    .is_err()
-                {
+                    }
+                } else {
+                    SocketMessage::FramedList(frame)
+                };
+                if tx.send(msg).is_err() {
                     alive = false;
                     break;
                 }

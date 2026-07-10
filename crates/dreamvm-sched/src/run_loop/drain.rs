@@ -3778,7 +3778,28 @@ impl Scheduler {
             if self.table.get(&owner).is_none() {
                 continue;
             }
+            // #47: build the active-delivery term on the OWNER's young `Region`
+            // so a `{mode, list}` charlist (a `FramedList` frame or a `Datagram`
+            // list datagram, both consed inside `message_term`) is GC-reclaimable
+            // instead of off-slot immortal `Box`-RAII. The owner is not running
+            // (we hold its table), so the bump is race-free; cleared right after
+            // the build. `deliver_to_mailbox` -> `copy_message_home` then re-homes
+            // the message into the same region -- a bounded, reclaimable
+            // transient, exactly as the trap-resume path does.
+            #[cfg(feature = "unsafe-arena")]
+            let region_ptr = self
+                .table
+                .get_mut(&owner)
+                .map(|p| p.heap.young_region_ptr());
+            #[cfg(feature = "unsafe-arena")]
+            if let Some(ptr) = region_ptr {
+                dreamvm_term::set_current_arena(ptr);
+            }
             let msg = socket_delivery::message_term(&delivery, |name| self.intern_atom(name));
+            #[cfg(feature = "unsafe-arena")]
+            if region_ptr.is_some() {
+                dreamvm_term::clear_current_arena();
+            }
             self.deliver_to_mailbox(&owner, msg);
             if delivery.emit_passive {
                 let passive =
