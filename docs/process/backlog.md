@@ -205,29 +205,80 @@ the same reason) -- the win is RECYCLING the boxed alloc, driving the
 wave-4 allocator/slab track. Subsystem FIRST-BASELINES landed
 (scripts/perf-subsystems.sh; runs/subsystem-baselines-2026-07-10.md).
 
-Wave 4a LANDED (2026-07-10 FINAL; run docs in docs/perf/runs/): the
-gen_tcp deadlock (two bugs: the boot-eval driver's 10ms wake-deaf poll
-+ accepted-socket {active,_} inheritance; ssh reader-starvation
-limitation DELETED), binary_parse -> 22.3x, counters -> 11.8x, the ETF
-map-order NOT-A-BUG adjudication, and the allocator experiment
-(mimalloc/jemalloc flags landed default-OFF; slab pool CANCELLED --
-the allocator captures its ceiling). Wave 4b/5 queue (task list):
-- the native-resume stub + ProcessImpl pool + filter-cap adjudication
-  (ONE joint-design seam lane -- the structural headline),
-- IMMEDIATE ATOMS (term-model change; subsumes the boxed-ok churn, the
-  tabled-bools lead, and the arc-A untabled-atom hazard class),
-- the allocator default-flip decision package (variant acceptance +
-  target-+S RSS; mimalloc speed pick / jemalloc RSS pick),
-- Term-native ETF codec (5.4x row) + socket list-mode (3.75x; bulk
-  sizing now unblocked) + the socket trap ready-buffered fast path
-  (35-64us -> OTP ~2-4us) + timer churn re-baseline,
-- interpreter per-opcode overheads (DispatchStep drop glue 5.3% self +
-  tagged::view 6.4% -- fresh evidence post-dating ADR 0018),
-- GC region retention/reuse (the sieve mmap-churn lead; stacks with
-  the allocator), the JIT bit-syntax walk (binparse residual 22x),
-- accepted-socket {active,_} DEFAULT parity check (no-surprises),
-- the NIF-surface perf floor (B7/B2/B3) + the admission-generalization
-  corpus sizing (measure-only).
+Waves 4a + 4b/5 LANDED (2026-07-10; run docs in docs/perf/runs/, one
+per lane). 4a: the gen_tcp deadlock (10ms wake-deaf poll + active
+inheritance; ssh reader-starvation limitation DELETED), binary_parse
+-> 22.3x, counters -> 11.8x, the ETF map-order NOT-A-BUG adjudication,
+the allocator flags (default-OFF). 4b/5, all integrated + gated:
+
+- **FAIR NATIVE-RESUME (the structural headline)**: callext -7.5%,
+  fib -17.2%, mutual -14.0% (83-95% of the unfair ceiling; fairness
+  cost ~0.6% gate consultation replacing 12.3% run_one rebuild); five
+  constraint fixtures incl. a removal-proven cross-scheduler-wake
+  starvation case; the unfair DREAM_JIT_FAST_RESUME env flag DELETED.
+  `native-resume-fair-2026-07-10.md`.
+- **Filter-shim cap -> fairness backstop**: sieve 12000 -83% / 16000
+  -79% ins (the real pathology was a PERMANENT DEMOTION CASCADE, not
+  rescanning); chunked-with-yield folds into native-resume by design.
+  ProcessImpl pool adjudicated AWAY (no committed row reaches the
+  bounce post-fix). `seam-native-resume-2026-07-10.md`.
+- **Term-native ETF codec**: etf row 5.37x -> 3.60x ins (-33%); the
+  intermediate erly_etf tree was 29% of the codec, now ~0.3%; dist
+  conv.rs untouched (atom-cache-refs). `etf-term-native-codec-*.md`.
+- **Immediate atoms STEP-A**: cached constant atoms (counters -3.5%);
+  atoms are ALWAYS boxed today -- step-b (global registry + tag 0b011)
+  is DESIGN-COMPLETE, staged (`immediate-atoms-2026-07-10.md`).
+  Honesty gate: sieve/ring are NOT atom-bound.
+- **Socket bulk truth**: binary-mode bulk 0.64x + TLS 0.49x -- DREAM
+  FASTER than OTP; list-mode 4.83x is the sole networking gap, now
+  UNBLOCKED (below). Accepted sockets default {active,true} like OTP
+  (inet.erl-cited, failing-test-first) + the recv-on-active einval
+  follow-up; passive buffered-frame fast path (per-op ~40us -> ~23us,
+  min 6.6 vs OTP 4.7us). `socket-bulk-levers-2026-07-10.md`.
+- **P0 list-mode trap-result LEAK fixed**: off-slot cons (no-op Drop
+  under the flip) built on tokio workers + the off_heap resume copy --
+  now built in-slot / homed in the process region; RSS +88MiB/round ->
+  flat; class inventory table in `trap-result-leak-fix-2026-07-10.md`.
+- **Eval-path stream wedge fixed**: the real bug was a LATCHED
+  JoinHandle::poll race under the noop-waker re-poll (22,448 stale
+  Pendings measured), NOT the boot pump; store-before-wake result slot
+  in trap_io; both-front-door matrix 38/38. The same pattern was
+  ported into trap_io_build at integration (the two lanes crossed).
+  `eval-path-wedge-fix-2026-07-10.md`.
+- **Per-opcode dispatch overheads**: drop-free DispatchStep +
+  small-int tag probe + bs resume no-op -- binparse -11% net, pingpong
+  -2.1%; ADR 0018 relationship stated (amends the factual premise, not
+  the decision). `dispatch-per-opcode-overheads-2026-07-10.md`.
+- **NIF perf floor**: crypto hash 0.95x PARITY, zstd 0.41x FASTER;
+  crypto AEAD **28x GROSSLY-OFF** (88% inside RustCrypto aes-gcm --
+  ring::aead routing is the lever, ADR 0026 does NOT cover it); jiffy
+  3.0x/6.6x over budget. B2/B3 alloc-assert nets + B8 landed.
+  `nif-perf-floor-2026-07-10.md`.
+- **GC region retention: NEGATIVE (measure-only)** -- the lever
+  evaporated post-filter-fix (page faults 92k -> ~5k, RSS 377 -> 38MiB
+  already); AND the allocator adoption case is VOID (mimalloc now flat
+  ~3% ins for uniform +5-14% RSS): keep the flags opt-in, do NOT flip.
+  `gc-region-retention-2026-07-10.md`.
+- **Admission corpus sizing (measure-only)**: recursion mode accepts
+  209/5,783 body-recursive OTP fns; Y-reg TUPLE ops are the sole
+  blocker for 189 more (the next increment, W3); RECURSION_SCC_MAX
+  unlocks NOTHING (corpus-proven -- do not spend a lane).
+  `admission-corpus-sizing-2026-07-10.md` + the rigs/ analyzer.
+
+REMAINING QUEUE (task list is authoritative; ranked):
+- FIX-NOW-adjacent: the file/pg latched-JoinHandle race (same bug as
+  the eval wedge, different producers; slow FS/pg wedges them) + the
+  bounded off-slot list spines (pread-multi, pg, DNS, HTTP-active) --
+  ONE lane, same files, trap_io/trap_io_build in lock-step.
+- crypto AEAD -> ring::aead (28x, no-surprises class).
+- JIT bit-syntax walk (binparse residual 22x = interpreter dispatch);
+  admission W3 (Y-reg tuple ops, ~doubles the accepted set); both
+  compiler.rs -- sequence, don't parallelize.
+- Immediate atoms STEP-B (design-complete staged term-model lane).
+- jiffy profile (3.0x/6.6x, memory-bound); socket list-mode batch-cons
+  (#37, now unblocked); TLS accept-default audit; Region::len cache.
+- Allocator flip decision: recommendation is NO-FLIP on the
+  re-baselined 2x2 (steward call; one mix-compile re-check owed).
 
 Still queued behind wave 3:
 - **gen_server per-hop machinery**: the ~55K-instruction `$gen_call`

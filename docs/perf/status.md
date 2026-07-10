@@ -414,6 +414,42 @@ always emits the canonical order that byte-matches OTP
 `[deterministic]` for every class -- now test-locked
 (`runs/etf-map-order-parity-2026-07-10.md`).
 
+WAVE-4b/5 UPDATE (2026-07-10 late, all integrated + gated; per-lane
+run docs dated 2026-07-10 carry the evidence -- counter deltas below
+are the lanes' interleaved A/Bs, a fresh full-rig re-baseline is owed
+at the next session start):
+
+- FAIR NATIVE-RESUME landed default-on: callext -7.5%, fib -17.2%,
+  mutual -14.0% instructions (the run_one per-continuation-slot ctx
+  rebuild -- 12.3% of fib -- replaced by ~0.6% of world-quiet gate
+  consultation). Row projections: callext ~0.70x (DREAM faster),
+  fib ~0.97-1.0x (AT PARITY), mutual ~1.08x.
+- Filter-shim fairness backstop: sieve 12000/16000 -83%/-79% ins (a
+  permanent demotion cascade, fixed); sieve-16000 projects to roughly
+  1.0-1.3x wall from 24.8x this morning and 63x at dawn.
+- Term-native ETF codec: etf row 5.37x -> 3.60x ins.
+- Cached constant atoms (immediate-atoms step-a): counters -3.5% (to
+  ~11.4x; the residual is the boxed-atom term model, step-b staged).
+- Socket bulk TRUTH (post-deadlock-fix): binary bulk 0.64x + TLS
+  0.49x = DREAM FASTER; list-mode 4.83x is the sole networking gap
+  (its P0 leak is now fixed and the batch-cons lever unblocked);
+  passive buffered recv ~23us/op (min 6.6us vs OTP 4.7us).
+- Per-opcode dispatch: binparse -11% net (to 22.0x), pingpong -2.1%.
+- NIF floor: crypto hash 0.95x PARITY, zstd 0.41x FASTER, crypto AEAD
+  28x GROSSLY-OFF (RustCrypto aes-gcm library gap; ring::aead lever),
+  jiffy 3.0x/6.6x over budget.
+- TWO correctness P0s found + fixed the same day: the list-mode
+  trap-result LEAK (RSS +88MiB/round -> flat; class fix, in-slot
+  builds + region homing) and the latched-JoinHandle trap race (the
+  REAL eval-wedge root cause; store-before-wake slots in trap_io AND
+  trap_io_build). Residual same-class items (file/pg producers,
+  bounded list spines) are queued fix-now-adjacent.
+- NEGATIVES that saved lanes: GC region retention evaporated
+  post-filter-fix; the mimalloc adoption case is VOID on the
+  re-baselined 2x2 (flat ~3% ins for +5-14% RSS + a C dep) --
+  recommendation NO-FLIP, flags stay opt-in; RECURSION_SCC_MAX
+  unlocks nothing (corpus-proven).
+
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before
 falling through to cached process-BIF dispatch. Focused `gen_server`

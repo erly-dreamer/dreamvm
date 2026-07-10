@@ -44,36 +44,54 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign: waves 1-4a LANDED (2026-07-10); wave 4b/5 queued.**
-Four integrated waves in one day, all validated (gate green under
-1.94 throughout; final quiet-box baseline in `docs/perf/status.md`).
-The day's arc: R2 fast-resume seam -> export-cache seqlock ->
-cranelift 0.133.1/MSRV 1.94 -> epoch inline -> wake hints -> sieve
-native recursion -> subsystem first-baselines -> the wave-4a fixes
-(gen_tcp deadlock, binary_parse, counters, allocator experiment).
+**v0.7 perf campaign: FIVE waves landed in one day (2026-07-10); post-compaction pickup below.**
 
-FINAL BOARD (quiet box, 2026-07-10): PASS fib 1.17x, mutual 1.26x
-(counters; the wall row is floor-noise-sensitive), callext 0.76x +
-callext_bif 0.56x + tailchain 0.78x + factorial 0.35x (all DREAM
-FASTER). FAIL ring 2.08x (was 2.98x at dawn), gen_server 6.78x
-(machinery-bound), sieve-16000 24.8x (was 63x; filter-cap residual),
-binary_parse 22.3x (was 28.8x; interpreter-dispatch residual),
-counters 11.8x (was 18.6x), etf 5.4x, socket-list 3.75x. Macro: mix
-compile 7.2x (was 8.3x at dawn); boot ~8x FASTER than erl; daemon
-pingpong ~9.8x ins invariant of +S. gen_tcp per-op: 10ms -> 35-64us
-(the deadlock fix). The ssh reader-starvation known-limitation is
-DELETED.
+THE DAY: 20 lanes dispatched, 18 landed, 2 honest negatives that saved
+lanes. Waves: (1) R2 fast-resume seam + export-cache seqlock +
+cranelift 0.133.1/MSRV 1.94 + sieve crash fix + erly Type-chunk Step 0;
+(2) inline epoch guard + wake hints + reliable stack guard + Type-chunk
+Step 1 + the daemon rig; (3) sieve native recursion + module-Arc share
++ borrow discipline + msgcopy decomposition + subsystem FIRST-baselines
+(networking/binary/timer/counter -- never profiled before); (4a) the
+gen_tcp deadlock two-bug fix + binary_parse de-boxing + counters
+per-op + ETF-order adjudication + allocator experiment; (4b/5) FAIR
+NATIVE-RESUME (callext -7.5% / fib -17.2% / mutual -14.0%), the
+filter-cascade fix (sieve deep rows -79 to -83%), Term-native ETF
+codec (-33%), cached atoms, socket bulk truth (binary 0.64x + TLS
+0.49x DREAM-FASTER; accepted-socket active default fixed to OTP),
+per-opcode dispatch cuts, the NIF perf floor, and TWO same-day P0
+correctness fixes (the list-mode trap-result LEAK; the latched
+JoinHandle trap race that was the REAL eval-wedge cause).
 
-Wave 4b/5 queue: `backlog.md` "the process-row program" carries the
-ranked list (native-resume stub joint-seam lane, immediate atoms,
-allocator flip package, ETF codec, socket bulk levers, per-opcode
-dispatch overheads, GC region retention, JIT bit-syntax, NIF perf
-floor, corpus sizing, accepted-socket active-default parity check).
+VALIDATION AT TIP: partitioned sweep 9688/9688 zero failures, doctests
+green, acceptance 62/0 (see the final commits), gate green under 1.94
+throughout. Evidence: one run doc per lane in docs/perf/runs/ dated
+2026-07-10; docs/perf/status.md carries the analysis; the task list +
+backlog "the process-row program" carry the ranked queue.
 
-Operational (unchanged): tmpfs hard guards; prune idle slot targets
-before dispatch; RUSTUP_TOOLCHAIN=1.94.0 in stale-env shells;
-tool-parented validation (external agents on the host may kill
-detached processes); counters are the determination under load.
+POST-COMPACTION PICKUP (in order):
+1. FRESH FULL RE-BASELINE first (perf-throughput + perf-counters +
+   perf-subsystems + perf-daemon + perf-macro on a quiet box) -- the
+   wave-4b/5 wins are lane-measured; the status tables carry
+   projections for callext/fib/sieve that need the real rows.
+2. The fix-now-adjacent pair as ONE lane: file/pg latched-JoinHandle
+   race + bounded off-slot list spines (same files; keep trap_io and
+   trap_io_build in lock-step -- they crossed once already).
+3. crypto AEAD -> ring::aead (28x, no-surprises class).
+4. JIT bit-syntax walk THEN admission W3 (both compiler.rs; sequence).
+5. Immediate atoms step-b (design-complete staged term-model lane).
+6. jiffy profile; #37 socket list batch-cons (unblocked); TLS
+   accept-default audit; Region::len cache; the allocator NO-FLIP
+   confirmation (one mix-compile re-check).
+
+OPERATIONAL RULES (hard-won today): target dirs NEVER on tmpfs (hard
+guards in both repos); prune idle slot targets before dispatching
+worktree lanes; RUSTUP_TOOLCHAIN=1.94.0 in shells whose env predates
+the mise pin; tool-parented validation only (a host agent kills
+detached processes); counters are the determination under load;
+partitioned sweep + isolated re-runs is the flake protocol; nudge
+idle-without-report lanes ONCE; clear the cherry-pick sequencer state
+after manual conflict recovery (git cherry-pick --quit).
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same
