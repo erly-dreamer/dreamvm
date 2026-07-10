@@ -271,9 +271,14 @@ REMAINING QUEUE (task list is authoritative; ranked):
   stateful reader-task deferral in the delicate active-framing path,
   for a bounded leak only {packet,http} charlist mode hits; real
   consumers use binary/http_bin). Fresh follow-up lane.
-- JIT bit-syntax walk (binparse residual ~35.6x on the resized clean
-  row = interpreter dispatch); admission W3 (Y-reg tuple ops, ~doubles
-  the accepted set); both compiler.rs -- sequence, don't parallelize.
+- JIT bit-syntax + admission residuals (one compiler.rs lane, task
+  #61): inline the bs_match field decode (binparse landed 35.6x ->
+  ~18x with the walk native + native band/bor/bxor; single digits
+  needs the per-field shim call inlined) + standalone
+  bs_get_tail/bs_get_binary2 admission + W3b never-returning
+  call-out (~170 helpers; recipe in admission-w3-2026-07-11.md) +
+  is_tuple/test_arity Y-src (the last ~9 of the corpus-predicted
+  Y-reg unlock).
 - Immediate atoms STEP-B (design-complete staged term-model lane).
 - socket list-mode single in-region build (#37 -- QUADRATIC in packet
   size, 40.7x at 1.2MB packets: charlist segment-append per read

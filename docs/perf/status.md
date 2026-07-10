@@ -501,6 +501,20 @@ run the wave-4b/5 close-out owed; busy box, ins = determination):
 - Wall rigs (throughput/macro) still owed on a quiet box; the
   allocator #42 mix-compile re-check rides that window.
 
+SAME-SESSION LANDINGS ON TOP OF THE RE-BASELINE (each verified on the
+main binary at integration): crypto AEAD 28.35x -> **2.10x** ins
+(ring::aead routing; residual = boundary copy tax #58); jiffy 3.04x
+-> **2.08x** ins (borrow-encode + Term-native decode; residual = the
+term-build arena seam #59); binary_parse 35.6x -> **~18x** ins (JIT'd
+bs_start_match3/4 + bs_match walk + native band/bor/bxor in the
+Tier-2 fast path; residual = the per-field shim_bs_match call,
+single digits needs the decode inlined, #61); admission W3a Y-reg
+tuple ops (corpus accepted 209 -> 389, fib/sieve no-regression at
+the ~0.02% floor); the trap-completion slot+wake seam unified with
+file/pg completion wakes + five spine rows closed; #57 timer
+re-sized (not blocking -- the erl_eval raw `-eval` probe tax;
+compiled marginal 2.17x feeds #40/#59). Run docs dated 2026-07-11.
+
 **Runtime-BIF dispatch guard 2026-07-08:** ordinary process-BIF call sites no
 longer clone X-register arguments into `try_intercept_runtime_bif` before
 falling through to cached process-BIF dispatch. Focused `gen_server`
