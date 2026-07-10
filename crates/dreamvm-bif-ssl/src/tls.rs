@@ -7582,9 +7582,15 @@ pub fn bif_getopts_2(socket_term: Term, names_term: Term) -> Result<Term, Except
         }
     }
 
+    // OTP's connected ssl socket returns getopts entries in REVERSE request
+    // order: `ssl_gen_statem:get_socket_opts/7` head-conses each result onto an
+    // accumulator and returns `{ok, Acc}` at the empty-list base case with no
+    // final `lists:reverse` (`lib/ssl/src/ssl_gen_statem.erl:1989`). Folding the
+    // request-order `pairs` forward with `cons` reproduces that reversal. This is
+    // ssl-specific: gen_tcp keeps request order (`inet_drv.c` `inet_fill_opts`
+    // fills the reply front-to-back) and lives in dreamvm-bif-inet, unaffected.
     let list = pairs
         .into_iter()
-        .rev()
         .fold(Term::nil(), |tail, head| Term::cons(head, tail));
     Ok(ok_tuple(list))
 }
@@ -8891,6 +8897,89 @@ mod tests {
         let get_result =
             bif_getopts_2_inner(server_rref_t.clone(), get_names).expect("getopts must not raise");
         assert!(is_ok_tuple(&get_result), "getopts must return {{ok, List}}");
+
+        let _ = t_close_1(server_rref_t);
+        let _ = t_close_1(listener_rref_t);
+    }
+
+    /// A multi-key `ssl:getopts/2` on a connected socket returns entries in
+    /// REVERSE request order, unlike `inet:getopts/2` (which preserves request
+    /// order). OTP's connected-socket path,
+    /// `ssl_gen_statem:get_socket_opts/7` (`lib/ssl/src/ssl_gen_statem.erl:1989`),
+    /// accumulates each result via `[Opt | Acc]` and returns `{ok, Acc}` at the
+    /// empty-list base case with no final `lists:reverse`, so the reply list is
+    /// the request reversed. Verified against OTP 29.0.1:
+    ///   getopts([recbuf,sndbuf,nodelay]) -> [{nodelay,_},{sndbuf,_},{recbuf,_}]
+    ///   getopts([recbuf,active,sndbuf])  -> [{sndbuf,_},{active,_},{recbuf,_}]
+    /// (the mix of emulated `active` and socket-level keys still comes back as a
+    /// clean full reverse). This is the ssl-only mirror of the getopts-order nit;
+    /// gen_tcp keeps request order (`inet_drv.c` `inet_fill_opts` fills the reply
+    /// front-to-back).
+    #[test]
+    fn getopts_multi_key_returns_reverse_request_order_like_otp() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let (cert_pem, key_pem) = gen_self_signed();
+        let cert_path = write_temp_pem("cert-order", &cert_pem);
+        let key_path = write_temp_pem("key-order", &key_pem);
+        let opts = listen_opts(&cert_path, &key_path);
+
+        let listen_result = bif_listen_2_inner(int(0), opts).expect("listen must not raise");
+        let listener_rref_t = rref_term(&listen_result);
+        let port = listener_port(&listener_rref_t);
+
+        let (ready_rx, _data_tx, _done_rx) = spawn_tls_client(port);
+
+        let accept_result = t_accept_1(listener_rref_t.clone()).expect("accept must not raise");
+        let server_rref_t = rref_term(&accept_result);
+        ready_rx.recv().expect("client must signal ready");
+
+        // Collect the ordered key atoms from a `{ok, [{K,V}...]}` getopts result.
+        let key_order = |result: &Term| -> Vec<String> {
+            let list = match result.view() {
+                ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
+                _ => panic!("expected {{ok, List}}, got {result:?}"),
+            };
+            list_to_vec(&list)
+                .iter()
+                .map(|pair| match pair.view() {
+                    ReprView::Tuple(p) if p.len() == 2 => match p[0].view() {
+                        ReprView::Atom(a) => a.atom().as_str().to_string(),
+                        other => panic!("expected atom key, got {other:?}"),
+                    },
+                    other => panic!("expected {{Key, Val}} pair, got {other:?}"),
+                })
+                .collect()
+        };
+
+        // Pure socket-level keys.
+        let names = list(vec![
+            atom_term("recbuf"),
+            atom_term("sndbuf"),
+            atom_term("nodelay"),
+        ]);
+        let got =
+            bif_getopts_2_inner(server_rref_t.clone(), names).expect("getopts must not raise");
+        assert_eq!(
+            key_order(&got),
+            vec!["nodelay", "sndbuf", "recbuf"],
+            "ssl:getopts must return reverse-request order (OTP ssl_gen_statem:get_socket_opts)"
+        );
+
+        // Emulated (`active`) mixed with socket-level keys -- still a full reverse.
+        let names_mixed = list(vec![
+            atom_term("recbuf"),
+            atom_term("active"),
+            atom_term("sndbuf"),
+        ]);
+        let got_mixed = bif_getopts_2_inner(server_rref_t.clone(), names_mixed)
+            .expect("getopts must not raise");
+        assert_eq!(
+            key_order(&got_mixed),
+            vec!["sndbuf", "active", "recbuf"],
+            "ssl:getopts reverse order must hold across emulated + socket keys"
+        );
 
         let _ = t_close_1(server_rref_t);
         let _ = t_close_1(listener_rref_t);
