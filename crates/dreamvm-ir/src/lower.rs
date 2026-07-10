@@ -12,7 +12,8 @@ use erly_symbols::Atom;
 use crate::{
     AtomLowerer, BsConstructSegment, BsFieldFlags, BsMatchCommand, DreamModule, ExtFunc, FReg,
     FunctionIr, Instruction, IrError, Label, LabelOffsets, LineMap, MakeFun3Args, ModuleMetadata,
-    Operand, RecordDef, RecordFieldDef, Register, term_nil,
+    Operand, OperandRole, OperandTypeFacts, RecordDef, RecordFieldDef, Register, project_fact,
+    term_nil,
 };
 
 // ---------------------------------------------------------------------------
@@ -61,6 +62,9 @@ pub fn lower(
     let mut label_offsets = LabelOffsets::new();
     let mut functions: Vec<FunctionIr> = Vec::new();
     let mut line_map = LineMap::default();
+    // Compiler-proven operand types from the `Type` chunk. Populated as a pure
+    // overlay alongside the instruction stream; the stream itself is unchanged.
+    let mut operand_type_facts = OperandTypeFacts::default();
 
     // How OTP names a stack frame's `{file, _}` slot, replicated:
     //
@@ -124,7 +128,13 @@ pub fn lower(
         // CallOnly; int_code_end emits nothing).
         for instr in &func.instructions {
             let before = instructions.len();
-            lower_instruction_into(instr, atom_table, bif_resolver, &mut instructions)?;
+            lower_instruction_into(
+                instr,
+                atom_table,
+                bif_resolver,
+                &mut instructions,
+                &mut operand_type_facts,
+            )?;
             // Record label_offsets for any Label instructions emitted.
             // In practice a single bytecode instruction never emits more than
             // one Label, but we walk the range defensively.
@@ -206,8 +216,9 @@ pub fn lower(
     // frame in `process_info(_, current_stacktrace)` / crash-report client
     // stacktraces vs C BEAM.
     //
-    // Length-preserving in-place fusion keeps `label_offsets` / `line_map`
-    // (both keyed by IR index) valid: only index `i` is rewritten; the now-dead
+    // Length-preserving in-place fusion keeps `label_offsets` / `line_map` /
+    // `operand_type_facts` (all keyed by absolute IR index) valid: only index
+    // `i` is rewritten; the now-dead
     // `Deallocate` + `Return` at `i+1` / `i+2` are never reached (the tail call
     // transfers control to the fun, which returns through the original caller).
     // Strict adjacency is safe because labels are their own `Instruction::Label`
@@ -288,6 +299,7 @@ pub fn lower(
         label_offsets,
         metadata,
         line_map,
+        operand_type_facts,
         function_index: std::sync::OnceLock::new(),
         lambda_index: std::sync::OnceLock::new(),
         exported_function_index: std::sync::OnceLock::new(),
@@ -521,6 +533,30 @@ fn first_body_instruction_index(instructions: &[Instruction], func_start: usize)
 // Per-instruction lowering
 // ---------------------------------------------------------------------------
 
+/// Record a compiler-proven type fact for the operand at `args[pos]`, if it is a
+/// `TypedReg` whose type projects to a JIT-actionable fact.
+///
+/// `ip` is the absolute offset the lowered instruction will occupy in the
+/// module-wide stream (`out.len()` captured just before the `out.push`). This is
+/// the same offset a JIT consumer holds while iterating `module.instructions`,
+/// so `(ip, role)` is the shared key. The strip in [`lower_operand_val`] is
+/// untouched: the produced `Operand` stream stays byte-identical; the fact goes
+/// ONLY to the side table. A no-op for non-`TypedReg` operands and for typed
+/// operands the projection rejects (unions, `any`, non-numeric kinds).
+fn record_operand_fact(
+    facts: &mut OperandTypeFacts,
+    ip: usize,
+    role: OperandRole,
+    args: &[DisasmOperand],
+    pos: usize,
+) {
+    if let Some(DisasmOperand::TypedReg { typ, .. }) = args.get(pos)
+        && let Some(fact) = project_fact(typ)
+    {
+        facts.record(ip, role, fact);
+    }
+}
+
 /// Lower one `erly_beam_disasm::Instruction`, appending 0, 1, or 2 DREAM
 /// `Instruction`s into `out`.
 ///
@@ -532,6 +568,7 @@ fn lower_instruction_into(
     atom_table: &impl AtomLowerer,
     bif_resolver: &impl BifResolver,
     out: &mut Vec<Instruction>,
+    facts: &mut OperandTypeFacts,
 ) -> Result<(), IrError> {
     let op = instr.op;
     let args = &instr.args;
@@ -611,6 +648,9 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 2)?;
             let src = lower_operand(op, args, 0, "src", atom_table)?;
             let dst = require_dst_reg(op, args, 1, "dst")?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::Src, args, 0);
+            record_operand_fact(facts, ip, OperandRole::Dst, args, 1);
             out.push(Instruction::Move { src, dst });
         }
 
@@ -756,6 +796,8 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 2)?;
             let fail = require_label(op, args, 0, "fail")?;
             let src = lower_operand(op, args, 1, "src", atom_table)?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::Src, args, 1);
             out.push(Instruction::IsInteger { fail, src });
         }
 
@@ -780,6 +822,10 @@ fn lower_instruction_into(
             let a = lower_operand(op, args, 3, "a", atom_table)?;
             let b = lower_operand(op, args, 4, "b", atom_table)?;
             let dst = require_dst_reg(op, args, 5, "dst")?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::A, args, 3);
+            record_operand_fact(facts, ip, OperandRole::B, args, 4);
+            record_operand_fact(facts, ip, OperandRole::Dst, args, 5);
             out.push(Instruction::GcBif2 {
                 fail,
                 live,
@@ -800,6 +846,9 @@ fn lower_instruction_into(
             let bif = require_bif(op, args, 2, "bif", atom_table, bif_resolver)?;
             let a = lower_operand(op, args, 3, "a", atom_table)?;
             let dst = require_dst_reg(op, args, 4, "dst")?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::A, args, 3);
+            record_operand_fact(facts, ip, OperandRole::Dst, args, 4);
             out.push(Instruction::GcBif1 {
                 fail,
                 live,
@@ -821,6 +870,11 @@ fn lower_instruction_into(
             let b = lower_operand(op, args, 4, "b", atom_table)?;
             let c = lower_operand(op, args, 5, "c", atom_table)?;
             let dst = require_dst_reg(op, args, 6, "dst")?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::A, args, 3);
+            record_operand_fact(facts, ip, OperandRole::B, args, 4);
+            record_operand_fact(facts, ip, OperandRole::C, args, 5);
+            record_operand_fact(facts, ip, OperandRole::Dst, args, 6);
             out.push(Instruction::GcBif3 {
                 fail,
                 live,
@@ -842,6 +896,10 @@ fn lower_instruction_into(
             let a = lower_operand(op, args, 2, "a", atom_table)?;
             let b = lower_operand(op, args, 3, "b", atom_table)?;
             let dst = require_dst_reg(op, args, 4, "dst")?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::A, args, 2);
+            record_operand_fact(facts, ip, OperandRole::B, args, 3);
+            record_operand_fact(facts, ip, OperandRole::Dst, args, 4);
             out.push(Instruction::Bif2 {
                 fail,
                 bif,
@@ -860,6 +918,9 @@ fn lower_instruction_into(
             let bif = require_bif(op, args, 1, "bif", atom_table, bif_resolver)?;
             let a = lower_operand(op, args, 2, "a", atom_table)?;
             let dst = require_dst_reg(op, args, 3, "dst")?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::A, args, 2);
+            record_operand_fact(facts, ip, OperandRole::Dst, args, 3);
             out.push(Instruction::Bif1 { fail, bif, a, dst });
         }
 
@@ -874,6 +935,11 @@ fn lower_instruction_into(
             let b = lower_operand(op, args, 3, "b", atom_table)?;
             let c = lower_operand(op, args, 4, "c", atom_table)?;
             let dst = require_dst_reg(op, args, 5, "dst")?;
+            let ip = out.len();
+            record_operand_fact(facts, ip, OperandRole::A, args, 2);
+            record_operand_fact(facts, ip, OperandRole::B, args, 3);
+            record_operand_fact(facts, ip, OperandRole::C, args, 4);
+            record_operand_fact(facts, ip, OperandRole::Dst, args, 5);
             out.push(Instruction::Bif3 {
                 fail,
                 bif,

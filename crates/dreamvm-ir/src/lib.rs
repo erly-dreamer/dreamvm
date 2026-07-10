@@ -22,8 +22,13 @@
 //! and erly foundation crates.
 
 mod lower;
+mod type_facts;
 
 pub use lower::lower;
+pub use type_facts::{
+    FactBound, OperandFactKey, OperandRole, OperandTypeFact, OperandTypeFacts, TypeFactKind,
+    project_fact,
+};
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -2928,6 +2933,15 @@ pub struct DreamModule {
     /// stack frame's source location, producing OTP-faithful
     /// `{M, F, A, [{file, F}, {line, L}]}` stacktraces.
     pub line_map: LineMap,
+    /// Sparse `(instruction offset, operand role) -> proven type fact`, built
+    /// from the `.beam`'s `Type` chunk during lowering. Empty when the module
+    /// carries no JIT-actionable typed operands (`+no_type_opt`, hand-synthesised
+    /// modules, or operands the compiler could not narrow). A PURE OVERLAY: the
+    /// lowered instruction stream is byte-identical whether or not this table is
+    /// populated. Read by the type-specialising JIT (Step 2) to elide tag guards,
+    /// overflow tests, and `is_integer` checks the compiler already proved. See
+    /// [`OperandTypeFacts`] and `docs/perf/ideal/type-chunk-plumbing.md`.
+    pub operand_type_facts: OperandTypeFacts,
     /// Lazily-built `(name, arity) -> entry_ip` resolution map.
     ///
     /// Cross-module call dispatch (`call_ext`, `call_ext_only`, `apply`,
@@ -3167,6 +3181,7 @@ impl DreamModule {
             label_offsets,
             metadata: ModuleMetadata::default(),
             line_map: LineMap::default(),
+            operand_type_facts: OperandTypeFacts::default(),
             function_index: OnceLock::new(),
             lambda_index: OnceLock::new(),
             exported_function_index: OnceLock::new(),

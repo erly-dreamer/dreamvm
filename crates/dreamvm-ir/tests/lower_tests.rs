@@ -10,7 +10,8 @@
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{
-    AtomLowerer, DreamModule, FReg, Instruction, IrError, Label, Operand, Register, lower,
+    AtomLowerer, DreamModule, FReg, FactBound, Instruction, IrError, Label, Operand, OperandRole,
+    Register, TypeFactKind, lower,
 };
 use dreamvm_loader::{Opcode, Operand as DisasmOperand, parse_beam};
 use dreamvm_term::{AtomIndex, BifResolver, ReprView, Term};
@@ -393,6 +394,152 @@ fn typed_reg_operand_strips_to_inner_register() {
     if let Instruction::Move { src, .. } = move_instr {
         assert_eq!(*src, Operand::Register(Register::X(5)));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Operand type facts: side table populated from the `Type` chunk
+//
+// These prove Step 1 of the type-chunk plumbing: the lowering pass deposits a
+// JIT-actionable projection of each typed-register operand into a sparse side
+// table, keyed by (instruction offset, operand role), WITHOUT changing the
+// produced operand stream (the golden snapshot below proves byte-identity).
+// ---------------------------------------------------------------------------
+
+/// factorial.beam (compiled with type-opt ON) annotates its accumulator with a
+/// proven `{t_integer, {1, '+inf'}}` type on the `-`/`*` arithmetic operands.
+/// Lowering must surface those as `Integer` facts with an independent low bound
+/// (`1`) and an open high bound (`+inf`) -- the half-open-range rule.
+#[test]
+fn type_facts_populated_from_real_beam_with_type_chunk() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    assert!(
+        !dm.operand_type_facts.is_empty(),
+        "factorial.beam carries typed integer arith operands; the fact table \
+         must be populated"
+    );
+
+    // Collect every fact attached to a two-operand arithmetic BIF's source
+    // operands. factorial's `-` and `*` each carry a `{t_integer, {1,'+inf'}}`
+    // accumulator operand.
+    let mut arith_source_facts = Vec::new();
+    for (ip, instr) in dm.instructions.iter().enumerate() {
+        if let Instruction::GcBif2 { .. } | Instruction::Bif2 { .. } = instr {
+            for role in [OperandRole::A, OperandRole::B] {
+                if let Some(fact) = dm.operand_type_facts.get(ip, role) {
+                    arith_source_facts.push(fact);
+                }
+            }
+        }
+    }
+
+    assert!(
+        !arith_source_facts.is_empty(),
+        "expected proven type facts on the factorial arithmetic operands"
+    );
+    // The accumulator's `{1, '+inf'}` range must round-trip as a half-open
+    // fact: kind Integer (open high bound => not provably small), low Finite(1),
+    // high Open. This is exactly the shape the JIT's lattice-seed / overflow
+    // consumers read.
+    assert!(
+        arith_source_facts
+            .iter()
+            .any(|f| f.kind == TypeFactKind::Integer
+                && f.low == FactBound::Finite(1)
+                && f.high == FactBound::Open),
+        "expected an Integer fact with low=Finite(1), high=Open from the \
+         `{{1,'+inf'}}` accumulator range; got {arith_source_facts:?}"
+    );
+}
+
+/// The `+no_type_opt` control: factorial_no_type_opt.beam is the SAME factorial
+/// source compiled with `-compile([no_type_opt])`, so it carries no typed
+/// registers. Lowering must (a) still succeed and produce the same arithmetic
+/// instruction shape, and (b) leave the fact table EMPTY -- proving the facts
+/// are a pure overlay, never a correctness dependency.
+#[test]
+fn type_facts_empty_for_no_type_opt_build() {
+    let table = AtomTable::default();
+    let lowerer = TableLowerer(&table);
+    let bytes = dreamvm_test_fixtures::fixture_bytes("factorial_no_type_opt");
+    let module = parse_beam(bytes).unwrap();
+    let dm = lower(&module, &lowerer, &make_bif_table()).unwrap();
+
+    assert!(
+        dm.operand_type_facts.is_empty(),
+        "a +no_type_opt build carries no typed registers; the fact table must \
+         be empty, got {} facts",
+        dm.operand_type_facts.len()
+    );
+
+    // It still lowers to real arithmetic: the `*` and `-` gc_bif2s are present,
+    // identical in shape to the type-opt build -- the facts are the only thing
+    // that differs.
+    let arith_count = dm
+        .instructions
+        .iter()
+        .filter(|i| matches!(i, Instruction::GcBif2 { .. }))
+        .count();
+    assert!(
+        arith_count >= 2,
+        "factorial_no_type_opt must still lower its `*` and `-` arithmetic; \
+         found {arith_count} GcBif2 instructions"
+    );
+}
+
+/// A `TypedReg` whose decoded type is not JIT-actionable (here: an empty kind
+/// set, as the strip test constructs) records NO fact -- the projection is a
+/// filter, not a blanket "every TypedReg gets an entry".
+#[test]
+fn type_facts_skips_non_actionable_typed_reg() {
+    use std::str::FromStr;
+    let table = make_table();
+    let lowerer = make_lowerer(&table);
+
+    let module = one_function_module(
+        "m",
+        "f",
+        1,
+        2,
+        vec![
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(1)]),
+            instr(
+                opcode("func_info", 2, 3),
+                vec![
+                    DisasmOperand::Atom(Some(Atom::from_str("m").unwrap())),
+                    DisasmOperand::Atom(Some(Atom::from_str("f").unwrap())),
+                    DisasmOperand::U(1),
+                ],
+            ),
+            instr(opcode("label", 1, 1), vec![DisasmOperand::U(2)]),
+            instr(
+                opcode("move", 64, 2),
+                vec![
+                    DisasmOperand::TypedReg {
+                        reg: Box::new(DisasmOperand::XReg(5)),
+                        type_index: 7,
+                        typ: erly_beam_disasm::BeamType {
+                            kinds: vec![],
+                            numeric_range: None,
+                            bitstring_unit: None,
+                        },
+                    },
+                    DisasmOperand::XReg(0),
+                ],
+            ),
+            instr(opcode("return", 19, 0), vec![]),
+        ],
+    );
+
+    let dm = lower(&module, &lowerer, &make_bif_table()).expect("lower must succeed");
+    assert!(
+        dm.operand_type_facts.is_empty(),
+        "a TypedReg with no actionable kind must not record a fact"
+    );
 }
 
 // ---------------------------------------------------------------------------
