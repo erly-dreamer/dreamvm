@@ -412,7 +412,7 @@ fn send_to_registered_name_on_sibling_scheduler_routes_not_badarg() {
     let result =
         scheds[SCHED_P]
             .process_table_mut()
-            .deliver_send(&p, &to_term, Term::from(7i64), false);
+            .deliver_send(&p, &to_term, &Term::from(7i64), false);
     assert!(
         matches!(result, Ok(Some(_))),
         "a send to a sibling-registered name must resolve + route (Ok(Some(pid))), \

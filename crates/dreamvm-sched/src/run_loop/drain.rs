@@ -986,10 +986,12 @@ impl Scheduler {
                 // per-scheduler-inbox arm is the no-directory fallback; the
                 // production N>1 Send rides the decoupled producer path in
                 // `try_route_cross_sched`. At N=1 this arm is never taken.
-                if self
-                    .table
-                    .send_msg_token_prio(&key, msg, MsgToken::from_staged(token), priority)
-                {
+                if self.table.send_msg_token_prio(
+                    &key,
+                    &msg,
+                    MsgToken::from_staged(token),
+                    priority,
+                ) {
                     self.table.pending_wakeups.push(key);
                 }
             }

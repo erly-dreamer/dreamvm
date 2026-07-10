@@ -420,14 +420,14 @@ pub enum SendError {
 /// Under flip-OFF `copy_into` is behaviourally `clone`, so this is a deep copy
 /// of an already-heap-independent term: correct and behaviour-identical.
 #[inline]
-fn detach_remote_msg(msg: Term) -> Term {
+fn detach_remote_msg(msg: &Term) -> Term {
     #[cfg(feature = "unsafe-arena")]
     {
         msg.copy_into(&mut dreamvm_term::Arena::off_heap())
     }
     #[cfg(not(feature = "unsafe-arena"))]
     {
-        msg
+        msg.clone()
     }
 }
 
@@ -2210,7 +2210,7 @@ impl ProcessTable {
         &mut self,
         caller: &ErlPid,
         to: &Term,
-        msg: Term,
+        msg: &Term,
         wake_target_on_success: bool,
     ) -> Result<Option<ErlPid>, SendError> {
         self.deliver_send_prio(caller, to, msg, wake_target_on_success, false)
@@ -2237,7 +2237,7 @@ impl ProcessTable {
         &mut self,
         caller: &ErlPid,
         target: &ErlPid,
-        msg: Term,
+        msg: &Term,
     ) -> FastSend {
         if self.cross_sched.is_some() || self.inbox_directory.is_some() {
             return FastSend::Fallback;
@@ -2268,7 +2268,7 @@ impl ProcessTable {
         {
             return FastSend::Fallback;
         }
-        proc.push_msg_token(msg, MsgToken::from_user_send(None));
+        proc.push_msg_token_ref(msg, MsgToken::from_user_send(None));
         // Classified wake hint (ADR 0022 pt4 single-visibility-point applies: this
         // arm runs ONLY on the resident, same-scheduler, untraced fast lane -- the
         // guards above bail on cross_sched / inbox_directory / seq-trace, so no
@@ -2303,7 +2303,7 @@ impl ProcessTable {
         &mut self,
         caller: &ErlPid,
         to: &Term,
-        msg: Term,
+        msg: &Term,
         wake_target_on_success: bool,
         priority: bool,
     ) -> Result<Option<ErlPid>, SendError> {
@@ -2532,7 +2532,13 @@ impl ProcessTable {
                     return Ok(self.deliver_alias_msg_routed(
                         owner_pid,
                         inner,
-                        msg,
+                        // The alias reply lands as a queued `Signal::AliasMsg`,
+                        // which owns its term (`push_signal` detaches it off-heap
+                        // for cross-thread drain), so this arm materializes an
+                        // owned copy. Neutral vs the pre-borrow path -- the clone
+                        // that used to sit at the `op_send` / BIF caller simply
+                        // moves here; the pid-delivery arms above shed it.
+                        msg.clone(),
                         MsgToken::from_user_send(sender_token),
                         wake_target_on_success,
                         is_prio,
@@ -2568,7 +2574,7 @@ impl ProcessTable {
     fn deliver_to_local_pid_routed(
         &mut self,
         target: ErlPid,
-        msg: Term,
+        msg: &Term,
         token: MsgToken,
         wake_target_on_success: bool,
         priority: bool,
@@ -3361,7 +3367,7 @@ impl ProcessTable {
                     // scheduler seam (residual: a priority-alias send resolving to
                     // a sibling now stays priority instead of collapsing to
                     // ordinary).
-                    self.send_msg_token_prio(pid, term, token, priority);
+                    self.send_msg_token_prio(pid, &term, token, priority);
                 }
                 StagedEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut(pid) {
@@ -3395,7 +3401,7 @@ impl ProcessTable {
                     token,
                     priority,
                 } => {
-                    self.send_msg_token_prio(&pid, term, token, priority);
+                    self.send_msg_token_prio(&pid, &term, token, priority);
                 }
                 StagedEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut_by_key(key) {
@@ -3430,7 +3436,7 @@ impl ProcessTable {
                     token,
                     priority,
                 } => {
-                    self.send_msg_token_prio(&pid, term, token, priority);
+                    self.send_msg_token_prio(&pid, &term, token, priority);
                 }
                 StagedEntry::Signal(signal) => {
                     if let Some(proc) = self.processes.get_mut_by_key(key) {
@@ -4582,7 +4588,7 @@ impl ProcessTable {
     /// target (BEAM's silent drop). At N=1 (no outbox) this is the byte-identical
     /// local delivery.
     pub fn deliver_routed(&mut self, target: &ErlPid, msg: Term) -> bool {
-        self.deliver_to_local_pid_routed(target.clone(), msg, MsgToken::Undefined, true, false)
+        self.deliver_to_local_pid_routed(target.clone(), &msg, MsgToken::Undefined, true, false)
             .is_some()
     }
 
@@ -4694,7 +4700,7 @@ impl ProcessTable {
         // this preserve-on-tokenless mapping. A USER send that must RESET on a
         // tokenless sender goes through the three-state
         // [`Self::send_msg_token_prio`] with [`MsgToken::from_user_send`].
-        self.send_msg_token_prio(target, msg, MsgToken::from_opt(token), false)
+        self.send_msg_token_prio(target, &msg, MsgToken::from_opt(token), false)
     }
 
     /// Priority-aware, three-state form of [`Self::send_with_token`] (EEP-76).
@@ -4708,7 +4714,7 @@ impl ProcessTable {
     pub fn send_msg_token_prio(
         &mut self,
         target: &ErlPid,
-        msg: Term,
+        msg: &Term,
         token: MsgToken,
         priority: bool,
     ) -> bool {
@@ -4831,9 +4837,9 @@ impl ProcessTable {
                 }
             }
             if priority {
-                proc.push_priority_msg_token(msg, token);
+                proc.push_priority_msg_token_ref(msg, token);
             } else {
-                proc.push_msg_token(msg, token);
+                proc.push_msg_token_ref(msg, token);
             }
             true
         } else {
@@ -4888,7 +4894,7 @@ impl ProcessTable {
         // `from_user_send` (`None` -> `Nil`), matching the local user-send reset
         // and `deliver_external_user` below; the prior `from_opt(None)`
         // (`am_undefined` / PRESERVE) was the inbound-dist reset residual (#96a).
-        if !self.send_msg_token_prio(target, msg, MsgToken::from_user_send(None), priority) {
+        if !self.send_msg_token_prio(target, &msg, MsgToken::from_user_send(None), priority) {
             return false;
         }
         self.wake_external_delivery(target);
@@ -5001,7 +5007,7 @@ impl ProcessTable {
         let decoded = wire_token
             .as_ref()
             .and_then(SeqTraceToken::try_from_dist_term);
-        if !self.send_msg_token_prio(target, msg, MsgToken::from_user_send(decoded), false) {
+        if !self.send_msg_token_prio(target, &msg, MsgToken::from_user_send(decoded), false) {
             return false;
         }
         self.wake_external_delivery(target);
@@ -5682,7 +5688,7 @@ impl ProcessTable {
             if self.try_route_cross_sched(CrossSchedSignal::Exit {
                 target: Pid::new(link_pid.clone()),
                 from: exit_pid_term.clone(),
-                reason: detach_remote_msg(reason_term.clone()),
+                reason: detach_remote_msg(&reason_term),
                 // Link propagation: the receiver applies link-exit trap
                 // semantics (a `normal` link-exit is inert against a
                 // non-trapping partner).
@@ -5802,7 +5808,7 @@ impl ProcessTable {
                 // AFTER, so a reason term still pointing into the (now-freed) heap
                 // would be a use-after-free under the flip (the dist-churn UAF
                 // class). See `detach_remote_msg`.
-                reason: detach_remote_msg(reason.term_clone(&self.atom_table)),
+                reason: detach_remote_msg(&reason.term_clone(&self.atom_table)),
             });
         }
 
@@ -5928,7 +5934,7 @@ impl ProcessTable {
                 target: Pid::new(observer_pid.clone()),
                 mref: dreamvm_term::Ref::new(monitor_ref.clone()),
                 watched: exit_pid_term.clone(),
-                reason: detach_remote_msg(reason_term.clone()),
+                reason: detach_remote_msg(&reason_term),
             }) {
                 continue;
             }
@@ -6553,7 +6559,7 @@ impl ProcessTable {
             // `erts_queue_message` with `am_undefined`): it PRESERVES the
             // receiver's active seq_trace token, so `MsgToken::Undefined`.
             if self
-                .deliver_to_local_pid_routed(target, delivered, MsgToken::Undefined, true, false)
+                .deliver_to_local_pid_routed(target, &delivered, MsgToken::Undefined, true, false)
                 .is_some()
             {
                 // A timeout message just landed. If the (locally-owned) target is
@@ -6993,7 +6999,7 @@ mod tests {
         let caller = t.spawn(SpawnOpts::default());
         let target = t.spawn(SpawnOpts::default());
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
 
         // A freshly-spawned target is `Runnable` (not parked in a receive), so the
         // fast lane delivers but does NOT preflip -- the drain owns eligibility.
@@ -7011,7 +7017,7 @@ mod tests {
         // Park the target in a plain `receive`.
         t.get_mut(&target).expect("target live").status = ProcessStatus::Waiting;
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
 
         // Delivered AND preflipped: status flipped to Runnable, priority read out.
         assert!(matches!(
@@ -7035,7 +7041,7 @@ mod tests {
         let target = t.spawn(SpawnOpts::default());
         t.exit_process(&target, ExitReason::Normal);
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
 
         assert!(matches!(delivered, FastSend::DeadDrop));
     }
@@ -7050,7 +7056,7 @@ mod tests {
             .flags
             .seq_trace_token = Some(SeqTraceToken::default());
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
 
         assert!(matches!(delivered, FastSend::Fallback));
         assert!(
@@ -7074,7 +7080,7 @@ mod tests {
             .io_reply_waiters
             .insert(make_ref(99), Arc::new(Mutex::new(None)));
 
-        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, Term::from(7i64));
+        let delivered = t.try_deliver_local_pid_user_fast(&caller, &target, &Term::from(7i64));
 
         assert!(matches!(delivered, FastSend::Fallback));
         assert!(
@@ -7497,7 +7503,7 @@ mod tests {
         let to = Term::reference(DreamRef::new(remote_ref.clone()));
         let msg = Term::from(99i64);
 
-        let result = t.deliver_send(&caller, &to, msg.clone(), false);
+        let result = t.deliver_send(&caller, &to, &msg, false);
         assert!(result.is_ok(), "remote alias must not raise badarg");
         assert_eq!(
             result.unwrap(),
@@ -7541,7 +7547,7 @@ mod tests {
         let remote_ref = ErlRef::new(remote_node, 1, &[42, 0, 0]).expect("valid remote ref");
         let to = Term::reference(DreamRef::new(remote_ref.clone()));
 
-        let result = t.deliver_send_prio(&caller, &to, Term::from(99i64), false, true);
+        let result = t.deliver_send_prio(&caller, &to, &Term::from(99i64), false, true);
         assert!(result.is_ok(), "remote alias must not raise badarg");
         assert_eq!(result.unwrap(), None, "remote alias: no local delivery");
 
@@ -7581,7 +7587,7 @@ mod tests {
         let to = Term::reference(DreamRef::new(erl_ref));
         let msg = Term::from(77i64);
 
-        let result = t.deliver_send(&caller, &to, msg, false);
+        let result = t.deliver_send(&caller, &to, &msg, false);
         assert!(result.is_ok());
         // Local delivery succeeded: returned Some(owner).
         assert_eq!(result.unwrap(), Some(owner.clone()));
@@ -7630,7 +7636,7 @@ mod tests {
         let to = Term::reference(DreamRef::new(erl_ref));
         let msg = Term::from(0i64);
 
-        let result = t.deliver_send(&caller, &to, msg, false);
+        let result = t.deliver_send(&caller, &to, &msg, false);
         // Silent drop: Ok(None), no badarg.
         assert!(result.is_ok());
         assert_eq!(
@@ -7691,7 +7697,7 @@ mod tests {
         let to = Term::reference(DreamRef::new(erl_ref));
         let msg = Term::from(77i64);
 
-        let result = t.deliver_send(&caller, &to, msg, false);
+        let result = t.deliver_send(&caller, &to, &msg, false);
         assert!(result.is_ok());
         assert_eq!(
             result.unwrap(),
@@ -7738,7 +7744,7 @@ mod tests {
         let remote_ref = ErlRef::new(peer_node, 1, &[42, 0, 0]).expect("valid ref");
         let to = Term::reference(DreamRef::new(remote_ref.clone()));
 
-        let result = t.deliver_send(&caller, &to, Term::from(99i64), false);
+        let result = t.deliver_send(&caller, &to, &Term::from(99i64), false);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), None, "remote alias: no local delivery");
         let pending = t.take_pending_dist_sends();
@@ -7782,7 +7788,7 @@ mod tests {
         t.insert_alias(erl_ref.clone(), owner.clone());
 
         let to = Term::reference(DreamRef::new(erl_ref));
-        let result = t.deliver_send(&caller, &to, Term::from(123i64), false);
+        let result = t.deliver_send(&caller, &to, &Term::from(123i64), false);
         assert_eq!(
             result.unwrap(),
             Some(owner.clone()),
@@ -7934,7 +7940,7 @@ mod tests {
         let to = Term::pid(Pid::new(round_tripped.clone()));
         let msg = Term::from(42i64);
 
-        let result = t.deliver_send(&caller, &to, msg, false);
+        let result = t.deliver_send(&caller, &to, &msg, false);
         assert!(result.is_ok(), "send must resolve, not error");
         assert_eq!(
             result.unwrap(),
@@ -8036,7 +8042,7 @@ mod tests {
         );
         let to = Term::pid(Pid::new(resolved_stamped));
         let routed = t
-            .deliver_send(&caller, &to, Term::from(7i64), false)
+            .deliver_send(&caller, &to, &Term::from(7i64), false)
             .expect("send to the resolved name must route, not error");
         assert_eq!(
             routed,
@@ -10101,7 +10107,7 @@ mod tests {
         let msg = Term::from(99i64);
         let out = sched_a.deliver_to_local_pid_routed(
             target.clone(),
-            msg.clone(),
+            &msg,
             MsgToken::Undefined,
             true,
             false,
@@ -10133,7 +10139,7 @@ mod tests {
         assert_eq!(
             sched_a.deliver_to_local_pid_routed(
                 ghost,
-                Term::from(1i64),
+                &Term::from(1i64),
                 MsgToken::Undefined,
                 true,
                 false
@@ -10211,7 +10217,7 @@ mod tests {
         let reply = Term::from(4242i64);
         let alias_term = Term::reference(DreamRef::new(alias_ref));
         let out = sched_a
-            .deliver_send(&decoy, &alias_term, reply.clone(), true)
+            .deliver_send(&decoy, &alias_term, &reply, true)
             .expect("alias send is well-formed");
         assert_eq!(
             out,
@@ -10295,7 +10301,7 @@ mod tests {
         let reply = Term::from(777i64);
         let alias_term = Term::reference(DreamRef::new(alias_ref));
         let out = sched_a
-            .deliver_send(&decoy, &alias_term, reply.clone(), true)
+            .deliver_send(&decoy, &alias_term, &reply, true)
             .expect("alias send is well-formed");
         assert_eq!(
             out,
@@ -10375,7 +10381,7 @@ mod tests {
         let msg2 = Term::from(2i64);
         let out = sched_b.deliver_to_local_pid_routed(
             receiver.clone(),
-            msg2.clone(),
+            &msg2,
             MsgToken::Undefined,
             true,
             false,

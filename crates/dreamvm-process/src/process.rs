@@ -3003,6 +3003,17 @@ impl Process {
     /// `erts_proc_sig_send_altact_msg` (`erl_proc_sig_queue.c:2147`) attaches
     /// `NIL` for a tokenless priority send exactly as the ordinary send path does.
     pub fn push_priority_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
+        self.push_priority_msg_token_ref(&msg, token);
+    }
+
+    /// Borrowing form of [`Self::push_priority_msg_token`] for the SENDER-side
+    /// delivery seam, where the message stays live in the sender's registers.
+    /// `copy_message_home` deep-copies the payload into THIS process (a fresh box
+    /// / arena copy), so it only ever borrows -- taking `&Term` lets `op_send` /
+    /// the `erlang:send` BIF pass the register message directly instead of a
+    /// bump-then-drop `Rc` clone (the message-payload twin of lane W's caller-pid
+    /// borrow). See `docs/perf/runs/msgcopy-alloc-2026-07-10.md` sub-lever A.
+    pub fn push_priority_msg_token_ref(&mut self, msg: &dreamvm_term::Term, token: MsgToken) {
         let off_heap = self.message_stored_off_heap();
         let (msg, token) = self.copy_message_home(msg, token);
         self.inbox
@@ -3046,6 +3057,12 @@ impl Process {
     /// [`MsgToken`]. The public [`Self::push_with_token`] /
     /// [`Self::push_with_nil_token`] wrappers classify the token state.
     pub fn push_msg_token(&mut self, msg: dreamvm_term::Term, token: MsgToken) {
+        self.push_msg_token_ref(&msg, token);
+    }
+
+    /// Borrowing form of [`Self::push_msg_token`] for the SENDER-side delivery
+    /// seam. See [`Self::push_priority_msg_token_ref`] for the rationale.
+    pub fn push_msg_token_ref(&mut self, msg: &dreamvm_term::Term, token: MsgToken) {
         let off_heap = self.message_stored_off_heap();
         let (msg, token) = self.copy_message_home(msg, token);
         self.inbox.push_message_with_residency(msg, token, off_heap);
@@ -3086,7 +3103,7 @@ impl Process {
     #[inline]
     fn copy_message_home(
         &mut self,
-        msg: dreamvm_term::Term,
+        msg: &dreamvm_term::Term,
         token: MsgToken,
     ) -> (dreamvm_term::Term, MsgToken) {
         #[cfg(feature = "unsafe-arena")]
@@ -3132,7 +3149,7 @@ impl Process {
         token: MsgToken,
     ) {
         let off_heap = self.message_stored_off_heap();
-        let (msg, token) = self.copy_message_home(msg, token);
+        let (msg, token) = self.copy_message_home(&msg, token);
         self.inbox
             .convert_signal_in_place_with_residency(index, msg, token, off_heap);
     }

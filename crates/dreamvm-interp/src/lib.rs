@@ -1216,7 +1216,7 @@ pub fn process_jit_send(
     use dreamvm_process::FastSend;
     match ctx
         .table
-        .try_deliver_local_pid_user_fast(&caller, target_pid.inner(), msg_term.clone())
+        .try_deliver_local_pid_user_fast(&caller, target_pid.inner(), &msg_term)
     {
         FastSend::Fallback => return Err(process_jit_unsupported("process-jit-send-full-path")),
         FastSend::DeadDrop => {}
@@ -8128,7 +8128,7 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
 
     fn send(&mut self, ctx: &mut ProcessBifCtx<'_>, to: &Term, msg: Term) -> Result<(), Exception> {
         ctx.table
-            .deliver_send(self.pid.inner(), to, msg, true)
+            .deliver_send(self.pid.inner(), to, &msg, true)
             .map(|_| ())
             .map_err(|_| Exception::badarg_no_interner())
     }
@@ -15615,7 +15615,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let caller = self.process.pid.inner().clone();
         if let Some(new_owner) = args.get(1)
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
-            && let Ok(Some(target)) = ctx.table.deliver_send(&caller, new_owner, message, false)
+            && let Ok(Some(target)) = ctx.table.deliver_send(&caller, new_owner, &message, false)
         {
             ctx.wakeups.push(Wake::plain(target));
         }
@@ -21596,7 +21596,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let old_owner_term = Term::pid(dreamvm_term::Pid::new(old_owner.clone()));
                 if let Ok(Some(target)) =
                     ctx.table
-                        .deliver_send(&caller_pid, &old_owner_term, ack, false)
+                        .deliver_send(&caller_pid, &old_owner_term, &ack, false)
                 {
                     ctx.wakeups.push(Wake::plain(target));
                 }
@@ -21607,7 +21607,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let owner_term = Term::pid(dreamvm_term::Pid::new(owner.clone()));
                 if let Ok(Some(target)) =
                     ctx.table
-                        .deliver_send(&caller_pid, &owner_term, closed_msg, false)
+                        .deliver_send(&caller_pid, &owner_term, &closed_msg, false)
                 {
                     ctx.wakeups.push(Wake::plain(target));
                 }
@@ -21721,7 +21721,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 match ctx.table.try_deliver_local_pid_user_fast(
                     &caller,
                     target_pid.inner(),
-                    msg_term.clone(),
+                    &msg_term,
                 ) {
                     // A rarer semantic is in play; fall through to the full
                     // `deliver_send` seam below.
@@ -21762,7 +21762,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             // the pre-R6 path.
             let delivered = ctx
                 .table
-                .deliver_send(&caller, &to_term, msg_term.clone(), false)
+                .deliver_send(&caller, &to_term, &msg_term, false)
                 .map_err(|_| InterpError::Exception(send_badarg(&to_term, &msg_term)))?;
 
             // Seq_trace SEND event: `deliver_send` has already advanced the

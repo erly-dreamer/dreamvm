@@ -174,7 +174,7 @@ fn tokenless_cross_sched_send_resets_the_sibling_receiver() {
     let to_q = Term::pid(DreamPid::new(q.clone()));
     let routed = scheds[SCHED_P]
         .process_table_mut()
-        .deliver_send(&p, &to_q, Term::int(1), false);
+        .deliver_send(&p, &to_q, &Term::int(1), false);
     assert!(
         matches!(routed, Ok(Some(_))),
         "a send to a sibling-owned pid must route (Ok(Some)); got {routed:?}"
@@ -203,7 +203,7 @@ fn active_token_cross_sched_send_installs_on_the_sibling_receiver() {
     let to_q = Term::pid(DreamPid::new(q.clone()));
     let routed = scheds[SCHED_P]
         .process_table_mut()
-        .deliver_send(&p, &to_q, Term::int(2), false);
+        .deliver_send(&p, &to_q, &Term::int(2), false);
     assert!(
         matches!(routed, Ok(Some(_))),
         "send must route; got {routed:?}"

@@ -242,7 +242,7 @@ fn alias_send_from_sibling_reaches_owner_mailbox() {
     ]);
     let delivered = scheds[SCHED_Q]
         .process_table_mut()
-        .deliver_send(&q, &alias_term, reply, true)
+        .deliver_send(&q, &alias_term, &reply, true)
         .expect("alias send must not be a shape error");
     assert_eq!(
         delivered,

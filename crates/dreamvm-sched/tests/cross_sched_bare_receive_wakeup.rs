@@ -203,7 +203,7 @@ fn bare_receive_process_wakes_on_cross_scheduler_send() {
     let payload = Term::atom_indexed(atom_idx("cross_sched_wake"));
     let routed = scheds[SCHED_Q]
         .process_table_mut()
-        .deliver_send(&q, &Term::pid(DreamPid::new(p.clone())), payload, true)
+        .deliver_send(&q, &Term::pid(DreamPid::new(p.clone())), &payload, true)
         .expect("deliver_send resolves the target");
     assert_eq!(
         routed.as_ref(),

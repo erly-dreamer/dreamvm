@@ -955,7 +955,7 @@ mod tests {
         let msg = Term::int(99);
         let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
         table
-            .deliver_send(&sender_pid, &to, msg, false)
+            .deliver_send(&sender_pid, &to, &msg, false)
             .expect("deliver_send");
 
         // Inspect the receiver's first message token.
@@ -1006,11 +1006,11 @@ mod tests {
 
         // First send.
         table
-            .deliver_send(&sender_pid, &to, Term::int(1), false)
+            .deliver_send(&sender_pid, &to, &Term::int(1), false)
             .unwrap();
         // Second send.
         table
-            .deliver_send(&sender_pid, &to, Term::int(2), false)
+            .deliver_send(&sender_pid, &to, &Term::int(2), false)
             .unwrap();
 
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
@@ -1054,7 +1054,7 @@ mod tests {
 
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(55), &mut table).unwrap();
         table
-            .deliver_send(&sender_pid, &to, Term::int(0), false)
+            .deliver_send(&sender_pid, &to, &Term::int(0), false)
             .unwrap();
 
         // Simulate op_remove_message on the receiver.
@@ -1103,7 +1103,7 @@ mod tests {
         // A sets label=99 and sends to B (A's send: serial 0->1).
         bif_seq_trace_2_inner(&a, atom("label"), Term::int(99), &mut table).unwrap();
         table
-            .deliver_send(&a_pid, &to_b, Term::int(1), false)
+            .deliver_send(&a_pid, &to_b, &Term::int(1), false)
             .unwrap();
 
         // B receives the message: install A's token (serial_curr=1).
@@ -1118,7 +1118,7 @@ mod tests {
 
         // B sends to C (B's send: serial 1->2).
         table
-            .deliver_send(&b_pid, &to_c, Term::int(2), false)
+            .deliver_send(&b_pid, &to_c, &Term::int(2), false)
             .unwrap();
 
         // C's mailbox_tokens must have serial_curr=2.
@@ -1152,7 +1152,7 @@ mod tests {
 
         let to = Term::pid(dreamvm_term::Pid::new(recvr_pid.clone()));
         table
-            .deliver_send(&sender_pid, &to, Term::int(42), false)
+            .deliver_send(&sender_pid, &to, &Term::int(42), false)
             .unwrap();
 
         let recv_proc = table.get_mut(&recvr_pid).expect("recv exists");
@@ -1234,7 +1234,7 @@ mod tests {
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(42), &mut table).unwrap();
         bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
         table
-            .deliver_send(&sender_pid, &to, Term::int(99), false)
+            .deliver_send(&sender_pid, &to, &Term::int(99), false)
             .unwrap();
 
         let token = table
@@ -1288,7 +1288,7 @@ mod tests {
         // label set but `send` flag is OFF.
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(7), &mut table).unwrap();
         table
-            .deliver_send(&sender_pid, &to, Term::int(1), false)
+            .deliver_send(&sender_pid, &to, &Term::int(1), false)
             .unwrap();
         let token = table
             .get(&sender_pid)
@@ -1320,7 +1320,7 @@ mod tests {
         bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(1), &mut table).unwrap();
         table
-            .deliver_send(&sender_pid, &to, Term::int(1), false)
+            .deliver_send(&sender_pid, &to, &Term::int(1), false)
             .unwrap();
         let token = table
             .get(&sender_pid)
@@ -1350,7 +1350,7 @@ mod tests {
         bif_seq_trace_2_inner(&sender, atom("label"), Term::int(5), &mut table).unwrap();
         bif_seq_trace_2_inner(&sender, atom("receive"), atom("true"), &mut table).unwrap();
         table
-            .deliver_send(&sender_pid, &to, Term::int(77), false)
+            .deliver_send(&sender_pid, &to, &Term::int(77), false)
             .unwrap();
 
         // Receiver consumes the message; the RECEIVE event reads the token AS
@@ -1453,7 +1453,7 @@ mod tests {
         bif_seq_trace_2_inner(&sender, atom("send"), atom("true"), &mut table).unwrap();
         bif_seq_trace_2_inner(&sender, atom("timestamp"), atom("true"), &mut table).unwrap();
         table
-            .deliver_send(&sender_pid, &to, Term::int(1), false)
+            .deliver_send(&sender_pid, &to, &Term::int(1), false)
             .unwrap();
         let token = table
             .get(&sender_pid)

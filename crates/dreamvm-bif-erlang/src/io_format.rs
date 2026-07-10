@@ -911,7 +911,7 @@ fn deliver_io_request_to_local_pid(
     // `deliver_send` seam closes it. At N=1 this is the direct local delivery it
     // always was.
     table
-        .deliver_send(caller.inner(), io_pid_term, msg, true)
+        .deliver_send(caller.inner(), io_pid_term, &msg, true)
         .ok()
         .flatten()
         .is_some()
@@ -972,7 +972,7 @@ fn send_io_request_to_pid(
         // reachable via a crafted binary_to_term) can never reply, so degrade to
         // the prior fire-and-forget `ok` rather than trap the caller forever.
         if !crate::lifecycle::is_alive_override() {
-            let _ = table.deliver_send(caller.inner(), io_pid_term, msg, true);
+            let _ = table.deliver_send(caller.inner(), io_pid_term, &msg, true);
             return Ok(NativeOutcome::Return(atom_ok()));
         }
 
@@ -980,7 +980,7 @@ fn send_io_request_to_pid(
         // PendingDistSend and returns `Ok(None)` ("queued", NOT "dead"), so unlike
         // the local branch there is no delivery gate -- a dropped connection
         // surfaces as the monitor DOWN below, not as a failed send.
-        let _ = table.deliver_send(caller.inner(), io_pid_term, msg, true);
+        let _ = table.deliver_send(caller.inner(), io_pid_term, &msg, true);
 
         // Register the reply slot keyed by ref. The inbound dist `{io_reply,Ref,_}`
         // rides `deliver_external_with_token -> send_with_token`, which fills this

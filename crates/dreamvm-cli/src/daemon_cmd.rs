@@ -5053,7 +5053,7 @@ fn release_init_started_gate(scheduler: &mut Scheduler) {
         // (nonexistent in DREAM) `init` process.
         if let Err(e) = scheduler
             .process_table_mut()
-            .deliver_send(&pid, &to, msg(), true)
+            .deliver_send(&pid, &to, &msg(), true)
         {
             tracing::warn!("failed to deliver {{init, started}} to a parked shell: {e:?}");
         }

@@ -911,7 +911,7 @@ fn route_send(
     // skipped the SEND event; delegating to the single `deliver_send` seam closes
     // both. At N=1 there is no outbox and the whole path is the direct local
     // delivery it always was.
-    deliver_send(caller, &to, msg.clone(), table, false)?;
+    deliver_send(caller, &to, &msg, table, false)?;
     Ok(msg)
 }
 
@@ -923,12 +923,12 @@ fn route_send(
 fn deliver_send(
     caller: &Pid,
     to: &Term,
-    msg: Term,
+    msg: &Term,
     table: &mut ProcessTable,
     priority: bool,
 ) -> Result<(), Exception> {
     let delivered = table
-        .deliver_send_prio(caller.inner(), to, msg.clone(), true, priority)
+        .deliver_send_prio(caller.inner(), to, msg, true, priority)
         .map_err(|_| Exception::badarg_no_interner())?;
 
     // OTP `bif.c::do_send` returns `SEND_BADARG` (bif.c:2526) when the target
@@ -960,7 +960,7 @@ fn deliver_send(
             Some(target_pid) => Term::pid(Pid::new(target_pid.clone())),
             None => to.clone(),
         };
-        crate::seq_trace::emit_seq_trace_send(table, &token, &caller_pid, receiver, msg);
+        crate::seq_trace::emit_seq_trace_send(table, &token, &caller_pid, receiver, msg.clone());
     }
     Ok(())
 }
@@ -1037,7 +1037,7 @@ fn bif_send_3(
     // including remote-pid + {Name, Node} dist routing). `priority` (EEP-76) is
     // honoured only when `to` resolves to an active priority alias -- otherwise
     // it delivers an ordinary message, matching OTP.
-    deliver_send(caller, &to, msg, table, priority)?;
+    deliver_send(caller, &to, &msg, table, priority)?;
 
     // At v0.3 (single node, no distribution), always return ok.
     Ok(cached_atom!("ok"))
@@ -7913,7 +7913,7 @@ fn bif_erts_internal_dist_spawn_request_4(
                 cached_atom!("noconnection"),
             ]);
             let caller_pid_term = Term::pid(caller.clone());
-            deliver_send(caller, &caller_pid_term, reply_msg, table, false)?;
+            deliver_send(caller, &caller_pid_term, &reply_msg, table, false)?;
         }
         // The request resolved here: do NOT record reply state or queue a pending
         // request (nothing would ever drain it).
@@ -8353,7 +8353,7 @@ fn bif_erts_internal_spawn_request_4(
             cached_atom!("ok"),
             child_pid_term,
         ]);
-        deliver_send(caller, &caller_pid_term, reply_msg, table, false)?;
+        deliver_send(caller, &caller_pid_term, &reply_msg, table, false)?;
     }
 
     Ok(ref_term)
