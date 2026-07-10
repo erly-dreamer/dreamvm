@@ -321,8 +321,13 @@ REMAINING QUEUE (task list is authoritative; ranked):
   path): Cow/zero-copy flatten_iodata for contiguous binaries +
   adopt-not-copy Term::binary(Vec) (term-model adjacent, sequence with
   immediate-atoms; task #58).
-- Allocator flip decision: recommendation is NO-FLIP on the
-  re-baselined 2x2 (steward call; one mix-compile re-check owed).
+- Allocator flip: DECIDED NO-FLIP (final, 2026-07-10, under the
+  delegated flip authority): the owed mix-compile re-check REPRODUCED
+  mimalloc's -7.0% ins on that one macro row, but flat micro rows +
+  uniform +5-14% RSS + a C dep lose to it; `alloc-mimalloc` stays a
+  supported opt-in build flag for heavy-compile users. Evidence:
+  `eod-battery-2026-07-10.md`. Re-open only if a future term-model
+  change shifts the alloc profile materially.
 
 Still queued behind wave 3:
 - **gen_server per-hop machinery**: the ~55K-instruction `$gen_call`
