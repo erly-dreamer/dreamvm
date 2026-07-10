@@ -239,7 +239,11 @@ GENSERVER_N=10000              # 10,000 ping-pong rounds; clears DREAM's ~4ms fl
 # v0.7 JIT call-path levers (companions to the criterion A/B in
 # crates/dreamvm/benches/jit_call_paths.rs; see docs/perf/quiet-host-measurement.md).
 MUTUAL_N=32                    # rec_mutual:mf(32)=2178309; fib-like MUTUAL (SCC) recursion (S3d)
-TAILCHAIN_N=5000000            # jit_tailchain:run/1; 2-function mutual TAIL cycle (native tail-cycle SCC)
+TAILCHAIN_N=100000000          # jit_tailchain:run/1; 2-function mutual TAIL cycle (native tail-cycle SCC).
+                               # Resized 5M -> 100M (2026-07-10): at 5M DREAM's raw wall fell TO the
+                               # startup floor (D-cmp clamped to 0, a degenerate ratio). 100M matches
+                               # the perf-counters.sh row sizing and puts DREAM compute well above
+                               # floor jitter on both VMs.
 CALLEXT_N=5000000              # jit_callext_a:run/2; cross-module call_ext per iteration (S7)
 CALLEXT_BIF_N=5000000          # callext_bif_loop:run/2; BIF call_ext (erlang:++/2) per iteration
 
