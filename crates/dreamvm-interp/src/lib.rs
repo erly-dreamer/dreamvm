@@ -622,8 +622,9 @@ impl RunningSlotContext {
 /// already owns the running pid for the slot's duration, so borrowing it avoids
 /// an Atom-`Arc` bump on every slot (including pure-compute slots that never
 /// touch send/receive) and enforces that the identity cannot outlive the slot.
-/// The rare consumers that need an owned pid (`process_jit_current_pid`,
-/// `op_send`'s sender identity) clone on demand.
+/// Consumers reach the slot pid at its `'a` lifetime
+/// (`process_jit_current_pid`, the hot receive/send ops); the rare site that
+/// needs an owned pid (`op_send`'s sender identity) clones on demand.
 #[derive(Clone, Copy, Debug)]
 pub struct CurrentProcessSlot<'a> {
     /// Full pid of the running process (node atom + id/serial/creation),
@@ -1117,8 +1118,13 @@ impl ProcessBifCtx<'_> {
 /// running process is always resident in its own slot, and callers that touch
 /// its state re-borrow it by key (which also confirms residence).
 #[cfg(feature = "unsafe-jit")]
-pub fn process_jit_current_pid(ctx: &ProcessBifCtx<'_>) -> Option<erly_symbols::Pid> {
-    ctx.current_process.as_ref().map(|slot| slot.pid.clone())
+pub fn process_jit_current_pid<'a>(ctx: &ProcessBifCtx<'a>) -> Option<&'a erly_symbols::Pid> {
+    // Re-borrow the slot pid at the ctx's `'a` data lifetime, NOT the anonymous
+    // borrow of `*ctx`: the running pid is owned by the scheduler for the whole
+    // slot, so the returned reference outlives every subsequent `&mut ctx` the
+    // receive/send helpers take, and avoids the node-atom `Arc` bump a clone paid
+    // on each helper call (the JIT-side twin of the interpreter receive-op borrow).
+    ctx.current_process.as_ref().map(|slot| slot.pid)
 }
 
 #[cfg(feature = "unsafe-jit")]
@@ -1142,7 +1148,7 @@ pub fn process_jit_context_admitted(ctx: &ProcessBifCtx<'_>) -> bool {
     let Some(caller) = process_jit_current_pid(ctx) else {
         return false;
     };
-    ctx.current_process_or(&caller)
+    ctx.current_process_or(caller)
         .is_some_and(|proc| proc.flags.trace_flags == 0 && proc.flags.save_calls_depth.is_none())
 }
 
@@ -1158,9 +1164,9 @@ pub fn process_jit_loop_rec_peek(ctx: &mut ProcessBifCtx<'_>) -> Result<Option<T
         opcode: 0,
         name: "process-jit-loop-rec-no-current-pid",
     })?;
-    drain_signals(ctx, &caller)?;
+    drain_signals(ctx, caller)?;
     Ok(ctx
-        .current_process_mut_or(&caller)
+        .current_process_mut_or(caller)
         .and_then(|proc| proc.inbox.peek_current().cloned()))
 }
 
@@ -1174,7 +1180,7 @@ pub fn process_jit_loop_rec_end(ctx: &mut ProcessBifCtx<'_>) -> Result<(), Inter
         opcode: 0,
         name: "process-jit-loop-rec-end-no-current-pid",
     })?;
-    if let Some(proc) = ctx.current_process_mut_or(&caller) {
+    if let Some(proc) = ctx.current_process_mut_or(caller) {
         proc.inbox.advance_save();
     }
     Ok(())
@@ -1216,7 +1222,7 @@ pub fn process_jit_send(
     use dreamvm_process::FastSend;
     match ctx
         .table
-        .try_deliver_local_pid_user_fast(&caller, target_pid.inner(), &msg_term)
+        .try_deliver_local_pid_user_fast(caller, target_pid.inner(), &msg_term)
     {
         FastSend::Fallback => return Err(process_jit_unsupported("process-jit-send-full-path")),
         FastSend::DeadDrop => {}
@@ -1247,7 +1253,7 @@ pub fn process_jit_remove_message(
     // AND disarm the receive-after timer in a single keyed borrow (mirrors the
     // interpreter `op_remove_message`); the wheel entry is cancelled just after.
     let (arrived_token, armed_timer) = ctx
-        .with_current_process(&caller, |proc| {
+        .with_current_process(caller, |proc| {
             let token = match proc.consume_current_msg_token() {
                 dreamvm_process::MsgToken::Undefined => None,
                 dreamvm_process::MsgToken::Nil => {
@@ -1268,7 +1274,7 @@ pub fn process_jit_remove_message(
         dreamvm_bif_erlang::seq_trace::emit_seq_trace_receive(
             ctx.table,
             &token,
-            &caller,
+            caller,
             matched_msg.clone(),
         );
     }
@@ -1289,7 +1295,7 @@ pub fn process_jit_wait(ctx: &mut ProcessBifCtx<'_>) -> Result<(), InterpError> 
     }
     let caller = process_jit_current_pid(ctx)
         .ok_or_else(|| process_jit_unsupported("process-jit-wait-no-current-pid"))?;
-    drain_signals(ctx, &caller)
+    drain_signals(ctx, caller)
 }
 
 // ---------------------------------------------------------------------------
@@ -27771,7 +27777,7 @@ mod tests {
             key: caller_key,
         });
 
-        assert_eq!(process_jit_current_pid(&ctx), Some(caller.clone()));
+        assert_eq!(process_jit_current_pid(&ctx), Some(&caller));
         assert_eq!(
             process_jit_loop_rec_peek(&mut ctx).expect("first peek"),
             Some(Term::int(10))
