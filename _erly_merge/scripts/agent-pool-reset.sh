@@ -32,6 +32,17 @@ main_sha="$(git rev-parse main)"
 git update-ref "refs/heads/$slot_branch" "$main_sha"
 
 slot_target="$HOME/erly-slot-$slot-disk"
+mkdir -p "$slot_target"
+# HARD GUARD: a Rust workspace target is huge and tmpfs is RAM-backed --
+# filling it exhausts HOST memory and crashes the box, not just the build.
+# (This regressed once: /tmp/erly-slot-N ENOSPC'd a full-workspace build.)
+fstype="$(stat -f -c %T "$slot_target")"
+case "$fstype" in
+    tmpfs|ramfs)
+        echo "error: target dir $slot_target is on $fstype (RAM-backed)." >&2
+        echo "Rust targets on tmpfs exhaust host memory; use an on-disk path." >&2
+        exit 1;;
+esac
 (
     cd "$slot_dir"
     git reset --hard "$slot_branch" >/dev/null
