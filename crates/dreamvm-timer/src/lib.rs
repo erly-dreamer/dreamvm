@@ -393,6 +393,24 @@ impl TimerWheel {
         !self.heap.is_empty()
     }
 
+    /// Monotonic-ms deadline at the HEAP ROOT -- the soonest deadline of any
+    /// slot (a live timer OR a not-yet-swept tombstone), or `None` if the heap
+    /// is empty.
+    ///
+    /// Unlike [`TimerWheel::next_deadline`], this does NOT pop leading
+    /// tombstones, so it is an O(1) immutable peek fit for a hot-path predicate.
+    /// A tombstone at the root can make it report the deadline of an
+    /// already-cancelled timer; the caller must tolerate that. The R2c
+    /// fast-resume gate does: it treats a root deadline `<= now` as "a timer may
+    /// be due", which at worst forces ONE normal scheduler slot whose `expire`
+    /// sweep drops the stale tombstone -- never a correctness issue, since
+    /// `expire` fires only LIVE due timers. Cancelled timers with a FUTURE
+    /// deadline (e.g. a `gen_server:call` timeout cancelled on reply) sit in the
+    /// heap as future-dated tombstones and correctly read as "not due".
+    pub fn peek_earliest_deadline(&self) -> Option<u64> {
+        self.heap.peek().map(|Reverse(slot)| slot.deadline)
+    }
+
     /// Register a one-shot timer firing `delay_ms` after `now`.
     ///
     /// Returns the freshly-minted [`ErlRef`] that identifies the timer for

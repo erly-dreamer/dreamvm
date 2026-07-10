@@ -489,13 +489,19 @@ impl Scheduler {
     ///
     /// - `pool.has_runnable()` -- another process is already runnable on this
     ///   worker; round-robin fairness requires it gets the next slot.
-    /// - `table.timers().has_scheduled_slots()` -- any armed timer (a
-    ///   `receive ... after` ticker, a `send_after`) blocks continuation, because
-    ///   `expire_timers` only runs on a normal (non-continuation) slot. This is
-    ///   the guardrail that keeps a periodic process from being starved by a hot
-    ///   compute loop: the ticker's armed timer forces a normal slot at (or
-    ///   before) its deadline. Removing it lets the compute loop continue past the
-    ///   deadline and starve the ticker (proved by `starvation_fixture`).
+    /// - a DUE timer (`peek_earliest_deadline() <= now`, R2c) -- a
+    ///   `receive ... after` ticker whose deadline has ARRIVED blocks the run,
+    ///   because `expire_timers` only fires on a normal (non-continuation) slot.
+    ///   This is the guardrail that keeps a periodic process from being starved
+    ///   by a hot compute loop; re-checked every slot, so a timer coming due
+    ///   mid-run forces a normal slot within one slot of its deadline. A
+    ///   FAR-FUTURE timer (a `gen_server:call` 5s timeout, a net_kernel
+    ///   ticktime) is NOT due and does not block -- that is the R2c refinement
+    ///   over the original "any armed timer blocks" check. Removing the due-timer
+    ///   test lets the compute loop run past the deadline and starve the ticker
+    ///   (proved by the `due_timer` fixtures); reverting to "any armed timer
+    ///   blocks" needlessly throttles every timer-bearing workload (proved by the
+    ///   `far_future` fixtures).
     /// - `pending_wakeups` / `sched_inbox_rx` / `dist_inbox_rx` -- a staged wake
     ///   (possibly a higher-priority process, possibly a cross-scheduler
     ///   delivery) must be drained and dispatched through the normal path first.
@@ -531,7 +537,30 @@ impl Scheduler {
         {
             return false;
         }
-        if self.table.timers().has_scheduled_slots()
+        // Deadline-AWARE timer guardrail (R2c). Block fast-resume only when a
+        // timer is DUE (`deadline <= now`), not merely armed. A far-future
+        // timeout -- a `gen_server:call` caller's 5s timeout, a daemon's
+        // net_kernel ticktime -- no longer throttles the hot path; a due timer
+        // still forces a normal slot so `expire_timers` fires it. Because the
+        // gate is re-evaluated every fast-resume slot, a timer that comes due
+        // mid-run is detected within one slot of its deadline and serviced by the
+        // next normal slot -- the same reduction-boundary granularity the strict
+        // "any armed timer" check gave, minus the throttling.
+        //
+        // Cost: `now_ms()` (a vDSO monotonic read) is consulted ONLY when a timer
+        // is actually on THIS worker's wheel, so the timer-free hot path (ring,
+        // raw send/receive) pays zero clock cost -- the common no-timer slot short
+        // -circuits at `peek_earliest_deadline() == None`. The wheel is
+        // per-scheduler (`self.table`), so this reads THIS worker's own timers,
+        // the same per-worker principle as every other guardrail here (a timer
+        // owned by a process on a sibling scheduler is on the sibling's wheel and
+        // is the sibling's gate's concern; migration re-arms a process's receive
+        // timer on its destination wheel).
+        if self
+            .table
+            .timers()
+            .peek_earliest_deadline()
+            .is_some_and(|deadline| deadline <= dreamvm_timer::now_ms())
             || !self.table.pending_wakeups.is_empty()
             || self.table.has_pending_trap_candidates()
         {
@@ -4326,42 +4355,55 @@ mod same_process_continuation_tests {
             "the burst cap must bound uninterrupted continuation"
         );
 
-        // Anti-starvation: an armed `receive ... after` timer (the ticker's
-        // pending deadline) must force a normal slot so `expire_timers` can
-        // fire it. Removing the `timers().has_scheduled_slots()` check flips
-        // this to `true` and lets the compute loop continue past the deadline.
-        let deadline = dreamvm_timer::now_ms().saturating_add(30_000);
-        sched.table.arm_receive_timer(&ticker, deadline, 0);
+        // R2c deadline-aware timer guardrail, both directions:
+        //
+        // (a) A FAR-FUTURE timer (a gen_server:call 5s timeout, a net_kernel
+        //     ticktime) is NOT due, so it must NOT block fast resume. Reverting
+        //     the check to `has_scheduled_slots()` (any armed timer blocks)
+        //     flips this to `false`.
+        let far = dreamvm_timer::now_ms().saturating_add(30_000);
+        sched.table.arm_receive_timer(&ticker, far, 0);
+        assert!(
+            sched.can_fast_resume_inline(0),
+            "R2c: a far-future timer must not throttle fast resume"
+        );
+
+        // (b) A DUE timer (deadline already reached) MUST block, so a normal
+        //     slot runs and `expire_timers` fires it. Arming it on the spinner
+        //     keeps the ticker's far-future timer live too; the heap root is the
+        //     earlier (due) deadline, so the gate sees "a timer is due".
+        //     Removing the due-timer test flips this to `true` and lets a hot
+        //     loop run past a ticker whose deadline has arrived.
+        let due = dreamvm_timer::now_ms().saturating_sub(1);
+        sched.table.arm_receive_timer(&spinner, due, 0);
         assert!(
             !sched.can_fast_resume_inline(0),
-            "anti-starvation: an armed ticker timer must suppress continuation"
+            "anti-starvation: a DUE timer must suppress fast resume"
         );
     }
 
-    /// End-to-end companion to the gate test: with a ticker's timer armed, a
-    /// single drive runs the compute loop for ~one slot (not the full burst),
-    /// so the outer loop returns to run a normal slot -- `expire_timers` then
-    /// fires the ticker on time. WITHOUT the timer guardrail this same drive
-    /// would fast-resume up to `SAME_PROCESS_CONTINUATION_BURST` slots in one
-    /// call, blowing past the deadline: the compute loop starves the ticker.
+    /// R2c near-deadline starvation fixture (end-to-end): with a ticker's timer
+    /// already DUE, a single drive runs the compute loop for ~one slot -- the
+    /// first (normal) slot's `expire_timers` fires the due ticker, and the gate
+    /// then declines to fast-resume the compute loop. So the ticker is serviced
+    /// within slot granularity, NOT after the ~512-slot burst.
     #[test]
-    fn armed_ticker_timer_bounds_compute_to_one_slot_per_drive() {
+    fn due_timer_bounds_compute_to_one_slot_per_drive() {
         let mut sched = new_scheduler();
         sched.set_scheduler_count(4);
         let spinner = spawn_spinner(&mut sched, "spinner");
         let ticker = spawn_spinner(&mut sched, "ticker");
 
         // Compute process stays runnable; ticker is parked (blocked in
-        // `receive ... after`) with a far-future deadline that never fires
-        // in-test -- only its PRESENCE on the wheel matters here.
+        // `receive ... after`) with a deadline already in the past (DUE).
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
         assert_eq!(sched.pool.dequeue().as_ref(), Some(&ticker));
         sched.pool.reenqueue(spinner.clone());
         if let Some(proc) = sched.table.get_mut(&ticker) {
             proc.status = ProcessStatus::Waiting;
         }
-        let deadline = dreamvm_timer::now_ms().saturating_add(30_000);
-        sched.table.arm_receive_timer(&ticker, deadline, 0);
+        let due = dreamvm_timer::now_ms().saturating_sub(1);
+        sched.table.arm_receive_timer(&ticker, due, 0);
 
         let result = sched.run_one_with_same_process_continuation(true);
         assert!(
@@ -4372,9 +4414,108 @@ mod same_process_continuation_tests {
         let slots = reds / LatencyPolicy::SLOT_BUDGET as u64;
         assert!(
             reds <= (LatencyPolicy::SLOT_BUDGET as u64) * 2,
-            "anti-starvation: an armed ticker timer must bound the compute loop \
-             to ~one slot per drive; it ran ~{slots} slot(s) ({reds} reductions) \
-             in a single drive -- the ticker's deadline would be missed"
+            "R2c: a DUE ticker timer must bound the compute loop to ~one slot per \
+             drive; it ran ~{slots} slot(s) ({reds} reductions) -- the ticker was \
+             not serviced within slot granularity"
+        );
+        // The ticker WAS serviced: its due receive timer fired, waking it.
+        assert_ne!(
+            status_of(&sched, &ticker),
+            Some(ProcessStatus::Waiting),
+            "the due ticker timer must have fired (ticker re-scheduled)"
+        );
+    }
+
+    /// R2c win (end-to-end): a FAR-FUTURE timer no longer throttles fast resume.
+    /// The `gen_server:call`-shaped case -- a caller parked on `receive ... after
+    /// 5000` while a co-resident compute process runs -- now fast-resumes the
+    /// full burst in one drive instead of one slot. Reverting the guardrail to
+    /// "any armed timer blocks" (`has_scheduled_slots`) makes this run ~one slot
+    /// and the assertion fails.
+    #[test]
+    fn far_future_timer_allows_full_burst() {
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        let spinner = spawn_spinner(&mut sched, "spinner");
+        let waiter = spawn_spinner(&mut sched, "waiter");
+
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&waiter));
+        sched.pool.reenqueue(spinner.clone());
+        if let Some(proc) = sched.table.get_mut(&waiter) {
+            proc.status = ProcessStatus::Waiting;
+        }
+        // A 5s timeout, as gen_server:call arms -- far from due during the test.
+        let far = dreamvm_timer::now_ms().saturating_add(5_000);
+        sched.table.arm_receive_timer(&waiter, far, 0);
+
+        let result = sched.run_one_with_same_process_continuation(true);
+        assert!(matches!(result, RunResult::Yielded(ref p) if p == &spinner));
+        let reds = reductions_of(&sched, &spinner);
+        let slots = reds / LatencyPolicy::SLOT_BUDGET as u64;
+        assert!(
+            reds > (LatencyPolicy::SLOT_BUDGET as u64) * 8,
+            "R2c: a far-future timer must not throttle fast resume; the compute \
+             process ran only ~{slots} slot(s) ({reds} reductions) in one drive"
+        );
+    }
+
+    /// R2c timing accuracy (requirement: receive-after must stay on time under a
+    /// hot co-resident loop). A process parked in `receive ... after 20` while a
+    /// sibling compute loop fast-resumes must still fire at ~20 ms, not late by a
+    /// burst. The far-from-due timer lets the compute loop fast-resume, but the
+    /// gate re-checks the deadline every slot, so the first normal slot at/after
+    /// the deadline fires it. Generous CI bound: the assertion is designed to
+    /// catch a seconds-late (or never-fires) starvation regression, not to pin
+    /// sub-millisecond accuracy on a loaded box.
+    ///
+    /// Legs: FINITE is exercised here; ZERO (`after 0`) is a DUE timer at arm
+    /// time -- covered by `due_timer_bounds_compute_to_one_slot_per_drive`;
+    /// INFINITY arms no timer, so it is the no-timer hot path already covered by
+    /// `continuation_engages_at_default_multi_scheduler_count`.
+    #[test]
+    fn receive_after_fires_on_time_under_a_hot_co_resident_loop() {
+        use std::time::Instant;
+        let mut sched = new_scheduler();
+        sched.set_scheduler_count(4);
+        let spinner = spawn_spinner(&mut sched, "hot");
+        let waiter = spawn_spinner(&mut sched, "waiter");
+
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&spinner));
+        assert_eq!(sched.pool.dequeue().as_ref(), Some(&waiter));
+        sched.pool.reenqueue(spinner.clone());
+        if let Some(proc) = sched.table.get_mut(&waiter) {
+            proc.status = ProcessStatus::Waiting;
+        }
+        const AFTER_MS: u64 = 20;
+        let armed_at = Instant::now();
+        sched
+            .table
+            .arm_receive_timer(&waiter, dreamvm_timer::now_ms() + AFTER_MS, 0);
+
+        // Budget/bound are deliberately loose: this asserts a correct impl fires
+        // ~promptly (a real regression is either never-fires or seconds-late,
+        // since the burst cap bounds an un-rechecked chain to << 1s of wall
+        // time), NOT sub-ms accuracy. The wide margins absorb OS descheduling of
+        // this test thread under a heavily parallel `nextest` run.
+        let mut fired_after = None;
+        while armed_at.elapsed().as_millis() < 3_000 {
+            sched.run_one_with_same_process_continuation(true);
+            if status_of(&sched, &waiter) != Some(ProcessStatus::Waiting) {
+                fired_after = Some(armed_at.elapsed());
+                break;
+            }
+        }
+        let fired = fired_after.expect(
+            "receive ... after must fire even under a hot fast-resuming loop -- a \
+             None here is a total-starvation regression",
+        );
+        assert!(
+            fired.as_millis() < 1_000,
+            "receive ... after {AFTER_MS} fired {}ms after arming under a hot loop \
+             -- fast resume must not delay a timer past its deadline by more than \
+             slot granularity",
+            fired.as_millis()
         );
     }
 
