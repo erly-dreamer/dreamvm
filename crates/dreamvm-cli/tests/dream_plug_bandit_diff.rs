@@ -32,11 +32,19 @@
 //!
 //! ## Gating
 //!
-//! `#[ignore]` -- heavy: provisions deps offline and `mix compile`s
-//! Plug+Bandit, then boots the server under both VMs (tens of seconds). Run:
+//! Runs in the DEFAULT suite (no `#[ignore]`): heavy (provisions deps
+//! offline and `mix compile`s Plug+Bandit, then boots the server under both
+//! VMs -- tens of seconds), with a scoped nextest slow-timeout override in
+//! `.config/nextest.toml` so narrow CI runners get headroom. Run alone:
 //!
 //! ```text
-//! cargo test -p dreamvm-cli --test dream_plug_bandit_diff -- --ignored
+//! cargo test -p dreamvm-cli --test dream_plug_bandit_diff
+//! ```
+//!
+//! Requires a seeded local hex cache; on a fresh box or CI runner:
+//!
+//! ```text
+//! mise exec -- bash scripts/seed-hex-fixtures.sh
 //! ```
 //!
 //! Self-skips green when the mise-pinned OTP/Elixir toolchain is absent.

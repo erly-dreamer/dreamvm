@@ -4,11 +4,12 @@
 # Runs `just preflight` (full local CI sweep: fmt-check, build, clippy,
 # test, check-layers) on every push and on PRs targeting main.
 #
-# BEAM toolchain (Erlang 28.3 / Elixir 1.19.4 / Gleam 1.15.0) is
-# installed via mise, matching the pins in mise.toml exactly.
-# Rust toolchain is installed via dtolnay/rust-toolchain; MSRV is 1.85
-# (Cargo.toml workspace.package.rust-version) -- we install stable
-# which satisfies that.
+# BEAM toolchain (Erlang / Elixir / Gleam) is installed via mise,
+# matching the pins in mise.toml exactly -- versions live THERE, not
+# here, so this file cannot drift when a pin bumps.
+# Rust toolchain is installed via dtolnay/rust-toolchain; we install
+# stable, which satisfies the MSRV declared in Cargo.toml
+# workspace.package.rust-version.
 #
 # erly path dep: DREAM's workspace depends on erly crates via local
 # path deps under ../erly/ (see Cargo.toml [workspace.dependencies]).
@@ -21,8 +22,8 @@
 #   Settings -> Variables -> Actions:
 #     ERLY_REPO_URL = https://github.com/<org>/erly   (no trailing slash)
 #
-# just is pinned in mise.toml (1.51.0) and installed via mise; no
-# separate just-setup step is needed.
+# just is pinned in mise.toml and installed via mise; no separate
+# just-setup step is needed.
 
 name: CI
 
@@ -67,14 +68,13 @@ jobs:
             "${{ vars.ERLY_REPO_URL }}" \
             "${{ github.workspace }}/../erly"
 
-      # mise installs the pinned BEAM toolchain (Erlang 28.3,
-      # Elixir 1.19.4-otp-28, Gleam 1.15.0) and just (1.51.0)
-      # declared in mise.toml. The action runs `mise install`
-      # automatically (install: true is the default).
+      # mise installs the pinned BEAM toolchain (Erlang / Elixir /
+      # Gleam) and just, all declared in mise.toml. The action runs
+      # `mise install` automatically (install: true is the default).
       - name: Install mise and pinned toolchain
         uses: jdx/mise-action@v2
 
-      # Rust stable satisfies MSRV 1.85 declared in
+      # Rust stable satisfies the MSRV declared in
       # [workspace.package].rust-version; pin to stable so the
       # toolchain file check in Cargo is deterministic.
       - name: Install Rust stable
@@ -85,6 +85,15 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: "${{ github.workspace }} -> target"
+
+      # The workspace test sweep includes hex-fixture differentials
+      # (dream_plug_bandit_diff) that provision their mix fixtures OFFLINE
+      # (HEX_OFFLINE=1) from the local hex cache -- a fresh runner must seed
+      # it once, online, from the committed mix.lock pins (deterministic:
+      # exact versions + checksums). See scripts/seed-hex-fixtures.sh.
+      - name: Seed the hex cache for the offline mix fixtures
+        run: mise exec -- bash scripts/seed-hex-fixtures.sh
+        working-directory: ${{ github.workspace }}
 
       # Full CI sweep: fmt-check, build, clippy -D warnings, test,
       # check-layers. Delegates to cargo xtask preflight; see justfile.
@@ -146,6 +155,12 @@ jobs:
         run: |
           cargo clippy -p dreamvm-term --all-targets --features safe-cons-box -- -D warnings
           cargo test -p dreamvm-term --features safe-cons-box
+        working-directory: ${{ github.workspace }}
+
+      # The workspace sweep below includes the hex-fixture differentials;
+      # seed the hex cache first (see the preflight job's note).
+      - name: Seed the hex cache for the offline mix fixtures
+        run: mise exec -- bash scripts/seed-hex-fixtures.sh
         working-directory: ${{ github.workspace }}
 
       # WORKSPACE differential on the opt-out path -- the Box path must stay
@@ -243,8 +258,9 @@ jobs:
             "${{ vars.ERLY_REPO_URL }}" \
             "${{ github.workspace }}/../erly"
 
-      # mise installs the pinned BEAM toolchain (Erlang 28.3 supplies the `epmd`
-      # the harness's private daemon runs) and just (1.51.0).
+      # mise installs the pinned BEAM toolchain (the mise.toml-pinned
+      # Erlang supplies the `epmd` the harness's private daemon runs)
+      # and just.
       - name: Install mise and pinned toolchain
         uses: jdx/mise-action@v2
 
@@ -256,11 +272,25 @@ jobs:
         with:
           workspaces: "${{ github.workspace }} -> target"
 
-      # Build the release CLI + run the gated 3-process cluster test. The
-      # harness routes `epmd` through `mise exec` when ERLY_OTP_VERSION is set,
-      # matching the dist-test convention.
+      # The harness routes `epmd` through `mise exec erlang@$ERLY_OTP_VERSION`
+      # when that var is set, matching the dist-test convention. Derive the
+      # version from mise.toml rather than hardcoding it: a hardcoded value
+      # here once drifted to a stale OTP (28.3 vs the pinned 29.0.1), which
+      # made `mise exec` resolve a NON-pinned Erlang -- either pulling a
+      # second OTP the fixtures were not generated against, or failing so
+      # `epmd_available()` turned false and the whole suite self-skipped
+      # green. Deriving from the pin makes that drift impossible.
+      - name: Export the pinned OTP version for the harness
+        run: |
+          version="$(awk -F'"' '/^erlang[[:space:]]*=/ {print $2}' mise.toml)"
+          if [ -z "$version" ]; then
+            echo "ERROR: could not read the erlang pin from mise.toml" >&2
+            exit 1
+          fi
+          echo "ERLY_OTP_VERSION=$version" >> "$GITHUB_ENV"
+        working-directory: ${{ github.workspace }}
+
+      # Build the release CLI + run the gated 3-process cluster test.
       - name: Run just acceptance
         run: mise exec -- just acceptance
         working-directory: ${{ github.workspace }}
-        env:
-          ERLY_OTP_VERSION: "28.3"
