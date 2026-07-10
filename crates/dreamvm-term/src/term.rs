@@ -1405,6 +1405,21 @@ impl Term {
         Term::from_boxed(Boxed::Tuple(elems.into()))
     }
 
+    /// Construct a 1-tuple `{A}` directly into the inline `TupleElems` store,
+    /// with no transient `Vec<Term>` heap allocation.
+    ///
+    /// See [`Term::tuple2`] for the rationale. The jiffy EJSON object form
+    /// `{[{K, V}, ...]}` is a 1-tuple wrapping the member list, built once per
+    /// decoded object; this skips the `Term::tuple(vec![list])` Vec.
+    ///
+    /// Additive over [`Term::tuple`]; storage is the same `Boxed::Tuple`.
+    #[inline]
+    pub fn tuple1(a: Term) -> Term {
+        let mut elems: tagged::TupleElems = smallvec::SmallVec::new();
+        elems.push(a);
+        Term::from_boxed(Boxed::Tuple(elems))
+    }
+
     /// Construct a 2-tuple `{A, B}` directly into the inline `TupleElems`
     /// store, with no transient `Vec<Term>` heap allocation.
     ///
