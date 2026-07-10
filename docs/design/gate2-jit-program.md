@@ -377,6 +377,52 @@ those probes touched.
 
 ---
 
+## v0.8 interop reservations
+
+Flagged by the v0.8 interop scout (the Rust<->BEAM interop lane). These are
+downstream consumers and interface constraints the Gate-2 increments must serve
+or not regress; they do not change any decision above, but the increments must be
+designed with them in view.
+
+1. **A0/A1 have a SECOND consumer: the interop `#[import(inline)]` path.** An
+   inline import runs its BEAM callee today by recursive dispatch re-entry on the
+   caller's native stack -- the exact per-call re-entry cost measured as a **2.4x
+   net LOSS** for leaf-JIT-via-seam (`jit-tier2.md`; the same seam this program's
+   A0/A1 exists to replace). The flagship interop example calls a small imported
+   BEAM function thousands of times per operation through that path, so the
+   mechanism A0/A1 designs to make native->native calls cheap (resolve the callee
+   through the per-MFA dispatch slot -- native entry when compiled, interp
+   trampoline otherwise -- instead of re-entering dispatch) is ALSO what makes hot
+   inline imports viable. **Requirement:** A0's native call entry / calling
+   convention must be reachable from interop-generated native code, not only from
+   JIT-generated fragments -- i.e. the slot-dispatch entry is a shared public seam,
+   not a JIT-internal one. Design A0 so an inline import calls a compiled BEAM
+   callee through the same slot the JIT uses.
+
+2. **B1's guard elision constrains the shape of NIF-2 generated decoders.** The
+   interop's future typed-conversion derive macros (NIF-2) intend to emit decode
+   code the Tier-2 / type-chunk pass can elide guards from. That only works if the
+   generated decoder expresses its type checks as **guard-shaped tests** -- the
+   recognizable `is_integer` / `is_tuple` / `test_arity` type-test opcodes the JIT
+   already lowers and the Type-chunk facts can prove through -- NOT as an opaque
+   `match view() { ... }` blob that lowers to a shim call the JIT treats as an
+   optimization barrier. **Requirement (on the generated-decoder side):** NIF-2
+   derive output must decode via guard-shaped IR tests so B1's specialization can
+   see through them; a decoder that hides its discrimination behind an opaque
+   view-match forecloses the elision. This paragraph reserves the interface; the
+   derive-macro contract is the interop lane's to write against it.
+
+3. **Do not regress the bare-Term BIF fast entry.** The interop boundary
+   deliberately keeps a fast bare-Term BIF entry OFF the multi-variant
+   `NativeOutcome` discriminant (the NIF-1 `BifReturn` -> `NativeOutcome` fold), so
+   a simple BIF does not pay the multi-variant match cost; it is bench-gated as
+   **B1 in the interop perf plan** (distinct from this doc's Track-B B1). **Any
+   Gate-2 change to BIF call LOWERING -- how the JIT emits `shim_bif1`/`shim_bif2`
+   dispatch, or any future re-shaping of the BIF shim ABI -- must not force that
+   fast entry through the discriminant.** Treat the bare-Term BIF entry shape as a
+   fixed constraint on B1/B2 codegen and check it against the interop B1 bench when
+   BIF lowering changes.
+
 ## Report-back handle for the next agent
 
 - **End-goal:** the dispatch-table coverage model -- every reachable BEAM
