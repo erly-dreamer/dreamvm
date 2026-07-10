@@ -336,6 +336,28 @@ pub(crate) fn classify(w: u64) -> Tag {
     }
 }
 
+/// Fast small-integer probe: return the fixnum iff the word is a small int,
+/// WITHOUT building a full [`ReprView`].
+///
+/// The general [`view`] classifies every shape and materialises a `ReprView`;
+/// it is not `#[inline]` (it would bloat the ~7800 whole-`view` match sites),
+/// so cross-crate callers pay an out-of-line call even when they only want the
+/// `Int` arm. The `gc_bif` int-fast path probes both operands for a small int
+/// per arithmetic opcode -- the hottest classifier caller on the interpreted
+/// rows -- so it routes through this instead: `#[inline]` + a single tag
+/// compare, so it folds into the caller and the boxed re-classification never
+/// runs. Byte-identical to `matches!(view(t), ReprView::Int(n))` because both
+/// decide on the same `TAG_SMALL` word (see [`classify`]).
+#[inline]
+pub(crate) fn small_int(t: &Term) -> Option<i64> {
+    let w = t.raw_word();
+    if w & TAG_MASK == TAG_SMALL {
+        Some(small_decode(w))
+    } else {
+        None
+    }
+}
+
 /// Does this word name a heap payload (boxed or cons) that a cross-boundary copy
 /// must deep-copy, vs. an immediate that copies as a bare word?
 ///

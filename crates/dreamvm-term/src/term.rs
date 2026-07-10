@@ -1535,10 +1535,10 @@ impl Term {
     /// so the `Some` case is exactly the small-integer fast path.
     #[inline]
     pub fn as_int(&self) -> Option<i64> {
-        match self.view() {
-            ReprView::Int(n) => Some(n),
-            _ => None,
-        }
+        // The dedicated tag probe, not `view()`: it inlines to a single tag
+        // compare and skips building a `ReprView` / re-classifying the boxed
+        // shapes. Byte-identical to the old `match self.view()` here.
+        tagged::small_int(self)
     }
 
     /// Borrow the inner `f64`, if this term is a float (`Repr::Float`).

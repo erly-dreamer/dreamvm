@@ -25964,10 +25964,11 @@ fn peek_int_operand<P: SchedulingPolicy>(op: &Operand, process: &ProcessImpl<P>)
             }
         }
     };
-    match term.view() {
-        ReprView::Int(n) => Some(n),
-        _ => None,
-    }
+    // `as_int()` routes through the dedicated `tagged::small_int` tag probe
+    // (inlines to one tag compare), NOT the full `view()` -- the gc_bif
+    // int-fast path probes both operands per arithmetic opcode, so skipping
+    // the ReprView build / boxed re-classification is the hot win here.
+    term.as_int()
 }
 
 // ---------------------------------------------------------------------------
