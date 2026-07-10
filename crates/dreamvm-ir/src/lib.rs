@@ -3271,6 +3271,16 @@ impl DreamModule {
         {
             return;
         }
+        // The odd claim must become visible BEFORE any payload store: without
+        // this fence the relaxed payload stores may be reordered above the
+        // relaxed CAS, letting a reader observe a half-new triple under a
+        // stable even `seq` (both seq reads == old even) and dispatch a stale
+        // offset validated by fresh keys. Pairs with the reader's Acquire
+        // fence: release-fence -> payload store, read by payload load ->
+        // acquire-fence establishes the odd claim happens-before the reader's
+        // second seq load, so the torn read is discarded. Free on x86-64
+        // (compiler barrier only).
+        std::sync::atomic::fence(Ordering::Release);
         slot.code_epoch.store(code_epoch, Ordering::Relaxed);
         slot.module_table_id
             .store(module_table_id, Ordering::Relaxed);
