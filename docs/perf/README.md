@@ -158,8 +158,10 @@ lesson).
 
 Scripts (in `scripts/`): `perf-throughput.sh` (the wall-clock verdict
 table), `perf-counters.sh` (hardware-counter report, cross-VM-safe),
-`perf-macro.sh` (mix-compile + boot macro sampler), plus the
-app-latency / spawn-rss / cold-start / dist rigs.
+`perf-daemon.sh` (multi-scheduler +S N counter report through both VMs'
+`erl -noshell -eval` front door -- the R2-seam production gauge;
+per-S boot baselines), `perf-macro.sh` (mix-compile + boot macro
+sampler), plus the app-latency / spawn-rss / cold-start / dist rigs.
 
 ## How to run an experiment
 
