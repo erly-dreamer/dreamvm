@@ -65,11 +65,9 @@ use cranelift_module::{FuncId, Linkage, Module};
 use smallvec::SmallVec;
 
 use dreamvm_bif_erlang::{BifTable, IntFastOp};
-use dreamvm_interp::{
-    CostModel, InterpError, NativeRecursionSite, StandardCost, call_function, call_function_shared,
-};
+use dreamvm_interp::{CostModel, InterpError, NativeRecursionSite, StandardCost, call_function};
 #[cfg(feature = "unsafe-jit")]
-use dreamvm_interp::{DispatchStep, NativeRecursionYieldState};
+use dreamvm_interp::{DispatchStep, NativeRecursionYieldState, call_function_shared};
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, Label, Operand, Register};
 use dreamvm_term::fixnum::{
     FIXNUM_MAX, FIXNUM_MIN, HEAP_TAG_MAX, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT,
