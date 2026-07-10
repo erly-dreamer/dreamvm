@@ -42,10 +42,12 @@
 
 use std::any::Any;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use dreamvm_error::Exception;
 use dreamvm_term::{ErasedResource, ReprView, ResourceRef, Term};
+use erly_symbols::Atom;
 
 // ---------------------------------------------------------------------------
 // CountersResource -- the backing array, stored as a Repr::Resource term.
@@ -215,13 +217,34 @@ fn decr_arg(t: &Term) -> Result<i64, Exception> {
         .ok_or_else(Exception::badarg_no_interner)
 }
 
-/// Intern a fixed result atom (`atomics`, `ok`, `size`, `memory`, ...).
+/// The `ok` result atom, interned once into a process-independent `OnceLock`.
 ///
-/// Atoms are globally interned in `erly-symbols`, so a throwaway table yields
-/// the same canonical id as the same name anywhere else.
+/// `counters:add/3`, `sub/3`, and `put/3` all return `ok`, so on a
+/// `counters:add` storm this is the hot path (1.2M returns in the perf row,
+/// `docs/perf/runs/counters-perop-cost-2026-07-10.md`). The previous helper
+/// allocated a whole throwaway `AtomTable` (16 sharded `RwLock`s) and interned
+/// into it on EVERY call -- the dominant per-op cost. Caching the
+/// `erly_symbols::Atom` collapses that to a `OnceLock` load plus one
+/// `Arc<str>` refcount bump and a process-local boxed-atom alloc, matching the
+/// `#[bif]` macro's cached-atom pattern for `rust_panic`.
+fn ok() -> Term {
+    static OK: OnceLock<Atom> = OnceLock::new();
+    Term::atom(
+        OK.get_or_init(|| Atom::from_utf8(b"ok").expect("ok is a valid atom"))
+            .clone(),
+    )
+}
+
+/// A cold fixed atom: the `new/2` backend tag or a `info/1` map key. These are
+/// off the hot path (once per counter-array construction / info query), so this
+/// builds the atom directly rather than caching a `OnceLock` per name.
+///
+/// `Term::atom` builds an untabled atom; equality, hashing, and display all
+/// delegate to the canonical `erly_symbols::Atom`, so a returned result atom
+/// (only ever pattern-matched, stored, or printed) is indistinguishable from a
+/// tabled one -- the same guarantee the sibling `atomics` BIFs rely on.
 fn atom(name: &str) -> Term {
-    let tmp = dreamvm_atom_table::AtomTable::default();
-    Term::atom_indexed(tmp.intern(name).expect("static atom intern"))
+    Term::atom(Atom::from_utf8(name.as_bytes()).expect("static atom"))
 }
 
 // ---------------------------------------------------------------------------
@@ -320,7 +343,7 @@ pub fn bif_counters_add(ref_term: Term, index: Term, incr: Term) -> Result<Term,
         // fetch_add wraps on overflow (two's-complement), matching OTP's
         // `incr + read` truncated to 64 bits.
         c.cells[idx].fetch_add(delta, Ordering::SeqCst);
-        Ok(atom("ok"))
+        Ok(ok())
     })
 }
 
@@ -345,7 +368,7 @@ pub fn bif_counters_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term,
         // as an increment, matching `counters:sub/3`'s Erlang wrapper.
         let delta = decr_arg(&decr)?;
         c.cells[idx].fetch_add(delta, Ordering::SeqCst);
-        Ok(atom("ok"))
+        Ok(ok())
     })
 }
 
@@ -368,7 +391,7 @@ pub fn bif_counters_put(ref_term: Term, index: Term, value: Term) -> Result<Term
         let idx = cell_index(&index, c.cells.len())?;
         let val = value_arg(&value)?;
         c.cells[idx].store(val, Ordering::SeqCst);
-        Ok(atom("ok"))
+        Ok(ok())
     })
 }
 
