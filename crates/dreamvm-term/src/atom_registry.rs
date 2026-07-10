@@ -33,7 +33,7 @@
 //!   removes the generation/ABA machinery entirely -- an immediate word needs
 //!   no generation bits.
 //! - **Stable-address entries.** Each entry is `Box::leak`ed to a `&'static
-//!   AtomEntry`, so its address never changes even as the index vector grows.
+//!   AtomEntry`, so its address never changes even as the index space grows.
 //!   This is what lets [`resolve`] hand out a `&'static AtomEntry` (hence a
 //!   `&'static AtomIndex`) that the `Term::view` projection can return as
 //!   `ReprView::Atom(&'a AtomIndex)` with **zero downstream churn** -- the
@@ -42,17 +42,35 @@
 //!   payload. (An index-only-by-value arm would have forced edits across all of
 //!   them; the immortal registry is what avoids that.)
 //!
-//! # Concurrency
+//! # Concurrency: lock-free reads, locked (rare) writes
 //!
-//! Reads (`resolve` / `ord0`) are hot; interns are rare (one per unique name,
-//! and effectively zero after warmup -- atoms are immortal). This first cut
-//! uses a single `RwLock`: correct and simple, with `Box::leak`ed entries so a
-//! recovered `&'static AtomEntry` outlives any lock guard. A `RwLock` *read*
-//! per atom comparison could bounce a cache line under the multi-scheduler
-//! default; a lock-free append-only read path (an atomically-published
-//! segmented store) is the documented follow-up if the immediate-atom flip's
-//! measurement shows the read cost regresses the atom-heavy rows. It is
-//! deliberately NOT done here: correctness first, then measure, then optimise.
+//! `resolve` / `ord0` are hot -- an immediate atom's every `view()` resolves the
+//! word to its `&'static AtomIndex`, so the multi-scheduler default hammers this
+//! path from every core. Interns are rare: one per unique name, and effectively
+//! zero after warmup (atoms are immortal, and the hot constant atoms are cached
+//! in [`crate::cached_atom`]). The store is split to match that asymmetry:
+//!
+//! - **Reads take NO lock.** The index space is an append-only array of
+//!   exponentially-sized [`Segments`] whose slots are [`OnceLock`]s of the
+//!   `Box::leak`ed entries. [`Segments::get`] is two `OnceLock` loads (an
+//!   `Acquire` load of each level's initialized-flag, then the value) plus a
+//!   little index arithmetic -- pure loads, no atomic RMW, so the shared cache
+//!   lines stay in the `Shared` state across every reader instead of bouncing
+//!   on a lock word. This replaced a single `RwLock<Vec>` whose per-`view()`
+//!   read-lock RMW measured as a net regression on the atom-heavy rows (the
+//!   immediate-atom flip's Wall-3 follow-up: `docs/perf/runs/`).
+//! - **Writes take the `interns` lock.** Interning a *new* name assigns the next
+//!   monotonic index, `Box::leak`s the entry, and publishes it into its segment
+//!   slot (a `OnceLock::set`, which `Release`-orders the fully-built entry before
+//!   the flag flips). The name->index map lookup for an *already-present* name is
+//!   a read-lock (concurrent), so warm re-interns of the same name do not
+//!   serialize. A segment slot only ever holds a fully-published entry, so a
+//!   reader that races an in-progress intern sees either the finished entry or
+//!   an un-set slot (`None`) -- never a torn one.
+//!
+//! Segments never move or reallocate (each is a fixed boxed slice allocated
+//! once), so a `&'static AtomEntry` handed out by [`resolve`] stays valid for
+//! the life of the process even as later interns append new segments.
 //!
 //! # ADR 0004
 //!
@@ -75,12 +93,35 @@ use crate::AtomIndex;
 /// condition; see [`AtomRegistry::intern_atom`].
 const INDEX_CEILING: usize = (1 << 24) - 1;
 
+/// Capacity of segment 0. Later segments double, so segment `s` holds
+/// `FIRST_SEGMENT_LEN << s` slots. 64 keeps the first few dozen atoms in one
+/// allocation (skipping the degenerate 1/2/4-slot early segments a base of 1
+/// would produce) while staying tiny.
+const FIRST_SEGMENT_LEN: usize = 64;
+
+/// `log2(FIRST_SEGMENT_LEN)`. Kept in lock-step with [`FIRST_SEGMENT_LEN`] by
+/// [`assert_first_segment_len_is_a_power_of_two`].
+const FIRST_SEGMENT_SHIFT: u32 = 6;
+
+/// Number of segment slots. Segment `s` covers indices up to
+/// `FIRST_SEGMENT_LEN << (s + 1)`; with `FIRST_SEGMENT_LEN == 64`, segment 26
+/// already covers the whole `u32` index space, so 32 is comfortable headroom
+/// (each unused slot is one empty `OnceLock` -- a machine word). Kept adequate
+/// for the 24-bit [`INDEX_CEILING`] by [`ceiling_index_fits_the_segments`].
+const SEGMENT_COUNT: usize = 32;
+
+/// Compile-time check that the shift and length stay consistent.
+const _: () = assert!(
+    FIRST_SEGMENT_LEN == 1 << FIRST_SEGMENT_SHIFT,
+    "FIRST_SEGMENT_SHIFT must be log2(FIRST_SEGMENT_LEN)"
+);
+
 /// One immortal registry entry: the canonical [`AtomIndex`] for a name plus its
 /// OTP `ord0` collation key.
 ///
 /// Entries are `Box::leak`ed, so `&'static AtomEntry` references handed out by
 /// [`AtomRegistry::resolve`] are valid for the life of the process and never
-/// move as the index vector grows.
+/// move as the index space grows.
 #[derive(Debug)]
 pub struct AtomEntry {
     /// The canonical identity: the `erly_symbols::Atom` (`Arc<str>`) packed with
@@ -118,21 +159,86 @@ impl AtomEntry {
     }
 }
 
-/// Mutable registry state behind the lock.
-struct Inner {
+/// The lock-free, append-only index -> entry store.
+///
+/// A fixed array of exponentially-sized segments (boxcar/elsa shape). Segment
+/// `s` is a `Box<[OnceLock<&'static AtomEntry>]>` of `FIRST_SEGMENT_LEN << s`
+/// slots, itself published through a `OnceLock` so both the segment pointer and
+/// each entry pointer are handed to readers via lock-free `OnceLock` loads.
+/// Segments and entries are immortal (never freed, never moved), so every
+/// reference the store hands out is `&'static`.
+struct Segments {
+    segments: [OnceLock<Box<[OnceLock<&'static AtomEntry>]>>; SEGMENT_COUNT],
+}
+
+/// Locate the `(segment, offset)` an index lives at. `O(1)`: a count-leading-
+/// zeros to pick the segment, a subtract to find the offset within it.
+///
+/// With `pos = index + FIRST_SEGMENT_LEN`, `segment = floor(log2(pos)) -
+/// FIRST_SEGMENT_SHIFT` and `offset = pos - 2^floor(log2(pos))`. This maps
+/// `[0, 64) -> seg 0`, `[64, 192) -> seg 1`, `[192, 448) -> seg 2`, ... with
+/// segment `s` spanning `FIRST_SEGMENT_LEN << s` indices.
+#[inline]
+fn locate(index: usize) -> (usize, usize) {
+    let pos = index + FIRST_SEGMENT_LEN;
+    let hi = (usize::BITS - 1 - pos.leading_zeros()) as usize; // floor(log2(pos))
+    (hi - FIRST_SEGMENT_SHIFT as usize, pos - (1 << hi))
+}
+
+/// The slot count of segment `s`.
+#[inline]
+fn segment_len(segment: usize) -> usize {
+    FIRST_SEGMENT_LEN << segment
+}
+
+impl Segments {
+    fn new() -> Self {
+        Self {
+            segments: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    /// Recover the entry at `index`, or `None` if it was never published.
+    /// Lock-free: two `OnceLock` loads plus [`locate`]'s arithmetic.
+    #[inline]
+    fn get(&self, index: u32) -> Option<&'static AtomEntry> {
+        let (segment, offset) = locate(index as usize);
+        // `segment` is `< SEGMENT_COUNT` for every `u32` index (the array covers
+        // the whole index space -- see `ceiling_index_fits_the_segments`), so
+        // this cannot be out of bounds; `.get` keeps it panic-free regardless.
+        let slots = self.segments.get(segment)?.get()?;
+        slots.get(offset)?.get().copied()
+    }
+
+    /// Publish `entry` at `index`. The caller assigns `index` monotonically under
+    /// the registry's write lock, so this is single-writer and each slot is
+    /// written exactly once.
+    fn publish(&self, index: u32, entry: &'static AtomEntry) {
+        let (segment, offset) = locate(index as usize);
+        let slots = self.segments[segment]
+            .get_or_init(|| (0..segment_len(segment)).map(|_| OnceLock::new()).collect());
+        slots[offset]
+            .set(entry)
+            .expect("append-only registry never republishes an index");
+    }
+}
+
+/// Name -> canonical index, plus the append cursor. Guards only the rare intern
+/// (write) path; `resolve` never touches it.
+struct Interns {
     /// Name -> canonical monotonic index. The key is an owned `Box<str>` so the
-    /// map does not borrow the leaked entry's `Arc<str>` and interning does not
+    /// map does not borrow a leaked entry's `Arc<str>` and interning does not
     /// double-allocate the name on the hot (already-present) path.
     by_name: HashMap<Box<str>, u32>,
-    /// Index -> immortal entry. Append-only; `entries[i]` is the entry with
-    /// index `i`. The stored value is a `&'static` reference to a leaked box, so
-    /// the entry's address is stable even when this vector reallocates.
-    entries: Vec<&'static AtomEntry>,
 }
 
 /// The process-global atom registry. See the [module docs](self).
 pub struct AtomRegistry {
-    inner: RwLock<Inner>,
+    /// Lock-free index -> immortal entry (the hot `resolve` path).
+    entries: Segments,
+    /// The intern (write) path: name -> index assignment. Read-locked for an
+    /// already-present name, write-locked to mint a new one.
+    interns: RwLock<Interns>,
 }
 
 static REGISTRY: OnceLock<AtomRegistry> = OnceLock::new();
@@ -160,7 +266,7 @@ pub fn intern_atom(atom: &Atom) -> AtomIndex {
 }
 
 /// Recover the immortal entry for a canonical registry index, or `None` if the
-/// index was never assigned. Convenience wrapper over [`global`].
+/// index was never assigned. Convenience wrapper over [`global`]. Lock-free.
 #[inline]
 pub fn resolve(index: u32) -> Option<&'static AtomEntry> {
     global().resolve(index)
@@ -172,9 +278,9 @@ impl AtomRegistry {
     /// accumulated state).
     fn new() -> Self {
         Self {
-            inner: RwLock::new(Inner {
+            entries: Segments::new(),
+            interns: RwLock::new(Interns {
                 by_name: HashMap::new(),
-                entries: Vec::new(),
             }),
         }
     }
@@ -206,24 +312,34 @@ impl AtomRegistry {
     pub fn intern_atom(&self, atom: &Atom) -> AtomIndex {
         let name = atom.as_str();
 
-        // Fast path: read lock, atom already present.
+        // Fast path: read lock, atom already present. The index -> entry read is
+        // lock-free, so only the name -> index map needs the (shared) read lock.
         {
-            let inner = self.inner.read().expect("atom registry lock poisoned");
-            if let Some(&index) = inner.by_name.get(name) {
-                // The entry's `AtomIndex` is the canonical one; clone it (an
-                // `Arc<str>` refcount bump) rather than rebuilding.
-                return inner.entries[index as usize].atom_index().clone();
+            let interns = self.interns.read().expect("atom registry lock poisoned");
+            if let Some(&index) = interns.by_name.get(name) {
+                drop(interns);
+                return self
+                    .entries
+                    .get(index)
+                    .expect("interned index resolves")
+                    .atom_index()
+                    .clone();
             }
         }
 
         // Slow path: write lock, insert if still absent (another writer may have
         // beaten us between the read and the write).
-        let mut inner = self.inner.write().expect("atom registry lock poisoned");
-        if let Some(&index) = inner.by_name.get(name) {
-            return inner.entries[index as usize].atom_index().clone();
+        let mut interns = self.interns.write().expect("atom registry lock poisoned");
+        if let Some(&index) = interns.by_name.get(name) {
+            return self
+                .entries
+                .get(index)
+                .expect("interned index resolves")
+                .atom_index()
+                .clone();
         }
 
-        let index_usize = inner.entries.len();
+        let index_usize = interns.by_name.len();
         assert!(
             index_usize <= INDEX_CEILING,
             "atom registry exceeded the 24-bit index ceiling ({INDEX_CEILING} atoms): \
@@ -236,18 +352,21 @@ impl AtomRegistry {
             ord0: ord0_of(name),
         }));
 
-        inner.by_name.insert(Box::from(name), index);
-        inner.entries.push(entry);
+        // Publish the entry BEFORE recording the name, so any lookup that
+        // observes `index` (only ever obtained from an atom word, which does not
+        // exist until this returns) resolves a fully-built entry.
+        self.entries.publish(index, entry);
+        interns.by_name.insert(Box::from(name), index);
 
         entry.atom_index().clone()
     }
 
     /// Recover the immortal entry for `index`, or `None` if `index` was never
-    /// assigned. The returned reference is valid for the life of the process.
+    /// assigned. Lock-free; the returned reference is valid for the life of the
+    /// process.
     #[inline]
     pub fn resolve(&self, index: u32) -> Option<&'static AtomEntry> {
-        let inner = self.inner.read().expect("atom registry lock poisoned");
-        inner.entries.get(index as usize).copied()
+        self.entries.get(index)
     }
 
     /// The OTP `ord0` collation key for `index`, or `None` if unassigned.
@@ -258,10 +377,10 @@ impl AtomRegistry {
 
     /// The number of distinct atoms interned so far.
     pub fn len(&self) -> usize {
-        self.inner
+        self.interns
             .read()
             .expect("atom registry lock poisoned")
-            .entries
+            .by_name
             .len()
     }
 
@@ -293,6 +412,37 @@ fn ord0_of(name: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assert_first_segment_len_is_a_power_of_two() {
+        assert_eq!(FIRST_SEGMENT_LEN, 1 << FIRST_SEGMENT_SHIFT);
+    }
+
+    #[test]
+    fn locate_maps_indices_to_the_expected_segments() {
+        // Segment 0 spans [0, 64), segment 1 [64, 192), segment 2 [192, 448).
+        assert_eq!(locate(0), (0, 0));
+        assert_eq!(locate(63), (0, 63));
+        assert_eq!(locate(64), (1, 0));
+        assert_eq!(locate(191), (1, 127));
+        assert_eq!(locate(192), (2, 0));
+        assert_eq!(locate(447), (2, 255));
+        // Every offset stays inside its segment's slot count.
+        for index in [0usize, 1, 63, 64, 65, 191, 192, 1000, 100_000] {
+            let (segment, offset) = locate(index);
+            assert!(offset < segment_len(segment), "offset in range for {index}");
+        }
+    }
+
+    #[test]
+    fn ceiling_index_fits_the_segments() {
+        // The registry's own 24-bit ceiling -- and every u32 index -- must land
+        // in a segment slot the fixed array actually has.
+        let (segment, _) = locate(INDEX_CEILING);
+        assert!(segment < SEGMENT_COUNT, "ceiling segment {segment} in bounds");
+        let (segment, _) = locate(u32::MAX as usize);
+        assert!(segment < SEGMENT_COUNT, "u32::MAX segment {segment} in bounds");
+    }
 
     #[test]
     fn intern_same_name_twice_returns_canonical_equal_index() {
@@ -338,6 +488,9 @@ mod tests {
         reg.intern("only");
         assert!(reg.resolve(1).is_none(), "index 1 was never assigned");
         assert!(reg.resolve(999).is_none());
+        // An index far past the ceiling's first segment is still cleanly None,
+        // not a panic.
+        assert!(reg.resolve(1_000_000).is_none());
     }
 
     #[test]
@@ -370,7 +523,7 @@ mod tests {
     fn resolved_reference_stays_valid_across_further_interns() {
         // The immortal / stable-address invariant: a `&'static AtomEntry` handed
         // out by `resolve` must remain valid even after many more interns force
-        // the index `Vec` to reallocate. This is what lets `Term::view` return
+        // new segments to be allocated. This is what lets `Term::view` return
         // `ReprView::Atom(&'a AtomIndex)` borrowing the registry.
         let reg = AtomRegistry::new();
         let first = reg.resolve(reg.intern("first").index()).unwrap();
@@ -381,6 +534,27 @@ mod tests {
         // The original reference is still readable and unmoved.
         assert_eq!(first.name(), "first");
         assert_eq!(first.name().as_ptr(), first_name_ptr, "entry must not move");
+    }
+
+    #[test]
+    fn spans_multiple_segments_and_resolves_every_index() {
+        // Cross several segment boundaries (0..64, 64..192, 192..448, ...) and
+        // confirm every interned index resolves to the right entry -- exercises
+        // the segment allocation + publication under the append cursor.
+        let reg = AtomRegistry::new();
+        let count = 2000; // well into segment 4
+        for i in 0..count {
+            let idx = reg.intern(&format!("atom_{i}"));
+            assert_eq!(idx.index(), i);
+        }
+        assert_eq!(reg.len(), count as usize);
+        for i in 0..count {
+            let entry = reg.resolve(i).expect("every interned index resolves");
+            assert_eq!(entry.name(), format!("atom_{i}"));
+            assert_eq!(entry.index(), i);
+        }
+        // One past the last remains unassigned.
+        assert!(reg.resolve(count).is_none());
     }
 
     #[test]
@@ -422,5 +596,47 @@ mod tests {
         }
         // Exactly 64 distinct atoms were interned, no duplicates minted.
         assert_eq!(reg.len(), 64);
+    }
+
+    #[test]
+    fn concurrent_reads_race_a_writer_without_tearing() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::thread;
+
+        // Readers resolving indices while a writer appends new atoms must only
+        // ever see fully-built entries (or `None` for a not-yet-published slot),
+        // never a torn one. This is the lock-free read path's core contract.
+        let reg = Arc::new(AtomRegistry::new());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let reg = Arc::clone(&reg);
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        for i in 0..500u32 {
+                            if let Some(entry) = reg.resolve(i) {
+                                // If it resolves, the name must be well-formed and
+                                // its index must match -- proof it is not torn.
+                                assert_eq!(entry.index(), i);
+                                assert_eq!(entry.name(), format!("racer_{i}"));
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+
+        for i in 0..500 {
+            let idx = reg.intern(&format!("racer_{i}"));
+            assert_eq!(idx.index(), i);
+        }
+        stop.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+        assert_eq!(reg.len(), 500);
     }
 }
