@@ -5166,6 +5166,60 @@ mod tests {
         let _ = bif_close_1_inner(listener_rref_t);
     }
 
+    /// A multi-key `inet:getopts/2` returns entries in REQUEST order -- the
+    /// opposite of `ssl:getopts/2`, which reverses. OTP's `inet_drv.c`
+    /// `inet_fill_opts` walks the request buffer front-to-back (`while(len--)`)
+    /// and appends each result to the reply in the same order, and
+    /// `prim_inet:dec_opt_val/1` conses head-first, so the decoded list is
+    /// request order. Verified against OTP 29.0.1 on both `inet` and `socket`
+    /// backends, connected and listen sockets:
+    ///   getopts([recbuf,sndbuf,nodelay]) -> [{recbuf,_},{sndbuf,_},{nodelay,_}]
+    /// This is a regression lock: the ssl-side getopts-order fix must NOT be
+    /// mirrored here (doing so would break gen_tcp parity).
+    #[test]
+    fn getopts_multi_key_preserves_request_order_like_otp() {
+        let rt = rt();
+        let _g = rt.enter();
+
+        let listen_result = bif_listen_2_inner(int(0), nil()).expect("listen must succeed");
+        let listener_rref_t = rref_term(&listen_result);
+
+        let key_order = |result: &Term| -> Vec<String> {
+            let opt_list = match result.view() {
+                ReprView::Tuple(t) if t.len() == 2 => t[1].clone(),
+                _ => panic!("expected {{ok, List}}, got {result:?}"),
+            };
+            let mut out = Vec::new();
+            let mut cur = opt_list;
+            while let ReprView::Cons(h, tail) = cur.view() {
+                match h.view() {
+                    ReprView::Tuple(p) if p.len() == 2 => match p[0].view() {
+                        ReprView::Atom(a) => out.push(a.atom().as_str().to_string()),
+                        other => panic!("expected atom key, got {other:?}"),
+                    },
+                    other => panic!("expected {{Key, Val}} pair, got {other:?}"),
+                }
+                cur = tail.clone();
+            }
+            out
+        };
+
+        let names = list(vec![
+            atom_term("recbuf"),
+            atom_term("sndbuf"),
+            atom_term("nodelay"),
+        ]);
+        let result =
+            bif_getopts_2_inner(listener_rref_t.clone(), names).expect("getopts must not raise");
+        assert_eq!(
+            key_order(&result),
+            vec!["recbuf", "sndbuf", "nodelay"],
+            "inet:getopts must preserve request order (OTP inet_drv.c inet_fill_opts)"
+        );
+
+        let _ = bif_close_1_inner(listener_rref_t);
+    }
+
     // -----------------------------------------------------------------------
     // Consumer-passed option coverage (ranch / cowboy / Thousand Island)
     //
