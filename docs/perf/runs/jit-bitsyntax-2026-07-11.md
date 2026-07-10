@@ -9,24 +9,26 @@ interpreter dispatch (~440 ins/opcode x 5 opcodes/field).
 
 ## Result
 
-Same-box before/after, `subsys_binparse:run(1048576, Iters)` via
-`dream erl +S1 -eval`, boot-subtracted `instructions:u`, REPEAT=5, vs OTP
-`+S1 +sbwt none`. The answer `{1048576,33816576,4096,4097,1044480}` is
-byte-identical to OTP at every stage.
+Same-box before/after (branch binary vs a rebuild of main `761ff12d`),
+`subsys_binparse:run(1048576, Iters)` via `dream erl +S1 -eval`, boot-subtracted
+`instructions:u`, REPEAT=6, vs OTP `+S1 +sbwt none`. The answer
+`{1048576,33816576,4096,4097,1044480}` is byte-identical to OTP.
 
-| stage | DREAM net ins (Iters=12) | OTP-relative |
-|-------|--------------------------|--------------|
-| baseline (main `761ff12d`, walk interpreted) | 5.829B | 36.4x |
-| + bs-JIT only (band via generic shim_bif2)    | ~5.7B  | 23.4x |
-| + native band/bor/bxor                        | 2.889B | 18.1x |
+The rig default was resized to `BINPARSE_ITERS=200` (the re-baseline found the
+old size 12 boot-dominated the OTP side, ~71% boot share, overstating OTP cost);
+the DREAM-side halving is size-invariant, and at the honest size the OTP-relative
+ratio is meaningful.
 
-**DREAM binary_parse instructions HALVED: 5.829B -> 2.889B (-50.4%), a 2.02x row
-speedup** (Iters=60 confirms: 37.3x -> 18.5x, same 2.0x). The OTP-relative ratio
-moved 36.4x -> 18.1x, but the OTP denominator here is boot-dominated and
-box-sensitive (OTP net ~0.16B), so the DREAM-side halving is the load-bearing
-number, not the absolute ratio (this box reads binary_parse baseline at 36x
-where the prior lane's quieter box read 22x -- the DREAM numerator is
-boot-robust, the OTP-relative ratio is not).
+| row @ Iters=200 | DREAM net ins | OTP-relative |
+|-----------------|---------------|--------------|
+| baseline (main `761ff12d`, walk interpreted) | 97.19B | 37.6x |
+| + this lane (bs-JIT + native band/bor/bxor)  | 48.13B | 18.6x |
+
+**DREAM binary_parse instructions HALVED: 97.19B -> 48.13B (-50.48%), a 2.02x row
+speedup; 37.6x -> 18.6x OTP** (the two levers, isolated at Iters=12 on the same
+box: bs-JIT alone 36.4x -> 23.4x, then native band/bor/bxor 23.4x -> 18.1x --
+the band fast path is load-bearing, see below). Boot-subtracted `instructions:u`
+is the determination; the DREAM numerator (48B) is boot-robust.
 
 `walk/2` is confirmed running fully native (traced: 12 native `Ran` outcomes for
 Iters=12, zero deopts, ~1.63M reductions/run), not interpreted.
