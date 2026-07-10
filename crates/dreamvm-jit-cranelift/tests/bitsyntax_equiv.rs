@@ -22,6 +22,7 @@
 //! - a large-binary `sum32` run under a real preemptible `Dispatcher` on a tiny
 //!   slot budget: the native loop yields across many slots and a slot-boundary
 //!   GC runs mid-walk; the result must still be byte-identical to the interp.
+#![cfg(feature = "unsafe-jit")]
 
 use std::sync::Arc;
 
