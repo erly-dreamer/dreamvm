@@ -246,11 +246,10 @@ the headline.
 
 ### Landing plan for #25
 
-Land the self-tail-loop increment (probe + default-on fair fast-resume for the
-`JITFRAME_YIELD` path), gauged on callext; SIZE the recursion end-state.
-(Feasibility of the probe injection determines whether the increment lands in
-this lane or is delivered as a fully-specified sized lead -- recorded in the
-results section with evidence either way, per breakthrough-watch.)
+Prove the win is real and reachable; specify the sound probe injection fully;
+then adjudicate land-vs-size against the hot-path risk and the R2 fairness bar.
+The results section records the outcome with evidence (SIZED -- dedicated lane),
+per breakthrough-watch.
 
 ## Piece #29: deopt-path ProcessImpl pool (adjudication)
 
@@ -317,10 +316,135 @@ backstop-deopt), equivalence (75), reduction_accounting (5), recursion_fairness
 -- native-complete byte-match), compile_and_run (46), callext_epoch_guard (2) --
 all green.
 
-## #25 results
+## #25 results (SIZED, not bolted on -- rationale below)
 
-(filled in by the implementation/sizing commit)
+### The win is real and reachable (empirical proof)
 
-## #29 adjudication
+The blind, env-gated `DREAM_JIT_FAST_RESUME` IS the native-resume mechanism
+already: two loops re-arm `fcalls = jit_recursion_burst()` and re-enter
+`execute_jit` without returning to `run_one` -- the self-tail loop in `try_call`
+(compiler.rs ~12082) and the recursion resume in `resume_native_recursion`
+(~12303). Both default OFF because they never re-check the world (unfair).
+Flipping the knob quantifies the ceiling the FAIR version reaches
+(`instructions:u`, min of 3):
 
-(filled in with evidence)
+| row     | FR=0 (ins)    | FR=64 (ins)   | delta   |
+| ------- | ------------: | ------------: | ------: |
+| callext |   761,972,030 |   693,569,925 |  -9.0%  |
+| fib 35  | 1,408,908,286 | 1,158,610,753 | -18.0%  |
+| tailchain (1e8) | 1,871,322,547 | 1,871,374,696 | ~0% (already native, no yield-loop) |
+
+Profiles corroborate the target: the `run_one` re-entry row is 6.79% of callext
+and **12.28% of fib** (fib pays more -- its in-region compute between yields is
+smaller relative to the fixed rebuild), plus `try_call` 2.18% and
+`resume_native_recursion` 4.27% on fib. This is the run_one per-continuation-slot
+ctx REBUILD (the `ProcessBifCtx` construction + owned `Arc::clone`s + slot pid
+clone + `SchedulerInfo` + `install_arena` + `arm_alloc_pressure_cap`), which the
+region unwinds to and rebuilds on every budget yield. fib's re-entry is the
+bigger prize (-18%) but it is on the recursion resume path, not the flat
+self-tail path -- see the split below.
+
+### The fair implementation: a sound split-fact probe (fully specified)
+
+Making the two batch loops default-ON and FAIR = replacing "loop while
+`iterations < fast_limit`" with "loop while the world is quiet", re-consulting
+per refill. The gate (`fast_resume_world_quiet`) lives in `dreamvm-sched`; the
+batch loops live in `dreamvm-jit-cranelift::{try_call, resume_native_recursion}`,
+which sched only reaches through the interp `LeafJitHook`. So the gate must be
+INVERTED into the region. There is NO published world-quiet signal to consume
+(the scheduler evaluates the gate live each call) -- confirmed by grep. The
+sound design splits the gate's facts by who can read them WITHOUT aliasing the
+`&mut self.table` the interp already holds through the ctx:
+
+- **ctx-reachable (the interp already holds `&mut ctx.table` etc)**: due-timer
+  (`ctx.table.timers().peek_earliest_deadline() <= now`), `pending_wakeups`,
+  `port_table`, `halt_request`, and this burst's staged `ctx.wakeups` /
+  `signal_wakeups` (the "did I make local work runnable?" signal). Thread the
+  ctx into the batch loop and read these directly -- SAFE (single &mut holder).
+- **thread-local (already installed by `install_vm_globals`)**: observability
+  (msacc / wall_time / system_profile / system_monitor via
+  `dreamvm_bif_erlang` current-vm), socket_delivery, inet_async_inbox,
+  os_signal, module traces. Read via the existing thread-locals -- SAFE.
+- **scheduler-only, NOT aliased by the ctx**: `self.pool` (run queue) and the
+  `self.io` crossbeam receivers (`sched_inbox_rx`, `dist_inbox_rx`, `rust_hosts`,
+  `apply_result_routes`). Expose via a NEW thread-local `FastResumeProbe`
+  (defined in `dreamvm-interp`, the crate below both, mirroring the
+  `LEAF_JIT_FACTORY` pattern; implemented by `dreamvm-sched`, holding raw
+  pointers to its own `pool` + `io` receivers; installed in `run_one` before the
+  dispatch, cleared after). The reads are `has_runnable()` / `is_empty()` --
+  immutable, single-threaded on the worker (which is BLOCKED in the region), and
+  the receivers are MPSC-safe to probe concurrently. SAFE precisely because
+  these fields are NOT the ones the ctx borrows.
+
+The four constraints map cleanly: (1) re-consult per `fcalls` refill, re-arm to
+`min(remaining, SLOT_BUDGET)`, bail at `continuation_slots >= 512`; (2)
+`world_quiet` returns false whenever any observer is active, so the loop only
+runs when `run_one` would emit no schedule events anyway; (3) include the
+module-table generation in the consult so a reload between refills unwinds; (4)
+honour `native_stack_headroom_low()` -- trivial for the flat self-tail loop, and
+for the recursion resume the burst already bounds machine-stack depth, so the
+resume must keep the per-burst unwind (it may skip the run_one rebuild, not the
+stack-bounding unwind) -- this is the recursion split.
+
+### Disposition: SIZE, do not bolt on (per breakthrough-watch)
+
+This is an unsafe, cross-crate injection of scheduler-worker-local state into the
+two batch loops on the **hottest, most-tested function in the VM**, gated by the
+full R2 fairness battery (`reduction_accounting`, `recursion_fairness`, the R2
+starvation/ticker fixtures, `callext_epoch_guard`, `jit_reload_invalidation`, the
+O2 sched-observability suites). Lane Q's design input said verbatim it "deserves
+its own lane and a short design note, not a bolt-on." The honest call, given (a)
+this lane already banked its headline throughput win in #30 (sieve -79%), (b) the
+fair version has no small safe subset (any batch without a per-refill re-check
+violates the R2 per-slot fairness bar the lanes established -- proven by the
+absence of any published signal and the ctx-aliasing hazard on the timer wheel),
+and (c) the recursion-resume half additionally needs the region to own its
+reduction accounting across the bounded-depth unwind: **size it precisely (done
+above) and hand it to a dedicated lane, do not rush it onto the hot path inside
+a multi-item lane.** The next-honest-step BEYOND the self-tail stub -- the
+recursion region owning its own reduction accounting so fib's -18% is captured
+without fighting the stack-bounding unwind -- is the structural end-state to
+size in that lane.
+
+### Leads recorded (safe, in-crate, NOT landed here to keep the seam clean)
+
+- **`set_slot_pid_only` per continuation slot** (jit-reentry lead #3): bracket
+  the set/clear around the whole continuation RUN, not each slot -- removes a pid
+  clone + 2 atomic stores per continuation slot. Small; touches I/O pid
+  attribution, so it wants its own focused change + attribution test, not a
+  drive-by here.
+- **ctx owned-`Arc` fields -> borrows** (jit-reentry lead #2): drops 4 atomic RMW
+  pairs per slot on EVERY process slot, but is a ~30-field API change touching
+  every BIF consumer. Wide; its own lane.
+
+## #29 adjudication: SKIP, obsoleted for the current corpus (evidence)
+
+#25 removes the budget-YIELD re-entry; it does NOT touch the DEOPT bounce (the
+non-tail self-`Call` that re-runs via `call_function`, building a fresh
+`ProcessImpl` per level). So #25 does not obsolete #29. But **#30 + #22 do, for
+every committed compute row**:
+
+- **sieve 16000, post-#30 profile**: top rows are `shim_filter_rem_ne_zero`
+  (14.6%), `Region::bump` (11.8%), GC (`reclaim_dead` 10.1%, `evacuate_word`
+  5.2%, `cheney_collect_regions` 3.3%), `tagged::view` (7.8%), `Term::drop`
+  (4.6%). `call_function` / `ProcessImpl` / `Dispatcher::new` are ABSENT. Before
+  #30 the first > 8192 filter deopted the helper into the interpreter; that was
+  the path lane N measured the module-clone on. #30 makes the filter run
+  native-complete, so sieve no longer reaches `call_function` at all.
+- **fib 35 profile**: `jit_fib_1_fusedcall_0` (51.7%) + `resume_native_recursion`
+  (4.3%) + `run_one` (12.3%). No `call_function`.
+- **mutual 32 profile**: `jit_mf_1_fusedbody_0` (28.0%) + `run_one` (13.3%). No
+  `call_function`.
+
+fib/mutual run the FUSED native recursion (they reconstruct the interp stack via
+`resume_native_recursion`, never `call_function`), and sieve now filters native.
+So no committed row exercises the deopt `ProcessImpl` bounce at depth -- pooling
+it would optimise a path the current corpus does not reach, i.e. building for the
+task list with no gauge. Per the brief ("if the stub or #30 obsoletes this, say
+so with evidence and skip"): **SKIP.**
+
+CONTINGENT lead: the bounce survives only on shapes the fused native recursion
+REJECTS (a leaf same-module non-tail self-`Call` that deopts). If a future
+admission-generalization lane (#45 recursion admission W3) admits more shapes,
+some rejected ones may fall back to the `call_function` bounce and give #29 a
+real gauge. Re-open #29 THEN, with the corpus that exercises it -- not before.
