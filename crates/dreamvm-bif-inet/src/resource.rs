@@ -194,14 +194,13 @@ pub struct ListenerState {
     ///
     /// `SoftOpts` deliberately does NOT carry `active` (it is not a store-only
     /// soft flag -- it drives the reader-task lifecycle), so accepted-socket
-    /// active-mode inheritance is recorded here separately. Default `Passive`:
-    /// only an EXPLICIT `{active, _}` on the `gen_tcp:listen` opt list is
-    /// inherited, so `gen_tcp:accept` arms the accepted socket's active-mode
-    /// reader (OTP accepted-descriptor option inheritance -- a listener opened
-    /// `{active, true}` delivers `{tcp, S, _}` on the accepted socket without an
-    /// explicit post-accept `setopts`). A listener opened without `{active, _}`
-    /// keeps accepted sockets passive (DREAM's pre-existing default), so no
-    /// consumer that opens `[]` and drives `recv` changes.
+    /// active-mode inheritance is recorded here separately. Every `listen`
+    /// overwrites this via `active_mode_from_listen_opts` (task #43), whose
+    /// seed is `True` -- the OTP `inet` default -- so a listener opened
+    /// without `{active, _}` inherits ACTIVE accepted sockets exactly like
+    /// OTP, and an explicit listen-opt `{active, _}` (last one wins)
+    /// overrides. The `Passive` initializer below is only the pre-listen
+    /// placeholder for off-slot construction (unit tests).
     ///
     /// Interior-mutable to mirror `soft_opts`: an `inet:setopts` on the listen
     /// socket may change the active mode later `accept`s inherit.
@@ -232,8 +231,9 @@ impl ListenerState {
         }
     }
 
-    /// The `{active, _}` mode every accepted socket inherits (default `Passive`;
-    /// set from an explicit listen-opt `{active, _}` via [`Self::set_listen_active`]).
+    /// The `{active, _}` mode every accepted socket inherits (set at listen
+    /// time via [`Self::set_listen_active`] from `active_mode_from_listen_opts`,
+    /// whose seed is the OTP default `True`).
     pub(crate) fn listen_active(&self) -> dreamvm_resources::socket_delivery::ActiveMode {
         *self
             .listen_active
