@@ -291,10 +291,11 @@ REMAINING QUEUE (task list is authoritative; ranked):
   single-build refinement -- elide the redundant copy_into second
   charlist build at trap resume (~2.7x -> ~1.7x; conditional
   provably-safe skip on the cross-process copy seam; task #66,
-  route with #59). The latent CHENEY-SCAN sibling quadratic
-  (cell_at(scan_idx) twice per survivor, O(survivors x slabs);
-  bites large LIVE promoted lists) is task #65 -- resumable slab
-  cursor, full UB-critical matrix.
+  route with #59). The collector cell_at-walk family is CLOSED
+  (reclaim_dead + verifier via cells(), the Cheney scan via
+  RegionScanCursor -- sieve another -2/-3.6/-6.6% at 16k/30k/60k,
+  promoted-list trigger up to -50%; grep-verified no remaining
+  runtime cell_at-in-loop; `cheney-scan-cursor-2026-07-11.md`).
 - jiffy residual (2.09x ins / 2.81x cyc after the borrow-encode +
   Term-native decode landed): the structural remainder is (a) the
   term-build ARENA seam below, (b) a hand-written Term-native JSON
