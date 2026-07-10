@@ -135,6 +135,15 @@ per-run wall gets. Follow-up: raise `TIMER_N` on a quieter box.
 
 ### Finding #1 -- gen_tcp receiver stalls under sustained one-directional load (HIGH)
 
+**RESOLVED 2026-07-10 (task #32).** NOT a deadlock and NOT the socket layer: a
+~10 ms per-op idle-poll tax in the escript / `erl -eval` boot-eval driver (every
+socket trap waited out one poll interval instead of waking on the
+trap-completion notify), PLUS a distinct accept-inherited active-mode hang. Both
+fixed; see `docs/perf/runs/gentcp-deadlock-fix-2026-07-10.md`. The attribution
+below (socket trap re-poll / delivery-registry) was on the right thread but the
+mechanism was the boot-eval driver's blind `thread::sleep`, not `park_for_io`.
+The characterization is kept as the historical finding.
+
 DREAM's `gen_tcp` receiver DEADLOCKS when a sender streams a modest volume
 one-directionally. Minimal repro (plain `gen_tcp`, no fixture):
 

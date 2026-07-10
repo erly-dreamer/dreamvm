@@ -135,11 +135,18 @@ ecdsa-nistp256), the `exec` session channel, direct-tcpip forwarding
 + host-key verification, and the full SFTP file surface
 (open/read/write/close, dir listing, attrs, symlinks, multi-packet
 transfer).
-Residual (not a functionality gap): a DREAM ssh *client* against a
-*foreign* (OTP / OpenSSH) daemon can time out `ssh:connect` under
-load -- single-scheduler gen_tcp reader-starvation, tracked with the
-dispatch-cliff / sched-R6 perf work, NOT a crypto or framing fault.
-Loopback and DREAM-as-daemon paths are unaffected.
+No known residual. The earlier "DREAM ssh *client* against a *foreign*
+(OTP / OpenSSH) daemon times out `ssh:connect` under load -- gen_tcp
+reader-starvation" note was a MISDIAGNOSIS and is closed: the true cause
+was the active-mode framing bug fixed in #150 (the reader framed eagerly
+and could not re-frame a raw remainder after a mode switch), not a
+scheduler-I/O cliff. Verified 19/19 against a foreign OTP 29.0.1
+`ssh:daemon` including under 40-way CPU saturation on 32 cores, zero
+timeouts (`dream_ssh_client_handshakes_against_otp_daemon`, un-`#[ignore]`d).
+The separate escript / `erl -eval` `gen_tcp` sustained-stream stall
+(task #32) -- every socket trap paying a ~10 ms boot-eval idle-poll
+interval -- is also fixed (the boot-eval driver now wakes on trap
+completion; see `docs/perf/runs/gentcp-deadlock-fix-2026-07-10.md`).
 
 **MISSING: `io` interactive path (IEx, group leader, `io:get_line`).**
 DREAM runs headless-only. `io:format/2` to the standard output
