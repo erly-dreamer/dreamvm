@@ -373,7 +373,7 @@ classify_instr(I, MS, Y) ->
         on_load -> {reject, other, "OnLoad"};
         %% data ops with Y-register rules
         {get_tuple_element, Src, _Idx, Dst} ->
-            yreg_reject([Src, Dst], yreg, "GetTupleElement-YReg", Y);
+            {ok, Y, is_y(Src) orelse is_y(Dst), none};   %% W3: Y src/dst widen
         {get_hd, Src, Dst} -> yreg_reject([Src, Dst], yreg, "GetHd-YReg", Y);
         {get_tl, Src, Dst} -> yreg_reject([Src, Dst], yreg, "GetTl-YReg", Y);
         {get_list, Src, Hd, Tl} ->
@@ -391,8 +391,8 @@ classify_instr(I, MS, Y) ->
                     {ok, Y, W1, none}
             end;
         {put_tuple2, Dst, {list, Elems}} ->
-            yreg_reject([Dst | Elems], yreg, "PutTuple2-YReg", Y);
-        {swap, Ra, Rb} -> yreg_reject([Ra, Rb], yreg, "Swap-YReg", Y);
+            {ok, Y, lists:any(fun is_y/1, [Dst | Elems]), none}; %% W3: Y dst/elem widen
+        {swap, Ra, Rb} -> {ok, Y, is_y(Ra) orelse is_y(Rb), none}; %% W3: Y operand widen
         {get_map_elements, _Fail, Src, {list, KVs}} ->
             yreg_reject([Src | KVs], yreg, "GetMapElements-YReg", Y);
         {has_map_fields, _Fail, Src, {list, Keys}} ->
