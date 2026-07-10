@@ -387,13 +387,14 @@ rustix = { version = "1", features = ["fs", "std", "stdio", "termios", "pty", "p
 # `ncurses-sys` (C linker dep) per the design doc Phase 2 decision.
 terminfo = "0.9"
 # v0.4 C1: Cranelift JIT backend.
-# cranelift-jit requires rust-version 1.92; the workspace toolchain pin stays
-# at 1.85 for the non-JIT crates but CI/dev environments run >= 1.92 in practice.
-cranelift-codegen = { version = "0.131", features = ["x86"] }
-cranelift-frontend = "0.131"
-cranelift-module = "0.131"
-cranelift-jit = "0.131"
-cranelift-native = "0.131"
+# cranelift-jit requires rust-version 1.94 as of 0.133; the workspace toolchain
+# pin stays at 1.85 for the non-JIT crates but CI/dev environments run >= 1.94
+# in practice (rust-toolchain.toml pins the exact rustc the JIT is tested on).
+cranelift-codegen = { version = "0.133", features = ["x86"] }
+cranelift-frontend = "0.133"
+cranelift-module = "0.133"
+cranelift-jit = "0.133"
+cranelift-native = "0.133"
 # v0.5 new crate dependencies (dreamvm-logging structured logging + CBOR
 # crashdump). `toml` (dream.toml parse) is already declared above.
 tracing = "0.1"
