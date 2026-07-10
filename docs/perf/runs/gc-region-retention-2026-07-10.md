@@ -214,8 +214,11 @@ Profiled, evidence-backed, each its own sized follow-on:
    do not chase.
 
 The dominant sieve self-time (`Region::bump` 14-17%, `tagged::view` 10%,
-`Term::drop`/`clone` ~10%) is the term-model / immediate-atoms territory (#40),
-not the GC allocation seam.
+`Term::drop`/`clone` ~10%) is CONS/REGION-path territory (the Region::len
+cache + reclaim_dead leads in this doc), NOT atoms: lane IA verified
+sieve's hot loop carries zero atoms and its cached-atom step moved the
+row 0.0% (`immediate-atoms-2026-07-10.md` corrects this line's original
+#40 attribution).
 
 ## Correctness / validation
 
