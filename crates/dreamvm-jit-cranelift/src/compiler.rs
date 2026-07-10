@@ -55,7 +55,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlags, UserFuncName, Value,
+    AbiParam, Block, BlockArg, Function, InstBuilder, MemFlagsData, UserFuncName, Value,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -1429,7 +1429,7 @@ const NATIVE_RESUME_IP_OFFSET: i32 =
 /// A `cost == 0` op (guard / comparison / `Deallocate` / `LoopRec`) emits NO
 /// arithmetic, so a guard-heavy block stays free of reduction bookkeeping. The
 /// load/store is an `i32` at `FCALLS_OFFSET` (the same access the S3b backedge and
-/// the former entry-charge used); `MemFlags::trusted()` because the frame pointer
+/// the former entry-charge used); `MemFlagsData::trusted()` because the frame pointer
 /// is always valid for the native call's duration.
 fn charge_reductions(
     builder: &mut FunctionBuilder<'_>,
@@ -1441,11 +1441,11 @@ fn charge_reductions(
     }
     let fc = builder
         .ins()
-        .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+        .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET);
     let fc2 = builder.ins().iadd_imm(fc, i64::from(-cost));
     builder
         .ins()
-        .store(MemFlags::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
+        .store(MemFlagsData::trusted(), fc2, frame_ptr, FCALLS_OFFSET);
 }
 
 struct HotBudget {
@@ -1497,7 +1497,7 @@ fn emit_store_fcalls(
 ) {
     builder
         .ins()
-        .store(MemFlags::trusted(), fcalls, frame_ptr, FCALLS_OFFSET);
+        .store(MemFlagsData::trusted(), fcalls, frame_ptr, FCALLS_OFFSET);
 }
 
 fn emit_store_typed_cont_len(
@@ -1505,9 +1505,12 @@ fn emit_store_typed_cont_len(
     frame_ptr: cranelift_codegen::ir::Value,
     cont_len: cranelift_codegen::ir::Value,
 ) {
-    builder
-        .ins()
-        .store(MemFlags::trusted(), cont_len, frame_ptr, CONT_LEN_OFFSET);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        cont_len,
+        frame_ptr,
+        CONT_LEN_OFFSET,
+    );
 }
 
 fn pack_resume_and_len(resume_ip: i64, len: i64) -> i64 {
@@ -1593,36 +1596,45 @@ fn emit_native_recursion_yield_return(
     emit_store_typed_cont_len(builder, frame_ptr, cont_len);
     let label = builder.ins().iconst(I64, target_label);
     builder.ins().store(
-        MemFlags::trusted(),
+        MemFlagsData::trusted(),
         label,
         frame_ptr,
         NATIVE_RESUME_LABEL_OFFSET,
     );
     let id = builder.ins().iconst(I64, cont_id);
     builder.ins().store(
-        MemFlags::trusted(),
+        MemFlagsData::trusted(),
         id,
         frame_ptr,
         NATIVE_RESUME_CONT_ID_OFFSET,
     );
-    builder
-        .ins()
-        .store(MemFlags::trusted(), x0, frame_ptr, NATIVE_RESUME_X0_OFFSET);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        x0,
+        frame_ptr,
+        NATIVE_RESUME_X0_OFFSET,
+    );
     let y0 = y0.unwrap_or_else(|| builder.ins().iconst(I64, 0));
-    builder
-        .ins()
-        .store(MemFlags::trusted(), y0, frame_ptr, NATIVE_RESUME_Y0_OFFSET);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        y0,
+        frame_ptr,
+        NATIVE_RESUME_Y0_OFFSET,
+    );
     let y_len = builder.ins().iconst(I64, y_len);
     builder.ins().store(
-        MemFlags::trusted(),
+        MemFlagsData::trusted(),
         y_len,
         frame_ptr,
         NATIVE_RESUME_Y_LEN_OFFSET,
     );
     let rip = builder.ins().iconst(I64, resume_ip);
-    builder
-        .ins()
-        .store(MemFlags::trusted(), rip, frame_ptr, NATIVE_RESUME_IP_OFFSET);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        rip,
+        frame_ptr,
+        NATIVE_RESUME_IP_OFFSET,
+    );
     let status = builder
         .ins()
         .iconst(I64, JITFRAME_NATIVE_RECURSION_YIELD as i64);
@@ -1637,10 +1649,10 @@ fn emit_cont_push(
 ) {
     let len = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_LEN_OFFSET);
     let cap = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_CAP_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_CAP_OFFSET);
     let has_space = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
     let push_block = builder.create_block();
     builder
@@ -1651,15 +1663,18 @@ fn emit_cont_push(
 
     let stack = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_STACK_OFFSET);
     let offset = builder.ins().imul_imm(len, 8);
     let slot = builder.ins().iadd(stack, offset);
     let id = builder.ins().iconst(I64, cont_id);
-    builder.ins().store(MemFlags::trusted(), id, slot, 0);
+    builder.ins().store(MemFlagsData::trusted(), id, slot, 0);
     let next_len = builder.ins().iadd_imm(len, 1);
-    builder
-        .ins()
-        .store(MemFlags::trusted(), next_len, frame_ptr, CONT_LEN_OFFSET);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        next_len,
+        frame_ptr,
+        CONT_LEN_OFFSET,
+    );
 }
 
 fn emit_typed_cont_push(
@@ -1701,10 +1716,10 @@ fn emit_typed_cont_push(
     let id_slot = builder.ins().iadd(stack_base, offset);
     let payload_slot = builder.ins().iadd_imm(id_slot, 8);
     let id = builder.ins().iconst(I64, cont_id);
-    builder.ins().store(MemFlags::trusted(), id, id_slot, 0);
+    builder.ins().store(MemFlagsData::trusted(), id, id_slot, 0);
     builder
         .ins()
-        .store(MemFlags::trusted(), payload, payload_slot, 0);
+        .store(MemFlagsData::trusted(), payload, payload_slot, 0);
     next_len
 }
 
@@ -1715,7 +1730,7 @@ fn emit_cont_pop_dispatch(
 ) {
     let len = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_LEN_OFFSET);
     let empty = builder.ins().icmp_imm(IntCC::Equal, len, 0);
     let ok_block = builder.create_block();
     let pop_block = builder.create_block();
@@ -1731,13 +1746,13 @@ fn emit_cont_pop_dispatch(
     let new_len = builder.ins().iadd_imm(len, -1);
     builder
         .ins()
-        .store(MemFlags::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
+        .store(MemFlagsData::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
     let stack = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_STACK_OFFSET);
     let offset = builder.ins().imul_imm(new_len, 8);
     let slot = builder.ins().iadd(stack, offset);
-    let id = builder.ins().load(I64, MemFlags::trusted(), slot, 0);
+    let id = builder.ins().load(I64, MemFlagsData::trusted(), slot, 0);
     emit_cont_id_dispatch(builder, id, continuations, JITFRAME_BAIL as i64);
 }
 
@@ -1783,10 +1798,10 @@ fn emit_typed_cont_pop_dispatch(
     let offset = builder.ins().ishl_imm(new_len, 3);
     let id_slot = builder.ins().iadd(stack_base, offset);
     let payload_slot = builder.ins().iadd_imm(id_slot, 8);
-    let id = builder.ins().load(I64, MemFlags::trusted(), id_slot, 0);
+    let id = builder.ins().load(I64, MemFlagsData::trusted(), id_slot, 0);
     let payload = builder
         .ins()
-        .load(I64, MemFlags::trusted(), payload_slot, 0);
+        .load(I64, MemFlagsData::trusted(), payload_slot, 0);
     emit_typed_cont_id_dispatch(
         builder,
         id,
@@ -1859,7 +1874,7 @@ fn emit_fused_entry_dispatch(
 ) {
     let selected = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, ENTRY_LABEL_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, ENTRY_LABEL_OFFSET);
     // Pre-guard X-register operands ONCE before the entry-label dispatch.
     // For an N-member SCC of arity A, this avoids (N-1)*A redundant X-register
     // loads, tag checks, and deopt branches. The guarded values are stored in
@@ -1924,7 +1939,7 @@ fn emit_unwind_continuation_drain(
 
     let len = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_LEN_OFFSET);
     let empty = builder.ins().icmp_imm(IntCC::Equal, len, 0);
     let done = builder.create_block();
     let pop = builder.create_block();
@@ -1940,13 +1955,13 @@ fn emit_unwind_continuation_drain(
     let new_len = builder.ins().iadd_imm(len, -1);
     builder
         .ins()
-        .store(MemFlags::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
+        .store(MemFlagsData::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
     let stack = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_STACK_OFFSET);
     let offset = builder.ins().imul_imm(new_len, 8);
     let slot = builder.ins().iadd(stack, offset);
-    let id = builder.ins().load(I64, MemFlags::trusted(), slot, 0);
+    let id = builder.ins().load(I64, MemFlagsData::trusted(), slot, 0);
 
     for site in continuations {
         let next = builder.create_block();
@@ -1993,7 +2008,7 @@ fn emit_typed_unwind_continuation_drain(
 
     let len = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_LEN_OFFSET);
     let empty = builder.ins().icmp_imm(IntCC::Equal, len, 0);
     let done = builder.create_block();
     let pop = builder.create_block();
@@ -2009,17 +2024,17 @@ fn emit_typed_unwind_continuation_drain(
     let new_len = builder.ins().iadd_imm(len, -2);
     builder
         .ins()
-        .store(MemFlags::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
+        .store(MemFlagsData::trusted(), new_len, frame_ptr, CONT_LEN_OFFSET);
     let stack = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_STACK_OFFSET);
     let offset = builder.ins().imul_imm(new_len, 8);
     let id_slot = builder.ins().iadd(stack, offset);
     let payload_slot = builder.ins().iadd_imm(id_slot, 8);
-    let id = builder.ins().load(I64, MemFlags::trusted(), id_slot, 0);
+    let id = builder.ins().load(I64, MemFlagsData::trusted(), id_slot, 0);
     let payload = builder
         .ins()
-        .load(I64, MemFlags::trusted(), payload_slot, 0);
+        .load(I64, MemFlagsData::trusted(), payload_slot, 0);
 
     for site in continuations {
         let next = builder.create_block();
@@ -2071,7 +2086,7 @@ fn emit_materialize_typed_current_frame(
         let lenv = builder.ins().iconst(I64, y_len);
         builder
             .ins()
-            .store(MemFlags::trusted(), lenv, frame_ptr, Y_LEN_OFFSET);
+            .store(MemFlagsData::trusted(), lenv, frame_ptr, Y_LEN_OFFSET);
     }
 }
 
@@ -2089,7 +2104,7 @@ fn emit_materialize_typed_y_frame(
     let lenv = builder.ins().iconst(I64, y_len);
     builder
         .ins()
-        .store(MemFlags::trusted(), lenv, frame_ptr, Y_LEN_OFFSET);
+        .store(MemFlagsData::trusted(), lenv, frame_ptr, Y_LEN_OFFSET);
     if y_len == 0 {
         return;
     }
@@ -2282,7 +2297,7 @@ fn emit_body(
         state.cont_stack_var = builder.declare_var(I64);
         let sv = builder
             .ins()
-            .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET);
+            .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_STACK_OFFSET);
         builder.def_var(state.cont_stack_var, sv);
     }
 
@@ -2693,9 +2708,12 @@ fn emit_entry_label_wrapper(
     let frame_ptr = builder.block_params(entry_block)[0];
     let ctx_ptr = builder.block_params(entry_block)[1];
     let selected = builder.ins().iconst(I64, i64::from(entry_label));
-    builder
-        .ins()
-        .store(MemFlags::trusted(), selected, frame_ptr, ENTRY_LABEL_OFFSET);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        selected,
+        frame_ptr,
+        ENTRY_LABEL_OFFSET,
+    );
     let fref = jit_module.declare_func_in_func(body_id, builder.func);
     let call = builder.ins().call(fref, &[frame_ptr, ctx_ptr]);
     let status = builder.inst_results(call)[0];
@@ -4085,12 +4103,12 @@ fn emit_instrs(
     let typed_initial_fcalls = typed_hot_state.then(|| {
         builder
             .ins()
-            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+            .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET)
     });
     let typed_initial_cont_len = typed_hot_state.then(|| {
         builder
             .ins()
-            .load(I64, MemFlags::trusted(), frame_ptr, CONT_LEN_OFFSET)
+            .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_LEN_OFFSET)
     });
 
     // Create this instance's label-target blocks up front so forward branches
@@ -4124,7 +4142,7 @@ fn emit_instrs(
     let raw_tail_initial_fcalls = raw_tail_budget_state.then(|| {
         builder
             .ins()
-            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+            .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET)
     });
     let raw_lattice_label_arity = loop_lattice_on
         .then_some(self_loop.arity as usize)
@@ -5493,13 +5511,15 @@ fn emit_instrs(
                         // compare) vs a full C-ABI shim call. The overwhelming
                         // common case (fixnum) takes the fast path; BigInt and
                         // other boxed integers fall back to the shim.
-                        let x_base =
-                            builder
-                                .ins()
-                                .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+                        let x_base = builder.ins().load(
+                            I64,
+                            MemFlagsData::trusted(),
+                            frame_ptr,
+                            X_REGS_OFFSET,
+                        );
                         let word = builder.ins().load(
                             I64,
-                            MemFlags::trusted(),
+                            MemFlagsData::trusted(),
                             x_base,
                             (*x as usize * 8) as i32,
                         );
@@ -6193,7 +6213,7 @@ fn emit_instrs(
                 charge_reductions(builder, frame_ptr, 1);
                 let fc = builder
                     .ins()
-                    .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                    .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET);
                 let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
                 let Some((resume_ip, resume_y_len)) =
                     process_label_resume(instrs, source_ips, y_depth, *start)
@@ -6744,7 +6764,7 @@ fn emit_instrs(
                     } else {
                         builder
                             .ins()
-                            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+                            .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET)
                     };
                     let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
                     // Budget-spent unwind: spill at the call ip (re-execute it).
@@ -6825,7 +6845,7 @@ fn emit_instrs(
                             } else {
                                 builder.ins().load(
                                     I64,
-                                    MemFlags::trusted(),
+                                    MemFlagsData::trusted(),
                                     frame_ptr,
                                     CONT_STACK_OFFSET,
                                 )
@@ -7061,7 +7081,7 @@ fn emit_instrs(
                     } else {
                         builder
                             .ins()
-                            .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET)
+                            .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET)
                     };
                     let spent = builder.ins().icmp_imm(IntCC::SignedLessThanOrEqual, fc, 0);
                     // Budget-spent unwind: spill length 0 (y_open == 0 at a tail
@@ -7208,13 +7228,13 @@ fn emit_instrs(
                         } else {
                             let x_base = builder.ins().load(
                                 I64,
-                                MemFlags::trusted(),
+                                MemFlagsData::trusted(),
                                 frame_ptr,
                                 X_REGS_OFFSET,
                             );
                             let word = builder.ins().load(
                                 I64,
-                                MemFlags::trusted(),
+                                MemFlagsData::trusted(),
                                 x_base,
                                 (i * 8) as i32,
                             );
@@ -7233,7 +7253,7 @@ fn emit_instrs(
                 }
                 let fc = builder
                     .ins()
-                    .load(I32, MemFlags::trusted(), frame_ptr, FCALLS_OFFSET);
+                    .load(I32, MemFlagsData::trusted(), frame_ptr, FCALLS_OFFSET);
                 let zero32 = builder.ins().iconst(I32, 0);
                 let spent = builder.ins().icmp(IntCC::SignedLessThanOrEqual, fc, zero32);
                 let backedge_block_args: Vec<BlockArg> =
@@ -7438,7 +7458,7 @@ fn emit_instrs(
             } else {
                 builder
                     .ins()
-                    .load(I64, MemFlags::trusted(), frame_ptr, CONT_STACK_OFFSET)
+                    .load(I64, MemFlagsData::trusted(), frame_ptr, CONT_STACK_OFFSET)
             };
             emit_typed_cont_pop_dispatch(
                 builder,
@@ -7489,7 +7509,7 @@ fn emit_instrs(
         let cont_len = params[2 + usize::from(pending.y_len > 0)];
         let allowed = builder.ins().load(
             I32,
-            MemFlags::trusted(),
+            MemFlagsData::trusted(),
             frame_ptr,
             NATIVE_YIELD_ALLOWED_OFFSET,
         );
@@ -8907,10 +8927,10 @@ fn emit_inline_allocate_one(
 ) {
     let len = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_LEN_OFFSET);
     let cap = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, Y_CAP_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_CAP_OFFSET);
     let has_space = builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
     let ok = builder.create_block();
 
@@ -8930,7 +8950,7 @@ fn emit_inline_allocate_one(
     let next = builder.ins().iadd_imm(len, 1);
     builder
         .ins()
-        .store(MemFlags::trusted(), next, frame_ptr, Y_LEN_OFFSET);
+        .store(MemFlagsData::trusted(), next, frame_ptr, Y_LEN_OFFSET);
 }
 
 fn emit_inline_deallocate_one(
@@ -8945,7 +8965,7 @@ fn emit_inline_deallocate_one(
     let check = builder.create_block();
     let len = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_LEN_OFFSET);
     let has_live = builder.ins().icmp_imm(IntCC::UnsignedGreaterThan, len, 0);
     builder.ins().brif(has_live, check, &[], done, &[]);
 
@@ -8954,10 +8974,10 @@ fn emit_inline_deallocate_one(
     let new_len = builder.ins().iadd_imm(len, -1);
     let y_base = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, Y_REGS_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_REGS_OFFSET);
     let offset = builder.ins().ishl_imm(new_len, 3);
     let slot = builder.ins().iadd(y_base, offset);
-    let word = builder.ins().load(I64, MemFlags::trusted(), slot, 0);
+    let word = builder.ins().load(I64, MemFlagsData::trusted(), slot, 0);
     let tag = builder.ins().band_imm(word, TAG_MASK as i64);
     let is_immediate = builder
         .ins()
@@ -8969,10 +8989,10 @@ fn emit_inline_deallocate_one(
     builder.seal_block(fast);
     builder.switch_to_block(fast);
     let nil = builder.ins().iconst(I64, NIL_WORD as i64);
-    builder.ins().store(MemFlags::trusted(), nil, slot, 0);
+    builder.ins().store(MemFlagsData::trusted(), nil, slot, 0);
     builder
         .ins()
-        .store(MemFlags::trusted(), new_len, frame_ptr, Y_LEN_OFFSET);
+        .store(MemFlagsData::trusted(), new_len, frame_ptr, Y_LEN_OFFSET);
     builder.ins().jump(done, &[]);
 
     builder.seal_block(slow);
@@ -9009,7 +9029,7 @@ fn emit_inline_move_x_y_immediate(
     let in_bounds_block = builder.create_block();
     let y_len = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_LEN_OFFSET);
     let in_bounds = builder
         .ins()
         .icmp_imm(IntCC::UnsignedGreaterThan, y_len, dst_y as i64);
@@ -9021,11 +9041,11 @@ fn emit_inline_move_x_y_immediate(
     builder.switch_to_block(in_bounds_block);
     let y_base = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, Y_REGS_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, Y_REGS_OFFSET);
     let slot_index = builder.ins().iadd_imm(y_len, -1 - dst_y as i64);
     let offset = builder.ins().ishl_imm(slot_index, 3);
     let y_slot = builder.ins().iadd(y_base, offset);
-    let old_word = builder.ins().load(I64, MemFlags::trusted(), y_slot, 0);
+    let old_word = builder.ins().load(I64, MemFlagsData::trusted(), y_slot, 0);
     let old_tag = builder.ins().band_imm(old_word, TAG_MASK as i64);
     let old_immediate =
         builder
@@ -9057,15 +9077,17 @@ fn emit_inline_move_x_y_immediate(
         builder.switch_to_block(fast);
         let shifted = builder.ins().ishl_imm(raw, TAG_SHIFT as i64);
         let tagged = builder.ins().bor_imm(shifted, SMALL_TAG as i64);
-        builder.ins().store(MemFlags::trusted(), tagged, y_slot, 0);
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), tagged, y_slot, 0);
         builder.ins().jump(done, &[]);
     } else {
         let x_base = builder
             .ins()
-            .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+            .load(I64, MemFlagsData::trusted(), frame_ptr, X_REGS_OFFSET);
         let src_word = builder
             .ins()
-            .load(I64, MemFlags::trusted(), x_base, (src_x * 8) as i32);
+            .load(I64, MemFlagsData::trusted(), x_base, (src_x * 8) as i32);
         let src_tag = builder.ins().band_imm(src_word, TAG_MASK as i64);
         let src_immediate =
             builder
@@ -9078,7 +9100,7 @@ fn emit_inline_move_x_y_immediate(
         builder.switch_to_block(fast);
         builder
             .ins()
-            .store(MemFlags::trusted(), src_word, y_slot, 0);
+            .store(MemFlagsData::trusted(), src_word, y_slot, 0);
         builder.ins().jump(done, &[]);
     }
 
@@ -9657,10 +9679,10 @@ fn emit_guarded_x_fixnum_value(
 ) -> cranelift_codegen::ir::Value {
     let x_base = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, X_REGS_OFFSET);
     let word = builder
         .ins()
-        .load(I64, MemFlags::trusted(), x_base, (x * 8) as i32);
+        .load(I64, MemFlagsData::trusted(), x_base, (x * 8) as i32);
     let tag = builder.ins().band_imm(word, TAG_MASK as i64);
     let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
     let ok = builder.create_block();
@@ -9723,11 +9745,11 @@ fn emit_store_int(
     builder.switch_to_block(old_check);
     let x_base = builder
         .ins()
-        .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+        .load(I64, MemFlagsData::trusted(), frame_ptr, X_REGS_OFFSET);
     let slot_offset = (dst_x * 8) as i32;
     let old_word = builder
         .ins()
-        .load(I64, MemFlags::trusted(), x_base, slot_offset);
+        .load(I64, MemFlagsData::trusted(), x_base, slot_offset);
     let old_tag = builder.ins().band_imm(old_word, TAG_MASK as i64);
     let old_is_fixnum = builder
         .ins()
@@ -9740,7 +9762,7 @@ fn emit_store_int(
     let tagged = builder.ins().bor_imm(shifted, SMALL_TAG as i64);
     builder
         .ins()
-        .store(MemFlags::trusted(), tagged, x_base, slot_offset);
+        .store(MemFlagsData::trusted(), tagged, x_base, slot_offset);
     builder.ins().jump(done, &[]);
 
     builder.seal_block(slow);
@@ -9837,10 +9859,10 @@ fn fixnum_operand_value(
             }
             let x_base = builder
                 .ins()
-                .load(I64, MemFlags::trusted(), frame_ptr, X_REGS_OFFSET);
+                .load(I64, MemFlagsData::trusted(), frame_ptr, X_REGS_OFFSET);
             let word = builder
                 .ins()
-                .load(I64, MemFlags::trusted(), x_base, (*i * 8) as i32);
+                .load(I64, MemFlagsData::trusted(), x_base, (*i * 8) as i32);
             let tag = builder.ins().band_imm(word, TAG_MASK as i64);
             let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
             let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
@@ -9854,7 +9876,7 @@ fn fixnum_operand_value(
             }
             let y_len = builder
                 .ins()
-                .load(I64, MemFlags::trusted(), frame_ptr, Y_LEN_OFFSET);
+                .load(I64, MemFlagsData::trusted(), frame_ptr, Y_LEN_OFFSET);
             // Bounds fence: i < y_len, else deopt (the load below would
             // otherwise underflow the top-relative index and read outside the
             // live slab).
@@ -9867,12 +9889,12 @@ fn fixnum_operand_value(
             builder.switch_to_block(ok);
             let y_base = builder
                 .ins()
-                .load(I64, MemFlags::trusted(), frame_ptr, Y_REGS_OFFSET);
+                .load(I64, MemFlagsData::trusted(), frame_ptr, Y_REGS_OFFSET);
             // slot = y_len - 1 - i; addr = y_base + slot * 8.
             let slot = builder.ins().iadd_imm(y_len, -1 - (*i as i64));
             let off = builder.ins().ishl_imm(slot, 3);
             let addr = builder.ins().iadd(y_base, off);
-            let word = builder.ins().load(I64, MemFlags::trusted(), addr, 0);
+            let word = builder.ins().load(I64, MemFlagsData::trusted(), addr, 0);
             let tag = builder.ins().band_imm(word, TAG_MASK as i64);
             let is_fix = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
             let val = builder.ins().sshr_imm(word, TAG_SHIFT as i64);
@@ -12363,7 +12385,7 @@ pub fn execute_jit(
 mod s3d_spike {
     use cranelift_codegen::Context;
     use cranelift_codegen::ir::types::I64;
-    use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MemFlags, UserFuncName};
+    use cranelift_codegen::ir::{AbiParam, Function, InstBuilder, MemFlagsData, UserFuncName};
     use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
     use cranelift_jit::{JITBuilder, JITModule};
     use cranelift_module::{Linkage, Module};
@@ -12495,7 +12517,7 @@ mod s3d_spike {
             b.seal_block(blk);
             let ctx_ptr = b.block_params(blk)[1];
             let v = b.ins().iconst(I64, 42);
-            b.ins().store(MemFlags::trusted(), v, ctx_ptr, 0);
+            b.ins().store(MemFlagsData::trusted(), v, ctx_ptr, 0);
             let ok = b.ins().iconst(I64, 0);
             b.ins().return_(&[ok]);
             b.finalize();
@@ -12527,7 +12549,7 @@ mod s3d_spike {
             let fref = m.declare_func_in_func(callee_id, b.func);
             b.ins().call(fref, &[fp, cp]);
             // Read what the callee wrote through the shared ctx pointer.
-            let read_back = b.ins().load(I64, MemFlags::trusted(), cp, 0);
+            let read_back = b.ins().load(I64, MemFlagsData::trusted(), cp, 0);
             b.ins().return_(&[read_back]);
             b.finalize();
             m.define_function(caller_id, &mut ctx)
