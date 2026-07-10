@@ -1861,16 +1861,72 @@ mod shims_impl {
         0
     }
 
-    const FILTER_REM_NE_ZERO_MAX_CELLS: usize = 8192;
+    /// Fairness backstop for the native list-filter shim: the maximum number of
+    /// source cells a single `shim_filter_rem_ne_zero` call scans before it
+    /// deopts to the interpreter.
+    ///
+    /// Why a backstop and not the old hard 8192 cap: the shim charges reductions
+    /// for every cell it processes, so a long filter DOES burn its budget and the
+    /// enclosing region yields right after -- the only fairness cost of a long
+    /// scan is the LATENCY of one uninterrupted call, not starvation. The old
+    /// 8192 cap, by contrast, returned `JITFRAME_DEOPT` on a merely-long (but
+    /// well-typed) list; the interpreted re-run then re-entered `try_call` per
+    /// recursive helper step, and after `JIT_DEOPT_DEMOTE_THRESHOLD` deopts the
+    /// helper was marked `interpreter_only` PERMANENTLY -- forcing every
+    /// subsequent (including short) filter call in the run onto the interpreter.
+    /// That demotion cascade is the sieve N>=12000 residual (per-prime cost jumps
+    /// ~7x once the first candidate list exceeds the cap). Raising the cap above
+    /// the sieve targets keeps the common case fully native (no deopt, no
+    /// demote); a genuinely pathological list (> backstop) still bounds
+    /// uninterrupted work and falls to the interpreter's own per-reduction
+    /// yields via the existing demote-after-16.
+    ///
+    /// The per-slot-fair, arbitrarily-long filter (yield mid-list, resume) needs
+    /// the native-resume machinery (#25) and is folded into that lane; this
+    /// backstop is the standalone intermediate. Env-overridable via
+    /// `DREAM_JIT_FILTER_MAX_CELLS` for a tighter fairness bound or a larger
+    /// native window.
+    fn filter_rem_ne_zero_max_cells() -> usize {
+        static MAX: OnceLock<usize> = OnceLock::new();
+        *MAX.get_or_init(|| {
+            std::env::var("DREAM_JIT_FILTER_MAX_CELLS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(65536)
+        })
+    }
 
     /// Native body for the compiler-generated list comprehension helper:
     /// `[X || X <- List, X rem P =/= 0]`.
     pub extern "C" fn shim_filter_rem_ne_zero(
         frame: *mut JitFrame,
+        ctx: u64,
+        list_idx: u64,
+        divisor_idx: u64,
+        cost_pack: u64,
+    ) -> u64 {
+        filter_rem_ne_zero_inner(
+            frame,
+            ctx,
+            list_idx,
+            divisor_idx,
+            cost_pack,
+            filter_rem_ne_zero_max_cells(),
+        )
+    }
+
+    /// The filter body with an explicit fairness backstop `max_cells`, so the
+    /// deopt-on-cap path is unit-testable without a 64K-cell list. `max_cells`
+    /// bounds the source cells one call scans before deopting (see
+    /// [`filter_rem_ne_zero_max_cells`]).
+    pub(crate) fn filter_rem_ne_zero_inner(
+        frame: *mut JitFrame,
         _ctx: u64,
         list_idx: u64,
         divisor_idx: u64,
         cost_pack: u64,
+        max_cells: usize,
     ) -> u64 {
         let list = unsafe { decode_operand(frame, list_idx) };
         let divisor = unsafe { decode_operand(frame, divisor_idx) };
@@ -1884,7 +1940,7 @@ mod shims_impl {
         let mut scanned = 0usize;
         while let ReprView::Cons(head, tail) = cur.view() {
             scanned = scanned.saturating_add(1);
-            if scanned > FILTER_REM_NE_ZERO_MAX_CELLS {
+            if scanned > max_cells {
                 return u64::from(JITFRAME_DEOPT);
             }
 
@@ -2898,6 +2954,29 @@ mod tests {
 
         assert_eq!(status, u64::from(JITFRAME_DEOPT));
         assert_eq!(x[0], original);
+    }
+
+    #[test]
+    fn filter_rem_ne_zero_deopts_past_the_cell_backstop() {
+        // A well-typed list LONGER than the fairness backstop deopts, leaving the
+        // args untouched for the interpreter re-run. Exercises the cap path via
+        // the inner fn with a tiny explicit cap (no 64K-cell list needed). The
+        // default backstop (65536) keeps sieve-scale lists fully native.
+        let mut x = vec![Term::nil(); X_REG_COUNT];
+        let list = (1..=6)
+            .rev()
+            .fold(Term::nil(), |tl, n| Term::cons(Term::int(n), tl));
+        x[0] = list.clone();
+        x[1] = Term::int(2);
+        let mut frame = frame_for(&mut x);
+
+        let status = super::shims_impl::filter_rem_ne_zero_inner(&mut frame, 0, 0, 1, 0, 3);
+
+        assert_eq!(status, u64::from(JITFRAME_DEOPT));
+        assert_eq!(
+            x[0], list,
+            "a cap deopt must leave the source list untouched"
+        );
     }
 
     #[test]

@@ -70,16 +70,17 @@ fn shape1_recursion_matches_interpreter_under_the_live_hook() {
 
     // Sieve: saved-Y cons AND a non-member native call-out to the
     // list-comprehension helper. `sieve/1` takes the candidate list [2..N].
-    // N spans native, deep-recursion, and the helper's >8192-cell deopt.
-    // N spans: 50 native; 2000 native-complete outer with the call-out on the OK
-    // path; 4000 deep outer recursion (>512 primes) unwinding + reconstructing the
-    // saved-Y frame across the call-out; 9000 adds the first filter's >8192-cell
-    // deopt (the call-out unwinds at the call ip -> interpreter re-runs it). Larger
-    // N is exercised by the standalone `compile_and_run` sieve test + the CLI row;
-    // the synchronous reconstruct path here is far heavier than the scheduler's.
+    // N spans: 50 native; 4000 deep outer recursion (>512 primes) unwinding +
+    // reconstructing the saved-Y frame across the call-out; 10000 drives the FIRST
+    // candidate list past the old 8192 filter cap -- under the raised fairness
+    // backstop (#30) that list now filters NATIVE-COMPLETE (no deopt, no
+    // demote-to-interpreter cascade), so this locks in that the long-list path
+    // byte-matches the interpreter under the live hook. Larger N is exercised by
+    // the standalone `compile_and_run` sieve test + the CLI row; the synchronous
+    // reconstruct path here is far heavier than the scheduler's.
     let sieve_mod = load("sieve", &atoms, &bif);
     let sieve = atoms.intern("sieve").expect("sieve");
-    let sieve_ns: [i64; 3] = [50, 2000, 4000];
+    let sieve_ns: [i64; 3] = [50, 4000, 10000];
     let sieve_inputs: Vec<Term> = sieve_ns.iter().map(|&n| int_list(2..=n)).collect();
 
     // Increment 2: mutual-recursion SCCs (all in one module).

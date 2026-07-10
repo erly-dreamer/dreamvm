@@ -302,8 +302,9 @@ fn recursion_mode_saved_y_cons_compiles_and_matches_interpreter() {
 /// increment: saved-Y get_list/put_list AND a NON-member native call-out to the
 /// list-comprehension helper `-sieve/1-lc$^0/1-0-/2`. It must COMPILE in
 /// recursion mode and match the interpreter across candidate lists that span
-/// native-complete, deep-unwind, AND the helper's >8192-cell deopt (which
-/// unwinds the call-out at the call ip so the interpreter re-runs it).
+/// native-complete, deep-unwind, AND a candidate list past the old 8192 filter
+/// cap -- which, under the raised fairness backstop (#30), now filters
+/// native-complete (no deopt/demote) and must still byte-match the interpreter.
 #[test]
 fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
     let atom_table = AtomTable::default();
@@ -319,8 +320,8 @@ fn recursion_mode_sieve_call_out_compiles_and_matches_interpreter() {
             .fold(Term::nil(), |acc, x| Term::cons(Term::int(x), acc))
     };
 
-    // 50 (native), 3000 (deep recursion), 10000 (first filter > 8192 cells ->
-    // helper deopt -> call-out unwind + interpreter re-run mid-recursion).
+    // 50 (native), 3000 (deep recursion), 10000 (first filter > old 8192 cap ->
+    // native-complete under the raised backstop, no deopt/demote cascade).
     for n in [50i64, 3000, 10000] {
         let input = candidates(n);
         let interp = dreamvm_interp::call_function(
