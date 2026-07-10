@@ -316,7 +316,10 @@ pub fn bif_counters_new(size: Term, opts: Term) -> Result<Term, Exception> {
 pub fn bif_counters_get(ref_term: Term, index: Term) -> Result<Term, Exception> {
     with_counters(&ref_term, |_backend, c| {
         let idx = cell_index(&index, c.cells.len())?;
-        let val = c.cells[idx].load(Ordering::SeqCst);
+        // Relaxed: OTP reads counters with `erts_atomic64_read_nob` (no barrier),
+        // so `counters` is documented "not fully ordered" and a `get` may observe
+        // a stale-but-eventually-consistent total. See the `add` note.
+        let val = c.cells[idx].load(Ordering::Relaxed);
         Ok(Term::int(val))
     })
 }
@@ -342,7 +345,21 @@ pub fn bif_counters_add(ref_term: Term, index: Term, incr: Term) -> Result<Term,
         let delta = incr_arg(&incr)?;
         // fetch_add wraps on overflow (two's-complement), matching OTP's
         // `incr + read` truncated to 64 bits.
-        c.cells[idx].fetch_add(delta, Ordering::SeqCst);
+        //
+        // Relaxed ordering: OTP's write_concurrency `add` is a plain
+        // `erts_atomic64_read_nob` + `erts_atomic64_set_nob` (no barrier)
+        // because each scheduler owns a PRIVATE cache-line cell -- no other
+        // writer touches it, so a non-atomic read-then-write is safe there.
+        // DREAM shares ONE cell across schedulers (single `AtomicI64` per
+        // counter), so it MUST keep an atomic `fetch_add` to avoid lost
+        // updates, but the ordering can be `Relaxed` to match OTP's `_nob`:
+        // the RMW is still indivisible (no lost updates on any ordering) and
+        // the differential suite's join barrier (all workers reply, THEN the
+        // parent reads) establishes the happens-before the final `get` needs.
+        // The per-scheduler sharding OTP uses is the deferred contention lever
+        // (see the module perf note); on x86 this instruction is `LOCK XADD`
+        // regardless of ordering, so the win here is on weakly-ordered ISAs.
+        c.cells[idx].fetch_add(delta, Ordering::Relaxed);
         Ok(ok())
     })
 }
@@ -367,7 +384,8 @@ pub fn bif_counters_sub(ref_term: Term, index: Term, decr: Term) -> Result<Term,
         // `add(Ref, Ix, -Decr)`: negate at arbitrary precision then range-check
         // as an increment, matching `counters:sub/3`'s Erlang wrapper.
         let delta = decr_arg(&decr)?;
-        c.cells[idx].fetch_add(delta, Ordering::SeqCst);
+        // Relaxed atomic fetch_add: see the `add` note (OTP `_nob`).
+        c.cells[idx].fetch_add(delta, Ordering::Relaxed);
         Ok(ok())
     })
 }
@@ -390,7 +408,11 @@ pub fn bif_counters_put(ref_term: Term, index: Term, value: Term) -> Result<Term
     with_counters(&ref_term, |_backend, c| {
         let idx = cell_index(&index, c.cells.len())?;
         let val = value_arg(&value)?;
-        c.cells[idx].store(val, Ordering::SeqCst);
+        // Relaxed store: OTP writes the base cell with `erts_atomic64_set_nob`
+        // (no barrier). See the `add` note. DREAM's single-cell design means
+        // `put` and a concurrent `add` on the same cell race the same way OTP's
+        // documented "not fully ordered" contract already allows.
+        c.cells[idx].store(val, Ordering::Relaxed);
         Ok(ok())
     })
 }
