@@ -205,15 +205,29 @@ the same reason) -- the win is RECYCLING the boxed alloc, driving the
 wave-4 allocator/slab track. Subsystem FIRST-BASELINES landed
 (scripts/perf-subsystems.sh; runs/subsystem-baselines-2026-07-10.md).
 
-Wave 4 queue (task list; STEWARD RULE: FAIL-class subsystem rows jump
-the queue): FIX-NOW gen_tcp receiver deadlock + ETF map ordering
-(below); binary_parse 28.8x (unboxed match-context); counters 18.6x
-(fresh-ok-atom + SeqCst); ETF codec 5.4x (Term-native, skip the
-erly_etf tree); socket list-mode 3.75x (after the deadlock fix); the
-global-allocator experiment then (conditionally) the boxed slab pool;
-the native-resume stub + ProcessImpl pool + filter-cap adjudication
-(ONE joint-design seam); the NIF-surface perf floor (B7/B2/B3); the
-admission-generalization corpus sizing (measure-only).
+Wave 4a LANDED (2026-07-10 FINAL; run docs in docs/perf/runs/): the
+gen_tcp deadlock (two bugs: the boot-eval driver's 10ms wake-deaf poll
++ accepted-socket {active,_} inheritance; ssh reader-starvation
+limitation DELETED), binary_parse -> 22.3x, counters -> 11.8x, the ETF
+map-order NOT-A-BUG adjudication, and the allocator experiment
+(mimalloc/jemalloc flags landed default-OFF; slab pool CANCELLED --
+the allocator captures its ceiling). Wave 4b/5 queue (task list):
+- the native-resume stub + ProcessImpl pool + filter-cap adjudication
+  (ONE joint-design seam lane -- the structural headline),
+- IMMEDIATE ATOMS (term-model change; subsumes the boxed-ok churn, the
+  tabled-bools lead, and the arc-A untabled-atom hazard class),
+- the allocator default-flip decision package (variant acceptance +
+  target-+S RSS; mimalloc speed pick / jemalloc RSS pick),
+- Term-native ETF codec (5.4x row) + socket list-mode (3.75x; bulk
+  sizing now unblocked) + the socket trap ready-buffered fast path
+  (35-64us -> OTP ~2-4us) + timer churn re-baseline,
+- interpreter per-opcode overheads (DispatchStep drop glue 5.3% self +
+  tagged::view 6.4% -- fresh evidence post-dating ADR 0018),
+- GC region retention/reuse (the sieve mmap-churn lead; stacks with
+  the allocator), the JIT bit-syntax walk (binparse residual 22x),
+- accepted-socket {active,_} DEFAULT parity check (no-surprises),
+- the NIF-surface perf floor (B7/B2/B3) + the admission-generalization
+  corpus sizing (measure-only).
 
 Still queued behind wave 3:
 - **gen_server per-hop machinery**: the ~55K-instruction `$gen_call`
@@ -270,24 +284,6 @@ Still queued behind wave 3:
   note the custom JITMemoryProvider fix stays BLOCKED (JITMemoryKind
   still private in 0.133.1 -- see the [Perf/JIT] relocation-overflow
   entry).
-
-## v0.7 Robustness / parity bugs (fix-now class, found by the 2026-07-10 subsystem baselines)
-
-- **gen_tcp receiver DEADLOCK under sustained one-directional load
-  (HIGH).** Plain loopback, DREAM both ends: a sender streaming
-  64-byte {packet,4} frames stalls BOTH sides reproducibly at the 52nd
-  packet (all packet modes incl. active; +S1/2/4; separate VMs too;
-  ~60 frames at 100 KiB; reused listeners stall short connections).
-  OTP handles 2000+ trivially. CONTRADICTS known-limitations.md's
-  scoping (ssh-client-vs-foreign-daemon only) -- the limitation is
-  materially broader; it was latent because no tested shape streams
-  tens of packets one-directionally. Attribution (code-read): not
-  socket_recv_framed's leftover handling -- upstream, in how the
-  scheduler re-polls the socket trap future once unread data piles up
-  (the reader-starvation family). Repro recipe in
-  `docs/perf/runs/subsystem-baselines-2026-07-10.md`. Also BLOCKS the
-  bulk networking baselines (socket/TLS rows capped at one short
-  connection).
 
 ### v0.7 PERF-PARITY LEDGER
 

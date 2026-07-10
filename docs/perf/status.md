@@ -300,20 +300,20 @@ HOST CAVEAT: an unrelated agent was active on the box during this run
 (it killed background processes mid-sweep); wall rows carry more noise
 than usual -- the counters companion below is the decision signal.
 
-| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-10 evening) | status | Dominant cost |
+| Workload | D-cmp ms | C-cmp ms | ratio (2026-07-10 FINAL, quiet box) | status | Dominant cost |
 | --- | ---: | ---: | ---: | --- | --- |
-| ring | 38.54 | 15.87 | **2.43x** | FAIL | was 2.98x; R2a/R2b/R2c seam landed (-4.3% ins); next: W wake hints + message-copy |
-| sieve (N=16000) | 636.19 | 10.06 | **63.26x** | FAIL | NEW row past the red-zone cliff (see sizing note); N=8000 wall ~38ms incl. floor. Lever: native deep recursion via unwind-spill |
-| factorial | 224.98 | 630.06 | **0.36x** | PASS | bignum-dominated (DREAM faster) |
-| fib | 55.80 | 49.58 | **1.13x** | PASS | was 1.29x; cranelift 0.133 ride-alongs + wall noise; counters say 1.21 ins |
-| gen_server | 68.36 | 10.21 | **6.70x** | FAIL | was 7.57x; R2c unblocked the switch. Residual = the ~55K-ins $gen_call hop (W hints / message-copy levers) |
-| mutual | 14.35 | 11.27 | **1.27x** | PASS | stable (1.35x prior); counters 1.26 ins / 1.21 cyc |
-| tailchain | 0.00 | 5.34 | **--** | PASS (degenerate) | D-raw fell TO the startup floor -- the row needs a resize (bigger N); counters below (0.60 ins) are the honest number |
-| callext | 28.88 | 27.88 | **1.04x** | PASS | seqlock export cache: no regression (the must-not-regress gate) |
-| callext_bif | 13.40 | 32.30 | **0.41x** | PASS | DREAM faster (was 0.66x) |
+| ring | 35.56 | 17.11 | **2.08x** | FAIL | was 2.98x this morning; R2 seam + wake hints + borrows compounded. Next: gen_server-machinery levers apply here too |
+| sieve (N=16000) | 248.99 | 10.03 | **24.83x** | FAIL | was 63.26x; native recursion mode landed (-43% ins on the row). Residual = the filter-shim 8192-cell fairness cap (adjudication queued) |
+| factorial | 228.01 | 644.73 | **0.35x** | PASS | DREAM faster (bignum) |
+| fib | 58.39 | 50.10 | **1.17x** | PASS | counters 1.21 ins / 1.21 cyc |
+| gen_server | 70.20 | 10.36 | **6.78x** | FAIL | machinery-bound ($gen_call ~55-100K ins/hop); levers = immediate atoms, allocator, native-resume stub |
+| mutual | 16.61 | 11.02 | 1.51x wall | PASS (counters) | WALL-FLOOR-NOISE row: counters are byte-stable at 1.26 ins / 1.23 cyc (423.5M ins verified thrice on this binary); a 2ms floor swing flips the 16ms wall verdict -- counters are the determination here |
+| tailchain (100M) | 80.29 | 103.55 | **0.78x** | PASS | first real reading at the resized N; DREAM faster (counters 0.61 ins) |
+| callext | 21.66 | 28.32 | **0.76x** | PASS | was 1.04x -- the inline epoch guard flipped it to DREAM-FASTER |
+| callext_bif | 18.07 | 32.33 | **0.56x** | PASS | DREAM faster |
 
 Hardware-counter companion (`scripts/perf-counters.sh`, OTP pinned
-`+S 1:1 +sbwt none`, per-VM boot subtracted, r=5, 2026-07-10 WAVE-2 --
+`+S 1:1 +sbwt none`, per-VM boot subtracted, r=5, 2026-07-10 FINAL --
 the box stayed busy through this re-baseline, so COUNTERS ARE THE
 DETERMINATION for the wave-2 batch; the wall table above is the wave-1
 evening run and gets its full re-run at the next quiet window. Wave-2
@@ -340,8 +340,32 @@ Macro sampler (`scripts/perf-macro.sh`, 2026-07-10 wave-2, wall, 3 rounds):
 
 | Workload | DREAM med | C BEAM med | note |
 | --- | ---: | ---: | --- |
-| mix compile (plug_bandit app only) | 2.946 s | 0.388 s | **~7.6x, down from 8.3x** -- and measured on a BUSIER box than the 8.3x run, so the direction is real (the seqlock + epoch + wake-hint work compounds on the compile workload) |
-| boot-to-halt | 0.013 s | 0.109 s | DREAM boots ~8x faster (single-binary bundle) |
+| mix compile (plug_bandit app only) | 2.903 s | 0.403 s | **~7.2x (2026-07-10 FINAL, quiet box)** -- 8.3x -> 7.6x -> 7.2x across the day's waves |
+| boot-to-halt | 0.013 s | 0.105 s | DREAM boots ~8x faster (single-binary bundle) |
+
+WAVE-4a UPDATE (2026-07-10 FINAL, all integrated + gated): the gen_tcp
+"deadlock" was TWO bugs, both FIXED -- a 10ms blind-sleep poll in the
+boot-eval driver deaf to socket wakes (per-op gen_tcp cost 10ms ->
+35-64us; the daemon/`dream run` paths were never affected) and
+accepted sockets not inheriting the listener's explicit `{active,_}`
+(a real hang from packet 1). The ssh reader-starvation entry in
+known-limitations.md is DELETED (one leg closed earlier by the
+active-mode framing fix, the other by this). Subsystem re-baseline on
+the final binary: binary_parse 28.8x -> **22.3x** (in-place match
+context + int-fast band/bor/bxor; residual = interpreter per-opcode
+dispatch, the JIT bit-syntax lane), counters 18.6x -> **11.8x** (the
+BIF built a fresh 16-shard AtomTable per call; orderings now
+OTP-cited: counters `_nob`->Relaxed, atomics keep `_mb`->SeqCst),
+etf/zlib/tls unchanged as expected. The ETF map-order finding was
+adjudicated NOT-A-BUG (DREAM is always-canonical, byte-matching OTP
+`[deterministic]`). ALLOCATOR EXPERIMENT: mimalloc/jemalloc behind
+default-OFF flags; mimalloc wins every speed row (sieve -32% ins/-34%
+RSS from GC-region churn, mix compile -7.1% ins, gen_server -3.2%)
+with RSS costs on some rows; jemalloc confirms directionality and is
+the leaner-RSS pick. The slab-pool lane is CANCELLED (the allocator
+captures its ceiling at one-line risk). Flip decision packaged
+separately (`runs/allocator-experiment-2026-07-10.md`); bulk socket
+row re-sizing is now UNBLOCKED by the deadlock fix.
 
 Daemon-shape baseline (`scripts/perf-daemon.sh`, FIRST baseline
 2026-07-10: both VMs through their `erl -noshell -eval` front door at

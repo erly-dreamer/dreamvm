@@ -44,42 +44,36 @@ v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
 
 ## Now
 
-**v0.7 perf campaign: waves 1-3 LANDED + subsystem baselines taken (2026-07-10); wave 4 queued.**
-Wave 3 (integrated, validated -- partitioned sweep 9670/9670 zero
-failures, acceptance 62/0, gate green, PUSHED): sieve native recursion
-mode (deep rows -32%/-43% ins; true-SCC admission fix), the leaf-deopt
-module-Arc share, send/receive borrow discipline (interp + JIT), the
-msgcopy decomposition (deep copy proven IRREDUCIBLE -- recycling is the
-lever), and the region re-entry root-cause (run_one rebuilds the full
-ProcessBifCtx per continuation slot; honest end-state = the
-NATIVE-RESUME STUB, the join of the R2 seam and the JIT hook path).
+**v0.7 perf campaign: waves 1-4a LANDED (2026-07-10); wave 4b/5 queued.**
+Four integrated waves in one day, all validated (gate green under
+1.94 throughout; final quiet-box baseline in `docs/perf/status.md`).
+The day's arc: R2 fast-resume seam -> export-cache seqlock ->
+cranelift 0.133.1/MSRV 1.94 -> epoch inline -> wake hints -> sieve
+native recursion -> subsystem first-baselines -> the wave-4a fixes
+(gen_tcp deadlock, binary_parse, counters, allocator experiment).
 
-Subsystem FIRST-BASELINES (scripts/perf-subsystems.sh;
-runs/subsystem-baselines-2026-07-10.md): FAIL binary_parse 28.8x /
-counters 18.6x / etf 5.4x / socket-list 3.75x / timers ~2.7x; PASS
-zlib 0.91x + tls-handshake 0.58x (DREAM faster). TWO fix-now findings:
-a gen_tcp receiver DEADLOCK under one-directional load (blocks bulk
-networking baselines; broader than known-limitations.md scoped) and
-ETF map-pair ordering divergence (breaks [deterministic] canonical
-order). Board otherwise: fib 1.21 / mutual 1.26 / tailchain 0.61 /
-ring 3.63 / gen_server 9.12 (counters, single-sched rig); daemon
-pingpong ~9.8x ins invariant of +S; mix compile ~7.6x.
+FINAL BOARD (quiet box, 2026-07-10): PASS fib 1.17x, mutual 1.26x
+(counters; the wall row is floor-noise-sensitive), callext 0.76x +
+callext_bif 0.56x + tailchain 0.78x + factorial 0.35x (all DREAM
+FASTER). FAIL ring 2.08x (was 2.98x at dawn), gen_server 6.78x
+(machinery-bound), sieve-16000 24.8x (was 63x; filter-cap residual),
+binary_parse 22.3x (was 28.8x; interpreter-dispatch residual),
+counters 11.8x (was 18.6x), etf 5.4x, socket-list 3.75x. Macro: mix
+compile 7.2x (was 8.3x at dawn); boot ~8x FASTER than erl; daemon
+pingpong ~9.8x ins invariant of +S. gen_tcp per-op: 10ms -> 35-64us
+(the deadlock fix). The ssh reader-starvation known-limitation is
+DELETED.
 
-Wave 4 (queued in the task list + backlog; STEWARD RULE: FAIL-class
-subsystem rows jump the queue): 4a = the gen_tcp deadlock fix, the ETF
-map-order fix, counters per-op cost, binary_parse unboxed
-match-context. 4b = the global-allocator experiment (then
-conditionally the boxed slab pool), the native-resume stub +
-ProcessImpl pool + filter-cap adjudication (ONE joint-design seam
-lane), the Term-native ETF codec, socket list-mode (after the deadlock
-fix), the NIF-surface perf floor (B7/B2/B3), and the
-admission-generalization corpus sizing (measure-only).
+Wave 4b/5 queue: `backlog.md` "the process-row program" carries the
+ranked list (native-resume stub joint-seam lane, immediate atoms,
+allocator flip package, ETF codec, socket bulk levers, per-opcode
+dispatch overheads, GC region retention, JIT bit-syntax, NIF perf
+floor, corpus sizing, accepted-socket active-default parity check).
 
-Operational: target dirs are hard-guarded against tmpfs in both repos'
-scripts (a Rust target on tmpfs exhausts HOST memory); prune idle slot
-targets before dispatching new worktree lanes; RUSTUP_TOOLCHAIN=1.94.0
-needed in shells whose env predates the mise pin; an external agent on
-this host kills DETACHED processes -- keep validation tool-parented.
+Operational (unchanged): tmpfs hard guards; prune idle slot targets
+before dispatch; RUSTUP_TOOLCHAIN=1.94.0 in stale-env shells;
+tool-parented validation (external agents on the host may kill
+detached processes); counters are the determination under load.
 
 Do not re-pick receive-candidate ownership as an isolated patch. It was
 correctness-clean but regressed `ring` and `gen_server` counters. The same
