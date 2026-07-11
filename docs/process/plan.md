@@ -97,15 +97,20 @@ persistent_term read, typed register/whereis/unregister, process
 flags; IntoDest global/via MOVED to C2 per the lane's OTP finding.
 E2: interception-as-registry-data + collision/drift, the -vsn
 fingerprint realization, the native_info layering breadcrumb).
-IN FLIGHT: **lane-c1 only** (erly-core wiring; its erly branch
-c1-core-extensions lives on the SHARED live erly -- see
-orchestration.md "The erly topology"; supervisor-semantics evidence
-= orchestrator adjudication at landing). NEW SDK increments from
-owner framing: C1b supervision-tree authoring sugar, C3b the
-dreamvm-native SDK crate, E3's Rust-facing introspection twin.
-NEXT after C1: C2 surface design FABLE-in-loop (04-messaging.md
-pins signatures; inherits IntoDest global/via + the F2/F3 tribunal
-cases); then C1b/C3b/C3 per orchestration.md.
+**C1 GEN_SERVER HALF LANDED, DUAL-REPO** (erly main: additive
+handle_continue + the [alias]-block repair that un-broke cargo
+xtask; dreamvm main: arm-with-ref timer op + spawn_gen_server +
+roundtrip proofs; sweep 9832/9832 pushed). Supervisor evidence
+ADJUDICATED NO GAP (citations spot-verified vs supervisor.erl).
+IN FLIGHT: lane-c1 continues with the SUPERVISOR WIRING (the C1
+remainder; crash -> MonitorDown -> restart is its gate). NEW SDK
+increments from owner framing: C1b supervision-tree authoring sugar,
+C3b the dreamvm-native SDK crate, E3's Rust-facing introspection
+twin. NOW IN THE ORCHESTRATOR LOOP: **C2 surface design** (fable per
+orchestration.md; 04-messaging.md pins the signatures; C2 inherits
+IntoDest global/via from C6's finding + tribunal F2/F3 promotion;
+its mechanical halves become opus briefs once signatures are
+pinned).
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
