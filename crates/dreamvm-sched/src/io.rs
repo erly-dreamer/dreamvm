@@ -196,6 +196,21 @@ pub struct SchedulerIo {
     /// one-shot `Sender`.
     pub query_rx: MpscReceiver<SubstrateQuery>,
 
+    /// Runtime child-spawn request channel -- producer half (v0.8 C1 supervisor
+    /// seam). A tokio-hosted supervisor pushes a
+    /// [`crate::SpawnChildRequest`] (a `&mut Scheduler` factory + a one-shot
+    /// reply) via `Scheduler::spawn_child_sender` and blocks on the reply for the
+    /// spawned child's pid. Held here so the receiver outlives every supervisor
+    /// task. The sibling of `query_tx` for the one host action that needs
+    /// `&mut Scheduler` (spawning a real child) rather than a table read.
+    pub spawn_child_tx: MpscSender<crate::SpawnChildRequest>,
+
+    /// Runtime child-spawn request channel -- consumer half (v0.8 C1). Drained
+    /// at slot entry by `drain_spawn_child_requests`, ordered alongside
+    /// `drain_substrate_queries`. Non-blocking `try_recv`; empty for every node
+    /// without a Rust supervisor, so the drain is a no-op there.
+    pub spawn_child_rx: MpscReceiver<crate::SpawnChildRequest>,
+
     /// Cross-scheduler signal inbox -- producer half (multi-scheduler R2).
     ///
     /// A sibling scheduler routing a send/signal to a pid *this* scheduler owns
@@ -407,6 +422,7 @@ impl SchedulerIo {
         let (host_op_bounded_tx, host_op_bounded_rx) =
             tokio::sync::mpsc::channel(EXTERNAL_INGRESS_BOUND);
         let (query_tx, query_rx) = std::sync::mpsc::channel();
+        let (spawn_child_tx, spawn_child_rx) = std::sync::mpsc::channel();
         let (sched_inbox_tx, sched_inbox_rx) = Channel::<CrossSchedSignal>::new();
         Self {
             port_table: PortTable::new(),
@@ -420,6 +436,8 @@ impl SchedulerIo {
             external_ingress_active: AtomicBool::new(false),
             query_tx,
             query_rx,
+            spawn_child_tx,
+            spawn_child_rx,
             sched_inbox_tx,
             sched_inbox_rx,
             sched_inbox_notify: Arc::new(tokio::sync::Notify::new()),

@@ -888,6 +888,7 @@ impl Scheduler {
                     self.drain_host_ops();
                     self.drive_rust_hosts();
                     self.drain_substrate_queries();
+                    self.drain_spawn_child_requests();
                 }
 
                 self.drain_scheduler_inbox();

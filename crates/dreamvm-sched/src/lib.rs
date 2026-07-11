@@ -62,6 +62,7 @@ pub mod queue;
 pub mod routing;
 mod run_loop;
 pub mod scheduler_set;
+mod spawn_child;
 mod task;
 
 /// Test-only re-exports of internal helpers that integration tests pin against
@@ -91,6 +92,7 @@ pub use environment::{BifDispatch, Environment};
 pub use io::SchedulerIo;
 pub use migration::MigratableProcess;
 pub use module_registry::ModuleRegistry;
+pub use spawn_child::{SpawnChildFactory, SpawnChildRequest};
 // The native-callback-into-BEAM handle was RELOCATED to `dreamvm-node-substrate`
 // (Blocker A: `dreamvm-bif-ssl` cannot edge up to `dreamvm-sched`, but can reach
 // `dreamvm-node-substrate` same-layer). Re-exported here so
@@ -1767,6 +1769,19 @@ impl Scheduler {
     /// channel serialises them onto the single scheduler consumer.
     pub fn host_op_sender(&self) -> std::sync::mpsc::Sender<dreamvm_node_substrate::HostOp> {
         self.io.host_op_tx.clone()
+    }
+
+    /// Clone the runtime child-spawn request sender (v0.8 C1 supervisor seam).
+    ///
+    /// A tokio-hosted supervisor's start / restart closure builds a
+    /// [`SpawnChildRequest`] (a factory + a one-shot reply), pushes it here, and
+    /// blocks on the reply for the spawned child's pid; the scheduler runs the
+    /// factory under `&mut Scheduler` at the slot boundary via
+    /// [`Self::drain_spawn_child_requests`]. The exact request/reply sibling of
+    /// [`Self::substrate_query_sender`], for the one host-side action that needs
+    /// `&mut Scheduler` (spawning a real child process) rather than a table read.
+    pub fn spawn_child_sender(&self) -> std::sync::mpsc::Sender<SpawnChildRequest> {
+        self.io.spawn_child_tx.clone()
     }
 
     /// Clone the BOUNDED external-ingress `HostOp` sender (v0.8 A4 / substrate R2).

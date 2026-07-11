@@ -12,10 +12,11 @@ use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_l
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
 use dreamvm_port::PortMessage;
-use dreamvm_process::signal_queue::Signal;
+use dreamvm_process::signal_queue::{Signal, down_message};
 use dreamvm_process::{
     DistSendTarget, ExitReason, MonitorRef, MsgToken, PendingDistDemonitor, PendingDistMonitor,
-    PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken, SpawnOpts,
+    PendingDistSend, PendingDistSpawnReply, ProcessStatus, SeqTraceToken, SignalDispatch,
+    SpawnOpts,
 };
 use dreamvm_resources::cross_sched::CrossSchedSignal;
 use dreamvm_resources::{DistEvent, os_signal_inbox, socket_delivery};
@@ -2153,10 +2154,133 @@ impl Scheduler {
     ///
     /// Ordered alongside `drain_host_ops` in the `run_one` prologue. Empty for
     /// every scheduler that installs no host, so this is a no-op there.
+    /// Convert every pending SIGNAL in each installed native host's signal
+    /// queue into a mailbox message (or an exit) -- the non-interpreter analog
+    /// of `dreamvm_interp::drain_signals` (v0.8 C1).
+    ///
+    /// A native `RustProcess` runs no bytecode, so nothing drives its signal
+    /// queue on its own: without this, a monitor `DOWN` (a supervised child's
+    /// crash) or a linked `EXIT` delivered to a supervised host would sit in its
+    /// signal queue forever and never reach `handle_message`. This mirrors the
+    /// per-signal handling the interpreter's `LoopRec` drain performs (and the
+    /// ADR-0015 conformance harness reproduces): a `Down` becomes the OTP
+    /// `{'DOWN', Ref, process, Object, Reason}` message (gated on the monitor
+    /// still being live), a trapped `Exit` becomes `{'EXIT', From, Reason}` (or
+    /// kills a non-trapping host), and `Monitor` / `Link` bookkeeping signals are
+    /// folded in. Runs immediately before [`Self::drive_rust_hosts`] so the
+    /// resulting messages are flushed through `handle_message` the same slot.
+    pub(super) fn drain_rust_host_signals(&mut self) {
+        if self.io.rust_hosts.is_empty() {
+            return;
+        }
+        let pids: Vec<ErlPid> = self.io.rust_hosts.iter().map(|h| h.pid().clone()).collect();
+        let at = self.arc_atom_table();
+        for pid in pids {
+            loop {
+                let signal = self.table.get_mut(&pid).and_then(|p| p.next_signal());
+                let Some(signal) = signal else {
+                    break;
+                };
+                match signal {
+                    Signal::Down {
+                        ref_id,
+                        pid: watched,
+                        reason,
+                    } => {
+                        // Deliver only while the monitor is still live (interp B1):
+                        // a demonitor'd ref drops its stale DOWN.
+                        let still_subscribed = self
+                            .table
+                            .get(&pid)
+                            .map(|p| {
+                                p.rare_opt()
+                                    .is_some_and(|r| r.monitors_out.contains_key(&ref_id))
+                            })
+                            .unwrap_or(false);
+                        if still_subscribed {
+                            let msg = down_message(&ref_id, &watched, reason, &at);
+                            if let Some(proc) = self.table.get_mut(&pid) {
+                                proc.push_with_token(msg, None);
+                                proc.rare_mut().monitors_out.remove(&ref_id);
+                            }
+                        }
+                    }
+                    Signal::Exit {
+                        from,
+                        reason,
+                        link_exit,
+                        normal_kills,
+                        ..
+                    } => {
+                        // Capture the observer-visible cascade reason before
+                        // `deliver_exit_signal` consumes `reason` (kill -> killed
+                        // only on a direct, non-link exit -- interp `drain_signals`).
+                        let cascade_reason = if reason.is_kill() && !link_exit {
+                            ExitReason::Abnormal(dreamvm_term::Term::from(
+                                at.intern("killed").expect("atom cap"),
+                            ))
+                        } else if reason.is_normal() {
+                            ExitReason::Normal
+                        } else if reason.is_kill() {
+                            ExitReason::Kill
+                        } else {
+                            ExitReason::Abnormal(reason.term_clone(&at))
+                        };
+                        let died = {
+                            let table = &mut self.table;
+                            // Stale-link guard: a link-exit for a link this host no
+                            // longer holds is a no-op (interp continue arm).
+                            if link_exit
+                                && table
+                                    .get_mut(&pid)
+                                    .map(|p| !p.rare_mut().links.remove(from.inner()))
+                                    .unwrap_or(true)
+                            {
+                                continue;
+                            }
+                            let Some(proc) = table.get_mut(&pid) else {
+                                break;
+                            };
+                            SignalDispatch::deliver_exit_signal(
+                                proc,
+                                &from,
+                                reason,
+                                link_exit,
+                                normal_kills,
+                                &at,
+                            )
+                        };
+                        if died {
+                            self.table.exit_process(&pid, cascade_reason);
+                        }
+                    }
+                    Signal::Monitor { ref_id, by } => {
+                        if let Some(p) = self.table.get_mut(&pid) {
+                            p.rare_mut().monitors_in.insert(ref_id, by.inner().clone());
+                        }
+                    }
+                    Signal::Link { from } => {
+                        if let Some(p) = self.table.get_mut(&pid) {
+                            p.rare_mut().links.insert(from.inner().clone());
+                        }
+                    }
+                    // Unlink / UnlinkAck / SetGroupLeader / ... are not part of the
+                    // native host contract yet; consume + ignore (they never fire
+                    // for the current hosts).
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub(super) fn drive_rust_hosts(&mut self) {
         if self.io.rust_hosts.is_empty() {
             return;
         }
+        // Fold each host's pending signals (monitor DOWN, linked EXIT) into its
+        // mailbox first, so `handle_message` sees them this same slot -- a native
+        // host runs no interpreter to drain its own signal queue.
+        self.drain_rust_host_signals();
         // R3 drive instrumentation: an `Instant` pair around the whole pass
         // (per-pass wall) plus per-host timing + reduction attribution keyed by
         // native type. Only reached when hosts exist, so the no-host slot pays
@@ -2235,6 +2359,34 @@ impl Scheduler {
     /// home scheduler (the same generalisation `HostOp::Reply` gets); the v0.6
     /// global host runs single-scheduler, so the direct read is faithful. The
     /// routing point is this method, marked for the multi-scheduler series.
+    /// Run every queued runtime child-spawn request under `&mut Scheduler` and
+    /// answer its one-shot reply (v0.8 C1 supervisor seam).
+    ///
+    /// The `&mut Scheduler` sibling of [`Self::drain_substrate_queries`]: a
+    /// tokio-hosted supervisor's start / restart closure cannot hold
+    /// `&mut Scheduler` to spawn a real child, so it pushes a
+    /// [`crate::SpawnChildRequest`] carrying a factory and blocks on the reply.
+    /// This runs each factory (which spawns + installs a child gen_server host)
+    /// on the scheduler thread and sends the pid back. Requests are collected
+    /// first so the `&self.io` borrow is released before each factory runs
+    /// against `&mut self`. Non-blocking + empty for any node without a Rust
+    /// supervisor.
+    pub(super) fn drain_spawn_child_requests(&mut self) {
+        // Collect first: a factory takes `&mut Scheduler`, which conflicts with
+        // holding the `self.io.spawn_child_rx` borrow the `try_recv` loop needs.
+        let mut requests = Vec::new();
+        while let Ok(req) = self.io.spawn_child_rx.try_recv() {
+            requests.push(req);
+        }
+        for req in requests {
+            let result = (req.factory)(self);
+            // A dropped reply receiver means the supervisor task already ended;
+            // the spawned child (if any) is orphaned, which the supervisor's own
+            // teardown reclaims. Benign no-op.
+            let _ = req.reply.send(result);
+        }
+    }
+
     pub(super) fn drain_substrate_queries(&mut self) {
         while let Ok(query) = self.io.query_rx.try_recv() {
             match query {
