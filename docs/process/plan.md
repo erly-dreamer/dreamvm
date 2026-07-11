@@ -125,7 +125,6 @@ through; the dreamvm-native SDK crate: layer-10 prelude,
 one-dependency smoke gate, the author_surface compile guard). NEW
 increment from C3b's find: **C2b the typed callback boundary**
 (erly_etf callbacks vs TermRef codec -- the two-term-worlds close;
-<<<<<<< HEAD
 in 10-increments). **C3 PROTOCOL FABLE-PINNED + DISPATCHED** (c3-protocol-sheet.md in
 the session scratchpad): HostOp::Eval carrying the A3
 CompletionSender; one reply route for success AND crash
@@ -154,29 +153,22 @@ verbatim; the LiveVm facade cluster closing B5's deferral; the one
 follow-on = the 06-imports instructions:u re-pin, a perf-stat task).
 C3's final rider (the C3b scaffolding collapse -- dreamvm-native
 tests at ONE dev-dep) pushed with record 9886/9886 (main 5e4791d4).
-IN FLIGHT: **lane-c4** (typed imports + C5 R6-inline rider, slot-2)
-and **lane-c2b** (the typed callback boundary, slot-4) -- the
-Phase-C fan-out; briefs in the session scratchpad. NEXT on their
-landing: C7 (+ pg exit-route + C6 dist wraps) lanes; then D1/D2;
-D3 fiber core = fable-in-loop; then E-phase; E5 = fable
+**C2b LANDED + INTEGRATED + PUSHED** (typed callback boundary over
+the C1 home: TypedGenServer with the REQUIRED handle_foreign
+decode-miss arm, spawn_typed_gen_server as an additive
+TypedAdapter over spawn_gen_server, SDK prelude re-exports; the
+integration riders closed two gaps -- OffHeapTerm re-exported from
+dreamvm-messaging, Node::spawn_typed_gen_server reaching the typed
+home from the Node/LiveVm surface; sweep 9890/9890, main 0d0b870b).
+IN FLIGHT: **lane-c4** (typed imports + C5 R6-inline rider, slot-2;
+C5 done, imports in progress) and **lane-c7** (kernel events as
+Delivery + the pg exit-route rider, slot-1; fable-pinned brief
+brief-lane-c7-kernel-events.md -- mask-gated additive
+classify_with_kernel, reuse of the monitor_nodes/os-signal/pg-host
+seams, pg mint-pid-first + HostExitRoute, multi_call helper). NEXT:
+C6 dist-wraps lane (held until c4 lands -- Node-surface overlap);
+then D1/D2; D3 fiber core = fable-in-loop; then E-phase; E5 = fable
 orchestrates.
-=======
-in 10-increments). ZERO lanes out. **C3 EVAL HALF LANDED** (3 commits,
-fully tested, NOT yet pushed): `HostOp::{Eval,CancelEval}` + the
-eval-runner channel-alias route (real transient runner, exit arm =
-monitor, caller-owned timeout kills + unregisters), `Node::eval` /
-`eval_blocking` (codec surface over `EvalHandle`), and the persistent
-headless boot (`Vm::build_persistent_scheduler` L7 + `HeadlessVm::spawn`
-L8 -- the layer-split resolution, since `Node` is L8 above the dreamvm
-L7 crate). DEFERRED as a C3 messaging-half follow-on (named blockers):
-`Node::{send,call,call_blocking,spawn}` + `{global,_}`/`{via,_,_}`
-resolver (call blocked on `reply_gen_call` routing a LOCAL alias-form
-reply to the caller pid, not the channel alias); the dreamvm-test facade
-cluster (needs off-thread introspection); the eval bench + `06-imports`
-re-pin (coupled with the idle-wake `Notify` -- else the backstop
-dominates a wall measurement; re-pin is instructions:u vs gen_call).
-THEN C2b/C4/C5/C7 lanes over C3's substrate; then D1/D2.
->>>>>>> d2691fe8 (docs(rust-interop): C3 eval half + persistent boot landed; messaging half + bench deferred)
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
