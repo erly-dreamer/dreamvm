@@ -133,6 +133,27 @@ Third-party native crates test themselves without booting a cluster:
   porting crate captures oracles from the ORIGINAL NIF on real BEAM
   (a provided escript) and replays them against its Rust kernels -- the
   same discipline first-party surfaces use, offered to the ecosystem.
+- **Fixture provenance for the NON-port case.** The more common v0.8
+  tester is not porting a NIF -- they are a Rust crate whose typed
+  imports call a business-logic Elixir module that evolves
+  independently, with no "original" to diff against. The convention:
+  the BEAM-side team publishes versioned `.beam` fixtures from their
+  CI (a fixtures artifact per release); the Rust crate PINS a fixture
+  version in its dev-dependencies and `vm.load_beam`s it; drift
+  surfaces as a `verified_against`-style warning when the pinned
+  fixture version falls behind the wrapper version the manifest
+  declares. Same discipline as oracle replay -- committed, versioned,
+  provenance-stamped test inputs -- pointed at a moving target.
+
+**Cross-compiling your own manifest.** The prebuilt-flavor matrix
+covers first-party binaries; a team running `dreamvm build` against a
+mixed fleet (x86_64 CI runners, arm64 nodes) builds PER TARGET on
+matching runners (or via cargo cross-compilation where their native
+deps allow) -- one manifest, N binaries, each `build_info`-stamped with
+its triple; deploy matches triple to node. The musl-vs-gnu posture for
+self-built binaries mirrors the first-party one (publish/build both
+where the fleet mixes). Stated here because the 2am version of this
+question is "why does the arm64 node crash-loop on an x86_64 binary."
 
 Ships EARLY (first-party surfaces dogfood it), because the rustler port
 guide (`09-acceptance.md` gate) is only credible if the testing story

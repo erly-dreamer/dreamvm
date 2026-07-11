@@ -47,6 +47,48 @@ without crashing, without special-casing, and without being lied to.
   are REAL from day one -- derived from the trap seam's own in-flight
   accounting -- never sentineled; the demo beat depends on that.
 
+## The verb contract: costs, bounds, one API
+
+Rules for the whole `dreamvm:*` family, mined from the
+agent-operability design and applied from day one:
+
+- **Every verb carries a cost class** (runtime: O(1) / O(n)-capped /
+  heavy / stop-the-world; plus resource footprint where it arms
+  anything). The poster child: `get_state/1` LOOKS like a read but is
+  a control-message round trip with a `'$busy'` timeout -- its docs
+  say so. No verb ships without its class.
+- **Enumeration verbs are bounded by default.** `native_info/0` and
+  `resource_info/1` return capped pages with a continuation, not an
+  unbounded table walk -- neither a REPL user nor a future agent
+  should be able to exhaust a large node by enumerating it.
+- **One API for humans and agents.** No parallel machine-facing verb
+  set: whatever a future MCP/agent surface projects, it projects THESE
+  verbs, so guardrails and docs cannot drift apart.
+- **Rankings carry the victim-vs-culprit caveat.** The process with
+  the largest `rust_memory` may be a backpressure VICTIM of an
+  upstream producer, not the leak; tooling built over these verbs
+  presents caller/callee context, not bare top-N lists.
+
+## The boundary-cross event (the trace vocabulary's native entries)
+
+The prototype archaeology named it twice independently: the canonical
+cross-language provenance event. Every native boundary crossing --
+import call out, BEAM-to-native call in, trap/offload submit + resume
+-- is a first-class trace event carrying direction, tier, MFA (or
+native type + fn), duration, and trap-vs-immediate. Two consumers from
+day one: the trace/3-compatible surface (so `:dbg` shows boundary
+crossings inline with sends/receives) and the deschedule-reason
+vocabulary (schedule-out events say WHY: preempt / receive-block /
+trap-or-offload -- which is exactly where suspended fibers and parked
+traps become visible to profiling instead of vanishing).
+
+The same events make **wait profiles** answerable: "why is my Rust
+process slow" decomposes into time-in-run-queue / time-receive-blocked
+/ time-in-trap-or-offload / time-executing -- the time-attributed
+history behind `native_info`'s point-in-time `pending` field. Profile
+first, then this is the four-bucket answer the point sample cannot
+give.
+
 ## State inspection: `#[derive(Inspect)]`
 
 One derive renders a process's Rust state as a map-shaped term on
@@ -80,18 +122,45 @@ dump, so "which native crate versions was this node running" is never a
 forensic question. This is the same terse-reason / fat-dump split BEAM
 already practices.
 
-**Design goal carried forward from the boundary-precedent survey:**
-backtraces should LINK across the boundary -- a native crash's trace
-continuing into the BEAM frames that entered it. The coroutine library
-underpinning the fiber tier documents parent-stack backtrace linkage
-from the last resume point; that capability is NOT yet spike-verified
-(the fiber spike tested cancellation/panic/cost, not backtraces) --
-verify it during D3 before this doc claims it as shipped behavior. The
-canonical native-boundary failure of other
+**The tiered cross-language stack model** (the mined design, adopted):
+
+- **Tier 1 -- crash-time stitching (cheap, ships with E3).** A stitched
+  trace is one list interleaving BEAM frames
+  (`{Module, Fun, Arity, [{file, _}, {line, _}]}`), boundary markers
+  (`{dream_boundary, import | bif | spawn, MFA}`), and Rust frames
+  (`{rust, PathBinary, [{file, _}, {line, _}]}`) -- tag-dispatchable by
+  ordinary pattern match, so existing formatters degrade gracefully
+  and native-aware ones render the whole story. (Depth default is
+  generous -- callback stacks eat frames faster than pure code.)
+- **Tier 2 -- live mixed stacks for suspended fibers.** A parked fiber
+  has a complete, walkable native stack at its suspend point; the sync
+  tier can answer "where is this process" with a genuinely mixed LIVE
+  stack, not just a crash-time one. The coroutine library documents
+  parent-stack linkage from the last resume point; NOT yet
+  spike-verified (the fiber spike tested cancellation/panic/cost, not
+  backtraces) -- verify during D3 before claiming.
+- **Tier 3 -- step-across debugging in one session:** research-grade,
+  explicitly not promised.
+
+Two more crash-forensics mechanisms adopted from the mining pass:
+**send-ring provenance** -- the crash path freezes a bounded
+recent-senders ring so the native crash report can answer "who sent
+this pid what, recently" without live tracing having been on; and
+**crash-loop re-arming** -- a bounded recently-crashed set means the
+SECOND crash of a crash-looping native process comes up pre-armed
+(deeper backtrace, state capture on), so the diagnostics you wish you
+had are on by the time the loop repeats.
+
+The canonical native-boundary failure of other
 ecosystems is observability that "feathers out" at the seam; DREAM
-treats cross-boundary attribution (backtraces, reduction accounting via
-substrate delta R3, watchdog naming the native type + function on a
-long schedule) as part of the product, not tooling polish.
+treats cross-boundary attribution (the stitched stacks, boundary-cross
+events, reduction accounting via substrate delta R3, watchdog naming
+the native type + function on a long schedule) as part of the product,
+not tooling polish. One honest asymmetry to state with the rest:
+`process_info(group_leader)` is real on native pids, and the Logger
+bridge routes through it -- raw `println!`/stderr from native code does
+NOT follow group-leader redirection (it is host stdout); the bridge is
+the blessed path for output that should behave like BEAM IO.
 
 ## The operator's existing tools work (verify, then claim loudly)
 

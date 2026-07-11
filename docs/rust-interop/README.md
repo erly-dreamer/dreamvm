@@ -44,7 +44,10 @@ objects, no runtime translation layer.
     machines, tail recursion, selective receive, hot reload).
 13. `13-lints.md` -- machine-checked footguns: the enforcement ladder
     (types > macros > lints) and the DVM-L0xx catalog.
-14. `open-questions.md` -- what is deliberately unresolved, each with
+14. `14-embedding.md` -- DREAM as a crate: the inverse deployment
+    (`Dream::start`, boot profiles, runtime-ownership modes, the
+    adoption ladder).
+15. `open-questions.md` -- what is deliberately unresolved, each with
     its trigger.
 
 ## Relationship to the rest of the tree

@@ -66,7 +66,9 @@ protocols (serde-feel derives), `?` error flow, `!Send` locals on the
 stack of a process that reads top-to-bottom. And in embedded mode the
 relationship inverts: DREAM links INTO a Rust binary the way SQLite
 links into an app -- a plain `main()` can host a supervision tree and
-join a BEAM cluster.
+join a BEAM cluster (`14-embedding.md`). The persona is attested twice
+over in the design archaeology, in nearly identical words: "DREAM as a
+crate they include, not a runtime they deploy to."
 
 Both audiences get the same honest deal on trust: compiled-in Rust is
 full-trust code, strictly safer than a C NIF (safe Rust + panic

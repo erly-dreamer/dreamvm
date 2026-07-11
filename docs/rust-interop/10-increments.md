@@ -42,7 +42,11 @@ sequences them.
   align with the erly genserver-core `{noreply, State, Timeout}`
   consumer before freezing. [S]
 - **A7 R3 drive instrumentation** (timing + reduction attribution on
-  the native drive pass; feeds the watchdog + `08`). [S]
+  the native drive pass; feeds the watchdog + `08`). Implementation
+  risk note: the watchdog naming a native TYPE (not just a pid)
+  requires real attribution plumbing through the drive path -- a small
+  work item the capability language elsewhere assumes; do not
+  under-scope. [S]
 
 ## Phase B -- codec + Env surface (the public crate is born)
 
@@ -177,6 +181,20 @@ no tier ships fire-and-forget spawn.
   in `dreamvm build`/`dreamvm lint` + the initial DVM-L0xx catalog +
   `--explain` pages; warn-by-default, `--deny-lints` for CI. The
   Tier-B Dylint pack follows on false-positive pressure. [S-M]
+- **E7 Embedded mode** (`14-embedding.md`): promote the headless-VM
+  mechanics to `Dream::start`/`DreamConfig`/`stop` (boot profiles,
+  the two runtime-ownership modes, panic=unwind boot check,
+  one-instance rule), feature-gate documentation, a gateway-shaped
+  example under test. Mostly API commitment + docs over existing
+  machinery. [M]
+- **E3b Surface inventory + tier enforcement.** The delivery mechanism
+  for acceptance gate 4: ONE reference page listing every `dreamvm:*`
+  export + `dreamvm-native` public item with its stability tier
+  (experimental/candidate/stable) and owning subsystem -- the compat
+  matrix pointed inward -- plus the Rust-side enforcement convention
+  (sealed traits / `#[non_exhaustive]` markers carrying `stability:`
+  doc tags for the internal tier). Without this, the tier gate has no
+  artifact. [S]
 - **E5 (CP) Tokenboard + the port guide + the acceptance run.**
   Staged: seams on one node first, then 3-node + survival beats. The
   port guide is validated by porting the demo's own crate. [M-L]

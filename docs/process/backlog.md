@@ -137,6 +137,15 @@ entry.
    bif-gap-sweep` + the stdlib-coverage sweep. (Coverage != byte-match on
    VM-internal values.)
 
+4. **The 3-question idea filter** (lifted from the differentiator
+   thesis; proven in the 2026-07 prototype-archive triage). Any
+   new-idea intake scores three axes before earning a bucket: does it
+   serve CERTAINTY (things behave as specified), CONTINUITY (systems
+   survive change), or REACHABILITY (the capability is reachable from
+   where users already are)? Zero on all three -> park it regardless
+   of shine; for accepted ideas the axes name WHICH story they
+   strengthen.
+
 ## Milestone shape
 
 The live shape is the groomed sections below (the source of truth; specific counts

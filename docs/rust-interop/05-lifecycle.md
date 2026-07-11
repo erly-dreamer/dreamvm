@@ -99,7 +99,10 @@ analog rides the same counting-allocator instrumentation the
 observability design sketches for `rust_memory`: an opted-in process
 whose attributed native allocations exceed its declared budget is
 killed with a truthful `{memory_exceeded, Bytes}` exit through the
-normal path -- supervisor restarts it, VM survives. This converts the
+normal path -- supervisor restarts it, VM survives. Guardrails explain
+themselves: every runtime self-defense event (this kill, a
+bounded-ingress refusal) carries WHAT was limited, WHY, and a
+remediation pointer -- never a bare reason atom. This converts the
 unbounded-allocation VM-fatal class into ordinary let-it-crash for
 every process that opts in. Enforcement is only as honest as
 attribution (per-process allocation tagging is straightforward for
@@ -145,7 +148,11 @@ Native crate upgrades roll via supervised restart + rolling deploy
 (`06-imports.md` and `07-assembly.md` carry the reload story). On
 restart there is no live in-memory state to migrate -- so there is no
 native `code_change`, and that is BEAM-faithful: OTP runs `code_change`
-only on in-place hot upgrade, never on crash-restart. The migration
+only on in-place hot upgrade, never on crash-restart. (Related trap
+worth one sentence: OTP supervisors do NOT re-run `init/1` on a hot
+reload either -- child specs are frozen at startup; a Rust-hosted
+supervised subtree inherits exactly that semantics, and spec changes
+take an explicit update, not a reload.) The migration
 story is **init-from-durable-state**: the process reconstructs from
 persistent_term / ETS / its supervisor's handoff in `init`, exactly as
 a restarted gen_server does. (This is why native persistent_term read
@@ -240,6 +247,22 @@ in-place reload). The gate is honest: `build_info`/`verified_against`
 schema-checks the target before handing off, and a refused handoff
 FALLS BACK to the supervisor restart path (init-from-durable-state) --
 so opting in is strictly additive, never a new failure mode.
+
+**Epoch fencing (the zombie-origin case).** The choreography above
+assumes the origin reaches quiescence cleanly. The failure the design
+must survive is the origin that DOESN'T -- a partition, a stuck fiber,
+a supervisor-forced takeover after the handoff timeout -- leaving a
+still-alive ZOMBIE that writes to the shared durable state
+(persistent_term/ETS/DB) after the successor has resumed. The
+precedented fix ships with the contract: every activation carries a
+monotonic EPOCH token, minted at spawn/resume and carried on its
+durable-state writes; the store-facing write path refuses a stale
+epoch (`{error, stale_epoch}`), so a zombie's late writes bounce
+instead of corrupting. Forced takeover = successor resumes at epoch
+N+1 and the zombie is fenced the moment it next touches state, whether
+or not it ever learns it lost. (Same mechanism Orleans uses for
+grain-activation fencing; here it is one token + one comparison on the
+opt-in mobility path only -- non-mobile processes never see it.)
 
 **Scope boundary vs OTP's distributed applications.** The handoff
 contract is RUNTIME-DRIVEN peer handoff; it deliberately does NOT make

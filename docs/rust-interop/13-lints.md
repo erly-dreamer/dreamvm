@@ -114,6 +114,18 @@ Resources (`02`, substrate 1.8):
 - **DVM-L041 env-from-drop** (warn). Reaching any `Env`-shaped
   capability from a `Drop` impl ("Drop is memory only; effects belong
   to `on_owner_down`"). [A]
+- **DVM-L042 resource-in-exit-reason** (warn). A `Resource<T>` (or a
+  term containing one) used as an exit/abnormal reason. The reason term
+  fans out to every link/monitor recipient, so the resource's `Drop`
+  (a file close, a socket release) is delayed until the LAST recipient
+  processes the signal -- a scarce handle held open by a crash
+  notification. Blessed: exit with a descriptive term; close or drop
+  the resource first. [B -- needs types]
+- **DVM-L043 await-call-holding-from** (warn). Awaiting/parking on an
+  outbound `call` inside a callback or receive arm that holds an
+  un-replied `From` -- the reentrancy deadlock (`04-messaging.md`
+  "The defer discipline"). Blessed: `call_nb` + stash the `From`.
+  [A for the literal shapes; B for call-graph depth]
 
 The catalog is expected to grow from exactly three sources: review
 passes like the ones that seeded it, field reports (every confirmed

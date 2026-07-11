@@ -18,7 +18,10 @@ remains sacrosanct; costume abstractions remain banned.
   still no user code in the inbox path) is verified additive, and the
   names `recv_matching`/`recv_pattern` are reserved for it.
   Trigger: a real consumer the stash + EEP-76 idioms cannot express
-  without contortion.
+  without contortion. (Historical grounding, mined: BEAM's own
+  mailbox-starvation lesson -- long predicate scans on busy mailboxes
+  defeat the yield contract -- is exactly why the scan admits no
+  user-authored predicates.)
 - **Session-typed conversation layer.** The strongest external lesson
   (a BEAM-inspired Rust runtime lost 18 months to typed-channel
   deadlocks before landing typestate protocols). DREAM's gen_server-
@@ -52,7 +55,24 @@ remains sacrosanct; costume abstractions remain banned.
   SIGSEGV into a controlled fiber-only exit -- the true fix for the one
   VM-fatal class the tier adds. Needs owned signal-handler wiring;
   unsafe; evidence-gated. Trigger: any real-workload overflow abort, or
-  the tier's promotion from experimental.
+  the tier's promotion from experimental. (Mechanism menu pre-derived
+  in the archaeology for the adjacent watchdog problem: layered
+  JIT/backedge cooperative checks + a signal-based escape valve --
+  start from that trade-off analysis, not from scratch.)
+- **Contract-drift telemetry for typed imports.** Aggregate decode
+  failures per import site ("this reply shape mismatched N times since
+  the last deploy") as the runtime early-warning face of `06`'s
+  boot/reload validation. Cheap counter on an existing failure path.
+  Trigger: the first field report of a silently-drifting import.
+- **Process-exit observer seam.** A runtime hook on ANY process exit
+  (distinct from per-pid monitors and the tracer): fleet-wide native
+  exit telemetry without monitoring every pid. Trigger: an operator
+  consumer; the crash-report path (E3) covers the abnormal-exit slice
+  today.
+- **Batch-aware Home-1 callback.** Pull N queued messages in one
+  callback for high-throughput services (amortize the callback
+  round-trip). Minor ergonomic; trigger: a measured Home-1 throughput
+  consumer.
 - **Fiber-tier promotion (experimental -> candidate).** Trigger: the
   overflow ladder holding under real workloads + the double-panic
   documentation proving sufficient + no soundness findings against the
@@ -134,7 +154,32 @@ remains sacrosanct; costume abstractions remain banned.
   Component-model async is still moving upstream -- another reason not
   to build early. The one obligation v0.8 carries: keep registration/
   dispatch tables runtime-insertable-shaped (they already are -- the
-  Tier-0 registry and inventory land as data, not code).
+  Tier-0 registry and inventory land as data, not code). PRE-DERIVED
+  for that ADR (mined, do not re-research): epoch interruption is
+  default-TERMINAL (trap/unwind) -- a resumable per-slot yield needs
+  the async-fiber + epoch-deadline combination with the trap outcome
+  carrying the suspended execution; the plugin threat model is already
+  cataloged (infinite loop -> epoch trap; memory bomb -> store cap;
+  capability probe -> typed error + mandatory audit log; store
+  flooding -> byte quota; OUTPUT BOMB -- marshaling crosses before any
+  cap, invoke needs its own max-output budget; COMPILE-TIME attack --
+  install needs its own budget; crash-loop plugin -> auto-disable
+  after N traps); and its kill triggers are named (WIT-world churn
+  twice within an LTS window; a default-config wasmtime sandbox
+  escape; marshaling cost above the jiffy-class estimate).
+- **Dev-mode native reload (dlopen, inner-loop only).** Named a
+  non-goal for production; the MECHANICS are pre-derived so the
+  eventual tool does not rediscover them as UB: NEVER unload old
+  generations (old fn/drop/vtable pointers stay valid for in-flight
+  values -- BEAM's two-version model in a dlopen coat);
+  GENERATION-TAGGED resource downcasts (`TypeId` does NOT version with
+  layout -- a gen-N resource downcast by gen-N+1 code is silent memory
+  corruption; the fix is one integer compare yielding a
+  `stale_resource` error); fingerprint (rustc + dreamvm + flag hash)
+  mismatch REFUSES, never warns (the failure is UB later, not an error
+  now); statics reset per generation (documented surprise). Shares the
+  runtime-insertable-tables obligation -- a third consumer of that one
+  requirement. Trigger: a real inner-loop demand after D3.
 - **Capability profiles in the manifest.** Deliberately absent until
   something enforces them (the WASM tier is the natural enforcer).
   The code-side invariant that keeps this buildable -- no ambient

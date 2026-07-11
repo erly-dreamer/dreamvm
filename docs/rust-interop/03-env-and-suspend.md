@@ -44,7 +44,10 @@ methods of `impl Env<CanSuspend>` above. The receive verbs (`recv`,
 `recv_refs`, `try_recv`) are NOT `Env` methods; they live on the
 `Fiber` handle (below), because receiving consumes the mailbox, not
 the VM-effect capability. Any doc phrase like "the suspend verbs"
-means exactly this set.
+means exactly this set. GOVERNANCE: this surface's central risk is
+verb sprawl -- a new suspend verb requires the same walk-level
+justification as a new outcome-protocol variant, argued in this doc,
+not accreted in code review.
 
 - A `#[bif]` body receives `&mut BifEnv` and **cannot name** a suspend
   verb -- misuse is a compile error (a sealed `IsSuspendable` bound with
