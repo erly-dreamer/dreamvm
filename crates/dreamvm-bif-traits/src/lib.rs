@@ -15,7 +15,7 @@ use erly_symbols::{Atom, Pid, Ref};
 
 mod env;
 pub mod pole;
-pub use env::{BifEnv, Env};
+pub use env::{BifEnv, Env, Priority, RegisterError};
 
 /// A per-Scheduler view of the loaded-module export table queried by
 /// `erlang:function_exported/3`. Implemented by `dreamvm_bif_erlang::
@@ -286,6 +286,65 @@ pub trait BifProcess {
         None
     }
 
+    /// Read the node-global `persistent_term` value under `key`, copied into
+    /// the caller's arena, or `None` (the substrate op backing
+    /// [`Env::persistent_term_get`]). Default `None` -- a stub / off-slot
+    /// context has no `PersistentTermTable`; `ProcessImpl<P>` routes to the
+    /// per-VM store on the `ProcessBifCtx`, matching the BIF read's copy-out
+    /// cost shape.
+    fn persistent_term_get(&mut self, _ctx: &mut Self::Ctx<'_>, _key: &Term) -> Option<Term> {
+        None
+    }
+
+    /// Register `name` for `pid` in the node-global name registry (the
+    /// substrate op backing [`Env::register`]). Default `Ok(())` for stubs
+    /// with no registry; `ProcessImpl<P>` routes to `ProcessTable`, enforcing
+    /// the `undefined`-reserved / name-taken / already-named / not-alive guards
+    /// OTP's `erts_register_name` applies.
+    fn register_name(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _name: &Atom,
+        _pid: &Pid,
+    ) -> Result<(), crate::RegisterError> {
+        Ok(())
+    }
+
+    /// Resolve `name` to its registered pid, or `None` (the substrate op
+    /// backing [`Env::whereis`]). Default `None`; `ProcessImpl<P>` routes to
+    /// `ProcessTable::whereis_name` (a port registration reports `None` -- the
+    /// native registry surface addresses processes).
+    fn whereis_name(&mut self, _ctx: &mut Self::Ctx<'_>, _name: &Atom) -> Option<Pid> {
+        None
+    }
+
+    /// Remove `name` from the registry, returning whether it was present (the
+    /// substrate op backing [`Env::unregister`]). Default `false`;
+    /// `ProcessImpl<P>` routes to `ProcessTable::unregister_name`.
+    fn unregister_name(&mut self, _ctx: &mut Self::Ctx<'_>, _name: &Atom) -> bool {
+        false
+    }
+
+    /// Set the executing process's `trap_exit` flag, returning its previous
+    /// value (the substrate op backing [`Env::set_trap_exit`]). Default
+    /// `false`; `ProcessImpl<P>` routes to the process's flags via
+    /// `SignalDispatch::process_flag_trap_exit`.
+    fn set_trap_exit(&mut self, _ctx: &mut Self::Ctx<'_>, _on: bool) -> bool {
+        false
+    }
+
+    /// Set the executing process's scheduler `priority`, returning its previous
+    /// value (the substrate op backing [`Env::set_priority`]). Default
+    /// `Normal`; `ProcessImpl<P>` routes to the process's flags via
+    /// `SignalDispatch::process_flag_priority`.
+    fn set_priority(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _priority: crate::Priority,
+    ) -> crate::Priority {
+        crate::Priority::Normal
+    }
+
     // NOTE: `spawn` is intentionally NOT a verb here. Native-process spawn
     // semantics (MFA vs native closure, the run-queue-fairness question) are
     // owned by the NativeProcess process-tier chunk (substrate change #3 in
@@ -475,5 +534,56 @@ mod tests {
             "the stub default cancels nothing"
         );
         assert_eq!(env.read_timer(&r), None, "the stub default reads nothing");
+    }
+
+    /// The C6 coverage-wrap verbs (persistent_term read, name registry, runtime
+    /// process flags) forward from `Env` to the `BifProcess` substrate ops.
+    /// Against a stub with no store / registry / process state they hit the
+    /// trait defaults; this confirms the verb surface exists and routes through
+    /// the trait. The real machinery routing is exercised in `dreamvm-interp`
+    /// against a live `ProcessTable` (and by the existing `persistent_term:*` /
+    /// `register/2` / `process_flag/2` BIF suites).
+    #[test]
+    fn env_coverage_wrap_verbs_forward_to_the_bif_process_ops() {
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let mut mock = MockProcess::new();
+        let mut ctx = ();
+        let mut env = Env::new_bif(&mut mock, &mut ctx, Pid::new(node.clone(), 0, 0, 0));
+
+        // persistent_term read: the stub has no table -> None.
+        assert_eq!(
+            env.persistent_term_get(&Term::atom(Atom::from_utf8(b"missing").unwrap())),
+            None,
+            "the stub default reads no persistent_term"
+        );
+
+        // Name registry: register defaults Ok, whereis None, unregister false.
+        let name = Atom::from_utf8(b"my_server").unwrap();
+        let pid = Pid::new(node.clone(), 7, 0, 0);
+        assert_eq!(
+            env.register(&name, &pid),
+            Ok(()),
+            "the stub default accepts registration"
+        );
+        assert_eq!(
+            env.whereis(&name),
+            None,
+            "the stub default resolves nothing"
+        );
+        assert!(
+            !env.unregister(&name),
+            "the stub default removes nothing (reports false)"
+        );
+
+        // Process flags: both return the stub's prior default.
+        assert!(
+            !env.set_trap_exit(true),
+            "the stub default reports prior trap_exit = false"
+        );
+        assert_eq!(
+            env.set_priority(Priority::High),
+            Priority::Normal,
+            "the stub default reports prior priority = normal"
+        );
     }
 }

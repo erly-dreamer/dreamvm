@@ -40,10 +40,50 @@
 
 use dreamvm_error::Exception;
 use dreamvm_term::Term;
-use erly_symbols::{Pid, Ref};
+use erly_symbols::{Atom, Pid, Ref};
 
 use crate::BifProcess;
 use crate::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
+
+/// Scheduler priority of a process (`erlang:process_flag(priority, _)`).
+///
+/// The native mirror of the four-level BEAM run-queue priority
+/// (`dreamvm_process::ProcessPriority`, wrapped here so the layer-5 `Env`
+/// surface names a priority without depending on the process crate). The new
+/// priority takes effect at the process's next re-enqueue, exactly as the BIF
+/// path behaves. OTP source: `erl_process.h` `PRIORITY_{MAX,HIGH,NORMAL,LOW}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Priority {
+    /// Maximum priority (`PRIORITY_MAX`).
+    Max,
+    /// High priority (`PRIORITY_HIGH`).
+    High,
+    /// Normal priority -- the default (`PRIORITY_NORMAL`).
+    Normal,
+    /// Low priority (`PRIORITY_LOW`).
+    Low,
+}
+
+/// Why [`Env::register`] rejected a name registration.
+///
+/// The typed native mirror of the BEAM-observable `register/2` badarg causes
+/// (`dreamvm_process::NameRegError` plus the BIF-layer `undefined` guard).
+/// OTP source: `erts/emulator/beam/register.c::erts_register_name` (the
+/// `fvalue` causes) + `bif.c::register_2` (the `name == am_undefined` reject).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegisterError {
+    /// The name is already registered by some other process or port
+    /// (`cause => none` on the BEAM side).
+    NameTaken,
+    /// The target process already holds a registered name -- a process may
+    /// hold at most one (`cause => registered_name`).
+    AlreadyRegistered,
+    /// The target process is not alive (`cause => notalive`).
+    NotAlive,
+    /// The name is reserved: the atom `undefined` is the "not registered"
+    /// sentinel and cannot be registered (OTP `register_2` rejects it).
+    ReservedName,
+}
 
 /// The native call context. See the module doc for the design.
 ///
@@ -144,8 +184,30 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
         self.proc.should_yield()
     }
 
-    /// Re-enter the dispatch loop to apply a user fun with `args`. The
-    /// `proc`/`ctx` disjoint split borrow is what makes this type-check.
+    /// Apply a user fun handle with `args`, re-entering the dispatch loop, and
+    /// return its result (`03-env-and-suspend.md` "the `apply` contract").
+    ///
+    /// `fun_term` is a fun handle -- a `Term` whose repr is a fun value
+    /// (a local closure or an external `fun M:F/A`). A non-fun raises
+    /// `error:badfun`, an arity mismatch `error:badarity`, matching
+    /// `erlang:apply/2`.
+    ///
+    /// **Non-suspending, on both poles.** `apply` is available on `BifEnv`
+    /// (`NoSuspend`) and the suspendable `Env` alike, and on both it is the
+    /// in-process, non-suspending re-entry: the fun runs on YOUR process, YOUR
+    /// reductions, YOUR fate -- the capability does not change with the caller's
+    /// tier. A callee that tries to suspend raises the catchable
+    /// `error:{inline_apply_suspended, MFA}` (substrate delta R6, wired with the
+    /// first `#[import(inline)]` consumer in C5); until then a suspend attempt
+    /// from an applied fun cannot arise, because no suspend verb is reachable
+    /// without a `CanSuspend` carrier the callee does not hold.
+    ///
+    /// The result is the raw `Term`. The typed `apply<T: Decode>` spelling that
+    /// decodes the result (like `eval`) rides the public typed-`Env`
+    /// consolidation over the `dreamvm-nif` codec; it is not a layer-5 wrap
+    /// (the codec lives in a crate this one does not depend on).
+    ///
+    /// The `proc`/`ctx` disjoint split borrow is what makes this type-check.
     #[inline]
     pub fn apply(&mut self, fun_term: &Term, args: &[Term]) -> Result<Term, Exception> {
         self.proc.apply_fun(fun_term, args, Some(&mut *self.ctx))
@@ -228,5 +290,70 @@ impl<'e, 'a, Proc: BifProcess, S: Pole> Env<'e, 'a, Proc, S> {
     #[inline]
     pub fn read_timer(&mut self, timer_ref: &Ref) -> Option<u64> {
         self.proc.access_timer(&mut *self.ctx, timer_ref, false)
+    }
+
+    // --- persistent_term read (C6) ---------------------------------------
+
+    /// Read the value stored under `key` in the node-global `persistent_term`
+    /// store, or `None` if the key is absent (BEAM `persistent_term:get/1,2`).
+    ///
+    /// The value is copied into the caller's arena, exactly as the BIF read
+    /// does (the reader owns a GC-able copy and never holds a pointer into the
+    /// table-owned store) -- so this verb's cost shape matches
+    /// `persistent_term:get`, no cheaper and no more expensive. Read-mostly by
+    /// design: writes stay on the BEAM side (a `put` copies the whole key table
+    /// and can trigger a global GC), so there is no native write facade here.
+    #[inline]
+    pub fn persistent_term_get(&mut self, key: &Term) -> Option<Term> {
+        self.proc.persistent_term_get(&mut *self.ctx, key)
+    }
+
+    // --- local name registry (C6) ----------------------------------------
+
+    /// Register `name` for `pid` in the node-global local name registry
+    /// (BEAM `erlang:register/2`), returning `Err` with the typed cause on the
+    /// BEAM-observable failure conditions. This surface addresses processes; a
+    /// port is registered only from the BEAM side.
+    #[inline]
+    pub fn register(&mut self, name: &Atom, pid: &Pid) -> Result<(), RegisterError> {
+        self.proc.register_name(&mut *self.ctx, name, pid)
+    }
+
+    /// Resolve `name` in the node-global local name registry to its live pid,
+    /// or `None` if the name is unregistered (BEAM `erlang:whereis/1` --
+    /// which returns the atom `undefined` in that case). A name bound to a
+    /// PORT (only possible via BEAM-side `register/2`) also reports `None`:
+    /// this native surface addresses processes.
+    #[inline]
+    pub fn whereis(&mut self, name: &Atom) -> Option<Pid> {
+        self.proc.whereis_name(&mut *self.ctx, name)
+    }
+
+    /// Remove the registration for `name`, returning whether one existed
+    /// (BEAM `erlang:unregister/1`, which raises `badarg` on an absent name --
+    /// this verb reports it as `false` instead of raising, the honest native
+    /// spelling).
+    #[inline]
+    pub fn unregister(&mut self, name: &Atom) -> bool {
+        self.proc.unregister_name(&mut *self.ctx, name)
+    }
+
+    // --- runtime process flags (C6) --------------------------------------
+
+    /// Toggle the executing process's `trap_exit` flag, returning its previous
+    /// value (BEAM `erlang:process_flag(trap_exit, _)`). When set, exit signals
+    /// from links arrive as `{'EXIT', From, Reason}` messages instead of
+    /// propagating.
+    #[inline]
+    pub fn set_trap_exit(&mut self, on: bool) -> bool {
+        self.proc.set_trap_exit(&mut *self.ctx, on)
+    }
+
+    /// Set the executing process's scheduler `priority`, returning its previous
+    /// value (BEAM `erlang:process_flag(priority, _)`). The new priority takes
+    /// effect at the next re-enqueue.
+    #[inline]
+    pub fn set_priority(&mut self, priority: Priority) -> Priority {
+        self.proc.set_priority(&mut *self.ctx, priority)
     }
 }

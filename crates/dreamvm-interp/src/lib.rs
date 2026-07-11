@@ -8163,6 +8163,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 // `dreamvm-interp` (layer 7 -> layer 6 inversion would be a cycle).
 // ---------------------------------------------------------------------------
 
+/// Map the layer-5 [`dreamvm_bif_traits::Priority`] the `Env` names to the
+/// process crate's `ProcessPriority` the flag machinery takes (C6).
+fn priority_to_process(p: dreamvm_bif_traits::Priority) -> dreamvm_process::ProcessPriority {
+    match p {
+        dreamvm_bif_traits::Priority::Max => dreamvm_process::ProcessPriority::Max,
+        dreamvm_bif_traits::Priority::High => dreamvm_process::ProcessPriority::High,
+        dreamvm_bif_traits::Priority::Normal => dreamvm_process::ProcessPriority::Normal,
+        dreamvm_bif_traits::Priority::Low => dreamvm_process::ProcessPriority::Low,
+    }
+}
+
+/// The inverse of [`priority_to_process`] -- render the flag machinery's prior
+/// value back as the `Env`-facing [`dreamvm_bif_traits::Priority`] (C6).
+fn process_to_priority(p: dreamvm_process::ProcessPriority) -> dreamvm_bif_traits::Priority {
+    match p {
+        dreamvm_process::ProcessPriority::Max => dreamvm_bif_traits::Priority::Max,
+        dreamvm_process::ProcessPriority::High => dreamvm_bif_traits::Priority::High,
+        dreamvm_process::ProcessPriority::Normal => dreamvm_bif_traits::Priority::Normal,
+        dreamvm_process::ProcessPriority::Low => dreamvm_bif_traits::Priority::Low,
+    }
+}
+
 impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
     type Ctx<'a> = ProcessBifCtx<'a>;
 
@@ -8322,6 +8344,84 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
         cancel: bool,
     ) -> Option<u64> {
         ctx.table.access_native_timer(timer_ref, cancel)
+    }
+
+    fn persistent_term_get(&mut self, ctx: &mut ProcessBifCtx<'_>, key: &Term) -> Option<Term> {
+        // Copy-out into the caller's arena, the same read `persistent_term:get`
+        // performs -- no cheaper. A context with no per-VM store (off-slot /
+        // boot-eval) reads nothing.
+        ctx.persistent_term_table.as_ref()?.get(key)
+    }
+
+    fn register_name(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        name: &erly_symbols::Atom,
+        pid: &erly_symbols::Pid,
+    ) -> Result<(), dreamvm_bif_traits::RegisterError> {
+        // OTP `register_2` rejects the `undefined` sentinel before the registry
+        // touch (`bif.c`); the registry machinery itself does not, so the guard
+        // lives here to keep parity with the BIF path.
+        if name.as_str() == "undefined" {
+            return Err(dreamvm_bif_traits::RegisterError::ReservedName);
+        }
+        let name_idx = dreamvm_term::atom_registry::intern_atom(name);
+        ctx.table
+            .register_name(name_idx, pid.clone())
+            .map_err(|e| match e {
+                dreamvm_process::NameRegError::NameAlreadyRegistered => {
+                    dreamvm_bif_traits::RegisterError::NameTaken
+                }
+                dreamvm_process::NameRegError::PidAlreadyNamed => {
+                    dreamvm_bif_traits::RegisterError::AlreadyRegistered
+                }
+                dreamvm_process::NameRegError::ProcessNotAlive => {
+                    dreamvm_bif_traits::RegisterError::NotAlive
+                }
+            })
+    }
+
+    fn whereis_name(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        name: &erly_symbols::Atom,
+    ) -> Option<erly_symbols::Pid> {
+        let name_idx = dreamvm_term::atom_registry::intern_atom(name);
+        // A port registration reports `None`: the native registry surface
+        // addresses processes (BEAM-side `whereis` still returns the port).
+        match ctx.table.whereis_name(&name_idx) {
+            // `RegName::Pid` already wraps the canonical `erly_symbols::Pid`.
+            Some(dreamvm_process::RegName::Pid(erl_pid)) => Some(erl_pid),
+            Some(dreamvm_process::RegName::Port(_)) | None => None,
+        }
+    }
+
+    fn unregister_name(&mut self, ctx: &mut ProcessBifCtx<'_>, name: &erly_symbols::Atom) -> bool {
+        let name_idx = dreamvm_term::atom_registry::intern_atom(name);
+        ctx.table.unregister_name(&name_idx)
+    }
+
+    fn set_trap_exit(&mut self, ctx: &mut ProcessBifCtx<'_>, on: bool) -> bool {
+        // The flag lives on the executing process's `Process` state in the
+        // table (`self.pid`), the same object `erlang:process_flag/2` mutates.
+        match ctx.table.get_mut(self.pid.inner()) {
+            Some(proc) => SignalDispatch::process_flag_trap_exit(proc, on),
+            None => false,
+        }
+    }
+
+    fn set_priority(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        priority: dreamvm_bif_traits::Priority,
+    ) -> dreamvm_bif_traits::Priority {
+        let new_prio = priority_to_process(priority);
+        match ctx.table.get_mut(self.pid.inner()) {
+            Some(proc) => {
+                process_to_priority(SignalDispatch::process_flag_priority(proc, new_prio))
+            }
+            None => dreamvm_bif_traits::Priority::Normal,
+        }
     }
 
     fn setup_closure_entry(
@@ -36226,6 +36326,138 @@ mod tests {
             }
             other => panic!("expected Exception(error:badarg), got {other:?}"),
         }
+    }
+
+    /// The C6 coverage-wrap verbs route through `ProcessImpl`'s `BifProcess`
+    /// impl to the real per-VM machinery: the node-global name registry (with
+    /// OTP-faithful reject causes), the runtime process flags on the executing
+    /// process's live `Process`, and the per-VM `persistent_term` store. This is
+    /// the real-machinery counterpart to the stub-forwarding test in
+    /// `dreamvm-bif-traits`.
+    #[test]
+    fn coverage_wrap_verbs_route_to_the_real_machinery() {
+        use dreamvm_atom_table::AtomTable as AtTable;
+        use dreamvm_bif_erlang::ProcessBifTable;
+        use dreamvm_bif_traits::{BifProcess, Priority, RegisterError};
+        use dreamvm_persistent_term::PersistentTermTable;
+        use dreamvm_process::{ProcessTable, SpawnOpts};
+        use std::sync::Arc;
+
+        let atom_table = Arc::new(AtTable::default());
+        let mut process_table = ProcessTable::new(Arc::clone(&atom_table));
+
+        // The executing process (self) and a target process, both alive.
+        let self_erl = process_table.spawn(SpawnOpts::default());
+        let target_erl = process_table.spawn(SpawnOpts::default());
+
+        let process_bif_table = ProcessBifTable::new();
+        let mut process = Process::new(Pid::new(self_erl.clone()));
+
+        let pterm = Arc::new(PersistentTermTable::new());
+        let cfg_key = Term::atom(erly_symbols::Atom::from_utf8(b"cfg").unwrap());
+        pterm.put(cfg_key.clone(), Term::from(42i64));
+
+        let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
+        ctx.persistent_term_table = Some(Arc::clone(&pterm));
+
+        let name = erly_symbols::Atom::from_utf8(b"my_worker").unwrap();
+
+        // --- name registry ---------------------------------------------------
+        assert_eq!(
+            BifProcess::register_name(&mut process, &mut ctx, &name, &target_erl),
+            Ok(()),
+            "a fresh registration succeeds"
+        );
+        assert_eq!(
+            BifProcess::whereis_name(&mut process, &mut ctx, &name),
+            Some(target_erl.clone()),
+            "whereis resolves the registered name to its pid"
+        );
+        assert_eq!(
+            BifProcess::register_name(&mut process, &mut ctx, &name, &self_erl),
+            Err(RegisterError::NameTaken),
+            "re-registering a taken name fails with NameTaken"
+        );
+        let alias = erly_symbols::Atom::from_utf8(b"my_worker_alias").unwrap();
+        assert_eq!(
+            BifProcess::register_name(&mut process, &mut ctx, &alias, &target_erl),
+            Err(RegisterError::AlreadyRegistered),
+            "a pid that already holds a name cannot take a second"
+        );
+        let undefined = erly_symbols::Atom::from_utf8(b"undefined").unwrap();
+        assert_eq!(
+            BifProcess::register_name(&mut process, &mut ctx, &undefined, &self_erl),
+            Err(RegisterError::ReservedName),
+            "the `undefined` sentinel is reserved (OTP register_2 guard)"
+        );
+        let dead = erly_symbols::Pid::new(
+            "nonode@nohost".parse::<erly_symbols::Atom>().unwrap(),
+            999_999,
+            0,
+            0,
+        );
+        assert_eq!(
+            BifProcess::register_name(
+                &mut process,
+                &mut ctx,
+                &erly_symbols::Atom::from_utf8(b"ghost").unwrap(),
+                &dead,
+            ),
+            Err(RegisterError::NotAlive),
+            "registering a name for a non-alive pid fails with NotAlive"
+        );
+
+        assert!(
+            BifProcess::unregister_name(&mut process, &mut ctx, &name),
+            "unregister of a live name reports true"
+        );
+        assert_eq!(
+            BifProcess::whereis_name(&mut process, &mut ctx, &name),
+            None,
+            "a name resolves to None after unregister"
+        );
+        assert!(
+            !BifProcess::unregister_name(&mut process, &mut ctx, &name),
+            "unregister of an absent name reports false (no raise)"
+        );
+
+        // --- runtime process flags (mutate the live `Process` in the table) --
+        assert!(
+            !BifProcess::set_trap_exit(&mut process, &mut ctx, true),
+            "trap_exit was false; the prior value is returned"
+        );
+        assert!(
+            ctx.table.get(&self_erl).unwrap().flags.trap_exit,
+            "the flag is now set on the executing process's live state"
+        );
+        assert!(
+            BifProcess::set_trap_exit(&mut process, &mut ctx, false),
+            "toggling back returns the prior true"
+        );
+
+        assert_eq!(
+            BifProcess::set_priority(&mut process, &mut ctx, Priority::High),
+            Priority::Normal,
+            "the default priority is normal; the prior value is returned"
+        );
+        assert_eq!(
+            BifProcess::set_priority(&mut process, &mut ctx, Priority::Low),
+            Priority::High,
+            "the second set returns the prior high"
+        );
+
+        // --- persistent_term read --------------------------------------------
+        assert_eq!(
+            BifProcess::persistent_term_get(&mut process, &mut ctx, &cfg_key),
+            Some(Term::from(42i64)),
+            "a stored key reads its value (copied into the caller's arena)"
+        );
+        let missing = Term::atom(erly_symbols::Atom::from_utf8(b"nope").unwrap());
+        assert_eq!(
+            BifProcess::persistent_term_get(&mut process, &mut ctx, &missing),
+            None,
+            "an absent key reads None"
+        );
     }
 
     /// Stacktrace-fidelity (differential vs OTP 29.0.1): the `!` operator
