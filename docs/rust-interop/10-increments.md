@@ -164,7 +164,14 @@ sequences them.
   (`04-messaging.md`); typed `#[app_env]` accessor (boot-validated
   like imports -- config reads are boot-hot in every native init) [S];
   `IntoDest` gains `{global, Name}` + via-tuples [XS]. [sizes inline]
-- **C7 Kernel events as Delivery.** The sweep's keystone: opt-in
+- **C7 Kernel events as Delivery.** A1 hand-off riding along: the pg
+  host is the ONE supervised host without the P2 exit-to-peers route
+  -- its BEAM pid is minted caller-side AFTER its drive task starts
+  (two-phase by construction) and it has no production install site
+  today. When this increment (or C1) gives pg its production install
+  path, split `PgHostHandle::spawn` mint-pid-first and hand the
+  watcher a `HostExitRoute` like the other six hosts. Until then pg
+  panics stay log-only (loud, not silent). The sweep's keystone: opt-in
   `env.trap_signal(Sig)` / `env.monitor_nodes()` /
   `env.pg_monitor(group)` feeding `Delivery::{Signal, NodeUp,
   NodeDown, PgJoin, PgLeave}` -- OS signals, node topology, and pg
