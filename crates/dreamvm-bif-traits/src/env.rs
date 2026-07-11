@@ -145,4 +145,41 @@ impl<'e, 'a, Proc: BifProcess> Env<'e, 'a, Proc> {
     pub fn send_exit(&mut self, target: &Pid, reason: Term) {
         self.proc.send_exit(&mut *self.ctx, target, reason);
     }
+
+    // --- timers (A6) -----------------------------------------------------
+
+    /// Arm a one-shot timer that delivers `{timeout, Ref, msg}` to `dest`
+    /// `delay_ms` milliseconds from now, and return its `Ref` (BEAM
+    /// `erlang:start_timer/3`). `dest` is a local pid or a locally registered
+    /// name (an atom resolved at fire time); a remote pid is `error:badarg`.
+    /// The message is detached off-heap at arm. A fired timer arrives as an
+    /// ordinary message.
+    #[inline]
+    pub fn start_timer(&mut self, dest: &Term, delay_ms: u64, msg: Term) -> Result<Ref, Exception> {
+        self.proc
+            .arm_timer(&mut *self.ctx, dest, delay_ms, msg, true)
+    }
+
+    /// Arm a one-shot timer that delivers the bare `msg` to `dest` `delay_ms`
+    /// milliseconds from now, and return its `Ref` (BEAM `erlang:send_after/3`).
+    /// Like [`Self::start_timer`] but with no `{timeout, Ref, _}` wrapper.
+    #[inline]
+    pub fn send_after(&mut self, dest: &Term, delay_ms: u64, msg: Term) -> Result<Ref, Exception> {
+        self.proc
+            .arm_timer(&mut *self.ctx, dest, delay_ms, msg, false)
+    }
+
+    /// Cancel the timer `timer_ref`, returning the milliseconds it had left, or
+    /// `None` if it already fired / was cancelled (BEAM `erlang:cancel_timer/1`).
+    #[inline]
+    pub fn cancel_timer(&mut self, timer_ref: &Ref) -> Option<u64> {
+        self.proc.access_timer(&mut *self.ctx, timer_ref, true)
+    }
+
+    /// Read the milliseconds remaining on `timer_ref` without cancelling it, or
+    /// `None` if it already fired (BEAM `erlang:read_timer/1`). Non-destructive.
+    #[inline]
+    pub fn read_timer(&mut self, timer_ref: &Ref) -> Option<u64> {
+        self.proc.access_timer(&mut *self.ctx, timer_ref, false)
+    }
 }

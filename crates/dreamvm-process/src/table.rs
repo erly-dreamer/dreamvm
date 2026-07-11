@@ -6499,6 +6499,87 @@ impl ProcessTable {
         &self.timers
     }
 
+    /// Arm a native one-shot timer owned by the executing process -- the
+    /// substrate op backing `Env::start_timer` / `Env::send_after` (v0.8 A6).
+    ///
+    /// Validates `dest` (a local pid, or an atom naming a locally registered
+    /// process, resolved to a live process at FIRE time; a remote pid or any
+    /// other term is [`SendError::BadTarget`], which the caller maps to
+    /// `badarg` -- OTP `setup_bif_timer`'s arm-time
+    /// `is_not_internal_pid && is_not_atom` guard), detaches `dest`/`msg`
+    /// off-heap so they outlive the caller's slot GC, and registers the timer
+    /// in THIS scheduler's wheel `delay_ms` after the shared monotonic clock.
+    /// `wrapped` selects the fire-time shape: `{timeout, Ref, Msg}` (`true`,
+    /// the `erlang:start_timer/3` shape) or the bare `Msg` (`false`, the
+    /// `erlang:send_after/3` shape). Returns the freshly-minted timer `Ref`.
+    ///
+    /// A fired timer is an ORDINARY message: it flows through the same
+    /// [`Self::expire_timers`] delivery seam every send uses -- no new event
+    /// variant, no separate delivery path. This shares the wheel and the whole
+    /// fire path with the `erlang:start_timer` / `send_after` BIFs verbatim; the
+    /// only thing new here is the ARM entry point for native callers.
+    ///
+    /// The `Exception` type is deliberately kept out of `dreamvm-process` (see
+    /// [`Self::deliver_send`]); the opaque [`SendError`] lets the interpreter
+    /// pick the BIF-appropriate exception shape.
+    pub fn arm_native_timer(
+        &mut self,
+        dest: &Term,
+        delay_ms: u64,
+        msg: Term,
+        wrapped: bool,
+    ) -> Result<ErlRef, SendError> {
+        // Local pid or atom only. A remote (external) pid, or any non-pid /
+        // non-atom term, is badarg at ARM time -- OTP rejects it in
+        // `setup_bif_timer` rather than fizzling silently at fire.
+        match dest.view() {
+            ReprView::Pid(p) if p.inner().node() == self.local_node() => {}
+            ReprView::Atom(_) => {}
+            _ => return Err(SendError::BadTarget),
+        }
+        let kind = if wrapped {
+            dreamvm_timer::DeliveryKind::Wrapped
+        } else {
+            dreamvm_timer::DeliveryKind::Bare
+        };
+        let now = dreamvm_timer::now_ms();
+        // The wheel takes `OffHeapTerm`, so the detach is unskippable: it is
+        // node-wide storage outliving this slot's GC (a raw arena `Term` would
+        // dangle after the caller's next minor GC).
+        let r = self.timers.start(
+            now,
+            delay_ms,
+            dreamvm_term::OffHeapTerm::detach(dest),
+            dreamvm_term::OffHeapTerm::detach(&msg),
+            kind,
+        );
+        Ok(r)
+    }
+
+    /// Cancel (`cancel = true`) or read (`cancel = false`) a native timer armed
+    /// by [`Self::arm_native_timer`] in THIS scheduler's wheel -- the substrate
+    /// op backing `Env::cancel_timer` / `Env::read_timer` (v0.8 A6). Returns the
+    /// milliseconds remaining until it would fire, or `None` if it already
+    /// fired / was cancelled / is not a live timer of this scheduler. Reading is
+    /// non-destructive; cancelling removes it.
+    ///
+    /// Synchronous and LOCAL: the cross-scheduler async routing and the
+    /// wire-round-trip ref normalization that `erlang:cancel_timer/2` performs
+    /// stay above this seam on the BIF path. A native ref comes straight from
+    /// [`Self::arm_native_timer`] (the creation-0 local mint shape) and matches
+    /// the wheel key directly; a ref for a timer armed on a sibling scheduler
+    /// (the owner migrated after arming) reads `None` here -- which the
+    /// gen_server receive-timeout consumer tolerates by design, since a stale
+    /// fire is dropped by ref on delivery.
+    pub fn access_native_timer(&mut self, timer_ref: &ErlRef, cancel: bool) -> Option<u64> {
+        let now = dreamvm_timer::now_ms();
+        if cancel {
+            self.timers.cancel(timer_ref, now)
+        } else {
+            self.timers.read(timer_ref, now)
+        }
+    }
+
     /// Whether this worker's timer wheel has a timer whose deadline has ARRIVED
     /// (`peek_earliest_deadline() <= now`), the R2c deadline-aware liveness the
     /// scheduler fast-resume gate and the JIT native-resume gate share. A
@@ -9479,6 +9560,245 @@ mod tests {
             t.next_timer_deadline(),
             Some(1234),
             "armed receive-after timer must set the next deadline"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Native timer access (v0.8 A6): the `Env::start_timer` / `send_after` /
+    // `cancel_timer` / `read_timer` substrate ops. These arm into the SAME
+    // wheel and fire through the SAME `expire_timers` seam as the
+    // `erlang:start_timer` BIF -- a fired native timer is an ordinary message.
+    // -----------------------------------------------------------------------
+
+    /// A `ProcessTable` plus the `AtomTable` handle its name registry shares, so
+    /// a test can intern the `timeout` atom the wrapped fire shape carries and
+    /// register a name for the fire-time-resolution tests.
+    fn table_with_atoms() -> (ProcessTable, Arc<AtomTable>) {
+        let at = Arc::new(AtomTable::default());
+        let t = ProcessTable::new(Arc::clone(&at));
+        (t, at)
+    }
+
+    /// A far-future `now` guaranteed to make any `delay_ms == 0` timer due
+    /// (arm reads a fresh `now_ms()`, so the deadline is "roughly now"; adding a
+    /// large slack sidesteps the real-clock read without a `sleep`).
+    fn due_now() -> u64 {
+        dreamvm_timer::now_ms() + 10_000
+    }
+
+    #[test]
+    fn native_start_timer_delivers_wrapped_timeout_tuple() {
+        // `Env::start_timer` (wrapped): the target receives `{timeout, Ref, Msg}`
+        // where `Ref` is the ref arm returned -- the shape the gen_server
+        // receive-timeout sentinel-match depends on.
+        let (mut t, at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
+        let msg = Term::from(42i64);
+
+        let r = t
+            .arm_native_timer(&dest, 0, msg.clone(), true)
+            .expect("a local pid is a valid timer dest");
+
+        assert!(
+            t.get(&pid).expect("pid").inbox.message_is_empty(),
+            "no delivery before expiry"
+        );
+        assert_eq!(
+            t.expire_timers(due_now()),
+            1,
+            "the timer fires at its deadline"
+        );
+
+        let expected = Term::tuple(vec![
+            Term::atom_indexed(at.intern("timeout").unwrap()),
+            Term::reference(dreamvm_term::Ref::new(r.clone())),
+            msg,
+        ]);
+        assert_eq!(
+            t.get(&pid).expect("pid").inbox.peek_all(),
+            vec![expected],
+            "start_timer delivers {{timeout, Ref, Msg}} with the returned ref"
+        );
+    }
+
+    #[test]
+    fn native_send_after_delivers_bare_message() {
+        // `Env::send_after` (bare): the target receives the raw `Msg`, with no
+        // `{timeout, Ref, _}` wrapper.
+        let (mut t, _at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
+        let msg = Term::from(99i64);
+
+        t.arm_native_timer(&dest, 0, msg.clone(), false)
+            .expect("a local pid is a valid timer dest");
+        assert_eq!(t.expire_timers(due_now()), 1);
+
+        assert_eq!(
+            t.get(&pid).expect("pid").inbox.peek_all(),
+            vec![msg],
+            "send_after delivers the bare message, unwrapped"
+        );
+    }
+
+    #[test]
+    fn native_cancel_timer_returns_remaining_and_removes() {
+        // `Env::cancel_timer`: a live timer's remaining ms is returned and the
+        // timer is removed (a second cancel is `None`, and it never fires).
+        let (mut t, _at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
+
+        let delay = 1_000_000;
+        let r = t
+            .arm_native_timer(&dest, delay, Term::from(1i64), false)
+            .expect("valid dest");
+
+        let remaining = t
+            .access_native_timer(&r, true)
+            .expect("a live timer cancels");
+        assert!(
+            remaining <= delay && remaining > delay - 1_000,
+            "cancel returns the remaining ms (~{delay}, got {remaining})"
+        );
+        assert_eq!(
+            t.access_native_timer(&r, true),
+            None,
+            "a second cancel of the same ref returns None (already removed)"
+        );
+        assert_eq!(
+            t.expire_timers(due_now()),
+            0,
+            "a cancelled timer never fires"
+        );
+        assert!(t.get(&pid).expect("pid").inbox.message_is_empty());
+    }
+
+    #[test]
+    fn native_read_timer_is_non_destructive() {
+        // `Env::read_timer`: reading the remaining ms leaves the timer armed --
+        // two reads agree, and a subsequent cancel still finds it live.
+        let (mut t, _at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
+
+        let delay = 1_000_000;
+        let r = t
+            .arm_native_timer(&dest, delay, Term::from(1i64), false)
+            .expect("valid dest");
+
+        assert!(
+            t.access_native_timer(&r, false).is_some(),
+            "first read finds it"
+        );
+        assert!(
+            t.access_native_timer(&r, false).is_some(),
+            "read did not consume it"
+        );
+        assert!(
+            t.access_native_timer(&r, true).is_some(),
+            "cancel after two reads still finds the live timer"
+        );
+        assert_eq!(t.access_native_timer(&r, false), None, "gone after cancel");
+    }
+
+    #[test]
+    fn native_timer_name_dest_resolves_at_fire_not_arm() {
+        // A name destination is resolved at FIRE time (OTP `erl_hl_timer.c:1168`
+        // `erts_whereis_name_to_id`): arming to a name that is not yet registered
+        // succeeds, and registering it AFTER arming still delivers on expiry.
+        let (mut t, at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let name = at.intern("late_worker").unwrap();
+        let dest = Term::atom_indexed(name.clone());
+        let msg = Term::from(7i64);
+
+        // Arm to the name BEFORE it names any process.
+        t.arm_native_timer(&dest, 0, msg.clone(), false)
+            .expect("an atom dest is always a valid arm (resolved at fire)");
+        // Register the name only now -- the wheel stored the atom, unresolved.
+        t.register_name(name, pid.clone()).unwrap();
+
+        assert_eq!(t.expire_timers(due_now()), 1);
+        assert_eq!(
+            t.get(&pid).expect("pid").inbox.peek_all(),
+            vec![msg],
+            "the timer resolves the name at fire time and delivers to the registrant"
+        );
+    }
+
+    #[test]
+    fn native_timer_unregistered_name_fizzles_silently() {
+        // A name that resolves to nothing at fire time drops the timeout with no
+        // delivery and no crash -- OTP's `proc == NULL` no-op after
+        // `erts_whereis_name_to_id` (`erl_hl_timer.c` `bif_timer_timeout`).
+        let (mut t, at) = table_with_atoms();
+        let witness = t.spawn(SpawnOpts::default());
+        let dest = Term::atom_indexed(at.intern("ghost").unwrap());
+
+        t.arm_native_timer(&dest, 0, Term::from(5i64), false)
+            .expect("atom dest arms");
+        // Fires (leaves the wheel) but resolves to no process, so nothing is
+        // delivered anywhere.
+        assert_eq!(
+            t.expire_timers(due_now()),
+            1,
+            "the timer fires (leaves the wheel)"
+        );
+        assert!(t.timers().is_empty(), "no timer lingers after the fizzle");
+        assert!(
+            t.get(&witness).expect("witness").inbox.message_is_empty(),
+            "an unregistered-name timeout is delivered to no one"
+        );
+    }
+
+    #[test]
+    fn native_timer_remote_dest_is_badarg() {
+        // A remote (external) pid is rejected at ARM time, not fizzled at fire --
+        // OTP `setup_bif_timer`'s `is_not_internal_pid && is_not_atom` guard.
+        let (mut t, _at) = table_with_atoms();
+        let remote_node = "other@host".parse::<Atom>().unwrap();
+        let remote = Term::pid(Pid::new(ErlPid::new(remote_node, 5, 0, 0)));
+
+        assert_eq!(
+            t.arm_native_timer(&remote, 0, Term::from(1i64), true),
+            Err(SendError::BadTarget),
+            "a remote pid dest is a badarg at arm, never a silent no-op"
+        );
+    }
+
+    #[test]
+    fn native_timer_message_is_detached_at_arm() {
+        // The message is copied off-heap at arm (the wheel takes `OffHeapTerm`),
+        // so it survives arena churn between arm and fire and is delivered intact
+        // -- the arc-A detach discipline the wheel enforces at compile time.
+        let (mut t, _at) = table_with_atoms();
+        let pid = t.spawn(SpawnOpts::default());
+        let dest = Term::pid(t.get(&pid).expect("pid").pid.clone());
+        // A compound payload (nested tuple) so a dangling-into-freed-arena bug
+        // would corrupt the delivered structure, not just an immediate.
+        let msg = Term::tuple(vec![
+            Term::from(1i64),
+            Term::tuple(vec![Term::from(2i64), Term::from(3i64)]),
+        ]);
+        let expected = msg.clone();
+
+        t.arm_native_timer(&dest, 0, msg, false)
+            .expect("valid dest");
+
+        // Churn other process arenas AFTER arming; the detached copy must be
+        // independent of any of it.
+        for n in 0..8 {
+            let other = t.spawn(SpawnOpts::default());
+            t.send(&other, Term::tuple(vec![Term::from(n as i64); 4]));
+        }
+
+        assert_eq!(t.expire_timers(due_now()), 1);
+        assert_eq!(
+            t.get(&pid).expect("pid").inbox.peek_all(),
+            vec![expected],
+            "the detached message is delivered structurally intact after arena churn"
         );
     }
 

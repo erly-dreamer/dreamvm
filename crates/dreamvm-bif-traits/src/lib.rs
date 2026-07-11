@@ -240,6 +240,51 @@ pub trait BifProcess {
     /// no-op.
     fn send_exit(&mut self, _ctx: &mut Self::Ctx<'_>, _target: &Pid, _reason: Term) {}
 
+    /// Arm a one-shot timer owned by the executing process, firing `delay_ms`
+    /// milliseconds from now and delivering `msg` to `dest` as an ORDINARY
+    /// message. `dest` is a local pid or a locally registered name (an atom,
+    /// resolved to a live process at FIRE time); a remote pid or any other term
+    /// is `error:badarg`. When `wrapped` is `true` the delivered term is
+    /// `{timeout, Ref, Msg}` (the `erlang:start_timer/3` shape); when `false` it
+    /// is the bare `Msg` (`erlang:send_after/3`). The message is detached
+    /// off-heap at arm so it outlives the caller's GC. Returns the freshly-
+    /// minted timer `Ref`.
+    ///
+    /// The substrate op backing [`Env::start_timer`] / [`Env::send_after`]. A
+    /// fired timer is an ordinary message -- there is no new delivery path. The
+    /// default (`error:badarg`) covers stubs with no timer engine, symmetric
+    /// with erly's `NodeSubstrate::start_timer` `Unsupported` default;
+    /// `ProcessImpl<P>` overrides it with the real per-scheduler wheel.
+    fn arm_timer(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _dest: &Term,
+        _delay_ms: u64,
+        _msg: Term,
+        _wrapped: bool,
+    ) -> Result<Ref, Exception> {
+        Err(Exception::badarg_no_interner())
+    }
+
+    /// Cancel (`cancel = true`) or read (`cancel = false`) the timer
+    /// `timer_ref` armed by [`Self::arm_timer`], returning the milliseconds
+    /// remaining until it fires, or `None` if it already fired / was cancelled /
+    /// is not a live timer of this scheduler. Reading is non-destructive;
+    /// cancelling removes it.
+    ///
+    /// The substrate op backing [`Env::cancel_timer`] / [`Env::read_timer`].
+    /// Synchronous and LOCAL to the arming scheduler -- the cross-scheduler async
+    /// routing and the wire-round-trip ref normalization stay above this seam on
+    /// the BIF path (`erlang:cancel_timer/2`). Default `None` (no timer engine).
+    fn access_timer(
+        &mut self,
+        _ctx: &mut Self::Ctx<'_>,
+        _timer_ref: &Ref,
+        _cancel: bool,
+    ) -> Option<u64> {
+        None
+    }
+
     // NOTE: `spawn` is intentionally NOT a verb here. Native-process spawn
     // semantics (MFA vs native closure, the run-queue-fairness question) are
     // owned by the NativeProcess process-tier chunk (substrate change #3 in
@@ -397,5 +442,37 @@ mod tests {
             arg,
             "mock returns first arg; result must match"
         );
+    }
+
+    /// The `Env` timer verbs (A6) forward to the `BifProcess` substrate ops.
+    /// Against a stub with no timer engine they hit the trait defaults: arming
+    /// rejects with `badarg` (symmetric with erly's `NodeSubstrate::start_timer`
+    /// `Unsupported`) and access reads nothing. This confirms the verb surface
+    /// exists and routes through the trait; the real wheel wiring is tested in
+    /// `dreamvm-process` (`arm_native_timer` / `access_native_timer`).
+    #[test]
+    fn env_timer_verbs_forward_to_the_bif_process_ops() {
+        let node = "nonode@nohost".parse::<Atom>().unwrap();
+        let mut mock = MockProcess::new();
+        let mut ctx = ();
+        let mut env = Env::new(&mut mock, &mut ctx, Pid::new(node.clone(), 0, 0, 0));
+
+        let dest = Term::int(0);
+        assert!(
+            env.start_timer(&dest, 100, Term::int(1)).is_err(),
+            "the stub default rejects arming (no timer engine)"
+        );
+        assert!(
+            env.send_after(&dest, 100, Term::int(1)).is_err(),
+            "send_after routes through the same defaulted arm op"
+        );
+
+        let r = Ref::new(node, 0, &[1]).unwrap();
+        assert_eq!(
+            env.cancel_timer(&r),
+            None,
+            "the stub default cancels nothing"
+        );
+        assert_eq!(env.read_timer(&r), None, "the stub default reads nothing");
     }
 }

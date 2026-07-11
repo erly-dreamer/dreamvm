@@ -8243,6 +8243,31 @@ impl<P: SchedulingPolicy> dreamvm_bif_traits::BifProcess for ProcessImpl<P> {
             .exit_process(target, dreamvm_process::ExitReason::from_exit_term(reason));
     }
 
+    fn arm_timer(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        dest: &Term,
+        delay_ms: u64,
+        msg: Term,
+        wrapped: bool,
+    ) -> Result<erly_symbols::Ref, Exception> {
+        // The wheel + fire path are shared with `erlang:start_timer` verbatim;
+        // this is the native ARM entry point. A bad dest maps to `badarg`, the
+        // same shape the hand-written timer BIFs raise.
+        ctx.table
+            .arm_native_timer(dest, delay_ms, msg, wrapped)
+            .map_err(|_| Exception::badarg_no_interner())
+    }
+
+    fn access_timer(
+        &mut self,
+        ctx: &mut ProcessBifCtx<'_>,
+        timer_ref: &erly_symbols::Ref,
+        cancel: bool,
+    ) -> Option<u64> {
+        ctx.table.access_native_timer(timer_ref, cancel)
+    }
+
     fn setup_closure_entry(
         &mut self,
         fun_term: &Term,
