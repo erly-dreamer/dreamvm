@@ -645,6 +645,21 @@ means isolation is incomplete).
 
 # v0.9 -- DREAM-only high-value + pre-1.0 polish
 
+- **[Deployment/AOT]** BUILD-TIME AOT of the embedded stdlib + app
+  `.beam` (steward-adjudicated direction, 2026-07-11): once Gate-2 A1
+  (load-time module coverage over the code-index dispatch table)
+  lands, add a `dream build`-time producer that compiles the embedded
+  corpus via `cranelift-object` into ordinary `.o` linked into the
+  single binary, registering entries in the same dispatch slots at
+  boot. Three-tier end state: build-time AOT (embedded+app) ->
+  load-time compile (dynamic code) -> interpreter (cold/trace/deopt).
+  Prerequisites all on the Gate-2 board: the slot table (A0),
+  deterministic output keyed by (beam-hash, compiler-version,
+  target). BONUS: object emission + system linking SIDESTEPS the
+  cranelift-jit relocation-distance flake (the blocked
+  JITMemoryProvider backlog item) for the AOT'd corpus. M-to-L after
+  A1. Source->native-without-a-VM (the Lumen road) stays OUT:
+  breaks hot-reload; BEAM-compat is non-negotiable.
 - **[Deployment]** WASM / embedded / unikernel deployment targets -- a Rust BEAM VM could target these in the beyond-BEAM era; parked, not declined.
 - **[Stdlib]** Collapse the duplicated dist-leg sequence: `serve_on_demand_dist_step` (`daemon_cmd.rs`) inlines the same accept/flush/poll/disconnect legs as `run_until_signal`; extract a shared `serve_dist_step(node, scheduler)` when a clean acceptance gate (liveview + multi-node Phoenix) is available to re-validate the daemon loop. See `b1-net-kernel-start-on-demand-dist.md`.
 - **[Substrate]** Boot-driver "retry on Drained" special-case accretion: the synchronous boot driver (`boot_executor`/`drive_until_exit`) answers "quiescent vs waiting on external IO/timers" with an ad-hoc, growing retry-on-`Drained` list (trap futures, sockets, ports, receive-timer); a unified "any process parked on an unresolved external condition -> not done" predicate is cleaner. Cleanliness-only (not a bug). See `design-review-2026-06-15.md` #2.
