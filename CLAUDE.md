@@ -205,8 +205,8 @@ For execution (most sessions):
 For deeper orientation:
 
 5. `docs/stewardship/README.md` -- index, then the relevant axis.
-6. `docs/decisions/` -- ADRs (0001-0012 are the current set; 0011 is
-   superseded by 0012).
+6. `docs/decisions/` -- ADRs (0001-0029 are the current set; 0011 is
+   superseded by 0012; the README index carries per-ADR status).
 7. `docs/design/00-overview.md` -- what DREAM is.
 8. `docs/design/01-architecture.md` -- crate map, layer tiers.
 9. `docs/design/02-roadmap.md` -- milestone arc.

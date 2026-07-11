@@ -33,6 +33,8 @@ supersede older ones.
 - [0025 -- Rust-native NIF boundary as the spine; no general C `erl_nif` ABI](0025-rust-native-nif-boundary.md) (accepted; the NIF-0 decision -- curated shim trigger-gated as a future ADR)
 - [0026 -- Optional C (OpenSSL) crypto backend for the exotic-parity tail](0026-optional-c-crypto-backend.md) (accepted; DREAM's first C dependency -- default-off `c-openssl` feature, pure-Rust-first, additive-only; relates to 0009/0021/0025)
 - [0027 -- Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail](0027-optional-c-pcre2-regex-backend.md) (accepted; the second curated C backend, default-off `c-pcre2` feature, pure-Rust-first, additive-only; relates to 0026/0009/0021/0008/0025)
+- [0028 -- Term-build residual: pooling allocator now, bump-build arena deferred](0028-term-build-arena.md) (accepted; increment 1 = the jemalloc default flip, landed at the v0.7 cut; option B measurement-gated)
+- [0029 -- The v0.8 Rust<->BEAM interop architecture](0029-rust-interop-architecture.md) (accepted; ratifies the design law, the process homes + two-home rule, the typestate Env, the borrow law, messaging/imports/lifecycle/naming/trust; design home `docs/rust-interop/`; four companion ADRs cut with their increments)
 
 ## How to add an ADR
 
