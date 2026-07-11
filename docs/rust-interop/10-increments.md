@@ -206,6 +206,21 @@ sequences them.
   (`04-messaging.md`); typed `#[app_env]` accessor (boot-validated
   like imports -- config reads are boot-hot in every native init) [S];
   `IntoDest` gains `{global, Name}` + via-tuples [XS]. [sizes inline]
+- **C3b The SDK crate (`dreamvm-native`).** The owner's framing
+  (2026-07-11): everything this design builds IS an Erlang/OTP
+  interop SDK -- so it ships as one. A thin assembly crate,
+  `dreamvm-native` (the naming law's Rust-side home): ONE dependency
+  giving authors the whole surface -- a curated prelude re-exporting
+  the codec (TermRef/Decode/DecodeRef/Encode/Bytes/derives), the
+  Env/pole types, the C2 messaging surface and C3 Node handle as
+  they land, the E3 introspection twin later, `dreamvm-test` pointed
+  at from dev-dependencies. Its rustdoc front page is the onboarding
+  story (the 11/12 coming-from guides' shape); every re-export
+  carries its stability tier; E3b's inventory becomes its API
+  reference. Lands WITH C2/C3 (the first author-visible messaging
+  surfaces -- the one-dependency story matters from the first real
+  consumer), grows with each phase. Pure assembly: no logic lives in
+  it, so it can never fork behavior. [S]
 - **C7 Kernel events as Delivery.** A1 hand-off riding along: the pg
   host is the ONE supervised host without the P2 exit-to-peers route
   -- its BEAM pid is minted caller-side AFTER its drive task starts
