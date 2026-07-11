@@ -327,7 +327,10 @@ pub trait GenServer: Send + 'static {
         Self: Sized,
     {
         ContinueReply::Stop {
-            reason: Term::Tuple(vec![Term::Atom(erly_symbols::Atom::known("bad_continue")), msg]),
+            reason: Term::Tuple(vec![
+                Term::Atom(erly_symbols::Atom::known("bad_continue")),
+                msg,
+            ]),
             state,
         }
     }
