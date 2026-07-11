@@ -155,3 +155,9 @@ catalog + `--explain` pages, wired into `dreamvm build` (warn) and CI
 and false-positive pressure dictate. The catalog IDs are stable from
 day one -- they will appear in user conversations and must not
 renumber.
+
+- **DVM-L044 (RESERVED, B2 rider): `Vec<u8>` encoded where `Bytes` was
+  probably meant.** `Vec<T>` = list, so an owned byte buffer encoded as
+  `Vec<u8>` degrades silently to a cons cell per byte. The Tier-A
+  scanner flags `Vec<u8>` in Encode positions (fields, send/reply
+  payload types) with the `Bytes` fix-it. Lands with E6.

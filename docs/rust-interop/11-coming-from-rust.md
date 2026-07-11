@@ -124,3 +124,12 @@ crate ecosystem; `!Send`-checked thread discipline; state machines
 with checked transitions; iterators over recursion; and -- with DREAM
 -- native-speed compute inside the process model instead of beside it
 (no port round-trips, no NIF cliff).
+
+**The byte/list convention (B2 adjudication, coherence-forced):**
+`Vec<T>` is a proper LIST -- including `Vec<u8>`, which encodes as a
+list of integers (a cons cell per byte: almost never what a byte
+buffer wants). Owned binaries are `Bytes` (moves on encode via the
+owned handoff); text is `String`/`&str` (UTF-8 binary); zero-copy
+reads are `&[u8]`/`&str`. A reserved lint (13-lints) flags `Vec<u8>`
+encodes where `Bytes` was probably meant.
+
