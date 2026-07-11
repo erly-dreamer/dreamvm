@@ -35,7 +35,7 @@ use std::alloc::System;
 use std::hint::black_box;
 
 use criterion::{Criterion, Throughput};
-use dreamvm_nif::{Decode, DecodeRef, EncodeExt, TermRef};
+use dreamvm_nif::{Bytes, Decode, DecodeRef, EncodeExt, TermRef};
 use dreamvm_term::Term;
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
@@ -91,15 +91,17 @@ fn alloc_asserts() {
         let fl = float_term();
         black_box(<&[u8]>::decode_ref(TermRef::new(&b)).unwrap());
         black_box(<&str>::decode_ref(TermRef::new(&s)).unwrap());
-        black_box(Vec::<u8>::decode(TermRef::new(&b)).unwrap());
+        black_box(Bytes::decode(TermRef::new(&b)).unwrap());
         black_box(String::decode(TermRef::new(&s)).unwrap());
         black_box(u64::decode(TermRef::new(&i)).unwrap());
         black_box(i64::decode(TermRef::new(&i)).unwrap());
         black_box(bool::decode(TermRef::new(&bl)).unwrap());
         black_box(f64::decode(TermRef::new(&fl)).unwrap());
-        black_box(vec![1u8, 2, 3].to_term());
+        black_box(Bytes(vec![1u8, 2, 3]).to_term());
+        black_box(Bytes(vec![1u8, 2, 3]).into_term());
         black_box(1_234_567_i64.to_term());
         black_box("abc".to_owned().to_term());
+        black_box("abc".to_owned().into_term());
     }
 
     // --- borrow decodes: the zero-copy invariant (EXACTLY ZERO allocs) ---
@@ -130,10 +132,12 @@ fn alloc_asserts() {
     assert_eq!(n, 0, "decode f64 must be 0 allocs, got {n}");
 
     // --- owned decodes: exactly one owning copy, no hidden second buffer ---
-    let (n, v) = count_allocs(|| Vec::<u8>::decode(TermRef::new(&b)).unwrap());
+    // (a binary now decodes OWNED as `Bytes`, not `Vec<u8>` -- `Vec<u8>` is the
+    // list container; `Bytes` is the owned byte-buffer newtype.)
+    let (n, v) = count_allocs(|| Bytes::decode(TermRef::new(&b)).unwrap());
     assert_eq!(
         n, 1,
-        "decode Vec<u8> must be exactly 1 alloc (the copy), got {n}"
+        "decode Bytes must be exactly 1 alloc (the copy), got {n}"
     );
     black_box(v);
     let (n, v) = count_allocs(|| String::decode(TermRef::new(&s)).unwrap());
@@ -151,19 +155,47 @@ fn alloc_asserts() {
         "encode i64 (immediate smallint) must be 0 allocs, got {n}"
     );
     black_box(v);
-    // Encoding bytes builds a heap (arc) binary term. The exact count is pinned
-    // to the current term model; an intentional change re-pins it here.
+    // Encoding an owned `Bytes` builds a heap (arc) binary term. The `&self`
+    // path CLONES the buffer first; the by-value `into_term` MOVES it -- the
+    // encode-legibility win, asserted as a STRICTLY smaller alloc count (the
+    // elided clone), plus each side pinned to the current term model.
+    // The owning buffers are built OUTSIDE the measured region so the count
+    // reflects the ENCODE alone. `&self` clones the buffer; the by-value
+    // `into_term` moves it -- a strictly smaller count (the elided clone).
     let payload = vec![0u8; 256];
-    let (n, v) = count_allocs(|| payload.to_term());
+    let bytes_ref = Bytes(payload.clone());
+    let (n_ref, v) = count_allocs(|| bytes_ref.to_term());
     assert_eq!(
-        n, ENCODE_BYTES_ALLOCS,
-        "encode Vec<u8> alloc count drifted: got {n}"
+        n_ref, ENCODE_BYTES_ALLOCS,
+        "encode Bytes (&self) alloc count drifted: got {n_ref}"
     );
     black_box(v);
-    let (n, v) = count_allocs(|| STR_INPUT.to_owned().to_term());
+    let bytes_owned = Bytes(payload.clone());
+    let (n_owned, v) = count_allocs(|| bytes_owned.into_term());
+    assert_eq!(
+        n_owned, ENCODE_BYTES_OWNED_ALLOCS,
+        "encode Bytes (owned move) alloc count drifted: got {n_owned}"
+    );
+    assert!(
+        n_owned < n_ref,
+        "the owned encode handoff must elide the &self clone: owned {n_owned} < ref {n_ref}"
+    );
+    black_box(v);
+
+    // String encode is unchanged (a UTF-8 binary); its owned handoff likewise
+    // moves via `into_bytes`.
+    let s_ref = STR_INPUT.to_owned();
+    let (n, v) = count_allocs(|| s_ref.to_term());
     assert_eq!(
         n, ENCODE_STR_ALLOCS,
-        "encode &str alloc count drifted: got {n}"
+        "encode String alloc count drifted: got {n}"
+    );
+    black_box(v);
+    let s_owned = STR_INPUT.to_owned();
+    let (n_owned, v) = count_allocs(|| s_owned.into_term());
+    assert!(
+        n_owned < n,
+        "String owned encode must elide the &self copy: owned {n_owned} < ref {n}"
     );
     black_box(v);
 
@@ -174,8 +206,9 @@ fn alloc_asserts() {
 /// = `Vec<u8>` -> `Arc<[u8]>` plus the boxed-term cell). Verified by the
 /// warmed measurement in [`alloc_asserts`]; re-pin ONLY on an intentional
 /// term-construction change.
-const ENCODE_BYTES_ALLOCS: u64 = 2; // `Vec<u8>` -> `Arc<[u8]>` copy (1) + boxed-term cell (1)
-const ENCODE_STR_ALLOCS: u64 = 3; // `&str` -> owned `Vec<u8>` (1) + the two above
+const ENCODE_BYTES_ALLOCS: u64 = 3; // `&self` clone (1) + `Vec<u8>` -> `Arc<[u8]>` copy (1) + boxed cell (1)
+const ENCODE_BYTES_OWNED_ALLOCS: u64 = 2; // owned move: no clone -- `Arc<[u8]>` copy (1) + boxed cell (1)
+const ENCODE_STR_ALLOCS: u64 = 3; // `&str` -> owned `Vec<u8>` (1) + `Arc<[u8]>` copy (1) + boxed cell (1)
 
 // --- criterion throughput report -------------------------------------------
 
@@ -192,8 +225,8 @@ fn bench_decode(c: &mut Criterion) {
     g.bench_function("borrow_str", |bch| {
         bch.iter(|| black_box(<&str>::decode_ref(TermRef::new(black_box(&s))).unwrap()))
     });
-    g.bench_function("owned_vec", |bch| {
-        bch.iter(|| black_box(Vec::<u8>::decode(TermRef::new(black_box(&b))).unwrap()))
+    g.bench_function("owned_bytes", |bch| {
+        bch.iter(|| black_box(Bytes::decode(TermRef::new(black_box(&b))).unwrap()))
     });
     g.bench_function("owned_string", |bch| {
         bch.iter(|| black_box(String::decode(TermRef::new(black_box(&s))).unwrap()))
@@ -213,7 +246,10 @@ fn bench_encode(c: &mut Criterion) {
         bch.iter(|| black_box(black_box(9_876_i64).to_term()))
     });
     g.bench_function("bytes_arc", |bch| {
-        bch.iter(|| black_box(black_box(payload.clone()).to_term()))
+        bch.iter(|| black_box(Bytes(black_box(payload.clone())).to_term()))
+    });
+    g.bench_function("bytes_arc_owned_move", |bch| {
+        bch.iter(|| black_box(Bytes(black_box(payload.clone())).into_term()))
     });
     g.finish();
 }

@@ -4,7 +4,11 @@
 //! `.beam`-level dogfood (round-trip through a real VM) lives in
 //! `dreamvm-test/tests/nif_convert.rs`.
 
-use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, EncodeExt, TermRef};
+use std::collections::{BTreeMap, HashMap};
+
+use dreamvm_nif::{
+    BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, EncodeExt, IoData, TermRef,
+};
 use dreamvm_term::Term;
 
 fn roundtrip_int<T>(v: T)
@@ -91,21 +95,33 @@ fn atom_round_trips_by_content() {
 
 #[test]
 fn borrowing_set_round_trips() {
-    let bin = b"hello".to_vec().to_term();
+    let bin = Bytes(b"hello".to_vec()).to_term();
     assert_eq!(
         <&[u8]>::decode_ref(TermRef::new(&bin)),
         Ok(b"hello".as_slice())
     );
     assert_eq!(<&str>::decode_ref(TermRef::new(&bin)), Ok("hello"));
 
-    // Owned counterparts.
-    assert_eq!(Vec::<u8>::decode(TermRef::new(&bin)), Ok(b"hello".to_vec()));
+    // Owned counterparts: a binary decodes to `Bytes` (NOT `Vec<u8>`, which is
+    // the list container) and `String`.
+    assert_eq!(
+        Bytes::decode(TermRef::new(&bin)),
+        Ok(Bytes(b"hello".to_vec()))
+    );
     assert_eq!(String::decode(TermRef::new(&bin)), Ok("hello".to_string()));
+
+    // `Bytes` round-trips through encode (as a binary), and its by-value
+    // `into_term` moves the buffer.
+    let rt = Bytes(b"hello".to_vec()).into_term();
+    assert_eq!(
+        Bytes::decode(TermRef::new(&rt)),
+        Ok(Bytes(b"hello".to_vec()))
+    );
 }
 
 #[test]
 fn str_decode_rejects_invalid_utf8() {
-    let bin = [0xffu8, 0xfe].to_vec().to_term();
+    let bin = Bytes([0xffu8, 0xfe].to_vec()).to_term();
     assert_eq!(<&str>::decode_ref(TermRef::new(&bin)), Err(ConvError::Utf8));
 }
 
@@ -400,7 +416,7 @@ struct BorrowedView<'a> {
 fn decode_ref_borrows_str_and_bytes_beside_a_scalar() {
     let map = Term::map_from_pairs(vec![
         (atom_key("name"), "neo".to_owned().to_term()),
-        (atom_key("blob"), vec![1u8, 2, 3].to_term()),
+        (atom_key("blob"), Bytes(vec![1u8, 2, 3]).to_term()),
         (atom_key("id"), 42i64.to_term()),
     ]);
     let view = BorrowedView::decode_ref(TermRef::new(&map)).expect("decode_ref");
@@ -452,7 +468,7 @@ fn untagged_first_match_structural_decode() {
     // messaging layer turns this into `Delivery::Foreign`; the derive only
     // makes the decode fallible).
     assert_eq!(
-        Inbound::decode(TermRef::new(&b"garbage".to_vec().to_term())),
+        Inbound::decode(TermRef::new(&Bytes(b"garbage".to_vec()).to_term())),
         Err(ConvError::UnknownVariant)
     );
 }
@@ -469,4 +485,326 @@ fn clone_encode(msg: &Msg) -> Term {
         Msg::Goodbye => Msg::Goodbye,
     }
     .to_term()
+}
+
+// ===========================================================================
+// v0.8 B2 -- containers, bignums, iodata
+// ===========================================================================
+
+/// Build an (im)proper list `[e0, e1, ... | tail]` from element terms.
+fn cons_list(elems: Vec<Term>, tail: Term) -> Term {
+    let mut acc = tail;
+    for e in elems.into_iter().rev() {
+        acc = Term::cons(e, acc);
+    }
+    acc
+}
+
+// --- Vec<T> <-> proper list -------------------------------------------------
+
+#[test]
+fn vec_list_round_trips_including_nesting_and_empty() {
+    // Scalars.
+    let v = vec![1i64, 2, 3];
+    let t = v.clone().to_term();
+    assert_eq!(Vec::<i64>::decode(TermRef::new(&t)), Ok(v));
+
+    // Empty list.
+    let empty: Vec<i64> = vec![];
+    let t = empty.clone().to_term();
+    assert_eq!(Vec::<i64>::decode(TermRef::new(&t)), Ok(empty));
+
+    // Strings (each element a binary).
+    let words = vec!["a".to_string(), "bb".to_string()];
+    let t = words.clone().to_term();
+    assert_eq!(Vec::<String>::decode(TermRef::new(&t)), Ok(words));
+
+    // Nested: a list of tuples -- the demo-blocking `Vec<(i64, String)>` shape.
+    let pairs = vec![(1i64, "one".to_string()), (2, "two".to_string())];
+    let t = pairs.clone().to_term();
+    assert_eq!(Vec::<(i64, String)>::decode(TermRef::new(&t)), Ok(pairs));
+
+    // A list of lists.
+    let matrix = vec![vec![1i64, 2], vec![3]];
+    let t = matrix.clone().to_term();
+    assert_eq!(Vec::<Vec<i64>>::decode(TermRef::new(&t)), Ok(matrix));
+}
+
+#[test]
+fn vec_decode_rejects_improper_list_never_truncates() {
+    // `[1 | 2]` -- a cons whose tail is neither nil nor a cons.
+    let improper = Term::cons(1i64.to_term(), 2i64.to_term());
+    assert_eq!(
+        Vec::<i64>::decode(TermRef::new(&improper)),
+        Err(ConvError::ImproperList),
+        "an improper tail is rejected, not silently dropped"
+    );
+
+    // `[1, 2 | 3]` -- improper after several proper cells.
+    let improper2 = cons_list(vec![1i64.to_term(), 2i64.to_term()], 3i64.to_term());
+    assert_eq!(
+        Vec::<i64>::decode(TermRef::new(&improper2)),
+        Err(ConvError::ImproperList)
+    );
+}
+
+#[test]
+fn vec_decode_of_a_non_list_is_wrong_type() {
+    // A bare integer is not a list at all (distinct from an improper list).
+    assert_eq!(
+        Vec::<i64>::decode(TermRef::new(&42i64.to_term())),
+        Err(ConvError::WrongType { expected: "list" })
+    );
+}
+
+/// The B6 hand-off derive-level test: a derived struct with a `Vec` field fed
+/// an improper list surfaces the `ImproperList` error cleanly (propagated
+/// through the field decode), not a truncated vector.
+#[derive(Debug, PartialEq, Decode)]
+struct HasList {
+    xs: Vec<i64>,
+}
+
+#[test]
+fn derived_struct_vec_field_rejects_improper_list() {
+    // `#{xs => [1, 2 | 3]}`
+    let improper = cons_list(vec![1i64.to_term(), 2i64.to_term()], 3i64.to_term());
+    let map = Term::map_from_pairs(vec![(atom_key("xs"), improper)]);
+    assert_eq!(
+        HasList::decode(TermRef::new(&map)),
+        Err(ConvError::ImproperList)
+    );
+
+    // The proper-list control decodes fine.
+    let proper = vec![1i64, 2, 3].to_term();
+    let map = Term::map_from_pairs(vec![(atom_key("xs"), proper)]);
+    assert_eq!(
+        HasList::decode(TermRef::new(&map)),
+        Ok(HasList { xs: vec![1, 2, 3] })
+    );
+}
+
+// --- tuples -----------------------------------------------------------------
+
+#[test]
+fn tuple_round_trips_across_arities() {
+    let two = (1i64, "hi".to_string());
+    let t = two.clone().to_term();
+    assert_eq!(<(i64, String)>::decode(TermRef::new(&t)), Ok(two));
+
+    let three = (10u8, 20u8, 30u8);
+    let t = three.to_term();
+    assert_eq!(<(u8, u8, u8)>::decode(TermRef::new(&t)), Ok(three));
+
+    // A 1-tuple `{X}`.
+    let one = (7i64,);
+    let t = one.to_term();
+    assert!(t.as_tuple().is_some_and(|e| e.len() == 1));
+    assert_eq!(<(i64,)>::decode(TermRef::new(&t)), Ok(one));
+}
+
+#[test]
+fn tuple_wrong_arity_or_shape_is_wrong_type() {
+    // A 2-tuple decoded as a 3-tuple.
+    let t = (1i64, 2i64).to_term();
+    assert_eq!(
+        <(i64, i64, i64)>::decode(TermRef::new(&t)),
+        Err(ConvError::WrongType { expected: "tuple" })
+    );
+    // A non-tuple.
+    assert_eq!(
+        <(i64, i64)>::decode(TermRef::new(&42i64.to_term())),
+        Err(ConvError::WrongType { expected: "tuple" })
+    );
+}
+
+// --- Option<T> (bare-value container) ---------------------------------------
+
+#[test]
+fn option_container_uses_the_nil_atom() {
+    // None <-> the atom `nil`.
+    let none: Option<i64> = None;
+    let t = none.to_term();
+    assert_eq!(t.as_atom().map(|a| a.atom().as_str()), Some("nil"));
+    assert_eq!(Option::<i64>::decode(TermRef::new(&t)), Ok(None));
+
+    // Some(v) <-> v.
+    let some = Some(99i64);
+    let t = some.to_term();
+    assert_eq!(Option::<i64>::decode(TermRef::new(&t)), Ok(Some(99)));
+
+    // A list of options -- the container composes.
+    let opts = vec![Some(1i64), None, Some(3)];
+    let t = opts.clone().to_term();
+    assert_eq!(Vec::<Option<i64>>::decode(TermRef::new(&t)), Ok(opts));
+}
+
+// --- maps -------------------------------------------------------------------
+
+#[test]
+fn hashmap_round_trips_with_scalar_and_tuple_keys() {
+    let mut m: HashMap<String, i64> = HashMap::new();
+    m.insert("x".into(), 1);
+    m.insert("y".into(), 2);
+    let t = m.clone().to_term();
+    assert_eq!(HashMap::<String, i64>::decode(TermRef::new(&t)), Ok(m));
+
+    // Non-atom (tuple) keys are DATA, decoded via Decode -- the
+    // Phoenix.Tracker `{node, key}` shape.
+    let mut tk: HashMap<(i64, i64), String> = HashMap::new();
+    tk.insert((1, 2), "a".into());
+    tk.insert((3, 4), "b".into());
+    let t = tk.clone().to_term();
+    assert_eq!(
+        HashMap::<(i64, i64), String>::decode(TermRef::new(&t)),
+        Ok(tk)
+    );
+}
+
+#[test]
+fn btreemap_round_trips() {
+    let mut m: BTreeMap<i64, String> = BTreeMap::new();
+    m.insert(3, "three".into());
+    m.insert(1, "one".into());
+    let t = m.clone().to_term();
+    assert_eq!(BTreeMap::<i64, String>::decode(TermRef::new(&t)), Ok(m));
+}
+
+#[test]
+fn map_decode_of_a_non_map_is_wrong_type() {
+    assert_eq!(
+        HashMap::<i64, i64>::decode(TermRef::new(&42i64.to_term())),
+        Err(ConvError::WrongType { expected: "map" })
+    );
+}
+
+// --- bignums ----------------------------------------------------------------
+
+#[test]
+fn bignum_boundary_matrix_round_trips() {
+    // i128 / u128 across the i64 boundary and to the extremes.
+    for v in [0i128, 1, -1, i128::from(i64::MAX) + 1, i128::MAX, i128::MIN] {
+        let t = v.to_term();
+        assert_eq!(i128::decode(TermRef::new(&t)), Ok(v), "i128 {v}");
+    }
+    for v in [
+        0u128,
+        u128::from(u64::MAX),
+        u128::from(u64::MAX) + 1,
+        u128::MAX,
+    ] {
+        let t = v.to_term();
+        assert_eq!(u128::decode(TermRef::new(&t)), Ok(v), "u128 {v}");
+    }
+
+    // BigInt: a value well beyond u128.
+    let huge: BigInt = BigInt::from(u128::MAX) * BigInt::from(1_000_000i64);
+    let t = huge.clone().to_term();
+    assert_eq!(BigInt::decode(TermRef::new(&t)), Ok(huge));
+
+    // A bignum decodes to the fixed-width target when it fits, IntRange when not.
+    let over = (u128::from(u64::MAX) + 1).to_term();
+    assert_eq!(
+        u64::decode(TermRef::new(&over)),
+        Err(ConvError::IntRange { target: "u64" })
+    );
+}
+
+#[test]
+fn bignum_encode_demotes_to_smallint_when_it_fits() {
+    // `i128` / `BigInt` of a small value produces the SAME canonical term as a
+    // smallint (the `Term::bigint` demote), so it decodes back as i64.
+    let t = 5i128.to_term();
+    assert_eq!(i64::decode(TermRef::new(&t)), Ok(5));
+    let t = BigInt::from(5).to_term();
+    assert_eq!(i64::decode(TermRef::new(&t)), Ok(5));
+}
+
+// --- iodata (decode-only) ---------------------------------------------------
+
+#[test]
+fn iodata_flattens_binary_charlist_and_nested_iolist() {
+    // A bare binary.
+    let t = Term::binary(b"abc".to_vec());
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)),
+        Ok(IoData(b"abc".to_vec()))
+    );
+
+    // A charlist `[104, 105]` = "hi".
+    let t = cons_list(vec![104i64.to_term(), 105i64.to_term()], Term::nil());
+    assert_eq!(IoData::decode(TermRef::new(&t)), Ok(IoData(b"hi".to_vec())));
+
+    // Nested: `[<<"a">>, [<<"b">>, 99], <<"d">>]` = "abcd" (99 = 'c').
+    let inner = cons_list(
+        vec![Term::binary(b"b".to_vec()), 99i64.to_term()],
+        Term::nil(),
+    );
+    let t = cons_list(
+        vec![
+            Term::binary(b"a".to_vec()),
+            inner,
+            Term::binary(b"d".to_vec()),
+        ],
+        Term::nil(),
+    );
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)),
+        Ok(IoData(b"abcd".to_vec()))
+    );
+
+    // A permitted binary TAIL: `[<<"x">> | <<"y">>]` = "xy".
+    let t = Term::cons(Term::binary(b"x".to_vec()), Term::binary(b"y".to_vec()));
+    assert_eq!(IoData::decode(TermRef::new(&t)), Ok(IoData(b"xy".to_vec())));
+}
+
+#[test]
+fn iodata_rejects_bad_bytes_and_improper_tails() {
+    // An integer element outside 0..=255.
+    let t = cons_list(vec![256i64.to_term()], Term::nil());
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)),
+        Err(ConvError::WrongType { expected: "iodata" })
+    );
+    // A negative byte.
+    let t = cons_list(vec![(-1i64).to_term()], Term::nil());
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)),
+        Err(ConvError::WrongType { expected: "iodata" })
+    );
+    // A non-binary improper tail `[1 | 2]`.
+    let t = Term::cons(1i64.to_term(), 2i64.to_term());
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)),
+        Err(ConvError::WrongType { expected: "iodata" })
+    );
+    // A wholly wrong shape (an atom).
+    let t = Term::atom(erly_symbols::Atom::known("nope"));
+    assert_eq!(
+        IoData::decode(TermRef::new(&t)),
+        Err(ConvError::WrongType { expected: "iodata" })
+    );
+}
+
+/// A 10M-element flat list and a deeply-nested iolist must both decode without
+/// blowing the native stack (the traversal is iterative / heap-stacked).
+#[test]
+fn large_and_deeply_nested_inputs_do_not_overflow_the_stack() {
+    // A long flat list decoded as Vec<i64>.
+    let big: Vec<i64> = (0..1_000_000).collect();
+    let t = big.clone().to_term();
+    assert_eq!(
+        Vec::<i64>::decode(TermRef::new(&t)).map(|v| v.len()),
+        Ok(big.len())
+    );
+
+    // A deeply LEFT-nested iolist `[[[...[<<"z">>]...]]]` (10k deep).
+    let mut nested = cons_list(vec![Term::binary(b"z".to_vec())], Term::nil());
+    for _ in 0..10_000 {
+        nested = cons_list(vec![nested], Term::nil());
+    }
+    assert_eq!(
+        IoData::decode(TermRef::new(&nested)),
+        Ok(IoData(b"z".to_vec()))
+    );
 }
