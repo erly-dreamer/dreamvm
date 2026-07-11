@@ -152,3 +152,41 @@ before leaning on them.
   plus a clean full workspace, not just the changed crate's tests -- a
   narrow gate misses the ripple. (The 2026-06-22 K-B/K-C keystone attempt
   regressed exactly this way and had to be reset.)
+
+## v0.8 model assignment (fable orchestrator vs opus lanes)
+
+The full-arc assignment for the v0.8 interop buildout, per increment.
+FABLE = the orchestrator loop (or a fable subagent); OPUS = a lane
+running from a fable-written brief with fable integration review.
+Pattern proven in Phase A: fable pins mechanism/semantics + writes
+the brief; opus executes; fable reviews hard at integration -- opus
+lanes STOP on spec-vs-tree contradictions rather than improvising.
+
+- DONE, fable: A2 (in full), the A5 mechanism decision + hard review,
+  B1 trait core, B3 typestate Env, all integration reviews/ADR cuts.
+- DONE, opus lanes: A0+A3, A4, A6, A7, A1, A5 implementation, B4,
+  B5, B6, the A2 fresh-eyes review.
+- B1 derive rework: OPUS (in flight). B2: OPUS.
+- C1: OPUS wiring/tests; FABLE the supervisor-semantics verify half +
+  handle_continue contract review.
+- C2: FABLE designs the Delivery/ReplyTo/Request surface signatures
+  in-loop (consumes the A5 seam + borrow law); OPUS executes the
+  mechanical halves from pinned signatures.
+- C3: FABLE pins the eval-helper protocol (R4 + the channel-alias
+  timeout-unregister obligation); OPUS builds Node verbs + bench +
+  the facade assertion cluster.
+- C4/C5/C6/C7: OPUS (fable reviews remote native spawn + the C7
+  signal plumbing).
+- D1/D2: OPUS. D3: FABLE OWNS THE CORE (the !Send-coroutine-vs-
+  Send-slot decision, unsafe adjudication, GC-roots invariant, R5);
+  OPUS does the plumbing/tests from fable's decisions.
+- E1/E2/E3/E3b/E4/E6/E7: OPUS (fable reviews E1 trust posture, E3
+  process_info contract, E7 lifecycle + idle-cost claims).
+- E5 Tokenboard acceptance: FABLE ORCHESTRATES end-to-end; opus
+  lanes execute staged seam bring-ups under fable sequencing.
+- F1: FABLE pins Hibernate + epoch fencing; OPUS rungs 1-2; fable
+  owns the cross-node rung review. F2: OPUS after a fable pass on
+  the attribution model.
+- Standing: ADR cuts fable-reviewed before commit; public-surface
+  commitments get fable integration review; concurrency cap = 2
+  lanes (owner-set 2026-07-11) until lifted.
