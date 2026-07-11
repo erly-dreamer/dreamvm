@@ -1,5 +1,15 @@
 # Performance status -- current measured state
 
+> **v0.7.0 CUT (2026-07-11).** The cut binary re-baseline + full validation is
+> `docs/perf/runs/v0.7-cut-2026-07-11.md`. Default allocator is now jemalloc
+> (ADR 0028 increment 1): the compute board is unchanged (fib 0.99, mutual 1.03,
+> tailchain 0.60; ring/gen_server slightly improved), and the term-churn rows
+> banked the jemalloc win (etf 3.60->3.26, timer ~3.0->2.73 ins). The
+> ADR-0023-amended ship gate (1.5x-class + the named-residual exception list) is
+> met; the residuals (ring, gen_server, sieve, mix-compile, binparse, counters,
+> etf, socket-list, timer) are each owned by a LANDED design and land
+> v0.8-parallel / v0.9. Numbers below predating the cut inherit that run-doc.
+
 The single living record of DREAM's CURRENT measured performance vs C BEAM
 (OTP 29.0.1). Updated in place on each re-measurement; older dated snapshots are
 not kept (git history has them). This doc is EVIDENCE/numbers only. The separate

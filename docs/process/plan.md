@@ -35,54 +35,50 @@ parity (no known incompatibilities), multi-node Phoenix LiveView with cross-node
 presence (`just acceptance` 23/23), empty BEAM-shaped parity backlog. Perf was a
 REPORT, not a gate.
 
-**v0.7 is the current target: the performance + native-code release.** The goal
-is parity-or-better (ADR 0023, dropping the 1.5x ceiling). The program -- goal,
-meter, experiment lab notebook, deeper-investigation queue -- lives in
-`docs/perf/`; the forward backlog is in `docs/process/backlog.md` (now the
-v0.7-and-beyond queue). 1.0 follows v0.6 after the API soak per ADR 0007. See
-`docs/design/02-roadmap.md` for the milestone arc.
+**v0.7 shipped** (v0.7.0 tagged 2026-07-11, internal milestone gate): the
+performance + native-code release. The ADR-0023-amended ship gate (1.5x-class +
+the named-residual exception list) is met -- six of nine wall rows faster than C
+BEAM, jemalloc default (ADR 0028), the SHIP-LIST parity items closed,
+`bif-gap-sweep` at zero functional gaps. Cut record:
+`docs/perf/runs/v0.7-cut-2026-07-11.md`.
+
+**v0.8 is the current target: Rust<->BEAM interop + the test-suite / fuzzing
+work.** The parity-or-better PERFORMANCE completion continues v0.8-parallel /
+v0.9 (the named residuals, each owned by a landed design on the backlog's
+hard-problem shelf). The perf program lab notebook is `docs/perf/`; the forward
+backlog is `docs/process/backlog.md`. 1.0 follows the v0.6 production soak per
+ADR 0007. See `docs/design/02-roadmap.md` for the milestone arc.
 
 ## Now
 
-**v0.7 endgame (2026-07-11): the perf campaign delivered; the design
-shelf is built; the remainder is the SHIP LIST.**
+**v0.7.0 SHIPPED (tag `v0.7.0`, 2026-07-11). Next: v0.8 (Rust<->BEAM
+interop + test-suite work). The parity-or-better perf completion
+continues v0.8-parallel / v0.9 per the ADR 0023 amendment.**
 
-WHERE THE BOARD STANDS (eod-battery-2026-07-10.md, quiet box, REPS=11):
-SIX of NINE wall rows run FASTER than C BEAM (fib 0.78, mutual 0.65,
-tailchain 0.72, callext 0.61, callext_bif 0.41, factorial 0.34); the
-FAIL set is exactly sieve 3.65 / ring 2.18 / gen_server 6.23 + the
-macro row (~7.35x), every one attributed and OWNED by a landed design.
-The second session (post the five-wave day) landed: AEAD 28.4->2.10x,
-jiffy 3.04->2.08x, binparse 35.6->~17.7x + admission 209->~804
-accepted (W3a+W3b), the trap slot+wake seam unification (off-slot cons
-class CLOSED), THREE GC de-quadratics (socket list 40.7->2.68x; the
-collector cell_at-walk family closed), the TLS close-RST fix (row at
-768KB, DREAM 0.50x), the ssl option-parity set, the IMMEDIATE-ATOMS
-FLIP (Boxed::Atom deleted, lock-free registry), and ADR 0028 (the
-pooling allocator owns the term-build residual; option-B arena
-deferred with triggers).
+THE CUT (`docs/perf/runs/v0.7-cut-2026-07-11.md`): the SHIP LIST
+delivered -- jemalloc default (ADR 0028 increment 1), ssl LISTEN-socket
+getopts parity (#68), relup restart fail-loud (#79), the `-epmd_module`
+advertised-creation seam (#80, erly `set_creation` + dream wire-up);
+#76 overflow intrinsics were already on main. Validation all green on
+the cut binary: workspace nextest 9743/0, doctests, `just acceptance`
+23 binaries / 0 failed, `bif-gap-sweep` at ZERO functional gaps (only
+out-of-domain `wxe_util:queue_cmd/16`). Re-baseline: compute board
+unchanged (fib 0.99, mutual 1.03, tailchain 0.60 ins), ring/gen_server
+slightly improved, etf/timer banked the jemalloc win. Six-of-nine wall
+rows faster than C BEAM; the ADR-0023-amended ship gate met.
 
-THE DESIGN SHELF (backlog "The hard-problem design shelf") carries
-fully-worked designs for everything hard that remains: the Gate-2 JIT
-COVERAGE program (dispatch-slot architecture; BeamAsm has NO stack
-maps -- do not build them), the process-row resident-context join
-(mailbox rewrite REJECTED with evidence; three-legs budget stated),
-the term arena (ADR 0028), and the native-boundary substrate (v0.8
-foundation; in flight). ADR 0023 is AMENDED: v0.7 ships at the
-1.5x-class gate with the named-residual exception list; the
-parity-or-better program lands v0.8-parallel / v0.9.
-
-THE REMAINDER to a v0.7 cut is the backlog's **"v0.7 SHIP LIST"**
-section -- read it first; do not re-derive scope from older sections.
-In-flight when this was written: lane-TC (#55 Type-chunk Step 2),
-lane-NB (#74 native-boundary substrate design); queued execution:
-#73 jemalloc flip (decided, clean-box acceptance owed), #76
-intrinsics, #68, the epmd creation seam, the erly Chain-A
-(hot-upgrade) steward check-in -- the one potential long pole.
-Delegable v0.8-parallel queue: #75 A0 gate, #69 lattice, #77 then
-increment B, #66. The v0.8 interop scout findings + perf flags are in
-memory (project_v08_interop_scout_findings) and folded into every
-shelf doc as "v0.8 interop reservations".
+NEXT (v0.8): the Rust<->BEAM interop program rests on the
+native-boundary substrate design (`docs/design/native-boundary-substrate.md`)
++ the scout findings in memory (project_v08_interop_scout_findings).
+Daniel holds the interop detail; the fable window is reserved for it.
+The delegable v0.8-parallel PERF queue (designs precise, does NOT need
+fable): #75 Gate-2 A0 measurement gate, #69 unboxed match-context
+lattice / bs-inline, #77 Box-Process then increment B, #66 socket
+single-build. The design shelf (backlog "The hard-problem design
+shelf") carries the fully-worked designs; ADR 0023 amended (parity-or-
+better completion lands v0.8-parallel / v0.9). All four residual tasks
+audited 2026-07-11 as genuinely UNTOUCHED on main (only their design
+docs landed) -- not stale.
 
 OPERATIONAL RULES (hard-won today): target dirs NEVER on tmpfs (hard
 guards in both repos); prune idle slot targets before dispatching

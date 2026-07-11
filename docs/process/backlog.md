@@ -157,68 +157,46 @@ v0.7); NORTHSTAR is the erly-`NodeSubstrate` convergence (1.x). See
 
 ---
 
-# v0.7 -- OTP parity (current release line)
+# v0.7 -- OTP parity (SHIPPED v0.7.0 2026-07-11; parity-or-better program continues)
 
-## v0.7 SHIP LIST (the cut gate, 2026-07-11 bucketing)
+## v0.7.0 SHIPPED -- what carries forward
 
-The concrete remainder to a v0.7 cut, under the ADR-0023 amendment
-(ship gate = the 1.5x-class bar; the parity-or-better PROGRAM
-continues via the design shelf, landing v0.8-parallel / v0.9):
+The v0.7.0 cut landed 2026-07-11 (tag `v0.7.0`;
+`docs/perf/runs/v0.7-cut-2026-07-11.md`): the SHIP LIST is delivered
+(jemalloc default / ADR 0028, the ssl LISTEN-socket getopts parity, the
+relup restart fail-loud, the `-epmd_module` advertised-creation seam;
+`bif-gap-sweep` at ZERO functional gaps -- only the out-of-domain
+`wxe_util:queue_cmd/16` remains). The ADR-0023-amended ship gate
+(1.5x-class + the named-residual exception list) is met: FASTER than C
+BEAM on fib / mutual / tailchain / factorial + socket-binary / tls / zlib.
 
-PERF -- execute:
-- **#73 jemalloc default flip** (DECIDED; execution = one Cargo edit
-  + full acceptance on a clean box; `jemalloc-decision-2026-07-11.md`).
-- **#76 overflow intrinsics** (days-scale, optional-but-cheap; pads
-  the fib/mutual/tailchain margin).
-- The final-cut re-baseline on the cut binary + tag mechanics.
+What continues past the tag (NOT ship-blocking, by the amendment):
 
-PERF -- documented residuals AT the cut (the named-exception list to
-the 1.5x gate; each owned by a LANDED design on the shelf):
-- sieve 3.65 / ring 2.18 / gen_server 6.23 (wall) + mix compile
-  ~7.35x, binparse ~17.7, counters ~15.3, etf ~3.6, socket-list
-  ~2.7, timer ~3.0 (ins rows). Owners: the Gate-2 coverage program
-  (tasks #75/#69/#76 first), the process-row join (#77 then
-  increment B), the term-model tail (#66/#58b). These land
-  v0.8-PARALLEL (delegable, designs precise) and v0.9 (the
-  parity-or-better completion sweep).
-
-PARITY/BEHAVIORAL -- remaining before cut:
-- `cargo xtask bif-gap-sweep` ZERO holds (2026-07-11 re-run: 1
-  missing MFA = the out-of-domain `wxe_util:queue_cmd/16`); re-run
-  at cut.
-- **#68 ssl LISTEN-socket getopts** (small).
-- **`-epmd_module` inbound advertised-creation** (the erly
-  `DistListenerNoEpmd::set_creation` seam; small-medium, erly pool).
-- **erl_debugger deep-inspection substrate** (xreg-saving stack
-  frames + `debugger_flags`/executable-line table): RE-BUCKETED to
-  v0.8 as a documented honest gap -- the attach/breakpoint/taxonomy
-  surface ships correct in v0.7; suspended-frame inspection needs a
-  substrate DREAM does not keep, and building it does not fit the
-  v0.7 window. (Adjudication recorded here; revisit if a consumer
-  screams.)
-- SLH-DSA stays external-dep-blocked (pure-Rust `slh-dsa` crate
-  pre-release; documented, not ship-blocking).
-- The **erly-consumption cluster** -- ASSESSED 2026-07-11 (the
-  Chain-A scout): **hot-upgrade parity already LANDED in v0.6**
-  (R1-R7 green with non-ignored probes; R3 = the end-to-end
-  `install_release` differential; `erly-release`/`-relup`/`-appup`
-  complete on erly main and consumed). The "long pole" premise was
-  a stale doc. Remainder = the re-groomed [Hot-upgrade] cleanup
-  checklist below (S + S + trivial) + the epmd creation seam (S
-  erly method + S dream call; exact recipe in the scout report,
-  identity.rs:66 / listener.rs:280-424 / epmd_dispatch.rs:235) +
-  the now-EXECUTABLE 3-node rolling-upgrade smoke (research thread
-  #7, validation). The trace/profiling clients move to v0.8;
-  dist-pool/net_kernel/code-host/crashdump-swap move to v0.8/v0.9.
-  (Standing: erly is OURS, no backcompat in either repo; erly work
-  = isolated worktrees off erly main, green before merge.)
-- Cut validation mechanics (standing): full workspace + doctests +
-  acceptance battery + differential sweeps + fixture provenance +
-  a final `bif-gap-sweep`.
+- **The parity-or-better PERFORMANCE completion** -- the named residuals
+  (ring, gen_server, sieve, mix-compile, binparse, counters, etf,
+  socket-list, timer) are each owned by a LANDED design on the
+  hard-problem shelf below (the Gate-2 coverage program #75/#69/#76,
+  the process-row join #77 then increment B, the term-model tail
+  #66/#58b). They land v0.8-PARALLEL (delegable, designs precise) and
+  v0.9 (the completion sweep). The detailed lever map is the `## v0.7
+  Perf:` sections below (kept as the program record).
+- **erl_debugger deep-inspection substrate** (xreg-saving stack frames +
+  `debugger_flags`/executable-line table): a documented honest gap
+  RE-BUCKETED to v0.8 -- the attach/breakpoint/taxonomy surface ships
+  correct in v0.7; suspended-frame inspection needs a substrate DREAM
+  does not keep. See the `[BIF-erlang] erl_debugger` entry below.
+- **SLH-DSA** stays external-dep-blocked (pre-release pure-Rust
+  `slh-dsa` crate); see the crypto section.
+- **The 3-node rolling-upgrade smoke** (research thread #7, now
+  executable) -- validation, not build.
+- **erly-consumption** trace/profiling clients -> v0.8;
+  dist-pool/net_kernel/code-host/crashdump-swap -> v0.8/v0.9 (the
+  work record + wire-up pointers are in the erly-consumption section
+  below).
 
 **OTP parity = the full drop-in surface: behavioral parity + performance parity +
-NIFs. Large by design. NO-SURPRISES RULE: no `notsup`/`badarg`/stub/wrong-output
-anywhere a standard / mise-pinned OTP 29 build SUCCEEDS.**
+NIFs. NO-SURPRISES RULE: no `notsup`/`badarg`/stub/wrong-output anywhere a
+standard / mise-pinned OTP 29 build SUCCEEDS.**
 
 ## v0.7 Perf: unmined subsystem levers + benchmark backlog (zeek distillation)
 
