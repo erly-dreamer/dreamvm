@@ -77,6 +77,27 @@ client -- `Request` + `ServiceClient` (`04-messaging.md`) -- for
 protocol-shaped surfaces where the server may be Elixir, Erlang, or
 Rust indistinguishably.
 
+Macro-spike-frozen grammar rules for L2 (each forced by prototyping,
+not taste):
+
+- **Imports ALWAYS return `Result`.** A bare `-> u32` signature
+  expands to `Result<u32, ImportError<NoError>>` (`NoError`
+  uninhabited: the business error cannot happen, the infrastructure
+  error -- `undef` on a stale reload, the inline fault -- always can).
+  Uniform call sites (`let x = m::f(env, a)?;`) beat saving one `?`;
+  no bare-T form is offered.
+- **The generated module is `pub` and sees its enclosing scope.** The
+  macro injects `use super::*;` (signature types live where the author
+  wrote them) and emits `pub fn` wrappers by default (narrower explicit
+  visibility respected). Both behaviors are invisible in the happy
+  path and documented here because they surprise exactly once.
+- **Implementer note:** the body of `#[beam_module]` is extern-style
+  items (body-less `fn` declarations) -- it parses via foreign-item
+  machinery, not as a normal module.
+- `#[import(inline)]` and any future rung markers are mutually
+  exclusive per import, enforced with an error that explains both
+  rungs.
+
 **The composite error is load-bearing.** An imported
 `Result<T, E>`-returning function surfaces as
 `Result<T, ImportError<E>>`, where `ImportError::{Business(E),

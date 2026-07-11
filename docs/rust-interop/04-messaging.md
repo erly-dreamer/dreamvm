@@ -35,14 +35,20 @@ DOWN, EXIT) exactly once -- an Elixir `GenServer.call` and a Rust-tier
 `.call()` land in the SAME match arm, which is the design law made
 visible.
 
-**The open-world arm is mandatory.** `Delivery::Foreign(OwnedTerm)`
-carries anything that decoded as none of your protocol. Receive-side
+**The open-world arm is mandatory -- and the enforcement is free
+(macro-spike adjudicated).** `Delivery::Foreign(OwnedTerm)` carries
+anything that decoded as none of your protocol; receive-side
 "exhaustiveness" means *decode-closed* -- your protocol plus the open
-world -- never *wire-closed*; a derive that let you omit `Foreign`
-would be lying about what a mailbox is. (`#[term(untagged)]` unions are
-decode-only for the same reason, and first-match ambiguity between
-structurally overlapping variants is a documented footgun with a lint
-on the trigger list.)
+world -- never *wire-closed*. The mechanism: `Foreign` is a variant of
+`Delivery` ITSELF, so rustc's ordinary match-exhaustiveness makes it
+unskippable -- no derive rule needed, and your protocol enum carries
+NO catch-all variant (adding one would double-model the open world).
+The derive's whole job is that untagged decode can MISS: a term
+matching no variant lands in `Delivery::Foreign` with its bytes
+intact. (`#[term(untagged)]` unions are decode-only for the same
+open-world reason; variants must be NEWTYPE -- one unnamed field --
+and first-match ambiguity between structurally overlapping variants
+remains the documented footgun with a lint on the trigger list.)
 
 ## Typed requests and replies
 

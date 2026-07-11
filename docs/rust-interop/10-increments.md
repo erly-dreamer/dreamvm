@@ -56,8 +56,13 @@ sequences them.
   load-bearing type-system increment; get it reviewed hard. The
   type-skeleton spike (`~/dream-skeleton-spike-disk`, 11/11 tribunal)
   seeds its ui-test suite: promote the P1-P6/F1-F5 trybuild cases
-  verbatim; the derive additionally owns the mandatory-Foreign-arm +
-  untagged-ambiguity properties the spike hand-wrote around. [M]
+  verbatim. The MACRO spike (`~/dream-macro-spike-disk`, working
+  derives + 9-case error-quality matrix) seeds the derive
+  implementation: its six frozen grammar rules (`02`/`06`), the
+  Foreign adjudication (enforcement = `Delivery` + exhaustiveness; the
+  derive only makes untagged decode fallible), and the
+  `#[diagnostic::on_unimplemented]`-on-traits technique come with it.
+  [M]
 - **B2 (CP) Codec coverage:** containers (`Vec<T>`, tuples, `Option`,
   maps) -- the demo-blocking build -- plus bignum targets
   (`i128`/`u128`/`BigInt`), the `IoData` decode target, and encode-side

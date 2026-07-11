@@ -79,16 +79,29 @@ legible in the signature" applies to both directions.
 ## Canonical shapes (frozen conventions)
 
 - **struct -> map** (default). Elixir structs are maps; map-shaped
-  protocols tolerate field addition. `#[term(tuple, tag = "point")]`
-  opts into record-style tagged tuples where the wire shape is fixed.
+  protocols tolerate field addition -- and the concrete mechanism is
+  FROZEN (macro-spike): an `Option<T>` field decodes an ABSENT map key
+  as `None`, so adding fields on either side is non-breaking by
+  construction. `#[term(tuple, tag = "point")]` opts into record-style
+  tagged tuples where the wire shape is fixed; `tag` defaults to
+  `snake(TypeName)` when omitted (wire-visible, blessed explicitly).
 - **enum -> tagged tuple / bare atom** (unit variants). This is what
-  idiomatic Erlang protocol messages already look like.
+  idiomatic Erlang protocol messages already look like. Variant atoms
+  are minted at EXPANSION time on the host side -- never from decoded
+  input.
 - `#[term(untagged)]` -- a decode-ONLY union over structurally distinct
   alternatives (protocol multiplexing). Decode-only because untagged
-  encoding is ambiguous by construction; see `04-messaging.md` for the
-  required open-world arm.
+  encoding is ambiguous by construction; variants must be NEWTYPE
+  (exactly one unnamed field -- structural decode targets the inner
+  type); a term matching no variant is the open-world case
+  (`04-messaging.md`).
 - Encodings are canonical ETF-compatible shapes, so cross-node transit
   is free and byte-faithful.
+- **Diagnostics are part of the codec contract** (macro-spike): the
+  traits carry `#[diagnostic::on_unimplemented]` messages (e.g.
+  `DecodeRef` explains "this type only produces owned values" with the
+  fix), so misuse reads like documentation -- the technique is adopted
+  project-wide for every public interop trait.
 
 ## Identity and safety rules
 
