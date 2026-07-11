@@ -74,7 +74,13 @@ sequences them.
   riding along: the improper-list reject rule (`[a|b]` -> a specific
   typed decode error, never silent tail truncation) + its derive-level
   test land HERE with `Vec<T>` (no list decode existed for B6 to
-  harden). [S-M]
+  harden). Derive-lane guard: when this increment adds
+  `Option<T>: Encode`, do NOT rewire the derive's struct-field path to
+  delegate to it -- the derive detects `Option` syntactically and
+  OMITS the key on None by design (the symmetric partner of
+  absent->None); a bare Option VALUE may still encode as nil via the
+  container impl. Option-tolerance is map-only (tuple slots cannot be
+  omitted). [S-M]
 - **B3 Typestate `Env`.** Marker param, sealed bound + diagnostic,
   `BifTrap` author surface, `NativeOutcome` reclassified internal.
   Includes the audit for direct `NativeOutcome::` construction in bif
@@ -165,7 +171,12 @@ sequences them.
   sub-backstop latency. [M]
 - **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
   `ImportError`, boot validation, reload re-check + stale-imports
-  table, STRICT mode flag. [M]
+  table, STRICT mode flag. Rider from the B1 derive lane: 5 of the
+  macro-spike's 9 error-matrix cases target #[beam_module]/#[import]
+  (import_async, import_receiver, import_unknown_option,
+  import_inline_eval_conflict, beam_module_bad_string) -- transcribe
+  them as this increment's trybuild matrix; the other 4 landed with
+  the codec derive. [M]
 - **C5 R6 + `#[import(inline)]`.** The catchable
   `{inline_apply_suspended, MFA}` fault landing WITH the first inline
   consumer; both-profiles test. [S]

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 license.workspace = true
-description = "The typed conversion layer of DREAM's native (NIF) boundary: FromTerm / IntoTerm plus the scalar, zero-copy borrowing, and derive surface. The seed of the public NIF-author surface (ADR 0025, NIF-2)."
+description = "Typed conversion layer of the native boundary: TermRef + Decode/DecodeRef/Encode"
 
 [features]
 # On by default: the #[derive(FromTerm, IntoTerm)] container macros. Opt out
@@ -28,7 +28,6 @@ num-bigint = { workspace = true }
 num-traits = { workspace = true }
 
 [dev-dependencies]
-trybuild = { workspace = true }
 # B2/B3 conversion regression net (NIF-2): decode/encode throughput PLUS a
 # counting global allocator (bench-binary-only) asserting the zero-copy
 # borrowing set allocates nothing and the owned paths hold a fixed alloc count.
