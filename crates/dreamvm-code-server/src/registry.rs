@@ -400,6 +400,15 @@ pub struct CodeServer {
     /// OTP source: `erts/preloaded/src/*.erl` -- the 22 preloaded modules in
     /// OTP 29.
     preloaded_set: HashSet<Atom>,
+
+    /// The Tier-0 NIF-package interceptions observed at load, keyed by package
+    /// (`crate::nif_interception::NifInterception::package`).
+    ///
+    /// Populated by [`CodeServer::load_module`] when an intercepted module's
+    /// `.beam` commits: the interception is announced once and recorded here
+    /// for introspection (the E3 `dreamvm:native_info` read seam,
+    /// [`CodeServer::observed_nif_interceptions`]).
+    observed_nif_interceptions: HashSet<&'static str>,
 }
 
 impl CodeServer {
@@ -409,6 +418,7 @@ impl CodeServer {
             modules: HashMap::new(),
             sticky_modules: HashSet::new(),
             preloaded_set: HashSet::new(),
+            observed_nif_interceptions: HashSet::new(),
         }
     }
 
@@ -429,6 +439,10 @@ impl CodeServer {
     /// and the `not_purged` return when the old slot is occupied.
     pub fn load_module(&mut self, module: Arc<DreamModule>, repr: Arc<ModuleRepr>) -> LoadResult {
         let name = repr.name.clone();
+        // Tier-0 interception announcement: if a NIF-backed package DREAM
+        // substitutes native kernels for is committing here, say so loudly
+        // (once) and check the loaded version against verified_against.
+        self.note_nif_interception(name.as_str(), module.metadata.attributes.as_ref());
         let entry = self
             .modules
             .entry(name.clone())
@@ -459,6 +473,53 @@ impl CodeServer {
                 LoadResult::NotPurged
             }
         }
+    }
+
+    /// Announce and record a Tier-0 NIF-package interception when its module
+    /// loads. Loud-once on the collision; warn-not-fail on version drift.
+    ///
+    /// No-op for any module not in [`crate::nif_interception`] -- the common
+    /// case, one cheap linear scan of a handful of static entries.
+    fn note_nif_interception(&mut self, module: &str, attributes: Option<&dreamvm_term::Term>) {
+        let Some(entry) = crate::nif_interception::by_module(module) else {
+            return;
+        };
+        let first_seen = self.observed_nif_interceptions.insert(entry.package);
+        if first_seen {
+            tracing::info!(
+                package = entry.package,
+                module,
+                native_impl = entry.native_impl,
+                verified_against = entry.verified_against.provenance,
+                "Tier-0 NIF interception: DREAM serves this package's NIF surface \
+                 with native kernels; the .so is not loaded"
+            );
+        }
+        // Drift is a real per-load signal (a drifted reload is worth re-flagging),
+        // so it is not gated on first_seen -- but it only fires for a module that
+        // carries a range-checkable `-vsn`; an implicit MD5 vsn stays silent.
+        if let Some(vsn) = crate::nif_interception::vsn_from_attributes(attributes)
+            && entry.verified_against.is_drift(&vsn)
+        {
+            tracing::warn!(
+                package = entry.package,
+                module,
+                loaded_vsn = vsn.as_str(),
+                verified_against = entry.verified_against.provenance,
+                "Tier-0 NIF interception: loaded module version is outside the \
+                 verified-against range; native kernels may not match this \
+                 package version (warn-not-fail)"
+            );
+        }
+    }
+
+    /// The Tier-0 NIF-package interceptions this code server has observed at
+    /// load, keyed by package name.
+    ///
+    /// The E3 `dreamvm:native_info` read seam; experimental stability until that
+    /// consumer lands.
+    pub fn observed_nif_interceptions(&self) -> &HashSet<&'static str> {
+        &self.observed_nif_interceptions
     }
 
     /// Whether a [`CodeServer::load_module`] of `name` would succeed without a
