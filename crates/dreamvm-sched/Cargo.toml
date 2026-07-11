@@ -128,6 +128,12 @@ toml = { workspace = true }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 rcgen = { workspace = true }
+# R3 drive-pass diagnostic bench (benches/drive_pass.rs).
+criterion = { workspace = true }
+
+[[bench]]
+name = "drive_pass"
+harness = false
 
 # The workspace default is `unsafe_code = "forbid"`. Under `unsafe-jit` this
 # crate installs the #25 native-resume probe: an audited handful of

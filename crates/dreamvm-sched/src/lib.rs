@@ -52,6 +52,7 @@
 pub mod affinity;
 mod break_info;
 pub mod controllers;
+pub mod drive_ledger;
 mod environment;
 mod io;
 pub mod migration;
@@ -719,6 +720,18 @@ pub struct Scheduler {
     /// (`socket_delivery_registry`, `inet_async_inbox`): those route by a
     /// node-global id/pid and are correctly shared via `Environment`.
     async_bif_vm_state: Arc<dreamvm_resources::async_bif::AsyncBifVmState>,
+
+    /// Per-scheduler native-drive ledger (substrate delta R3): timing +
+    /// reduction attribution for the [`Self::drive_rust_hosts`] pass, keyed by
+    /// native process type.
+    ///
+    /// Untouched on any scheduler that installs no host (`drive_rust_hosts`
+    /// early-returns on an empty host set), so N=1 no-host slots are
+    /// byte-identical. Per-scheduler because "which native type ran on MY slot"
+    /// is a per-scheduler fact, mirroring `msacc_acc`. Read via
+    /// [`Self::drive_ledger`]; the public observability surfaces that project
+    /// it (`dreamvm:native_info`) are increment E3.
+    drive_ledger: crate::drive_ledger::DriveLedger,
 }
 
 /// A read-only snapshot of a task's interpreter *resume frame*: the exact
@@ -919,6 +932,7 @@ impl Scheduler {
             // never shared with a sibling. At N=1 there is no sibling, so this
             // is the only one and N=1 is byte-identical.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
+            drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
         sched.register_socket_delivery_waker();
         sched
@@ -1024,6 +1038,7 @@ impl Scheduler {
             // `Environment`) raced `current_pid` across the N slot threads and
             // mis-resolved the `controlling_process/2` owner-gate at N>1.
             async_bif_vm_state: Arc::new(dreamvm_resources::async_bif::AsyncBifVmState::new()),
+            drive_ledger: crate::drive_ledger::DriveLedger::default(),
         };
         sched.register_socket_delivery_waker();
         sched
@@ -1596,6 +1611,15 @@ impl Scheduler {
                 .map(|p| p.status == ProcessStatus::TrapWaiting && p.pending_trap.is_some())
                 .unwrap_or(false)
         })
+    }
+
+    /// Borrow this scheduler's native-drive ledger (substrate delta R3):
+    /// per-type timing + reduction attribution for the `drive_rust_hosts` pass.
+    ///
+    /// A diagnostic read seam. Empty on any scheduler that installs no host.
+    /// The `dreamvm:native_info` surfaces that project it are increment E3.
+    pub fn drive_ledger(&self) -> &crate::drive_ledger::DriveLedger {
+        &self.drive_ledger
     }
 
     /// Borrow the `ProcessTable`.
@@ -5866,6 +5890,157 @@ mod tests {
             seen.load(Ordering::SeqCst),
             2,
             "drive_rust_hosts must flush all queued mailbox messages through handle_message"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // R3 drive ledger: per-type timing + reduction attribution
+    // -----------------------------------------------------------------------
+
+    /// A driven native host accumulates nonzero reductions AND wall time in the
+    /// R3 drive ledger, attributed to its concrete `RustProcess` type. One
+    /// reduction is charged per mailbox message dispatched, so N sends => N
+    /// reductions under that type's key.
+    #[test]
+    fn drive_ledger_attributes_reductions_and_time_to_host_type() {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+
+        /// Consumes each message; the reduction cost is one-per-message.
+        struct Sink;
+        impl RustProcess for Sink {
+            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+                Vec::new()
+            }
+        }
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let (host_pid, host) =
+            spawn_rust_process(Sink, SpawnOpts::default(), sched.process_table_mut());
+        sched.install_rust_host(Box::new(host));
+
+        for n in 0..3 {
+            assert!(
+                sched
+                    .process_table_mut()
+                    .send(&host_pid, dreamvm_term::Term::int(n))
+            );
+        }
+
+        let _ = sched.run_one();
+
+        let type_name = std::any::type_name::<Sink>();
+        let attr = sched
+            .drive_ledger()
+            .attribution(type_name)
+            .expect("the driven Sink host must have a ledger entry keyed by its type");
+        assert_eq!(
+            attr.reductions, 3,
+            "one reduction per dispatched message: 3 sends => 3 reductions"
+        );
+        assert!(
+            attr.drives >= 1,
+            "the host was driven at least once this pass"
+        );
+        assert!(
+            attr.wall > std::time::Duration::ZERO,
+            "driving three messages must record nonzero wall time"
+        );
+        assert!(
+            sched.drive_ledger().passes() >= 1,
+            "a non-empty drive pass must be counted"
+        );
+        assert!(
+            sched.drive_ledger().total_wall() >= attr.wall,
+            "per-pass total wall bounds the per-type wall it contains"
+        );
+    }
+
+    /// Two hosts of DIFFERENT `RustProcess` types accumulate under separate
+    /// ledger keys -- the attribution the watchdog needs to name one native
+    /// type without conflating it with another driven the same slot.
+    #[test]
+    fn drive_ledger_separates_two_host_types() {
+        use dreamvm_process::SpawnOpts;
+        use dreamvm_rust_process::{RustProcess, spawn_rust_process};
+
+        struct Alpha;
+        impl RustProcess for Alpha {
+            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+                Vec::new()
+            }
+        }
+        struct Beta;
+        impl RustProcess for Beta {
+            fn handle_message(&mut self, _msg: dreamvm_term::Term) -> Vec<dreamvm_term::Term> {
+                Vec::new()
+            }
+        }
+
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let (alpha_pid, alpha) =
+            spawn_rust_process(Alpha, SpawnOpts::default(), sched.process_table_mut());
+        let (beta_pid, beta) =
+            spawn_rust_process(Beta, SpawnOpts::default(), sched.process_table_mut());
+        sched.install_rust_host(Box::new(alpha));
+        sched.install_rust_host(Box::new(beta));
+
+        // Alpha gets one message, Beta gets two.
+        assert!(
+            sched
+                .process_table_mut()
+                .send(&alpha_pid, dreamvm_term::Term::int(1))
+        );
+        assert!(
+            sched
+                .process_table_mut()
+                .send(&beta_pid, dreamvm_term::Term::int(1))
+        );
+        assert!(
+            sched
+                .process_table_mut()
+                .send(&beta_pid, dreamvm_term::Term::int(2))
+        );
+
+        let _ = sched.run_one();
+
+        let alpha_reds = sched
+            .drive_ledger()
+            .attribution(std::any::type_name::<Alpha>())
+            .map(|a| a.reductions);
+        let beta_reds = sched
+            .drive_ledger()
+            .attribution(std::any::type_name::<Beta>())
+            .map(|a| a.reductions);
+        assert_eq!(alpha_reds, Some(1), "Alpha handled exactly one message");
+        assert_eq!(beta_reds, Some(2), "Beta handled exactly two messages");
+        assert_eq!(
+            sched.drive_ledger().by_type().len(),
+            2,
+            "two distinct native types => two ledger keys"
+        );
+    }
+
+    /// A scheduler with no installed host never touches the ledger: the
+    /// `drive_rust_hosts` early-return leaves it empty, proving the no-host
+    /// slot is byte-identical (no pass counted, no keys, no wall).
+    #[test]
+    fn drive_ledger_empty_when_no_hosts_installed() {
+        let mut sched = make_scheduler_with_atom_table(AtomTable::default());
+        let _ = sched.run_one();
+        assert_eq!(
+            sched.drive_ledger().passes(),
+            0,
+            "no host installed => no drive pass counted"
+        );
+        assert!(
+            sched.drive_ledger().by_type().is_empty(),
+            "no host installed => no per-type attribution"
+        );
+        assert_eq!(
+            sched.drive_ledger().total_wall(),
+            std::time::Duration::ZERO,
+            "no host installed => no drive-pass wall accrued"
         );
     }
 

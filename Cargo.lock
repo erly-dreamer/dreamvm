@@ -2085,6 +2085,7 @@ name = "dreamvm-sched"
 version = "0.6.0"
 dependencies = [
  "core_affinity",
+ "criterion",
  "crossbeam-deque",
  "dreamvm-atom-table",
  "dreamvm-bif-erlang",

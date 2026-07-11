@@ -2087,15 +2087,36 @@ impl Scheduler {
         if self.io.rust_hosts.is_empty() {
             return;
         }
-        // Sibling-field borrow split: the hosts vec and the table are distinct
-        // fields, so driving each host with `&mut self.table` is sound.
+        // R3 drive instrumentation: an `Instant` pair around the whole pass
+        // (per-pass wall) plus per-host timing + reduction attribution keyed by
+        // native type. Only reached when hosts exist, so the no-host slot pays
+        // nothing (the early return above). Hosts are few, so per-host
+        // `Instant::now()` is cheap; see the `drive_pass` bench.
+        let pass_start = std::time::Instant::now();
+        // Sibling-field borrow split: the hosts vec, the table, and the ledger
+        // are distinct fields, so driving each host with `&mut self.table` and
+        // charging `&mut self.drive_ledger` is sound.
         for host in &mut self.io.rust_hosts {
-            host.drive(&mut self.table);
+            let type_name = host.type_name();
+            let host_start = std::time::Instant::now();
+            let messages = host.drive(&mut self.table);
+            self.drive_ledger
+                .record_host(type_name, messages, host_start.elapsed());
         }
         // Reap exited hosts (their RustProcess resource is closed). Dropping the
         // boxed host fires the file/io host's inbound-channel close, ending the
         // tokio drive task -- the lifecycle tie the host's Drop documents.
         self.io.rust_hosts.retain(|host| !host.is_closed());
+        self.drive_ledger.record_pass(pass_start.elapsed());
+    }
+
+    /// Drive the installed native hosts once, in isolation, for the R3
+    /// drive-pass diagnostic bench (`benches/drive_pass.rs`). Not part of the
+    /// stable API; it only exists so the bench can time the drive pass without
+    /// the rest of `run_one`. Behaviour is identical to the per-slot call.
+    #[doc(hidden)]
+    pub fn drive_rust_hosts_for_bench(&mut self) {
+        self.drive_rust_hosts();
     }
 
     // -----------------------------------------------------------------------
