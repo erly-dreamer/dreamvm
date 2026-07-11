@@ -744,15 +744,24 @@ means isolation is incomplete).
   executions provable by facts on a mix-compile run; build nothing
   without a >=2% ceiling.
 - **[Cold-start]** BOOT SNAPSHOT / image restore (lateral string,
-  2026-07-11): serialize the post-boot VM state at build time and
-  mmap-restore at start (JVM-CRaC / unexec class). DREAM is
-  unusually well-placed: single binary, deterministic boot,
-  CONTIGUOUS arena heaps. Could take tooling spawns to single-digit
-  ms (beyond the AOT boot-set win) -- the "builds are faster on
-  DREAM" wedge. Real design cost: fd/socket/time state cannot
-  snapshot (needs a fixup phase); sequence AFTER the AOT boot-set
-  increment proves the persona value. Trigger: AOT lands + the
-  tooling persona demands more.
+  2026-07-11; steward-upgraded same day): serialize the post-boot VM
+  state at build time and mmap-restore at start (JVM-CRaC / unexec
+  class). DREAM is unusually well-placed: single binary,
+  deterministic boot, CONTIGUOUS arena heaps. TWO personas: (a)
+  tooling spawns to single-digit ms (beyond the AOT boot-set win) --
+  the "builds are faster on DREAM" wedge; (b) SERVERLESS/UNIKERNEL
+  -- ms-class cold start is THE FaaS metric and why BEAM is absent
+  there; a Firecracker-shaped snapshot (or the snapshot AS the
+  unikernel appliance image -- no fs dependency exists) is a
+  differentiated entry, interlocking with the v0.9 WASM/embedded/
+  unikernel deployment entry. KEY STRUCTURAL ADVANTAGE: BEAM apps
+  are idiomatically snapshot-TOLERANT -- supervision trees +
+  reconnect-on-crash ARE the external-state fixup mechanism (kill
+  the port/socket holders at restore, let supervision reconnect);
+  time needs one rebase via the time-warp machinery. The fixup
+  problem CRaC bolts on per-framework falls out of BEAM semantics.
+  Sequence AFTER the AOT boot-set increment. Trigger: AOT lands +
+  either persona demands more.
 - **[Cold-start]** Compiled-eval cache: `erl -eval "EXPR"` tooling
   spawns evaluate the SAME expression per invocation and pay the
   erl_eval ~33x double-interp tax each time; an on-disk
