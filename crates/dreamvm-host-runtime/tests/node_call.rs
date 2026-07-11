@@ -11,12 +11,18 @@
 //! answering via its ordinary `gen:reply`, and the alias-tagged reply routing
 //! back through the channel alias to the off-VM caller.
 
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::{CallError, HeadlessVm, spawn_gen_server};
-use dreamvm_messaging::Request;
+use dreamvm_ir::{AtomLowerer, DreamModule, lower};
+use dreamvm_messaging::{Dest, Request};
 use dreamvm_nif::{Decode, Encode};
 use dreamvm_sched::Scheduler;
+use dreamvm_term::{AtomIndex, OffHeapTerm, Term};
 use erly_etf::Term as EtfTerm;
 use erly_genserver_core::{CallReply, CastReply, GenServer, InfoReply};
 use erly_node_substrate::GenCallEnvelope;
@@ -27,6 +33,39 @@ const NODE: &str = "dream@127.0.0.1";
 
 fn atom(s: &str) -> Atom {
     Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn erlc_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    let erlc = Path::new(&home).join(".local/share/mise/installs/erlang/29.0.1/bin/erlc");
+    erlc.is_file().then_some(erlc)
+}
+
+fn unique_tmpdir(tag: &str) -> PathBuf {
+    let mut p = std::env::temp_dir();
+    p.push(format!(
+        "dreamvm-node-call-{tag}-{}-{:?}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).expect("mkdir");
+    p
+}
+
+struct TableLowerer<'a>(&'a AtomTable);
+impl AtomLowerer for TableLowerer<'_> {
+    fn lower_atom(&self, a: &Atom) -> AtomIndex {
+        self.0.intern(a.as_str()).expect("atom table cap")
+    }
+}
+
+/// A `{via, Module, Name}` dest whose registry Name is an atom.
+fn via_dest(module: &str, name: &str) -> Dest {
+    let name_term = OffHeapTerm::detach(&Term::atom_indexed(AtomIndex::pack(atom(name), 0, 0)));
+    Dest::Via(atom(module), name_term)
 }
 
 fn int_of(t: &EtfTerm) -> i64 {
@@ -225,6 +264,67 @@ fn spawn_gen_server_through_the_node_then_call_it() {
     assert_eq!(reply, 42);
 
     drop(vm);
+}
+
+const VIA_REG_SRC: &str = "\
+-module(via_reg).
+-export([whereis_name/1]).
+whereis_name(Name) -> erlang:whereis(Name).
+";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn call_resolves_a_via_dest_through_whereis_name() {
+    let Some(erlc) = erlc_path() else {
+        eprintln!("skip: pinned erlc not installed");
+        return;
+    };
+    let dir = unique_tmpdir("via");
+    let erl = dir.join("via_reg.erl");
+    std::fs::write(&erl, VIA_REG_SRC).expect("write .erl");
+    assert!(
+        Command::new(&erlc)
+            .arg("-o")
+            .arg(&dir)
+            .arg(&erl)
+            .status()
+            .expect("spawn erlc")
+            .success(),
+        "erlc failed for via_reg"
+    );
+
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    // The registry module resolves a name -> pid via erlang:whereis/1.
+    let bytes = std::fs::read(dir.join("via_reg.beam")).expect("read .beam");
+    let repr = dreamvm_loader::parse_beam(&bytes).expect("parse .beam");
+    let module: DreamModule =
+        lower(&repr, &TableLowerer(sched.atom_table()), &BifTable::new()).expect("lower");
+    sched.register_module(Arc::new(module));
+    // The target server, registered under `sum_svc`.
+    spawn_gen_server::<Sum>(
+        &mut sched,
+        atom("sum_svc"),
+        EtfTerm::Nil,
+        &tokio::runtime::Handle::current(),
+    )
+    .expect("spawn sum_svc");
+
+    let vm = HeadlessVm::spawn(sched);
+
+    // {via, via_reg, sum_svc}: the resolver evals via_reg:whereis_name(sum_svc)
+    // -> the server pid, then the call reaches it.
+    let reply: i64 = vm
+        .node()
+        .call(
+            via_dest("via_reg", "sum_svc"),
+            SumReq { a: 40, b: 2 },
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("via-resolved call");
+    assert_eq!(reply, 42);
+
+    drop(vm);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

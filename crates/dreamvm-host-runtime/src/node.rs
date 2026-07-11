@@ -106,6 +106,24 @@ impl Node {
         args: &[A],
         timeout: Duration,
     ) -> Result<T, EvalError> {
+        let outcome = self
+            .eval_outcome(module, function, encode_args(args), timeout)
+            .await?;
+        T::decode(TermRef::new(&outcome)).map_err(|e| EvalError::Decode(e.to_string()))
+    }
+
+    /// The eval flow returning the raw OUTCOME term (not decoded): mint alias,
+    /// request, await under `timeout`, and unwrap `{Ref, Outcome}` (mapping the
+    /// `{'EXIT', Reason}` crash shape to [`EvalError::Crashed`]). Backs both
+    /// [`Self::eval`] (which then decodes) and the `{global,_}`/`{via,_,_}`
+    /// resolver (which inspects the outcome for a pid). Args are pre-built terms.
+    async fn eval_outcome(
+        &self,
+        module: &str,
+        function: &str,
+        args: Vec<Term>,
+        timeout: Duration,
+    ) -> Result<Term, EvalError> {
         let alias = self.eval.mint_alias();
         let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
         let sender = CompletionSender::new(move |term| {
@@ -117,13 +135,13 @@ impl Node {
                 sender,
                 mfa_atom(module),
                 mfa_atom(function),
-                encode_args(args),
+                args,
             )
             .await
             .map_err(EvalError::Dispatch)?;
 
         match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(reply)) => decode_reply::<T>(&reply),
+            Ok(Ok(reply)) => outcome_of(&reply),
             Ok(Err(_closed)) => Err(EvalError::Closed),
             Err(_elapsed) => {
                 // The caller owns the timeout: unregister the alias and kill the
@@ -185,7 +203,10 @@ impl Node {
         req: R,
         timeout: Duration,
     ) -> Result<R::Reply, CallError> {
-        let dest = dest_to_send_dest(to.into_dest()).map_err(CallError::UnresolvedDest)?;
+        let dest = self
+            .resolve_dest(to.into_dest(), timeout)
+            .await
+            .map_err(CallError::Resolve)?;
         let alias = self.eval.mint_alias();
         let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
         let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
@@ -235,14 +256,60 @@ impl Node {
     /// Send `msg` to `to` (no reply), awaiting ingress capacity (v0.8 C3). The
     /// fire-and-forget BEAM `!`: a bare send lands in the target's mailbox (a
     /// gen_server sees it as `handle_info`). `{global, _}` / `{via, _, _}` dests
-    /// return [`SendError::UnresolvedDest`] (the resolver is a follow-on).
+    /// are resolved via `Mod:whereis_name` eval (bounded by
+    /// [`Self::RESOLVE_TIMEOUT`]).
     pub async fn send(&self, to: impl IntoDest, msg: &impl Encode) -> Result<(), SendError> {
-        let dest = dest_to_send_dest(to.into_dest()).map_err(SendError::UnresolvedDest)?;
+        let dest = self
+            .resolve_dest(to.into_dest(), Self::RESOLVE_TIMEOUT)
+            .await
+            .map_err(SendError::Resolve)?;
         let term = OffHeapTerm::detach(&encode_to_term(msg)).into_term();
         self.eval
             .send(dest, term)
             .await
             .map_err(SendError::Dispatch)
+    }
+
+    /// The default bound on a `{global,_}`/`{via,_,_}` resolver eval for a
+    /// `Node::send` (which carries no timeout of its own).
+    const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Resolve a [`Dest`] to a [`SendDest`]. `Pid`/`Name`/`{Name,Node}` map
+    /// directly; `{global, Name}` / `{via, Mod, Name}` resolve to a pid via
+    /// `global:whereis_name(Name)` / `Mod:whereis_name(Name)` eval (the off-VM
+    /// resolver -- resolution IS eval by definition). A registry that returns a
+    /// non-pid (`undefined`) is a resolution failure.
+    async fn resolve_dest(&self, dest: Dest, timeout: Duration) -> Result<SendDest, String> {
+        match dest {
+            Dest::Pid(pid) => Ok(SendDest::LocalPid(pid.inner().clone())),
+            Dest::Name(name) => Ok(SendDest::LocalName(name)),
+            Dest::NameOnNode(name, node) => Ok(SendDest::RemoteName { node, name }),
+            Dest::Global(name) => self.resolve_whereis("global", &name, timeout).await,
+            Dest::Via(module, name) => self.resolve_whereis(module.as_str(), &name, timeout).await,
+        }
+    }
+
+    /// Eval `module:whereis_name(Name)` and map its pid result to a
+    /// `SendDest::LocalPid`.
+    async fn resolve_whereis(
+        &self,
+        module: &str,
+        name: &OffHeapTerm,
+        timeout: Duration,
+    ) -> Result<SendDest, String> {
+        let outcome = self
+            .eval_outcome(
+                module,
+                "whereis_name",
+                vec![name.as_term().clone()],
+                timeout,
+            )
+            .await
+            .map_err(|e| format!("{module}:whereis_name resolution failed: {e}"))?;
+        match outcome.view() {
+            ReprView::Pid(pid) => Ok(SendDest::LocalPid(pid.inner().clone())),
+            other => Err(format!("{module}:whereis_name returned no pid ({other:?})")),
+        }
     }
 
     /// Spawn a native Rust gen_server `G` on the running VM, registered under
@@ -314,8 +381,13 @@ pub enum CallError {
     Closed,
     /// The reply did not decode into the requested reply type.
     Decode(String),
-    /// The destination needs off-VM resolution not yet available
-    /// (`{global, _}` / `{via, _, _}`).
+    /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid (the
+    /// `whereis_name` eval failed, or returned a non-pid). The blocking twin
+    /// `call_blocking` reports these dests as [`Self::UnresolvedDest`] instead
+    /// (it cannot await the resolver).
+    Resolve(String),
+    /// The blocking-twin path was handed a `{global,_}`/`{via,_,_}` dest, which
+    /// only the async `call` resolves.
     UnresolvedDest(DestError),
 }
 
@@ -326,6 +398,7 @@ impl std::fmt::Display for CallError {
             Self::Timeout => write!(f, "call timed out"),
             Self::Closed => write!(f, "call reply channel closed with no value"),
             Self::Decode(msg) => write!(f, "call reply decode failed: {msg}"),
+            Self::Resolve(msg) => write!(f, "call destination resolution failed: {msg}"),
             Self::UnresolvedDest(e) => write!(f, "call destination unresolved: {e:?}"),
         }
     }
@@ -338,26 +411,26 @@ impl std::error::Error for CallError {}
 pub enum SendError {
     /// The send could not be queued onto the VM's ingress lane.
     Dispatch(EvalDispatchError),
-    /// The destination needs off-VM resolution not yet available
-    /// (`{global, _}` / `{via, _, _}`).
-    UnresolvedDest(DestError),
+    /// A `{global,_}`/`{via,_,_}` dest could not be resolved to a pid.
+    Resolve(String),
 }
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Dispatch(e) => write!(f, "send dispatch failed: {e}"),
-            Self::UnresolvedDest(e) => write!(f, "send destination unresolved: {e:?}"),
+            Self::Resolve(msg) => write!(f, "send destination resolution failed: {msg}"),
         }
     }
 }
 
 impl std::error::Error for SendError {}
 
-/// Map a resolved [`Dest`] onto the substrate's [`SendDest`]. `{global, _}` /
-/// `{via, _, _}` need an off-VM resolver (a follow-on) and are rejected here.
-/// A remote pid routes local today (single-node headless scope; cross-node send
-/// is a distribution follow-on).
+/// Map a resolved [`Dest`] onto the substrate's [`SendDest`] WITHOUT resolving
+/// `{global,_}`/`{via,_,_}` (the sync `call_blocking` path -- it cannot await the
+/// `whereis_name` eval, so those dests are rejected). A remote pid routes local
+/// today (single-node headless scope; cross-node send is a distribution
+/// follow-on).
 fn dest_to_send_dest(dest: Dest) -> Result<SendDest, DestError> {
     match dest {
         Dest::Pid(pid) => Ok(SendDest::LocalPid(pid.inner().clone())),
@@ -413,9 +486,9 @@ fn encode_args<A: Encode>(args: &[A]) -> Vec<Term> {
         .collect()
 }
 
-/// Decode a `{Ref, Outcome}` eval reply into `T`, mapping the `{'EXIT', Reason}`
-/// crash shape to [`EvalError::Crashed`].
-fn decode_reply<T: Decode>(reply: &Term) -> Result<T, EvalError> {
+/// Unwrap a `{Ref, Outcome}` eval reply to its `Outcome` term, mapping the
+/// `{'EXIT', Reason}` crash shape to [`EvalError::Crashed`].
+fn outcome_of(reply: &Term) -> Result<Term, EvalError> {
     let outcome = match reply.view() {
         ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
         other => {
@@ -427,6 +500,13 @@ fn decode_reply<T: Decode>(reply: &Term) -> Result<T, EvalError> {
     if let Some(reason) = exit_reason(&outcome) {
         return Err(EvalError::Crashed { reason });
     }
+    Ok(outcome)
+}
+
+/// Unwrap + decode a `{Ref, Outcome}` eval reply into `T` (the blocking eval
+/// path; the async path uses [`outcome_of`] then decodes).
+fn decode_reply<T: Decode>(reply: &Term) -> Result<T, EvalError> {
+    let outcome = outcome_of(reply)?;
     T::decode(TermRef::new(&outcome)).map_err(|e| EvalError::Decode(e.to_string()))
 }
 
