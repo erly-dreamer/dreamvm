@@ -119,9 +119,16 @@ host benefits). C2: the dreamvm-messaging vocabulary crate
 Dest), #[derive(Request)], and the SPECIALIST PROOF -- call-over-
 A5-await end-to-end (A5's designated v0.8 consumer); the in-scheduler
 plain-Mref From shape adjudicated MORE OTP-faithful than the sheet's
-alias pin (gen.erl do_call verified). ZERO lanes out. NEXT: C3
-eval-protocol pinning FABLE-in-loop; C1b (supervision sugar) + C3b
-(the dreamvm-native SDK crate) now unblocked for lanes; then D1/D2.
+alias pin (gen.erl do_call verified). **C1b + C3b ALSO LANDED + PUSHED** (supervision-authoring builder
+with OTP-cited knobs + build-time rejection, auto_shutdown wired
+through; the dreamvm-native SDK crate: layer-10 prelude,
+one-dependency smoke gate, the author_surface compile guard). NEW
+increment from C3b's find: **C2b the typed callback boundary**
+(erly_etf callbacks vs TermRef codec -- the two-term-worlds close;
+in 10-increments). ZERO lanes out. NEXT: C3 eval-protocol pinning
+FABLE-in-loop (R4 helper, Node verbs, the persistent-headless seam
++ facade assertions, channel-alias timeout-unregister); then
+C2b/C4/C5/C7 lanes over C3's substrate; then D1/D2.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
