@@ -239,3 +239,56 @@ fn supervisor_restarts_the_child_more_than_once() {
 
     drop(rt);
 }
+
+/// The P-family rule on the child-spawn seam (the integration fixup's gate):
+/// a PANICKING child factory -- e.g. a child whose `init` panics, which runs
+/// ON THE SCHEDULER THREAD through the SpawnChildRequest round-trip -- must
+/// come back to the waiting supervisor as a typed start FAILURE, and the
+/// scheduler must survive to serve the next request.
+#[test]
+fn panicking_child_factory_is_a_start_failure_not_a_scheduler_death() {
+    let rt = runtime();
+    let _enter = rt.enter();
+    let mut sched = Scheduler::new(
+        dreamvm_atom_table::AtomTable::default(),
+        dreamvm_bif_erlang::BifTable::new(),
+    );
+
+    let tx = sched.spawn_child_sender();
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    tx.send(dreamvm_sched::SpawnChildRequest {
+        factory: Box::new(|_sched| panic!("child init exploded")),
+        reply: reply_tx,
+    })
+    .expect("scheduler holds the receiver");
+
+    let _ = sched.run_one(); // drains the request; the factory panics INSIDE.
+
+    let result = reply_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the reply must arrive despite the panic");
+    assert!(
+        result.is_err(),
+        "a panicking factory must surface as Err, got {result:?}"
+    );
+
+    // The scheduler thread survived: a SECOND, well-behaved request succeeds.
+    let (reply_tx2, reply_rx2) = std::sync::mpsc::channel();
+    tx.send(dreamvm_sched::SpawnChildRequest {
+        factory: Box::new(|sched| {
+            Ok(sched
+                .process_table_mut()
+                .spawn(dreamvm_process::SpawnOpts::default()))
+        }),
+        reply: reply_tx2,
+    })
+    .expect("scheduler still holds the receiver");
+    let _ = sched.run_one();
+    assert!(
+        reply_rx2
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second reply arrives")
+            .is_ok(),
+        "the scheduler must keep serving spawn requests after a factory panic"
+    );
+}

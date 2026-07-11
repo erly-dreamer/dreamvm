@@ -164,7 +164,25 @@ pub fn spawn_gen_server<G: GenServer>(
     // a BYO substrate has no proc_lib pid handshake). On failure, tear the
     // process down exactly as gen_server:init_it/6 does (unregister + exit),
     // freeing the mailbox slot rather than leaking it.
-    let state = match G::init(init_args) {
+    // The init call is USER code, and through the SpawnChildRequest seam this
+    // function runs ON THE SCHEDULER THREAD -- a panicking init must become a
+    // typed start failure with the same teardown, never a scheduler death
+    // (the P-family rule extended to the child-spawn seam).
+    let init_outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| G::init(init_args)))
+            .unwrap_or_else(|payload| {
+                let msg = payload
+                    .downcast_ref::<&str>()
+                    .map(|s| (*s).to_owned())
+                    .or_else(|| payload.downcast_ref::<String>().cloned())
+                    .unwrap_or_else(|| "non-string panic payload".to_owned());
+                Err(erly_etf::Term::Binary(
+                    dreamvm_resources::truncate_panic_message(&format!("init panicked: {msg}"))
+                        .as_bytes()
+                        .to_vec(),
+                ))
+            });
+    let state = match init_outcome {
         Ok(s) => s,
         Err(reason) => {
             sched.process_table_mut().unregister_name(&name_idx);

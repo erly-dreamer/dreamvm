@@ -2379,7 +2379,16 @@ impl Scheduler {
             requests.push(req);
         }
         for req in requests {
-            let result = (req.factory)(self);
+            // The factory runs USER-ADJACENT code (a child's init) with
+            // `&mut Scheduler`. A panic must become a typed start failure to
+            // the waiting supervisor -- NEVER a scheduler-thread death (the
+            // P-family rule). Partial table state from an exotic mid-spawn
+            // panic is bounded by the supervisor's own teardown; the
+            // init-level catch in `spawn_gen_server` handles the dominant
+            // source with a proper unregister.
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (req.factory)(self)))
+                    .unwrap_or_else(|_| Err("child factory panicked".to_owned()));
             // A dropped reply receiver means the supervisor task already ended;
             // the spawned child (if any) is orphaned, which the supervisor's own
             // teardown reclaims. Benign no-op.
