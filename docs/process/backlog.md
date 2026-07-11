@@ -710,6 +710,27 @@ means isolation is incomplete).
 
 # CONTINGENT -- fix-on-trigger (NARROWED: non-surprises only)
 
+- **[Multi-OTP]** BACKWARD multi-version support (steward direction,
+  2026-07-11): post-1.0, DREAM may support running the stdlib of the
+  PREVIOUS major(s) it was pre-validated against, selected at start
+  (sidecar archives) -- mirroring OTP's own two-majors-back loader
+  policy. NOT promised pre-1.0 (the validation matrix cost is real;
+  the single-pin discipline serves us). POSTURE ADOPTED NOW so it is
+  never foreclosed, at ~zero cost: (1) ADDITIVE LOADER -- never
+  delete opcode support at an OTP bump; (2) the version-trust-gate
+  pattern (the landed Type-chunk gate is the template): version-
+  sensitive surfaces declare known versions and degrade safely;
+  (3) sidecar archives carry (otp_version, elixir_version,
+  validation stamp) metadata from day one; (4) the pin stays
+  injectable (mise + DREAM_OTP_ROOT, already true). LIABILITY LIST:
+  every native intercept mirroring a specific OTP module's INTERNALS
+  (file front door, boot-script executor, pg host shapes) is a
+  per-version compat cost -- one more reason for the standing
+  "intercept fewer things" rule. BIF discipline at bump time:
+  mirror OTP's own backward-compat window (old-code-on-new-emulator
+  is what hot-upgrade IS). Trigger to build: a real operator need
+  for N-1 stdlib selection.
+
 Only the four keep-categories (see Classification): (a) OTP-29-also-lacks =
 parity-match `notsup`; (b) external-dep-blocked; (c) genuinely non-OTP-parity;
 (d) dormant "could-be-faster" perf levers. Plus acceptable NON-functional
