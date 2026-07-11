@@ -116,14 +116,28 @@ Third-party native crates test themselves without booting a cluster:
 - `vm.load_beam(bytes)` accepts wrapper modules so Tier-0 interception
   is testable end to end.
 - Protocol assertions (`assert_received`, `assert_no_message` at a
-  `drain()` quiescence point), a virtual clock (`advance_ms`), kill
-  (`vm.kill` runs the owner-down sweep), scripted responders
-  (`stub_server::<R>` -- a real process, not a mock of the VM), and
-  failing tests emit the same incident bundle production crashes get.
-- **`#[dreamvm::test]`** (walk-adopted): the tokio::test-feel
-  attribute -- `#[dreamvm::test] fn t(vm: &Vm)` expands to a plain
-  `#[test]` wrapping `Vm::boot_test(|vm| ..)`, killing the per-test
-  `Vm::headless()` boilerplate. Low-risk expansion, proven shape.
+  `drain()` quiescence point) and kill (`vm.kill` runs the owner-down
+  sweep) -- these need a PERSISTENT scheduler, which the shipped `Vm`
+  (stateless per-call execution) does not expose; they land WITH the
+  persistent-headless-boot seam C3's `Node` handle requires anyway
+  (B5 adjudication -- the facade never re-implements boot wiring).
+  Scripted responders (`stub_server::<R>` -- a real process, not a
+  mock of the VM) follow C2's `Request`; failing tests emit the same
+  incident bundle production crashes get once E3's enrichment exists.
+- A virtual clock (`advance_ms`) -- DEFERRED to the deterministic-sim
+  time-model design (B5 adjudication): the shipped time source is an
+  ambient `now_ms()` read at 15+ sites, and a piecemeal
+  scheduler-field clock would under-deliver (idle-park bounds, tokio
+  time in trap futures, and inet deadlines still read real time)
+  while committing a load-bearing seam the sim horizon chapter owns.
+  Facade tests drive real short timers until that design lands. See
+  `open-questions.md`.
+- **`#[dreamvm_test::test]`** (walk-adopted; shipped): the
+  tokio::test-feel attribute -- `#[dreamvm_test::test] fn t(vm: &mut
+  Vm)` expands to a plain `#[test]` wrapping `Vm::boot_test(|vm| ..)`,
+  killing the per-test `Vm::headless()` boilerplate. (Reconciled from
+  the sketch's `#[dreamvm::test]`/`&Vm`: attributes need a proc-macro
+  crate, and `.beam` loading needs `&mut`.)
 - **Peer nodes (multi-node native tests).** The OTP 25+ `peer` model,
   natively: `Peer::start()` boots a second dreamvm node whose lifetime
   is BOUND to the test process (leak-proof -- the peer dies with its
@@ -132,8 +146,11 @@ Third-party native crates test themselves without booting a cluster:
   spawn, and the acceptance test's survival beats get honest tests
   without external orchestration -- a multi-node story Rust test
   harnesses simply do not have.
-- **Oracle replay:** `dreamvm_test::replay(vm, oracle.toml)` consumes
-  the workspace's committed-TOML differential format (ADR 0008). A
+- **Oracle replay:** `dreamvm_test::replay(vm, module, function,
+  oracle.toml)` consumes the workspace's committed-TOML differential
+  format (ADR 0008; the format carries per-entry args + expected
+  values but no MFA, so the caller names it -- reconciled from the
+  sketch's 2-arg spelling at B5). A
   porting crate captures oracles from the ORIGINAL NIF on real BEAM
   (a provided escript) and replays them against its Rust kernels -- the
   same discipline first-party surfaces use, offered to the ecosystem.

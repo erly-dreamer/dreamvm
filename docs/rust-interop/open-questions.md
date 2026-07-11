@@ -84,6 +84,19 @@ remains sacrosanct; costume abstractions remain banned.
 
 ## Surfaces
 
+- **The injected time source (virtual clock / deterministic sim).**
+  B5 wanted `advance_ms` for the test facade and STOPPED correctly:
+  the shipped time source is an ambient `dreamvm_timer::now_ms()`
+  (process-global epoch, 15+ read sites across sched/process/interp),
+  and a piecemeal `Scheduler::now()` field would under-deliver
+  determinism (idle-park bounds, tokio time inside trap futures, and
+  inet deadlines still read the OS clock) while committing the
+  load-bearing seam. The seam is designed ONCE, with the
+  deterministic-simulation time model (00-vision horizon): wheel +
+  scheduler parks + tokio time + the Env time verbs, together.
+  TRIGGER: the sim chapter opening, or a second consumer beyond the
+  test facade needing injected time. Until then facade tests drive
+  real short timers.
 - **Counting-allocator `rust_memory`.** Upgrades `native_info`'s
   `unknown` to real per-process native bytes; costs an opt-in allocator
   build. Trigger: an operator need the crash-dump manifest + type-level

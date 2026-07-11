@@ -134,7 +134,13 @@ sequences them.
 - **C3 (CP) `eval` + the `Node` handle.** The eval helper (alias reply,
   monitor, teardown -- R4), `Node::{send, call, eval, spawn}` + blocking
   twins, bounded ingress as its consumer. Ships WITH the eval bench;
-  its number replaces the estimate in `06-imports.md`. Notes from the
+  its number replaces the estimate in `06-imports.md`. PLUS (B5
+  adjudication): the PERSISTENT headless-boot seam -- a `Node` handle
+  is meaningless without a running scheduler, so C3 builds the
+  persistent `Vm::headless()` mechanics (E7 later promotes them to
+  `Dream::start`), and the dreamvm-test facade's deferred cluster
+  (`assert_received` / `assert_no_message` / `drain` / `vm.kill`)
+  lands here as its first test consumers. Notes from the
   A3/A4 substrate landings: (1) channel aliases have NO owner-exit
   sweep -- the eval helper's timeout path MUST explicitly unregister
   its channel alias or a timed-out caller leaks a registry entry;
