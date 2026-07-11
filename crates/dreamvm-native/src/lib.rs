@@ -33,11 +33,13 @@
 //!    monitors, registration, the suspend verbs -- typed by a pole so the
 //!    compiler knows whether you may suspend ([`CanSuspend`]) or not
 //!    ([`NoSuspend`], the `#[bif]` pole). See [`env`].
-//! 4. **Run as a supervised service.** Implement the [`GenServer`] callbacks
-//!    (init / handle_call / handle_cast / handle_info / handle_continue) and
-//!    [`spawn_gen_server`]; build a tree with [`spawn_supervisor`]. Reachable
-//!    from BEAM by an ordinary `gen_server:call` to its registered name. See
-//!    [`process`].
+//! 4. **Run as a supervised service.** Implement the [`TypedGenServer`]
+//!    callbacks -- `handle_call` receives a decoded request and returns a typed
+//!    reply, so ONE protocol serves an Elixir caller, a native `Node::call`, and
+//!    the service alike -- and call [`spawn_typed_gen_server`]; build a tree with
+//!    [`spawn_supervisor`]. Reachable from BEAM by an ordinary `gen_server:call`
+//!    to its registered name. The raw [`GenServer`] callbacks (over `EtfTerm`)
+//!    sit underneath for zero-conversion hosts. See [`process`].
 //! 5. **Own external state safely.** A [`Resource`] wraps `!Send` Rust state
 //!    behind a BEAM handle with an [`OnOwnerDown`] cleanup hook. See
 //!    [`resources`].
@@ -115,29 +117,42 @@ pub mod process {
     //! The process homes: supervised gen_server + supervisor (from
     //! `dreamvm-host-runtime` + the erly cores).
     //!
-    //! **Stability: experimental.** The C1 home; the async / thread / fiber
-    //! tiers (Phase D) and the typed-codec-over-callbacks unification are
-    //! still to come.
+    //! **Stability: experimental.** The C1/C2b service home; the async / thread
+    //! / fiber tiers (Phase D) are still to come.
     //!
-    //! Implement the [`GenServer`] callbacks -- returning [`CallReply`] /
-    //! [`CastReply`] / [`InfoReply`] / [`ContinueReply`] / [`SysReply`], with
-    //! the [`Timeout`] receive-timeout leg -- and call [`spawn_gen_server`];
-    //! the service runs supervised with a real pid, answering an ordinary
-    //! `gen_server:call` to its registered name. [`spawn_supervisor`] builds a
-    //! tree from [`SupervisedChildSpec`]s ([`ChildSpec`] metadata +
+    //! ## Typed callbacks (reach for these first)
+    //!
+    //! Implement [`TypedGenServer`] and call [`spawn_typed_gen_server`]: the
+    //! callbacks speak the [`codec`](crate::codec), not raw terms. `handle_call`
+    //! receives a decoded [`Request`](crate::messaging::Request) and returns a
+    //! [`TypedCallReply`]; `handle_cast` / `handle_info` receive decoded protocol
+    //! values; the REQUIRED [`handle_foreign`](TypedGenServer::handle_foreign)
+    //! arm absorbs the open world without crashing the service. One protocol
+    //! definition serves an Elixir caller, a native `Node::call`, AND the service
+    //! -- end to end (v0.8 C2b closed the two-term-worlds gap).
+    //!
+    //! ## Raw callbacks (the additive layer underneath)
+    //!
+    //! [`spawn_typed_gen_server`] is a thin adapter over [`spawn_gen_server`],
+    //! which hosts the raw [`GenServer`] callbacks directly -- returning
+    //! [`CallReply`] / [`CastReply`] / [`InfoReply`] / [`ContinueReply`] /
+    //! [`SysReply`], with the [`Timeout`] receive-timeout leg. Those callbacks
+    //! speak [`EtfTerm`] + [`GenCallEnvelope`] (the erly term world), not the
+    //! codec. A first-party host that wants zero-conversion term access uses this
+    //! layer; most authors want the typed layer above it. [`spawn_supervisor`]
+    //! builds a tree from [`SupervisedChildSpec`]s ([`ChildSpec`] metadata +
     //! [`ChildFactory`], with the named [`RestartStrategy`]).
     //!
-    //! The callbacks speak [`EtfTerm`] and [`GenCallEnvelope`] (the erly term
-    //! world), not the [`codec`](crate::codec)'s `TermRef` -- the two are not
-    //! unified yet. [`Atom`] / [`Pid`] are the identity types the host API
-    //! speaks. [`Scheduler`] and [`ChildSpawnError`] appear in the spawn /
-    //! factory signatures; a VM to spawn INTO comes from
+    //! [`Atom`] / [`Pid`] are the identity types the host API speaks.
+    //! [`Scheduler`] and [`ChildSpawnError`] appear in the spawn / factory
+    //! signatures; a VM to spawn INTO comes from
     //! [`dreamvm-test`](https://docs.rs/dreamvm-test) in tests and the `Node`
     //! handle (increment C3) in production -- the SDK re-exports the types so
     //! a factory closure can be spelled, but does not own VM construction.
     pub use dreamvm_host_runtime::{
-        CallError, ChildFactory, EvalError, Node, SendError, SpawnError, SupervisedChildSpec,
-        spawn_gen_server, spawn_supervisor,
+        CallError, ChildFactory, EvalError, ForeignReply, Node, SendError, SpawnError,
+        SupervisedChildSpec, TypedCallReply, TypedGenServer, spawn_gen_server, spawn_supervisor,
+        spawn_typed_gen_server,
     };
     pub use dreamvm_sched::{ChildSpawnError, Scheduler};
     pub use erly_etf::Term as EtfTerm;
@@ -178,9 +193,10 @@ pub mod prelude {
     };
     pub use crate::process::{
         Atom, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec, ContinueReply,
-        EtfTerm, GenCallEnvelope, GenServer, GenServerError, InfoReply, Pid, RestartStrategy,
-        Scheduler, SupervisedChildSpec, SysReply, SystemMessage, Timeout, TimeoutTimer,
-        TimerVerdict, spawn_gen_server, spawn_supervisor,
+        EtfTerm, ForeignReply, GenCallEnvelope, GenServer, GenServerError, InfoReply, Pid,
+        RestartStrategy, Scheduler, SupervisedChildSpec, SysReply, SystemMessage, Timeout,
+        TimeoutTimer, TimerVerdict, TypedCallReply, TypedGenServer, spawn_gen_server,
+        spawn_supervisor, spawn_typed_gen_server,
     };
     pub use crate::resources::{OnOwnerDown, Resource, resource};
 }

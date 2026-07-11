@@ -32,14 +32,16 @@ through `dreamvm_native::prelude::*`:
   suspend poles (`CanSuspend` / `NoSuspend`, and the governing `Pole`
   / `IsSuspendable` traits).
 - **process homes** (from `dreamvm-host-runtime` + the erly cores):
-  `spawn_gen_server` / `spawn_supervisor`, the `GenServer` behaviour
-  trait and its reply enums (`CallReply` / `CastReply` / `InfoReply` /
-  `ContinueReply` / `SysReply`), `GenServerError`, the receive-timeout
-  leg (`Timeout` / `TimeoutTimer` / `TimerVerdict`), `SystemMessage`,
-  `GenCallEnvelope`, the supervisor spec vocabulary (`ChildSpec` /
-  `RestartStrategy` / `ChildFactory` / `SupervisedChildSpec` /
-  `ChildSpawnError`), and the identity + term types the C1 host API
-  speaks (`Atom`, `Pid`, `EtfTerm`).
+  the TYPED callback surface (`TypedGenServer` + `spawn_typed_gen_server`,
+  the `TypedCallReply` / `ForeignReply` reply enums -- C2b, the surface
+  most authors reach for), the raw `GenServer` behaviour trait and its
+  reply enums (`CallReply` / `CastReply` / `InfoReply` / `ContinueReply`
+  / `SysReply`) with `spawn_gen_server` underneath, `spawn_supervisor`,
+  `GenServerError`, the receive-timeout leg (`Timeout` / `TimeoutTimer` /
+  `TimerVerdict`), `SystemMessage`, `GenCallEnvelope`, the supervisor
+  spec vocabulary (`ChildSpec` / `RestartStrategy` / `ChildFactory` /
+  `SupervisedChildSpec` / `ChildSpawnError`), and the identity + term
+  types the C1 host API speaks (`Atom`, `Pid`, `EtfTerm`).
 - **resources** (via `dreamvm-nif`'s re-exports): `Resource`, the
   `#[resource]` attribute macro, `OnOwnerDown`.
 
@@ -84,14 +86,23 @@ does not pretend to own VM construction; the one-dependency story is
 about the AUTHORING surface (define your service + protocol types +
 codec), which is complete.
 
-## Two term worlds (landed-shape note)
+## Two term worlds (closed by C2b)
 
-The C1 `GenServer` callbacks speak `erly_etf::Term` (`EtfTerm`) and
-`GenCallEnvelope`, while the codec and messaging surfaces speak
-`TermRef` / `Encode` / `Decode` over DREAM terms. These are NOT
-unified yet -- wiring the typed codec INTO the gen_server callback
-boundary is later-increment work. C3b re-exports both worlds honestly;
-it does not paper over the seam with a wrapper.
+The C2b typed callback boundary unified the two worlds. `TypedGenServer`
+speaks the codec: `handle_call` receives a decoded `Request`, returns a
+typed reply the layer encodes back through the envelope; `handle_cast`
+/ `handle_info` receive decoded protocol values; a decode miss routes to
+the REQUIRED `handle_foreign` arm (the `Delivery::Foreign` open-world
+philosophy, server-side -- an undecodable message never crashes the
+service). One protocol definition serves an Elixir caller, a native
+`Node::call`, and the service impl end to end.
+
+The raw `GenServer` layer (over `EtfTerm` / `GenCallEnvelope`) remains,
+ADDITIVE underneath: `spawn_typed_gen_server` is a thin adapter over
+`spawn_gen_server`, and a first-party host that wants zero-conversion
+term access uses the raw callbacks directly. The prelude re-exports both
+tiers honestly; the typed tier is the one an SDK author reaches for
+first.
 
 ## Layering
 

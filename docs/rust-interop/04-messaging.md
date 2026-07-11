@@ -308,3 +308,49 @@ answers through the real `ReplyTo` wire, and the client resumes with a
 reply that decodes to the typed `Pong`. The gen_server-home typed
 service adoption (additive `Request`/`ReplyTo` example, not a rewire of
 erly's core classify) rides the host-runtime lane.
+
+## C2b landed shape (2026-07-11): the server-side close
+
+"The same `Request` types arrive through the erly `GenServer` callbacks"
+is now realized. `dreamvm-host-runtime`'s `TypedGenServer` is the typed
+callback twin of C2's caller half: `handle_call` receives the DECODED
+`Request` and returns a `TypedCallReply<R::Reply, State>` the layer
+encodes back through the envelope; `handle_cast` / `handle_info` receive
+decoded protocol values. `spawn_typed_gen_server::<T>` is a thin adapter
+(`TypedAdapter<T>: GenServer`) over C1's `spawn_gen_server` -- ADDITIVE:
+the raw `erly_etf::Term` callback layer stays for first-party
+zero-conversion hosts. So one `Request` protocol type now serves an
+Elixir `gen_server:call`, a native `Node::call`, and the service impl,
+end to end.
+
+The decode-miss follows `Delivery::Foreign`'s open-world philosophy,
+server-side: a payload that decodes as none of the protocol routes to a
+REQUIRED `TypedGenServer::handle_foreign` arm (no default impl -- the
+same unskippability the `Foreign` variant buys the fiber receiver). A
+foreign CALL is left un-replied (the adapter hands the envelope to
+`CallReply::Defer` and never answers -- the caller's monitor/alias times
+out, exactly as `classify` drops a foreign `$gen_call` caller-side); a
+foreign cast / info continues. Two adjudicated shapes: (1) exit reasons
+in `TypedCallReply` / `ForeignReply` stay `erly_etf::Term` (a stop
+reason is an open exit term, as `Delivery::Exit`'s reason already is --
+the codec does not type it); (2) the typed deferred-reply family
+(`{noreply, ...}` holding the reply capability to answer later) is
+absent in v0.8 -- a typed defer needs a reply capability threaded out of
+the static callback the C1 boundary does not carry, so defer through the
+raw `CallReply::Defer` until it lands. Known cost: decoding at the C1
+callback boundary pays a DREAM -> ETF -> DREAM conversion round trip (the
+inbound term was a DREAM mailbox term the drive loop converted to ETF for
+the envelope; the codec converts it back to decode) -- one codec decode,
+not a double-decode, and the price of staying strictly additive over the
+C1 drive loop; a typed fast-path decoding from the original DREAM term is
+a bounded perf follow-up.
+
+Proofs: `dreamvm-host-runtime/tests/typed_gen_server_roundtrip.rs` -- ONE
+`Add` protocol type serving (a) a native `Node::call` over `HeadlessVm`,
+(b) a raw wire `{'$gen_call', {From, Mref}, {add, A, B}}` (the Elixir
+stand-in, hand-built to prove a non-Rust caller reaches the typed
+service), and (c) a garbage call routing to `handle_foreign` un-replied
+while the service survives (observed via a follow-up call's foreign
+tally). The C3b SDK's `process` module re-exports the typed layer; the
+"two term worlds" note in the SDK scope doc + `dreamvm-native` module
+docs is collapsed to "closed by C2b".

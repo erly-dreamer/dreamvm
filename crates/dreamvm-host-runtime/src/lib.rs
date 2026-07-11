@@ -65,6 +65,7 @@ mod node;
 mod supervise;
 mod supervisor_spec;
 mod task;
+mod typed_gen_server;
 
 // ADR 0015 C7: the code_server query host. `install_code_host` is the K-C C-4
 // 4-step boot installer (bare-VM path only; no-collide guard at the daemon call
@@ -85,6 +86,12 @@ pub use file_host::{
 // v0.8 C1: the default service home -- spawn any `erly-genserver-core`
 // `GenServer` as a supervised DREAM service reachable by BEAM `gen_server:call`.
 pub use gen_server_host::{SupervisedGenServer, spawn_gen_server};
+// v0.8 C2b: the typed callback boundary -- one `Request` protocol serves Elixir
+// callers, native callers, and the service impl, over the C1 home (additive).
+pub use typed_gen_server::{
+    CastReply, ForeignReply, InfoReply, TypedAdapter, TypedCallReply, TypedGenServer,
+    spawn_typed_gen_server,
+};
 // v0.8 C1 (supervisor half): run an OTP supervisor tree over Rust gen_server
 // services via the scheduler child-spawn seam.
 pub use gen_supervisor_host::{

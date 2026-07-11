@@ -378,6 +378,19 @@ sequences them.
   serves Elixir callers, native callers, AND the service
   implementation. Server-side twin of C2's caller half; the SDK's
   process module re-exports both worlds honestly until this lands.
+  STATUS 2026-07-11 LANDED: `dreamvm-host-runtime::typed_gen_server` --
+  `TypedGenServer` (decoded `handle_call` -> `TypedCallReply<R::Reply>`,
+  decoded `handle_cast` / `handle_info`, the REQUIRED `handle_foreign`
+  open-world arm) + `spawn_typed_gen_server` as a thin `TypedAdapter<T>:
+  GenServer` adapter over C1's `spawn_gen_server` (ADDITIVE; raw layer
+  intact). Foreign call left un-replied via `CallReply::Defer`
+  (BEAM-faithful timeout); exit reasons stay `EtfTerm`; typed defer +
+  the DREAM->ETF->DREAM decode-conversion elision are bounded follow-ups
+  (`04-messaging.md` "C2b landed shape"). Re-exported through the C3b
+  SDK prelude with the author-surface guard extended; the two-worlds
+  note collapsed in the SDK scope doc + module docs. Proof:
+  `typed_gen_server_roundtrip.rs` (native `Node::call` + raw-wire
+  `$gen_call` + garbage-to-`handle_foreign`, one `Add` type end to end).
   [S-M]
 - **C7 Kernel events as Delivery.** A1 hand-off riding along: the pg
   host is the ONE supervised host without the P2 exit-to-peers route

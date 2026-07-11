@@ -86,6 +86,10 @@ mod author_surface {
     type NamesInfoReply<S> = InfoReply<S>;
     type NamesContinueReply<S> = ContinueReply<S>;
     type NamesSysReply<S> = SysReply<S>;
+    // C2b: the typed callback boundary (the two-term-worlds close).
+    fn names_typed_gen_server<T: TypedGenServer>() {}
+    type NamesTypedCallReply<R, S> = TypedCallReply<R, S>;
+    type NamesForeignReply<S> = ForeignReply<S>;
     type NamesTimeout = Timeout;
     type NamesTimeoutTimer = TimeoutTimer;
     type NamesTimerVerdict = TimerVerdict;
@@ -107,6 +111,7 @@ mod author_surface {
         // for real in `end_to_end` below.)
         let _sup = spawn_supervisor;
         let _gs = spawn_gen_server::<super::end_to_end::Counter>;
+        let _tgs = spawn_typed_gen_server::<super::end_to_end::TypedCounter>;
     }
 
     // --- resources: the handle + the owner-down hook. ---
@@ -185,6 +190,51 @@ mod end_to_end {
     #[reply(i64)]
     struct Add {
         n: i64,
+    }
+
+    /// The C2b typed twin's protocol, written with NOTHING but the prelude:
+    /// `AddPair` is one `Request` protocol; `handle_call` receives the decoded
+    /// value and returns a typed reply; the REQUIRED `handle_foreign` arm
+    /// absorbs the open world. Proves the two-term-worlds close is reachable
+    /// one-dependency-only.
+    #[derive(Encode, Decode, Request, Clone)]
+    #[term(tuple)]
+    #[reply(i64)]
+    pub struct AddPair {
+        pub a: i64,
+        pub b: i64,
+    }
+
+    pub struct TypedCounter;
+
+    impl TypedGenServer for TypedCounter {
+        type State = i64;
+        type Call = AddPair;
+        type Cast = AddPair;
+        type Info = AddPair;
+
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Ok(0)
+        }
+
+        fn handle_call(state: Self::State, req: AddPair) -> TypedCallReply<i64, Self::State> {
+            TypedCallReply::Reply {
+                reply: req.a + req.b,
+                state,
+            }
+        }
+
+        fn handle_cast(state: Self::State, _msg: AddPair) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+
+        fn handle_info(state: Self::State, _msg: AddPair) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+
+        fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
+            ForeignReply::Continue { state }
+        }
     }
 
     /// `{get}` -- the tag-only request; reply `i64`.

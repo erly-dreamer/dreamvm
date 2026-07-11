@@ -1,0 +1,323 @@
+//! v0.8 C2b proof: the two-term-worlds close. ONE `Request` protocol type,
+//! `Add`, serves all three audiences at once --
+//!
+//! - (a) a native `Node::call` (the Rust caller tier, over `HeadlessVm`);
+//! - (b) a raw wire `{'$gen_call', {From, Mref}, {add, A, B}}` -- the exact
+//!   shape an Elixir `GenServer.call` puts on the wire (the C1 seam standard);
+//! - (c) a garbage call, which routes to the REQUIRED `handle_foreign` arm
+//!   without crashing the service (a foreign call is left un-replied,
+//!   BEAM-faithfully) --
+//!
+//! and the SERVICE itself is written against the same `Add` type through the
+//! typed callbacks: `handle_call` receives a decoded `Add` and returns a typed
+//! reply the layer encodes back. No hand-written `erly_etf::Term` matching in the
+//! callback body. Nothing mocked: a real `dreamvm_sched::Scheduler`, the real
+//! `spawn_typed_gen_server` install over the C1 home, the real
+//! `erly-genserver-core` dispatch.
+
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{
+    CastReply, ForeignReply, HeadlessVm, InfoReply, TypedCallReply, TypedGenServer,
+    spawn_typed_gen_server,
+};
+use dreamvm_messaging::Request;
+use dreamvm_nif::{Decode, Encode, TermRef};
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use erly_etf::Term as EtfTerm;
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use tokio::runtime::Runtime;
+
+const NODE: &str = "dream@127.0.0.1";
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn atom_term(s: &str) -> DreamTerm {
+    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+}
+
+/// A multi-thread runtime so the drive task makes progress while the test thread
+/// polls `run_one`.
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds")
+}
+
+// ===========================================================================
+// THE one protocol definition -- used caller-side AND server-side.
+// ===========================================================================
+
+/// `{add, A, B}` on the wire (`#[term(tuple)]` on a named struct is the TAGGED
+/// form, tag = `snake(TypeName)` -- exactly what a hand-written Erlang record
+/// clause reads). The reply is `{Sum, ForeignSoFar}`: the sum, plus how many
+/// foreign (undecodable) messages the service has absorbed -- so a caller can
+/// observe that `handle_foreign` ran without the service ever crashing.
+#[derive(Encode, Decode, Request, Clone)]
+#[term(tuple)]
+#[reply((i64, i64))]
+struct Add {
+    a: i64,
+    b: i64,
+}
+
+/// The typed service, written against `Add` through the codec -- no
+/// `erly_etf::Term` in the callback bodies. State is the running foreign tally.
+struct Calc;
+
+impl TypedGenServer for Calc {
+    type State = i64;
+    type Call = Add;
+    // No cast / info protocol: everything that is not an `Add` call is foreign.
+    type Cast = Add;
+    type Info = Add;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(0)
+    }
+
+    fn handle_call(state: Self::State, req: Add) -> TypedCallReply<(i64, i64), Self::State> {
+        TypedCallReply::Reply {
+            reply: (req.a + req.b, state),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: Add) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: Add) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+
+    /// The REQUIRED open-world arm: a term that decoded as none of the protocol.
+    /// Absorb it (bump the tally) and continue -- never crash. A foreign CALL is
+    /// left un-replied whatever we return here.
+    fn handle_foreign(state: Self::State, _term: TermRef<'_>) -> ForeignReply<Self::State> {
+        ForeignReply::Continue { state: state + 1 }
+    }
+}
+
+// ===========================================================================
+// harness (raw-wire path -- the Elixir-caller stand-in)
+// ===========================================================================
+
+fn whereis(sched: &Scheduler, name: &str) -> ErlPid {
+    match sched
+        .process_table()
+        .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
+    {
+        Some(RegName::Pid(p)) => p,
+        other => panic!("{name} must resolve to a pid, got {other:?}"),
+    }
+}
+
+/// A fresh caller parked `Waiting` so a reply wakes it.
+fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    caller
+}
+
+/// Enqueue `{'$gen_call', {Caller, Mref}, Request}` -- the exact wire term
+/// `gen_server:call` emits for a local caller.
+fn send_gen_call(
+    sched: &mut Scheduler,
+    server: &ErlPid,
+    caller: &ErlPid,
+    mref: &ErlRef,
+    request: DreamTerm,
+) {
+    let envelope = DreamTerm::tuple(vec![
+        atom_term("$gen_call"),
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
+            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+        ]),
+        request,
+    ]);
+    assert!(
+        sched.process_table_mut().send(server, envelope),
+        "gen_call must enqueue into the server's mailbox"
+    );
+}
+
+/// Poll `run_one` until the caller's mailbox holds the `{Mref, Reply}` reply,
+/// returning the `Reply` element; or `None` after `tries` slots (no reply).
+fn poll_reply(
+    sched: &mut Scheduler,
+    caller: &ErlPid,
+    mref: &ErlRef,
+    tries: usize,
+) -> Option<DreamTerm> {
+    for _ in 0..tries {
+        let _ = sched.run_one();
+        let proc = sched
+            .process_table_mut()
+            .get_mut(caller)
+            .expect("caller alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
+            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == mref))
+        }) {
+            let ReprView::Tuple(pair) = msg.view() else {
+                unreachable!("matched a 2-tuple")
+            };
+            return Some(pair[1].clone());
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+/// The `{add, A, B}` request term a hand-written Elixir/Erlang caller would send
+/// (the tagged tuple `#[term(tuple)]` `Add` encodes to). Built by hand -- NOT
+/// via the codec -- so this genuinely stands in for a non-Rust caller.
+fn add_request(a: i64, b: i64) -> DreamTerm {
+    DreamTerm::tuple(vec![
+        atom_term("add"),
+        DreamTerm::from(a),
+        DreamTerm::from(b),
+    ])
+}
+
+/// Extract the `Sum` and `ForeignSoFar` from a `{Sum, Foreign}` reply tuple.
+fn sum_and_foreign(reply: &DreamTerm) -> (i64, i64) {
+    let ReprView::Tuple(p) = reply.view() else {
+        panic!("expected a 2-tuple reply, got {:?}", reply.view())
+    };
+    let int = |t: &DreamTerm| match t.view() {
+        ReprView::Int(n) => n,
+        other => panic!("expected an int, got {other:?}"),
+    };
+    (int(&p[0]), int(&p[1]))
+}
+
+// ===========================================================================
+// The proofs.
+// ===========================================================================
+
+/// (b) A raw wire `$gen_call` carrying the exact `{add, A, B}` shape reaches the
+/// typed service and gets a typed reply -- the Elixir-caller stand-in, decoded
+/// through the codec at the boundary.
+#[test]
+fn raw_wire_gen_call_reaches_the_typed_service() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let pid = spawn_typed_gen_server::<Calc>(&mut sched, atom("calc"), EtfTerm::Nil, rt.handle())
+        .expect("spawn calc");
+    assert_eq!(
+        pid,
+        whereis(&sched, "calc"),
+        "the service registers its name"
+    );
+
+    let caller = spawn_caller(&mut sched);
+    let mref = ErlRef::new(atom(NODE), 0, &[1, 0, 0]).expect("ref");
+    send_gen_call(&mut sched, &pid, &caller, &mref, add_request(20, 22));
+
+    let reply = poll_reply(&mut sched, &caller, &mref, 400).expect("a reply reaches the caller");
+    let (sum, foreign) = sum_and_foreign(&reply);
+    assert_eq!(
+        sum, 42,
+        "the typed handle_call decoded {{add,20,22}} and summed"
+    );
+    assert_eq!(foreign, 0, "no foreign message seen yet");
+
+    drop(rt);
+}
+
+/// (c) A garbage `$gen_call` routes to the REQUIRED `handle_foreign` arm without
+/// crashing: the garbage caller is left un-replied (times out, BEAM-faithful),
+/// and a follow-up good call proves the service is alive AND that
+/// `handle_foreign` ran (the foreign tally is now 1).
+#[test]
+fn garbage_call_routes_to_handle_foreign_without_crashing() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let pid = spawn_typed_gen_server::<Calc>(&mut sched, atom("calc"), EtfTerm::Nil, rt.handle())
+        .expect("spawn calc");
+
+    // A call whose payload decodes as no protocol (`{bogus, "nope"}`).
+    let garbage = DreamTerm::tuple(vec![
+        atom_term("bogus"),
+        DreamTerm::binary(b"nope".to_vec()),
+    ]);
+    let bad_caller = spawn_caller(&mut sched);
+    let bad_mref = ErlRef::new(atom(NODE), 0, &[7, 0, 0]).expect("ref");
+    send_gen_call(&mut sched, &pid, &bad_caller, &bad_mref, garbage);
+
+    // The foreign call is never answered: poll a generous window and confirm no
+    // reply arrived (the caller would time out in real gen_server:call).
+    assert!(
+        poll_reply(&mut sched, &bad_caller, &bad_mref, 60).is_none(),
+        "a foreign call must be left un-replied (BEAM-faithful timeout)"
+    );
+
+    // The service survived and handle_foreign ran: a good call now reports a
+    // foreign tally of 1.
+    let good_caller = spawn_caller(&mut sched);
+    let good_mref = ErlRef::new(atom(NODE), 0, &[8, 0, 0]).expect("ref");
+    send_gen_call(
+        &mut sched,
+        &pid,
+        &good_caller,
+        &good_mref,
+        add_request(1, 2),
+    );
+    let reply = poll_reply(&mut sched, &good_caller, &good_mref, 400)
+        .expect("the service must still answer good calls");
+    let (sum, foreign) = sum_and_foreign(&reply);
+    assert_eq!(sum, 3, "the service still sums after absorbing the garbage");
+    assert_eq!(
+        foreign, 1,
+        "handle_foreign must have absorbed exactly the one garbage message"
+    );
+
+    drop(rt);
+}
+
+/// (a) A native `Node::call` speaks the SAME `Add` type the service is written
+/// against -- one protocol definition, caller-side and server-side, end to end.
+#[test]
+fn native_node_call_speaks_the_same_protocol() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    spawn_typed_gen_server::<Calc>(&mut sched, atom("calc"), EtfTerm::Nil, rt.handle())
+        .expect("spawn calc");
+
+    let vm = HeadlessVm::spawn(sched);
+
+    // The off-VM caller builds `Add` (the same type `Calc::Call` decodes) and
+    // gets back the typed `(i64, i64)` reply.
+    let (sum, foreign): (i64, i64) = vm
+        .node()
+        .call_blocking(atom("calc"), Add { a: 20, b: 22 })
+        .expect("native call over the typed service");
+    assert_eq!(
+        sum, 42,
+        "the native caller and the service share one Add type"
+    );
+    assert_eq!(foreign, 0);
+
+    // A second call on the same running VM.
+    let (again, _): (i64, i64) = vm
+        .node()
+        .call_blocking(atom("calc"), Add { a: 100, b: 1 })
+        .expect("second native call");
+    assert_eq!(again, 101);
+
+    drop(vm);
+    drop(rt);
+}
