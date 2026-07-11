@@ -127,6 +127,16 @@ Resources (`02`, substrate 1.8):
   "The defer discipline"). Blessed: `call_nb` + stash the `ReplyTo`.
   [A for the literal shapes; B for call-graph depth]
 
+Codec (`02`, container coverage B2):
+
+- **DVM-L050 vec-u8-encoded-as-list** (RESERVED; E6 lane implements).
+  A `Vec<u8>` fed to `Encode` where a binary was almost certainly meant.
+  `Vec<T>` encodes as a proper LIST, so `Vec<u8>` becomes one cons cell
+  per byte -- a valid but bloated list, NOT a binary. This fails
+  quietly-badly (a wrong-shaped term, not a compile/runtime error), which
+  is exactly the profile a lint exists to catch. Blessed: `Bytes` for an
+  owned byte buffer, `&[u8]` for a borrowed one. [B -- needs types]
+
 The catalog is expected to grow from exactly three sources: review
 passes like the ones that seeded it, field reports (every confirmed
 user footgun becomes a lint or a layer promotion), and the

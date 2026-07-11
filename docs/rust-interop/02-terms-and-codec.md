@@ -186,6 +186,24 @@ in `10-increments.md`:
   targets; `#[term(untagged)]` structural-overlap lint (the first
   ambiguous-union bug report triggers it).
 
+**Owned-type wire convention (FROZEN, B2 -- state it loudly):**
+
+| Rust                    | Wire shape                     |
+|-------------------------|--------------------------------|
+| `Vec<T>` (incl. `Vec<u8>`) | proper list `[..]`          |
+| `Bytes` / `&[u8]`       | binary `<<..>>`                |
+| `String` / `&str`       | UTF-8 binary                   |
+| `(A, ..)`               | tuple `{A, ..}`                |
+| `Option<T>` (bare)      | value, or the atom `nil`       |
+| `HashMap`/`BTreeMap`    | map `#{..}` (any-term keys)    |
+| `i128`/`u128`/`BigInt`  | integer (bignum)               |
+
+`Vec<u8>` is a LIST of integers, not a binary -- byte buffers want
+`Bytes`. Encoding a byte buffer as `Vec<u8>` is a valid-but-bloated list
+(a cons cell per byte), which fails quietly; the reserved lint `DVM-L050`
+(`13-lints.md`) flags it, and the `Vec<u8>`/`Bytes` `Encode` impls carry
+prominent doc warnings.
+
 ## Term services (the sweep's additive wins)
 
 Four narrow surfaces the OTP sweep promoted on design merit -- each is

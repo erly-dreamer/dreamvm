@@ -38,6 +38,29 @@ world as full citizens.
 | `panic = abort`, process dies     | let-it-crash + restart            | BEAM: failure is isolated, reported, and RECOVERED |
 | `std::fs`, `std::process`         | `file`, ports                     | RUST: just use std/tokio -- DREAM does not wrap what Rust does better |
 
+## Codec type mapping (the shapes that cross the boundary)
+
+The container codec (v0.8 B2). The one line to internalise: **`Vec<u8>` is
+a LIST, not a binary** -- byte buffers want `Bytes`.
+
+| You have (Rust)         | On the wire (BEAM)             | Note |
+|-------------------------|--------------------------------|------|
+| `Vec<T>`                | a proper list `[..]`           | INCLUDING `Vec<u8>` -- a LIST of small integers, **NOT** a binary |
+| `Bytes` / `&[u8]`       | a binary `<<..>>`              | the owned / borrowed BYTE-BUFFER types -- reach for these for binary data |
+| `String` / `&str`       | a UTF-8 binary                 | Elixir text IS a binary |
+| `(A, B, ..)`            | a tuple `{A, B, ..}`           | exact arity (1..8) |
+| `Option<T>`             | the value, or the atom `nil`   | BARE value; a struct FIELD `Option` is the separate absent-key mechanism |
+| `HashMap` / `BTreeMap`  | a map `#{..}`                  | keys are DATA (any term), decoded via `Decode` -- not just atoms |
+| `i128`/`u128`/`BigInt`  | an integer (bignum)            | arbitrary precision |
+| `IoData`                | binary / charlist / iolist     | decode-only; flattens to bytes |
+
+Why the `Vec<u8>` split: a blanket `Vec<T>`-as-list impl and a
+`Vec<u8>`-as-binary impl cannot coexist in stable Rust (coherence), and the
+demo-blocking need is the generic `Vec<T>` list -- so `Bytes` carries the
+binary, exactly as `serde_bytes::ByteBuf` does. Encoding a byte buffer as
+`Vec<u8>` is a valid but bloated list (a cons cell per byte); the reserved
+lint `DVM-L050` (`13-lints.md`) flags it.
+
 ## Instincts that serve you
 
 - **Your enums are protocols.** `#[derive(Encode, Decode)]` on the
