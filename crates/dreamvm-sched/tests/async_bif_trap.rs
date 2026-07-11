@@ -603,6 +603,200 @@ fn exit_while_trap_parked_cancels_trap() {
     );
 }
 
+/// Push an abnormal (non-kill) exit signal onto `pid`'s queue. With
+/// `trap_exit = true` on the target this is an OBSERVABLE, SURVIVABLE exit --
+/// the shape that routes a `TrapWaiting` process through
+/// `interrupt_trap_with_exit_signal` (the A2 seam under test below).
+fn push_abnormal_exit(sched: &mut Scheduler, pid: &erly_symbols::Pid) {
+    let from = {
+        let node = "nonode@nohost"
+            .parse::<erly_symbols::Atom>()
+            .expect("valid atom");
+        dreamvm_term::Pid::new(erly_symbols::Pid::new(node, 4242, 0, 0))
+    };
+    let reason = dreamvm_process::ExitReason::Abnormal(Term::atom(
+        erly_symbols::Atom::from_utf8(b"shutdown").expect("atom"),
+    ));
+    sched
+        .process_table_mut()
+        .get_mut(pid)
+        .expect("target must be in table")
+        .push_signal(dreamvm_process::signal_queue::Signal::Exit {
+            from,
+            reason,
+            link_exit: false,
+            normal_kills: false,
+            trace_token: None,
+            priority: false,
+        });
+}
+
+/// A2 (exit-interrupt narrowing, ADR 0030): an exit signal that lands after
+/// the trap's underlying op COMPLETED delivers the op's REAL result -- not
+/// `{error, closed}`.
+///
+/// OTP parallel (source-verified, OTP-29.0): a completed dirty NIF's result
+/// reaches a `trap_exit` survivor (`erl_nif.c` `erts_call_dirty_nif` schedules
+/// the result unless the process is exiting); a yielding BIF continuation
+/// likewise completes after the signal converts to a message. The poll-once at
+/// interrupt time makes DREAM's completed case match.
+///
+/// The receiver parks on a REAL `gen_tcp:recv` trap (the genuine park path);
+/// the test then swaps in an already-completed future carrying a distinctive
+/// result -- the deterministic stand-in for "the I/O task finished right before
+/// the exit signal landed" (racing a real socket write against signal delivery
+/// is a timing lottery; the interrupt path itself -- observable-exit predicate,
+/// poll, homing, X0 write, wake -- runs for real).
+#[test]
+fn exit_interrupt_delivers_completed_trap_result() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, _client) = setup_recv_parked();
+
+    // The receiver survives the exit (trap_exit = true) -- the case where the
+    // clobbered-result deviation was visible before A2.
+    sched
+        .process_table_mut()
+        .get_mut(&receiver)
+        .expect("receiver in table")
+        .flags
+        .trap_exit = true;
+
+    // The op completes: replace the (genuinely pending) recv future with an
+    // already-Ready one. Dropping the real future cancels its I/O task, which
+    // is fine -- the process is still TrapWaiting on `pending_trap`.
+    let marker = Term::atom(erly_symbols::Atom::from_utf8(b"a2_completed_result").expect("atom"));
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&receiver)
+            .expect("receiver in table");
+        assert!(
+            proc.pending_trap.is_some(),
+            "setup must leave a real trap installed"
+        );
+        proc.pending_trap = Some(Box::pin(std::future::ready(Ok(marker))));
+    }
+
+    push_abnormal_exit(&mut sched, &receiver);
+    sched.wake_for_signal(receiver.clone());
+
+    let result = drive_until_exit(&mut sched, &receiver, 50)
+        .expect("receiver must resume with the completed result and run to completion");
+    assert!(
+        matches!(result.view(), ReprView::Atom(a) if a.atom().as_str() == "a2_completed_result"),
+        "the completed op's REAL result must reach the survivor, got {result:?}"
+    );
+}
+
+/// A2 counterpart: an exit signal that lands while the op is STILL PENDING
+/// keeps the documented `{error, closed}` abandon (the deliberate promptness
+/// deviation -- `docs/design/native-boundary-substrate.md` 1.5). The recv
+/// future here is the real one, genuinely pending (no data was written), so
+/// the poll-once observes `Pending` for real.
+#[test]
+fn exit_interrupt_abandons_pending_trap_with_error_closed() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, _client) = setup_recv_parked();
+
+    sched
+        .process_table_mut()
+        .get_mut(&receiver)
+        .expect("receiver in table")
+        .flags
+        .trap_exit = true;
+
+    push_abnormal_exit(&mut sched, &receiver);
+    sched.wake_for_signal(receiver.clone());
+
+    let result = drive_until_exit(&mut sched, &receiver, 50)
+        .expect("receiver must resume with the abandon result and run to completion");
+    match result.view() {
+        ReprView::Tuple(t) if t.len() == 2 => {
+            assert!(
+                matches!(t[0].view(), ReprView::Atom(a) if a.atom().as_str() == "error"),
+                "expected {{error, closed}}, got {result:?}"
+            );
+            assert!(
+                matches!(t[1].view(), ReprView::Atom(a) if a.atom().as_str() == "closed"),
+                "expected {{error, closed}}, got {result:?}"
+            );
+        }
+        other => panic!("expected {{error, closed}} tuple, got {other:?}"),
+    }
+}
+
+/// A2 exception arm: a COMPLETED op that finished with an exception delivers
+/// that REAL exception at exit-interrupt time (mirroring
+/// `resume_completed_traps`' `Err` arm), not `{error, closed}`. The receiver
+/// dies with it -- observable as the uncaught-exception slot result\n/// (`RunResult::Exception`).
+#[test]
+fn exit_interrupt_delivers_completed_trap_exception() {
+    let _g = trap_lock();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _enter = rt.enter();
+
+    let (mut sched, receiver, _client) = setup_recv_parked();
+
+    // trap_exit = true so the queued exit signal alone cannot explain an
+    // abnormal death: only the injected exception can produce the marker.
+    sched
+        .process_table_mut()
+        .get_mut(&receiver)
+        .expect("receiver in table")
+        .flags
+        .trap_exit = true;
+
+    let marker =
+        Term::atom(erly_symbols::Atom::from_utf8(b"a2_completed_exception").expect("atom"));
+    {
+        let proc = sched
+            .process_table_mut()
+            .get_mut(&receiver)
+            .expect("receiver in table");
+        proc.pending_trap = Some(Box::pin(std::future::ready(Err(
+            dreamvm_error::Exception::exit(marker),
+        ))));
+    }
+
+    push_abnormal_exit(&mut sched, &receiver);
+    sched.wake_for_signal(receiver.clone());
+
+    let mut observed = None;
+    for _ in 0..50 {
+        match sched.run_one() {
+            RunResult::Exception(p, dreamvm_sched::InterpError::Exception(exc))
+                if p == receiver =>
+            {
+                observed = Some(exc);
+                break;
+            }
+            RunResult::Drained => std::thread::sleep(std::time::Duration::from_millis(5)),
+            _ => {}
+        }
+    }
+    let exc = observed.expect("receiver must die with the injected exception");
+    assert!(
+        matches!(exc.value.view(), ReprView::Atom(a) if a.atom().as_str() == "a2_completed_exception"),
+        "the completed op's REAL exception must reach the process, got {:?}",
+        exc.value
+    );
+}
+
 /// Build a two-function module that exercises a TAIL-position cross-process
 /// `erlang:process_info/2` reached through a real caller frame:
 ///

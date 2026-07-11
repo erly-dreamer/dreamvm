@@ -314,18 +314,48 @@ holds the only `&mut` to its heap -- the bump is race-free, exactly as
 owned `Box`-RAII reclaimed by Drop, so the default build is
 byte-identical and leak-free without the arena machinery.
 
-**Exit-during-trap.** `interrupt_trap_with_exit_signal` (same file)
-abandons a trap-parked process's future so it can observe a queued exit
-signal: drop `pending_trap` (dropping the JoinHandle detaches/cancels the
-task), write `{error, closed}` to `X[0]`, resume. The process re-enters
-its loop, hits its next `receive`, and drains the exit signal there where
-the up-to-date `trap_exit` flag decides terminate-vs-message. This is a
-deliberate, caller-visible deviation from OTP (OTP delivers a dirty op's
-real result to a `trap_exit` survivor; source-verified,
-`erl_nif.c:426-542`), chosen for signal promptness: a supervisor
-`exit(Pid, shutdown)` must reach a process blocked in `gen_tcp:accept
-infinity`. It is excluded from the differential suites and stated in the
-author guide.
+**Exit-during-trap (A2-narrowed, ADR 0030).**
+`interrupt_trap_with_exit_signal` (same file) resumes a trap-parked
+process so it can observe a queued exit signal -- and since A2 it polls
+the trap future ONCE before deciding:
+
+- **Completed op** (`Ready`): the process gets the op's REAL result (or
+  real exception), homed through the shared `resolve_ready_trap` tail --
+  identical to an ordinary trap resume. OTP-faithful.
+- **Still-pending op** (`Pending`): drop `pending_trap` (dropping the
+  JoinHandle detaches/cancels the task), write `{error, closed}` to
+  `X[0]`, resume. This arm is the retained deviation (below).
+
+Either way the process re-enters its loop, hits its next `receive`, and
+drains the exit signal there where the up-to-date `trap_exit` flag
+decides terminate-vs-message.
+
+The OTP comparison is per-class (all source-verified, OTP-29.0):
+
+1. **Dirty NIFs** (`erl_nif.c` `erts_call_dirty_nif`): the NIF always
+   runs to completion; a `trap_exit` survivor gets the real result (the
+   `dirty_nif_finalizer` schedule), an exiting process's result is
+   silently discarded. A2's poll-once matches the survivor case exactly
+   for completed ops.
+2. **Yielding/trapping BIF continuations** (`erl_process.c`
+   `erts_proc_sig_handle_incoming` at schedule-in): a survivor's exit
+   converts to a message and the continuation completes with the real
+   result. Same match.
+3. **Message-driven blocking I/O** (`prim_inet.erl` `accept0`: a
+   selective `receive {inet_async, L, Ref, ..}`): OTP NEVER interrupts
+   it -- a survivor's `{'EXIT',..}` sits unmatched in the mailbox while
+   the op keeps blocking, indefinitely. There is no OTP result to
+   deliver; the "deviation" here is that DREAM's abandon arm reaches a
+   blocked op stock OTP cannot reach.
+
+The retained `{error, closed}` abandon on still-pending ops is a
+deliberate, caller-visible deviation chosen for signal promptness: a
+supervisor `exit(Pid, shutdown)` must reach a process blocked in
+`gen_tcp:accept infinity`. It is excluded from the differential suites
+and stated in the author guide. (The pre-A2 note's claim that "OTP
+delivers a dirty op's real result to a trap_exit survivor" was accurate
+for classes 1-2 but over-claimed for class 3, where OTP's actual
+comparison behavior is an uninterruptible block -- corrected above.)
 
 ## 1.6 `apply_fun` / `setup_closure_entry`: HO re-entry, the depth cap, the fault arm
 

@@ -2550,16 +2550,22 @@ impl Scheduler {
         self.sync_task_priority(pid);
     }
 
-    /// Re-enqueue a `Waiting` process that received a typed signal.
+    /// Re-enqueue a parked process that received a typed signal.
     ///
     /// In production this transition is driven by the `signal_wakeups` drain
     /// inside `run_one` (populated by `ProcessBifCtx` when a BIF calls
     /// `push_signal` on a target during a slot). This method exposes the same
     /// transition for integration tests that push signals directly via
     /// `process_table_mut().get_mut(pid).push_signal(...)` without an active
-    /// BIF slot.
+    /// BIF slot -- INCLUDING the production drain's `TrapWaiting` arm: a
+    /// trap-parked process with a pending OBSERVABLE exit is routed through
+    /// `interrupt_trap_with_exit_signal` (the A2 poll-once), exactly as the
+    /// in-slot drain routes it. Before that arm was mirrored here, this seam
+    /// silently no-oped for `TrapWaiting` targets -- a trap for test authors,
+    /// since `wake_eligible()` correctly refuses ordinary wakes for them.
     ///
-    /// No-op if the process is not in `Waiting` state or is not in the table.
+    /// No-op if the process is not parked, has no observable exit while
+    /// trap-parked, or is not in the table.
     ///
     /// OTP: mirrors `erts_proc_notify_new_sig` in `erl_proc_sig_queue.c`,
     /// which transitions the receiving process `Waiting -> Runnable` whenever
@@ -2576,6 +2582,20 @@ impl Scheduler {
             }
             self.sync_task_priority(&pid);
             self.pool.wake(pid);
+            return;
+        }
+        // The production signal drain's TrapWaiting arm (`run_loop/drain.rs`):
+        // an observable exit must interrupt a trap-parked process -- it can
+        // never be acted on while the process is parked on a trap.
+        let interrupt = self
+            .table
+            .get(&pid)
+            .map(|p| {
+                matches!(p.status, ProcessStatus::TrapWaiting) && p.has_pending_observable_exit()
+            })
+            .unwrap_or(false);
+        if interrupt {
+            self.interrupt_trap_with_exit_signal(&pid);
         }
     }
 

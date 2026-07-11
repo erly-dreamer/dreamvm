@@ -35,6 +35,7 @@ supersede older ones.
 - [0027 -- Optional C (libpcre2) regex backend for the PCRE2-exotic `re` tail](0027-optional-c-pcre2-regex-backend.md) (accepted; the second curated C backend, default-off `c-pcre2` feature, pure-Rust-first, additive-only; relates to 0026/0009/0021/0008/0025)
 - [0028 -- Term-build residual: pooling allocator now, bump-build arena deferred](0028-term-build-arena.md) (accepted; increment 1 = the jemalloc default flip, landed at the v0.7 cut; option B measurement-gated)
 - [0029 -- The v0.8 Rust<->BEAM interop architecture](0029-rust-interop-architecture.md) (accepted; ratifies the design law, the process homes + two-home rule, the typestate Env, the borrow law, messaging/imports/lifecycle/naming/trust; design home `docs/rust-interop/`; four companion ADRs cut with their increments)
+- [0030 -- Exit-interrupt narrowing (poll-once-before-abandon)](0030-exit-interrupt-narrowing.md) (accepted, implemented with increment A2; a completed trap op delivers its REAL result/exception at exit-interrupt; only still-pending ops keep the `{error, closed}` abandon; per-class OTP comparison corrected in substrate doc 1.5)
 
 ## How to add an ADR
 

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use dreamvm_error::Exception;
 use dreamvm_interp::{LatencyPolicy, ProcessImpl, SchedulingPolicy, process_has_live_frame_in_old};
 use dreamvm_ir::DreamModule;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SpawnReplyResponse};
@@ -167,14 +168,22 @@ impl Scheduler {
                     // never resolve (the listen socket is being torn down), so the
                     // exit could never be observed while parked. That deadlocks a
                     // supervisor that waits for the child to terminate (the
-                    // ThousandIsland/Bandit `application:stop` hang). OTP has no
-                    // such gap: an exit signal aborts the blocking BIF. Mirror
-                    // that here -- abandon the trap and resume the process with
-                    // the same `{error, closed}` result a cancelled trap yields
-                    // (`dreamvm-bif-inet/src/trap.rs`), so the BIF returns, the
-                    // process re-enters its loop, and the exit signal is drained
-                    // at its next receive (where the up-to-date `trap_exit` flag
-                    // decides terminate-vs-message, per A.15).
+                    // ThousandIsland/Bandit `application:stop` hang). OTP avoids
+                    // the deadlock differently per class -- a non-trapping
+                    // process dies at signal handling even mid-op; a completed
+                    // dirty NIF / yielding BIF delivers its real result to a
+                    // survivor; a trapping survivor blocked in message-driven
+                    // I/O (prim_inet accept) is simply NOT interrupted (the
+                    // EXIT message sits in the mailbox; supervisors fall back
+                    // to the shutdown-timeout kill). DREAM resolves all three
+                    // shapes at one seam: `interrupt_trap_with_exit_signal`
+                    // polls the trap once, delivering a completed op's REAL
+                    // result (OTP-faithful) and abandoning a still-pending op
+                    // with `{error, closed}` (the documented promptness
+                    // deviation; substrate doc 1.5, ADR 0030). Either way the
+                    // process resumes, re-enters its loop, and drains the exit
+                    // signal at its next receive (where the up-to-date
+                    // `trap_exit` flag decides terminate-vs-message, per A.15).
                     let interrupt = self
                         .table
                         .get(&pid)
@@ -4125,101 +4134,173 @@ impl Scheduler {
                     self.table.publish_pending_trap(&pid);
                     continue;
                 }
-                std::task::Poll::Ready(Ok(result)) => {
-                    proc.pending_trap = None;
-                    proc.status = ProcessStatus::Runnable;
-                    // Home the trap result into the RESUMING process's young
-                    // `Region` (GC-reclaimable), NOT `off_heap` (immortal
-                    // `Box`-RAII the Cheney GC never reclaims -- the #47 leak: a
-                    // `{mode, list}` recv strands its whole payload per call). A
-                    // recv result already built in-region during the poll is
-                    // re-homed here into the SAME region; the transient copy is
-                    // GC-reclaimable, so it stays leak-free (collapsing the second
-                    // copy is the #37 perf refinement, not a correctness matter).
-                    // A cross-process trap reply (`io:get_line` charlist,
-                    // `process_info` list) built in the OWNER's region is deep-
-                    // copied here into the resuming process's region -- the same
-                    // no-dangling-pointer discipline `copy_message_home` follows.
-                    // Under flip-OFF `copy_into` is `clone`, so the default build
-                    // is byte-identical.
-                    #[cfg(feature = "unsafe-arena")]
-                    let mut dest = dreamvm_term::Arena::for_region(region_ptr);
-                    #[cfg(not(feature = "unsafe-arena"))]
-                    let mut dest = dreamvm_term::Arena::off_heap();
-                    let result = result.copy_into(&mut dest);
-                    // A `gen_tcp:connect` socket defaults to `{active, true}`
-                    // (OTP `connect_options/2`). The connect trap future runs on
-                    // a tokio worker thread where the per-VM socket-delivery
-                    // registry is not installed, so it parks the active mode on
-                    // the socket instead of arming. Arm it here, on the slot
-                    // thread (the registry was installed around this drain), so
-                    // the connecting process receives `{tcp, S, _}` without any
-                    // `setopts`/`controlling_process` hop. A `{ok, Socket}` whose
-                    // Socket carries no parked mode (a passive connect, accept,
-                    // recv/send/etc.) is a cheap no-op.
-                    arm_connect_active_if_pending(&result);
-                    if let Some(task) = self.pool.get_task_mut(&pid) {
-                        task.interp.x_regs[0] = result;
-                    }
-                    self.sync_task_priority(&pid);
-                    tracing::trace!(
-                        target: "dreamvm_sched::trap_resume",
-                        "pending_trap_wake_ok",
-                    );
-                    self.pool.wake(pid.clone());
-                }
-                std::task::Poll::Ready(Err(exc)) => {
-                    proc.pending_trap = None;
-                    proc.status = ProcessStatus::Runnable;
-                    // Detach the exception's terms off-heap (as for the Ok arm).
-                    // `detach_from_arena` is `unsafe-arena`-gated (a no-op-shaped
-                    // deep copy otherwise), so the detach is feature-gated; the
-                    // flip-OFF build keeps the exception as-is (byte-identical).
-                    #[cfg(feature = "unsafe-arena")]
-                    let exc = {
-                        let mut exc = exc;
-                        exc.detach_from_arena();
-                        exc
-                    };
-                    if let Some(task) = self.pool.get_task_mut(&pid) {
-                        task.interp.exception = Some(exc);
-                    }
-                    self.sync_task_priority(&pid);
-                    tracing::trace!(
-                        target: "dreamvm_sched::trap_resume",
-                        "pending_trap_wake_err",
-                    );
-                    self.pool.wake(pid.clone());
+                std::task::Poll::Ready(outcome) => {
+                    self.resolve_ready_trap(&pid, outcome);
                 }
             }
         }
     }
 
-    /// Abandon a trap-parked process's pending async-I/O trap and resume it so
-    /// it can observe a queued exit signal.
+    /// Shared trap-resolution tail: consume a COMPLETED trap poll for `pid`,
+    /// clearing the trap, homing the result (or detaching the exception), and
+    /// re-enqueuing the process.
+    ///
+    /// Two callers, one discipline (A2): [`Self::resume_completed_traps`] (the
+    /// per-slot poll) and [`Self::interrupt_trap_with_exit_signal`] (the
+    /// exit-interrupt poll-once, which delivers an already-completed op's REAL
+    /// outcome instead of clobbering it with `{error, closed}`).
+    fn resolve_ready_trap(&mut self, pid: &ErlPid, outcome: Result<Term, Exception>) {
+        let Some(proc) = self.table.get_mut(pid) else {
+            return;
+        };
+        proc.pending_trap = None;
+        proc.status = ProcessStatus::Runnable;
+        match outcome {
+            Ok(result) => {
+                // Home the trap result into the RESUMING process's young
+                // `Region` (GC-reclaimable), NOT `off_heap` (immortal
+                // `Box`-RAII the Cheney GC never reclaims -- the #47 leak: a
+                // `{mode, list}` recv strands its whole payload per call). A
+                // recv result already built in-region during the poll is
+                // re-homed here into the SAME region; the transient copy is
+                // GC-reclaimable, so it stays leak-free (collapsing the second
+                // copy is the #37 perf refinement, not a correctness matter).
+                // A cross-process trap reply (`io:get_line` charlist,
+                // `process_info` list) built in the OWNER's region is deep-
+                // copied here into the resuming process's region -- the same
+                // no-dangling-pointer discipline `copy_message_home` follows.
+                // Under flip-OFF `copy_into` is `clone`, so the default build
+                // is byte-identical. `young_region_ptr` addresses the
+                // move-stable `Region` struct, so re-reading it here (after
+                // the caller's poll) returns the same region the poll built
+                // into -- the process is parked, no GC ran in between.
+                #[cfg(feature = "unsafe-arena")]
+                let mut dest = dreamvm_term::Arena::for_region(proc.heap.young_region_ptr());
+                #[cfg(not(feature = "unsafe-arena"))]
+                let mut dest = dreamvm_term::Arena::off_heap();
+                let result = result.copy_into(&mut dest);
+                // A `gen_tcp:connect` socket defaults to `{active, true}`
+                // (OTP `connect_options/2`). The connect trap future runs on
+                // a tokio worker thread where the per-VM socket-delivery
+                // registry is not installed, so it parks the active mode on
+                // the socket instead of arming. Arm it here, on the slot
+                // thread (the registry was installed around this drain), so
+                // the connecting process receives `{tcp, S, _}` without any
+                // `setopts`/`controlling_process` hop. A `{ok, Socket}` whose
+                // Socket carries no parked mode (a passive connect, accept,
+                // recv/send/etc.) is a cheap no-op.
+                arm_connect_active_if_pending(&result);
+                if let Some(task) = self.pool.get_task_mut(pid) {
+                    task.interp.x_regs[0] = result;
+                }
+                self.sync_task_priority(pid);
+                tracing::trace!(
+                    target: "dreamvm_sched::trap_resume",
+                    "pending_trap_wake_ok",
+                );
+            }
+            Err(exc) => {
+                // Detach the exception's terms off-heap (as for the Ok arm).
+                // `detach_from_arena` is `unsafe-arena`-gated (a no-op-shaped
+                // deep copy otherwise), so the detach is feature-gated; the
+                // flip-OFF build keeps the exception as-is (byte-identical).
+                #[cfg(feature = "unsafe-arena")]
+                let exc = {
+                    let mut exc = exc;
+                    exc.detach_from_arena();
+                    exc
+                };
+                if let Some(task) = self.pool.get_task_mut(pid) {
+                    task.interp.exception = Some(exc);
+                }
+                self.sync_task_priority(pid);
+                tracing::trace!(
+                    target: "dreamvm_sched::trap_resume",
+                    "pending_trap_wake_err",
+                );
+            }
+        }
+        self.pool.wake(pid.clone());
+    }
+
+    /// Interrupt a trap-parked process so it can observe a queued exit signal:
+    /// poll its pending trap ONCE, then either deliver the completed op's real
+    /// outcome or abandon the still-pending op with `{error, closed}`.
     ///
     /// A `TrapWaiting` process blocked inside an async-I/O BIF (`gen_tcp:accept`,
     /// `recv`, ...) has no Erlang-level receive boundary to absorb a signal, and
     /// its trap future may never resolve. When an exit signal lands in its queue
     /// (the supervisor-shutdown `exit(Pid, shutdown)` to a child) the only way it
-    /// can ever be observed is to abort the BIF -- the same thing OTP does, where
-    /// an exit signal interrupts a blocking BIF.
+    /// can ever be observed is to resume the process.
     ///
-    /// Resume mirrors the cancelled-trap path in `dreamvm-bif-inet/src/trap.rs`:
-    /// the abandoned BIF returns `{error, closed}` (the shape a real socket close
-    /// yields), so user code on its `{error, _}` clause handles it without a
-    /// special case. The process re-enters its loop, hits its next `receive`, and
+    /// The poll-once is the A2 exit-interrupt NARROWING (ADR 0030): an op that
+    /// already COMPLETED delivers its real result/exception through the shared
+    /// [`Self::resolve_ready_trap`] tail -- matching OTP, where a completed
+    /// dirty NIF's result reaches a `trap_exit` survivor (`erl_nif.c`
+    /// `erts_call_dirty_nif`: the result is scheduled unless the process is
+    /// exiting) and a yielding BIF continuation resumes after the signal
+    /// converts to a message (signals are handled at schedule-in,
+    /// `erl_process.c` `erts_proc_sig_handle_incoming`). Only a STILL-PENDING
+    /// op is abandoned: its future is dropped (dropping the tokio JoinHandle
+    /// cancels the spawned I/O task -- the same cleanup the kill arm of
+    /// `deliver_exit_signal` performs) and the BIF returns `{error, closed}`
+    /// (the shape a real socket close yields), so user code on its
+    /// `{error, _}` clause handles it without a special case.
+    ///
+    /// The abandon arm is a deliberate, caller-visible deviation from OTP,
+    /// stated per-class in `docs/design/native-boundary-substrate.md` 1.5: OTP
+    /// either delivers the real result later (dirty NIFs, yielding BIFs) or
+    /// never interrupts the blocking op at all (message-driven I/O like
+    /// `prim_inet` accept, where a survivor's `{'EXIT',..}` sits unmatched in
+    /// the mailbox while accept keeps blocking). DREAM chooses promptness: a
+    /// supervisor `exit(Pid, shutdown)` must reach a process blocked in
+    /// `gen_tcp:accept infinity`. Excluded from the differential suites.
+    ///
+    /// Either way the process re-enters its loop, hits its next `receive`, and
     /// drains the exit signal there -- where the up-to-date `trap_exit` flag
     /// decides terminate-vs-message (A.15). `Term::tuple`/`Term::atom` build
-    /// heap-independent `Box`-RAII terms, so the result is safe to hand to the
-    /// resuming process under the C4 flip without an arena copy.
-    pub(super) fn interrupt_trap_with_exit_signal(&mut self, pid: &ErlPid) {
+    /// heap-independent `Box`-RAII terms, so the abandon result is safe to hand
+    /// to the resuming process under the C4 flip without an arena copy.
+    pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &ErlPid) {
+        let noop_waker = futures_util::task::noop_waker_ref();
+        let mut noop_cx = std::task::Context::from_waker(noop_waker);
+
         let Some(proc) = self.table.get_mut(pid) else {
             return;
         };
-        // Drop the pending trap future: its tokio JoinHandle is dropped, which
-        // cancels the spawned I/O task (the same cleanup the kill arm of
-        // `deliver_exit_signal` performs).
+        // Poll once under the same arena discipline as
+        // `resume_completed_traps` (#47): a completed future's outer body
+        // builds its result term during THIS poll, so it must cons-allocate
+        // into the resuming process's young region, not off-slot.
+        #[cfg(feature = "unsafe-arena")]
+        let region_ptr = proc.heap.young_region_ptr();
+        let poll_result = if let Some(fut) = proc.pending_trap.as_mut() {
+            #[cfg(feature = "unsafe-arena")]
+            dreamvm_term::set_current_arena(region_ptr);
+            let poll_result = fut.as_mut().poll(&mut noop_cx);
+            #[cfg(feature = "unsafe-arena")]
+            dreamvm_term::clear_current_arena();
+            poll_result
+        } else {
+            // No trap installed (a `TrapWaiting` park owned by the apply_fun
+            // seam): nothing to poll; take the abandon arm below, which
+            // resumes the process exactly as before A2.
+            std::task::Poll::Pending
+        };
+
+        if let std::task::Poll::Ready(outcome) = poll_result {
+            tracing::trace!(
+                target: "dreamvm_sched::trap_resume",
+                "trap_exit_interrupt_delivers_completed_result",
+            );
+            self.resolve_ready_trap(pid, outcome);
+            return;
+        }
+
+        // Still pending: abandon the op and resume with `{error, closed}`.
+        let Some(proc) = self.table.get_mut(pid) else {
+            return;
+        };
         proc.pending_trap = None;
         proc.status = ProcessStatus::Runnable;
 
