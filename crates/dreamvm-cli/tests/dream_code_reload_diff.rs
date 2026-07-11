@@ -187,7 +187,13 @@ fn code_reload_matches_otp() {
     sys.arg(&script_path)
         .env("PATH", oracle_path(&otp_root, &elixir_root))
         .env("ELIXIR_ERL_OPTIONS", "+fnu");
-    let reference = run_bounded(sys, Duration::from_secs(20));
+    // Generous caps: the scenario is eval-heavy (the erl_eval double-interp
+    // tax makes the DREAM side ~15s in isolation) and full-workspace parallel
+    // sweeps slow it 3x+ -- it deterministically blew a 40s cap at 30+
+    // concurrent differential siblings (2/2 sweeps, 2026-07-11) while passing
+    // alone. 10x-isolation headroom matches the sftp/bandit sibling precedent;
+    // the scoped nextest override keeps the binary's hard cap above the sum.
+    let reference = run_bounded(sys, Duration::from_secs(60));
     assert!(!reference.timed_out, "system elixir timed out");
     assert_eq!(
         reference.code, 0,
@@ -204,7 +210,7 @@ fn code_reload_matches_otp() {
         .env("DREAM_ELIXIR_ROOT", &elixir_root)
         .env("ELIXIR_ERL_OPTIONS", "+fnu")
         .env("RUST_LOG", "off");
-    let actual = run_bounded(dream, Duration::from_secs(40));
+    let actual = run_bounded(dream, Duration::from_secs(150));
     let _ = std::fs::remove_file(&script_path);
 
     assert!(
