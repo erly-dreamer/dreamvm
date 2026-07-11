@@ -271,7 +271,16 @@ no tier ships fire-and-forget spawn.
   crashdump enrichment (backtrace + state + build_info); the
   proc_lib-shaped logger crash report for native abnormal exits;
   VERIFY + claim `erlang:trace/3` send/receive on native pids + the
-  `:sys.trace`-style Delivery log hook (`08`). A7 implementation
+  `:sys.trace`-style Delivery log hook (`08`). PLUS (owner question,
+  2026-07-11): the RUST-FACING introspection twin -- typed, DIRECT
+  reads of the BEAM side from Rust (`process_info`-shaped queries,
+  system/memory stats, `registered()`, `nodes()`, ets info) with NO
+  eval hop: `Env` contexts read on-scheduler; off-VM callers ride the
+  ADR-0015 `SubstrateQuery` authoritative-read channel (existing
+  seam, typed surface only). Honesty rule: cross-process
+  `process_info` is scheduler-owned state (OTP itself traps for it),
+  so the off-VM form is a stated query round-trip, never a racy raw
+  read. A7 implementation
   note: production throttles the feature-drain block (dist/hostops/
   rust-hosts/substrate) to every 64th slot, so the R3 DriveLedger's
   per-type wall is SAMPLED, not continuous -- fine for a watchdog;
