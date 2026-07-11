@@ -303,9 +303,18 @@ no tier ships fire-and-forget spawn.
   generator, panic-abort refusal, lockfile, `build_info` stamp),
   runtime `verified_against` block + validation row, prebuilt-flavor
   posture doc. [M]
-- **E2 Tier-0 registry formalization.** Interception as registry data +
-  collision-at-boot + `verified_against` range (ADR 0025 decision 4
-  completed). [S]
+- **E2 Tier-0 registry formalization.** LANDED 2026-07-11:
+  interception as registry data (dreamvm-code-server
+  `nif_interception.rs`) + collision-at-boot announce/record +
+  `verified_against` drift warning (ADR 0025 decision 4 completed).
+  Landed-shape notes: only an EXPLICIT `-vsn("x.y.z")` is
+  range-checkable (an implicit vsn is an MD5 fingerprint -- no
+  verdict, warn-not-fail, no false alarms); the registry covers the
+  LOAD-TIME fake-ok set only (the MFA dispatch gates and jiffy's
+  BIF-level interception are different mechanisms, deliberately not
+  folded). E3 breadcrumb: `native_info` must be reachable from a
+  layer that can read dreamvm-code-server (L5+) -- an L6-BIF-only
+  home cannot; plan the surface's home accordingly. [S]
 - **E3 Observability surfaces.** `process_info` native contract
   (`undefined` current_function), `dreamvm:native_info/0,1`,
   `#[derive(Inspect)]` + sentinels, `dreamvm:blocking_pool_info/0`,
