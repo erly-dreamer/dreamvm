@@ -220,8 +220,18 @@ sequences them.
   inventory, build_info-gated, `05-lifecycle.md`); seq_trace token
   carry+stamp on the Env send/call/eval/reply paths [S]
   (`04-messaging.md`); typed `#[app_env]` accessor (boot-validated
-  like imports -- config reads are boot-hot in every native init) [S];
-  `IntoDest` gains `{global, Name}` + via-tuples [XS]. [sizes inline]
+  like imports -- config reads are boot-hot in every native init) [S].
+  STATUS 2026-07-11: the independent bundle LANDED (persistent_term
+  read, register/whereis/unregister with typed causes, trap_exit +
+  priority flags with prior-value returns, apply-contract docs).
+  MOVED: `IntoDest` `{global, Name}` + via-tuples belong to C2's
+  IntoDest trait (correct lane finding: OTP's `!` does not resolve
+  them -- that is `gen`'s job -- so a send-path extension would be a
+  BEAM divergence, and via-resolution needs `M:whereis_name/1` apply
+  infra). Typed `apply<T: Decode>` rides the public-Env consolidation
+  (bif-traits -> nif would be a new cross-crate seam, not a wrap).
+  Native register/unregister procs-trace events ride E3.
+  [sizes inline]
 - **C3b The SDK crate (`dreamvm-native`).** The owner's framing
   (2026-07-11): everything this design builds IS an Erlang/OTP
   interop SDK -- so it ships as one. A thin assembly crate,
