@@ -54,6 +54,7 @@ mod command;
 mod erpc_host;
 mod error;
 mod file_host;
+mod gen_server_host;
 mod global_host;
 mod handle;
 mod io_host;
@@ -77,6 +78,9 @@ pub use error::HostRuntimeError;
 pub use file_host::{
     FileDeviceDriver, FileHostInbound, SubstrateWiring, SupervisedFileHost, install_file_server_2,
 };
+// v0.8 C1: the default service home -- spawn any `erly-genserver-core`
+// `GenServer` as a supervised DREAM service reachable by BEAM `gen_server:call`.
+pub use gen_server_host::{SupervisedGenServer, spawn_gen_server};
 // ADR 0015 C10: the global_name_server local-registry host. `install_global_host`
 // is the K-C C-4 boot installer with the query hatch wired for the
 // dead-pid-frees-the-name liveness gate.

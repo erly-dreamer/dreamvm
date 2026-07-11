@@ -1,0 +1,511 @@
+//! v0.8 C1 proof: a Rust service defined via the `erly-genserver-core`
+//! `GenServer` callbacks runs SUPERVISED on a real DREAM scheduler and answers
+//! ordinary BEAM `gen_server:call` / `gen_server:cast`, with receive-timeout and
+//! `handle_continue` semantics -- the default service home (the two-home rule's
+//! Home 1).
+//!
+//! The full seam against the REAL pieces, nothing mocked:
+//!
+//! - a real `dreamvm_sched::Scheduler` owning a real `ProcessTable` (so the C2
+//!   `drain_host_ops`, the per-slot `drive_rust_hosts`, and the A6 timer wheel
+//!   all run end to end);
+//! - the real `dreamvm_host_runtime::spawn_gen_server` install path (mint pid +
+//!   register name + `G::init` + launch the tokio drive task) on a real tokio
+//!   runtime;
+//! - the real `erly-genserver-core` callback dispatch driven over
+//!   `DreamSubstrateTx`.
+//!
+//! A caller enqueues the exact `{'$gen_call', {From, Mref}, Req}` wire term
+//! `gen_server:call` emits (and `{'$gen_cast', Msg}` for `cast`) and reads back
+//! the `{Mref, Reply}` reply from its own mailbox -- the same construction the
+//! seven shipped `DreamSubstrateTx` host round-trips use (a full real-`.beam`
+//! `gen_server:call` differential, loading gen/gen_server under a running
+//! daemon, is the acceptance-tier proof the file host defers to "C4").
+
+use std::time::Duration;
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::spawn_gen_server;
+use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
+use dreamvm_sched::Scheduler;
+use dreamvm_term::{AtomIndex, ReprView, Term as DreamTerm};
+use erly_etf::Term as EtfTerm;
+use erly_genserver_core::{CallReply, CastReply, ContinueReply, GenServer, InfoReply, Timeout};
+use erly_node_substrate::GenCallEnvelope;
+use erly_symbols::{Atom, Pid as ErlPid, Ref as ErlRef};
+use tokio::runtime::Runtime;
+
+const NODE: &str = "dream@127.0.0.1";
+
+fn atom(s: &str) -> Atom {
+    Atom::from_utf8(s.as_bytes()).expect("valid atom")
+}
+
+fn atom_term(s: &str) -> DreamTerm {
+    DreamTerm::atom_indexed(AtomIndex::pack(atom(s), 0, 0))
+}
+
+/// A multi-thread runtime so the drive task makes progress while the test thread
+/// polls `run_one`.
+fn runtime() -> Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("runtime builds")
+}
+
+// ===========================================================================
+// The test services (real `erly-genserver-core` GenServer impls).
+// ===========================================================================
+
+/// A counter answering `{add, N}` / `get` calls and `reset` / `{set, N}` casts.
+struct Counter;
+
+impl GenServer for Counter {
+    type State = i64;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(0)
+    }
+
+    fn handle_call(state: Self::State, envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        match &envelope.request {
+            EtfTerm::Atom(a) if a.as_str() == "get" => CallReply::Reply {
+                reply_term: EtfTerm::Integer(state as i32),
+                state,
+            },
+            EtfTerm::Tuple(els)
+                if els.len() == 2 && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "add") =>
+            {
+                let n = int_of(&els[1]);
+                let next = state + n;
+                CallReply::Reply {
+                    reply_term: EtfTerm::Integer(next as i32),
+                    state: next,
+                }
+            }
+            _ => CallReply::Reply {
+                reply_term: EtfTerm::Atom(atom("bad_request")),
+                state,
+            },
+        }
+    }
+
+    fn handle_cast(state: Self::State, msg: EtfTerm) -> CastReply<Self::State> {
+        let next = match &msg {
+            EtfTerm::Atom(a) if a.as_str() == "reset" => 0,
+            EtfTerm::Tuple(els)
+                if els.len() == 2 && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "set") =>
+            {
+                int_of(&els[1])
+            }
+            _ => state,
+        };
+        CastReply::Continue { state: next }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+/// A server that warms up in `handle_continue`: `init` returns fast at 0 and
+/// asks to continue; the continue sets the state to 100 before the first call.
+struct WarmUp;
+
+impl GenServer for WarmUp {
+    type State = i64;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(0)
+    }
+
+    fn init_continue(_state: &Self::State) -> Option<EtfTerm> {
+        Some(EtfTerm::Atom(atom("warmup")))
+    }
+
+    fn handle_continue(state: Self::State, msg: EtfTerm) -> ContinueReply<Self::State> {
+        match &msg {
+            EtfTerm::Atom(a) if a.as_str() == "warmup" => {
+                ContinueReply::NoReply { state: state + 100 }
+            }
+            _ => ContinueReply::NoReply { state },
+        }
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Integer(state as i32),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+        CastReply::Continue { state }
+    }
+
+    fn handle_info(state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+        InfoReply::Continue { state }
+    }
+}
+
+/// A server whose `start` cast arms a short receive-timeout; the `timeout` info
+/// message (fired by the A6 wheel through the push-only substrate timer op) bumps
+/// a tick counter. `get` reports it.
+struct Ticker;
+
+impl GenServer for Ticker {
+    type State = i64;
+
+    fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+        Ok(0)
+    }
+
+    fn handle_call(state: Self::State, _envelope: GenCallEnvelope) -> CallReply<Self::State> {
+        CallReply::Reply {
+            reply_term: EtfTerm::Integer(state as i32),
+            state,
+        }
+    }
+
+    fn handle_cast(state: Self::State, msg: EtfTerm) -> CastReply<Self::State> {
+        match &msg {
+            // Arm a 20ms receive-timeout: `{noreply, State, 20}`.
+            EtfTerm::Atom(a) if a.as_str() == "start" => CastReply::ContinueTimeout {
+                state,
+                after_ms: 20,
+            },
+            _ => CastReply::Continue { state },
+        }
+    }
+
+    fn handle_info(state: Self::State, msg: EtfTerm) -> InfoReply<Self::State> {
+        // The receive-timeout fire is delivered as the bare atom `timeout`.
+        match &msg {
+            EtfTerm::Atom(a) if a.as_str() == "timeout" => InfoReply::Continue { state: state + 1 },
+            _ => InfoReply::Continue { state },
+        }
+    }
+}
+
+fn int_of(t: &EtfTerm) -> i64 {
+    match t {
+        EtfTerm::SmallInteger(n) => *n as i64,
+        EtfTerm::Integer(n) => *n as i64,
+        _ => 0,
+    }
+}
+
+// ===========================================================================
+// harness
+// ===========================================================================
+
+/// Resolve a registered name to its pid.
+fn whereis(sched: &Scheduler, name: &str) -> ErlPid {
+    match sched
+        .process_table()
+        .whereis_name(&AtomIndex::pack(atom(name), 0, 0))
+    {
+        Some(RegName::Pid(p)) => p,
+        other => panic!("{name} must resolve to a pid, got {other:?}"),
+    }
+}
+
+/// A fresh caller parked `Waiting` so a reply wakes it.
+fn spawn_caller(sched: &mut Scheduler) -> ErlPid {
+    let caller = sched.process_table_mut().spawn(SpawnOpts::default());
+    sched.process_table_mut().get_mut(&caller).unwrap().status = ProcessStatus::Waiting;
+    caller
+}
+
+/// Enqueue `{'$gen_call', {Caller, Mref}, Request}` into the server's mailbox --
+/// the exact wire term `gen_server:call` emits for a local caller.
+fn send_gen_call(
+    sched: &mut Scheduler,
+    server: &ErlPid,
+    caller: &ErlPid,
+    mref: &ErlRef,
+    request: DreamTerm,
+) {
+    let envelope = DreamTerm::tuple(vec![
+        atom_term("$gen_call"),
+        DreamTerm::tuple(vec![
+            DreamTerm::pid(dreamvm_term::Pid::new(caller.clone())),
+            DreamTerm::reference(dreamvm_term::Ref::new(mref.clone())),
+        ]),
+        request,
+    ]);
+    assert!(
+        sched.process_table_mut().send(server, envelope),
+        "gen_call must enqueue into the server's mailbox"
+    );
+}
+
+/// Enqueue `{'$gen_cast', Msg}` into the server's mailbox (fire-and-forget).
+fn send_gen_cast(sched: &mut Scheduler, server: &ErlPid, msg: DreamTerm) {
+    let envelope = DreamTerm::tuple(vec![atom_term("$gen_cast"), msg]);
+    assert!(
+        sched.process_table_mut().send(server, envelope),
+        "gen_cast must enqueue into the server's mailbox"
+    );
+}
+
+/// Poll `run_one` until the caller's mailbox holds the `{Mref, Reply}` reply,
+/// returning the `Reply` element. `run_one` drives the installed host, drains the
+/// reply `HostOp`, and expires timers each slot.
+fn poll_for_reply(
+    sched: &mut Scheduler,
+    caller: &ErlPid,
+    mref: &ErlRef,
+    tries: usize,
+) -> DreamTerm {
+    for _ in 0..tries {
+        let _ = sched.run_one();
+        let proc = sched
+            .process_table_mut()
+            .get_mut(caller)
+            .expect("caller alive");
+        if let dreamvm_mailbox::RecvResult::Consumed(msg) = proc.inbox.try_receive(|t| {
+            matches!(t.view(), ReprView::Tuple(p) if p.len() == 2
+                && matches!(p[0].view(), ReprView::Ref(r) if r.inner() == mref))
+        }) {
+            let ReprView::Tuple(pair) = msg.view() else {
+                unreachable!("matched a 2-tuple")
+            };
+            return pair[1].clone();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("reply never reached the caller within {tries} slots");
+}
+
+/// A `gen_server:call(server, request)` round trip: returns the integer reply.
+fn call_int(sched: &mut Scheduler, server: &ErlPid, request: DreamTerm, seq: u32) -> i64 {
+    let caller = spawn_caller(sched);
+    let mref = ErlRef::new(atom(NODE), 0, &[seq, 0, 0]).expect("ref");
+    send_gen_call(sched, server, &caller, &mref, request);
+    let reply = poll_for_reply(sched, &caller, &mref, 400);
+    match reply.view() {
+        ReprView::Int(n) => n,
+        other => panic!("expected an integer reply, got {other:?}"),
+    }
+}
+
+// ===========================================================================
+// The proofs.
+// ===========================================================================
+
+#[test]
+fn call_and_cast_reach_a_supervised_rust_gen_server() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let pid = spawn_gen_server::<Counter>(&mut sched, atom("counter"), EtfTerm::Nil, rt.handle())
+        .expect("spawn counter");
+    assert_eq!(
+        pid,
+        whereis(&sched, "counter"),
+        "the service registers under its name atomically"
+    );
+
+    // call: {add, 5} -> 5, {add, 7} -> 12, get -> 12.
+    assert_eq!(
+        call_int(
+            &mut sched,
+            &pid,
+            DreamTerm::tuple(vec![atom_term("add"), DreamTerm::from(5_i64)]),
+            1,
+        ),
+        5
+    );
+    assert_eq!(
+        call_int(
+            &mut sched,
+            &pid,
+            DreamTerm::tuple(vec![atom_term("add"), DreamTerm::from(7_i64)]),
+            2,
+        ),
+        12
+    );
+    assert_eq!(call_int(&mut sched, &pid, atom_term("get"), 3), 12);
+
+    // cast: {set, 100} then reset -> 0, observed by a follow-up call.
+    send_gen_cast(
+        &mut sched,
+        &pid,
+        DreamTerm::tuple(vec![atom_term("set"), DreamTerm::from(100_i64)]),
+    );
+    // Drive a few slots so the cast is processed before the observing call.
+    for _ in 0..20 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        call_int(&mut sched, &pid, atom_term("get"), 4),
+        100,
+        "a cast must mutate the server state observed by a later call"
+    );
+
+    send_gen_cast(&mut sched, &pid, atom_term("reset"));
+    for _ in 0..20 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(
+        call_int(&mut sched, &pid, atom_term("get"), 5),
+        0,
+        "reset cast must zero the state"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn init_continue_warms_up_before_the_first_call() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let pid = spawn_gen_server::<WarmUp>(&mut sched, atom("warm"), EtfTerm::Nil, rt.handle())
+        .expect("spawn warm");
+
+    // init returned fast at 0 and asked to continue; the continue set the state
+    // to 100 BEFORE this first call is handled -- the init-returns-fast contract.
+    assert_eq!(
+        call_int(&mut sched, &pid, atom_term("get"), 1),
+        100,
+        "handle_continue must have warmed the state to 100 before the first call"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn receive_timeout_fires_through_the_substrate_timer_op() {
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+
+    let pid = spawn_gen_server::<Ticker>(&mut sched, atom("ticker"), EtfTerm::Nil, rt.handle())
+        .expect("spawn ticker");
+
+    assert_eq!(call_int(&mut sched, &pid, atom_term("get"), 1), 0);
+
+    // Cast `start`: the server returns `{noreply, State, 20}`, arming a 20ms
+    // receive-timeout through DreamSubstrateTx::start_timer -> the A6 wheel. The
+    // fire delivers the atom `timeout` to handle_info, bumping the tick.
+    //
+    // The receive-timeout is cancelled by ANY other message (OTP `decode_msg`),
+    // so after casting `start` the test must stay QUIET -- drive `run_one` (which
+    // expires the wheel + forwards the fire) WITHOUT sending any gen_call, then
+    // observe once. A gen_call sent during the wait would cancel the timeout.
+    send_gen_cast(&mut sched, &pid, atom_term("start"));
+    for _ in 0..60 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+
+    let ticks = call_int(&mut sched, &pid, atom_term("get"), 2);
+    assert!(
+        ticks >= 1,
+        "the receive-timeout must fire once during the quiet period and deliver \
+         `timeout` to handle_info (got {ticks})"
+    );
+
+    drop(rt);
+}
+
+#[test]
+fn init_failure_tears_down_and_frees_the_name() {
+    // A server whose init always fails: spawn_gen_server must return InitFailed,
+    // unregister the name, and free the slot (OTP gen_server:init_it/6).
+    struct Boom;
+    impl GenServer for Boom {
+        type State = ();
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Err(EtfTerm::Atom(atom("nope")))
+        }
+        fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: EtfTerm::Nil,
+                state,
+            }
+        }
+        fn handle_cast(state: Self::State, _m: EtfTerm) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+        fn handle_info(state: Self::State, _m: EtfTerm) -> InfoReply<Self::State> {
+            InfoReply::Continue { state }
+        }
+    }
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let err = spawn_gen_server::<Boom>(&mut sched, atom("boom"), EtfTerm::Nil, rt.handle());
+    assert!(
+        matches!(
+            err,
+            Err(erly_genserver_core::GenServerError::InitFailed { .. })
+        ),
+        "init failure must return InitFailed"
+    );
+    assert!(
+        sched
+            .process_table()
+            .whereis_name(&AtomIndex::pack(atom("boom"), 0, 0))
+            .is_none(),
+        "a failed init must unregister the name (no leaked binding)"
+    );
+    drop(rt);
+}
+
+/// The init receive-timeout leg: a server that returns `{ok, State, Timeout}`
+/// from init (via `init_timeout`) fires `timeout` to handle_info before any
+/// message.
+#[test]
+fn init_timeout_fires_without_any_message() {
+    struct InitTicker;
+    impl GenServer for InitTicker {
+        type State = i64;
+        fn init(_args: EtfTerm) -> Result<Self::State, EtfTerm> {
+            Ok(0)
+        }
+        fn init_timeout(_state: &Self::State) -> Timeout {
+            Timeout::After { after_ms: 15 }
+        }
+        fn handle_call(state: Self::State, _e: GenCallEnvelope) -> CallReply<Self::State> {
+            CallReply::Reply {
+                reply_term: EtfTerm::Integer(state as i32),
+                state,
+            }
+        }
+        fn handle_cast(state: Self::State, _m: EtfTerm) -> CastReply<Self::State> {
+            CastReply::Continue { state }
+        }
+        fn handle_info(state: Self::State, msg: EtfTerm) -> InfoReply<Self::State> {
+            match &msg {
+                EtfTerm::Atom(a) if a.as_str() == "timeout" => {
+                    InfoReply::Continue { state: state + 1 }
+                }
+                _ => InfoReply::Continue { state },
+            }
+        }
+    }
+
+    let rt = runtime();
+    let mut sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid =
+        spawn_gen_server::<InitTicker>(&mut sched, atom("init_ticker"), EtfTerm::Nil, rt.handle())
+            .expect("spawn");
+    // Stay quiet so the init receive-timeout (15ms) is not cancelled by a call.
+    for _ in 0..60 {
+        let _ = sched.run_one();
+        std::thread::sleep(Duration::from_millis(3));
+    }
+    let ticks = call_int(&mut sched, &pid, atom_term("get"), 1);
+    assert!(
+        ticks >= 1,
+        "the init timeout must fire `timeout` to handle_info (got {ticks})"
+    );
+    drop(rt);
+}

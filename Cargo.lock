@@ -1784,6 +1784,7 @@ dependencies = [
  "erly-erpc-host-tokio",
  "erly-etf",
  "erly-file-host-core",
+ "erly-genserver-core",
  "erly-global-host-core",
  "erly-io-host-core",
  "erly-node-substrate",
@@ -2602,6 +2603,16 @@ dependencies = [
  "erly-node-substrate",
  "erly-symbols",
  "libc",
+ "thiserror",
+]
+
+[[package]]
+name = "erly-genserver-core"
+version = "0.0.0"
+dependencies = [
+ "erly-etf",
+ "erly-node-substrate",
+ "erly-symbols",
  "thiserror",
 ]
 

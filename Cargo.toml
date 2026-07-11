@@ -237,6 +237,11 @@ erly-epmd-host-tokio = { path = "../erly/crates/erly-epmd-host-tokio" }
 erly-rpc = { path = "../erly/crates/erly-rpc" }
 erly-rpc-tokio = { path = "../erly/crates/erly-rpc-tokio" }
 erly-node-substrate = { path = "../erly/crates/erly-node-substrate" }
+# v0.8 C1: the substrate-generic gen_server core. DREAM is a bring-your-own-
+# runtime consumer -- it links the core directly (NOT the erly-genserver-
+# {blocking,tokio} bridges) and drives it over DreamSubstrateTx as the default
+# service home.
+erly-genserver-core = { path = "../erly/crates/erly-genserver-core" }
 # ADR 0015 C5: erly's NodeSubstrate conformance battery (test-only). DREAM's
 # dreamvm-node-substrate runs DreamSubstrateTx against it as a dev-dependency.
 erly-node-substrate-conformance = { path = "../erly/crates/erly-node-substrate-conformance" }

@@ -55,6 +55,9 @@ dreamvm-code-server = { path = "../dreamvm-code-server" }
 erly-pg-host-tokio = { workspace = true }
 erly-node-tokio = { workspace = true }
 erly-node-substrate = { workspace = true }
+# v0.8 C1: the substrate-generic gen_server core -- the default service home.
+# DREAM drives this over DreamSubstrateTx (BYO-runtime; not the erly bridges).
+erly-genserver-core = { workspace = true }
 # ADR 0015 C3: the substrate-generic file_server_2 host DREAM drives directly
 # (NOT erly-file-host-tokio/-blocking; DREAM is the BYO-substrate runtime).
 erly-file-host-core = { workspace = true }
