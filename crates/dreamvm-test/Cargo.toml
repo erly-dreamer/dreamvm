@@ -21,6 +21,17 @@ dreamvm-test-macro = { path = "../dreamvm-test-macro" }
 # the follow-on that would split the parser into a leaf crate so this
 # normal dependency stops dragging the fixture set into consumer graphs.
 dreamvm-test-harness = { path = "../dreamvm-test-harness" }
+# v0.8 C3: the persistent-VM facade cluster (assert_received / drain / kill).
+# `dreamvm-test` is layer-excluded (a test-support crate), so these edges are
+# exempt from check-layers. The facade boots a persistent `HeadlessVm`, spawns a
+# native message-sink `RustProcess`, and reaches the live scheduler for kills.
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+dreamvm-sched = { path = "../dreamvm-sched" }
+dreamvm-rust-process = { path = "../dreamvm-rust-process" }
+dreamvm-node-substrate = { path = "../dreamvm-node-substrate" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-term = { path = "../dreamvm-term" }
+erly-symbols = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
@@ -33,6 +44,8 @@ erly-symbols = { workspace = true }
 # author depends on dreamvm-resources, its home), so it must be in scope even
 # though the macro is imported via the dreamvm-nif prelude.
 dreamvm-resources = { path = "../dreamvm-resources" }
+# v0.8 C3: the LiveVm facade test drives Node::send (async) over the running VM.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true

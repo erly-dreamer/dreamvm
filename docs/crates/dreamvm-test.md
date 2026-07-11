@@ -175,23 +175,26 @@ laziness: the whole persistent-VM half of the sketch needs a seam the shipped
 `dreamvm::Vm` does NOT expose, and one piece is an explicit cross-cutting STOP.
 Recorded here so the next increment picks it up deliberately, not by surprise.
 
-- **The persistent-VM / test-process cluster:** `assert_received`,
-  `assert_no_message` (at a `drain()` quiescence point), and `Vm::kill`
-  (owner-down sweep). *Engineering reason:* every one of these reads a LIVE
-  process's mailbox on a LIVE scheduler
-  (`sched.process_table().get(pid).inbox.peek_all()`, `run()` to quiescence,
-  `exit_process`). The shipped `dreamvm::Vm` exposes only STATELESS per-call
-  execution (`call` / `run_scheduled` build a fresh `Scheduler` internally and
-  run one entry to completion); it offers no persistent-scheduler handle, no
-  spawn-without-run, no mailbox reader, and no kill entry point. Building these
-  in the facade would mean either reaching around the thin-wrapper discipline
-  to drive `dreamvm_sched::Scheduler` directly -- reimplementing
-  `run_scheduled`'s boot wiring (module registration, code path, embedded-OTP
-  byte source, logger ETS) outside the crate that owns it, a drift hazard the
-  scope doc's own `headless_booted()` open question already flags -- or adding a
-  persistent-scheduler API to `dreamvm::Vm` first. That `dreamvm`-crate seam is
-  E7 (embedded mode) territory and beyond B5's facade scope. STOP-and-report
-  per the wave-1 brief's spec-vs-tree rule.
+- **The persistent-VM / test-process cluster: LANDED (v0.8 C3, `live.rs` --
+  `LiveVm`).** The B5 STOP was "the shipped `dreamvm::Vm` exposes no
+  persistent-scheduler handle / mailbox reader / kill entry point." C3 built
+  that seam (`dreamvm::Vm::build_persistent_scheduler` L7 +
+  `dreamvm_host_runtime::HeadlessVm` L8), so the cluster lands on it:
+  - `LiveVm::start(dreamvm::Vm)` boots a persistent `HeadlessVm` and installs a
+    native message-SINK `RustProcess` under a well-known name; every term the
+    sink receives is detached off-heap and forwarded to a channel the facade
+    drains -- turning the off-thread mailbox read into a plain channel receive
+    (no reaching into `ProcessTable` off-thread).
+  - `assert_received::<T>()` / `try_received::<T>()` / `assert_no_message()`
+    read the sink; `sink()` is the name a test sends to
+    (`node.send(vm.sink(), &msg)`); `drain()` is the bounded quiescence wait;
+    `kill(pid)` routes a `HostOp::TerminateLocal` onto the live scheduler.
+  - Tests (`tests/live_facade.rs`, real running scheduler): a `Node::send`
+    round-trips to `assert_received`; a killed process's name no longer
+    resolves so a further send is not delivered. The tests are synchronous and
+    drive the async `send` through a local `block_on` -- `LiveVm::start` consumes
+    a `dreamvm::Vm`, whose `current_thread` runtime must not drop inside an async
+    context.
 
 - **The virtual clock (`Vm::advance_ms`).** *Engineering reason:* the explicit
   cross-cutting STOP. Deterministic `advance_ms` needs the scheduler to read an

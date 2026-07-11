@@ -2192,13 +2192,20 @@ version = "0.6.0"
 dependencies = [
  "dreamvm",
  "dreamvm-code-server",
+ "dreamvm-host-runtime",
  "dreamvm-nif",
+ "dreamvm-node-substrate",
+ "dreamvm-process",
  "dreamvm-resources",
+ "dreamvm-rust-process",
+ "dreamvm-sched",
+ "dreamvm-term",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
  "dreamvm-test-macro",
  "erly-symbols",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

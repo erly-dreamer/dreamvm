@@ -33,12 +33,17 @@ use std::path::{Path, PathBuf};
 
 use dreamvm_code_server::{CodePath, CodePathSources};
 
+mod live;
+
 pub use dreamvm::{Term, VmError};
 /// The shipped codec traits, re-exported so an out-of-tree consumer depends
 /// only on `dreamvm-test` to build args and decode results.
 pub use dreamvm_nif::{ConvError, Decode, DecodeRef, Encode, TermRef};
 /// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
 pub use dreamvm_test_macro::test;
+/// The persistent-VM facade cluster (v0.8 C3): `LiveVm` + `assert_received` /
+/// `assert_no_message` / `drain` / `kill` over a running scheduler.
+pub use live::LiveVm;
 
 // ---------------------------------------------------------------------------
 // Errors
