@@ -209,7 +209,11 @@ no tier ships fire-and-forget spawn.
   crashdump enrichment (backtrace + state + build_info); the
   proc_lib-shaped logger crash report for native abnormal exits;
   VERIFY + claim `erlang:trace/3` send/receive on native pids + the
-  `:sys.trace`-style Delivery log hook (`08`). [M]
+  `:sys.trace`-style Delivery log hook (`08`). A7 implementation
+  note: production throttles the feature-drain block (dist/hostops/
+  rust-hosts/substrate) to every 64th slot, so the R3 DriveLedger's
+  per-type wall is SAMPLED, not continuous -- fine for a watchdog;
+  `native_info` presentation must not imply continuous timing. [M]
 - **E4 `mix dream.build` sugar** -- after the wrapper pattern is proven
   twice. [S]
 - **E6 The lint pack** (`13-lints.md`): the Tier-A syn-based scanner

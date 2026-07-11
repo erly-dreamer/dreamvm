@@ -53,9 +53,18 @@ ADR 0007. See `docs/design/02-roadmap.md` for the milestone arc.
 
 **v0.8 EXECUTION, Phase A (substrate closes).** The ordered buildout
 is `docs/rust-interop/10-increments.md`; substrate-delta specs are
-`docs/design/native-boundary-substrate.md` Part 3. Nothing in Phase A
-has started; first dispatch wave is A0/A3/A4/A6/A7 in parallel
-(mechanical, well-specified) with A1/A2/A5 held for deep lanes.
+`docs/design/native-boundary-substrate.md` Part 3. Wave 1 dispatched
+2026-07-11: slot-1 = A0+A3, slot-2 = A4, slot-3 = A6 (opus lanes,
+briefs in session scratchpad). **A7 LANDED on main** (DriveLedger +
+DriveRustProcess::type_name, reviewed + ff-merged). A2 semantics
+PINNED from OTP-29.0 source (three-class adjudication in the session
+scratchpad: dirty-NIF + yielding-BIF survivors get real results;
+message-driven I/O is uninterruptible in OTP -- the shipped deviation
+note over-claims for that class); A2 implementation next in the
+orchestrator loop (drain.rs now quiet). A5 impl plan pinned (wake
+consolidation VERIFIED COMPLETE in the shipped tree; Inbox lives in
+dreamvm-process/src/inbox.rs, not dreamvm-mailbox -- correct the
+substrate doc with A5). A1/A5 queued behind wave-1 integration.
 
 **Model routing (session orchestrator = fable).** Ceiling-or-horizon
 items stay in the orchestrator loop or go to fable subagents:
