@@ -1,0 +1,49 @@
+[package]
+name = "dreamvm-native"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The DREAM native SDK: ONE dependency giving a Rust author the whole Erlang/OTP interop surface -- codec, messaging, Env/poles, and the gen_server/supervisor process homes -- through a curated prelude (v0.8 C3b)."
+
+[dependencies]
+# The typed conversion codec (TermRef / Decode / DecodeRef / Encode + derives /
+# Bytes / ConvError / BigInt / IoData) and the resource re-exports.
+dreamvm-nif = { path = "../dreamvm-nif" }
+# The messaging vocabulary (Delivery / classify / ReplyTo / Request / Dest).
+dreamvm-messaging = { path = "../dreamvm-messaging" }
+# The native call context (Env + BifEnv + the suspend poles).
+dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
+# The process homes: spawn_gen_server + spawn_supervisor (L8, downward).
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+# The Scheduler + ChildSpawnError a spawn call / ChildFactory signature names
+# (L7, downward). The SDK re-exports them so a factory closure can be spelled;
+# VM construction stays the embedder's (dreamvm-test / the C3 Node handle).
+dreamvm-sched = { path = "../dreamvm-sched" }
+# The erly cores the C1 host API's signatures speak (external to the layer map).
+# The GenServer behaviour trait + reply enums + timeout leg.
+erly-genserver-core = { workspace = true }
+# GenCallEnvelope + SystemMessage (the callback boundary types).
+erly-node-substrate = { workspace = true }
+# The term the C1 callbacks speak (EtfTerm).
+erly-etf = { workspace = true }
+# The identity types the host API speaks (Atom / Pid).
+erly-symbols = { workspace = true }
+# The supervisor spec vocabulary (ChildSpec / RestartStrategy).
+erly-supervisor-host-core = { workspace = true }
+
+[dev-dependencies]
+# The dev-dependency companion pointed at from the docs (the out-of-tree
+# embedded-VM facade).
+dreamvm-test = { path = "../dreamvm-test" }
+# The existing gen_server test machinery: boot a real Scheduler and drive the
+# `$gen_call` wire round trip (the same harness gen_server_roundtrip uses).
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
+dreamvm-bif-erlang = { path = "../dreamvm-bif-erlang" }
+dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-mailbox = { path = "../dreamvm-mailbox" }
+dreamvm-term = { path = "../dreamvm-term" }
+tokio = { workspace = true }
+
+[lints]
+workspace = true

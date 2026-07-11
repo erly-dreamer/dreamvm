@@ -1,0 +1,185 @@
+//! # dreamvm-native -- the DREAM native SDK
+//!
+//! One dependency, the whole Erlang/OTP interop surface. If you are a Rust
+//! developer meeting DREAM, this crate is your front door: add it to
+//! `[dependencies]`, add [`dreamvm-test`] to `[dev-dependencies]`, and reach
+//! everything through the [`prelude`].
+//!
+//! ```
+//! use dreamvm_native::prelude::*;
+//! ```
+//!
+//! DREAM lets you keep Rust -- your types, your crates, your `?` -- while your
+//! code lives as a full BEAM citizen: a process with a pid you can link,
+//! monitor, and supervise, a mailbox that carries calls, casts, signals, and
+//! cluster events, and let-it-crash failure that a supervisor recovers. The
+//! long-form orientation is `docs/rust-interop/11-coming-from-rust.md`; this
+//! page is the map, not the territory -- it points at the guides rather than
+//! duplicating them.
+//!
+//! ## The surface, in five moves
+//!
+//! 1. **Your types are protocols.** Put `#[derive(Encode, Decode)]` on the
+//!    structs and enums you would have written anyway; structs become maps,
+//!    enums become tagged tuples -- idiomatic on the Elixir side with zero
+//!    schema. Byte buffers want [`Bytes`], not `Vec<u8>` (which is a LIST).
+//!    See [`codec`].
+//! 2. **Define a request once.** `#[derive(Request)]` with `#[reply(T)]`
+//!    names one call shape every caller tier speaks; a [`Delivery`] match arm
+//!    handles a native `.call()` and an Elixir `GenServer.call` the same way,
+//!    and a [`ReplyTo`] is DATA you can stash and answer later. See
+//!    [`messaging`].
+//! 3. **Your call context is [`Env`].** The one privileged seam -- sends,
+//!    monitors, registration, the suspend verbs -- typed by a pole so the
+//!    compiler knows whether you may suspend ([`CanSuspend`]) or not
+//!    ([`NoSuspend`], the `#[bif]` pole). See [`env`].
+//! 4. **Run as a supervised service.** Implement the [`GenServer`] callbacks
+//!    (init / handle_call / handle_cast / handle_info / handle_continue) and
+//!    [`spawn_gen_server`]; build a tree with [`spawn_supervisor`]. Reachable
+//!    from BEAM by an ordinary `gen_server:call` to its registered name. See
+//!    [`process`].
+//! 5. **Own external state safely.** A [`Resource`] wraps `!Send` Rust state
+//!    behind a BEAM handle with an [`OnOwnerDown`] cleanup hook. See
+//!    [`resources`].
+//!
+//! ## Testing
+//!
+//! [`dreamvm-test`] is the dev-dependency companion: boot a headless VM in
+//! your own tests, load `.beam` fixtures, and replay differential oracles --
+//! no cluster, no daemon. See `docs/rust-interop/07-assembly.md`.
+//!
+//! ## Stability
+//!
+//! The whole v0.8 interop surface is pre-1.0 and unshipped, so nothing here
+//! is `stable` yet. Each re-export module's header names its tier:
+//! `candidate` (settled) or `experimental` (still growing). The tiers are
+//! documentation today; increment E3b turns them into the reference page and
+//! the sealed-trait enforcement.
+//!
+//! This crate is **pure assembly**: it defines nothing and re-exports the
+//! landed author surface. No behaviour lives here, so it can never fork it.
+//!
+//! [`dreamvm-test`]: https://docs.rs/dreamvm-test
+
+#![forbid(unsafe_code)]
+
+pub mod codec {
+    //! Terms and the typed codec (from `dreamvm-nif`).
+    //!
+    //! **Stability: candidate.** The B1/B2 conversion substrate; shape is
+    //! settled.
+    //!
+    //! `#[derive(Encode, Decode)]` turns your Rust types into BEAM terms and
+    //! back. The one line to internalise: `Vec<u8>` is a LIST, not a binary --
+    //! reach for [`Bytes`] for byte buffers ([`IoData`] flattens iodata on
+    //! decode). [`TermRef`] is the borrowed view a [`DecodeRef`] reads without
+    //! copying; [`BigInt`] carries arbitrary-precision integers; [`ConvError`]
+    //! is the decode-failure reason.
+    pub use dreamvm_nif::{BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, IoData, TermRef};
+}
+
+pub mod messaging {
+    //! The typed mailbox vocabulary (from `dreamvm-messaging`).
+    //!
+    //! **Stability: experimental.** The C-phase messaging surface, still
+    //! growing (the Node handle + kernel-event deliveries land alongside).
+    //!
+    //! [`Delivery`] is the OTP envelope unwrapped exactly once -- one match
+    //! for calls, casts, and (later) signals and cluster events; [`classify`]
+    //! is that unwrap. [`Request`] (with the `#[reply(T)]` derive) defines a
+    //! call shape once; [`ReplyTo`] is the reply capability as DATA. [`Dest`]
+    //! / [`IntoDest`] are the OTP destination grammar; [`DestError`] /
+    //! [`ReplyError`] are what you match on when they fail.
+    pub use dreamvm_messaging::{
+        Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
+    };
+}
+
+pub mod env {
+    //! The native call context and its suspend poles (from
+    //! `dreamvm-bif-traits`).
+    //!
+    //! **Stability: candidate.** The typestate Env facade; the pole model is
+    //! settled.
+    //!
+    //! [`Env`] is the one privileged seam a native body reaches through, typed
+    //! by a pole: [`CanSuspend`] (the fiber / in-scheduler receiver, may
+    //! suspend) or [`NoSuspend`] (the `#[bif]` pole, may not). [`BifEnv`] is
+    //! the `NoSuspend` spelling. [`Pole`] and [`IsSuspendable`] are the
+    //! governing marker traits; the suspend verbs are gated on the latter.
+    pub use dreamvm_bif_traits::pole::{CanSuspend, IsSuspendable, NoSuspend, Pole};
+    pub use dreamvm_bif_traits::{BifEnv, Env};
+}
+
+pub mod process {
+    //! The process homes: supervised gen_server + supervisor (from
+    //! `dreamvm-host-runtime` + the erly cores).
+    //!
+    //! **Stability: experimental.** The C1 home; the async / thread / fiber
+    //! tiers (Phase D) and the typed-codec-over-callbacks unification are
+    //! still to come.
+    //!
+    //! Implement the [`GenServer`] callbacks -- returning [`CallReply`] /
+    //! [`CastReply`] / [`InfoReply`] / [`ContinueReply`] / [`SysReply`], with
+    //! the [`Timeout`] receive-timeout leg -- and call [`spawn_gen_server`];
+    //! the service runs supervised with a real pid, answering an ordinary
+    //! `gen_server:call` to its registered name. [`spawn_supervisor`] builds a
+    //! tree from [`SupervisedChildSpec`]s ([`ChildSpec`] metadata +
+    //! [`ChildFactory`], with the named [`RestartStrategy`]).
+    //!
+    //! The callbacks speak [`EtfTerm`] and [`GenCallEnvelope`] (the erly term
+    //! world), not the [`codec`](crate::codec)'s `TermRef` -- the two are not
+    //! unified yet. [`Atom`] / [`Pid`] are the identity types the host API
+    //! speaks. [`Scheduler`] and [`ChildSpawnError`] appear in the spawn /
+    //! factory signatures; a VM to spawn INTO comes from
+    //! [`dreamvm-test`](https://docs.rs/dreamvm-test) in tests and the `Node`
+    //! handle (increment C3) in production -- the SDK re-exports the types so
+    //! a factory closure can be spelled, but does not own VM construction.
+    pub use dreamvm_host_runtime::{
+        ChildFactory, SupervisedChildSpec, spawn_gen_server, spawn_supervisor,
+    };
+    pub use dreamvm_sched::{ChildSpawnError, Scheduler};
+    pub use erly_etf::Term as EtfTerm;
+    pub use erly_genserver_core::{
+        CallReply, CastReply, ContinueReply, GenServer, GenServerError, InfoReply, SysReply,
+        SystemMessage, Timeout, TimeoutTimer, TimerVerdict,
+    };
+    pub use erly_node_substrate::GenCallEnvelope;
+    pub use erly_supervisor_host_core::{ChildSpec, RestartStrategy};
+    pub use erly_symbols::{Atom, Pid};
+}
+
+pub mod resources {
+    //! `!Send` Rust state behind a BEAM handle (via `dreamvm-nif`).
+    //!
+    //! **Stability: experimental.** The resource surface grows with the
+    //! Phase D tiers.
+    //!
+    //! A [`Resource`] wraps external Rust state; the [`macro@resource`]
+    //! attribute registers the type, and [`OnOwnerDown`] is the cleanup hook
+    //! that fires when the owning process exits.
+    pub use dreamvm_nif::{OnOwnerDown, Resource, resource};
+}
+
+/// The curated author prelude: `use dreamvm_native::prelude::*;`.
+///
+/// Everything a native service author names, and nothing they do not. Glob it
+/// at the top of a module. Upstream internals -- the codec's `EncodeExt` /
+/// `encode_to_term` / `__private`, the messaging `gen_call_send` wire helper,
+/// and the runtime-implementor traits (`BifProcess` / `SchedulingPolicy` /
+/// `ExportLookup`) -- are deliberately absent; they are seams for the runtime
+/// and the `#[bif]` macro, not for you.
+pub mod prelude {
+    pub use crate::codec::{BigInt, Bytes, ConvError, Decode, DecodeRef, Encode, IoData, TermRef};
+    pub use crate::env::{BifEnv, CanSuspend, Env, IsSuspendable, NoSuspend, Pole};
+    pub use crate::messaging::{
+        Delivery, Dest, DestError, IntoDest, ReplyError, ReplyTo, Request, classify,
+    };
+    pub use crate::process::{
+        Atom, CallReply, CastReply, ChildFactory, ChildSpawnError, ChildSpec, ContinueReply,
+        EtfTerm, GenCallEnvelope, GenServer, GenServerError, InfoReply, Pid, RestartStrategy,
+        Scheduler, SupervisedChildSpec, SysReply, SystemMessage, Timeout, TimeoutTimer,
+        TimerVerdict, spawn_gen_server, spawn_supervisor,
+    };
+    pub use crate::resources::{OnOwnerDown, Resource, resource};
+}

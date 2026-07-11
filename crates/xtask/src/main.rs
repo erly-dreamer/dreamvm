@@ -668,6 +668,14 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // dreamvm-node's gossip transport + nodedown signal. No same-layer edge
         // to dreamvm-node today.
         ("dreamvm-code-server-cluster", 9),
+        // Layer 10: the SDK assembly crate (v0.8 C3b). A new TOP assembly layer.
+        // dreamvm-native is PURE re-export: it depends UP-the-stack on
+        // dreamvm-host-runtime (8) + dreamvm-sched (7) plus the L5 author
+        // surfaces (dreamvm-nif / dreamvm-messaging / dreamvm-bif-traits) and
+        // external erly cores, and NOTHING depends on it. Pinned above every
+        // runtime crate so the one-dependency author surface can name any of
+        // them without a same-layer cycle; nothing sits above it.
+        ("dreamvm-native", 10),
     ];
     entries.iter().copied().collect()
 }
