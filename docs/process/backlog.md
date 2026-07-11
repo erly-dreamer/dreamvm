@@ -654,6 +654,13 @@ means isolation is incomplete).
 - **[Test-infra]** Daemon-spawn / OTP-oracle contention flakes (consolidated). ~20+ `#[ignore]`d tests that boot a real `dreamvm-cli daemon` or spawn a live OTP escript/erl oracle flake under parallel `cargo test --workspace` but pass deterministically in isolation -- INCLUDES the `ct_run_*_matches_c_beam_oracle` set (6 in `dreamvm-cli/tests/integration.rs`) and `dream_profiler_trace_diff` empty-stdout flakes (~10% even at `--test-threads=1`; a `dream escript` boot/exit flush race, NOT a profiler-correctness bug). Run via `cargo test -- --ignored` / `just acceptance`. Proper fix: serialize OTP-oracle subprocess invocations (per-binary `--test-threads=1` or a `serial_test` mutex), or adaptive daemon-boot timeout under detected load. Periodically re-verify each gated test is a true contention flake, not a masked deterministic bug (the logger episode proved a gated "flake" masked a real N>1 `is_process_alive` crash).
 - **[Test-infra]** loom concurrency harnesses -- DoD on every multi-scheduler substrate chunk (ADR 0014 / `multi-scheduler-runtime.md`): cross-scheduler MPSC inbox, work-stealing deque, `DistInboxRouter` sharding, `PortTable` notify race, `AsyncBifVmState` isolation, migration-FIFO flush. `SocketDeliveryRegistry` harness is the template.
 - **[Test-infra]** Property differential oracle xtask (property module vs pinned OTP + DREAM); Rust proptest expansion to `dreamvm-interp` (load+call soundness), `dreamvm-ets` (match-spec purity), `dreamvm-gc` (reachability), `dreamvm-distribution` (ETF round-trip); `proper_statem`/`proper_fsm` stateful unlock (needs `erlang:trace/3` [landed] + `apply_fun` trap+resume).
+- **[Test-infra]** erlfuzz as a STANDING differential fuzzer (string,
+  2026-07-11): DREAM is the ideal erlfuzz consumer -- generate random
+  Erlang programs, run both VMs, byte-compare; our oracle is
+  literally "OTP on the same input." Wire as a bounded background
+  soak (crash + divergence triage into FIX-NOW items); complements
+  the proptest program above with whole-program coverage neither
+  hand-written fixtures nor unit properties reach.
 - **[Test-infra]** `two_sessions_with_different_patterns_each_receive_own_events` flaky under parallel exec (trace-registry global-state contention; passes isolated). Root fix: stop sharing `VmRegistries` across tests; workaround `--test-threads=1` for trace tests.
 - **[BEAM-compat]** `dreamvm-cli/tests/support` migration (item 47, started). ~114 of ~120 files hand-roll `mise_otp_root()`/`dream_bin()`/`tempdir()` instead of the shared `tests/support/mod.rs` (which adds `normalize_escript_module_names`). Mechanical, low-risk-per-file; do opportunistically when touching a test file, NOT a bulk sweep.
 - **[Multi-sched]** Test suite runs at N=2 (`DEBUG_TEST_PIN=2`), never high-N; a bug that only manifests at 16/32 schedulers wouldn't be caught. Worth a periodic `+S {8,16,32}` sweep of the key suites.
@@ -710,6 +717,53 @@ means isolation is incomplete).
 
 # CONTINGENT -- fix-on-trigger (NARROWED: non-surprises only)
 
+- **[Perf/JIT]** Dispatch-slot table as a UNIVERSAL INSTRUMENTATION
+  POINT (string from the Gate-2 design, 2026-07-11): once A0's
+  per-MFA slots exist, slot-swapping gives call-count profiling,
+  hot-code detection for tiering, and match-spec TRACING via a
+  tracing trampoline -- zero cost when off, potentially deleting the
+  trace-gate checks from the hot dispatch path. BEAM-precedented
+  (OTP export-entry trace stubs). Trigger: A0 lands; then measure
+  the trace-gate share before building.
+- **[Term/GC]** Region TYPE-SUMMARIES generalizing `saw_boxed`
+  (string from the GC micro-leads): a few summary bits per region
+  (has_pids/has_refs/pure-data) could turn message-copy of
+  pure-immediate+cons structures into an arena blit (skip
+  classify-per-word; the COPY is irreducible per arc-A, its per-word
+  cost is not). Trigger: the term-model program's msgcopy increment;
+  measure the pure-data share of real gen_server traffic first.
+- **[Concurrency]** Audit remaining hot-path RwLock READS against
+  the proven house patterns (the Miri-clean append-only segment
+  store from the atom registry; the export-cache seqlock; arc_swap
+  module snapshots). One sweep, promote per profile evidence.
+- **[Perf/interp]** Load-time IR specialization from Type-chunk
+  facts (interpreter-side): HONEST-NULL-RISK -- the JIT consumers
+  measured null because erlc+lattice already own the win, and that
+  may transfer; the unmeasured case is INTERP-dominated macro code
+  (erl_scan/erl_parse). Cheap probe first: count interp type-test
+  executions provable by facts on a mix-compile run; build nothing
+  without a >=2% ceiling.
+- **[Cold-start]** BOOT SNAPSHOT / image restore (lateral string,
+  2026-07-11): serialize the post-boot VM state at build time and
+  mmap-restore at start (JVM-CRaC / unexec class). DREAM is
+  unusually well-placed: single binary, deterministic boot,
+  CONTIGUOUS arena heaps. Could take tooling spawns to single-digit
+  ms (beyond the AOT boot-set win) -- the "builds are faster on
+  DREAM" wedge. Real design cost: fd/socket/time state cannot
+  snapshot (needs a fixup phase); sequence AFTER the AOT boot-set
+  increment proves the persona value. Trigger: AOT lands + the
+  tooling persona demands more.
+- **[Cold-start]** Compiled-eval cache: `erl -eval "EXPR"` tooling
+  spawns evaluate the SAME expression per invocation and pay the
+  erl_eval ~33x double-interp tax each time; an on-disk
+  compile-once cache keyed by (expr hash, DREAM version) makes it
+  compile-once-run-many ACROSS process spawns. Small, self-
+  contained, tooling-persona. Trigger: the tooling persona work
+  (Gleam DIV-2) resumes.
+- **[Interop/WASM]** The v0.9 WASM deployment tier doubles as the
+  SANDBOXED NIF tier the v0.8 interop trust model names (full-trust
+  native + WASM for untrusted) -- one design, two consumers;
+  cross-ref when either side activates.
 - **[Multi-OTP]** BACKWARD multi-version support (steward direction,
   2026-07-11): post-1.0, DREAM may support running the stdlib of the
   PREVIOUS major(s) it was pre-validated against, selected at start
