@@ -100,7 +100,7 @@ fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
     // handler). spawn_rust_process gives us the supervisor pid + the handle the
     // drive task's lifecycle hangs off of.
     let (supervised, inbound, handle) = SupervisedErpcHost::new();
-    let (_supervisor_pid, _host) =
+    let (supervisor_pid, _host) =
         spawn_rust_process(supervised, SpawnOpts::default(), sched.process_table_mut());
 
     // The handler: return a fixed atom result. (The result is delivered as an
@@ -108,6 +108,7 @@ fn erpc_spawn_reply_routes_to_the_real_requester_not_the_sentinel() {
     // routing, the Decision 2b guard -- the monitor-down result unwrap is
     // BEAM-native dist machinery proven by daemon_spawn_reply_monitor.rs.)
     SupervisedErpcHost::start(
+        supervisor_pid,
         inbound,
         SubstrateWiring {
             host_op_tx: sched.host_op_sender(),

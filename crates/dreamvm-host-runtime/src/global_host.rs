@@ -165,12 +165,19 @@ impl SupervisedGlobalHost {
         let name = Atom::from_utf8(GLOBAL_NAME_SERVER).expect("static atom 'global_name_server'");
         let _ = host_op_tx.send(HostOp::Register {
             name,
-            pid: supervisor_pid,
+            pid: supervisor_pid.clone(),
         });
 
+        // P2 exit-to-peers: the supervisor pid was minted before this task
+        // starts, so the watcher can exit it abnormally on a panic.
+        let exit_route = Some(crate::supervise::HostExitRoute {
+            pid: supervisor_pid,
+            host_op_tx: host_op_tx.clone(),
+        });
         crate::supervise::spawn_supervised(
             runtime,
             "global_name_server",
+            exit_route,
             drive(inbound.rx, host_op_tx, query_tx, pid_gen, atom_table),
         );
     }

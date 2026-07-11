@@ -194,7 +194,7 @@ impl SupervisedNetKernelHost {
         let name = Atom::from_utf8(NET_KERNEL).expect("static atom 'net_kernel'");
         let _ = host_op_tx.send(HostOp::Register {
             name,
-            pid: supervisor_pid,
+            pid: supervisor_pid.clone(),
         });
 
         let config = NetKernelConfig {
@@ -202,9 +202,16 @@ impl SupervisedNetKernelHost {
             net_ticktime,
             longnames,
         };
+        // P2 exit-to-peers: the supervisor pid was minted before this task
+        // starts, so the watcher can exit it abnormally on a panic.
+        let exit_route = Some(crate::supervise::HostExitRoute {
+            pid: supervisor_pid,
+            host_op_tx: host_op_tx.clone(),
+        });
         crate::supervise::spawn_supervised(
             runtime,
             "net_kernel",
+            exit_route,
             drive(inbound.rx, host_op_tx, pid_gen, atom_table, config),
         );
     }
@@ -439,6 +446,10 @@ fn spawn_connect_reply(
     crate::supervise::spawn_supervised(
         &Handle::current(),
         "net_kernel_connect_reply",
+        // A transient reply task backs no BEAM pid of its own, so a panic here
+        // is log-only (no exit route to translate it onto -- we never invent a
+        // pid).
+        None,
         async move {
             // A dropped sender (nothing drained the queue -- distribution is not
             // being served) resolves `false`, so the caller's `gen_server:call`

@@ -138,9 +138,18 @@ impl PgHostHandle {
             Ok::<_, HostRuntimeError>((node, pg))
         })?;
 
+        // P2 exit-to-peers: unlike the mint-pid-first hosts (file/code/io/
+        // global/net_kernel/erpc), the pg host's BEAM-visible ProcessTable pid
+        // is NOT minted here -- it is minted caller-side by wrapping this handle
+        // in a `SupervisedPgHost` and calling `spawn_rust_process` AFTER
+        // `spawn()` returns and this task has already started. So there is no
+        // pid to hand the watcher at task-start, and pg stays log-only on a
+        // panic for now. Closing this needs a mint-pid-first restructure of the
+        // pg spawn path (see the A1 report); `None` keeps today's behaviour.
         crate::supervise::spawn_supervised(
             &runtime,
             "pg",
+            None,
             task::run(
                 node,
                 default_scope.clone(),

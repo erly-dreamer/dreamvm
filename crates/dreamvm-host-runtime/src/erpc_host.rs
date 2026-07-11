@@ -161,13 +161,16 @@ impl SupervisedErpcHost {
 
     /// Launch the drive task with the consumer's async call handler.
     ///
-    /// `inbound` is the receiver half from [`Self::new`]. `wiring` bundles the
-    /// scheduler-side inputs; the erpc host is push-only (it never gates on an
-    /// authoritative arbitrary-pid read), so `wiring.query_tx` is unused.
-    /// `handler` is the async `erpc:execute_call` body -- it receives the decoded
-    /// [`ErpcCall`] and returns the result `Term`. `runtime` is the tokio handle
-    /// the drive task is spawned onto.
+    /// `supervisor_pid` is the pid `spawn_rust_process` registered the
+    /// `RustProcess` under; the watcher exits it abnormally on a panic (P2
+    /// exit-to-peers). `inbound` is the receiver half from [`Self::new`].
+    /// `wiring` bundles the scheduler-side inputs; the erpc host is push-only (it
+    /// never gates on an authoritative arbitrary-pid read), so `wiring.query_tx`
+    /// is unused. `handler` is the async `erpc:execute_call` body -- it receives
+    /// the decoded [`ErpcCall`] and returns the result `Term`. `runtime` is the
+    /// tokio handle the drive task is spawned onto.
     pub fn start<F, Fut>(
+        supervisor_pid: ErlPid,
         inbound: ErpcHostInbound,
         wiring: SubstrateWiring,
         handler: F,
@@ -184,9 +187,16 @@ impl SupervisedErpcHost {
             query_tx: _,
         } = wiring;
 
+        // P2 exit-to-peers: the supervisor pid was minted before this task
+        // starts, so the watcher can exit it abnormally on a panic.
+        let exit_route = Some(crate::supervise::HostExitRoute {
+            pid: supervisor_pid,
+            host_op_tx: host_op_tx.clone(),
+        });
         crate::supervise::spawn_supervised(
             runtime,
             "erpc",
+            exit_route,
             drive(
                 inbound.rx,
                 host_op_tx,
@@ -267,6 +277,7 @@ pub fn install_erpc_host(sched: &mut Scheduler, runtime: &Handle) -> (ErlPid, Er
     // panic. erpc decodes `{Ref, error, Reason, Stack}` via the monitor-down
     // path; an inert handler returning a bare term is never reached today.
     SupervisedErpcHost::start(
+        supervisor_pid.clone(),
         inbound,
         SubstrateWiring {
             host_op_tx: sched.host_op_sender(),

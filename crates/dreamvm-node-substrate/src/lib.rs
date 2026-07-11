@@ -333,7 +333,14 @@ impl NodeSubstrate for DreamSubstrateTx {
             .lock()
             .expect("own_names mutex poisoned")
             .retain(|_, p| p != pid);
-        let _ = self.push(HostOp::TerminateLocal { pid: pid.clone() });
+        // The trait-driven teardown is an orderly shutdown: `None` reason -> a
+        // clean `Normal` exit. The abnormal `{rust_panic, Msg}` exit-to-peers
+        // path (P2) is minted by the host-runtime supervisor's watcher, not
+        // here.
+        let _ = self.push(HostOp::TerminateLocal {
+            pid: pid.clone(),
+            reason: None,
+        });
     }
 
     fn send(&mut self, target: SendTarget, message: EtfTerm) -> Result<(), Self::Error> {

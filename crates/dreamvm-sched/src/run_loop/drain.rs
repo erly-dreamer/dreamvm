@@ -2043,7 +2043,9 @@ impl Scheduler {
     /// - [`HostOp::Send`] -> local `send` / remote `pending_dist_sends`.
     /// - [`HostOp::Register`] / [`HostOp::Unregister`] -> `register_name` /
     ///   `unregister_name`.
-    /// - [`HostOp::TerminateLocal`] -> `exit_process(_, Normal)`.
+    /// - [`HostOp::TerminateLocal`] -> `exit_process(_, Normal)` for a `None`
+    ///   reason (orderly teardown), or `exit_process(_, Abnormal(reason))` for a
+    ///   `Some(term)` reason (the P2 exit-to-peers panic path).
     /// - [`HostOp::Monitor`] / [`HostOp::Demonitor`] -> the local monitor
     ///   primitives / the remote dist-monitor queues.
     /// - [`HostOp::Link`] / [`HostOp::Unlink`] -> `link` / `unlink`.
@@ -2327,8 +2329,21 @@ impl Scheduler {
             // Terminate a host-spawned process and reclaim its slot: the full
             // exit sequence (unregister name, EXIT to links, DOWN to monitors,
             // free slot). Idempotent on an unknown pid.
-            HostOp::TerminateLocal { pid } => {
-                self.table.exit_process(&pid, ExitReason::Normal);
+            //
+            // `reason` selects the exit semantics: `None` is the orderly
+            // `Normal` teardown (the trait-driven `terminate_local` path, byte-
+            // identical to before this field existed -- a non-trapping linked
+            // peer is undisturbed); `Some(term)` is the P2 exit-to-peers panic
+            // path, an abnormal exit carrying `term` (a `{rust_panic, Msg}`
+            // tuple) so links see `{'EXIT', .., term}` and monitors see
+            // `{'DOWN', .., term}`. `from_exit_term` (via `term_to_exit_reason_
+            // sched`) maps any non-sentinel term to `Abnormal`.
+            HostOp::TerminateLocal { pid, reason } => {
+                let exit_reason = match reason {
+                    None => ExitReason::Normal,
+                    Some(term) => term_to_exit_reason_sched(term),
+                };
+                self.table.exit_process(&pid, exit_reason);
             }
 
             HostOp::Monitor { from, target, ref_ } => self.apply_host_monitor(from, target, ref_),

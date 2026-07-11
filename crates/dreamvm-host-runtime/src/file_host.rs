@@ -279,9 +279,18 @@ impl SupervisedFileHost {
         let (lifecycle_tx, lifecycle_rx) = std_channel::<DeviceLifecycle>();
         let (device_msg_tx, device_msg_rx) = tokio_unbounded_channel::<(ErlPid, DreamTerm)>();
 
+        // P2 exit-to-peers: the supervisor pid was minted (spawn_rust_process)
+        // before this task starts, so the watcher can exit it abnormally on a
+        // panic. Clone the pid + host-op channel for the route before both are
+        // moved into `drive` / the device driver below.
+        let exit_route = Some(crate::supervise::HostExitRoute {
+            pid: supervisor_pid.clone(),
+            host_op_tx: host_op_tx.clone(),
+        });
         crate::supervise::spawn_supervised(
             runtime,
             "file_server_2",
+            exit_route,
             drive(
                 inbound.rx,
                 device_msg_rx,

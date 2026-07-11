@@ -368,7 +368,13 @@ fn terminate_local_drops_name_and_queues_teardown() {
     sub.terminate_local(&pid);
     assert_eq!(sub.whereis(&name), None, "name dropped from snapshot");
     match rx.try_recv().expect("pushed") {
-        HostOp::TerminateLocal { pid: p } => assert_eq!(p, pid),
+        HostOp::TerminateLocal { pid: p, reason } => {
+            assert_eq!(p, pid);
+            assert_eq!(
+                reason, None,
+                "the trait-driven terminate_local is an orderly Normal teardown"
+            );
+        }
         other => panic!("expected HostOp::TerminateLocal, got {other:?}"),
     }
 }

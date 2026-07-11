@@ -864,10 +864,10 @@ fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
 
     runtime.block_on(async {
         let handle = tokio::runtime::Handle::current();
-        supervise::spawn_supervised(&handle, "test_service", async {
+        supervise::spawn_supervised(&handle, "test_service", None, async {
             panic!("boom in the host task");
         });
-        supervise::spawn_supervised(&handle, "flood", async {
+        supervise::spawn_supervised(&handle, "flood", None, async {
             // 10 KB panic message, far over the 256-byte cap.
             panic!("{}", "x".repeat(10_000));
         });
@@ -909,5 +909,120 @@ fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
         short.1.contains("boom in the host task"),
         "the report must carry the panic payload; got {:?}",
         short.1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P2 exit-to-peers (v0.8 A1): a panic on a supervised task with an exit route
+// pushes a TerminateLocal carrying {rust_panic, Msg}; without a route (or on a
+// clean exit) it pushes nothing.
+// ---------------------------------------------------------------------------
+
+/// A panicking task that was handed a [`HostExitRoute`] pushes exactly one
+/// `HostOp::TerminateLocal { pid, reason: Some({rust_panic, Msg}) }` so the
+/// scheduler exits the backing pid abnormally -- the host-runtime half of the
+/// P2 exit-to-peers path. The `Msg` binary is the (bounded) panic payload.
+#[test]
+fn supervised_task_panic_with_exit_route_pushes_rust_panic_terminate() {
+    use std::sync::mpsc::channel as std_channel;
+    use std::time::Duration;
+
+    use dreamvm_node_substrate::HostOp;
+    use dreamvm_term::ReprView;
+
+    use crate::supervise::{self, HostExitRoute};
+
+    let runtime = Runtime::new().expect("multi-thread runtime");
+    let (host_op_tx, host_op_rx) = std_channel::<HostOp>();
+    let host_pid = local_pid(101);
+
+    runtime.block_on(async {
+        let handle = tokio::runtime::Handle::current();
+        supervise::spawn_supervised(
+            &handle,
+            "exit_route_service",
+            Some(HostExitRoute {
+                pid: host_pid.clone(),
+                host_op_tx,
+            }),
+            async {
+                panic!("boom with a route");
+            },
+        );
+    });
+
+    // The watcher runs on a runtime worker; wait (bounded) for the push.
+    let op = host_op_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("a panic with an exit route must push a TerminateLocal");
+
+    match op {
+        HostOp::TerminateLocal { pid, reason } => {
+            assert_eq!(pid, host_pid, "the exit targets the backing host pid");
+            let reason = reason.expect("a panic exits abnormally -> Some(reason)");
+            // {rust_panic, <<"boom with a route">>}
+            match reason.view() {
+                ReprView::Tuple(elems) => {
+                    assert_eq!(elems.len(), 2, "reason is a 2-tuple, got {reason:?}");
+                    assert!(
+                        matches!(elems[0].view(), ReprView::Atom(a)
+                            if a.atom().as_str() == "rust_panic"),
+                        "tag must be rust_panic, got {reason:?}"
+                    );
+                    match elems[1].view() {
+                        ReprView::Binary(bytes) => assert_eq!(
+                            bytes, b"boom with a route",
+                            "the Msg binary is the panic payload"
+                        ),
+                        other => panic!("Msg must be a binary, got {other:?}"),
+                    }
+                }
+                other => panic!("reason must be a tuple, got {other:?}"),
+            }
+        }
+        other => panic!("expected HostOp::TerminateLocal, got {other:?}"),
+    }
+
+    // Exactly one op: no spurious follow-up.
+    assert!(
+        host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a single panic pushes exactly one TerminateLocal"
+    );
+}
+
+/// A supervised task that COMPLETES cleanly pushes no exit op even when handed a
+/// route -- only a panic translates (normal completion / cancellation stay
+/// quiet, so the clean-shutdown teardown is unperturbed).
+#[test]
+fn supervised_task_clean_exit_with_route_pushes_nothing() {
+    use std::sync::mpsc::channel as std_channel;
+    use std::time::Duration;
+
+    use dreamvm_node_substrate::HostOp;
+
+    use crate::supervise::{self, HostExitRoute};
+
+    let runtime = Runtime::new().expect("multi-thread runtime");
+    let (host_op_tx, host_op_rx) = std_channel::<HostOp>();
+    let host_pid = local_pid(102);
+
+    runtime.block_on(async {
+        let handle = tokio::runtime::Handle::current();
+        supervise::spawn_supervised(
+            &handle,
+            "clean_service",
+            Some(HostExitRoute {
+                pid: host_pid,
+                host_op_tx,
+            }),
+            async { /* returns cleanly */ },
+        );
+        // Give the watcher a beat to observe the clean completion.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    });
+
+    assert!(
+        host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+        "a clean completion must not push any exit op"
     );
 }

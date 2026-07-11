@@ -123,13 +123,29 @@ pub enum HostOp {
     },
 
     /// Terminate a locally-spawned process and reclaim its slot
-    /// (`ProcessTable::exit_process(pid, Normal)`): unregister its name, fire
-    /// EXIT to links + DOWN to monitors, free the slot. Idempotent on an
-    /// unknown pid. Distinct from [`HostOp::Exit`], which only *delivers* a
-    /// signal.
+    /// (`ProcessTable::exit_process`): unregister its name, fire EXIT to links +
+    /// DOWN to monitors, free the slot. Idempotent on an unknown pid. Distinct
+    /// from [`HostOp::Exit`], which only *delivers* a signal.
+    ///
+    /// `reason` selects the exit semantics the drain applies:
+    ///
+    /// - `None` -> a clean `ExitReason::Normal` teardown. This is the
+    ///   trait-driven `terminate_local` path (orderly host shutdown reclaiming
+    ///   the slot); a non-trapping linked peer is undisturbed, exactly as
+    ///   before this field existed.
+    /// - `Some(term)` -> an ABNORMAL exit carrying `term` as the reason (mapped
+    ///   through `ExitReason::from_exit_term`, so any non-sentinel term is an
+    ///   `Abnormal`). The drain's `exit_process` then propagates `{'EXIT', ..,
+    ///   term}` to links and `{'DOWN', .., term}` to monitors. This is the P2
+    ///   exit-to-peers path: a supervised host's watcher translates a host-task
+    ///   panic into a real `{rust_panic, Msg}` BEAM exit signal so the host's
+    ///   peers see a reason, not a silently-closed channel.
     TerminateLocal {
         /// The local pid to terminate.
         pid: Pid,
+        /// The exit reason: `None` for a `Normal` teardown, `Some(term)` for an
+        /// abnormal exit carrying `term`.
+        reason: Option<DreamTerm>,
     },
 
     /// Establish a monitor from `from` to `target`, recorded under `ref_`.

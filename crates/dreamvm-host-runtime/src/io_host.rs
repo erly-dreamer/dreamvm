@@ -217,12 +217,19 @@ impl SupervisedIoHost {
         let name = Atom::from_utf8(b"group_leader").expect("static atom 'group_leader'");
         let _ = host_op_tx.send(HostOp::Register {
             name,
-            pid: supervisor_pid,
+            pid: supervisor_pid.clone(),
         });
 
+        // P2 exit-to-peers: the supervisor pid was minted before this task
+        // starts, so the watcher can exit it abnormally on a panic.
+        let exit_route = Some(crate::supervise::HostExitRoute {
+            pid: supervisor_pid,
+            host_op_tx: host_op_tx.clone(),
+        });
         crate::supervise::spawn_supervised(
             runtime,
             "group_leader",
+            exit_route,
             drive(inbound.rx, host_op_tx, pid_gen, atom_table, sink),
         );
     }
