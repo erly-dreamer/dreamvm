@@ -25,14 +25,20 @@
 //! return the destination-unresolved error; `spawn_gen_server` over the C1
 //! child-spawn seam also rides the follow-on.
 
+use std::sync::mpsc::Sender as StdSender;
 use std::time::Duration;
 
 use dreamvm_messaging::{Dest, DestError, IntoDest, Request};
 use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term, encode_to_term};
 use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
 use dreamvm_process::CompletionSender;
+use dreamvm_sched::{ChildSpawnError, Scheduler, SpawnChildFactory, SpawnChildRequest};
 use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use erly_etf::Term as EtfTerm;
+use erly_genserver_core::GenServer;
 use erly_symbols::{Atom, Pid, Ref};
+
+use crate::spawn_gen_server;
 
 /// Why an [`Node::eval`] did not produce a decoded value.
 #[derive(Debug)]
@@ -76,14 +82,15 @@ impl std::error::Error for EvalError {}
 #[derive(Clone)]
 pub struct Node {
     eval: EvalHandle,
+    spawn_child: StdSender<SpawnChildRequest>,
 }
 
 impl Node {
-    /// Wrap a scheduler's [`EvalHandle`] as a typed `Node`. The persistent
-    /// headless boot (and any embedder) builds this from
-    /// `Scheduler::eval_handle`.
-    pub fn new(eval: EvalHandle) -> Self {
-        Self { eval }
+    /// Wrap a scheduler's [`EvalHandle`] + child-spawn sender as a typed `Node`.
+    /// The persistent headless boot (and any embedder) builds this from
+    /// `Scheduler::eval_handle` + `Scheduler::spawn_child_sender`.
+    pub fn new(eval: EvalHandle, spawn_child: StdSender<SpawnChildRequest>) -> Self {
+        Self { eval, spawn_child }
     }
 
     /// Run `module:function(args)` on a fresh crash-isolated runner and decode
@@ -237,7 +244,63 @@ impl Node {
             .await
             .map_err(SendError::Dispatch)
     }
+
+    /// Spawn a native Rust gen_server `G` on the running VM, registered under
+    /// `name`, and return its pid (v0.8 C3). The C1 service home reached off-VM:
+    /// the actual spawn (mint pid + register + `G::init` + launch the drive task)
+    /// runs on the scheduler thread through the C1 `SpawnChildRequest` seam --
+    /// under `&mut Scheduler`, `catch_unwind`-guarded -- and the drive task rides
+    /// the VM's own runtime (`Handle::current()` on the entered scheduler thread).
+    ///
+    /// Blocking: the caller parks until the scheduler runs the factory and
+    /// replies. A setup operation, not a hot path; run it off any tokio worker.
+    pub fn spawn_gen_server<G>(&self, name: Atom, init_args: EtfTerm) -> Result<Pid, SpawnError>
+    where
+        G: GenServer + 'static,
+    {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let factory: SpawnChildFactory = Box::new(move |scheduler: &mut Scheduler| {
+            spawn_gen_server::<G>(
+                scheduler,
+                name,
+                init_args,
+                &tokio::runtime::Handle::current(),
+            )
+            .map_err(|e| -> ChildSpawnError { format!("gen_server spawn failed: {e}").into() })
+        });
+        self.spawn_child
+            .send(SpawnChildRequest {
+                factory,
+                reply: reply_tx,
+            })
+            .map_err(|_| SpawnError::SchedulerGone)?;
+        reply_rx
+            .recv()
+            .map_err(|_| SpawnError::SchedulerGone)?
+            .map_err(|e| SpawnError::Spawn(e.to_string()))
+    }
 }
+
+/// Why a [`Node::spawn_gen_server`] failed.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// The scheduler's child-spawn channel is closed, or it dropped the reply
+    /// (the VM is gone).
+    SchedulerGone,
+    /// The spawn ran but failed (init raised, name already registered, ...).
+    Spawn(String),
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SchedulerGone => write!(f, "spawn scheduler channel closed"),
+            Self::Spawn(msg) => write!(f, "gen_server spawn failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SpawnError {}
 
 /// Why a [`Node::call`] did not produce a decoded reply.
 #[derive(Debug)]

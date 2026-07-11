@@ -199,9 +199,32 @@ async fn send_reaches_a_gen_server_as_handle_info() {
         .expect("count call");
     assert_eq!(count, 3, "each Node::send arrived as a handle_info");
 
-    // HeadlessVm::drop joins the scheduler thread (blocking) -- allowed only
-    // outside the async executor, so tear down through block_in_place.
-    tokio::task::block_in_place(move || drop(vm));
+    // HeadlessVm shuts its runtime down with shutdown_background (non-blocking),
+    // so dropping it from inside this tokio task is safe.
+    drop(vm);
+}
+
+#[test]
+fn spawn_gen_server_through_the_node_then_call_it() {
+    // No pre-spawn, no separate runtime: boot the VM, then spawn the gen_server
+    // OFF-VM through the Node (its drive task rides the VM's own runtime), and
+    // call it -- the whole service lifecycle driven from outside the VM.
+    let sched = Scheduler::with_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let vm = HeadlessVm::spawn(sched);
+
+    let pid = vm
+        .node()
+        .spawn_gen_server::<Sum>(atom("sum2"), EtfTerm::Nil)
+        .expect("spawn sum2 through the node");
+    assert_eq!(pid.node().as_str(), NODE, "the spawned pid is node-local");
+
+    let reply: i64 = vm
+        .node()
+        .call_blocking(atom("sum2"), SumReq { a: 30, b: 12 })
+        .expect("call the node-spawned server");
+    assert_eq!(reply, 42);
+
+    drop(vm);
 }
 
 #[test]

@@ -16,8 +16,13 @@
 //!
 //! This is the internal seam E7 (embedded mode) later promotes to
 //! `Dream::start`; it is the mechanics, not the embedding API. Single node,
-//! single scheduler: an async BIF invoked by eval'd code runs inline (no
-//! multi-thread offload), exactly the `run_scheduled` semantics.
+//! single scheduler.
+//!
+//! The scheduler thread is ENTERED into a multi-thread tokio runtime the VM
+//! owns, so `Handle::current()` resolves on it: an async BIF invoked by eval'd
+//! code offloads (rather than running inline), and a `Node::spawn_gen_server`
+//! factory can launch its gen_server drive task -- the same wiring the daemon's
+//! `drive_scheduler` thread uses, minus distribution / EPMD / signals.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +41,12 @@ pub struct HeadlessVm {
     node: Node,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+    /// The runtime the scheduler thread is entered into (async BIF offload +
+    /// gen_server drive tasks). Kept alive for the VM's lifetime; torn down AFTER
+    /// the scheduler thread is joined, via `shutdown_background` so the teardown
+    /// never blocks (a blocking `Runtime` drop is forbidden inside an async
+    /// context -- an embedder may well drop the VM from a tokio task).
+    runtime: Option<tokio::runtime::Runtime>,
 }
 
 impl HeadlessVm {
@@ -46,7 +57,16 @@ impl HeadlessVm {
     /// The `Node`'s senders are cloned off the scheduler BEFORE it moves onto its
     /// thread; the thread then owns it for the VM's lifetime.
     pub fn spawn(mut scheduler: Scheduler) -> Self {
-        let node = Node::new(scheduler.eval_handle());
+        let node = Node::new(scheduler.eval_handle(), scheduler.spawn_child_sender());
+
+        // A multi-thread runtime the scheduler thread enters: async BIFs offload
+        // onto it, and a spawned gen_server's drive task rides it.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("headless tokio runtime builds");
+        let handle = runtime.handle().clone();
 
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
@@ -54,6 +74,9 @@ impl HeadlessVm {
             .name("dreamvm-headless".into())
             .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
             .spawn(move || {
+                // Enter the runtime so `Handle::current()` resolves on this
+                // thread (async-BIF offload; gen_server drive-task spawn).
+                let _guard = handle.enter();
                 while !stop_thread.load(Ordering::Relaxed) {
                     // Idle: park briefly so an arriving eval op wakes us within the
                     // backstop rather than busy-spinning a core.
@@ -68,6 +91,7 @@ impl HeadlessVm {
             node,
             stop,
             thread: Some(thread),
+            runtime: Some(runtime),
         }
     }
 
@@ -86,6 +110,13 @@ impl HeadlessVm {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        // Tear the runtime down AFTER the scheduler thread is joined (no drive
+        // task references the scheduler now). `shutdown_background` is
+        // non-blocking, so this is safe even when the VM is dropped from inside a
+        // tokio task (a blocking `Runtime` drop would panic there).
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_background();
         }
     }
 }
