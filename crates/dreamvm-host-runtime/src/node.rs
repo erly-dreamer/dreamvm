@@ -8,32 +8,31 @@
 //! cancel dance. It is cheap to clone (an `Arc`-backed handle inside) and `Send`,
 //! so a whole application's worth of tokio tasks / OS threads share one.
 //!
-//! # This increment: the `eval` half
+//! # The surface
 //!
-//! `Node::eval` runs `M:F(Args)` on a fresh, crash-isolated, BEAM-visible
-//! transient runner and decodes its result -- the default import primitive
-//! (`06-imports.md` rung 0). Two tiers:
+//! - [`Node::eval`] / [`Node::eval_blocking`] -- run `M:F(Args)` on a fresh,
+//!   crash-isolated, BEAM-visible transient runner and decode the result (the
+//!   default import primitive, `06-imports.md` rung 0). Async awaits ingress
+//!   capacity then the reply under a caller timeout (cancelling + killing the
+//!   runner on expiry); the blocking twin is the thread-tier idiom.
+//! - [`Node::call`] / [`Node::call_blocking`] -- `gen_call` an EXISTING process
+//!   over the OTP 24+ alias-form envelope, the reply routing back through the
+//!   channel alias (the `reply_gen_call` local-alias route).
+//! - [`Node::send`] -- fire-and-forget `!` (a gen_server sees it as
+//!   `handle_info`).
 //!
-//! - [`Node::eval`] -- `async`: awaits ingress capacity (backpressure), then
-//!   awaits the reply under a caller-supplied timeout, cancelling (and killing
-//!   the runner) on expiry.
-//! - [`Node::eval_blocking`] -- the thread-tier idiom: a plain blocking receive
-//!   on the reply, for an OS thread that can afford to park until the answer
-//!   (or the VM) arrives.
-//!
-//! The `send` / `call` / `spawn_gen_server` surface and the `{global,_}` /
-//! `{via,_,_}` resolver ride a follow-on increment (see the crate scope doc):
-//! `call`'s local channel-alias reply route needs a server-side reply-routing
-//! change first (`reply_gen_call` shortcuts a LOCAL caller's alias-form reply to
-//! the caller pid rather than routing it through the alias).
+//! `{global, _}` / `{via, _, _}` dests need an off-VM resolver (a follow-on) and
+//! return the destination-unresolved error; `spawn_gen_server` over the C1
+//! child-spawn seam also rides the follow-on.
 
 use std::time::Duration;
 
-use dreamvm_nif::{Decode, Encode, TermRef, encode_to_term};
-use dreamvm_node_substrate::{EvalDispatchError, EvalHandle};
+use dreamvm_messaging::{Dest, DestError, IntoDest, Request};
+use dreamvm_nif::{Decode, Encode, TermRef, encode_owned_to_term, encode_to_term};
+use dreamvm_node_substrate::{EvalDispatchError, EvalHandle, SendDest};
 use dreamvm_process::CompletionSender;
-use dreamvm_term::{OffHeapTerm, ReprView, Term};
-use erly_symbols::Atom;
+use dreamvm_term::{AtomIndex, OffHeapTerm, Pid as DreamPid, Ref as DreamRef, ReprView, Term};
+use erly_symbols::{Atom, Pid, Ref};
 
 /// Why an [`Node::eval`] did not produce a decoded value.
 #[derive(Debug)]
@@ -162,6 +161,177 @@ impl Node {
             Err(_closed) => Err(EvalError::Closed),
         }
     }
+
+    /// `gen_call` an EXISTING process and decode its reply, awaiting for at most
+    /// `timeout` (v0.8 C3, the direct-wire `Node::call`).
+    ///
+    /// Builds the OTP 24+ alias-form envelope `{'$gen_call', {From, [alias |
+    /// Ref]}, Req}` and sends it to the resolved server; the reply routes back
+    /// through the channel alias (the `reply_gen_call` local-alias route). On
+    /// timeout the alias is unregistered (a late reply then drops) and
+    /// [`CallError::Timeout`] returned. `{global, _}` / `{via, _, _}` dests are
+    /// not yet resolved off-VM (a follow-on resolver); they return
+    /// [`CallError::UnresolvedDest`].
+    pub async fn call<R: Request>(
+        &self,
+        to: impl IntoDest,
+        req: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, CallError> {
+        let dest = dest_to_send_dest(to.into_dest()).map_err(CallError::UnresolvedDest)?;
+        let alias = self.eval.mint_alias();
+        let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
+        let sender = CompletionSender::new(move |term| {
+            let _ = tx.send(term);
+        });
+        self.eval
+            .request_call(alias.clone(), sender, dest, envelope)
+            .await
+            .map_err(CallError::Dispatch)?;
+
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => decode_call_reply::<R::Reply>(&reply),
+            Ok(Err(_closed)) => Err(CallError::Closed),
+            Err(_elapsed) => {
+                self.eval.cancel(alias).await;
+                Err(CallError::Timeout)
+            }
+        }
+    }
+
+    /// The thread-tier twin of [`Self::call`]: block the calling thread until the
+    /// reply arrives (or the VM / reply channel closes). No timeout -- see
+    /// [`Self::eval_blocking`]. Must run OFF any tokio worker.
+    pub fn call_blocking<R: Request>(
+        &self,
+        to: impl IntoDest,
+        req: R,
+    ) -> Result<R::Reply, CallError> {
+        let dest = dest_to_send_dest(to.into_dest()).map_err(CallError::UnresolvedDest)?;
+        let alias = self.eval.mint_alias();
+        let envelope = build_gen_call_envelope(self.eval.caller(), &alias, req);
+        let (tx, rx) = tokio::sync::oneshot::channel::<Term>();
+        let sender = CompletionSender::new(move |term| {
+            let _ = tx.send(term);
+        });
+        self.eval
+            .try_request_call(alias, sender, dest, envelope)
+            .map_err(CallError::Dispatch)?;
+
+        match rx.blocking_recv() {
+            Ok(reply) => decode_call_reply::<R::Reply>(&reply),
+            Err(_closed) => Err(CallError::Closed),
+        }
+    }
+
+    /// Send `msg` to `to` (no reply), awaiting ingress capacity (v0.8 C3). The
+    /// fire-and-forget BEAM `!`: a bare send lands in the target's mailbox (a
+    /// gen_server sees it as `handle_info`). `{global, _}` / `{via, _, _}` dests
+    /// return [`SendError::UnresolvedDest`] (the resolver is a follow-on).
+    pub async fn send(&self, to: impl IntoDest, msg: &impl Encode) -> Result<(), SendError> {
+        let dest = dest_to_send_dest(to.into_dest()).map_err(SendError::UnresolvedDest)?;
+        let term = OffHeapTerm::detach(&encode_to_term(msg)).into_term();
+        self.eval
+            .send(dest, term)
+            .await
+            .map_err(SendError::Dispatch)
+    }
+}
+
+/// Why a [`Node::call`] did not produce a decoded reply.
+#[derive(Debug)]
+pub enum CallError {
+    /// The call could not be queued onto the VM's ingress lane.
+    Dispatch(EvalDispatchError),
+    /// The timeout elapsed before the server replied (the alias was
+    /// unregistered). A crashed / absent server also surfaces here.
+    Timeout,
+    /// The reply channel closed with no value (the VM shut down mid-call).
+    Closed,
+    /// The reply did not decode into the requested reply type.
+    Decode(String),
+    /// The destination needs off-VM resolution not yet available
+    /// (`{global, _}` / `{via, _, _}`).
+    UnresolvedDest(DestError),
+}
+
+impl std::fmt::Display for CallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dispatch(e) => write!(f, "call dispatch failed: {e}"),
+            Self::Timeout => write!(f, "call timed out"),
+            Self::Closed => write!(f, "call reply channel closed with no value"),
+            Self::Decode(msg) => write!(f, "call reply decode failed: {msg}"),
+            Self::UnresolvedDest(e) => write!(f, "call destination unresolved: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for CallError {}
+
+/// Why a [`Node::send`] could not be delivered.
+#[derive(Debug)]
+pub enum SendError {
+    /// The send could not be queued onto the VM's ingress lane.
+    Dispatch(EvalDispatchError),
+    /// The destination needs off-VM resolution not yet available
+    /// (`{global, _}` / `{via, _, _}`).
+    UnresolvedDest(DestError),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dispatch(e) => write!(f, "send dispatch failed: {e}"),
+            Self::UnresolvedDest(e) => write!(f, "send destination unresolved: {e:?}"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
+/// Map a resolved [`Dest`] onto the substrate's [`SendDest`]. `{global, _}` /
+/// `{via, _, _}` need an off-VM resolver (a follow-on) and are rejected here.
+/// A remote pid routes local today (single-node headless scope; cross-node send
+/// is a distribution follow-on).
+fn dest_to_send_dest(dest: Dest) -> Result<SendDest, DestError> {
+    match dest {
+        Dest::Pid(pid) => Ok(SendDest::LocalPid(pid.inner().clone())),
+        Dest::Name(name) => Ok(SendDest::LocalName(name)),
+        Dest::NameOnNode(name, node) => Ok(SendDest::RemoteName { node, name }),
+        Dest::Global(_) | Dest::Via(..) => Err(DestError::NeedsResolver),
+    }
+}
+
+/// Build the OTP 24+ alias-form `'$gen_call'` envelope:
+/// `{'$gen_call', {From, [alias | Ref]}, encode(Req)}`, detached off-heap for the
+/// hop to the scheduler thread. `From` is the synthetic off-VM caller pid; the
+/// `[alias | Ref]` tag carries the reply route (the same `Ref` the caller
+/// registered as a channel alias).
+fn build_gen_call_envelope<R: Request>(caller: &Pid, alias: &Ref, req: R) -> Term {
+    let gen_call = Term::atom_indexed(AtomIndex::pack(mfa_atom("$gen_call"), 0, 0));
+    let alias_tag = Term::cons(
+        Term::atom_indexed(AtomIndex::pack(mfa_atom("alias"), 0, 0)),
+        Term::reference(DreamRef::new(alias.clone())),
+    );
+    let from = Term::tuple(vec![Term::pid(DreamPid::new(caller.clone())), alias_tag]);
+    let req_term = encode_owned_to_term(req);
+    let envelope = Term::tuple(vec![gen_call, from, req_term]);
+    OffHeapTerm::detach(&envelope).into_term()
+}
+
+/// Decode a `{Tag, Reply}` gen_call reply into `T`.
+fn decode_call_reply<T: Decode>(msg: &Term) -> Result<T, CallError> {
+    let reply = match msg.view() {
+        ReprView::Tuple(elems) if elems.len() == 2 => elems[1].clone(),
+        other => {
+            return Err(CallError::Decode(format!(
+                "gen_call reply was not {{Tag, Reply}}: {other:?}"
+            )));
+        }
+    };
+    T::decode(TermRef::new(&reply)).map_err(|e| CallError::Decode(e.to_string()))
 }
 
 /// Intern an MFA atom. `Atom` interning is content-addressed and needs no VM

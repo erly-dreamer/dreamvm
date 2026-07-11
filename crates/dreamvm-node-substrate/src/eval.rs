@@ -52,9 +52,9 @@ use std::sync::{Arc, Mutex};
 
 use dreamvm_process::CompletionSender;
 use dreamvm_term::{Term as DreamTerm, next_ref_counter, ref_counter_words};
-use erly_symbols::{Atom, Ref};
+use erly_symbols::{Atom, Pid, Ref};
 
-use crate::HostOp;
+use crate::{HostOp, SendDest};
 
 /// The shared `alias -> reply-sender` handoff registry backing
 /// [`HostOp::Eval`].
@@ -102,21 +102,35 @@ pub struct EvalHandle {
     ingress: tokio::sync::mpsc::Sender<HostOp>,
     pending: EvalPending,
     node: Atom,
+    caller: Pid,
 }
 
 impl EvalHandle {
     /// Build a handle from the scheduler's eval wiring. Called by
     /// `Scheduler::eval_handle`; not constructed directly by consumers.
+    ///
+    /// `caller` is the synthetic off-VM origin pid (one per handle, minted from
+    /// the scheduler's pid generator): the `from` of a [`Self::send`] and the
+    /// inner `From` pid of a [`Self::request_call`] envelope. The alias carries
+    /// the reply route, so this pid is only the send origin, never a reply
+    /// target -- an honest "this came from outside the VM" identity.
     pub fn new(
         ingress: tokio::sync::mpsc::Sender<HostOp>,
         pending: EvalPending,
         node: Atom,
+        caller: Pid,
     ) -> Self {
         Self {
             ingress,
             pending,
             node,
+            caller,
         }
+    }
+
+    /// The synthetic off-VM caller pid (the `From` this handle sends under).
+    pub fn caller(&self) -> &Pid {
+        &self.caller
     }
 
     /// Mint a fresh channel-alias ref for one eval: the reply route AND the
@@ -189,6 +203,95 @@ impl EvalHandle {
     pub fn try_cancel(&self, alias: Ref) {
         self.reclaim(&alias);
         let _ = self.ingress.try_send(HostOp::CancelEval { alias });
+    }
+
+    /// Deposit `reply` under `alias`, then queue an off-VM `gen_call`: register
+    /// the reply channel alias and send the pre-built `'$gen_call'` `envelope` to
+    /// `dest`. AWAITS ingress capacity (backpressure). The reply routes back
+    /// through the channel alias (the `reply_gen_call` local-alias route); the
+    /// caller owns the timeout via [`Self::cancel`]. Reclaims on a gone
+    /// scheduler.
+    pub async fn request_call(
+        &self,
+        alias: Ref,
+        reply: CompletionSender,
+        dest: SendDest,
+        envelope: DreamTerm,
+    ) -> Result<(), EvalDispatchError> {
+        let op = self.deposit_call(alias.clone(), reply, dest, envelope);
+        self.ingress.send(op).await.map_err(|_| {
+            self.reclaim(&alias);
+            EvalDispatchError::SchedulerGone
+        })
+    }
+
+    /// The non-blocking sibling of [`Self::request_call`].
+    pub fn try_request_call(
+        &self,
+        alias: Ref,
+        reply: CompletionSender,
+        dest: SendDest,
+        envelope: DreamTerm,
+    ) -> Result<(), EvalDispatchError> {
+        let op = self.deposit_call(alias.clone(), reply, dest, envelope);
+        self.ingress.try_send(op).map_err(|e| {
+            self.reclaim(&alias);
+            match e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    EvalDispatchError::SchedulerGone
+                }
+            }
+        })
+    }
+
+    /// Send `msg` to `dest` from the synthetic off-VM caller (no reply). AWAITS
+    /// ingress capacity (backpressure).
+    pub async fn send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
+        self.ingress
+            .send(HostOp::Send {
+                from: self.caller.clone(),
+                dest,
+                msg,
+            })
+            .await
+            .map_err(|_| EvalDispatchError::SchedulerGone)
+    }
+
+    /// The non-blocking sibling of [`Self::send`].
+    pub fn try_send(&self, dest: SendDest, msg: DreamTerm) -> Result<(), EvalDispatchError> {
+        self.ingress
+            .try_send(HostOp::Send {
+                from: self.caller.clone(),
+                dest,
+                msg,
+            })
+            .map_err(|e| match e {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => EvalDispatchError::Full,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => {
+                    EvalDispatchError::SchedulerGone
+                }
+            })
+    }
+
+    /// Deposit the reply sender under `alias` and build the [`HostOp::Call`].
+    fn deposit_call(
+        &self,
+        alias: Ref,
+        reply: CompletionSender,
+        dest: SendDest,
+        envelope: DreamTerm,
+    ) -> HostOp {
+        self.pending
+            .lock()
+            .expect("eval registry poisoned")
+            .insert(alias.clone(), reply);
+        HostOp::Call {
+            alias,
+            from: self.caller.clone(),
+            dest,
+            envelope,
+        }
     }
 
     /// Deposit the reply sender under `alias` and build the op. The deposit

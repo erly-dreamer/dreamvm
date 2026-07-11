@@ -1846,6 +1846,7 @@ impl Scheduler {
             self.io.host_op_bounded_tx.clone(),
             Arc::clone(&self.io.eval_pending),
             self.table.local_node().clone(),
+            self.table.arc_pid_gen().next(),
         )
     }
 

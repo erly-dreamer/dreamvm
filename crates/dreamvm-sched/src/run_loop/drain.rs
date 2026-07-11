@@ -2674,7 +2674,33 @@ impl Scheduler {
             // Cancel a timed-out eval: unregister the alias and kill the runner.
             // See `apply_host_cancel_eval`.
             HostOp::CancelEval { alias } => self.apply_host_cancel_eval(alias),
+
+            // Off-VM gen_call (v0.8 C3): register the reply channel alias and send
+            // the '$gen_call' envelope to the server. See `apply_host_call`.
+            HostOp::Call {
+                alias,
+                from,
+                dest,
+                envelope,
+            } => self.apply_host_call(alias, from, dest, envelope),
         }
+    }
+
+    /// Dispatch a [`HostOp::Call`] (the off-VM direct-wire `Node::call`, v0.8 C3).
+    ///
+    /// Pops the reply sender the [`EvalHandle`](dreamvm_node_substrate::EvalHandle)
+    /// deposited under `alias`, registers it as a channel alias (so the server's
+    /// alias-tagged `gen:reply` routes back to the off-VM caller via the
+    /// `reply_gen_call` local-alias route), then delivers the `'$gen_call'`
+    /// envelope to the resolved server through the ordinary send path. A `None`
+    /// deposit-pop means the caller cancelled before the drain saw this op.
+    fn apply_host_call(&mut self, alias: ErlRef, from: ErlPid, dest: SendDest, envelope: Term) {
+        let sender = self.io.eval_pending.lock().unwrap().remove(&alias);
+        let Some(sender) = sender else {
+            return;
+        };
+        self.table.insert_channel_alias(alias, sender);
+        self.apply_host_send(from, dest, envelope);
     }
 
     /// Dispatch a [`HostOp::Eval`] (the off-VM `eval` primitive, v0.8 C3).

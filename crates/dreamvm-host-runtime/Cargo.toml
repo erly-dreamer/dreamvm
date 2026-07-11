@@ -30,6 +30,9 @@ dreamvm-process = { path = "../dreamvm-process" }
 # encodes eval args + decodes the reply into Rust values; `dreamvm-sched`
 # already depends on it, so the layer-8 -> codec edge is downward + acyclic.
 dreamvm-nif = { path = "../dreamvm-nif" }
+# v0.8 C3: Node::send/call speak the messaging vocabulary (IntoDest/Dest,
+# Request + its Reply). `dreamvm-sched` already depends on it -- downward + acyclic.
+dreamvm-messaging = { path = "../dreamvm-messaging" }
 # Chain-A device drive: the FileDeviceDriver reads each file_io_server device
 # pid's ProcessTable mailbox (RecvResult) each slot and ships the messages to
 # the tokio drive task. Same-layer (5) / downward, no cycle.

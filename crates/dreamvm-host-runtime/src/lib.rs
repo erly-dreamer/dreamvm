@@ -111,7 +111,7 @@ pub use io_host::{DiscardSink, IoHostInbound, SupervisedIoHost, install_io_host}
 // so both sides share one contract.
 pub use headless::HeadlessVm;
 pub use net_kernel_host::{NetKernelHostInbound, SupervisedNetKernelHost, install_net_kernel_host};
-pub use node::{EvalError, Node};
+pub use node::{CallError, EvalError, Node, SendError};
 // Re-export the io sink trait + decoded request enum so consumers can supply a
 // device backend (ADR 0015 C8). `IoSink` is the renderer the io device hands
 // each decoded `IoRequest` to.

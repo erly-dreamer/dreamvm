@@ -419,9 +419,41 @@ pub enum HostOp {
     /// hygiene) and kills the runner (`exit(runner, kill)`). An abandoned eval
     /// must not run forever -- OTP's `erpc` kills the runner on timeout too
     /// (`erpc.erl` `execute_call` under the `{'DOWN', ..., timeout}` arm).
+    ///
+    /// Also the cancel path for a timed-out [`Self::Call`]: it unregisters the
+    /// same channel-alias registry entry (the `eval_runners` kill step is a no-op
+    /// for a call, which spawns no runner).
     CancelEval {
-        /// The channel-alias ref the timed-out [`Self::Eval`] was keyed by.
+        /// The channel-alias ref the timed-out [`Self::Eval`] / [`Self::Call`]
+        /// was keyed by.
         alias: Ref,
+    },
+
+    /// Off-VM `gen_call` to an EXISTING process (v0.8 C3, the direct-wire
+    /// `Node::call`): register the reply channel alias, then send the
+    /// `'$gen_call'` envelope to the server.
+    ///
+    /// `envelope` is the fully-built `{'$gen_call', {From, [alias | Ref]}, Req}`
+    /// term (the OTP 24+ alias From shape). The server answers via its ordinary
+    /// `gen:reply` -> the alias-tagged reply routes back through the channel alias
+    /// (the `reply_gen_call` local-alias fix) to the off-VM caller. As with
+    /// [`Self::Eval`], the [`CompletionSender`](dreamvm_process::CompletionSender)
+    /// cannot ride this `Clone + Eq` wire, so the
+    /// [`EvalHandle`](crate::EvalHandle) deposits it in the eval registry keyed by
+    /// `alias` BEFORE pushing this op; the drain pops it back out and registers
+    /// the channel alias. The caller owns the timeout via [`Self::CancelEval`].
+    Call {
+        /// The caller-minted channel-alias ref: the reply route AND the cancel
+        /// key (correlates to the deposited `CompletionSender`).
+        alias: Ref,
+        /// The synthetic off-VM caller pid used as the `HostOp::Send` origin (the
+        /// envelope's inner `From` pid; the alias carries the reply route, so this
+        /// pid is only the send origin, never a reply target).
+        from: Pid,
+        /// Where the `'$gen_call'` envelope is delivered (the resolved server).
+        dest: SendDest,
+        /// The fully-built `{'$gen_call', {From, [alias | Ref]}, Req}` term.
+        envelope: DreamTerm,
     },
 }
 
