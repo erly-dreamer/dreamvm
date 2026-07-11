@@ -96,10 +96,16 @@ fn reply_gen_call_mref_builds_two_tuple_with_bare_ref() {
 }
 
 #[test]
-fn reply_gen_call_alias_builds_improper_list_tag() {
+fn reply_gen_call_local_alias_routes_to_the_alias_ref() {
     // OTP 24+ path: `receive {[alias | Mref], Reply}`. The reply term is the
     // 2-tuple whose first element is the improper list `[alias | Mref]`, NOT
     // the bare ref -- the caller pattern-matches the whole cons.
+    //
+    // A LOCAL alias tag routes to the ALIAS REF (v0.8 C3), NOT the caller pid:
+    // OTP `gen:reply` does `Alias ! {Tag, Reply}` regardless of caller locality,
+    // so the reply must go through the alias registry (a live pid alias -> its
+    // owner; a channel alias -> the off-VM caller's channel; unregistered ->
+    // drop) rather than shortcutting to the caller's mailbox.
     let (mut sub, rx) = substrate();
     let caller = test_pid(9);
     let mref = test_ref(99);
@@ -113,8 +119,15 @@ fn reply_gen_call_alias_builds_improper_list_tag() {
         .expect("reply queues");
 
     let msg = match rx.try_recv().expect("a HostOp was pushed") {
-        HostOp::Reply { msg, .. } => msg,
-        other => panic!("expected HostOp::Reply, got {other:?}"),
+        HostOp::Send {
+            dest: SendDest::LocalAliasRef { alias_ref },
+            msg,
+            ..
+        } => {
+            assert_eq!(alias_ref, mref, "routes to the local alias ref");
+            msg
+        }
+        other => panic!("expected HostOp::Send to a LocalAliasRef, got {other:?}"),
     };
 
     let elems = match msg.view() {

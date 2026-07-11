@@ -3212,6 +3212,20 @@ impl Scheduler {
                     msg,
                 );
             }
+            SendDest::LocalAliasRef { alias_ref } => {
+                // Route a LOCAL alias reply through the alias registry exactly as
+                // a BEAM `Alias ! Msg` does (v0.8 C3): `deliver_send_prio` on the
+                // alias-ref term resolves it -- a live pid alias enqueues into its
+                // owner's mailbox (returning the owner to wake), a channel alias
+                // hands the term to the off-VM caller's channel and unregisters
+                // (`Ok(None)`), an unregistered alias drops silently (`Ok(None)`).
+                // No `[priority]` at the substrate boundary, so ordinary delivery.
+                let to = Term::reference(DreamRef::new(alias_ref));
+                if let Ok(Some(owner)) = self.table.deliver_send_prio(&from, &to, &msg, true, false)
+                {
+                    self.table.pending_wakeups.push(owner);
+                }
+            }
         }
     }
 

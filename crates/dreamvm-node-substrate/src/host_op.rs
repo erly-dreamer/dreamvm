@@ -48,6 +48,23 @@ pub enum SendDest {
         /// The alias reference.
         alias_ref: Ref,
     },
+    /// A LOCAL process/channel alias (v0.8 C3) -- routes through the local alias
+    /// registry via `ProcessTable::deliver_send_prio`, exactly as a BEAM
+    /// `Alias ! Msg` does. The alias resolution decides: a live pid alias
+    /// enqueues into its owner's mailbox; a channel alias (the off-VM `call` /
+    /// `eval` reply route) hands the term to the waiting channel and unregisters;
+    /// an unregistered alias drops silently (BEAM reply-to-a-spent-alias
+    /// hygiene).
+    ///
+    /// `reply_gen_call` routes an `[alias | Ref]`-tagged reply here whenever the
+    /// alias ref is local -- OTP `gen:reply` does `Alias ! {Tag, Reply}`
+    /// REGARDLESS of local/remote, so a local alias reply must NOT shortcut to
+    /// the caller pid's mailbox (that bypasses the alias's deactivate-on-timeout
+    /// hygiene and lands a late reply as mailbox garbage where OTP drops it).
+    LocalAliasRef {
+        /// The local alias reference to route through the alias registry.
+        alias_ref: Ref,
+    },
 }
 
 /// A typed effect a tokio host task queues for the scheduler's slot-boundary
