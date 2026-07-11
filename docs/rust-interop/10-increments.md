@@ -270,25 +270,36 @@ sequences them.
     `Node`": `Node` is in `dreamvm-host-runtime` (L8), above the dreamvm
     crate (L7). Split: L7 returns a bare `Scheduler`, L8 pairs it with a
     `Node` + drive thread.
-  - **DEFERRED to a C3 messaging-half follow-on** (named blockers, not
-    "no consumer yet"): `Node::{send, call, call_blocking,
-    spawn_gen_server}` + the `{global,_}`/`{via,_,_}` resolver; the
-    dreamvm-test facade cluster (`assert_received` / `assert_no_message`
-    / `drain` / `vm.kill`, which needs off-thread process introspection);
-    and the eval bench + the `06-imports.md` re-pin. `call` is blocked on
-    a server-side contradiction: `DreamSubstrateTx::reply_gen_call`
-    shortcuts a LOCAL caller's alias-form reply straight to the caller
-    pid (a direct mailbox enqueue), NOT through the channel alias -- so
-    an off-VM caller (channel alias, no caller process) never receives
-    its reply locally. Closing it needs `reply_gen_call` to route the
-    `[alias|Ref]` tag to the alias ref (OTP-faithfully: `gen:reply` does
-    `Alias ! {Tag, Reply}` regardless of local/remote), a change to the
-    shipped C1/C2 seam re-validated on its own, or a reply-collector
-    proxy. The eval bench is deferred WITH the idle-wake `Notify` (note 2
-    above): without the `Notify` the <=1ms idle-park backstop dominates a
-    wall-time eval measurement, and the `06-imports` re-pin should be
-    instructions:u vs the resident gen_call hop (the counters-not-wall
-    discipline) -- a rushed wall number would mislead.
+  - **STATUS UPDATE: the reply fix + `call` + `send` ALSO LANDED
+    (adjudicated path a).** Two more commits: (4) `fix(node-substrate,
+    sched)`: `reply_gen_call` routed a LOCAL caller's `[alias|Ref]` reply
+    straight to the caller pid -- a fidelity divergence (OTP `gen:reply`
+    does `Alias ! {Tag, Reply}` REGARDLESS; the shortcut delivered a
+    post-timeout late reply as mailbox garbage where OTP drops it, and
+    left the channel-alias route unreachable locally). Fixed to key on
+    the tag shape: `[alias|Ref]` -> the alias ref (local
+    `SendDest::LocalAliasRef` through the alias registry; remote dist
+    alias-send), bare-Mref -> pid delivery unchanged (the C2-pinned
+    in-scheduler shape). Re-validated: C1 roundtrip + C2 specialist + two
+    new tests (off-VM channel caller receives; post-timeout late reply
+    drops). (5) `Node::call<R:Request>` / `call_blocking` + `Node::send`:
+    the direct-wire alias gen_call (`HostOp::Call` registers the reply
+    channel alias then sends the envelope), tested end-to-end against
+    supervised gen_servers over `HeadlessVm`.
+  - **DEFERRED to a further C3 follow-on, gated on ONE enabler**:
+    `Node::spawn_gen_server`, the `{global,_}`/`{via,_,_}` resolver (via
+    `Mod:whereis_name` eval), the dreamvm-test facade cluster
+    (`assert_received`/`assert_no_message`/`drain`/`vm.kill`), and the
+    eval/call bench + the idle-wake `Notify` + the `06-imports.md`
+    re-pin. The shared enabler: `HeadlessVm` must run its scheduler
+    thread UNDER a tokio runtime (`Handle::enter()`). Today it drives
+    pure BEAM only, so a gen_server drive task has no runtime (spawn),
+    `do_park_for_io`'s `tokio::select` on an ingress `Notify` is
+    unreachable -- it falls back to the `thread::sleep` backstop, so the
+    `Notify` would not help latency and a wall bench is
+    backstop-dominated (and the re-pin should be instructions:u vs the
+    resident gen_call hop, the counters-not-wall discipline), and async
+    BIFs run inline. Landing the runtime enabler unblocks all four.
 - **C4 (CP) Typed imports.** `#[beam_module]`/`#[import]`,
   `ImportError`, boot validation, reload re-check + stale-imports
   table, STRICT mode flag. Rider from the B1 derive lane: 5 of the

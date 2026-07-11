@@ -820,7 +820,7 @@ and enqueues it to `HostEvent.subscriber`'s mailbox.
   semantics. BEAM children + simple_one_for_one reject typed
   NotYetSupported (riding C3 / the C1 follow-up).
 
-## v0.8: the Node handle (C3, the eval half)
+## v0.8: the Node handle (C3)
 
 - **`node.rs` -- `Node`**: the off-VM caller's typed door into a
   running VM -- the ergonomic, `Encode`/`Decode` surface over the raw
@@ -833,20 +833,39 @@ and enqueues it to `HostEvent.subscriber`'s mailbox.
     decode `{Ref, Outcome}` into the requested Rust type and map the
     `{'EXIT', Reason}` OTP-`catch` crash shape to `EvalError::Crashed`
     (the same value/crash ambiguity `HostOp::ApplyMfaNative` carries).
+  - `Node::call<R: Request>` / `call_blocking`: builds the OTP 24+
+    alias-form `{'$gen_call', {From, [alias|Ref]}, encode(Req)}`
+    envelope (`HostOp::Call` registers the reply channel alias then
+    sends the envelope to the resolved server), the server's ordinary
+    `gen:reply` routing the alias-tagged reply back through the channel
+    alias to the off-VM caller (the `reply_gen_call` local-alias fix),
+    decoded into `R::Reply`. Caller owns the timeout (reuses
+    `CancelEval` to unregister the alias).
+  - `Node::send` over `IntoDest`: fire-and-forget `!` (a gen_server
+    sees `handle_info`). `EvalHandle` carries a synthetic off-VM caller
+    pid (the send origin / envelope `From`; the alias is the reply
+    route, so this pid is never a reply target).
   - The reply detaches off-heap before crossing the channel to the
     off-VM thread (the boundary-detach discipline).
-- **Deferred to the C3 messaging half** (the second increment, named
-  because it is not "no consumer yet" but a real blocker): `Node::send`
-  (over `IntoDest`/`HostOp::Send` -- clean, but its receipt assertion
-  wants the dreamvm-test facade), `Node::call` + `call_blocking`, and
-  `Node::spawn_gen_server`, plus the `{global,_}`/`{via,_,_}` resolver.
-  `call` is blocked on a server-side reply-routing contradiction:
-  `DreamSubstrateTx::reply_gen_call` shortcuts a LOCAL caller's
-  alias-form reply straight to the caller pid (a direct mailbox
-  enqueue), NOT through the channel alias -- so an off-VM caller with a
-  channel alias and no real caller process never receives its reply on
-  the local path. Closing it needs `reply_gen_call` to route the
-  `[alias|Ref]` tag to the alias ref (OTP-faithfully: `gen:reply` does
-  `Alias ! {Tag, Reply}` regardless of local/remote), a change to the
-  shipped C1/C2 seam that must be re-validated on its own, or a
-  reply-collector proxy process. Reported, not improvised.
+- **Enabled by the `reply_gen_call` local-alias fix** (its own commit):
+  `reply_gen_call` routed a LOCAL caller's `[alias|Ref]` reply straight
+  to the caller pid's mailbox -- a fidelity divergence (OTP `gen:reply`
+  does `Alias ! {Tag, Reply}` REGARDLESS of locality; the shortcut both
+  delivered a post-timeout late reply as mailbox garbage where OTP drops
+  it, and left the channel-alias route unreachable locally). Fixed to
+  key on the tag shape: an `[alias|Ref]` tag routes to the alias ref
+  (local -> `SendDest::LocalAliasRef` through the alias registry; remote
+  -> dist `DOP_ALIAS_SEND`); a bare-Mref tag keeps its pid delivery (the
+  C2-pinned in-scheduler `gen_server:call` shape, untouched).
+- **Deferred to a further C3 follow-on, gated on ONE enabler**:
+  `Node::spawn_gen_server`, the `{global,_}`/`{via,_,_}` resolver (via
+  `Mod:whereis_name` eval), the `dreamvm-test` facade cluster
+  (`assert_received`/`assert_no_message`/`drain`/`vm.kill`), and the
+  eval/call bench + the idle-wake `Notify` + the `06-imports` re-pin.
+  The shared enabler: `HeadlessVm` must run its scheduler thread UNDER a
+  tokio runtime (`Handle::enter()`). Today it drives pure BEAM only, so
+  a gen_server drive task has no runtime (spawn), `do_park_for_io`'s
+  `tokio::select` on an ingress `Notify` is unreachable (it falls back
+  to the `thread::sleep` backstop -- so the Notify would not help
+  latency, and a wall bench is backstop-dominated), and async BIFs run
+  inline. Landing the runtime enabler unblocks all four at once.
