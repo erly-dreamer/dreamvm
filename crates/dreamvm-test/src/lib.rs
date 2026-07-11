@@ -34,6 +34,11 @@ use std::path::{Path, PathBuf};
 use dreamvm_code_server::{CodePath, CodePathSources};
 
 pub use dreamvm::{Term, VmError};
+/// The shipped codec traits, re-exported so an out-of-tree consumer depends
+/// only on `dreamvm-test` to build args and decode results.
+pub use dreamvm_nif::{FromTerm, IntoTerm};
+/// The `#[dreamvm_test::test]` attribute (see [`Vm::boot_test`]).
+pub use dreamvm_test_macro::test;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -41,7 +46,7 @@ pub use dreamvm::{Term, VmError};
 
 /// Errors returned by the facade.
 ///
-/// Note that [`replay_oracle`] returns this only for *setup* failures (file IO,
+/// Note that [`replay`] returns this only for *setup* failures (file IO,
 /// TOML parse, an unparseable arg). An actual value/class mismatch panics with
 /// the harness's diff-shaped message -- the assertion contract every in-tree
 /// oracle test relies on.
@@ -50,6 +55,12 @@ pub enum TestVmError {
     /// The wrapped VM rejected a load or call.
     #[error("VM error: {0}")]
     Vm(#[from] VmError),
+
+    /// [`Vm::decode`] could not decode a term into the requested Rust type
+    /// (the shipped `FromTerm` codec reported a shape mismatch). The message is
+    /// the codec's own `TermError` rendering.
+    #[error("decode error: {0}")]
+    Decode(String),
 
     /// [`Vm::headless_with_otp`] found no OTP install: `DREAM_OTP_ROOT` is
     /// unset and no usable `erl` answered `code:root_dir()` on `PATH`. A
@@ -180,11 +191,47 @@ impl Vm {
     /// Load a `.beam` image from raw bytes (e.g. `include_bytes!` or a committed
     /// fixture) into the module registry.
     ///
+    /// This accepts an ordinary module OR a NIF wrapper module (one whose
+    /// `on_load` calls `erlang:load_nif/2`), so Tier-0 interception is testable
+    /// end to end: the wrapper loads, its `.so` `load_nif` is fake-ok'd, and its
+    /// stub MFAs route to the compiled-in Rust kernels at dispatch (07-assembly).
+    ///
     /// # Errors
     ///
     /// [`TestVmError::Vm`] wrapping the underlying [`VmError`].
-    pub fn load_bytes(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
+    pub fn load_beam(&mut self, bytes: &[u8]) -> Result<(), TestVmError> {
         self.inner.load_bytes(bytes).map_err(TestVmError::from)
+    }
+
+    /// **Experimental (E3b tier).** Decode a [`Term`] into a Rust value `T`
+    /// through the shipped `dreamvm-nif` codec ([`FromTerm`]) -- the SAME
+    /// conversion a native `#[bif]` / import body uses, so a test decodes a
+    /// VM-produced term exactly as production native code would.
+    ///
+    /// A thin convenience over [`FromTerm::from_term`], surfaced on the VM so a
+    /// consumer depends only on `dreamvm-test` for the round trip:
+    /// `let p: Point = vm.decode(&vm.call("m", "f", &args)?)?;`.
+    ///
+    /// # Errors
+    ///
+    /// [`TestVmError::Decode`] when `term` does not match `T`'s shape.
+    pub fn decode<'a, T: FromTerm<'a>>(&self, term: &'a Term) -> Result<T, TestVmError> {
+        T::from_term(term).map_err(|e| TestVmError::Decode(e.to_string()))
+    }
+
+    /// **Experimental (E3b tier).** Boot a headless VM, hand it to `f`, and
+    /// return `f`'s result.
+    ///
+    /// This is the expansion target of the [`macro@test`] attribute:
+    /// `#[dreamvm_test::test] fn t(vm: &mut Vm) { .. }` becomes a plain
+    /// `#[test]` wrapping `Vm::boot_test(|vm| { .. })`, killing the per-test
+    /// `let mut vm = Vm::headless();` boilerplate.
+    ///
+    /// The VM is [`Vm::headless`] (no OTP). A body that needs OTP modules boots
+    /// its own via [`Vm::headless_with_otp`] and does not use the attribute.
+    pub fn boot_test<R>(f: impl FnOnce(&mut Vm) -> R) -> R {
+        let mut vm = Vm::headless();
+        f(&mut vm)
     }
 
     /// Apply an exported `module:function` with `Term` arguments, drive it to
@@ -196,7 +243,7 @@ impl Vm {
     /// path that lazy-loads cross-module callees from the configured code path.
     ///
     /// The entry `module` must already be loaded (via [`Vm::load`] /
-    /// [`Vm::load_bytes`]); lazy-load from the OTP code path covers *callees*
+    /// [`Vm::load_beam`]); lazy-load from the OTP code path covers *callees*
     /// reached during execution, not the entry module itself. So the shape is
     /// "load your module, call it, and its OTP callees resolve" -- not "call a
     /// bare OTP module directly".
@@ -226,10 +273,14 @@ impl Vm {
 /// parsed with the harness's `parse_term_notation`, applied via
 /// `module:function`, and checked with the harness's `assert_matches_oracle`.
 ///
-/// The base `OracleFile` format pins one function per file, so `module` and
-/// `function` are supplied by the caller. Richer per-entry-`function` oracles
-/// (e.g. `lists`) are a crate-local extension of the format and out of this
-/// helper's scope (see the scope doc).
+/// **Experimental (E3b tier).** The `module` and `function` are supplied by the
+/// caller because the committed `OracleFile` format pins one function per file
+/// and carries neither the module nor the function in its `[provenance]` block
+/// or its entries -- so the design doc's 2-arg `replay(vm, oracle.toml)` spelling
+/// cannot be honored without a harness-format change (out of this increment's
+/// scope; noted in the scope doc). Richer per-entry-`function` oracles (e.g.
+/// `lists`) are likewise a crate-local extension of the base format and out of
+/// this helper's scope.
 ///
 /// # Errors
 ///
@@ -242,7 +293,7 @@ impl Vm {
 /// An actual value/class **mismatch panics** with the harness's diff-shaped
 /// message -- the assertion contract used by every in-tree oracle test. Call
 /// this from a `#[test]`.
-pub fn replay_oracle(
+pub fn replay(
     vm: &Vm,
     module: &str,
     function: &str,

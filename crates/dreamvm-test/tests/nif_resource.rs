@@ -19,7 +19,7 @@ struct Ticket {
 
 fn loaded_vm() -> Vm {
     let mut vm = Vm::headless();
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("nif_resource_fixture"))
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("nif_resource_fixture"))
         .expect("nif_resource_fixture.beam must load");
     vm
 }

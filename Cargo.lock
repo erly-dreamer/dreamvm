@@ -2151,6 +2151,7 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-test-fixtures",
  "dreamvm-test-harness",
+ "dreamvm-test-macro",
  "erly-symbols",
  "thiserror",
 ]
@@ -2186,6 +2187,15 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "dreamvm-test-macro"
+version = "0.6.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

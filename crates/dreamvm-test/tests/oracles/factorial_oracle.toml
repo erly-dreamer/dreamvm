@@ -6,7 +6,7 @@
 # arithmetic with no OTP-state dependency, so its values are ground truth --
 # n! is the same on OTP 29.0.1 and DREAM by construction. These are the same
 # values the harness's own in-crate oracle test pins (fact_0 / fact_1 /
-# fact_20). This file exists to exercise `dreamvm_test::replay_oracle`'s
+# fact_20). This file exists to exercise `dreamvm_test::replay`'s
 # reuse wiring end to end -- it is a mechanism demonstration for out-of-tree
 # consumers, not a differential proof of a stateful surface.
 #

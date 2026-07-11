@@ -1,9 +1,18 @@
 # dreamvm-test
 
 Status: ready
-Milestone: v0.7 (NIF track pre-work -- the out-of-tree native test story)
+Milestone: v0.7 origin (NIF track pre-work -- the out-of-tree native test
+story); v0.8 B5 grew the codec + attribute surface (`load_beam`, `decode`,
+`boot_test`, `#[dreamvm_test::test]`, `replay`)
 Layer: exempt -- test-facade infra (per ADR 0001, same stance as
 `dreamvm-test-harness` / `dreamvm-acceptance`)
+
+## Stability tier
+
+This is a NEW PUBLIC SURFACE. Every public item added by v0.8 B5 is marked
+**experimental (E3b tier)** in its doc comment -- the convention E3b will
+formalize in the surface-inventory registry. Consumers must expect the
+experimental items to move pre-1.0.
 
 ## What this crate is
 
@@ -60,9 +69,36 @@ the oracle format -- it is composition, not reimplementation.
   "my module calls `lists:foldl/3`" without dragging in a full node boot.
 
 - **`Vm::load(path) -> Result<(), TestVmError>`** /
-  **`Vm::load_bytes(bytes) -> Result<(), TestVmError>`** -- load a
+  **`Vm::load_beam(bytes) -> Result<(), TestVmError>`** -- load a
   `.beam` from a filesystem path or an in-memory image. Thin pass-throughs
-  to the wrapped `dreamvm::Vm`.
+  to the wrapped `dreamvm::Vm`. `load_beam` (renamed from `load_bytes` in
+  B5 to match 07-assembly.md) accepts an ordinary module OR a NIF wrapper
+  module, so Tier-0 interception is testable end to end.
+
+- **`Vm::decode::<T>(term) -> Result<T, TestVmError>`** (experimental) --
+  decode a `Term` into a Rust value through the shipped `dreamvm-nif`
+  codec (`FromTerm`). A thin convenience over `FromTerm::from_term`,
+  surfaced on the VM so a consumer depends only on `dreamvm-test` for the
+  full round trip (`let p: Point = vm.decode(&vm.call(..)?)?;`). It is the
+  SAME conversion a native `#[bif]` / typed-import body uses -- a test
+  decodes a VM-produced term exactly as production native code would.
+  Renamed-nothing; new in B5, over the CURRENT shipped codec traits (B1
+  later renames `FromTerm`/`IntoTerm` to `Decode`/`Encode`, at which point
+  this follows).
+
+- **`Vm::boot_test(f) -> R`** (experimental) -- boot a headless VM, hand it
+  to `f: FnOnce(&mut Vm) -> R`, return `f`'s result. The expansion target
+  of the `#[dreamvm_test::test]` attribute; the VM is `Vm::headless()`
+  (no OTP).
+
+- **`#[dreamvm_test::test]`** (experimental) -- the `tokio::test`-feel
+  attribute (owned by the `dreamvm-test-macro` proc-macro crate,
+  re-exported here as `dreamvm_test::test`). `#[dreamvm_test::test] fn
+  t(vm: &mut Vm) { .. }` expands to a plain `#[test]` wrapping
+  `Vm::boot_test(|vm| { .. })`, killing the per-test `Vm::headless()`
+  boilerplate. See `docs/crates/dreamvm-test-macro.md` for the naming
+  reconciliation (`dreamvm::test`/`&Vm` in the doc sketch -> the shipped
+  `dreamvm_test::test`/`&mut Vm`).
 
 - **`Vm::call(module, function, args: &[Term]) -> Result<Term, TestVmError>`**
   -- apply an exported MFA with `Term` arguments, drive it to completion,
@@ -74,27 +110,40 @@ the oracle format -- it is composition, not reimplementation.
   single-process `dreamvm::Vm::call` does not lazy-load, so it is not the
   facade's execution path.)
 
-- **`pub fn replay_oracle(vm, module, function, oracle_path) -> Result<(), TestVmError>`**
-  -- replay a committed differential-oracle file (the ADR 0008
-  `OracleFile` TOML format: a `[provenance]` block plus `[[entries]]`
-  each carrying `args` + an `expected_value` or `expected_exception`)
-  against a running `Vm`, asserting term-for-term. Every entry's `args`
-  are parsed with the harness's `parse_term_notation`, applied via
-  `module:function`, and checked with the harness's `assert_matches_oracle`.
-  `Result` reports *setup* failures (file IO, TOML parse, an unparseable
-  arg); an actual value/class **mismatch panics with the harness's
-  diff-shaped message**, matching the assertion contract every in-tree
-  oracle test relies on. The `module` + `function` are supplied by the
-  caller because the base `OracleFile` format pins one function per file
-  (the factorial-shaped oracle); richer per-entry-`function` oracles
-  (e.g. `lists`) are a crate-local extension of the format and out of
-  this helper's v1 scope.
+- **`pub fn replay(vm, module, function, oracle_path) -> Result<(), TestVmError>`**
+  (experimental; renamed from `replay_oracle` in B5 to match
+  07-assembly.md) -- replay a committed differential-oracle file (the
+  ADR 0008 `OracleFile` TOML format: a `[provenance]` block plus
+  `[[entries]]` each carrying `args` + an `expected_value` or
+  `expected_exception`) against a running `Vm`, asserting term-for-term.
+  Every entry's `args` are parsed with the harness's `parse_term_notation`,
+  applied via `module:function`, and checked with the harness's
+  `assert_matches_oracle`. `Result` reports *setup* failures (file IO,
+  TOML parse, an unparseable arg); an actual value/class **mismatch panics
+  with the harness's diff-shaped message**, matching the assertion contract
+  every in-tree oracle test relies on.
+
+  **Spec-vs-tree note:** 07-assembly.md spells this `replay(vm, oracle.toml)`
+  (2 args). The committed `OracleFile` format carries neither the module nor
+  the function -- not in `[provenance]`, not per entry -- so the MFA MUST be
+  supplied by the caller. Honoring the 2-arg form needs the harness format to
+  grow module/function fields, which is a `dreamvm-test-harness` change, out
+  of B5's facade scope. Richer per-entry-`function` oracles (e.g. `lists`)
+  are likewise a crate-local extension out of this helper's scope.
 
 - **`pub use dreamvm::{Term, VmError}`** -- the term and error types a
   consumer needs to build arguments and inspect results, re-exported so
   an out-of-tree crate depends only on `dreamvm-test`.
 
+- **`pub use dreamvm_nif::{FromTerm, IntoTerm}`** -- the shipped codec
+  traits, re-exported so a consumer builds args (`IntoTerm`) and decodes
+  results (`FromTerm` / `Vm::decode`) depending only on `dreamvm-test`.
+
+- **`pub use dreamvm_test_macro::test`** -- the `#[dreamvm_test::test]`
+  attribute (above).
+
 - **`pub enum TestVmError`** -- the facade's error type: `Vm(VmError)`,
+  `Decode(String)` (a `FromTerm` shape mismatch from `Vm::decode`),
   `NoOtpRoot`, `EmptyOtpRoot(PathBuf)`, and the oracle setup-error
   variants (`OracleIo`, `OracleParse`, `OracleArg`). Implements
   `std::error::Error` via `thiserror`.
@@ -119,7 +168,57 @@ the oracle format -- it is composition, not reimplementation.
 - **Perf rigs / benchmarks.** The criterion benches live in `dreamvm`
   and `dreamvm-bench`; the perf program lives in `docs/perf/`.
 
-### Deferred (with engineering reason)
+### Deferred (with engineering reason) -- the v0.8 B5 STOP
+
+07-assembly.md's facade sketch is richer than what B5 shipped. The gap is not
+laziness: the whole persistent-VM half of the sketch needs a seam the shipped
+`dreamvm::Vm` does NOT expose, and one piece is an explicit cross-cutting STOP.
+Recorded here so the next increment picks it up deliberately, not by surprise.
+
+- **The persistent-VM / test-process cluster:** `assert_received`,
+  `assert_no_message` (at a `drain()` quiescence point), and `Vm::kill`
+  (owner-down sweep). *Engineering reason:* every one of these reads a LIVE
+  process's mailbox on a LIVE scheduler
+  (`sched.process_table().get(pid).inbox.peek_all()`, `run()` to quiescence,
+  `exit_process`). The shipped `dreamvm::Vm` exposes only STATELESS per-call
+  execution (`call` / `run_scheduled` build a fresh `Scheduler` internally and
+  run one entry to completion); it offers no persistent-scheduler handle, no
+  spawn-without-run, no mailbox reader, and no kill entry point. Building these
+  in the facade would mean either reaching around the thin-wrapper discipline
+  to drive `dreamvm_sched::Scheduler` directly -- reimplementing
+  `run_scheduled`'s boot wiring (module registration, code path, embedded-OTP
+  byte source, logger ETS) outside the crate that owns it, a drift hazard the
+  scope doc's own `headless_booted()` open question already flags -- or adding a
+  persistent-scheduler API to `dreamvm::Vm` first. That `dreamvm`-crate seam is
+  E7 (embedded mode) territory and beyond B5's facade scope. STOP-and-report
+  per the wave-1 brief's spec-vs-tree rule.
+
+- **The virtual clock (`Vm::advance_ms`).** *Engineering reason:* the explicit
+  cross-cutting STOP. Deterministic `advance_ms` needs the scheduler to read an
+  INJECTED time source instead of the global monotonic clock. Today
+  `dreamvm_timer::now_ms()` is a process-global `OnceLock<Instant>` epoch read
+  ambiently at 15+ sites across `dreamvm-sched` / `dreamvm-process` /
+  `dreamvm-interp`; there is no injection seam. A new clock trait / injected
+  time source at the scheduler boundary is exactly the sim-determinism seam
+  03-env-and-suspend.md frames as "time-warp-correct now and sim-mockable
+  LATER" and 00-vision.md's horizon chapter owns. It is not a facade decision;
+  reported to the orchestrator for adjudication (see the B5 report).
+
+- **`call_typed::<R: Request>` + `stub_server::<R>`.** *Engineering reason:*
+  both need C2's `Request` trait, which does not exist yet. A costume trait
+  now would be worse than the seam. Left as a commented reservation; lands with
+  C2.
+
+- **The `Peer` multi-node API.** *Engineering reason:* it boots a second node
+  and forwards I/O; it has no consumer until the first cross-node test
+  (F1 / C6-distribution). Lands with that consumer.
+
+- **The incident-bundle-on-failure.** *Engineering reason:* E3's crashdump
+  enrichment owns the bundle. B5 wires nothing new here; the shipped panic-log
+  capture already fires. Lands with E3.
+
+- **A `trybuild` ui-test suite for `#[dreamvm_test::test]`'s diagnostics.**
+  See `docs/crates/dreamvm-test-macro.md`.
 
 - **Per-entry-`function` oracle replay.** The richer oracle shape (a
   `function` field per entry, as `dreamvm-bif-lists` uses) is a
@@ -160,6 +259,11 @@ so it introduces no upward edge even though the layer check skips it.
 - `dreamvm` (path) -- the wrapped `Vm`, `Term`, `VmError`.
 - `dreamvm-code-server` (path) -- `CodePath` / `CodePathSources` for the
   OTP code-path assembly (`lib/*/ebin` expansion via the ERL_LIBS rule).
+- `dreamvm-nif` (path) -- the shipped codec (`FromTerm`/`IntoTerm`), for
+  `Vm::decode` and the re-export. Promoted from a dev-dependency to a normal
+  dependency in B5 (the re-export is public surface, not test-only).
+- `dreamvm-test-macro` (path) -- the `#[dreamvm_test::test]` attribute,
+  re-exported as `dreamvm_test::test`.
 - `dreamvm-test-harness` (path) -- the committed-oracle parser and
   assertion primitives (`load_oracle`, `parse_term_notation`,
   `assert_matches_oracle`, `OracleFile`, `CallResult`). Single source of
@@ -179,11 +283,15 @@ fixture set is a documented follow-on (see Open questions).
 The crate's own integration test (`tests/embedded_vm.rs`) is written as
 the story a third-party native-crate author reads top to bottom:
 
-1. **Headless call of a real committed fixture** -- boot `Vm::headless()`,
-   load the committed `factorial.beam` bytes, call `factorial:fact/1`,
-   assert the value. Real bytecode, no mocks (ADR 0008 spine).
+1. **Headless call of a real committed fixture** -- load the committed
+   `factorial.beam` bytes, call `factorial:fact/1`, assert the value. Real
+   bytecode, no mocks (ADR 0008 spine). Written with `#[dreamvm_test::test]`
+   -- the dogfood that proves the attribute drops the `Vm::headless()` line.
+1b. **`decode` round trip** -- also `#[dreamvm_test::test]`: call
+   `factorial:fact/1` and `vm.decode::<i64>` the result, exercising the
+   shipped `FromTerm` codec end to end (the round trip a typed import runs).
 2. **Oracle replay** -- boot headless, load the same fixture, and
-   `replay_oracle` a small committed oracle
+   `replay` a small committed oracle
    (`tests/oracles/factorial_oracle.toml`, the base `OracleFile` shape)
    through the harness's parser/assertion path, proving the reuse wiring.
 3. **`headless_with_otp` lazy-load** -- resolve the OTP code path, load a
@@ -213,8 +321,10 @@ sans-io discipline.
 - `Vm`, `TestVmError` public and documented with rustdoc (this crate is
   its own documentation for out-of-tree users).
 - `Vm::headless`, `headless_with_otp`, `with_otp_root`, `load`,
-  `load_bytes`, `call` implemented as thin delegations to `dreamvm::Vm`.
-- `replay_oracle` reuses the harness parser + `assert_matches_oracle`;
+  `load_beam`, `call` implemented as thin delegations to `dreamvm::Vm`;
+  `decode` / `boot_test` / `#[dreamvm_test::test]` added in B5 over the
+  shipped codec + a proc-macro home, marked experimental.
+- `replay` reuses the harness parser + `assert_matches_oracle`;
   no oracle-format code is duplicated.
 - Registered in `layer_excluded_crates`; `cargo xtask check-layers`
   passes; the "every crate mapped or excluded" coverage test passes.

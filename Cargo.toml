@@ -19,6 +19,7 @@ members = [
     # Public embedded-VM test facade (out-of-tree native/NIF test story;
     # test-infra, excluded from the layer map).
     "crates/dreamvm-test",
+    "crates/dreamvm-test-macro",
     # Shared private-EPMD harness for the node + distribution integration
     # tests (test-infra; no runtime consumers, excluded from the layer map).
     "crates/dreamvm-test-epmd",

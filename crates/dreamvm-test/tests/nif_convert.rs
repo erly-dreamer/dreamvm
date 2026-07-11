@@ -17,7 +17,7 @@ struct Point {
 
 fn loaded_vm() -> Vm {
     let mut vm = Vm::headless();
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("nif_convert_fixture"))
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("nif_convert_fixture"))
         .expect("nif_convert_fixture.beam must load");
     vm
 }

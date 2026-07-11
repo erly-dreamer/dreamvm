@@ -670,7 +670,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
 /// `dreamvm-test-fixtures`, `dreamvm-test-epmd`, and `dreamvm-test` (the public
 /// out-of-tree embedded-VM facade) are test infrastructure consumed only as
 /// [dev-dependencies] of the runtime crates (or, for the facade, out-of-tree);
-/// `dreamvm-bif-macro` is a proc-macro crate (compile-time tooling); and
+/// `dreamvm-bif-macro` / `dreamvm-test-macro` are proc-macro crates
+/// (compile-time tooling); and
 /// `dreamvm-acceptance` drives the shipped `dreamvm-cli` binary as OS processes
 /// over real sockets. All sit outside the runtime layer graph per ADR 0001.
 ///
@@ -683,6 +684,7 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "dreamvm-test-fixtures",
         "dreamvm-test-epmd",
         "dreamvm-test",
+        "dreamvm-test-macro",
         "dreamvm-bif-macro",
         "dreamvm-nif-derive",
         "dreamvm-acceptance",

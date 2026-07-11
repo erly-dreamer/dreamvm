@@ -9,6 +9,12 @@ description = "Public embedded-VM test facade: boot a headless DREAM VM, apply a
 [dependencies]
 dreamvm = { path = "../dreamvm" }
 dreamvm-code-server = { path = "../dreamvm-code-server" }
+# The shipped codec: `Vm::decode::<T>()` is a thin convenience over
+# `FromTerm`, and the crate re-exports `FromTerm`/`IntoTerm` so an out-of-tree
+# consumer depends only on `dreamvm-test` for the term round trip (v0.8 B5).
+dreamvm-nif = { path = "../dreamvm-nif" }
+# The `#[dreamvm_test::test]` attribute (re-exported as `dreamvm_test::test`).
+dreamvm-test-macro = { path = "../dreamvm-test-macro" }
 # Single source of truth for the committed-oracle format + assertion
 # primitives (parse_term_notation / OracleFile / assert_matches_oracle).
 # Reused, never forked (ADR 0008). See the scope doc's Open questions for
@@ -20,9 +26,6 @@ thiserror = { workspace = true }
 [dev-dependencies]
 # Committed .beam bytes (factorial) for the crate's own integration test.
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
-# NIF-2 dogfood: round-trip FromTerm/IntoTerm through a real headless VM
-# (nif_convert_fixture.beam). The worked example for a native-crate author.
-dreamvm-nif = { path = "../dreamvm-nif" }
 # NIF-3 dogfood: building atom-typed args (`dream:resource_info/1`) for the
 # real-VM resource test.
 erly-symbols = { workspace = true }

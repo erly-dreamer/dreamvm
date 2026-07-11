@@ -38,7 +38,7 @@ fn vm_with_probe() -> Option<Vm> {
     // module must be present (as it is in any real system). headless_with_otp
     // makes OTP's zstd.beam resolvable; SKIP when no OTP install is found.
     let mut vm = Vm::headless_with_otp().ok()?;
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("zstd_probe"))
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("zstd_probe"))
         .expect("zstd_probe.beam must load");
     Some(vm)
 }

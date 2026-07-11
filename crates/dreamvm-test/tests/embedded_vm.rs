@@ -3,7 +3,7 @@
 //! toolchain is present) resolve the standard library. A third-party native /
 //! NIF crate author can read this file as the worked example.
 
-use dreamvm_test::{Term, TestVmError, Vm, replay_oracle};
+use dreamvm_test::{Term, TestVmError, Vm, replay};
 
 /// The committed factorial oracle (base `OracleFile` shape) lives next to this
 /// test. `CARGO_MANIFEST_DIR` keeps the path stable regardless of the run cwd.
@@ -17,10 +17,13 @@ fn factorial_oracle_path() -> String {
 
 /// Boot headless, load the committed `factorial.beam`, call `factorial:fact/1`.
 /// Real bytecode, no mocks (ADR 0008 spine).
-#[test]
-fn headless_calls_a_real_beam_fixture() {
-    let mut vm = Vm::headless();
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("factorial"))
+///
+/// Dogfood of `#[dreamvm_test::test]`: the attribute hands the body a fresh
+/// `&mut Vm`, so the `let mut vm = Vm::headless();` line disappears. This is the
+/// same test as the plain `#[test]` form, minus the boilerplate.
+#[dreamvm_test::test]
+fn headless_calls_a_real_beam_fixture(vm: &mut Vm) {
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
         .expect("factorial.beam must load");
 
     let got = vm
@@ -30,15 +33,30 @@ fn headless_calls_a_real_beam_fixture() {
     assert_eq!(got, Term::from(3_628_800i64), "fact(10) = 3628800");
 }
 
+/// Decode a call result into a Rust type through the shipped `FromTerm` codec --
+/// the round trip a native crate's typed import performs, exercised end to end.
+#[dreamvm_test::test]
+fn decode_reads_a_call_result_as_a_rust_type(vm: &mut Vm) {
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
+        .expect("factorial.beam must load");
+
+    let result = vm
+        .call("factorial", "fact", &[Term::from(5i64)])
+        .expect("factorial:fact(5) must succeed");
+    let n: i64 = vm.decode(&result).expect("fact/1 returns an integer");
+
+    assert_eq!(n, 120, "fact(5) = 120, decoded as i64");
+}
+
 /// Replay the committed oracle through the harness's parser + assertion path,
 /// proving the reuse wiring end to end.
 #[test]
 fn replays_a_committed_oracle_term_for_term() {
     let mut vm = Vm::headless();
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("factorial"))
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("factorial"))
         .expect("factorial.beam must load");
 
-    replay_oracle(&vm, "factorial", "fact", factorial_oracle_path())
+    replay(&vm, "factorial", "fact", factorial_oracle_path())
         .expect("factorial oracle must replay clean");
 }
 
@@ -75,7 +93,7 @@ fn headless_with_otp_lazy_loads_an_otp_callee_or_skips() {
     };
 
     // The entry module must be loaded; its cross-module OTP callee lazy-loads.
-    vm.load_bytes(dreamvm_test_fixtures::fixture_bytes("sieve"))
+    vm.load_beam(dreamvm_test_fixtures::fixture_bytes("sieve"))
         .expect("sieve.beam must load");
 
     let got = vm
@@ -83,7 +101,7 @@ fn headless_with_otp_lazy_loads_an_otp_callee_or_skips() {
         .expect("sieve:run(10) must succeed once lists:seq lazy-loads from OTP");
 
     // Sieve of Eratosthenes up to 10 -> [2, 3, 5, 7]. Compare against the parsed
-    // literal (the same harness parser replay_oracle uses) rather than building
+    // literal (the same harness parser replay uses) rather than building
     // cons cells by hand.
     let expected =
         dreamvm_test_harness::parse_term_notation("[2, 3, 5, 7]").expect("literal list must parse");
